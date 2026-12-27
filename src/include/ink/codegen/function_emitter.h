@@ -45,11 +45,14 @@ namespace ink::codegen
             std::vector<std::size_t> DeferPrefixEnds;
     };
 
+    struct AssignmentAddress;
+
     struct ResultAddress
     {
             llvm::Value* Address = nullptr;
             llvm::Align GuaranteedAlign{1U};
             llvm::Value* InterfaceTable = nullptr;
+            const AssignmentAddress* Pending = nullptr;
     };
 
     class FunctionEmitter final
@@ -60,6 +63,7 @@ namespace ink::codegen
             llvm::Function* getOrDeclareFunction(hir::DefId FuncDef, const hir::MonomorphKey* Instance, const hir::SemFuncSig& Sig, sema::MachineLinkageKind Linkage, std::uint32_t WrapLayerDepth = 0, hir::SynthLifecycleTag SynthTag = hir::SynthLifecycleTag::None, bool HasClosureEnvParam = false, frontend::ast::VisibilityKind SourceVisibility = frontend::ast::VisibilityKind::Public);
             bool emitFunctionBody(const hir::HirFuncBody& Body, sema::MachineLinkageKind Linkage, frontend::ast::VisibilityKind SourceVisibility = frontend::ast::VisibilityKind::Public);
             llvm::Function* getOrDeclareTrapFunction();
+            llvm::Function* getOrDeclareRuntime(const hir::RuntimeEntry& Entry);
             const std::optional<core::Diagnostic>& error() const noexcept
             {
                 return Error;
@@ -67,7 +71,7 @@ namespace ink::codegen
 
         private:
             friend class LexicalCleanupStack;
-            friend std::expected<void, core::Diagnostic> emitCheckedModules(llvm::Module&, sema::SemaSession&, const sema::SymbolMangler&, const sema::SemaCompileOutput&);
+            friend std::expected<void, core::Diagnostic> emitCheckedModules(llvm::Module&, sema::SemaSession&, const sema::SymbolMangler&, const sema::SemaCompileOutput&, std::span<const inkmeta::NativeProviderBinding>);
 
             bool checkFunctionBody(const hir::HirFuncBody& Body);
             bool emitDeclaredBody(llvm::Function& Fn, const hir::HirFuncBody& Body, sema::MachineLinkageKind Linkage);
@@ -120,9 +124,10 @@ namespace ink::codegen
             void emitDropFlagStore(hir::DropFlagId Flag, bool Value, llvm::IRBuilder<>& Builder) const;
             void emitSlotInit(const hir::HirSlotInitStmt& Init, llvm::IRBuilder<>& Builder);
             void emitAssign(const hir::HirAssignStmt& Assign, llvm::IRBuilder<>& Builder);
+            bool emitUpdate(hir::TypeId Type, const hir::AssignmentUpdate& Update, ResultAddress Src, ResultAddress Dest, llvm::IRBuilder<>& Builder);
             bool canEmit(const llvm::IRBuilder<>& Builder) const;
             void branchIfOpen(llvm::BasicBlock* Destination, llvm::IRBuilder<>& Builder) const;
-            void emitLoopConditionBranch(const hir::HirExpr* Condition, llvm::BasicBlock* BodyBB, llvm::BasicBlock* ExitBB, llvm::IRBuilder<>& Builder);
+            void emitLoopConditionBranch(const hir::HirExpr* Condition, std::span<const hir::StmtTemporaryCleanup> Temporaries, llvm::BasicBlock* BodyBB, llvm::BasicBlock* ExitBB, llvm::IRBuilder<>& Builder);
             void emitIf(const hir::HirIfStmt& If, llvm::IRBuilder<>& Builder);
             void emitWhile(const hir::HirWhileStmt& Loop, llvm::IRBuilder<>& Builder);
             void emitDoWhile(const hir::HirDoWhileStmt& Loop, llvm::IRBuilder<>& Builder);
@@ -137,7 +142,7 @@ namespace ink::codegen
             ExpressionResult emitExpression(const hir::HirExpr* Expr, llvm::IRBuilder<>& Builder);
             ExpressionResult emitExpressionImpl(const hir::HirExpr* Expr, llvm::IRBuilder<>& Builder);
             llvm::Value* emitRvalue(const hir::HirExpr* Expr, llvm::IRBuilder<>& Builder);
-            ExpressionResult emitConditional(const hir::HirConditionalExpr& Expr, bool AsPlace, llvm::IRBuilder<>& Builder);
+            ExpressionResult emitConditional(const hir::HirConditionalExpr& Expr, bool AsPlace, llvm::IRBuilder<>& Builder, ResultAddress Dest = {});
             llvm::Value* emitUnaryArith(const hir::HirUnaryArithExpr& Expr, llvm::IRBuilder<>& Builder);
             llvm::Value* emitBinaryArith(const hir::HirBinaryArithExpr& Expr, llvm::IRBuilder<>& Builder);
             llvm::Value* emitBinaryOperation(hir::HirBinaryOpKind Op, hir::TypeId LhsType, hir::TypeId RhsType, llvm::Value* Lhs, llvm::Value* Rhs, llvm::IRBuilder<>& Builder);
@@ -146,7 +151,32 @@ namespace ink::codegen
             llvm::Value* emitGuardedShift(bool IsShl, bool IsSigned, const hir::SemType& RhsInfo, llvm::Value* Lhs, llvm::Value* Rhs, llvm::IRBuilder<>& Builder);
             llvm::Value* emitCast(const hir::HirCastExpr& Expr, llvm::IRBuilder<>& Builder);
             llvm::Value* emitCheckCast(const hir::HirCheckCastExpr& Expr, llvm::IRBuilder<>& Builder);
-            ExpressionResult emitCall(const hir::HirCallExpr& Expr, llvm::IRBuilder<>& Builder);
+            ResultAddress temporaryStorage(hir::TypeId Type, llvm::StringRef Name);
+            ResultAddress resolveDestination(const hir::HirDestination& Dest, llvm::IRBuilder<>& Builder);
+            bool emitCopy(hir::TypeId Type, ResultAddress Src, ResultAddress Dest, llvm::IRBuilder<>& Builder);
+            void emitTemporaryCleanups(std::span<const hir::StmtTemporaryCleanup> Items, llvm::IRBuilder<>& Builder);
+            void emitSlotCleanup(hir::LocalSlotId Slot, hir::DropFlagId Flag, std::span<const hir::PartialMovePath> Exclusions, llvm::IRBuilder<>& Builder);
+            ExpressionResult emitCallPayload(const hir::HirCallPayload& Expr, const hir::HirExpr* Site, ResultAddress Receiver, ResultAddress Dest, llvm::IRBuilder<>& Builder);
+            llvm::Value* partialMoveIndex(const hir::PartialMoveStep& Step, llvm::IRBuilder<>& Builder);
+            ResultAddress projectStorage(hir::TypeId& Type, ResultAddress Address, std::span<const hir::PartialMoveStep> Path, llvm::IRBuilder<>& Builder, bool CheckBounds);
+            void emitDrop(hir::TypeId Type, ResultAddress Addr, llvm::IRBuilder<>& Builder, std::span<const hir::PartialMovePath> Exclusions = {});
+            ResultAddress fieldAddress(hir::TypeId Type, ResultAddress Base, std::size_t Index, llvm::IRBuilder<>& Builder);
+            bool emitConstruct(const hir::HirConstructExpr& Expr, ResultAddress Dest, llvm::IRBuilder<>& Builder);
+            bool emitConstructPlan(const hir::HirExpr& Expr, const hir::ConstructPlan& Plan, std::span<const hir::HirExpr* const> Args, std::span<const std::uint32_t> Map, ResultAddress Dest, llvm::IRBuilder<>& Builder);
+            ExpressionResult emitNew(const hir::HirExpr& Expr, const hir::ConstructPlan& Plan, const hir::HirExpr* Placement, std::span<const hir::HirExpr* const> Args, std::span<const std::uint32_t> Map, llvm::IRBuilder<>& Builder);
+            ExpressionResult emitDelete(const hir::HirHeapDeleteExpr& Expr, llvm::IRBuilder<>& Builder);
+            ExpressionResult emitBuffer(const hir::HirCallExpr& Expr, const hir::HirIntrinsicCallTarget& Target, ResultAddress Dest, llvm::IRBuilder<>& Builder);
+            bool emitArrayConstruct(const hir::HirConstructExpr& Expr, ResultAddress Dest, llvm::IRBuilder<>& Builder);
+            bool emitRange(std::uint64_t Count, llvm::Type* IndexType, llvm::IRBuilder<>& Builder, llvm::function_ref<bool(llvm::Value*)> EmitElement);
+            ResultAddress emitArrayIndex(const hir::HirArrayOrSliceIndexExpr& Expr, llvm::IRBuilder<>& Builder);
+            llvm::Value* emitArrayView(const hir::HirCastExpr& Expr, llvm::IRBuilder<>& Builder);
+            ResultAddress emitAggregateSource(const hir::HirExpr* Expr, llvm::IRBuilder<>& Builder);
+            bool emitInto(const hir::HirExpr* Expr, ResultAddress Dest, llvm::IRBuilder<>& Builder);
+            ExpressionResult emitCall(const hir::HirCallExpr& Expr, llvm::IRBuilder<>& Builder, ResultAddress Dest = {});
+            llvm::Value* packComponent(ResultAddress Storage, const hir::PhysicalType& Component, llvm::IRBuilder<>& Builder);
+            bool unpackComponent(llvm::Value* Value, ResultAddress Storage, const hir::PhysicalType& Component, llvm::IRBuilder<>& Builder);
+            llvm::Value* packReturn(ResultAddress Storage, llvm::IRBuilder<>& Builder);
+            bool unpackReturn(llvm::Value* Value, ResultAddress Storage, const hir::PhysicalType& Physical, llvm::IRBuilder<>& Builder);
 
             llvm::Value* convertStorageBoolToI1(llvm::Value* Val, llvm::IRBuilder<>& Builder) const;
             llvm::Value* convertI1ToStorageBool(llvm::Value* Val, llvm::IRBuilder<>& Builder) const;
@@ -160,6 +190,16 @@ namespace ink::codegen
             bool Failed = false;
             std::optional<core::Diagnostic> Error;
 
+            struct CoroutineLoweringPlan;
+            CoroutineLoweringPlan* Coroutine = nullptr;
+            bool emitCoroutineBody(llvm::Function& Factory, const hir::HirFuncBody& Body);
+            bool isTransferReservation(const hir::HirReservation& Reservation) const;
+            void emitCoroutineReturn(const hir::HirReturnStmt* Return, llvm::IRBuilder<>& Builder);
+            bool emitGeneratorNext(const hir::HirGeneratorNextExpr& Next, ResultAddress Dest, llvm::IRBuilder<>& Builder);
+            ExpressionResult emitAwait(const hir::HirAwaitExpr& Await, bool AsPlace, llvm::IRBuilder<>& Builder);
+            void emitYield(const hir::HirYieldStmt& Yield, llvm::IRBuilder<>& Builder);
+            void emitCancellation(std::uint32_t Id, llvm::IRBuilder<>& Builder);
+            void finishCoroutine(std::uint8_t Status, ResultAddress Value, hir::TypeId Type, llvm::IRBuilder<>& Builder);
             const hir::HirFuncBody* ActiveBody = nullptr;
             std::optional<LexicalCleanupStack> Cleanups;
             LoweredFuncAbi ActiveAbi;

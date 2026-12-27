@@ -88,12 +88,15 @@ STAGE1_IMPORTS = {
     "hir": set(),
     "sema/session": {"hir"},
     "sema/diagnostics": {"hir"},
-    "sema/comptime": {"hir"},
+    # Session owns the value pool. Keep its data contract independent of
+    # materialization and evaluation, which consume session queries.
+    "sema/comptime/comptime_value.h": {"core", "hir"},
+    "sema/comptime": {"hir", "sema/comptime/comptime_value.h"},
     "sema/resolve": {"hir", "sema/session"},
     "sema/query": {"hir", "sema/session", "sema/diagnostics"},
     "sema/expand": {"hir", "sema/session", "sema/resolve"},
     "sema/types": {"hir", "sema/session"},
-    "sema/check": {"hir", "sema/session", "sema/resolve", "sema/comptime"},
+    "sema/check": {"hir", "sema/session", "sema/resolve", "sema/comptime/comptime_value.h"},
     "sema/flow": {"hir", "sema/session"},
     "sema/reflect": {"hir", "sema/session"},
     "sema/emission": {"hir", "sema/session"},
@@ -126,16 +129,17 @@ def header_layer(path: str) -> str:
 
 # Implementation-only dependencies never leak through a public header.
 STAGE1_IMPLEMENTATION_IMPORTS = {
-    "sema/check": {"sema/diagnostics", "sema/expand", "sema/flow", "sema/query", "sema/types"},
+    "sema/check": {"sema/comptime", "sema/diagnostics", "sema/expand", "sema/flow", "sema/query", "sema/types"},
+    "sema/comptime": {"sema/diagnostics", "sema/query", "sema/session"},
     "sema/driver": {"sema/check", "sema/diagnostics", "sema/emission", "sema/expand", "sema/query", "sema/reflect", "sema/resolve", "sema/types"},
-    "sema/emission": {"sema/comptime", "sema/diagnostics", "sema/resolve", "sema/types"},
-    "sema/expand": {"sema/comptime", "sema/diagnostics", "sema/query"},
+    "sema/emission": {"sema/comptime/comptime_value.h", "sema/diagnostics", "sema/resolve", "sema/types"},
+    "sema/expand": {"sema/comptime/comptime_value.h", "sema/diagnostics", "sema/query"},
     "sema/flow": {"sema/diagnostics"},
     "sema/resolve": {"sema/diagnostics", "sema/query"},
-    "sema/session": {"sema/comptime", "sema/diagnostics"},
-    "sema/types": {"sema/comptime", "sema/diagnostics", "sema/expand", "sema/query", "sema/resolve"},
-    "codegen": {"llvm_target", "sema/comptime", "sema/driver"},
-    "toolchain/inspect": {"sema/comptime"},
+    "sema/session": {"sema/comptime/comptime_value.h", "sema/diagnostics"},
+    "sema/types": {"sema/comptime/comptime_value.h", "sema/diagnostics", "sema/query", "sema/resolve"},
+    "codegen": {"llvm_target", "sema/comptime/comptime_value.h", "sema/driver"},
+    "toolchain/inspect": {"sema/comptime/comptime_value.h"},
     "toolchain/driver_options": {"llvm_target"},
     "toolchain/driver": {"codegen", "llvm_target", "sema/driver", "toolchain/inspect"},
 }

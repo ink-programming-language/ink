@@ -184,10 +184,8 @@ namespace ink::sema
             }
         }
 
-        void traceConstantRefs(const SemaSession& Session, VisitMap& Visited, std::deque<BodyLookupKey>& Worklist, hir::ConstValId Id, ModuleId CallerMod, bool Propagate)
+        void traceConstantValue(VisitMap& Visited, std::deque<BodyLookupKey>& Worklist, const ComptimeValue& Value, ModuleId CallerMod, bool Propagate)
         {
-            INK_RETURN_IF(!Id.valid() || Id.Index >= Session.constValPool().size());
-            const auto& Value = Session.constValPool().get(Id);
             if (Value.Kind == ComptimeValueKind::FuncSym)
             {
                 const auto& Sym = Value.funcSymValue();
@@ -199,6 +197,77 @@ namespace ink::sema
                 const auto& Addr = Value.globalAddrValue();
                 const bool CrossMod = Addr.GlobalDef.ModuleIndex != CallerMod.Index;
                 enqueueReachableKey(Visited, Worklist, {Addr.GlobalDef, Addr.HostInstance}, Propagate || CrossMod, Propagate);
+            }
+            else if (Value.Kind == ComptimeValueKind::StaticGlobalSlice)
+            {
+                const auto Slice = Value.globalSliceValue();
+                INK_RETURN_IF(Slice.Length == 0U);
+                const bool CrossMod = Slice.GlobalDef.ModuleIndex != CallerMod.Index;
+                enqueueReachableKey(Visited, Worklist, {Slice.GlobalDef, Slice.HostInstance}, Propagate || CrossMod, Propagate);
+            }
+            else if (Value.Kind == ComptimeValueKind::Aggregate || Value.Kind == ComptimeValueKind::Union)
+            {
+                for (const auto& Child : Value.Elements)
+                {
+                    traceConstantValue(Visited, Worklist, Child, CallerMod, Propagate);
+                }
+            }
+        }
+
+        void traceConstantRefs(const SemaSession& Session, VisitMap& Visited, std::deque<BodyLookupKey>& Worklist, hir::ConstValId Id, ModuleId CallerMod, bool Propagate)
+        {
+            INK_RETURN_IF(!Id.valid() || Id.Index >= Session.constValPool().size());
+            traceConstantValue(Visited, Worklist, Session.constValPool().get(Id), CallerMod, Propagate);
+        }
+
+        void traceLifecycleRefs(const SemaSession& Session, VisitMap& Visited, std::deque<BodyLookupKey>& Worklist, hir::TypeId Type, ModuleId CallerMod, bool Propagate, bool Copy)
+        {
+            std::unordered_set<hir::TypeId> Seen;
+            std::vector<hir::TypeId> Pending{Type};
+            const auto Trace = [&](hir::ResolvedMethodRef Method)
+            {
+                if (Method.valid())
+                {
+                    enqueueReachableKey(Visited, Worklist, {Method.MethodDef, Method.InstanceKey}, Propagate || Method.MethodDef.ModuleIndex != CallerMod.Index, Propagate);
+                }
+            };
+            while (!Pending.empty())
+            {
+                const auto Current = Pending.back();
+                Pending.pop_back();
+                if (!Seen.insert(Current).second)
+                {
+                    continue;
+                }
+                const auto& Value = Session.typeTable().get(Current);
+                if (Value.Kind == hir::SemTypeKind::Array)
+                {
+                    Pending.push_back(Value.ElementType);
+                    continue;
+                }
+                if (const auto* Info = Session.layoutTable().findNominalInfo(Current))
+                {
+                    if (Copy && Info->CopyCtor.valid())
+                    {
+                        Trace(Info->CopyCtor);
+                        continue;
+                    }
+                    if (!Copy)
+                    {
+                        Trace(Info->LayerDeinit);
+                    }
+                }
+                const auto* Layout = Session.layoutTable().findLayout(Current);
+                if (Layout && !Layout->IsUnion)
+                {
+                    for (const auto& Field : Layout->Fields)
+                    {
+                        if (!Field.IsRef)
+                        {
+                            Pending.push_back(Field.FieldType);
+                        }
+                    }
+                }
             }
         }
 
@@ -212,6 +281,49 @@ namespace ink::sema
                 case hir::HirExprKind::ConstVal:
                     traceConstantRefs(Session, Visited, Worklist, hir::cast<hir::HirConstValExpr>(&Node)->Value, CallerMod, Propagate);
                     break;
+                case hir::HirExprKind::GeneratorNext:
+                    {
+                        const auto& Next = *hir::cast<hir::HirGeneratorNextExpr>(&Node);
+                        for (const auto Method : {Next.TaskCtor, Next.EmptyCtor, Next.ValueCtor})
+                        {
+                            enqueueReachableKey(Visited, Worklist, {Method.MethodDef, Method.InstanceKey}, Propagate || Method.MethodDef.ModuleIndex != CallerMod.Index, Propagate);
+                        }
+                        break;
+                    }
+                case hir::HirExprKind::ExplicitDeinit:
+                    traceLifecycleRefs(Session, Visited, Worklist, hir::cast<hir::HirExplicitDeinitExpr>(&Node)->PlaceExpr->type(), CallerMod, Propagate, false);
+                    break;
+                case hir::HirExprKind::HeapDelete:
+                    {
+                        const auto* Pointer = hir::cast<hir::HirHeapDeleteExpr>(&Node)->PtrExpr;
+                        traceLifecycleRefs(Session, Visited, Worklist, Session.typeTable().get(Pointer->type()).ElementType, CallerMod, Propagate, false);
+                        break;
+                    }
+                case hir::HirExprKind::HeapNew:
+                case hir::HirExprKind::PlacementNew:
+                case hir::HirExprKind::Construct:
+                    {
+                        const auto& Plan = Node.kind() == hir::HirExprKind::Construct ? hir::cast<hir::HirConstructExpr>(&Node)->Plan : Node.kind() == hir::HirExprKind::HeapNew ? hir::cast<hir::HirHeapNewExpr>(&Node)->Plan
+                                                                                                                                                                                 : hir::cast<hir::HirPlacementNewExpr>(&Node)->Plan;
+                        const auto Trace = [&](hir::ResolvedMethodRef Ref)
+                        {
+                            if (Ref.valid())
+                            {
+                                enqueueReachableKey(Visited, Worklist, {Ref.MethodDef, Ref.InstanceKey}, Propagate || Ref.MethodDef.ModuleIndex != CallerMod.Index, Propagate);
+                            }
+                        };
+                        Trace(Plan.SelectedCtorOrCopy);
+                        for (const auto Ref : Plan.InitHooksToRun)
+                        {
+                            Trace(Ref);
+                        }
+                        if (Plan.InitKind == hir::ConstructInitKind::ArrayElementsOrRepeat || Plan.InitKind == hir::ConstructInitKind::SynthesizedMemberwiseCopy)
+                        {
+                            traceLifecycleRefs(Session, Visited, Worklist, Plan.ConstructedType, CallerMod, Propagate, true);
+                            traceLifecycleRefs(Session, Visited, Worklist, Plan.ConstructedType, CallerMod, Propagate, false);
+                        }
+                        break;
+                    }
                 case hir::HirExprKind::Call:
                     {
                         const auto& Call = *hir::cast<hir::HirCallExpr>(&Node);
@@ -238,6 +350,28 @@ namespace ink::sema
                     }
                 default:
                     break;
+                }
+            }
+            else if (Node.kind() == hir::HirStmtKind::Assign)
+            {
+                const auto& Assign = *hir::cast<hir::HirAssignStmt>(&Node);
+                if (Assign.Plan.Init == hir::AssignmentInitKind::Copy)
+                {
+                    traceLifecycleRefs(Session, Visited, Worklist, Assign.Target->type(), CallerMod, Propagate, true);
+                }
+                std::vector<const hir::AssignmentUpdate*> Pending{&Assign.Plan.Update};
+                while (!Pending.empty())
+                {
+                    const auto& Update = *Pending.back();
+                    Pending.pop_back();
+                    if (const auto Ref = Update.Method; Ref.valid())
+                    {
+                        enqueueReachableKey(Visited, Worklist, {Ref.MethodDef, Ref.InstanceKey}, Propagate || Ref.MethodDef.ModuleIndex != CallerMod.Index, Propagate);
+                    }
+                    for (const auto& Element : Update.Elements)
+                    {
+                        Pending.push_back(&Element);
+                    }
                 }
             }
             const auto Visit = [&](const auto& Child)
@@ -418,11 +552,48 @@ namespace ink::sema
                 if (const auto* Global = findGlobal({CurDef, Key.InstanceKey}))
                 {
                     traceConstantRefs(Session, Visited, Worklist, Global->MaterializedInit, Plan.EmittingModule, Propagate);
+                    if (Global->NeedsExitDestructor)
+                    {
+                        traceLifecycleRefs(Session, Visited, Worklist, Global->Type, Plan.EmittingModule, Propagate, false);
+                    }
+                }
+            }
+            // The methods of a bound coroutine handle belong to its result
+            // instance, not to the module's non-template concrete functions.
+            // Load each on demand, including deinitializers reached only via
+            // cleanup actions or a suspended await slot.
+            if (Plan.EmitRuntimeMachineCode && Key.InstanceKey && !Bodies.contains(Key))
+            {
+                if (const auto* InstanceBody = Session.findLoweredBody(Key); InstanceBody && !InstanceBody->IsComptimeOnly)
+                {
+                    Bodies.emplace(Key, InstanceBody);
                 }
             }
             if (const auto* Body = findBody(Key))
             {
                 const ModuleId CallerMod{CurDef.ModuleIndex};
+                if (Body->CoroutinePlan)
+                {
+                    const auto Ctor = Body->CoroutinePlan->HandleCtor;
+                    enqueueReachableKey(Visited, Worklist, {Ctor.MethodDef, Ctor.InstanceKey}, Propagate || Ctor.MethodDef.ModuleIndex != CallerMod.Index, Propagate);
+                }
+                for (const auto& Slot : Body->LocalSlots)
+                {
+                    if (Slot.Kind == hir::LocalSlotKind::AwaitTask || (Slot.Kind == hir::LocalSlotKind::StmtTemporary && Slot.DropFlag.valid()))
+                    {
+                        traceLifecycleRefs(Session, Visited, Worklist, Slot.Type, CallerMod, Propagate, false);
+                    }
+                }
+                for (const auto& Scope : Body->CleanupScopes)
+                {
+                    for (const auto& Action : Scope.Actions)
+                    {
+                        if (Action.Kind != hir::CleanupActionKind::Inactive && Action.TargetSlot.Index < Body->LocalSlots.size())
+                        {
+                            traceLifecycleRefs(Session, Visited, Worklist, Body->LocalSlots[Action.TargetSlot.Index].Type, CallerMod, Propagate, false);
+                        }
+                    }
+                }
                 hir::forEachBodyRoot(*Body, [&](const hir::HirStmt& Root)
                                      {
                                          traceHirNodeRefs(Session, Visited, Worklist, Root, CallerMod, Propagate);

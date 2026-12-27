@@ -14,6 +14,7 @@
 
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -46,9 +47,10 @@ namespace ink::sema
     class OverloadResolver final
     {
         public:
+            using ArgumentProbe = std::function<std::optional<ConversionPlan>(std::size_t, hir::TypeId)>;
             OverloadResolver(SemaSession& Session, FfiValidator& Ffi);
 
-            std::optional<DirectCallPlan> resolveDirectCall(std::string_view CalleeName, std::span<const hir::DefId> Candidates, std::span<const frontend::ast::Argument> RawArgs, std::span<const CheckedExprResult> ProbedArgs, bool InComptimeContext, core::SourceId Source, core::SourceRange CallSpan);
+            std::optional<DirectCallPlan> resolveDirectCall(std::string_view CalleeName, std::span<const hir::DefId> Candidates, std::span<const frontend::ast::Argument> RawArgs, std::span<const CheckedExprResult> ProbedArgs, bool InComptimeContext, core::SourceId Source, core::SourceRange CallSpan, bool DiagnoseUnavailable = true, const hir::HirExpr* Receiver = nullptr, const ArgumentProbe& Probe = {}, const std::function<void()>& NoViable = {});
             ConversionPlan matchArgument(const CheckedExprResult& Value, hir::TypeId ParameterType, core::SourceId Source, core::SourceRange Span, bool EmitDiag) const;
             std::expected<ConversionPlan, core::Diagnostic> matchVariadicArgument(const CheckedExprResult& Value, hir::AbiKind Abi, core::SourceId Source, core::SourceRange Span) const;
             bool promoteVariadicArg(const CheckedExprResult& Arg, hir::AbiKind Abi, const hir::HirExpr*& OutExpr, hir::HirBuilder& Builder, core::SourceId Source, core::SourceRange Span) const;

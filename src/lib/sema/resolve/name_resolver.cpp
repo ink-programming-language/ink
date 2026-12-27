@@ -202,15 +202,34 @@ namespace ink::sema
         {
             return Header != nullptr && (Header->Kind == SemDeclKind::Function || Header->Kind == SemDeclKind::Method || Header->Kind == SemDeclKind::Constructor);
         };
+        const auto IsField = [](const SemDeclHeader* Header)
+        {
+            return Header && (Header->Kind == SemDeclKind::Field || Header->Kind == SemDeclKind::StaticField);
+        };
+        const bool MemberScope = Node.Kind == ScopeKind::NominalBody || Node.Kind == ScopeKind::InterfaceBody || Node.Kind == ScopeKind::ExtendBody;
         auto& Bucket = Node.Symbols[Name];
         for (const auto& Existing : Bucket)
         {
             INK_RETURN_IF(Existing.Def == Entry.Def, true);
-            if (!Session.hygieneTable().sameExpansionContext(Existing.Hygiene, Entry.Hygiene))
+            // Hygiene limits lookup, but all direct members share a single
+            // namespace, including members introduced by distinct expansions.
+            if (!MemberScope && !Session.hygieneTable().sameExpansionContext(Existing.Hygiene, Entry.Hygiene))
             {
                 continue;
             }
             const auto* Previous = Session.findLoadedDeclHeader(Existing.Def);
+            if (Node.Kind == ScopeKind::NominalBody && IsField(Previous) && IsField(NewHeader))
+            {
+                const auto* Owner = Session.findLoadedDeclHeader(Node.OwnerDecl);
+                const auto OwnerName = Owner ? core::NamePool::instance().text(Owner->Name) : std::string_view("<type>");
+                std::vector<core::DiagnosticRelatedInformation> Notes;
+                if (Previous->Origin.Source.valid())
+                {
+                    Notes.push_back({core::DiagnosticRelatedKind::PreviousDeclaration, Previous->Origin.Source, Previous->Origin.Span, {}});
+                }
+                Session.diagEmitter().emitError<core::DiagnosticKind::SemaDuplicateFieldName>(Source, Span, Notes, NameStr, OwnerName);
+                return false;
+            }
             if (Node.Kind == ScopeKind::LexicalBlock)
             {
                 // Only a later statement may shadow an earlier value binding.
@@ -341,6 +360,7 @@ namespace ink::sema
         }
 
         bool CrossedLocalValueBarrier = false;
+        hir::DefId HiddenInstance;
         ModuleId OwnerMod;
         for (ScopeId Cursor = UseScope; Cursor.valid(); Cursor = Scopes[Cursor.Index].Parent)
         {
@@ -360,6 +380,18 @@ namespace ink::sema
                     if (!Session.hygieneTable().isSubsetCompatible(Entry.Hygiene, RefHygiene))
                     {
                         continue;
+                    }
+                    if (Node.Kind == ScopeKind::NominalBody || Node.Kind == ScopeKind::ExtendBody || Node.Kind == ScopeKind::InterfaceBody)
+                    {
+                        const auto* Header = Session.findLoadedDeclHeader(Entry.Def);
+                        if (Header && !Header->IsStatic && (Header->Kind == SemDeclKind::Field || Header->Kind == SemDeclKind::Method || Header->Kind == SemDeclKind::Constructor || Header->Kind == SemDeclKind::InitHookMethod || Header->Kind == SemDeclKind::DeinitMethod))
+                        {
+                            if (!HiddenInstance.valid())
+                            {
+                                HiddenInstance = Entry.Def;
+                            }
+                            continue;
+                        }
                     }
                     Compatible.push_back(Entry);
                 }
@@ -418,7 +450,7 @@ namespace ink::sema
                     // Parameters, header init, template params, etc.
                     for (const ScopeBindingEntry& Entry : Compatible)
                     {
-                        if (CrossedLocalValueBarrier && Entry.IsValueBinding && !Entry.IsComptimeConst)
+                        if (CrossedLocalValueBarrier && Entry.IsValueBinding && !Entry.IsComptimeConst && Node.Kind != ScopeKind::NominalBody)
                         {
                             Result.Kind = LookupOutcomeKind::BlockedOuterLocalCapture;
                             Result.BlockedOrHintDecl = Entry.Def;
@@ -468,6 +500,11 @@ namespace ink::sema
             }
         }
 
+        if (HiddenInstance.valid())
+        {
+            Result.Kind = LookupOutcomeKind::HiddenInstanceMemberRequiresSelf;
+            Result.BlockedOrHintDecl = HiddenInstance;
+        }
         return Result;
     }
 

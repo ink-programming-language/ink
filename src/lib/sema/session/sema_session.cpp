@@ -8,10 +8,12 @@
 #include "ink/sema/comptime/comptime_value.h"
 #include "ink/sema/diagnostics/lint_registry.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
+#include "ink/sema/session/constant_reader.h"
 #include "ink/sema/session/query_key.h"
 
 #include <functional>
 #include <initializer_list>
+#include <unordered_set>
 #include <utility>
 
 namespace ink::sema
@@ -30,6 +32,77 @@ namespace ink::sema
             return LoadedType{};
         }
     } // namespace
+
+    std::vector<hir::TypeId> SemaSession::nominalFlagInputs(hir::TypeId Type) const
+    {
+        using hir::SemTypeKind;
+        using hir::TypeId;
+        std::vector<TypeId> Inputs;
+        std::vector<TypeId> Work{Type};
+        std::unordered_set<TypeId> Seen;
+        while (!Work.empty())
+        {
+            const auto Id = Work.back();
+            Work.pop_back();
+            if (!typeTable().contains(Id) || !Seen.insert(Id).second)
+            {
+                continue;
+            }
+            const auto& T = typeTable().get(Id);
+            if (T.Kind == SemTypeKind::Nominal || T.Kind == SemTypeKind::NominalInstance)
+            {
+                Inputs.push_back(Id);
+                if (const auto* Info = layoutTable().findNominalInfo(Id))
+                {
+                    for (const auto& Field : Info->Fields)
+                    {
+                        Work.push_back(Field.FieldType);
+                    }
+                }
+            }
+            if (T.ElementType.valid())
+            {
+                Work.push_back(T.ElementType);
+            }
+            Work.insert(Work.end(), T.TupleElements.begin(), T.TupleElements.end());
+            for (const auto& Capture : T.ClosureCaptures)
+            {
+                Work.push_back(Capture.FieldType);
+            }
+            if (T.FuncSig)
+            {
+                if (T.FuncSig->ReceiverType.valid())
+                {
+                    Work.push_back(T.FuncSig->ReceiverType);
+                }
+                if (T.FuncSig->ReturnType.valid())
+                {
+                    Work.push_back(T.FuncSig->ReturnType);
+                }
+                for (const auto& Param : T.FuncSig->Params)
+                {
+                    Work.push_back(Param.Type);
+                }
+            }
+        }
+        return Inputs;
+    }
+
+    std::optional<std::uint64_t> readConstantIndex(const SemaSession& Session, hir::ConstValId Id) noexcept
+    {
+        INK_RETURN_IF(!Id.valid() || Id.Index >= Session.constValPool().size(), std::nullopt);
+        const auto& Value = Session.constValPool().get(Id);
+        INK_RETURN_IF(Value.Kind != ComptimeValueKind::UnsignedInt && Value.Kind != ComptimeValueKind::SignedInt, std::nullopt);
+        return Value.intValue().tryGetUInt64();
+    }
+
+    std::optional<bool> readConstantBool(const SemaSession& Session, hir::ConstValId Id) noexcept
+    {
+        INK_RETURN_IF(!Id.valid() || Id.Index >= Session.constValPool().size(), std::nullopt);
+        const auto& Value = Session.constValPool().get(Id);
+        INK_RETURN_IF(Value.Kind != ComptimeValueKind::Bool, std::nullopt);
+        return Value.boolValue();
+    }
 
     struct VersionedCacheStore final
     {
@@ -211,6 +284,8 @@ namespace ink::sema
                 : LoweredBodies(Tables),
                   ComptimeConstVals(Tables),
                   MaterializedGlobalInits(Tables),
+                  MaterializeTypes(Tables),
+                  ProtocolCapabilities(Tables),
                   FfiSafety(Tables, [&Owner](const hir::TypeId& Type, const FfiSafetyResult& Result)
                             {
                                 Owner.typeTable().setFfiSafeFlag(Type, Result.Safe);
@@ -249,6 +324,9 @@ namespace ink::sema
             VersionedMap<BodyLookupKey, const hir::HirFuncBody*, BodyLookupKeyHash> LoweredBodies;
             VersionedMap<InstantiatedDeclKey, hir::ConstValId, InstantiatedDeclKeyHash> ComptimeConstVals;
             VersionedMap<InstantiatedDeclKey, hir::ConstValId, InstantiatedDeclKeyHash> MaterializedGlobalInits;
+            VersionedMap<QueryKey, MaterializeTypeResult, QueryKeyHash> MaterializeTypes;
+            using ProtocolQueryCache = VersionedMap<QueryKey, bool, QueryKeyHash>;
+            ProtocolQueryCache ProtocolCapabilities;
             VersionedMap<hir::TypeId, FfiSafetyResult> FfiSafety;
             VersionedStagedSink<hir::TypeId, const hir::TypeLayout*> Layouts;
             VersionedStagedSink<hir::DefId, const DeclAttrSummary*, hir::DefIdHash> DecodedHeaderAttrs;
@@ -750,7 +828,20 @@ namespace ink::sema
 
     void SemaSession::storeNominalInfo(hir::TypeId Type, hir::NominalTypeInfo Info)
     {
-        runtimeInvalidateSubgraph(QueryKey::makeType(QueryKind::NominalInfoBuild, Type));
+        if (Layouts.findNominalInfo(Type) != nullptr)
+        {
+            runtimeInvalidateSubgraph(QueryKey::makeType(QueryKind::NominalInfoBuild, Type));
+        }
+        else if (!runtimeIsActiveOnStack(QueryKey::makeType(QueryKind::NominalInfoBuild, Type)))
+        {
+            // Pre-existing layout queries may have failed on an incomplete declaration.
+            // Preserve the logical fields of other declarations referring to this one.
+            runtimeInvalidateSubgraph(QueryKey::makeType(QueryKind::TypeLayoutCompute, Type));
+        }
+        if (!CachedTypeKeys.empty())
+        {
+            invalidateCachedTypeKey(Type);
+        }
         Layouts.storeNominalInfo(Type, Info);
     }
 
@@ -780,6 +871,42 @@ namespace ink::sema
         // Arena-allocated immutable copy ensures pointers returned by findComputedLayout never dangle on candidate rollback.
         const auto* Stable = Arena.create<hir::TypeLayout>(Copy);
         Caches->Layouts.write(*this, Copy.Type, Stable);
+    }
+
+    std::optional<bool> SemaSession::findProtocolCapability(const QueryKey& Key) const noexcept
+    {
+        const auto* Found = Caches->ProtocolCapabilities.find(*this, Key, {Key});
+        INK_RETURN_IF(!Found, std::nullopt);
+        return *Found;
+    }
+
+    void SemaSession::storeProtocolCapability(const QueryKey& Key, bool Satisfied)
+    {
+        INK_CHECK(Key.Kind == QueryKind::ProtocolCapability);
+        Caches->ProtocolCapabilities.write(*this, Key, Satisfied);
+    }
+
+    void SemaSession::invalidateProtocolCapability(const QueryKey& Key) noexcept
+    {
+        Caches->ProtocolCapabilities.erase(Key);
+    }
+
+    std::optional<MaterializeTypeResult> SemaSession::findMaterializeTypeResult(const QueryKey& Key) const noexcept
+    {
+        const auto* Found = Caches->MaterializeTypes.find(*this, Key, {Key});
+        INK_RETURN_IF(!Found, std::nullopt);
+        return *Found;
+    }
+
+    void SemaSession::storeMaterializeTypeResult(const QueryKey& Key, MaterializeTypeResult Result)
+    {
+        INK_CHECK(Key.Kind == QueryKind::MaterializeSharedType || Key.Kind == QueryKind::MaterializeOwnedType);
+        Caches->MaterializeTypes.write(*this, Key, Result);
+    }
+
+    void SemaSession::invalidateMaterializeType(const QueryKey& Key) noexcept
+    {
+        Caches->MaterializeTypes.erase(Key);
     }
 
     std::optional<FfiSafetyResult> SemaSession::findFfiSafetyResult(hir::TypeId Type) const noexcept
@@ -872,14 +999,20 @@ namespace ink::sema
         Caches->LoweredBodies.write(*this, Key, Body);
     }
 
+    const hir::HirFuncBody* SemaSession::readFunctionBody(hir::ResolvedMethodRef Method, core::SourceId UseSource, core::SourceRange UseSpan) const
+    {
+        const auto Key = QueryKey::makeBody({Method.MethodDef, Method.InstanceKey});
+        const auto* Found = findLoweredBody(Key.Body);
+        if (!runtimeIsActiveOnStack(Key))
+        {
+            runtimeRecordDependency(Key, UseSource, UseSpan, Found != nullptr);
+        }
+        return Found;
+    }
+
     const hir::HirFuncBody* SemaSession::findLoweredBody(const BodyLookupKey& Key) const noexcept
     {
-        QueryKey Producer = QueryKey::makeDecl(QueryKind::GlobalInitValue, Key.OwnerDef, Key.InstanceKey);
-        if (Key.SynthTag != hir::SynthLifecycleTag::DynamicGlobalInit)
-        {
-            Producer.Kind = QueryKind::LowerFuncBody;
-            Producer.Body = Key;
-        }
+        const auto Producer = Key.SynthTag == hir::SynthLifecycleTag::DynamicGlobalInit ? QueryKey::makeDecl(QueryKind::GlobalInitValue, Key.OwnerDef, Key.InstanceKey) : QueryKey::makeBody(Key);
         const auto* Found = Caches->LoweredBodies.find(*this, Key, {Producer});
         return Found != nullptr ? *Found : nullptr;
     }
@@ -1071,7 +1204,13 @@ namespace ink::sema
         Caches->FunctionDetails.erase(Key);
         Caches->VarDetails.erase(Key);
         Caches->TypeAliasDetails.erase(Key);
-        Caches->EnumVariantDetails.erase(Key);
+        // Enum syntax and the predecessor edge belong to member registration.
+        // Invalidation discards just the value produced by EnumDiscriminant.
+        auto& Variants = Caches->EnumVariantDetails.committed();
+        if (const auto It = Variants.find(Key); It != Variants.end())
+        {
+            It->second->Discriminant = {};
+        }
     }
 
     void SemaSession::invalidateGlobalDeclType(const InstantiatedDeclKey& Key) noexcept
@@ -1131,6 +1270,12 @@ namespace ink::sema
         const InstantiatedDeclKey Key{GlobalDef, Instance};
         Caches->MaterializedGlobalInits.erase(Key);
         Caches->LoweredBodies.erase(BodyLookupKey{GlobalDef, Instance, 0U, hir::SynthLifecycleTag::DynamicGlobalInit});
+        // A comptime declaration's inferred type belongs to ComptimeConstEval.
+        // Its optional runtime storage can be invalidated independently.
+        if (const auto* Header = findLoadedDeclHeader(GlobalDef); Header && Header->IsComptime)
+        {
+            return;
+        }
         auto& Vars = Caches->VarDetails.committed();
         if (const auto Found = Vars.find(Key); Found != Vars.end() && Found->second != nullptr && Found->second->TypeSyntax == nullptr)
         {

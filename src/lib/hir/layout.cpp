@@ -36,7 +36,7 @@ namespace ink::hir
 
         bool sameTypeLayout(const TypeLayout& Lhs, const TypeLayout& Rhs) noexcept
         {
-            return Lhs.ByteSize == Rhs.ByteSize && Lhs.ByteAlign == Rhs.ByteAlign && Lhs.RequiredAlign == Rhs.RequiredAlign && Lhs.IsPacked == Rhs.IsPacked && Lhs.IsReprC == Rhs.IsReprC && Lhs.EnumStorageType == Rhs.EnumStorageType && std::ranges::equal(Lhs.Fields, Rhs.Fields);
+            return Lhs.ByteSize == Rhs.ByteSize && Lhs.ByteAlign == Rhs.ByteAlign && Lhs.RequiredAlign == Rhs.RequiredAlign && Lhs.IsPacked == Rhs.IsPacked && Lhs.IsReprC == Rhs.IsReprC && Lhs.IsUnion == Rhs.IsUnion && Lhs.EnumStorageType == Rhs.EnumStorageType && std::ranges::equal(Lhs.Fields, Rhs.Fields);
         }
 
         bool requiresInPlaceStorageImpl(const TypeTable& Types, const LayoutTable& Layouts, TypeId Type, std::unordered_set<TypeId>& Visiting) noexcept
@@ -180,8 +180,16 @@ namespace ink::hir
     void LayoutTable::storeNominalInfo(TypeId Type, NominalTypeInfo Info)
     {
         INK_CHECK(Type.valid());
-        // Nominal metadata changes invalidate this type and all structural and nominal dependents.
-        invalidateTypeAndDependents(Type);
+        // A forward reference is already part of its owner's logical field table.
+        // Completing its definition must not erase that table, even across a cycle.
+        if (NominalInfos.contains(Type))
+        {
+            invalidateTypeAndDependents(Type);
+        }
+        else if (!Layouts.empty())
+        {
+            invalidateLayout(Type);
+        }
         Info.Type = Type;
         Info.DirectParentInterfaces = Arena.copySlice(Info.DirectParentInterfaces);
         Info.EnumVariants = Arena.copySlice(Info.EnumVariants);

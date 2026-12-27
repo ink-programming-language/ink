@@ -4,6 +4,7 @@
 #include "ink/hir/layout.h"
 #include "ink/hir/types.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -34,11 +35,13 @@ namespace ink::hir
         IndirectSret,
     };
 
-    struct LoweredReturnAttr
+    struct ScalarExtension
     {
             bool SignExt = false;
             bool ZeroExt = false;
     };
+
+    ScalarExtension scalarExtension(const target::TargetContext& Target, AbiKind Abi, SemTypeKind Kind, std::uint32_t Width) noexcept;
 
     struct PhysicalByteRange
     {
@@ -95,7 +98,7 @@ namespace ink::hir
             bool IsCVariadic = false;
             LoweredReturnRole ReturnRole = LoweredReturnRole::Void;
             PhysicalType ReturnType;
-            LoweredReturnAttr ReturnAttrs;
+            ScalarExtension ReturnAttrs;
             std::uint64_t Win32ParamStackBytes = 0;
             std::vector<PhysicalParam> Params;
             std::optional<PhysicalArgMapping> ReceiverMapping;
@@ -109,25 +112,35 @@ namespace ink::hir
             std::vector<PhysicalArgMapping> VariadicMappings;
     };
 
+    // A missing parameter index denotes the return value.
+    struct UnmappedUnionTail
+    {
+            TypeId Type;
+            std::optional<std::size_t> ParameterIndex;
+    };
+
     class TargetAbiClassifier final
     {
         public:
             TargetAbiClassifier(const TypeTable& Types, const LayoutTable& Layouts);
 
             std::optional<PhysicalFuncAbi> classifyFunctionSignature(const SemFuncSig& Sig, bool HasClosureEnvParam) const;
+            std::optional<UnmappedUnionTail> findUnmappedUnionTail(const SemFuncSig& Sig) const;
             std::optional<PhysicalFuncAbi> classifyInterfaceSlotSignature(const SemFuncSig& StaticMethodSig) const;
             std::optional<PhysicalCallAbi> classifyCallSignature(const SemFuncSig& Sig, bool HasClosureEnvParam, std::span<const TypeId> PromotedVariadicTypes) const;
 
         private:
             struct ArgumentState;
-            struct InkAggregateClassification;
+            struct AggregateClassification;
 
             friend std::optional<bool> usesIndirectSretReturn(const TypeTable&, const LayoutTable&, const SemFuncSig&) noexcept;
 
-            InkAggregateClassification classifyInkAggregate(const TypeLayout& Layout) const;
+            AggregateClassification classifyInkAggregate(const TypeLayout& Layout) const;
+            AggregateClassification classifyExternalAggregate(const SemFuncSig& Sig, const TypeLayout& Layout, ArgumentState* State, bool IsVariadicTail) const;
+            std::optional<PhysicalArgMapping> appendParam(const SemFuncSig& Sig, TypeId Type, ArgumentState& State, std::vector<PhysicalParam>& Params, std::uint32_t IndexBase, bool IsVariadicTail) const;
             std::optional<PhysicalFuncAbi> classifyFixed(const SemFuncSig& Sig, bool HasClosureEnvParam, ArgumentState& State) const;
             std::optional<PhysicalParam> classifyScalarParam(const SemType& Entry, AbiKind Abi, bool IsVariadicTail, ArgumentState& State) const;
-            bool classifyReturn(const SemFuncSig& Sig, PhysicalFuncAbi& Out) const;
+            bool classifyReturn(const SemFuncSig& Sig, PhysicalFuncAbi& Out, ArgumentState& State) const;
 
             const TypeTable& Types;
             const LayoutTable& Layouts;

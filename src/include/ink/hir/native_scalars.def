@@ -2,14 +2,19 @@
 #error "Define INK_NATIVE_SCALAR before including native_scalars.def"
 #endif
 
-// Helper contract spelling, physical form and width. PointerBits comes from the target.
-INK_NATIVE_SCALAR(Void, "void", Void, 0U)
-INK_NATIVE_SCALAR(Bool, "bool", Integer, describeBuiltin(BuiltinType::Bool).FixedWidth)
-INK_NATIVE_SCALAR(Pointer, "ptr", Pointer, PointerBits)
-INK_NATIVE_SCALAR(USize, "usize", Integer, PointerBits)
-INK_NATIVE_SCALAR(I32, "i32", Integer, describeBuiltin(BuiltinType::I32).FixedWidth)
-INK_NATIVE_SCALAR(U32, "u32", Integer, describeBuiltin(BuiltinType::U32).FixedWidth)
-INK_NATIVE_SCALAR(I64, "i64", Integer, describeBuiltin(BuiltinType::I64).FixedWidth)
-INK_NATIVE_SCALAR(U64, "u64", Integer, describeBuiltin(BuiltinType::U64).FixedWidth)
-INK_NATIVE_SCALAR(F32, "f32", Float, describeBuiltin(BuiltinType::F32).FixedWidth)
-INK_NATIVE_SCALAR(F64, "f64", Float, describeBuiltin(BuiltinType::F64).FixedWidth)
+// Fixed-width helpers inherit both signedness and width from the builtin.
+#define INK_NATIVE_FIXED(Name, Text, Form) INK_NATIVE_SCALAR(Name, Text, Form, describeBuiltin(BuiltinType::Name).Kind, describeBuiltin(BuiltinType::Name).FixedWidth)
+
+INK_NATIVE_SCALAR(Void, "void", Void, SemTypeKind::Void, 0U)
+INK_NATIVE_FIXED(Bool, "bool", Integer)
+INK_NATIVE_SCALAR(Pointer, "ptr", Pointer, SemTypeKind::Pointer, PointerBits)
+INK_NATIVE_SCALAR(USize, "usize", Integer, SemTypeKind::USize, PointerBits)
+INK_NATIVE_FIXED(U8, "u8", Integer)
+INK_NATIVE_FIXED(I32, "i32", Integer)
+INK_NATIVE_FIXED(U32, "u32", Integer)
+INK_NATIVE_FIXED(I64, "i64", Integer)
+INK_NATIVE_FIXED(U64, "u64", Integer)
+INK_NATIVE_FIXED(F32, "f32", Float)
+INK_NATIVE_FIXED(F64, "f64", Float)
+
+#undef INK_NATIVE_FIXED

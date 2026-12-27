@@ -3,9 +3,14 @@
 #include "ink/core/numeric/integer_bits.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/core/support/optional.h"
+#include "ink/hir/hir_visitor.h"
 #include "ink/sema/check/binary_op_map.h"
+#include "ink/sema/diagnostics/sema_diag_emitter.h"
+#include "ink/sema/query/query_engine.h"
+#include "ink/sema/session/constant_reader.h"
 #include "ink/sema/session/sem_decl.h"
 #include "ink/sema/session/sema_session.h"
+#include "ink/sema/session/type_display.h"
 
 #include <bit>
 #include <cmath>
@@ -17,10 +22,46 @@ namespace ink::sema
 {
     namespace
     {
+        // The result still wraps. Use exact arithmetic only for the lint.
+        bool wrapsInteger(frontend::ast::BinaryOpKind Op, const core::IntegerBits& L, const core::IntegerBits& R, bool Signed)
+        {
+            using enum frontend::ast::BinaryOpKind;
+            if (Signed)
+            {
+                switch (Op)
+                {
+                case Add:
+                    return !L.checkedAddSigned(R);
+                case Sub:
+                    return !L.checkedSubSigned(R);
+                case Mul:
+                    return !L.checkedMulSigned(R);
+                case Div:
+                case Mod:
+                    return !R.isZero() && !L.checkedDivSigned(R);
+                default:
+                    return false;
+                }
+            }
+            INK_RETURN_IF(Op != Add && Op != Sub && Op != Mul, false);
+            const auto Width = L.bitWidth() * 2U;
+            const auto A = L.zeroExtend(Width);
+            const auto B = R.zeroExtend(Width);
+            INK_RETURN_IF(!A || !B, false);
+            const auto Exact = Op == Add ? A->wrappingAdd(*B) : Op == Sub ? A->wrappingSub(*B)
+                                                                          : A->wrappingMul(*B);
+            return Exact && !Exact->fitsUnsigned(L.bitWidth());
+        }
+
         // Distinct Ink declarations can denote the same external address. Only
         // compare declaration identities when the linker cannot alias the pair.
         bool canCompareSymbols(SemaSession& Session, hir::DefId Left, hir::DefId Right, core::SourceId Source, core::SourceRange Span)
         {
+            // A readonly copy has no stable compile-time pointer identity,
+            // including when both spellings refer to the same declaration.
+            const auto* LeftHeader = Session.findLoadedDeclHeader(Left);
+            const auto* RightHeader = Session.findLoadedDeclHeader(Right);
+            INK_RETURN_IF((LeftHeader && LeftHeader->IsComptime) || (RightHeader && RightHeader->IsComptime), false);
             INK_RETURN_IF(Left == Right, true);
             const auto* L = Session.readDecodedHeaderAttrs(Left, Source, Span);
             const auto* R = Session.readDecodedHeaderAttrs(Right, Source, Span);
@@ -62,22 +103,48 @@ namespace ink::sema
         }
     } // namespace
 
-    hir::ConstValId canonicalizeFloatForRuntime(SemaSession& Session, hir::ConstValId ValId)
+    std::optional<hir::ConstValId> tryFoldStaticAddress(SemaSession& Session, hir::TypeId PointerType, const hir::HirExpr* Place, core::SourceId Source)
     {
-        INK_RETURN_IF(!ValId.valid() || ValId.Index >= Session.constValPool().size(), ValId);
-        auto& Pool = Session.constValPool();
-        const ComptimeValue& Val = Pool.get(ValId);
-        if (Val.Kind == ComptimeValueKind::Float32 && std::isnan(Val.float32Value()))
+        // Only storage projections have a symbol-relative address. Following a
+        // pointer, a reference field or a slice would read the initializer.
+        std::uint64_t Offset = 0U;
+        const auto ReadLayout = [&](hir::TypeId Type)
         {
-            constexpr std::uint32_t CanonicalQNaN32 = 0x7FC00000U;
-            return Pool.intern(ComptimeValue::makeFloat32(Val.Type, std::bit_cast<float>(CanonicalQNaN32)));
-        }
-        if (Val.Kind == ComptimeValueKind::Float64 && std::isnan(Val.float64Value()))
+            const auto* Layout = Session.findComputedLayout(Type);
+            Session.queryEngine().recordDependency(QueryKey::makeType(QueryKind::TypeLayoutCompute, Type), Source, Place->span(), Layout != nullptr);
+            return Layout;
+        };
+        while (Place)
         {
-            constexpr std::uint64_t CanonicalQNaN64 = 0x7FF8000000000000ULL;
-            return Pool.intern(ComptimeValue::makeFloat64(Val.Type, std::bit_cast<double>(CanonicalQNaN64)));
+            if (const auto* Global = hir::dynCast<hir::HirGlobalRefExpr>(Place))
+            {
+                return Session.constValPool().intern(ComptimeValue::makeGlobalAddr(PointerType, Global->GlobalDef, Global->HostInstance, Offset));
+            }
+            if (const auto* Subscript = hir::dynCast<hir::HirArrayOrSliceIndexExpr>(Place))
+            {
+                const auto& Array = Session.typeTable().get(Subscript->Base->type());
+                const auto* Index = hir::dynCast<hir::HirConstValExpr>(Subscript->IndexExpr);
+                INK_RETURN_IF(Array.Kind != hir::SemTypeKind::Array || !Index, std::nullopt);
+                const auto Pos = readConstantIndex(Session, Index->Value);
+                INK_RETURN_IF(!Pos || *Pos >= Array.ArrayCount, std::nullopt);
+                const auto* Element = ReadLayout(Array.ElementType);
+                INK_RETURN_IF(!Element || (*Pos && Element->ByteSize > (UINT64_MAX - Offset) / *Pos), std::nullopt);
+                Offset += Element->ByteSize * *Pos;
+                Place = Subscript->Base;
+                continue;
+            }
+            const auto* Field = hir::dynCast<hir::HirFieldAccessExpr>(Place);
+            const auto* Tuple = hir::dynCast<hir::HirTupleElementExpr>(Place);
+            INK_RETURN_IF(!Field && !Tuple, std::nullopt);
+            const auto Index = Field ? Field->FieldIndex : Tuple->ElementIndex;
+            Place = Field ? Field->Base : Tuple->Base;
+            const auto* Layout = ReadLayout(Place->type());
+            INK_RETURN_IF(!Layout || Index >= Layout->Fields.size(), std::nullopt);
+            const auto& Member = Layout->Fields[Index];
+            INK_RETURN_IF(Member.IsRef || Member.ByteOffset > UINT64_MAX - Offset, std::nullopt);
+            Offset += Member.ByteOffset;
         }
-        return ValId;
+        return std::nullopt;
     }
 
     std::optional<hir::ConstValId> tryFoldUnaryConst(SemaSession& Session, hir::HirUnaryOpKind Op, hir::TypeId Type, hir::ConstValId OperandVal)
@@ -116,6 +183,17 @@ namespace ink::sema
             return Pool.intern(ComptimeValue::makeBool(ResultType, Res));
         };
 
+        if (L.Kind == ComptimeValueKind::String && R.Kind == ComptimeValueKind::String)
+        {
+            INK_RETURN_IF(Op != frontend::ast::BinaryOpKind::Add, CompareOrd(L.stringValue() <=> R.stringValue()));
+            const auto Limit = (std::uint64_t{1U} << (static_cast<unsigned>(Session.target().pointerWidth()) - 1U)) - 1U;
+            if (L.stringValue().size() > Limit || R.stringValue().size() > Limit - L.stringValue().size())
+            {
+                Trap = ConstantTrap{hir::HirTrapKind::OutOfMemory, OpSpan};
+                return std::nullopt;
+            }
+            return Pool.intern(ComptimeValue::makeString(ResultType, L.stringValue() + R.stringValue()));
+        }
         if (hir::isIntegerType(Info))
         {
             const bool Signed = hir::isSignedIntegerType(Info);
@@ -222,7 +300,7 @@ namespace ink::sema
                 const auto LA = L.globalAddrValue();
                 const auto RA = R.globalAddrValue();
                 INK_RETURN_IF(!canCompareSymbols(Session, LA.GlobalDef, RA.GlobalDef, Source, OpSpan), std::nullopt);
-                return Pool.intern(ComptimeValue::makeBool(ResultType, Invert(LA.GlobalDef == RA.GlobalDef && LA.HostInstance == RA.HostInstance)));
+                return Pool.intern(ComptimeValue::makeBool(ResultType, Invert(LA == RA)));
             }
             if (L.Kind == ComptimeValueKind::FuncSym && R.Kind == ComptimeValueKind::FuncSym)
             {
@@ -236,7 +314,7 @@ namespace ink::sema
         return std::nullopt;
     }
 
-    void foldBinaryConst(SemaSession& Session, frontend::ast::BinaryOpKind Op, const CheckedExprResult& Lhs, const CheckedExprResult& Rhs, core::SourceRange OpSpan, CheckedExprResult& Out)
+    void foldBinaryConst(SemaSession& Session, frontend::ast::BinaryOpKind Op, const CheckedExprResult& Lhs, const CheckedExprResult& Rhs, core::SourceRange OpSpan, CheckedExprResult& Out, bool Runtime)
     {
         // A runtime dependency on either side makes the initializer dynamic.
         // A trap from a foldable subexpression must then stay in the runtime HIR.
@@ -247,6 +325,18 @@ namespace ink::sema
             return;
         }
         Out.ConstValue = foldBinaryValues(Session, Op, *Lhs.ConstValue, *Rhs.ConstValue, Out.Type, Out.expression()->source(), OpSpan, Out.Trap);
+        INK_RETURN_IF(!Runtime || !Out.ConstValue);
+        const auto& L = Session.constValPool().get(*Lhs.ConstValue);
+        const auto& R = Session.constValPool().get(*Rhs.ConstValue);
+        const auto& Info = Session.typeTable().get(L.Type);
+        if (hir::isIntegerType(Info) && L.Type == R.Type && wrapsInteger(Op, L.intValue(), R.intValue(), hir::isSignedIntegerType(Info)))
+        {
+            Session.diagEmitter().reportWarning<core::DiagnosticKind::SemaWarnConstantOverflow>(Out.expression()->source(), OpSpan, formatTypeName(Session, L.Type));
+        }
+        if (Op == frontend::ast::BinaryOpKind::Div && ((R.Kind == ComptimeValueKind::Float32 && R.float32Value() == 0.0F) || (R.Kind == ComptimeValueKind::Float64 && R.float64Value() == 0.0)))
+        {
+            Session.diagEmitter().reportWarning<core::DiagnosticKind::SemaWarnFloatDivByZero>(Out.expression()->source(), OpSpan);
+        }
     }
 
     std::optional<hir::ConstValId> tryFoldScalarCast(SemaSession& Session, hir::HirCastKind Cast, hir::TypeId SrcType, hir::TypeId DstType, hir::ConstValId ValId)
@@ -352,7 +442,7 @@ namespace ink::sema
             if (Val.Kind == ComptimeValueKind::StaticGlobalAddr && Dst.Kind == hir::SemTypeKind::Pointer)
             {
                 const auto Addr = Val.globalAddrValue();
-                return Pool.intern(ComptimeValue::makeGlobalAddr(DstType, Addr.GlobalDef, Addr.HostInstance));
+                return Pool.intern(ComptimeValue::makeGlobalAddr(DstType, Addr.GlobalDef, Addr.HostInstance, Addr.ByteOffset));
             }
             INK_RETURN_IF(Val.Kind == ComptimeValueKind::NullPtr && (Dst.Kind == hir::SemTypeKind::Pointer || Dst.Kind == hir::SemTypeKind::Function), Pool.intern(ComptimeValue::makeNullPtr(DstType)));
             if (Cast == hir::HirCastKind::PtrBitCast && Val.Kind == ComptimeValueKind::FuncSym && Dst.Kind == hir::SemTypeKind::Function)

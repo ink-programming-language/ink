@@ -71,6 +71,7 @@ namespace ink::hir
             bool IsReprC = false;
             TypeId EnumStorageType;
             std::span<const FieldLayout> Fields;
+            bool IsUnion = false;
     };
 
     struct VTableLayout

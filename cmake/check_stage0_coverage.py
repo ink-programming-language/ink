@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify Stage 0 diagnostic registry parity, test coverage, and 3-way CTest inventory diff.
+"""Verify Stage 0–2 diagnostic ownership, rule coverage and CTest inventory parity.
 
 Requires Python 3.10 or newer.
 """
@@ -293,7 +293,26 @@ class PreprocFrame:
     branch_taken: bool
 
 
-def evaluate_preproc_condition(expr: str, is_windows: bool, enable_assertions: bool, has_llvm_x86: bool = True) -> bool | None:
+def read_host_execution_flag(build_dir: Path) -> bool:
+    # Mirrors INK_TEST_CAN_RUN_HOST on ink_codegen_tests. Missing build
+    # information cannot establish that the target can execute on this host.
+    cache = build_dir / "CMakeCache.txt"
+    parts = dict(re.findall(r"^CMAKE_CACHE_(MAJOR|MINOR|PATCH)_VERSION:[^=]*=(\d+)", cache.read_text(encoding="utf-8-sig"), re.M))
+    if len(parts) != 3:
+        raise ValueError(f"missing CMake version in {cache}")
+    version = ".".join(parts[part] for part in ("MAJOR", "MINOR", "PATCH"))
+    system = build_dir / "CMakeFiles" / version / "CMakeSystem.cmake"
+    config = system.read_text(encoding="utf-8-sig")
+    flags = re.findall(r'^\s*set\(\s*CMAKE_CROSSCOMPILING\s+([^)]*)\)', config, re.M | re.I)
+    value = flags[0].strip().upper() if len(flags) == 1 else ""
+    if value.startswith('"') and value.endswith('"'):
+        value = value[1:-1]
+    if value not in {"TRUE", "ON", "1", "FALSE", "OFF", "0"}:
+        raise ValueError(f"missing or invalid CMAKE_CROSSCOMPILING in {system}")
+    return value in {"FALSE", "OFF", "0"}
+
+
+def evaluate_preproc_condition(expr: str, is_windows: bool, enable_assertions: bool, has_llvm_x86: bool = True, can_run_host: bool = True) -> bool | None:
     cleaned = re.sub(r"\s+", " ", expr.strip())
     if cleaned in {"1", "true"}:
         return True
@@ -307,6 +326,10 @@ def evaluate_preproc_condition(expr: str, is_windows: bool, enable_assertions: b
         return has_llvm_x86
     if cleaned in {"!INK_LLVM_HAS_X86", "INK_LLVM_HAS_X86 == 0"}:
         return not has_llvm_x86
+    if cleaned in {"INK_TEST_CAN_RUN_HOST", "INK_TEST_CAN_RUN_HOST != 0"}:
+        return can_run_host
+    if cleaned in {"!INK_TEST_CAN_RUN_HOST", "INK_TEST_CAN_RUN_HOST == 0"}:
+        return not can_run_host
     if cleaned in {"defined(_WIN32)", "defined(_WIN32) != 0"}:
         return is_windows
     if cleaned in {"!defined(_WIN32)", "defined(_WIN32) == 0"}:
@@ -314,7 +337,7 @@ def evaluate_preproc_condition(expr: str, is_windows: bool, enable_assertions: b
     return None
 
 
-def collect_declared_tests_from_text(source_text: str, rel_label: str, is_windows: bool, enable_assertions: bool, has_llvm_x86: bool = True) -> tuple[set[str], set[str], list[str]]:
+def collect_declared_tests_from_text(source_text: str, rel_label: str, is_windows: bool, enable_assertions: bool, has_llvm_x86: bool = True, can_run_host: bool = True, *, rule_markers: dict[str, str] | None = None) -> tuple[set[str], set[str], list[str]]:
     declared: set[str] = set()
     conditionally_excluded: set[str] = set()
     errors: list[str] = []
@@ -339,7 +362,7 @@ def collect_declared_tests_from_text(source_text: str, rel_label: str, is_window
                     frames.append(PreprocFrame(active=val, branch_taken=(val is True)))
                     continue
                 if directive == "if":
-                    val = evaluate_preproc_condition(arg, is_windows, enable_assertions, has_llvm_x86)
+                    val = evaluate_preproc_condition(arg, is_windows, enable_assertions, has_llvm_x86, can_run_host)
                     frames.append(PreprocFrame(active=val, branch_taken=(val is True)))
                     continue
                 if directive == "elif":
@@ -348,7 +371,7 @@ def collect_declared_tests_from_text(source_text: str, rel_label: str, is_window
                         if top.branch_taken:
                             top.active = False
                         else:
-                            val = evaluate_preproc_condition(arg, is_windows, enable_assertions, has_llvm_x86)
+                            val = evaluate_preproc_condition(arg, is_windows, enable_assertions, has_llvm_x86, can_run_host)
                             top.active = val
                             if val is True:
                                 top.branch_taken = True
@@ -384,6 +407,14 @@ def collect_declared_tests_from_text(source_text: str, rel_label: str, is_window
             prev_idx -= 1
         if prev_idx < 0 or not raw_lines[prev_idx].lstrip().startswith(("//", "/*", "*")):
             errors.append(f"{rel_label}:{idx + 1}: missing descriptive comment above '{full_name}'")
+        elif rule_markers is not None:
+            # Only an explicit leading rule labels a test. Prose mentioning a
+            # rule, a code sample in a raw string and unrelated comments do not.
+            while prev_idx > 0 and raw_lines[prev_idx - 1].lstrip().startswith("//"):
+                prev_idx -= 1
+            marker = re.match(r"^\s*//\s*`?([a-z][a-z0-9]*(?:-[a-z0-9]+)+)`?(?=[\s:.,;/]|$)", raw_lines[prev_idx])
+            if marker:
+                rule_markers[full_name] = marker[1]
 
         if is_excluded:
             conditionally_excluded.add(full_name)
@@ -395,7 +426,7 @@ def collect_declared_tests_from_text(source_text: str, rel_label: str, is_window
     return declared, conditionally_excluded, errors
 
 
-def collect_declared_tests(repository: Path, test_files: list[Path], is_windows: bool, enable_assertions: bool, has_llvm_x86: bool = True) -> tuple[set[str], set[str], list[str]]:
+def collect_declared_tests(repository: Path, test_files: list[Path], is_windows: bool, enable_assertions: bool, has_llvm_x86: bool = True, can_run_host: bool = True, *, rule_markers: dict[str, str] | None = None) -> tuple[set[str], set[str], list[str]]:
     declared = set(REQUIRED_STAGE0_CHECKS)
     conditionally_excluded: set[str] = set()
     comment_errors: list[str] = []
@@ -403,7 +434,7 @@ def collect_declared_tests(repository: Path, test_files: list[Path], is_windows:
     for path in test_files:
         text = path.read_text(encoding="utf-8-sig")
         rel = path.relative_to(repository).as_posix()
-        file_declared, file_excluded, file_errors = collect_declared_tests_from_text(text, rel, is_windows, enable_assertions, has_llvm_x86)
+        file_declared, file_excluded, file_errors = collect_declared_tests_from_text(text, rel, is_windows, enable_assertions, has_llvm_x86, can_run_host, rule_markers=rule_markers)
         comment_errors.extend(file_errors)
         conditionally_excluded.update(file_excluded)
         for name in file_declared:
@@ -467,20 +498,120 @@ def check_inventory(declared: set[str], registered: set[str], run: TestRun, requ
     return [f"{category}: {item}" for category, items in differences.items() for item in sorted(items)]
 
 
-def check_stage1_assertions(
-    checks: dict[str, list[str]], declared: set[str], registered: set[str], run: TestRun, defined: set[str]
+def parse_coverage_manifest(text: str) -> dict:
+    """Keep a duplicate test or field from silently replacing an earlier assertion."""
+    def unique_fields(pairs: list[tuple[str, object]]) -> dict:
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"duplicate coverage manifest key {key!r}")
+            result[key] = value
+        return result
+
+    data = json.loads(text, object_pairs_hook=unique_fields)
+    if not isinstance(data, dict):
+        raise ValueError("expected a coverage manifest keyed by test name")
+    return data
+
+
+def check_stage_assertions(
+    stage: int, checks: dict[str, list[str]], declared: set[str], registered: set[str], run: TestRun, defined: set[str]
 ) -> list[str]:
     errors = []
     eligible = declared & registered & run.passed
     for owner, codes in checks.items():
         if owner not in eligible:
-            errors.append(f"STAGE1_OWNER_NOT_PASSED: {owner}")
+            errors.append(f"STAGE{stage}_OWNER_NOT_PASSED: {owner}")
         for code in codes:
             if code not in defined or not re.fullmatch(r"INK-[SGDMWL]\d{4}", code):
-                errors.append(f"INVALID_STAGE1_DIAGNOSTIC: {owner} {code}")
+                errors.append(f"INVALID_STAGE{stage}_DIAGNOSTIC: {owner} {code}")
             elif owner not in run.checks.get(code, set()):
-                errors.append(f"UNCOVERED_STAGE1_DIAGNOSTIC: {code} in {owner}")
+                errors.append(f"UNCOVERED_STAGE{stage}_DIAGNOSTIC: {code} in {owner}")
     return errors
+
+
+def check_stage1_assertions(
+    checks: dict[str, list[str]], declared: set[str], registered: set[str], run: TestRun, defined: set[str]
+) -> list[str]:
+    return check_stage_assertions(1, checks, declared, registered, run, defined)
+
+
+def semantic_rules(repository: Path) -> set[str]:
+    rules = set()
+    for document in (repository / "docs/semantic").glob("*.md"):
+        for _, line, fenced in iter_markdown_lines(document):
+            if not fenced and (match := re.fullmatch(r"#{2,6}\s+([a-z][a-z0-9-]+)\s*", line)):
+                rules.add(match[1])
+    return rules
+
+
+def stage2_evidence(entry: dict, passed: bool, can_run_host: bool) -> str | None:
+    """The layer reached by this invocation, independently of the expected layer."""
+    if not passed:
+        return None
+    if entry["layer"] == "native" and not can_run_host:
+        return entry.get("without_host")
+    return entry["layer"]
+
+
+def check_stage2_assertions(
+    manifest: dict[str, dict], declared: set[str], excluded: set[str], registered: set[str], run: TestRun,
+    defined: set[str], rules: set[str], *, can_run_host: bool = True, rule_markers: dict[str, str] | None = None,
+    stage1_owners: set[str] | None = None,
+) -> list[str]:
+    checks = {}
+    errors = []
+    for owner, marker in sorted((rule_markers or {}).items()):
+        if owner not in manifest and owner not in (stage1_owners or ()) and (marker in rules or marker.startswith("arch-")):
+            errors.append(f"MISSING_STAGE2_OWNER: {owner} ({marker})")
+    for owner, entry in manifest.items():
+        if not isinstance(entry, dict):
+            errors.append(f"INVALID_STAGE2_ENTRY: {owner}")
+            continue
+        if not isinstance(entry.get("rule"), str) or entry["rule"] not in rules:
+            errors.append(f"INVALID_STAGE2_RULE: {owner} {entry.get('rule')}")
+        if entry.get("task") not in ("2.1", "2.2", "2.3", "2.4", "2.5"):
+            errors.append(f"INVALID_STAGE2_TASK: {owner}")
+        if entry.get("layer") not in ("component", "source", "diagnostic", "hir", "classifier", "ir", "object", "native"):
+            errors.append(f"INVALID_STAGE2_LAYER: {owner}")
+            continue
+        if "without_host" in entry and (entry["layer"] != "native" or entry["without_host"] not in ("ir", "object")):
+            errors.append(f"INVALID_STAGE2_WITHOUT_HOST: {owner}")
+        codes = entry.get("diagnostics", [])
+        if not isinstance(codes, list) or not all(isinstance(code, str) for code in codes) or (entry.get("layer") == "diagnostic" and not codes):
+            errors.append(f"INVALID_STAGE2_CHECKS: {owner}")
+            continue
+        # A conditional native test is reported as unverified. It cannot be
+        # the sole evidence for a diagnostic or excuse a missing registration.
+        if owner in excluded and owner not in declared and not codes:
+            continue
+        if codes and owner in run.passed and stage2_evidence(entry, True, can_run_host) is None:
+            errors.append(f"UNVERIFIED_STAGE2_DIAGNOSTIC_OWNER: {owner}")
+        checks[owner] = codes
+    errors.extend(check_stage_assertions(2, checks, declared, registered, run, defined))
+    return errors
+
+
+def report_stage2(manifest: dict[str, dict], run: TestRun, can_run_host: bool, diagnostic_count: int) -> None:
+    verified = 0
+    lower_layer = 0
+    for owner, entry in manifest.items():
+        actual = stage2_evidence(entry, owner in run.passed, can_run_host)
+        expected = entry["layer"]
+        if owner not in run.passed:
+            state = f"{expected} unverified (excluded by configuration)"
+        elif actual == expected:
+            verified += 1
+            state = "passed"
+        elif actual is None:
+            state = "native unverified (no native execution)"
+        else:
+            lower_layer += 1
+            state = "passed (native unverified, no native execution)"
+        print(f"  {entry['task']} {entry['rule']} [{actual or 'unverified'}] {owner} {state} {' '.join(entry.get('diagnostics', []))}".rstrip())
+    print(f"OK: {diagnostic_count} Stage 2 diagnostics, {len(manifest.keys() & run.passed)} CTest passes, "
+          f"{verified} expected layers verified, {len(manifest) - verified} unverified "
+          f"({lower_layer} lower-layer passes, {len(manifest.keys() - run.passed)} excluded)")
 
 
 def stage1_emission_sites(repository: Path, entries: list[DiagnosticEntry]) -> set[str]:
@@ -586,19 +717,30 @@ def main() -> int:
     required = {entry.code for entry in def_entries if entry.domain in STAGE0_DOMAINS}
     all_defined = set(def_by_code)
     is_windows, enable_assertions, has_llvm_x86 = read_build_target_flags(build_dir)
-    declared, excluded, comment_errors = collect_declared_tests(repository, test_files, is_windows, enable_assertions, has_llvm_x86)
-    errors.extend(comment_errors)
     try:
+        can_run_host = read_host_execution_flag(build_dir)
+        rule_markers = {}
+        declared, excluded, comment_errors = collect_declared_tests(repository, test_files, is_windows, enable_assertions, has_llvm_x86, can_run_host, rule_markers=rule_markers)
+        errors.extend(comment_errors)
+        stage1 = parse_coverage_manifest((repository / "cmake/stage1_diagnostic_checks.json").read_text(encoding="utf-8"))
+        stage2 = parse_coverage_manifest((repository / "cmake/stage2_diagnostic_checks.json").read_text(encoding="utf-8"))
         registered, run = collect_run(arguments, build_dir)
     except (OSError, ValueError, KeyError, ET.ParseError, subprocess.CalledProcessError) as error:
         print(f"ERROR: could not verify CTest run: {error}", file=sys.stderr)
         return 1
     errors.extend(check_inventory(declared, registered, run, required, all_defined))
-    stage1 = json.loads((repository / "cmake/stage1_diagnostic_checks.json").read_text(encoding="utf-8"))
     errors.extend(check_stage1_assertions(stage1, declared, registered, run, all_defined))
     checked = {code for codes in stage1.values() for code in codes}
+    errors.extend(check_stage2_assertions(stage2, declared, excluded, registered, run, all_defined, semantic_rules(repository), can_run_host=can_run_host, rule_markers=rule_markers, stage1_owners=set(stage1)))
+    stage2_checked = {
+        code
+        for entry in stage2.values()
+        if isinstance(entry, dict) and isinstance(entry.get("diagnostics"), list)
+        for code in entry["diagnostics"]
+        if isinstance(code, str)
+    }
     emitted = stage1_emission_sites(repository, def_entries)
-    errors.extend(check_stage1_gaps(emitted, checked))
+    errors.extend(check_stage1_gaps(emitted, checked | stage2_checked))
     if errors:
         for error in errors:
             print(f"ERROR: {error}", file=sys.stderr)
@@ -616,7 +758,8 @@ def main() -> int:
     for owner, codes in stage1.items():
         print(f"  {owner} [{' '.join(codes)}]")
     print(f"OK: {len(checked)} Stage 1 diagnostics checked by {len(stage1)} passing tests")
-    print(f"OK: all {len(emitted)} literal Stage 1 emission codes have verified owners")
+    report_stage2(stage2, run, can_run_host, len(stage2_checked))
+    print(f"OK: all {len(emitted)} literal Stage 1 and 2 emission codes have verified owners")
     return 0
 
 

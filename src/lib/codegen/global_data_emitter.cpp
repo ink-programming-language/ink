@@ -60,7 +60,7 @@ namespace ink::codegen
         INK_RETURN_IF(Mangled.empty(), nullptr);
         const std::string LlvmName = formatAotLlvmGlobalName(Mangled.Name, Mangled.IsExplicitFfi);
 
-        llvm::Type* StorageTy = Abi.lowerStorageType(Global.Type);
+        llvm::Type* StorageTy = Global.InitKind == hir::GlobalInitKind::StaticMaterialized && Global.MaterializedInit.valid() ? planInitializerType(Global.MaterializedInit, Global.Type) : Abi.lowerStorageType(Global.Type);
         INK_RETURN_IF(!StorageTy || !StorageTy->isSized() || Global.ExplicitAlign > llvm::Value::MaximumAlignment || (Global.ExplicitAlign && !std::has_single_bit(Global.ExplicitAlign)), nullptr);
         if (auto* Existing = LlvmMod.getNamedValue(LlvmName))
         {
@@ -97,8 +97,8 @@ namespace ink::codegen
 
     bool GlobalDataEmitter::emitGlobalInitializer(llvm::GlobalVariable& Declaration, const hir::HirGlobalVar& Global, sema::MachineLinkageKind Linkage)
     {
-        INK_RETURN_IF(Declaration.hasInitializer() || Global.InitKind != hir::GlobalInitKind::StaticMaterialized || !Global.MaterializedInit.valid(), false);
-        llvm::Constant* Init = lowerConstantValue(Global.MaterializedInit, Global.Type);
+        INK_RETURN_IF(Declaration.hasInitializer() || Global.InitKind == hir::GlobalInitKind::ExternImport, false);
+        llvm::Constant* Init = Global.InitKind == hir::GlobalInitKind::DynamicRuntime ? llvm::Constant::getNullValue(Declaration.getValueType()) : lowerConstantValue(Global.MaterializedInit, Global.Type);
         INK_RETURN_IF(Init == nullptr || Init->getType() != Declaration.getValueType(), false);
         Declaration.setInitializer(Init);
         Declaration.setLinkage(toLlvmLinkage(Linkage));
@@ -132,10 +132,25 @@ namespace ink::codegen
 
     llvm::Constant* GlobalDataEmitter::lowerConstantValue(hir::ConstValId ValId, hir::TypeId ExpectedType)
     {
-        llvm::Type* StorageTy = Abi.lowerStorageType(ExpectedType);
-        INK_RETURN_IF(!StorageTy || !StorageTy->isSized() || !ValId.valid() || ValId.Index >= Session.constValPool().size(), nullptr);
+        auto* Planned = planInitializerType(ValId, ExpectedType);
+        return Planned ? lowerMaterializedConst(Session.constValPool().get(ValId), ExpectedType, Planned) : nullptr;
+    }
 
-        const sema::ComptimeValue& Val = Session.constValPool().get(ValId);
+    llvm::Constant* GlobalDataEmitter::globalAddress(hir::DefId GlobalDef, const hir::MonomorphKey* Host, std::uint64_t ByteOffset)
+    {
+        const auto* Detail = Session.findVarDetail(GlobalDef, Host);
+        const auto Ordinal = Detail ? Detail->DirectFieldOrdinal : hir::HirGlobalVar::InvalidFieldOrdinal;
+        const auto Mangled = Mangler.mangleGlobalVarSymbol(GlobalDef, Host, Ordinal);
+        INK_RETURN_IF(Mangled.empty(), nullptr);
+        auto* Global = LlvmMod.getNamedGlobal(formatAotLlvmGlobalName(Mangled.Name, Mangled.IsExplicitFfi));
+        INK_RETURN_IF(!Global || ByteOffset == 0U, Global);
+        INK_RETURN_IF(ByteOffset > LlvmMod.getDataLayout().getTypeAllocSize(Global->getValueType()).getFixedValue(), nullptr);
+        auto* Offset = llvm::ConstantInt::get(Abi.pointerSizedIntType(), ByteOffset);
+        return llvm::ConstantExpr::getGetElementPtr(llvm::Type::getInt8Ty(Abi.llvmContext()), Global, Offset);
+    }
+
+    llvm::Constant* GlobalDataEmitter::lowerMaterializedConst(const sema::ComptimeValue& Val, hir::TypeId ExpectedType, llvm::Type* StorageTy)
+    {
         llvm::LLVMContext& Ctx = Abi.llvmContext();
 
         switch (Val.Kind)
@@ -149,15 +164,23 @@ namespace ink::codegen
             {
                 auto* IntTy = llvm::dyn_cast<llvm::IntegerType>(StorageTy);
                 INK_RETURN_IF(IntTy == nullptr, nullptr);
-                const hir::SemType& ExpectedInfo = Session.typeTable().get(ExpectedType);
+                const auto* Layout = Session.layoutTable().findLayout(ExpectedType);
+                const bool IsEnum = Layout && Layout->EnumStorageType.valid();
+                const auto* Nominal = IsEnum ? Session.layoutTable().findNominalInfo(ExpectedType) : nullptr;
+                INK_RETURN_IF(IsEnum && (!Nominal || !Nominal->EnumTagType.valid()), nullptr);
+                // The value pool follows the declared tag. A nonnegative
+                // implicit i64 tag may be stored as u8, including 128..255.
+                const auto& Logical = Session.typeTable().get(IsEnum ? Nominal->EnumTagType : ExpectedType);
+                const bool Signed = Val.Kind == sema::ComptimeValueKind::SignedInt;
+                INK_RETURN_IF(Signed ? !hir::isSignedIntegerType(Logical) : !hir::isUnsignedIntegerType(Logical), nullptr);
+                const auto& Storage = Session.typeTable().get(IsEnum ? Layout->EnumStorageType : ExpectedType);
                 const auto& IntVal = Val.intValue();
-                if (Val.Kind == sema::ComptimeValueKind::SignedInt)
+                if (hir::isSignedIntegerType(Storage))
                 {
-                    INK_RETURN_IF(!hir::isSignedIntegerType(ExpectedInfo), nullptr);
                     const auto Bits = IntVal.tryGetInt64();
                     return Bits && IntVal.fitsSigned(IntTy->getBitWidth()) ? llvm::ConstantInt::getSigned(IntTy, *Bits) : nullptr;
                 }
-                INK_RETURN_IF(!hir::isUnsignedIntegerType(ExpectedInfo), nullptr);
+                INK_RETURN_IF(!hir::isUnsignedIntegerType(Storage) || (Signed && IntVal.isNegative()), nullptr);
                 const auto Bits = IntVal.tryGetUInt64();
                 return Bits && IntVal.fitsUnsigned(IntTy->getBitWidth()) ? llvm::ConstantInt::get(IntTy, *Bits) : nullptr;
             }
@@ -180,13 +203,29 @@ namespace ink::codegen
         case sema::ComptimeValueKind::StaticGlobalAddr:
             {
                 const sema::ComptimeGlobalAddr Addr = Val.globalAddrValue();
-                const sema::SemVarDetail* Detail = Session.findVarDetail(Addr.GlobalDef, Addr.HostInstance);
-                const std::uint32_t FieldOrd = Detail != nullptr ? Detail->DirectFieldOrdinal : hir::HirGlobalVar::InvalidFieldOrdinal;
-                const sema::MangledSymbol Mangled = Mangler.mangleGlobalVarSymbol(Addr.GlobalDef, Addr.HostInstance, FieldOrd);
-                INK_RETURN_IF(Mangled.empty(), nullptr);
-                const std::string LlvmName = formatAotLlvmGlobalName(Mangled.Name, Mangled.IsExplicitFfi);
-                return StorageTy->isPointerTy() ? LlvmMod.getNamedGlobal(LlvmName) : nullptr;
+                return StorageTy->isPointerTy() ? globalAddress(Addr.GlobalDef, Addr.HostInstance, Addr.ByteOffset) : nullptr;
             }
+        case sema::ComptimeValueKind::StaticGlobalSlice:
+            {
+                const auto& Type = Session.typeTable().get(ExpectedType);
+                INK_RETURN_IF(Type.Kind != hir::SemTypeKind::Slice, nullptr);
+                const auto Slice = Val.globalSliceValue();
+                INK_RETURN_IF(Slice.Length == 0U, llvm::Constant::getNullValue(StorageTy));
+                const auto* Base = Session.findVarDetail(Slice.GlobalDef, Slice.HostInstance);
+                INK_RETURN_IF(!Base || !Session.typeTable().contains(Base->Type), nullptr);
+                const auto& Array = Session.typeTable().get(Base->Type);
+                INK_RETURN_IF(Array.Kind != hir::SemTypeKind::Array || Array.ElementType != Type.ElementType || Slice.Offset > Array.ArrayCount || Slice.Length > Array.ArrayCount - Slice.Offset, nullptr);
+                auto* Element = Abi.lowerStorageType(Type.ElementType);
+                INK_RETURN_IF(!Element || !Element->isSized(), nullptr);
+                const auto Stride = LlvmMod.getDataLayout().getTypeAllocSize(Element).getFixedValue();
+                INK_RETURN_IF(Stride == 0U || Slice.Offset > UINT64_MAX / Stride, nullptr);
+                auto* Pointer = globalAddress(Slice.GlobalDef, Slice.HostInstance, Slice.Offset * Stride);
+                INK_RETURN_IF(!Pointer, nullptr);
+                return llvm::ConstantStruct::get(llvm::cast<llvm::StructType>(StorageTy), {Pointer, llvm::ConstantInt::get(Abi.pointerSizedIntType(), Slice.Length)});
+            }
+        case sema::ComptimeValueKind::Union:
+        case sema::ComptimeValueKind::Aggregate:
+            return lowerAggregate(Val, ExpectedType, StorageTy);
         default:
             return nullptr;
         }

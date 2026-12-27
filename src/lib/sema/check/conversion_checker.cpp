@@ -235,6 +235,27 @@ namespace ink::sema
             return Plan;
         }
 
+        if (DstInfo.Kind == hir::SemTypeKind::Slice && SrcInfo.ElementType == DstInfo.ElementType)
+        {
+            if (SrcInfo.Kind == hir::SemTypeKind::Slice && !SrcInfo.IsConstQual && DstInfo.IsConstQual)
+            {
+                return {ConversionRank::AddConst, hir::HirCastKind::ImplicitAddConst};
+            }
+            if (SrcInfo.Kind == hir::SemTypeKind::Array && (DstInfo.IsConstQual || Input.Category == hir::PlaceCategory::MutablePlace))
+            {
+                if (Input.expression() && Input.expression()->isUnalignedPacked())
+                {
+                    if (EmitDiag)
+                    {
+                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaPackedUnalignedAccessForbidden>(Source, Span, formatTypeName(Session, Input.Type), "array to slice conversion");
+                    }
+                    return {};
+                }
+                const bool AddConst = DstInfo.IsConstQual && Input.Category == hir::PlaceCategory::MutablePlace;
+                return {AddConst ? ConversionRank::PolymorphicAddConst : ConversionRank::CallableOrPolymorphic, hir::HirCastKind::ArrayToSliceView};
+            }
+        }
+
         // 4. Function name / func_ptr -> Function value conversions.
         if (SrcInfo.Kind == hir::SemTypeKind::Function && DstInfo.Kind == hir::SemTypeKind::Function && SrcInfo.FuncSig != nullptr && DstInfo.FuncSig != nullptr)
         {

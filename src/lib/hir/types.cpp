@@ -149,7 +149,7 @@ namespace ink::hir
         };
 
         const TypeFlags ScalarFlags = TypeFlags::IsUnmanaged | TypeFlags::HasTrivialDrop;
-        const TypeFlags ComptimeScalarFlags = TypeFlags::IsComptimeOnly | TypeFlags::IsUnmanaged | TypeFlags::HasTrivialDrop;
+        const TypeFlags ComptimeScalarFlags = TypeFlags::IsComptimeOnly | TypeFlags::HasTrivialDrop;
 
 #define INK_BUILTIN_TYPE(Stem, Kind, Name, Visible, Width, Flags) AddBuiltin(SemTypeKind::Kind, Flags, Width);
 #include "ink/hir/builtin_types.def"
@@ -449,10 +449,14 @@ namespace ink::hir
         case SemTypeKind::Pointer:
         case SemTypeKind::Reference:
         case SemTypeKind::Slice:
-            Computed = TypeFlags::IsUnmanaged | TypeFlags::HasTrivialDrop;
+            Computed = TypeFlags::HasTrivialDrop;
             if (hasTypeFlag(FlagsOf(Entry.ElementType), TypeFlags::IsComptimeOnly))
             {
                 Computed |= TypeFlags::IsComptimeOnly;
+            }
+            else if (Entry.Kind == SemTypeKind::Pointer)
+            {
+                Computed |= TypeFlags::IsUnmanaged;
             }
             break;
         case SemTypeKind::Array:
@@ -600,6 +604,10 @@ namespace ink::hir
             return Entry.Flags;
         }
 
+        if (hasTypeFlag(Computed, TypeFlags::IsComptimeOnly | TypeFlags::IsNonMovable | TypeFlags::HasInteriorMutability))
+        {
+            Computed &= ~TypeFlags::IsUnmanaged;
+        }
         return (Computed & StructuralFlagMask) | Preserved;
     }
 

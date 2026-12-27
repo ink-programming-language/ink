@@ -82,22 +82,44 @@ namespace ink::sema
 
             static constexpr QueryKey makeDecl(QueryKind K, hir::DefId Def, const hir::MonomorphKey* Inst = nullptr) noexcept
             {
+                using enum detail::QueryKeyShape;
+                const auto Shape = detail::queryDescriptor(K).Shape;
+                // ExtendValidate also has a declaration-only form, with no concrete host.
+                INK_PANIC_IF(Shape != InstantiatedDecl && !((Shape == Decl || Shape == Extend) && Inst == nullptr), "invalid declaration query payload");
                 QueryKey Key;
                 Key.Kind = K;
                 Key.TargetDef = Def;
                 Key.InstanceKey = Inst;
-                if (K == QueryKind::LowerFuncBody)
-                {
-                    Key.Body = BodyLookupKey{Def, Inst, 0U, hir::SynthLifecycleTag::None};
-                }
                 return Key;
             }
 
             static constexpr QueryKey makeType(QueryKind K, hir::TypeId Type) noexcept
             {
+                INK_PANIC_IF(detail::queryDescriptor(K).Shape != detail::QueryKeyShape::Type, "invalid type query payload");
                 QueryKey Key;
                 Key.Kind = K;
                 Key.TargetType = Type;
+                return Key;
+            }
+
+            static constexpr QueryKey makeBody(BodyLookupKey Lookup) noexcept
+            {
+                static_assert(detail::queryDescriptor(QueryKind::LowerFuncBody).Shape == detail::QueryKeyShape::Body);
+                QueryKey Key;
+                Key.Kind = QueryKind::LowerFuncBody;
+                Key.Body = Lookup;
+                return Key;
+            }
+
+            static constexpr QueryKey makeProtocol(ProtocolOpKind Op, hir::TypeId Type, ModuleId From, ModuleId TemplateDefinition = {}) noexcept
+            {
+                static_assert(detail::queryDescriptor(QueryKind::ProtocolCapability).Shape == detail::QueryKeyShape::Protocol);
+                QueryKey Key;
+                Key.Kind = QueryKind::ProtocolCapability;
+                Key.TargetType = Type;
+                Key.SubOpCode = static_cast<std::uint8_t>(Op);
+                Key.QueryingModule = From;
+                Key.TemplateDefModule = TemplateDefinition;
                 return Key;
             }
 

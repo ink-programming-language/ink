@@ -8,12 +8,17 @@
 #include "ink/core/support/expected.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/core/support/native_path.h"
+#include "ink/hir/target_helpers.h"
+#include "ink/sema/driver/sema_driver.h"
+#include "ink/sema/emission/reachability_collector.h"
 #include "ink/sema/session/sema_session.h"
 
 #include <llvm/Analysis/CGSCCPassManager.h>
 #include <llvm/Analysis/LoopAnalysisManager.h>
+#include <llvm/Analysis/TargetLibraryInfo.h>
 #include <llvm/Config/llvm-config.h>
 #include <llvm/IR/LLVMContext.h>
+#include <llvm/IR/RuntimeLibcalls.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/MC/MCSubtargetInfo.h>
 #include <llvm/MC/TargetRegistry.h>
@@ -27,6 +32,8 @@
 #include <llvm/TargetParser/Triple.h>
 #include <llvm/Transforms/Utils/Cloning.h>
 
+#include <algorithm>
+#include <array>
 #include <mutex>
 
 namespace ink::codegen
@@ -44,6 +51,108 @@ namespace ink::codegen
                                llvm::InitializeAllAsmPrinters();
                                llvm::InitializeAllAsmParsers();
                            });
+        }
+
+        // LLVM 22 has no complete FunctionType for most scalar libcalls. Match
+        // their abstract operation with the fixed C contract rather than
+        // treating a recognized spelling as sufficient evidence of its ABI.
+        bool matchesHelperOperation(llvm::RTLIB::Libcall Op, const hir::TargetHelperEntry& Entry)
+        {
+            using enum hir::NativeScalar;
+            const auto Matches = [&](hir::NativeScalar Result, std::array<hir::NativeScalar, hir::NativeSignature::MaxParams> Params)
+            {
+                return !Entry.Signature.IsData && Result == Entry.Signature.Result && Params == Entry.Signature.Params;
+            };
+            switch (Op)
+            {
+            case llvm::RTLIB::MEMCPY:
+            case llvm::RTLIB::MEMMOVE:
+                return Matches(Pointer, {Pointer, Pointer, USize});
+            case llvm::RTLIB::MEMSET:
+                return Matches(Pointer, {Pointer, I32, USize});
+            case llvm::RTLIB::BZERO:
+                return Matches(Void, {Pointer, USize});
+            case llvm::RTLIB::SDIV_I64:
+            case llvm::RTLIB::SREM_I64:
+            case llvm::RTLIB::MUL_I64:
+                return Matches(I64, {I64, I64});
+            case llvm::RTLIB::UDIV_I64:
+            case llvm::RTLIB::UREM_I64:
+                return Matches(U64, {U64, U64});
+            case llvm::RTLIB::SHL_I64:
+            case llvm::RTLIB::SRA_I64:
+                return Matches(I64, {I64, I32});
+            case llvm::RTLIB::SRL_I64:
+                return Matches(U64, {U64, I32});
+            case llvm::RTLIB::ADD_F32:
+            case llvm::RTLIB::SUB_F32:
+            case llvm::RTLIB::MUL_F32:
+            case llvm::RTLIB::DIV_F32:
+                return Matches(F32, {F32, F32});
+            case llvm::RTLIB::ADD_F64:
+            case llvm::RTLIB::SUB_F64:
+            case llvm::RTLIB::MUL_F64:
+            case llvm::RTLIB::DIV_F64:
+                return Matches(F64, {F64, F64});
+            case llvm::RTLIB::ATOMIC_LOAD:
+            case llvm::RTLIB::ATOMIC_STORE:
+                return Matches(Void, {USize, Pointer, Pointer, I32});
+            case llvm::RTLIB::ATOMIC_LOAD_8:
+                return Matches(U64, {Pointer, I32});
+            case llvm::RTLIB::ATOMIC_STORE_8:
+                return Matches(Void, {Pointer, U64, I32});
+            case llvm::RTLIB::SECURITY_CHECK_COOKIE:
+                return Matches(Void, {USize});
+            case llvm::RTLIB::STACK_PROBE:
+                return Entry.UsesCustomRegisterAbi && Matches(Void, {});
+            default:
+                return false;
+            }
+        }
+
+        bool matchesTargetHelper(const llvm::Module& Module, const llvm::RTLIB::RuntimeLibcallsInfo& Calls, const llvm::TargetLibraryInfo& Library, const hir::TargetHelperEntry& Entry)
+        {
+            const auto& Triple = Module.getTargetTriple();
+            const auto Name = Entry.SymbolName;
+            const auto Convention = AbiLowering::toLlvmCallingConv(Entry.Signature.Abi);
+            // MSVC's floating point marker and register shifts are emitted
+            // directly by the target and have no corresponding RTLIB function.
+            if (Entry.Signature.IsData)
+            {
+                return Triple.isOSWindows() && Name == "_fltused" && Entry.Signature.Result == hir::NativeScalar::I32;
+            }
+            if (Entry.UsesCustomRegisterAbi && Entry.Category == hir::TargetHelperCategory::IntegerArith)
+            {
+                INK_RETURN_IF(!Triple.isOSWindows() || !Triple.isX86_32(), false);
+                INK_RETURN_IF(Name == "_allshl", matchesHelperOperation(llvm::RTLIB::SHL_I64, Entry));
+                INK_RETURN_IF(Name == "_allshr", matchesHelperOperation(llvm::RTLIB::SRA_I64, Entry));
+                return Name == "_aullshr" && matchesHelperOperation(llvm::RTLIB::SRL_I64, Entry);
+            }
+
+            const auto Selected = Calls.getSupportedLibcallImpl(Name);
+            // Explicit string comparisons and IR simplifications use libc
+            // prototypes even if the instruction selector has no such libcall.
+            llvm::LibFunc Function;
+            if (Selected == llvm::RTLIB::Unsupported && Entry.Category == hir::TargetHelperCategory::MemoryOp && Library.getLibFunc(Name, Function))
+            {
+                const auto* Type = AbiLowering::nativeFunctionType(Module.getContext(), Entry.Signature, Module.getDataLayout().getPointerSizeInBits());
+                return Convention == llvm::CallingConv::C && Library.isValidProtoForLibFunc(*Type, Function, Module);
+            }
+            for (const auto Impl : llvm::RTLIB::RuntimeLibcallsInfo::lookupLibcallImplName(Name))
+            {
+                const auto Op = llvm::RTLIB::RuntimeLibcallsInfo::getLibcallFromImpl(Impl);
+                // Some targets expand i64 operations natively. Keep the software contracts
+                // checked even when they are inactive for instruction selection.
+                if (Selected != Impl && !(Selected == llvm::RTLIB::Unsupported && (Entry.Category == hir::TargetHelperCategory::IntegerArith || Op == llvm::RTLIB::BZERO)))
+                {
+                    continue;
+                }
+                // X86 lowering overrides the cookie's convention after the
+                // generic RTLIB lookup. Only the 32-bit target decorates it.
+                const auto Expected = Op == llvm::RTLIB::SECURITY_CHECK_COOKIE && Triple.isX86_32() ? llvm::CallingConv::X86_FastCall : Calls.getLibcallImplCallingConv(Impl);
+                INK_RETURN_IF(Convention == Expected && matchesHelperOperation(Op, Entry), true);
+            }
+            return false;
         }
 
         std::optional<llvm::Reloc::Model> mapRelocModel(RelocModelKind Kind) noexcept
@@ -206,7 +315,7 @@ namespace ink::codegen
 
     BackendEmitter::~BackendEmitter() = default;
 
-    std::expected<std::unique_ptr<BackendEmitter>, core::Diagnostic> BackendEmitter::create(const BackendOptions& Options)
+    std::expected<std::unique_ptr<BackendEmitter>, core::Diagnostic> BackendEmitter::create(const BackendOptions& Options, const PackageSymbols* Symbols)
     {
         initializeAllLlvmTargetsOnce();
 
@@ -215,8 +324,25 @@ namespace ink::codegen
         {
             return targetInitDiagnostic(Effective.NormalizedTriple, std::move(Reason));
         };
-        INK_RETURN_UNEXPECTED_IF(!llvm_target::matchesTargetTriple(Effective.Target, Effective.NormalizedTriple) || !Effective.NativeProviders.empty(), InitFailed("target metadata mismatch or unsupported native provider bindings"));
+        INK_RETURN_UNEXPECTED_IF(!llvm_target::matchesTargetTriple(Effective.Target, Effective.NormalizedTriple), InitFailed("target metadata mismatch"));
         const llvm::Triple Triple(llvm::Triple::normalize(Effective.NormalizedTriple));
+        if (!Effective.NativeProviders.empty())
+        {
+            // A binding selects an existing import. A standalone LLVM module has
+            // no declaration identities against which it could be validated.
+            INK_RETURN_UNEXPECTED_IF(!Triple.isOSBinFormatCOFF() || !Symbols || !Symbols->isSealedForSession() || Symbols->Session.target() != Effective.Target, InitFailed("native provider bindings require a sealed COFF package"));
+            auto& Providers = Effective.NativeProviders;
+            std::ranges::sort(Providers, {}, &inkmeta::NativeProviderBinding::SymbolName);
+            Providers.erase(std::unique(Providers.begin(), Providers.end()), Providers.end());
+            const auto& Imports = Symbols->Output.ExplicitSymbols;
+            for (std::size_t I = 0U; I < Providers.size(); ++I)
+            {
+                const auto& Provider = Providers[I];
+                const auto It = std::ranges::find(Imports, Provider.SymbolName, &sema::ExplicitLinkSymbol::Name);
+                INK_RETURN_UNEXPECTED_IF(It == Imports.end() || It->IsExport || Provider.LibraryName.empty() || target::nativeProviderKindName(Provider.ProviderKind).empty(), InitFailed("invalid provider for native import '" + Provider.SymbolName + "'"));
+                INK_RETURN_UNEXPECTED_IF(I != 0U && Providers[I - 1U].SymbolName == Provider.SymbolName, InitFailed("conflicting providers for native import '" + Provider.SymbolName + "'"));
+            }
+        }
         if (Effective.RelocModel == RelocModelKind::Default && (Triple.isOSLinux() || Triple.isMacOSX()))
         {
             Effective.RelocModel = RelocModelKind::PIC;
@@ -256,6 +382,17 @@ namespace ink::codegen
         const auto Layout = Machine->createDataLayout();
         llvm::LLVMContext CheckCtx;
         INK_RETURN_UNEXPECTED_IF(!matchesTargetLayout(Effective.Target, Layout, CheckCtx), InitFailed("LLVM data layout disagrees with the semantic target"));
+        const auto& MachineOptions = Machine->Options;
+        const llvm::RTLIB::RuntimeLibcallsInfo Calls(Triple, MachineOptions.ExceptionModel, MachineOptions.FloatABIType, MachineOptions.EABIVersion, MachineOptions.MCOptions.getABIName(), MachineOptions.VecLib);
+        llvm::Module CheckModule("target-check", CheckCtx);
+        CheckModule.setTargetTriple(Triple);
+        CheckModule.setDataLayout(Layout);
+        const llvm::TargetLibraryInfoImpl LibraryInfo(Triple, MachineOptions.VecLib);
+        const llvm::TargetLibraryInfo Library(LibraryInfo);
+        for (const auto& Entry : hir::TargetHelperTable::entriesForTarget(Effective.Target))
+        {
+            INK_RETURN_UNEXPECTED_IF(!matchesTargetHelper(CheckModule, Calls, Library, Entry), InitFailed("target helper disagrees with LLVM runtime ABI for '" + std::string(Entry.SymbolName) + "'"));
+        }
         return std::unique_ptr<BackendEmitter>(new BackendEmitter(std::move(Effective), std::move(Machine)));
     }
 

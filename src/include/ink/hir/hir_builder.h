@@ -83,6 +83,7 @@ namespace ink::hir
             HirCleanupScopeMeta scope(CleanupScopeId Scope) const noexcept;
             std::span<const HirCleanupAction> scopeActions(CleanupScopeId Scope) const noexcept;
 
+            LocalSlotId allocateAssignmentTemporary(const HirAssignStmt& Assign);
             DropFlagId allocateDropFlagForSlot(LocalSlotId Slot);
             DropFlagId allocateStandaloneDropFlag();
             std::uint32_t registerCleanupAction(CleanupScopeId Scope, const HirCleanupAction& Action);
@@ -93,6 +94,8 @@ namespace ink::hir
             void prependStmtToSwitchInit(const HirSwitchStmt* SwitchStmt, const HirStmt* Stmt);
             void prependStmtToForInit(const HirForClassicStmt* ForStmt, const HirStmt* Stmt);
             void patchAssignStmt(const HirAssignStmt* Assign, AssignmentMode Mode, const AssignmentPlan& Plan, std::span<const StmtTemporaryCleanup> StmtTemporaries);
+            const HirCoroutineInfo* coroutineInfo() const noexcept;
+            std::size_t suspendPointCount() const noexcept;
             void setSuspendPoint(std::uint32_t SuspendId, const HirSuspendPoint& Point);
             void patchReturnTransfer(const HirReturnStmt* ReturnStmt, ReturnTransferKind TransferKind, ResolvedMethodRef CopyCtor = {});
 
@@ -156,7 +159,7 @@ namespace ink::hir
             void registerReservation(const HirReservation& Reservation);
             const HirAwaitExpr* buildAwait(const HirExpr* Operand, LocalSlotId TaskSlot, TypeId ResultType, PlaceCategory Category, core::SourceRange Span);
             const HirGeneratorNextExpr* buildGeneratorNext(LocalSlotId SelfSlot, ResolvedMethodRef TaskCtor, ResolvedMethodRef EmptyCtor, ResolvedMethodRef ValueCtor, TypeId ResultType, core::SourceRange Span);
-            const HirExpr* buildConstruct(const ConstructPlan& Plan, HirDestination Destination, std::span<const HirExpr* const> OrderedEvalArgs, std::span<const std::uint32_t> ParamToEvalOrderMap, core::SourceRange Span, ConstructArrayMode ArrayMode = ConstructArrayMode::Elements);
+            const HirExpr* buildConstruct(const ConstructPlan& Plan, HirDestination Destination, std::span<const HirExpr* const> OrderedEvalArgs, std::span<const std::uint32_t> ParamToEvalOrderMap, core::SourceRange Span, ConstructArrayMode ArrayMode = ConstructArrayMode::Elements, std::span<const HirArrayProjection> ArrayProjections = {});
             const HirExpr* buildHeapNew(const ConstructPlan& Plan, std::span<const HirExpr* const> OrderedEvalArgs, std::span<const std::uint32_t> ParamToEvalOrderMap, TypeId PtrType, core::SourceRange Span);
             const HirExpr* buildPlacementNew(const ConstructPlan& Plan, const HirExpr* PlacementAddr, std::span<const HirExpr* const> OrderedEvalArgs, std::span<const std::uint32_t> ParamToEvalOrderMap, TypeId PtrType, core::SourceRange Span, bool IsDirectUnionFieldAddr = false);
             const HirExpr* buildHeapDelete(const HirExpr* PtrExpr, core::SourceRange Span);
@@ -174,7 +177,7 @@ namespace ink::hir
             const HirExpr* buildTrap(HirTrapKind TrapKind, TypeId ResultType, core::SourceRange Span);
 
             const HirBlockStmt* buildBlock(CleanupScopeId Scope, std::span<const HirStmt* const> Statements, core::SourceRange Span, std::uint32_t BreakTargetId = 0);
-            const HirStmt* buildSlotInit(LocalSlotId Slot, const HirExpr* InitValue, std::span<const StmtTemporaryCleanup> StmtTemporaries, core::SourceRange Span);
+            const HirStmt* buildSlotInit(LocalSlotId Slot, const HirExpr* InitValue, std::span<const StmtTemporaryCleanup> StmtTemporaries, core::SourceRange Span, bool RetainDirectBorrow = false);
             const HirStmt* buildAssign(AssignmentMode Mode, const HirExpr* Target, const HirExpr* Value, TypeId OriginalSourceType, const AssignmentPlan& Plan, std::span<const StmtTemporaryCleanup> StmtTemporaries, core::SourceRange Span, std::optional<HirBinaryOpKind> CompoundOp = std::nullopt, PlaceCategory OriginalSourceCategory = PlaceCategory::Rvalue, bool BorrowsOwnedSubobject = false);
             const HirStmt* buildExprStmt(const HirExpr* Expr, std::span<const StmtTemporaryCleanup> StmtTemporaries, core::SourceRange Span);
             const HirStmt* buildSetDropFlag(DropFlagId Flag, bool Value, core::SourceRange Span);
@@ -212,7 +215,7 @@ namespace ink::hir
             void requireDeserializingPhase() const noexcept;
 
             template <HirExprKind Kind>
-            auto* createExpr(TypeId Type, core::SourceRange Span, PlaceCategory Category = PlaceCategory::Rvalue, PackedAccess Access = PackedAccess::Aligned, const HirExpr* PackedBase = nullptr);
+            auto* createExpr(TypeId Type, core::SourceRange Span, PlaceCategory Category = PlaceCategory::Rvalue, PackedAccess Access = PackedAccess::Aligned);
 
             template <HirStmtKind Kind>
             auto* createStmt(core::SourceRange Span);

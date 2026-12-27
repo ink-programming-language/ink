@@ -44,6 +44,10 @@ namespace ink::hir
             {"bzero", MemoryOp, CrtRuntime, {AbiKind::C, Void, {Pointer, USize}}},
         };
 
+        constexpr TargetHelperEntry DarwinMemoryHelpers[] = {
+            {"__bzero", MemoryOp, CrtRuntime, {AbiKind::C, Void, {Pointer, USize}}},
+        };
+
         constexpr TargetHelperEntry BuiltinHelpers[] = {
             {"__divdi3", IntegerArith, CompilerBuiltins, {AbiKind::C, I64, {I64, I64}}},
             {"__udivdi3", IntegerArith, CompilerBuiltins, {AbiKind::C, U64, {U64, U64}}},
@@ -106,10 +110,12 @@ namespace ink::hir
             return Entries;
         }
 
-        bool matchesScalar(NativeScalar Scalar, const PhysicalType& Type, const target::TargetContext& Target)
+        bool matchesScalar(NativeScalar Scalar, const PhysicalType& Type, ScalarExtension Actual, AbiKind Abi, const target::TargetContext& Target)
         {
             const auto Info = describeNativeScalar(Scalar, static_cast<std::uint32_t>(Target.pointerWidth()));
             INK_RETURN_IF(Info.WireName.empty() || Type.Form != Info.Form, false);
+            const auto Expected = scalarExtension(Target, Abi, Info.Kind, Info.BitWidth);
+            INK_RETURN_IF(Expected.SignExt != Actual.SignExt || Expected.ZeroExt != Actual.ZeroExt, false);
             return Info.Form == PhysicalType::Kind::Void || Info.Form == PhysicalType::Kind::Pointer || Type.BitWidth == Info.BitWidth;
         }
 
@@ -131,13 +137,41 @@ namespace ink::hir
 
     bool NativeSignature::matches(const PhysicalFuncAbi& Physical, const target::TargetContext& Target) const noexcept
     {
-        INK_RETURN_IF(IsData || Physical.IsCVariadic || (Abi != Physical.CallingConv && !(Abi == AbiKind::C && Physical.CallingConv == AbiKind::CDecl)) || Physical.Params.size() != paramCount() || Physical.ReturnRole == LoweredReturnRole::IndirectSret || !matchesScalar(Result, Physical.ReturnType, Target), false);
+        INK_RETURN_IF(IsData || Physical.IsCVariadic || (Abi != Physical.CallingConv && !(Abi == AbiKind::C && Physical.CallingConv == AbiKind::CDecl)) || Physical.Params.size() != paramCount() || Physical.ReturnRole == LoweredReturnRole::IndirectSret || !matchesScalar(Result, Physical.ReturnType, Physical.ReturnAttrs, Abi, Target), false);
         for (std::size_t I = 0; I < Physical.Params.size(); ++I)
         {
-            INK_RETURN_IF(Physical.Params[I].Role != LoweredParamRole::DirectScalarOrPtr || !matchesScalar(Params[I], Physical.Params[I].Type, Target), false);
+            INK_RETURN_IF(Physical.Params[I].Role != LoweredParamRole::DirectScalarOrPtr || !matchesScalar(Params[I], Physical.Params[I].Type, {Physical.Params[I].SignExt, Physical.Params[I].ZeroExt}, Abi, Target), false);
         }
         return true;
     }
+
+    namespace
+    {
+        consteval bool validRuntimeEntries(std::span<const RuntimeEntry* const> Entries)
+        {
+            // NativeSignature zero-fills every unused parameter slot.
+            static_assert(NativeScalar{} == NativeScalar::Void);
+            for (std::size_t I = 0U; I < Entries.size(); ++I)
+            {
+                const auto& Entry = *Entries[I];
+                INK_RETURN_IF(Entry.SymbolName.empty(), false);
+                for (const auto* Prev : Entries.first(I))
+                {
+                    INK_RETURN_IF(Entry.SymbolName == Prev->SymbolName, false);
+                }
+                for (std::size_t P = Entry.Signature.paramCount(); P < Entry.Signature.Params.size(); ++P)
+                {
+                    INK_RETURN_IF(Entry.Signature.Params[P] != NativeScalar::Void, false);
+                }
+            }
+            return !Entries.empty();
+        }
+
+        constexpr RuntimeEntry DuplicateTrap{runtime::Trap.SymbolName, {}, false};
+        constexpr RuntimeEntry BrokenParams{"broken", {AbiKind::C, NativeScalar::Void, {NativeScalar::Pointer, NativeScalar::Void, NativeScalar::U8}}, false};
+        static_assert(!validRuntimeEntries(std::array{&runtime::Trap, &DuplicateTrap}));
+        static_assert(!validRuntimeEntries(std::array{&BrokenParams}));
+    } // namespace
 
     const RuntimeEntry* runtime::findEntry(const target::TargetContext& Target, std::string_view Decorated)
     {
@@ -146,6 +180,7 @@ namespace ink::hir
 #include "ink/hir/runtime_entries.def"
 #undef INK_RUNTIME_ENTRY
         };
+        static_assert(validRuntimeEntries(Entries));
         for (const auto* Entry : Entries)
         {
             INK_RETURN_IF(Target.decorateExternalSymbol(Entry->SymbolName, toCallingConvention(Entry->Signature.Abi), true) == Decorated, Entry);
@@ -157,11 +192,13 @@ namespace ink::hir
     {
         static constexpr auto Freestanding = combine(CommonHelpers, BuiltinHelpers);
         static constexpr auto Unix = combine(CommonHelpers, UnixMemoryHelpers, BuiltinHelpers);
+        static constexpr auto DarwinX86 = combine(CommonHelpers, UnixMemoryHelpers, DarwinMemoryHelpers, BuiltinHelpers);
         static constexpr auto Mingw = combine(CommonHelpers, BuiltinHelpers, MingwHelpers);
         static constexpr auto MingwX86 = combine(CommonHelpers, BuiltinHelpers, MingwHelpers, MingwX86Helpers);
         static constexpr auto Msvc = combine(CommonHelpers, MsvcCommonHelpers, MsvcNonX86Helpers);
         static constexpr auto MsvcX86 = combine(CommonHelpers, MsvcCommonHelpers, MsvcX86Helpers);
         INK_RETURN_IF(Target.os() == target::TargetOS::None || Target.os() == target::TargetOS::Unknown, Freestanding);
+        INK_RETURN_IF(Target.os() == target::TargetOS::MacOS && (Target.arch() == target::TargetArch::X86 || Target.arch() == target::TargetArch::X86_64), DarwinX86);
         INK_RETURN_IF(Target.os() != target::TargetOS::Windows, Unix);
         if (Target.abiEnvironment() == target::GnuAbiEnvironment)
         {

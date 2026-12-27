@@ -73,7 +73,7 @@ namespace ink::codegen
     class BackendEmitter final
     {
         public:
-            static std::expected<std::unique_ptr<BackendEmitter>, core::Diagnostic> create(const BackendOptions& Options);
+            static std::expected<std::unique_ptr<BackendEmitter>, core::Diagnostic> create(const BackendOptions& Options, const PackageSymbols* Symbols = nullptr);
             ~BackendEmitter();
 
             BackendEmitter(const BackendEmitter&) = delete;

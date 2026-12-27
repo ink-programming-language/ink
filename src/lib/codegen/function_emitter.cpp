@@ -1,5 +1,6 @@
 #include "ink/codegen/function_emitter.h"
 
+#include "function_storage.h"
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/name/name_pool.h"
 #include "ink/core/support/macro_utils.h"
@@ -53,10 +54,10 @@ namespace ink::codegen
         {
             const hir::HirCleanupScope& ScopeMeta = Body.CleanupScopes[Cursor.Index];
             const std::size_t Limit = std::min(DeferPrefixEnds[Cursor.Index], ScopeMeta.Actions.size());
-            for (std::size_t I = Limit; I > 0U; --I)
+            for (std::size_t I = ScopeMeta.Actions.size(); I > 0U; --I)
             {
                 const hir::HirCleanupAction& Action = ScopeMeta.Actions[I - 1U];
-                if (Action.Kind == hir::CleanupActionKind::Inactive)
+                if (Action.Kind == hir::CleanupActionKind::Inactive || (Action.Kind == hir::CleanupActionKind::DeferStmtBlock && I > Limit))
                 {
                     continue;
                 }
@@ -70,8 +71,38 @@ namespace ink::codegen
                     INK_RETURN_IF(Emitter.Failed);
                     continue;
                 }
-                Emitter.fail(Body.Source, Body.Span, "unsupported HIR cleanup action");
+                if (Action.Kind != hir::CleanupActionKind::DeferStmtBlock)
+                {
+                    Emitter.emitSlotCleanup(Action.TargetSlot, Action.ConditionFlag, Action.PartialMoveExclusions, IrBuilder);
+                    INK_RETURN_IF(!Emitter.canEmit(IrBuilder));
+                    continue;
+                }
+                Emitter.fail(Body.Source, Body.Span, "missing deferred block");
                 return;
+            }
+            if (Cursor == Body.ParamCleanupScope && !Body.CoroutinePlan && Emitter.canEmit(IrBuilder))
+            {
+                // Ordinary functions returning a coroutine handle share the
+                // transfer ABI with factories. The former release storage
+                // here even for moved or trivially destructible parameters.
+                const auto& Params = Emitter.ActiveAbi.Physical.Params;
+                for (std::size_t I = Params.size(); I > 0U; --I)
+                {
+                    const auto& Param = Params[I - 1U];
+                    if (Param.Role != hir::LoweredParamRole::IndirectTransferParamPtr)
+                    {
+                        continue;
+                    }
+                    const auto* Layout = Emitter.Session.layoutTable().findLayout(Param.StorageType);
+                    auto* Free = Emitter.getOrDeclareRuntime(hir::runtime::HeapFree);
+                    if (!Layout || !Free)
+                    {
+                        Emitter.fail(Body.Source, Body.Span, "missing layout or runtime for transferred argument");
+                        return;
+                    }
+                    auto* Address = Emitter.ActiveFunction->getArg(static_cast<unsigned>(I - 1U));
+                    freeHeapStorage(Free, Emitter.Abi.pointerSizedIntType(), *Layout, Address, IrBuilder);
+                }
             }
             Cursor = ScopeMeta.Parent;
         }
@@ -128,26 +159,38 @@ namespace ink::codegen
 
     llvm::Function* FunctionEmitter::getOrDeclareTrapFunction()
     {
-        const auto& Trap = hir::runtime::Trap;
-        const auto Decorated = Session.target().decorateExternalSymbol(Trap.SymbolName, hir::toCallingConvention(Trap.Signature.Abi), true);
+        auto* Trap = getOrDeclareRuntime(hir::runtime::Trap);
+        if (Trap)
+        {
+            Trap->addFnAttr(llvm::Attribute::Cold);
+        }
+        return Trap;
+    }
+
+    llvm::Function* FunctionEmitter::getOrDeclareRuntime(const hir::RuntimeEntry& Entry)
+    {
+        const auto Decorated = Session.target().decorateExternalSymbol(Entry.SymbolName, hir::toCallingConvention(Entry.Signature.Abi), true);
         const auto LlvmName = formatAotLlvmGlobalName(Decorated, true);
         const unsigned PointerBits = static_cast<unsigned>(Session.target().pointerWidth());
         auto* Existing = LlvmMod.getNamedValue(LlvmName);
-        if (Existing && (!Existing->isDeclaration() || !Abi.matchesNativeSignature(*Existing, Trap.Signature, PointerBits)))
+        if (Existing && (!Existing->isDeclaration() || !Abi.matchesNativeSignature(*Existing, Entry.Signature, Session.target())))
         {
             Failed = true;
-            Error = core::makeDiagnostic<core::DiagnosticKind::CodeGenProgramLinkConflict>({}, Decorated, "incompatible runtime trap entry");
+            Error = core::makeDiagnostic<core::DiagnosticKind::CodeGenProgramLinkConflict>({}, Decorated, "incompatible runtime entry");
             return nullptr;
         }
-        auto* TrapType = Abi.nativeFunctionType(Abi.llvmContext(), Trap.Signature, PointerBits);
-        auto* Fn = Existing ? llvm::cast<llvm::Function>(Existing) : llvm::Function::Create(TrapType, llvm::GlobalValue::ExternalLinkage, LlvmName, &LlvmMod);
-        Fn->setCallingConv(Abi.toLlvmCallingConv(Trap.Signature.Abi));
-        if (Trap.NoReturn)
+        auto* Signature = Abi.nativeFunctionType(Abi.llvmContext(), Entry.Signature, PointerBits);
+        auto* Fn = Existing ? llvm::cast<llvm::Function>(Existing) : llvm::Function::Create(Signature, llvm::GlobalValue::ExternalLinkage, LlvmName, &LlvmMod);
+        Fn->setCallingConv(Abi.toLlvmCallingConv(Entry.Signature.Abi));
+        if (!Existing)
+        {
+            Abi.applyNativeExtensions(*Fn, Entry.Signature, Session.target());
+        }
+        if (Entry.NoReturn)
         {
             Fn->addFnAttr(llvm::Attribute::NoReturn);
         }
         Fn->addFnAttr(llvm::Attribute::NoUnwind);
-        Fn->addFnAttr(llvm::Attribute::Cold);
         return Fn;
     }
 
@@ -172,7 +215,7 @@ namespace ink::codegen
         if (auto* Existing = LlvmMod.getNamedValue(LlvmName))
         {
             auto* Fn = llvm::dyn_cast<llvm::Function>(Existing);
-            return Fn && Fn->getFunctionType() == LoweredAbi->LlvmFuncType && Fn->getCallingConv() == LoweredAbi->CallingConv ? Fn : nullptr;
+            return Fn && Fn->getFunctionType() == LoweredAbi->LlvmFuncType && Fn->getCallingConv() == LoweredAbi->CallingConv && (!Runtime || Abi.matchesNativeSignature(*Fn, Runtime->Signature, Session.target())) ? Fn : nullptr;
         }
 
         if (ActiveBody != nullptr)
@@ -242,11 +285,20 @@ namespace ink::codegen
         for (std::size_t I = 0U; I < Body.LocalSlots.size(); ++I)
         {
             const hir::HirLocalSlot& Slot = Body.LocalSlots[I];
+            if (Body.CoroutinePlan && Slot.Kind != hir::LocalSlotKind::Param && Slot.Kind != hir::LocalSlotKind::ReceiverSelf)
+            {
+                // Only factory inputs are copied or transferred to the frame.
+                continue;
+            }
             if (Slot.Kind == hir::LocalSlotKind::SretTarget)
             {
                 if (LoweredAbi.HasSretParam)
                 {
                     CurrentSlots[I] = {Fn.getArg(LoweredAbi.SretArgIndex), alignmentOfType(Slot.Type)};
+                }
+                else if (LoweredAbi.Physical.ReturnRole == hir::LoweredReturnRole::DirectAggregate)
+                {
+                    CurrentSlots[I] = temporaryStorage(Slot.Type, "result");
                 }
                 continue;
             }
@@ -259,19 +311,24 @@ namespace ink::codegen
                 continue;
             }
 
+            const LoweredArgMapping* Map = nullptr;
             if (Slot.Kind == hir::LocalSlotKind::ReceiverSelf)
             {
-                fail(Slot.Source.valid() ? Slot.Source : Body.Source, Slot.Source.valid() ? Slot.Span : Body.Span, "receiver self slot lowering is not supported yet");
-                return;
-            }
-            if (Session.typeTable().contains(Slot.Type))
-            {
-                const hir::SemType& SlotInfo = Session.typeTable().get(Slot.Type);
-                if (SlotInfo.Kind != hir::SemTypeKind::Void && !hir::hasTypeFlag(SlotInfo.Flags, hir::TypeFlags::HasTrivialDrop))
+                if (!LoweredAbi.ReceiverMapping)
                 {
-                    fail(Slot.Source.valid() ? Slot.Source : Body.Source, Slot.Source.valid() ? Slot.Span : Body.Span, "non-trivial local slot drop lowering is not supported yet");
+                    fail(Body.Source, Body.Span, "missing ABI receiver mapping");
                     return;
                 }
+                Map = &*LoweredAbi.ReceiverMapping;
+            }
+            else if (Slot.Kind == hir::LocalSlotKind::Param)
+            {
+                if (ParamOrdinal >= LoweredAbi.ParamMappings.size())
+                {
+                    fail(Body.Source, Body.Span, "parameter slot count exceeds ABI mapping");
+                    return;
+                }
+                Map = &LoweredAbi.ParamMappings[ParamOrdinal++];
             }
 
             llvm::Type* SlotTy = Abi.lowerStorageType(Slot.Type);
@@ -285,28 +342,41 @@ namespace ink::codegen
                 continue;
             }
             const llvm::Align SlotAlign = alignmentOfType(Slot.Type);
+            if (Map && (Map->Role == hir::LoweredParamRole::IndirectOwnedParamPtr || Map->Role == hir::LoweredParamRole::IndirectTransferParamPtr))
+            {
+                CurrentSlots[I] = {Fn.getArg(Map->FirstLlvmArgIndex), SlotAlign};
+                continue;
+            }
             const std::string SlotName = Slot.Name != core::NAME_None ? std::string(core::NamePool::instance().text(Slot.Name)) : ("slot." + std::to_string(I));
             llvm::AllocaInst* Alloca = EntryBuilder.CreateAlloca(SlotTy, nullptr, SlotName);
             Alloca->setAlignment(SlotAlign);
             CurrentSlots[I] = {Alloca, SlotAlign};
-
-            if (Slot.Kind != hir::LocalSlotKind::Param)
+            if (!Map)
             {
                 continue;
             }
-            if (ParamOrdinal >= LoweredAbi.ParamMappings.size())
+            const auto& First = LoweredAbi.Physical.Params[Map->FirstLlvmArgIndex];
+            llvm::Value* Incoming = Fn.getArg(Map->FirstLlvmArgIndex);
+            if (Map->Role == hir::LoweredParamRole::IndirectByValPtr || Map->Role == hir::LoweredParamRole::IndirectCallerCopyPtr)
             {
-                fail(Body.Source, Body.Span, "parameter slot count exceeds ABI mapping");
-                return;
+                const auto Size = LlvmMod.getDataLayout().getTypeAllocSize(SlotTy).getFixedValue();
+                EntryBuilder.CreateMemCpy(Alloca, SlotAlign, Incoming, llvm::Align(First.ExplicitAlign), Size);
+                continue;
             }
-            const LoweredArgMapping& Map = LoweredAbi.ParamMappings[ParamOrdinal++];
-            if (Map.LlvmArgCount != 1U)
+            if (Map->Role != hir::LoweredParamRole::DirectScalarOrPtr)
             {
-                fail(Body.Source, Body.Span, "unsupported multi-slot parameter");
-                return;
+                for (std::uint32_t Part = 0; Part < Map->LlvmArgCount; ++Part)
+                {
+                    const auto Index = Map->FirstLlvmArgIndex + Part;
+                    if (!unpackComponent(Fn.getArg(Index), CurrentSlots[I], LoweredAbi.Physical.Params[Index].Type, EntryBuilder))
+                    {
+                        fail(Body.Source, Body.Span, "invalid aggregate parameter mapping");
+                        return;
+                    }
+                }
+                continue;
             }
-            llvm::Value* Incoming = Fn.getArg(Map.FirstLlvmArgIndex);
-            if (Abi.isBoolCAbiScalar(Slot.Type, LoweredAbi.Physical.Params[Map.FirstLlvmArgIndex]))
+            if (Abi.isBoolCAbiScalar(Slot.Type, First))
             {
                 Incoming = convertI1ToStorageBool(Incoming, EntryBuilder);
             }
@@ -323,12 +393,20 @@ namespace ink::codegen
             return;
         }
 
+        INK_RETURN_IF(Body.CoroutinePlan);
         for (std::uint32_t I = 0U; I < Body.DropFlagCount; ++I)
         {
             llvm::AllocaInst* Flag = EntryBuilder.CreateAlloca(EntryBuilder.getInt1Ty(), nullptr, "dropflag." + std::to_string(I));
             Flag->setAlignment(llvm::Align(1U));
             EntryBuilder.CreateAlignedStore(EntryBuilder.getFalse(), Flag, llvm::Align(1U));
             CurrentDropFlagAllocas[I] = Flag;
+        }
+        for (const auto& Slot : Body.LocalSlots)
+        {
+            if (Slot.Kind == hir::LocalSlotKind::Param || Slot.Kind == hir::LocalSlotKind::ReceiverSelf || Slot.Kind == hir::LocalSlotKind::ClosureEnv)
+            {
+                emitDropFlagStore(Slot.DropFlag, true, EntryBuilder);
+            }
         }
     }
 
@@ -339,9 +417,9 @@ namespace ink::codegen
             fail(Body.Source, Body.Span, "missing finalized HIR body or root block");
             return false;
         }
-        if (!Body.IsComptimeOnly && Body.CoroutinePlan != nullptr)
+        if (!Body.IsComptimeOnly && Body.CoroutinePlan && (!Body.CoroutinePlan->HandleCtor.valid() || !Session.layoutTable().findNominalInfo(Body.Signature.ReturnType)))
         {
-            fail(Body.Source, Body.Span, "coroutine lowering is not supported");
+            fail(Body.Source, Body.Span, "coroutine requires a concrete handle and constructor");
             return false;
         }
         return true;
@@ -403,6 +481,18 @@ namespace ink::codegen
         ActiveAbi = std::move(*Lowered);
         ActiveFunction = &Fn;
         JumpTargetsById.clear();
+        if (Body.CoroutinePlan)
+        {
+            const bool Ok = emitCoroutineBody(Fn, Body);
+            Coroutine = nullptr;
+            Cleanups.reset();
+            ActiveBody = nullptr;
+            ActiveFunction = nullptr;
+            CurrentSlots.clear();
+            CurrentDropFlagAllocas.clear();
+            JumpTargetsById.clear();
+            return Ok && !Failed;
+        }
 
         llvm::LLVMContext& Ctx = Abi.llvmContext();
         llvm::BasicBlock* EntryBB = llvm::BasicBlock::Create(Ctx, "entry", &Fn);

@@ -40,7 +40,11 @@ namespace ink::sema::test
                 const hir::TypeId NominalType = Harness.Session->typeTable().internNominal(NominalDef, hir::TypeFlags::None);
                 Key = QueryKey::makeType(Entry.Query, NominalType);
             }
-            else if (Entry.Query == QueryKind::TypeLayoutCompute || Entry.Query == QueryKind::ProtocolCapability)
+            else if (Entry.Query == QueryKind::ProtocolCapability)
+            {
+                Key = QueryKey::makeProtocol(ProtocolOpKind::HasEq, Harness.Session->typeTable().builtinBool(), *Mod);
+            }
+            else if (Entry.Query == QueryKind::TypeLayoutCompute)
             {
                 Key = QueryKey::makeType(Entry.Query, Harness.Session->typeTable().builtinBool());
             }

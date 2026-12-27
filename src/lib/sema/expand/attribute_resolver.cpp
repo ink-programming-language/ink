@@ -1,4 +1,5 @@
 #include "ink/sema/expand/attribute_resolver.h"
+#include "ink/sema/resolve/operator_protocol.h"
 
 #include "ink/core/diagnostic/diagnostic.h"
 #include "ink/core/name/name_pool.h"
@@ -38,6 +39,9 @@ namespace ink::sema
                 {MetaTargetBit::Class, "class declaration"},
                 {MetaTargetBit::Union, "union declaration"},
                 {MetaTargetBit::Enum, "enum declaration"},
+                {MetaTargetBit::MemberFunc, "member function"},
+                {MetaTargetBit::Field, "field"},
+                {MetaTargetBit::EnumCase, "enum variant"},
                 {MetaTargetBit::LocalFunc, "local function"},
                 {MetaTargetBit::LocalVar, "local variable"},
                 {MetaTargetBit::Import, "import declaration"},
@@ -329,6 +333,11 @@ namespace ink::sema
 
                 const auto AttrDefId = AttrDef->AttrDefId;
                 const std::string_view AttrName = core::NamePool::instance().text(Item.Path.Segments.back().identifier());
+                if (Item.Path.GenericArgs && AttrDef->BuiltinKind != BuiltinAttrKind::None)
+                {
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict>(Source, Item.Path.Span, AttrName, "built-in attributes do not accept template arguments");
+                    continue;
+                }
                 const auto ScopeIndex = static_cast<std::size_t>(Scope);
                 if (ScopeIndex >= AttrDef->TargetMaskByScope.size() || (AttrDef->TargetMaskByScope[ScopeIndex] & TargetKindBit) == 0U)
                 {
@@ -402,7 +411,7 @@ namespace ink::sema
     {
     }
 
-    const DeclAttrSummary* BuiltinAttrDecoder::decodePreSignatureForDecl(hir::DefId TargetDecl, const hir::MonomorphKey* InstanceKey, std::span<const AppliedAttribute> Attrs)
+    const DeclAttrSummary* BuiltinAttrDecoder::decodePreSignatureForDecl(hir::DefId TargetDecl, const hir::MonomorphKey* InstanceKey, std::span<const AppliedAttribute> Attrs, const std::function<std::span<const AppliedAttribute>()>& Evaluate)
     {
         const QueryKey Key = QueryKey::makeDecl(QueryKind::BuiltinAttrDecode, TargetDecl, InstanceKey);
         const SemDeclHeader* Header = Session.findLoadedDeclHeader(TargetDecl);
@@ -420,8 +429,14 @@ namespace ink::sema
         }
         INK_RETURN_IF(Guard.enterResult() != QueryEnterResult::Entered, nullptr);
 
-        // Invalidating the decode query does not repeat declaration attribute evaluation.
-        bool Ok = Header == nullptr || !Header->AttributeEvaluationFailed;
+        // Keep reads of named constants and type aliases on this query even
+        // when rebuilding an otherwise unchanged declaration after invalidation.
+        const auto ErrorsBefore = Session.diagEmitter().hardErrorCount();
+        if (Evaluate && (Header == nullptr || !Header->AttributeEvaluationFailed))
+        {
+            Attrs = Evaluate();
+        }
+        bool Ok = (Header == nullptr || !Header->AttributeEvaluationFailed) && ErrorsBefore == Session.diagEmitter().hardErrorCount();
         DeclAttrSummary Summary;
 
         for (const AppliedAttribute& Attr : Attrs)
@@ -461,6 +476,11 @@ namespace ink::sema
                     if (!Val || !std::has_single_bit(*Val))
                     {
                         Session.diagEmitter().reportError<core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict>(Attr.Source, Attr.Span, "align", "alignment must be a power of two");
+                        Ok = false;
+                    }
+                    else if (*Val > Session.target().maxAlignment())
+                    {
+                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict>(Attr.Source, Attr.Span, "align", "alignment exceeds the target's supported maximum of " + std::to_string(Session.target().maxAlignment()));
                         Ok = false;
                     }
                     else
@@ -641,7 +661,48 @@ namespace ink::sema
             Ok = false;
         };
 
-        if (Header->Kind == SemDeclKind::Function)
+        if (Header->Kind == SemDeclKind::Struct || Header->Kind == SemDeclKind::Union)
+        {
+            if (Header->IsOpaqueFfi)
+            {
+                const auto* Ast = frontend::ast::dynCast<frontend::ast::CompositeTypeDecl>(Header->AstDecl);
+                const auto* Owner = Session.findLoadedDeclHeader(Header->OwnerDef);
+                if ((!Summary.IsLinkImport && !Summary.IsReprC) || Header->IsTemplate || (Owner && Owner->Kind != SemDeclKind::Module) || (Ast && !Ast->Bases.empty()))
+                {
+                    InvalidLinkTarget("opaque types require a non-generic top-level declaration without bases and #[linkImport] or #[repr(\"C\")]");
+                }
+                if (Summary.ExplicitLinkSymbol)
+                {
+                    InvalidLinkTarget("opaque type imports have no link symbol");
+                }
+                if (Summary.IsPacked || Summary.ExplicitAlign != 0U || Summary.IsReflect || Summary.IsNonCopyable || Summary.IsNonMovable)
+                {
+                    InvalidAttr(Summary.IsPacked ? "packed" : Summary.ExplicitAlign != 0U ? "align"
+                                                          : Summary.IsReflect             ? "reflect"
+                                                          : Summary.IsNonCopyable         ? "noncopyable"
+                                                                                          : "nonmovable",
+                                "requires a type with a body");
+                }
+            }
+            else if (Summary.IsLinkImport)
+            {
+                InvalidLinkTarget("a type marked #[linkImport] must be opaque");
+            }
+        }
+        else if (Header->Kind == SemDeclKind::Field || Header->Kind == SemDeclKind::StaticField)
+        {
+            const auto* Owner = Session.findLoadedDeclHeader(Header->OwnerDef);
+            const auto* Var = Session.findVarDetail(TargetDecl, InstanceKey);
+            if (Summary.ExplicitAlign != 0U && (Header->IsComptime || (Header->Kind == SemDeclKind::Field && Owner && Owner->DecodedAttrs && Owner->DecodedAttrs->IsPacked)))
+            {
+                InvalidAttr("align", "cannot align a compile-time field or an instance field of a packed type");
+            }
+            if (Summary.IsMutableField && (!Owner || (Owner->Kind != SemDeclKind::Struct && Owner->Kind != SemDeclKind::Class) || Header->Kind != SemDeclKind::Field || Header->IsComptime || !Var || Var->Mutability != frontend::ast::MutabilityKind::Var || (Var->Type.valid() && Session.typeTable().get(Var->Type).Kind == hir::SemTypeKind::Reference)))
+            {
+                InvalidAttr("mutable", "requires a non-reference runtime 'var' instance field of a struct or class");
+            }
+        }
+        else if (Header->Kind == SemDeclKind::Function || Header->Kind == SemDeclKind::Method || Header->Kind == SemDeclKind::Constructor || Header->Kind == SemDeclKind::InitHookMethod || Header->Kind == SemDeclKind::DeinitMethod)
         {
             const SemFunctionDetail* Fn = Session.findFunctionDetail(TargetDecl, InstanceKey);
             INK_RETURN_IF(Fn == nullptr, true);
@@ -670,7 +731,7 @@ namespace ink::sema
                     InvalidLinkTarget("#[linkExport] function must have a body, be non-generic and non-comptime");
                 }
             }
-            else if (!Fn->HasBody)
+            else if (!Fn->HasBody && Header->Kind == SemDeclKind::Function)
             {
                 InvalidLinkTarget("bodyless top-level function declaration requires #[linkImport]");
             }
@@ -684,14 +745,32 @@ namespace ink::sema
                 {
                     InvalidAttr("abi", "#[abi] cannot be used on comptime functions");
                 }
+                else if (Header->Kind != SemDeclKind::Function && !Header->IsStatic)
+                {
+                    InvalidAttr("abi", "only static methods can specify a calling convention");
+                }
                 else if (Ffi.CheckExternalFunc && !Ffi.CheckExternalFunc(TargetDecl, Sig, Header->Origin.Source, Header->Origin.Span))
                 {
                     Ok = false;
                 }
             }
-            if (Summary.IsNoReturn && Sig.ReturnType != Session.typeTable().builtinVoid())
+            if (Summary.IsNoReturn && (Header->Kind == SemDeclKind::Constructor || Header->Kind == SemDeclKind::InitHookMethod || Header->Kind == SemDeclKind::DeinitMethod || DeclName == protocolName(ProtocolMethod::Copy) || DeclName == protocolName(ProtocolMethod::Assign) || DeclName == protocolName(ProtocolMethod::MoveAssign) || DeclName == protocolName(ProtocolMethod::CastFrom)))
+            {
+                InvalidAttr("noreturn", "not permitted on lifecycle or conversion methods");
+            }
+            else if (Summary.IsNoReturn && Sig.ReturnType != Session.typeTable().builtinVoid())
             {
                 InvalidAttr("noreturn", "#[noreturn] function must return 'void'");
+            }
+            if (Summary.IsVirtual || Summary.IsOverride || Summary.IsFinal)
+            {
+                const auto* Owner = Session.findLoadedDeclHeader(Header->OwnerDef);
+                if (!Owner || Owner->Kind != SemDeclKind::Class || Header->IsStatic || Header->Kind != SemDeclKind::Method)
+                {
+                    InvalidAttr(Summary.IsVirtual ? "virtual" : Summary.IsOverride ? "override"
+                                                                                   : "final",
+                                "requires a class instance method");
+                }
             }
             const auto HasValidHookSignature = [&]()
             {
@@ -710,6 +789,10 @@ namespace ink::sema
         {
             const SemVarDetail* Var = Session.findVarDetail(TargetDecl, InstanceKey);
             INK_RETURN_IF(Var == nullptr, true);
+            if (Summary.ExplicitAlign != 0U && (Summary.IsLinkImport || Header->IsComptime))
+            {
+                InvalidAttr("align", "requires a non-imported runtime variable");
+            }
             if (Summary.HasExplicitAbi)
             {
                 if (!Summary.IsLinkImport && !Summary.IsLinkExport)
@@ -725,9 +808,9 @@ namespace ink::sema
                     Ok = false;
                 }
             }
-            if (Summary.IsLinkImport && Var->HasInitializer)
+            if (Summary.IsLinkImport && (Var->HasInitializer || Header->IsComptime))
             {
-                InvalidLinkTarget("#[linkImport] global variable must not have an initializer");
+                InvalidLinkTarget("#[linkImport] requires a runtime global variable without an initializer");
             }
             if (Summary.IsLinkExport && Header->IsComptime)
             {

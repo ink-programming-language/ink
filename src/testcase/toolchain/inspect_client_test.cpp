@@ -10,6 +10,7 @@
 #include "ink/hir/hir_builder.h"
 #include "ink/hir/hir_expr.h"
 #include "ink/hir/hir_stmt.h"
+#include "ink/hir/hir_visitor.h"
 #include "ink/sema/comptime/comptime_value.h"
 #include "ink/sema/driver/sema_driver.h"
 #include "ink/sema/session/sema_context.h"
@@ -19,6 +20,7 @@
 
 #include <array>
 #include <type_traits>
+#include <utility>
 
 #include <gtest/gtest.h>
 
@@ -29,6 +31,68 @@ namespace ink::test::standalone
 
 namespace ink::toolchain::inspect::test
 {
+    // The snapshot links each reservation and saved address to the body without printing, traversing or evaluating a second operand.
+    TEST(InspectClientTest, PrintsSuspendDependenciesAndCancellationOrder)
+    {
+        core::SourceManager Sources;
+        core::DiagnosticEngine Diagnostics(Sources);
+        frontend::FrontendContext Frontend(Sources, Diagnostics);
+        const auto Target = target::TargetContext::native();
+        sema::SemaContext Context(Frontend, core::SemaConfigLimits{});
+        sema::SemaSession Session(Context, Target, {.CurrentPackageName = "printer_coroutine"});
+        auto& Types = Session.typeTable();
+        const auto I32 = Types.builtinInt(32U, hir::Signedness::Signed);
+        const auto Handle = Types.internNominal({0U, 1U}, hir::TypeFlags::None);
+        hir::HirBuilder Builder(Session.hirArena(), Types);
+        const hir::HirCoroutineInfo Info{.Kind = hir::CoroutineKind::AsyncGenerator, .BodyResultType = Types.builtinVoid(), .ElementType = I32};
+        const auto Params = Builder.beginFunction({.OwnerDef = {0U, 0U}, .Signature = {.ReturnType = Handle}}, Info);
+        Builder.setHandleCtor({.MethodDef = {0U, 2U}});
+        const auto Scope = Builder.pushCleanupScope(Params);
+        const auto Input = Builder.allocateSlot({.Type = Handle, .DeclarationScope = Scope});
+        const auto Child = Builder.allocateSlot({.Kind = hir::LocalSlotKind::AwaitTask, .Type = Handle, .DeclarationScope = Scope});
+        const auto Flag = Builder.allocateDropFlagForSlot(Child);
+        const auto Arg = Builder.allocateSlot({.Kind = hir::LocalSlotKind::StmtTemporary, .Type = I32, .DeclarationScope = Scope});
+        const auto Item = Builder.allocateSlot({.Type = I32, .DeclarationScope = Scope});
+        const auto* Place = Builder.buildSlotRef(Item, I32, hir::PlaceCategory::ConstPlace, {});
+        const auto* Bound = Builder.buildBindRef(Place, hir::Qualifier::Const, Types.internReference(I32, hir::Qualifier::Const), {});
+        const auto* Await = Builder.buildAwait(Builder.buildMoveSlot(Input, Handle, {}), Child, I32, hir::PlaceCategory::Rvalue, {});
+        const std::array<const hir::HirExpr*, 2> Args{Bound, Await};
+        const std::array Map{0U, 1U};
+        hir::HirCallDesc Desc;
+        Desc.Target = hir::HirDirectCallTarget{{0U, 3U}};
+        Desc.OrderedEvalArgs = Args;
+        Desc.ParamToEvalOrderMap = Map;
+        Desc.ResultType = I32;
+        const auto* Call = Builder.buildCall(Desc);
+        Builder.registerReservation({Call, hir::ReservationKind::Argument, 1U, Arg});
+        const auto* Yield = Builder.buildYield(Call, {}, {});
+        const std::array<const hir::HirStmt*, 1> Statements{Yield};
+        auto Draft = Builder.sealBeforeFlow(Builder.buildBlock(Scope, Statements, {}));
+        const std::array Slots{Child, Arg, Item};
+        const std::array Flags{Flag};
+        const std::array Saved{Place};
+        const std::array Pending{Arg};
+        const std::array Cleanup{hir::HirSuspendCleanup{.Kind = hir::SuspendCleanupKind::ArgumentStorage, .Value = {Arg}}, hir::HirSuspendCleanup{.Scope = Scope}, hir::HirSuspendCleanup{.Scope = Params}};
+        Draft.setSuspendPoint(Await->SuspendId, {.IsReachable = true, .LiveSlots = Slots, .LiveFlags = Flags, .SavedPlaces = Saved, .PendingArgs = Pending, .Cleanup = Cleanup});
+        Draft.setSuspendPoint(Yield->SuspendId, {.IsReachable = true, .Cleanup = std::span(Cleanup).last(2U)});
+        const auto* Body = Builder.finalizeAfterFlow(std::move(Draft));
+        const auto Dump = HirTextPrinter::printFunctionBody(Session, *Body);
+        EXPECT_EQ(Dump, HirTextPrinter::printFunctionBody(Session, *Body));
+        EXPECT_TRUE(Dump.contains(R"(    coroutine result=void element=i32 ctor=def#0:2
+    reserve %2 owner=e0 argument=1
+    suspend #0 live=[%1, %2, %3] flags=[f0] pending=[%2] places=[e1]
+        cancel argument_storage %2
+        cancel scope s1 defer_end=0
+        cancel scope s0 defer_end=0
+    suspend #1 live=[] flags=[] pending=[] places=[]
+        cancel scope s1 defer_end=0
+        cancel scope s0 defer_end=0
+)")) << Dump;
+        EXPECT_TRUE(Dump.contains("yield suspend=#1 e0=call def#0:3(")) << Dump;
+        EXPECT_TRUE(Dump.contains("e1=%3")) << Dump;
+        EXPECT_TRUE(Dump.contains("await(move(%0), task=%1, suspend=#0 : i32)")) << Dump;
+    }
+
     // Verify an independent client linking only ink::inspect (with zero codegen closure) can print frozen HIR modules and individual function bodies identically and deterministically.
     TEST(InspectClientTest, PrintModuleMatchesPrintFunctionBodyWithoutCodeGen)
     {
@@ -187,6 +251,39 @@ public func secondValue() -> f64
                 block s1 {
                     break target=7
 )")) << Dump;
+    }
+
+    // Print both conditional write operations and the distinct liveness
+    // flags for the target and the owned assignment source.
+    TEST(InspectClientTest, PrintsNestedUpdatePlanAndConditionalSourceCleanup)
+    {
+        core::SourceManager Sources;
+        core::DiagnosticEngine Diagnostics(Sources);
+        frontend::FrontendContext Frontend(Sources, Diagnostics);
+        const auto Target = target::TargetContext::native();
+        sema::SemaContext Context(Frontend, core::SemaConfigLimits{});
+        sema::SemaSession Session(Context, Target, {.CurrentPackageName = "printer_assignment"});
+        auto& Types = Session.typeTable();
+        const auto Type = Types.internArray(Types.builtinString(), 2U);
+        hir::HirBuilder Builder(Session.hirArena(), Types);
+        const auto ParamScope = Builder.beginFunction({.OwnerDef = {0U, 0U}, .Signature = {.ReturnType = Types.builtinVoid()}});
+        const auto Scope = Builder.pushCleanupScope(ParamScope);
+        const auto X = Builder.allocateSlot({.Type = Type, .Mutability = hir::Qualifier::Mut, .DeclarationScope = Scope});
+        const auto Y = Builder.allocateSlot({.Type = Type, .Mutability = hir::Qualifier::Mut, .DeclarationScope = Scope});
+        const auto* Dest = Builder.buildSlotRef(X, Type, hir::PlaceCategory::MutablePlace, {});
+        const auto* Value = Builder.buildMoveSlot(Y, Type, {});
+        const auto* Assign = hir::cast<hir::HirAssignStmt>(Builder.buildAssign(hir::AssignmentMode::Undetermined, Dest, Value, Type, {}, {}, {}));
+        const auto* Root = Builder.buildBlock(Scope, std::array<const hir::HirStmt*, 1U>{Assign}, {});
+        auto Draft = Builder.sealBeforeFlow(Root);
+        const auto Temp = Draft.allocateAssignmentTemporary(*Assign);
+        const auto Flag = Draft.allocateDropFlagForSlot(X);
+        const auto Live = Draft.allocateDropFlagForSlot(Temp);
+        const std::array Elements = {hir::AssignmentUpdate{.Kind = hir::AssignmentUpdateKind::BuiltinMove}};
+        const hir::AssignmentPlan Plan{.Init = hir::AssignmentInitKind::Direct, .Update = {hir::AssignmentUpdateKind::Elementwise, {}, Elements}, .OwnedSourceSlot = Temp, .TargetDropFlag = Flag};
+        Draft.patchAssignStmt(Assign, hir::AssignmentMode::ConditionalInitOrUpdate, Plan, std::array{hir::StmtTemporaryCleanup{Temp, Live}});
+        const auto* Body = Builder.finalizeAfterFlow(std::move(Draft));
+        const auto Dump = HirTextPrinter::printFunctionBody(Session, *Body);
+        EXPECT_TRUE(Dump.contains("[init=direct] [update=elementwise(builtin_move)] [target_flag=f0] [owned_source=%2] [temps=1] [drop=%2 if=f1]")) << Dump;
     }
 
     // The shared jump node prints distinct break and continue edges inside a loop with an omitted condition.

@@ -1,11 +1,13 @@
 #include "ink/sema/driver/sema_driver.h"
 
+#include "ink/core/support/byte_io.h"
 #include "ink/core/support/graph_scc.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/hir/layout.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
 #include "ink/sema/emission/init_hook_scheduler.h"
 #include "ink/sema/emission/reachability_collector.h"
+#include "ink/sema/query/query_engine.h"
 #include "ink/sema/reflect/runtime_reflect_plan.h"
 #include "ink/sema/resolve/builtin_names.h"
 #include "ink/sema/resolve/module_graph.h"
@@ -13,6 +15,7 @@
 #include "ink/sema/session/module_interface.h"
 #include "ink/sema/session/sem_decl.h"
 #include "ink/sema/session/sema_session.h"
+#include "ink/sema/types/nominal_checker.h"
 #include "phase_services.h"
 
 #include <algorithm>
@@ -27,6 +30,30 @@ namespace ink::sema
 
     namespace
     {
+        // Preserve expansion order, including nested declarations, without
+        // descending into generic bodies that have no concrete owner yet.
+        std::vector<hir::DefId> concreteDeclarations(SemaSession& Session, const ExpandedContainer& Root)
+        {
+            std::vector<hir::DefId> Result;
+            std::vector<hir::DefId> Work(Root.OrderedDecls.rbegin(), Root.OrderedDecls.rend());
+            while (!Work.empty())
+            {
+                const auto Def = Work.back();
+                Work.pop_back();
+                const auto* Header = Session.findLoadedDeclHeader(Def);
+                if (!Header || Header->IsTemplate)
+                {
+                    continue;
+                }
+                Result.push_back(Def);
+                if (const auto* Members = Session.findExpandedContainer(Def, nullptr))
+                {
+                    Work.insert(Work.end(), Members->OrderedDecls.rbegin(), Members->OrderedDecls.rend());
+                }
+            }
+            return Result;
+        }
+
         // Input indices are canonical path ranks. Module IDs only identify graph vertices.
         std::vector<ModuleScc> buildTopologicalSccs(const ModuleGraph& Graph, std::span<const ModuleId> PackageModules)
         {
@@ -92,7 +119,7 @@ namespace ink::sema
                 }
                 if (const ExpandedContainer* Container = Session.findExpandedContainer(SrcMod->moduleDef(), nullptr))
                 {
-                    AllOk &= ProcessModule(*HirMod, Container->OrderedDecls);
+                    AllOk &= ProcessModule(*HirMod, concreteDeclarations(Session, *Container));
                 }
             }
             return AllOk;
@@ -306,7 +333,7 @@ namespace ink::sema
             }
 
             Modules.push_back(ModId);
-            for (const hir::DefId DeclDef : Container->OrderedDecls)
+            for (const hir::DefId DeclDef : concreteDeclarations(Session, *Container))
             {
                 const auto* Header = Session.findLoadedDeclHeader(DeclDef);
                 if (Header && !Header->IsTemplate)
@@ -319,23 +346,38 @@ namespace ink::sema
         // Imports within an SCC can point in either direction. Finish each pass
         // across the entire component before consumers inspect cross-module data.
         bool AllOk = true;
+        Services->Types.beginNominalResolution();
         for (const auto* Header : Decls)
         {
-            INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
+            if (Session.options().Cancel.isCancelled())
+            {
+                Services->Types.finishNominalResolution();
+                return false;
+            }
             if (Header->Kind == SemDeclKind::TypeAlias)
             {
                 const auto Target = Services->Types.resolveTypeAlias(Header->Def, nullptr, Header->Origin.Source, Header->Origin.Span);
                 AllOk &= Target != Session.typeTable().builtinError();
             }
         }
+        NominalChecker Nominals(Session, Services->Types);
+        AllOk &= Nominals.checkDeclarations(Decls);
+        for (const auto* Header : Decls)
+        {
+            if (const auto Type = Session.typeTable().findNominal(Header->Def); Type && Session.layoutTable().findNominalInfo(*Type))
+            {
+                AllOk &= Services->Layouts.validateLayout(*Type, Header->Origin.Source, Header->Origin.Span);
+            }
+        }
+        AllOk &= Services->Types.finishNominalResolution();
         for (const auto* Header : Decls)
         {
             INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
-            if (Header->Kind == SemDeclKind::Function)
+            if (Header->AstDecl && Header->AstDecl->getKind() == frontend::ast::DeclKind::Func)
             {
                 AllOk &= Services->Types.resolveFuncSignature(Header->Def);
             }
-            else if (Header->Kind == SemDeclKind::GlobalVar)
+            else if (Header->Kind == SemDeclKind::GlobalVar || Header->Kind == SemDeclKind::StaticField)
             {
                 AllOk &= Services->Types.resolveGlobalDeclType(Header->Def);
             }
@@ -346,9 +388,9 @@ namespace ink::sema
             {
                 return Services->Ffi.checkExternalFuncSignature(Def, Sig, Source, Span);
             },
-            .CheckFfiType = [this](hir::TypeId Type, hir::AbiKind Abi, bool IsReturn, core::SourceId Source, core::SourceRange Span)
+            .CheckFfiType = [this](hir::TypeId Type, hir::AbiKind Abi, bool, core::SourceId Source, core::SourceRange Span)
             {
-                return Services->Ffi.checkFfiSafety(Type, Abi, IsReturn, Source, Span);
+                return Services->Ffi.checkExternalGlobalType(Type, Abi, Source, Span);
             },
         };
         for (const auto* Header : Decls)
@@ -362,6 +404,10 @@ namespace ink::sema
             {
                 const auto& Summary = Header->DecodedAttrs ? *Header->DecodedAttrs : EmptySummary;
                 AllOk &= Services->AttrDecoder.validatePostSignatureContext(Header->Def, nullptr, Summary, FfiHooks);
+            }
+            if (const auto* Members = Session.findExpandedContainer(Header->Def, nullptr))
+            {
+                AllOk &= Services->OverloadChecker.checkScopeOverloads(Members->ContainerScope);
             }
             AllOk &= Services->Visibility.checkPublicSignatureConsistency(InstantiatedDeclKey{Header->Def, nullptr});
         }
@@ -378,11 +424,11 @@ namespace ink::sema
         const auto IsConcreteFunction = [this](hir::DefId Def)
         {
             const SemDeclHeader* Header = Session.findLoadedDeclHeader(Def);
-            return Header != nullptr && Header->Kind == SemDeclKind::Function && !Header->IsTemplate;
+            return Header && !Header->IsTemplate && Header->AstDecl && Header->AstDecl->getKind() == frontend::ast::DeclKind::Func;
         };
         const auto LowerBodies = [&](hir::HirModule& HirMod, std::span<const hir::DefId> Decls)
         {
-            // Validate default arguments at their declaration sites before lowering any body.
+            // Validate field and parameter defaults even when no call uses them.
             bool AllOk = true;
             for (const hir::DefId DeclDef : Decls)
             {
@@ -391,30 +437,42 @@ namespace ink::sema
                 {
                     AllOk &= Services->Checker.checkDefaultArguments(DeclDef);
                 }
+                else if (const auto* Header = Session.findLoadedDeclHeader(DeclDef); Header && Header->Kind == SemDeclKind::Field)
+                {
+                    AllOk &= Services->Checker.checkFieldDefault(DeclDef);
+                }
             }
 
-            for (const hir::DefId DeclDef : Decls)
+            // Cleanup checks consume the actual receiver reads of a concrete
+            // destructor. Make those bodies available independently of source
+            // order, while retaining declaration order in the published HIR.
+            std::vector<const hir::HirFuncBody*> Bodies(Decls.size());
+            for (bool LowerDestructors : {true, false})
             {
-                INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
-                if (!IsConcreteFunction(DeclDef))
+                for (std::size_t I = 0; I < Decls.size(); ++I)
                 {
-                    continue;
+                    INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
+                    const auto Def = Decls[I];
+                    if (!IsConcreteFunction(Def) || (Session.findLoadedDeclHeader(Def)->Kind == SemDeclKind::DeinitMethod) != LowerDestructors)
+                    {
+                        continue;
+                    }
+                    const auto* Fn = Session.findFunctionDetail(Def);
+                    if (Fn && Fn->HasBody)
+                    {
+                        Bodies[I] = Services->Checker.checkAndLowerFunctionBody(Def, nullptr);
+                        AllOk &= Bodies[I] != nullptr;
+                    }
                 }
-                const SemFunctionDetail* Fn = Session.findFunctionDetail(DeclDef);
-                if (Fn == nullptr || !Fn->HasBody)
-                {
-                    continue;
-                }
-                const hir::HirFuncBody* Body = Services->Checker.checkAndLowerFunctionBody(DeclDef, nullptr);
-                if (Body != nullptr)
+            }
+            for (const auto* Body : Bodies)
+            {
+                if (Body)
                 {
                     HirMod.addConcreteFunction(Body);
                 }
-                else
-                {
-                    AllOk = false;
-                }
             }
+            AllOk &= Services->Checker.verifyConstructorDelegation(Decls);
             return AllOk;
         };
         return forEachHirModule(Session, Scc, HirModulesById, LowerBodies);
@@ -430,7 +488,7 @@ namespace ink::sema
             {
                 INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
                 const SemDeclHeader* Header = Session.findLoadedDeclHeader(DeclDef);
-                if (Header != nullptr && Header->Kind == SemDeclKind::GlobalVar && Header->IsComptime)
+                if (Header != nullptr && (Header->Kind == SemDeclKind::GlobalVar || Header->Kind == SemDeclKind::StaticField) && Header->IsComptime)
                 {
                     AllOk &= Services->Checker.evalComptimeConstDecl(DeclDef);
                 }
@@ -440,7 +498,7 @@ namespace ink::sema
             {
                 INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
                 const SemDeclHeader* Header = Session.findLoadedDeclHeader(DeclDef);
-                if (Header == nullptr || Header->Kind != SemDeclKind::GlobalVar || Header->IsComptime)
+                if (Header == nullptr || (Header->Kind != SemDeclKind::GlobalVar && Header->Kind != SemDeclKind::StaticField) || Header->IsComptime)
                 {
                     continue;
                 }
@@ -457,6 +515,24 @@ namespace ink::sema
                     HirMod.addConcreteFunction(DynInit);
                 }
             }
+            // Referencing a comptime constant by address, including from a
+            // later initializer, requests one frozen copy. Plain value reads
+            // remain immediate and do not allocate a global symbol.
+            for (const auto Def : Decls)
+            {
+                const auto* Header = Session.findLoadedDeclHeader(Def);
+                if (!Header || !Header->IsComptime || (Header->Kind != SemDeclKind::GlobalVar && Header->Kind != SemDeclKind::StaticField))
+                {
+                    continue;
+                }
+                if (const auto Value = Session.findMaterializedGlobalInit(Def, nullptr))
+                {
+                    const auto* Detail = Session.findVarDetail(Def);
+                    INK_RETURN_IF(!Detail || !Detail->Type.valid(), false);
+                    const auto* Attrs = Session.findDecodedHeaderAttrs(Def);
+                    HirMod.addGlobalVar({.GlobalDef = Def, .DirectFieldOrdinal = Detail->DirectFieldOrdinal, .Type = Detail->Type, .ExplicitAlign = Attrs ? Attrs->ExplicitAlign : 0U, .IsConst = true, .MaterializedInit = *Value});
+                }
+            }
             return AllOk;
         };
         return forEachHirModule(Session, Scc, HirModulesById, EvaluateGlobals);
@@ -466,6 +542,30 @@ namespace ink::sema
     {
         INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
         INK_RETURN_IF(!Services->TypeKeys.prepareStableDeclKeys(PackageModules), false);
+        // Resolve exactly the pre-visibility set observed by the caller. Looking
+        // up the name again here could fingerprint a later expansion instead.
+        const auto Digest = [this](std::span<const LookupDeclaration> Declarations) -> std::optional<std::uint64_t>
+        {
+            std::vector<std::pair<std::vector<std::uint8_t>, std::uint64_t>> Entries;
+            Entries.reserve(Declarations.size());
+            for (const auto& Declaration : Declarations)
+            {
+                INK_RETURN_IF(!Declaration.ContentVersion, std::nullopt);
+                auto Key = Services->TypeKeys.encodeStableDeclKey(Declaration.Def);
+                INK_RETURN_IF(Key.empty(), std::nullopt);
+                Entries.emplace_back(std::move(Key), *Declaration.ContentVersion);
+            }
+            std::ranges::sort(Entries);
+            std::vector<std::uint8_t> Bytes;
+            core::appendLeb128(Bytes, Entries.size());
+            for (const auto& [Key, Version] : Entries)
+            {
+                core::appendFramed(Bytes, Key);
+                core::appendLeb128(Bytes, Version);
+            }
+            return TypeKeyEncoder::computeFnv1a64(Bytes);
+        };
+        Session.queryEngine().sealLookupProbes(Digest);
         // 0. Target capability pre-check: Win32 stdcall/fastcall/vectorcall parameter stack bytes overflow (arch-sema-target-failure).
         FfiSymbolConflictChecker::DecoratedFunctions Preflight;
         for (const ModuleId ModId : PackageModules)

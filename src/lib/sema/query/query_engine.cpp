@@ -14,6 +14,7 @@
 #include <ranges>
 #include <string>
 #include <unordered_set>
+#include <utility>
 
 namespace ink::sema
 {
@@ -90,11 +91,22 @@ namespace ink::sema
         }
     }
 
-    QueryEnterResult QueryEngine::tryBeginQuery(const QueryKey& Key, core::SourceId TriggerSource, core::SourceRange TriggerSpan)
+    QueryEnterResult QueryEngine::tryBeginQuery(const QueryKey& Key, core::SourceId TriggerSource, core::SourceRange TriggerSpan, const QueryKey* QualificationReader)
     {
         INK_RETURN_IF(Session.options().Cancel.isCancelled(), QueryEnterResult::Cancelled);
 
-        recordDependency(Key, TriggerSource, TriggerSpan);
+        CandidateReadSet* CallerReads = currentReads();
+        if (QualificationReader)
+        {
+            const auto Reader = ActiveIndices.find(*QualificationReader);
+            INK_CHECK(Reader != ActiveIndices.end() && ActiveStack[Reader->second].Candidate == DiagEmitter.currentCandidate());
+            CallerReads = &ActiveStack[Reader->second].Pending.Inputs;
+            CallerReads->Edges.push_back(QueryEdge{Key, TriggerSource, TriggerSpan, visibleVersion(Key)});
+        }
+        else
+        {
+            recordDependency(Key, TriggerSource, TriggerSpan);
+        }
 
         if (const auto ActiveIt = ActiveIndices.find(Key); ActiveIt != ActiveIndices.end())
         {
@@ -141,7 +153,8 @@ namespace ink::sema
 
         if (const auto StateIt = States.find(Key); StateIt != States.end())
         {
-            INK_RETURN_IF(StateIt->second == QueryStatus::Completed && dependenciesComplete(Key), QueryEnterResult::CacheHitCompleted);
+            const bool PayloadAvailable = Key.Kind != QueryKind::ProtocolCapability || Session.findProtocolCapability(Key).has_value();
+            INK_RETURN_IF(StateIt->second == QueryStatus::Completed && localInputsComplete(Key) && PayloadAvailable, QueryEnterResult::CacheHitCompleted);
             INK_RETURN_IF(StateIt->second == QueryStatus::Failed, QueryEnterResult::CacheHitFailed);
             // Only invalidate global caches outside speculative candidate probes.
             if (DiagEmitter.currentCandidate() == nullptr)
@@ -159,7 +172,7 @@ namespace ink::sema
         Frame.Pending.Version = NextVersion++;
         Frame.Pending.State = QueryStatus::InProgress;
         Frame.Pending.Inputs.Consumer = Key;
-        if (auto* CallerReads = currentReads(); CallerReads != nullptr && !CallerReads->Edges.empty() && CallerReads->Edges.back().Callee == Key)
+        if (CallerReads != nullptr && !CallerReads->Edges.empty() && CallerReads->Edges.back().Callee == Key)
         {
             CallerReads->Edges.back().Version = Frame.Pending.Version;
         }
@@ -432,11 +445,35 @@ namespace ink::sema
         recordDependency(ProbeKey, UseSource, UseSpan);
     }
 
-    void QueryEngine::recordLookupProbe(const LookupProbe& Probe)
+    void QueryEngine::recordLookupProbe(LookupProbe Probe)
     {
         if (auto* Reads = currentReads())
         {
-            Reads->Probes.push_back(Probe);
+            Reads->Probes.push_back(std::move(Probe));
+        }
+    }
+
+    void QueryEngine::sealLookupProbes(const std::function<std::optional<std::uint64_t>(std::span<const LookupDeclaration>)>& Digest)
+    {
+        for (auto& [Owner, Probes] : LookupProbes)
+        {
+            for (auto& Probe : Probes)
+            {
+                if (Probe.PendingDeclarations.empty())
+                {
+                    continue;
+                }
+                const auto Declarations = std::exchange(Probe.PendingDeclarations, {});
+                const auto Hash = Digest(Declarations);
+                if (Hash)
+                {
+                    Probe.ResultHash = *Hash;
+                }
+                else
+                {
+                    CompleteInputs[Owner] = false;
+                }
+            }
         }
     }
 
@@ -448,15 +485,26 @@ namespace ink::sema
         }
     }
 
-    void QueryEngine::finishCandidateEffects(CandidateDiagnostics& Candidate, bool Selected)
+    bool QueryEngine::candidateNeedsRetry(const CandidateDiagnostics& Candidate) const noexcept
     {
-        if (Session.options().Cancel.isCancelled())
+        return InvalidatedCandidates.contains(&Candidate);
+    }
+
+    void QueryEngine::discardCandidateEffects(CandidateDiagnostics& Candidate)
+    {
+        InvalidatedCandidates.erase(&Candidate);
+        CandidateReads.erase(&Candidate);
+        finishCandidateResults(Candidate, false);
+        Candidate.Warnings.clear();
+        Candidate.Failures.clear();
+    }
+
+    bool QueryEngine::finishCandidateEffects(CandidateDiagnostics& Candidate, bool Selected)
+    {
+        if (Session.options().Cancel.isCancelled() || candidateNeedsRetry(Candidate))
         {
-            // A cancelled probe contributes neither a selection decision nor its inputs.
-            CandidateReads.erase(&Candidate);
-            finishCandidateResults(Candidate, false);
-            Candidate.Warnings.clear();
-            return;
+            discardCandidateEffects(Candidate);
+            return false;
         }
         finishCandidateReads(Candidate, Selected);
         finishCandidateResults(Candidate, Selected);
@@ -464,6 +512,7 @@ namespace ink::sema
         {
             DiagEmitter.commitCandidateWarnings(Candidate);
         }
+        return true;
     }
 
     void QueryEngine::finishCandidateReads(const CandidateDiagnostics& Candidate, bool Selected)
@@ -559,10 +608,22 @@ namespace ink::sema
         return Found->second;
     }
 
-    bool QueryEngine::dependenciesComplete(const QueryKey& Key) const noexcept
+    bool QueryEngine::localInputsComplete(const QueryKey& Key) const noexcept
     {
         const auto Found = CompleteInputs.find(Key);
         return Found != CompleteInputs.end() && Found->second;
+    }
+
+    bool QueryEngine::dependenciesComplete(const QueryKey& Key) const noexcept
+    {
+        // Same-session cache hits can use the observed DefIds before sealing.
+        // Revalidation across sessions requires every probe to have a stable digest.
+        INK_RETURN_IF(!localInputsComplete(Key), false);
+        for (const auto& Probe : lookupProbesOf(Key))
+        {
+            INK_RETURN_IF(!Probe.PendingDeclarations.empty(), false);
+        }
+        return true;
     }
 
     QueryStatus QueryEngine::statusOf(const QueryKey& Key) const noexcept
@@ -644,6 +705,10 @@ namespace ink::sema
         case QueryKind::FfiSafetyCheck:
             Session.invalidateFfiSafety(Key.TargetType);
             break;
+        case QueryKind::MaterializeSharedType:
+        case QueryKind::MaterializeOwnedType:
+            Session.invalidateMaterializeType(Key);
+            break;
         case QueryKind::ExtendValidate:
             Session.invalidateValidatedExtend(Key.TargetDef);
             break;
@@ -660,6 +725,7 @@ namespace ink::sema
             Session.invalidateLoweredBody(Key.Body);
             break;
         case QueryKind::ProtocolCapability:
+            Session.invalidateProtocolCapability(Key);
             break;
         case QueryKind::ReflectTypeInfo:
             Session.invalidateReflectTypeInfo(Key.TargetType);
@@ -670,6 +736,78 @@ namespace ink::sema
         if (InstantiatorInvalidator)
         {
             InstantiatorInvalidator(Key);
+        }
+    }
+
+    void QueryEngine::invalidatePendingCandidates(const QueryKey& ChangedRoot, const std::unordered_set<QueryKey, QueryKeyHash>& Invalidated)
+    {
+        INK_RETURN_IF(CandidateReads.empty() && TentativeResults.empty());
+
+        // Version zero reads the committed graph. Each nonzero version belongs
+        // to exactly one producer, including after transfer to an outer probe.
+        using Candidate = const CandidateDiagnostics*;
+        std::unordered_map<std::size_t, std::vector<Candidate>> Readers;
+        std::queue<Candidate> Pending;
+        const auto Retry = [&](Candidate Owner)
+        {
+            if (InvalidatedCandidates.insert(Owner).second)
+            {
+                Pending.push(Owner);
+            }
+        };
+        const auto Index = [&](Candidate Owner, const CandidateReadSet& Inputs)
+        {
+            for (const auto& Edge : Inputs.Edges)
+            {
+                if (Edge.Version != 0U)
+                {
+                    Readers[Edge.Version].push_back(Owner);
+                }
+                else if (Invalidated.contains(Edge.Callee))
+                {
+                    Retry(Owner);
+                }
+            }
+        };
+        for (const auto& [Owner, Reads] : CandidateReads)
+        {
+            Index(Owner, Reads);
+        }
+        for (const auto& [Owner, Results] : TentativeResults)
+        {
+            for (const auto& [Key, Result] : Results)
+            {
+                // Only the changed input and cleared HIR facts invalidate all
+                // versions. A committed reader's siblings may have other inputs.
+                const bool HirFact = Key.Kind == QueryKind::TypeLayoutCompute || Key.Kind == QueryKind::NominalInfoBuild || Key.Kind == QueryKind::ClassOrInterfaceHierarchy;
+                if (Key == ChangedRoot || (HirFact && Invalidated.contains(Key)))
+                {
+                    Retry(Owner);
+                }
+                Index(Owner, Result.Inputs);
+            }
+        }
+        while (!Pending.empty())
+        {
+            const auto Owner = Pending.front();
+            Pending.pop();
+            CandidateReads.erase(Owner);
+            auto Results = TentativeResults.extract(Owner);
+            if (Results.empty())
+            {
+                continue;
+            }
+            for (const auto& Result : std::views::values(Results.mapped()))
+            {
+                Session.finishQueryWrites(Result.Version, false);
+                if (const auto Found = Readers.find(Result.Version); Found != Readers.end())
+                {
+                    for (const auto Reader : Found->second)
+                    {
+                        Retry(Reader);
+                    }
+                }
+            }
         }
     }
 
@@ -730,22 +868,15 @@ namespace ink::sema
             LookupProbes.erase(Current);
             FileReads.erase(Current);
             CompleteInputs.erase(Current);
-            for (auto& TentMap : std::views::values(TentativeResults))
-            {
-                if (const auto TentIt = TentMap.find(Current); TentIt != TentMap.end())
-                {
-                    Session.finishQueryWrites(TentIt->second.Version, false);
-                    TentMap.erase(TentIt);
-                }
-            }
             invalidateSessionCacheForKey(Current);
         }
+        invalidatePendingCandidates(ChangedRoot, Visited);
     }
 
-    QueryGuard::QueryGuard(QueryEngine& Engine, const QueryKey& Key, core::SourceId TriggerSource, core::SourceRange TriggerSpan)
+    QueryGuard::QueryGuard(QueryEngine& Engine, const QueryKey& Key, core::SourceId TriggerSource, core::SourceRange TriggerSpan, const QueryGuard* QualificationReader)
         : Engine(Engine),
           Key(Key),
-          Result(Engine.tryBeginQuery(Key, TriggerSource, TriggerSpan)),
+          Result(Engine.tryBeginQuery(Key, TriggerSource, TriggerSpan, QualificationReader ? &QualificationReader->Key : nullptr)),
           Finished(Result != QueryEnterResult::Entered)
     {
     }

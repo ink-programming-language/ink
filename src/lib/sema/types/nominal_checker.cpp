@@ -1,0 +1,335 @@
+#include "ink/sema/types/nominal_checker.h"
+
+#include "ink/core/name/name_pool.h"
+#include "ink/core/support/macro_utils.h"
+#include "ink/sema/diagnostics/sema_diag_emitter.h"
+#include "ink/sema/query/query_engine.h"
+#include "ink/sema/resolve/operator_protocol.h"
+#include "ink/sema/session/sema_session.h"
+#include "ink/sema/types/type_resolver.h"
+
+#include <algorithm>
+#include <bitset>
+#include <unordered_set>
+#include <vector>
+
+namespace ink::sema
+{
+    namespace
+    {
+        using hir::SemTypeKind;
+        using hir::TypeFlags;
+        using hir::TypeId;
+
+        bool checkProtocolMethod(SemaSession& Session, TypeResolver& Types, const SemDeclHeader& Owner, const SemDeclHeader& Header, hir::NominalTypeInfo& Info, std::vector<hir::ResolvedMethodRef>& Hooks, std::bitset<std::size(ProtocolMethods)>& CollectionMethods)
+        {
+            const auto& Names = core::NamePool::instance();
+            const auto Name = Names.text(Header.Name);
+            const auto Invalid = [&](std::string_view Reason)
+            {
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaProtocolSignatureInvalid>(Header.Origin.Source, Header.Origin.Span, Name, Reason);
+                return false;
+            };
+            const auto Method = findProtocolMethod(Name);
+            const auto Family = protocolFamily(Method);
+            const auto CollectionArity = collectionMethodArity(Family);
+            if (CollectionArity)
+            {
+                const auto Index = static_cast<std::size_t>(Method);
+                INK_RETURN_IF(Header.IsTemplate || CollectionMethods.test(Index), Invalid("collection methods must be unique and non-generic"));
+                CollectionMethods.set(Index);
+            }
+            INK_RETURN_IF(Header.IsTemplate, true);
+            if (Owner.Kind == SemDeclKind::Enum && Method == ProtocolMethod::Equal)
+            {
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaEnumEqProtocolForbidden>(Header.Origin.Source, Header.Origin.Span, Names.text(Owner.Name));
+                return false;
+            }
+            const bool Construct = Header.Kind == SemDeclKind::Constructor;
+            const bool Init = Header.Kind == SemDeclKind::InitHookMethod;
+            const bool Deinit = Header.Kind == SemDeclKind::DeinitMethod;
+            const bool Copy = Method == ProtocolMethod::Copy;
+            const bool Assign = Method == ProtocolMethod::Assign;
+            const bool MoveAssign = Method == ProtocolMethod::MoveAssign;
+            const bool Getter = Method == ProtocolMethod::GetItem;
+            const bool Setter = Method == ProtocolMethod::SetItem;
+            const bool Deref = Method == ProtocolMethod::Deref;
+            const bool Cast = Method == ProtocolMethod::CastFrom;
+            const bool Unary = Family == ProtocolFamily::Unary;
+            const bool InPlace = Family == ProtocolFamily::InPlace;
+            const bool Operator = Family == ProtocolFamily::Binary || Family == ProtocolFamily::Predicate || InPlace;
+            INK_RETURN_IF(!Construct && !Init && !Deinit && !Copy && !Assign && !MoveAssign && !Getter && !Setter && !Unary && !Operator && !Deref && !Cast && !CollectionArity, true);
+
+            const auto* Fn = frontend::ast::cast<frontend::ast::FuncDecl>(Header.AstDecl);
+            const auto Resolve = [&](const frontend::ast::TypeNode* Node, TypePositionKind Position)
+            {
+                return Types.resolveTypeNode(Node, Header.LexicalScope, Header.Hygiene, Position, nullptr, Header.IsComptime);
+            };
+            const auto Void = Session.typeTable().builtinVoid();
+            const auto Return = Fn->ReturnType ? Resolve(Fn->ReturnType, TypePositionKind::ReturnType) : Void;
+            INK_RETURN_IF(Return == Session.typeTable().builtinError(), false);
+            if (CollectionArity)
+            {
+                const bool Factory = Family == ProtocolFamily::Factory;
+                const bool Insert = Family == ProtocolFamily::ListPush || Family == ProtocolFamily::MapInsert;
+                INK_RETURN_IF(Header.IsStatic != Factory || (Factory ? Fn->Receiver.has_value() : !Fn->Receiver || Fn->Receiver->Modifier != frontend::ast::RefModifierKind::Ref), Invalid("collection methods require a static factory or a mutable builder receiver"));
+                INK_RETURN_IF(Header.IsAsync || Header.IsGenerator || Fn->Params.HasCVariadic || Fn->Params.Params.size() != *CollectionArity, Invalid("invalid collection protocol parameter count or calling convention"));
+                const auto Kind = Session.typeTable().get(Return).Kind;
+                INK_RETURN_IF(Insert ? Return != Void : (Kind != SemTypeKind::Nominal && Kind != SemTypeKind::NominalInstance), Invalid("collection insertions return void, factories and finish methods return an object"));
+                const auto* Builder = Factory ? Session.findLoadedDeclHeader(Session.typeTable().get(Return).NominalDef) : &Owner;
+                INK_RETURN_IF(!Builder || (Builder->Kind != SemDeclKind::Struct && Builder->Kind != SemDeclKind::Class), Invalid("a collection builder must be a struct or class"));
+                for (const auto& Entry : Fn->Params.Params)
+                {
+                    const auto* Param = Entry.normal();
+                    INK_RETURN_IF(!Param || Param->IsForward || Param->IsPack || Param->DefaultValue, Invalid("expected an ordinary required argument"));
+                    const auto Input = Resolve(Param->Type, TypePositionKind::ValueParam);
+                    INK_RETURN_IF(Input == Session.typeTable().builtinError(), false);
+                    const auto& Arg = Session.typeTable().get(Input);
+                    INK_RETURN_IF(Factory && Arg.Kind != SemTypeKind::USize, Invalid("collection capacity must be usize"));
+                    INK_RETURN_IF(Arg.Kind == SemTypeKind::Reference && !Arg.IsConstQual, Invalid("collection elements cannot require mutable references"));
+                }
+                return true;
+            }
+            if (Cast)
+            {
+                const auto BadCast = [&](std::string_view Reason)
+                {
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaCastProtocolInvalid>(Header.Origin.Source, Header.Origin.Span, Name, Reason);
+                    return false;
+                };
+                INK_RETURN_IF(!Header.IsStatic || Fn->Receiver || !Fn->Body || Header.IsAsync || Header.IsGenerator || (Header.DecodedAttrs && Header.DecodedAttrs->HasExplicitAbi) || Return != Info.Type, BadCast("expected a static method with a body returning Self and no explicit ABI"));
+                const auto Params = Fn->Params.Params;
+                const auto* Param = Params.size() == 1U ? Params.front().normal() : nullptr;
+                INK_RETURN_IF(!Param || Param->IsForward || Param->IsPack || Param->DefaultValue || Fn->Params.HasCVariadic, BadCast("expected one required value or const reference"));
+                const auto Input = Resolve(Param->Type, TypePositionKind::ValueParam);
+                INK_RETURN_IF(Input == Session.typeTable().builtinError(), false);
+                const auto& Arg = Session.typeTable().get(Input);
+                INK_RETURN_IF(Arg.Kind == SemTypeKind::Reference && !Arg.IsConstQual, BadCast("a conversion cannot require a mutable reference"));
+                return true;
+            }
+            if (Operator || Unary || Deref)
+            {
+                const auto Required = InPlace ? frontend::ast::RefModifierKind::Ref : frontend::ast::RefModifierKind::ConstRef;
+                INK_RETURN_IF(Header.IsStatic || !Fn->Receiver || (Fn->Receiver->Modifier != Required && !(Deref && Fn->Receiver->Modifier == frontend::ast::RefModifierKind::Ref)) || Fn->Params.HasCVariadic || Header.IsAsync || Header.IsGenerator, Invalid("invalid operator receiver or calling convention"));
+                const auto Params = Fn->Params.Params;
+                INK_RETURN_IF(Params.size() != static_cast<std::size_t>(Operator), Invalid("invalid operator parameter count"));
+                INK_RETURN_IF(Deref && Session.typeTable().get(Return).Kind != SemTypeKind::Reference, Invalid("dereference must return a reference"));
+                INK_RETURN_IF((Return == Void) != InPlace, Invalid("only a compound assignment operator returns void"));
+                if (Operator)
+                {
+                    const auto* Param = Params.front().normal();
+                    INK_RETURN_IF(!Param || Param->IsForward || Param->IsPack || Param->DefaultValue, Invalid("operator requires one ordinary argument without a default"));
+                    const auto ParamType = Resolve(Param->Type, TypePositionKind::ValueParam);
+                    INK_RETURN_IF(ParamType == Session.typeTable().builtinError(), false);
+                    const auto& P = Session.typeTable().get(ParamType);
+                    INK_RETURN_IF(P.Kind == SemTypeKind::Reference && !P.IsConstQual, Invalid("operator argument cannot be a mutable reference"));
+                    INK_RETURN_IF(Family == ProtocolFamily::Predicate && Return != Session.typeTable().builtinBool(), Invalid("comparison and containment operators must return bool"));
+                }
+                return true;
+            }
+            if (Getter || Setter)
+            {
+                INK_RETURN_IF(Header.IsStatic || !Fn->Receiver || Fn->Params.HasCVariadic, Invalid("subscript methods require an instance receiver and fixed parameters"));
+                const bool Mutable = Fn->Receiver->Modifier == frontend::ast::RefModifierKind::Ref;
+                if (Getter)
+                {
+                    INK_RETURN_IF(!Mutable && Fn->Receiver->Modifier != frontend::ast::RefModifierKind::ConstRef, Invalid("subscript reads require a reference receiver"));
+                    INK_RETURN_IF(Return == Void, Invalid("subscript reads must return a value or reference"));
+                }
+                else
+                {
+                    INK_RETURN_IF(!Mutable || Return != Void || Fn->Params.Params.empty(), Invalid("subscript writes require a mutable receiver, a value parameter and a void result"));
+                }
+                return true;
+            }
+            const auto RequiredReceiver = Copy ? frontend::ast::RefModifierKind::ConstRef : frontend::ast::RefModifierKind::Ref;
+            INK_RETURN_IF(Owner.Kind != SemDeclKind::Struct || !Fn->Body || Header.IsStatic || !Fn->Receiver || Fn->Receiver->Modifier != RequiredReceiver || Fn->Params.HasCVariadic || Header.IsAsync || Header.IsGenerator || Return != (Copy ? Info.Type : Void), Invalid("invalid owner, receiver, body or return type"));
+            const auto Params = Fn->Params.Params;
+            INK_RETURN_IF(!Construct && Params.size() != static_cast<std::size_t>(Assign || MoveAssign), Invalid("invalid parameter count"));
+            if ((Copy || Assign) && Owner.DecodedAttrs && Owner.DecodedAttrs->IsNonCopyable)
+            {
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaNonCopyableWithCopyProtocol>(Header.Origin.Source, Header.Origin.Span, Names.text(Owner.Name));
+                return false;
+            }
+            if (Params.size() == 1U && Params.front().normal())
+            {
+                const auto* Param = Params.front().normal();
+                const auto ParamType = Resolve(Param->Type, TypePositionKind::ValueParam);
+                INK_RETURN_IF(ParamType == Session.typeTable().builtinError(), false);
+                const auto& P = Session.typeTable().get(ParamType);
+                if (Construct && (ParamType == Info.Type || (P.Kind == SemTypeKind::Reference && P.ElementType == Info.Type)))
+                {
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaSameTypeConstructor>(Header.Origin.Source, Header.Origin.Span, Names.text(Owner.Name));
+                    return false;
+                }
+                INK_RETURN_IF((Assign || MoveAssign) && (P.Kind != SemTypeKind::Reference || P.IsConstQual != Assign || P.ElementType != Info.Type || Param->DefaultValue), Invalid("invalid assignment source"));
+            }
+            const hir::ResolvedMethodRef Ref{Header.Def};
+            if (Construct)
+            {
+                Info.HasUserConstructor = true;
+            }
+            else if (Init)
+            {
+                Hooks.push_back(Ref);
+            }
+            else if (Deinit)
+            {
+                Info.LayerDeinit = Ref;
+                Info.HasUserDeinit = true;
+            }
+            else if (Copy)
+            {
+                Info.CopyCtor = Ref;
+                Info.HasUserCopyCtor = true;
+            }
+            else if (Assign)
+            {
+                Info.CopyAssign = Ref;
+                Info.HasUserCopyAssign = true;
+            }
+            else if (MoveAssign)
+            {
+                Info.MoveAssign = Ref;
+                Info.HasUserMoveAssign = true;
+            }
+            return true;
+        }
+    } // namespace
+
+    NominalChecker::NominalChecker(SemaSession& Session, TypeResolver& Types)
+        : Session(Session),
+          Types(Types)
+    {
+    }
+
+    bool NominalChecker::buildInfo(const SemDeclHeader& Header, TypeId Type)
+    {
+        const auto* Container = Session.findExpandedContainer(Header.Def, nullptr);
+        INK_RETURN_IF(!Container, false);
+        const auto* Attrs = Types.readDeclarationAttributes(Header);
+        INK_RETURN_IF(!Attrs && Header.requiresAttributeDecode(), false);
+
+        const bool Union = Header.Kind == SemDeclKind::Union;
+        const auto& Names = core::NamePool::instance();
+        const auto OwnerName = Names.text(Header.Name);
+        hir::NominalTypeInfo Info{.Type = Type};
+        std::vector<hir::FieldMeta> Fields;
+        std::vector<hir::EnumVariantMeta> Variants;
+        std::vector<hir::ResolvedMethodRef> Hooks;
+        std::unordered_set<std::uint64_t> Discriminants;
+        std::bitset<std::size(ProtocolMethods)> CollectionMethods;
+        bool HasDefault = false;
+        bool Valid = true;
+        if (Header.Kind == SemDeclKind::Enum)
+        {
+            Info.EnumTagType = Types.enumTagType(Header);
+            INK_RETURN_IF(Info.EnumTagType == Session.typeTable().builtinError(), false);
+        }
+        for (const auto Def : Container->OrderedDecls)
+        {
+            INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
+            const auto* Member = Session.findLoadedDeclHeader(Def);
+            if (!Member || (Member->IsTemplate && Member->Kind != SemDeclKind::Method))
+            {
+                continue;
+            }
+            const auto Source = Member->Origin.Source;
+            const auto Span = Member->Origin.Span;
+            if (Member->Kind == SemDeclKind::EnumVariant)
+            {
+                if (!Types.resolveEnumVariant(*Member))
+                {
+                    Valid = false;
+                    continue;
+                }
+                const auto* Detail = Session.findEnumVariantDetail(Def);
+                INK_RETURN_IF(!Detail, false);
+                const auto Bits = *Detail->Discriminant.tryGetUInt64();
+                const bool Signed = hir::isSignedIntegerType(Session.typeTable().get(Info.EnumTagType));
+                if (!Discriminants.insert(Bits).second)
+                {
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaEnumDiscriminantDuplicate>(Source, Span, Detail->Discriminant.toDecimalString(Signed), Names.text(Member->Name));
+                    Valid = false;
+                }
+                Variants.push_back({Def, Member->Name, Signed, Bits});
+            }
+            else if (Member->Kind == SemDeclKind::Field)
+            {
+                const auto* Raw = Session.findVarDetail(Def);
+                INK_RETURN_IF(!Raw || !Raw->TypeSyntax, false);
+                auto Field = *Raw;
+                const bool IsConst = Field.Mutability == frontend::ast::MutabilityKind::Const;
+                if (Union && IsConst)
+                {
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaUnionConstFieldForbidden>(Source, Span, Names.text(Member->Name));
+                    Valid = false;
+                }
+                if (Union && Field.HasInitializer && HasDefault)
+                {
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaUnionMultipleDefaultFields>(Source, Span, OwnerName);
+                    Valid = false;
+                }
+                HasDefault |= Field.HasInitializer;
+                const auto Position = Union ? TypePositionKind::UnionField : IsConst ? TypePositionKind::StructOrClassConstField
+                                                                                     : TypePositionKind::StructOrClassVarField;
+                Field.Type = Types.resolveTypeNode(Field.TypeSyntax, Member->LexicalScope, Member->Hygiene, Position, nullptr, true);
+                const auto* FieldAttrs = Types.readDeclarationAttributes(*Member);
+                if (Field.Type == Session.typeTable().builtinError() || (!FieldAttrs && Member->requiresAttributeDecode()))
+                {
+                    Valid = false;
+                    continue;
+                }
+                Field.ExplicitAlign = FieldAttrs ? FieldAttrs->ExplicitAlign : 0U;
+                Field.IsMutableAttr = FieldAttrs && FieldAttrs->IsMutableField;
+                const bool Ref = Session.typeTable().get(Field.Type).Kind == SemTypeKind::Reference;
+                Fields.push_back({Def, Type, Member->Name, Field.Type, Field.ExplicitAlign, IsConst, Ref, Field.IsMutableAttr});
+                Session.storeVarDetail(Def, std::move(Field));
+            }
+            else if (Member->AstDecl && Member->AstDecl->getKind() == frontend::ast::DeclKind::Func)
+            {
+                Valid &= checkProtocolMethod(Session, Types, Header, *Member, Info, Hooks, CollectionMethods);
+            }
+        }
+        if (Union && Fields.empty() && Valid)
+        {
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaEmptyUnionBody>(Header.Origin.Source, Header.Origin.Span, OwnerName);
+            return false;
+        }
+        INK_RETURN_IF(!Valid, false);
+        Info.Fields = Fields;
+        Info.EnumVariants = Variants;
+        Info.CompleteInitHookChain = Hooks;
+        Session.storeNominalInfo(Type, Info);
+        return true;
+    }
+
+    bool NominalChecker::checkDeclarations(std::span<const SemDeclHeader* const> Declarations)
+    {
+        std::vector<TypeId> Nominals;
+        bool Valid = true;
+        for (const auto* Header : Declarations)
+        {
+            if ((Header->Kind != SemDeclKind::Struct && Header->Kind != SemDeclKind::Union && Header->Kind != SemDeclKind::Enum) || Header->IsOpaqueFfi)
+            {
+                continue;
+            }
+            const auto Type = Session.typeTable().internNominal(Header->Def, TypeFlags::None);
+            QueryGuard Guard(Session.queryEngine(), QueryKey::makeType(QueryKind::NominalInfoBuild, Type), Header->Origin.Source, Header->Origin.Span);
+            bool Success = Guard.enterResult() == QueryEnterResult::CacheHitCompleted;
+            if (Guard.enterResult() == QueryEnterResult::Entered)
+            {
+                Session.queryEngine().recordDependency(QueryKey::makeDecl(QueryKind::ExpandDeclScope, Header->Def), Header->Origin.Source, Header->Origin.Span);
+                const bool Built = buildInfo(*Header, Type);
+                Success = Guard.finish(Built ? QueryOutcome::Success : QueryOutcome::Failure) == QueryStatus::Completed;
+            }
+            if (Success)
+            {
+                Nominals.push_back(Type);
+            }
+            Valid &= Success;
+        }
+        propagateFlags(Nominals);
+        return Valid;
+    }
+} // namespace ink::sema

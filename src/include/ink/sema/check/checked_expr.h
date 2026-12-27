@@ -36,18 +36,28 @@ namespace ink::sema
             struct NullLiteral
             {
             };
+            enum class PointerMethod
+            {
+                Addr,
+                FromAddr,
+                Add,
+            };
             using OverloadSet = std::vector<hir::DefId>;
             using Conditional = std::shared_ptr<const ConditionalArgument>;
             using Shift = std::shared_ptr<const ShiftArgument>;
 
             hir::TypeId Type;
             hir::PlaceCategory Category = hir::PlaceCategory::Rvalue;
-            std::variant<Error, const hir::HirExpr*, UntypedNumericValue, NullLiteral, OverloadSet, Conditional, Shift> Payload;
+            std::variant<Error, const hir::HirExpr*, UntypedNumericValue, NullLiteral, OverloadSet, Conditional, Shift, PointerMethod> Payload;
             std::optional<hir::ConstValId> ConstValue;
             std::optional<ConstantTrap> Trap;
             // An inline comptime argument crosses into runtime only after its parameter type is known.
             std::optional<core::SourceRange> PendingMaterialization;
+            // Only a consumer that actually acquires a value can prove that
+            // removing the move will not turn a temporary into a borrow.
+            std::optional<core::SourceRange> RedundantMove;
             bool IsDivergent = false;
+            const hir::HirExpr* Receiver = nullptr;
 
             static CheckedExprResult error(hir::TypeId ErrorType)
             {

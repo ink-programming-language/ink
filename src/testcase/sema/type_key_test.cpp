@@ -2,7 +2,10 @@
 
 #include "ink/core/name/name_pool.h"
 #include "ink/sema/comptime/comptime_value.h"
+#include "ink/sema/emission/reachability_collector.h"
 #include "ink/sema/query/query_engine.h"
+#include "ink/sema/session/type_display.h"
+#include "ink/sema/types/symbol_mangler.h"
 #include "ink/sema/types/type_key_encoder.h"
 
 #include <array>
@@ -11,6 +14,246 @@
 
 namespace ink::sema::test
 {
+    // ffi-type-key uses logical field order, omits padding and writes the nominal argument once even for nested array and tuple values.
+    TEST(TypeKeyTest, NestedAggregatePayloadUsesLogicalFieldTypes)
+    {
+        SemaTestHarness Harness;
+        const auto Module = Harness.addSourceModule("m", "");
+        ASSERT_TRUE(Module);
+        auto& Session = *Harness.Session;
+        auto& Types = Session.typeTable();
+        auto& Pool = Session.constValPool();
+        SemDeclHeader Header;
+        Header.Kind = SemDeclKind::Struct;
+        Header.Name = core::NamePool::instance().intern("R");
+        Header.Origin.KeywordOriginModule = *Module;
+        Header.Origin.KeywordTokenOrdinal = 0U;
+        const auto RecordDef = Session.allocateDefId(*Module, Header);
+        Header.Name = core::NamePool::instance().intern("P");
+        Header.Origin.KeywordTokenOrdinal = 4U;
+        const auto HostDef = Session.allocateDefId(*Module, Header);
+        const auto Record = Types.internNominal(RecordDef, hir::TypeFlags::None);
+        const auto I16 = Types.builtinInt(16U, hir::Signedness::Signed);
+        const auto Array = Types.internArray(I16, 2U);
+        const auto Tuple = Types.internTuple(std::array{Array, Types.builtinBool()});
+        const auto Empty = Types.internArray(I16, 0U);
+        const hir::FieldMeta Fields[] = {
+            {.FieldType = Tuple, .ExplicitAlign = 16U},
+            {.FieldType = Empty},
+        };
+        Session.storeNominalInfo(Record, hir::NominalTypeInfo{.Fields = Fields});
+        const auto MinusTwo = ComptimeValue::makeSignedInt(I16, *core::IntegerBits::fromSigned(16U, -2));
+        const auto Three = ComptimeValue::makeSignedInt(I16, *core::IntegerBits::fromSigned(16U, 3));
+        const auto List = ComptimeValue::makeAggregate(Array, {MinusTwo, Three});
+        const auto Pair = ComptimeValue::makeAggregate(Tuple, {List, ComptimeValue::makeBool(Types.builtinBool(), true)});
+        auto Value = ComptimeValue::makeAggregate(Record, {Pair, ComptimeValue::makeAggregate(Empty, {})});
+        const auto Id = Pool.intern(Value);
+        EXPECT_EQ(Pool.intern(Value), Id);
+        EXPECT_EQ(formatComptimeValue(Session, Id), "R{([-2, 3], true), []}");
+
+        std::array Args = {hir::GenericArg::makeValue(Record, Id), hir::GenericArg::makeType(Record)};
+        const hir::MonomorphKey Instance{.TemplateDef = HostDef, .CanonicalArgs = Args};
+        TypeKeyEncoder Encoder(Session);
+        ASSERT_TRUE(Encoder.prepareStableDeclKeys(Harness.PackageModules));
+        const std::vector<std::uint8_t> Expected = {1, 'm', 1, 1, 1, 'P', 0, 2, 1, 0x30, 1, 'm', 1, 1, 1, 'R', 0, 0, 0, 2, 2, 2, 0xFE, 0xFF, 3, 0, 1, 0, 0, 0, 0, 0};
+        EXPECT_EQ(Encoder.encodeDeclPath(HostDef, &Instance), Expected);
+        EXPECT_FALSE(Encoder.encodeInstanceKey(&Instance).empty());
+
+        const auto RepeatArg = Pool.internValueArgument(Types, ComptimeValue::makeRepeatedArray(Array, Three));
+        ASSERT_TRUE(RepeatArg);
+        Args[0] = *RepeatArg;
+        const auto Repeated = Encoder.encodeDeclPath(HostDef, &Instance);
+        ASSERT_FALSE(Repeated.empty());
+        const auto ListedArg = Pool.internValueArgument(Types, ComptimeValue::makeAggregate(Array, {Three, Three}));
+        ASSERT_TRUE(ListedArg);
+        Args[0] = *ListedArg;
+        EXPECT_EQ(Encoder.encodeDeclPath(HostDef, &Instance), Repeated);
+
+        for (auto Malformed : {Value, Pair, ComptimeValue::makeAggregate(Empty, {})})
+        {
+            Malformed.IsArrayRepeat = true;
+            Args[0] = hir::GenericArg::makeValue(Malformed.Type, Pool.intern(Malformed));
+            EXPECT_TRUE(Encoder.encodeInstanceKey(&Instance).empty());
+        }
+
+        Value.Elements[0].Elements[0].Elements[0].Type = Types.builtinInt(16U, hir::Signedness::Unsigned);
+        Args[0] = hir::GenericArg::makeValue(Record, Pool.intern(Value));
+        EXPECT_TRUE(Encoder.encodeInstanceKey(&Instance).empty());
+        Value.Elements[0] = Pair;
+        Value.Elements[1].Elements.push_back(Three);
+        Args[0] = hir::GenericArg::makeValue(Record, Pool.intern(Value));
+        EXPECT_TRUE(Encoder.encodeDeclPath(HostDef, &Instance).empty());
+        Value.Elements.pop_back();
+        Args[0] = hir::GenericArg::makeValue(Record, Pool.intern(Value));
+        EXPECT_TRUE(Encoder.encodeInstanceKey(&Instance).empty());
+    }
+
+    // ffi-type-key. Listed and repeated arrays must share a nominal node before back-reference numbering starts.
+    TEST(TypeKeyTest, CanonicalValueArgumentsReuseNominalNodes)
+    {
+        SemaTestHarness Harness;
+        const auto Module = Harness.addSourceModule("m", "");
+        ASSERT_TRUE(Module);
+        auto& Session = *Harness.Session;
+        auto& Types = Session.typeTable();
+        auto& Pool = Session.constValPool();
+        SemDeclHeader Header;
+        Header.Kind = SemDeclKind::Struct;
+        Header.IsTemplate = true;
+        Header.Name = core::NamePool::instance().intern("Box");
+        Header.Origin.KeywordOriginModule = *Module;
+        Header.Origin.KeywordTokenOrdinal = 0U;
+        const auto Def = Session.allocateDefId(*Module, Header);
+        const auto I16 = Types.builtinInt(16U, hir::Signedness::Signed);
+        const auto Array = Types.internArray(I16, 2U);
+        const auto Three = ComptimeValue::makeSignedInt(I16, *core::IntegerBits::fromSigned(16U, 3));
+        const auto Row = ComptimeValue::makeRepeatedArray(Array, Three);
+        const auto List = ComptimeValue::makeAggregate(Array, {Three, Three});
+        const auto Repeated = Pool.internValueArgument(Types, Row);
+        const auto Listed = Pool.internValueArgument(Types, List);
+        ASSERT_TRUE(Repeated && Listed);
+        EXPECT_EQ(Repeated->valueArg(), Listed->valueArg());
+        EXPECT_FALSE(Pool.internValueArgument(Types, ComptimeValue::makeAggregate(Array, {Three})));
+        const auto Matrix = Types.internArray(Array, 2U);
+        const auto Nested = Pool.internValueArgument(Types, ComptimeValue::makeAggregate(Matrix, {List, Row}));
+        ASSERT_TRUE(Nested);
+        EXPECT_TRUE(Pool.get(Nested->valueArg()).IsArrayRepeat);
+        const auto MakeBox = [&](hir::GenericArg Arg)
+        {
+            const std::array Args{Arg};
+            const hir::MonomorphKey Instance{.TemplateDef = Def, .CanonicalArgs = Args};
+            return Types.internNominalInstance(Def, Instance, hir::TypeFlags::None);
+        };
+        const auto A = MakeBox(*Repeated);
+        const auto B = MakeBox(*Listed);
+        TypeKeyEncoder Encoder(Session);
+        ASSERT_TRUE(Encoder.prepareStableDeclKeys(Harness.PackageModules));
+        EXPECT_EQ(A, B);
+        const auto Same = Encoder.encodeType(Types.internTuple(std::array{A, A})).Bytes;
+        const auto Mixed = Encoder.encodeType(Types.internTuple(std::array{A, B})).Bytes;
+        ASSERT_FALSE(Same.empty());
+        EXPECT_EQ(Same, Mixed);
+        const auto Noncanonical = hir::GenericArg::makeValue(Array, Pool.intern(List));
+        EXPECT_TRUE(Encoder.encodeType(MakeBox(Noncanonical)).Bytes.empty());
+    }
+
+    // ffi-type-key writes the enum discriminant using its logical tag and back-references earlier tag types, regardless of ABI width.
+    TEST(TypeKeyTest, EnumTagIsIndependentOfPhysicalStorage)
+    {
+        SemaTestHarness Harness;
+        const auto Module = Harness.addSourceModule("m", "");
+        ASSERT_TRUE(Module);
+        auto& Session = *Harness.Session;
+        auto& Types = Session.typeTable();
+        const auto Tag = Types.builtinInt(64U, hir::Signedness::Signed);
+        const auto Storage = Types.builtinInt(8U, hir::Signedness::Unsigned);
+        SemDeclHeader Header;
+        Header.Kind = SemDeclKind::Enum;
+        Header.Name = core::NamePool::instance().intern("E");
+        const auto EnumDef = Session.allocateDefId(*Module, Header);
+        const auto Enum = Types.internNominal(EnumDef, hir::TypeFlags::None);
+        const hir::EnumVariantMeta Variants[] = {{.IsSigned = true, .DiscriminantBits = 127U}};
+        Session.storeNominalInfo(Enum, hir::NominalTypeInfo{.EnumTagType = Tag, .EnumVariants = Variants});
+        Session.storeComputedLayout(hir::TypeLayout{.Type = Enum, .ByteSize = 1U, .EnumStorageType = Storage});
+        Header.Kind = SemDeclKind::Struct;
+        Header.Name = core::NamePool::instance().intern("A");
+        const auto HostDef = Session.allocateDefId(*Module, Header);
+        const auto Value = Session.constValPool().intern(ComptimeValue::makeSignedInt(Enum, *core::IntegerBits::fromSigned(64U, 127)));
+        std::array Args = {hir::GenericArg::makeType(Tag), hir::GenericArg::makeValue(Enum, Value)};
+        const hir::MonomorphKey Instance{.TemplateDef = HostDef, .CanonicalArgs = Args};
+        TypeKeyEncoder Encoder(Session);
+        const std::vector<std::uint8_t> Expected = {1, 'm', 1, 1, 1, 'A', 0, 2, 0, 4, 1, 0x30, 1, 'm', 1, 4, 1, 'E', 0, 0, 0, 0, 0, 127, 0, 0, 0, 0, 0, 0, 0, 0};
+        EXPECT_EQ(Encoder.encodeDeclPath(HostDef, &Instance), Expected);
+        Args[1] = hir::GenericArg::makeValue(Enum, Session.constValPool().intern(ComptimeValue::makeSignedInt(Enum, *core::IntegerBits::fromSigned(64U, 126))));
+        EXPECT_TRUE(Encoder.encodeDeclPath(HostDef, &Instance).empty());
+    }
+
+    // ffi-type-key excludes field layers and rejects missing owners and cyclic lexical instance chains before a partial key can escape.
+    TEST(TypeKeyTest, DeclPathsOmitBindingsAndRejectBrokenProvenance)
+    {
+        SemaTestHarness Harness;
+        const auto Module = Harness.addSourceModule("m", "");
+        ASSERT_TRUE(Module);
+        auto& Session = *Harness.Session;
+        SemDeclHeader Header;
+        Header.Kind = SemDeclKind::Struct;
+        Header.Name = core::NamePool::instance().intern("S");
+        Header.Origin.KeywordOriginModule = *Module;
+        Header.Origin.KeywordTokenOrdinal = 0U;
+        const auto HostDef = Session.allocateDefId(*Module, Header);
+        Header.Kind = SemDeclKind::StaticField;
+        Header.Name = core::NamePool::instance().intern("x");
+        Header.OwnerDef = HostDef;
+        Header.Origin.KeywordTokenOrdinal = 3U;
+        const auto FieldDef = Session.allocateDefId(*Module, Header);
+        Header.Kind = SemDeclKind::Closure;
+        Header.Name = core::NAME_None;
+        Header.OwnerDef = FieldDef;
+        Header.Origin.KeywordTokenOrdinal = 6U;
+        const auto ClosureDef = Session.allocateDefId(*Module, Header);
+        TypeKeyEncoder Encoder(Session);
+        ASSERT_TRUE(Encoder.prepareStableDeclKeys(Harness.PackageModules));
+        const std::vector<std::uint8_t> Path = {1, 'm', 2, 1, 1, 'S', 0, 0, 0, 9, 0, 1, 1, 'm', 6, 0, 0, 0};
+        EXPECT_EQ(Encoder.encodeDeclPath(ClosureDef, nullptr), Path);
+        const auto Host = Session.typeTable().internNominal(HostDef, hir::TypeFlags::None);
+        const SymbolMangler Mangler(Session, Encoder);
+        EXPECT_EQ(Mangler.mangleFunction(HostDef, nullptr, 0U, hir::SynthLifecycleTag::DropInPlace), Mangler.mangleDropInPlace(Host));
+        const auto Payload = Mangler.buildGlobalVarPayload(FieldDef, nullptr, 128U);
+        ASSERT_GE(Payload.size(), 3U);
+        EXPECT_EQ((std::vector<std::uint8_t>(Payload.end() - 3, Payload.end())), (std::vector<std::uint8_t>{1U, 0x80U, 1U}));
+        hir::MonomorphKey Cycle{.TemplateDef = HostDef};
+        Cycle.ParentInstance = &Cycle;
+        EXPECT_TRUE(Encoder.encodeDeclPath(HostDef, &Cycle).empty());
+        EXPECT_TRUE(Encoder.encodeInstanceKey(&Cycle).empty());
+        Session.getMutableDeclHeader(FieldDef)->OwnerDef = {Module->Index, 999U};
+        EXPECT_TRUE(Encoder.encodeDeclPath(ClosureDef, nullptr).empty());
+        EXPECT_TRUE(Mangler.mangleGlobalVar(FieldDef, nullptr, 0U).empty());
+    }
+
+    // ct-materialize snapshots preserve the active union member and trace symbol references through nested aggregate constants.
+    TEST(TypeKeyTest, UnionSnapshotsPreserveMemberAndReachableRelocation)
+    {
+        SemaTestHarness Harness;
+        const auto Module = Harness.addSourceModule("m", "");
+        ASSERT_TRUE(Module);
+        auto& Session = *Harness.Session;
+        auto& Pool = Session.constValPool();
+        auto& Types = Session.typeTable();
+        SemDeclHeader Header;
+        Header.Kind = SemDeclKind::Union;
+        Header.Name = core::NamePool::instance().intern("U");
+        const auto Union = Types.internNominal(Session.allocateDefId(*Module, Header), hir::TypeFlags::IsPlainUnion);
+        Header.Kind = SemDeclKind::GlobalVar;
+        Header.Name = core::NamePool::instance().intern("data");
+        const auto DataDef = Session.allocateDefId(*Module, Header);
+        Header.Name = core::NamePool::instance().intern("table");
+        Header.Visibility = frontend::ast::VisibilityKind::Public;
+        const auto TableDef = Session.allocateDefId(*Module, Header);
+        const auto Ptr = Types.internPointer(Types.builtinBool(), hir::Qualifier::Const);
+        const auto Addr = ComptimeValue::makeGlobalAddr(Ptr, DataDef);
+        const auto Array = Types.internArray(Union, 1U);
+        const auto Snapshot = [&](std::uint32_t Member)
+        {
+            return Pool.intern(ComptimeValue::makeAggregate(Array, {ComptimeValue::makeUnion(Union, Member, Addr)}));
+        };
+        const auto Id = Snapshot(1U);
+        EXPECT_EQ(Id, Snapshot(1U));
+        EXPECT_NE(Id, Snapshot(0U));
+        EXPECT_EQ(formatComptimeValue(Session, Id), "[U{#1 = &@data}]");
+        EXPECT_NE(Pool.intern(ComptimeValue::makeUninitialized(Union)), Pool.intern(ComptimeValue::makeAggregate(Union, {})));
+        hir::HirModule Hir(Module->Index, "m");
+        Hir.addGlobalVar({.GlobalDef = TableDef, .Type = Array, .MaterializedInit = Id});
+        Hir.addGlobalVar({.GlobalDef = DataDef, .Type = Types.builtinBool(), .MaterializedInit = Pool.intern(ComptimeValue::makeBool(Types.builtinBool(), false))});
+        ReachabilityCollector Collector(Session);
+        const std::array<const hir::HirModule*, 1> Modules = {&Hir};
+        ASSERT_TRUE(Collector.collectPackageReachability(Harness.PackageModules, Modules, {}, {}, std::nullopt));
+        const auto Plans = Collector.symbolPlans();
+        ASSERT_EQ(Plans.size(), 2U);
+        EXPECT_EQ(Plans[0].Def, TableDef);
+        EXPECT_EQ(Plans[1].Def, DataDef);
+        EXPECT_EQ(Plans[1].Linkage, MachineLinkageKind::ExternalStrong);
+    }
+
     // Invalid and unresolved nodes must fail the whole key, including nested nodes, without poisoning the cache.
     TEST(TypeKeyTest, InvalidNodesNeverEncodeAsVoid)
     {
@@ -212,7 +455,7 @@ namespace ink::sema::test
         BadKey.CanonicalArgs = BadValueArg;
         EXPECT_TRUE(Encoder.encodeInstanceKey(&BadKey).empty());
 
-        // Enum without populated NominalTypeInfo must also fail encoding until EnumTagType is populated.
+        // A raw discriminant requires complete metadata and a declared variant.
         SemDeclHeader EnumHdr;
         EnumHdr.Name = core::NamePool::instance().intern("Color");
         EnumHdr.Kind = SemDeclKind::Enum;
@@ -225,6 +468,10 @@ namespace ink::sema::test
 
         hir::NominalTypeInfo EnumInfo;
         EnumInfo.EnumTagType = Types.builtinInt(32U, hir::Signedness::Signed);
+        Harness.Session->storeNominalInfo(EnumTy, EnumInfo);
+        EXPECT_TRUE(Encoder.encodeInstanceKey(&BadKey).empty());
+        const hir::EnumVariantMeta Variants[] = {{.IsSigned = true, .DiscriminantBits = 7U}};
+        EnumInfo.EnumVariants = Variants;
         Harness.Session->storeNominalInfo(EnumTy, EnumInfo);
         EXPECT_FALSE(Encoder.encodeInstanceKey(&BadKey).empty());
 

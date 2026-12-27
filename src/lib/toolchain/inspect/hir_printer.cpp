@@ -172,7 +172,9 @@ namespace ink::toolchain::inspect
                                     Out << "drop_if f" << Action.ConditionFlag.Index << " %" << Action.TargetSlot.Index << "\n";
                                     break;
                                 case hir::CleanupActionKind::DropSlotWithPartialExclusion:
-                                    Out << "drop_partial %" << Action.TargetSlot.Index << " exclusions=" << Action.PartialMoveExclusions.size() << "\n";
+                                    Out << "drop_partial %" << Action.TargetSlot.Index;
+                                    printExclusions(Action.PartialMoveExclusions);
+                                    Out << "\n";
                                     break;
                                 case hir::CleanupActionKind::DeferStmtBlock:
                                     Out << "defer\n";
@@ -186,11 +188,167 @@ namespace ink::toolchain::inspect
                         }
                     }
 
+                    CoroutineLinks.clear();
+                    if (Options.IncludeCleanupScopes && Body.CoroutinePlan)
+                    {
+                        printCoroutine(*Body.CoroutinePlan);
+                    }
                     printStmt(Body.RootBlock, 1U);
                     Out << "}\n";
                 }
 
             private:
+                void printPath(std::span<const hir::PartialMoveStep> Steps)
+                {
+                    Out << "[";
+                    for (std::size_t I = 0; I < Steps.size(); ++I)
+                    {
+                        if (I)
+                        {
+                            Out << ",";
+                        }
+                        const auto& Step = Steps[I];
+                        if (Step.Kind == hir::PartialMoveStepKind::FieldOrTuple)
+                        {
+                            Out << "." << Step.FieldOrTupleOrdinal;
+                        }
+                        else if (Step.Kind == hir::PartialMoveStepKind::ConstArrayIndex)
+                        {
+                            Out << "[" << Step.ConstArrayIndex << "]";
+                        }
+                        else
+                        {
+                            Out << "[%" << Step.DynamicIndexSlot.Index << "]";
+                        }
+                    }
+                    Out << "]";
+                }
+
+                void printExclusions(std::span<const hir::PartialMovePath> Exclusions)
+                {
+                    INK_RETURN_IF(Exclusions.empty());
+                    Out << " exclusions=" << Exclusions.size();
+                    for (const auto& Path : Exclusions)
+                    {
+                        Out << " ";
+                        printPath(Path.Steps);
+                    }
+                }
+
+                void printLink(const hir::HirExpr* Expr)
+                {
+                    // Assign stable numbers only to expressions referenced by
+                    // metadata. The printed body remains their sole definition.
+                    const auto Position = CoroutineLinks.emplace(Expr, CoroutineLinks.size()).first;
+                    Out << "e" << Position->second;
+                }
+
+                void printSuspendCleanup(const hir::HirSuspendCleanup& Action)
+                {
+                    using enum hir::SuspendCleanupKind;
+                    writeIndent(2U);
+                    Out << "cancel ";
+                    switch (Action.Kind)
+                    {
+                    case Scope:
+                        Out << "scope s" << Action.Scope.Index << " defer_end=" << Action.DeferEnd << "\n";
+                        return;
+                    case Temporary:
+                        Out << "temporary";
+                        break;
+                    case PendingArg:
+                        Out << "pending_arg";
+                        break;
+                    case ArgumentStorage:
+                        Out << "argument_storage";
+                        break;
+                    case InitializedPart:
+                        Out << "initialized_part";
+                        break;
+                    case Allocation:
+                        Out << "allocation";
+                        break;
+                    }
+                    Out << " %" << Action.Value.Slot.Index;
+                    if (Action.Value.ConditionFlag.valid())
+                    {
+                        Out << " if=f" << Action.Value.ConditionFlag.Index;
+                    }
+                    if (!Action.Part.Steps.empty())
+                    {
+                        Out << " path=";
+                        printPath(Action.Part.Steps);
+                    }
+                    printExclusions(Action.Value.PartialMoveExclusions);
+                    Out << "\n";
+                }
+
+                void printCoroutine(const hir::HirCoroutinePlan& Plan)
+                {
+                    writeIndent(1U);
+                    Out << "coroutine result=" << HirTextPrinter::formatType(Session, Plan.BodyResultType);
+                    if (Plan.ElementType.valid())
+                    {
+                        Out << " element=" << HirTextPrinter::formatType(Session, Plan.ElementType);
+                    }
+                    Out << " ctor=";
+                    printDeclRef(Plan.HandleCtor.MethodDef, Plan.HandleCtor.InstanceKey);
+                    Out << "\n";
+                    for (const auto& Entry : Plan.Reservations)
+                    {
+                        writeIndent(1U);
+                        Out << "reserve %" << Entry.Slot.Index << " owner=";
+                        printLink(Entry.Owner);
+                        switch (Entry.Kind)
+                        {
+                        case hir::ReservationKind::Receiver:
+                            Out << " receiver";
+                            break;
+                        case hir::ReservationKind::Argument:
+                            Out << " argument=" << *Entry.EvalIndex;
+                            break;
+                        case hir::ReservationKind::Allocation:
+                            Out << " allocation";
+                            break;
+                        }
+                        Out << "\n";
+                    }
+                    for (std::size_t I = 0; I < Plan.SuspendPoints.size(); ++I)
+                    {
+                        const auto& Point = Plan.SuspendPoints[I];
+                        writeIndent(1U);
+                        Out << "suspend #" << I;
+                        if (!Point.IsReachable)
+                        {
+                            Out << " unreachable\n";
+                            continue;
+                        }
+                        const auto Ids = [&](std::string_view Name, auto Values, char Prefix)
+                        {
+                            Out << " " << Name << "=[";
+                            for (std::size_t J = 0; J < Values.size(); ++J)
+                            {
+                                Out << (J ? ", " : "") << Prefix << Values[J].Index;
+                            }
+                            Out << "]";
+                        };
+                        Ids("live", Point.LiveSlots, '%');
+                        Ids("flags", Point.LiveFlags, 'f');
+                        Ids("pending", Point.PendingArgs, '%');
+                        Out << " places=[";
+                        for (std::size_t J = 0; J < Point.SavedPlaces.size(); ++J)
+                        {
+                            Out << (J ? ", " : "");
+                            printLink(Point.SavedPlaces[J]);
+                        }
+                        Out << "]\n";
+                        for (const auto& Action : Point.Cleanup)
+                        {
+                            printSuspendCleanup(Action);
+                        }
+                    }
+                }
+
                 void printSpan(const auto& Node)
                 {
                     const auto Range = Node.span();
@@ -216,6 +374,16 @@ namespace ink::toolchain::inspect
                     if (!Temps.empty())
                     {
                         Out << " [temps=" << Temps.size() << "]";
+                        for (const auto& Temp : Temps)
+                        {
+                            Out << " [drop=%" << Temp.Slot.Index;
+                            if (Temp.ConditionFlag.valid())
+                            {
+                                Out << " if=f" << Temp.ConditionFlag.Index;
+                            }
+                            printExclusions(Temp.PartialMoveExclusions);
+                            Out << "]";
+                        }
                     }
                     Out << "\n";
                 }
@@ -276,6 +444,46 @@ namespace ink::toolchain::inspect
                     printStmtValue(Init.InitValue, Init.StmtTemporaries, Indent);
                 }
 
+                void printUpdate(const hir::AssignmentUpdate& Update)
+                {
+                    using enum hir::AssignmentUpdateKind;
+                    switch (Update.Kind)
+                    {
+                    case None:
+                        Out << "none";
+                        break;
+                    case CopyAssign:
+                    case MoveAssign:
+                        Out << (Update.Kind == CopyAssign ? "copy_assign " : "move_assign ");
+                        printDeclRef(Update.Method.MethodDef, Update.Method.InstanceKey);
+                        break;
+                    case Elementwise:
+                        Out << "elementwise(";
+                        for (std::size_t I = 0U; I < Update.Elements.size(); ++I)
+                        {
+                            if (I != 0U)
+                            {
+                                Out << ", ";
+                            }
+                            printUpdate(Update.Elements[I]);
+                        }
+                        Out << ")";
+                        break;
+                    case BuiltinCopy:
+                        Out << "builtin_copy";
+                        break;
+                    case BuiltinMove:
+                        Out << "builtin_move";
+                        break;
+                    case TrivialBitwiseStore:
+                        Out << "bitwise_store";
+                        break;
+                    case UnalignedPackedScalarOp:
+                        Out << "unaligned_packed";
+                        break;
+                    }
+                }
+
                 void printContents(const hir::HirAssignStmt& Assign, std::size_t Indent)
                 {
                     Out << "assign ";
@@ -290,6 +498,32 @@ namespace ink::toolchain::inspect
                     if (Assign.Mode != hir::AssignmentMode::Undetermined)
                     {
                         Out << " [mode=" << hir::assignmentModeName(Assign.Mode) << "]";
+                    }
+                    const auto& Plan = Assign.Plan;
+                    if (Plan.Init != hir::AssignmentInitKind::None)
+                    {
+                        Out << " [init=" << (Plan.Init == hir::AssignmentInitKind::Direct ? "direct" : Plan.Init == hir::AssignmentInitKind::Copy ? "copy"
+                                                                                                                                                  : "class_slice_copy");
+                        if (Plan.CopyCtorMethod.valid())
+                        {
+                            Out << " ";
+                            printDeclRef(Plan.CopyCtorMethod.MethodDef, Plan.CopyCtorMethod.InstanceKey);
+                        }
+                        Out << "]";
+                    }
+                    if (Plan.Update.Kind != hir::AssignmentUpdateKind::None)
+                    {
+                        Out << " [update=";
+                        printUpdate(Plan.Update);
+                        Out << "]";
+                    }
+                    if (Plan.TargetDropFlag.valid())
+                    {
+                        Out << " [target_flag=f" << Plan.TargetDropFlag.Index << "]";
+                    }
+                    if (Plan.OwnedSourceSlot.valid())
+                    {
+                        Out << " [owned_source=%" << Plan.OwnedSourceSlot.Index << "]";
                     }
                     finishStmt(Assign.StmtTemporaries);
                 }
@@ -407,7 +641,7 @@ namespace ink::toolchain::inspect
 
                 void printContents(const hir::HirYieldStmt& Yield, std::size_t Indent)
                 {
-                    Out << "yield ";
+                    Out << "yield suspend=#" << Yield.SuspendId << " ";
                     printStmtValue(Yield.Value, Yield.StmtTemporaries, Indent);
                 }
 
@@ -437,6 +671,10 @@ namespace ink::toolchain::inspect
                     {
                         Out << Missing;
                         return;
+                    }
+                    if (const auto It = CoroutineLinks.find(Expr); It != CoroutineLinks.end())
+                    {
+                        Out << "e" << It->second << "=";
                     }
                     printNode(*Expr, Indent);
                 }
@@ -575,6 +813,11 @@ namespace ink::toolchain::inspect
                     if (const auto* Direct = Call.directTarget())
                     {
                         printDeclRef(Direct->Callee, Direct->Instance);
+                        if (Direct->Receiver)
+                        {
+                            Out << " receiver=";
+                            printExpr(Direct->Receiver, Indent);
+                        }
                     }
                     else if (const auto* Indirect = Call.indirectTarget())
                     {
@@ -686,6 +929,19 @@ namespace ink::toolchain::inspect
                 {
                     Out << "construct(" << HirTextPrinter::formatType(Session, Construct.Plan.ConstructedType) << ", init=" << static_cast<unsigned>(Construct.Plan.InitKind) << ", dest=";
                     printDestination(Construct.Destination, Indent);
+                    if (Construct.Plan.InitKind == hir::ConstructInitKind::ArrayElementsOrRepeat)
+                    {
+                        Out << ", array=" << (Construct.ArrayMode == hir::ConstructArrayMode::Repeat ? "repeat" : Construct.ArrayMode == hir::ConstructArrayMode::Elements ? "elements"
+                                                                                                                                                                           : "element-default");
+                        for (const auto& Part : Construct.ArrayProjections)
+                        {
+                            Out << (Part.IsSpread ? ", spread=" : ", element=") << Part.FirstElement << "+" << Part.Length;
+                            if (Part.ElementCast)
+                            {
+                                Out << " as " << hir::castKindName(*Part.ElementCast);
+                            }
+                        }
+                    }
                     printExprList(Construct.OrderedEvalArgs, Indent, ", ");
                     Out << ")";
                 }
@@ -828,28 +1084,8 @@ namespace ink::toolchain::inspect
                     Out << "move(%" << Move.Slot.Index;
                     if (!Move.PartialMovePath.empty())
                     {
-                        Out << ", path=[";
-                        for (std::size_t I = 0U; I < Move.PartialMovePath.size(); ++I)
-                        {
-                            if (I > 0U)
-                            {
-                                Out << ",";
-                            }
-                            const hir::PartialMoveStep& Step = Move.PartialMovePath[I];
-                            if (Step.Kind == hir::PartialMoveStepKind::FieldOrTuple)
-                            {
-                                Out << "." << Step.FieldOrTupleOrdinal;
-                            }
-                            else if (Step.Kind == hir::PartialMoveStepKind::ConstArrayIndex)
-                            {
-                                Out << "[" << Step.ConstArrayIndex << "]";
-                            }
-                            else
-                            {
-                                Out << "[%" << Step.DynamicIndexSlot.Index << "]";
-                            }
-                        }
-                        Out << "]";
+                        Out << ", path=";
+                        printPath(Move.PartialMovePath);
                     }
                     Out << ")";
                 }
@@ -867,6 +1103,7 @@ namespace ink::toolchain::inspect
                 const sema::SemaSession& Session;
                 const HirPrintOptions& Options;
                 std::unordered_map<core::SourceId, std::size_t> SourceIndices;
+                std::unordered_map<const hir::HirExpr*, std::size_t> CoroutineLinks;
                 std::ostream& Out;
         };
     } // namespace

@@ -2,12 +2,452 @@
 
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
 #include "ink/sema/emission/init_hook_scheduler.h"
+#include "ink/sema/flow/flow_analyzer.h"
 
 #include <algorithm>
 #include <string>
+#include <vector>
 
 namespace ink::sema::test
 {
+    namespace
+    {
+        struct BorrowSample
+        {
+                core::SourceRange Range;
+                std::size_t Alternatives;
+                std::size_t Total;
+        };
+
+        SemaSessionOptions observeBorrows(std::vector<BorrowSample>& Samples)
+        {
+            SemaSessionOptions Options;
+            Options.ObserveBorrowCheck = [&](core::SourceRange Range, std::size_t Alternatives, std::size_t Total)
+            {
+                Samples.push_back({Range, Alternatives, Total});
+            };
+            return Options;
+        }
+    } // namespace
+
+    // escape-lifetime. At the first read, twenty independent source choices have two live alternatives each.
+    TEST(SemaFlowRulesTest, MeasuresLiveBorrowRecordsAtEachSourceRead)
+    {
+        for (const bool Shared : {false, true})
+        {
+            SCOPED_TRACE(Shared);
+            std::string Text = "func observe(c: array[bool, 20]) -> void {";
+            if (Shared)
+            {
+                Text += "var x: i32 = 1; var y: i32 = 2;";
+            }
+            for (unsigned I = 0; I < 20U; ++I)
+            {
+                const auto N = std::to_string(I);
+                if (Shared)
+                {
+                    Text += "const p" + N + " = if (c[" + N + "]) &x else &y;";
+                }
+                else
+                {
+                    Text += "var x" + N + ": i32 = 1; const p" + N + " = &x" + N + ";";
+                    Text += "if (c[" + N + "]) { _ = move(x" + N + "); }";
+                }
+            }
+            for (unsigned I = 0; I < 20U; ++I)
+            {
+                Text += "_ = *p" + std::to_string(I) + ";";
+            }
+            Text += "}";
+            std::vector<BorrowSample> Samples;
+            SemaTestHarness Harness(makeTestTarget(), observeBorrows(Samples));
+            bindTestBuiltins(*Harness.Session);
+            ASSERT_TRUE(Harness.addSourceModule("app", Text));
+            EXPECT_EQ(Harness.compile().Succeeded, Shared) << Harness.dumpDiagnostics();
+            EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaInvalidatedAliasAccess), Shared ? 0U : 20U) << Harness.dumpDiagnostics();
+            ASSERT_EQ(Samples.size(), 20U);
+            for (std::size_t I = 0; I < Samples.size(); ++I)
+            {
+                EXPECT_EQ(core::sourceTextInRange(Text, Samples[I].Range), "*p" + std::to_string(I));
+                EXPECT_EQ(Samples[I].Alternatives, 2U);
+                EXPECT_EQ(Samples[I].Total, (20U - I) * 2U);
+            }
+        }
+    }
+
+    // escape-lifetime. A late const pointer observes only moves on the edge that assigned that pointer.
+    TEST(SemaFlowRulesTest, DelayedConstantPointerPreservesBranchCorrelation)
+    {
+        for (const bool Invalidate : {false, true})
+        {
+            const std::string Text = std::string("func choose(c: bool) -> i32 { var x: i32 = 1; var y: i32 = 2; const p: *i32; if (c) { p = &x; _ = move(") + (Invalidate ? "x" : "y") + "); } else { p = &y; _ = move(x); } return *p; }";
+            std::vector<BorrowSample> Samples;
+            SemaTestHarness Harness(makeTestTarget(), observeBorrows(Samples));
+            bindTestBuiltins(*Harness.Session);
+            ASSERT_TRUE(Harness.addSourceModule("app", Text));
+            EXPECT_EQ(Harness.compile().Succeeded, !Invalidate) << Harness.dumpDiagnostics();
+            ASSERT_EQ(Samples.size(), 1U);
+            EXPECT_EQ(Samples.front().Alternatives, 2U);
+            EXPECT_EQ(Samples.front().Total, 2U);
+            if (Invalidate)
+            {
+                INK_ASSERT_OK_AND_ASSIGN(const auto* Error, Harness.findUniqueDiagnostic(core::DiagnosticKind::SemaInvalidatedAliasAccess));
+                EXPECT_EQ(core::sourceTextInRange(Text, Error->Span), "*p");
+            }
+        }
+    }
+
+    // escape-lifetime. Twenty independent projections grow by one alternative per join, with or without shared roots.
+    TEST(SemaFlowRulesTest, BoundsIndependentProjectionPeaksAndSelectedOrigins)
+    {
+        SemaTestHarness Harness;
+        auto& Types = Harness.Session->typeTable();
+        hir::HirBuilder Builder(Harness.Session->hirArena(), Types);
+        const auto Params = Builder.beginFunction({.Signature = {.ReturnType = Types.builtinVoid()}});
+        const auto Type = Types.builtinInt(32U, hir::Signedness::Signed);
+        const auto Pointer = Types.internPointer(Type, hir::Qualifier::Mut);
+        std::vector<hir::LocalSlotId> Roots;
+        for (unsigned I = 0U; I < 20U; ++I)
+        {
+            Roots.push_back(Builder.allocateSlot({.Type = Type, .DeclarationScope = Params}));
+        }
+        const auto Origin = [&](hir::LocalSlotId Slot)
+        {
+            const auto* Place = Builder.buildSlotRef(Slot, Type, hir::PlaceCategory::MutablePlace, {});
+            return BorrowAlternative{.Target = {.Slot = Slot}, .Origin = Builder.buildAddressOf(Place, Pointer, {}), .Fixed = true};
+        };
+        const auto Count = [](const FlowState& State)
+        {
+            std::size_t Total = 0U;
+            for (const auto& [Id, Group] : State.Borrows)
+            {
+                Total += Group.size();
+            }
+            return Total;
+        };
+        for (const bool Shared : {false, true})
+        {
+            FlowState State;
+            for (unsigned I = 0U; I < 20U; ++I)
+            {
+                State.Borrows[I].insert(Origin(Roots[Shared ? 0U : I]));
+            }
+            std::size_t Peak = Count(State);
+            for (unsigned I = 0U; I < 20U; ++I)
+            {
+                auto Other = State;
+                auto Changed = *Other.Borrows[I].begin();
+                if (Shared)
+                {
+                    Changed = Origin(Roots[1U]);
+                }
+                else
+                {
+                    Changed.InvalidatedBy = Builder.buildMoveSlot(Roots[I], Type, {});
+                }
+                Other.Borrows[I] = {Changed};
+                EXPECT_EQ(Count(Other), Count(State));
+                State = FlowState::join(State, Other);
+                EXPECT_EQ(Count(State), 21U + I);
+                Peak = std::max(Peak, Count(State));
+            }
+            EXPECT_EQ(Peak, 40U);
+            FlowState Selected;
+            for (unsigned I = 0U; I < 20U; ++I)
+            {
+                ASSERT_EQ(State.Borrows[I].size(), 2U);
+                FlowState Edge;
+                Edge.Borrows[20U] = State.Borrows[I];
+                EXPECT_EQ(Count(Edge), 2U);
+                Selected = FlowState::join(Selected, Edge);
+                EXPECT_EQ(Count(Selected), (I + 1U) * 2U);
+            }
+            EXPECT_EQ(FlowState::join(Selected, Selected), Selected);
+        }
+        Builder.abandonDraft();
+    }
+
+    // escape-lifetime. One selected pointer flows through two aliases. An unselected root cannot invalidate the dereference.
+    TEST(SemaFlowRulesTest, KeepsSelectedRootsThroughTwoAliasBindings)
+    {
+        std::string Text = "func f(c: &const array[bool, 20]) -> i32 { var x: i32 = 1; var y: i32 = 2; var z: i32 = 3;";
+        std::string Choice = "p19";
+        for (unsigned I = 0; I < 20U; ++I)
+        {
+            const auto Index = std::to_string(I);
+            Text += "const p" + Index + " = if (c[" + Index + "]) &x else &y;";
+            if (I != 19U)
+            {
+                Choice = "if (c[" + Index + "]) p" + Index + " else (" + Choice + ")";
+            }
+        }
+        Text += "const q = " + Choice + "; const forwarded = &*q; const alias = forwarded;";
+        const auto GoodText = Text + "_ = move(z); return *alias; }";
+        std::vector<BorrowSample> Samples;
+        SemaTestHarness Good(makeTestTarget(), observeBorrows(Samples));
+        bindTestBuiltins(*Good.Session);
+        ASSERT_TRUE(Good.addSourceModule("app", GoodText));
+        EXPECT_TRUE(Good.compile().Succeeded) << Good.dumpDiagnostics();
+        ASSERT_FALSE(Samples.empty());
+        EXPECT_EQ(core::sourceTextInRange(GoodText, Samples.back().Range), "*alias");
+        EXPECT_EQ(Samples.back().Alternatives, 40U);
+        EXPECT_EQ(Samples.back().Total, 40U);
+        BuiltinSemaTestHarness Bad;
+        ASSERT_TRUE(Bad.addSourceModule("app", Text + "_ = move(x); return *alias; }"));
+        EXPECT_FALSE(Bad.compile().Succeeded);
+        EXPECT_EQ(Bad.countDiagnostic(core::DiagnosticKind::SemaInvalidatedAliasAccess), 1U) << Bad.dumpDiagnostics();
+    }
+
+    // Forty independent choices have 2^40 concrete paths. Neither reaching definition
+    // is invalidated on its own edge, even though both potential roots can move.
+    TEST(SemaFlowRulesTest, KeepsBorrowOriginsPairedWithTheirOwnMoveEdges)
+    {
+        std::string Source = "func f(choices: &const array[bool, 40]) -> void {";
+        for (std::size_t I = 0; I != 40; ++I)
+        {
+            const auto N = std::to_string(I);
+            Source += "var x" + N + " = 1; var y" + N + " = 2; var p" + N + " = &x" + N + ";";
+            Source += "if (choices[" + N + "]) { p" + N + " = &y" + N + "; _ = move(x" + N + "); } else { _ = move(y" + N + "); }";
+            Source += "defer { _ = *p" + N + "; }";
+        }
+        BuiltinSemaTestHarness Harness;
+        ASSERT_TRUE(Harness.addSourceModule("app", Source + "}"));
+        EXPECT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+        EXPECT_FALSE(Harness.hasDiagnostic(core::DiagnosticKind::SemaWarnDanglingDeferAlias)) << Harness.dumpDiagnostics();
+    }
+
+    // The destructor reads a non-rebindable pointer on exit, including when the owner was declared later in the file.
+    TEST(SemaFlowRulesTest, ChecksDeferredDestructorReadsAgainstTheExitState)
+    {
+        const auto* Observer = "struct Observer { const value: *i32; func __deinit__(&self) -> void { _ = *self.value; } }";
+        expectSourceDiagnostic(std::string("func f() -> void { var x: i32 = 2; const observer = Observer(&x); _ = move(x); } ") + Observer, core::DiagnosticKind::SemaInvalidatedAliasAccess);
+        expectSourceDiagnostic(std::string(Observer) + " func f() -> i32 { var x: i32 = 2; const p = &x; const observer = Observer(p); return move(x); }", core::DiagnosticKind::SemaInvalidatedAliasAccess);
+        BuiltinSemaTestHarness Harness;
+        ASSERT_TRUE(Harness.addSourceModule("app", std::string(Observer) + " func f() -> void { var x: i32 = 2; { const early = Observer(&x); } const late = Observer(&x); _ = move(x); x = 3; }"));
+        EXPECT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+    }
+
+    // An inline address selection, a pointer cast and a chain used only by cleanup each reach the invalidating move.
+    TEST(SemaFlowRulesTest, TracesIndirectReadsFromTheirActualCheckpoints)
+    {
+        using enum core::DiagnosticKind;
+        expectSourceDiagnostic("func f(b: bool) -> i32 { var x: i32 = 1; var y: i32 = 2; const p = &x; const q = &y; _ = move(x); return *(if (b) p else q); }", SemaInvalidatedAliasAccess);
+        expectSourceDiagnostic("func f() -> u8 { var x: i32 = 1; const p = &x; _ = move(x); return *ptrCast[*u8](p); }", SemaInvalidatedAliasAccess);
+        expectSourceDiagnostic("func f(b: bool) -> void { var x: i32 = 1; var y: i32 = 2; const p = if (b) &x else &y; const q = &*p; const r = q; defer { _ = *r; } _ = move(y); }", SemaInvalidatedAliasAccess);
+    }
+
+    // drop-rebuild. The two moves occur on disjoint edges and the saved address travels through two copies to a defer.
+    TEST(SemaFlowRulesTest, CorrelatesDeferredRestorationWithItsOwnMove)
+    {
+        for (const bool Wrong : {false, true})
+        {
+            const std::string Text = std::string("func f(b: bool) -> void { var x: i32 = 1; var y: i32 = 2; const p: *i32; if (b) { p = &") + (Wrong ? "y" : "x") + "; _ = move(*(&x)); } else { p = &y; _ = move(*(&y)); } const q = p; const r = q; defer _ = new[r] i32(7); }";
+            BuiltinSemaTestHarness Harness;
+            ASSERT_TRUE(Harness.addSourceModule("app", Text));
+            EXPECT_EQ(Harness.compile().Succeeded, !Wrong) << Harness.dumpDiagnostics();
+            EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaUnrestoredManualMove), Wrong ? 1U : 0U) << Harness.dumpDiagnostics();
+            if (Wrong)
+            {
+                INK_ASSERT_OK_AND_ASSIGN(const auto* Error, Harness.findUniqueDiagnostic(core::DiagnosticKind::SemaUnrestoredManualMove));
+                ASSERT_EQ(Error->Related.size(), 1U);
+                EXPECT_EQ(core::sourceTextInRange(Text, Error->Related.front().Span), "move(*(&x))");
+            }
+        }
+    }
+
+    // escape-ub-contract. Each choice of p is paired with a disjoint q, even at a single indirect move after the join.
+    TEST(SemaFlowRulesTest, KeepsMoveAndLocatorChoicesPaired)
+    {
+        using enum core::DiagnosticKind;
+        const std::string Observer = "struct Observer { const value: *i32; func __deinit__(&self) -> void { read(self.value); } } func read(p: *i32) -> void { _ = *p; } ";
+        const auto Select = Observer + "func f(b: bool) -> i32 { var x: i32 = 1; var y: i32 = 2; const p: *i32; const q: *i32; if (b) { p = &x; q = &y; } else { p = &y; q = &x; } const saved = p; ";
+        const auto Start = Select + "const g = Observer(q); _ = move(*saved); ";
+        BuiltinSemaTestHarness Harness;
+        ASSERT_TRUE(Harness.addSourceModule("app", Start + "_ = new[p] i32(7); return *q; }"));
+        EXPECT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+        expectSourceDiagnostic(Start + "_ = new[q] i32(7); return 0; }", SemaUnrestoredManualMove);
+        expectSourceDiagnostic(Start + "_ = new[p] i32(7); return *saved; }", SemaInvalidatedAliasAccess);
+        const auto Drop = "const h = move(g); _ = move(*saved); _ = new[p] i32(7); return 0; }";
+        BuiltinSemaTestHarness Transferred;
+        ASSERT_TRUE(Transferred.addSourceModule("app", Select + "var g = Observer(q); " + Drop));
+        EXPECT_TRUE(Transferred.compile().Succeeded) << Transferred.dumpDiagnostics();
+        expectSourceDiagnostic(Select + "var g = Observer(p); " + Drop, SemaInvalidatedAliasAccess);
+        const auto Projection = Observer + "struct S { var n: i32; } func g(b: bool) -> void { var x = S(1); var y = S(2); const p: *S; const r: *i32; if (b) { p = &";
+        const std::string Use = "; r = &y.n; _ = move(y.n); } else { p = &y; r = &x.n; _ = move(x.n); } const q = &p->n; const observer = Observer(q); _ = new[r] i32(3); }";
+        BuiltinSemaTestHarness Disjoint;
+        ASSERT_TRUE(Disjoint.addSourceModule("app", Projection + "x" + Use));
+        EXPECT_TRUE(Disjoint.compile().Succeeded) << Disjoint.dumpDiagnostics();
+        expectSourceDiagnostic(Projection + "y" + Use, SemaInvalidatedAliasAccess);
+    }
+
+    // drop-rebuild. A known mismatching arm still needs a repair, which can arrive via the opposite selection in a defer.
+    TEST(SemaFlowRulesTest, KeepsUnrepairedArmsAfterSelectedPlacement)
+    {
+        const std::string Start = "func f(b: bool) -> void { var x: i32 = 1; var y: i32 = 2; _ = move(*(&x)); _ = move(*(&y)); const p: *i32; const q: *i32; if (b) { p = &x; q = &y; } else { p = &y; q = &x; } _ = new[p] i32(7); ";
+        BuiltinSemaTestHarness Complete;
+        ASSERT_TRUE(Complete.addSourceModule("app", Start + "defer _ = new[q] i32(8); }"));
+        EXPECT_TRUE(Complete.compile().Succeeded) << Complete.dumpDiagnostics();
+        BuiltinSemaTestHarness Missing;
+        ASSERT_TRUE(Missing.addSourceModule("app", Start + "}"));
+        EXPECT_FALSE(Missing.compile().Succeeded);
+        EXPECT_EQ(Missing.countDiagnostic(core::DiagnosticKind::SemaUnrestoredManualMove), 2U) << Missing.dumpDiagnostics();
+        expectSourceDiagnostic("func f(b: bool) -> void { var x: i32 = 1; var y: i32 = 2; _ = move(*(&x)); const p = if (b) &x else &y; _ = new[p] i32(7); }", core::DiagnosticKind::SemaUnrestoredManualMove);
+    }
+
+    // drop-rebuild. Unknown aliases affect only compatible obligations. A dynamic index keeps its array prefix.
+    TEST(SemaFlowRulesTest, SeparatesUnknownAndDisjointRestorations)
+    {
+        using enum core::DiagnosticKind;
+        const std::string Start = "func f() -> void { var x: i32 = 1; var y: u8 = 2; var p = &x; _ = move(*(&x)); _ = move(*(&y)); _ = new[p] i32(7); ";
+        BuiltinSemaTestHarness Harness;
+        ASSERT_TRUE(Harness.addSourceModule("app", Start + "}"));
+        EXPECT_FALSE(Harness.compile().Succeeded);
+        EXPECT_EQ(Harness.countDiagnostic(SemaUnrestoredManualMove), 1U) << Harness.dumpDiagnostics();
+        expectSourceDiagnostic(Start + "_ = new[&y] u8(2); }", SemaWarnManualMove);
+        expectSourceDiagnostic("func f(i: usize) -> void { var x: array[i32, 2] = [1, 2]; var y: array[i32, 2] = [1, 2]; _ = move(x[0]); _ = new[&y[i]] i32(3); }", SemaUnrestoredManualMove);
+        expectSourceDiagnostic("func f(i: usize) -> void { var x: array[i32, 2] = [1, 2]; _ = move(x[0]); _ = new[&x[i]] i32(3); }", SemaWarnManualMove);
+        expectSourceDiagnostic("func f(c: bool) -> void { var x: i32 = 1; var y: i32 = 2; var p = &x; const q = &y; defer _ = *(if (c) p else q); _ = move(x); _ = move(y); }", SemaInvalidatedAliasAccess);
+        expectSourceDiagnostic("func f() -> void { var x: i32 = 1; var y: i32 = 2; var p = &x; const pp = &p; *pp = &y; defer _ = *p; _ = move(y); }", SemaWarnDanglingDeferAlias);
+        BuiltinSemaTestHarness Rebound;
+        ASSERT_TRUE(Rebound.addSourceModule("app", "func f() -> void { var x: i32 = 1; var y: i32 = 2; var p = &x; const pp = &p; *pp = &y; defer _ = *p; _ = move(x); }"));
+        EXPECT_TRUE(Rebound.compile().Succeeded) << Rebound.dumpDiagnostics();
+        EXPECT_FALSE(Rebound.hasDiagnostic(SemaWarnDanglingDeferAlias));
+    }
+
+    // mem-move-assign. A cleanup through the selected pointer must repair the actual side that lost its field.
+    TEST(SemaFlowRulesTest, ChecksSelectedMoveAssignmentVacancy)
+    {
+        const std::string Start = "struct R { var n: i32; func __move_assign__(&self, other: &Self) -> void { const p: *i32; if (other.n == 1) { p = &";
+        const std::string End = "; _ = move(other.n); } else { p = &self.n; _ = move(self.n); } defer _ = new[p] i32(3); } }";
+        expectSourceDiagnostic(Start + "other.n" + End, core::DiagnosticKind::SemaWarnManualMove);
+        expectSourceDiagnostic(Start + "self.n" + End, core::DiagnosticKind::SemaMoveAssignContractViolation);
+        const std::string Escape = "struct S { var n: i32; var a: *i32; var b: *i32; func __move_assign__(&self, other: &Self) -> void { const outPtr: **i32; if (other.n == 1) { self.a = &other.n; outPtr = &self.";
+        const std::string Clear = "; } else { self.b = &other.n; outPtr = &self.b; } const saved = outPtr; defer *saved = other.a; } }";
+        BuiltinSemaTestHarness Cleared;
+        ASSERT_TRUE(Cleared.addSourceModule("app", Escape + "a" + Clear));
+        EXPECT_TRUE(Cleared.compile().Succeeded) << Cleared.dumpDiagnostics();
+        expectSourceDiagnostic(Escape + "b" + Clear, core::DiagnosticKind::SemaMoveAssignContractViolation);
+        const std::string Overwrite = "struct S { var n: i32; var a: *i32; var b: *i32; func __move_assign__(&self, other: &Self) -> void { self.a = &other.n; const p: **i32; const q: **i32; if (other.n == 1) { p = &self.a; q = &self.b; } else { p = &self.b; q = &self.a; } *p = other.a; ";
+        expectSourceDiagnostic(Overwrite + "} }", core::DiagnosticKind::SemaMoveAssignContractViolation);
+        BuiltinSemaTestHarness Repaired;
+        ASSERT_TRUE(Repaired.addSourceModule("app", Overwrite + "defer *q = other.a; } }"));
+        EXPECT_TRUE(Repaired.compile().Succeeded) << Repaired.dumpDiagnostics();
+    }
+
+    // mem-new-delete. Only a complete lifetime end on every path suppresses a live nontrivial placement warning.
+    TEST(SemaFlowRulesTest, DistinguishesWholeSlotDestructionBeforePlacement)
+    {
+        const std::string Start = "struct R { var n: i32; func __deinit__(&self) -> void {} } func f(b: bool) -> void { var r = R(1); const addr = &r; ";
+        const std::string End = "_ = new[addr] R(2); }";
+        for (const auto* Body : {"", "if (b) { r.__deinit__(); }", "r.n.__deinit__();", "r.__deinit__(); _ = new[addr] R(0);"})
+        {
+            expectSourceDiagnostic(Start + Body + End, core::DiagnosticKind::SemaWarnOverwriteLiveNonTrivial);
+        }
+        BuiltinSemaTestHarness Harness;
+        ASSERT_TRUE(Harness.addSourceModule("app", Start + "if (b) { r.__deinit__(); } else { _ = move(*addr); } " + End));
+        EXPECT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+        EXPECT_FALSE(Harness.hasDiagnostic(core::DiagnosticKind::SemaWarnOverwriteLiveNonTrivial)) << Harness.dumpDiagnostics();
+    }
+
+    // op-builtin-eq-string. A borrowed location cannot be moved while the other operand is still being evaluated.
+    TEST(SemaFlowRulesTest, RetainsSequencePlacesUntilTheRightOperandIsReady)
+    {
+        using enum core::DiagnosticKind;
+        expectSourceDiagnostic("func f(a: string) -> string { return a + move(a); }", SemaCallArgBorrowMoveConflict);
+        expectSourceDiagnostic("func f(a: array[i32, 2]) -> bool { return a == move(a); }", SemaCallArgBorrowMoveConflict);
+        expectSourceDiagnostic("func f(a: tuple[i32, i32]) -> bool { return a != move(a); }", SemaCallArgBorrowMoveConflict);
+        expectSourceDiagnostic("func f(a: slice[i32]) -> bool { return a == move(a); }", SemaCallArgBorrowMoveConflict);
+        expectSourceDiagnostic("struct S {} func f(a: array[S, 2]) -> bool { return a == a; }", SemaInvalidUnaryOrBinaryOp);
+        expectSourceDiagnostic("#[noncopyable] struct S { func __eq__(&const self, rhs: Self) -> bool { return true; } } func f(a: slice[S]) -> bool { return a == a; }", SemaInvalidUnaryOrBinaryOp);
+    }
+
+    // mem-raii-move. A fresh write on the next iteration or in the step comes too late to repair this edge.
+    TEST(SemaFlowRulesTest, ChecksMovesBeforeStepContinueAndBackedge)
+    {
+        using enum core::DiagnosticKind;
+        expectSourceDiagnostic("func f(b: bool) -> void { var x: i32; while (b) { x = 1; _ = move(x); } }", SemaMoveInLoopWithoutReinit);
+        expectSourceDiagnostic("func f(b: bool) -> void { for (var x: i32 = 0; b; x = 1) { _ = move(x); } }", SemaMoveInLoopWithoutReinit);
+        expectSourceDiagnostic("func f(b: bool) -> void { var x: i32; outer: while (b) { x = 1; while (b) { _ = move(x); continue outer; } } }", SemaMoveInLoopWithoutReinit);
+        expectSourceDiagnostic("func f(b: bool) -> void { var x: i32; do { x = 1; if (b) { _ = move(x); } } while (b); }", SemaMoveInLoopWithoutReinit);
+        BuiltinSemaTestHarness Harness;
+        ASSERT_TRUE(Harness.addSourceModule("app", R"ink(
+func f(b: bool) -> void {
+    var x: i32 = 1;
+    outer: while (b) {
+        var y: i32 = 2;
+        while (b) {
+            _ = move(y);
+            _ = move(x);
+            x = 4;
+            continue outer;
+        }
+        _ = move(x);
+        if (b) { break; }
+        x = 5;
+    }
+}
+)ink"));
+        EXPECT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+    }
+
+    // A later loop iteration can reach an invalidated projection even if the complete binding was rebuilt.
+    TEST(SemaFlowRulesTest, ProjectionInvalidationSurvivesAContinueBackedge)
+    {
+        expectSourceDiagnostic("struct S { var n: i32; } func f(c: bool) -> i32 { var x = S(1); var y = S(2); const p: *S; if (c) { p = &x; } else { p = &y; } const q = &p->n; _ = move(y); y = S(3); return *q; }", core::DiagnosticKind::SemaInvalidatedAliasAccess);
+        BuiltinSemaTestHarness Harness;
+        ASSERT_TRUE(Harness.addSourceModule("app", "struct S { var n: i32; } func f(c: bool) -> void { var x = S(1); const p = &x.n; while (c) { _ = *p; _ = move(x); x = S(2); continue; } }"));
+        const auto Result = Harness.compile();
+        EXPECT_FALSE(Result.Succeeded);
+        EXPECT_TRUE(Result.HirModules.empty());
+        EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaInvalidatedAliasAccess), 1U) << Harness.dumpDiagnostics();
+    }
+
+    // closure-fn-value. Warn only for a writable alias of the selected callee and explain when its entry is loaded.
+    TEST(SemaFlowRulesTest, DistinguishesCalleeSlotMutationFromPointerCopies)
+    {
+        for (const bool Single : {true, false})
+        {
+            BuiltinSemaTestHarness Harness;
+            const std::string Text = std::string("using F = ") + (Single ? "func_ptr" : "func") + R"ink((i32) -> i32;
+struct Pair { var first: F; var second: F; }
+func replace(slot: &F) -> i32 { return 1; }
+func read(slot: &const F) -> i32 { return 1; }
+func invoke(pair: &Pair) -> i32 {
+    const alias: &F = pair.first;
+    _ = pair.first(read(pair.first));
+    _ = pair.first(replace(pair.second));
+    return pair.first(replace(alias));
+}
+)ink";
+            ASSERT_TRUE(Harness.addSourceModule("app", Text));
+            ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+            INK_ASSERT_OK_AND_ASSIGN(const auto* Warning, Harness.findUniqueDiagnostic(core::DiagnosticKind::SemaWarnCalleeMutation));
+            EXPECT_EQ(core::sourceTextInRange(Text, Warning->Span), "alias");
+            EXPECT_TRUE(core::formatDiagnosticMessage(*Warning).Message.contains(Single ? "before argument evaluation" : "after argument binding"));
+        }
+        BuiltinSemaTestHarness Harness;
+        ASSERT_TRUE(Harness.addSourceModule("app", R"ink(
+using F = func_ptr(i32) -> i32;
+func use(p: F) -> i32 { return 1; }
+func invoke(p: F) -> i32 {
+    var copy = p;
+    _ = p(use(copy));
+    return p(use(move(copy)));
+}
+)ink"));
+        EXPECT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+        EXPECT_FALSE(Harness.hasDiagnostic(core::DiagnosticKind::SemaWarnCalleeMutation));
+    }
+
+    // All inline projections pin the owning slot through the end of the call, including a dynamic array index.
+    TEST(SemaFlowRulesTest, InlineArgumentsProtectTheirOwners)
+    {
+        using enum core::DiagnosticKind;
+        expectSourceDiagnostic("struct S { var x: i32; } func take(x: &const i32, s: S) -> void {} func f(s: S) -> void { take(s.x, move(s)); }", SemaCallArgBorrowMoveConflict);
+        expectSourceDiagnostic("using T = tuple[i32, i32]; func take(x: &const i32, s: T) -> void {} func f(s: T) -> void { take(s[0], move(s)); }", SemaCallArgBorrowMoveConflict);
+        expectSourceDiagnostic("using T = array[i32, 3]; func take(x: &const i32, s: T) -> void {} func f(s: T, i: usize) -> void { take(s[i], move(s)); }", SemaCallArgBorrowMoveConflict);
+    }
+
     // A direct argument borrow protects its selected slots until this call completes, including nested arguments.
     TEST(SemaFlowRulesTest, RejectsMovesAcrossActiveArgumentBorrows)
     {

@@ -1,6 +1,7 @@
-"""Negative and positive tests for the Stage 0 CTest, preprocessor scanner, and diagnostic assertion check."""
+"""Negative and positive tests for the Stage 0–2 CTest and diagnostic checks."""
 
-from io import BytesIO
+from contextlib import redirect_stdout
+from io import BytesIO, StringIO
 from pathlib import Path
 import tempfile
 import unittest
@@ -11,6 +12,169 @@ from check_stage0_coverage import DiagnosticEntry, check_stage1_assertions, chec
 
 
 class Stage0CoverageTest(unittest.TestCase):
+    def test_rejects_duplicate_owners_and_fields(self):
+        from check_stage0_coverage import parse_coverage_manifest
+
+        for text in ('{"Suite.Test": {}, "Suite.Test": {}}', '{"Suite.Test": {"diagnostics": ["INK-S0211"], "diagnostics": []}}'):
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, "duplicate coverage manifest key"):
+                parse_coverage_manifest(text)
+
+    def test_stage2_requires_real_owner_rule_and_assertion(self):
+        from check_stage0_coverage import check_stage2_assertions
+
+        manifest = {"Member.Duplicate": {"task": "2.1", "rule": "basic-namespace-single", "layer": "diagnostic", "diagnostics": ["INK-S0211"]}}
+        declared = set(manifest)
+        rules = {"basic-namespace-single"}
+        defined = {"INK-S0211", "INK-S0210"}
+        run = parse_ctest_junit(BytesIO(b'<testsuite><testcase name="Member.Duplicate"><system-out>INK_CHECKED_DIAGNOSTIC INK-S0211</system-out></testcase></testsuite>'))
+
+        def check():
+            return check_stage2_assertions(manifest, declared, set(), declared, run, defined, rules)
+
+        self.assertFalse(check())
+        manifest["Member.Duplicate"]["diagnostics"] = ["INK-S0210"]
+        self.assertIn("UNCOVERED_STAGE2_DIAGNOSTIC: INK-S0210 in Member.Duplicate", check())
+        manifest["Member.Duplicate"]["diagnostics"] = ["INK-S0211"]
+        rules.clear()
+        self.assertIn("INVALID_STAGE2_RULE: Member.Duplicate basic-namespace-single", check())
+        rules.add("basic-namespace-single")
+        self.assertFalse(check())
+
+    def test_stage2_rejects_unregistered_unexecuted_skipped_and_failed_owners(self):
+        from check_stage0_coverage import check_stage2_assertions
+
+        owner = "Materialize.Union"
+        manifest = {owner: {"task": "2.2", "rule": "ct-materialize", "layer": "component"}}
+        for registered, case, mismatch in (
+            (set(), "", "MISSING_REGISTRATION"),
+            ({owner}, "", "UNEXECUTED_TEST"),
+            ({owner}, '<testcase name="Materialize.Union"><skipped/></testcase>', "SKIPPED_TEST"),
+            ({owner}, '<testcase name="Materialize.Union"><failure/></testcase>', "FAILED_TEST"),
+        ):
+            with self.subTest(case=case, mismatch=mismatch):
+                run = parse_ctest_junit(BytesIO(f"<testsuite>{case}</testsuite>".encode()))
+                errors = check_inventory({owner}, registered, run, set())
+                self.assertIn(f"{mismatch}: {owner}", errors)
+                errors = check_stage2_assertions(manifest, {owner}, set(), registered, run, set(), {"ct-materialize"})
+                self.assertIn(f"STAGE2_OWNER_NOT_PASSED: {owner}", errors)
+
+    def test_stage2_cross_configuration_distinguishes_native_and_object_tests(self):
+        source = "#if INK_TEST_CAN_RUN_HOST\n// Execute the process.\nTEST(A, Run)\n#elif INK_LLVM_HAS_X86\n// Inspect the COFF relocation.\nTEST(A, Coff)\n#endif\n"
+        active, excluded, errors = collect_declared_tests_from_text(source, "abi.cpp", True, True, True, False)
+        self.assertEqual(active, {"A.Coff"})
+        self.assertEqual(excluded, {"A.Run"})
+        self.assertFalse(errors)
+
+    def test_stage2_reports_only_layers_reached_in_this_configuration(self):
+        from check_stage0_coverage import check_stage2_assertions, report_stage2
+
+        native = {"task": "2.5", "rule": "drop-order", "layer": "native"}
+        manifest = {
+            "Mixed.Guard": dict(native, without_host="object"),
+            "Host.Archive": native,
+            "Driver.C11": dict(native, layer="component"),
+            "Target.Object": dict(native, layer="object"),
+        }
+        for can_run_host in (True, False):
+            excluded = set() if can_run_host else {"Host.Archive"}
+            active = set(manifest) - excluded
+            cases = "".join(f'<testcase name="{name}"/>' for name in active)
+            run = parse_ctest_junit(BytesIO(f"<testsuite>{cases}</testsuite>".encode()))
+            errors = check_stage2_assertions(manifest, active, excluded, active, run, set(), {"drop-order"}, can_run_host=can_run_host)
+            self.assertFalse(errors)
+            with redirect_stdout(StringIO()) as output:
+                report_stage2(manifest, run, can_run_host, 0)
+            report = output.getvalue()
+            self.assertIn("[component] Driver.C11 passed", report)
+            self.assertIn("[object] Target.Object passed", report)
+            if can_run_host:
+                self.assertIn("[native] Mixed.Guard passed", report)
+                self.assertIn("4 CTest passes, 4 expected layers verified, 0 unverified", report)
+            else:
+                self.assertIn("[object] Mixed.Guard passed (native unverified, no native execution)", report)
+                self.assertIn("[unverified] Host.Archive native unverified (excluded by configuration)", report)
+                self.assertIn("3 CTest passes, 2 expected layers verified, 2 unverified (1 lower-layer passes, 1 excluded)", report)
+
+    def test_stage2_rejects_invented_cross_evidence_and_missing_registration(self):
+        from check_stage0_coverage import check_stage2_assertions, stage2_evidence
+
+        owner = "Mixed.Guard"
+        entry = {"task": "2.5", "rule": "drop-order", "layer": "native"}
+        run = parse_ctest_junit(BytesIO(b'<testsuite><testcase name="Mixed.Guard"/></testsuite>'))
+
+        def check(registered):
+            return check_stage2_assertions({owner: entry}, {owner}, set(), registered, run, set(), {"drop-order"}, can_run_host=False)
+
+        self.assertIsNone(stage2_evidence(entry, True, False))
+        self.assertIn(f"STAGE2_OWNER_NOT_PASSED: {owner}", check(set()))
+        for layer, fallback in (("native", "native"), ("native", "other"), ("component", "object")):
+            entry.update(layer=layer, without_host=fallback)
+            self.assertIn(f"INVALID_STAGE2_WITHOUT_HOST: {owner}", check({owner}))
+        entry.update(layer="native", without_host="ir")
+        self.assertIsNone(stage2_evidence(entry, False, False))
+        self.assertEqual(stage2_evidence(entry, True, False), "ir")
+        self.assertFalse(check({owner}))
+        del entry["without_host"]
+        entry["diagnostics"] = ["INK-S0211"]
+        self.assertIn(f"UNVERIFIED_STAGE2_DIAGNOSTIC_OWNER: {owner}", check({owner}))
+
+    def test_stage2_checks_marked_tests_in_both_directions(self):
+        from check_stage0_coverage import check_stage2_assertions
+
+        source = '''
+const auto text = R"ink(
+// drop-order. A fixture string is not a test.
+TEST(Fake, InString) {}
+)ink";
+// An earlier test mentioning drop-order in prose.
+TEST(Legacy, Plain) {}
+// drop-order. Owned by Stage 1.
+TEST(Legacy, Tracked) {}
+// drop-order. Observe the live member
+// before the outer cleanup.
+TEST(Mixed, Guard) {}
+#if INK_TEST_CAN_RUN_HOST
+// arch-sema-query: check a conditional rule.
+TEST(Host, Only) {}
+#endif
+'''
+        markers = {}
+        active, excluded, errors = collect_declared_tests_from_text(source, "guard.cpp", False, True, can_run_host=False, rule_markers=markers)
+        self.assertFalse(errors)
+        cases = "".join(f'<testcase name="{name}"/>' for name in active)
+        run = parse_ctest_junit(BytesIO(f"<testsuite>{cases}</testsuite>".encode()))
+        entry = {"task": "2.5", "rule": "drop-order", "layer": "native"}
+        manifest = {"Mixed.Guard": dict(entry, without_host="object"), "Host.Only": entry}
+
+        def check():
+            return check_stage2_assertions(manifest, active, excluded, active, run, set(), {"drop-order"}, can_run_host=False, rule_markers=markers, stage1_owners={"Legacy.Tracked"})
+
+        self.assertFalse(check())
+        del manifest["Mixed.Guard"]
+        self.assertEqual(check(), ["MISSING_STAGE2_OWNER: Mixed.Guard (drop-order)"])
+        del manifest["Host.Only"]
+        self.assertIn("MISSING_STAGE2_OWNER: Host.Only (arch-sema-query)", check())
+
+    def test_stage2_requires_an_unambiguous_build_host_flag(self):
+        from check_stage0_coverage import read_host_execution_flag
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = root / "CMakeCache.txt"
+            cache.write_text("", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "missing CMake version"):
+                read_host_execution_flag(root)
+            cache.write_text("CMAKE_CACHE_MAJOR_VERSION:INTERNAL=4\nCMAKE_CACHE_MINOR_VERSION:INTERNAL=0\nCMAKE_CACHE_PATCH_VERSION:INTERNAL=1\n", encoding="utf-8")
+            system = root / "CMakeFiles/4.0.1/CMakeSystem.cmake"
+            system.parent.mkdir(parents=True)
+            for flag, expected in (('"FALSE"', True), ("OFF", True), ('"TRUE"', False), ("1", False)):
+                system.write_text(f"set(CMAKE_CROSSCOMPILING {flag})", encoding="utf-8")
+                self.assertEqual(read_host_execution_flag(root), expected)
+            for invalid in ("", "set(CMAKE_CROSSCOMPILING UNKNOWN)", "set(CMAKE_CROSSCOMPILING ON)\nset(CMAKE_CROSSCOMPILING OFF)"):
+                system.write_text(invalid, encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "CMAKE_CROSSCOMPILING"):
+                    read_host_execution_flag(root)
+
     def check_case(self, case: str, registered: bool = True, all_defined: set[str] | None = None) -> list[str]:
         report = BytesIO(f"<testsuite>{case}</testsuite>".encode())
         run = parse_ctest_junit(report)

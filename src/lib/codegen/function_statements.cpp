@@ -71,12 +71,8 @@ namespace ink::codegen
         case hir::HirStmtKind::Expr:
             {
                 const auto& ExprStmt = *hir::cast<hir::HirExprStmt>(Stmt);
-                if (!ExprStmt.StmtTemporaries.empty())
-                {
-                    fail(ExprStmt, "statement temporary cleanup lowering is not supported");
-                    return;
-                }
                 emitExpression(ExprStmt.Expr, Builder);
+                emitTemporaryCleanups(ExprStmt.StmtTemporaries, Builder);
                 return;
             }
         case hir::HirStmtKind::SetDropFlag:
@@ -102,17 +98,14 @@ namespace ink::codegen
         case hir::HirStmtKind::Switch:
             {
                 const auto& Switch = *hir::cast<hir::HirSwitchStmt>(Stmt);
-                if (Switch.IsStringSwitch)
-                {
-                    fail(Switch, "string switch lowering is not supported");
-                    return;
-                }
                 const auto EmitSwitch = [&]()
                 {
                     emitSwitch(Switch, Builder);
                 };
                 return emitScope(Switch.InitScope, Switch.InitStmts, Builder, EmitSwitch);
             }
+        case hir::HirStmtKind::Yield:
+            return emitYield(*hir::cast<hir::HirYieldStmt>(Stmt), Builder);
         case hir::HirStmtKind::Return:
             return emitReturn(*hir::cast<hir::HirReturnStmt>(Stmt), Builder);
         case hir::HirStmtKind::Break:
@@ -121,6 +114,11 @@ namespace ink::codegen
         case hir::HirStmtKind::DeferReg:
             {
                 const auto& Defer = *hir::cast<hir::HirDeferRegStmt>(Stmt);
+                if (Defer.Scope.Index >= ActiveBody->CleanupScopes.size() || Defer.ActionIndex >= ActiveBody->CleanupScopes[Defer.Scope.Index].Actions.size() || ActiveBody->CleanupScopes[Defer.Scope.Index].Actions[Defer.ActionIndex].Kind != hir::CleanupActionKind::DeferStmtBlock)
+                {
+                    fail(Defer, "defer registration must identify a deferred statement");
+                    return;
+                }
                 Cleanups->recordDefer(Defer.Scope, Defer.ActionIndex);
                 return;
             }
@@ -143,84 +141,16 @@ namespace ink::codegen
 
     void FunctionEmitter::emitSlotInit(const hir::HirSlotInitStmt& Init, llvm::IRBuilder<>& Builder)
     {
-        if (!Init.StmtTemporaries.empty())
-        {
-            fail(Init, "statement temporary cleanup lowering is not supported");
-            return;
-        }
         const ResultAddress Addr = slotAddress(Init.Slot);
         if (!Addr.Address)
         {
             fail(Init, "invalid local slot in slot initialization");
             return;
         }
-        llvm::Value* Val = emitRvalue(Init.InitValue, Builder);
-        INK_RETURN_IF(!Val);
+        INK_RETURN_IF(!emitInto(Init.InitValue, Addr, Builder));
         const auto& Slot = ActiveBody->LocalSlots[Init.Slot.Index];
-        if (Val->getType() != Abi.lowerStorageType(Slot.Type))
-        {
-            fail(Init, "slot initializer value type mismatch");
-            return;
-        }
-        Builder.CreateAlignedStore(Val, Addr.Address, Addr.GuaranteedAlign);
         emitDropFlagStore(Slot.DropFlag, true, Builder);
-    }
-
-    void FunctionEmitter::emitAssign(const hir::HirAssignStmt& Assign, llvm::IRBuilder<>& Builder)
-    {
-        if (!Assign.StmtTemporaries.empty())
-        {
-            fail(Assign, "statement temporary cleanup lowering is not supported");
-            return;
-        }
-        if (Assign.Mode == hir::AssignmentMode::Undetermined || (Assign.Plan.Init != hir::AssignmentInitKind::None && Assign.Plan.Init != hir::AssignmentInitKind::Direct) || (Assign.Plan.Update.Kind != hir::AssignmentUpdateKind::None && Assign.Plan.Update.Kind != hir::AssignmentUpdateKind::TrivialBitwiseStore))
-        {
-            fail(Assign, "non-trivial assignment plan lowering is not supported yet");
-            return;
-        }
-        if (Assign.Target != nullptr && Session.typeTable().contains(Assign.Target->type()) && !hir::hasTypeFlag(Session.typeTable().get(Assign.Target->type()).Flags, hir::TypeFlags::HasTrivialDrop))
-        {
-            fail(Assign, "non-trivial assignment drop lowering is not supported yet");
-            return;
-        }
-        const ResultAddress Dest = emitPlaceAddr(Assign.Target, Builder);
-        INK_RETURN_IF(!canEmit(Builder));
-        if (Dest.Address == nullptr)
-        {
-            fail(Assign, "invalid assignment target place");
-            return;
-        }
-        // The RHS can alias the target. Preserve its address but fetch its value only after RHS evaluation.
-        llvm::Value* Val = emitRvalue(Assign.Value, Builder);
-        INK_RETURN_IF(!Val);
-        if (Assign.CompoundOp)
-        {
-            auto* Storage = Abi.lowerStorageType(Assign.Target->type());
-            if (!Storage || !Storage->isSized())
-            {
-                fail(Assign, "missing sized storage type for compound assignment");
-                return;
-            }
-            llvm::Value* Lhs = Builder.CreateAlignedLoad(Storage, Dest.Address, Dest.GuaranteedAlign);
-            Val = emitBinaryOperation(*Assign.CompoundOp, Assign.Target->type(), Assign.Value->type(), Lhs, Val, Builder);
-        }
-        INK_RETURN_IF(!canEmit(Builder));
-        if (!Val || Val->getType() != Abi.lowerStorageType(Assign.Target->type()))
-        {
-            fail(Assign, "assignment value type mismatch");
-            return;
-        }
-        Builder.CreateAlignedStore(Val, Dest.Address, Dest.GuaranteedAlign);
-        hir::DropFlagId ActiveFlag = Assign.Plan.TargetDropFlag;
-        if (!ActiveFlag.valid() && Assign.Target->kind() == hir::HirExprKind::SlotRef)
-        {
-            const hir::LocalSlotId TargetSlot = hir::cast<hir::HirSlotRefExpr>(Assign.Target)->Slot;
-            if (TargetSlot.valid() && TargetSlot.Index < ActiveBody->LocalSlots.size())
-            {
-                ActiveFlag = ActiveBody->LocalSlots[TargetSlot.Index].DropFlag;
-            }
-        }
-        emitDropFlagStore(ActiveFlag, true, Builder);
+        emitTemporaryCleanups(Init.StmtTemporaries, Builder);
     }
 
     void FunctionEmitter::branchIfOpen(llvm::BasicBlock* Destination, llvm::IRBuilder<>& Builder) const
@@ -231,11 +161,13 @@ namespace ink::codegen
         }
     }
 
-    void FunctionEmitter::emitLoopConditionBranch(const hir::HirExpr* Condition, llvm::BasicBlock* BodyBB, llvm::BasicBlock* ExitBB, llvm::IRBuilder<>& Builder)
+    void FunctionEmitter::emitLoopConditionBranch(const hir::HirExpr* Condition, std::span<const hir::StmtTemporaryCleanup> Temporaries, llvm::BasicBlock* BodyBB, llvm::BasicBlock* ExitBB, llvm::IRBuilder<>& Builder)
     {
         llvm::Value* CondVal = emitRvalue(Condition, Builder);
         INK_RETURN_IF(!CondVal);
         llvm::Value* CondI1 = convertStorageBoolToI1(CondVal, Builder);
+        emitTemporaryCleanups(Temporaries, Builder);
+        INK_RETURN_IF(!canEmit(Builder));
         // Constant-true loops have no exit edge unless the body branches out.
         if (const auto* CondConst = llvm::dyn_cast<llvm::ConstantInt>(CondI1); CondConst != nullptr && CondConst->isOne())
         {
@@ -247,15 +179,12 @@ namespace ink::codegen
 
     void FunctionEmitter::emitIf(const hir::HirIfStmt& If, llvm::IRBuilder<>& Builder)
     {
-        if (!If.CondTemporaries.empty())
-        {
-            fail(If, "condition temporary cleanup lowering is not supported");
-            return;
-        }
         llvm::LLVMContext& Ctx = Abi.llvmContext();
         llvm::Value* CondVal = emitRvalue(If.Cond, Builder);
         INK_RETURN_IF(!CondVal);
         llvm::Value* CondI1 = convertStorageBoolToI1(CondVal, Builder);
+        emitTemporaryCleanups(If.CondTemporaries, Builder);
+        INK_RETURN_IF(!canEmit(Builder));
         llvm::BasicBlock* ThenBB = llvm::BasicBlock::Create(Ctx, "if.then", ActiveFunction);
         llvm::BasicBlock* ElseBB = If.ElseBlock != nullptr ? llvm::BasicBlock::Create(Ctx, "if.else", ActiveFunction) : nullptr;
         llvm::BasicBlock* MergeBB = llvm::BasicBlock::Create(Ctx, "if.end", ActiveFunction);
@@ -278,11 +207,6 @@ namespace ink::codegen
 
     void FunctionEmitter::emitWhile(const hir::HirWhileStmt& Loop, llvm::IRBuilder<>& Builder)
     {
-        if (!Loop.CondTemporaries.empty())
-        {
-            fail(Loop, "condition temporary cleanup lowering is not supported");
-            return;
-        }
         llvm::LLVMContext& Ctx = Abi.llvmContext();
         llvm::BasicBlock* CondBB = llvm::BasicBlock::Create(Ctx, "while.cond", ActiveFunction);
         llvm::BasicBlock* BodyBB = llvm::BasicBlock::Create(Ctx, "while.body", ActiveFunction);
@@ -290,7 +214,7 @@ namespace ink::codegen
 
         Builder.CreateBr(CondBB);
         Builder.SetInsertPoint(CondBB);
-        emitLoopConditionBranch(Loop.Cond, BodyBB, ExitBB, Builder);
+        emitLoopConditionBranch(Loop.Cond, Loop.CondTemporaries, BodyBB, ExitBB, Builder);
 
         JumpTargetsById[Loop.LoopTargetId] = LoopJumpTargets{ExitBB, CondBB};
         Builder.SetInsertPoint(BodyBB);
@@ -303,11 +227,6 @@ namespace ink::codegen
 
     void FunctionEmitter::emitDoWhile(const hir::HirDoWhileStmt& Loop, llvm::IRBuilder<>& Builder)
     {
-        if (!Loop.CondTemporaries.empty())
-        {
-            fail(Loop, "condition temporary cleanup lowering is not supported");
-            return;
-        }
         llvm::LLVMContext& Ctx = Abi.llvmContext();
         llvm::BasicBlock* BodyBB = llvm::BasicBlock::Create(Ctx, "do.body", ActiveFunction);
         llvm::BasicBlock* CondBB = llvm::BasicBlock::Create(Ctx, "do.cond", ActiveFunction);
@@ -322,7 +241,7 @@ namespace ink::codegen
 
         if (enterBlockOrErase(CondBB, Builder))
         {
-            emitLoopConditionBranch(Loop.Cond, BodyBB, ExitBB, Builder);
+            emitLoopConditionBranch(Loop.Cond, Loop.CondTemporaries, BodyBB, ExitBB, Builder);
         }
 
         enterBlockOrErase(ExitBB, Builder);
@@ -330,11 +249,6 @@ namespace ink::codegen
 
     void FunctionEmitter::emitForClassic(const hir::HirForClassicStmt& Loop, llvm::IRBuilder<>& Builder)
     {
-        if (!Loop.CondTemporaries.empty())
-        {
-            fail(Loop, "condition temporary cleanup lowering is not supported");
-            return;
-        }
         llvm::LLVMContext& Ctx = Abi.llvmContext();
         llvm::BasicBlock* CondBB = llvm::BasicBlock::Create(Ctx, "for.cond", ActiveFunction);
         llvm::BasicBlock* BodyBB = llvm::BasicBlock::Create(Ctx, "for.body", ActiveFunction);
@@ -345,7 +259,7 @@ namespace ink::codegen
         Builder.SetInsertPoint(CondBB);
         if (Loop.Cond != nullptr)
         {
-            emitLoopConditionBranch(Loop.Cond, BodyBB, ExitBB, Builder);
+            emitLoopConditionBranch(Loop.Cond, Loop.CondTemporaries, BodyBB, ExitBB, Builder);
         }
         else
         {
@@ -384,9 +298,9 @@ namespace ink::codegen
         llvm::Value* Scrutinee = emitRvalue(Switch.Scrutinee, Builder);
         INK_RETURN_IF(!Scrutinee);
 
-        if (!Scrutinee->getType()->isIntegerTy())
+        if (Switch.IsStringSwitch ? Switch.Scrutinee->type() != Session.typeTable().builtinString() : !Scrutinee->getType()->isIntegerTy())
         {
-            fail(Switch, "switch scrutinee must have integer storage");
+            fail(Switch, "switch scrutinee storage disagrees with the switch domain");
             return;
         }
         hir::TypeId EffectiveScrutType = Switch.Scrutinee->type();
@@ -421,7 +335,32 @@ namespace ink::codegen
         }
 
         llvm::BasicBlock* RangeDispatchBB = HasRangePattern ? llvm::BasicBlock::Create(Ctx, "switch.ranges", ActiveFunction) : DefaultBB;
-        if (SingleCaseCount > 0U)
+        if (Switch.IsStringSwitch)
+        {
+            if (HasRangePattern)
+            {
+                fail(Switch, "a string case must be a single value");
+                return;
+            }
+            for (std::size_t I = 0U; I < Switch.Arms.size(); ++I)
+            {
+                for (const auto& Pat : Switch.Arms[I].Patterns)
+                {
+                    auto* Constant = Globals.lowerConstantValue(Pat.LowOrSingle, EffectiveScrutType);
+                    auto* Match = Constant ? emitBinaryOperation(hir::HirBinaryOpKind::Eq, EffectiveScrutType, EffectiveScrutType, Scrutinee, Constant, Builder) : nullptr;
+                    if (!Match)
+                    {
+                        fail(Switch, "invalid string switch case");
+                        return;
+                    }
+                    auto* Next = llvm::BasicBlock::Create(Ctx, "switch.string.next", ActiveFunction);
+                    Builder.CreateCondBr(convertStorageBoolToI1(Match, Builder), ArmBBs[I], Next);
+                    Builder.SetInsertPoint(Next);
+                }
+            }
+            Builder.CreateBr(DefaultBB);
+        }
+        else if (SingleCaseCount > 0U)
         {
             llvm::SwitchInst* Sw = Builder.CreateSwitch(Scrutinee, RangeDispatchBB, SingleCaseCount);
             for (std::size_t I = 0U; I < Switch.Arms.size(); ++I)
@@ -502,22 +441,49 @@ namespace ink::codegen
 
     void FunctionEmitter::emitReturn(const hir::HirReturnStmt& Ret, llvm::IRBuilder<>& Builder)
     {
-        if (!Ret.StmtTemporaries.empty())
-        {
-            fail(Ret, "return temporary cleanup lowering is not supported");
-            return;
-        }
+        INK_RETURN_IF(Coroutine, emitCoroutineReturn(&Ret, Builder));
+        const bool Aggregate = ActiveAbi.HasSretParam || ActiveAbi.Physical.ReturnRole == hir::LoweredReturnRole::DirectAggregate;
+        const auto Result = slotAddress(hir::LocalSlotId{0U});
         llvm::Value* RetVal = nullptr;
-        if (Ret.Value != nullptr)
+        if (Aggregate)
+        {
+            if (!Ret.Value || !Result.Address || Ret.Value->type() != ActiveBody->Signature.ReturnType)
+            {
+                fail(Ret, "missing or incompatible aggregate result");
+                return;
+            }
+            const bool Ok = Ret.CopyCtorMethod.valid() ? emitCopy(Ret.Value->type(), emitPlaceAddr(Ret.Value, Builder), Result, Builder) : emitInto(Ret.Value, Result, Builder);
+            INK_RETURN_IF(!canEmit(Builder));
+            if (!Ok)
+            {
+                fail(Ret, "cannot initialize aggregate return slot");
+                return;
+            }
+            if (Ret.TransferKind == hir::ReturnTransferKind::ImplicitMove && Ret.Value->kind() == hir::HirExprKind::SlotRef)
+            {
+                const auto Source = hir::cast<hir::HirSlotRefExpr>(Ret.Value)->Slot;
+                if (Source.Index < ActiveBody->LocalSlots.size())
+                {
+                    emitDropFlagStore(ActiveBody->LocalSlots[Source.Index].DropFlag, false, Builder);
+                }
+            }
+        }
+        else if (Ret.Value != nullptr)
         {
             const auto Res = emitExpression(Ret.Value, Builder);
             INK_RETURN_IF(Res.stopsControlFlow());
             RetVal = Res.Value;
         }
 
+        emitTemporaryCleanups(Ret.StmtTemporaries, Builder);
+        INK_RETURN_IF(!canEmit(Builder));
         Cleanups->emitCleanupChain(*this, Builder, Ret.FromScope, {});
         INK_RETURN_IF(!canEmit(Builder));
 
+        if (ActiveAbi.Physical.ReturnRole == hir::LoweredReturnRole::DirectAggregate)
+        {
+            RetVal = packReturn(Result, Builder);
+        }
         if (ActiveFunction->getReturnType()->isVoidTy())
         {
             if (RetVal)

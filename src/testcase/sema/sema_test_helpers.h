@@ -217,7 +217,11 @@ namespace ink::sema::test
             FfiValidator Ffi{Session};
             AttributeResolver AttrResolver;
             DeclExpander Expander{Session, AttrResolver, AttrDecoder};
-            TypeResolver Types{Session, AttrResolver, AttrDecoder, Ffi, Layouts};
+            const SemaServices Services{Expander, [this](const frontend::ast::Expr* Expr, std::optional<hir::TypeId> Expected, ScopeId Scope, core::SourceId Source, bool* Overflow)
+                                        {
+                                            return Checker.evalConstantExpr(Expr, Expected, Scope, Source, true, ConstantExprMode::General, Overflow);
+                                        }};
+            TypeResolver Types{Session, Services, Ffi, Layouts};
             TypeChecker Checker{Session, Types, Layouts, Ffi, AttrResolver};
     };
 } // namespace ink::sema::test

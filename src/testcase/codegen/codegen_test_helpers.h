@@ -158,6 +158,7 @@ namespace ink::codegen::test
     struct SourceCodegenFixture
     {
             std::vector<sema::CompactSymbol> ExtraSymbols;
+            bool (*BindSourceModule)(sema::SemaSession&, sema::ModuleId) = nullptr;
             core::SourceManager Sources;
             core::CollectingDiagnosticConsumer Collector;
             core::DiagnosticEngine Diagnostics;
@@ -209,6 +210,7 @@ namespace ink::codegen::test
                 INK_RETURN_UNEXPECTED_IF(Collector.hasErrors() || !Unit.Root, fixtureError("parsing"));
                 Units.push_back(std::move(Unit));
                 INK_TRY_ASSIGN(const auto ModId, Session->registerSourceModule("app", "app", "app.ink", false, *SrcId, Units.back().Root));
+                INK_RETURN_UNEXPECTED_IF(BindSourceModule && !BindSourceModule(*Session, ModId), fixtureError("module prebinding"));
                 Modules.push_back(ModId);
                 auto Output = Driver->compilePackage(Modules);
                 INK_RETURN_UNEXPECTED_IF(!Output.Succeeded || !Output.Reachability || Collector.hasErrors(), fixtureError("semantic analysis"));

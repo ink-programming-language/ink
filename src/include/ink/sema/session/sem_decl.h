@@ -164,6 +164,7 @@ namespace ink::sema
             core::IntegerBits Discriminant;
             bool HasExplicitValue = false;
             const frontend::ast::Expr* DiscriminantExprAst = nullptr;
+            hir::DefId PreviousVariant;
     };
 
     struct QuoteTemplateRecord

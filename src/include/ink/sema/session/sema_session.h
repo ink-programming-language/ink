@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <deque>
 #include <expected>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -88,6 +89,9 @@ namespace ink::sema
             PackageFilePermission ComptimeFileRequest;
             std::unordered_map<std::string, PackageFilePermission> PackageFileAccess;
             std::vector<LintOverrideEntry> LintOverrides;
+            // Optional flow profiling at an actual dereference. Report the
+            // number of alternatives for this read and the live total.
+            std::function<void(core::SourceRange, std::size_t, std::size_t)> ObserveBorrowCheck;
     };
 
     struct CachedTypeKey
@@ -180,6 +184,9 @@ namespace ink::sema
             {
                 return std::forward_like<decltype(Self)&>(Self.Types);
             }
+
+            // Record the nominal inputs of a derived flag even when no child query is needed.
+            std::vector<hir::TypeId> nominalFlagInputs(hir::TypeId Type) const;
 
             const hir::LayoutTable& layoutTable() const noexcept
             {
@@ -279,6 +286,10 @@ namespace ink::sema
             void storeFfiSafetyResult(hir::TypeId Type, const FfiSafetyResult& Result);
             std::optional<bool> findFfiSafety(hir::TypeId Type) const noexcept;
             void storeFfiSafety(hir::TypeId Type, bool IsSafe);
+            std::optional<MaterializeTypeResult> findMaterializeTypeResult(const QueryKey& Key) const noexcept;
+            void storeMaterializeTypeResult(const QueryKey& Key, MaterializeTypeResult Result);
+            std::optional<bool> findProtocolCapability(const QueryKey& Key) const noexcept;
+            void storeProtocolCapability(const QueryKey& Key, bool Satisfied);
 
             const AttributeDef* findAttributeDef(hir::DefId AttrDef) const noexcept;
             std::expected<const AttributeDef*, ModuleLoadError> getAttributeDef(hir::DefId AttrDef);
@@ -293,6 +304,7 @@ namespace ink::sema
             void finishQueryWrites(std::size_t Version, bool Publish);
 
             void registerLoweredBody(const BodyLookupKey& Key, const hir::HirFuncBody* Body);
+            const hir::HirFuncBody* readFunctionBody(hir::ResolvedMethodRef Method, core::SourceId UseSource, core::SourceRange UseSpan) const;
             const hir::HirFuncBody* findLoweredBody(const BodyLookupKey& Key) const noexcept;
             std::expected<const hir::HirFuncBody*, ModuleLoadError> getLoweredBody(const BodyLookupKey& Key);
             void recordCheckedDefaultArg(hir::DefId FuncDef, std::size_t ParamIndex, const hir::HirExpr* Expr);
@@ -329,6 +341,8 @@ namespace ink::sema
             void invalidateCachedTypeKey(hir::TypeId Type);
             std::vector<hir::TypeId> invalidateLayout(hir::TypeId Type);
             void invalidateFfiSafety(hir::TypeId Type) noexcept;
+            void invalidateMaterializeType(const QueryKey& Key) noexcept;
+            void invalidateProtocolCapability(const QueryKey& Key) noexcept;
             std::vector<hir::TypeId> invalidateHierarchy(hir::TypeId Type);
             void invalidateDeclDetails(const InstantiatedDeclKey& Key) noexcept;
             void invalidateGlobalDeclType(const InstantiatedDeclKey& Key) noexcept;

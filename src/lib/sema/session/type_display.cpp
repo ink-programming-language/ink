@@ -159,6 +159,7 @@ namespace ink::sema
                         case ComptimeValueKind::SignedInt:
                         case ComptimeValueKind::UnsignedInt:
                         case ComptimeValueKind::String:
+                        case ComptimeValueKind::Aggregate:
                             if (!Counting)
                             {
                                 Out.append(formatComptimeValue(Session, Id));
@@ -334,12 +335,45 @@ namespace ink::sema
         return TypeNameWriter(Session).write(Type);
     }
 
-    std::string formatComptimeValue(const SemaSession& Session, hir::ConstValId ConstId)
+    static std::string formatConstant(const SemaSession& Session, const ComptimeValue& Val)
     {
-        INK_RETURN_IF(!ConstId.valid() || ConstId.Index >= Session.constValPool().size(), "<invalid_const>");
-        const ComptimeValue& Val = Session.constValPool().get(ConstId);
         switch (Val.Kind)
         {
+        case ComptimeValueKind::Uninitialized:
+            return "<uninitialized>";
+        case ComptimeValueKind::Aggregate:
+        case ComptimeValueKind::Union:
+            {
+                INK_RETURN_IF(!Session.typeTable().contains(Val.Type), "<invalid_const>");
+                const auto Kind = Session.typeTable().get(Val.Type).Kind;
+                const bool Array = Kind == hir::SemTypeKind::Array;
+                const bool Tuple = Kind == hir::SemTypeKind::Tuple;
+                std::string Text = Array ? "[" : Tuple ? "("
+                                                       : formatTypeName(Session, Val.Type) + "{";
+                if (Val.Kind == ComptimeValueKind::Union)
+                {
+                    Text.append("#" + std::to_string(Val.ActiveUnionFieldIndex) + " = ");
+                }
+                for (std::size_t Index = 0; Index < Val.Elements.size(); ++Index)
+                {
+                    if (Index != 0U)
+                    {
+                        Text.append(", ");
+                    }
+                    Text.append(formatConstant(Session, Val.Elements[Index]));
+                }
+                if (Val.IsArrayRepeat)
+                {
+                    Text.append("; " + std::to_string(Session.typeTable().get(Val.Type).ArrayCount));
+                }
+                if (Tuple && Val.Elements.size() == 1U)
+                {
+                    Text.push_back(',');
+                }
+                Text.push_back(Array ? ']' : Tuple ? ')'
+                                                   : '}');
+                return Text;
+            }
         case ComptimeValueKind::Void:
             return "void";
         case ComptimeValueKind::Bool:
@@ -363,9 +397,25 @@ namespace ink::sema
         case ComptimeValueKind::FuncSym:
             return declDisplayName(Session, Val.funcSymValue().FuncDef);
         case ComptimeValueKind::StaticGlobalAddr:
-            return "&@" + declDisplayName(Session, Val.globalAddrValue().GlobalDef);
+            {
+                const auto Addr = Val.globalAddrValue();
+                auto Name = "&@" + declDisplayName(Session, Addr.GlobalDef);
+                return Addr.ByteOffset ? Name + " + " + std::to_string(Addr.ByteOffset) : Name;
+            }
+        case ComptimeValueKind::StaticGlobalSlice:
+            {
+                const auto Slice = Val.globalSliceValue();
+                INK_RETURN_IF(Slice.Length == 0U, "{null, 0}");
+                return "{&@" + declDisplayName(Session, Slice.GlobalDef) + "[" + std::to_string(Slice.Offset) + "], " + std::to_string(Slice.Length) + "}";
+            }
         default:
             return "<const>";
         }
+    }
+
+    std::string formatComptimeValue(const SemaSession& Session, hir::ConstValId ConstId)
+    {
+        INK_RETURN_IF(!ConstId.valid() || ConstId.Index >= Session.constValPool().size(), "<invalid_const>");
+        return formatConstant(Session, Session.constValPool().get(ConstId));
     }
 } // namespace ink::sema

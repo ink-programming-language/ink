@@ -606,6 +606,7 @@ namespace ink::hir
     {
             DefId Callee;
             const MonomorphKey* Instance = nullptr;
+            const HirExpr* Receiver = nullptr;
     };
 
     struct HirIndirectCallTarget
@@ -689,6 +690,10 @@ namespace ink::hir
 
             const HirExpr* calleeOrReceiver() const noexcept
             {
+                if (const auto* Direct = directTarget())
+                {
+                    return Direct->Receiver;
+                }
                 if (const auto* Indirect = indirectTarget())
                 {
                     return Indirect->Callee;
@@ -750,12 +755,23 @@ namespace ink::hir
             using HirExpr::HirExpr;
     };
 
+    // An array spread is a single evaluated operand irrespective of count.
+    // Store its target interval explicitly, including the zero-length case.
+    struct HirArrayProjection
+    {
+            std::uint64_t FirstElement = 0;
+            std::uint64_t Length = 1;
+            bool IsSpread = false;
+            std::optional<HirCastKind> ElementCast;
+    };
+
     class HirConstructExpr final : public HirExpr
     {
         public:
             ConstructPlan Plan;
             HirDestination Destination;
             ConstructArrayMode ArrayMode = ConstructArrayMode::Elements;
+            std::span<const HirArrayProjection> ArrayProjections;
             std::span<const HirExpr* const> OrderedEvalArgs;
             std::span<const std::uint32_t> ParamToEvalOrderMap;
 

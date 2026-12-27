@@ -19,6 +19,11 @@
 #include <string_view>
 #include <unordered_map>
 
+namespace ink::sema
+{
+    struct ComptimeValue;
+} // namespace ink::sema
+
 namespace ink::codegen
 {
     class GlobalDataEmitter final
@@ -29,14 +34,19 @@ namespace ink::codegen
             llvm::GlobalVariable* getOrDeclareGlobalVar(const hir::HirGlobalVar& Global, sema::MachineLinkageKind Linkage, frontend::ast::VisibilityKind SourceVisibility = frontend::ast::VisibilityKind::Public);
             llvm::GlobalVariable* emitGlobalVar(const hir::HirGlobalVar& Global, sema::MachineLinkageKind Linkage, frontend::ast::VisibilityKind SourceVisibility = frontend::ast::VisibilityKind::Public);
             llvm::Constant* emitStaticStringConstant(std::string_view Utf8Text);
+            llvm::Type* planInitializerType(hir::ConstValId ValId, hir::TypeId ExpectedType);
             llvm::Constant* lowerConstantValue(hir::ConstValId ValId, hir::TypeId ExpectedType);
 
             static llvm::GlobalValue::LinkageTypes toLlvmLinkage(sema::MachineLinkageKind Linkage) noexcept;
             static void applyVisibilityAndComdat(llvm::Module& Mod, llvm::GlobalObject& Obj, sema::MachineLinkageKind Linkage, bool IsExplicitFfi, frontend::ast::VisibilityKind SourceVisibility);
 
         private:
-            friend std::expected<void, core::Diagnostic> emitCheckedModules(llvm::Module&, sema::SemaSession&, const sema::SymbolMangler&, const sema::SemaCompileOutput&);
+            friend std::expected<void, core::Diagnostic> emitCheckedModules(llvm::Module&, sema::SemaSession&, const sema::SymbolMangler&, const sema::SemaCompileOutput&, std::span<const inkmeta::NativeProviderBinding>);
             bool emitGlobalInitializer(llvm::GlobalVariable& Declaration, const hir::HirGlobalVar& Global, sema::MachineLinkageKind Linkage);
+            llvm::Type* planInitializerType(const sema::ComptimeValue& Value, hir::TypeId ExpectedType);
+            llvm::Constant* lowerMaterializedConst(const sema::ComptimeValue& Value, hir::TypeId ExpectedType, llvm::Type* PlannedType);
+            llvm::Constant* lowerAggregate(const sema::ComptimeValue& Value, hir::TypeId ExpectedType, llvm::Type* PlannedType);
+            llvm::Constant* globalAddress(hir::DefId GlobalDef, const hir::MonomorphKey* Host, std::uint64_t ByteOffset);
 
             llvm::Module& LlvmMod;
             sema::SemaSession& Session;

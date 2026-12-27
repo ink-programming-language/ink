@@ -1,11 +1,13 @@
 #include "ink/sema/check/switch_checker.h"
 
 #include "ink/core/diagnostic/diagnostic.h"
+#include "ink/core/name/name_pool.h"
 #include "ink/core/numeric/integer_bits.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/core/support/unicode.h"
 #include "ink/frontend/ast/ast_expr.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
+#include "ink/sema/query/query_engine.h"
 #include "ink/sema/session/sema_session.h"
 #include "ink/sema/session/type_display.h"
 
@@ -101,8 +103,14 @@ namespace ink::sema
         const bool IsChar = Info.Kind == hir::SemTypeKind::Char;
         const bool IsBool = Info.Kind == hir::SemTypeKind::Bool;
         const bool IsString = Info.Kind == hir::SemTypeKind::String;
+        const auto* Nominal = Session.layoutTable().findNominalInfo(ScrutineeType);
+        const bool IsEnum = Nominal && Nominal->EnumTagType.valid();
+        if (IsEnum)
+        {
+            Session.queryEngine().recordDependency(QueryKey::makeType(QueryKind::NominalInfoBuild, ScrutineeType), Source, SwitchSpan);
+        }
 
-        if (!IsSignedInt && !IsUnsignedInt && !IsChar && !IsBool && !IsString)
+        if (!IsSignedInt && !IsUnsignedInt && !IsChar && !IsBool && !IsString && !IsEnum)
         {
             Session.diagEmitter().reportError<core::DiagnosticKind::SemaSwitchConditionTypeInvalid>(Source, SwitchSpan, sema::formatTypeName(Session, ScrutineeType));
             return Result;
@@ -114,6 +122,7 @@ namespace ink::sema
         bool AllOk = true;
         std::vector<IntInterval> Intervals;
         std::unordered_set<std::string> SeenStrings;
+        std::unordered_set<std::uint64_t> SeenVariants;
         bool SeenFalse = false;
         bool SeenTrue = false;
 
@@ -123,7 +132,7 @@ namespace ink::sema
         const auto CheckRangeItem = [&](std::size_t ArmIdx, const frontend::ast::RangeExpr& Range)
         {
             const core::SourceRange Span = Range.getSourceRange();
-            if (IsBool || IsString)
+            if (IsBool || IsString || IsEnum)
             {
                 Session.diagEmitter().reportError<core::DiagnosticKind::SemaSwitchConditionTypeInvalid>(Source, Span, sema::formatTypeName(Session, ScrutineeType));
                 AllOk = false;
@@ -212,7 +221,18 @@ namespace ink::sema
                 return;
             }
             const ComptimeValue& Val = Session.constValPool().get(*ValId);
-            if (IsBool)
+            if (IsEnum)
+            {
+                // Use the declared-width bit pattern, including for negative
+                // discriminants. Two case constants can denote the same variant.
+                if (!SeenVariants.insert(*Val.intValue().tryGetUInt64()).second)
+                {
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaSwitchDuplicateOrOverlapPattern>(Source, ItemExpr.getSourceRange());
+                    AllOk = false;
+                    return;
+                }
+            }
+            else if (IsBool)
             {
                 if (Val.Kind != ComptimeValueKind::Bool)
                 {
@@ -307,7 +327,20 @@ namespace ink::sema
             }
         }
 
-        if (IsBool)
+        if (IsEnum)
+        {
+            const auto Missing = std::ranges::find_if(Nominal->EnumVariants, [&](const hir::EnumVariantMeta& Variant)
+                                                      {
+                                                          return !SeenVariants.contains(Variant.DiscriminantBits);
+                                                      });
+            Result.CasesCoverFullDomain = Missing == Nominal->EnumVariants.end();
+            if (AllOk && !Result.CasesCoverFullDomain && !Result.DefaultArmIndex)
+            {
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaSwitchEnumNotExhaustive>(Source, SwitchSpan, formatTypeName(Session, ScrutineeType), core::NamePool::instance().text(Missing->Name));
+                AllOk = false;
+            }
+        }
+        else if (IsBool)
         {
             Result.CasesCoverFullDomain = SeenFalse && SeenTrue;
         }

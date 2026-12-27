@@ -11,6 +11,7 @@
 namespace ink::sema
 {
     class SemaSession;
+    struct ComptimeValue;
 
     struct EncodedTypeKey
     {
@@ -49,7 +50,7 @@ namespace ink::sema
             void appendDeclChain(hir::DefId DeclDef, const hir::MonomorphKey* InstanceKey, KeyWriter& Writer, bool HostsOnly = false) const;
             void appendInstanceArguments(const hir::MonomorphKey* Instance, KeyWriter& Writer) const;
             void appendGenericArg(const hir::GenericArg& Arg, KeyWriter& Writer) const;
-            void appendConstValuePayload(hir::ConstValId ValId, hir::TypeId ValType, KeyWriter& Writer) const;
+            void appendConstValuePayload(const ComptimeValue& Value, hir::TypeId ValType, KeyWriter& Writer) const;
 
             SemaSession& Session;
     };

@@ -19,6 +19,7 @@
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Mangler.h>
 #include <llvm/MC/MCContext.h>
+#include <llvm/MC/MCSymbol.h>
 #include <llvm/TargetParser/Triple.h>
 
 #include <algorithm>
@@ -75,7 +76,7 @@ namespace ink::codegen
             Error = "unrecognized helper " + Symbol;
             return;
         }
-        if (Value && (Entry->UsesCustomRegisterAbi || !AbiLowering::matchesNativeSignature(*Value, Entry->Signature, Layout.getPointerSizeInBits())))
+        if (Value && (Entry->UsesCustomRegisterAbi || !AbiLowering::matchesNativeSignature(*Value, Entry->Signature, Target)))
         {
             Conflict = core::makeDiagnostic<core::DiagnosticKind::CodeGenProgramLinkConflict>({}, Symbol, "incompatible compiler helper signature");
             return;
@@ -97,7 +98,7 @@ namespace ink::codegen
                 return;
             }
         }
-        if (const auto* Explicit = Module.getNamedValue(formatAotLlvmGlobalName(Symbol, true)); Explicit && (!Explicit->isDeclaration() || Entry->UsesCustomRegisterAbi || !AbiLowering::matchesNativeSignature(*Explicit, Entry->Signature, Layout.getPointerSizeInBits())))
+        if (const auto* Explicit = Module.getNamedValue(formatAotLlvmGlobalName(Symbol, true)); Explicit && (!Explicit->isDeclaration() || Entry->UsesCustomRegisterAbi || !AbiLowering::matchesNativeSignature(*Explicit, Entry->Signature, Target)))
         {
             Conflict = core::makeDiagnostic<core::DiagnosticKind::CodeGenProgramLinkConflict>({}, Symbol, "conflicting explicit declaration for helper");
             return;
@@ -201,6 +202,12 @@ namespace ink::codegen
                                 else if (Operand.isSymbol())
                                 {
                                     Tracker.record(Operand.getSymbolName());
+                                }
+                                else if (Instr.isCall() && Operand.isMCSymbol() && !Operand.getMCSymbol()->isTemporary())
+                                {
+                                    // FastISel emits memory libcalls directly as MC symbols,
+                                    // already decorated by the module's DataLayout.
+                                    Tracker.record(formatAotLlvmGlobalName(Operand.getMCSymbol()->getName().str(), true));
                                 }
                             }
                         }

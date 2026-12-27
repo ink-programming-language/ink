@@ -1,5 +1,6 @@
 #include "ink/hir/hir_builder.h"
 
+#include "coroutine_verify.h"
 #include "ink/core/support/core_define.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/hir/hir_visitor.h"
@@ -30,6 +31,24 @@ namespace ink::hir
 #include "ink/hir/hir_stmt.def"
 #undef INK_HIR_STMT
 #undef INK_HIR_NODE
+
+        bool validGeneratorNext(const HirGeneratorNextExpr& Next, const HirFunctionHeader& Function, const std::deque<HirLocalSlot>& Slots, const TypeTable& Types)
+        {
+            INK_RETURN_IF(!Next.SelfSlot.valid() || Next.SelfSlot.Index >= Slots.size() || Next.type() != Function.Signature.ReturnType || !Types.isTaskInstance(Next.type()), false);
+            const auto& Slot = Slots[Next.SelfSlot.Index];
+            INK_RETURN_IF(Slot.Kind != LocalSlotKind::ReceiverSelf || !Slot.IsReferenceBinding || Slot.Type != Function.Signature.ReceiverType || !Types.contains(Slot.Type), false);
+            const auto& Reference = Types.get(Slot.Type);
+            INK_RETURN_IF(Reference.Kind != SemTypeKind::Reference || Reference.IsConstQual || !Types.isGeneratorInstance(Reference.ElementType, GeneratorKind::Async), false);
+            const auto* Generator = Types.get(Reference.ElementType).InstanceKey;
+            const auto* Task = Types.get(Next.type()).InstanceKey;
+            INK_RETURN_IF(!Generator || Generator != Function.InstanceKey || !Task || !Next.TaskCtor.valid() || Next.TaskCtor.InstanceKey != Task || !Next.EmptyCtor.valid() || !Next.ValueCtor.valid() || Next.EmptyCtor.MethodDef == Next.ValueCtor.MethodDef, false);
+            // The outer task wraps an optional with the generator's item type.
+            // Their constructor keys must match those exact nested instances.
+            INK_RETURN_IF(Task->CanonicalArgs.size() != 1U || !Task->CanonicalArgs.front().isType() || !Types.contains(Task->CanonicalArgs.front().typeArg()), false);
+            const auto* Optional = Types.get(Task->CanonicalArgs.front().typeArg()).InstanceKey;
+            INK_RETURN_IF(!Optional || Next.EmptyCtor.InstanceKey != Optional || Next.ValueCtor.InstanceKey != Optional, false);
+            return Generator->CanonicalArgs.size() == 1U && Generator->CanonicalArgs.front().isType() && Optional->CanonicalArgs.size() == 1U && Optional->CanonicalArgs.front().isType() && Generator->CanonicalArgs.front().typeArg() == Optional->CanonicalArgs.front().typeArg();
+        }
     } // namespace
 
     MutableHirFuncBody::MutableHirFuncBody(HirBuilder& Owner, std::uint64_t Serial) noexcept
@@ -127,6 +146,24 @@ namespace ink::hir
         return Builder->PendingScopeActions[Scope.Index];
     }
 
+    LocalSlotId MutableHirFuncBody::allocateAssignmentTemporary(const HirAssignStmt& Assign)
+    {
+        verifyActive();
+        INK_PANIC_IF(!Builder->MutableAssignNodes.contains(&Assign) || !Assign.Value, "assignment temporary requires a local assignment with a value");
+        // The slot is private to the assignment. It has no references in the
+        // flow graph and is cleaned by that statement, never at block exit.
+        HirLocalSlot Slot;
+        Slot.Id = LocalSlotId{static_cast<std::uint32_t>(Builder->PendingSlots.size())};
+        Slot.Kind = LocalSlotKind::StmtTemporary;
+        Slot.Type = Assign.Value->type();
+        Slot.IsMutable = true;
+        Slot.Source = Assign.source();
+        Slot.Span = Assign.span();
+        Slot.Origin = Assign.origin();
+        Builder->PendingSlots.push_back(Slot);
+        return Slot.Id;
+    }
+
     DropFlagId MutableHirFuncBody::allocateDropFlagForSlot(LocalSlotId Slot)
     {
         verifyActive();
@@ -194,6 +231,18 @@ namespace ink::hir
         }
     }
 
+    const HirCoroutineInfo* MutableHirFuncBody::coroutineInfo() const noexcept
+    {
+        verifyActive();
+        return Builder->CurrentCoroutinePlan ? &*Builder->CurrentCoroutinePlan : nullptr;
+    }
+
+    std::size_t MutableHirFuncBody::suspendPointCount() const noexcept
+    {
+        verifyActive();
+        return Builder->PendingSuspendPoints.size();
+    }
+
     void MutableHirFuncBody::setSuspendPoint(std::uint32_t SuspendId, const HirSuspendPoint& Point)
     {
         verifyActive();
@@ -244,10 +293,12 @@ namespace ink::hir
     }
 
     template <HirExprKind Kind>
-    auto* HirBuilder::createExpr(TypeId Type, core::SourceRange Span, PlaceCategory Category, PackedAccess Access, const HirExpr* PackedBase)
+    auto* HirBuilder::createExpr(TypeId Type, core::SourceRange Span, PlaceCategory Category, PackedAccess Access)
     {
         requireBuildOrDeserializePhase();
-        const bool IsUnaligned = Access == PackedAccess::UnalignedPacked || (PackedBase != nullptr && PackedBase->isUnalignedPacked());
+        // The checker has applied the projection's own alignment requirement.
+        // A byte field or a slice element can be aligned even in a packed base.
+        const bool IsUnaligned = Access == PackedAccess::UnalignedPacked;
         return Arena.create<typename NodeForKind<Kind>::Type>(Kind, Type, Category, IsUnaligned, CurrentSource, Span, originFor(Span));
     }
 
@@ -651,7 +702,7 @@ namespace ink::hir
 
     const HirExpr* HirBuilder::buildFieldAccess(const HirExpr* Base, std::uint32_t FieldIndex, TypeId FieldType, PlaceCategory Category, PackedAccess Access, core::SourceRange Span)
     {
-        auto* Node = createExpr<HirExprKind::FieldAccess>(FieldType, Span, Category, Access, Base);
+        auto* Node = createExpr<HirExprKind::FieldAccess>(FieldType, Span, Category, Access);
         Node->Base = Base;
         Node->FieldIndex = FieldIndex;
         return Node;
@@ -659,7 +710,7 @@ namespace ink::hir
 
     const HirExpr* HirBuilder::buildTupleElement(const HirExpr* Base, std::uint32_t ElementIndex, TypeId ElementType, PlaceCategory Category, PackedAccess Access, core::SourceRange Span)
     {
-        auto* Node = createExpr<HirExprKind::TupleElement>(ElementType, Span, Category, Access, Base);
+        auto* Node = createExpr<HirExprKind::TupleElement>(ElementType, Span, Category, Access);
         Node->Base = Base;
         Node->ElementIndex = ElementIndex;
         return Node;
@@ -667,7 +718,7 @@ namespace ink::hir
 
     const HirExpr* HirBuilder::buildArrayOrSliceIndex(const HirExpr* Base, const HirExpr* IndexExpr, TypeId ElementType, PlaceCategory Category, BoundsCheckMode BoundsCheck, PackedAccess Access, core::SourceRange Span)
     {
-        auto* Node = createExpr<HirExprKind::ArrayOrSliceIndex>(ElementType, Span, Category, Access, Base);
+        auto* Node = createExpr<HirExprKind::ArrayOrSliceIndex>(ElementType, Span, Category, Access);
         Node->Base = Base;
         Node->IndexExpr = IndexExpr;
         Node->Unchecked = BoundsCheck == BoundsCheckMode::Unchecked;
@@ -816,12 +867,48 @@ namespace ink::hir
         return Node;
     }
 
-    const HirExpr* HirBuilder::buildConstruct(const ConstructPlan& Plan, HirDestination Destination, std::span<const HirExpr* const> OrderedEvalArgs, std::span<const std::uint32_t> ParamToEvalOrderMap, core::SourceRange Span, ConstructArrayMode ArrayMode)
+    const HirExpr* HirBuilder::buildConstruct(const ConstructPlan& Plan, HirDestination Destination, std::span<const HirExpr* const> OrderedEvalArgs, std::span<const std::uint32_t> ParamToEvalOrderMap, core::SourceRange Span, ConstructArrayMode ArrayMode, std::span<const HirArrayProjection> ArrayProjections)
     {
+        if (Plan.InitKind == ConstructInitKind::ArrayElementsOrRepeat)
+        {
+            const auto& Array = Types.get(Plan.ConstructedType);
+            INK_PANIC_IF(Array.Kind != SemTypeKind::Array || !ParamToEvalOrderMap.empty(), "array construction requires an array and source-order operands");
+            if (ArrayMode != ConstructArrayMode::Elements)
+            {
+                INK_PANIC_IF(OrderedEvalArgs.size() != 1U || !OrderedEvalArgs.front() || !ArrayProjections.empty(), "array repeat and element-default construction require a single source");
+            }
+            else
+            {
+                INK_PANIC_IF(!ArrayProjections.empty() && ArrayProjections.size() != OrderedEvalArgs.size(), "array projections must identify every evaluated source");
+                std::uint64_t Offset = 0;
+                for (std::size_t I = 0; I < OrderedEvalArgs.size(); ++I)
+                {
+                    const auto* Value = OrderedEvalArgs[I];
+                    const auto Part = ArrayProjections.empty() ? HirArrayProjection{Offset} : ArrayProjections[I];
+                    INK_PANIC_IF(!Value || Part.FirstElement != Offset || Part.Length > Array.ArrayCount - Offset, "invalid array projection interval");
+                    if (Part.IsSpread)
+                    {
+                        const auto& Source = Types.get(Value->type());
+                        INK_PANIC_IF(Source.Kind != SemTypeKind::Array || Source.ArrayCount != Part.Length, "an array spread must cover the source array");
+                    }
+                    else
+                    {
+                        INK_PANIC_IF(Part.Length != 1U || Part.ElementCast, "an array item must produce exactly one converted element");
+                    }
+                    Offset += Part.Length;
+                }
+                INK_PANIC_IF(Offset != Array.ArrayCount, "array construction must initialize all elements");
+            }
+        }
+        else
+        {
+            INK_PANIC_IF(!ArrayProjections.empty() || ArrayMode != ConstructArrayMode::Elements, "non-array construction cannot carry array projections");
+        }
         auto* Node = createExpr<HirExprKind::Construct>(Plan.ConstructedType, Span);
         Node->Plan = deepCopyConstructPlan(Plan);
         Node->Destination = Destination;
         Node->ArrayMode = ArrayMode;
+        Node->ArrayProjections = Arena.copySlice(ArrayProjections);
         Node->OrderedEvalArgs = Arena.copySlice(OrderedEvalArgs);
         Node->ParamToEvalOrderMap = Arena.copySlice(ParamToEvalOrderMap);
         return Node;
@@ -971,11 +1058,12 @@ namespace ink::hir
         return Node;
     }
 
-    const HirStmt* HirBuilder::buildSlotInit(LocalSlotId Slot, const HirExpr* InitValue, std::span<const StmtTemporaryCleanup> StmtTemporaries, core::SourceRange Span)
+    const HirStmt* HirBuilder::buildSlotInit(LocalSlotId Slot, const HirExpr* InitValue, std::span<const StmtTemporaryCleanup> StmtTemporaries, core::SourceRange Span, bool RetainDirectBorrow)
     {
         auto* Node = createStmt<HirStmtKind::SlotInit>(Span);
         Node->Slot = Slot;
         Node->InitValue = InitValue;
+        Node->RetainDirectBorrow = RetainDirectBorrow;
         Node->StmtTemporaries = deepCopyStmtTemporaries(StmtTemporaries);
         return Node;
     }
@@ -1196,13 +1284,25 @@ namespace ink::hir
                 }
             }
         }
+        // Check every use before deduplicating the node. A shared next node
+        // cannot be smuggled into an argument via its legal return edge.
+        const HirStmt* Parent = nullptr;
+        auto VisitExpr = [&](const HirExpr& Child)
+        {
+            if (const auto* Adapter = dynCast<HirGeneratorNextExpr>(&Child))
+            {
+                INK_PANIC_IF(!Parent || Parent->kind() != HirStmtKind::Return || CurrentCoroutinePlan || !validGeneratorNext(*Adapter, DraftStorage, PendingSlots, Types), "invalid asynchronous generator next adapter");
+            }
+            Enqueue(Child);
+        };
         while (!Pending.empty())
         {
             const auto Next = Pending.back();
             Pending.pop_back();
             if (const auto* Expr = std::get_if<const HirExpr*>(&Next))
             {
-                forEachChild(**Expr, Enqueue, Enqueue);
+                Parent = nullptr;
+                forEachChild(**Expr, VisitExpr, Enqueue);
                 continue;
             }
             const auto* Stmt = std::get<const HirStmt*>(Next);
@@ -1222,7 +1322,8 @@ namespace ink::hir
             default:
                 break;
             }
-            forEachChild(*Stmt, Enqueue, Enqueue);
+            Parent = Stmt;
+            forEachChild(*Stmt, VisitExpr, Enqueue);
         }
         return true;
     }
@@ -1331,6 +1432,7 @@ namespace ink::hir
             }
             FrozenPlan->SuspendPoints = Points;
             FinalBody->CoroutinePlan = FrozenPlan;
+            INK_PANIC_IF(!verifyCoroutinePlan(*FinalBody, Types), "HirBuilder::freezeDraft detected inconsistent coroutine graph, reservations or cleanup dependencies");
         }
 
         FinalBody->IsFinalized = true;

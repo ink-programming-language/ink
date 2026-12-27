@@ -19,9 +19,11 @@
 #include "ink/sema/check/switch_checker.h"
 #include "ink/sema/check/untyped_numeric.h"
 #include "ink/sema/resolve/label_scope_stack.h"
+#include "ink/sema/session/query_key.h"
 #include "ink/sema/session/sema_ids.h"
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <unordered_map>
 #include <utility>
@@ -34,6 +36,7 @@ namespace ink::sema
     class LayoutCalculator;
     class FfiValidator;
     class AttributeResolver;
+    enum class MaterializeTargetKind : std::uint8_t;
     struct SemDeclHeader;
     struct SemFunctionDetail;
     struct SemParamDetail;
@@ -52,11 +55,14 @@ namespace ink::sema
         public:
             TypeChecker(SemaSession& Session, TypeResolver& Types, LayoutCalculator& Layouts, FfiValidator& Ffi, AttributeResolver& AttrResolver);
 
+            bool verifyConstructorDelegation(std::span<const hir::DefId> Declarations);
             const hir::HirFuncBody* checkAndLowerFunctionBody(hir::DefId FuncDef, const hir::MonomorphKey* InstanceKey = nullptr, core::SourceId TriggerSource = {}, core::SourceRange TriggerSpan = {});
             bool checkDefaultArguments(hir::DefId FuncDef);
+            bool checkFieldDefault(hir::DefId FieldDef);
+            std::optional<bool> queryProtocol(ProtocolOpKind Op, hir::TypeId Type, ModuleId From, ModuleId TemplateDefinition = {}, core::SourceId Source = {}, core::SourceRange Span = {});
             bool checkGlobalVarInit(hir::DefId GlobalDef, hir::HirGlobalVar& OutGlobalVar, const hir::HirFuncBody*& OutDynamicInitBody);
             bool evalComptimeConstDecl(hir::DefId ConstDef, core::SourceId TriggerSource = {}, core::SourceRange TriggerSpan = {});
-            std::optional<hir::ConstValId> evalConstantExpr(const frontend::ast::Expr* Expr, std::optional<hir::TypeId> ExpectedType, ScopeId Scope, core::SourceId Source, bool EmitDiag = true, ConstantExprMode Mode = ConstantExprMode::General);
+            std::optional<hir::ConstValId> evalConstantExpr(const frontend::ast::Expr* Expr, std::optional<hir::TypeId> ExpectedType, ScopeId Scope, core::SourceId Source, bool EmitDiag = true, ConstantExprMode Mode = ConstantExprMode::General, bool* Overflow = nullptr);
 
         private:
             struct ComptimeLocal
@@ -77,14 +83,26 @@ namespace ink::sema
                     core::SourceId Source;
             };
 
+            struct RequiredStaticSource
+            {
+                    hir::DefId Def;
+                    core::SourceId Source;
+                    core::SourceRange Span;
+            };
+
             struct ActiveFuncState
             {
-                    static ActiveFuncState beginFunction(hir::HirBuilder& Builder, const hir::HirFunctionHeader& Header);
+                    static ActiveFuncState beginFunction(hir::HirBuilder& Builder, const hir::HirFunctionHeader& Header, std::optional<hir::HirCoroutineInfo> Coroutine = std::nullopt);
 
                     hir::DefId OwnerDef;
                     ModuleId OwnerModule;
                     core::SourceId Source;
                     hir::TypeId ReturnType;
+                    std::optional<hir::HirCoroutineInfo> Coroutine;
+                    hir::LocalSlotId ReceiverSlot;
+                    hir::TypeId ReceiverType;
+                    const frontend::ast::CallExpr* Delegation = nullptr;
+                    bool InDelegationArgs = false;
                     bool IsComptimeOnly = false;
                     bool InDeferBody = false;
                     std::uint32_t NextTargetId = 1U;
@@ -95,10 +113,15 @@ namespace ink::sema
                     bool StatementFailed = false;
                     ConstantExprMode ConstantMode = ConstantExprMode::General;
                     std::unordered_map<hir::LocalSlotId, core::SourceRange> LocalBorrowOrigins;
+                    std::unordered_map<const hir::HirExpr*, hir::StmtTemporaryCleanup> ExpressionTemporaries;
                     hir::CleanupScopeId CurrentCleanup;
+                    hir::CleanupScopeId ScrutineeCleanup;
                     LabelScopeStack Labels;
                     hir::HirBuilder* Builder = nullptr;
                     ConstProgress* Progress = nullptr;
+                    // Owned by the global initializer's draft. These are
+                    // qualification edges, not requests to evaluate a value.
+                    std::vector<RequiredStaticSource>* RequiredSources = nullptr;
             };
 
             template <typename T>
@@ -170,6 +193,9 @@ namespace ink::sema
                     }
             };
 
+            struct GlobalInitCandidate;
+            bool checkAndLowerGlobalInit(GlobalInitCandidate& Candidate, const SemDeclHeader& Header);
+            static hir::HirBuilder::OriginResolver originRegistrar(SemaSession& Session);
             hir::HirOriginId registerDeclOrigin(const SemDeclHeader& Header);
             bool requireConstant(const CheckedExprResult& Value, core::SourceRange Span, std::string_view Description);
             void unsupportedSyntax(core::SourceRange Span, std::string_view Description);
@@ -188,11 +214,18 @@ namespace ink::sema
             const hir::HirStmt* lowerWhileStmt(const frontend::ast::WhileStmt& Stmt, ScopeId CurrentScope, hir::CleanupScopeId CurrentCleanup, const frontend::ast::DeclName* Label);
             const hir::HirStmt* lowerDoWhileStmt(const frontend::ast::DoWhileStmt& Stmt, ScopeId CurrentScope, hir::CleanupScopeId CurrentCleanup, const frontend::ast::DeclName* Label);
             const hir::HirStmt* lowerForStmt(const frontend::ast::ForStmt& Stmt, ScopeId CurrentScope, hir::CleanupScopeId CurrentCleanup, const frontend::ast::DeclName* Label);
+            const hir::HirStmt* lowerForAwaitStmt(const frontend::ast::ForStmt& Stmt, ScopeId CurrentScope, hir::CleanupScopeId CurrentCleanup, const frontend::ast::DeclName* Label);
+            CheckedExprResult buildGeneratorNextCall(const hir::HirExpr* Receiver, core::SourceRange Span);
             const hir::HirStmt* lowerSwitchStmt(const frontend::ast::SwitchStmt& Stmt, ScopeId CurrentScope, hir::CleanupScopeId CurrentCleanup, const frontend::ast::DeclName* Label);
             const hir::HirStmt* lowerReturnStmt(const frontend::ast::ReturnStmt& Stmt, ScopeId CurrentScope, hir::CleanupScopeId CurrentCleanup);
+            const hir::HirStmt* checkYieldStmt(const frontend::ast::YieldStmt& Stmt, ScopeId Scope);
+            CheckedExprResult checkAwaitExpr(const frontend::ast::AwaitExpr& Expr, ScopeId Scope);
+            bool ensureCoroutineConstructor(hir::ResolvedMethodRef Ctor, hir::TypeId Handle, const SemDeclHeader& Origin);
             const hir::HirStmt* lowerJumpStmt(const frontend::ast::Stmt& Stmt, hir::CleanupScopeId CurrentCleanup);
             const hir::HirStmt* lowerDeferStmt(const frontend::ast::DeferStmt& Stmt, ScopeId CurrentScope, hir::CleanupScopeId CurrentCleanup);
             const hir::HirStmt* checkIfChain(const frontend::ast::InitExprHeader& Header, const frontend::ast::BlockStmt* ThenBlock, std::span<const frontend::ast::IfStmtElifBranch> Elifs, const frontend::ast::BlockStmt* ElseBlock, ScopeId CurrentScope, hir::CleanupScopeId CurrentCleanup, core::SourceRange Span);
+            bool publishLocal(const frontend::ast::VarDecl& Decl, ScopeId CurrentScope, hir::CleanupScopeId CurrentCleanup, std::uint32_t StmtOrder, core::Name VarName, core::SourceRange Span, core::SourceRange NameSpan, hir::TypeId FinalType, const hir::HirExpr* InitHir, bool Initialized, std::optional<hir::ConstValId> ComptimeVal, std::vector<const hir::HirStmt*>& OutStmts);
+            bool checkTupleBinding(const frontend::ast::VarDecl& Decl, const frontend::ast::VarBinding& Binding, ScopeId CurrentScope, hir::CleanupScopeId CurrentCleanup, std::uint32_t StmtOrder, std::vector<const hir::HirStmt*>& OutStmts, const CheckedExprResult* IteratorItem = nullptr);
             StmtOutcome checkLocalVarDecl(const frontend::ast::VarDecl& Decl, ScopeId CurrentScope, hir::CleanupScopeId CurrentCleanup, std::vector<const hir::HirStmt*>& OutStmts);
             std::optional<StmtOutcome> tryAssignComptimeLocal(const frontend::ast::AssignStmt& Stmt, ScopeId CurrentScope);
             CheckedExprResult checkAssignmentValue(const frontend::ast::AssignStmt& Stmt, ScopeId CurrentScope, hir::TypeId TargetType);
@@ -208,6 +241,7 @@ namespace ink::sema
             std::optional<core::SourceRange> localBorrowOrigin(const hir::HirExpr* Place) const;
             CheckedExprResult callResult(const hir::HirCallDesc& Desc);
             const hir::HirStmt* checkAssignStmt(const frontend::ast::AssignStmt& Stmt, ScopeId CurrentScope, hir::CleanupScopeId CurrentCleanup);
+            const hir::HirStmt* checkTupleAssignment(const frontend::ast::AssignStmt& Stmt, const frontend::ast::TupleExpr& Target, ScopeId CurrentScope, hir::CleanupScopeId CurrentCleanup);
 
             enum class ExprUse
             {
@@ -216,6 +250,7 @@ namespace ink::sema
                 Argument,
                 EqualityOperand,
                 AddressOf,
+                TypeOperand,
             };
 
             template <core::DiagnosticKind Kind, typename... ArgumentTypes>
@@ -223,25 +258,86 @@ namespace ink::sema
 
             CheckedExprResult checkExpr(const frontend::ast::Expr* Expr, ScopeId CurrentScope, std::optional<hir::TypeId> ExpectedType = std::nullopt, ExprUse Use = ExprUse::Value);
             CheckedExprResult checkExprImpl(const frontend::ast::Expr* Expr, ScopeId CurrentScope, std::optional<hir::TypeId> ExpectedType, ExprUse Use);
-            std::optional<hir::ConstValId> evaluateConstantValue(const frontend::ast::Expr* Expr, ScopeId Scope, std::optional<hir::TypeId> ExpectedType, bool EmitDiag);
+            std::optional<hir::ConstValId> evaluateConstantValue(const frontend::ast::Expr* Expr, ScopeId Scope, std::optional<hir::TypeId> ExpectedType, bool EmitDiag, bool* Overflow = nullptr);
             CheckedExprResult checkBoolExpr(const frontend::ast::Expr* Expr, ScopeId CurrentScope, core::SourceRange FallbackSpan = {});
             CheckedExprResult buildConstantRvalue(hir::ConstValId Value, core::SourceRange Span);
             bool isNonNullMutablePointer(hir::ConstValId Value) const;
-            CheckedExprResult readComptimeValue(hir::ConstValId Value, core::SourceRange Span);
+            CheckedExprResult readComptimeValue(hir::ConstValId Value, core::SourceRange Span, MaterializeTargetKind Target);
             CheckedExprResult checkUnaryExpr(const frontend::ast::UnaryExpr& Expr, ScopeId CurrentScope, std::optional<hir::TypeId> ExpectedType);
             CheckedExprResult checkBinaryExpr(const frontend::ast::BinaryExpr& Expr, ScopeId CurrentScope, std::optional<hir::TypeId> ExpectedType, ExprUse Use);
             CheckedExprResult buildShift(const frontend::ast::BinaryExpr& Expr, CheckedExprResult Lhs, CheckedExprResult Rhs);
-            CheckedExprResult checkCallExpr(const frontend::ast::CallExpr& Expr, ScopeId CurrentScope);
+            struct BoundCall
+            {
+                    hir::HirCallDesc Desc;
+                    std::vector<const hir::HirExpr*> Arguments;
+                    std::vector<std::uint32_t> ParamMap;
+                    std::vector<std::uint32_t> Variadic;
+            };
+
+            static bool isAggregateLiteral(const frontend::ast::Expr* Value);
+            hir::TypeId argumentValueType(hir::TypeId Parameter) const;
+            CheckedExprResult probeLiteral(const frontend::ast::Expr* Value, ScopeId CurrentScope, std::optional<hir::TypeId> Expected);
+            bool probeArgument(const frontend::ast::Argument& Arg, ScopeId Scope, CheckedExprResult& Out, std::optional<CheckedExprResult> Single = std::nullopt);
+            std::optional<ConversionPlan> matchLiteral(const frontend::ast::Argument& Arg, const CheckedExprResult& Independent, ScopeId Scope, hir::TypeId Parameter);
+            bool replayLiteral(const frontend::ast::Argument& Arg, CheckedExprResult& Value, ScopeId Scope, const ArgumentPlan& Plan);
+            bool bindCallArguments(BoundCall& Call, std::string_view Name, std::span<const hir::DefId> Candidates, std::span<const frontend::ast::Argument> Args, ScopeId CurrentScope, core::SourceRange Span, const hir::HirExpr* ReceiverOrCallee, const hir::SemFuncSig* Indirect, std::optional<CheckedExprResult> Single = std::nullopt);
+            CheckedExprResult checkCallExpr(const frontend::ast::CallExpr& Expr, ScopeId CurrentScope, std::optional<CheckedExprResult> BoundCallee = std::nullopt);
+            std::optional<CheckedExprResult> checkNullableExpr(const frontend::ast::Expr* Expr, ScopeId Scope, std::optional<hir::TypeId> Expected);
             const hir::HirExpr* materializeArgument(CheckedExprResult Value, const ArgumentPlan& Plan, core::SourceRange Span, hir::AbiKind CallAbi = hir::AbiKind::Ink);
             const hir::HirExpr* evaluateDefaultArgument(const SemDeclHeader& Header, const SemParamDetail& Param);
             bool ensureDefaultChecked(const SemDeclHeader& Header, const SemFunctionDetail& Detail, std::size_t Index);
+            bool checkDefaultInDraft(const SemDeclHeader& Header, std::size_t Index, core::SourceRange Span, hir::HirFunctionHeader Draft, const std::function<const hir::HirExpr*()>& Evaluate);
             CheckedExprResult buildAddressOfResult(CheckedExprResult Place, core::SourceRange Span, std::string_view RvalueMessage);
             CheckedExprResult checkSpecialFormCall(const SpecialFormDescriptor& Form, std::span<const frontend::ast::GenericArg> TypeArgs, std::span<const frontend::ast::Argument> CallArgs, ScopeId CurrentScope, core::SourceRange Span);
             CheckedExprResult checkIfExpr(const frontend::ast::IfExpr& Expr, ScopeId CurrentScope, std::optional<hir::TypeId> ExpectedType, ExprUse Use);
             const SemVarDetail* requireGlobalDeclType(hir::DefId Def, core::SourceId Source, core::SourceRange Span);
             CheckedExprResult checkResolvedReference(const SemDeclHeader& Header, std::span<const hir::DefId> Decls, const frontend::ast::Expr& Reference, ExprUse Use);
             CheckedExprResult checkIdentifierExpr(const frontend::ast::IdentifierExpr& Expr, ScopeId CurrentScope, ExprUse Use);
+            CheckedExprResult evaluateFieldDefault(const SemDeclHeader& Header, const SemVarDetail& Detail);
+            CheckedExprResult replayFieldDefault(hir::DefId FieldDef);
+            bool emitFieldDefaults(std::vector<const hir::HirStmt*>& Statements);
+            struct NewDestination
+            {
+                    hir::TypeId PointerType;
+                    const hir::HirExpr* Address = nullptr;
+                    bool IsDirectUnionFieldAddr = false;
+            };
+
+            CheckedExprResult checkAggregateConstruction(hir::TypeId Type, std::span<const frontend::ast::Argument> Args, ScopeId Scope, core::SourceRange Span, bool Delegated = false, const NewDestination* New = nullptr);
+            CheckedExprResult buildNewResult(const NewDestination& New, const hir::ConstructPlan& Plan, std::span<const hir::HirExpr* const> Values, std::span<const std::uint32_t> Map, core::SourceRange Span);
+            CheckedExprResult checkNewExpr(const frontend::ast::NewExpr& Expr, ScopeId Scope);
+            CheckedExprResult checkBufferCall(const SpecialFormDescriptor& Form, const frontend::ast::GenericArg& TypeArg, const frontend::ast::Argument& ValueArg, ScopeId Scope, core::SourceRange Span);
+            CheckedExprResult checkDeleteExpr(const frontend::ast::UnaryExpr& Expr, ScopeId Scope);
+            CheckedExprResult checkFieldOrMethod(CheckedExprResult Base, const frontend::ast::MemberAccessExpr& Expr, ExprUse Use);
+            CheckedExprResult checkPointerMethod(const CheckedExprResult& Callee, CheckedExprResult::PointerMethod Method, const frontend::ast::CallExpr& Expr, ScopeId Scope);
+            void registerSlotDrop(hir::LocalSlotId Slot, hir::TypeId Type, hir::CleanupScopeId Scope, core::SourceRange Span);
             CheckedExprResult checkMemberAccessExpr(const frontend::ast::MemberAccessExpr& Expr, ScopeId CurrentScope, ExprUse Use);
+            CheckedExprResult checkArrayLiteral(const frontend::ast::Expr& Expr, ScopeId CurrentScope, std::optional<hir::TypeId> ExpectedType);
+            CheckedExprResult checkBuilderLiteral(const frontend::ast::Expr& Expr, ScopeId CurrentScope, hir::TypeId Target);
+            CheckedExprResult checkTupleLiteral(const frontend::ast::TupleExpr& Expr, ScopeId CurrentScope, std::optional<hir::TypeId> ExpectedType);
+            std::vector<hir::StmtTemporaryCleanup> statementTemporaries(const hir::HirExpr* Value, const hir::HirExpr* Next = nullptr) const;
+            const hir::HirExpr* initializeProjection(const hir::HirExpr* Projection, core::SourceRange Span);
+            const hir::HirExpr* initializeOwnedValue(const CheckedExprResult& Value, core::SourceRange Span);
+            bool isCopyConstructible(hir::TypeId Type, core::SourceRange Span);
+            std::optional<bool> checkProtocol(const QueryKey& Key, core::SourceId Source, core::SourceRange Span);
+            std::optional<bool> checkComparisonProtocol(const QueryKey& Key, core::SourceId Source, core::SourceRange Span);
+            CheckedExprResult checkIndexedExpr(const frontend::ast::SubscriptOrGenericExpr& Expr, ScopeId CurrentScope, std::optional<CheckedExprResult> BoundBase = std::nullopt);
+            CheckedExprResult checkBuiltinIndex(const frontend::ast::SubscriptOrGenericExpr& Expr, ScopeId CurrentScope, CheckedExprResult Base);
+            CheckedExprResult::OverloadSet lookupInstanceMethods(const CheckedExprResult& Base, core::Name Name, core::SourceRange Span);
+            CheckedExprResult::OverloadSet lookupMethods(const CheckedExprResult& Base, core::Name Name, core::SourceRange Span, bool Static);
+            CheckedExprResult checkUnaryProtocol(frontend::ast::UnaryOpKind Op, const CheckedExprResult& Operand, core::SourceRange Span);
+            CheckedExprResult checkBinaryProtocol(const frontend::ast::BinaryExpr& Expr, CheckedExprResult Left, CheckedExprResult Right);
+            CheckedExprResult lowerSequenceOperation(const frontend::ast::BinaryExpr& Expr, CheckedExprResult Left, CheckedExprResult Right);
+            const hir::HirStmt* buildCompoundOperator(const frontend::ast::AssignStmt& Stmt, CheckedExprResult Target, CheckedExprResult Value, hir::CleanupScopeId SavedScope = {}, std::vector<const hir::HirStmt*>* SavedOperands = nullptr);
+            const hir::HirStmt* checkCompoundOperator(const frontend::ast::AssignStmt& Stmt, ScopeId Scope, CheckedExprResult Target);
+            const hir::HirStmt* checkIndexCompound(const frontend::ast::AssignStmt& Stmt, const frontend::ast::SubscriptOrGenericExpr& Index, ScopeId Scope, CheckedExprResult Base, std::span<frontend::ast::Argument> Raw, std::span<CheckedExprResult> Values);
+            bool saveProtocolArgument(CheckedExprResult& Value, ArgumentPlan& Plan, core::SourceRange Span, hir::CleanupScopeId Scope, std::vector<const hir::HirStmt*>& Prefix);
+            hir::LocalSlotId saveOperand(CheckedExprResult& Operand, hir::CleanupScopeId Scope, std::vector<const hir::HirStmt*>& Prefix, bool PreservePlace, bool Mutable = false, bool RetainDirectBorrow = false);
+            CheckedExprResult buildProtocolCall(const DirectCallPlan& Plan, const CheckedExprResult& Base, std::span<const frontend::ast::Argument> Raw, std::span<const CheckedExprResult> Values, core::SourceRange Span, bool Setter);
+            const hir::HirStmt* checkIndexWrite(const frontend::ast::AssignStmt& Stmt, const frontend::ast::SubscriptOrGenericExpr& Index, ScopeId Scope, CheckedExprResult Base);
+            std::optional<DirectCallPlan> resolveIndexGetter(const frontend::ast::SubscriptOrGenericExpr& Index, ScopeId Scope, const CheckedExprResult& Base, std::span<CheckedExprResult> Keys, std::span<const hir::DefId> Methods, core::SourceRange Span);
+            bool selectIndexWrite(core::SourceRange Span, ScopeId Scope, const CheckedExprResult& Base, std::span<const frontend::ast::Argument> Raw, std::span<const CheckedExprResult> Values, std::optional<DirectCallPlan>& Getter, std::optional<DirectCallPlan>& Setter, ConversionPlan& Update);
+            bool checkSliceLifetime(const hir::HirExpr* Expr, bool Returning);
 
             CheckedExprResult applyConversion(CheckedExprResult Value, hir::TypeId Target, const ConversionAction& Action, core::SourceRange Span);
             CheckedExprResult finalizeUntypedOrConvert(CheckedExprResult Value, std::optional<hir::TypeId> ExpectedType, core::SourceRange Span, bool EmitDiag = true);

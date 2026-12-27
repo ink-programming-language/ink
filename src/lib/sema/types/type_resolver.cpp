@@ -6,9 +6,9 @@
 #include "ink/frontend/ast/ast_context.h"
 #include "ink/frontend/ast/ast_decl.h"
 #include "ink/frontend/ast/ast_expr.h"
+#include "ink/sema/comptime/comptime_value.h"
 #include "ink/sema/diagnostics/lint_registry.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
-#include "ink/sema/expand/attribute_resolver.h"
 #include "ink/sema/query/decl_query.h"
 #include "ink/sema/query/query_engine.h"
 #include "ink/sema/resolve/builtin_names.h"
@@ -19,6 +19,7 @@
 #include "ink/sema/session/sema_session.h"
 #include "ink/sema/session/type_display.h"
 #include "ink/sema/session/well_known_items.h"
+#include "ink/sema/types/coroutine_handle.h"
 
 #include <algorithm>
 #include <deque>
@@ -152,10 +153,40 @@ namespace ink::sema
         }
     } // namespace
 
-    TypeResolver::TypeResolver(SemaSession& Session, AttributeResolver& AttrResolver, BuiltinAttrDecoder& AttrDecoder, FfiValidator& Ffi, LayoutCalculator& Layouts)
+    // Task and generator handles have a fixed two-pointer representation.
+    // Rebind the field owner and method key even when the instance is first
+    // needed by a synthesized call instead of an explicit type expression.
+    hir::TypeId instantiateCoroutineHandle(SemaSession& Session, hir::DefId Template, hir::TypeId Item)
+    {
+        auto& Types = Session.typeTable();
+        const auto Argument = hir::GenericArg::makeType(Item);
+        const auto* Key = Session.internMonomorphKey({.TemplateDef = Template, .CanonicalArgs = {&Argument, 1U}});
+        const auto Result = Types.internNominalInstance(Template, *Key, hir::TypeFlags::None);
+        const auto Generic = Types.findNominal(Template);
+        if (Generic && !Session.layoutTable().findNominalInfo(Result))
+        {
+            if (const auto* Shape = Session.layoutTable().findNominalInfo(*Generic))
+            {
+                auto Info = *Shape;
+                std::vector<hir::FieldMeta> Fields(Info.Fields.begin(), Info.Fields.end());
+                for (auto& Field : Fields)
+                {
+                    Field.OwnerType = Result;
+                }
+                Info.Fields = Fields;
+                if (Info.LayerDeinit.valid())
+                {
+                    Info.LayerDeinit.InstanceKey = Types.get(Result).InstanceKey;
+                }
+                Session.storeNominalInfo(Result, Info);
+            }
+        }
+        return Result;
+    }
+
+    TypeResolver::TypeResolver(SemaSession& Session, const SemaServices& Services, FfiValidator& Ffi, LayoutCalculator& Layouts)
         : Session(Session),
-          AttrResolver(AttrResolver),
-          AttrDecoder(AttrDecoder),
+          Services(Services),
           Ffi(Ffi),
           Layouts(Layouts)
     {
@@ -215,17 +246,19 @@ namespace ink::sema
         return true;
     }
 
-    // A lookup can finish immediately or request an alias or a slice element.
+    // Type arguments and aliases share the same explicit continuation stack.
     // In particular, qualified aliases take the very same path as local ones.
     namespace
     {
-        struct SliceTarget
+        struct CompoundTarget
         {
-                const ast::Expr* Element;
-                hir::Qualifier Qualifier;
+                std::optional<BuiltinTypeConstructor> Constructor;
+                std::span<const ast::GenericArg> Arguments;
+                std::vector<hir::TypeId> Elements;
+                hir::DefId HandleTemplate;
         };
 
-        using NamedTarget = std::variant<hir::TypeId, hir::DefId, SliceTarget>;
+        using NamedTarget = std::variant<hir::TypeId, hir::DefId, CompoundTarget>;
 
         NamedTarget lookupNamedType(SemaSession& Session, const ast::NamedType& Node, ScopeId Scope, HygieneId RefHygiene);
     } // namespace
@@ -289,7 +322,7 @@ namespace ink::sema
 
                     Request Input;
                     core::SourceId Source;
-                    std::optional<hir::Qualifier> Slice;
+                    std::optional<CompoundTarget> Compound;
                     std::optional<FunctionState> Function;
             };
 
@@ -412,15 +445,16 @@ namespace ink::sema
                         }
                         else
                         {
-                            const auto& Slice = std::get<SliceTarget>(Target);
-                            Frame.Slice = Slice.Qualifier;
-                            const auto* Element = typeSyntaxFromExpr(Session.syntheticAstContext(), Slice.Element);
-                            if (Element == nullptr)
+                            Frame.Compound = std::get<CompoundTarget>(Target);
+                            if (Frame.Compound->Arguments.empty())
                             {
-                                Session.diagEmitter().reportError<core::DiagnosticKind::SemaUnsupportedSyntax>(Source, Slice.Element->getSourceRange(), "non-type expression in " + std::string(typePositionContextName(TypePositionKind::ArrayOrSliceElement)));
-                                return;
+                                Result = Session.typeTable().internTuple({});
+                                Frame.Compound.reset();
                             }
-                            Next = Input.child(Element, TypePositionKind::ArrayOrSliceElement);
+                            else
+                            {
+                                requestElement(Frame);
+                            }
                         }
                         break;
                     }
@@ -428,8 +462,88 @@ namespace ink::sema
                     beginFunction(Frame, *ast::cast<ast::FuncType>(Node));
                     break;
                 case ast::TypeKind::Paren:
-                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidTypeofOperand>(Source, Node->getSourceRange(), "dependent or parenthesized type expressions are not yet supported in Phase 1");
+                    {
+                        const auto& Paren = *ast::cast<ast::ParenType>(Node);
+                        const auto* Inner = typeSyntaxFromExpr(Session.syntheticAstContext(), Paren.Inner);
+                        if (Inner && Paren.Suffixes.empty() && Paren.TailSegments.empty())
+                        {
+                            Next = Input.child(Inner, TypePositionKind::GeneralTypeExpr);
+                        }
+                        else if (ast::dynCast<ast::CallExpr>(Paren.Inner) && Paren.Suffixes.empty() && Paren.TailSegments.empty())
+                        {
+                            // Name resolution and special-form identity belong to the
+                            // checker. A call here must produce a compile-time type.
+                            const auto Value = Resolver.Services.evaluateConstant(Paren.Inner, Session.typeTable().builtinMetaType(), Input.Scope, Source);
+                            if (Value)
+                            {
+                                Result = Session.constValPool().get(*Value).metaTypeValue();
+                            }
+                        }
+                        else
+                        {
+                            Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidTypeofOperand>(Source, Node->getSourceRange(), "expected a type expression");
+                        }
+                    }
                     break;
+                }
+            }
+
+            void requestElement(NodeFrame& Frame)
+            {
+                const auto& Target = *Frame.Compound;
+                const auto* Expr = Target.Arguments[Target.Elements.size()].Value;
+                const auto* Element = typeSyntaxFromExpr(Session.syntheticAstContext(), Expr);
+                const auto Position = Target.HandleTemplate.valid() ? TypePositionKind::GeneralTypeExpr : Target.Constructor == BuiltinTypeConstructor::Tuple ? TypePositionKind::TupleElement
+                                                                                                                                                              : TypePositionKind::ArrayOrSliceElement;
+                if (!Element)
+                {
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaUnsupportedSyntax>(Frame.Source, Expr->getSourceRange(), "non-type expression in " + std::string(typePositionContextName(Position)));
+                    Result = Error;
+                    return;
+                }
+                Next = Frame.Input.child(Element, Position);
+            }
+
+            void finishCompound(NodeFrame& Frame)
+            {
+                auto& Target = *Frame.Compound;
+                auto& Types = Session.typeTable();
+                if (Target.HandleTemplate.valid())
+                {
+                    INK_RETURN_IF(Result == Error);
+                    const bool Task = Session.wellKnownItems().identify(Target.HandleTemplate) == WellKnownItemKind::TaskType;
+                    const CoroutineItem Check{Result, Task, Frame.Source, Target.Arguments.front().Span};
+                    if (Resolver.Deferred)
+                    {
+                        Resolver.Deferred->CoroutineItems.push_back(Check);
+                    }
+                    else if (!Resolver.validateCoroutineItem(Check))
+                    {
+                        Result = Error;
+                        return;
+                    }
+                    Result = instantiateCoroutineHandle(Session, Target.HandleTemplate, Result);
+                    return;
+                }
+                if (Target.Constructor == BuiltinTypeConstructor::Tuple)
+                {
+                    Target.Elements.push_back(Result);
+                    if (Target.Elements.size() != Target.Arguments.size())
+                    {
+                        requestElement(Frame);
+                        return;
+                    }
+                    Result = Types.internTuple(Target.Elements);
+                }
+                else if (Target.Constructor == BuiltinTypeConstructor::Array)
+                {
+                    const auto Count = Resolver.Services.evaluateConstant(Target.Arguments[1].Value, Types.builtinSizeInt(hir::Signedness::Unsigned), Frame.Input.Scope, Frame.Source);
+                    const auto Length = Count ? Session.constValPool().get(*Count).intValue().tryGetUInt64() : std::nullopt;
+                    Result = Length ? Types.internArray(Result, *Length) : Error;
+                }
+                else
+                {
+                    Result = Types.internSlice(Result, Target.Constructor == BuiltinTypeConstructor::MutSlice ? hir::Qualifier::Mut : hir::Qualifier::Const);
                 }
             }
 
@@ -445,9 +559,10 @@ namespace ink::sema
                 {
                     Result = Session.typeTable().internReference(Result, Reference->IsConst ? hir::Qualifier::Const : hir::Qualifier::Mut);
                 }
-                else if (Frame.Slice)
+                else if (Frame.Compound)
                 {
-                    Result = Session.typeTable().internSlice(Result, *Frame.Slice);
+                    finishCompound(Frame);
+                    INK_RETURN_IF(Next.has_value());
                 }
                 else if (Frame.Function)
                 {
@@ -469,21 +584,12 @@ namespace ink::sema
 
             void beginFunction(NodeFrame& Frame, const ast::FuncType& Node)
             {
-                hir::AbiKind Abi = hir::AbiKind::Ink;
-                bool HasExplicitAbi = false;
-                std::uint64_t Mask = 0U;
-                if (!Node.Attributes.empty())
-                {
-                    SyntaxMountTarget Mount;
-                    const auto Attrs = Resolver.AttrResolver.evalSyntaxNodeAttributes(Mount, Frame.Input.Scope, Node.Attributes, MetaTargetBit::FuncType, AttributeScope::TopLevel, false);
-                    Mask = Resolver.AttrResolver.collectAllowLintMask(Attrs);
-                    INK_RETURN_IF(!Resolver.AttrDecoder.decodeForFuncType(Attrs, Node.Spelling == ast::FuncTypeSpelling::FuncPtr, Abi, HasExplicitAbi, Frame.Source, Node.getSourceRange()));
-                }
-
-                Frame.Function.emplace(Session.lintScopes(), Mask, Abi);
+                const auto Attributes = Resolver.Services.Attributes.readFunctionTypeAttributes(Node, Frame.Input.Scope, Frame.Source);
+                INK_RETURN_IF(!Attributes);
+                Frame.Function.emplace(Session.lintScopes(), Attributes->AllowMask, Attributes->Abi);
                 if (Node.HasCVariadic && Node.Spelling == ast::FuncTypeSpelling::FuncPtr)
                 {
-                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaUnsupportedCVariadic>(Frame.Source, Node.VariadicSpan, hir::describeAbi(Abi).DisplayName);
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaUnsupportedCVariadic>(Frame.Source, Node.VariadicSpan, hir::describeAbi(Attributes->Abi).DisplayName);
                     return;
                 }
                 Frame.Function->Params.reserve(Node.Params.size());
@@ -514,7 +620,28 @@ namespace ink::sema
                 Sig.ReturnType = Result;
                 const auto Convention = hir::toCallingConvention(Sig.Abi);
                 const bool UnsupportedVariadic = Node.HasCVariadic && !Session.target().supportsVariadicCallingConvention(Convention) && Session.target().supportsCallingConvention(Convention);
-                INK_RETURN_IF(!Resolver.Ffi.checkExternalFuncSignature({}, Sig, Frame.Source, UnsupportedVariadic ? Node.VariadicSpan : Node.getSourceRange()), Error);
+                const auto Span = UnsupportedVariadic ? Node.VariadicSpan : Node.getSourceRange();
+                if (Resolver.Deferred && Sig.Abi != hir::AbiKind::Ink)
+                {
+                    // The convention is known now, but a callback may refer back to
+                    // the very record whose fields are being resolved.
+                    INK_RETURN_IF(!Resolver.Ffi.checkFunctionConvention(Sig, Frame.Source, Span), Error);
+                    const auto Type = Session.typeTable().internFunc(Sig);
+                    auto& Queries = Session.queryEngine();
+                    Resolver.Deferred->Callbacks.push_back({Type, Frame.Source, Span, Queries.currentQuery()});
+                    // The owning query finishes before the layout barrier. Keep
+                    // its edges to the same inputs the deferred validator reads.
+                    for (const auto& Param : Sig.Params)
+                    {
+                        Queries.recordDependency(QueryKey::makeType(QueryKind::FfiSafetyCheck, Param.Type), Frame.Source, Span);
+                    }
+                    if (Sig.ReturnType != Session.typeTable().builtinVoid())
+                    {
+                        Queries.recordDependency(QueryKey::makeType(QueryKind::FfiSafetyCheck, Sig.ReturnType), Frame.Source, Span);
+                    }
+                    return Type;
+                }
+                INK_RETURN_IF(!Resolver.Ffi.checkExternalFuncSignature({}, Sig, Frame.Source, Span), Error);
                 return Session.typeTable().internFunc(Sig);
             }
 
@@ -575,9 +702,9 @@ namespace ink::sema
             const auto LeafName = Leaf.name()->identifier();
             const auto LeafText = Names.text(LeafName);
 
-            const auto ResolveSliceConstructor = [&](bool IsMutable) -> NamedTarget
+            const auto ResolveConstructor = [&](BuiltinTypeConstructor Constructor) -> NamedTarget
             {
-                INK_RETURN_IF(Leaf.Suffixes.empty(), Unsupported(Leaf.Span, "builtin slice type requires a single element type argument"));
+                INK_RETURN_IF(Leaf.Suffixes.empty(), Unsupported(Leaf.Span, "builtin type constructor requires an argument list"));
                 const auto& Suffix = Leaf.Suffixes.front();
                 const auto* Args = Suffix.genericArgs();
                 INK_RETURN_IF(Args == nullptr, Unsupported(Suffix.Span, "type suffix"));
@@ -590,8 +717,13 @@ namespace ink::sema
                         return Session.typeTable().builtinError();
                     }
                 }
-                INK_RETURN_IF(Args->size() != 1U || Args->front().IsPackExpansion || Args->front().Value == nullptr, Unsupported(Suffix.Span, "builtin type argument list"));
-                return SliceTarget{Args->front().Value, IsMutable ? hir::Qualifier::Mut : hir::Qualifier::Const};
+                const auto Expected = Constructor == BuiltinTypeConstructor::Array ? 2U : 1U;
+                INK_RETURN_IF(Constructor != BuiltinTypeConstructor::Tuple && Args->size() != Expected, Unsupported(Suffix.Span, "builtin type argument list"));
+                for (const auto& Arg : *Args)
+                {
+                    INK_RETURN_IF(Arg.IsPackExpansion || !Arg.Value, Unsupported(Arg.Span, "builtin type argument"));
+                }
+                return CompoundTarget{Constructor, *Args, {}};
             };
 
             const auto ResolveBuiltinPrimitiveOrNamed = [&]() -> std::optional<NamedTarget>
@@ -613,8 +745,9 @@ namespace ink::sema
                 }
                 if (const auto Ctor = builtinConstructor(LeafText); Ctor.has_value())
                 {
-                    INK_RETURN_IF(*Ctor == BuiltinTypeConstructor::Slice && Session.wellKnownItems().isBound(WellKnownItemKind::SliceType), ResolveSliceConstructor(false));
-                    INK_RETURN_IF(*Ctor == BuiltinTypeConstructor::MutSlice && Session.wellKnownItems().isBound(WellKnownItemKind::MutSliceType), ResolveSliceConstructor(true));
+                    INK_RETURN_IF(*Ctor == BuiltinTypeConstructor::Array || *Ctor == BuiltinTypeConstructor::Tuple, ResolveConstructor(*Ctor));
+                    INK_RETURN_IF(*Ctor == BuiltinTypeConstructor::Slice && Session.wellKnownItems().isBound(WellKnownItemKind::SliceType), ResolveConstructor(BuiltinTypeConstructor::Slice));
+                    INK_RETURN_IF(*Ctor == BuiltinTypeConstructor::MutSlice && Session.wellKnownItems().isBound(WellKnownItemKind::MutSliceType), ResolveConstructor(BuiltinTypeConstructor::MutSlice));
                 }
                 return std::nullopt;
             };
@@ -623,8 +756,25 @@ namespace ink::sema
             {
                 if (const auto WellKnown = Session.wellKnownItems().identify(TargetDef); WellKnown.has_value())
                 {
-                    INK_RETURN_IF(*WellKnown == WellKnownItemKind::SliceType, ResolveSliceConstructor(false));
-                    INK_RETURN_IF(*WellKnown == WellKnownItemKind::MutSliceType, ResolveSliceConstructor(true));
+                    if (*WellKnown == WellKnownItemKind::TaskType || *WellKnown == WellKnownItemKind::GeneratorType || *WellKnown == WellKnownItemKind::AsyncGeneratorType)
+                    {
+                        const auto* Args = Leaf.Suffixes.size() == 1U ? Leaf.Suffixes.front().genericArgs() : nullptr;
+                        if (!Args || Args->size() != 1U || Args->front().Label || Args->front().IsPackExpansion || !Args->front().Value)
+                        {
+                            if (*WellKnown == WellKnownItemKind::TaskType)
+                            {
+                                Session.diagEmitter().reportError<core::DiagnosticKind::SemaUnsupportedTaskResult>(Source, Leaf.Span, LeafText, "expected one task result type");
+                            }
+                            else
+                            {
+                                Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidGeneratorType>(Source, Leaf.Span, LeafText, "expected one generator element type");
+                            }
+                            return Session.typeTable().builtinError();
+                        }
+                        return CompoundTarget{std::nullopt, *Args, {}, TargetDef};
+                    }
+                    INK_RETURN_IF(*WellKnown == WellKnownItemKind::SliceType, ResolveConstructor(BuiltinTypeConstructor::Slice));
+                    INK_RETURN_IF(*WellKnown == WellKnownItemKind::MutSliceType, ResolveConstructor(BuiltinTypeConstructor::MutSlice));
                     if (*WellKnown == WellKnownItemKind::StringType)
                     {
                         INK_RETURN_IF(!Leaf.Suffixes.empty(), Unsupported(Leaf.Suffixes.front().Span, "type suffix"));
@@ -723,17 +873,73 @@ namespace ink::sema
 
     const DeclAttrSummary* TypeResolver::readDeclarationAttributes(const SemDeclHeader& Header)
     {
-        // A subgraph invalidation retains evaluated syntax. Rebuild the summary
-        // through its producer without retrying a failed attribute evaluation.
-        const auto Key = QueryKey::makeDecl(QueryKind::BuiltinAttrDecode, Header.Def);
-        INK_RETURN_IF(Header.requiresAttributeDecode() && Session.queryEngine().statusOf(Key) == QueryStatus::NotStarted && Session.findDecodedHeaderAttrs(Header.Def) == nullptr, AttrDecoder.decodePreSignatureForDecl(Header.Def, nullptr, Header.AppliedAttrs));
-        return Session.readDecodedHeaderAttrs(Header.Def, Header.Origin.Source, Header.Origin.Span);
+        return Services.Attributes.readDeclarationAttributes(Header);
+    }
+
+    void TypeResolver::beginNominalResolution()
+    {
+        Deferred.emplace();
+    }
+
+    bool TypeResolver::finishNominalResolution()
+    {
+        // Aliases and field types are resolved before the nominal graph has
+        // propagated non-movable and compile-time-only flags to aggregates.
+        const auto Checks = std::move(*Deferred);
+        Deferred.reset();
+        bool Valid = !Session.options().Cancel.isCancelled();
+        for (const auto& Item : Checks.CoroutineItems)
+        {
+            Valid &= !Session.options().Cancel.isCancelled() && validateCoroutineItem(Item);
+        }
+        std::vector<QueryKey> Rejected;
+        for (const auto& Item : Checks.Callbacks)
+        {
+            if (Item.Owner && Session.queryEngine().statusOf(*Item.Owner) != QueryStatus::Completed)
+            {
+                Valid = false;
+                continue;
+            }
+            if (Session.options().Cancel.isCancelled() || !Ffi.checkExternalFuncSignature({}, *Session.typeTable().get(Item.Type).FuncSig, Item.Source, Item.Span))
+            {
+                Valid = false;
+                if (Item.Owner)
+                {
+                    Rejected.push_back(*Item.Owner);
+                }
+            }
+        }
+        // Diagnose all use sites before withdrawing provisional declaration results.
+        for (const auto& Owner : Rejected)
+        {
+            Session.queryEngine().invalidateSubgraph(Owner);
+        }
+        return Valid;
+    }
+
+    bool TypeResolver::validateCoroutineItem(const CoroutineItem& Check) const
+    {
+        const auto& Item = Session.typeTable().get(Check.Type);
+        const bool Reference = Item.Kind == hir::SemTypeKind::Reference;
+        const bool Void = Item.Kind == hir::SemTypeKind::Void;
+        const bool Concrete = !hir::hasTypeFlag(Item.Flags, hir::TypeFlags::IsComptimeOnly | hir::TypeFlags::IsOpaqueFfi | hir::TypeFlags::IsInterface | hir::TypeFlags::IsNonMovable);
+        INK_RETURN_IF(Check.Task && Void, true);
+        INK_RETURN_IF(Concrete && (Check.Task || (!Reference && !Void)), true);
+        if (Check.Task)
+        {
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaUnsupportedTaskResult>(Check.Source, Check.Span, formatTypeName(Check.Type), "expected void, a runtime reference or a movable runtime value");
+        }
+        else
+        {
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidGeneratorType>(Check.Source, Check.Span, formatTypeName(Check.Type), "a generator element must be a movable runtime value");
+        }
+        return false;
     }
 
     bool TypeResolver::resolveFuncSignature(hir::DefId FuncDef)
     {
         const SemDeclHeader* Header = Session.findLoadedDeclHeader(FuncDef);
-        INK_RETURN_IF(Header == nullptr || Header->IsTemplate || Header->Kind != SemDeclKind::Function || Header->AstDecl == nullptr || Header->AstDecl->getKind() != frontend::ast::DeclKind::Func, true);
+        INK_RETURN_IF(Header == nullptr || Header->IsTemplate || Header->AstDecl == nullptr || Header->AstDecl->getKind() != frontend::ast::DeclKind::Func, true);
         const auto Compute = [&]()
         {
             return computeFuncSignature(*Header);
@@ -744,15 +950,16 @@ namespace ink::sema
     bool TypeResolver::computeFuncSignature(const SemDeclHeader& Header)
     {
         const auto* FnAst = frontend::ast::cast<frontend::ast::FuncDecl>(Header.AstDecl);
-        if (Header.IsAsync || Header.IsGenerator)
+        const bool Coroutine = Header.IsAsync || Header.IsGenerator;
+        if (Coroutine && (Header.IsComptime || !FnAst->Body || (Header.Kind != SemDeclKind::Function && Header.Kind != SemDeclKind::Method)))
         {
             if (Header.IsGenerator)
             {
-                Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidGeneratorDeclaration>(Header.Origin.Source, FnAst->modifiers().GeneratorSpan, "generator signatures require a generator type");
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidGeneratorDeclaration>(Header.Origin.Source, FnAst->modifiers().GeneratorSpan, "expected a runtime function or method with a body");
             }
             else
             {
-                Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidAsyncDeclaration>(Header.Origin.Source, FnAst->modifiers().AsyncSpan, "async signatures require a task type");
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidAsyncDeclaration>(Header.Origin.Source, FnAst->modifiers().AsyncSpan, "expected a runtime function or method with a body");
             }
             return false;
         }
@@ -766,6 +973,20 @@ namespace ink::sema
         Detail.IsNoReturn = Attrs != nullptr && Attrs->IsNoReturn;
         Detail.Signature.CanonicalSig.Abi = Attrs != nullptr && Attrs->HasExplicitAbi ? Attrs->ExplicitAbi : hir::AbiKind::Ink;
         Detail.Signature.CanonicalSig.IsCVariadic = FnAst->Params.HasCVariadic;
+
+        Detail.Signature.ReturnTypeSyntax = FnAst->ReturnType;
+        if (FnAst->Receiver)
+        {
+            const auto Owner = Session.typeTable().findNominal(Header.OwnerDef);
+            INK_RETURN_IF(!Owner, false);
+            const auto Modifier = FnAst->Receiver->Modifier;
+            auto& Sig = Detail.Signature;
+            Sig.HasReceiver = true;
+            Sig.ReceiverIsMutRef = Modifier == ast::RefModifierKind::Ref;
+            Sig.ReceiverIsConstRef = Modifier == ast::RefModifierKind::ConstRef;
+            Sig.ReceiverIsByValue = Modifier == ast::RefModifierKind::None;
+            Sig.CanonicalSig.ReceiverType = Sig.ReceiverIsByValue ? *Owner : Session.typeTable().internReference(*Owner, Sig.ReceiverIsConstRef ? hir::Qualifier::Const : hir::Qualifier::Mut);
+        }
 
         std::vector<hir::SemFuncParam> CanonicalParams;
         std::unordered_set<core::Name> SeenParamNames;
@@ -846,6 +1067,32 @@ namespace ink::sema
         {
             SigOk = false;
         }
+        else if (Coroutine)
+        {
+            const auto Result = Detail.Signature.CanonicalSig.ReturnType;
+            const auto ReturnSpan = FnAst->ReturnType ? FnAst->ReturnType->getSourceRange() : Header.Origin.Span;
+            const auto& Types = Session.typeTable();
+            const auto* Key = Types.get(Result).InstanceKey;
+            const bool Bound = Header.IsGenerator ? Types.isGeneratorInstance(Result, Header.IsAsync ? hir::GeneratorKind::Async : hir::GeneratorKind::Sync) : Types.isTaskInstance(Result);
+            if (!Bound || !Key || Key->CanonicalArgs.size() != 1U || !Key->CanonicalArgs.front().isType())
+            {
+                if (Header.IsGenerator)
+                {
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidGeneratorType>(Header.Origin.Source, ReturnSpan, formatTypeName(Result), Header.IsAsync ? "expected std.iter.AsyncGenerator[T]" : "expected std.iter.Generator[T]");
+                }
+                else
+                {
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidAsyncReturnType>(Header.Origin.Source, ReturnSpan, formatTypeName(Result));
+                }
+                return false;
+            }
+            const auto Item = Key->CanonicalArgs.front().typeArg();
+            if (Types.requiresTargetLayout(Item) && !Layouts.computeLayout(Item, Header.Origin.Source, ReturnSpan))
+            {
+                return false;
+            }
+            SigOk &= Layouts.computeLayout(Result, Header.Origin.Source, ReturnSpan) != nullptr;
+        }
         else if (Session.typeTable().requiresTargetLayout(Detail.Signature.CanonicalSig.ReturnType) && Layouts.computeLayout(Detail.Signature.CanonicalSig.ReturnType, Header.Origin.Source, Header.Origin.Span) == nullptr)
         {
             SigOk = false;
@@ -860,7 +1107,7 @@ namespace ink::sema
     bool TypeResolver::resolveGlobalDeclType(hir::DefId GlobalDef)
     {
         const SemDeclHeader* Header = Session.findLoadedDeclHeader(GlobalDef);
-        INK_RETURN_IF(Header == nullptr || Header->IsTemplate || Header->Kind != SemDeclKind::GlobalVar, true);
+        INK_RETURN_IF(Header == nullptr || Header->IsTemplate || (Header->Kind != SemDeclKind::GlobalVar && Header->Kind != SemDeclKind::StaticField), true);
         const SemVarDetail* Var = Session.findVarDetail(GlobalDef);
         INK_RETURN_IF(Var == nullptr || Var->TypeSyntax == nullptr, true);
         const auto Compute = [&]()

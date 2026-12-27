@@ -169,7 +169,8 @@ namespace ink::sema::test
         for (const auto Kind : {QueryKind::AttributeDefRegister, QueryKind::DecoratorDefRegister})
         {
             const auto Key = QueryKey::makeDecl(Kind, Def);
-            const auto WithInstance = QueryKey::makeDecl(Kind, Def, &Instance);
+            auto WithInstance = Key;
+            WithInstance.InstanceKey = &Instance;
             EXPECT_EQ(Key, WithInstance);
             EXPECT_EQ(Key.hash(), WithInstance.hash());
             EXPECT_NE(Key, QueryKey::makeDecl(Kind, hir::DefId{2U, 8U}));
@@ -177,6 +178,15 @@ namespace ink::sema::test
         const auto Signature = QueryKey::makeDecl(QueryKind::DeclSignature, Def);
         EXPECT_NE(Signature, QueryKey::makeDecl(QueryKind::DeclSignature, Def, &Instance));
         EXPECT_NE(Signature, QueryKey::makeDecl(QueryKind::GlobalDeclType, Def));
+    }
+
+    // arch-sema-query. A mismatched factory cannot create an empty identity, even when debug checks are disabled.
+    TEST(SemaQueryKeyDeathTest, RejectsMismatchedFactories)
+    {
+        const hir::MonomorphKey Instance{};
+        EXPECT_DEATH(QueryKey::makeDecl(QueryKind::TypeLayoutCompute, {1U, 2U}), "invalid declaration query payload");
+        EXPECT_DEATH(QueryKey::makeDecl(QueryKind::AttributeDefRegister, {1U, 2U}, &Instance), "invalid declaration query payload");
+        EXPECT_DEATH(QueryKey::makeType(QueryKind::ProtocolCapability, {1U}), "invalid type query payload");
     }
 
     // Each query kind ignores unused storage in QueryKey, including the declaration fields alongside a full body key.
@@ -209,15 +219,66 @@ namespace ink::sema::test
             };
             (DropField(Fields), ...);
         };
-        Check(QueryKind::DeclSignature, &QueryKey::TargetDef, &QueryKey::InstanceKey);
-        Check(QueryKind::TypeLayoutCompute, &QueryKey::TargetType);
-        Check(QueryKind::NegativeNameProbe, &QueryKey::ProbedName, &QueryKey::QueryingModule);
-        Check(QueryKind::ProtocolCapability, &QueryKey::SubOpCode, &QueryKey::TargetType, &QueryKey::TemplateDefModule, &QueryKey::QueryingModule);
-        Check(QueryKind::ExtendValidate, &QueryKey::TargetType, &QueryKey::QueryingModule, &QueryKey::TargetDef, &QueryKey::InstanceKey);
-        Check(QueryKind::LowerFuncBody, &QueryKey::Body);
-        auto Wrapped = Full;
+        for (std::size_t Index = 0; Index < std::size(detail::QueryDescriptors); ++Index)
+        {
+            const auto Kind = static_cast<QueryKind>(Index);
+            const auto& Descriptor = detail::queryDescriptor(Kind);
+            SCOPED_TRACE(std::string(Descriptor.Label));
+            EXPECT_FALSE(Descriptor.Label.empty());
+            using enum detail::QueryKeyShape;
+            switch (Descriptor.Shape)
+            {
+            case InstantiatedDecl:
+                Check(Kind, &QueryKey::TargetDef, &QueryKey::InstanceKey);
+                EXPECT_EQ(Full, QueryKey::makeDecl(Kind, Full.TargetDef, Full.InstanceKey));
+                break;
+            case Decl:
+                Check(Kind, &QueryKey::TargetDef);
+                EXPECT_EQ(Full, QueryKey::makeDecl(Kind, Full.TargetDef));
+                break;
+            case Type:
+                Check(Kind, &QueryKey::TargetType);
+                EXPECT_EQ(Full, QueryKey::makeType(Kind, Full.TargetType));
+                break;
+            case Extend:
+                Check(Kind, &QueryKey::TargetType, &QueryKey::QueryingModule, &QueryKey::TargetDef, &QueryKey::InstanceKey);
+                EXPECT_NE(Full, QueryKey::makeDecl(Kind, Full.TargetDef));
+                break;
+            case Body:
+                Check(Kind, &QueryKey::Body);
+                EXPECT_EQ(Full, QueryKey::makeBody(Full.Body));
+                break;
+            case Protocol:
+                Check(Kind, &QueryKey::SubOpCode, &QueryKey::TargetType, &QueryKey::TemplateDefModule, &QueryKey::QueryingModule);
+                EXPECT_EQ(Full, QueryKey::makeProtocol(ProtocolOpKind::HasEq, Full.TargetType, Full.QueryingModule, Full.TemplateDefModule));
+                break;
+            case NameProbe:
+                Check(Kind, &QueryKey::ProbedName, &QueryKey::QueryingModule);
+                break;
+            case Invalid:
+                FAIL() << "unregistered query shape";
+            }
+        }
+        const auto Ordinary = QueryKey::makeBody(Full.Body);
+        EXPECT_EQ(Ordinary.TargetDef, hir::DefId{});
+        EXPECT_EQ(Ordinary.InstanceKey, nullptr);
+        auto Wrapped = Ordinary;
         ++Wrapped.Body.WrapLayerDepth;
-        EXPECT_NE(Full, Wrapped);
+        EXPECT_NE(Ordinary, Wrapped);
+        auto Synthesized = Ordinary;
+        Synthesized.Body.SynthTag = hir::SynthLifecycleTag::MemberwiseCopyCtor;
+        SemaTestHarness Harness;
+        auto& Engine = Harness.Session->queryEngine();
+        for (const auto Key : {Ordinary, Wrapped, Synthesized})
+        {
+            QueryGuard Guard(Engine, Key, {}, {});
+            ASSERT_EQ(Guard.enterResult(), QueryEnterResult::Entered);
+            ASSERT_EQ(Guard.finish(QueryOutcome::Success), QueryStatus::Completed);
+        }
+        Engine.invalidateSubgraph(Wrapped);
+        EXPECT_EQ(Engine.statusOf(Ordinary), QueryStatus::Completed);
+        EXPECT_EQ(Engine.statusOf(Synthesized), QueryStatus::Completed);
+        EXPECT_EQ(Engine.statusOf(Wrapped), QueryStatus::NotStarted);
     }
 
     // Verify QueryEngine detects self-cycles and multi-hop cycles, emits a single cycle diagnostic with CycleEdge notes, and suppresses cascaded failures on outer cycle frames.
@@ -355,9 +416,9 @@ namespace ink::sema::test
     {
         SemaTestHarness Harness;
         auto& Engine = Harness.Session->queryEngine();
-        auto Body = QueryKey::makeDecl(QueryKind::LowerFuncBody, {2U, 7U});
+        auto Body = QueryKey::makeBody({{2U, 7U}});
         Body.TargetDef = {1U, 3U};
-        const auto Protocol = QueryKey::makeType(QueryKind::ProtocolCapability, Harness.Session->typeTable().builtinBool());
+        const auto Protocol = QueryKey::makeProtocol(ProtocolOpKind::HasEq, Harness.Session->typeTable().builtinBool(), {2U});
         const QueryKey Probe{.Kind = QueryKind::NegativeNameProbe, .QueryingModule = {2U}, .ProbedName = core::NamePool::instance().intern("missing")};
         QueryGuard Root(Engine, Body, {}, {});
         QueryGuard Capability(Engine, Protocol, {}, {});
@@ -378,7 +439,7 @@ namespace ink::sema::test
         const core::SourceRange Span{core::SourceLocation::fromByteOffset(0U), core::SourceLocation::fromByteOffset(4U)};
 
         const QueryKey KeyRoot = QueryKey::makeDecl(QueryKind::DeclSignature, hir::DefId{0U, 1U});
-        const QueryKey KeyDep = QueryKey::makeDecl(QueryKind::LowerFuncBody, hir::DefId{0U, 2U});
+        const QueryKey KeyDep = QueryKey::makeBody({hir::DefId{0U, 2U}});
 
         {
             QueryGuard GuardDep(Engine, KeyDep, *Src, Span);
@@ -504,7 +565,7 @@ namespace ink::sema::test
             LayoutCalculator Layouts(Session);
             const auto Element = Session.typeTable().builtinChar();
             const auto Array = Session.typeTable().internArray(Element, 3U);
-            const auto Owner = QueryKey::makeDecl(QueryKind::LowerFuncBody, {0U, 708U});
+            const auto Owner = QueryKey::makeBody({{0U, 708U}});
             QueryGuard Caller(Engine, Owner, {}, {});
             ASSERT_EQ(Caller.enterResult(), QueryEnterResult::Entered);
             CandidateDiagnostics Outer;
@@ -782,7 +843,15 @@ func check() -> i32
             const auto Result = Harness.compile();
             EXPECT_FALSE(Result.Succeeded);
             EXPECT_TRUE(Result.HirModules.empty());
-            EXPECT_TRUE(Harness.hasDiagnostic(Async ? core::DiagnosticKind::SemaInvalidAsyncDeclaration : core::DiagnosticKind::SemaInvalidGeneratorDeclaration)) << Harness.dumpDiagnostics();
+            EXPECT_TRUE(Harness.hasDiagnostic(Async ? core::DiagnosticKind::SemaInvalidAsyncReturnType : core::DiagnosticKind::SemaInvalidGeneratorType)) << Harness.dumpDiagnostics();
+
+            // Bodyless declarations fail before the handle's return type is checked.
+            SemaTestHarness Declaration;
+            ASSERT_TRUE(Declaration.addSourceModule("app", std::string(Async ? "async" : "generator") + " func task() -> i32;"));
+            const auto Rejected = Declaration.compile();
+            EXPECT_FALSE(Rejected.Succeeded);
+            EXPECT_TRUE(Rejected.HirModules.empty());
+            EXPECT_TRUE(Declaration.hasDiagnostic(Async ? core::DiagnosticKind::SemaInvalidAsyncDeclaration : core::DiagnosticKind::SemaInvalidGeneratorDeclaration)) << Declaration.dumpDiagnostics();
         }
     }
 
@@ -826,7 +895,7 @@ func independent() -> i32 { return 4; }
         auto& Engine = Session.queryEngine();
         const auto Decode = QueryKey::makeDecl(QueryKind::BuiltinAttrDecode, *Annotated);
         const auto Signature = QueryKey::makeDecl(QueryKind::DeclSignature, *Annotated);
-        const auto Body = QueryKey::makeDecl(QueryKind::LowerFuncBody, *Annotated);
+        const auto Body = QueryKey::makeBody({*Annotated});
         const auto PlainSignature = QueryKey::makeDecl(QueryKind::DeclSignature, *Independent);
         EXPECT_TRUE(std::ranges::contains(Engine.dependenciesOf(Signature), Decode, &QueryEdge::Callee));
         EXPECT_TRUE(std::ranges::contains(Engine.dependenciesOf(Body), Decode, &QueryEdge::Callee));
@@ -1068,7 +1137,7 @@ const other: i32 = source();
         EXPECT_EQ(Harness.Session->findComptimeConstVal(DefA, nullptr), ValA);
 
         // 3. Rejected candidate strips edges pointing to discarded tentative keys while keeping transitive inputs.
-        const QueryKey KeyOwner = QueryKey::makeDecl(QueryKind::LowerFuncBody, hir::DefId{0U, 20U});
+        const QueryKey KeyOwner = QueryKey::makeBody({hir::DefId{0U, 20U}});
         const QueryKey KeyTentative = QueryKey::makeDecl(QueryKind::DeclSignature, hir::DefId{0U, 21U});
         const QueryKey KeyRealDep = QueryKey::makeDecl(QueryKind::DeclSignature, hir::DefId{0U, 22U});
         {
@@ -1375,7 +1444,7 @@ const other: i32 = source();
         EXPECT_EQ(LayoutPtr->Fields[0].FieldType, Int32Ty);
 
         // Rolled-back PendingExpansion subquery must not leave a dangling edge on its caller.
-        const QueryKey CallerKey = QueryKey::makeDecl(QueryKind::LowerFuncBody, hir::DefId{0U, 40U});
+        const QueryKey CallerKey = QueryKey::makeBody({hir::DefId{0U, 40U}});
         const QueryKey PendingKey = QueryKey::makeDecl(QueryKind::DeclSignature, hir::DefId{0U, 41U});
         {
             QueryGuard CallerGuard(Engine, CallerKey, {}, {});

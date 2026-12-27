@@ -495,6 +495,24 @@ namespace ink::sema
         UnsupportedFunctionVariadic,
         StringOwnedRaii,
         ReferenceNotPermitted,
+        BareArrayByValue,
+        NonMovableByValue,
+        OverAlignedByValue,
+    };
+
+    enum class MaterializeFailure : std::uint8_t
+    {
+        None,
+        CompileTimeOnly,
+        UnsupportedRepresentation,
+        InteriorMutability,
+        UserLifecycle,
+    };
+
+    struct MaterializeTypeResult
+    {
+            MaterializeFailure Failure = MaterializeFailure::None;
+            hir::TypeId OffendingType;
     };
 
     struct FfiSafetyResult

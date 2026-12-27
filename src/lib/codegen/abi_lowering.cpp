@@ -130,11 +130,41 @@ namespace ink::codegen
         return Type && Signature.IsData && Type == nativeScalarType(Type->getContext(), Signature.Result, PointerBits);
     }
 
-    bool AbiLowering::matchesNativeSignature(const llvm::GlobalValue& Value, const hir::NativeSignature& Signature, unsigned PointerBits)
+    bool AbiLowering::matchesNativeSignature(const llvm::GlobalValue& Value, const hir::NativeSignature& Signature, const target::TargetContext& Target)
     {
+        const auto PointerBits = static_cast<unsigned>(Target.pointerWidth());
         INK_RETURN_IF(Signature.IsData, llvm::isa<llvm::GlobalVariable>(Value) && matchesNativeDataType(Value.getValueType(), Signature, PointerBits));
         const auto* Function = llvm::dyn_cast<llvm::Function>(&Value);
-        return Function && Function->getCallingConv() == toLlvmCallingConv(Signature.Abi) && Function->getFunctionType() == nativeFunctionType(Value.getContext(), Signature, PointerBits);
+        INK_RETURN_IF(!Function || Function->getCallingConv() != toLlvmCallingConv(Signature.Abi) || Function->getFunctionType() != nativeFunctionType(Value.getContext(), Signature, PointerBits), false);
+        const auto Matches = [&](unsigned Index, hir::NativeScalar Scalar)
+        {
+            const auto Ext = hir::nativeExtension(Target, Signature.Abi, Scalar);
+            const auto Attributes = Function->getAttributes();
+            return Attributes.hasAttributeAtIndex(Index, llvm::Attribute::SExt) == Ext.SignExt && Attributes.hasAttributeAtIndex(Index, llvm::Attribute::ZExt) == Ext.ZeroExt;
+        };
+        INK_RETURN_IF(!Matches(llvm::AttributeList::ReturnIndex, Signature.Result), false);
+        for (unsigned I = 0; I < Signature.paramCount(); ++I)
+        {
+            INK_RETURN_IF(!Matches(llvm::AttributeList::FirstArgIndex + I, Signature.Params[I]), false);
+        }
+        return true;
+    }
+
+    void AbiLowering::applyNativeExtensions(llvm::Function& Function, const hir::NativeSignature& Signature, const target::TargetContext& Target)
+    {
+        const auto Apply = [&](unsigned Index, hir::NativeScalar Scalar)
+        {
+            const auto Ext = hir::nativeExtension(Target, Signature.Abi, Scalar);
+            if (Ext.SignExt || Ext.ZeroExt)
+            {
+                Function.addAttributeAtIndex(Index, llvm::Attribute::get(Function.getContext(), Ext.SignExt ? llvm::Attribute::SExt : llvm::Attribute::ZExt));
+            }
+        };
+        Apply(llvm::AttributeList::ReturnIndex, Signature.Result);
+        for (unsigned I = 0; I < Signature.paramCount(); ++I)
+        {
+            Apply(llvm::AttributeList::FirstArgIndex + I, Signature.Params[I]);
+        }
     }
 
     llvm::CallingConv::ID AbiLowering::toLlvmCallingConv(hir::AbiKind Abi) noexcept
@@ -206,7 +236,8 @@ namespace ink::codegen
             }
             else
             {
-                Lowered = llvm::StructType::get(LlvmCtx, {llvm::PointerType::getUnqual(LlvmCtx), llvm::PointerType::getUnqual(LlvmCtx)}, false);
+                const auto Bytes = std::max(target().pointerByteWidth(), target().functionPointerByteWidth());
+                Lowered = llvm::StructType::get(LlvmCtx, {llvm::ArrayType::get(llvm::Type::getInt8Ty(LlvmCtx), Bytes), llvm::PointerType::getUnqual(LlvmCtx)}, true);
             }
             break;
         case hir::SemTypeKind::Array:
@@ -230,7 +261,39 @@ namespace ink::codegen
                     INK_RETURN_IF(!Lowered, nullptr);
                     break;
                 }
-                Lowered = llvm::ArrayType::get(llvm::Type::getInt8Ty(LlvmCtx), Layout->ByteSize);
+                if (Types.isTaskInstance(Type) || Types.isGeneratorInstance(Type, hir::GeneratorKind::Sync) || Types.isGeneratorInstance(Type, hir::GeneratorKind::Async))
+                {
+                    auto* Ptr = llvm::PointerType::getUnqual(LlvmCtx);
+                    Lowered = llvm::StructType::get(LlvmCtx, {Ptr, Ptr}, false);
+                    break;
+                }
+                auto* Byte = llvm::Type::getInt8Ty(LlvmCtx);
+                if (Layout->IsUnion || Layout->Fields.empty())
+                {
+                    Lowered = llvm::ArrayType::get(Byte, Layout->ByteSize);
+                    break;
+                }
+                // The semantic layout controls offsets even for nested packed
+                // records. Never let LLVM insert another layer of padding.
+                llvm::SmallVector<llvm::Type*, 8> Members;
+                std::uint64_t End = 0U;
+                for (const auto& Field : Layout->Fields)
+                {
+                    INK_RETURN_IF(Field.ByteOffset < End || Field.ByteOffset > Layout->ByteSize || Field.ByteSize > Layout->ByteSize - Field.ByteOffset || Field.FieldType == Type, nullptr);
+                    llvm::Type* Member = lowerStorageType(Field.FieldType);
+                    INK_RETURN_IF(!Member || !Member->isSized(), nullptr);
+                    if (Field.ByteOffset > End)
+                    {
+                        Members.push_back(llvm::ArrayType::get(Byte, Field.ByteOffset - End));
+                    }
+                    Members.push_back(Member);
+                    End = Field.ByteOffset + Field.ByteSize;
+                }
+                if (End < Layout->ByteSize)
+                {
+                    Members.push_back(llvm::ArrayType::get(Byte, Layout->ByteSize - End));
+                }
+                Lowered = llvm::StructType::get(LlvmCtx, Members, true);
                 break;
             }
         default:
@@ -479,7 +542,9 @@ namespace ink::codegen
                     }
                     if (isValidAlignment(Param.ExplicitAlign))
                     {
-                        Value.addParamAttr(Index, llvm::Attribute::getWithAlignment(Value.getContext(), llvm::Align(Param.ExplicitAlign)));
+                        const auto Alignment = llvm::Align(Param.ExplicitAlign);
+                        const auto Attr = Param.Role == hir::LoweredParamRole::DirectAggregate ? llvm::Attribute::getWithStackAlignment(Value.getContext(), Alignment) : llvm::Attribute::getWithAlignment(Value.getContext(), Alignment);
+                        Value.addParamAttr(Index, Attr);
                     }
                     ++Index;
                 }

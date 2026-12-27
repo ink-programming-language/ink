@@ -69,7 +69,7 @@ namespace ink::sema::test
         ASSERT_TRUE(A && B && F);
         auto& Session = *Harness.Session;
         auto& Engine = Session.queryEngine();
-        const auto Root = QueryKey::makeDecl(QueryKind::LowerFuncBody, *F);
+        const auto Root = QueryKey::makeBody({*F});
         const auto Outer = QueryKey::makeDecl(QueryKind::ComptimeConstEval, *A);
         const auto Inner = QueryKey::makeDecl(QueryKind::ComptimeConstEval, *B);
         Engine.invalidateSubgraph(Inner);
@@ -338,13 +338,36 @@ public func run() -> void { take(1); take(2); silent(); }
     // Invalid inferred values are diagnostic-only, whether the variable is referenced or unused.
     TEST(SemaRegressionTest, InvalidInferredLocalsNeverProduceHir)
     {
-        for (const auto* Text : {"func f() -> i32 { var x = missing; return x; }", "func f() -> i32 { var x = [1, 2]; return 1; }"})
+        for (const auto* Text : {"func f() -> i32 { var x = missing; return x; }", "func f() -> i32 { var x = [1, true]; return 1; }"})
         {
             SemaTestHarness Harness;
             ASSERT_TRUE(Harness.addSourceModule("app", Text));
             auto Out = Harness.compile();
             EXPECT_FALSE(Out.Succeeded);
             EXPECT_TRUE(Out.HirModules.empty());
+        }
+    }
+
+    // Both inferred and discarded collections retain their two evaluations in a constructed array.
+    TEST(SemaRegressionTest, InferredAndDiscardedArraysReachHir)
+    {
+        SemaTestHarness Harness;
+        ASSERT_TRUE(Harness.addSourceModule("app", "func f() -> i32 { var x = [1, 2]; _ = [1, 2]; return 1; }"));
+        const auto Out = Harness.compile();
+        ASSERT_TRUE(Out.Succeeded) << Harness.dumpDiagnostics();
+        ASSERT_EQ(Out.HirModules.size(), 1U);
+        ASSERT_EQ(Out.HirModules.front()->functions().size(), 1U);
+        const auto Stmts = Out.HirModules.front()->functions().front()->RootBlock->Statements;
+        ASSERT_EQ(Stmts.size(), 3U);
+        ASSERT_EQ(Stmts[0]->kind(), hir::HirStmtKind::SlotInit);
+        ASSERT_EQ(Stmts[1]->kind(), hir::HirStmtKind::Expr);
+        for (const auto* Value : {static_cast<const hir::HirSlotInitStmt*>(Stmts[0])->InitValue, static_cast<const hir::HirExprStmt*>(Stmts[1])->Expr})
+        {
+            ASSERT_EQ(Value->kind(), hir::HirExprKind::Construct);
+            const auto* Array = static_cast<const hir::HirConstructExpr*>(Value);
+            EXPECT_EQ(Array->Plan.InitKind, hir::ConstructInitKind::ArrayElementsOrRepeat);
+            EXPECT_EQ(Array->OrderedEvalArgs.size(), 2U);
+            EXPECT_EQ(Harness.Session->typeTable().get(Array->type()).ArrayCount, 2U);
         }
     }
 
@@ -360,10 +383,10 @@ public func run() -> void { take(1); take(2); silent(); }
         }
     }
 
-    // Unsupported for-in and discarded collections must fail even if no value is consumed.
+    // Unsupported for-in and local alias declarations must fail even if no value is consumed.
     TEST(SemaRegressionTest, UnsupportedStatementsAreDiagnosed)
     {
-        for (const auto* Text : {"func f() -> i32 { for (i in items) { return 7; } return 3; }", "func f() -> i32 { _ = [1, 2]; return 1; }"})
+        for (const auto* Text : {"func f() -> i32 { for (i in items) { return 7; } return 3; }", "func f() -> i32 { using I = i32; return 1; }"})
         {
             SemaTestHarness Harness;
             ASSERT_TRUE(Harness.addSourceModule("app", Text));
@@ -490,9 +513,9 @@ public func run() -> void { take(1); take(2); silent(); }
         ASSERT_EQ(Decls.size(), 3U);
         auto& Queries = Harness.Session->queryEngine();
         Queries.invalidateSubgraph(QueryKey::makeDecl(QueryKind::DeclSignature, Decls[0]));
-        EXPECT_EQ(Queries.statusOf(QueryKey::makeDecl(QueryKind::LowerFuncBody, Decls[0])), QueryStatus::NotStarted);
-        EXPECT_EQ(Queries.statusOf(QueryKey::makeDecl(QueryKind::LowerFuncBody, Decls[1])), QueryStatus::NotStarted);
-        EXPECT_EQ(Queries.statusOf(QueryKey::makeDecl(QueryKind::LowerFuncBody, Decls[2])), QueryStatus::Completed);
+        EXPECT_EQ(Queries.statusOf(QueryKey::makeBody({Decls[0]})), QueryStatus::NotStarted);
+        EXPECT_EQ(Queries.statusOf(QueryKey::makeBody({Decls[1]})), QueryStatus::NotStarted);
+        EXPECT_EQ(Queries.statusOf(QueryKey::makeBody({Decls[2]})), QueryStatus::Completed);
     }
 
     // Missing signature reads block subsequent reuse until a concrete signature can be loaded.
@@ -500,11 +523,11 @@ public func run() -> void { take(1); take(2); silent(); }
     {
         SemaTestHarness Harness;
         auto& Queries = Harness.Session->queryEngine();
-        const auto Key = QueryKey::makeDecl(QueryKind::LowerFuncBody, hir::DefId{0, 8});
+        const auto Key = QueryKey::makeBody({hir::DefId{0, 8}});
         const hir::DefId Missing{0U, 9U};
         // Pure findFunctionDetail must not record query dependency edges.
         {
-            const auto PureKey = QueryKey::makeDecl(QueryKind::LowerFuncBody, hir::DefId{0, 7});
+            const auto PureKey = QueryKey::makeBody({hir::DefId{0, 7}});
             QueryGuard Pure(Queries, PureKey, {}, {});
             ASSERT_EQ(Pure.enterResult(), QueryEnterResult::Entered);
             EXPECT_EQ(Harness.Session->findFunctionDetail(Missing), nullptr);
@@ -531,7 +554,7 @@ public func run() -> void { take(1); take(2); silent(); }
     {
         SemaTestHarness Harness;
         auto& Queries = Harness.Session->queryEngine();
-        const auto Caller = QueryKey::makeDecl(QueryKind::LowerFuncBody, hir::DefId{0, 1});
+        const auto Caller = QueryKey::makeBody({hir::DefId{0, 1}});
         const auto Nested = QueryKey::makeDecl(QueryKind::DeclSignature, hir::DefId{0, 2});
         const auto Input = QueryKey::makeDecl(QueryKind::DeclSignature, hir::DefId{0, 3});
         QueryGuard Owner(Queries, Caller, {}, {});
@@ -566,7 +589,7 @@ public func run() -> void { take(1); take(2); silent(); }
         const auto Missing = core::NamePool::instance().intern("missing");
         const auto Present = core::NamePool::instance().intern("present");
         const QueryKey Probe{.Kind = QueryKind::NegativeNameProbe, .QueryingModule = *Module, .ProbedName = Missing};
-        const auto Caller = QueryKey::makeDecl(QueryKind::LowerFuncBody, *Run);
+        const auto Caller = QueryKey::makeBody({*Run});
         const VisibilityAccessContext Access{.FromModule = *Consumer};
         Queries.invalidateSubgraph(Caller);
         for (bool Selected : {false, true})
@@ -610,7 +633,7 @@ public func run() -> void { take(1); take(2); silent(); }
             SCOPED_TRACE(Outcome == QueryOutcome::SubstitutionFailure ? "substitution failure" : "pending expansion");
             SemaTestHarness Harness;
             auto& Queries = Harness.Session->queryEngine();
-            const auto Caller = QueryKey::makeDecl(QueryKind::LowerFuncBody, {0U, 1U});
+            const auto Caller = QueryKey::makeBody({{0U, 1U}});
             const auto Nested = QueryKey::makeDecl(QueryKind::DeclSignature, {0U, 2U});
             const QueryKey Probe{.Kind = QueryKind::NegativeNameProbe, .QueryingModule = {0U}, .ProbedName = core::NamePool::instance().intern("missing")};
             QueryGuard Owner(Queries, Caller, {}, {});
@@ -838,7 +861,7 @@ public func run() -> void { take(1); take(2); silent(); }
         expectSourceDiagnostic("using Alias = i32; #[Alias] func f() -> void {}", core::DiagnosticKind::SemaMetaPathNotCanonical);
         expectSourceDiagnostic("func f(x: slice[n = i32]) -> void {}", core::DiagnosticKind::SemaNamedArgOnBuiltinType);
         expectSourceDiagnostic("using Alias = 1;", core::DiagnosticKind::SemaTypeAliasNotAType);
-        expectSourceDiagnostic("func f(x: (i32)) -> void {}", core::DiagnosticKind::SemaInvalidTypeofOperand);
+        expectSourceDiagnostic("func f(x: (1)) -> void {}", core::DiagnosticKind::SemaInvalidTypeofOperand);
     }
 
     // Type bodies restrict Self, nested blocks cannot shadow a template parameter, and local declarations reject static.

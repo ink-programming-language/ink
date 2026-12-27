@@ -1,5 +1,6 @@
 #include "../expected_assertions.h"
 #include "ink/core/name/name_pool.h"
+#include "ink/hir/aggregate_mapping.h"
 #include "ink/hir/hir_arena.h"
 #include "ink/hir/hir_builder.h"
 #include "ink/hir/hir_expr.h"
@@ -35,6 +36,46 @@ namespace ink::hir
             return target::TargetContext::tryCreate(Arch, OS, target::ByteOrder::LittleEndian, true, std::move(Metadata));
         }
     } // namespace
+
+    // The Ink ABI uses memory-order byte positions on either endianness. A
+    // cross-word field must not consume the padding between the two fields.
+    TEST(HirTargetAbiTest, RejectsCorruptedAggregateByteRanges)
+    {
+        for (const auto Order : target::allByteOrders())
+        {
+            INK_ASSERT_OK_AND_ASSIGN(const auto Target, target::TargetContext::tryCreate(target::TargetArch::AArch64, target::TargetOS::Linux, Order));
+            HirArena Arena;
+            TypeTable Types(Arena, Target);
+            LayoutTable Layouts(Arena, Types);
+            const auto Type = Types.internNominal({0U, 1U}, TypeFlags::HasTrivialDrop);
+            const FieldLayout Fields[] = {
+                {.FieldType = Types.builtinInt(8U, Signedness::Unsigned), .ByteOffset = 0U, .ByteSize = 1U, .EffectiveAlign = 1U},
+                {.FieldType = Types.builtinFloat(64U), .ByteOffset = 2U, .ByteSize = 8U, .EffectiveAlign = 1U},
+            };
+            Layouts.storeLayout(Type, {.Type = Type, .ByteSize = 10U, .ByteAlign = 1U, .Fields = Fields});
+            const TargetAbiClassifier Classifier(Types, Layouts);
+            const auto Output = Classifier.classifyFunctionSignature({.ReturnType = Type}, false);
+            ASSERT_TRUE(Output);
+            const auto& Components = Output->ReturnType.Elements;
+            ASSERT_EQ(Components.size(), 2U);
+            EXPECT_EQ(Components[0].ObjectBytes, (std::vector<PhysicalByteRange>{{0U, 0U, 1U}, {2U, 2U, 6U}}));
+            EXPECT_EQ(Components[1].ObjectBytes, (std::vector<PhysicalByteRange>{{8U, 0U, 2U}}));
+            EXPECT_TRUE(verifyAggregateMapping(Types, Layouts, Type, AbiKind::Ink, Components));
+            const PhysicalByteRange Invalid[] = {
+                {2U, 1U, 6U},
+                {1U, 1U, 7U},
+                {2U, 2U, 5U},
+                {2U, 2U, std::numeric_limits<std::uint64_t>::max()},
+                {std::numeric_limits<std::uint64_t>::max(), 2U, 6U},
+            };
+            for (const auto& Replacement : Invalid)
+            {
+                auto Modified = Components;
+                Modified[0].ObjectBytes.back() = Replacement;
+                EXPECT_FALSE(verifyAggregateMapping(Types, Layouts, Type, AbiKind::Ink, Modified));
+            }
+        }
+    }
 
     // Keep printed spellings, unknown-kind fallbacks and runtime trap codes independent of the HIR definition table.
     TEST(HirExprTest, PreservesSpellingsAndTrapCodes)
@@ -848,6 +889,156 @@ namespace ink::hir
         EXPECT_FALSE(Points.back().IsReachable);
     }
 
+    // A next adapter must directly return a task and bind both constructors of the matching optional instance.
+    TEST(HirBuilderDeathTest, RejectsMisplacedOrMismatchedGeneratorAdapter)
+    {
+        const auto Build = [](unsigned Error)
+        {
+            HirArena Arena;
+            const auto Target = target::TargetContext::native();
+            TypeTable Types(Arena, Target);
+            const auto Instance = [&](DefId Template, TypeId Item)
+            {
+                const auto Arg = GenericArg::makeType(Item);
+                return Types.internNominalInstance(Template, {.TemplateDef = Template, .CanonicalArgs = {&Arg, 1U}}, TypeFlags::None);
+            };
+            Types.bindTaskTemplate({0U, 1U});
+            Types.bindGeneratorTemplate({0U, 2U}, GeneratorKind::Async);
+            const auto Item = Types.builtinInt(32U, Signedness::Signed);
+            const auto Generator = Instance({0U, 2U}, Item);
+            const auto Optional = Instance({0U, 3U}, Error == 1U ? Types.builtinBool() : Item);
+            const auto Task = Instance({0U, 1U}, Optional);
+            const auto Self = Types.internReference(Generator, Error == 2U ? Qualifier::Const : Qualifier::Mut);
+            const auto* Key = Types.get(Optional).InstanceKey;
+            HirBuilder Builder(Arena, Types);
+            const auto Params = Builder.beginFunction({.OwnerDef = {0U, 4U}, .InstanceKey = Types.get(Generator).InstanceKey, .Signature = {.ReceiverType = Self, .ReturnType = Task}});
+            const auto Slot = Builder.allocateSlot({.Kind = LocalSlotKind::ReceiverSelf, .Type = Self, .BindingKind = SlotBindingKind::Reference, .DeclarationScope = Params});
+            const auto Scope = Builder.pushCleanupScope(Params);
+            const auto* Adapter = Builder.buildGeneratorNext(Slot, {{0U, 5U}, Types.get(Task).InstanceKey}, {{0U, 6U}, Key}, {{0U, 7U}, Error == 3U ? nullptr : Key}, Task, {});
+            std::vector<const HirStmt*> Statements;
+            if (Error == 4U)
+            {
+                Statements.push_back(Builder.buildExprStmt(Adapter, {}, {}));
+            }
+            Statements.push_back(Builder.buildReturn(Scope, Adapter, {}, {}));
+            const auto* Body = Builder.finalizeAfterFlow(Builder.sealBeforeFlow(Builder.buildBlock(Scope, Statements, {})));
+            EXPECT_EQ(Body->CoroutinePlan, nullptr);
+            EXPECT_EQ(cast<HirReturnStmt>(Body->RootBlock->Statements.back())->Value, Adapter);
+        };
+        Build(0U);
+        for (unsigned Error = 1U; Error <= 4U; ++Error)
+        {
+            EXPECT_DEATH(Build(Error), "");
+        }
+    }
+
+    // Metadata cannot bind a detached call, alias storage, reuse an argument key, or omit a cancellation dependency.
+    TEST(HirBuilderDeathTest, RejectsDetachedAndIncompleteCoroutinePlans)
+    {
+        const auto Run = [](unsigned Error)
+        {
+            HirArena Arena;
+            const auto Target = target::TargetContext::native();
+            TypeTable Types(Arena, Target);
+            HirBuilder Builder(Arena, Types);
+            const auto I32 = Types.builtinInt(32U, Signedness::Signed);
+            const auto Task = Types.internNominal({0U, 1U}, TypeFlags::None);
+            const HirFunctionHeader Header{.Signature = {.ReturnType = Task}};
+            const HirCoroutineInfo Info{.Kind = CoroutineKind::Async, .BodyResultType = Types.builtinVoid()};
+            const auto Scope = Builder.pushCleanupScope(Builder.beginFunction(Header, Info));
+            Builder.setHandleCtor({.MethodDef = {0U, 2U}});
+            const auto Input = Builder.allocateSlot({.Type = Task, .DeclarationScope = Scope});
+            const auto Child = Builder.allocateSlot({.Kind = LocalSlotKind::AwaitTask, .Type = Task, .DeclarationScope = Scope});
+            const auto Flag = Builder.allocateDropFlagForSlot(Child);
+            const auto Arg = Builder.allocateSlot({.Kind = LocalSlotKind::StmtTemporary, .Type = I32, .DeclarationScope = Scope});
+            const auto* Operand = Builder.buildMoveSlot(Input, Task, {});
+            const auto* Await = Builder.buildAwait(Operand, Child, I32, PlaceCategory::Rvalue, {});
+            HirCallDesc Desc;
+            const std::array<const HirExpr*, 1> Args{Await};
+            const std::array Map{0U};
+            Desc.Target = HirDirectCallTarget{{0U, 3U}};
+            Desc.OrderedEvalArgs = Args;
+            Desc.ParamToEvalOrderMap = Map;
+            Desc.ResultType = Types.builtinVoid();
+            const auto* Call = Builder.buildCall(Desc);
+            Builder.registerReservation({Error == 1U ? Builder.buildCall(Desc) : Call, ReservationKind::Argument, 0U, Arg});
+            if (Error == 2U)
+            {
+                Builder.registerReservation({Call, ReservationKind::Argument, 0U, Builder.allocateSlot({.Type = I32, .DeclarationScope = Scope})});
+            }
+            const std::array Statements{Builder.buildExprStmt(Call, {}, {})};
+            const auto* Root = Error == 3U ? Builder.buildBlock(Scope, {}, {}) : Builder.buildBlock(Scope, Statements, {});
+            auto Draft = Builder.sealBeforeFlow(Root);
+            const std::array Slots{Child, Arg};
+            const std::array Flags{Flag};
+            const std::array Pending{Arg};
+            const std::array Cleanup{HirSuspendCleanup{.Kind = SuspendCleanupKind::ArgumentStorage, .Value = {Arg}}, HirSuspendCleanup{.Scope = Scope}};
+            HirSuspendPoint Point{.IsReachable = true, .LiveSlots = Slots, .LiveFlags = Flags, .PendingArgs = Pending, .Cleanup = Cleanup};
+            if (Error == 4U)
+            {
+                Point.LiveFlags = {};
+            }
+            if (Error == 5U)
+            {
+                Point.Cleanup = Point.Cleanup.last(1U);
+            }
+            if (Error == 6U)
+            {
+                Point.IsReachable = false;
+            }
+            Draft.setSuspendPoint(0U, Point);
+            const auto* Body = Builder.finalizeAfterFlow(std::move(Draft));
+            EXPECT_EQ(Body->CoroutinePlan->Reservations.front().Owner, Call);
+        };
+        Run(0U);
+        for (unsigned I = 1U; I <= 6U; ++I)
+        {
+            SCOPED_TRACE(I);
+            EXPECT_DEATH(Run(I), "inconsistent coroutine");
+        }
+    }
+
+    // The interval map owns its storage and the structural visitor sees one operand even for a long spread.
+    TEST(HirBuilderDeathTest, ValidatesArrayProjectionIntervalsAndSourceEdges)
+    {
+        HirArena Arena;
+        const auto Target = target::TargetContext::native();
+        TypeTable Types(Arena, Target);
+        HirBuilder Builder(Arena, Types);
+        const auto I32 = Types.builtinInt(32U, Signedness::Signed);
+        const auto Pair = Types.internArray(I32, 2U);
+        const auto Scope = Builder.pushCleanupScope(Builder.beginFunction({.Signature = {.ReturnType = Types.builtinVoid()}}));
+        const auto Slot = Builder.allocateSlot({.Type = Pair, .DeclarationScope = Scope});
+        const auto* Value = Builder.buildSlotRef(Slot, Pair, PlaceCategory::ConstPlace, {});
+        const ConstructPlan Plan{.InitKind = ConstructInitKind::ArrayElementsOrRepeat, .ConstructedType = Pair};
+        std::array Projections{HirArrayProjection{0U, 2U, true}};
+        const auto Build = [&]()
+        {
+            return Builder.buildConstruct(Plan, HirDestination::none(), std::array{Value}, {}, {}, ConstructArrayMode::Elements, Projections);
+        };
+        const auto* Array = hir::cast<HirConstructExpr>(Build());
+        Projections[0].FirstElement = 1U;
+        EXPECT_DEATH(Build(), "projection interval");
+        Projections[0] = {0U, 1U, true};
+        EXPECT_DEATH(Build(), "spread");
+        EXPECT_DEATH(Builder.buildConstruct(Plan, HirDestination::none(), {}, {}, {}, ConstructArrayMode::Repeat), "single source");
+        ASSERT_EQ(Array->ArrayProjections.size(), 1U);
+        EXPECT_EQ(Array->ArrayProjections.front().FirstElement, 0U);
+        EXPECT_EQ(Array->ArrayProjections.front().Length, 2U);
+        std::vector<const HirExpr*> Visited;
+        const auto OnExpr = [&](const HirExpr& Child)
+        {
+            Visited.push_back(&Child);
+        };
+        const auto OnStmt = [](const HirStmt&)
+        {
+            ADD_FAILURE() << "Unexpected statement edge";
+        };
+        forEachChild(*Array, OnExpr, OnStmt);
+        ASSERT_EQ(Visited.size(), 1U);
+        EXPECT_EQ(Visited.front(), Value);
+    }
+
     // Call arguments and index maps survive their temporary vectors, dispatch exposes only the active target, and hir::isa/cast/dynCast validate concrete node kinds.
     TEST(HirBuilderTest, CallTargetsArgumentLifetimeAndHirCast)
     {
@@ -1317,6 +1508,7 @@ namespace ink::hir
             {NativeScalar::Bool, "bool", Form::Integer, 1U, 1U},
             {NativeScalar::Pointer, "ptr", Form::Pointer, 32U, 64U},
             {NativeScalar::USize, "usize", Form::Integer, 32U, 64U},
+            {NativeScalar::U8, "u8", Form::Integer, 8U, 8U},
             {NativeScalar::I32, "i32", Form::Integer, 32U, 32U},
             {NativeScalar::U32, "u32", Form::Integer, 32U, 32U},
             {NativeScalar::I64, "i64", Form::Integer, 64U, 64U},
@@ -1342,11 +1534,38 @@ namespace ink::hir
                 Physical.ReturnRole = Entry.Form == Form::Void ? LoweredReturnRole::Void : LoweredReturnRole::DirectScalarOrPtr;
                 Physical.ReturnType.Form = Entry.Form;
                 Physical.ReturnType.BitWidth = Entry.Form == Form::Pointer ? 0U : Bits;
+                Physical.ReturnAttrs.ZeroExt = Entry.Scalar == NativeScalar::Bool || (Entry.Scalar == NativeScalar::U8 && Arch == target::TargetArch::X86);
                 EXPECT_TRUE(Signature.matches(Physical, Target)) << Entry.WireName;
                 if (Entry.Form == Form::Integer || Entry.Form == Form::Float)
                 {
                     ++Physical.ReturnType.BitWidth;
                     EXPECT_FALSE(Signature.matches(Physical, Target)) << Entry.WireName;
+                }
+            }
+        }
+    }
+
+    // ffi-link-symbol. Every decorated runtime symbol must identify its own entry, including targets with a C underscore prefix.
+    TEST(HirTargetAbiTest, RuntimeEntriesRoundTripAcrossTargets)
+    {
+        static constexpr const RuntimeEntry* Entries[] = {
+#define INK_RUNTIME_ENTRY(Id, ...) &runtime::Id,
+#include "ink/hir/runtime_entries.def"
+#undef INK_RUNTIME_ENTRY
+        };
+        EXPECT_TRUE(runtime::Trap.NoReturn);
+        EXPECT_EQ(runtime::TaskPollChild.Signature.paramCount(), 5U);
+        EXPECT_EQ(runtime::TaskPollChild.Signature.Params[3], NativeScalar::U8);
+        for (const auto Arch : target::allTargetArches())
+        {
+            const auto Width = target::defaultPointerWidth(Arch).value_or(target::PointerWidth::Bits64);
+            for (const auto OS : target::allTargetOSes())
+            {
+                INK_ASSERT_OK_AND_ASSIGN(const auto Target, target::TargetContext::tryCreate(Width, target::ByteOrder::LittleEndian, Arch, OS));
+                for (const auto* Entry : Entries)
+                {
+                    const auto Decorated = Target.decorateExternalSymbol(Entry->SymbolName, toCallingConvention(Entry->Signature.Abi), true);
+                    EXPECT_EQ(runtime::findEntry(Target, Decorated), Entry) << Decorated;
                 }
             }
         }

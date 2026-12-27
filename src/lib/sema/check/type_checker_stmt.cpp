@@ -5,6 +5,7 @@
 #include "ink/core/numeric/integer_bits.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/hir/hir_builder.h"
+#include "ink/hir/hir_visitor.h"
 #include "ink/sema/check/binary_op_map.h"
 #include "ink/sema/check/conversion_checker.h"
 #include "ink/sema/check/switch_checker.h"
@@ -32,6 +33,23 @@ namespace ink::sema
 {
     namespace
     {
+        const hir::HirStmt* discardValue(hir::HirBuilder& Builder, const CheckedExprResult& Value, const hir::SemType& Type, hir::CleanupScopeId Scope, std::vector<hir::StmtTemporaryCleanup> Cleanup, core::SourceRange Span)
+        {
+            // A discarded place is only read. An owned result still has a lifetime,
+            // ending before older argument temporaries of the same expression.
+            // Delegation initializes the receiver in place. It never produces
+            // an independent temporary, including for a nontrivial receiver.
+            const auto* Init = hir::dynCast<hir::HirConstructExpr>(Value.expression());
+            if (Value.Category != hir::PlaceCategory::Rvalue || Type.Kind == hir::SemTypeKind::Void || hir::hasTypeFlag(Type.Flags, hir::TypeFlags::HasTrivialDrop) || (Init && Init->Plan.TargetKind == hir::ConstructTargetKind::DelegatedSelf))
+            {
+                return Builder.buildExprStmt(Value.expression(), Cleanup, Span);
+            }
+            const auto Slot = Builder.allocateSlot({.Kind = hir::LocalSlotKind::StmtTemporary, .Type = Value.Type, .Span = Span, .DeclarationScope = Scope});
+            const auto Flag = Builder.allocateDropFlagForSlot(Slot);
+            Cleanup.insert(Cleanup.begin(), hir::StmtTemporaryCleanup{Slot, Flag, {}});
+            return Builder.buildSlotInit(Slot, Value.expression(), Cleanup, Span);
+        }
+
         struct ScopedControlBoundary
         {
                 std::uint32_t& Depth;
@@ -88,6 +106,12 @@ namespace ink::sema
         const hir::CleanupScopeId BlockCleanup = Active->Builder->pushCleanupScope(ParentCleanup, ScopeFlags);
 
         std::vector<const hir::HirStmt*> LoweredStmts;
+        const auto* Owner = Session.findLoadedDeclHeader(Active->OwnerDef);
+        if (Owner && Owner->Kind == SemDeclKind::Constructor && !Active->Delegation && frontend::ast::cast<frontend::ast::FuncDecl>(Owner->AstDecl)->Body == Block)
+        {
+            const ScopedValue CleanupGuard(Active->CurrentCleanup, BlockCleanup);
+            Active->StatementFailed |= !emitFieldDefaults(LoweredStmts);
+        }
         std::size_t Index = 0;
         for (const frontend::ast::Stmt* Stmt : Block->Statements)
         {
@@ -138,7 +162,7 @@ namespace ink::sema
         }
 
         INK_RETURN_IF(CondHir == nullptr, nullptr);
-        const hir::HirStmt* IfHir = Active->Builder->buildIf(CondHir, {}, ThenHir, ElseHir, Span);
+        const hir::HirStmt* IfHir = Active->Builder->buildIf(CondHir, statementTemporaries(CondHir), ThenHir, ElseHir, Span);
         if (HasInit)
         {
             HeaderStmts.push_back(IfHir);
@@ -158,6 +182,18 @@ namespace ink::sema
                 return Origin;
             }
             return localBorrowOrigin(Conditional->ElseExpr);
+        }
+        if (const auto* Field = hir::dynCast<hir::HirFieldAccessExpr>(Place))
+        {
+            return localBorrowOrigin(Field->Base);
+        }
+        if (const auto* Element = hir::dynCast<hir::HirTupleElementExpr>(Place))
+        {
+            return localBorrowOrigin(Element->Base);
+        }
+        if (const auto* Index = hir::dynCast<hir::HirArrayOrSliceIndexExpr>(Place))
+        {
+            INK_RETURN_IF(Session.typeTable().get(Index->Base->type()).Kind == hir::SemTypeKind::Array, localBorrowOrigin(Index->Base));
         }
         // Indirect pointers, intermediate reference bindings and borrowed call results are not direct origins.
         if (Place->kind() == hir::HirExprKind::SlotRef)
@@ -188,6 +224,11 @@ namespace ink::sema
     const hir::HirExpr* TypeChecker::bindReference(CheckedExprResult Value, hir::TypeId RefType, ReferenceUse Use, core::SourceRange Span)
     {
         INK_RETURN_IF(Value.isError() || Value.IsDivergent, Value.isError() ? nullptr : Value.expression());
+        if (Value.expression() && Value.expression()->isUnalignedPacked())
+        {
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaPackedUnalignedAccessForbidden>(Active->Source, Span, formatTypeName(Session, Value.Type), "reference binding requires natural alignment");
+            return nullptr;
+        }
         const auto& Ref = Session.typeTable().get(RefType);
         if (!Ref.IsConstQual)
         {
@@ -198,6 +239,7 @@ namespace ink::sema
             Value = finalizeUntypedOrConvert(std::move(Value), Ref.ElementType, Span);
         }
         INK_RETURN_IF(Value.isError() || Value.expression() == nullptr, nullptr);
+        INK_RETURN_IF(Use != ReferenceUse::Argument && !checkSliceLifetime(Value.expression(), Use == ReferenceUse::Return), nullptr);
         const bool NeedsTemporary = Value.Category == hir::PlaceCategory::Rvalue || Value.expression()->category() == hir::PlaceCategory::Rvalue;
         if (Use == ReferenceUse::Return)
         {
@@ -212,15 +254,93 @@ namespace ink::sema
         {
             // Keep initialization at this expression's evaluation point, including short-circuit arms.
             auto& Builder = *Active->Builder;
-            const auto Kind = Use == ReferenceUse::Local ? hir::LocalSlotKind::ScopeTemporary : hir::LocalSlotKind::StmtTemporary;
+            const bool Scrutinee = Active->ScrutineeCleanup.valid() && Active->ScrutineeCleanup == Active->CurrentCleanup;
+            const auto Kind = Use == ReferenceUse::Local || Scrutinee ? hir::LocalSlotKind::ScopeTemporary : hir::LocalSlotKind::StmtTemporary;
             const auto Slot = Builder.allocateSlot(hir::HirSlotDesc{.Kind = Kind, .Type = Ref.ElementType, .Mutability = hir::Qualifier::Const, .BindingKind = hir::SlotBindingKind::Value, .Span = Span, .DeclarationScope = Active->CurrentCleanup});
             const auto InitScope = Builder.pushCleanupScope(Active->CurrentCleanup);
             const hir::HirStmt* Init = Builder.buildSlotInit(Slot, Value.expression(), {}, Span);
             const auto* Block = Builder.buildBlock(InitScope, {&Init, 1U}, Span);
             const auto* Place = Builder.buildSlotRef(Slot, Ref.ElementType, hir::PlaceCategory::ConstPlace, Span);
             Value.Payload = Builder.buildStmtExpr(Block, Place, Span);
+            if (Use == ReferenceUse::Local)
+            {
+                registerSlotDrop(Slot, Ref.ElementType, Active->CurrentCleanup, Span);
+            }
+            else if (!hir::hasTypeFlag(Session.typeTable().get(Ref.ElementType).Flags, hir::TypeFlags::HasTrivialDrop))
+            {
+                Active->ExpressionTemporaries.emplace(Value.expression(), hir::StmtTemporaryCleanup{Slot, Builder.allocateDropFlagForSlot(Slot), {}});
+            }
         }
         return Active->Builder->buildBindRef(Value.expression(), Ref.IsConstQual ? hir::Qualifier::Const : hir::Qualifier::Mut, RefType, Span);
+    }
+
+    bool TypeChecker::publishLocal(const frontend::ast::VarDecl& Decl, ScopeId CurrentScope, hir::CleanupScopeId CurrentCleanup, std::uint32_t StmtOrder, core::Name VarName, core::SourceRange Span, core::SourceRange NameSpan, hir::TypeId FinalType, const hir::HirExpr* InitHir, bool Initialized, std::optional<hir::ConstValId> ComptimeVal, std::vector<const hir::HirStmt*>& OutStmts)
+    {
+        const bool IsMutable = Decl.Mutability == frontend::ast::MutabilityKind::Var;
+        const bool IsComptime = Decl.modifiers().IsComptime;
+        const bool IsRefType = Session.typeTable().get(FinalType).Kind == hir::SemTypeKind::Reference;
+        const bool IsDiscard = VarName == core::NAME_None;
+        const auto EffectiveAllowMask = Session.lintScopes().currentEffectiveMask();
+        if (IsDiscard)
+        {
+            if (!IsComptime && InitHir != nullptr && FinalType != Session.typeTable().builtinError())
+            {
+                const hir::LocalSlotId AnonSlot = Active->Builder->allocateSlot(hir::HirSlotDesc{.Kind = hir::LocalSlotKind::LocalVar, .Type = FinalType, .Mutability = IsMutable ? hir::Qualifier::Mut : hir::Qualifier::Const, .BindingKind = IsRefType ? hir::SlotBindingKind::Reference : hir::SlotBindingKind::Value, .Span = Span, .DeclarationScope = CurrentCleanup});
+                registerSlotDrop(AnonSlot, FinalType, CurrentCleanup, Span);
+                OutStmts.push_back(Active->Builder->buildSlotInit(AnonSlot, InitHir, statementTemporaries(InitHir), Span));
+            }
+            return true;
+        }
+
+        SemDeclHeader LocalHdr;
+        LocalHdr.OwnerDef = Active->OwnerDef;
+        LocalHdr.LexicalScope = CurrentScope;
+        LocalHdr.Kind = SemDeclKind::LocalVar;
+        LocalHdr.Name = VarName;
+        LocalHdr.IsComptime = IsComptime;
+        LocalHdr.Origin.Source = Active->Source;
+        LocalHdr.Origin.Span = Span;
+        const hir::DefId LocalDef = Session.allocateDefId(Active->OwnerModule, std::move(LocalHdr));
+
+        SemVarDetail LocalVar;
+        LocalVar.Type = FinalType;
+        LocalVar.Mutability = Decl.Mutability;
+        LocalVar.HasInitializer = Initialized;
+        Session.storeVarDetail(LocalDef, std::move(LocalVar));
+
+        ScopeBindingEntry Entry;
+        Entry.Def = LocalDef;
+        Entry.VisibleFromOrder = StmtOrder;
+        Entry.IsValueBinding = true;
+        Entry.IsComptimeConst = IsComptime && !IsMutable;
+        Entry.IsComptimeVar = IsComptime && IsMutable;
+        if (!Session.nameResolver().declareSymbol(CurrentScope, VarName, Entry, Active->Source, NameSpan))
+        {
+            return false;
+        }
+
+        if (FinalType == Session.typeTable().builtinError())
+        {
+            return true;
+        }
+        if (IsComptime)
+        {
+            Active->ComptimeLocals.emplace(LocalDef, ComptimeLocal{ComptimeVal, Active->ControlDepth});
+            return true;
+        }
+        const hir::LocalSlotId Slot = Active->Builder->allocateSlot(hir::HirSlotDesc{.Kind = hir::LocalSlotKind::LocalVar, .Name = VarName, .Type = FinalType, .Mutability = IsMutable ? hir::Qualifier::Mut : hir::Qualifier::Const, .BindingKind = IsRefType ? hir::SlotBindingKind::Reference : hir::SlotBindingKind::Value, .Span = Span, .DeclarationScope = CurrentCleanup, .AllowLintMask = EffectiveAllowMask});
+        registerSlotDrop(Slot, FinalType, CurrentCleanup, Span);
+        Active->LocalSlotsByDef[LocalDef] = Slot;
+        if (!IsRefType)
+        {
+            Active->LocalBorrowOrigins.emplace(Slot, Span);
+        }
+
+        if (InitHir != nullptr)
+        {
+            OutStmts.push_back(Active->Builder->buildSlotInit(Slot, InitHir, statementTemporaries(InitHir), Span));
+        }
+        return true;
     }
 
     TypeChecker::StmtOutcome TypeChecker::checkLocalVarDecl(const frontend::ast::VarDecl& Decl, ScopeId CurrentScope, hir::CleanupScopeId CurrentCleanup, std::vector<const hir::HirStmt*>& OutStmts)
@@ -243,17 +363,14 @@ namespace ink::sema
             LocalAllowMask = AttrResolver.collectAllowLintMask(EvalAttrs);
         }
         const AllowScopeGuard LocalLintGuard(Session.lintScopes(), LocalAllowMask);
-        const std::uint64_t EffectiveAllowMask = Session.lintScopes().currentEffectiveMask();
-
         for (const frontend::ast::VarBinding& Binding : Decl.Bindings)
         {
-            if (Binding.Target == nullptr || Binding.Target->isTuple())
+            if (Binding.Target && Binding.Target->isTuple())
             {
-                unsupportedSyntax(Binding.Span, "tuple binding");
-                Failed = true;
+                Failed |= !checkTupleBinding(Decl, Binding, CurrentScope, CurrentCleanup, StmtOrder, OutStmts);
                 continue;
             }
-            const frontend::ast::BindingName* BName = Binding.Target->name();
+            const frontend::ast::BindingName* BName = Binding.Target ? Binding.Target->name() : nullptr;
             if (BName == nullptr)
             {
                 unsupportedSyntax(Binding.Span, "binding target");
@@ -305,7 +422,7 @@ namespace ink::sema
                     Init = checkExpr(Binding.Init, CurrentScope, ExplicitType);
                     Init = finalizeUntypedOrConvert(std::move(Init), ExplicitType, Binding.Init->getSourceRange());
                 }
-                if (Init.isError() || (IsComptime && !requireConstant(Init, Binding.Init->getSourceRange(), "non-constant local initializer")))
+                if (Init.isError() || (IsComptime && !requireConstant(Init, Binding.Init->getSourceRange(), "non-constant local initializer")) || (!IsComptime && !IsDiscard && !checkSliceLifetime(Init.expression(), false)))
                 {
                     FinalType = Session.typeTable().builtinError();
                 }
@@ -315,7 +432,7 @@ namespace ink::sema
                     {
                         if (!IsComptime)
                         {
-                            OutStmts.push_back(Active->Builder->buildExprStmt(Init.expression(), {}, Binding.Span));
+                            OutStmts.push_back(Active->Builder->buildExprStmt(Init.expression(), statementTemporaries(Init.expression()), Binding.Span));
                         }
                         continue;
                     }
@@ -325,7 +442,7 @@ namespace ink::sema
                 else
                 {
                     FinalType = ExplicitType.value_or(Init.Type);
-                    InitHir = Init.expression();
+                    InitHir = IsComptime ? Init.expression() : initializeOwnedValue(Init, Binding.Init->getSourceRange());
                     ComptimeVal = Init.ConstValue;
                 }
             }
@@ -345,64 +462,7 @@ namespace ink::sema
                 FinalType = Session.typeTable().builtinError();
             }
 
-            if (IsDiscard)
-            {
-                if (!IsComptime && InitHir != nullptr && FinalType != Session.typeTable().builtinError())
-                {
-                    const hir::LocalSlotId AnonSlot = Active->Builder->allocateSlot(hir::HirSlotDesc{.Kind = hir::LocalSlotKind::LocalVar, .Type = FinalType, .Mutability = IsMutable ? hir::Qualifier::Mut : hir::Qualifier::Const, .BindingKind = IsRefType ? hir::SlotBindingKind::Reference : hir::SlotBindingKind::Value, .Span = Binding.Span, .DeclarationScope = CurrentCleanup});
-                    OutStmts.push_back(Active->Builder->buildSlotInit(AnonSlot, InitHir, {}, Binding.Span));
-                }
-                continue;
-            }
-
-            SemDeclHeader LocalHdr;
-            LocalHdr.OwnerDef = Active->OwnerDef;
-            LocalHdr.LexicalScope = CurrentScope;
-            LocalHdr.Kind = SemDeclKind::LocalVar;
-            LocalHdr.Name = VarName;
-            LocalHdr.IsComptime = IsComptime;
-            LocalHdr.Origin.Source = Active->Source;
-            LocalHdr.Origin.Span = Binding.Span;
-            const hir::DefId LocalDef = Session.allocateDefId(Active->OwnerModule, std::move(LocalHdr));
-
-            SemVarDetail LocalVar;
-            LocalVar.Type = FinalType;
-            LocalVar.Mutability = Decl.Mutability;
-            LocalVar.HasInitializer = Binding.Init != nullptr;
-            Session.storeVarDetail(LocalDef, std::move(LocalVar));
-
-            ScopeBindingEntry Entry;
-            Entry.Def = LocalDef;
-            Entry.VisibleFromOrder = StmtOrder;
-            Entry.IsValueBinding = true;
-            Entry.IsComptimeConst = IsComptime && !IsMutable;
-            Entry.IsComptimeVar = IsComptime && IsMutable;
-            if (!Session.nameResolver().declareSymbol(CurrentScope, VarName, Entry, Active->Source, BName->Span))
-            {
-                Failed = true;
-                continue;
-            }
-
-            if (FinalType == Session.typeTable().builtinError())
-            {
-                continue;
-            }
-            if (IsComptime)
-            {
-                Active->ComptimeLocals.emplace(LocalDef, ComptimeLocal{ComptimeVal, Active->ControlDepth});
-                continue;
-            }
-            const hir::LocalSlotId Slot = Active->Builder->allocateSlot(hir::HirSlotDesc{.Kind = hir::LocalSlotKind::LocalVar, .Name = VarName, .Type = FinalType, .Mutability = IsMutable ? hir::Qualifier::Mut : hir::Qualifier::Const, .BindingKind = IsRefType ? hir::SlotBindingKind::Reference : hir::SlotBindingKind::Value, .Span = Binding.Span, .DeclarationScope = CurrentCleanup, .AllowLintMask = EffectiveAllowMask});
-            Active->LocalSlotsByDef[LocalDef] = Slot;
-            if (!IsRefType)
-            {
-                Active->LocalBorrowOrigins.emplace(Slot, Binding.Span);
-            }
-
-            if (InitHir != nullptr)
-            {
-                OutStmts.push_back(Active->Builder->buildSlotInit(Slot, InitHir, {}, Binding.Span));
-            }
+            Failed |= !publishLocal(Decl, CurrentScope, CurrentCleanup, StmtOrder, VarName, Binding.Span, BName->Span, FinalType, InitHir, Binding.Init != nullptr, ComptimeVal, OutStmts);
         }
         if (Failed)
         {
@@ -475,7 +535,6 @@ namespace ink::sema
 
     const hir::HirStmt* TypeChecker::checkAssignStmt(const frontend::ast::AssignStmt& Stmt, ScopeId CurrentScope, hir::CleanupScopeId CurrentCleanup)
     {
-        static_cast<void>(CurrentCleanup);
         // Discard assignment `_ = expr`
         if (Stmt.Target != nullptr && Stmt.Target->getKind() == frontend::ast::ExprKind::Discard)
         {
@@ -486,11 +545,34 @@ namespace ink::sema
             }
             CheckedExprResult Rhs = checkExpr(Stmt.Value, CurrentScope, std::nullopt);
             Rhs = landUntypedToDefault(std::move(Rhs), Stmt.Value != nullptr ? Stmt.Value->getSourceRange() : Stmt.getSourceRange());
-            INK_RETURN_IF(Rhs.expression() != nullptr, Active->Builder->buildExprStmt(Rhs.expression(), {}, Stmt.getSourceRange()));
+            INK_RETURN_IF(Rhs.expression() != nullptr, discardValue(*Active->Builder, Rhs, Session.typeTable().get(Rhs.Type), CurrentCleanup, statementTemporaries(Rhs.expression()), Stmt.getSourceRange()));
             return nullptr;
         }
 
-        CheckedExprResult Target = checkExpr(Stmt.Target, CurrentScope, std::nullopt);
+        CheckedExprResult Target;
+        const auto* Syntax = Stmt.Target;
+        while (const auto* Group = frontend::ast::dynCast<frontend::ast::ParenExpr>(Syntax))
+        {
+            Syntax = Group->Inner;
+        }
+        if (const auto* Tuple = frontend::ast::dynCast<frontend::ast::TupleExpr>(Syntax))
+        {
+            return checkTupleAssignment(Stmt, *Tuple, CurrentScope, CurrentCleanup);
+        }
+        if (const auto* Index = frontend::ast::dynCast<frontend::ast::SubscriptOrGenericExpr>(Syntax))
+        {
+            auto Base = checkExpr(Index->Target, CurrentScope);
+            INK_RETURN_IF(Base.isError(), nullptr);
+            Base = landUntypedToDefault(std::move(Base), Index->Target->getSourceRange());
+            INK_RETURN_IF(Base.isError() || !Base.expression(), nullptr);
+            const auto Kind = Session.typeTable().get(Base.Type).Kind;
+            INK_RETURN_IF(Kind == hir::SemTypeKind::Nominal || Kind == hir::SemTypeKind::NominalInstance, checkIndexWrite(Stmt, *Index, CurrentScope, std::move(Base)));
+            Target = checkBuiltinIndex(*Index, CurrentScope, std::move(Base));
+        }
+        else
+        {
+            Target = checkExpr(Stmt.Target, CurrentScope, std::nullopt);
+        }
         if (Target.isError())
         {
             static_cast<void>(checkExpr(Stmt.Value, CurrentScope, std::nullopt));
@@ -498,7 +580,24 @@ namespace ink::sema
         }
 
         const bool IsDirectLocalSlot = Target.expression() != nullptr && Target.expression()->kind() == hir::HirExprKind::SlotRef;
-        const bool AllowDelayedConstInit = IsDirectLocalSlot && Stmt.Op == frontend::ast::AssignOpKind::Assign && Target.Category == hir::PlaceCategory::ConstPlace;
+        const auto* Owner = Session.findLoadedDeclHeader(Active->OwnerDef);
+        const bool Constructor = Owner && Owner->Kind == SemDeclKind::Constructor;
+        // Normal member access dereferences a reference field. Its first
+        // construction binds the field itself, before a referent exists.
+        const auto* Access = Constructor ? hir::dynCast<hir::HirDerefExpr>(Target.expression()) : nullptr;
+        const auto* Member = Access && Session.typeTable().get(Access->PtrExpr->type()).Kind == hir::SemTypeKind::Reference ? Access->PtrExpr : Target.expression();
+        const auto* Field = Constructor ? hir::dynCast<hir::HirFieldAccessExpr>(Member) : nullptr;
+        const auto* Self = Field ? hir::dynCast<hir::HirDerefExpr>(Field->Base) : nullptr;
+        const auto* Slot = Self ? hir::dynCast<hir::HirSlotRefExpr>(Self->PtrExpr) : nullptr;
+        const bool IsDirectField = Slot && Slot->Slot == Active->ReceiverSlot;
+        if (IsDirectField && Access && Stmt.Op == frontend::ast::AssignOpKind::Assign)
+        {
+            auto Value = checkExpr(Stmt.Value, CurrentScope, Target.Type, ExprUse::Argument);
+            const auto* Bound = bindReference(std::move(Value), Field->type(), ReferenceUse::Argument, Stmt.Value->getSourceRange());
+            INK_RETURN_IF(!Bound, nullptr);
+            return Active->Builder->buildAssign(hir::AssignmentMode::Undetermined, Field, Bound, Field->type(), {}, statementTemporaries(Bound), Stmt.getSourceRange());
+        }
+        const bool AllowDelayedConstInit = (IsDirectLocalSlot || IsDirectField) && Stmt.Op == frontend::ast::AssignOpKind::Assign && Target.Category == hir::PlaceCategory::ConstPlace;
 
         if (Target.expression() == nullptr || (Target.Category != hir::PlaceCategory::MutablePlace && !AllowDelayedConstInit))
         {
@@ -507,11 +606,13 @@ namespace ink::sema
             return nullptr;
         }
 
+        INK_RETURN_IF(Stmt.Op != frontend::ast::AssignOpKind::Assign && Session.layoutTable().findNominalInfo(Target.Type), checkCompoundOperator(Stmt, CurrentScope, Target));
         auto Value = checkAssignmentValue(Stmt, CurrentScope, Target.Type);
         INK_RETURN_IF(Value.isError() || Value.expression() == nullptr, nullptr);
+        INK_RETURN_IF(!checkSliceLifetime(Value.expression(), false), nullptr);
         const auto BinaryOp = compoundAssignToBinaryOp(Stmt.Op);
         const std::optional<hir::HirBinaryOpKind> LoweredCompoundOp = BinaryOp.has_value() ? std::optional{mapBinaryOp(*BinaryOp)} : std::nullopt;
-        return Active->Builder->buildAssign(hir::AssignmentMode::Undetermined, Target.expression(), Value.expression(), Value.Type, hir::AssignmentPlan{}, {}, Stmt.getSourceRange(), LoweredCompoundOp, Value.Category);
+        return Active->Builder->buildAssign(hir::AssignmentMode::Undetermined, Target.expression(), Value.expression(), Value.Type, hir::AssignmentPlan{}, statementTemporaries(Target.expression(), Value.expression()), Stmt.getSourceRange(), LoweredCompoundOp, Value.Category);
     }
 
     TypeChecker::StmtOutcome TypeChecker::appendStmt(const frontend::ast::Stmt* Stmt, ScopeId CurrentScope, hir::CleanupScopeId CurrentCleanup, std::vector<const hir::HirStmt*>& Output, const frontend::ast::DeclName* Label)
@@ -556,7 +657,7 @@ namespace ink::sema
 
         const hir::HirExpr* CondHir = checkStmtCondition(W.Condition, CurrentScope, W.getSourceRange());
         const hir::HirBlockStmt* BodyHir = checkBlockStmt(W.Body, CurrentScope, CurrentCleanup, true, 0U, hir::CleanupScopeFlags::LoopBody);
-        return CondHir ? Active->Builder->buildWhile(CurrentCleanup, CondHir, {}, isLiteralBoolTrue(W.Condition), BodyHir, LoopId, W.getSourceRange()) : nullptr;
+        return CondHir ? Active->Builder->buildWhile(CurrentCleanup, CondHir, statementTemporaries(CondHir), isLiteralBoolTrue(W.Condition), BodyHir, LoopId, W.getSourceRange()) : nullptr;
     }
 
     const hir::HirStmt* TypeChecker::lowerDoWhileStmt(const frontend::ast::DoWhileStmt& DW, ScopeId CurrentScope, hir::CleanupScopeId CurrentCleanup, const frontend::ast::DeclName* Label)
@@ -567,11 +668,12 @@ namespace ink::sema
 
         const hir::HirBlockStmt* BodyHir = checkBlockStmt(DW.Body, CurrentScope, CurrentCleanup, true, 0U, hir::CleanupScopeFlags::LoopBody);
         const hir::HirExpr* CondHir = checkStmtCondition(DW.Condition, CurrentScope, DW.getSourceRange());
-        return CondHir ? Active->Builder->buildDoWhile(CurrentCleanup, BodyHir, CondHir, {}, isLiteralBoolTrue(DW.Condition), LoopId, DW.getSourceRange()) : nullptr;
+        return CondHir ? Active->Builder->buildDoWhile(CurrentCleanup, BodyHir, CondHir, statementTemporaries(CondHir), isLiteralBoolTrue(DW.Condition), LoopId, DW.getSourceRange()) : nullptr;
     }
 
     const hir::HirStmt* TypeChecker::lowerForStmt(const frontend::ast::ForStmt& F, ScopeId CurrentScope, hir::CleanupScopeId CurrentCleanup, const frontend::ast::DeclName* Label)
     {
+        INK_RETURN_IF(F.Await, lowerForAwaitStmt(F, CurrentScope, CurrentCleanup, Label));
         const frontend::ast::ForClassicHeader* Classic = F.Header.classic();
         if (Classic == nullptr)
         {
@@ -611,7 +713,7 @@ namespace ink::sema
         const hir::HirBlockStmt* StepBlock = StepStmts.empty() ? nullptr : Active->Builder->buildBlock(StepCleanup, StepStmts, F.getSourceRange());
 
         INK_RETURN_IF(Classic->Condition != nullptr && CondHir == nullptr, nullptr);
-        return Active->Builder->buildForClassic(InitCleanup, InitStmts, CondHir, {}, CondLiteralTrue, BodyHir, StepBlock, LoopId, F.getSourceRange());
+        return Active->Builder->buildForClassic(InitCleanup, InitStmts, CondHir, statementTemporaries(CondHir), CondLiteralTrue, BodyHir, StepBlock, LoopId, F.getSourceRange());
     }
 
     const hir::HirStmt* TypeChecker::lowerSwitchStmt(const frontend::ast::SwitchStmt& Sw, ScopeId CurrentScope, hir::CleanupScopeId CurrentCleanup, const frontend::ast::DeclName* Label)
@@ -622,15 +724,41 @@ namespace ink::sema
         const ScopedValue CleanupGuard(Active->CurrentCleanup, InitCleanup);
 
         auto InitStmts = checkHeaderInit(Sw.Header.Init, InitScope, InitCleanup);
-        CheckedExprResult Scrutinee = checkExpr(Sw.Header.Condition, InitScope, std::nullopt);
-        Scrutinee = landUntypedToDefault(std::move(Scrutinee), Sw.Header.Condition != nullptr ? Sw.Header.Condition->getSourceRange() : Sw.getSourceRange());
         const hir::CleanupScopeId ScrutineeCleanup = Active->Builder->pushCleanupScope(InitCleanup);
+        const auto Span = Sw.Header.Condition != nullptr ? Sw.Header.Condition->getSourceRange() : Sw.getSourceRange();
+        CheckedExprResult Scrutinee;
+        {
+            const ScopedValue ScopeGuard(Active->CurrentCleanup, ScrutineeCleanup);
+            const ScopedValue LifetimeGuard(Active->ScrutineeCleanup, ScrutineeCleanup);
+            Scrutinee = checkExpr(Sw.Header.Condition, InitScope, std::nullopt);
+            Scrutinee = landUntypedToDefault(std::move(Scrutinee), Span);
+        }
 
         const CheckedSwitchResult SwRes = Switches.checkSwitchArms(Scrutinee.Type, Sw.Arms, Active->Source, Sw.getSourceRange(), [&](const frontend::ast::Expr* CaseExpr, hir::TypeId ExpectedTy) -> std::optional<hir::ConstValId>
                                                                    {
                                                                        return evalConstantExpr(CaseExpr, ExpectedTy, InitScope, Active->Source, true);
                                                                    });
         INK_RETURN_IF(!SwRes.Succeeded, nullptr);
+
+        // Scope actions are registered in construction order. Only the selected
+        // expression's slots participate and their flags still guard short circuits.
+        auto& Builder = *Active->Builder;
+        const auto Temporaries = statementTemporaries(Scrutinee.expression());
+        for (auto It = Temporaries.rbegin(); It != Temporaries.rend(); ++It)
+        {
+            const auto Kind = It->PartialMoveExclusions.empty() ? hir::CleanupActionKind::DropSlotIfFlagged : hir::CleanupActionKind::DropSlotWithPartialExclusion;
+            Builder.registerCleanupAction(ScrutineeCleanup, {.Kind = Kind, .TargetSlot = It->Slot, .ConditionFlag = It->ConditionFlag, .PartialMoveExclusions = It->PartialMoveExclusions, .Source = Active->Source, .Span = Span, .Origin = Builder.currentOrigin()});
+        }
+        if (SwRes.IsStringSwitch && Scrutinee.expression() && Scrutinee.expression()->category() == hir::PlaceCategory::Rvalue && !hir::isa<hir::HirConstValExpr>(Scrutinee.expression()))
+        {
+            // Dispatch borrows the bytes. A computed string needs an owning
+            // slot until after the selected arm has run its own cleanups.
+            const auto Slot = Builder.allocateSlot({.Kind = hir::LocalSlotKind::ScopeTemporary, .Type = Scrutinee.Type, .Mutability = hir::Qualifier::Const, .Span = Span, .DeclarationScope = ScrutineeCleanup});
+            registerSlotDrop(Slot, Scrutinee.Type, ScrutineeCleanup, Span);
+            const auto* Init = Builder.buildSlotInit(Slot, Scrutinee.expression(), {}, Span);
+            const auto* Block = Builder.buildBlock(Builder.pushCleanupScope(ScrutineeCleanup), {&Init, 1U}, Span);
+            Scrutinee.Payload = Builder.buildStmtExpr(Block, Builder.buildSlotRef(Slot, Scrutinee.Type, hir::PlaceCategory::ConstPlace, Span), Span);
+        }
 
         INK_RETURN_IF(!pushLabelTarget(LabelTargetKind::RuntimeSwitch, SwId, ScrutineeCleanup, 0U, {}, Label, Sw.getSourceRange()), nullptr);
         const ScopedLabelFrame LabelGuard(Active->Labels);
@@ -658,6 +786,11 @@ namespace ink::sema
 
     const hir::HirStmt* TypeChecker::lowerReturnStmt(const frontend::ast::ReturnStmt& Ret, ScopeId CurrentScope, hir::CleanupScopeId CurrentCleanup)
     {
+        if (Ret.Value && Active->Coroutine && Active->Coroutine->isGenerator())
+        {
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidGeneratorStatement>(Active->Source, Ret.getSourceRange(), "return", "a generator only permits a bare return");
+            return nullptr;
+        }
         if (Active->InDeferBody)
         {
             Session.diagEmitter().reportError<core::DiagnosticKind::SemaControlFlowCrossesBoundary>(Active->Source, Ret.getSourceRange(), "return");
@@ -677,7 +810,7 @@ namespace ink::sema
                 }
                 ReturnValue = Val.expression();
             }
-            return Active->Builder->buildReturn(CurrentCleanup, ReturnValue, {}, Ret.getSourceRange());
+            return Active->Builder->buildReturn(CurrentCleanup, ReturnValue, statementTemporaries(ReturnValue), Ret.getSourceRange());
         }
 
         if (Ret.Value == nullptr)
@@ -692,13 +825,17 @@ namespace ink::sema
             CheckedExprResult Val = checkExpr(Ret.Value, CurrentScope, RetTypeInfo.ElementType);
             const auto* Ref = bindReference(std::move(Val), Active->ReturnType, ReferenceUse::Return, Ret.Value->getSourceRange());
             INK_RETURN_IF(Ref == nullptr, nullptr);
-            return Active->Builder->buildReturn(CurrentCleanup, Ref, {}, Ret.getSourceRange());
+            return Active->Builder->buildReturn(CurrentCleanup, Ref, statementTemporaries(Ref), Ret.getSourceRange());
         }
 
         CheckedExprResult Val = checkExpr(Ret.Value, CurrentScope, Active->ReturnType);
         Val = finalizeUntypedOrConvert(std::move(Val), Active->ReturnType, Ret.Value->getSourceRange());
         INK_RETURN_IF(Val.isError() || Val.expression() == nullptr, nullptr);
-        return Active->Builder->buildReturn(CurrentCleanup, Val.expression(), {}, Ret.getSourceRange());
+        INK_RETURN_IF(!checkSliceLifetime(Val.expression(), true), nullptr);
+        const bool DirectSlot = Val.expression()->kind() == hir::HirExprKind::SlotRef;
+        const auto* Result = DirectSlot ? Val.expression() : initializeOwnedValue(Val, Ret.Value->getSourceRange());
+        INK_RETURN_IF(!Result, nullptr);
+        return Active->Builder->buildReturn(CurrentCleanup, Result, statementTemporaries(Result), Ret.getSourceRange());
     }
 
     const hir::HirStmt* TypeChecker::lowerJumpStmt(const frontend::ast::Stmt& Stmt, hir::CleanupScopeId CurrentCleanup)
@@ -762,9 +899,32 @@ namespace ink::sema
                 const auto* ExprSt = frontend::ast::cast<frontend::ast::ExprStmt>(Stmt);
                 CheckedExprResult Res = checkExpr(ExprSt->Expression, CurrentScope, std::nullopt);
                 Res = landUntypedToDefault(std::move(Res), ExprSt->getSourceRange());
-                INK_RETURN_IF(Res.expression() != nullptr, Active->Builder->buildExprStmt(Res.expression(), {}, ExprSt->getSourceRange()));
+                // Ignore explicit discards and user methods with the same
+                // spelling. Only a resolved builtin operation qualifies.
+                if (const auto* Value = Res.expression())
+                {
+                    const auto* Call = hir::dynCast<hir::HirCallExpr>(Value);
+                    const auto* Cast = hir::dynCast<hir::HirCastExpr>(Value);
+                    const auto* Syntax = frontend::ast::dynCast<frontend::ast::CallExpr>(ExprSt->Expression);
+                    const bool Member = Syntax && frontend::ast::dynCast<frontend::ast::MemberAccessExpr>(Syntax->Callee);
+                    const bool Offset = Call && Call->intrinsicTarget() && Call->intrinsicTarget()->Kind == hir::HirIntrinsicKind::PtrAdd;
+                    if (Offset || (Member && Cast && (Cast->CastKind == hir::HirCastKind::PtrToAddr || Cast->CastKind == hir::HirCastKind::AddrToPtr)))
+                    {
+                        const auto Name = Offset ? "add" : Cast->CastKind == hir::HirCastKind::PtrToAddr ? "addr"
+                                                                                                         : "fromAddr";
+                        Session.diagEmitter().reportWarning<core::DiagnosticKind::SemaWarnUnusedPointerResult>(Active->Source, Value->span(), Name);
+                    }
+                }
+                if (Res.expression() && Res.Category == hir::PlaceCategory::Rvalue && Session.typeTable().isTaskInstance(Res.Type))
+                {
+                    Session.diagEmitter().reportWarning<core::DiagnosticKind::SemaWarnUnusedTask>(Active->Source, ExprSt->Expression->getSourceRange(), formatTypeName(Session, Res.Type));
+                }
+                INK_RETURN_IF(Res.expression() != nullptr, discardValue(*Active->Builder, Res, Session.typeTable().get(Res.Type), CurrentCleanup, statementTemporaries(Res.expression()), ExprSt->getSourceRange()));
                 return nullptr;
             }
+
+        case frontend::ast::StmtKind::Yield:
+            return checkYieldStmt(*frontend::ast::cast<frontend::ast::YieldStmt>(Stmt), CurrentScope);
 
         case frontend::ast::StmtKind::Assign:
             return checkAssignStmt(*frontend::ast::cast<frontend::ast::AssignStmt>(Stmt), CurrentScope, CurrentCleanup);

@@ -9,13 +9,79 @@
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
 #include "ink/sema/session/sem_decl.h"
 #include "ink/sema/session/sema_session.h"
+#include "ink/sema/session/type_display.h"
 
 #include <algorithm>
+#include <iterator>
 #include <string>
 #include <type_traits>
+#include <utility>
 
 namespace ink::sema
 {
+    namespace
+    {
+        // A single-slot pointer is captured before argument evaluation, while
+        // a two-slot function is read after argument binding. Both forms warn
+        // about writes to the located slot. Neither compares entry values.
+        void checkCalleeMutation(SemaSession& Session, const hir::HirCallExpr& Call, const auto& ResolvePlace, const auto& ResolveAddress)
+        {
+            const auto* Target = Call.indirectTarget();
+            INK_RETURN_IF(!Target || Target->isExplicitCalleeMove() || Target->Callee->category() == hir::PlaceCategory::Rvalue);
+            const auto Callee = ResolvePlace(Target->Callee);
+            INK_RETURN_IF(!Callee);
+            bool Reported = false;
+            const auto Inspect = [&](this auto&& Self, const auto& Node) -> void
+            {
+                INK_RETURN_IF(Reported);
+                std::optional<ObjectPath> Write;
+                if constexpr (std::is_base_of_v<hir::HirExpr, std::remove_cvref_t<decltype(Node)>>)
+                {
+                    if (const auto* Ref = hir::dynCast<hir::HirBindRefExpr>(&Node); Ref && !Ref->IsConstRef)
+                    {
+                        Write = ResolvePlace(Ref->TargetPlace);
+                    }
+                    else if (const auto* Move = hir::dynCast<hir::HirMoveSlotExpr>(&Node))
+                    {
+                        Write = ObjectPath{.Slot = Move->Slot};
+                        for (const auto& Step : Move->PartialMovePath)
+                        {
+                            INK_RETURN_IF(Step.Kind == hir::PartialMoveStepKind::DynamicArrayIndex);
+                            Write->Components.push_back(Step.Kind == hir::PartialMoveStepKind::ConstArrayIndex ? Step.ConstArrayIndex : Step.FieldOrTupleOrdinal);
+                        }
+                    }
+                    else if (const auto* Moved = hir::dynCast<hir::HirMovePlaceExpr>(&Node))
+                    {
+                        Write = ResolvePlace(Moved->PlaceExpr);
+                    }
+                    else if (const auto* Destroy = hir::dynCast<hir::HirExplicitDeinitExpr>(&Node))
+                    {
+                        Write = ResolvePlace(Destroy->PlaceExpr);
+                    }
+                    else if (const auto* Placement = hir::dynCast<hir::HirPlacementNewExpr>(&Node))
+                    {
+                        Write = ResolveAddress(Placement->PlacementAddress);
+                    }
+                }
+                else if (const auto* Assign = hir::dynCast<hir::HirAssignStmt>(&Node))
+                {
+                    Write = ResolvePlace(Assign->Target);
+                }
+                if (Write && Write->contains(*Callee))
+                {
+                    Reported = true;
+                    Session.diagEmitter().reportWarning<core::DiagnosticKind::SemaWarnCalleeMutation>(Node.source(), Node.span(), Target->isSingleSlot() ? "The function pointer is saved before argument evaluation." : "The entry and environment are read after argument binding.");
+                    return;
+                }
+                hir::forEachChild(Node, Self, Self);
+            };
+            for (const auto* Argument : Call.OrderedEvalArgs)
+            {
+                Inspect(*Argument);
+            }
+        }
+    } // namespace
+
     SlotState FlowState::joinSlot(SlotState Left, SlotState Right) noexcept
     {
         INK_RETURN_IF(Left == Right, Left);
@@ -32,10 +98,63 @@ namespace ink::sema
 
         FlowState Out;
         Out.IsDiverged = false;
+        Out.PendingLoopMoves = Left.PendingLoopMoves;
+        Out.PendingLoopMoves.insert(Right.PendingLoopMoves.begin(), Right.PendingLoopMoves.end());
+        // A transferred owner keeps its destructor facts only on the edges
+        // where it is still live. The receiving slot has its own facts.
+        const auto MergeBorrows = [&](const FlowState& Input)
+        {
+            for (const auto& [Slot, Alternatives] : Input.Borrows)
+            {
+                for (const auto& Fact : Alternatives)
+                {
+                    if (!Fact.CleanupAccess || Input.LocalSlotStates[Slot] == SlotState::Initialized || Input.LocalSlotStates[Slot] == SlotState::MaybeInitialized)
+                    {
+                        Out.Borrows[Slot].insert(Fact);
+                    }
+                }
+            }
+        };
+        MergeBorrows(Left);
+        MergeBorrows(Right);
+        const auto MergeLocations = [](AddressTable& Into, const AddressTable& From)
+        {
+            for (const auto& [Slot, Addresses] : From)
+            {
+                Into[Slot].insert(Addresses.begin(), Addresses.end());
+            }
+        };
+        Out.Addresses = Left.Addresses;
+        MergeLocations(Out.Addresses, Right.Addresses);
+        Out.RelatedAddresses = Left.RelatedAddresses;
+        for (const auto& [Slot, Origins] : Right.RelatedAddresses)
+        {
+            for (const auto& [Path, Related] : Origins)
+            {
+                MergeLocations(Out.RelatedAddresses[Slot][Path], Related);
+            }
+        }
+        Out.PendingRestorations = Left.PendingRestorations;
+        for (const auto& [Check, Related] : Right.PendingRestorations)
+        {
+            MergeLocations(Out.PendingRestorations[Check], Related);
+        }
+        std::ranges::set_intersection(Left.ManuallyDestroyed, Right.ManuallyDestroyed, std::inserter(Out.ManuallyDestroyed, Out.ManuallyDestroyed.end()));
+        Out.SourceBorrows = Left.SourceBorrows;
+        for (const auto& [Path, Related] : Right.SourceBorrows)
+        {
+            MergeLocations(Out.SourceBorrows[Path], Related);
+        }
         Out.LocalSlotStates.resize(Left.LocalSlotStates.size());
         for (std::size_t I = 0; I < Left.LocalSlotStates.size(); ++I)
         {
             Out.LocalSlotStates[I] = joinSlot(Left.LocalSlotStates[I], Right.LocalSlotStates[I]);
+        }
+        INK_CHECK(Left.ConstructorFields.size() == Right.ConstructorFields.size());
+        Out.ConstructorFields.reserve(Left.ConstructorFields.size());
+        for (std::size_t I = 0; I < Left.ConstructorFields.size(); ++I)
+        {
+            Out.ConstructorFields.push_back(joinSlot(Left.ConstructorFields[I], Right.ConstructorFields[I]));
         }
         return Out;
     }
@@ -71,17 +190,27 @@ namespace ink::sema
         }
     }
 
-    FlowAnalyzer::FlowAnalyzer(SemaSession& Session)
-        : Session(Session)
+    FlowAnalyzer::FlowAnalyzer(SemaSession& Session, ProtocolLookup Lookup, BodyLookup ReadBody)
+        : Session(Session),
+          QueryProtocol(std::move(Lookup)),
+          LookupBody(std::move(ReadBody))
     {
     }
 
     bool FlowAnalyzer::analyzeFunction(hir::MutableHirFuncBody& MutableBody)
     {
         Body = &MutableBody;
+        ActiveScope = MutableBody.paramCleanupScope();
+        BodyResultType = MutableBody.coroutineInfo() ? MutableBody.coroutineInfo()->BodyResultType : MutableBody.header().Signature.ReturnType;
+        RecordedSuspensions.assign(MutableBody.suspendPointCount(), {});
+        DeferEnds.assign(MutableBody.scopeCount(), 0U);
         HadError = false;
-        ActiveLoopDepth = 0U;
+        ActiveLoops.clear();
         DeferBoundaries.clear();
+        ReportedAliasUses.clear();
+        CheckingExitBorrows = false;
+        FixedAddresses.clear();
+        enterAssignmentMethod();
         BoundSlots.clear();
         ActiveCallBorrows.clear();
         LoopSummaries.clear();
@@ -93,12 +222,24 @@ namespace ink::sema
 
         LintSnapshotGuard LintGuard(Session.lintScopes(), MutableBody.header().InheritedAllowLintMask);
 
+        ConstructorSelf = {};
+        ConstructedType = {};
+        const auto* Owner = Session.findLoadedDeclHeader(MutableBody.header().OwnerDef);
         FlowState Entry;
         Entry.LocalSlotStates.assign(SlotCount, SlotState::Uninitialized);
         for (std::uint32_t I = 0; I < SlotCount; ++I)
         {
             const hir::LocalSlotId SlotId{I};
             const hir::HirLocalSlot& Slot = MutableBody.slot(SlotId);
+            Slots[I].AllocatedDropFlag = Slot.DropFlag;
+            if (Owner && Owner->Kind == SemDeclKind::Constructor && Slot.Kind == hir::LocalSlotKind::ReceiverSelf)
+            {
+                ConstructorSelf = SlotId;
+                ConstructedType = Session.typeTable().get(Slot.Type).ElementType;
+                const auto* Info = Session.layoutTable().findNominalInfo(ConstructedType);
+                INK_RETURN_IF(!Info, false);
+                Entry.ConstructorFields.assign(Info->Fields.size(), SlotState::Uninitialized);
+            }
             if (Slot.DeclarationScope.valid() && Slot.DeclarationScope.Index < SlotsByScope.size())
             {
                 SlotsByScope[Slot.DeclarationScope.Index].push_back(SlotId);
@@ -118,7 +259,14 @@ namespace ink::sema
         FlowState ExitState = Entry;
         if (const hir::HirBlockStmt* Root = MutableBody.rootBlock())
         {
+            collectBorrowRequirements(*Root);
             analyzeBlock(Root, ExitState, Jumps, true);
+            if (Root->Scope != Body->paramCleanupScope())
+            {
+                applyScopeExit(Body->paramCleanupScope(), {}, ExitState, Root->span(), true);
+            }
+            verifyAssignmentExit(ExitState, Root->span());
+            verifyConstructorExit(ExitState, Root->span());
             INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
         }
 
@@ -128,6 +276,19 @@ namespace ink::sema
             if (Assign != nullptr && !ReachedAssigns.contains(Assign))
             {
                 MutableBody.patchAssignStmt(Assign, hir::AssignmentMode::Unreachable, hir::AssignmentPlan{}, Assign->StmtTemporaries);
+            }
+            else if (Assign && Assign->Target && Assign->Target->kind() == hir::HirExprKind::SlotRef)
+            {
+                // A later control-flow join may have allocated this slot's
+                // flag after an earlier assignment was already patched.
+                const auto Slot = hir::cast<hir::HirSlotRefExpr>(Assign->Target)->Slot;
+                const auto Flag = MutableBody.slot(Slot).DropFlag;
+                if (Flag.valid() && !Assign->Plan.TargetDropFlag.valid())
+                {
+                    auto Plan = Assign->Plan;
+                    Plan.TargetDropFlag = Flag;
+                    MutableBody.patchAssignStmt(Assign, Assign->Mode, Plan, Assign->StmtTemporaries);
+                }
             }
         }
 
@@ -154,6 +315,9 @@ namespace ink::sema
             }
         }
 
+        // The backwards pass sees final assignment choices and loop flag resets.
+        finalizeSuspensions();
+
         // Check function fallthrough & #[noreturn].
         const std::string FuncName = [&]() -> std::string
         {
@@ -171,7 +335,7 @@ namespace ink::sema
                 Session.diagEmitter().reportError<core::DiagnosticKind::SemaNoreturnFunctionFallsThrough>(MutableBody.header().Source, MutableBody.header().Span, FuncName);
                 HadError = true;
             }
-            else if (MutableBody.header().Signature.ReturnType != Session.typeTable().builtinVoid() && MutableBody.header().Signature.ReturnType != Session.typeTable().builtinError())
+            else if (BodyResultType != Session.typeTable().builtinVoid() && BodyResultType != Session.typeTable().builtinError())
             {
                 Session.diagEmitter().reportError<core::DiagnosticKind::SemaNonVoidFunctionMissingReturn>(MutableBody.header().Source, MutableBody.header().Span, FuncName);
                 HadError = true;
@@ -244,7 +408,7 @@ namespace ink::sema
     void FlowAnalyzer::analyzeSlotUse(const hir::HirExpr& Expr, hir::LocalSlotId Slot, FlowState& State, bool EmitDiags)
     {
         INK_RETURN_IF(!Slot.valid() || Slot.Index >= State.LocalSlotStates.size());
-        const bool IsMove = Expr.kind() == hir::HirExprKind::MoveSlot;
+        const bool IsMove = Expr.kind() == hir::HirExprKind::MoveSlot && hir::cast<hir::HirMoveSlotExpr>(&Expr)->PartialMovePath.empty();
         auto& Current = State.LocalSlotStates[Slot.Index];
         if (EmitDiags)
         {
@@ -280,6 +444,11 @@ namespace ink::sema
         }
         if (IsMove)
         {
+            invalidateBorrows(ObjectPath{.Slot = Slot}, Expr, State, true);
+            for (std::size_t Depth = Slots[Slot.Index].LoopDepth; Depth < ActiveLoops.size(); ++Depth)
+            {
+                State.PendingLoopMoves.emplace(ActiveLoops[Depth], Slot.Index);
+            }
             Current = SlotState::MovedFrom;
         }
     }
@@ -303,11 +472,14 @@ namespace ink::sema
         HadError = true;
     }
 
-    void FlowAnalyzer::analyzeBlock(const hir::HirBlockStmt* Block, FlowState& State, JumpAccumulator& Jumps, bool EmitDiags)
+    void FlowAnalyzer::analyzeBlock(const hir::HirBlockStmt* Block, FlowState& State, JumpAccumulator& Jumps, bool EmitDiags, const hir::HirExpr* Result, std::vector<const hir::HirSlotRefExpr*>* AssignmentBases)
     {
         INK_RETURN_IF(Block == nullptr);
+        const auto Parent = ActiveScope;
+        ActiveScope = Block->Scope;
         enterScope(Block->Scope, State, Block);
         const auto BindingBase = BoundSlots.size();
+        const auto BorrowBase = ActiveCallBorrows.size();
         bool ReportedUnreachableInBlock = false;
         const hir::HirStmt* DivergedAtStmt = nullptr;
         std::size_t Index = 0;
@@ -342,6 +514,14 @@ namespace ink::sema
                 continue;
             }
             analyzeStmt(Stmt, State, Jumps, EmitDiags);
+            if (const auto End = ExpiringBorrowSlots.find(Stmt); End != ExpiringBorrowSlots.end())
+            {
+                for (const auto Slot : End->second)
+                {
+                    State.Borrows.erase(Slot);
+                    forgetLocation(Slot, State);
+                }
+            }
             if (State.IsDiverged && DivergedAtStmt == nullptr)
             {
                 DivergedAtStmt = Stmt;
@@ -360,6 +540,18 @@ namespace ink::sema
             }
         }
 
+        // A statement expression yields its value while its block locals are
+        // still alive. A builder's finish call can use the builder slot here.
+        if (Result && !State.IsDiverged)
+        {
+            analyzeExpr(Result, State, EmitDiags, AssignmentBases);
+        }
+        ActiveCallBorrows.resize(BorrowBase);
+        if (Block->Scope.valid())
+        {
+            applyScopeExit(Block->Scope, Body->scope(Block->Scope).Parent, State, Block->span(), EmitDiags);
+        }
+        ActiveScope = Parent;
         // Each defer only adds bindings not already protected by an enclosing scope.
         while (BoundSlots.size() > BindingBase)
         {
@@ -376,12 +568,13 @@ namespace ink::sema
     {
         if (Scope.valid() && Scope.Index < SlotsByScope.size())
         {
+            DeferEnds[Scope.Index] = 0U;
             for (const hir::LocalSlotId Slot : SlotsByScope[Scope.Index])
             {
                 State.LocalSlotStates[Slot.Index] = SlotState::Uninitialized;
                 SlotMetaState& Meta = Slots[Slot.Index];
                 Meta.ScopeEntered = true;
-                Meta.LoopDepth = ActiveLoopDepth;
+                Meta.LoopDepth = static_cast<std::uint32_t>(ActiveLoops.size());
                 Meta.Host = Host;
             }
         }
@@ -402,15 +595,16 @@ namespace ink::sema
             return;
         }
 
-        ++ActiveLoopDepth;
+        ActiveLoops.push_back(Target);
         const bool AddedDeferTarget = !DeferBoundaries.empty() && DeferBoundaries.back().LocalTargets.insert(Target).second;
         if (!Cached)
         {
             Summary.Entry = State;
             Summary.Head = State;
         }
-        // Each strict join raises at least one slot by one level. There are at most two rises per slot.
-        std::size_t Budget = State.LocalSlotStates.size() * 2U + 1U;
+        // Each slot rises at most twice. The independent lifetime sets also
+        // grow monotonically, but their bound is the number of static paths.
+        std::size_t Budget = (State.LocalSlotStates.size() + State.ConstructorFields.size()) * 2U + 1U;
         bool Formal = Cached;
         while (!Session.options().Cancel.isCancelled())
         {
@@ -426,6 +620,10 @@ namespace ink::sema
                 analyzeBlock(LoopBody, BodyState, Local, Formal);
             }
             Local.Continues.consume(Target, BodyState);
+            if (Step && !BodyState.IsDiverged)
+            {
+                finishLoopEdge(Target, BodyState, Step->span(), Formal);
+            }
             if (PostTest)
             {
                 analyzeExpr(Cond, BodyState, Formal);
@@ -435,12 +633,16 @@ namespace ink::sema
             {
                 analyzeBlock(Step, BodyState, Local, Formal);
             }
+            finishLoopEdge(Target, BodyState, Loop->span(), Formal);
             if (!Formal)
             {
                 FlowState Next = FlowState::join(Summary.Head, BodyState);
                 if (Next != Summary.Head)
                 {
-                    INK_PANIC_IF(--Budget == 0U, "loop flow lattice failed to converge");
+                    if (Next.LocalSlotStates != Summary.Head.LocalSlotStates || Next.ConstructorFields != Summary.Head.ConstructorFields)
+                    {
+                        INK_PANIC_IF(--Budget == 0U, "loop flow lattice failed to converge");
+                    }
                     Summary.Head = std::move(Next);
                     continue;
                 }
@@ -455,6 +657,16 @@ namespace ink::sema
                 Exit.IsDiverged = true;
             }
             Local.Breaks.consume(Target, Exit);
+            // A break and a jump to an enclosing construct leave this loop.
+            // Its moves still matter for any enclosing loop tracking the slot.
+            finishLoopEdge(Target, Exit, {}, false);
+            for (auto* Escapes : {&Local.Continues, &Local.Breaks})
+            {
+                for (auto& [Id, Edge] : Escapes->States)
+                {
+                    finishLoopEdge(Target, Edge, {}, false);
+                }
+            }
             Summary.Exit = std::move(Exit);
             Summary.Jumps = std::move(Local);
             Summary.Valid = true;
@@ -465,7 +677,22 @@ namespace ink::sema
         {
             DeferBoundaries.back().LocalTargets.erase(Target);
         }
-        --ActiveLoopDepth;
+        ActiveLoops.pop_back();
+    }
+
+    void FlowAnalyzer::finishLoopEdge(std::uint32_t Target, FlowState& State, core::SourceRange Span, bool Diagnose)
+    {
+        auto It = State.PendingLoopMoves.lower_bound({Target, 0U});
+        while (It != State.PendingLoopMoves.end() && It->first == Target)
+        {
+            if (Diagnose && !State.IsDiverged)
+            {
+                const auto& Slot = Body->slot(hir::LocalSlotId{It->second});
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaMoveInLoopWithoutReinit>(Body->header().Source, Span, core::NamePool::instance().text(Slot.Name));
+                HadError = true;
+            }
+            It = State.PendingLoopMoves.erase(It);
+        }
     }
 
     void FlowAnalyzer::analyzeStmt(const hir::HirStmt* Stmt, FlowState& State, JumpAccumulator& Jumps, bool EmitDiags)
@@ -483,10 +710,30 @@ namespace ink::sema
                 const auto* Init = static_cast<const hir::HirSlotInitStmt*>(Stmt);
                 if (Init->InitValue != nullptr)
                 {
-                    analyzeExpr(Init->InitValue, State, EmitDiags);
+                    const bool Bound = analyzeBindingValue(Init->Slot, Init->InitValue, State, EmitDiags);
                     if (!State.IsDiverged && Init->Slot.valid())
                     {
                         State.LocalSlotStates[Init->Slot.Index] = SlotState::Initialized;
+                        if (!Bound)
+                        {
+                            recordBorrow(Init->Slot, Init->InitValue, State);
+                        }
+                        if (EmitDiags && Init->RetainDirectBorrow)
+                        {
+                            retainCallBorrow(hir::cast<hir::HirBindRefExpr>(Init->InitValue)->TargetPlace);
+                        }
+                        const auto& Local = Body->slot(Init->Slot);
+                        if (!Local.IsMutable || Local.IsReferenceBinding)
+                        {
+                            if (auto Address = resolveFixedAddress(Init->InitValue))
+                            {
+                                FixedAddresses.insert_or_assign(Init->Slot.Index, std::move(*Address));
+                            }
+                        }
+                        if (AssignmentSource.valid())
+                        {
+                            recordAssignmentWrite(ObjectPath{.Slot = Init->Slot}, Init->InitValue, State);
+                        }
                     }
                 }
                 break;
@@ -534,16 +781,42 @@ namespace ink::sema
         case hir::HirStmtKind::ForClassic:
             {
                 const auto* For = hir::cast<hir::HirForClassicStmt>(Stmt);
+                const auto Parent = ActiveScope;
+                if (For->InitScope.valid())
+                {
+                    ActiveScope = For->InitScope;
+                }
                 if (analyzeInitializers(For->InitScope, For->InitStmts, For, State, Jumps, EmitDiags))
                 {
                     analyzeLoop(Stmt, For->LoopTargetId, For->Cond, For->Cond == nullptr || For->CondIsLiteralTrue, For->BodyBlock, For->StepBlock, false, State, Jumps, EmitDiags);
+                    if (For->InitScope.valid())
+                    {
+                        applyScopeExit(For->InitScope, Body->scope(For->InitScope).Parent, State, For->span(), EmitDiags);
+                    }
                 }
+                ActiveScope = Parent;
                 break;
             }
         case hir::HirStmtKind::Switch:
-            analyzeSwitch(static_cast<const hir::HirSwitchStmt&>(*Stmt), State, Jumps, EmitDiags);
-            break;
+            {
+                const auto Parent = ActiveScope;
+                analyzeSwitch(static_cast<const hir::HirSwitchStmt&>(*Stmt), State, Jumps, EmitDiags);
+                ActiveScope = Parent;
+                break;
+            }
 
+        case hir::HirStmtKind::Yield:
+            {
+                const auto& Yield = *hir::cast<hir::HirYieldStmt>(Stmt);
+                analyzeExpr(Yield.Value, State, EmitDiags);
+                if (EmitDiags && !State.IsDiverged)
+                {
+                    recordSuspension(Yield.SuspendId, State, Yield.span());
+                    FlowState Destruction = State;
+                    applyScopeExit(ActiveScope, {}, Destruction, Yield.span(), true);
+                }
+                break;
+            }
         case hir::HirStmtKind::Return:
             analyzeReturn(static_cast<const hir::HirReturnStmt&>(*Stmt), State, EmitDiags);
             break;
@@ -554,9 +827,13 @@ namespace ink::sema
             break;
 
         case hir::HirStmtKind::DeferReg:
-            if (EmitDiags)
             {
-                analyzeDeferRegistration(static_cast<const hir::HirDeferRegStmt&>(*Stmt), State);
+                const auto& Reg = static_cast<const hir::HirDeferRegStmt&>(*Stmt);
+                DeferEnds[Reg.Scope.Index] = Reg.ActionIndex + 1U;
+                if (EmitDiags)
+                {
+                    analyzeDeferRegistration(Reg, State);
+                }
             }
             break;
 
@@ -571,9 +848,11 @@ namespace ink::sema
 
     void FlowAnalyzer::analyzeAssignment(const hir::HirAssignStmt& Assign, FlowState& State, bool EmitDiags)
     {
+        INK_RETURN_IF(ConstructorSelf.valid() && analyzeFieldInit(Assign, State, EmitDiags));
         // Resolve an indirect destination once, before the value. A compound
         // assignment to a slot instead reads that slot after the value.
         const bool IsSlot = Assign.Target != nullptr && Assign.Target->kind() == hir::HirExprKind::SlotRef;
+        const auto AtLocation = IsSlot ? State.LocalSlotStates[hir::cast<hir::HirSlotRefExpr>(Assign.Target)->Slot.Index] : SlotState::Initialized;
         std::vector<const hir::HirSlotRefExpr*> Bases;
         if (!IsSlot)
         {
@@ -586,13 +865,38 @@ namespace ink::sema
                           });
         }
         const auto ErrorsBeforeValue = Bases.empty() ? 0U : Session.diagEmitter().hardErrorCount();
-        analyzeExpr(Assign.Value, State, EmitDiags);
+        const auto Destination = IsSlot && !Assign.isCompoundAssign() ? hir::cast<hir::HirSlotRefExpr>(Assign.Target)->Slot : hir::LocalSlotId{};
+        const bool Bound = analyzeBindingValue(Destination, Assign.Value, State, EmitDiags);
+        if (!IsSlot && !State.IsDiverged)
+        {
+            checkAliasUse(Assign.Target, State, EmitDiags);
+            if (!Assign.isCompoundAssign() && Session.typeTable().get(Assign.Target->type()).Kind == hir::SemTypeKind::Pointer)
+            {
+                // Writing through &p replaces the value of the pointer slot,
+                // without promoting that rebindable value to a fixed origin.
+                if (const auto Path = resolveFixedPlace(Assign.Target); Path && Path->Slot.valid() && Path->Components.empty() && Body->slot(Path->Slot).IsMutable)
+                {
+                    recordBorrow(Path->Slot, Assign.Value, State);
+                }
+            }
+        }
         if (IsSlot && Assign.isCompoundAssign())
         {
             analyzeExpr(Assign.Target, State, EmitDiags);
         }
         INK_RETURN_IF(State.IsDiverged);
 
+        if (AssignmentSource.valid())
+        {
+            if (const auto Target = resolveFixedPlace(Assign.Target))
+            {
+                recordAssignmentWrite(*Target, Assign.Value, State);
+            }
+            else
+            {
+                recordIndirectWrite(Assign.Target, Assign.Value, State);
+            }
+        }
         // Inspect the saved slots without evaluating the target a second time.
         // A rejected move (e.g. a defer conflict) already has its own diagnostic.
         if (!Bases.empty() && Session.diagEmitter().hardErrorCount() == ErrorsBeforeValue)
@@ -616,7 +920,11 @@ namespace ink::sema
         {
             INK_CHECK(Assign.Target != nullptr && Assign.Target->kind() == hir::HirExprKind::GlobalRef);
             INK_CHECK(hir::cast<hir::HirGlobalRefExpr>(Assign.Target)->GlobalDef == Body->header().OwnerDef);
-            INK_CHECK(!Assign.isCompoundAssign() && Assign.Plan.Init == hir::AssignmentInitKind::Direct);
+            INK_CHECK(!Assign.isCompoundAssign());
+            if (EmitDiags)
+            {
+                planAssignment(Assign, hir::AssignmentMode::FirstOrRebuildInit);
+            }
             return;
         }
         if (IsSlot && !Assign.isCompoundAssign())
@@ -629,26 +937,34 @@ namespace ink::sema
             auto& Current = State.LocalSlotStates[Slot.Index];
             if (EmitDiags)
             {
-                patchSlotAssignment(Assign, Slot, Current);
+                patchSlotAssignment(Assign, Slot, Current, AtLocation);
+            }
+            restoreWholeSlotBorrows(Slot, State);
+            State.ManuallyDestroyed.erase(Slot.Index);
+            for (const auto Target : ActiveLoops)
+            {
+                State.PendingLoopMoves.erase({Target, Slot.Index});
+            }
+            if (!Bound)
+            {
+                recordBorrow(Slot, Assign.Value, State);
             }
             Current = SlotState::Initialized;
         }
         else if (EmitDiags)
         {
-            hir::AssignmentPlan Plan;
-            Plan.Update.Kind = hir::AssignmentUpdateKind::TrivialBitwiseStore;
-            Body->patchAssignStmt(&Assign, hir::AssignmentMode::Update, Plan, Assign.StmtTemporaries);
+            planAssignment(Assign, hir::AssignmentMode::Update);
         }
     }
 
-    void FlowAnalyzer::patchSlotAssignment(const hir::HirAssignStmt& Assign, hir::LocalSlotId Slot, SlotState Before)
+    void FlowAnalyzer::patchSlotAssignment(const hir::HirAssignStmt& Assign, hir::LocalSlotId Slot, SlotState Before, SlotState AtLocation)
     {
         const auto& Meta = Body->slot(Slot);
-        if (!Meta.IsMutable && (Before != SlotState::Uninitialized || Slots[Slot.Index].LoopDepth < ActiveLoopDepth))
+        if (!Meta.IsMutable && (Before != SlotState::Uninitialized || Slots[Slot.Index].LoopDepth < ActiveLoops.size()))
         {
             const std::string Name(core::NamePool::instance().text(Meta.Name));
             std::string Reason;
-            if (Slots[Slot.Index].LoopDepth < ActiveLoopDepth)
+            if (Slots[Slot.Index].LoopDepth < ActiveLoops.size())
             {
                 Reason = "loop may write the same binding repeatedly";
             }
@@ -669,28 +985,26 @@ namespace ink::sema
             return;
         }
 
-        hir::AssignmentPlan Plan;
-        hir::AssignmentMode Mode = hir::AssignmentMode::Undetermined;
         switch (Before)
         {
         case SlotState::Uninitialized:
         case SlotState::MovedFrom:
         case SlotState::DeadAfterMaybeInit:
-            Mode = hir::AssignmentMode::FirstOrRebuildInit;
-            Plan.Init = hir::AssignmentInitKind::Direct;
-            break;
+            {
+                // A memberwise result needs storage before the first field,
+                // even if a later argument moves the target. Calls choose
+                // their sret address after all arguments have been evaluated.
+                const auto* Ctor = hir::dynCast<hir::HirConstructExpr>(Assign.Value);
+                const bool Inline = Ctor && (Ctor->Plan.InitKind == hir::ConstructInitKind::AggregateFieldList || Ctor->Plan.InitKind == hir::ConstructInitKind::ArrayElementsOrRepeat);
+                const bool Reserve = Inline && (AtLocation == SlotState::Initialized || AtLocation == SlotState::MaybeInitialized);
+                const auto Flag = Reserve && AtLocation == SlotState::MaybeInitialized ? ensureDropFlag(Slot) : Meta.DropFlag;
+                return planAssignment(Assign, hir::AssignmentMode::FirstOrRebuildInit, Flag, Reserve);
+            }
         case SlotState::Initialized:
-            Mode = hir::AssignmentMode::Update;
-            Plan.Update.Kind = hir::AssignmentUpdateKind::TrivialBitwiseStore;
-            break;
+            return planAssignment(Assign, hir::AssignmentMode::Update, Meta.DropFlag);
         case SlotState::MaybeInitialized:
-            Mode = hir::AssignmentMode::ConditionalInitOrUpdate;
-            Plan.Init = hir::AssignmentInitKind::Direct;
-            Plan.Update.Kind = hir::AssignmentUpdateKind::TrivialBitwiseStore;
-            Plan.TargetDropFlag = ensureDropFlag(Slot);
-            break;
+            return planAssignment(Assign, hir::AssignmentMode::ConditionalInitOrUpdate, ensureDropFlag(Slot));
         }
-        Body->patchAssignStmt(&Assign, Mode, Plan, Assign.StmtTemporaries);
     }
 
     bool FlowAnalyzer::analyzeInitializers(hir::CleanupScopeId Scope, std::span<const hir::HirStmt* const> Statements, DeclaringHost Host, FlowState& State, JumpAccumulator& Jumps, bool EmitDiags)
@@ -706,7 +1020,18 @@ namespace ink::sema
 
     void FlowAnalyzer::analyzeSwitch(const hir::HirSwitchStmt& Switch, FlowState& State, JumpAccumulator& Jumps, bool EmitDiags)
     {
+        // An await in the header has no enclosing block node for these lexical
+        // scopes. Cancellation must still unwind their active bindings.
+        if (Switch.InitScope.valid())
+        {
+            ActiveScope = Switch.InitScope;
+        }
         INK_RETURN_IF(!analyzeInitializers(Switch.InitScope, Switch.InitStmts, &Switch, State, Jumps, EmitDiags));
+        if (Switch.ScrutineeScope.valid() && Switch.ScrutineeScope != Switch.InitScope)
+        {
+            ActiveScope = Switch.ScrutineeScope;
+            enterScope(Switch.ScrutineeScope, State, &Switch);
+        }
         analyzeExpr(Switch.Scrutinee, State, EmitDiags);
         INK_RETURN_IF(State.IsDiverged);
 
@@ -739,6 +1064,10 @@ namespace ink::sema
         }
 
         Local.Breaks.consume(Switch.SwitchTargetId, Exit);
+        if (Switch.ScrutineeScope.valid() && Switch.InitScope.valid())
+        {
+            applyScopeExit(Switch.ScrutineeScope, Body->scope(Switch.InitScope).Parent, Exit, Switch.span(), EmitDiags);
+        }
         Jumps.merge(Local);
         State = std::move(Exit);
     }
@@ -767,6 +1096,49 @@ namespace ink::sema
             HadError = true;
         }
         analyzeExpr(Return.Value, State, EmitDiags);
+        if (Return.Value && Return.Value->kind() == hir::HirExprKind::SlotRef && Return.Value->type() == BodyResultType)
+        {
+            const auto Slot = hir::cast<hir::HirSlotRefExpr>(Return.Value)->Slot;
+            const auto& Local = Body->slot(Slot);
+            const auto Flags = Session.typeTable().get(Local.Type).Flags;
+            const bool Owned = !Local.IsReferenceBinding && (Local.Kind == hir::LocalSlotKind::Param || Local.Kind == hir::LocalSlotKind::ReceiverSelf || Local.Kind == hir::LocalSlotKind::LocalVar);
+            if (Owned && State.LocalSlotStates[Slot.Index] == SlotState::Initialized && !hir::hasTypeFlag(Flags, hir::TypeFlags::IsUnmanaged))
+            {
+                const auto Name = core::NamePool::instance().text(Local.Name);
+                if (hir::hasTypeFlag(Flags, hir::TypeFlags::IsNonMovable))
+                {
+                    if (EmitDiags)
+                    {
+                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaReturnNonMovableVar>(Return.source(), Return.span(), Name, formatTypeName(Session, Local.Type));
+                        HadError = true;
+                    }
+                }
+                else if (const auto* Binding = Slots[Slot.Index].ActiveDefer)
+                {
+                    if (EmitDiags)
+                    {
+                        const core::DiagnosticRelatedInformation Note{core::DiagnosticRelatedKind::DeferBoundHere, Binding->source(), Binding->span(), {}};
+                        Session.diagEmitter().emitError<core::DiagnosticKind::SemaReturnBlockedByDefer>(Return.source(), Return.span(), {&Note, 1U}, Name);
+                        HadError = true;
+                    }
+                }
+                else
+                {
+                    invalidateBorrows(ObjectPath{.Slot = Slot}, *Return.Value, State, true);
+                    State.LocalSlotStates[Slot.Index] = SlotState::MovedFrom;
+                    if (EmitDiags)
+                    {
+                        Body->patchReturnTransfer(&Return, hir::ReturnTransferKind::ImplicitMove);
+                    }
+                }
+            }
+        }
+        applyScopeExit(Return.FromScope, {}, State, Return.span(), EmitDiags);
+        if (EmitDiags)
+        {
+            verifyAssignmentExit(State, Return.span());
+            verifyConstructorExit(State, Return.span());
+        }
         State.IsDiverged = true;
     }
 
@@ -784,6 +1156,11 @@ namespace ink::sema
         else
         {
             auto& Targets = IsBreak ? Jumps.Breaks : Jumps.Continues;
+            applyScopeExit(Jump.FromScope, Jump.TargetScope, State, Jump.span(), EmitDiags);
+            if (!IsBreak)
+            {
+                finishLoopEdge(Jump.TargetLoopOrSwitchId, State, Jump.span(), EmitDiags);
+            }
             Targets.record(Jump.TargetLoopOrSwitchId, State);
         }
         State.IsDiverged = true;
@@ -816,8 +1193,24 @@ namespace ink::sema
 
     void FlowAnalyzer::retainCallBorrow(const hir::HirExpr* Place)
     {
-        // Only direct places participate. Dereferences and materialized conversions
-        // do not extend a borrow of the source binding.
+        // Inline projections share their owner's lifetime. A slice descriptor
+        // and a dereferenced pointer do not own their pointees.
+        if (const auto* Field = hir::dynCast<hir::HirFieldAccessExpr>(Place))
+        {
+            return retainCallBorrow(Field->Base);
+        }
+        if (const auto* Tuple = hir::dynCast<hir::HirTupleElementExpr>(Place))
+        {
+            return retainCallBorrow(Tuple->Base);
+        }
+        if (const auto* Index = hir::dynCast<hir::HirArrayOrSliceIndexExpr>(Place))
+        {
+            if (Session.typeTable().get(Index->Base->type()).Kind == hir::SemTypeKind::Array)
+            {
+                retainCallBorrow(Index->Base);
+            }
+            return;
+        }
         if (const auto* Ref = hir::dynCast<hir::HirSlotRefExpr>(Place))
         {
             ActiveCallBorrows.push_back(Ref->Slot);
@@ -843,9 +1236,46 @@ namespace ink::sema
 
         switch (Expr->kind())
         {
+        case hir::HirExprKind::FieldAccess:
+            {
+                const auto* Field = hir::cast<hir::HirFieldAccessExpr>(Expr);
+                if (isConstructorSelf(Field->Base) && DeferBoundaries.empty())
+                {
+                    const auto Index = Field->FieldIndex;
+                    if (EmitDiags && State.ConstructorFields[Index] != SlotState::Initialized)
+                    {
+                        const auto& Meta = Session.layoutTable().findNominalInfo(ConstructedType)->Fields[Index];
+                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaCtorReadUninitializedField>(Expr->source(), Expr->span(), core::NamePool::instance().text(Meta.Name));
+                        HadError = true;
+                    }
+                    break;
+                }
+                analyzeExpr(Field->Base, State, EmitDiags, AssignmentBases);
+                break;
+            }
+        case hir::HirExprKind::Await:
+            {
+                const auto& Await = *hir::cast<hir::HirAwaitExpr>(Expr);
+                analyzeExpr(Await.Operand, State, EmitDiags);
+                if (EmitDiags && !State.IsDiverged)
+                {
+                    recordSuspension(Await.SuspendId, State, Await.span(), Await.TaskSlot);
+                    // Cancellation executes only the cleanups registered before this
+                    // suspension. It cannot benefit from a later placement new.
+                    FlowState Cancellation = State;
+                    applyScopeExit(ActiveScope, {}, Cancellation, Await.span(), true);
+                }
+                break;
+            }
         case hir::HirExprKind::SlotRef:
             {
                 const auto* Ref = hir::cast<hir::HirSlotRefExpr>(Expr);
+                if (ConstructorSelf.valid() && Ref->Slot == ConstructorSelf && EmitDiags)
+                {
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaCtorStage1SelfEscape>(Expr->source(), Expr->span());
+                    HadError = true;
+                    break;
+                }
                 analyzeSlotUse(*Expr, Ref->Slot, State, EmitDiags);
                 if (AssignmentBases && Ref->Slot.Index < State.LocalSlotStates.size() && !std::ranges::contains(*AssignmentBases, Ref->Slot, &hir::HirSlotRefExpr::Slot))
                 {
@@ -856,8 +1286,19 @@ namespace ink::sema
 
         // Only follow operands that form the destination. Conditions and
         // arguments to calls producing a pointer are evaluated independently.
+        case hir::HirExprKind::TupleElement:
+            analyzeExpr(hir::cast<hir::HirTupleElementExpr>(Expr)->Base, State, EmitDiags, AssignmentBases);
+            break;
+        case hir::HirExprKind::ArrayOrSliceIndex:
+            {
+                const auto* Index = hir::cast<hir::HirArrayOrSliceIndexExpr>(Expr);
+                analyzeExpr(Index->Base, State, EmitDiags, AssignmentBases);
+                analyzeExpr(Index->IndexExpr, State, EmitDiags);
+                break;
+            }
         case hir::HirExprKind::Deref:
             analyzeExpr(hir::cast<hir::HirDerefExpr>(Expr)->PtrExpr, State, EmitDiags, AssignmentBases);
+            checkAliasUse(Expr, State, EmitDiags);
             break;
         case hir::HirExprKind::AddressOf:
             analyzeExpr(hir::cast<hir::HirAddressOfExpr>(Expr)->PlaceExpr, State, EmitDiags, AssignmentBases);
@@ -873,6 +1314,21 @@ namespace ink::sema
             analyzeSlotUse(*Expr, hir::cast<hir::HirMoveSlotExpr>(Expr)->Slot, State, EmitDiags);
             break;
 
+        case hir::HirExprKind::BinaryArith:
+            {
+                const auto* Binary = hir::cast<hir::HirBinaryArithExpr>(Expr);
+                analyzeExpr(Binary->Lhs, State, EmitDiags);
+                const auto Previous = ActiveCallBorrows.size();
+                const auto Kind = Session.typeTable().get(Binary->Lhs->type()).Kind;
+                if (EmitDiags && Binary->Lhs->category() != hir::PlaceCategory::Rvalue && (Kind == hir::SemTypeKind::String || Kind == hir::SemTypeKind::Array || Kind == hir::SemTypeKind::Tuple || Kind == hir::SemTypeKind::Slice))
+                {
+                    retainCallBorrow(Binary->Lhs);
+                }
+                analyzeExpr(Binary->Rhs, State, EmitDiags);
+                ActiveCallBorrows.resize(Previous);
+                break;
+            }
+
         case hir::HirExprKind::ShortCircuitLogical:
             {
                 const auto* L = static_cast<const hir::HirShortCircuitLogicalExpr*>(Expr);
@@ -886,26 +1342,60 @@ namespace ink::sema
                 break;
             }
 
+        case hir::HirExprKind::HeapNew:
+        case hir::HirExprKind::PlacementNew:
+        case hir::HirExprKind::Construct:
         case hir::HirExprKind::Call:
             {
-                const auto* C = hir::cast<hir::HirCallExpr>(Expr);
+                const auto* C = hir::dynCast<hir::HirCallExpr>(Expr);
+                if (EmitDiags && C && C->indirectTarget())
+                {
+                    const auto Place = [&](const hir::HirExpr* Node)
+                    {
+                        return resolveFixedPlace(Node);
+                    };
+                    const auto Address = [&](const hir::HirExpr* Node)
+                    {
+                        return resolveFixedAddress(Node);
+                    };
+                    checkCalleeMutation(Session, *C, Place, Address);
+                }
                 const auto Previous = ActiveCallBorrows.size();
                 const auto AnalyzeArgument = [&](const hir::HirExpr& Child)
                 {
-                    AnalyzeChild(Child);
-                    INK_RETURN_IF(!EmitDiags || State.IsDiverged);
-                    if (const auto* Ref = hir::dynCast<hir::HirBindRefExpr>(&Child))
+                    // A delegation destination identifies the storage already
+                    // supplied by the caller. It never reads a complete self.
+                    const auto* Construction = hir::dynCast<hir::HirConstructExpr>(Expr);
+                    INK_RETURN_IF(Construction && Construction->Plan.TargetKind == hir::ConstructTargetKind::DelegatedSelf && Construction->Destination.placeExpr() == &Child);
+                    // A reference-returning method may designate a subobject
+                    // of the receiver. Save its base through the RHS evaluation.
+                    const auto* Direct = C ? C->directTarget() : nullptr;
+                    const auto* Bound = hir::dynCast<hir::HirBindRefExpr>(&Child);
+                    if (AssignmentBases && Direct && Direct->Receiver == &Child && Bound && Session.typeTable().get(C->type()).Kind == hir::SemTypeKind::Reference)
                     {
-                        retainCallBorrow(Ref->TargetPlace);
+                        analyzeExpr(Bound->TargetPlace, State, EmitDiags, AssignmentBases);
                     }
-                    else if (const auto* Target = C->indirectTarget(); Target && Target->Callee == &Child && !Target->isSingleSlot() && !Target->isExplicitCalleeMove() && Child.category() != hir::PlaceCategory::Rvalue)
+                    else
+                    {
+                        AnalyzeChild(Child);
+                    }
+                    INK_RETURN_IF(!EmitDiags || State.IsDiverged);
+                    if (Bound)
+                    {
+                        retainCallBorrow(Bound->TargetPlace);
+                    }
+                    else if (const auto* Target = C ? C->indirectTarget() : nullptr; Target && Target->Callee == &Child && !Target->isSingleSlot() && !Target->isExplicitCalleeMove() && Child.category() != hir::PlaceCategory::Rvalue)
                     {
                         retainCallBorrow(&Child);
                     }
                 };
-                hir::forEachChild(*C, AnalyzeArgument, IgnoreStmt);
+                hir::forEachChild(*Expr, AnalyzeArgument, IgnoreStmt);
                 ActiveCallBorrows.resize(Previous);
-                if (C->IsNoReturn)
+                if (const auto* Ctor = hir::dynCast<hir::HirConstructExpr>(Expr); Ctor && Ctor->Plan.TargetKind == hir::ConstructTargetKind::DelegatedSelf && !State.IsDiverged)
+                {
+                    std::ranges::fill(State.ConstructorFields, SlotState::Initialized);
+                }
+                if (C && C->IsNoReturn)
                 {
                     State.IsDiverged = true;
                 }
@@ -931,11 +1421,7 @@ namespace ink::sema
             {
                 const auto* SE = static_cast<const hir::HirStmtExpr*>(Expr);
                 JumpAccumulator LocalJumps;
-                analyzeBlock(SE->Block, State, LocalJumps, EmitDiags);
-                if (!State.IsDiverged)
-                {
-                    analyzeExpr(SE->ResultExpr, State, EmitDiags, AssignmentBases);
-                }
+                analyzeBlock(SE->Block, State, LocalJumps, EmitDiags, SE->ResultExpr, AssignmentBases);
                 break;
             }
 
@@ -946,6 +1432,23 @@ namespace ink::sema
         default:
             hir::forEachChild(*Expr, AnalyzeChild, IgnoreStmt);
             break;
+        }
+        updateRestoration(*Expr, State, EmitDiags);
+        if (const auto* Placement = hir::dynCast<hir::HirPlacementNewExpr>(Expr); Placement && !State.IsDiverged && !DestructorSlots.empty())
+        {
+            const auto Targets = possibleLocations(Placement->PlacementAddress, State.Addresses);
+            if (Targets.size() == 1U)
+            {
+                const auto& Target = *Targets.begin();
+                if (Target.Slot.valid() && Target.Components.empty() && !Target.UnknownSuffix && DestructorSlots.contains(Target.Slot.Index) && Body->slot(Target.Slot).Type == Placement->Plan.ConstructedType)
+                {
+                    recordBorrow(Target.Slot, Placement, State);
+                }
+            }
+        }
+        if (AssignmentSelf.valid() && !State.IsDiverged)
+        {
+            trackAssignmentLifetime(*Expr, State, EmitDiags);
         }
     }
 } // namespace ink::sema

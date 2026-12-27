@@ -173,6 +173,8 @@ namespace ink::hir
             LocalSlotId Slot;
             const HirExpr* InitValue = nullptr;
             std::span<const StmtTemporaryCleanup> StmtTemporaries;
+            // A lowered operator keeps its first operand borrowed through the block result.
+            bool RetainDirectBorrow = false;
 
         private:
             friend class HirArena;

@@ -1,0 +1,157 @@
+#include "ink/sema/flow/flow_analyzer.h"
+
+#include "ink/core/name/name_pool.h"
+#include "ink/core/support/macro_utils.h"
+#include "ink/hir/hir_visitor.h"
+#include "ink/sema/diagnostics/sema_diag_emitter.h"
+#include "ink/sema/session/sem_decl.h"
+#include "ink/sema/session/sema_session.h"
+#include "ink/sema/session/type_display.h"
+
+namespace ink::sema
+{
+    bool FlowAnalyzer::verifyNoDelegationCycle(std::span<const hir::DefId> Declarations)
+    {
+        // Each constructor has at most one outgoing delegation edge. Memoize
+        // complete paths and keep a separate index for the active path only.
+        std::unordered_set<InstantiatedDeclKey, InstantiatedDeclKeyHash> Complete;
+        bool Ok = true;
+        for (const auto Def : Declarations)
+        {
+            const auto* Header = Session.findLoadedDeclHeader(Def);
+            if (!Header || Header->Kind != SemDeclKind::Constructor)
+            {
+                continue;
+            }
+            InstantiatedDeclKey Current{Def};
+            std::vector<InstantiatedDeclKey> Path;
+            std::unordered_map<InstantiatedDeclKey, std::size_t, InstantiatedDeclKeyHash> Active;
+            while (!Complete.contains(Current))
+            {
+                const auto [It, Fresh] = Active.emplace(Current, Path.size());
+                if (!Fresh)
+                {
+                    std::string Cycle;
+                    for (std::size_t I = It->second; I <= Path.size(); ++I)
+                    {
+                        const auto& Key = I == Path.size() ? Current : Path[I];
+                        const auto* Fn = Session.findFunctionDetail(Key.Def, Key.Instance);
+                        Cycle += Cycle.empty() ? "__construct__(" : " -> __construct__(";
+                        if (Fn)
+                        {
+                            const auto Params = Fn->Signature.CanonicalSig.Params;
+                            for (std::size_t P = 0; P < Params.size(); ++P)
+                            {
+                                if (P != 0)
+                                {
+                                    Cycle += ", ";
+                                }
+                                Cycle += formatTypeName(Session, Params[P].Type);
+                            }
+                        }
+                        Cycle += ")";
+                    }
+                    const auto* Owner = Session.findLoadedDeclHeader(Header->OwnerDef);
+                    const auto* Last = Session.findLoadedDeclHeader(Path.back().Def);
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaCtorDelegationCycle>(Last->Origin.Source, Last->Origin.Span, core::NamePool::instance().text(Owner->Name), Cycle);
+                    Ok = false;
+                    break;
+                }
+                Path.push_back(Current);
+                const auto* Target = Session.findCtorDelegationTarget(Current);
+                if (!Target || !*Target)
+                {
+                    break;
+                }
+                Current = **Target;
+            }
+            Complete.insert(Path.begin(), Path.end());
+        }
+        return Ok;
+    }
+
+    bool FlowAnalyzer::isConstructorSelf(const hir::HirExpr* Expr) const
+    {
+        INK_RETURN_IF(!ConstructorSelf.valid() || !Expr, false);
+        const auto* Deref = hir::dynCast<hir::HirDerefExpr>(Expr);
+        const auto* Slot = Deref ? hir::dynCast<hir::HirSlotRefExpr>(Deref->PtrExpr) : nullptr;
+        return Slot && Slot->Slot == ConstructorSelf;
+    }
+
+    void FlowAnalyzer::verifyConstructorExit(const FlowState& State, core::SourceRange Span)
+    {
+        INK_RETURN_IF(State.IsDiverged || !ConstructorSelf.valid());
+        const auto* Fields = Session.layoutTable().findNominalInfo(ConstructedType);
+        for (std::size_t I = 0; I < State.ConstructorFields.size(); ++I)
+        {
+            if (State.ConstructorFields[I] != SlotState::Initialized)
+            {
+                const auto Name = core::NamePool::instance().text(Fields->Fields[I].Name);
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaCtorMissingFieldInit>(Body->header().Source, Span, Name, formatTypeName(Session, ConstructedType));
+                HadError = true;
+            }
+        }
+    }
+
+    bool FlowAnalyzer::analyzeFieldInit(const hir::HirAssignStmt& Assign, FlowState& State, bool EmitDiags)
+    {
+        INK_RETURN_IF(!Assign.Target || !DeferBoundaries.empty(), false);
+        // Follow writable projections only. A conditional need not designate
+        // one fixed path for either arm to write a field of the receiver.
+        const auto ReceiverField = [&](this auto&& Find, const hir::HirExpr* Part) -> const hir::HirFieldAccessExpr*
+        {
+            if (const auto* Member = hir::dynCast<hir::HirFieldAccessExpr>(Part))
+            {
+                return isConstructorSelf(Member->Base) ? Member : Find(Member->Base);
+            }
+            if (const auto* Tuple = hir::dynCast<hir::HirTupleElementExpr>(Part))
+            {
+                return Find(Tuple->Base);
+            }
+            if (const auto* Index = hir::dynCast<hir::HirArrayOrSliceIndexExpr>(Part); Index && Session.typeTable().get(Index->Base->type()).Kind == hir::SemTypeKind::Array)
+            {
+                return Find(Index->Base);
+            }
+            if (const auto* Choice = hir::dynCast<hir::HirConditionalExpr>(Part))
+            {
+                const auto* Then = Find(Choice->ThenExpr);
+                return Then ? Then : Find(Choice->ElseExpr);
+            }
+            if (const auto* Block = hir::dynCast<hir::HirStmtExpr>(Part); Block && Block->ResultExpr)
+            {
+                return Find(Block->ResultExpr);
+            }
+            return nullptr;
+        };
+        const auto* Field = ReceiverField(Assign.Target);
+        INK_RETURN_IF(!Field, false);
+        // The right hand side still sees the old state. In particular x = x
+        // cannot initialize an uninitialized field by reading its own storage.
+        analyzeExpr(Assign.Value, State, EmitDiags);
+        INK_RETURN_IF(State.IsDiverged, true);
+        const auto Index = Field->FieldIndex;
+        auto& Status = State.ConstructorFields[Index];
+        const bool Partial = Field != Assign.Target || Assign.isCompoundAssign();
+        if (EmitDiags)
+        {
+            ReachedAssigns.insert(&Assign);
+            const auto Name = core::NamePool::instance().text(Session.layoutTable().findNominalInfo(ConstructedType)->Fields[Index].Name);
+            if (Partial)
+            {
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaCtorSliceFieldPartialInit>(Assign.source(), Assign.Target->span(), Name);
+                HadError = true;
+            }
+            else if (Status != SlotState::Uninitialized)
+            {
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaCtorFieldDuplicateInit>(Assign.source(), Assign.Target->span(), Name);
+                HadError = true;
+            }
+            planAssignment(Assign, hir::AssignmentMode::FirstOrRebuildInit);
+        }
+        if (!Partial)
+        {
+            Status = SlotState::Initialized;
+        }
+        return true;
+    }
+} // namespace ink::sema

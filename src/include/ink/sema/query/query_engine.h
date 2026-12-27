@@ -20,6 +20,7 @@
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace ink::sema
@@ -60,6 +61,12 @@ namespace ink::sema
         ExportName,
     };
 
+    struct LookupDeclaration
+    {
+            hir::DefId Def;
+            std::optional<std::uint64_t> ContentVersion;
+    };
+
     struct LookupProbe
     {
             std::string TargetModule;
@@ -67,6 +74,8 @@ namespace ink::sema
             LookupProbeKind Kind = LookupProbeKind::Name;
             bool Found = false;
             std::uint64_t ResultHash = 0;
+            // Local identities only. Sealing replaces the observed set with its stable digest.
+            std::vector<LookupDeclaration> PendingDeclarations;
     };
 
     struct FileReadRef
@@ -110,14 +119,21 @@ namespace ink::sema
 
             void recordDependency(const QueryKey& Target, core::SourceId UseSource, core::SourceRange UseSpan, bool Complete = true);
             void recordNegativeNameProbe(ModuleId TargetModule, core::Name Name, core::SourceId UseSource, core::SourceRange UseSpan);
-            void recordLookupProbe(const LookupProbe& Probe);
+            void recordLookupProbe(LookupProbe Probe);
+            void sealLookupProbes(const std::function<std::optional<std::uint64_t>(std::span<const LookupDeclaration>)>& Digest);
             void recordFileRead(FileReadRef Ref);
-            void finishCandidateEffects(CandidateDiagnostics& Candidate, bool Selected);
+            bool candidateNeedsRetry(const CandidateDiagnostics& Candidate) const noexcept;
+            void discardCandidateEffects(CandidateDiagnostics& Candidate);
+            bool finishCandidateEffects(CandidateDiagnostics& Candidate, bool Selected);
             std::span<const FileReadRef> fileReadsOf(const QueryKey& Key) const noexcept;
             std::span<const LookupProbe> lookupProbesOf(const QueryKey& Key) const noexcept;
             bool dependenciesComplete(const QueryKey& Key) const noexcept;
 
             QueryStatus statusOf(const QueryKey& Key) const noexcept;
+            std::optional<QueryKey> currentQuery() const noexcept
+            {
+                return ActiveStack.empty() ? std::nullopt : std::optional{ActiveStack.back().Key};
+            }
             bool isActiveOnStack(const QueryKey& Key) const noexcept;
             std::size_t currentWriteVersion() const noexcept;
             std::size_t visibleVersion(const QueryKey& Key) const noexcept;
@@ -132,7 +148,7 @@ namespace ink::sema
             friend class QueryGuard;
             friend struct QueryEngineTestAccess;
 
-            QueryEnterResult tryBeginQuery(const QueryKey& Key, core::SourceId TriggerSource, core::SourceRange TriggerSpan);
+            QueryEnterResult tryBeginQuery(const QueryKey& Key, core::SourceId TriggerSource, core::SourceRange TriggerSpan, const QueryKey* QualificationReader = nullptr);
             QueryStatus finishQuery(const QueryKey& Key, QueryOutcome Outcome);
 
             struct ActiveFrame
@@ -154,7 +170,9 @@ namespace ink::sema
             void reportCycleFrom(std::size_t FirstIndex, const QueryKey& RepeatedKey, core::SourceId TriggerSource, core::SourceRange TriggerSpan);
             void removeEdgesFrom(const QueryKey& Owner);
             void publishFrameEdges(const QueryKey& Owner, const CandidateReadSet& Inputs);
+            bool localInputsComplete(const QueryKey& Key) const noexcept;
             void invalidateSessionCacheForKey(const QueryKey& Key);
+            void invalidatePendingCandidates(const QueryKey& ChangedRoot, const std::unordered_set<QueryKey, QueryKeyHash>& Invalidated);
 
             SemaSession& Session;
             SemaDiagEmitter& DiagEmitter;
@@ -168,6 +186,7 @@ namespace ink::sema
             std::unordered_map<QueryKey, std::vector<FileReadRef>, QueryKeyHash> FileReads;
             std::unordered_map<QueryKey, bool, QueryKeyHash> CompleteInputs;
             std::unordered_map<const CandidateDiagnostics*, CandidateReadSet> CandidateReads;
+            std::unordered_set<const CandidateDiagnostics*> InvalidatedCandidates;
             std::size_t NextVersion = 1;
             std::unordered_map<const CandidateDiagnostics*, std::unordered_map<QueryKey, TentativeQueryResult, QueryKeyHash>> TentativeResults;
     };
@@ -175,7 +194,9 @@ namespace ink::sema
     class QueryGuard final
     {
         public:
-            QueryGuard(QueryEngine& Engine, const QueryKey& Key, core::SourceId TriggerSource, core::SourceRange TriggerSpan);
+            // A qualification graph holds all producer frames until the fixed point.
+            // A sibling is read by its actual predecessor, not by the last frame pushed.
+            QueryGuard(QueryEngine& Engine, const QueryKey& Key, core::SourceId TriggerSource, core::SourceRange TriggerSpan, const QueryGuard* QualificationReader = nullptr);
             ~QueryGuard() noexcept;
 
             QueryGuard(const QueryGuard&) = delete;

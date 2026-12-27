@@ -4,7 +4,7 @@
 
 // ID stem, semantic kind, spelling, source-visible, bit width, flags. Order preserves type IDs.
 INK_BUILTIN_TYPE(Error, Error, "<error>", false, 0U, TypeFlags::None)
-INK_BUILTIN_TYPE(Void, Void, "void", true, 0U, ScalarFlags)
+INK_BUILTIN_TYPE(Void, Void, "void", true, 0U, TypeFlags::HasTrivialDrop)
 INK_BUILTIN_TYPE(Bool, Bool, "bool", true, 1U, ScalarFlags)
 INK_BUILTIN_TYPE(Char, Char, "char", true, 32U, ScalarFlags)
 INK_BUILTIN_TYPE(I8, Int, "i8", true, 8U, ScalarFlags)

@@ -8,7 +8,7 @@
 
 namespace ink::codegen::test
 {
-    // Borrowing the parameter avoids an earlier drop failure so each unsupported operation must diagnose its own source range.
+    // Keep the precise error location for two-slot dispatch and accept borrowed strings in switch dispatch.
     TEST(CodeGenBackendTest, RejectsUnsupportedDispatchAndStringSwitchBeforeEmission)
     {
         INK_ASSERT_OK_AND_ASSIGN(const auto HostSpec, toolchain::driver::TargetSpecResolver::resolve({}));
@@ -37,8 +37,12 @@ namespace ink::codegen::test
             EXPECT_TRUE(Output.PreOptIr.contains("ret i32 3"));
         };
         Check("cb: &const func() -> void", "cb();", "cb()", "unsupported HIR call dispatch");
-        const std::string Switch = R"ink(switch (s) { case "a": {} })ink";
-        Check("s: &const string", Switch, Switch, "string switch lowering is not supported");
+        SourceCodegenFixture Strings(HostSpec);
+        INK_ASSERT_OK_AND_ASSIGN(const auto Switch, Strings.compileSourceAndEmitObj(R"ink(public func f(s: &const string) -> i32 { switch (s) { case "a": { return 5; } } return 3; })ink"));
+        EXPECT_THAT(Switch.PreOptIr, ::testing::HasSubstr("switch.string.next"));
+        EXPECT_THAT(Switch.PreOptIr, ::testing::HasSubstr("memcmp"));
+        EXPECT_THAT(Switch.PreOptIr, ::testing::HasSubstr("ret i32 5"));
+        EXPECT_THAT(Switch.PreOptIr, ::testing::HasSubstr("ret i32 3"));
     }
 
     // A dynamic do-while test and a classic for loop each preserve the exit edge, including a continue to the step block.
@@ -288,6 +292,34 @@ func read() -> i32 { return *p; }
         EXPECT_TRUE(Result.Succeeded);
         EXPECT_FALSE(Result.EmittedLlvmIr.contains(Neighbor));
         EXPECT_FALSE(Shared.Driver);
+    }
+
+    // ffi-link-symbol. C signed and unsigned bytes are compatible only when their actual ABI attributes agree.
+    TEST(CodeGenBackendTest, MatchesRuntimeByteExtensionsAtTheImportBoundary)
+    {
+        for (const auto* Triple : {"x86_64-unknown-linux-gnu", "i686-pc-windows-msvc", "arm64-apple-macosx11.0", "x86_64-pc-windows-msvc", "aarch64-unknown-linux-gnu"})
+        {
+            SCOPED_TRACE(Triple);
+            INK_ASSERT_OK_AND_ASSIGN(const auto Spec, toolchain::driver::TargetSpecResolver::resolve({.Triple = Triple}));
+            const bool Extends = std::string_view(Triple) != "x86_64-pc-windows-msvc" && std::string_view(Triple) != "aarch64-unknown-linux-gnu";
+            for (const auto* Type : {"i8", "u8"})
+            {
+                for (const bool Return : {true, false})
+                {
+                    SourceCodegenFixture Fix(Spec);
+                    const auto Source = Return ? std::string(R"ink(#[abi("C")] #[linkImport("__ink_groups_drained")] func check(p:*i32) -> )ink") + Type + ";" : std::string(R"ink(#[abi("C")] #[linkImport("__ink_task_poll_child")] func check(p:*i32,q:*i32,r:*i32,c:)ink") + Type + ",s:*i32) -> u8;";
+                    const auto Checked = Fix.checkSource(Source);
+                    const bool Reject = Extends && std::string_view(Type) == "i8";
+                    EXPECT_EQ(Checked.has_value(), !Reject);
+                    if (Reject)
+                    {
+                        const auto& Diagnostics = Fix.Collector.diagnostics();
+                        ASSERT_FALSE(Diagnostics.empty());
+                        ink::test::expectDiagnostic(Diagnostics.back(), core::DiagnosticKind::SemaRuntimeEntryConflict);
+                    }
+                }
+            }
+        }
     }
 
     // Reject incompatible runtime imports in Sema and reuse compatible trap declarations in generated checks.
@@ -862,8 +894,8 @@ public func dispatch(x: i32) -> i32
     }
 #endif
 
-    // Reject a non-trivial string at its local slot and preserve the unreachable default of an exhaustive boolean switch.
-    TEST(CodeGenBackendTest, RejectsNonTrivialStringSlotAndEmitsUnreachableForExhaustiveSwitch)
+    // Drop the old and final string values and preserve the unreachable default of an exhaustive boolean switch.
+    TEST(CodeGenBackendTest, DropsUpdatedStringSlotAndEmitsUnreachableForExhaustiveSwitch)
     {
         INK_ASSERT_OK_AND_ASSIGN(const auto HostSpec, toolchain::driver::TargetSpecResolver::resolve({}));
         {
@@ -876,12 +908,17 @@ public func f() -> i32
     return 1;
 }
 )ink";
-            const auto Result = Fix.compileSourceAndEmitObj(Source);
-            INK_ASSERT_ERROR_DIAGNOSTIC(Result, CodeGenTargetInitFailed);
+            INK_ASSERT_OK_AND_ASSIGN(const auto Output, Fix.compileSourceAndEmitObj(Source));
             EXPECT_FALSE(Fix.Collector.hasErrors());
-            EXPECT_TRUE(Result.error().Source.valid());
-            EXPECT_EQ(core::sourceTextInRange(Source, Result.error().Span), R"ink(s: string = "a")ink");
-            EXPECT_THAT(core::formatDiagnosticMessage(Result.error()).Message, ::testing::HasSubstr("non-trivial local slot drop lowering"));
+            std::size_t Releases = 0U;
+            std::string_view Ir(Output.PreOptIr);
+            while (!Ir.empty())
+            {
+                const auto Line = Ir.substr(0U, Ir.find('\n'));
+                Releases += Line.contains("call void @") && Line.contains("__ink_string_free") && Line.contains("(ptr %s)");
+                Ir.remove_prefix(Line.size() + static_cast<std::size_t>(Line.size() < Ir.size()));
+            }
+            EXPECT_EQ(Releases, 2U) << Output.PreOptIr;
         }
 
         {

@@ -17,6 +17,7 @@
 #include <llvm/IR/Mangler.h>
 
 #include <unordered_map>
+#include <unordered_set>
 
 namespace ink::codegen
 {
@@ -89,14 +90,24 @@ namespace ink::codegen
         return Output.Succeeded && Output.belongsTo(Session) && Output.Reachability && Output.ReflectPlan && Output.Reachability->belongsTo(Session);
     }
 
-    std::expected<void, core::Diagnostic> emitCheckedModules(llvm::Module& LlvmMod, sema::SemaSession& Session, const sema::SymbolMangler& Mangler, const sema::SemaCompileOutput& Output)
+    std::expected<void, core::Diagnostic> emitCheckedModules(llvm::Module& LlvmMod, sema::SemaSession& Session, const sema::SymbolMangler& Mangler, const sema::SemaCompileOutput& Output, std::span<const inkmeta::NativeProviderBinding> NativeImports)
     {
         const PackageSymbols Symbols{Session, Output};
         INK_RETURN_UNEXPECTED_IF(!Symbols.isSealedForSession() || !Mangler.belongsTo(Session), moduleDiagnostic(LlvmMod, "missing sealed semantic output or mismatched semantic session"));
-        INK_RETURN_UNEXPECTED_IF(Output.Reachability->hasDynamicInitializers(), moduleDiagnostic(LlvmMod, "runtime global initialization requires an AOT startup plan"));
-
         std::unordered_map<std::string, PlannedSymbol> MachineNames;
         INK_TRY(validatePackage(LlvmMod, Session, Mangler, Output, MachineNames));
+        std::unordered_set<std::string> DllImports;
+        for (const auto& Provider : NativeImports)
+        {
+            const auto It = MachineNames.find(Provider.SymbolName);
+            INK_RETURN_UNEXPECTED_IF(!LlvmMod.getTargetTriple().isOSBinFormatCOFF() || It == MachineNames.end() || !It->second.Import, moduleDiagnostic(LlvmMod, "missing native import declaration"));
+            if (Provider.ProviderKind == target::NativeProviderKind::Dylib && DllImports.insert(Provider.SymbolName).second)
+            {
+                // The import address slot occupies a second physical name. It must
+                // not coalesce with an ordinary explicit import of the same name.
+                INK_TRY(checkSymbolCollision(MachineNames, "__imp_" + Provider.SymbolName, {It->second.Header, false}));
+            }
+        }
         AbiLowering Abi(LlvmMod.getContext(), Session.typeTable(), Session.layoutTable());
         GlobalDataEmitter Globals(LlvmMod, Session, Mangler, Abi, *Output.ReflectPlan);
         FunctionEmitter Functions(LlvmMod, Session, Mangler, Abi, Globals);
@@ -123,13 +134,17 @@ namespace ink::codegen
         std::vector<PlannedGlobalEmit> Initializers;
         std::vector<PlannedFuncEmit> Definitions;
         llvm::Mangler LlvmMangler;
-        const auto CheckMachineName = [&](const llvm::GlobalValue& Value, const sema::SemDeclHeader* Header, sema::MachineLinkageKind Linkage) -> std::expected<void, core::Diagnostic>
+        const auto CheckMachineName = [&](llvm::GlobalValue& Value, const sema::SemDeclHeader* Header, sema::MachineLinkageKind Linkage) -> std::expected<void, core::Diagnostic>
         {
             INK_RETURN_IF(Value.hasLocalLinkage(), {});
             llvm::SmallString<128> MachineName;
             LlvmMangler.getNameWithPrefix(MachineName, &Value, false);
             const std::string Name = MachineName.str().str();
             const bool Literal = isAotLlvmLiteralName(Value.getName());
+            if (Literal && Linkage == sema::MachineLinkageKind::ExternalDecl && DllImports.contains(Name))
+            {
+                Value.setDLLStorageClass(llvm::GlobalValue::DLLImportStorageClass);
+            }
             // A planned literal export is the very same declaration that Sema reserved.
             if (const auto It = MachineNames.find(Name); Literal && It != MachineNames.end() && It->second.Header == Header)
             {
@@ -182,19 +197,73 @@ namespace ink::codegen
         {
             INK_RETURN_UNEXPECTED_IF(!Functions.emitDeclaredBody(Entry.Declaration, Entry.Body, Entry.Linkage), FunctionFailure("cannot lower planned function body", Entry.Body.Source, Entry.Body.Span));
         }
+        for (const auto& Module : Output.HirModules)
+        {
+            if (!Module || Module->dynamicInitEntries().empty())
+            {
+                continue;
+            }
+            const auto Name = Mangler.mangleModuleDynamicGlobalInit(sema::ModuleId{Module->moduleId()});
+            INK_RETURN_UNEXPECTED_IF(Name.empty() || LlvmMod.getNamedValue(Name), moduleDiagnostic(LlvmMod, "invalid module initializer symbol"));
+            auto* Signature = llvm::FunctionType::get(llvm::Type::getVoidTy(LlvmMod.getContext()), false);
+            auto* Init = llvm::Function::Create(Signature, llvm::GlobalValue::ExternalLinkage, Name, &LlvmMod);
+            Init->setVisibility(llvm::GlobalValue::HiddenVisibility);
+            Init->addFnAttr(llvm::Attribute::NoUnwind);
+            llvm::IRBuilder<> Builder(llvm::BasicBlock::Create(LlvmMod.getContext(), "entry", Init));
+            for (const auto& Entry : Module->dynamicInitEntries())
+            {
+                const auto BodyName = Mangler.mangleFunction(Entry.TargetDecl, Entry.InstanceKey, 0U, hir::SynthLifecycleTag::DynamicGlobalInit);
+                auto* Body = LlvmMod.getFunction(BodyName);
+                INK_RETURN_UNEXPECTED_IF(!Body || Body->getFunctionType() != Signature || Body->isDeclaration(), moduleDiagnostic(LlvmMod, "missing dynamic global initializer body"));
+                Builder.CreateCall(Body);
+                const auto* Global = Output.Reachability->findGlobal({Entry.TargetDecl, Entry.InstanceKey});
+                INK_RETURN_UNEXPECTED_IF(!Global || !Global->DynamicInitBody, moduleDiagnostic(LlvmMod, "missing dynamic global storage plan"));
+                if (!Global->NeedsExitDestructor)
+                {
+                    continue;
+                }
+                const auto Symbol = Mangler.mangleGlobalVarSymbol(Entry.TargetDecl, Entry.InstanceKey, Global->DirectFieldOrdinal);
+                auto* Storage = LlvmMod.getNamedGlobal(formatAotLlvmGlobalName(Symbol.Name, Symbol.IsExplicitFfi));
+                auto* Register = Functions.getOrDeclareRuntime(hir::runtime::RegisterGlobalDtor);
+                const auto DropName = Mangler.mangleDropInPlace(Global->Type);
+                INK_RETURN_UNEXPECTED_IF(!Storage || !Register || DropName.empty(), FunctionFailure("invalid global cleanup registration"));
+                auto* DropType = llvm::FunctionType::get(Builder.getVoidTy(), {Builder.getPtrTy()}, false);
+                auto* Drop = LlvmMod.getFunction(DropName);
+                INK_RETURN_UNEXPECTED_IF(Drop && Drop->getFunctionType() != DropType, moduleDiagnostic(LlvmMod, "incompatible global cleanup entry"));
+                if (!Drop)
+                {
+                    // Use one adapter per actual type. The cleanup emitter follows
+                    // the same field/element order as a local object's destructor.
+                    Drop = llvm::Function::Create(DropType, llvm::GlobalValue::InternalLinkage, DropName, &LlvmMod);
+                    llvm::IRBuilder<> DropBuilder(llvm::BasicBlock::Create(LlvmMod.getContext(), "entry", Drop));
+                    Functions.ActiveBody = Global->DynamicInitBody;
+                    Functions.ActiveFunction = Drop;
+                    Functions.emitDrop(Global->Type, {Drop->getArg(0U), Functions.alignmentOfType(Global->Type)}, DropBuilder);
+                    Functions.ActiveFunction = nullptr;
+                    Functions.ActiveBody = nullptr;
+                    INK_RETURN_UNEXPECTED_IF(Functions.Failed, FunctionFailure("cannot emit global cleanup entry"));
+                    if (Functions.canEmit(DropBuilder))
+                    {
+                        DropBuilder.CreateRetVoid();
+                    }
+                }
+                Builder.CreateCall(Register, {Storage, Drop});
+            }
+            Builder.CreateRetVoid();
+        }
         return {};
     }
 
     std::expected<BackendEmitResult, core::Diagnostic> emitCheckedPackage(std::string_view PackageName, sema::SemaSession& Session, const sema::SymbolMangler& Mangler, const sema::SemaCompileOutput& Output, const BackendOptions& Options, const BackendOutputPaths& Paths, core::DiagnosticEngine* DiagEngine)
     {
         INK_RETURN_UNEXPECTED_IF(Session.target() != Options.Target, core::makeDiagnostic<core::DiagnosticKind::CodeGenTargetInitFailed>({}, Options.NormalizedTriple, "semantic session disagrees with the backend target"));
-        INK_TRY_ASSIGN(auto Backend, BackendEmitter::create(Options));
+        const PackageSymbols Symbols{Session, Output};
+        INK_TRY_ASSIGN(auto Backend, BackendEmitter::create(Options, &Symbols));
         llvm::LLVMContext Context;
         llvm::Module Module(PackageName, Context);
         Backend->configureModule(Module);
-        INK_TRY(emitCheckedModules(Module, Session, Mangler, Output));
+        INK_TRY(emitCheckedModules(Module, Session, Mangler, Output, Backend->options().NativeProviders));
         INK_RETURN_IF(Session.options().Cancel.isCancelled(), BackendEmitResult{});
-        const PackageSymbols Symbols{Session, Output};
         return Backend->emitAotObjectFile(Module, Paths, DiagEngine, &Symbols);
     }
     std::expected<BackendEmitResult, core::Diagnostic> emitCheckedPackage(std::string_view PackageName, sema::SemaSession& Session, const sema::SemaCompileOutput& Output, const BackendOptions& Options, const BackendOutputPaths& Paths, core::DiagnosticEngine* DiagEngine)

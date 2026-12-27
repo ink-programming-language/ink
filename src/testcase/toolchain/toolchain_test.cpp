@@ -1321,6 +1321,43 @@ namespace ink::toolchain::test
         }
     }
 
+    // Stage 2 member registration reports the duplicate name and the previous declaration in the CLI.
+    TEST(ToolchainUiVerifierTest, ChecksDuplicateFieldRangeAndRelatedDeclaration)
+    {
+        ink::test::TemporaryDirectory Temp;
+        ASSERT_FALSE(Temp.path().empty());
+        const auto Path = Temp.path() / "field_error.ink";
+        const auto File = ink::test::pathString(Path);
+        const auto Check = [&](const char* Range, bool Matches)
+        {
+            writeFileText(Path, std::string("// expected-error INK-S0211 @") + Range + R"ink(
+struct Cell {
+    var n: i32;
+    var n: i32;
+}
+)ink");
+            const auto Verified = runProcess(INK_TEST_INKC_EXE, {"--verify-diagnostics", File});
+            ASSERT_TRUE(Verified.Exited);
+            if (Matches)
+            {
+                EXPECT_EQ(Verified.ExitCode, 0) << Verified.Stderr;
+                EXPECT_TRUE(Verified.Stderr.empty()) << Verified.Stderr;
+            }
+            else
+            {
+                EXPECT_NE(Verified.ExitCode, 0);
+                EXPECT_TRUE(Verified.Stderr.contains("INK-D0012")) << Verified.Stderr;
+            }
+        };
+        Check("3:9..3:10", false);
+        Check("4:9..4:10", true);
+        const auto Reported = runProcess(INK_TEST_INKC_EXE, {File});
+        ASSERT_TRUE(Reported.Exited);
+        EXPECT_NE(Reported.ExitCode, 0);
+        EXPECT_TRUE(Reported.Stderr.contains("field_error.ink:4:9: error[INK-S0211]")) << Reported.Stderr;
+        EXPECT_TRUE(Reported.Stderr.contains("field_error.ink:3:9: note: previous declaration")) << Reported.Stderr;
+    }
+
     // Configuration lints reach the public sink once, with their final severity, independently of source verification.
     TEST(ToolchainUiVerifierTest, SeparatesUnknownCommandLineLintFromSourceMarkers)
     {

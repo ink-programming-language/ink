@@ -54,6 +54,7 @@ namespace ink::hir
     {
             std::string_view WireName;
             PhysicalType::Kind Form;
+            SemTypeKind Kind;
             std::uint32_t BitWidth;
     };
 
@@ -61,18 +62,24 @@ namespace ink::hir
     {
         switch (Scalar)
         {
-#define INK_NATIVE_SCALAR(Name, Text, Form, Width) \
-    case NativeScalar::Name:                       \
-        return {Text, PhysicalType::Kind::Form, Width};
+#define INK_NATIVE_SCALAR(Name, Text, Form, Semantic, Width) \
+    case NativeScalar::Name:                                 \
+        return {Text, PhysicalType::Kind::Form, Semantic, Width};
 #include "ink/hir/native_scalars.def"
 #undef INK_NATIVE_SCALAR
         }
         return {};
     }
 
+    inline ScalarExtension nativeExtension(const target::TargetContext& Target, AbiKind Abi, NativeScalar Scalar) noexcept
+    {
+        const auto Info = describeNativeScalar(Scalar, static_cast<std::uint32_t>(Target.pointerWidth()));
+        return scalarExtension(Target, Abi, Info.Kind, Info.BitWidth);
+    }
+
     struct NativeSignature
     {
-            static constexpr std::size_t MaxParams = 4;
+            static constexpr std::size_t MaxParams = 5;
             AbiKind Abi = AbiKind::C;
             NativeScalar Result = NativeScalar::Void;
             std::array<NativeScalar, MaxParams> Params{};

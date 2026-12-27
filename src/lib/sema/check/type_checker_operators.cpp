@@ -1,0 +1,193 @@
+#include "ink/sema/check/type_checker.h"
+
+#include "ink/core/name/name_pool.h"
+#include "ink/core/support/macro_utils.h"
+#include "ink/sema/check/binary_op_map.h"
+#include "ink/sema/diagnostics/sfinae_trap.h"
+#include "ink/sema/resolve/operator_protocol.h"
+#include "ink/sema/session/type_display.h"
+#include "candidate_batch.h"
+#include "type_checker_diagnostics.h"
+
+#include <algorithm>
+
+namespace ink::sema
+{
+    // Save an address for a place, or keep exactly one owner for a value.
+    // Subsequent calls apply their own conversions to the original operand.
+    hir::LocalSlotId TypeChecker::saveOperand(CheckedExprResult& Operand, hir::CleanupScopeId Scope, std::vector<const hir::HirStmt*>& Prefix, bool PreservePlace, bool Mutable, bool RetainDirectBorrow)
+    {
+        auto& Builder = *Active->Builder;
+        const auto* Original = Operand.expression();
+        INK_RETURN_IF(!Original, {});
+        const auto Span = Original->span();
+        const bool Reference = PreservePlace && Operand.Category != hir::PlaceCategory::Rvalue;
+        const auto Qual = Operand.Category == hir::PlaceCategory::MutablePlace ? hir::Qualifier::Mut : hir::Qualifier::Const;
+        const auto Storage = Reference ? Session.typeTable().internReference(Operand.Type, Qual) : Operand.Type;
+        const auto* Init = Reference ? bindReference(Operand, Storage, ReferenceUse::Argument, Span) : Original;
+        INK_RETURN_IF(!Init, {});
+        const auto Slot = Builder.allocateSlot({.Kind = hir::LocalSlotKind::StmtTemporary, .Type = Storage, .Mutability = Mutable ? hir::Qualifier::Mut : hir::Qualifier::Const, .BindingKind = Reference ? hir::SlotBindingKind::Reference : hir::SlotBindingKind::Value, .Span = Span, .DeclarationScope = Scope});
+        Prefix.push_back(Builder.buildSlotInit(Slot, Init, {}, Span, RetainDirectBorrow && Reference));
+        if (!Reference)
+        {
+            registerSlotDrop(Slot, Storage, Scope, Span);
+            Operand.Category = Mutable ? hir::PlaceCategory::MutablePlace : hir::PlaceCategory::ConstPlace;
+        }
+        const auto* Read = Builder.buildSlotRef(Slot, Storage, Reference ? hir::PlaceCategory::ConstPlace : Operand.Category, Span);
+        Operand.Payload = Reference ? Builder.buildDeref(Read, Operand.Type, Operand.Category, Span) : Read;
+        Operand.ConstValue.reset();
+        Operand.PendingMaterialization.reset();
+        return Slot;
+    }
+
+    bool TypeChecker::saveProtocolArgument(CheckedExprResult& Value, ArgumentPlan& Plan, core::SourceRange Span, hir::CleanupScopeId Scope, std::vector<const hir::HirStmt*>& Prefix)
+    {
+        const bool ByRef = Session.typeTable().get(Plan.ParameterType).Kind == hir::SemTypeKind::Reference;
+        Value = applyConversion(std::move(Value), argumentValueType(Plan.ParameterType), Plan.Conversion.Action, Span);
+        INK_RETURN_IF(Value.isError() || !Value.expression(), false);
+        if (!ByRef)
+        {
+            const auto* Owned = initializeOwnedValue(Value, Span);
+            INK_RETURN_IF(!Owned, false);
+            Value.Payload = Owned;
+            Value.Category = hir::PlaceCategory::Rvalue;
+        }
+        const auto Slot = saveOperand(Value, Scope, Prefix, ByRef);
+        INK_RETURN_IF(!Slot.valid(), false);
+        if (!ByRef)
+        {
+            Value.Category = hir::PlaceCategory::Rvalue;
+            Value.Payload = Active->Builder->buildMoveSlot(Slot, Value.Type, Span);
+        }
+        Plan.Conversion.Action = IdentityConversion{};
+        return true;
+    }
+
+    CheckedExprResult TypeChecker::checkUnaryProtocol(frontend::ast::UnaryOpKind Op, const CheckedExprResult& Operand, core::SourceRange Span)
+    {
+        const auto Name = unaryProtocol(Op);
+        const auto Methods = lookupInstanceMethods(Operand, core::NamePool::instance().intern(Name), Span);
+        INK_RETURN_IF(Methods.empty() && Op == frontend::ast::UnaryOpKind::Deref, errorExpr<core::DiagnosticKind::SemaExprNotCallableIndexableOrDeref>(Span, formatTypeName(Session, Operand.Type), "dereferenced"));
+        const auto Method = Overloads.resolveDirectCall(Name, Methods, {}, {}, Active->IsComptimeOnly, Active->Source, Span, true, Operand.expression());
+        INK_RETURN_IF(!Method, CheckedExprResult::error(Session.typeTable().builtinError()));
+        return buildProtocolCall(*Method, Operand, {}, {}, Span, false);
+    }
+
+    CheckedExprResult TypeChecker::checkBinaryProtocol(const frontend::ast::BinaryExpr& Expr, CheckedExprResult Left, CheckedExprResult Right)
+    {
+        using enum frontend::ast::BinaryOpKind;
+        const auto Span = Expr.getSourceRange();
+        auto& Table = Session.typeTable();
+        const auto Err = CheckedExprResult::error(Table.builtinError());
+        const bool Contains = Expr.Op == In || Expr.Op == NotIn;
+        if (Contains)
+        {
+            std::swap(Left, Right);
+            INK_RETURN_IF(!Left.expression() || !Session.layoutTable().findNominalInfo(Left.Type), errorExpr<core::DiagnosticKind::SemaInvalidUnaryOrBinaryOp>(Expr.OpSpan, "in", "the right operand has no containment protocol"));
+        }
+        const auto* Protocol = binaryProtocol(Expr.Op);
+        INK_CHECK(Protocol);
+        const auto Methods = lookupInstanceMethods(Left, core::NamePool::instance().intern(protocolName(Protocol->Method)), Span);
+        const auto* Arg = Contains ? Expr.Left : Expr.Right;
+        const frontend::ast::Argument Raw{.Value = Arg, .Span = Arg->getSourceRange()};
+        auto Method = Overloads.resolveDirectCall(protocolName(Protocol->Method), Methods, {&Raw, 1}, {&Right, 1}, Active->IsComptimeOnly, Active->Source, Span, true, Left.expression());
+        INK_RETURN_IF(!Method, Err);
+        hir::CleanupScopeId Scope;
+        std::vector<const hir::HirStmt*> Prefix;
+        if (Contains)
+        {
+            // x in c evaluates x before c, whereas an ordinary call starts
+            // with its receiver. Preserve borrowed places and move values.
+            Scope = Active->Builder->pushCleanupScope(Active->CurrentCleanup);
+            INK_RETURN_IF(!saveProtocolArgument(Right, Method->Arguments.front(), Raw.Span, Scope, Prefix), Err);
+        }
+        auto Result = buildProtocolCall(*Method, Left, {&Raw, 1}, {&Right, 1}, Span, false);
+        INK_RETURN_IF(Result.isError(), Err);
+        if (Contains)
+        {
+            const auto* Block = Active->Builder->buildBlock(Scope, Prefix, Span);
+            Result.Payload = Active->Builder->buildStmtExpr(Block, Result.expression(), Span);
+        }
+        if (Expr.Op == NotEqual || Expr.Op == NotIn)
+        {
+            Result.Payload = Active->Builder->buildUnaryArith(hir::HirUnaryOpKind::LogicalNot, Result.expression(), Table.builtinBool(), Span);
+        }
+        return Result;
+    }
+
+    const hir::HirStmt* TypeChecker::checkCompoundOperator(const frontend::ast::AssignStmt& Stmt, ScopeId Scope, CheckedExprResult Target)
+    {
+        return buildCompoundOperator(Stmt, std::move(Target), checkExpr(Stmt.Value, Scope, std::nullopt, ExprUse::Argument));
+    }
+
+    const hir::HirStmt* TypeChecker::buildCompoundOperator(const frontend::ast::AssignStmt& Stmt, CheckedExprResult Target, CheckedExprResult Value, hir::CleanupScopeId SavedScope, std::vector<const hir::HirStmt*>* SavedOperands)
+    {
+        INK_RETURN_IF(Value.isError(), nullptr);
+        const auto Span = Stmt.getSourceRange();
+        const auto Op = compoundAssignToBinaryOp(Stmt.Op);
+        INK_CHECK(Op);
+        const auto* Protocol = binaryProtocol(*Op);
+        INK_CHECK(Protocol && Protocol->InPlace != ProtocolMethod::Count);
+        const frontend::ast::Argument Raw{.Value = Stmt.Value, .Span = Stmt.Value->getSourceRange()};
+        const auto Resolve = [&](std::string_view Name)
+        {
+            const auto Methods = lookupInstanceMethods(Target, core::NamePool::instance().intern(Name), Span);
+            return Overloads.resolveDirectCall(Name, Methods, {&Raw, 1U}, {&Value, 1U}, Active->IsComptimeOnly, Active->Source, Span, true, Target.expression());
+        };
+        auto& Builder = *Active->Builder;
+        std::optional<DirectCallPlan> InPlace;
+        for (;;)
+        {
+            CandidateBatch Batch{Session.queryEngine(), {}};
+            auto& Effects = Batch.Pending.emplace_back();
+            {
+                CandidateEffectScope Trial(Session.diagEmitter(), Effects);
+                SfinaeDiagTrap Trap(Session.diagEmitter());
+                InPlace = Resolve(protocolName(Protocol->InPlace));
+                INK_RETURN_IF(Trap.encounteredHardError(), nullptr);
+                Effects.Failures = Trap.takeDiagnostics();
+            }
+            INK_RETURN_IF(Session.options().Cancel.isCancelled(), nullptr);
+            if (Batch.needsRetry())
+            {
+                continue;
+            }
+            if (std::ranges::contains(Effects.Failures, core::DiagnosticKind::SemaAmbiguousOverload, &SuppressedCandidateFailure::Kind))
+            {
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaAmbiguousOverload>(Active->Source, Span, protocolName(Protocol->InPlace));
+                return nullptr;
+            }
+            if (Batch.finish(InPlace ? &Effects : nullptr))
+            {
+                break;
+            }
+        }
+        const bool IsInPlace = InPlace.has_value();
+        auto Selected = IsInPlace ? std::move(InPlace) : Resolve(protocolName(Protocol->Method));
+        INK_RETURN_IF(!Selected, nullptr);
+        if (SavedOperands)
+        {
+            // Evaluate the RHS before the getter. Keep a reference for a
+            // borrowed operand and transfer a by-value argument just once.
+            INK_RETURN_IF(!saveProtocolArgument(Value, Selected->Arguments.front(), Raw.Span, SavedScope, *SavedOperands), nullptr);
+        }
+        if (IsInPlace)
+        {
+            const auto Call = buildProtocolCall(*Selected, Target, {&Raw, 1U}, {&Value, 1U}, Span, false);
+            INK_RETURN_IF(Call.isError(), nullptr);
+            return Builder.buildExprStmt(Call.expression(), statementTemporaries(Call.expression()), Span);
+        }
+        // The fallback writes through the same saved address that served as
+        // receiver, including when locating it involves another method call.
+        const auto TempScope = Builder.pushCleanupScope(Active->CurrentCleanup);
+        std::vector<const hir::HirStmt*> Prefix;
+        const auto* Original = Target.expression();
+        INK_RETURN_IF(!saveOperand(Target, TempScope, Prefix, true).valid(), nullptr);
+        auto Result = buildProtocolCall(*Selected, Target, {&Raw, 1U}, {&Value, 1U}, Span, false);
+        INK_RETURN_IF(Result.isError(), nullptr);
+        Result = finalizeUntypedOrConvert(std::move(Result), Target.Type, Span);
+        INK_RETURN_IF(Result.isError() || !Result.expression(), nullptr);
+        Prefix.push_back(Builder.buildAssign(hir::AssignmentMode::Undetermined, Target.expression(), Result.expression(), Result.Type, hir::AssignmentPlan{}, statementTemporaries(Original, Result.expression()), Span, std::nullopt, Result.Category));
+        return Builder.buildBlock(TempScope, Prefix, Span);
+    }
+} // namespace ink::sema

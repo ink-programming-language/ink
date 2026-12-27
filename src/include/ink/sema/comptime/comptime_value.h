@@ -30,6 +30,10 @@ namespace ink::sema
         MetaType,
         FuncSym,
         StaticGlobalAddr,
+        StaticGlobalSlice,
+        Uninitialized,
+        Aggregate,
+        Union,
     };
 
     struct ComptimeFuncSym
@@ -42,15 +46,46 @@ namespace ink::sema
     {
             hir::DefId GlobalDef;
             const hir::MonomorphKey* HostInstance = nullptr;
+            std::uint64_t ByteOffset = 0;
+
+            bool operator==(const ComptimeGlobalAddr&) const noexcept = default;
+    };
+
+    // A slice preserves the original array identity. Its offset and length
+    // are element counts, independent of the host address space.
+    struct ComptimeGlobalSlice
+    {
+            hir::DefId GlobalDef;
+            const hir::MonomorphKey* HostInstance = nullptr;
+            std::uint64_t Length = 0;
+            std::uint64_t Offset = 0;
+
+            bool operator==(const ComptimeGlobalSlice&) const noexcept = default;
     };
 
     struct ComptimeValue
     {
-            using PayloadType = std::variant<std::monostate, bool, char32_t, core::IntegerBits, float, double, std::string, hir::TypeId, ComptimeFuncSym, ComptimeGlobalAddr>;
+            using PayloadType = std::variant<std::monostate, bool, char32_t, core::IntegerBits, float, double, std::string, hir::TypeId, ComptimeFuncSym, ComptimeGlobalAddr, ComptimeGlobalSlice>;
 
-            ComptimeValueKind Kind = ComptimeValueKind::Void;
+            ComptimeValueKind Kind = ComptimeValueKind::Uninitialized;
             hir::TypeId Type;
             PayloadType Payload;
+            // Aggregates store logical children in declaration order. Union snapshots
+            // contain only the active child, independently of its declaration index.
+            std::vector<ComptimeValue> Elements{};
+            std::uint32_t ActiveUnionFieldIndex = UINT32_MAX;
+            // Nonempty array repeats store one element. The array type owns
+            // the count, so even a target-sized constant takes bounded space.
+            bool IsArrayRepeat = false;
+
+            bool hasUniformElements() const;
+
+            // The caller checks the logical bound against the array type.
+            const ComptimeValue* projectedElement(std::uint64_t Index) const noexcept
+            {
+                const auto Physical = IsArrayRepeat ? 0U : Index;
+                return Physical < Elements.size() ? &Elements[Physical] : nullptr;
+            }
 
             bool boolValue() const noexcept
             {
@@ -106,6 +141,12 @@ namespace ink::sema
                 return std::get<ComptimeGlobalAddr>(Payload);
             }
 
+            ComptimeGlobalSlice globalSliceValue() const noexcept
+            {
+                INK_CHECK(Kind == ComptimeValueKind::StaticGlobalSlice);
+                return std::get<ComptimeGlobalSlice>(Payload);
+            }
+
             static ComptimeValue makeVoid(hir::TypeId Type) noexcept;
             static ComptimeValue makeBool(hir::TypeId Type, bool Value) noexcept;
             static ComptimeValue makeChar(hir::TypeId Type, char32_t Value) noexcept;
@@ -117,7 +158,12 @@ namespace ink::sema
             static ComptimeValue makeNullPtr(hir::TypeId Type) noexcept;
             static ComptimeValue makeMetaType(hir::TypeId Type, hir::TypeId TargetType) noexcept;
             static ComptimeValue makeFuncSym(hir::TypeId Type, hir::DefId FuncDef, const hir::MonomorphKey* InstanceKey = nullptr) noexcept;
-            static ComptimeValue makeGlobalAddr(hir::TypeId Type, hir::DefId GlobalDef, const hir::MonomorphKey* HostInstance = nullptr) noexcept;
+            static ComptimeValue makeGlobalAddr(hir::TypeId Type, hir::DefId GlobalDef, const hir::MonomorphKey* HostInstance = nullptr, std::uint64_t ByteOffset = 0) noexcept;
+            static ComptimeValue makeGlobalSlice(hir::TypeId Type, hir::DefId GlobalDef, const hir::MonomorphKey* HostInstance, std::uint64_t Length, std::uint64_t Offset = 0) noexcept;
+            static ComptimeValue makeUninitialized(hir::TypeId Type) noexcept;
+            static ComptimeValue makeAggregate(hir::TypeId Type, std::vector<ComptimeValue> Elements);
+            static ComptimeValue makeRepeatedArray(hir::TypeId Type, ComptimeValue Element);
+            static ComptimeValue makeUnion(hir::TypeId Type, std::uint32_t FieldIndex, ComptimeValue FieldValue);
     };
 
     class ConstValPool final
@@ -126,6 +172,8 @@ namespace ink::sema
             ConstValPool() = default;
 
             hir::ConstValId intern(ComptimeValue Value);
+            // Generic arguments canonicalize storage before HIR compares pool IDs.
+            std::optional<hir::GenericArg> internValueArgument(const hir::TypeTable& Types, ComptimeValue Value);
             const ComptimeValue& get(hir::ConstValId Id) const noexcept;
             std::uint32_t size() const noexcept;
 

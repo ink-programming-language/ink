@@ -58,7 +58,7 @@ public func run(x: i32) -> i32 {
         EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaUndefinedSymbol), 1U) << Harness.dumpDiagnostics();
         const auto Def = Harness.findDecl(*Module, "run");
         ASSERT_TRUE(Def);
-        const auto Dependencies = Harness.Session->queryEngine().dependenciesOf(QueryKey::makeDecl(QueryKind::LowerFuncBody, *Def));
+        const auto Dependencies = Harness.Session->queryEngine().dependenciesOf(QueryKey::makeBody({*Def}));
         const auto Missing = core::NamePool::instance().intern("missing");
         const auto IsProbe = [&](const QueryEdge& Edge)
         {

@@ -51,6 +51,7 @@ INK_HIR_INTRINSIC(RuntimeReflectOp, "runtime_reflect_op")
 INK_HIR_INTRINSIC(AtomicOp, "atomic_op")
 INK_HIR_INTRINSIC(MutexOp, "mutex_op")
 INK_HIR_INTRINSIC(TakeBufferElement, "take_buffer_element")
+INK_HIR_INTRINSIC(SliceLength, "slice_length")
 #endif
 
 #ifdef INK_HIR_TRAP

@@ -36,6 +36,7 @@ namespace ink::sema
 
         bool parametersConflict(const SemSignatureDetail& Left, const SemSignatureDetail& Right, const hir::TypeTable& Types)
         {
+            INK_RETURN_IF((Left.ReceiverIsMutRef && Right.ReceiverIsConstRef) || (Left.ReceiverIsConstRef && Right.ReceiverIsMutRef), false);
             const auto Match = [&Types](const SemParamDetail& L, const SemParamDetail& R)
             {
                 // Only two explicit labels can distinguish otherwise identical parameters.
@@ -62,9 +63,14 @@ namespace ink::sema
         const SourceModuleProvider* SrcMod = Session.getSourceModule(Module);
         INK_RETURN_IF(SrcMod == nullptr || !SrcMod->rootScope().valid(), true);
 
+        return checkScopeOverloads(SrcMod->rootScope());
+    }
+
+    bool OverloadCoexistenceChecker::checkScopeOverloads(ScopeId Scope)
+    {
         bool AllOk = true;
         const hir::TypeId ErrorType = Session.typeTable().builtinError();
-        const LexicalScopeNode& Root = Session.nameResolver().scope(SrcMod->rootScope());
+        const LexicalScopeNode& Root = Session.nameResolver().scope(Scope);
         for (const auto& [Name, Entries] : Root.Symbols)
         {
             if (Entries.size() <= 1U)
@@ -75,7 +81,7 @@ namespace ink::sema
             for (std::size_t I = 0; I < Entries.size(); ++I)
             {
                 const SemDeclHeader* LeftHdr = Session.findLoadedDeclHeader(Entries[I].Def);
-                if (LeftHdr == nullptr || LeftHdr->Kind != SemDeclKind::Function)
+                if (LeftHdr == nullptr)
                 {
                     continue;
                 }
@@ -91,12 +97,12 @@ namespace ink::sema
                     {
                         continue;
                     }
-                    if (!Session.hygieneTable().sameExpansionContext(Entries[I].Hygiene, Entries[J].Hygiene))
+                    if (Root.Kind == ScopeKind::ModuleRoot && !Session.hygieneTable().sameExpansionContext(Entries[I].Hygiene, Entries[J].Hygiene))
                     {
                         continue;
                     }
                     const SemDeclHeader* RightHdr = Session.findLoadedDeclHeader(Entries[J].Def);
-                    if (RightHdr == nullptr || RightHdr->Kind != SemDeclKind::Function)
+                    if (RightHdr == nullptr)
                     {
                         continue;
                     }
