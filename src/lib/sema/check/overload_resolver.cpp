@@ -9,6 +9,8 @@
 #include "ink/hir/hir_builder.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
 #include "ink/sema/diagnostics/sfinae_trap.h"
+#include "ink/sema/generics/generic_deducer.h"
+#include "ink/sema/generics/template_instantiator.h"
 #include "ink/sema/query/query_engine.h"
 #include "ink/sema/resolve/arg_binder.h"
 #include "ink/sema/session/module_interface.h"
@@ -54,6 +56,8 @@ namespace ink::sema
                 DirectCallPlan Plan;
                 std::vector<ConversionRank> Ranks;
                 std::size_t DefaultsUsed = 0;
+                bool IsTemplate = false;
+                bool HasWhereConstraint = false;
                 CandidateDiagnostics* Diags = nullptr;
         };
 
@@ -199,6 +203,35 @@ namespace ink::sema
                               {
                                   return Viable[Index].DefaultsUsed != MinimumDefaults;
                               });
+                // Tie-breaker (call-overload-tiebreak): non-template beats template; constrained template beats unconstrained template.
+                if (Winners.size() > 1U)
+                {
+                    const bool AnyNonTemplate = std::ranges::any_of(Winners, [&](std::size_t Idx)
+                                                                    {
+                                                                        return !Viable[Idx].IsTemplate;
+                                                                    });
+                    if (AnyNonTemplate)
+                    {
+                        std::erase_if(Winners, [&](std::size_t Idx)
+                                      {
+                                          return Viable[Idx].IsTemplate;
+                                      });
+                    }
+                    else
+                    {
+                        const bool AnyConstrained = std::ranges::any_of(Winners, [&](std::size_t Idx)
+                                                                        {
+                                                                            return Viable[Idx].HasWhereConstraint;
+                                                                        });
+                        if (AnyConstrained)
+                        {
+                            std::erase_if(Winners, [&](std::size_t Idx)
+                                          {
+                                              return !Viable[Idx].HasWhereConstraint;
+                                          });
+                        }
+                    }
+                }
             }
 
             INK_RETURN_IF(Winners.size() != 1U, std::nullopt);
@@ -292,14 +325,15 @@ namespace ink::sema
         return Checker.checkImplicitConversion(Value, ParameterType, Source, Span, EmitDiag);
     }
 
-    std::optional<DirectCallPlan> OverloadResolver::resolveDirectCall(std::string_view CalleeName, std::span<const hir::DefId> Candidates, std::span<const frontend::ast::Argument> RawArgs, std::span<const CheckedExprResult> ProbedArgs, bool InComptimeContext, core::SourceId Source, core::SourceRange CallSpan, bool DiagnoseUnavailable, const hir::HirExpr* Receiver, const ArgumentProbe& Probe, const std::function<void()>& NoViable)
+    std::optional<DirectCallPlan> OverloadResolver::resolveDirectCall(std::string_view CalleeName, std::span<const hir::DefId> Candidates, std::span<const frontend::ast::Argument> RawArgs, std::span<const CheckedExprResult> ProbedArgs, bool InComptimeContext, core::SourceId Source, core::SourceRange CallSpan, bool DiagnoseUnavailable, const hir::HirExpr* Receiver, const ArgumentProbe& Probe, const std::function<void()>& NoViable, const GenericCallContext* GenericCtx)
     {
         const std::vector<hir::DefId> SingleLayer(Candidates.begin(), Candidates.end());
-        return resolveLayeredCall(CalleeName, std::span(&SingleLayer, 1U), RawArgs, ProbedArgs, InComptimeContext, Source, CallSpan, DiagnoseUnavailable, Receiver, Probe, NoViable);
+        return resolveLayeredCall(CalleeName, std::span(&SingleLayer, 1U), RawArgs, ProbedArgs, InComptimeContext, Source, CallSpan, DiagnoseUnavailable, Receiver, Probe, NoViable, GenericCtx);
     }
 
-    std::optional<DirectCallPlan> OverloadResolver::resolveLayeredCall(std::string_view CalleeName, std::span<const std::vector<hir::DefId>> CandidateLayers, std::span<const frontend::ast::Argument> RawArgs, std::span<const CheckedExprResult> ProbedArgs, bool InComptimeContext, core::SourceId Source, core::SourceRange CallSpan, bool DiagnoseUnavailable, const hir::HirExpr* Receiver, const ArgumentProbe& Probe, const std::function<void()>& NoViable)
+    std::optional<DirectCallPlan> OverloadResolver::resolveLayeredCall(std::string_view CalleeName, std::span<const std::vector<hir::DefId>> CandidateLayers, std::span<const frontend::ast::Argument> RawArgs, std::span<const CheckedExprResult> ProbedArgs, bool InComptimeContext, core::SourceId Source, core::SourceRange CallSpan, bool DiagnoseUnavailable, const hir::HirExpr* Receiver, const ArgumentProbe& Probe, const std::function<void()>& NoViable, const GenericCallContext* GenericCtx)
     {
+        const bool HasExplicitGen = GenericCtx != nullptr && GenericCtx->HasExplicitGenericArgs;
         std::vector<CandidateFailure> AllFailures;
         for (const auto& Layer : CandidateLayers)
         {
@@ -312,18 +346,144 @@ namespace ink::sema
                 CandidateBatch Batch{Session.queryEngine(), {}};
                 std::vector<CandidateMatch> Viable;
                 std::vector<CandidateFailure> LayerFailures;
+                std::unordered_map<std::size_t, CheckedExprResult> CheckedLambdaCache;
 
                 for (const hir::DefId CandDef : Layer)
                 {
                     CandidateMatch Match;
                     INK_RETURN_IF(Session.options().Cancel.isCancelled(), std::nullopt);
+                    const SemDeclHeader* Header = Session.findLoadedDeclHeader(CandDef);
+                    if (Header == nullptr)
+                    {
+                        continue;
+                    }
+                    // Per gen-deduction: explicit GenericArgs (including []) filter to template candidates only.
+                    if (HasExplicitGen && !Header->IsTemplate)
+                    {
+                        continue;
+                    }
                     Match.Diags = &Batch.Pending.emplace_back();
                     CandidateEffectScope EffectScope(Session.diagEmitter(), *Match.Diags);
                     SfinaeDiagTrap Trap(Session.diagEmitter());
-                    const SemDeclHeader* Header = Session.findLoadedDeclHeader(CandDef);
-                    const SemFunctionDetail* Detail = Session.readFunctionSignature(CandDef, Source, CallSpan);
+
+                    const hir::MonomorphKey* HostInst = GenericCtx != nullptr ? GenericCtx->DefaultHostInstance : nullptr;
+                    if (GenericCtx != nullptr && GenericCtx->HostInstances != nullptr)
+                    {
+                        if (const auto It = GenericCtx->HostInstances->find(CandDef); It != GenericCtx->HostInstances->end())
+                        {
+                            HostInst = It->second;
+                        }
+                    }
+
+                    const SemFunctionDetail* Detail = nullptr;
+                    const hir::MonomorphKey* SelectedInstanceKey = HostInst;
+                    std::vector<CheckedExprResult> LocalProbed(ProbedArgs.begin(), ProbedArgs.end());
+
+                    if (Header->IsTemplate)
+                    {
+                        if (Instantiator == nullptr)
+                        {
+                            continue;
+                        }
+                        const auto LoadedSkel = Session.unwrapModuleLoad(Session.getTemplateSkeleton(CandDef));
+                        if (!LoadedSkel || *LoadedSkel == nullptr)
+                        {
+                            continue;
+                        }
+                        const TemplateSkeleton& Skel = **LoadedSkel;
+                        Match.IsTemplate = true;
+                        Match.HasWhereConstraint = Skel.WhereAst != nullptr;
+
+                        std::vector<CallArgCandidateView> Views;
+                        Views.reserve(RawArgs.size());
+                        for (std::size_t A = 0U; A < RawArgs.size(); ++A)
+                        {
+                            CallArgCandidateView View;
+                            if (RawArgs[A].Label && RawArgs[A].Label->isIdentifier())
+                            {
+                                View.Label = RawArgs[A].Label->identifier();
+                            }
+                            View.RawExpr = RawArgs[A].Value;
+                            View.Span = RawArgs[A].Span;
+                            if (A < ProbedArgs.size())
+                            {
+                                View.Type = ProbedArgs[A].Type;
+                                View.Category = ProbedArgs[A].Category;
+                                View.IsUntypedInt = ProbedArgs[A].isUntypedInt();
+                                View.IsUntypedFloat = ProbedArgs[A].isUntypedFloat();
+                                View.IsNullPtr = ProbedArgs[A].isNullPtr();
+                                if (!ProbedArgs[A].Type.valid() && RawArgs[A].Value != nullptr && frontend::ast::isa<frontend::ast::LambdaExpr>(RawArgs[A].Value))
+                                {
+                                    View.IsDeferredContextualLambda = true;
+                                    View.LambdaIndex = static_cast<std::uint32_t>(A);
+                                }
+                            }
+                            Views.push_back(View);
+                        }
+
+                        const ScopeId CallScope = GenericCtx != nullptr ? GenericCtx->CallScope : ScopeId{};
+                        auto Deduced = Instantiator->deducer().deduceForCall(Skel, HasExplicitGen, HasExplicitGen ? GenericCtx->ExplicitGenericArgs : std::span<const frontend::ast::GenericArg>{}, Views, CallScope, true, GenericCtx != nullptr && static_cast<bool>(GenericCtx->CheckLambda), Source, CallSpan, HostInst);
+                        INK_RETURN_IF(Trap.encounteredHardError() || Deduced.Failure == DeductionFailureKind::HardError || Session.queryEngine().hasPendingExpansionWait(), std::nullopt);
+                        if (Deduced.Continuation && GenericCtx != nullptr && GenericCtx->CheckLambda)
+                        {
+                            std::vector<CallArgCandidateView> CheckedViews = Views;
+                            bool LambdaOk = true;
+                            for (const auto& LamPos : Deduced.Continuation->Arguments)
+                            {
+                                if (!LamPos.ExpectedType.has_value())
+                                {
+                                    LambdaOk = false;
+                                    break;
+                                }
+                                auto CacheIt = CheckedLambdaCache.find(LamPos.ExpandedArgument);
+                                if (CacheIt == CheckedLambdaCache.end())
+                                {
+                                    auto Checked = GenericCtx->CheckLambda(LamPos.ExpandedArgument, *LamPos.ExpectedType);
+                                    INK_RETURN_IF(Trap.encounteredHardError(), std::nullopt);
+                                    if (!Checked || Checked->isError())
+                                    {
+                                        LambdaOk = false;
+                                        break;
+                                    }
+                                    CacheIt = CheckedLambdaCache.emplace(LamPos.ExpandedArgument, std::move(*Checked)).first;
+                                }
+                                LocalProbed[LamPos.ExpandedArgument] = CacheIt->second;
+                                CheckedViews[LamPos.ExpandedArgument].Type = CacheIt->second.Type;
+                                CheckedViews[LamPos.ExpandedArgument].IsDeferredContextualLambda = false;
+                            }
+                            if (!LambdaOk)
+                            {
+                                LayerFailures.push_back({Header, CallSpan, "contextual lambda deduction failed"});
+                                continue;
+                            }
+                            Deduced = Instantiator->deducer().finishDeductionAfterLambdaBarrier(Skel, std::move(Deduced), CheckedViews, CallScope, true, Source, CallSpan);
+                            INK_RETURN_IF(Trap.encounteredHardError() || Deduced.Failure == DeductionFailureKind::HardError, std::nullopt);
+                        }
+                        if (!Deduced.succeeded())
+                        {
+                            LayerFailures.push_back({Header, CallSpan, "template argument deduction or constraint failed"});
+                            continue;
+                        }
+                        SelectedInstanceKey = Instantiator->internMonomorphKey(HostInst, CandDef, Deduced.CanonicalArgs, Deduced.ForwardModes);
+                        auto InstSig = Instantiator->instantiateFunctionSignature(CandDef, *SelectedInstanceKey, ModuleId{CandDef.ModuleIndex}, Source, CallSpan, true);
+                        INK_RETURN_IF(Trap.encounteredHardError(), std::nullopt);
+                        if (!InstSig.has_value() || *InstSig == nullptr)
+                        {
+                            LayerFailures.push_back({Header, CallSpan, "template signature instantiation failed"});
+                            continue;
+                        }
+                        Detail = *InstSig;
+                    }
+                    else
+                    {
+                        if (Session.findFunctionDetail(CandDef, HostInst) == nullptr && Types != nullptr && Header->AstDecl != nullptr && Header->AstDecl->getKind() == frontend::ast::DeclKind::Func)
+                        {
+                            static_cast<void>(Types->resolveFuncSignature(CandDef, HostInst));
+                        }
+                        Detail = Session.readFunctionSignature(CandDef, Source, CallSpan, HostInst);
+                    }
                     INK_RETURN_IF(Trap.encounteredHardError(), std::nullopt);
-                    if (Header == nullptr || Detail == nullptr)
+                    if (Detail == nullptr)
                     {
                         continue;
                     }
@@ -331,6 +491,7 @@ namespace ink::sema
                     auto& Plan = Match.Plan;
                     Plan.Header = Header;
                     Plan.Detail = Detail;
+                    Plan.InstanceKey = SelectedInstanceKey;
 
                     // Stage check: comptime func cannot be called from runtime context.
                     if (Header->IsComptime && !InComptimeContext)
@@ -348,7 +509,7 @@ namespace ink::sema
                     for (std::size_t I = 0; I < Plan.Arguments.size(); ++I)
                     {
                         auto& Arg = Plan.Arguments[I];
-                        const auto& Probed = ProbedArgs[I];
+                        const auto& Probed = LocalProbed[I];
                         if (Arg.Conversion.Rank == ConversionRank::CVariadic)
                         {
                             const auto Span = RawArgs[I].Span;
@@ -388,15 +549,23 @@ namespace ink::sema
                             const bool MutableToValue = !Detail->Signature.ReceiverIsMutRef && Receiver->category() == hir::PlaceCategory::MutablePlace;
                             Match.Ranks.push_back(MutableToValue ? ConversionRank::MutableToValue : ConversionRank::Exact);
                         }
-                        if (Header->DecodedAttrs != nullptr && Header->DecodedAttrs->IsDeprecated)
+                        const DeclAttrSummary* EffAttrs = Header->DecodedAttrs;
+                        if (Match.Plan.InstanceKey != nullptr)
                         {
-                            Session.diagEmitter().reportWarning<core::DiagnosticKind::SemaWarnDeprecatedUse>(Source, CallSpan, CalleeName, Header->DecodedAttrs->DeprecatedMessage);
+                            if (const auto* InstAttrs = Session.findInstantiatedAttrs(Header->Def, Match.Plan.InstanceKey); InstAttrs != nullptr && InstAttrs->DecodedAttrs != nullptr)
+                            {
+                                EffAttrs = InstAttrs->DecodedAttrs;
+                            }
+                        }
+                        if (EffAttrs != nullptr && EffAttrs->IsDeprecated)
+                        {
+                            Session.diagEmitter().reportWarning<core::DiagnosticKind::SemaWarnDeprecatedUse>(Source, CallSpan, CalleeName, EffAttrs->DeprecatedMessage);
                         }
                         Viable.push_back(std::move(Match));
                     }
                 }
 
-                INK_RETURN_IF(Session.options().Cancel.isCancelled(), std::nullopt);
+                INK_RETURN_IF(Session.options().Cancel.isCancelled() || Session.queryEngine().hasPendingExpansionWait(), std::nullopt);
                 if (Batch.needsRetry())
                 {
                     continue;
@@ -453,7 +622,7 @@ namespace ink::sema
             }
         }
 
-        INK_RETURN_IF(!DiagnoseUnavailable, std::nullopt);
+        INK_RETURN_IF(!DiagnoseUnavailable || Session.queryEngine().hasPendingExpansionWait(), std::nullopt);
         if (NoViable)
         {
             NoViable();

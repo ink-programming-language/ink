@@ -227,7 +227,11 @@ namespace ink::codegen
             const auto* Detail = Body ? nullptr : Session.findFunctionDetail(Plan.Def, Plan.InstanceKey);
             INK_RETURN_UNEXPECTED_IF(Body && !Functions.checkFunctionBody(*Body), FunctionFailure("invalid planned function body"));
             const bool MissingDefinition = Plan.EmitRuntimeMachineCode && (!Body || Body->IsComptimeOnly);
-            INK_RETURN_UNEXPECTED_IF(MissingDefinition || (!Body && !Detail), moduleDiagnostic(LlvmMod, "missing finalized HIR for planned symbol", Header->Origin.Source, Header->Origin.Span));
+            if (MissingDefinition || (!Body && !Detail))
+            {
+                const std::string SymLabel = Header->Name != core::NAME_None ? std::string(core::NamePool::instance().text(Header->Name)) : std::string("<anon>");
+                return std::unexpected(moduleDiagnostic(LlvmMod, "missing finalized HIR for planned symbol '" + SymLabel + "'", Header->Origin.Source, Header->Origin.Span));
+            }
             const auto& Sig = Body != nullptr ? Body->Signature : Detail->Signature.CanonicalSig;
             llvm::Function* Fn = Functions.getOrDeclareFunction(Plan.Def, Plan.InstanceKey, Sig, Plan.Linkage, Plan.WrapLayerDepth, Plan.SynthTag, Body != nullptr && Body->HasClosureEnvParam, Plan.SourceVisibility, NameOverride);
             INK_RETURN_UNEXPECTED_IF(!Fn, FunctionFailure("cannot lower planned function signature"));

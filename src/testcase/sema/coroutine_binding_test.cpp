@@ -922,4 +922,130 @@ async func run(g: BoundGuard, h: &const BoundGuard) -> Task[void] {
         expectCoroutineDiagnostic("generator func bad() -> Generator[i32] { defer { yield 1; } }", SemaInvalidGeneratorStatement, "yield");
         expectCoroutineDiagnostic("func done() -> void {} generator func bad() -> Generator[i32] { return done(); }", SemaInvalidGeneratorStatement);
     }
+
+    // Stage 4 coroutine specifics: generic async/generator declarations, generic alias, user same-name Task, Task[void], ref and interface view results, nested Task[Task[T]], SFINAE vs body error, typeof vs comptime call, interface impl, and lexical #[allow].
+    TEST(CoroutineBindingTest, Stage4GenericCoroutineBindingSfinaeComptimeAndInterfaceImpl)
+    {
+        // 1. Generic async/generator functions, generic alias MyTask[T], Task[void], &T / &const T, interface view, nested Task[Task[T]], interface implementation, and lexical #[allow] suppression.
+        {
+            BuiltinSemaTestHarness Harness;
+            const auto Mod = Harness.addSourceModule("app", R"ink(
+template[T: type]
+using MyTask = Task[T];
+
+interface Reader
+{
+    func read(&const self) -> i32;
+}
+
+struct Box : Reader
+{
+    var v: i32;
+    public func read(&const self) -> i32 { return self.v; }
+}
+
+interface AsyncProducer
+{
+    async func produce(&const self) -> Task[i32];
+}
+
+template[T: type]
+struct Producer : AsyncProducer
+{
+    var val: T;
+    public async func produce(&const self) -> Task[i32] { return 1; }
+}
+
+template[T: type]
+async func wrapValue(x: T) -> MyTask[T] { return x; }
+
+template[T: type]
+async func unitTask(x: T) -> Task[void] { _ = x; }
+
+template[T: type]
+async func mutRefTask(x: &T) -> Task[&T] { return x; }
+
+template[T: type]
+async func constRefTask(x: &const T) -> Task[&const T] { return x; }
+
+async func viewTask(r: &const Reader) -> Task[&const Reader] { return r; }
+
+template[T: type]
+async func nestedTask(x: T) -> Task[Task[T]] { return wrapValue(x); }
+
+template[T: type]
+generator func singleGen(x: T) -> Generator[T] { yield x; }
+
+#[deprecated("old-async")]
+async func deprecatedAsync() -> Task[i32] { return 7; }
+
+#[allow(deprecated)]
+async func driver(x: &i32, b: &const Box) -> Task[i32]
+{
+    var t0: (typeof(wrapValue(cast[i32](1)))) = wrapValue(cast[i32](2));
+    _ = await move(t0);
+    await unitTask(cast[i32](1));
+    (await mutRefTask(x)) = 9;
+    const c = await constRefTask(x);
+    const v: &const Reader = await viewTask(b);
+    var inner = await nestedTask(cast[i32](3));
+    const n = await move(inner);
+    var g = singleGen(cast[i32](4));
+    _ = g;
+    const p = Producer[i32](5);
+    const pr = await p.produce();
+    const dep = await deprecatedAsync();
+    return c + v.read() + n + pr + dep;
+}
+)ink");
+            ASSERT_TRUE(Mod && Harness.ParsedUnits.back().Succeeded) << Harness.dumpDiagnostics();
+            ASSERT_TRUE(bindCoroutineTemplates(*Harness.Session, *Mod));
+            ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+            EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaWarnDeprecatedUse), 0U) << Harness.dumpDiagnostics();
+        }
+
+        // 2. SFINAE eliminates failing generic coroutine overload while body error on selected coroutine is a hard error.
+        {
+            BuiltinSemaTestHarness Harness;
+            const auto Mod = Harness.addSourceModule("app", R"ink(
+template[T: type]
+async func pickCoro(x: T) -> Task[T.Missing] { _ = x; return 0; }
+async func pickCoro(x: i32) -> Task[i32] { return x + 1; }
+async func run() -> Task[i32] { return await pickCoro(5); }
+)ink");
+            ASSERT_TRUE(Mod);
+            ASSERT_TRUE(bindCoroutineTemplates(*Harness.Session, *Mod));
+            ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+        }
+
+        expectCoroutineDiagnostic(R"ink(
+template[T: type]
+async func badBody(x: T) -> Task[i32] { return x.missingMember; }
+async func run() -> Task[i32] { return await badBody(1); }
+)ink",
+                                  core::DiagnosticKind::SemaMemberNotFound);
+
+        // 3. Calling an async function during compile-time evaluation is forbidden (INK-S0901), whereas typeof(coro()) is allowed.
+        expectCoroutineDiagnostic(R"ink(
+async func ctForbidden() -> Task[i32] { return 1; }
+comptime const Bad: Task[i32] = ctForbidden();
+)ink",
+                                  core::DiagnosticKind::SemaComptimeForbiddenOperation);
+
+        // 4. Generic generator with illegal element type (e.g. void) is rejected.
+        expectCoroutineDiagnostic(R"ink(
+template[T: type]
+generator func genOf() -> Generator[T] {}
+func use() -> Generator[void] { return genOf[void](); }
+)ink",
+                                  core::DiagnosticKind::SemaInvalidGeneratorType);
+
+        // 5. User same-name Task[T] does NOT get mistaken for well-known std.task.Task[T].
+        expectSourceDiagnostic(R"ink(
+template[T: type]
+struct Task { var v: T; }
+async func fake() -> Task[i32] { return 1; }
+)ink",
+                               core::DiagnosticKind::SemaInvalidAsyncReturnType);
+    }
 } // namespace ink::sema::test

@@ -23,7 +23,7 @@ namespace ink::sema
         using hir::TypeFlags;
         using hir::TypeId;
 
-        bool checkProtocolMethod(SemaSession& Session, TypeResolver& Types, const SemDeclHeader& Owner, const SemDeclHeader& Header, hir::NominalTypeInfo& Info, std::vector<hir::ResolvedMethodRef>& Hooks, std::bitset<std::size(ProtocolMethods)>& CollectionMethods)
+        bool checkProtocolMethod(SemaSession& Session, TypeResolver& Types, const SemDeclHeader& Owner, const SemDeclHeader& Header, hir::NominalTypeInfo& Info, std::vector<hir::ResolvedMethodRef>& Hooks, std::bitset<std::size(ProtocolMethods)>& CollectionMethods, const hir::MonomorphKey* InstanceKey, ScopeId EffectiveScope)
         {
             const auto& Names = core::NamePool::instance();
             const auto Name = Names.text(Header.Name);
@@ -63,9 +63,11 @@ namespace ink::sema
             INK_RETURN_IF(!Construct && !Init && !Deinit && !Copy && !Assign && !MoveAssign && !Getter && !Setter && !Unary && !Operator && !Deref && !Cast && !CollectionArity, true);
 
             const auto* Fn = frontend::ast::cast<frontend::ast::FuncDecl>(Header.AstDecl);
+            const auto OwnerWK = Session.wellKnownItems().identify(Owner.Def);
+            const bool AllowCt = Header.IsComptime || InstanceKey != nullptr || (OwnerWK.has_value() && WellKnownItems::isComptimeOnlyBuiltinKind(*OwnerWK)) || hir::hasTypeFlag(Session.typeTable().get(Info.Type).Flags, TypeFlags::IsComptimeOnly);
             const auto Resolve = [&](const frontend::ast::TypeNode* Node, TypePositionKind Position)
             {
-                return Types.resolveTypeNode(Node, Header.LexicalScope, Header.Hygiene, Position, nullptr, Header.IsComptime);
+                return Types.resolveTypeNode(Node, EffectiveScope, Header.Hygiene, Position, InstanceKey, AllowCt);
             };
             const auto Void = Session.typeTable().builtinVoid();
             const auto Return = Fn->ReturnType ? Resolve(Fn->ReturnType, TypePositionKind::ReturnType) : Void;
@@ -166,7 +168,7 @@ namespace ink::sema
                 }
                 INK_RETURN_IF((Assign || MoveAssign) && (P.Kind != SemTypeKind::Reference || P.IsConstQual != Assign || P.ElementType != Info.Type || Param->DefaultValue), Invalid("invalid assignment source"));
             }
-            const hir::ResolvedMethodRef Ref{Header.Def};
+            const hir::ResolvedMethodRef Ref{Header.Def, InstanceKey};
             if (Construct)
             {
                 Info.HasUserConstructor = true;
@@ -227,10 +229,11 @@ namespace ink::sema
     {
     }
 
-    bool NominalChecker::buildInfo(const SemDeclHeader& Header, TypeId Type, TypeId DirectBase, std::span<const TypeId> DirectInterfaces)
+    bool NominalChecker::buildInfo(const SemDeclHeader& Header, TypeId Type, TypeId DirectBase, std::span<const TypeId> DirectInterfaces, const hir::MonomorphKey* InstanceKey)
     {
-        const auto* Container = Session.findExpandedContainer(Header.Def, nullptr);
+        const auto* Container = Session.findExpandedContainer(Header.Def, InstanceKey);
         INK_RETURN_IF(!Container, false);
+        const ScopeId MemberScope = InstanceKey != nullptr ? Container->ContainerScope : Header.LexicalScope;
         const auto* Attrs = Types.readDeclarationAttributes(Header);
         INK_RETURN_IF(!Attrs && Header.requiresAttributeDecode(), false);
 
@@ -238,7 +241,7 @@ namespace ink::sema
         const bool IsInterface = Header.Kind == SemDeclKind::Interface;
         const auto& Names = core::NamePool::instance();
         const auto OwnerName = Names.text(Header.Name);
-        hir::NominalTypeInfo Info{.Type = Type, .DirectBaseType = DirectBase, .DirectParentInterfaces = DirectInterfaces};
+        hir::NominalTypeInfo Info{.Type = Type, .DirectBaseType = DirectBase, .DirectParentInterfaces = DirectInterfaces, .IsUnion = Union};
         if (IsInterface)
         {
             Session.storeNominalInfo(Type, Info);
@@ -313,7 +316,7 @@ namespace ink::sema
                 HasDefault |= Field.HasInitializer;
                 const auto Position = Union ? TypePositionKind::UnionField : IsConst ? TypePositionKind::StructOrClassConstField
                                                                                      : TypePositionKind::StructOrClassVarField;
-                Field.Type = Types.resolveTypeNode(Field.TypeSyntax, Member->LexicalScope, Member->Hygiene, Position, nullptr, true);
+                Field.Type = Types.resolveTypeNode(Field.TypeSyntax, InstanceKey != nullptr ? MemberScope : Member->LexicalScope, Member->Hygiene, Position, InstanceKey, true);
                 const auto* FieldAttrs = Types.readDeclarationAttributes(*Member);
                 if (Field.Type == Session.typeTable().builtinError() || (!FieldAttrs && Member->requiresAttributeDecode()))
                 {
@@ -324,11 +327,11 @@ namespace ink::sema
                 Field.IsMutableAttr = FieldAttrs && FieldAttrs->IsMutableField;
                 const bool Ref = Session.typeTable().get(Field.Type).Kind == SemTypeKind::Reference;
                 Fields.push_back({Def, Type, Member->Name, Field.Type, Field.ExplicitAlign, IsConst, Ref, Field.IsMutableAttr});
-                Session.storeVarDetail(Def, std::move(Field));
+                Session.storeVarDetail(Def, std::move(Field), InstanceKey);
             }
             else if (Member->AstDecl && Member->AstDecl->getKind() == frontend::ast::DeclKind::Func && Member->Kind != SemDeclKind::ExplicitInterfaceImplMethod)
             {
-                Valid &= checkProtocolMethod(Session, Types, Header, *Member, Info, Hooks, CollectionMethods);
+                Valid &= checkProtocolMethod(Session, Types, Header, *Member, Info, Hooks, CollectionMethods, InstanceKey, InstanceKey != nullptr ? MemberScope : Member->LexicalScope);
             }
         }
         if (Union && Fields.empty() && Valid)
@@ -358,7 +361,8 @@ namespace ink::sema
             {
                 continue;
             }
-            const auto Type = Session.typeTable().internNominal(Header->Def, initialNominalFlags(Header->Kind));
+            const auto WK = Session.wellKnownItems().identify(Header->Def);
+            const auto Type = WK == WellKnownItemKind::StringType ? Session.typeTable().builtinString() : Session.typeTable().internNominal(Header->Def, initialNominalFlags(Header->Kind));
             ResolvedBaseClause Entry;
             Entry.Header = Header;
             Entry.Type = Type;
@@ -577,6 +581,43 @@ namespace ink::sema
 
         propagateFlags(Nominals);
 
+        // 3b. Enforce AttrRetention flags and ReadonlyShared materialization eligibility on attribute companion record structs.
+        for (const TypeId Type : Nominals)
+        {
+            const auto& Val = Session.typeTable().get(Type);
+            if (!Val.NominalDef.valid())
+            {
+                continue;
+            }
+            const AttributeDef* CompAttr = Session.findAttributeDefByCompanion(Val.NominalDef);
+            if (CompAttr == nullptr)
+            {
+                continue;
+            }
+            if (const SemDeclHeader* AttrHdr = Session.findLoadedDeclHeader(CompAttr->AttrDefId))
+            {
+                if (SemDeclHeader* CompHdr = Session.getMutableDeclHeader(Val.NominalDef))
+                {
+                    CompHdr->AppliedAttrs = AttrHdr->AppliedAttrs;
+                    CompHdr->DecodedAttrs = AttrHdr->DecodedAttrs;
+                }
+            }
+            if (CompAttr->Retention == AttrRetentionKind::Comptime)
+            {
+                Session.typeTable().updateNominalFlags(Type, Session.typeTable().get(Type).Flags | TypeFlags::IsComptimeOnly);
+            }
+            else if (CompAttr->Retention == AttrRetentionKind::Runtime)
+            {
+                const SemDeclHeader* CompHdr = Session.findLoadedDeclHeader(Val.NominalDef);
+                const core::SourceId Src = CompHdr ? CompHdr->Origin.Source : core::SourceId{};
+                const core::SourceRange Spn = CompHdr ? CompHdr->Origin.Span : core::SourceRange{};
+                if (Types.services().CheckReadonlySharedTypeAdmissible && !Types.services().CheckReadonlySharedTypeAdmissible(Type, Src, Spn))
+                {
+                    Valid = false;
+                }
+            }
+        }
+
         // 4. Reject comptime-only types implementing or inheriting any interface (INK-S0531).
         for (const TypeId Type : Nominals)
         {
@@ -611,6 +652,165 @@ namespace ink::sema
                 Session.diagEmitter().reportError<core::DiagnosticKind::SemaComptimeOnlyInterfaceImpl>(Header->Origin.Source, Header->Origin.Span, formatTypeName(Session, Type), formatTypeName(Session, FirstIface));
                 Valid = false;
             }
+        }
+
+        return Valid;
+    }
+
+    bool NominalChecker::checkNominalInstance(hir::DefId NominalDef, const hir::MonomorphKey* InstanceKey)
+    {
+        const SemDeclHeader* Header = Session.findLoadedDeclHeader(NominalDef);
+        const auto TypeOpt = Session.typeTable().findNominal(NominalDef, InstanceKey);
+        const ExpandedContainer* Container = Session.findExpandedContainer(NominalDef, InstanceKey);
+        INK_RETURN_IF(!Header || !TypeOpt || !Container, false);
+        const TypeId InstType = *TypeOpt;
+        const auto& Names = core::NamePool::instance();
+        const std::string_view OwnerName = Names.text(Header->Name);
+
+        // 1. Resolve direct base class & interfaces in Container->ContainerScope.
+        TypeId DirectBase;
+        std::vector<TypeId> DirectInterfaces;
+        std::unordered_set<TypeId> SeenDirectInterfaces;
+        bool Valid = true;
+        for (const ExpandedBaseItem& BaseItem : Container->ExpandedBases)
+        {
+            if (!BaseItem.BaseAst || !BaseItem.BaseAst->Type)
+            {
+                continue;
+            }
+            const core::SourceRange BaseSpan = BaseItem.BaseAst->Span;
+            const TypeId BaseType = Types.resolveTypeNode(BaseItem.BaseAst->Type, Container->ContainerScope, BaseItem.Hygiene, TypePositionKind::GeneralTypeExpr, InstanceKey, false);
+            if (!BaseType.valid() || BaseType == Session.typeTable().builtinError())
+            {
+                Valid = false;
+                continue;
+            }
+            const auto& BaseInfo = Session.typeTable().get(BaseType);
+            const bool BaseIsClass = hir::hasTypeFlag(BaseInfo.Flags, TypeFlags::IsClass);
+            const bool BaseIsInterface = hir::hasTypeFlag(BaseInfo.Flags, TypeFlags::IsInterface);
+            if (Header->Kind == SemDeclKind::Interface)
+            {
+                if (!BaseIsInterface)
+                {
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaInterfaceNonInterfaceBase>(Header->Origin.Source, BaseSpan, OwnerName, formatTypeName(Session, BaseType));
+                    Valid = false;
+                    continue;
+                }
+                if (!SeenDirectInterfaces.insert(BaseType).second)
+                {
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaDuplicateDirectInterface>(Header->Origin.Source, BaseSpan, formatTypeName(Session, BaseType));
+                    Valid = false;
+                    continue;
+                }
+                DirectInterfaces.push_back(BaseType);
+            }
+            else if (Header->Kind == SemDeclKind::Class && BaseIsClass)
+            {
+                if (DirectBase.valid())
+                {
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaMultipleBaseClasses>(Header->Origin.Source, BaseSpan, OwnerName);
+                    Valid = false;
+                    continue;
+                }
+                DirectBase = BaseType;
+            }
+            else if (BaseIsInterface)
+            {
+                if (!SeenDirectInterfaces.insert(BaseType).second)
+                {
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaDuplicateDirectInterface>(Header->Origin.Source, BaseSpan, formatTypeName(Session, BaseType));
+                    Valid = false;
+                    continue;
+                }
+                DirectInterfaces.push_back(BaseType);
+            }
+            else
+            {
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaValueTypeBaseNotInterface>(Header->Origin.Source, BaseSpan, OwnerName, formatTypeName(Session, BaseType));
+                Valid = false;
+            }
+        }
+
+        // 2. Build NominalTypeInfo for InstType via NominalInfoBuild query.
+        {
+            QueryGuard Guard(Session.queryEngine(), QueryKey::makeType(QueryKind::NominalInfoBuild, InstType), Header->Origin.Source, Header->Origin.Span);
+            if (Guard.enterResult() == QueryEnterResult::Entered)
+            {
+                const bool Built = Valid && buildInfo(*Header, InstType, DirectBase, DirectInterfaces, InstanceKey);
+                Valid &= Guard.finish(Built ? QueryOutcome::Success : QueryOutcome::Failure) == QueryStatus::Completed;
+            }
+            else if (Guard.enterResult() != QueryEnterResult::CacheHitCompleted)
+            {
+                Valid = false;
+            }
+        }
+
+        if (Valid)
+        {
+            propagateFlags(std::span(&InstType, 1U));
+            if (const AttributeDef* CompAttr = Session.findAttributeDefByCompanion(NominalDef))
+            {
+                if (const SemDeclHeader* AttrHdr = Session.findLoadedDeclHeader(CompAttr->AttrDefId))
+                {
+                    if (SemDeclHeader* CompHdr = Session.getMutableDeclHeader(NominalDef))
+                    {
+                        CompHdr->AppliedAttrs = AttrHdr->AppliedAttrs;
+                        CompHdr->DecodedAttrs = AttrHdr->DecodedAttrs;
+                    }
+                }
+                if (CompAttr->Retention == AttrRetentionKind::Comptime)
+                {
+                    Session.typeTable().updateNominalFlags(InstType, Session.typeTable().get(InstType).Flags | TypeFlags::IsComptimeOnly);
+                }
+                else if (CompAttr->Retention == AttrRetentionKind::Runtime)
+                {
+                    if (Types.services().CheckReadonlySharedTypeAdmissible && !Types.services().CheckReadonlySharedTypeAdmissible(InstType, Header->Origin.Source, Header->Origin.Span))
+                    {
+                        Valid = false;
+                    }
+                }
+            }
+        }
+
+        // 3. Resolve member type aliases, non-template method signatures, and static field types in ContainerScope.
+        for (const hir::DefId MemberDef : Container->OrderedDecls)
+        {
+            const SemDeclHeader* Member = Session.findLoadedDeclHeader(MemberDef);
+            if (Member == nullptr || Member->IsTemplate)
+            {
+                continue;
+            }
+            if (Member->Kind == SemDeclKind::TypeAlias && Member->AstDecl != nullptr && Member->AstDecl->getKind() == frontend::ast::DeclKind::TypeAlias)
+            {
+                const auto* AliasAst = frontend::ast::cast<frontend::ast::TypeAliasDecl>(Member->AstDecl);
+                const TypeId Resolved = Types.resolveTypeExpr(AliasAst->AliasedExpr, Container->ContainerScope, Member->Hygiene, TypePositionKind::GeneralTypeExpr, InstanceKey, Member->IsComptime);
+                if (Resolved == Session.typeTable().builtinError())
+                {
+                    Valid = false;
+                }
+                else
+                {
+                    SemTypeAliasDetail Detail;
+                    Detail.TargetExprSyntax = AliasAst->AliasedExpr;
+                    Detail.DefinitionScope = Container->ContainerScope;
+                    Detail.ResolvedTargetType = Resolved;
+                    Session.storeTypeAliasDetail(MemberDef, std::move(Detail), InstanceKey);
+                }
+            }
+            else if (Member->AstDecl != nullptr && Member->AstDecl->getKind() == frontend::ast::DeclKind::Func)
+            {
+                Valid &= Types.resolveFuncSignature(MemberDef, InstanceKey, Container->ContainerScope);
+            }
+            else if (Member->Kind == SemDeclKind::StaticField)
+            {
+                Valid &= Types.resolveGlobalDeclType(MemberDef, InstanceKey, Container->ContainerScope);
+            }
+        }
+
+        // 4. Build hierarchy / vtable / interface tables if applicable.
+        if (Valid)
+        {
+            Valid &= checkSingleHierarchy(InstType);
         }
 
         return Valid;

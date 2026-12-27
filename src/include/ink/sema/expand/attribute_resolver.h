@@ -24,6 +24,7 @@ namespace ink::sema
 {
     class SemaSession;
     struct BuiltinImportAliases;
+    struct ComptimeValue;
     using AttributeEvalCallback = std::function<std::optional<hir::ConstValId>(const frontend::ast::Expr*, hir::TypeId, ScopeId, core::SourceId)>;
     using AttributeTypeEvalCallback = std::function<hir::TypeId(const frontend::ast::Expr*, ScopeId)>;
 
@@ -33,15 +34,27 @@ namespace ink::sema
             std::function<bool(hir::TypeId, hir::AbiKind, bool, core::SourceId, core::SourceRange)> CheckFfiType;
     };
 
+    struct CustomAttrHelperCallbacks
+    {
+            std::function<bool(hir::TypeId, core::SourceId, core::SourceRange)> EnsureNominalAndLayout;
+            std::function<bool(const frontend::ast::TypeNode*, ScopeId)> IsReferenceTypeSyntax;
+            std::function<std::optional<std::pair<hir::TypeId, const hir::MonomorphKey*>>(hir::DefId, const frontend::ast::AttrItem&, ScopeId, core::SourceId, bool)> ResolveGenericAttrRecord;
+            std::function<std::optional<hir::ConstValId>(const ComptimeValue&, hir::TypeId, core::SourceId, core::SourceRange)> MaterializeRuntimeTag;
+    };
+
     class AttributeResolver final
     {
         public:
             AttributeResolver(SemaSession& Session, AttributeEvalCallback Evaluate, AttributeTypeEvalCallback EvaluateType);
 
+            void setCustomAttrHelpers(CustomAttrHelperCallbacks Helpers);
+            bool parseCustomAttributeDecl(hir::DefId AttrDeclDef, const frontend::ast::AttributeDecl& AstDecl, ScopeId Scope);
+
             bool hasBuiltinAttribute(ScopeId LookupScope, std::span<const frontend::ast::Attribute> RawAttrs, BuiltinAttrKind Kind, const BuiltinImportAliases& Aliases) const;
 
             std::span<const AppliedAttribute> evalDeclAttributes(InstantiatedDeclKey TargetDecl, ScopeId LookupScope, std::span<const frontend::ast::Attribute> RawAttrs, std::uint64_t TargetKindBit, AttributeScope Scope, bool AllowDeferDependent);
             std::span<const AppliedAttribute> evalSyntaxNodeAttributes(const SyntaxMountTarget& Target, ScopeId LookupScope, std::span<const frontend::ast::Attribute> RawAttrs, std::uint64_t TargetKindBit, AttributeScope Scope, bool AllowDeferDependent);
+            std::span<const AppliedAttribute> evaluateDeferredAttributes(hir::DefId InstantiatedDecl, const hir::MonomorphKey* InstanceKey, std::span<const AppliedAttribute> TemplateAttrs, ScopeId LookupScope);
 
             // Compute effective allow lint mask from evaluated #[allow(...)] items while diagnosing unknown lints under outer mask.
             std::uint64_t collectAllowLintMask(std::span<const AppliedAttribute> Attrs) const;
@@ -49,11 +62,13 @@ namespace ink::sema
         private:
             const AttributeDef* resolveAttribute(ScopeId LookupScope, const frontend::ast::AttrItem& Item, core::SourceId Source, const BuiltinImportAliases* ProbeAliases) const;
             bool evalBuiltinArgs(const AttributeDef& AttrDef, std::string_view AttrName, const frontend::ast::AttrItem& Item, ScopeId LookupScope, core::SourceId Source, std::vector<hir::ConstValId>& OutEvalArgs) const;
+            bool evalCustomAttrArgs(const AttributeDef& AttrDef, std::string_view AttrName, const frontend::ast::AttrItem& Item, ScopeId LookupScope, core::SourceId Source, bool AllowDeferDependent, AppliedAttribute& InOutApplied) const;
             std::span<const AppliedAttribute> evalAttributeList(MountTarget Target, ScopeId LookupScope, std::span<const frontend::ast::Attribute> RawAttrs, std::uint64_t TargetKindBit, AttributeScope Scope, bool AllowDeferDependent);
 
             SemaSession& Session;
             AttributeEvalCallback Evaluate;
             AttributeTypeEvalCallback EvaluateType;
+            CustomAttrHelperCallbacks CustomHelpers;
     };
 
     class BuiltinAttrDecoder final

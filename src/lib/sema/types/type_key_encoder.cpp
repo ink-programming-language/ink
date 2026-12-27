@@ -222,7 +222,7 @@ namespace ink::sema
     {
         for (const ModuleId Module : PackageModules)
         {
-            std::map<std::vector<std::uint8_t>, std::vector<const SemDeclHeader*>> Groups;
+            std::map<std::pair<std::vector<std::uint8_t>, const hir::MonomorphKey*>, std::vector<const SemDeclHeader*>> Groups;
             for (const SemDeclHeader& Header : Session.declHeadersInModule(Module))
             {
                 if (Header.Kind == SemDeclKind::Module || Header.Kind == SemDeclKind::LocalVar || Header.Kind == SemDeclKind::Param || Header.Kind == SemDeclKind::TemplateParam || Header.Kind == SemDeclKind::BuiltinIntrinsic)
@@ -236,11 +236,12 @@ namespace ink::sema
                 }
                 auto Prefix = encodeDeclPrefix(Header.Def);
                 INK_RETURN_IF(Prefix.empty(), false);
-                Groups[std::move(Prefix)].push_back(&Header);
+                Groups[{std::move(Prefix), Header.Origin.HostInstanceKey}].push_back(&Header);
             }
 
-            for (auto& [Prefix, Group] : Groups)
+            for (auto& [GroupKey, Group] : Groups)
             {
+                static_cast<void>(GroupKey);
                 std::ranges::sort(Group, {}, &SemDeclHeader::ExpandedOrder);
                 for (std::size_t Index = 0; Index < Group.size(); ++Index)
                 {

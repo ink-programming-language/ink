@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify Stage 0–3 diagnostic ownership, rule coverage and CTest inventory parity.
+"""Verify Stage 0–5 diagnostic ownership, rule coverage and CTest inventory parity.
 
 Requires Python 3.10 or newer.
 """
@@ -617,6 +617,28 @@ def check_stage3_assertions(
     )
 
 
+def check_stage4_assertions(
+    manifest: dict[str, dict], declared: set[str], excluded: set[str], registered: set[str], run: TestRun,
+    defined: set[str], rules: set[str], *, can_run_host: bool = True, rule_markers: dict[str, str] | None = None,
+    other_owners: set[str] | None = None,
+) -> list[str]:
+    return check_stage_manifest_assertions(
+        4, ("4.1", "4.2", "4.3", "4.4", "4.5", "4.6", "4.7"), manifest, declared, excluded, registered, run, defined, rules,
+        can_run_host=can_run_host, rule_markers=rule_markers, other_owners=other_owners,
+    )
+
+
+def check_stage5_assertions(
+    manifest: dict[str, dict], declared: set[str], excluded: set[str], registered: set[str], run: TestRun,
+    defined: set[str], rules: set[str], *, can_run_host: bool = True, rule_markers: dict[str, str] | None = None,
+    other_owners: set[str] | None = None,
+) -> list[str]:
+    return check_stage_manifest_assertions(
+        5, ("5.1", "5.2", "5.3", "5.4", "5.5"), manifest, declared, excluded, registered, run, defined, rules,
+        can_run_host=can_run_host, rule_markers=rule_markers, other_owners=other_owners,
+    )
+
+
 def report_stage_manifest(stage: int, manifest: dict[str, dict], run: TestRun, can_run_host: bool, diagnostic_count: int) -> None:
     verified = 0
     lower_layer = 0
@@ -645,6 +667,14 @@ def report_stage2(manifest: dict[str, dict], run: TestRun, can_run_host: bool, d
 
 def report_stage3(manifest: dict[str, dict], run: TestRun, can_run_host: bool, diagnostic_count: int) -> None:
     report_stage_manifest(3, manifest, run, can_run_host, diagnostic_count)
+
+
+def report_stage4(manifest: dict[str, dict], run: TestRun, can_run_host: bool, diagnostic_count: int) -> None:
+    report_stage_manifest(4, manifest, run, can_run_host, diagnostic_count)
+
+
+def report_stage5(manifest: dict[str, dict], run: TestRun, can_run_host: bool, diagnostic_count: int) -> None:
+    report_stage_manifest(5, manifest, run, can_run_host, diagnostic_count)
 
 
 def stage1_emission_sites(repository: Path, entries: list[DiagnosticEntry]) -> set[str]:
@@ -758,6 +788,8 @@ def main() -> int:
         stage1 = parse_coverage_manifest((repository / "cmake/stage1_diagnostic_checks.json").read_text(encoding="utf-8"))
         stage2 = parse_coverage_manifest((repository / "cmake/stage2_diagnostic_checks.json").read_text(encoding="utf-8"))
         stage3 = parse_coverage_manifest((repository / "cmake/stage3_diagnostic_checks.json").read_text(encoding="utf-8"))
+        stage4 = parse_coverage_manifest((repository / "cmake/stage4_diagnostic_checks.json").read_text(encoding="utf-8"))
+        stage5 = parse_coverage_manifest((repository / "cmake/stage5_diagnostic_checks.json").read_text(encoding="utf-8"))
         registered, run = collect_run(arguments, build_dir)
     except (OSError, ValueError, KeyError, ET.ParseError, subprocess.CalledProcessError) as error:
         print(f"ERROR: could not verify CTest run: {error}", file=sys.stderr)
@@ -766,8 +798,10 @@ def main() -> int:
     errors.extend(check_stage1_assertions(stage1, declared, registered, run, all_defined))
     checked = {code for codes in stage1.values() for code in codes}
     rules = semantic_rules(repository)
-    errors.extend(check_stage2_assertions(stage2, declared, excluded, registered, run, all_defined, rules, can_run_host=can_run_host, rule_markers=rule_markers, stage1_owners=set(stage1) | set(stage3)))
-    errors.extend(check_stage3_assertions(stage3, declared, excluded, registered, run, all_defined, rules, can_run_host=can_run_host, rule_markers=rule_markers, other_owners=set(stage1) | set(stage2)))
+    errors.extend(check_stage2_assertions(stage2, declared, excluded, registered, run, all_defined, rules, can_run_host=can_run_host, rule_markers=rule_markers, stage1_owners=set(stage1) | set(stage3) | set(stage4) | set(stage5)))
+    errors.extend(check_stage3_assertions(stage3, declared, excluded, registered, run, all_defined, rules, can_run_host=can_run_host, rule_markers=rule_markers, other_owners=set(stage1) | set(stage2) | set(stage4) | set(stage5)))
+    errors.extend(check_stage4_assertions(stage4, declared, excluded, registered, run, all_defined, rules, can_run_host=can_run_host, rule_markers=rule_markers, other_owners=set(stage1) | set(stage2) | set(stage3) | set(stage5)))
+    errors.extend(check_stage5_assertions(stage5, declared, excluded, registered, run, all_defined, rules, can_run_host=can_run_host, rule_markers=rule_markers, other_owners=set(stage1) | set(stage2) | set(stage3) | set(stage4)))
     stage2_checked = {
         code
         for entry in stage2.values()
@@ -782,8 +816,22 @@ def main() -> int:
         for code in entry["diagnostics"]
         if isinstance(code, str)
     }
+    stage4_checked = {
+        code
+        for entry in stage4.values()
+        if isinstance(entry, dict) and isinstance(entry.get("diagnostics"), list)
+        for code in entry["diagnostics"]
+        if isinstance(code, str)
+    }
+    stage5_checked = {
+        code
+        for entry in stage5.values()
+        if isinstance(entry, dict) and isinstance(entry.get("diagnostics"), list)
+        for code in entry["diagnostics"]
+        if isinstance(code, str)
+    }
     emitted = stage1_emission_sites(repository, def_entries)
-    errors.extend(check_stage1_gaps(emitted, checked | stage2_checked | stage3_checked))
+    errors.extend(check_stage1_gaps(emitted, checked | stage2_checked | stage3_checked | stage4_checked | stage5_checked))
     if errors:
         for error in errors:
             print(f"ERROR: {error}", file=sys.stderr)
@@ -803,7 +851,9 @@ def main() -> int:
     print(f"OK: {len(checked)} Stage 1 diagnostics checked by {len(stage1)} passing tests")
     report_stage2(stage2, run, can_run_host, len(stage2_checked))
     report_stage3(stage3, run, can_run_host, len(stage3_checked))
-    print(f"OK: all {len(emitted)} literal Stage 1, 2 and 3 emission codes have verified owners")
+    report_stage4(stage4, run, can_run_host, len(stage4_checked))
+    report_stage5(stage5, run, can_run_host, len(stage5_checked))
+    print(f"OK: all {len(emitted)} literal Stage 1 through Stage 5 emission codes have verified owners")
     return 0
 
 

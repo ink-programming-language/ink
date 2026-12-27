@@ -17,12 +17,14 @@ namespace ink::sema
         public:
             NominalChecker(SemaSession& Session, TypeResolver& Types);
             bool checkDeclarations(std::span<const SemDeclHeader* const> Declarations);
+            bool checkNominalInstance(hir::DefId NominalDef, const hir::MonomorphKey* InstanceKey);
             bool validateExtensions(std::span<const SemDeclHeader* const> Declarations);
             bool checkHierarchies(std::span<const SemDeclHeader* const> Declarations);
+            bool checkSingleHierarchy(hir::TypeId Type);
             bool checkExtensionConflicts(std::span<const ModuleId> Modules, std::span<const SemDeclHeader* const> Declarations);
 
         private:
-            bool buildInfo(const SemDeclHeader& Header, hir::TypeId Type, hir::TypeId DirectBase, std::span<const hir::TypeId> DirectInterfaces);
+            bool buildInfo(const SemDeclHeader& Header, hir::TypeId Type, hir::TypeId DirectBase, std::span<const hir::TypeId> DirectInterfaces, const hir::MonomorphKey* InstanceKey = nullptr);
             void propagateFlags(std::span<const hir::TypeId> Nominals);
             SemaSession& Session;
             TypeResolver& Types;

@@ -169,6 +169,7 @@ namespace ink::sema
         Frame.TriggerSpan = TriggerSpan;
         Frame.HardErrorCountAtEntry = DiagEmitter.hardErrorCount();
         Frame.Candidate = DiagEmitter.currentCandidate();
+        Frame.WarningCountAtEntry = Frame.Candidate != nullptr ? Frame.Candidate->Warnings.size() : 0U;
         Frame.Pending.Version = NextVersion++;
         Frame.Pending.State = QueryStatus::InProgress;
         Frame.Pending.Inputs.Consumer = Key;
@@ -221,9 +222,11 @@ namespace ink::sema
             return QueryStatus::Failed;
         }
 
-        if (Outcome == QueryOutcome::Success)
+        if (Outcome == QueryOutcome::Success || Outcome == QueryOutcome::SuccessShareable)
         {
-            if (Frame.Candidate != nullptr)
+            const bool HasPrivateWarnings = Frame.Candidate != nullptr && Frame.Candidate->Warnings.size() > Frame.WarningCountAtEntry;
+            const bool ShareGlobally = Outcome == QueryOutcome::SuccessShareable && !HasPrivateWarnings && !Frame.ReadTentativeState && Frame.Pending.Inputs.Complete;
+            if (Frame.Candidate != nullptr && !ShareGlobally)
             {
                 Frame.Pending.State = QueryStatus::Completed;
                 auto& Slot = TentativeResults[Frame.Candidate][Key];
@@ -232,6 +235,10 @@ namespace ink::sema
                     Session.finishQueryWrites(Slot.Version, false);
                 }
                 Slot = std::move(Frame.Pending);
+                if (!ActiveStack.empty())
+                {
+                    ActiveStack.back().ReadTentativeState = true;
+                }
                 return QueryStatus::Completed;
             }
             Session.finishQueryWrites(Frame.Pending.Version, true);
@@ -240,7 +247,7 @@ namespace ink::sema
             return QueryStatus::Completed;
         }
 
-        if (Outcome == QueryOutcome::PendingExpansion)
+        if (Outcome == QueryOutcome::PendingExpansion || (!HardErrorOccurred && hasPendingExpansionWait() && (Outcome == QueryOutcome::Failure || Outcome == QueryOutcome::SubstitutionFailure)))
         {
             Session.finishQueryWrites(Frame.Pending.Version, false);
             erasePendingEdge(currentReads(), Key);
@@ -377,6 +384,10 @@ namespace ink::sema
         LookupProbes[Owner] = Inputs.Probes;
         FileReads[Owner] = Inputs.FileReads;
         CompleteInputs[Owner] = Inputs.Complete;
+        if (!SpeculativeTrialLogs.empty())
+        {
+            SpeculativeTrialLogs.back()->push_back(Owner);
+        }
     }
 
     CandidateReadSet* QueryEngine::currentReads()
@@ -871,6 +882,116 @@ namespace ink::sema
             invalidateSessionCacheForKey(Current);
         }
         invalidatePendingCandidates(ChangedRoot, Visited);
+    }
+
+    void QueryEngine::invalidateQueriesForAddedName(ModuleId TargetModule, core::Name AddedName, std::span<const hir::DefId> ExistingOverloads)
+    {
+        std::vector<QueryKey> DependentsToInvalidate;
+        const auto CollectDependents = [&](const QueryKey& Key)
+        {
+            if (const auto It = ReverseDependencyGraph.find(Key); It != ReverseDependencyGraph.end())
+            {
+                for (const QueryKey& Dep : It->second)
+                {
+                    if (!std::ranges::contains(DependentsToInvalidate, Dep))
+                    {
+                        DependentsToInvalidate.push_back(Dep);
+                    }
+                }
+            }
+        };
+
+        QueryKey NegProbe;
+        NegProbe.Kind = QueryKind::NegativeNameProbe;
+        NegProbe.QueryingModule = TargetModule;
+        NegProbe.ProbedName = AddedName;
+        CollectDependents(NegProbe);
+
+        for (const hir::DefId Overload : ExistingOverloads)
+        {
+            CollectDependents(QueryKey::makeDecl(QueryKind::DeclSignature, Overload));
+            CollectDependents(QueryKey::makeBody(BodyLookupKey{Overload}));
+            CollectDependents(QueryKey::makeDecl(QueryKind::ComptimeConstEval, Overload));
+            CollectDependents(QueryKey::makeDecl(QueryKind::GlobalDeclType, Overload));
+        }
+
+        for (const QueryKey& Dep : DependentsToInvalidate)
+        {
+            invalidateSubgraph(Dep);
+        }
+    }
+
+    bool QueryEngine::hasActiveDeferTrap() const noexcept
+    {
+        return !DeferTraps.empty();
+    }
+
+    bool QueryEngine::hasPendingExpansionWait() const noexcept
+    {
+        return !DeferTraps.empty() && !DeferTraps.back()->empty();
+    }
+
+    void QueryEngine::recordExpansionWait(std::span<const std::uint32_t> Producers, ScopeId UseScope, core::Name Name, HygieneId RefHygiene, core::SourceId Source, core::SourceRange Span, std::optional<ModuleId> QualifiedModule)
+    {
+        INK_RETURN_IF(DeferTraps.empty() || Producers.empty());
+        ExpansionWaitRecord& Top = *DeferTraps.back();
+        for (const std::uint32_t Producer : Producers)
+        {
+            if (!std::ranges::contains(Top.PendingProducers, Producer))
+            {
+                Top.PendingProducers.push_back(Producer);
+            }
+        }
+        std::ranges::sort(Top.PendingProducers);
+        Top.Sites.push_back(ExpansionWaitSite{std::vector<std::uint32_t>(Producers.begin(), Producers.end()), UseScope, Name, RefHygiene, Source, Span, QualifiedModule});
+    }
+
+    ExpansionDeferTrap::ExpansionDeferTrap(QueryEngine& Engine) noexcept
+        : Engine(Engine)
+    {
+        Engine.DeferTraps.push_back(&Record);
+    }
+
+    ExpansionDeferTrap::~ExpansionDeferTrap() noexcept
+    {
+        INK_CHECK(!Engine.DeferTraps.empty() && Engine.DeferTraps.back() == &Record);
+        if (!Engine.DeferTraps.empty())
+        {
+            Engine.DeferTraps.pop_back();
+        }
+    }
+
+    SpeculativeTrialGuard::SpeculativeTrialGuard(QueryEngine& Engine) noexcept
+        : Engine(Engine)
+    {
+        Engine.SpeculativeTrialLogs.push_back(&CommittedDuringTrial);
+    }
+
+    SpeculativeTrialGuard::~SpeculativeTrialGuard() noexcept
+    {
+        rollbackAll();
+        if (!Engine.SpeculativeTrialLogs.empty() && Engine.SpeculativeTrialLogs.back() == &CommittedDuringTrial)
+        {
+            Engine.SpeculativeTrialLogs.pop_back();
+        }
+    }
+
+    void SpeculativeTrialGuard::rollbackAll()
+    {
+        INK_RETURN_IF(RolledBack);
+        RolledBack = true;
+        if (!Engine.SpeculativeTrialLogs.empty() && Engine.SpeculativeTrialLogs.back() == &CommittedDuringTrial)
+        {
+            Engine.SpeculativeTrialLogs.pop_back();
+        }
+        for (const QueryKey& Key : CommittedDuringTrial)
+        {
+            if (Engine.States.contains(Key))
+            {
+                Engine.invalidateSubgraph(Key);
+            }
+        }
+        CommittedDuringTrial.clear();
     }
 
     QueryGuard::QueryGuard(QueryEngine& Engine, const QueryKey& Key, core::SourceId TriggerSource, core::SourceRange TriggerSpan, const QueryGuard* QualificationReader)

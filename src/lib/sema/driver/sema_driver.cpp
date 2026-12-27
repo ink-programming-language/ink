@@ -9,6 +9,7 @@
 #include "ink/sema/emission/reachability_collector.h"
 #include "ink/sema/query/query_engine.h"
 #include "ink/sema/reflect/runtime_reflect_plan.h"
+#include "ink/sema/reflect/runtime_reflect_planner.h"
 #include "ink/sema/resolve/builtin_names.h"
 #include "ink/sema/resolve/module_graph.h"
 #include "ink/sema/resolve/name_resolver.h"
@@ -261,6 +262,86 @@ namespace ink::sema
 
     bool SemaDriver::runPhase0InitializeSession(std::span<const ModuleId> PackageModules, std::vector<ModuleScc>& OutSccs)
     {
+        // Auto-discover any std.core / std.core.* modules registered in the session BEFORE creating root scopes
+        // so NameResolver::bindPreludeNamespace binds std.core paths and activates core extensions immediately.
+        if (Session.coreModules().empty() && Session.options().Mode != BootstrapMode::NoCore)
+        {
+            std::vector<ModuleId> DiscoveredCore;
+            for (std::size_t I = 0U; I < Session.moduleCount(); ++I)
+            {
+                const ModuleId MId{static_cast<std::uint32_t>(I)};
+                const ModuleInterface* Mod = Session.getModule(MId);
+                if (Mod == nullptr || !Mod->isConcreteModule())
+                {
+                    continue;
+                }
+                const std::string_view Path = Mod->canonicalPath();
+                if (Path == "std.core" || Path.starts_with("std.core."))
+                {
+                    DiscoveredCore.push_back(MId);
+                }
+            }
+            if (!DiscoveredCore.empty())
+            {
+                Session.setCoreModules(std::move(DiscoveredCore));
+            }
+        }
+
+        // Hydrate WellKnownItems and TypeTable builtin bindings from loaded dependency modules (e.g., CheckOnly snapshots).
+        for (const ModuleId DepModId : Session.loadedDependencyModules())
+        {
+            if (ModuleInterface* DepMod = Session.getModule(DepModId); DepMod != nullptr && DepMod->isConcreteModule())
+            {
+                const auto Hydrated = Session.unwrapModuleLoad(DepMod->hydrateWellKnownItems(Session.wellKnownItems()));
+                INK_RETURN_IF(!Hydrated || !*Hydrated, false);
+            }
+        }
+        {
+            const auto& Items = Session.wellKnownItems();
+            if (const auto StrDef = Items.tryGet(WellKnownItemKind::StringType))
+            {
+                Session.typeTable().bindBuiltinStringDef(*StrDef);
+            }
+            const auto SliceDef = Items.tryGet(WellKnownItemKind::SliceType);
+            const auto MutSliceDef = Items.tryGet(WellKnownItemKind::MutSliceType);
+            if (SliceDef && MutSliceDef)
+            {
+                Session.typeTable().bindBuiltinSliceDefs(*SliceDef, *MutSliceDef);
+            }
+            if (const auto TaskDef = Items.tryGet(WellKnownItemKind::TaskType))
+            {
+                Session.typeTable().bindTaskTemplate(*TaskDef);
+            }
+            if (const auto GenDef = Items.tryGet(WellKnownItemKind::GeneratorType))
+            {
+                Session.typeTable().bindGeneratorTemplate(*GenDef, hir::GeneratorKind::Sync);
+            }
+            if (const auto AsyncGenDef = Items.tryGet(WellKnownItemKind::AsyncGeneratorType))
+            {
+                Session.typeTable().bindGeneratorTemplate(*AsyncGenDef, hir::GeneratorKind::Async);
+            }
+            for (std::size_t KindIdx = 0U; KindIdx < static_cast<std::size_t>(WellKnownItemKind::Count); ++KindIdx)
+            {
+                const auto Kind = static_cast<WellKnownItemKind>(KindIdx);
+                const auto Def = Items.tryGet(Kind);
+                if (!Def.has_value())
+                {
+                    continue;
+                }
+                if (WellKnownItems::isComptimeOnlyBuiltinKind(Kind))
+                {
+                    const hir::TypeId Nom = Session.typeTable().internNominal(*Def, hir::TypeFlags::None);
+                    Session.typeTable().updateNominalFlags(Nom, hir::TypeFlags::IsComptimeOnly);
+                }
+                else if (WellKnownItems::isRuntimeReflectHandleKind(Kind))
+                {
+                    Session.typeTable().bindRuntimeReflectHandle(*Def);
+                    const hir::TypeId Nom = Session.typeTable().internNominal(*Def, hir::TypeFlags::None);
+                    Session.typeTable().updateNominalFlags(Nom, hir::TypeFlags::IsUnmanaged | hir::TypeFlags::HasTrivialDrop);
+                }
+            }
+        }
+
         // Initialize Prelude -> ModuleRoot scopes for all package source modules first so std.builtin
         // gets the exact same root scope structure as every other module.
         for (const ModuleId ModId : PackageModules)
@@ -278,6 +359,7 @@ namespace ink::sema
         if (const auto BuiltinMod = Session.findModuleByPath(BuiltinModulePath); BuiltinMod && Session.getSourceModule(*BuiltinMod))
         {
             DeclExpander::registerBuiltinAttributes(Session, *BuiltinMod);
+            DeclExpander::registerBuiltinPrimitives(Session, *BuiltinMod);
         }
 
         // Ingest explicit dependency edges from already-loaded external/metadata modules so cross-package cycles are detected.
@@ -297,14 +379,16 @@ namespace ink::sema
         // Record implicit dependencies on std.builtin and std.core when present.
         const auto BuiltinMod = Session.findModuleByPath(BuiltinModulePath);
         const auto Mode = Session.options().Mode;
-        const bool AttachCoreDeps = Mode == BootstrapMode::Normal || Mode == BootstrapMode::BuildingStdConcurrency;
+        const bool AttachCoreDeps = Mode != BootstrapMode::NoCore && !Session.coreModules().empty();
         for (const ModuleId ModId : PackageModules)
         {
-            if (BuiltinMod && *BuiltinMod != ModId)
+            const bool IsBuiltin = BuiltinMod.has_value() && *BuiltinMod == ModId;
+            const bool IsCore = std::ranges::contains(Session.coreModules(), ModId);
+            if (BuiltinMod && !IsBuiltin)
             {
                 Session.moduleGraph().addDependency(ModId, ModuleDepEdge{*BuiltinMod, ModuleDepKind::ImplicitBuiltin, {}, {}});
             }
-            if (AttachCoreDeps)
+            if (AttachCoreDeps && !IsBuiltin && !IsCore)
             {
                 for (const ModuleId CoreModId : Session.coreModules())
                 {
@@ -347,7 +431,76 @@ namespace ink::sema
 
     bool SemaDriver::runPhase1ExpandDecls(const ModuleScc& Scc)
     {
-        return Services->Expander.expandModuleScc(Scc.Modules);
+        bool Ok = Services->Expander.expandModuleScc(Scc.Modules);
+        if (const auto BuiltinMod = Session.findModuleByPath(BuiltinModulePath); BuiltinMod && std::ranges::contains(Scc.Modules, *BuiltinMod) && Session.getSourceModule(*BuiltinMod) != nullptr)
+        {
+            if (Session.options().Mode == BootstrapMode::BuildingBuiltin || !Session.wellKnownItems().isBound(WellKnownItemKind::OptionalType))
+            {
+                Ok &= DeclExpander::bindBuiltinModuleDeclarations(Session, *BuiltinMod);
+            }
+        }
+        if (!Session.coreModules().empty())
+        {
+            const auto CoreRoot = Session.findModuleByPath("std.core");
+            if (CoreRoot && std::ranges::contains(Scc.Modules, *CoreRoot) && Session.getSourceModule(*CoreRoot) != nullptr && !Session.wellKnownItems().isBound(WellKnownItemKind::RangeType))
+            {
+                Ok &= DeclExpander::bindCoreModuleDeclarations(Session, Session.coreModules());
+            }
+        }
+        if (const auto TaskMod = Session.findModuleByPath("std.task"); TaskMod && std::ranges::contains(Scc.Modules, *TaskMod))
+        {
+            if (const auto* SrcMod = Session.getSourceModule(*TaskMod); SrcMod != nullptr && SrcMod->packageName() == "std.task" && !Session.wellKnownItems().isBound(WellKnownItemKind::TaskType))
+            {
+                Ok &= DeclExpander::bindTaskModuleDeclarations(Session, *TaskMod);
+            }
+        }
+        if (const auto IterMod = Session.findModuleByPath("std.iter"); IterMod && std::ranges::contains(Scc.Modules, *IterMod))
+        {
+            if (const auto* SrcMod = Session.getSourceModule(*IterMod); SrcMod != nullptr && SrcMod->packageName() == "std.iter" && !Session.wellKnownItems().isBound(WellKnownItemKind::GeneratorType))
+            {
+                Ok &= DeclExpander::bindIterModuleDeclarations(Session, *IterMod);
+            }
+        }
+        // Register any custom AttributeDecl definitions in the SCC before Phase 1 template checks so companion record structs exist.
+        const std::uint64_t ErrorsBefore = Session.diagEmitter().hardErrorCount();
+        for (const ModuleId ModId : Scc.Modules)
+        {
+            INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
+            for (const SemDeclHeader& Header : Session.declHeadersInModule(ModId))
+            {
+                if (Header.Kind == SemDeclKind::Attribute && Header.AstDecl != nullptr && Header.AstDecl->getKind() == frontend::ast::DeclKind::Attribute)
+                {
+                    if (Session.findAttributeDef(Header.Def) == nullptr)
+                    {
+                        Ok &= Services->AttrResolver.parseCustomAttributeDecl(Header.Def, *frontend::ast::cast<frontend::ast::AttributeDecl>(Header.AstDecl), Header.LexicalScope);
+                    }
+                }
+            }
+        }
+        // Run Phase 1 template definition checks on every template declaration in the SCC (outer templates before nested templates so container scopes inherit outer TemplateParamScope).
+        for (const ModuleId ModId : Scc.Modules)
+        {
+            INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
+            const auto* SrcMod = Session.getSourceModule(ModId);
+            const hir::DefId ModDef = SrcMod != nullptr ? SrcMod->moduleDef() : hir::DefId{};
+            for (const bool NestedPass : {false, true})
+            {
+                for (const SemDeclHeader& Header : Session.declHeadersInModule(ModId))
+                {
+                    if (!Header.IsTemplate || Header.AstDecl == nullptr)
+                    {
+                        continue;
+                    }
+                    const bool IsNested = Header.OwnerDef.valid() && Header.OwnerDef != ModDef;
+                    if (IsNested != NestedPass)
+                    {
+                        continue;
+                    }
+                    static_cast<void>(Services->Phase1.checkTemplateDefinition(Header.Def, Header.AstDecl, Header.LexicalScope));
+                }
+            }
+        }
+        return Ok && Session.diagEmitter().hardErrorCount() == ErrorsBefore;
     }
 
     bool SemaDriver::runPhase2CheckSignatures(const ModuleScc& Scc)
@@ -375,6 +528,16 @@ namespace ink::sema
                 if (Header && !Header->IsTemplate)
                 {
                     Decls.push_back(Header);
+                    if (Header->Kind == SemDeclKind::Attribute)
+                    {
+                        if (const auto* AttrDef = Session.findAttributeDef(Header->Def); AttrDef != nullptr && AttrDef->CompanionRecordStructDef.valid())
+                        {
+                            if (const auto* CompHdr = Session.findLoadedDeclHeader(AttrDef->CompanionRecordStructDef); CompHdr != nullptr && !CompHdr->IsTemplate)
+                            {
+                                Decls.push_back(CompHdr);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -410,13 +573,28 @@ namespace ink::sema
             }
         }
         AllOk &= Services->Types.finishNominalResolution();
-        AllOk &= Nominals.validateExtensions(Decls);
+        std::vector<const SemDeclHeader*> AllExtendsAndDecls = Decls;
+        for (const ModuleId ModId : Modules)
+        {
+            for (const SemDeclHeader& Header : Session.declHeadersInModule(ModId))
+            {
+                if (Header.Kind == SemDeclKind::Extend && Header.IsTemplate)
+                {
+                    AllExtendsAndDecls.push_back(&Header);
+                }
+            }
+        }
+        AllOk &= Nominals.validateExtensions(AllExtendsAndDecls);
         for (const auto* Header : Decls)
         {
             INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
             if (Header->AstDecl && Header->AstDecl->getKind() == frontend::ast::DeclKind::Func)
             {
                 AllOk &= Services->Types.resolveFuncSignature(Header->Def);
+                for (const hir::DefId OrigDef : Session.findLoweredOriginalImplChain(Header->Def))
+                {
+                    AllOk &= Services->Types.resolveFuncSignature(OrigDef);
+                }
             }
             else if (Header->Kind == SemDeclKind::GlobalVar || Header->Kind == SemDeclKind::StaticField)
             {
@@ -458,6 +636,13 @@ namespace ink::sema
         {
             INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
             AllOk &= Services->OverloadChecker.checkModuleOverloads(ModId);
+        }
+        if (Session.options().Mode == BootstrapMode::BuildingBuiltin)
+        {
+            if (const auto BuiltinMod = Session.findModuleByPath(BuiltinModulePath); BuiltinMod && std::ranges::contains(Modules, *BuiltinMod))
+            {
+                AllOk &= Session.wellKnownItems().verifyBuiltinModuleBindings(Session, *BuiltinMod);
+            }
         }
         return AllOk;
     }
@@ -503,6 +688,15 @@ namespace ink::sema
                     const auto* Fn = Session.findFunctionDetail(Def);
                     if (Fn && Fn->HasBody)
                     {
+                        for (const hir::DefId OrigDef : Session.findLoweredOriginalImplChain(Def))
+                        {
+                            const hir::HirFuncBody* OrigBody = Services->Checker.checkAndLowerFunctionBody(OrigDef, nullptr);
+                            AllOk &= OrigBody != nullptr;
+                            if (OrigBody != nullptr && !std::ranges::contains(HirMod.functions(), OrigBody))
+                            {
+                                HirMod.addConcreteFunction(OrigBody);
+                            }
+                        }
                         Bodies[I] = Services->Checker.checkAndLowerFunctionBody(Def, nullptr);
                         AllOk &= Bodies[I] != nullptr;
                     }
@@ -518,7 +712,28 @@ namespace ink::sema
             AllOk &= Services->Checker.verifyConstructorDelegation(Decls);
             return AllOk;
         };
-        return forEachHirModule(Session, Scc, HirModulesById, LowerBodies);
+        bool AllOk = forEachHirModule(Session, Scc, HirModulesById, LowerBodies);
+        // Drain MonomorphWorklist of queued generic function/method instantiations!
+        while (!Services->FunctionWorklist.empty())
+        {
+            INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
+            const MonomorphWorkItem Item = Services->FunctionWorklist.front();
+            Services->FunctionWorklist.pop_front();
+            const ModuleId OwnerMod{Item.FuncDef.ModuleIndex};
+            auto Inst = Services->Instantiator.instantiateFunction(Item.FuncDef, *Item.InstanceKey, OwnerMod, Item.BaseDepth, Item.BaseTrace, Item.UseSource, Item.UseSpan);
+            if (!Inst.has_value() || *Inst == nullptr)
+            {
+                AllOk = false;
+                continue;
+            }
+            const ModuleId TargetModId = HirModulesById.contains(OwnerMod) ? OwnerMod : Scc.Modules.front();
+            auto& HirMod = HirModulesById[TargetModId];
+            if (HirMod != nullptr && !std::ranges::contains(HirMod->functions(), *Inst))
+            {
+                HirMod->addConcreteFunction(*Inst);
+            }
+        }
+        return AllOk;
     }
 
     bool SemaDriver::runPhase4EvalAndValidate(const ModuleScc& Scc, HirModuleMap& HirModulesById)
@@ -585,7 +800,172 @@ namespace ink::sema
             }
             return AllOk;
         };
-        return forEachHirModule(Session, Scc, HirModulesById, EvaluateGlobals);
+        bool AllOk = forEachHirModule(Session, Scc, HirModulesById, EvaluateGlobals);
+        // Enqueue concrete container static validation items (comptime { ... }) in deterministic expansion order ahead of generic-instance validations.
+        std::vector<StaticValidationWorkItem> ConcreteValidations;
+        for (const ModuleId ModId : Scc.Modules)
+        {
+            const SourceModuleProvider* SrcMod = Session.getSourceModule(ModId);
+            if (SrcMod == nullptr)
+            {
+                continue;
+            }
+            const auto EnqueueContainerValidations = [&](this auto&& Self, hir::DefId ContainerDef) -> void
+            {
+                const ExpandedContainer* Cont = Session.findExpandedContainer(ContainerDef, nullptr);
+                if (Cont == nullptr)
+                {
+                    return;
+                }
+                for (const StaticValidationItem* ValItem : Cont->ValidationItems)
+                {
+                    ConcreteValidations.push_back(StaticValidationWorkItem{ValItem, nullptr});
+                }
+                for (const hir::DefId MemberDef : Cont->OrderedDecls)
+                {
+                    const auto* Header = Session.findLoadedDeclHeader(MemberDef);
+                    if (Header != nullptr && !Header->IsTemplate)
+                    {
+                        Self(MemberDef);
+                    }
+                }
+            };
+            EnqueueContainerValidations(SrcMod->moduleDef());
+        }
+        for (auto It = ConcreteValidations.rbegin(); It != ConcreteValidations.rend(); ++It)
+        {
+            Services->ValidationWorklist.push_front(*It);
+        }
+
+        // Drain any transitive generic function, generic static field, instance auxiliary outputs, and Phase 4 static validation items until quiescent!
+        while (!Services->FunctionWorklist.empty() || !Services->StaticFieldWorklist.empty() || !Services->InstanceOutputWorklist.empty() || !Services->ValidationWorklist.empty())
+        {
+            INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
+            while (!Services->FunctionWorklist.empty())
+            {
+                const MonomorphWorkItem Item = Services->FunctionWorklist.front();
+                Services->FunctionWorklist.pop_front();
+                const ModuleId OwnerMod{Item.FuncDef.ModuleIndex};
+                auto Inst = Services->Instantiator.instantiateFunction(Item.FuncDef, *Item.InstanceKey, OwnerMod, Item.BaseDepth, Item.BaseTrace, Item.UseSource, Item.UseSpan);
+                if (!Inst.has_value() || *Inst == nullptr)
+                {
+                    AllOk = false;
+                    continue;
+                }
+                const ModuleId TargetModId = HirModulesById.contains(OwnerMod) ? OwnerMod : Scc.Modules.front();
+                auto& HirMod = HirModulesById[TargetModId];
+                if (HirMod != nullptr && !std::ranges::contains(HirMod->functions(), *Inst))
+                {
+                    HirMod->addConcreteFunction(*Inst);
+                }
+            }
+            while (!Services->StaticFieldWorklist.empty())
+            {
+                const GenericStaticFieldWorkItem FieldItem = Services->StaticFieldWorklist.front();
+                Services->StaticFieldWorklist.pop_front();
+                hir::HirGlobalVar GlobalVar;
+                const hir::HirFuncBody* DynInit = nullptr;
+                if (!Services->Checker.checkGlobalVarInit(FieldItem.FieldDef, GlobalVar, DynInit, FieldItem.InstanceKey))
+                {
+                    AllOk = false;
+                    continue;
+                }
+                const ModuleId OwnerMod{FieldItem.FieldDef.ModuleIndex};
+                const ModuleId TargetModId = HirModulesById.contains(OwnerMod) ? OwnerMod : Scc.Modules.front();
+                if (auto& HirMod = HirModulesById[TargetModId]; HirMod != nullptr)
+                {
+                    HirMod->addGlobalVar(GlobalVar);
+                }
+            }
+            while (!Services->InstanceOutputWorklist.empty())
+            {
+                const InstanceOutputWorkItem OutWork = Services->InstanceOutputWorklist.front();
+                Services->InstanceOutputWorklist.pop_front();
+                InstanceOutputPlan* Plan = Session.instanceOutputRegistry().findMutablePlan(OutWork.HostKey);
+                if (Plan == nullptr || Plan->Invalidated || Plan->Generation != OutWork.Generation || Plan->Committed)
+                {
+                    continue;
+                }
+                bool PlanOk = Services->Expander.expandInstanceAuxiliaryPlan(*Plan);
+                const ModuleId TargetModId = HirModulesById.contains(Plan->HostDefModule) ? Plan->HostDefModule : Scc.Modules.front();
+                auto& HirMod = HirModulesById[TargetModId];
+                for (const hir::DefId AuxDef : Plan->Outputs)
+                {
+                    const SemDeclHeader* AuxHdr = Session.findLoadedDeclHeader(AuxDef);
+                    if (AuxHdr == nullptr)
+                    {
+                        continue;
+                    }
+                    if (AuxHdr->Kind == SemDeclKind::Function && !AuxHdr->IsTemplate)
+                    {
+                        PlanOk &= Services->Types.resolveFuncSignature(AuxDef);
+                        if (const auto* FnDet = Session.findFunctionDetail(AuxDef); FnDet != nullptr && FnDet->HasBody)
+                        {
+                            const hir::HirFuncBody* AuxBody = Services->Checker.checkAndLowerFunctionBody(AuxDef, nullptr);
+                            PlanOk &= AuxBody != nullptr;
+                            if (AuxBody != nullptr && HirMod != nullptr && !std::ranges::contains(HirMod->functions(), AuxBody))
+                            {
+                                HirMod->addConcreteFunction(AuxBody);
+                            }
+                        }
+                    }
+                    else if (AuxHdr->Kind == SemDeclKind::GlobalVar)
+                    {
+                        PlanOk &= Services->Types.resolveGlobalDeclType(AuxDef);
+                        if (AuxHdr->IsComptime)
+                        {
+                            PlanOk &= Services->Checker.evalComptimeConstDecl(AuxDef);
+                        }
+                        else
+                        {
+                            hir::HirGlobalVar GlobalVar;
+                            const hir::HirFuncBody* DynInit = nullptr;
+                            if (Services->Checker.checkGlobalVarInit(AuxDef, GlobalVar, DynInit))
+                            {
+                                if (HirMod != nullptr)
+                                {
+                                    HirMod->addGlobalVar(GlobalVar);
+                                    if (DynInit != nullptr)
+                                    {
+                                        HirMod->addConcreteFunction(DynInit);
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                PlanOk = false;
+                            }
+                        }
+                    }
+                }
+                if (PlanOk)
+                {
+                    Session.instanceOutputRegistry().commitPlan(OutWork.HostKey, OutWork.Generation);
+                }
+                else
+                {
+                    AllOk = false;
+                }
+            }
+            if (!Services->ValidationWorklist.empty())
+            {
+                const StaticValidationWorkItem ValWork = Services->ValidationWorklist.front();
+                Services->ValidationWorklist.pop_front();
+                const Phase4ValidationKey Key{ValWork.Item, ValWork.InstanceKey};
+                if (ValWork.Item != nullptr && Services->ExecutedValidations.insert(Key).second)
+                {
+                    if (ValWork.Item->DecoratorAst != nullptr)
+                    {
+                        AllOk &= Services->Decorators.runStaticValidationDecorator(*ValWork.Item, ValWork.InstanceKey);
+                    }
+                    else
+                    {
+                        AllOk &= Services->Checker.executeComptimeBlockDecl(*ValWork.Item, ValWork.InstanceKey);
+                    }
+                }
+            }
+        }
+        return AllOk;
     }
 
     bool SemaDriver::runPhase5SealPackage(std::span<const ModuleId> PackageModules, HirModuleMap& HirModulesById, SemaCompileOutput& Output)
@@ -716,10 +1096,64 @@ namespace ink::sema
 
             for (const SemDeclHeader& Header : Session.declHeadersInModule(ModId))
             {
-                if (Header.Kind == SemDeclKind::Function && Header.isInitHook())
+                if (Header.Kind == SemDeclKind::Function && Header.isInitHook() && Header.Origin.HostInstanceKey == nullptr)
                 {
                     HookCandidates.push_back(InitHookCandidate{Header.Def, ModId, Header.DecodedAttrs->InitPriority, Header.ExpandedOrder, Header.Origin.Source, Header.Origin.Span});
                 }
+            }
+        }
+
+        // Build HirInstanceStartupPlans from committed InstanceOutputRegistry plans (only formally committed plans, never speculative ones).
+        for (const InstanceOutputPlan* Plan : Session.instanceOutputRegistry().committedPlans())
+        {
+            if (Plan == nullptr || Plan->Invalidated || !Plan->Committed)
+            {
+                continue;
+            }
+            const ModuleInterface* HostMod = Session.getModule(Plan->HostDefModule);
+            hir::HirInstanceStartupPlan StartupPlan;
+            StartupPlan.CanonicalModulePath = HostMod ? std::string(HostMod->canonicalPath()) : std::string{};
+            StartupPlan.HostPathBytes = Services->TypeKeys.encodeDeclPath(Plan->HostDeclDef, Plan->HostKey);
+            for (const hir::DefId AuxDef : Plan->Outputs)
+            {
+                const SemDeclHeader* AuxHdr = Session.findLoadedDeclHeader(AuxDef);
+                if (AuxHdr == nullptr)
+                {
+                    continue;
+                }
+                if (AuxHdr->Kind == SemDeclKind::Function && AuxHdr->isInitHook())
+                {
+                    hir::HirInstanceAction Action;
+                    Action.TargetDecl = AuxDef;
+                    Action.ExpandedOrder = AuxHdr->ExpandedOrder;
+                    Action.MangledActionSymbol = Services->Mangler.mangleFunction(AuxDef, nullptr);
+                    Action.Priority = AuxHdr->DecodedAttrs->InitPriority;
+                    StartupPlan.Actions.push_back(std::move(Action));
+                }
+                else if (AuxHdr->Kind == SemDeclKind::GlobalVar && !AuxHdr->IsComptime)
+                {
+                    const auto ModIt = HirModulesById.find(Plan->HostDefModule);
+                    if (ModIt != HirModulesById.end() && ModIt->second != nullptr)
+                    {
+                        for (const hir::HirGlobalVar& G : ModIt->second->globals())
+                        {
+                            if (G.GlobalDef == AuxDef && G.InitKind == hir::GlobalInitKind::DynamicRuntime && G.DynamicInitBody != nullptr)
+                            {
+                                hir::HirInstanceAction Action;
+                                Action.TargetDecl = AuxDef;
+                                Action.ExpandedOrder = AuxHdr->ExpandedOrder;
+                                Action.MangledActionSymbol = Services->Mangler.mangleFunction(AuxDef, nullptr);
+                                Action.Priority = std::nullopt;
+                                StartupPlan.Actions.push_back(std::move(Action));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!StartupPlan.Actions.empty())
+            {
+                Output.InstanceStartupPlans.push_back(std::move(StartupPlan));
             }
         }
 
@@ -739,78 +1173,7 @@ namespace ink::sema
         Output.Reachability = std::make_unique<ReachabilityCollector>(Session);
         INK_RETURN_IF(!Output.Reachability->collectPackageReachability(PackageModules, HirModPtrs, *InitHooksRes, Output.InstanceStartupPlans, *AllocRes), false);
 
-        // 5. Populate Stage 3 basic RuntimeReflectPlan (TypeDesc & sorted InterfaceIndex) & move HirModules into Output.
-        Output.ReflectPlan = std::make_unique<RuntimeReflectPlan>();
-        const auto ClassifyTypeKind = [&](hir::TypeId Type) -> ReflectTypeKind
-        {
-            const auto& T = Session.typeTable().get(Type);
-            if (hir::hasTypeFlag(T.Flags, hir::TypeFlags::IsOpaqueFfi))
-            {
-                return ReflectTypeKind::Opaque;
-            }
-            if (hir::hasTypeFlag(T.Flags, hir::TypeFlags::IsInterface))
-            {
-                return ReflectTypeKind::Interface;
-            }
-            if (hir::hasTypeFlag(T.Flags, hir::TypeFlags::IsClass))
-            {
-                return ReflectTypeKind::Class;
-            }
-            switch (T.Kind)
-            {
-            case hir::SemTypeKind::Int:
-            case hir::SemTypeKind::ISize:
-                return ReflectTypeKind::Int;
-            case hir::SemTypeKind::UInt:
-            case hir::SemTypeKind::USize:
-                return ReflectTypeKind::UInt;
-            case hir::SemTypeKind::Float32:
-            case hir::SemTypeKind::Float64:
-                return ReflectTypeKind::Float;
-            case hir::SemTypeKind::Bool:
-                return ReflectTypeKind::Bool;
-            case hir::SemTypeKind::Char:
-                return ReflectTypeKind::Char;
-            case hir::SemTypeKind::String:
-                return ReflectTypeKind::String;
-            case hir::SemTypeKind::Array:
-                return ReflectTypeKind::Array;
-            case hir::SemTypeKind::Slice:
-                return T.IsConstQual ? ReflectTypeKind::Slice : ReflectTypeKind::MutSlice;
-            case hir::SemTypeKind::Tuple:
-                return ReflectTypeKind::Tuple;
-            case hir::SemTypeKind::Pointer:
-                return T.IsConstQual ? ReflectTypeKind::ConstPtr : ReflectTypeKind::Ptr;
-            case hir::SemTypeKind::Reference:
-                return T.IsConstQual ? ReflectTypeKind::ConstRef : ReflectTypeKind::Ref;
-            case hir::SemTypeKind::Function:
-                return ReflectTypeKind::Func;
-            case hir::SemTypeKind::Closure:
-                return ReflectTypeKind::Closure;
-            case hir::SemTypeKind::Void:
-                return ReflectTypeKind::Void;
-            case hir::SemTypeKind::MetaType:
-                return ReflectTypeKind::MetaType;
-            case hir::SemTypeKind::CodeFragment:
-                return ReflectTypeKind::Code;
-            case hir::SemTypeKind::Nominal:
-            case hir::SemTypeKind::NominalInstance:
-                if (const auto* Hdr = T.NominalDef.valid() ? Session.findLoadedDeclHeader(T.NominalDef) : nullptr)
-                {
-                    if (Hdr->Kind == SemDeclKind::Union)
-                    {
-                        return ReflectTypeKind::Union;
-                    }
-                    if (Hdr->Kind == SemDeclKind::Enum)
-                    {
-                        return ReflectTypeKind::Enum;
-                    }
-                }
-                return ReflectTypeKind::Struct;
-            default:
-                return ReflectTypeKind::Struct;
-            }
-        };
+        // 5. Build complete RuntimeReflectPlan (TypeDesc + #[reflect] RuntimeTypeMetadataRecord tables) via RuntimeReflectPlanner.
         const auto MapReflectLinkage = [](MachineLinkageKind Kind) -> ReflectMetadataLinkage
         {
             switch (Kind)
@@ -825,63 +1188,45 @@ namespace ink::sema
                 return ReflectMetadataLinkage::LocalInternal;
             }
         };
-        std::vector<TypeDescRecord> BuiltTypeDescs;
+        const auto EnsureLayoutForPlannedType = [&](hir::TypeId Type)
+        {
+            const bool IsIface = hir::hasTypeFlag(Session.typeTable().get(Type).Flags, hir::TypeFlags::IsInterface);
+            if (!IsIface && Session.typeTable().requiresTargetLayout(Type) && !Session.findComputedLayout(Type))
+            {
+                const auto* Hdr = Session.typeTable().get(Type).NominalDef.valid() ? Session.findLoadedDeclHeader(Session.typeTable().get(Type).NominalDef) : nullptr;
+                static_cast<void>(Services->Layouts.computeLayout(Type, Hdr ? Hdr->Origin.Source : core::SourceId{}, Hdr ? Hdr->Origin.Span : core::SourceRange{}));
+            }
+        };
+        std::vector<PlannedTypeEntry> RuntimeEntries;
+        RuntimeEntries.reserve(Output.Reachability->reachableRuntimeTypes().size());
         for (const EmittedTypePlan& TypePlan : Output.Reachability->reachableRuntimeTypes())
         {
-            const hir::TypeId Type = TypePlan.Type;
-            const auto CachedKey = Services->TypeKeys.encodeAndCacheType(Type);
-            TypeDescRecord Record;
-            Record.TargetType = Type;
-            Record.TypeKindOrdinal = static_cast<std::uint32_t>(ClassifyTypeKind(Type));
-            Record.TypeKeyHash64 = CachedKey.Hash64;
-            Record.TypeKeyBytes = CachedKey.Bytes;
-            Record.Linkage = MapReflectLinkage(TypePlan.Linkage);
-            if (const auto* Info = Session.layoutTable().findNominalInfo(Type))
-            {
-                Record.DirectBaseType = Info->DirectBaseType;
-            }
-            const bool IsIface = hir::hasTypeFlag(Session.typeTable().get(Type).Flags, hir::TypeFlags::IsInterface);
-            if (!IsIface && Session.typeTable().requiresTargetLayout(Type))
-            {
-                const auto* Layout = Session.findComputedLayout(Type);
-                if (!Layout)
-                {
-                    const auto* Hdr = Session.typeTable().get(Type).NominalDef.valid() ? Session.findLoadedDeclHeader(Session.typeTable().get(Type).NominalDef) : nullptr;
-                    Layout = Services->Layouts.computeLayout(Type, Hdr ? Hdr->Origin.Source : core::SourceId{}, Hdr ? Hdr->Origin.Span : core::SourceRange{});
-                }
-                if (Layout)
-                {
-                    Record.Size = Layout->ByteSize;
-                    Record.Align = Layout->ByteAlign;
-                }
-            }
-            if (!IsIface)
-            {
-                if (const auto* Hier = Session.findNominalHierarchy(Type))
-                {
-                    for (const hir::TypeId Iface : Hier->AllInterfaces)
-                    {
-                        const auto IfaceKey = Services->TypeKeys.encodeAndCacheType(Iface);
-                        Record.InterfaceIndex.push_back(InterfaceIndexEntryRecord{Iface, IfaceKey.Hash64, IfaceKey.Bytes});
-                    }
-                    std::sort(Record.InterfaceIndex.begin(), Record.InterfaceIndex.end(), [](const InterfaceIndexEntryRecord& A, const InterfaceIndexEntryRecord& B)
-                              {
-                                  INK_RETURN_IF(A.InterfaceTypeKeyHash64 != B.InterfaceTypeKeyHash64, A.InterfaceTypeKeyHash64 < B.InterfaceTypeKeyHash64);
-                                  return A.InterfaceTypeKeyBytes < B.InterfaceTypeKeyBytes;
-                              });
-                }
-            }
-            BuiltTypeDescs.push_back(std::move(Record));
+            EnsureLayoutForPlannedType(TypePlan.Type);
+            RuntimeEntries.push_back({TypePlan.Type, MapReflectLinkage(TypePlan.Linkage)});
         }
-        std::sort(BuiltTypeDescs.begin(), BuiltTypeDescs.end(), [](const TypeDescRecord& A, const TypeDescRecord& B)
-                  {
-                      INK_RETURN_IF(A.TypeKeyHash64 != B.TypeKeyHash64, A.TypeKeyHash64 < B.TypeKeyHash64);
-                      return A.TypeKeyBytes < B.TypeKeyBytes;
-                  });
-        for (auto& Record : BuiltTypeDescs)
+        std::vector<PlannedTypeEntry> ReflectEntries;
+        ReflectEntries.reserve(Output.Reachability->reachableReflectTypes().size());
+        for (const EmittedTypePlan& TypePlan : Output.Reachability->reachableReflectTypes())
         {
-            Output.ReflectPlan->addTypeDesc(std::move(Record));
+            EnsureLayoutForPlannedType(TypePlan.Type);
+            ReflectEntries.push_back({TypePlan.Type, MapReflectLinkage(TypePlan.Linkage)});
         }
+        const auto SortByTypeKey = [&](std::vector<PlannedTypeEntry>& Entries)
+        {
+            std::sort(Entries.begin(), Entries.end(), [&](const PlannedTypeEntry& A, const PlannedTypeEntry& B)
+                      {
+                          const auto KA = Services->TypeKeys.encodeAndCacheType(A.Type);
+                          const auto KB = Services->TypeKeys.encodeAndCacheType(B.Type);
+                          INK_RETURN_IF(KA.Hash64 != KB.Hash64, KA.Hash64 < KB.Hash64);
+                          return KA.Bytes < KB.Bytes;
+                      });
+        };
+        SortByTypeKey(RuntimeEntries);
+        SortByTypeKey(ReflectEntries);
+
+        RuntimeReflectPlanner ReflectPlanner(Session);
+        Output.ReflectPlan = ReflectPlanner.buildPlan(RuntimeEntries, ReflectEntries);
+        INK_RETURN_IF(Output.ReflectPlan == nullptr, false);
         Output.HirModules.reserve(HirModPtrs.size());
         for (const ModuleId ModId : PackageModules)
         {

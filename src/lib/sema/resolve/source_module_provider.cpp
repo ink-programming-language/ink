@@ -118,6 +118,7 @@ namespace ink::sema
     {
         std::vector<hir::DefId> Exported;
         INK_RETURN_IF(!RootScope.valid(), Exported);
+        const auto& RootSyms = Session.nameResolver().scope(RootScope).Symbols;
         for (const SemDeclHeader& Header : Session.declHeadersInModule(Id))
         {
             if (Header.OwnerDef.valid() && Header.OwnerDef != moduleDef())
@@ -128,7 +129,20 @@ namespace ink::sema
             {
                 continue;
             }
-            if (!Header.isInitHook() && Header.Visibility == frontend::ast::VisibilityKind::Public)
+            if (Header.isInitHook() || Header.Visibility != frontend::ast::VisibilityKind::Public)
+            {
+                continue;
+            }
+            const auto It = RootSyms.find(Header.Name);
+            if (It == RootSyms.end())
+            {
+                continue;
+            }
+            const bool InRoot = std::ranges::any_of(It->second, [&](const ScopeBindingEntry& Entry)
+                                                    {
+                                                        return !Entry.IsImported && Entry.Def == Header.Def;
+                                                    });
+            if (InRoot)
             {
                 Exported.push_back(Header.Def);
             }

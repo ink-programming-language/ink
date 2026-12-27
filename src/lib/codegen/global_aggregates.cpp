@@ -33,9 +33,15 @@ namespace ink::codegen
             case sema::ComptimeValueKind::FuncSym:
             case sema::ComptimeValueKind::ClosureEntry:
             case sema::ComptimeValueKind::StaticGlobalAddr:
+            case sema::ComptimeValueKind::RuntimeTypeInfoVal:
                 return true;
             case sema::ComptimeValueKind::StaticGlobalSlice:
                 return Value.globalSliceValue().Length != 0U;
+            case sema::ComptimeValueKind::Pointer:
+            case sema::ComptimeValueKind::FuncValue:
+                return Value.PtrPayload.Origin != sema::PtrOriginKind::Null;
+            case sema::ComptimeValueKind::SliceView:
+                return Value.SliceLen != 0U;
             default:
                 return std::ranges::any_of(Value.Elements, containsRelocation);
             }

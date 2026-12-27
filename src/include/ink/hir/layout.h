@@ -43,6 +43,7 @@ namespace ink::hir
             bool HasSynthesizedCopyCtor = false;
             bool HasSynthesizedCopyAssign = false;
             bool HasSynthesizedMoveAssign = false;
+            bool IsUnion = false;
     };
 
     struct FieldLayout

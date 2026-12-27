@@ -59,13 +59,18 @@ namespace ink::sema
             const DeclAttrSummary* readDeclarationAttributes(const SemDeclHeader& Header);
             void beginNominalResolution();
             bool finishNominalResolution();
-            bool resolveFuncSignature(hir::DefId FuncDef);
+            bool resolveFuncSignature(hir::DefId FuncDef, const hir::MonomorphKey* InstanceKey = nullptr, ScopeId OverrideScope = {});
             hir::TypeId enumTagType(const SemDeclHeader& Owner);
             bool resolveEnumVariant(const SemDeclHeader& Variant);
-            bool resolveGlobalDeclType(hir::DefId GlobalDef);
+            bool resolveGlobalDeclType(hir::DefId GlobalDef, const hir::MonomorphKey* InstanceKey = nullptr, ScopeId OverrideScope = {});
             bool validateTypeForPosition(hir::TypeId Type, TypePositionKind Position, bool InsideComptimeContext, core::SourceId Source, core::SourceRange Span) const;
 
             std::string formatTypeName(hir::TypeId Type) const;
+
+            const SemaServices& services() const noexcept
+            {
+                return Services;
+            }
 
         private:
             struct Resolution;
@@ -92,7 +97,7 @@ namespace ink::sema
             bool validateCoroutineItem(const CoroutineItem& Item) const;
             std::optional<NominalChecks> Deferred;
 
-            bool computeFuncSignature(const SemDeclHeader& Header);
+            bool computeFuncSignature(const SemDeclHeader& Header, const hir::MonomorphKey* InstanceKey = nullptr, ScopeId OverrideScope = {});
 
             SemaSession& Session;
             const SemaServices& Services;

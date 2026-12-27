@@ -106,8 +106,19 @@ namespace ink::sema
         for (const SemDeclHeader* Header : Declarations)
         {
             INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
-            if (Header == nullptr || Header->Kind != SemDeclKind::Extend || Header->IsTemplate || Header->AstDecl == nullptr || Header->AstDecl->getKind() != frontend::ast::DeclKind::Extend)
+            if (Header == nullptr || Header->Kind != SemDeclKind::Extend || Header->AstDecl == nullptr || Header->AstDecl->getKind() != frontend::ast::DeclKind::Extend)
             {
+                continue;
+            }
+            if (Header->IsTemplate)
+            {
+                const auto* ExtAst = frontend::ast::cast<frontend::ast::ExtendDecl>(Header->AstDecl);
+                ValidatedExtend Record;
+                Record.ExtendDef = Header->Def;
+                Record.IsGenericExtend = true;
+                Record.Template = Session.findTemplateSkeleton(Header->Def);
+                Record.TargetPattern = ExtAst->TargetType;
+                Session.storeValidatedExtend(Header->Def, std::move(Record));
                 continue;
             }
             const QueryKey Key = QueryKey::makeDecl(QueryKind::ExtendValidate, Header->Def);

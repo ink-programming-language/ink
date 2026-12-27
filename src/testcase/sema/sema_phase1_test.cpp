@@ -154,7 +154,8 @@ public func b() -> i32 { return 2; }
             EXPECT_EQ(Harness.Session->findFunctionDetail(*Func), nullptr);
             EXPECT_EQ(Harness.Session->findLoweredBody(BodyLookupKey{*Func}), nullptr);
         };
-        Check("public func f($(missing)) -> i32 { return 7; }", core::DiagnosticKind::SemaUnsupportedSyntax, "$(missing)");
+        Check("public func f($(missing)) -> i32 { return 7; }", core::DiagnosticKind::SemaUndefinedSymbol, "missing");
+        Check(R"ink(public func f(x: (i32).$#("Bar")) -> i32 { return 7; })ink", core::DiagnosticKind::SemaUnsupportedSyntax, R"ink($#("Bar"))ink");
         Check("public func f(x: i32...) -> i32 { return x; }", core::DiagnosticKind::SemaPackExpansionWithoutPack, "x: i32...");
         Check("public func f(cb: func_ptr(i32...) -> i32) -> i32 { return cb(1); }", core::DiagnosticKind::SemaPackExpansionWithoutPack, "i32...");
         Check("public func f(cb: func_ptr(i32, u8...) -> i32) -> void {}", core::DiagnosticKind::SemaPackExpansionWithoutPack, "u8...");

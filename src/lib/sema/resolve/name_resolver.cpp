@@ -112,7 +112,7 @@ namespace ink::sema
         for (ScopeId Cursor = FromScope; Cursor.valid(); Cursor = Scopes[Cursor.Index].Parent)
         {
             const LexicalScopeNode& Node = Scopes[Cursor.Index];
-            INK_RETURN_IF(Node.Kind == ScopeKind::TemplateParams && Node.Symbols.contains(Name), true);
+            INK_RETURN_IF(Node.Kind == ScopeKind::TemplateParams && (Node.Symbols.contains(Name) || Node.BoundTemplateArgs.contains(Name)), true);
         }
         return false;
     }
@@ -182,7 +182,8 @@ namespace ink::sema
         if (Node.Kind == ScopeKind::ModuleRoot && isHardReservedTopLevelName(Name))
         {
             const auto BuiltinMod = Session.findModuleByPath(BuiltinModulePath);
-            const bool AllowBuiltinSelf = Session.options().Mode == BootstrapMode::BuildingBuiltin && BuiltinMod == Node.OwnerModule && !Entry.IsImported;
+            const auto* OwnerModPtr = Session.getModule(Node.OwnerModule);
+            const bool AllowBuiltinSelf = BuiltinMod == Node.OwnerModule && !Entry.IsImported && (Session.options().Mode == BootstrapMode::BuildingBuiltin || (OwnerModPtr != nullptr && OwnerModPtr->packageName() == BuiltinModulePath));
             const bool ImportedFromBuiltin = Entry.IsImported && BuiltinMod && Entry.Def.ModuleIndex == BuiltinMod->Index && NewHeader != nullptr && NewHeader->Name == Name;
             if (!AllowBuiltinSelf && !ImportedFromBuiltin)
             {
@@ -254,9 +255,147 @@ namespace ink::sema
         return true;
     }
 
+    void NameResolver::removeDeclFromScope(ScopeId Scope, hir::DefId Def)
+    {
+        INK_RETURN_IF(!Scope.valid() || !Def.valid());
+        auto& Symbols = scope(Scope).Symbols;
+        for (auto It = Symbols.begin(); It != Symbols.end();)
+        {
+            std::erase_if(It->second, [&](const ScopeBindingEntry& Entry)
+                          {
+                              return Entry.Def == Def;
+                          });
+            if (It->second.empty())
+            {
+                It = Symbols.erase(It);
+            }
+            else
+            {
+                ++It;
+            }
+        }
+    }
+
     void NameResolver::registerPendingExpansion(ScopeId Scope, PendingExpansionMask Mask)
     {
         scope(Scope).PendingExpansions.push_back(std::move(Mask));
+    }
+
+    void NameResolver::removePendingExpansion(ScopeId Scope, std::uint32_t ProducerIndex)
+    {
+        INK_RETURN_IF(!Scope.valid());
+        std::erase_if(scope(Scope).PendingExpansions, [&](const PendingExpansionMask& Mask)
+                      {
+                          return Mask.ProducerIndex.has_value() && *Mask.ProducerIndex == ProducerIndex;
+                      });
+    }
+
+    void NameResolver::clearPendingExpansions(ScopeId Scope)
+    {
+        INK_RETURN_IF(!Scope.valid());
+        scope(Scope).PendingExpansions.clear();
+    }
+
+    void NameResolver::setPendingImportLinks(ModuleId Importer, std::vector<ModulePendingImportLink> Links)
+    {
+        if (Links.empty())
+        {
+            PendingImportLinksByModule.erase(Importer.Index);
+        }
+        else
+        {
+            PendingImportLinksByModule[Importer.Index] = std::move(Links);
+        }
+    }
+
+    void NameResolver::resetImportBindings(ModuleId Importer)
+    {
+        if (const SourceModuleProvider* SrcMod = Session.getSourceModule(Importer); SrcMod != nullptr && SrcMod->rootScope().valid())
+        {
+            auto& Symbols = scope(SrcMod->rootScope()).Symbols;
+            for (auto It = Symbols.begin(); It != Symbols.end();)
+            {
+                std::erase_if(It->second, [](const ScopeBindingEntry& Entry)
+                              {
+                                  return Entry.IsImported && Entry.ImportSource.valid();
+                              });
+                if (It->second.empty())
+                {
+                    It = Symbols.erase(It);
+                }
+                else
+                {
+                    ++It;
+                }
+            }
+        }
+        ModuleNamespaces.erase(Importer);
+        Session.extendRegistry().replaceActivatedSources(Importer, {});
+        bindPreludeNamespace(Importer);
+    }
+
+    void NameResolver::collectMatchingPendingProducers(const LexicalScopeNode& Node, core::Name Name, HygieneId RefHygiene, std::uint32_t EffectiveOrder, std::vector<std::uint32_t>& OutProducers, bool& OutWaitForInstantiation, std::optional<std::uint32_t> MinOrderExclusive) const
+    {
+        INK_RETURN_IF(SuspendAllPendingMasks);
+        const auto CollectFromScope = [&](const LexicalScopeNode& TargetNode, core::Name QueryName, bool CheckOrder)
+        {
+            for (const PendingExpansionMask& Mask : TargetNode.PendingExpansions)
+            {
+                if (Mask.ProducerIndex.has_value() && SuspendedPendingProducers.contains(*Mask.ProducerIndex))
+                {
+                    continue;
+                }
+                if (CheckOrder && TargetNode.Kind == ScopeKind::LexicalBlock)
+                {
+                    if (Mask.VisibleFromOrder > EffectiveOrder)
+                    {
+                        continue;
+                    }
+                    if (MinOrderExclusive.has_value() && Mask.VisibleFromOrder <= *MinOrderExclusive)
+                    {
+                        continue;
+                    }
+                }
+                if (Mask.KnownHygiene.has_value() && RefHygiene.valid() && !Session.hygieneTable().isSubsetCompatible(*Mask.KnownHygiene, RefHygiene))
+                {
+                    continue;
+                }
+                if (!Mask.HasWildcardSpliceOrDynamic && !Mask.KnownStaticNames.contains(QueryName))
+                {
+                    continue;
+                }
+                if (Mask.WaitForInstantiation)
+                {
+                    OutWaitForInstantiation = true;
+                }
+                else if (Mask.ProducerIndex.has_value() && !std::ranges::contains(OutProducers, *Mask.ProducerIndex))
+                {
+                    OutProducers.push_back(*Mask.ProducerIndex);
+                }
+            }
+        };
+
+        CollectFromScope(Node, Name, true);
+
+        if (Node.Kind == ScopeKind::ModuleRoot)
+        {
+            if (const auto LinkIt = PendingImportLinksByModule.find(Node.OwnerModule.Index); LinkIt != PendingImportLinksByModule.end())
+            {
+                for (const ModulePendingImportLink& Link : LinkIt->second)
+                {
+                    if (!Link.IsWildcard && Link.LocalName != Name)
+                    {
+                        continue;
+                    }
+                    const core::Name TargetQueryName = Link.IsWildcard ? Name : Link.ImportedName;
+                    if (const SourceModuleProvider* TargetSrc = Session.getSourceModule(Link.TargetModule); TargetSrc != nullptr && TargetSrc->rootScope().valid())
+                    {
+                        CollectFromScope(scope(TargetSrc->rootScope()), TargetQueryName, false);
+                    }
+                }
+            }
+        }
+        std::ranges::sort(OutProducers);
     }
 
     void NameResolver::bindPreludeNamespace(ModuleId OwnerModule)
@@ -266,7 +405,10 @@ namespace ink::sema
             bindNamespacePath(OwnerModule, builtinModuleSegments(), *Builtin, {}, {});
         }
         const auto Mode = Session.options().Mode;
-        if (Mode == BootstrapMode::Normal || Mode == BootstrapMode::BuildingStdConcurrency)
+        const auto Builtin = Session.findModuleByPath(BuiltinModulePath);
+        const bool IsBuiltinOwner = Builtin.has_value() && *Builtin == OwnerModule;
+        const bool IsCoreOwner = std::ranges::contains(Session.coreModules(), OwnerModule);
+        if (Mode != BootstrapMode::NoCore && !IsBuiltinOwner && !Session.coreModules().empty())
         {
             auto& Names = core::NamePool::instance();
             for (const ModuleId CoreModId : Session.coreModules())
@@ -296,7 +438,10 @@ namespace ink::sema
                 if (!Segs.empty())
                 {
                     bindNamespacePath(OwnerModule, Segs, CoreModId, {}, {});
-                    Session.extendRegistry().activateModuleExtensions(OwnerModule, CoreModId);
+                    if (!IsCoreOwner && CoreModId != OwnerModule)
+                    {
+                        Session.extendRegistry().activateModuleExtensions(OwnerModule, CoreModId);
+                    }
                 }
             }
         }
@@ -376,6 +521,15 @@ namespace ink::sema
 
     std::expected<UnqualifiedLookupResult, ModuleLoadError> NameResolver::lookupUnqualified(ScopeId UseScope, core::Name Name, HygieneId RefHygiene, std::uint32_t UseOrder)
     {
+        const auto FinishLookup = [&](UnqualifiedLookupResult Result) -> std::expected<UnqualifiedLookupResult, ModuleLoadError>
+        {
+            if (!SpeculativeObservers.empty())
+            {
+                SpeculativeObservers.back()->push_back(SpeculativeLookupObservation{UseScope, Name, RefHygiene, UseOrder, std::nullopt, Result.Kind, Result.Decls});
+            }
+            return Result;
+        };
+
         UnqualifiedLookupResult Result;
         const std::string_view NameText = core::NamePool::instance().text(Name);
 
@@ -387,13 +541,13 @@ namespace ink::sema
                 if (Node.ForbidsSelfUse)
                 {
                     Result.Kind = LookupOutcomeKind::ForbiddenSelfInInterface;
-                    return Result;
+                    return FinishLookup(std::move(Result));
                 }
                 if (Node.BoundSelfType.valid())
                 {
                     Result.Kind = LookupOutcomeKind::SelfType;
                     Result.SelfType = Node.BoundSelfType;
-                    return Result;
+                    return FinishLookup(std::move(Result));
                 }
             }
         }
@@ -405,11 +559,28 @@ namespace ink::sema
         {
             const LexicalScopeNode& Node = Scopes[Cursor.Index];
             OwnerMod = Node.OwnerModule;
+            const std::uint32_t EffectiveOrder = Cursor == UseScope ? UseOrder : Node.CurrentOrder;
+            const bool IsOrderIndependentContainer = Node.Kind == ScopeKind::ModuleRoot || Node.Kind == ScopeKind::NominalBody || Node.Kind == ScopeKind::InterfaceBody || Node.Kind == ScopeKind::ExtendBody || Node.Kind == ScopeKind::InstanceAuxiliary;
+
+            // Check pending expansions in order-independent containers before returning or moving outward,
+            // because a pending expansion in this scope may introduce a new binding or better overload.
+            if (IsOrderIndependentContainer)
+            {
+                std::vector<std::uint32_t> PendingProducers;
+                bool WaitInst = false;
+                collectMatchingPendingProducers(Node, Name, RefHygiene, EffectiveOrder, PendingProducers, WaitInst);
+                if (!PendingProducers.empty())
+                {
+                    Result.Kind = LookupOutcomeKind::DependsOnPendingExpansion;
+                    Result.PendingProducers = std::move(PendingProducers);
+                    Result.WaitForInstantiation = WaitInst;
+                    return FinishLookup(std::move(Result));
+                }
+            }
 
             if (const auto Found = Node.Symbols.find(Name); Found != Node.Symbols.end())
             {
                 std::vector<ScopeBindingEntry> Compatible;
-                const std::uint32_t EffectiveOrder = Cursor == UseScope ? UseOrder : Node.CurrentOrder;
                 for (const ScopeBindingEntry& Entry : Found->second)
                 {
                     if (Node.Kind == ScopeKind::LexicalBlock && Entry.VisibleFromOrder > EffectiveOrder)
@@ -450,15 +621,25 @@ namespace ink::sema
                                 Best = &Cand;
                             }
                         }
+                        std::vector<std::uint32_t> PendingProducers;
+                        bool WaitInst = false;
+                        collectMatchingPendingProducers(Node, Name, RefHygiene, EffectiveOrder, PendingProducers, WaitInst, Best->VisibleFromOrder);
+                        if (!PendingProducers.empty())
+                        {
+                            Result.Kind = LookupOutcomeKind::DependsOnPendingExpansion;
+                            Result.PendingProducers = std::move(PendingProducers);
+                            Result.WaitForInstantiation = WaitInst;
+                            return FinishLookup(std::move(Result));
+                        }
                         if (CrossedLocalValueBarrier && Best->IsValueBinding && !Best->IsComptimeConst)
                         {
                             Result.Kind = LookupOutcomeKind::BlockedOuterLocalCapture;
                             Result.BlockedOrHintDecl = Best->Def;
-                            return Result;
+                            return FinishLookup(std::move(Result));
                         }
                         Result.Kind = LookupOutcomeKind::Decls;
                         Result.Decls.push_back(Best->Def);
-                        return Result;
+                        return FinishLookup(std::move(Result));
                     }
 
                     if (Node.Kind == ScopeKind::ModuleRoot)
@@ -469,7 +650,7 @@ namespace ink::sema
                             {
                                 Result.Kind = LookupOutcomeKind::ForbiddenInitHookRef;
                                 Result.BlockedOrHintDecl = Entry.Def;
-                                return Result;
+                                return FinishLookup(std::move(Result));
                             }
                             Result.Decls.push_back(Entry.Def);
                         }
@@ -479,11 +660,11 @@ namespace ink::sema
                             {
                                 Result.Kind = LookupOutcomeKind::AmbiguousModuleAndSymbol;
                                 Result.ModuleNode = NsIt->second.get();
-                                return Result;
+                                return FinishLookup(std::move(Result));
                             }
                         }
                         Result.Kind = LookupOutcomeKind::Decls;
-                        return Result;
+                        return FinishLookup(std::move(Result));
                     }
 
                     // Parameters, header init, template params, etc.
@@ -493,24 +674,69 @@ namespace ink::sema
                         {
                             Result.Kind = LookupOutcomeKind::BlockedOuterLocalCapture;
                             Result.BlockedOrHintDecl = Entry.Def;
-                            return Result;
+                            return FinishLookup(std::move(Result));
                         }
                         Result.Decls.push_back(Entry.Def);
                     }
                     Result.Kind = LookupOutcomeKind::Decls;
-                    return Result;
+                    return FinishLookup(std::move(Result));
+                }
+            }
+
+            if (Node.Kind == ScopeKind::LexicalBlock)
+            {
+                std::vector<std::uint32_t> PendingProducers;
+                bool WaitInst = false;
+                collectMatchingPendingProducers(Node, Name, RefHygiene, EffectiveOrder, PendingProducers, WaitInst);
+                if (!PendingProducers.empty())
+                {
+                    Result.Kind = LookupOutcomeKind::DependsOnPendingExpansion;
+                    Result.PendingProducers = std::move(PendingProducers);
+                    Result.WaitForInstantiation = WaitInst;
+                    return FinishLookup(std::move(Result));
                 }
             }
 
             if (Node.Kind == ScopeKind::ModuleRoot)
             {
+                if (Session.getSourceModule(Node.OwnerModule) == nullptr)
+                {
+                    if (ModuleInterface* ExtMod = Session.getModule(Node.OwnerModule))
+                    {
+                        INK_TRY_ASSIGN(auto RootLookup, ExtMod->lookupInModuleRootScope(Name));
+                        if (!RootLookup.Decls.empty())
+                        {
+                            for (const hir::DefId Def : RootLookup.Decls)
+                            {
+                                if (const auto* Header = Session.findLoadedDeclHeader(Def); Header && Header->isInitHook())
+                                {
+                                    Result.Kind = LookupOutcomeKind::ForbiddenInitHookRef;
+                                    Result.BlockedOrHintDecl = Def;
+                                    return FinishLookup(std::move(Result));
+                                }
+                                Result.Decls.push_back(Def);
+                            }
+                            if (const NamespaceTreeNode* Tree = moduleNamespaceTree(Node.OwnerModule))
+                            {
+                                if (const auto NsIt = Tree->Children.find(Name); NsIt != Tree->Children.end())
+                                {
+                                    Result.Kind = LookupOutcomeKind::AmbiguousModuleAndSymbol;
+                                    Result.ModuleNode = NsIt->second.get();
+                                    return FinishLookup(std::move(Result));
+                                }
+                            }
+                            Result.Kind = LookupOutcomeKind::Decls;
+                            return FinishLookup(std::move(Result));
+                        }
+                    }
+                }
                 if (const NamespaceTreeNode* Tree = moduleNamespaceTree(Node.OwnerModule))
                 {
                     if (const auto NsIt = Tree->Children.find(Name); NsIt != Tree->Children.end())
                     {
                         Result.Kind = LookupOutcomeKind::ModuleNamespace;
                         Result.ModuleNode = NsIt->second.get();
-                        return Result;
+                        return FinishLookup(std::move(Result));
                     }
                 }
             }
@@ -518,6 +744,108 @@ namespace ink::sema
             if (Node.IsLocalValueBarrier)
             {
                 CrossedLocalValueBarrier = true;
+            }
+        }
+
+        // DefinitionSite hygiene fallback (meta-quote-hygiene):
+        // 1. Sibling CallSite declarations created by the same expansion mark.
+        // 2. OriginModule root scope (and namespace tree) for cross-module quotes.
+        if (RefHygiene.valid())
+        {
+            const HygieneEntry& RefEntry = Session.hygieneTable().get(RefHygiene);
+            if (!RefEntry.IsCallSite && RefEntry.LastExpansionMark != 0U)
+            {
+                for (ScopeId Cursor = UseScope; Cursor.valid(); Cursor = Scopes[Cursor.Index].Parent)
+                {
+                    const LexicalScopeNode& Node = Scopes[Cursor.Index];
+                    if (Node.Kind != ScopeKind::ModuleRoot && Node.Kind != ScopeKind::NominalBody && Node.Kind != ScopeKind::InterfaceBody && Node.Kind != ScopeKind::ExtendBody && Node.Kind != ScopeKind::InstanceAuxiliary)
+                    {
+                        continue;
+                    }
+                    if (const auto Found = Node.Symbols.find(Name); Found != Node.Symbols.end())
+                    {
+                        for (const ScopeBindingEntry& Entry : Found->second)
+                        {
+                            if (Session.hygieneTable().sharesExpansionMark(Entry.Hygiene, RefHygiene))
+                            {
+                                Result.Decls.push_back(Entry.Def);
+                            }
+                        }
+                        if (!Result.Decls.empty())
+                        {
+                            Result.Kind = LookupOutcomeKind::Decls;
+                            return FinishLookup(std::move(Result));
+                        }
+                    }
+                }
+
+                if (RefEntry.OriginModule.valid() && RefEntry.OriginModule != OwnerMod)
+                {
+                    if (const SourceModuleProvider* OriginSrc = Session.getSourceModule(RefEntry.OriginModule); OriginSrc != nullptr && OriginSrc->rootScope().valid())
+                    {
+                        const auto& OriginSyms = scope(OriginSrc->rootScope()).Symbols;
+                        if (const auto Found = OriginSyms.find(Name); Found != OriginSyms.end() && !Found->second.empty())
+                        {
+                            std::vector<hir::DefId> PublicOrImported;
+                            hir::DefId FirstPrivate;
+                            for (const ScopeBindingEntry& Entry : Found->second)
+                            {
+                                const auto* Hdr = Session.findLoadedDeclHeader(Entry.Def);
+                                if (Hdr != nullptr && Hdr->isInitHook())
+                                {
+                                    Result.Kind = LookupOutcomeKind::ForbiddenInitHookRef;
+                                    Result.BlockedOrHintDecl = Entry.Def;
+                                    return FinishLookup(std::move(Result));
+                                }
+                                if (Entry.IsImported || (Hdr != nullptr && Hdr->Visibility == frontend::ast::VisibilityKind::Public))
+                                {
+                                    PublicOrImported.push_back(Entry.Def);
+                                }
+                                else if (!FirstPrivate.valid())
+                                {
+                                    FirstPrivate = Entry.Def;
+                                }
+                            }
+                            if (!PublicOrImported.empty())
+                            {
+                                Result.Kind = LookupOutcomeKind::Decls;
+                                Result.Decls = std::move(PublicOrImported);
+                                return FinishLookup(std::move(Result));
+                            }
+                            if (FirstPrivate.valid())
+                            {
+                                Result.Kind = LookupOutcomeKind::PrivateCrossModuleOrigin;
+                                Result.BlockedOrHintDecl = FirstPrivate;
+                                return FinishLookup(std::move(Result));
+                            }
+                        }
+                        if (const NamespaceTreeNode* OriginTree = moduleNamespaceTree(RefEntry.OriginModule))
+                        {
+                            if (const auto NsIt = OriginTree->Children.find(Name); NsIt != OriginTree->Children.end())
+                            {
+                                Result.Kind = LookupOutcomeKind::ModuleNamespace;
+                                Result.ModuleNode = NsIt->second.get();
+                                return FinishLookup(std::move(Result));
+                            }
+                        }
+                    }
+                    else if (ModuleInterface* OriginMod = Session.getModule(RefEntry.OriginModule))
+                    {
+                        INK_TRY_ASSIGN(auto Exported, OriginMod->lookupExportedDecls(Name));
+                        if (!Exported.empty())
+                        {
+                            Result.Kind = LookupOutcomeKind::Decls;
+                            Result.Decls = std::move(Exported);
+                            return FinishLookup(std::move(Result));
+                        }
+                        INK_TRY_ASSIGN(const auto Hidden, OriginMod->probeHiddenDeclPresence(Name));
+                        if (hasHiddenDeclFlag(Hidden, HiddenDeclPresence::HasPrivateDecl))
+                        {
+                            Result.Kind = LookupOutcomeKind::PrivateCrossModuleOrigin;
+                            return FinishLookup(std::move(Result));
+                        }
+                    }
+                }
             }
         }
 
@@ -533,14 +861,17 @@ namespace ink::sema
                     {
                         Result.Kind = LookupOutcomeKind::Decls;
                         Result.Decls = std::move(BuiltinLookup);
-                        return Result;
+                        return FinishLookup(std::move(Result));
                     }
                 }
             }
         }
 
         const auto Mode = Session.options().Mode;
-        if (Mode == BootstrapMode::Normal || Mode == BootstrapMode::BuildingStdConcurrency)
+        const auto BuiltinForCore = Session.findModuleByPath(BuiltinModulePath);
+        const bool IsBuiltinMod = BuiltinForCore.has_value() && *BuiltinForCore == OwnerMod;
+        const bool IsCoreMod = std::ranges::contains(Session.coreModules(), OwnerMod);
+        if (Mode != BootstrapMode::NoCore && !IsBuiltinMod && !IsCoreMod && !Session.coreModules().empty())
         {
             std::vector<hir::DefId> CoreMatches;
             for (const auto& Export : CorePreludeExports)
@@ -560,7 +891,7 @@ namespace ink::sema
             {
                 Result.Kind = LookupOutcomeKind::Decls;
                 Result.Decls = std::move(CoreMatches);
-                return Result;
+                return FinishLookup(std::move(Result));
             }
         }
 
@@ -569,20 +900,47 @@ namespace ink::sema
             Result.Kind = LookupOutcomeKind::HiddenInstanceMemberRequiresSelf;
             Result.BlockedOrHintDecl = HiddenInstance;
         }
-        return Result;
+        else if (OwnerMod.valid())
+        {
+            Session.queryEngine().recordNegativeNameProbe(OwnerMod, Name, {}, {});
+        }
+        return FinishLookup(std::move(Result));
     }
 
     std::expected<QualifiedModuleLookupResult, ModuleLoadError> NameResolver::lookupQualifiedInModule(ModuleId TargetModule, core::Name MemberName, const VisibilityAccessContext& Access, core::SourceId UseSource, core::SourceRange UseSpan)
     {
+        const auto FinishQual = [&](QualifiedModuleLookupResult Result) -> std::expected<QualifiedModuleLookupResult, ModuleLoadError>
+        {
+            if (!SpeculativeObservers.empty())
+            {
+                SpeculativeObservers.back()->push_back(SpeculativeLookupObservation{{}, MemberName, {}, 0U, TargetModule, Result.Kind, Result.Decls});
+            }
+            return Result;
+        };
+
         QualifiedModuleLookupResult Result;
         ModuleInterface* Mod = Session.getModule(TargetModule);
-        INK_RETURN_IF(Mod == nullptr, Result);
+        INK_RETURN_IF(Mod == nullptr, FinishQual(std::move(Result)));
+
+        if (const SourceModuleProvider* TargetSrc = Session.getSourceModule(TargetModule); TargetSrc != nullptr && TargetSrc->rootScope().valid())
+        {
+            std::vector<std::uint32_t> PendingProducers;
+            bool WaitInst = false;
+            collectMatchingPendingProducers(scope(TargetSrc->rootScope()), MemberName, {}, 0U, PendingProducers, WaitInst);
+            if (!PendingProducers.empty())
+            {
+                Result.Kind = LookupOutcomeKind::DependsOnPendingExpansion;
+                Result.PendingProducers = std::move(PendingProducers);
+                return FinishQual(std::move(Result));
+            }
+        }
+
         INK_TRY_ASSIGN(auto Exported, Mod->lookupExportedDecls(MemberName));
         if (!Exported.empty())
         {
             Result.Kind = LookupOutcomeKind::Decls;
             Result.Decls = std::move(Exported);
-            return Result;
+            return FinishQual(std::move(Result));
         }
 
         // Same-module qualified lookup can access private declarations too, excluding imports and #[init] hooks.
@@ -599,7 +957,7 @@ namespace ink::sema
             {
                 Result.Kind = LookupOutcomeKind::Decls;
                 Result.Decls = std::move(RootLookup.Decls);
-                return Result;
+                return FinishQual(std::move(Result));
             }
         }
 
@@ -608,14 +966,14 @@ namespace ink::sema
         {
             Result.WasInitHook = true;
             Result.Kind = LookupOutcomeKind::ForbiddenInitHookRef;
-            return Result;
+            return FinishQual(std::move(Result));
         }
         if (hasHiddenDeclFlag(Hidden, HiddenDeclPresence::HasPrivateDecl))
         {
             Result.WasPrivate = true;
         }
         Session.queryEngine().recordNegativeNameProbe(TargetModule, MemberName, UseSource, UseSpan);
-        return Result;
+        return FinishQual(std::move(Result));
     }
 
     std::expected<QualifiedPathResult, ModuleLoadError> NameResolver::resolveQualifiedPath(ScopeId UseScope, std::span<const core::Name> Segments, HygieneId RefHygiene, std::uint32_t UseOrder, core::SourceId UseSource, core::SourceRange UseSpan)
@@ -623,9 +981,37 @@ namespace ink::sema
         QualifiedPathResult Result;
         INK_RETURN_IF(Segments.size() < 2U, Result);
 
-        INK_TRY_ASSIGN(const auto RootLookup, lookupUnqualified(UseScope, Segments[0], RefHygiene, UseOrder));
+        ModuleId FromModule = scope(UseScope).OwnerModule;
+        UnqualifiedLookupResult RootLookup;
+        bool UsedOriginNamespace = false;
+        if (RefHygiene.valid())
+        {
+            const HygieneEntry& RefEntry = Session.hygieneTable().get(RefHygiene);
+            if (!RefEntry.IsCallSite && RefEntry.LastExpansionMark != 0U && RefEntry.OriginModule.valid() && RefEntry.OriginModule != FromModule)
+            {
+                if (const NamespaceTreeNode* OriginTree = moduleNamespaceTree(RefEntry.OriginModule))
+                {
+                    if (const auto NsIt = OriginTree->Children.find(Segments[0]); NsIt != OriginTree->Children.end())
+                    {
+                        RootLookup.Kind = LookupOutcomeKind::ModuleNamespace;
+                        RootLookup.ModuleNode = NsIt->second.get();
+                        FromModule = RefEntry.OriginModule;
+                        UsedOriginNamespace = true;
+                    }
+                }
+            }
+        }
+        if (!UsedOriginNamespace)
+        {
+            INK_TRY_ASSIGN(RootLookup, lookupUnqualified(UseScope, Segments[0], RefHygiene, UseOrder));
+        }
+        if (RootLookup.Kind == LookupOutcomeKind::DependsOnPendingExpansion)
+        {
+            Result.Kind = LookupOutcomeKind::DependsOnPendingExpansion;
+            Result.PendingProducers = RootLookup.PendingProducers;
+            return Result;
+        }
 
-        const ModuleId FromModule = scope(UseScope).OwnerModule;
         const auto LookupInModuleAt = [&](ModuleId TargetMod, std::size_t MemberIdx) -> std::expected<QualifiedPathResult, ModuleLoadError>
         {
             VisibilityAccessContext Access;
@@ -634,6 +1020,7 @@ namespace ink::sema
             Result.RootWasModuleNamespace = true;
             Result.TargetModule = TargetMod;
             Result.Kind = Qual.Kind;
+            Result.PendingProducers = std::move(Qual.PendingProducers);
             Result.Decls = std::move(Qual.Decls);
             Result.WasPrivate = Qual.WasPrivate;
             Result.WasInitHook = Qual.WasInitHook;
@@ -664,6 +1051,14 @@ namespace ink::sema
                     VisibilityAccessContext Access;
                     Access.FromModule = FromModule;
                     INK_TRY_ASSIGN(const auto DeclCheck, lookupQualifiedInModule(*Cursor->BoundModule, Segments[Idx], Access, UseSource, UseSpan));
+                    if (DeclCheck.Kind == LookupOutcomeKind::DependsOnPendingExpansion)
+                    {
+                        Result.TargetModule = *Cursor->BoundModule;
+                        Result.Kind = LookupOutcomeKind::DependsOnPendingExpansion;
+                        Result.PendingProducers = DeclCheck.PendingProducers;
+                        Result.FailedSegmentIndex = Idx;
+                        return Result;
+                    }
                     if (DeclCheck.Kind == LookupOutcomeKind::Decls && !DeclCheck.Decls.empty())
                     {
                         Result.TargetModule = *Cursor->BoundModule;

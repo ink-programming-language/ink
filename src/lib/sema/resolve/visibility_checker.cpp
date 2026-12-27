@@ -183,7 +183,7 @@ namespace ink::sema
         }
         if (Header->Kind == SemDeclKind::Struct || Header->Kind == SemDeclKind::Class || Header->Kind == SemDeclKind::Union || Header->Kind == SemDeclKind::Enum || Header->Kind == SemDeclKind::Interface)
         {
-            if (const auto NominalType = Session.typeTable().findNominal(Decl.Def))
+            if (const auto NominalType = Session.typeTable().findNominal(Decl.Def, Decl.Instance))
             {
                 if (const auto* Info = Session.layoutTable().findNominalInfo(*NominalType))
                 {

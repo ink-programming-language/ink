@@ -91,14 +91,15 @@ STAGE1_IMPORTS = {
     # Session owns the value pool. Keep its data contract independent of
     # materialization and evaluation, which consume session queries.
     "sema/comptime/comptime_value.h": {"core", "hir"},
-    "sema/comptime": {"hir", "sema/comptime/comptime_value.h"},
+    "sema/comptime": {"hir", "sema/comptime/comptime_value.h", "sema/session"},
     "sema/resolve": {"hir", "sema/session"},
     "sema/query": {"hir", "sema/session", "sema/diagnostics"},
     "sema/expand": {"hir", "sema/session", "sema/resolve"},
     "sema/types": {"hir", "sema/session"},
+    "sema/generics": {"hir", "sema/comptime/comptime_value.h", "sema/session"},
     "sema/check": {"hir", "sema/session", "sema/resolve", "sema/comptime/comptime_value.h"},
     "sema/flow": {"hir", "sema/session"},
-    "sema/reflect": {"hir", "sema/session"},
+    "sema/reflect": {"hir", "sema/comptime/comptime_value.h", "sema/session"},
     "sema/emission": {"hir", "sema/session"},
     "sema/driver": {"hir", "sema/session"},
     "llvm_target": {"target"},
@@ -109,6 +110,8 @@ STAGE1_IMPORTS = {
     "toolchain/demangle": set(),
     "toolchain/inspect": {"hir", "sema/session", "inkmeta", "inkmeta/build_types.h", "toolchain/demangle"},
     "toolchain/driver_options": {"codegen/codegen_options.h"},
+    "toolchain/workspace_model": {"codegen/codegen_options.h", "toolchain/driver_options"},
+    "toolchain/workspace_check": {"hir", "sema/session", "codegen/codegen_options.h", "toolchain/driver_options", "toolchain/workspace_model"},
     "toolchain/driver": {"hir", "sema/session", "codegen/codegen_options.h", "inkmeta/build_types.h", "toolchain/driver_options"},
     "tools/inkc": {"codegen/codegen_options.h", "inkmeta/build_types.h", "toolchain/driver_options", "toolchain/driver"},
 }
@@ -119,6 +122,10 @@ DRIVER_OPTIONS_FILES = frozenset(load_boundary_config()["driver_options_files"])
 def header_layer(path: str) -> str:
     if path in DRIVER_OPTIONS_FILES:
         return "toolchain/driver_options"
+    if path in {"toolchain/workspace/workspace_graph.h", "toolchain/workspace/workspace_model.cpp"}:
+        return "toolchain/workspace_model"
+    if path in {"toolchain/workspace/workspace_check.h", "toolchain/workspace/workspace_check.cpp"}:
+        return "toolchain/workspace_check"
     # A standalone contract and its generated definition list share a policy.
     contract = path.removesuffix(".def") + ".h" if path.endswith(".def") else path
     if contract in STAGE1_IMPORTS:
@@ -129,18 +136,22 @@ def header_layer(path: str) -> str:
 
 # Implementation-only dependencies never leak through a public header.
 STAGE1_IMPLEMENTATION_IMPORTS = {
-    "sema/check": {"sema/comptime", "sema/diagnostics", "sema/expand", "sema/flow", "sema/query", "sema/types"},
-    "sema/comptime": {"sema/diagnostics", "sema/query", "sema/session"},
-    "sema/driver": {"sema/check", "sema/diagnostics", "sema/emission", "sema/expand", "sema/query", "sema/reflect", "sema/resolve", "sema/types"},
+    "sema/check": {"sema/comptime", "sema/diagnostics", "sema/expand", "sema/flow", "sema/generics", "sema/query", "sema/reflect", "sema/types"},
+    "sema/comptime": {"sema/diagnostics", "sema/query", "sema/session", "sema/types"},
+    "sema/driver": {"sema/check", "sema/comptime", "sema/diagnostics", "sema/emission", "sema/expand", "sema/generics", "sema/query", "sema/reflect", "sema/resolve", "sema/types"},
     "sema/emission": {"sema/comptime/comptime_value.h", "sema/diagnostics", "sema/resolve", "sema/types"},
     "sema/expand": {"sema/comptime/comptime_value.h", "sema/diagnostics", "sema/query"},
     "sema/flow": {"sema/diagnostics"},
+    "sema/generics": {"sema/comptime", "sema/diagnostics", "sema/query", "sema/resolve", "sema/types"},
+    "sema/reflect": {"sema/comptime/comptime_value.h", "sema/diagnostics", "sema/query", "sema/resolve", "sema/types"},
     "sema/resolve": {"sema/diagnostics", "sema/query"},
     "sema/session": {"sema/comptime/comptime_value.h", "sema/diagnostics"},
     "sema/types": {"sema/comptime/comptime_value.h", "sema/diagnostics", "sema/query", "sema/resolve"},
     "codegen": {"llvm_target", "sema/comptime/comptime_value.h", "sema/driver"},
-    "toolchain/inspect": {"sema/comptime/comptime_value.h"},
+    "toolchain/inspect": {"sema/comptime/comptime_value.h", "sema/types"},
     "toolchain/driver_options": {"llvm_target"},
+    "toolchain/workspace_model": set(),
+    "toolchain/workspace_check": {"sema/comptime/comptime_value.h", "sema/driver", "sema/resolve"},
     "toolchain/driver": {"codegen", "llvm_target", "sema/driver", "toolchain/inspect"},
 }
 
@@ -149,6 +160,7 @@ LLVM_HEADER_PREFIXES = {
     "llvm_target": ("llvm/TargetParser/",),
 }
 LLVM_IMPLEMENTATION_PREFIXES = {
+    "sema/comptime": ("llvm/ADT/",),
     "toolchain/driver_options": ("llvm/ADT/", "llvm/Option/", "llvm/TargetParser/"),
     "toolchain/driver": ("llvm/ADT/", "llvm/TargetParser/"),
 }
@@ -162,7 +174,7 @@ def stage1_imports(layer: str, public: bool) -> set[str]:
     if layer == "toolchain/demangle":
         return allowed
     allowed.add("target")
-    if layer == "hir" or layer.startswith("sema/") or layer == "toolchain/driver":
+    if layer == "hir" or layer.startswith("sema/") or layer in {"toolchain/driver", "toolchain/workspace_check"}:
         allowed.add("frontend")
     if not public:
         allowed.update(STAGE1_IMPLEMENTATION_IMPORTS.get(layer, ()))

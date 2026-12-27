@@ -4,6 +4,9 @@
 #include "ink/core/support/macro_utils.h"
 #include "ink/hir/hir_visitor.h"
 #include "ink/sema/comptime/comptime_value.h"
+#include "ink/sema/generics/template_instantiator.h"
+#include "ink/sema/query/query_engine.h"
+#include "ink/sema/resolve/name_resolver.h"
 #include "ink/sema/session/sema_session.h"
 #include "ink/sema/session/type_display.h"
 #include "ink/sema/types/type_resolver.h"
@@ -138,9 +141,66 @@ namespace ink::sema
         auto& Table = Session.typeTable();
         const auto Error = CheckedExprResult::error(Table.builtinError());
         const auto Span = Expr.getSourceRange();
-        // Keep operand validity separate from malformed type syntax. In
-        // particular, void, references and opaque types are valid type values.
-        const auto Type = Types.resolveTypeNode(Expr.TargetType, Scope, {}, TypePositionKind::GeneralTypeExpr, nullptr, Active->IsComptimeOnly);
+        hir::TypeId Type;
+        std::optional<CheckedExprResult> PrecheckedPlacement;
+        if (Instantiator != nullptr && Expr.TargetType != nullptr && Expr.TargetType->getKind() == frontend::ast::TypeKind::Named)
+        {
+            const auto* Named = frontend::ast::cast<frontend::ast::NamedType>(Expr.TargetType);
+            if (Named->Segments.size() == 1U && Named->Segments[0].Suffixes.empty() && Named->Segments[0].name() != nullptr && Named->Segments[0].name()->isIdentifier())
+            {
+                const auto Lookup = Session.unwrapModuleLoad(Session.nameResolver().lookupUnqualified(Scope, Named->Segments[0].name()->identifier(), {}, Session.nameResolver().scope(Scope).CurrentOrder));
+                if (Lookup && Lookup->Kind == LookupOutcomeKind::DependsOnPendingExpansion)
+                {
+                    Session.queryEngine().recordExpansionWait(Lookup->PendingProducers, Scope, Named->Segments[0].name()->identifier(), {}, Active->Source, Named->Segments[0].Span);
+                    return Error;
+                }
+                if (Lookup && Lookup->Kind == LookupOutcomeKind::Decls && !Lookup->Decls.empty())
+                {
+                    const auto* Hdr = Session.findLoadedDeclHeader(Lookup->Decls.front());
+                    if (Hdr != nullptr && Hdr->IsTemplate && (Hdr->Kind == SemDeclKind::Struct || Hdr->Kind == SemDeclKind::Class || Hdr->Kind == SemDeclKind::Union || Hdr->Kind == SemDeclKind::TypeAlias))
+                    {
+                        const auto LoadedSkel = Session.unwrapModuleLoad(Session.getTemplateSkeleton(Hdr->Def));
+                        INK_RETURN_IF(!LoadedSkel || !*LoadedSkel, Error);
+                        std::optional<hir::TypeId> PlacementPtrTy;
+                        if (Expr.Placement != nullptr)
+                        {
+                            PrecheckedPlacement = checkExpr(Expr.Placement, Scope, std::nullopt);
+                            INK_RETURN_IF(PrecheckedPlacement->isError(), Error);
+                            PlacementPtrTy = PrecheckedPlacement->Type;
+                        }
+                        std::vector<CallArgCandidateView> Views;
+                        for (const auto& Arg : Expr.Args)
+                        {
+                            auto Probed = checkExpr(Arg.Value, Scope, std::nullopt, ExprUse::Argument);
+                            INK_RETURN_IF(Probed.isError(), Error);
+                            CallArgCandidateView View;
+                            if (Arg.Label && Arg.Label->isIdentifier())
+                            {
+                                View.Label = Arg.Label->identifier();
+                            }
+                            View.Type = Probed.Type;
+                            View.Category = Probed.Category;
+                            View.IsUntypedInt = Probed.isUntypedInt();
+                            View.IsUntypedFloat = Probed.isUntypedFloat();
+                            View.IsNullPtr = Probed.isNullPtr();
+                            View.RawExpr = Arg.Value;
+                            View.Span = Arg.Span;
+                            Views.push_back(View);
+                        }
+                        auto Deduced = Instantiator->deducer().deduceOuterTypeArgs(**LoadedSkel, core::NAME_None, false, {}, Views, Scope, PlacementPtrTy, Active->Source, Span);
+                        INK_RETURN_IF(!Deduced.succeeded(), Error);
+                        const auto* Key = Instantiator->internMonomorphKey(nullptr, Hdr->Def, Deduced.CanonicalArgs);
+                        const auto Inst = Hdr->Kind == SemDeclKind::TypeAlias ? Instantiator->instantiateTypeAlias(Hdr->Def, *Key, Active->OwnerModule, Active->Source, Span, false) : Instantiator->instantiateNominalType(Hdr->Def, *Key, Active->OwnerModule, Active->Source, Span, false);
+                        INK_RETURN_IF(!Inst.has_value(), Error);
+                        Type = *Inst;
+                    }
+                }
+            }
+        }
+        if (!Type.valid())
+        {
+            Type = Types.resolveTypeNode(Expr.TargetType, Scope, {}, TypePositionKind::GeneralTypeExpr, nullptr, Active->IsComptimeOnly);
+        }
         INK_RETURN_IF(Type == Error.Type, Error);
         const auto& T = Table.get(Type);
         INK_RETURN_IF(!isHeapObject(T, Active->IsComptimeOnly), errorExpr<core::DiagnosticKind::SemaInvalidNewDeleteOperandType>(Expr.TargetType->getSourceRange(), formatTypeName(Session, Type), "new", "expected a concrete allocatable type"));
@@ -148,7 +208,7 @@ namespace ink::sema
         NewDestination New{Table.internPointer(Type, hir::Qualifier::Mut)};
         if (Expr.Placement)
         {
-            const auto Address = checkExpr(Expr.Placement, Scope, std::nullopt);
+            const auto Address = PrecheckedPlacement ? *PrecheckedPlacement : checkExpr(Expr.Placement, Scope, std::nullopt);
             INK_RETURN_IF(Address.isError(), Error);
             INK_RETURN_IF(!Address.expression() || Address.Type != New.PointerType || (Address.ConstValue && Session.constValPool().get(*Address.ConstValue).Kind == ComptimeValueKind::NullPtr), errorExpr<core::DiagnosticKind::SemaInvalidNewDeleteOperandType>(Expr.Placement->getSourceRange(), formatTypeName(Session, Address.Type), "new", "placement requires a non-null mutable pointer of the exact target type"));
             New.Address = Address.expression();
@@ -158,8 +218,9 @@ namespace ink::sema
             {
                 if (const auto* Field = hir::dynCast<hir::HirFieldAccessExpr>(Direct->PlaceExpr))
                 {
+                    const auto* NomInfo = Session.layoutTable().findNominalInfo(Field->Base->type());
                     const auto* Layout = Session.findComputedLayout(Field->Base->type());
-                    if (Layout && Layout->IsUnion)
+                    if ((NomInfo && NomInfo->IsUnion) || (Layout && Layout->IsUnion))
                     {
                         New.IsDirectUnionFieldAddr = true;
                         New.Address = Active->Builder->buildAddressOf(Field, New.PointerType, Direct->span(), true);
@@ -172,9 +233,22 @@ namespace ink::sema
         {
             return checkAggregateConstruction(Type, Expr.Args, Scope, Span, false, &New);
         }
-        INK_RETURN_IF(Expr.Args.size() != 1U || Expr.Args.front().Label || Expr.Args.front().IsPackExpansion, errorExpr<core::DiagnosticKind::SemaInvalidSuperOrNewDeleteUse>(Span, "new", "value initialization", "expected exactly one positional argument"));
-        const auto& Arg = Expr.Args.front();
-        auto Value = finalizeUntypedOrConvert(checkExpr(Arg.Value, Scope, Type), Type, Arg.Span);
+        std::vector<frontend::ast::Argument> ExpandedArgsStorage;
+        std::vector<CheckedExprResult> PrecheckedPackArgs;
+        std::vector<bool> IsPrecheckedPackArg;
+        const bool HasPackArg = std::ranges::any_of(Expr.Args, [](const frontend::ast::Argument& A)
+                                                    {
+                                                        return A.IsPackExpansion;
+                                                    });
+        if (HasPackArg)
+        {
+            INK_RETURN_IF(!expandPackArguments(Expr.Args, Scope, ExpandedArgsStorage, PrecheckedPackArgs, IsPrecheckedPackArg), Error);
+        }
+        const std::span<const frontend::ast::Argument> EffectiveArgs = HasPackArg ? std::span<const frontend::ast::Argument>(ExpandedArgsStorage) : Expr.Args;
+        INK_RETURN_IF(EffectiveArgs.size() != 1U || EffectiveArgs.front().Label, errorExpr<core::DiagnosticKind::SemaInvalidSuperOrNewDeleteUse>(Span, "new", "value initialization", "expected exactly one positional argument"));
+        const auto& Arg = EffectiveArgs.front();
+        auto RawVal = (HasPackArg && IsPrecheckedPackArg.front()) ? std::move(PrecheckedPackArgs.front()) : checkExpr(Arg.Value, Scope, Type);
+        auto Value = finalizeUntypedOrConvert(std::move(RawVal), Type, Arg.Span);
         INK_RETURN_IF(Value.isError() || !Value.expression(), Error);
         hir::ConstructPlan Plan{.InitKind = hir::ConstructInitKind::DirectValueInit, .ConstructedType = Type};
         if (Value.Category != hir::PlaceCategory::Rvalue)

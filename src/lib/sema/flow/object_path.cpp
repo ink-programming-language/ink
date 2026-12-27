@@ -135,13 +135,27 @@ namespace ink::sema
                 Type = Value.ElementType;
                 continue;
             }
+            const auto* Info = Session.layoutTable().findNominalInfo(Type);
             const auto* Layout = Session.layoutTable().findLayout(Type);
             const auto Index = Path.Components[I];
-            INK_RETURN_IF(!Layout || Index >= Layout->Fields.size(), false);
-            // Only the immediate member can become inactive. Moving a field
-            // inside that member leaves a live but incomplete subobject.
-            INK_RETURN_IF(I + 1U == Path.Components.size(), Layout->IsUnion);
-            Type = Layout->Fields[Index].FieldType;
+            if (Layout != nullptr)
+            {
+                INK_RETURN_IF(Index >= Layout->Fields.size(), false);
+                // Only the immediate member can become inactive. Moving a field
+                // inside that member leaves a live but incomplete subobject.
+                INK_RETURN_IF(I + 1U == Path.Components.size(), Layout->IsUnion);
+                Type = Layout->Fields[Index].FieldType;
+            }
+            else if (Info != nullptr)
+            {
+                INK_RETURN_IF(Index >= Info->Fields.size(), false);
+                INK_RETURN_IF(I + 1U == Path.Components.size(), Info->IsUnion);
+                Type = Info->Fields[Index].FieldType;
+            }
+            else
+            {
+                return false;
+            }
         }
         return false;
     }

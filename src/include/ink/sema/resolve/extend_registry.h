@@ -22,6 +22,7 @@ namespace ink::sema
             explicit ExtendRegistry(SemaSession& Session);
 
             void registerOwnedExtension(ModuleId OwnerModule, hir::DefId ExtendDef);
+            void rollbackOwnedExtensions(ModuleId OwnerModule, std::size_t PreviousCount);
             void activateModuleExtensions(ModuleId ImporterModule, ModuleId SourceModule);
             void replaceActivatedSources(ModuleId ImporterModule, std::vector<ModuleId> Sources);
             std::expected<std::vector<hir::DefId>, ModuleLoadError> visibleExtensionsFor(ModuleId QueryingModule, std::optional<ModuleId> TemplateDefModule);

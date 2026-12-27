@@ -97,6 +97,7 @@ namespace ink::sema
 
         private:
             friend class CandidateEffectScope;
+            friend class CandidateSuspendGuard;
             friend class SfinaeDiagTrap;
             friend class SfinaeSuspendGuard;
 

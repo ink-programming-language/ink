@@ -167,7 +167,7 @@ namespace ink::sema
                 const auto& Member = *ast::cast<ast::MemberAccessExpr>(Step.Node);
                 const ast::MemberAccessExpr Access(Member.Base, Member.Member, Step.Optional ? ast::MemberAccessKind::Dot : Member.AccessKind, Member.OpSpan, Member.getSourceRange());
                 const bool Callee = I + 1U < Suffixes.size() && ast::dynCast<ast::CallExpr>(Suffixes[I + 1U].Node);
-                Value = checkFieldOrMethod(std::move(Value), Access, Callee ? ExprUse::Callee : ExprUse::Value);
+                Value = checkFieldOrMethod(std::move(Value), Access, Scope, Callee ? ExprUse::Callee : ExprUse::Value);
             }
             INK_RETURN_IF(Value.isError(), Err);
         }

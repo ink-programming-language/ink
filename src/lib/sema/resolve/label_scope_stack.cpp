@@ -73,6 +73,7 @@ namespace ink::sema
             return core::makeDiagnosticBuilder<core::DiagnosticKind::SemaControlFlowCrossesBoundary>(UseSpan, Keyword).source(UseSource).build();
         };
         bool CrossedBarrier = false;
+        bool CrossedRuntimeForComptime = false;
 
         for (auto It = Stack.rbegin(); It != Stack.rend(); ++It)
         {
@@ -95,7 +96,7 @@ namespace ink::sema
             {
                 if (IsComptimeJump)
                 {
-                    CrossedBarrier = true;
+                    CrossedRuntimeForComptime = true;
                 }
                 continue;
             }
@@ -109,9 +110,19 @@ namespace ink::sema
                 if (Frame.Label == OptionalLabel && Hygiene.isSubsetCompatible(Frame.LabelHygiene, UseHygiene))
                 {
                     INK_RETURN_UNEXPECTED_IF(CrossedBarrier, BoundaryError());
-                    INK_RETURN_UNEXPECTED_IF(IsComptimeJump != IsComptimeLoop, core::makeDiagnosticBuilder<core::DiagnosticKind::SemaComptimeForInvalidJump>(UseSpan, Keyword, "label target kind does not match jump kind").source(UseSource).build());
+                    if (IsComptimeJump)
+                    {
+                        INK_RETURN_UNEXPECTED_IF(!IsComptimeLoop, core::makeDiagnosticBuilder<core::DiagnosticKind::SemaComptimeForInvalidJump>(UseSpan, Keyword, "comptime jump can only target a 'comptime for' loop").source(UseSource).build());
+                        INK_RETURN_UNEXPECTED_IF(CrossedRuntimeForComptime, core::makeDiagnosticBuilder<core::DiagnosticKind::SemaComptimeForInvalidJump>(UseSpan, Keyword, "comptime jump cannot cross a runtime branch or loop").source(UseSource).build());
+                        return &Frame;
+                    }
+                    INK_RETURN_UNEXPECTED_IF(Frame.Kind == LabelTargetKind::ComptimeForSplice, core::makeDiagnosticBuilder<core::DiagnosticKind::SemaComptimeForInvalidJump>(UseSpan, Keyword, "runtime jump cannot target a splice-body 'comptime for' loop").source(UseSource).build());
                     INK_RETURN_UNEXPECTED_IF(IsContinue && IsRuntimeSwitch, core::makeDiagnosticBuilder<core::DiagnosticKind::SemaUndefinedBreakContinueTarget>(UseSpan, Keyword, std::string(core::NamePool::instance().text(OptionalLabel))).source(UseSource).build());
                     return &Frame;
+                }
+                if (IsComptimeJump && (IsRuntimeLoop || IsRuntimeSwitch))
+                {
+                    CrossedRuntimeForComptime = true;
                 }
                 continue;
             }
@@ -121,12 +132,17 @@ namespace ink::sema
                 if (IsComptimeLoop)
                 {
                     INK_RETURN_UNEXPECTED_IF(CrossedBarrier, BoundaryError());
+                    INK_RETURN_UNEXPECTED_IF(CrossedRuntimeForComptime, core::makeDiagnosticBuilder<core::DiagnosticKind::SemaComptimeForInvalidJump>(UseSpan, Keyword, "comptime jump cannot cross a runtime branch or loop").source(UseSource).build());
                     return &Frame;
+                }
+                if (IsRuntimeLoop || IsRuntimeSwitch)
+                {
+                    CrossedRuntimeForComptime = true;
                 }
                 continue;
             }
 
-            if (IsRuntimeLoop || (!IsContinue && IsRuntimeSwitch))
+            if (IsRuntimeLoop || (!IsContinue && IsRuntimeSwitch) || Frame.Kind == LabelTargetKind::ComptimeForBlock)
             {
                 INK_RETURN_UNEXPECTED_IF(CrossedBarrier, BoundaryError());
                 return &Frame;

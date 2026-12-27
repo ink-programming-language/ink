@@ -1,6 +1,8 @@
 #include "runtime_values.h"
 
 #include <stdbool.h>
+#include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -141,4 +143,59 @@ void __ink_string_free(const InkString* Value)
     {
         __ink_heap_free((void*)Value->Ptr, Value->TaggedLen + 1U, 1U);
     }
+}
+
+static void storeStaticOrHeapString(InkString* Out, const char* Text)
+{
+    const size_t Length = strlen(Text);
+    uint8_t* Bytes = allocateString(Length);
+    memcpy(Bytes, Text, Length);
+    Out->Ptr = Bytes;
+    Out->TaggedLen = Length;
+}
+
+static void formatDoubleToString(InkString* Out, double Value)
+{
+    if (isnan(Value))
+    {
+        storeStaticOrHeapString(Out, "NaN");
+        return;
+    }
+    if (isinf(Value))
+    {
+        storeStaticOrHeapString(Out, signbit(Value) ? "-inf" : "inf");
+        return;
+    }
+    if (Value == 0.0)
+    {
+        storeStaticOrHeapString(Out, signbit(Value) ? "-0.0" : "0.0");
+        return;
+    }
+    char Buf[64];
+    const int Written = snprintf(Buf, sizeof(Buf), "%.17g", Value);
+    if (Written <= 0 || (size_t)Written >= sizeof(Buf))
+    {
+        storeStaticOrHeapString(Out, "0.0");
+        return;
+    }
+    if (strchr(Buf, '.') == NULL && strchr(Buf, 'e') == NULL && strchr(Buf, 'E') == NULL)
+    {
+        if ((size_t)Written + 2U < sizeof(Buf))
+        {
+            Buf[Written] = '.';
+            Buf[Written + 1] = '0';
+            Buf[Written + 2] = '\0';
+        }
+    }
+    storeStaticOrHeapString(Out, Buf);
+}
+
+void __ink_f32_to_string(InkString* Out, float Value)
+{
+    formatDoubleToString(Out, (double)Value);
+}
+
+void __ink_f64_to_string(InkString* Out, double Value)
+{
+    formatDoubleToString(Out, Value);
 }

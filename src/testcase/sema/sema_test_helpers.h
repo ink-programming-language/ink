@@ -18,11 +18,18 @@
 #include "ink/frontend/preprocessor/preprocessor.h"
 #include "ink/frontend/tokenizer/tokenizer.h"
 #include "ink/sema/check/type_checker.h"
+#include "ink/sema/comptime/comptime_evaluator.h"
+#include "ink/sema/diagnostics/sema_diag_emitter.h"
 #include "ink/sema/driver/sema_driver.h"
 #include "ink/sema/expand/attribute_resolver.h"
 #include "ink/sema/expand/decl_expander.h"
+#include "ink/sema/expand/quote_splice_engine.h"
+#include "ink/sema/generics/pack_expander.h"
+#include "ink/sema/generics/template_instantiator.h"
+#include "ink/sema/generics/template_phase1.h"
 #include "ink/sema/session/sema_context.h"
 #include "ink/sema/session/sema_session.h"
+#include "ink/sema/types/nominal_checker.h"
 #include "ink/sema/types/type_resolver.h"
 #include "ink/target/target_context.h"
 
@@ -134,6 +141,19 @@ namespace ink::sema::test
                     Out.append(Diag.code());
                     Out.append(": ");
                     Out.append(Formatted.Message);
+                    if (Diag.Source.valid() && Diag.Span.isValid())
+                    {
+                        if (const auto Buf = Sources.findSource(Diag.Source))
+                        {
+                            const auto Snippet = core::sourceTextInRange(Buf->text(), Diag.Span);
+                            if (!Snippet.empty())
+                            {
+                                Out.append(" [");
+                                Out.append(Snippet);
+                                Out.push_back(']');
+                            }
+                        }
+                    }
                     Out.push_back('\n');
                 }
                 return Out;
@@ -179,6 +199,12 @@ namespace ink::sema::test
             {
                 bindTestBuiltins(*Session);
             }
+
+            explicit BuiltinSemaTestHarness(SemaSessionOptions Options, core::SemaConfigLimits Limits = {})
+                : SemaTestHarness(makeTestTarget(), std::move(Options), Limits)
+            {
+                bindTestBuiltins(*Session);
+            }
     };
 
     inline void expectSourceDiagnostic(std::string Source, core::DiagnosticKind Kind)
@@ -207,6 +233,113 @@ namespace ink::sema::test
                                    return Types.resolveTypeExpr(Expr, Scope, {}, TypePositionKind::GeneralTypeExpr);
                                })
             {
+                ComptimeEvalHooks Hooks;
+                Hooks.DemandFunctionBody = [this](hir::DefId FuncDef, const hir::MonomorphKey* InstanceKey, core::SourceId Source, core::SourceRange Span)
+                {
+                    return Checker.checkAndLowerFunctionBody(FuncDef, InstanceKey, Source, Span);
+                };
+                Hooks.DemandComptimeConst = [this](hir::DefId ConstDef, const hir::MonomorphKey* InstanceKey, core::SourceId Source, core::SourceRange Span) -> std::optional<hir::ConstValId>
+                {
+                    if (!InstanceKey && !this->Session.findComptimeConstVal(ConstDef, nullptr))
+                    {
+                        static_cast<void>(Checker.evalComptimeConstDecl(ConstDef, Source, Span));
+                    }
+                    return this->Session.findComptimeConstVal(ConstDef, InstanceKey);
+                };
+                Hooks.IsStaticGlobalSource = [this](hir::DefId Def, const hir::MonomorphKey* Instance)
+                {
+                    return Checker.isStaticGlobalSource(Def, Instance);
+                };
+                Hooks.QueryProtocol = [this](ProtocolOpKind Op, hir::TypeId Type, ModuleId From, ModuleId TemplateDef, core::SourceId Source, core::SourceRange Span)
+                {
+                    return Checker.queryProtocol(Op, Type, From, TemplateDef, Source, Span);
+                };
+                Hooks.EvalQuote = [this](const hir::HirEvalQuoteExpr& Quote, const std::function<ExpansionResult<ComptimeValue>(std::size_t)>& EvalArg, const QuoteSliceReader& ReadSlice, core::SourceId Src, core::SourceRange Spn) -> ExpansionResult<ComptimeValue>
+                {
+                    QuoteSpliceEngine Engine(this->Session);
+                    std::vector<CodeSubstitutionSlot> Slots = Engine.prepareQuoteSlots(Quote.QuoteTemplateId);
+                    if (Slots.size() != Quote.OrderedArgs.size())
+                    {
+                        Slots.resize(Quote.OrderedArgs.size());
+                        for (std::size_t I = 0U; I < Quote.OrderedArgs.size(); ++I)
+                        {
+                            Slots[I].SlotIndex = static_cast<std::uint32_t>(I);
+                            Slots[I].IsDynamicIdent = Quote.OrderedArgs[I].IsDynamicIdent;
+                        }
+                    }
+                    for (std::size_t I = 0U; I < Quote.OrderedArgs.size(); ++I)
+                    {
+                        auto Val = EvalArg(I);
+                        if (!Val)
+                        {
+                            return std::unexpected(std::move(Val.error()));
+                        }
+                        auto Cap = Engine.captureQuoteArg(Slots[I], *Val, ReadSlice, Src, Spn);
+                        if (!Cap)
+                        {
+                            return std::unexpected(std::move(Cap.error()));
+                        }
+                    }
+                    auto FragId = Engine.evaluateQuoteTemplate(Quote.QuoteTemplateId, Slots, Src, Spn);
+                    if (!FragId)
+                    {
+                        return std::unexpected(std::move(FragId.error()));
+                    }
+                    return ComptimeValue::makeCodeFragment(Quote.type(), FragId->Index);
+                };
+                Evaluator.setHooks(std::move(Hooks));
+                CustomAttrHelperCallbacks AttrHelpers;
+                AttrHelpers.MaterializeRuntimeTag = [this](const ComptimeValue& RecordVal, hir::TypeId RecordType, core::SourceId Src, core::SourceRange Spn) -> std::optional<hir::ConstValId>
+                {
+                    const ValueMaterializer Materializer(this->Session);
+                    if (!Materializer.checkTypeAdmissible(RecordType, MaterializeTargetKind::ReadonlyShared, Src, Spn))
+                    {
+                        return std::nullopt;
+                    }
+                    return Materializer.materializeToRuntimeConst(RecordVal, RecordType, MaterializeTargetKind::ReadonlyShared, Src, Spn);
+                };
+                AttrResolver.setCustomAttrHelpers(std::move(AttrHelpers));
+                Expander.setServices(&Services);
+
+                InstantiatorHooks InstHooks;
+                InstHooks.ExpandContainer = [this](hir::DefId ContainerDef, const hir::MonomorphKey* InstanceKey, ScopeId SubstScope, const TemplateSkeleton& Skeleton)
+                {
+                    return Expander.expandInstantiatedContainer(ContainerDef, InstanceKey, SubstScope, Skeleton);
+                };
+                InstHooks.CheckNominalInstance = [this](hir::DefId NominalDef, const hir::MonomorphKey* InstanceKey)
+                {
+                    NominalChecker Nominals(this->Session, Types);
+                    return Nominals.checkNominalInstance(NominalDef, InstanceKey);
+                };
+                InstHooks.ResolveFuncSignature = [this](hir::DefId FuncDef, const hir::MonomorphKey* InstanceKey)
+                {
+                    return Types.resolveFuncSignature(FuncDef, InstanceKey);
+                };
+                InstHooks.LowerFunctionBody = [this](hir::DefId FuncDef, const hir::MonomorphKey* InstanceKey, core::SourceId Source, core::SourceRange Span)
+                {
+                    return Checker.checkAndLowerFunctionBody(FuncDef, InstanceKey, Source, Span);
+                };
+                Instantiator.setHooks(std::move(InstHooks));
+                Checker.setInstantiator(&Instantiator);
+            }
+
+            hir::TypeId instantiateGenericTypeFromArgs(hir::DefId TargetDef, std::span<const frontend::ast::GenericArg> Args, ScopeId Scope, core::SourceId Source, core::SourceRange Span, bool IsSfinae)
+            {
+                const SemDeclHeader* Hdr = Session.findLoadedDeclHeader(TargetDef);
+                const auto LoadedSkel = Session.unwrapModuleLoad(Session.getTemplateSkeleton(TargetDef));
+                if (!Hdr || !LoadedSkel || !*LoadedSkel)
+                {
+                    return Session.typeTable().builtinError();
+                }
+                auto Deduced = Instantiator.deducer().deduceExplicitOnly(**LoadedSkel, Args, Scope, IsSfinae, Source, Span);
+                if (!Deduced.succeeded())
+                {
+                    return Session.typeTable().builtinError();
+                }
+                const auto* Key = Instantiator.internMonomorphKey(nullptr, TargetDef, Deduced.CanonicalArgs);
+                const ModuleId ReqMod = Session.nameResolver().scope(Scope).OwnerModule;
+                const auto Inst = Hdr->Kind == SemDeclKind::TypeAlias ? Instantiator.instantiateTypeAlias(TargetDef, *Key, ReqMod, Source, Span, IsSfinae) : Instantiator.instantiateNominalType(TargetDef, *Key, ReqMod, Source, Span, IsSfinae);
+                return Inst.has_value() ? *Inst : Session.typeTable().builtinError();
             }
 
             TestSemaServices(const TestSemaServices&) = delete;
@@ -218,12 +351,57 @@ namespace ink::sema::test
             FfiValidator Ffi{Session};
             AttributeResolver AttrResolver;
             DeclExpander Expander{Session, AttrResolver, AttrDecoder};
-            const SemaServices Services{Expander, [this](const frontend::ast::Expr* Expr, std::optional<hir::TypeId> Expected, ScopeId Scope, core::SourceId Source, bool* Overflow)
-                                        {
-                                            return Checker.evalConstantExpr(Expr, Expected, Scope, Source, true, ConstantExprMode::General, Overflow);
-                                        }};
+            const SemaServices Services{
+                Expander,
+                [this](const frontend::ast::Expr* Expr, std::optional<hir::TypeId> Expected, ScopeId Scope, core::SourceId Source, bool* Overflow)
+                {
+                    return Checker.evalConstantExpr(Expr, Expected, Scope, Source, true, ConstantExprMode::General, Overflow);
+                },
+                [this](hir::DefId TargetDef, std::span<const frontend::ast::GenericArg> Args, ScopeId Scope, core::SourceId Source, core::SourceRange Span, bool IsSfinae)
+                {
+                    return instantiateGenericTypeFromArgs(TargetDef, Args, Scope, Source, Span, IsSfinae);
+                },
+                [this](const frontend::ast::Expr* Expr, ScopeId Scope, std::vector<core::Name>& OutNames, std::size_t& OutLen, core::SourceId Source, core::SourceRange Span)
+                {
+                    const PackLengthMap Known = PackExpander::buildPackLengthMap(this->Session, Scope);
+                    return PackExpander(this->Session).collectParticipatingPacks(Expr, Known, OutNames, OutLen, Source, Span);
+                },
+                [this](const frontend::ast::TypeNode* TypeNode, ScopeId Scope, std::vector<core::Name>& OutNames, std::size_t& OutLen, core::SourceId Source, core::SourceRange Span)
+                {
+                    const PackLengthMap Known = PackExpander::buildPackLengthMap(this->Session, Scope);
+                    return PackExpander(this->Session).collectParticipatingPacks(TypeNode, Known, OutNames, OutLen, Source, Span);
+                },
+                [this](const frontend::ast::Param& ParamNode, ScopeId Scope, std::vector<core::Name>& OutNames, std::size_t& OutLen, core::SourceId Source, core::SourceRange Span)
+                {
+                    const PackLengthMap Known = PackExpander::buildPackLengthMap(this->Session, Scope);
+                    return PackExpander(this->Session).collectParticipatingPacks(ParamNode, Known, OutNames, OutLen, Source, Span);
+                },
+                [this](std::size_t Len, std::uint64_t Index, core::SourceId Source, core::SourceRange Span) -> std::optional<std::size_t>
+                {
+                    return this->Session.diagEmitter().unwrapOrEmitError(PackExpander(this->Session).checkPackIndex(Len, Index, Source, Span));
+                },
+                [this](hir::TypeId Type, core::SourceId Source, core::SourceRange Span) -> bool
+                {
+                    return ValueMaterializer(this->Session).checkTypeAdmissible(Type, MaterializeTargetKind::ReadonlyShared, Source, Span);
+                },
+                [this](CodeFragmentId FragId, frontend::ast::CodeSlotKind Kind, HygieneId SiteHyg, ModuleId Mod, std::uint32_t DollarOrd, core::SourceId Src, core::SourceRange Spn) -> std::expected<SplicedCodeSlot, core::Diagnostic>
+                {
+                    return QuoteSpliceEngine(this->Session).spliceFragment(FragId, Kind, SiteHyg, Mod, DollarOrd, Src, Spn);
+                },
+                [this](hir::ConstValId SeqValId, frontend::ast::CodeSlotKind Kind, HygieneId SiteHyg, ModuleId Mod, std::uint32_t DollarOrd, core::SourceId Src, core::SourceRange Spn) -> std::expected<std::vector<SplicedCodeSlot>, core::Diagnostic>
+                {
+                    return QuoteSpliceEngine(this->Session).spliceSequence(this->Session.constValPool().get(SeqValId), Kind, SiteHyg, Mod, DollarOrd, Src, Spn);
+                },
+                [this](hir::ConstValId ValId, bool AllowReflect, HygieneId SiteHyg, core::SourceId Src, core::SourceRange Spn) -> std::expected<ResolvedDynamicIdent, core::Diagnostic>
+                {
+                    return QuoteSpliceEngine(this->Session).resolveDynamicIdentValue(this->Session.constValPool().get(ValId), AllowReflect, SiteHyg, Src, Spn);
+                },
+            };
             TypeResolver Types{Session, Services, Ffi, Layouts};
-            TypeChecker Checker{Session, Types, Layouts, Ffi, AttrResolver};
+            TemplatePhase1Checker Phase1{Session, Types, Services};
+            TemplateInstantiator Instantiator{Session, Types, Layouts, Services};
+            ComptimeEvaluator Evaluator{Session};
+            TypeChecker Checker{Session, Types, Layouts, Ffi, AttrResolver, &Evaluator};
     };
 } // namespace ink::sema::test
 

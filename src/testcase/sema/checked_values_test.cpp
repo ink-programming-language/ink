@@ -59,7 +59,7 @@ public func sameAddress() -> bool { return comptime(&x == &x); }
         }
         for (const auto* Expr : {"&x == &y", "!(&x != &y)", "&x != &exported", "&exported == &y", "a == b"})
         {
-            expectSourceDiagnostic(Imports + "comptime const result: bool = " + Expr + ";", core::DiagnosticKind::SemaComptimeForbiddenOperation);
+            expectSourceDiagnostic(Imports + "comptime const result: bool = " + Expr + ";", core::DiagnosticKind::SemaComptimeInvalidPtrCompare);
         }
     }
 

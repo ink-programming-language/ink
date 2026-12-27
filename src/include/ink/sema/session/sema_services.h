@@ -1,14 +1,25 @@
 #ifndef INK_SEMA_SESSION_SEMA_SERVICES_H
 #define INK_SEMA_SESSION_SEMA_SERVICES_H
 
+#include "ink/core/diagnostic/diagnostic.h"
+#include "ink/core/name/name.h"
 #include "ink/core/source/source_id.h"
+#include "ink/core/source/source_range.h"
+#include "ink/frontend/ast/ast_common.h"
+#include "ink/frontend/ast/ast_decl.h"
+#include "ink/frontend/ast/ast_expr.h"
 #include "ink/frontend/ast/ast_type.h"
 #include "ink/hir/types.h"
 #include "ink/sema/session/sema_ids.h"
+#include "ink/sema/session/sema_records.h"
 
+#include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <functional>
 #include <optional>
+#include <span>
+#include <vector>
 
 namespace ink::sema
 {
@@ -39,6 +50,15 @@ namespace ink::sema
     {
             const AttributeSummaryReader& Attributes;
             std::function<std::optional<hir::ConstValId>(const frontend::ast::Expr*, std::optional<hir::TypeId>, ScopeId, core::SourceId, bool*)> Evaluate;
+            std::function<hir::TypeId(hir::DefId, std::span<const frontend::ast::GenericArg>, ScopeId, core::SourceId, core::SourceRange, bool)> InstantiateGenericType;
+            std::function<bool(const frontend::ast::Expr*, ScopeId, std::vector<core::Name>&, std::size_t&, core::SourceId, core::SourceRange)> CollectExprPacks;
+            std::function<bool(const frontend::ast::TypeNode*, ScopeId, std::vector<core::Name>&, std::size_t&, core::SourceId, core::SourceRange)> CollectTypePacks;
+            std::function<bool(const frontend::ast::Param&, ScopeId, std::vector<core::Name>&, std::size_t&, core::SourceId, core::SourceRange)> CollectParamPacks;
+            std::function<std::optional<std::size_t>(std::size_t, std::uint64_t, core::SourceId, core::SourceRange)> CheckPackIndex;
+            std::function<bool(hir::TypeId, core::SourceId, core::SourceRange)> CheckReadonlySharedTypeAdmissible;
+            std::function<std::expected<SplicedCodeSlot, core::Diagnostic>(CodeFragmentId, frontend::ast::CodeSlotKind, HygieneId, ModuleId, std::uint32_t, core::SourceId, core::SourceRange)> SpliceCodeFragment;
+            std::function<std::expected<std::vector<SplicedCodeSlot>, core::Diagnostic>(hir::ConstValId, frontend::ast::CodeSlotKind, HygieneId, ModuleId, std::uint32_t, core::SourceId, core::SourceRange)> SpliceCodeSequence;
+            std::function<std::expected<ResolvedDynamicIdent, core::Diagnostic>(hir::ConstValId, bool, HygieneId, core::SourceId, core::SourceRange)> ResolveDynamicIdent;
 
             std::optional<hir::ConstValId> evaluateConstant(const frontend::ast::Expr* Expr, hir::TypeId Expected, ScopeId Scope, core::SourceId Source, bool* Overflow = nullptr) const
             {

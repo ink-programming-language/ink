@@ -34,7 +34,7 @@ namespace ink::sema
                         INK_RETURN_IF(Info->CopyAssign.valid(), (AssignmentUpdate{AssignmentUpdateKind::CopyAssign, Info->CopyAssign}));
                     }
                     const auto* Layout = Session.layoutTable().findLayout(Type);
-                    const bool Record = Info && !Info->EnumTagType.valid() && Layout && !Layout->IsUnion;
+                    const bool Record = Info && !Info->EnumTagType.valid() && !Info->IsUnion && (!Layout || !Layout->IsUnion);
                     if (Value.Kind == SemTypeKind::Array || Value.Kind == SemTypeKind::Tuple || Record)
                     {
                         auto& Items = Children.emplace_back();
@@ -132,7 +132,7 @@ namespace ink::sema
         // A new plain union starts zeroed. An initializer may still read the
         // old object, including through an alias or a conditional expression.
         const auto* Layout = HasUpdate && Info ? Session.layoutTable().findLayout(Type) : nullptr;
-        const bool ReplacesUnion = Layout && Layout->IsUnion;
+        const bool ReplacesUnion = (Info && Info->IsUnion) || (Layout && Layout->IsUnion);
         if (Move && !Assign.BorrowsOwnedSubobject && (NeedsOwnedSlot || BorrowsSource || ReplacesUnion))
         {
             Plan.OwnedSourceSlot = Body->allocateAssignmentTemporary(Assign);

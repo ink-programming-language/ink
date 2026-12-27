@@ -39,6 +39,7 @@ namespace ink::sema
     enum class QueryOutcome : std::uint8_t
     {
         Success,
+        SuccessShareable,
         PendingExpansion,
         SubstitutionFailure,
         Failure,
@@ -108,6 +109,31 @@ namespace ink::sema
             CandidateReadSet Inputs;
     };
 
+    struct ExpansionWaitSite
+    {
+            std::vector<std::uint32_t> Producers;
+            ScopeId UseScope;
+            core::Name Name = core::NAME_None;
+            HygieneId RefHygiene;
+            core::SourceId Source;
+            core::SourceRange Span;
+            std::optional<ModuleId> QualifiedModule;
+    };
+
+    struct ExpansionWaitRecord
+    {
+            std::vector<std::uint32_t> PendingProducers;
+            std::vector<ExpansionWaitSite> Sites;
+
+            bool empty() const noexcept
+            {
+                return PendingProducers.empty();
+            }
+    };
+
+    class ExpansionDeferTrap;
+    class SpeculativeTrialGuard;
+
     class QueryEngine final
     {
         public:
@@ -141,11 +167,18 @@ namespace ink::sema
             const std::unordered_map<QueryKey, std::vector<QueryEdge>, QueryKeyHash>& allDependencies() const noexcept;
             void setInstantiatorInvalidator(std::function<void(const QueryKey&)> Callback);
             void invalidateSubgraph(const QueryKey& ChangedRoot);
+            void invalidateQueriesForAddedName(ModuleId TargetModule, core::Name AddedName, std::span<const hir::DefId> ExistingOverloads);
+
+            bool hasActiveDeferTrap() const noexcept;
+            bool hasPendingExpansionWait() const noexcept;
+            void recordExpansionWait(std::span<const std::uint32_t> Producers, ScopeId UseScope = {}, core::Name Name = core::NAME_None, HygieneId RefHygiene = {}, core::SourceId Source = {}, core::SourceRange Span = {}, std::optional<ModuleId> QualifiedModule = std::nullopt);
 
         private:
             void finishCandidateReads(const CandidateDiagnostics& Candidate, bool Selected);
             void finishCandidateResults(const CandidateDiagnostics& Candidate, bool Selected);
             friend class QueryGuard;
+            friend class ExpansionDeferTrap;
+            friend class SpeculativeTrialGuard;
             friend struct QueryEngineTestAccess;
 
             QueryEnterResult tryBeginQuery(const QueryKey& Key, core::SourceId TriggerSource, core::SourceRange TriggerSpan, const QueryKey* QualificationReader = nullptr);
@@ -157,6 +190,8 @@ namespace ink::sema
                     core::SourceId TriggerSource;
                     core::SourceRange TriggerSpan;
                     std::uint64_t HardErrorCountAtEntry = 0;
+                    std::size_t WarningCountAtEntry = 0;
+                    bool ReadTentativeState = false;
                     bool PoisonedByCycle = false;
                     std::vector<std::size_t> ReportedCycleStarts;
                     const CandidateDiagnostics* Candidate = nullptr;
@@ -189,6 +224,54 @@ namespace ink::sema
             std::unordered_set<const CandidateDiagnostics*> InvalidatedCandidates;
             std::size_t NextVersion = 1;
             std::unordered_map<const CandidateDiagnostics*, std::unordered_map<QueryKey, TentativeQueryResult, QueryKeyHash>> TentativeResults;
+            std::vector<ExpansionWaitRecord*> DeferTraps;
+            std::vector<std::vector<QueryKey>*> SpeculativeTrialLogs;
+    };
+
+    class SpeculativeTrialGuard final
+    {
+        public:
+            explicit SpeculativeTrialGuard(QueryEngine& Engine) noexcept;
+            ~SpeculativeTrialGuard() noexcept;
+
+            SpeculativeTrialGuard(const SpeculativeTrialGuard&) = delete;
+            SpeculativeTrialGuard& operator=(const SpeculativeTrialGuard&) = delete;
+
+            void rollbackAll();
+
+        private:
+            QueryEngine& Engine;
+            std::vector<QueryKey> CommittedDuringTrial;
+            bool RolledBack = false;
+    };
+
+    class ExpansionDeferTrap final
+    {
+        public:
+            explicit ExpansionDeferTrap(QueryEngine& Engine) noexcept;
+            ~ExpansionDeferTrap() noexcept;
+
+            ExpansionDeferTrap(const ExpansionDeferTrap&) = delete;
+            ExpansionDeferTrap& operator=(const ExpansionDeferTrap&) = delete;
+
+            bool hasPendingWait() const noexcept
+            {
+                return !Record.empty();
+            }
+
+            const ExpansionWaitRecord& waitRecord() const noexcept
+            {
+                return Record;
+            }
+
+            ExpansionWaitRecord takeWaitRecord() noexcept
+            {
+                return std::move(Record);
+            }
+
+        private:
+            QueryEngine& Engine;
+            ExpansionWaitRecord Record;
     };
 
     class QueryGuard final

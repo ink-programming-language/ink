@@ -370,6 +370,79 @@ namespace ink::codegen
                 return Result;
             }
 
+        case hir::HirExprKind::ComptimeTypeQuery:
+            return emitComptimeTypeQuery(*hir::cast<hir::HirComptimeTypeQueryExpr>(Expr), Builder);
+
+        case hir::HirExprKind::DynamicReflectQuery:
+            return emitDynamicReflectQuery(*hir::cast<hir::HirDynamicReflectQueryExpr>(Expr), Builder);
+
+        case hir::HirExprKind::SliceRange:
+            {
+                const auto* SR = hir::cast<hir::HirSliceRangeExpr>(Expr);
+                const auto& BaseInfo = Session.typeTable().get(SR->Base->type());
+                auto& Ctx = Abi.llvmContext();
+                auto* PtrTy = llvm::PointerType::getUnqual(Ctx);
+                auto* USizeTy = Abi.pointerSizedIntType();
+                llvm::Value* BasePtr = nullptr;
+                llvm::Value* BaseLen = nullptr;
+                if (BaseInfo.Kind == hir::SemTypeKind::Slice)
+                {
+                    llvm::Value* SliceVal = emitRvalue(SR->Base, Builder);
+                    INK_RETURN_IF(!SliceVal, ExpressionStatus::Failed);
+                    BasePtr = Builder.CreateExtractValue(SliceVal, 0U, "srange.data");
+                    BaseLen = Builder.CreateExtractValue(SliceVal, 1U, "srange.len");
+                }
+                else
+                {
+                    const ResultAddress BaseAddr = emitPlaceAddr(SR->Base, Builder);
+                    INK_RETURN_IF(!BaseAddr.Address, ExpressionStatus::Failed);
+                    BasePtr = BaseAddr.Address;
+                    BaseLen = llvm::ConstantInt::get(USizeTy, BaseInfo.ArrayCount);
+                }
+                llvm::Value* StartVal = llvm::ConstantInt::get(USizeTy, 0U);
+                if (SR->StartExpr)
+                {
+                    StartVal = emitRvalue(SR->StartExpr, Builder);
+                    INK_RETURN_IF(!StartVal, ExpressionStatus::Failed);
+                }
+                llvm::Value* EndVal = BaseLen;
+                if (SR->EndExpr)
+                {
+                    EndVal = emitRvalue(SR->EndExpr, Builder);
+                    INK_RETURN_IF(!EndVal, ExpressionStatus::Failed);
+                    if (SR->Inclusive)
+                    {
+                        llvm::Value* MaxVal = llvm::ConstantInt::get(USizeTy, ~std::uint64_t{0U});
+                        llvm::Value* Over = Builder.CreateICmpEQ(EndVal, MaxVal, "srange.ovf");
+                        auto* TrapBB = llvm::BasicBlock::Create(Ctx, "srange.ovf.trap", ActiveFunction);
+                        auto* ContBB = llvm::BasicBlock::Create(Ctx, "srange.ovf.ok", ActiveFunction);
+                        Builder.CreateCondBr(Over, TrapBB, ContBB);
+                        Builder.SetInsertPoint(TrapBB);
+                        emitTrap(hir::HirTrapKind::BoundsCheck, Builder);
+                        Builder.SetInsertPoint(ContBB);
+                        EndVal = Builder.CreateAdd(EndVal, llvm::ConstantInt::get(USizeTy, 1U), "srange.end.inc");
+                    }
+                }
+                llvm::Value* BadBounds = Builder.CreateOr(Builder.CreateICmpUGT(StartVal, EndVal), Builder.CreateICmpUGT(EndVal, BaseLen), "srange.bad");
+                auto* TrapBB = llvm::BasicBlock::Create(Ctx, "srange.trap", ActiveFunction);
+                auto* OkBB = llvm::BasicBlock::Create(Ctx, "srange.ok", ActiveFunction);
+                Builder.CreateCondBr(BadBounds, TrapBB, OkBB);
+                Builder.SetInsertPoint(TrapBB);
+                emitTrap(hir::HirTrapKind::BoundsCheck, Builder);
+                Builder.SetInsertPoint(OkBB);
+                llvm::Value* NewLen = Builder.CreateSub(EndVal, StartVal, "srange.newlen");
+                auto* ElemStorageTy = Abi.lowerStorageType(BaseInfo.ElementType);
+                INK_RETURN_IF(!ElemStorageTy || !ElemStorageTy->isSized(), failExpression(*Expr, "unsized slice element"));
+                llvm::Value* ShiftedPtr = Builder.CreateInBoundsGEP(ElemStorageTy, BasePtr, StartVal, "srange.ptr");
+                llvm::Value* IsEmpty = Builder.CreateICmpEQ(NewLen, llvm::ConstantInt::get(USizeTy, 0U));
+                llvm::Value* FinalPtr = Builder.CreateSelect(IsEmpty, llvm::ConstantPointerNull::get(PtrTy), ShiftedPtr);
+                auto* SliceTy = Abi.lowerStorageType(SR->type());
+                llvm::Value* Out = llvm::PoisonValue::get(SliceTy);
+                Out = Builder.CreateInsertValue(Out, FinalPtr, 0U);
+                Out = Builder.CreateInsertValue(Out, NewLen, 1U);
+                return Out;
+            }
+
         case hir::HirExprKind::Trap:
             emitTrap(hir::cast<hir::HirTrapExpr>(Expr)->TrapKind, Builder);
             return ExpressionStatus::Terminated;

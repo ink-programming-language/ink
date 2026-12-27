@@ -2,6 +2,7 @@
 #define INK_SEMA_SESSION_WELL_KNOWN_ITEMS_H
 
 #include "ink/core/support/macro_utils.h"
+#include "ink/hir/hir_expr.h"
 #include "ink/hir/types.h"
 #include "ink/sema/session/sem_decl.h"
 
@@ -228,6 +229,76 @@ namespace ink::sema
                 }
                 return false;
             }
+
+            static constexpr bool isComptimeOnlyBuiltinKind(WellKnownItemKind Kind) noexcept
+            {
+                switch (Kind)
+                {
+                case WellKnownItemKind::CodeKindEnum:
+                case WellKnownItemKind::AttrRetentionEnum:
+                case WellKnownItemKind::MetaTargetEnum:
+                case WellKnownItemKind::DecoratorRoleEnum:
+                case WellKnownItemKind::DeclScopeEnum:
+                case WellKnownItemKind::TypeInfoStruct:
+                case WellKnownItemKind::TemplateParamInfoStruct:
+                case WellKnownItemKind::FieldInfoStruct:
+                case WellKnownItemKind::MethodInfoStruct:
+                case WellKnownItemKind::ParamInfoStruct:
+                case WellKnownItemKind::VariantInfoStruct:
+                case WellKnownItemKind::DiscriminantValueStruct:
+                case WellKnownItemKind::AttrInfoStruct:
+                case WellKnownItemKind::DeclInfoStruct:
+                case WellKnownItemKind::FuncInfoStruct:
+                case WellKnownItemKind::TypeDeclInfoStruct:
+                case WellKnownItemKind::FuncDeclInfoStruct:
+                case WellKnownItemKind::FieldDeclInfoStruct:
+                case WellKnownItemKind::ParamDeclInfoStruct:
+                case WellKnownItemKind::VariantDeclInfoStruct:
+                case WellKnownItemKind::VarDeclInfoStruct:
+                case WellKnownItemKind::WrapFuncInfoStruct:
+                case WellKnownItemKind::TypeAugmentStruct:
+                case WellKnownItemKind::InterfaceAugmentStruct:
+                case WellKnownItemKind::FuncWrapStruct:
+                    return true;
+                default:
+                    return false;
+                }
+            }
+
+            static constexpr bool isRuntimeReflectHandleKind(WellKnownItemKind Kind) noexcept
+            {
+                switch (Kind)
+                {
+                case WellKnownItemKind::RuntimeTypeInfoStruct:
+                case WellKnownItemKind::RuntimeFieldInfoStruct:
+                case WellKnownItemKind::RuntimeMethodInfoStruct:
+                case WellKnownItemKind::RuntimeVariantInfoStruct:
+                case WellKnownItemKind::RuntimeTagInfoStruct:
+                    return true;
+                default:
+                    return false;
+                }
+            }
+
+            static constexpr bool isDeclIdentityReflectKind(WellKnownItemKind Kind) noexcept
+            {
+                switch (Kind)
+                {
+                case WellKnownItemKind::FieldInfoStruct:
+                case WellKnownItemKind::FieldDeclInfoStruct:
+                case WellKnownItemKind::MethodInfoStruct:
+                case WellKnownItemKind::FuncDeclInfoStruct:
+                case WellKnownItemKind::VariantInfoStruct:
+                case WellKnownItemKind::VariantDeclInfoStruct:
+                    return true;
+                default:
+                    return false;
+                }
+            }
+
+            static std::optional<hir::HirRuntimeReflectOpKind> identifyRuntimeReflectMethod(const SemaSession& Session, hir::DefId MethodDef) noexcept;
+            static std::optional<hir::HirIntrinsicKind> identifyCoreEmptyBodyIntrinsic(const SemaSession& Session, hir::DefId FuncDef) noexcept;
+            static bool isBuiltinEmptyBodyIntrinsic(const SemaSession& Session, hir::DefId MethodDef) noexcept;
 
             bool bind(WellKnownItemKind Kind, hir::DefId Def);
             bool isBound(WellKnownItemKind Kind) const noexcept;

@@ -25,6 +25,18 @@ namespace ink::sema
         }
     }
 
+    CandidateSuspendGuard::CandidateSuspendGuard(SemaDiagEmitter& Emitter) noexcept
+        : Emitter(Emitter),
+          SavedCandidates(std::move(Emitter.CandidateStack))
+    {
+        Emitter.CandidateStack.clear();
+    }
+
+    CandidateSuspendGuard::~CandidateSuspendGuard() noexcept
+    {
+        Emitter.CandidateStack = std::move(SavedCandidates);
+    }
+
     SfinaeDiagTrap::SfinaeDiagTrap(SemaDiagEmitter& Emitter) noexcept
         : Emitter(Emitter),
           PreviousTrap(Emitter.TopTrap)

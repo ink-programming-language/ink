@@ -8,6 +8,7 @@
 #include "ink/frontend/ast/ast_common.h"
 #include "ink/frontend/ast/ast_decl.h"
 #include "ink/frontend/ast/ast_quote.h"
+#include "ink/frontend/parser/parser.h"
 #include "ink/frontend/tokenizer/token.h"
 #include "ink/hir/hir_module.h"
 #include "ink/hir/types.h"
@@ -298,25 +299,76 @@ namespace ink::sema
     template <typename Value>
     using ExpansionResult = std::expected<Value, std::variant<core::Diagnostic, PendingExpansionWait>>;
 
+    enum class Phase1BindingKind : std::uint8_t
+    {
+        ResolvedEntity,
+        CandidateSet,
+        DeferredLookup,
+    };
+
     struct SyntaxRootRecord
     {
             SyntaxRootId Id;
             core::SourceId Source;
             core::SourceRange Span;
             std::uint64_t InheritedAllowLintMask = 0;
+            std::vector<std::uint32_t> RootOrdinals;
+            std::uint32_t NodeCount = 0;
     };
 
     struct Phase1Binding
     {
-            std::uint32_t NodeOrdinal = 0;
+            SyntaxRootId SyntaxRoot;
+            std::uint32_t AstNodeOrdinal = 0;
+            core::SourceRange Span;
+            Phase1BindingKind Kind = Phase1BindingKind::ResolvedEntity;
             hir::DefId ResolvedDef;
-            bool DeferredToInstantiation = false;
+            std::vector<hir::DefId> Candidates;
+            core::Name DeferredName = core::NAME_None;
+            HygieneId RefHygiene;
+            ScopeId LexicalScope;
+            std::uint32_t UseOrder = 0;
     };
 
     struct Phase1BindingTable
     {
-            std::span<const SyntaxRootRecord> Roots;
-            std::span<const Phase1Binding> Entries;
+            std::vector<SyntaxRootRecord> Roots;
+            std::vector<Phase1Binding> Entries;
+            std::unordered_map<const void*, std::pair<SyntaxRootId, std::uint32_t>> AstNodeIndex;
+
+            const Phase1Binding* find(SyntaxRootId Root, std::uint32_t Ordinal) const noexcept
+            {
+                for (const auto& Entry : Entries)
+                {
+                    if (Entry.SyntaxRoot == Root && Entry.AstNodeOrdinal == Ordinal)
+                    {
+                        return &Entry;
+                    }
+                }
+                return nullptr;
+            }
+
+            const Phase1Binding* findByNodeOrSpan(SyntaxRootId Root, const void* Node, core::SourceRange Span) const noexcept
+            {
+                if (Node != nullptr)
+                {
+                    if (const auto It = AstNodeIndex.find(Node); It != AstNodeIndex.end() && It->second.first == Root)
+                    {
+                        return find(Root, It->second.second);
+                    }
+                }
+                if (Span.isValid())
+                {
+                    for (const auto& Entry : Entries)
+                    {
+                        if (Entry.SyntaxRoot == Root && Entry.Span == Span)
+                        {
+                            return &Entry;
+                        }
+                    }
+                }
+                return nullptr;
+            }
     };
 
     struct ClosureEntryKey
@@ -327,16 +379,68 @@ namespace ink::sema
             constexpr bool operator==(const ClosureEntryKey& Other) const noexcept = default;
     };
 
+    enum class SpecialFragmentKind : std::uint8_t
+    {
+        Normal = 0,
+        WrapOriginal,
+        WrapOriginalCall,
+        WrapArgExpr,
+    };
+
+    struct CodeSubstitutionSlot
+    {
+            std::uint32_t SlotIndex = 0;
+            bool IsDynamicIdent = false;
+            bool IsPackSequence = false;
+            hir::TypeId PayloadType;
+            hir::ConstValId CapturedPayload;
+    };
+
     struct CodeFragmentRecord
     {
             CodeFragmentId Id;
             frontend::ast::CodeSlotKind SlotKind = frontend::ast::CodeSlotKind::Expr;
+            SpecialFragmentKind SpecialKind = SpecialFragmentKind::Normal;
+            bool IsWherePackExpansion = false;
+            std::uint32_t WherePackTokenOrdinal = frontend::tokenizer::Token::InvalidPrePruneOrdinal;
+            core::SourceId WherePackSource;
+            core::SourceRange WherePackSpan;
+            hir::DefId BoundWrapTargetDef;
+            std::uint32_t WrapParamIndex = 0;
+            core::Name WrapParamName = core::NAME_None;
+            bool WrapParamIsForward = false;
             std::uint32_t PrimarySubstitutionOwner = frontend::ast::QuoteSubstitution::InvalidOwner;
             ModuleId OriginModule;
             core::SourceId Source;
             core::SourceRange Span;
             HygieneId DefinitionHygiene;
             std::vector<frontend::ast::QuoteToken> Tokens;
+            std::vector<CodeSubstitutionSlot> Substitutions;
+    };
+
+    struct SplicedCodeSlot
+    {
+            frontend::parser::ParsedCodeSlot Slot;
+            HygieneId AppliedHygiene;
+            HygieneId CallSiteHygiene;
+            CodeFragmentId OriginFragment;
+    };
+
+    struct ResolvedDynamicIdent
+    {
+            bool IsIdentityMemberRef = false;
+            core::Name Name = core::NAME_None;
+            hir::DefId BoundMemberDef;
+            hir::TypeId BoundOwnerType;
+            const hir::MonomorphKey* BoundOwnerInstance = nullptr;
+            HygieneId ResultHygiene;
+    };
+
+    struct ExpandedBaseItem
+    {
+            const frontend::ast::BaseType* BaseAst = nullptr;
+            HygieneId Hygiene;
+            std::span<const ExpansionPoint> ExpansionChain;
     };
 
     struct StageViewRecord
@@ -344,6 +448,12 @@ namespace ink::sema
             StageViewId Id;
             hir::DefId TargetDecl;
             const hir::MonomorphKey* InstanceKey = nullptr;
+            bool IsFrozen = false;
+            std::vector<hir::DefId> SnapshotFields;
+            std::vector<hir::DefId> SnapshotMethods;
+            std::vector<hir::DefId> SnapshotVariants;
+            std::vector<ExpandedBaseItem> SnapshotBases;
+            std::vector<AppliedAttribute> SnapshotAttrs;
     };
 
     struct AttributeDef
@@ -358,16 +468,124 @@ namespace ink::sema
             hir::TypeId MetaRecordType;
     };
 
+    enum class DecoratorRoleKind : std::uint8_t
+    {
+        StaticValidate = 0,
+        Member,
+        Augment,
+        TopLevel,
+        Wrap,
+    };
+
     struct DecoratorDef
     {
             hir::DefId DecoratorDefId;
+            DecoratorRoleKind Role = DecoratorRoleKind::StaticValidate;
+            bool IsTemplate = false;
+            bool IsInterfaceSideMember = false;
             AttributeTargetMasks TargetMaskByScope = {};
+            hir::TypeId FirstParamType;
+            hir::TypeId ReturnType;
+            const frontend::ast::DecoratorDecl* AstDecl = nullptr;
     };
+
+    struct DecoratorGeneratedBatch
+    {
+            HygieneId BatchHygiene;
+            ExpansionPoint OriginPoint;
+            std::span<const ExpansionPoint> ParentExpansionChain;
+            std::vector<ExpandedBaseItem> AddedBases;
+            std::vector<const frontend::ast::Decl*> AddedMembers;
+            std::vector<const frontend::ast::Decl*> AddedTopLevelDecls;
+    };
+
+    struct DecoratorExpansionOutput
+    {
+            std::vector<DecoratorGeneratedBatch> Batches;
+            HygieneId WrapBodyHygiene;
+            const frontend::ast::BlockStmt* ReplacedWrapBody = nullptr;
+            std::vector<hir::DefId> LoweredOriginalImplChain;
+    };
+
+    struct InstanceOutputPlan
+    {
+            ModuleId HostDefModule;
+            hir::DefId HostDeclDef;
+            const hir::MonomorphKey* HostKey = nullptr;
+            std::size_t Generation = 0;
+            ScopeId AuxiliaryScope;
+            std::vector<DecoratorGeneratedBatch> OrderedBatches;
+            std::vector<hir::DefId> Outputs;
+            bool Committed = false;
+            bool Invalidated = false;
+    };
+
+    class InstanceOutputRegistry final
+    {
+        public:
+            InstanceOutputPlan& internPlan(const hir::MonomorphKey* HostKey, ModuleId HostDefModule, hir::DefId HostDeclDef);
+            InstanceOutputPlan* findMutablePlan(const hir::MonomorphKey* HostKey) noexcept;
+            const InstanceOutputPlan* findPlan(const hir::MonomorphKey* HostKey) const noexcept;
+            void commitPlan(const hir::MonomorphKey* HostKey, std::size_t Generation);
+            void invalidatePlan(const hir::MonomorphKey* HostKey, std::size_t Generation);
+            void invalidatePlansForHostDecl(hir::DefId HostDeclDef);
+            std::span<const InstanceOutputPlan* const> committedPlans() const noexcept;
+
+        private:
+            std::deque<InstanceOutputPlan> History;
+            std::unordered_map<const hir::MonomorphKey*, InstanceOutputPlan*> Plans;
+            std::unordered_map<const hir::MonomorphKey*, std::size_t> NextGenerationByHost;
+            std::vector<const InstanceOutputPlan*> Committed;
+    };
+
+    struct ValuePackElement
+    {
+            hir::LocalSlotId RootSlot;
+            hir::TypeId SlotType;
+            std::optional<std::uint32_t> CaptureField;
+            std::optional<hir::ForwardMode> Mode;
+    };
+
+    struct ValuePackBinding
+    {
+            ScopeId DeclaringScope;
+            std::uint32_t BindingOrdinal = 0;
+            core::Name PackName = core::NAME_None;
+            std::vector<ValuePackElement> Elements;
+    };
+
+    struct TemplateParamDesc
+    {
+            core::Name Name = core::NAME_None;
+            bool IsTypeParam = true;
+            bool IsPack = false;
+            bool HasDefault = false;
+            bool TypeIsDependent = false;
+            hir::TypeId ResolvedValueParamType;
+            const frontend::ast::TypeNode* ValueParamTypeAst = nullptr;
+            const frontend::ast::Expr* DefaultArgAst = nullptr;
+            SyntaxRootId DefaultArgSyntaxRoot;
+            core::SourceRange Span;
+    };
+
+    struct ExpandedBaseItem;
+    struct ExpandedSignatureSyntax;
 
     struct TemplateSkeleton
     {
             hir::DefId TemplateDef;
+            ModuleId OriginModule;
+            ScopeId DefinitionScope;
+            ScopeId TemplateParamScope;
+            std::vector<TemplateParamDesc> Params;
+            const frontend::ast::WhereClause* WhereAst = nullptr;
             const frontend::ast::Decl* AstDecl = nullptr;
+            const ExpandedSignatureSyntax* SignatureSyntax = nullptr;
+            std::vector<const frontend::ast::Decl*> DefSiteAddedMembers;
+            std::vector<ExpandedBaseItem> DefSiteAddedBases;
+            Phase1BindingTable Phase1Bindings;
+            std::vector<hir::DefId> VisibleExtensionsAtDef;
+            std::vector<hir::DefId> KnownDeductibleMembers;
     };
 
     enum class DeclContainerKind : std::uint8_t
@@ -380,13 +598,6 @@ namespace ink::sema
         InterfaceBody,
         ExtendBody,
         LocalBlock,
-    };
-
-    struct ExpandedBaseItem
-    {
-            const frontend::ast::BaseType* BaseAst = nullptr;
-            HygieneId Hygiene;
-            std::span<const ExpansionPoint> ExpansionChain;
     };
 
     struct ExpandedDeclPosition
@@ -482,6 +693,8 @@ namespace ink::sema
             hir::DefId ExtendDef;
             hir::TypeId ConcreteTargetType;
             bool IsGenericExtend = false;
+            const TemplateSkeleton* Template = nullptr;
+            const frontend::ast::TypeNode* TargetPattern = nullptr;
             std::vector<std::uint8_t> StructuralTargetKey;
     };
 

@@ -152,6 +152,13 @@ namespace ink::hir
                     // A two-slot function may leave some of the inline storage uninitialized.
                     INK_RETURN_IF(Entry.Kind == SemTypeKind::Function, false);
                     const bool View = Entry.Kind == SemTypeKind::String || Entry.Kind == SemTypeKind::Slice;
+                    if (Types.isRuntimeReflectHandle(Type))
+                    {
+                        const auto Width = Target.pointerByteWidth();
+                        INK_RETURN_IF(Size != Width, false);
+                        add({Form::Pointer, Start, Width, Target.pointerAlignment()});
+                        return true;
+                    }
                     if (View || Types.isTaskInstance(Type) || Types.isGeneratorInstance(Type, GeneratorKind::Sync) || Types.isGeneratorInstance(Type, GeneratorKind::Async))
                     {
                         const auto Width = Target.pointerByteWidth();

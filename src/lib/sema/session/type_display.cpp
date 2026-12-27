@@ -410,6 +410,20 @@ namespace ink::sema
                 INK_RETURN_IF(Slice.Length == 0U, "{null, 0}");
                 return "{&@" + declDisplayName(Session, Slice.GlobalDef) + "[" + std::to_string(Slice.Offset) + "], " + std::to_string(Slice.Length) + "}";
             }
+        case ComptimeValueKind::Pointer:
+            return Val.PtrPayload.isNull() ? "null" : "<ptr>";
+        case ComptimeValueKind::SliceView:
+            return Val.SliceLen == 0U ? "{null, 0}" : "<slice:" + std::to_string(Val.SliceLen) + ">";
+        case ComptimeValueKind::FuncValue:
+            return Val.PtrPayload.TargetSymbolDef.valid() ? declDisplayName(Session, Val.PtrPayload.TargetSymbolDef) : "<func>";
+        case ComptimeValueKind::CodeFragment:
+            return "<code:" + std::to_string(Val.BlobOrFragmentId) + ">";
+        case ComptimeValueKind::RuntimeTypeInfoVal:
+            return "runtimeTypeInfo(" + formatTypeName(Session, Val.metaTypeValue()) + ")";
+        case ComptimeValueKind::AttrInfoHandle:
+            return "<attr_info>";
+        case ComptimeValueKind::UntypedFloatLiteral:
+            return Val.stringValue();
         default:
             return "<const>";
         }

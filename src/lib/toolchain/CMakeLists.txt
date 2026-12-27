@@ -29,8 +29,14 @@ endif()
 ink_add_library(demangle demangle/symbol_demangler.cpp)
 target_link_libraries(ink_demangle PUBLIC ink::core)
 
-ink_add_library(inspect inspect/hir_printer.cpp)
+ink_add_library(inspect inspect/hir_printer.cpp inspect/hir_snapshot.cpp)
 target_link_libraries(ink_inspect PUBLIC ink::core ink::hir ink::sema)
+
+ink_add_library(workspace_model workspace/workspace_model.cpp)
+target_link_libraries(ink_workspace_model PUBLIC ink::core ink::target ink::driver_options)
+
+ink_add_library(workspace_check workspace/workspace_check.cpp)
+target_link_libraries(ink_workspace_check PUBLIC ink::core ink::target ink::frontend ink::hir ink::sema ink::driver_options ink::workspace_model)
 
 ink_add_library(driver driver/artifact_writer.cpp driver/source_reader.cpp driver/ui_verifier.cpp driver/compiler_driver.cpp)
 target_link_libraries(ink_driver PUBLIC ink::core ink::frontend ink::inkmeta ink::driver_options PRIVATE ink::sema ink::inspect ink::codegen)

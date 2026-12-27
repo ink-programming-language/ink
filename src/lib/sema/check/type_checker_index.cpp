@@ -7,7 +7,9 @@
 #include "ink/sema/check/binary_op_map.h"
 #include "ink/sema/diagnostics/lint_registry.h"
 #include "ink/sema/diagnostics/sfinae_trap.h"
+#include "ink/sema/generics/template_instantiator.h"
 #include "ink/sema/session/type_display.h"
+#include "ink/sema/types/type_resolver.h"
 #include "candidate_batch.h"
 #include "type_checker_diagnostics.h"
 
@@ -57,11 +59,12 @@ namespace ink::sema
         }
         hir::HirCallDesc Desc;
         Desc.Span = Span;
-        Desc.Target = hir::HirDirectCallTarget{Plan.Header->Def, nullptr, Receiver};
+        Desc.Target = hir::HirDirectCallTarget{Plan.Header->Def, Plan.InstanceKey, Receiver};
         Desc.ResultType = Sig.CanonicalSig.ReturnType;
         Desc.IsNoReturn = Plan.Detail->IsNoReturn;
         Desc.OrderedEvalArgs = Ordered;
         Desc.ParamToEvalOrderMap = Map;
+        enqueueIfInstantiated(Plan.Header->Def, Plan.InstanceKey, Span);
         return callResult(Desc);
     }
 
@@ -71,7 +74,8 @@ namespace ink::sema
         {
             return matchLiteral(Index.Args[I], Keys[I], Scope, Parameter);
         };
-        auto Plan = Overloads.resolveDirectCall(protocolName(ProtocolMethod::GetItem), Methods, Index.Args, Keys, Active->IsComptimeOnly, Active->Source, Span, true, Base.expression(), Probe);
+        const GenericCallContext GenCtx{.CallScope = Scope, .DefaultHostInstance = Session.typeTable().get(Base.Type).InstanceKey};
+        auto Plan = Overloads.resolveDirectCall(protocolName(ProtocolMethod::GetItem), Methods, Index.Args, Keys, Active->IsComptimeOnly, Active->Source, Span, true, Base.expression(), Probe, {}, &GenCtx);
         INK_RETURN_IF(!Plan, std::nullopt);
         for (std::size_t I = 0; I < Keys.size(); ++I)
         {
@@ -251,7 +255,8 @@ namespace ink::sema
             {
                 CandidateEffectScope Trial(Diags, Effects);
                 SfinaeDiagTrap Trap(Diags);
-                const auto Methods = lookupInstanceMethods(Base, core::NamePool::instance().intern(Name), Span);
+                std::unordered_map<hir::DefId, const hir::MonomorphKey*, hir::DefIdHash> HostInstances;
+                const auto Methods = lookupInstanceMethods(Base, core::NamePool::instance().intern(Name), Span, nullptr, nullptr, &HostInstances);
                 INK_RETURN_IF(Trap.encounteredHardError(), false);
                 auto& Plan = IsSetter ? Setter : Getter;
                 if (!Methods.empty())
@@ -261,7 +266,8 @@ namespace ink::sema
                     {
                         return matchLiteral(Raw[I + Offset], Values[I + Offset], Scope, Parameter);
                     };
-                    Plan = Overloads.resolveDirectCall(Name, Methods, Raw.subspan(Offset), Values.subspan(Offset), Active->IsComptimeOnly, Active->Source, Span, true, Base.expression(), Match);
+                    const GenericCallContext GenCtx{.CallScope = Scope, .DefaultHostInstance = Session.typeTable().get(Base.Type).InstanceKey, .HostInstances = &HostInstances};
+                    Plan = Overloads.resolveDirectCall(Name, Methods, Raw.subspan(Offset), Values.subspan(Offset), Active->IsComptimeOnly, Active->Source, Span, true, Base.expression(), Match, {}, &GenCtx);
                     INK_RETURN_IF(Trap.encounteredHardError(), false);
                 }
                 if (Plan && !IsSetter)
@@ -327,13 +333,47 @@ namespace ink::sema
         }
     }
 
-    CheckedExprResult TypeChecker::checkIndexedExpr(const frontend::ast::SubscriptOrGenericExpr& Expr, ScopeId CurrentScope, std::optional<CheckedExprResult> BoundBase)
+    CheckedExprResult TypeChecker::checkIndexedExpr(const frontend::ast::SubscriptOrGenericExpr& Expr, ScopeId CurrentScope, std::optional<CheckedExprResult> BoundBase, ExprUse Use)
     {
         auto& Table = Session.typeTable();
         const auto Err = CheckedExprResult::error(Table.builtinError());
         const auto Span = Expr.getSourceRange();
-        auto Base = BoundBase ? std::move(*BoundBase) : checkExpr(Expr.Target, CurrentScope);
+        auto Base = BoundBase ? std::move(*BoundBase) : checkExpr(Expr.Target, CurrentScope, std::nullopt, ExprUse::Callee);
         INK_RETURN_IF(Base.isError(), Err);
+        // 1. Explicit generic type instantiation in expression position (e.g. Box[i32], Probe[T], SamePair[i32], slice[u8])!
+        if (Base.GenericTypeDef.has_value() && Instantiator != nullptr)
+        {
+            if (const auto WK = Session.wellKnownItems().identify(*Base.GenericTypeDef); WK == WellKnownItemKind::SliceType || WK == WellKnownItemKind::MutSliceType)
+            {
+                if (Expr.Args.size() == 1U && !Expr.Args[0].Label && !Expr.Args[0].IsPackExpansion && Expr.Args[0].Value != nullptr)
+                {
+                    const hir::TypeId ElemTy = Types.resolveTypeExpr(Expr.Args[0].Value, CurrentScope, {}, TypePositionKind::ArrayOrSliceElement, Active->InstanceKey, true);
+                    INK_RETURN_IF(!ElemTy.valid() || ElemTy == Err.Type, Err);
+                    const hir::TypeId SliceTy = Table.internSlice(ElemTy, *WK == WellKnownItemKind::MutSliceType ? hir::Qualifier::Mut : hir::Qualifier::Const);
+                    return buildConstantRvalue(Session.constValPool().intern(ComptimeValue::makeMetaType(Table.builtinMetaType(), SliceTy)), Span);
+                }
+            }
+            const SemDeclHeader* Hdr = Session.findLoadedDeclHeader(*Base.GenericTypeDef);
+            const auto LoadedSkel = Session.unwrapModuleLoad(Session.getTemplateSkeleton(*Base.GenericTypeDef));
+            INK_RETURN_IF(!Hdr || !LoadedSkel || !*LoadedSkel, Err);
+            auto Deduced = Instantiator->deducer().deduceExplicitOnly(**LoadedSkel, Expr.Args, CurrentScope, Session.diagEmitter().inSfinaeTrap(), Active->Source, Span);
+            INK_RETURN_IF(!Deduced.succeeded(), Err);
+            const auto* Key = Instantiator->internMonomorphKey(nullptr, *Base.GenericTypeDef, Deduced.CanonicalArgs);
+            const auto Inst = Hdr->Kind == SemDeclKind::TypeAlias ? Instantiator->instantiateTypeAlias(*Base.GenericTypeDef, *Key, Active->OwnerModule, Active->Source, Span, Session.diagEmitter().inSfinaeTrap()) : Instantiator->instantiateNominalType(*Base.GenericTypeDef, *Key, Active->OwnerModule, Active->Source, Span, Session.diagEmitter().inSfinaeTrap());
+            INK_RETURN_IF(!Inst.has_value(), Err);
+            return buildConstantRvalue(Session.constValPool().intern(ComptimeValue::makeMetaType(Table.builtinMetaType(), *Inst)), Span);
+        }
+        // 2. Explicit generic function/method specialization (e.g. foo[i32], inspect[i32], f[])!
+        if (!Base.overloads().empty())
+        {
+            Base.HasExplicitGenericArgs = true;
+            Base.ExplicitGenericArgs = Expr.Args;
+            if (Use == ExprUse::Callee)
+            {
+                return Base;
+            }
+            return instantiateExplicitFuncValue(Base.overloads(), Expr.Args, CurrentScope, Base.HostInstanceKey, &Base.CandidateHostInstances, Span);
+        }
         Base = landUntypedToDefault(std::move(Base), Expr.Target->getSourceRange());
         INK_RETURN_IF(Base.isError() || !Base.expression(), Err);
         const auto Kind = Table.get(Base.Type).Kind;
@@ -365,6 +405,101 @@ namespace ink::sema
         }
         const auto& Argument = Expr.Args.front();
         const auto SizeType = Table.builtinSizeInt(hir::Signedness::Unsigned);
+
+        // Builtin range slicing: ONLY syntactic RangeExpr directly inside `arr[...]` or `sl[...]` (op-indexing-slicing).
+        // A variable holding `Range[usize]` (e.g. `const r = 1..3; arr[r]`) is NOT a syntactic RangeExpr and falls through to usize index error!
+        if (!Tuple && Argument.Value != nullptr && Argument.Value->getKind() == frontend::ast::ExprKind::Range)
+        {
+            const auto* Range = frontend::ast::cast<frontend::ast::RangeExpr>(Argument.Value);
+            const hir::HirExpr* StartHir = nullptr;
+            const hir::HirExpr* EndHir = nullptr;
+            std::optional<std::uint64_t> ConstStart;
+            std::optional<std::uint64_t> ConstEnd;
+            if (Range->Start != nullptr)
+            {
+                auto StartRes = checkExpr(Range->Start, CurrentScope, SizeType);
+                StartRes = finalizeUntypedOrConvert(std::move(StartRes), SizeType, Range->Start->getSourceRange());
+                INK_RETURN_IF(StartRes.isError() || !StartRes.expression(), Err);
+                StartHir = StartRes.expression();
+                if (StartRes.ConstValue)
+                {
+                    ConstStart = Session.constValPool().get(*StartRes.ConstValue).intValue().tryGetUInt64();
+                }
+            }
+            if (Range->End != nullptr)
+            {
+                auto EndRes = checkExpr(Range->End, CurrentScope, SizeType);
+                EndRes = finalizeUntypedOrConvert(std::move(EndRes), SizeType, Range->End->getSourceRange());
+                INK_RETURN_IF(EndRes.isError() || !EndRes.expression(), Err);
+                EndHir = EndRes.expression();
+                if (EndRes.ConstValue)
+                {
+                    ConstEnd = Session.constValPool().get(*EndRes.ConstValue).intValue().tryGetUInt64();
+                }
+            }
+            std::optional<std::uint64_t> Bound;
+            if (!Slice)
+            {
+                Bound = Type.ArrayCount;
+            }
+            else if (Base.ConstValue && Session.constValPool().get(*Base.ConstValue).Kind == ComptimeValueKind::StaticGlobalSlice)
+            {
+                Bound = Session.constValPool().get(*Base.ConstValue).globalSliceValue().Length;
+            }
+            if (Bound.has_value())
+            {
+                const std::uint64_t EffStart = ConstStart.value_or(0U);
+                std::optional<std::uint64_t> EffEnd;
+                if (Range->End == nullptr)
+                {
+                    EffEnd = *Bound;
+                }
+                else if (ConstEnd.has_value())
+                {
+                    if (Range->Inclusive)
+                    {
+                        if (*ConstEnd == UINT64_MAX)
+                        {
+                            EffEnd = UINT64_MAX;
+                        }
+                        else
+                        {
+                            EffEnd = *ConstEnd + 1U;
+                        }
+                    }
+                    else
+                    {
+                        EffEnd = *ConstEnd;
+                    }
+                }
+                const bool BadStart = ConstStart.has_value() && *ConstStart > *Bound;
+                const bool BadEnd = EffEnd.has_value() && (*EffEnd > *Bound || (ConstStart.has_value() && EffStart > *EffEnd));
+                if (BadStart || BadEnd)
+                {
+                    const bool Evaluated = !(Active->Progress && Active->Progress->TypeOnly);
+                    if (Evaluated && Active->IsComptimeOnly)
+                    {
+                        return errorExpr<core::DiagnosticKind::SemaComptimeInvalidSliceRange>(Argument.Span, *Bound);
+                    }
+                    if (!Active->IsComptimeOnly && !Slice)
+                    {
+                        Session.diagEmitter().reportWarning<core::DiagnosticKind::SemaWarnConstantOobIndex>(Active->Source, Argument.Span, "range", *Bound);
+                    }
+                }
+            }
+            const bool ResultMutable = Slice ? !Type.IsConstQual : Base.Category == hir::PlaceCategory::MutablePlace;
+            const hir::TypeId ResultSliceTy = Table.internSlice(Type.ElementType, ResultMutable ? hir::Qualifier::Mut : hir::Qualifier::Const);
+            if (Table.requiresTargetLayout(ResultSliceTy))
+            {
+                INK_RETURN_IF(!Layouts.computeLayout(ResultSliceTy, Active->Source, Span), Err);
+            }
+            CheckedExprResult Out;
+            Out.Type = ResultSliceTy;
+            Out.Category = hir::PlaceCategory::Rvalue;
+            Out.Payload = Active->Builder->buildSliceRange(Base.expression(), StartHir, EndHir, Range->Inclusive, ResultSliceTy, Span);
+            return Out;
+        }
+
         auto Index = checkExpr(Argument.Value, CurrentScope, SizeType);
         Index = finalizeUntypedOrConvert(std::move(Index), SizeType, Argument.Span);
         INK_RETURN_IF(Index.isError() || !Index.expression(), Err);
@@ -443,6 +578,19 @@ namespace ink::sema
         if (const auto* Branch = hir::dynCast<hir::HirConditionalExpr>(Expr))
         {
             return checkSliceLifetime(Branch->ThenExpr, Returning) && checkSliceLifetime(Branch->ElseExpr, Returning);
+        }
+        if (const auto* SliceRange = hir::dynCast<hir::HirSliceRangeExpr>(Expr))
+        {
+            const auto* BaseExpr = SliceRange->Base;
+            INK_RETURN_IF(!BaseExpr || Session.typeTable().get(BaseExpr->type()).Kind != hir::SemTypeKind::Array, true);
+            INK_RETURN_IF(Session.typeTable().get(BaseExpr->type()).ArrayCount == 0U, true);
+            const bool Temporary = BaseExpr->category() == hir::PlaceCategory::Rvalue || Active->ExpressionTemporaries.contains(BaseExpr);
+            const auto Origin = Temporary ? std::optional{BaseExpr->span()} : Returning ? localBorrowOrigin(BaseExpr)
+                                                                                        : std::nullopt;
+            INK_RETURN_IF(!Origin, true);
+            const std::array<core::DiagnosticRelatedInformation, 1> Notes = {core::DiagnosticRelatedInformation{core::DiagnosticRelatedKind::BorrowedHere, Active->Source, *Origin, {}}};
+            Session.diagEmitter().emitError<core::DiagnosticKind::SemaDanglingDirectBorrow>(Active->Source, Expr->span(), Notes, Returning ? "returned slice" : "stored slice", Temporary ? "end of statement" : "function exit");
+            return false;
         }
         const auto* Conversion = hir::dynCast<hir::HirCastExpr>(Expr);
         INK_RETURN_IF(!Conversion, true);

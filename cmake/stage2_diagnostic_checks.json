@@ -40,7 +40,7 @@
     "ValueInitializationTest.LocalReadonlySnapshotsRemainStaticPlaces": {"task": "2.2", "rule": "ct-materialize", "layer": "hir"},
     "ValueInitializationTest.MixedSpreadsKeepStaticStorageWithoutComptimeHeap": {"task": "2.2", "rule": "ct-limits-io", "layer": "source"},
     "ValueInitializationTest.NoncopyableReadonlyStorageSupportsProjections": {"task": "2.2", "rule": "ct-materialize", "layer": "diagnostic", "diagnostics": ["INK-S0819"]},
-    "ValueInitializationTest.ReadonlyCopyComparisonRequiresRuntimeIdentity": {"task": "2.2", "rule": "ct-limits-io", "layer": "diagnostic", "diagnostics": ["INK-S0901"]},
+    "ValueInitializationTest.ReadonlyCopyComparisonRequiresRuntimeIdentity": {"task": "2.2", "rule": "ct-limits-io", "layer": "diagnostic", "diagnostics": ["INK-S0904"]},
     "ValueInitializationTest.ReadonlyCopyHasDistinctIdentityAndItsOwnQuery": {"task": "2.2", "rule": "ct-materialize", "layer": "hir"},
     "ValueInitializationTest.ReclassifiesForwardSliceAfterBackingChange": {"task": "2.2", "rule": "basic-global-init", "layer": "source"},
     "ValueInitializationTest.RecordsIndependentStaticSources": {"task": "2.2", "rule": "ct-materialize", "layer": "source"},

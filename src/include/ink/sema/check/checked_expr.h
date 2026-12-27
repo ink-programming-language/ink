@@ -1,12 +1,14 @@
 #ifndef INK_SEMA_CHECK_CHECKED_EXPR_H
 #define INK_SEMA_CHECK_CHECKED_EXPR_H
 
+#include "ink/frontend/ast/ast_common.h"
 #include "ink/hir/hir_expr.h"
 #include "ink/sema/check/untyped_numeric.h"
 
 #include <memory>
 #include <optional>
 #include <span>
+#include <unordered_map>
 #include <variant>
 #include <vector>
 
@@ -61,6 +63,12 @@ namespace ink::sema
             hir::TypeId QualifiedReceiverType;
             const hir::HirExpr* Receiver = nullptr;
             std::vector<OverloadSet> FallbackLayers;
+            std::optional<hir::DefId> GenericTypeDef;
+            bool IsGenericTypeMember = false;
+            const hir::MonomorphKey* HostInstanceKey = nullptr;
+            std::unordered_map<hir::DefId, const hir::MonomorphKey*, hir::DefIdHash> CandidateHostInstances;
+            bool HasExplicitGenericArgs = false;
+            std::span<const frontend::ast::GenericArg> ExplicitGenericArgs;
 
             static CheckedExprResult error(hir::TypeId ErrorType)
             {
@@ -71,7 +79,7 @@ namespace ink::sema
 
             bool isError() const noexcept
             {
-                return std::holds_alternative<Error>(Payload);
+                return std::holds_alternative<Error>(Payload) && !GenericTypeDef.has_value();
             }
 
             const hir::HirExpr* expression() const noexcept

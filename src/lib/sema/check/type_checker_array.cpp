@@ -2,6 +2,10 @@
 
 #include "ink/core/support/macro_utils.h"
 #include "ink/sema/comptime/comptime_value.h"
+#include "ink/sema/diagnostics/sema_diag_emitter.h"
+#include "ink/sema/expand/quote_splice_engine.h"
+#include "ink/sema/generics/pack_expander.h"
+#include "ink/sema/resolve/name_resolver.h"
 #include "ink/sema/session/type_display.h"
 #include "ink/sema/types/type_resolver.h"
 #include "scalar_constant_folder.h"
@@ -41,33 +45,76 @@ namespace ink::sema
         auto& Table = Session.typeTable();
         const auto Err = CheckedExprResult::error(Table.builtinError());
         const auto Span = Expr.getSourceRange();
+        const bool HasSplicePack = std::ranges::any_of(Expr.Elements, [](const frontend::ast::TupleElement& E)
+                                                       {
+                                                           return E.IsPackExpansion && E.Value != nullptr && E.Value->getKind() == frontend::ast::ExprKind::Splice;
+                                                       });
+        if (HasSplicePack)
+        {
+            std::vector<frontend::ast::TupleElement> ExpandedElems;
+            const HygieneId SiteHyg = Active->CurrentHygiene.valid() ? Active->CurrentHygiene : Session.hygieneTable().rootHygieneForModule(Active->OwnerModule);
+            QuoteSpliceEngine Engine(Session);
+            for (const frontend::ast::TupleElement& Elem : Expr.Elements)
+            {
+                if (Elem.IsPackExpansion && Elem.Value != nullptr && Elem.Value->getKind() == frontend::ast::ExprKind::Splice)
+                {
+                    const auto* Splice = frontend::ast::cast<frontend::ast::SpliceExpr>(Elem.Value);
+                    const auto Val = resolveSpliceConstant(*Splice, CurrentScope);
+                    INK_RETURN_IF(!Val, Err);
+                    auto Seq = Engine.spliceSequence(*Val, frontend::ast::CodeSlotKind::Expr, SiteHyg, Active->OwnerModule, Splice->DollarTokenOrdinal, Active->Source, Elem.Span);
+                    if (!Seq)
+                    {
+                        Session.diagEmitter().emitErrorDiagnostic(std::move(Seq.error()));
+                        return Err;
+                    }
+                    for (const SplicedCodeSlot& Item : *Seq)
+                    {
+                        if (Item.Slot.Expression != nullptr)
+                        {
+                            Active->ExprHygieneOverrides[Item.Slot.Expression] = Item.AppliedHygiene;
+                            ExpandedElems.push_back(frontend::ast::TupleElement{Item.Slot.Expression, false, frontend::tokenizer::Token::InvalidPrePruneOrdinal, Elem.Span});
+                        }
+                    }
+                    continue;
+                }
+                ExpandedElems.push_back(Elem);
+            }
+            const auto* SynthTuple = Session.syntheticAstContext().make<frontend::ast::TupleExpr>(Session.syntheticAstContext().copySpan(ExpandedElems), Span);
+            return checkTupleLiteral(*SynthTuple, CurrentScope, ExpectedType);
+        }
         const auto* Target = ExpectedType ? &Table.get(*ExpectedType) : nullptr;
-        if (Target && (Target->Kind != hir::SemTypeKind::Tuple || Target->TupleElements.size() != Expr.Elements.size()))
+        const bool HasAnyPackExpansion = std::ranges::any_of(Expr.Elements, [](const frontend::ast::TupleElement& E)
+                                                             {
+                                                                 return E.IsPackExpansion;
+                                                             });
+        if (!HasAnyPackExpansion && Target && (Target->Kind != hir::SemTypeKind::Tuple || Target->TupleElements.size() != Expr.Elements.size()))
         {
             return errorExpr<core::DiagnosticKind::SemaTypeMismatch>(Span, formatTypeName(Session, *ExpectedType), "tuple of length " + std::to_string(Expr.Elements.size()));
+        }
+        if (Target && Target->Kind != hir::SemTypeKind::Tuple)
+        {
+            return errorExpr<core::DiagnosticKind::SemaTypeMismatch>(Span, formatTypeName(Session, *ExpectedType), "tuple literal");
         }
         std::vector<hir::TypeId> Components;
         std::vector<const hir::HirExpr*> Arguments;
         std::vector<ComptimeValue> Constants;
         CheckedExprResult Result;
-        for (const auto& Item : Expr.Elements)
+        const auto AppendTupleVal = [&](CheckedExprResult Value, core::SourceRange ItemSpan) -> bool
         {
-            const auto Expected = Target ? std::optional(Target->TupleElements[Arguments.size()]) : std::nullopt;
+            const auto Expected = (Target && Arguments.size() < Target->TupleElements.size()) ? std::optional(Target->TupleElements[Arguments.size()]) : std::nullopt;
             const bool IsRef = Expected && Table.get(*Expected).Kind == hir::SemTypeKind::Reference;
-            auto Value = checkExpr(Item.Value, CurrentScope, IsRef ? std::optional(Table.get(*Expected).ElementType) : Expected);
-            INK_RETURN_IF(Value.isError(), Err);
             if (IsRef)
             {
-                const auto* Bound = bindReference(std::move(Value), *Expected, ReferenceUse::Argument, Item.Span);
-                INK_RETURN_IF(!Bound, Err);
+                const auto* Bound = bindReference(std::move(Value), *Expected, ReferenceUse::Argument, ItemSpan);
+                INK_RETURN_IF(!Bound, false);
                 Arguments.push_back(Bound);
                 Components.push_back(*Expected);
-                continue;
+                return true;
             }
-            Value = finalizeUntypedOrConvert(std::move(Value), Expected, Item.Span);
-            INK_RETURN_IF(Value.isError() || !Value.expression(), Err);
-            INK_RETURN_IF(!Types.validateTypeForPosition(Value.Type, TypePositionKind::TupleElement, Active->IsComptimeOnly, Active->Source, Item.Span), Err);
-            INK_RETURN_IF(Value.Category != hir::PlaceCategory::Rvalue && !isCopyConstructible(Value.Type, Item.Span), errorExpr<core::DiagnosticKind::SemaNotCopyConstructible>(Item.Span, formatTypeName(Session, Value.Type)));
+            Value = finalizeUntypedOrConvert(std::move(Value), Expected, ItemSpan);
+            INK_RETURN_IF(Value.isError() || !Value.expression(), false);
+            INK_RETURN_IF(!Types.validateTypeForPosition(Value.Type, TypePositionKind::TupleElement, Active->IsComptimeOnly, Active->Source, ItemSpan), false);
+            INK_RETURN_IF(Value.Category != hir::PlaceCategory::Rvalue && !isCopyConstructible(Value.Type, ItemSpan), (errorExpr<core::DiagnosticKind::SemaNotCopyConstructible>(ItemSpan, formatTypeName(Session, Value.Type)), false));
             Components.push_back(Value.Type);
             Arguments.push_back(Value.expression());
             if (Value.ConstValue)
@@ -78,6 +125,74 @@ namespace ink::sema
             {
                 Result.Trap = Value.Trap;
             }
+            return true;
+        };
+
+        const PackLengthMap KnownPacks = HasAnyPackExpansion ? PackExpander::buildPackLengthMap(Session, CurrentScope, &Active->ValuePacks) : PackLengthMap{};
+        for (const auto& Item : Expr.Elements)
+        {
+            if (Item.IsPackExpansion)
+            {
+                std::vector<core::Name> PackNames;
+                std::size_t Len = 0U;
+                INK_RETURN_IF(!PackExpander(Session).collectParticipatingPacks(Item.Value, KnownPacks, PackNames, Len, Active->Source, Item.Span), Err);
+                const auto SavedValuePacks = Active->ValuePacks;
+                for (std::size_t E = 0U; E < Len; ++E)
+                {
+                    const ScopeId ElemScope = Session.nameResolver().createScope(CurrentScope, Active->OwnerModule, ScopeKind::TemplateParams);
+                    Session.nameResolver().scope(ElemScope).ActiveSkeleton = Session.nameResolver().scope(CurrentScope).ActiveSkeleton;
+                    Session.nameResolver().scope(ElemScope).ActiveSyntaxRoot = Session.nameResolver().scope(CurrentScope).ActiveSyntaxRoot;
+                    for (const core::Name PName : PackNames)
+                    {
+                        for (ScopeId Cur = CurrentScope; Cur.valid(); Cur = Session.nameResolver().scope(Cur).Parent)
+                        {
+                            const auto& Bound = Session.nameResolver().scope(Cur).BoundTemplateArgs;
+                            if (const auto It = Bound.find(PName); It != Bound.end() && It->second.isPack())
+                            {
+                                Session.nameResolver().scope(ElemScope).BoundTemplateArgs[PName] = It->second.packElements()[E];
+                                break;
+                            }
+                        }
+                        if (const auto VIt = SavedValuePacks.find(PName); VIt != SavedValuePacks.end() && E < VIt->second.Elements.size())
+                        {
+                            const auto& Elem = VIt->second.Elements[E];
+                            SemDeclHeader ParamHdr;
+                            ParamHdr.OwnerDef = Active->OwnerDef;
+                            ParamHdr.LexicalScope = ElemScope;
+                            ParamHdr.Kind = SemDeclKind::Param;
+                            ParamHdr.Name = PName;
+                            ParamHdr.Origin.Source = Active->Source;
+                            ParamHdr.Origin.Span = Item.Span;
+                            const hir::DefId TempDef = Session.allocateDefId(Active->OwnerModule, std::move(ParamHdr));
+                            const hir::TypeId SlotTy = Elem.SlotType;
+                            SemVarDetail Var;
+                            Var.Type = SlotTy;
+                            Var.Mutability = (Session.typeTable().get(SlotTy).Kind == hir::SemTypeKind::Reference || (Elem.Mode && *Elem.Mode == hir::ForwardMode::OwnedRvalue)) ? frontend::ast::MutabilityKind::Const : frontend::ast::MutabilityKind::Var;
+                            Var.HasInitializer = true;
+                            Session.storeVarDetail(TempDef, std::move(Var));
+                            Session.nameResolver().scope(ElemScope).Symbols[PName].push_back(ScopeBindingEntry{.Def = TempDef, .IsValueBinding = true});
+                            Active->LocalSlotsByDef[TempDef] = Elem.RootSlot;
+                            if (Elem.Mode)
+                            {
+                                Active->ForwardParamModes[TempDef] = *Elem.Mode;
+                            }
+                        }
+                    }
+                    const auto Expected = (Target && Arguments.size() < Target->TupleElements.size()) ? std::optional(Target->TupleElements[Arguments.size()]) : std::nullopt;
+                    const bool IsRef = Expected && Table.get(*Expected).Kind == hir::SemTypeKind::Reference;
+                    auto Value = checkExpr(Item.Value, ElemScope, IsRef ? std::optional(Table.get(*Expected).ElementType) : Expected);
+                    INK_RETURN_IF(Value.isError() || !AppendTupleVal(std::move(Value), Item.Span), Err);
+                }
+                continue;
+            }
+            const auto Expected = (Target && Arguments.size() < Target->TupleElements.size()) ? std::optional(Target->TupleElements[Arguments.size()]) : std::nullopt;
+            const bool IsRef = Expected && Table.get(*Expected).Kind == hir::SemTypeKind::Reference;
+            auto Value = checkExpr(Item.Value, CurrentScope, IsRef ? std::optional(Table.get(*Expected).ElementType) : Expected);
+            INK_RETURN_IF(Value.isError() || !AppendTupleVal(std::move(Value), Item.Span), Err);
+        }
+        if (Target && Target->TupleElements.size() != Components.size())
+        {
+            return errorExpr<core::DiagnosticKind::SemaTypeMismatch>(Span, formatTypeName(Session, *ExpectedType), "tuple of length " + std::to_string(Components.size()));
         }
         Result.Type = Table.internTuple(Components);
         INK_RETURN_IF(!Layouts.validateLayout(Result.Type, Active->Source, Span), Err);
@@ -105,11 +220,51 @@ namespace ink::sema
         const auto MaxLength = Session.target().maximumPointerSizeValue();
         std::vector<ast::ArrayElement> Items;
         std::optional<std::uint64_t> Repeat;
+        if (Expr.getKind() == ast::ExprKind::ArrayLiteral)
+        {
+            const auto& Arr = *ast::cast<ast::ArrayLiteralExpr>(&Expr);
+            const bool HasSplicePack = std::ranges::any_of(Arr.Elements, [](const ast::ArrayElement& E)
+                                                           {
+                                                               return E.IsPackExpansion && E.Value != nullptr && E.Value->getKind() == ast::ExprKind::Splice;
+                                                           });
+            if (HasSplicePack)
+            {
+                std::vector<ast::ArrayElement> ExpandedElems;
+                const HygieneId SiteHyg = Active->CurrentHygiene.valid() ? Active->CurrentHygiene : Session.hygieneTable().rootHygieneForModule(Active->OwnerModule);
+                QuoteSpliceEngine Engine(Session);
+                for (const ast::ArrayElement& Elem : Arr.Elements)
+                {
+                    if (Elem.IsPackExpansion && Elem.Value != nullptr && Elem.Value->getKind() == ast::ExprKind::Splice)
+                    {
+                        const auto* Splice = ast::cast<ast::SpliceExpr>(Elem.Value);
+                        const auto Val = resolveSpliceConstant(*Splice, CurrentScope);
+                        INK_RETURN_IF(!Val, Err);
+                        auto Seq = Engine.spliceSequence(*Val, ast::CodeSlotKind::Expr, SiteHyg, Active->OwnerModule, Splice->DollarTokenOrdinal, Active->Source, Elem.Span);
+                        if (!Seq)
+                        {
+                            Session.diagEmitter().emitErrorDiagnostic(std::move(Seq.error()));
+                            return Err;
+                        }
+                        for (const SplicedCodeSlot& Item : *Seq)
+                        {
+                            if (Item.Slot.Expression != nullptr)
+                            {
+                                Active->ExprHygieneOverrides[Item.Slot.Expression] = Item.AppliedHygiene;
+                                ExpandedElems.push_back(ast::ArrayElement{Item.Slot.Expression, false, frontend::tokenizer::Token::InvalidPrePruneOrdinal, Elem.Span});
+                            }
+                        }
+                        continue;
+                    }
+                    ExpandedElems.push_back(Elem);
+                }
+                const auto* SynthArr = Session.syntheticAstContext().make<ast::ArrayLiteralExpr>(Session.syntheticAstContext().copySpan(ExpandedElems), Span);
+                return checkArrayLiteral(*SynthArr, CurrentScope, ExpectedType);
+            }
+        }
         if (Expr.getKind() == ast::ExprKind::ArrayRepeat)
         {
             const auto& Repeated = *ast::cast<ast::ArrayRepeatExpr>(&Expr);
-            const ScopedValue ComptimeGuard(Active->IsComptimeOnly, true);
-            const auto Count = evaluateConstantValue(Repeated.Count, CurrentScope, SizeType, true);
+            const auto Count = evalConstantExpr(Repeated.Count, SizeType, CurrentScope, Active->Source, true);
             INK_RETURN_IF(!Count, Err);
             Repeat = Session.constValPool().get(*Count).intValue().tryGetUInt64();
             INK_RETURN_IF(!Repeat, errorExpr<core::DiagnosticKind::SemaCollectionCapacityOverflow>(Repeated.Count->getSourceRange()));
@@ -138,10 +293,73 @@ namespace ink::sema
         // Preserve the operand itself so that its evaluation cannot be duplicated.
         std::vector<CheckedExprResult> Values;
         std::vector<hir::HirArrayProjection> Projections;
+        std::vector<ast::ArrayElement> ExpandedItems;
         std::uint64_t Length = 0U;
         bool HasSpread = false;
+        const PackLengthMap KnownPacks = PackExpander::buildPackLengthMap(Session, CurrentScope, &Active->ValuePacks);
         for (const auto& Item : Items)
         {
+            if (Item.IsPackExpansion && !KnownPacks.empty())
+            {
+                std::vector<core::Name> PackNames;
+                std::size_t PackLen = 0U;
+                INK_RETURN_IF(!PackExpander(Session).collectParticipatingPacks(Item.Value, KnownPacks, PackNames, PackLen, Active->Source, Item.Span, true), Err);
+                if (!PackNames.empty())
+                {
+                    // Participating packs expand directly (empty pack produces 0 elements, NEVER falls back to container spread!).
+                    const auto SavedValuePacks = Active->ValuePacks;
+                    for (std::size_t E = 0U; E < PackLen; ++E)
+                    {
+                        const ScopeId ElemScope = Session.nameResolver().createScope(CurrentScope, Active->OwnerModule, ScopeKind::TemplateParams);
+                        Session.nameResolver().scope(ElemScope).ActiveSkeleton = Session.nameResolver().scope(CurrentScope).ActiveSkeleton;
+                        Session.nameResolver().scope(ElemScope).ActiveSyntaxRoot = Session.nameResolver().scope(CurrentScope).ActiveSyntaxRoot;
+                        for (const core::Name PName : PackNames)
+                        {
+                            for (ScopeId Cur = CurrentScope; Cur.valid(); Cur = Session.nameResolver().scope(Cur).Parent)
+                            {
+                                const auto& Bound = Session.nameResolver().scope(Cur).BoundTemplateArgs;
+                                if (const auto It = Bound.find(PName); It != Bound.end() && It->second.isPack())
+                                {
+                                    Session.nameResolver().scope(ElemScope).BoundTemplateArgs[PName] = It->second.packElements()[E];
+                                    break;
+                                }
+                            }
+                            if (const auto VIt = SavedValuePacks.find(PName); VIt != SavedValuePacks.end() && E < VIt->second.Elements.size())
+                            {
+                                const auto& Elem = VIt->second.Elements[E];
+                                SemDeclHeader ParamHdr;
+                                ParamHdr.OwnerDef = Active->OwnerDef;
+                                ParamHdr.LexicalScope = ElemScope;
+                                ParamHdr.Kind = SemDeclKind::Param;
+                                ParamHdr.Name = PName;
+                                ParamHdr.Origin.Source = Active->Source;
+                                ParamHdr.Origin.Span = Item.Span;
+                                const hir::DefId TempDef = Session.allocateDefId(Active->OwnerModule, std::move(ParamHdr));
+                                const hir::TypeId SlotTy = Elem.SlotType;
+                                SemVarDetail Var;
+                                Var.Type = SlotTy;
+                                Var.Mutability = (Session.typeTable().get(SlotTy).Kind == hir::SemTypeKind::Reference || (Elem.Mode && *Elem.Mode == hir::ForwardMode::OwnedRvalue)) ? frontend::ast::MutabilityKind::Const : frontend::ast::MutabilityKind::Var;
+                                Var.HasInitializer = true;
+                                Session.storeVarDetail(TempDef, std::move(Var));
+                                Session.nameResolver().scope(ElemScope).Symbols[PName].push_back(ScopeBindingEntry{.Def = TempDef, .IsValueBinding = true});
+                                Active->LocalSlotsByDef[TempDef] = Elem.RootSlot;
+                                if (Elem.Mode)
+                                {
+                                    Active->ForwardParamModes[TempDef] = *Elem.Mode;
+                                }
+                            }
+                        }
+                        auto Val = checkExpr(Item.Value, ElemScope, Element);
+                        INK_RETURN_IF(Val.isError(), Err);
+                        INK_RETURN_IF(1U > MaxLength - Length, errorExpr<core::DiagnosticKind::SemaCollectionCapacityOverflow>(Item.Span));
+                        Projections.push_back({Length, 1U, false, std::nullopt});
+                        Length += 1U;
+                        Values.push_back(std::move(Val));
+                        ExpandedItems.push_back({Item.Value, false, Item.EllipsisTokenOrdinal, Item.Span});
+                    }
+                    continue;
+                }
+            }
             auto Value = checkExpr(Item.Value, CurrentScope, Item.IsPackExpansion ? std::nullopt : Element);
             INK_RETURN_IF(Value.isError(), Err);
             std::uint64_t Count = Repeat.value_or(1U);
@@ -157,7 +375,9 @@ namespace ink::sema
             Projections.push_back({Length, Count, Item.IsPackExpansion, std::nullopt});
             Length += Count;
             Values.push_back(std::move(Value));
+            ExpandedItems.push_back(Item);
         }
+        Items = std::move(ExpandedItems);
         if (!Element)
         {
             Element = unifyBranchArmTypes(Values, Span, nullptr);

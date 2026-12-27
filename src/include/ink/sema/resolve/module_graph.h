@@ -107,9 +107,10 @@ namespace ink::sema
             BuiltinImportAliases builtinAliases(ModuleId Module) const;
             bool bindModuleImports(ModuleId Module, std::span<const frontend::ast::Decl* const> TopLevelItems, std::span<const ModuleId> Scc = {});
             bool rebindDeferredSameSccImports(std::span<const ModuleId> Scc, bool IsFinalPass);
+            bool rebindModuleSccImports(std::span<const ModuleId> Scc, bool IsFinalPass);
 
         private:
-            bool bindImport(const ResolvedImport& Import, bool AllowDefer);
+            bool bindImport(const ResolvedImport& Import, bool AllowDefer, bool SuppressMissingForSpeculation = false);
             SemaSession& Session;
             ModulePathResolver& PathResolver;
             std::unordered_map<std::uint32_t, std::vector<ResolvedImport>> ResolvedImports;

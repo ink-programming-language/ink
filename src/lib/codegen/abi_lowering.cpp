@@ -269,6 +269,12 @@ namespace ink::codegen
                     INK_RETURN_IF(!Lowered, nullptr);
                     break;
                 }
+                if (Types.isRuntimeReflectHandle(Type))
+                {
+                    auto* Ptr = llvm::PointerType::getUnqual(LlvmCtx);
+                    Lowered = llvm::StructType::get(LlvmCtx, {Ptr}, false);
+                    break;
+                }
                 if (Types.isTaskInstance(Type) || Types.isGeneratorInstance(Type, hir::GeneratorKind::Sync) || Types.isGeneratorInstance(Type, hir::GeneratorKind::Async))
                 {
                     auto* Ptr = llvm::PointerType::getUnqual(LlvmCtx);

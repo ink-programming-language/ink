@@ -255,7 +255,7 @@ public func run(x: i32) -> i32
 )ink",
                                core::DiagnosticKind::SemaExprNotCallableIndexableOrDeref);
 
-        expectSourceDiagnostic("func take(x: i32) -> void {}\nfunc run(x: i32) -> void { take(x...); }\n", core::DiagnosticKind::SemaUnsupportedSyntax);
+        expectSourceDiagnostic("func take(x: i32) -> void {}\nfunc run(x: i32) -> void { take(x...); }\n", core::DiagnosticKind::SemaPackExpansionWithoutPack);
     }
 
     // The #[tag(...)] attribute accepts only a single positional integer type argument and rejects named arguments.

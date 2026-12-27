@@ -83,6 +83,14 @@ namespace ink::sema
             return Path.size() > Prefix.size() && Path.starts_with(Prefix) && Path[Prefix.size()] == '.';
         }
 
+        bool isPackageDirectlyAccessible(const SemaSession& Session, std::string_view PackageName) noexcept
+        {
+            const auto& Direct = Session.options().DirectDependencyPackages;
+            INK_RETURN_IF(!Direct.has_value(), true);
+            INK_RETURN_IF(PackageName == core::BuiltinPackage || PackageName == Session.options().CurrentPackageName, true);
+            return Direct->contains(std::string(PackageName));
+        }
+
         bool isKnownPackageRoot(const SemaSession& Session, std::string_view RootSegment) noexcept
         {
             INK_RETURN_IF(RootSegment == core::BuiltinPackage, true);
@@ -98,6 +106,10 @@ namespace ink::sema
             {
                 if (const ModuleInterface* Mod = Session.getModule(ModuleId{static_cast<std::uint32_t>(I)}))
                 {
+                    if (!isPackageDirectlyAccessible(Session, Mod->packageName()))
+                    {
+                        continue;
+                    }
                     const std::string_view Pkg = Mod->packageName();
                     const std::size_t Dot = Pkg.find('.');
                     const std::string_view First = Dot == std::string_view::npos ? Pkg : Pkg.substr(0, Dot);
@@ -114,6 +126,10 @@ namespace ink::sema
             {
                 if (const ModuleInterface* Mod = Session.getModule(ModuleId{static_cast<std::uint32_t>(I)}))
                 {
+                    if (Mod->isConcreteModule() && !isPackageDirectlyAccessible(Session, Mod->packageName()))
+                    {
+                        continue;
+                    }
                     INK_RETURN_IF(isStrictPathPrefix(Mod->canonicalPath(), DirectoryCanonicalPath), true);
                 }
             }
@@ -305,6 +321,14 @@ namespace ink::sema
             if (const std::optional<ModuleId> Found = Session.findModuleByPath(FullPath))
             {
                 const ModuleInterface* Mod = Session.getModule(*Found);
+                if (Mod != nullptr && Mod->isConcreteModule() && !isPackageDirectlyAccessible(Session, Mod->packageName()))
+                {
+                    return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaModuleNotFound>(Span, FullPath).source(Source).build());
+                }
+                if (Mod != nullptr && !Mod->isConcreteModule() && !isPackageDirectlyAccessible(Session, Mod->packageName()) && !hasRegisteredChildModule(Session, FullPath))
+                {
+                    return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaModuleNotFound>(Span, FullPath).source(Source).build());
+                }
                 ResolvedModuleTarget Target;
                 Target.IsConcreteModule = Mod != nullptr && Mod->isConcreteModule();
                 Target.Module = *Found;
@@ -482,14 +506,30 @@ namespace ink::sema
         {
             ModuleInterface* Mod = Session.getModule(*Parent.Module);
             INK_RETURN_IF(Mod == nullptr, std::nullopt);
-            return Mod->probeChildModule(Segment);
+            auto Probed = Mod->probeChildModule(Segment);
+            if (Probed && Probed->has_value())
+            {
+                if (const ModuleInterface* Child = Session.getModule(**Probed); Child != nullptr && Child->isConcreteModule() && !isPackageDirectlyAccessible(Session, Child->packageName()))
+                {
+                    return std::nullopt;
+                }
+            }
+            return Probed;
         }
         if (!Parent.IsConcreteModule && !Parent.CanonicalPath.empty())
         {
             std::string ChildPath = Parent.CanonicalPath;
             ChildPath.push_back('.');
             ChildPath.append(Seg);
-            return Session.findModuleByPath(ChildPath);
+            const auto Found = Session.findModuleByPath(ChildPath);
+            if (Found.has_value())
+            {
+                if (const ModuleInterface* Child = Session.getModule(*Found); Child != nullptr && Child->isConcreteModule() && !isPackageDirectlyAccessible(Session, Child->packageName()))
+                {
+                    return std::nullopt;
+                }
+            }
+            return Found;
         }
         return std::nullopt;
     }
@@ -657,12 +697,112 @@ namespace ink::sema
                 PendingSameSccImports.push_back(std::move(Import));
                 continue;
             }
-            Ok = bindImport(Import, !IsFinalPass) && Ok;
+            Ok = bindImport(Import, !IsFinalPass, false) && Ok;
         }
         return Ok;
     }
 
-    bool ImportBinder::bindImport(const ResolvedImport& Import, bool AllowDefer)
+    bool ImportBinder::rebindModuleSccImports(std::span<const ModuleId> Scc, bool IsFinalPass)
+    {
+        bool Ok = true;
+        for (const ModuleId Importer : Scc)
+        {
+            Session.nameResolver().resetImportBindings(Importer);
+            std::vector<ModulePendingImportLink> Links;
+            if (!IsFinalPass)
+            {
+                if (const auto Found = ResolvedImports.find(Importer.Index); Found != ResolvedImports.end())
+                {
+                    for (const ResolvedImport& Imp : Found->second)
+                    {
+                        if (Imp.Direct != nullptr || !Imp.Target.IsConcreteModule || !Imp.Target.Module.has_value())
+                        {
+                            continue;
+                        }
+                        if (!std::ranges::contains(Scc, *Imp.Target.Module))
+                        {
+                            continue;
+                        }
+                        if (Imp.Item == nullptr)
+                        {
+                            Links.push_back(ModulePendingImportLink{*Imp.Target.Module, core::NAME_None, core::NAME_None, true});
+                        }
+                        else
+                        {
+                            const core::Name LocalName = Imp.Item->Alias != core::NAME_None ? Imp.Item->Alias : Imp.Item->Name;
+                            Links.push_back(ModulePendingImportLink{*Imp.Target.Module, Imp.Item->Name, LocalName, false});
+                        }
+                    }
+                }
+            }
+            Session.nameResolver().setPendingImportLinks(Importer, std::move(Links));
+
+            if (const auto Found = ResolvedImports.find(Importer.Index); Found != ResolvedImports.end())
+            {
+                AttemptDiagnostics SpecDiags;
+                std::optional<AttemptScopeGuard> Guard;
+                if (!IsFinalPass)
+                {
+                    Guard.emplace(Session.diagEmitter(), SpecDiags);
+                }
+                std::vector<ModuleDepEdge> FinalEdges;
+                for (const ModuleDepEdge& Existing : Session.moduleGraph().dependenciesOf(Importer))
+                {
+                    if (Existing.Kind == ModuleDepKind::ImplicitBuiltin || Existing.Kind == ModuleDepKind::ImplicitCore)
+                    {
+                        FinalEdges.push_back(Existing);
+                    }
+                }
+                for (const ResolvedImport& Imp : Found->second)
+                {
+                    const bool IsSameScc = Imp.Target.Module.has_value() && std::ranges::contains(Scc, *Imp.Target.Module);
+                    bool Bound = true;
+                    if (IsFinalPass && !IsSameScc)
+                    {
+                        // Non-SCC imports already emitted any diagnostics during initial bindModuleImports.
+                        AttemptDiagnostics SilentExternal;
+                        AttemptScopeGuard SilentGuard(Session.diagEmitter(), SilentExternal);
+                        Bound = bindImport(Imp, false, false);
+                        SilentGuard.finish(AttemptDisposition::Discard);
+                    }
+                    else
+                    {
+                        Bound = bindImport(Imp, false, !IsFinalPass);
+                    }
+                    if (IsFinalPass && IsSameScc)
+                    {
+                        Ok = Bound && Ok;
+                    }
+                    if (Imp.Direct != nullptr || Imp.Item == nullptr)
+                    {
+                        if (Imp.Target.Module)
+                        {
+                            FinalEdges.push_back(ModuleDepEdge{*Imp.Target.Module, ModuleDepKind::ExplicitImport, Imp.Source, Imp.Span});
+                        }
+                    }
+                    else
+                    {
+                        if (Imp.Submodule)
+                        {
+                            FinalEdges.push_back(ModuleDepEdge{*Imp.Submodule, ModuleDepKind::ExplicitImport, Imp.Source, Imp.Span});
+                        }
+                        if (Imp.Target.Module)
+                        {
+                            FinalEdges.push_back(ModuleDepEdge{*Imp.Target.Module, Imp.Submodule ? ModuleDepKind::DisambiguationProbe : ModuleDepKind::ExplicitImport, Imp.Source, Imp.Span});
+                        }
+                    }
+                }
+                Session.moduleGraph().replaceDependencies(Importer, std::move(FinalEdges));
+                if (Guard.has_value())
+                {
+                    Guard->finish(AttemptDisposition::Discard);
+                }
+            }
+        }
+        return Ok;
+    }
+
+    bool ImportBinder::bindImport(const ResolvedImport& Import, bool AllowDefer, bool SuppressMissingForSpeculation)
     {
         const auto Importer = Import.Importer;
         const auto Source = Import.Source;
@@ -723,6 +863,10 @@ namespace ink::sema
         }
         if (Item != nullptr && Exported->empty())
         {
+            if (SuppressMissingForSpeculation)
+            {
+                return true;
+            }
             const auto Hidden = Session.unwrapModuleLoad(TargetMod->probeHiddenDeclPresence(Item->Name));
             INK_RETURN_IF(!Hidden, false);
             const std::string NameStr(core::NamePool::instance().text(Item->Name));

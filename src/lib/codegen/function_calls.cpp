@@ -105,6 +105,235 @@ namespace ink::codegen
                 }
                 return Length;
             }
+            if (Target->Kind == SliceFromRawParts || Target->Kind == MutSliceFromRawParts)
+            {
+                INK_RETURN_IF(Expr.OrderedEvalArgs.size() != 2U, failExpression(Expr, "fromRawParts requires data pointer and count"));
+                auto* DataPtr = emitRvalue(Expr.OrderedEvalArgs[0], Builder);
+                auto* Count = emitRvalue(Expr.OrderedEvalArgs[1], Builder);
+                INK_RETURN_IF(!DataPtr || !Count, ExpressionStatus::Failed);
+                auto* SliceTy = Abi.lowerStorageType(Expr.type());
+                INK_RETURN_IF(!SliceTy, failExpression(Expr, "failed to lower slice storage type"));
+                llvm::Value* SliceVal = llvm::PoisonValue::get(SliceTy);
+                SliceVal = Builder.CreateInsertValue(SliceVal, DataPtr, 0U, "slice.data");
+                SliceVal = Builder.CreateInsertValue(SliceVal, Count, 1U, "slice.count");
+                if (Dest.Address)
+                {
+                    Dest = selectResultAddress(Dest, Builder);
+                    Builder.CreateAlignedStore(SliceVal, Dest.Address, Dest.GuaranteedAlign);
+                }
+                return SliceVal;
+            }
+            if (Target->Kind == PtrByteOffset)
+            {
+                INK_RETURN_IF(Expr.OrderedEvalArgs.size() != 2U, failExpression(Expr, "byteOffset requires pointer and offset"));
+                auto* Base = emitRvalue(Expr.OrderedEvalArgs[0], Builder);
+                auto* Offset = emitRvalue(Expr.OrderedEvalArgs[1], Builder);
+                INK_RETURN_IF(!Base || !Offset, ExpressionStatus::Failed);
+                auto* Res = Builder.CreateGEP(Builder.getInt8Ty(), Base, Offset, "ptr.boff");
+                if (Dest.Address)
+                {
+                    Builder.CreateAlignedStore(Res, Dest.Address, Dest.GuaranteedAlign);
+                }
+                return Res;
+            }
+            if (Target->Kind == PtrAlignUp)
+            {
+                INK_RETURN_IF(Expr.OrderedEvalArgs.size() != 2U, failExpression(Expr, "alignUp requires pointer and align"));
+                auto* Base = emitRvalue(Expr.OrderedEvalArgs[0], Builder);
+                auto* Align = emitRvalue(Expr.OrderedEvalArgs[1], Builder);
+                INK_RETURN_IF(!Base || !Align, ExpressionStatus::Failed);
+                auto* USizeTy = Abi.pointerSizedIntType();
+                auto* Addr = Builder.CreatePtrToInt(Base, USizeTy, "ptr.addr");
+                auto* One = llvm::ConstantInt::get(USizeTy, 1U);
+                auto* Mask = Builder.CreateSub(Align, One, "align.mask");
+                auto* Aligned = Builder.CreateAnd(Builder.CreateAdd(Addr, Mask), Builder.CreateNot(Mask), "ptr.aligned");
+                auto* Res = Builder.CreateIntToPtr(Aligned, Base->getType(), "ptr.alignup");
+                if (Dest.Address)
+                {
+                    Builder.CreateAlignedStore(Res, Dest.Address, Dest.GuaranteedAlign);
+                }
+                return Res;
+            }
+            if (Target->Kind == IndexUnchecked)
+            {
+                INK_RETURN_IF(Expr.OrderedEvalArgs.size() != 2U, failExpression(Expr, "indexUnchecked requires slice and index"));
+                auto* SliceVal = emitRvalue(Expr.OrderedEvalArgs[0], Builder);
+                auto* IdxVal = emitRvalue(Expr.OrderedEvalArgs[1], Builder);
+                INK_RETURN_IF(!SliceVal || !IdxVal, ExpressionStatus::Failed);
+                const auto& SliceInfo = Session.typeTable().get(Expr.OrderedEvalArgs[0]->type());
+                auto* ElemTy = Abi.lowerStorageType(SliceInfo.ElementType);
+                INK_RETURN_IF(!ElemTy || !ElemTy->isSized(), failExpression(Expr, "unsized element in indexUnchecked"));
+                auto* DataPtr = Builder.CreateExtractValue(SliceVal, 0U, "slice.data");
+                auto* ElemPtr = Builder.CreateInBoundsGEP(ElemTy, DataPtr, IdxVal, "unchecked.ptr");
+                if (Dest.Address)
+                {
+                    Builder.CreateAlignedStore(ElemPtr, Dest.Address, Dest.GuaranteedAlign);
+                }
+                return ElemPtr;
+            }
+            if (Target->Kind == Swap)
+            {
+                INK_RETURN_IF(Expr.OrderedEvalArgs.size() != 2U, failExpression(Expr, "swap requires two references"));
+                auto* PtrA = emitRvalue(Expr.OrderedEvalArgs[0], Builder);
+                auto* PtrB = emitRvalue(Expr.OrderedEvalArgs[1], Builder);
+                INK_RETURN_IF(!PtrA || !PtrB, ExpressionStatus::Failed);
+                const auto* SwapLayout = Session.layoutTable().findLayout(Target->TargetType);
+                if (SwapLayout && SwapLayout->ByteSize > 0U)
+                {
+                    auto* StorageTy = Abi.lowerStorageType(Target->TargetType);
+                    INK_RETURN_IF(!StorageTy || !StorageTy->isSized(), failExpression(Expr, "unsized swap target"));
+                    const auto Align = alignmentOfType(Target->TargetType);
+                    auto* Same = Builder.CreateICmpEQ(PtrA, PtrB, "swap.same");
+                    auto* DoSwapBB = llvm::BasicBlock::Create(Abi.llvmContext(), "swap.do", ActiveFunction);
+                    auto* DoneBB = llvm::BasicBlock::Create(Abi.llvmContext(), "swap.done", ActiveFunction);
+                    Builder.CreateCondBr(Same, DoneBB, DoSwapBB);
+                    Builder.SetInsertPoint(DoSwapBB);
+                    const auto Tmp = temporaryStorage(Target->TargetType, "swap.tmp");
+                    Builder.CreateMemCpy(Tmp.Address, Tmp.GuaranteedAlign, PtrA, Align, SwapLayout->ByteSize);
+                    Builder.CreateMemCpy(PtrA, Align, PtrB, Align, SwapLayout->ByteSize);
+                    Builder.CreateMemCpy(PtrB, Align, Tmp.Address, Tmp.GuaranteedAlign, SwapLayout->ByteSize);
+                    Builder.CreateBr(DoneBB);
+                    Builder.SetInsertPoint(DoneBB);
+                }
+                return ExpressionStatus::Void;
+            }
+            if (Target->Kind == CharFromU32)
+            {
+                INK_RETURN_IF(Expr.OrderedEvalArgs.size() != 1U, failExpression(Expr, "charFromU32 requires code point"));
+                auto* Code = emitRvalue(Expr.OrderedEvalArgs[0], Builder);
+                INK_RETURN_IF(!Code, ExpressionStatus::Failed);
+                auto& Ctx = Abi.llvmContext();
+                auto* I32Ty = llvm::Type::getInt32Ty(Ctx);
+                auto* I8Ty = llvm::Type::getInt8Ty(Ctx);
+                auto* InRange = Builder.CreateICmpULE(Code, llvm::ConstantInt::get(I32Ty, 0x10FFFFU));
+                auto* NotSurr = Builder.CreateOr(Builder.CreateICmpULT(Code, llvm::ConstantInt::get(I32Ty, 0xD800U)), Builder.CreateICmpUGT(Code, llvm::ConstantInt::get(I32Ty, 0xDFFFU)));
+                auto* Valid = Builder.CreateAnd(InRange, NotSurr, "char.valid");
+                auto* OptTy = Abi.lowerStorageType(Expr.type());
+                const auto OptAlign = alignmentOfType(Expr.type());
+                auto* Alloca = Builder.CreateAlloca(OptTy, nullptr, "char.opt");
+                Alloca->setAlignment(OptAlign);
+                Builder.CreateAlignedStore(llvm::Constant::getNullValue(OptTy), Alloca, OptAlign);
+                Builder.CreateAlignedStore(Code, Alloca, llvm::Align(4U));
+                const auto* OptLayout = Session.layoutTable().findLayout(Expr.type());
+                const std::uint64_t EngagedOff = (OptLayout && OptLayout->Fields.size() >= 2U) ? OptLayout->Fields[1].ByteOffset : 4U;
+                auto* EngPtr = Builder.CreateConstInBoundsGEP1_64(I8Ty, Alloca, EngagedOff);
+                Builder.CreateAlignedStore(Builder.CreateZExt(Valid, I8Ty), EngPtr, llvm::Align(1U));
+                auto* Val = Builder.CreateAlignedLoad(OptTy, Alloca, OptAlign);
+                if (Dest.Address)
+                {
+                    Dest = selectResultAddress(Dest, Builder);
+                    Builder.CreateAlignedStore(Val, Dest.Address, Dest.GuaranteedAlign);
+                }
+                return Val;
+            }
+            if (Target->Kind == DefaultInitElement)
+            {
+                INK_RETURN_IF(Expr.OrderedEvalArgs.size() != 1U || !Target->ElementInit, failExpression(Expr, "defaultInitElement requires target ptr and init expr"));
+                auto* DstPtr = emitRvalue(Expr.OrderedEvalArgs[0], Builder);
+                INK_RETURN_IF(!DstPtr, ExpressionStatus::Failed);
+                const ResultAddress DstAddr{DstPtr, alignmentOfType(Target->TargetType)};
+                INK_RETURN_IF(!emitInto(Target->ElementInit, DstAddr, Builder), ExpressionStatus::Failed);
+                return ExpressionStatus::Void;
+            }
+            if (Target->Kind == CopyInitElement)
+            {
+                INK_RETURN_IF(Expr.OrderedEvalArgs.size() != 2U, failExpression(Expr, "copyInitElement requires target ptr and source ref"));
+                auto* DstPtr = emitRvalue(Expr.OrderedEvalArgs[0], Builder);
+                auto* SrcPtr = emitRvalue(Expr.OrderedEvalArgs[1], Builder);
+                INK_RETURN_IF(!DstPtr || !SrcPtr, ExpressionStatus::Failed);
+                const auto Align = alignmentOfType(Target->TargetType);
+                INK_RETURN_IF(!emitCopy(Target->TargetType, {SrcPtr, Align}, {DstPtr, Align}, Builder), ExpressionStatus::Failed);
+                return ExpressionStatus::Void;
+            }
+            if (Target->Kind == FloatToString)
+            {
+                INK_RETURN_IF(Expr.OrderedEvalArgs.size() != 1U, failExpression(Expr, "floatToString requires one argument"));
+                const auto ArgType = Expr.OrderedEvalArgs[0]->type();
+                const auto& ArgInfo = Session.typeTable().get(ArgType);
+                auto* Val = emitRvalue(Expr.OrderedEvalArgs[0], Builder);
+                INK_RETURN_IF(!Val, ExpressionStatus::Failed);
+                const auto StrAlign = alignmentOfType(Expr.type());
+                auto* StrTy = Abi.lowerStorageType(Expr.type());
+                INK_RETURN_IF(!StrTy, failExpression(Expr, "failed to lower string storage type"));
+                const ResultAddress OutSlot = Dest.Address ? selectResultAddress(Dest, Builder) : temporaryStorage(Expr.type(), "str.fmt");
+                if (ArgInfo.Kind == hir::SemTypeKind::Float32 || ArgInfo.Kind == hir::SemTypeKind::Float64)
+                {
+                    auto* Helper = getOrDeclareRuntime(ArgInfo.Kind == hir::SemTypeKind::Float32 ? hir::runtime::F32ToString : hir::runtime::F64ToString);
+                    INK_RETURN_IF(!Helper, ExpressionStatus::Failed);
+                    Builder.CreateCall(Helper, {OutSlot.Address, Val});
+                }
+                else if (ArgInfo.Kind == hir::SemTypeKind::Char)
+                {
+                    auto& Ctx = Abi.llvmContext();
+                    auto* I8Ty = llvm::Type::getInt8Ty(Ctx);
+                    auto* I32Ty = llvm::Type::getInt32Ty(Ctx);
+                    auto* Width = Abi.pointerSizedIntType();
+                    auto* Alloc = getOrDeclareRuntime(hir::runtime::HeapAlloc);
+                    INK_RETURN_IF(!Alloc, ExpressionStatus::Failed);
+                    auto* Len1 = Builder.CreateICmpULE(Val, llvm::ConstantInt::get(I32Ty, 0x7FU));
+                    auto* Len2 = Builder.CreateICmpULE(Val, llvm::ConstantInt::get(I32Ty, 0x7FFU));
+                    auto* Len3 = Builder.CreateICmpULE(Val, llvm::ConstantInt::get(I32Ty, 0xFFFFU));
+                    auto* ByteLen = Builder.CreateSelect(Len1, llvm::ConstantInt::get(Width, 1U), Builder.CreateSelect(Len2, llvm::ConstantInt::get(Width, 2U), Builder.CreateSelect(Len3, llvm::ConstantInt::get(Width, 3U), llvm::ConstantInt::get(Width, 4U))));
+                    auto* AllocBytes = Builder.CreateAdd(ByteLen, llvm::ConstantInt::get(Width, 1U));
+                    auto* Buf = Builder.CreateCall(Alloc, {AllocBytes, llvm::ConstantInt::get(Width, 1U)}, "char.utf8");
+                    emitTrapIf(Builder.CreateIsNull(Buf), hir::HirTrapKind::OutOfMemory, "char.oom", "char.ready", Builder);
+                    auto* B1BB = llvm::BasicBlock::Create(Ctx, "utf8.1", ActiveFunction);
+                    auto* Check2BB = llvm::BasicBlock::Create(Ctx, "utf8.chk2", ActiveFunction);
+                    auto* B2BB = llvm::BasicBlock::Create(Ctx, "utf8.2", ActiveFunction);
+                    auto* Check3BB = llvm::BasicBlock::Create(Ctx, "utf8.chk3", ActiveFunction);
+                    auto* B3BB = llvm::BasicBlock::Create(Ctx, "utf8.3", ActiveFunction);
+                    auto* B4BB = llvm::BasicBlock::Create(Ctx, "utf8.4", ActiveFunction);
+                    auto* DoneBB = llvm::BasicBlock::Create(Ctx, "utf8.done", ActiveFunction);
+                    const auto StoreByte = [&](std::uint64_t Offset, llvm::Value* ByteVal)
+                    {
+                        auto* P = Offset == 0U ? Buf : Builder.CreateConstInBoundsGEP1_64(I8Ty, Buf, Offset);
+                        Builder.CreateAlignedStore(ByteVal, P, llvm::Align(1U));
+                    };
+                    const auto Low6 = [&](unsigned Shift, std::uint8_t Tag)
+                    {
+                        auto* Sh = Shift == 0U ? Val : Builder.CreateLShr(Val, llvm::ConstantInt::get(I32Ty, Shift));
+                        return Builder.CreateOr(Builder.CreateTrunc(Builder.CreateAnd(Sh, llvm::ConstantInt::get(I32Ty, 0x3FU)), I8Ty), llvm::ConstantInt::get(I8Ty, Tag));
+                    };
+                    Builder.CreateCondBr(Len1, B1BB, Check2BB);
+                    Builder.SetInsertPoint(B1BB);
+                    StoreByte(0U, Builder.CreateTrunc(Val, I8Ty));
+                    StoreByte(1U, llvm::ConstantInt::get(I8Ty, 0U));
+                    Builder.CreateBr(DoneBB);
+                    Builder.SetInsertPoint(Check2BB);
+                    Builder.CreateCondBr(Len2, B2BB, Check3BB);
+                    Builder.SetInsertPoint(B2BB);
+                    StoreByte(0U, Builder.CreateOr(Builder.CreateTrunc(Builder.CreateLShr(Val, llvm::ConstantInt::get(I32Ty, 6U)), I8Ty), llvm::ConstantInt::get(I8Ty, 0xC0U)));
+                    StoreByte(1U, Low6(0U, 0x80U));
+                    StoreByte(2U, llvm::ConstantInt::get(I8Ty, 0U));
+                    Builder.CreateBr(DoneBB);
+                    Builder.SetInsertPoint(Check3BB);
+                    Builder.CreateCondBr(Len3, B3BB, B4BB);
+                    Builder.SetInsertPoint(B3BB);
+                    StoreByte(0U, Builder.CreateOr(Builder.CreateTrunc(Builder.CreateLShr(Val, llvm::ConstantInt::get(I32Ty, 12U)), I8Ty), llvm::ConstantInt::get(I8Ty, 0xE0U)));
+                    StoreByte(1U, Low6(6U, 0x80U));
+                    StoreByte(2U, Low6(0U, 0x80U));
+                    StoreByte(3U, llvm::ConstantInt::get(I8Ty, 0U));
+                    Builder.CreateBr(DoneBB);
+                    Builder.SetInsertPoint(B4BB);
+                    StoreByte(0U, Builder.CreateOr(Builder.CreateTrunc(Builder.CreateLShr(Val, llvm::ConstantInt::get(I32Ty, 18U)), I8Ty), llvm::ConstantInt::get(I8Ty, 0xF0U)));
+                    StoreByte(1U, Low6(12U, 0x80U));
+                    StoreByte(2U, Low6(6U, 0x80U));
+                    StoreByte(3U, Low6(0U, 0x80U));
+                    StoreByte(4U, llvm::ConstantInt::get(I8Ty, 0U));
+                    Builder.CreateBr(DoneBB);
+                    Builder.SetInsertPoint(DoneBB);
+                    llvm::Value* StrVal = llvm::PoisonValue::get(StrTy);
+                    StrVal = Builder.CreateInsertValue(StrVal, Buf, 0U);
+                    StrVal = Builder.CreateInsertValue(StrVal, ByteLen, 1U);
+                    Builder.CreateAlignedStore(StrVal, OutSlot.Address, StrAlign);
+                }
+                else
+                {
+                    return failExpression(Expr, "unsupported floatToString argument type");
+                }
+                return Builder.CreateAlignedLoad(StrTy, OutSlot.Address, StrAlign, "str.fmt.val");
+            }
+            INK_RETURN_IF(Target->Kind == RuntimeReflectOp, emitRuntimeReflectOp(Expr, *Target, Dest, Builder));
             INK_RETURN_IF(Target->Kind == RawAlloc || Target->Kind == RawFree || Target->Kind == RawAllocArray || Target->Kind == RawFreeArray, emitBuffer(Expr, *Target, Dest, Builder));
         }
         return emitCallPayload(Expr, &Expr, {}, Dest, Builder);

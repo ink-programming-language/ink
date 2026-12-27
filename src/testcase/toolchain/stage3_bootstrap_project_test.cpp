@@ -255,7 +255,11 @@ namespace ink::toolchain::test
         const auto CoreUtil = CoreRoot / "util.ink";
         const auto AppFile = Temp.path() / "app.ink";
 
-        writeText(BuiltinFile, "public struct string { public var len: usize; }\n");
+        const std::filesystem::path RepoBuiltin = std::filesystem::path(INK_REPO_SOURCE_DIR) / "src" / "std" / "builtin.ink";
+        std::ifstream BuiltinIn(RepoBuiltin, std::ios::binary);
+        ASSERT_TRUE(BuiltinIn.is_open());
+        const std::string RealBuiltinSource((std::istreambuf_iterator<char>(BuiltinIn)), std::istreambuf_iterator<char>());
+        writeText(BuiltinFile, RealBuiltinSource);
         writeText(CoreMod, "import std.core.util;\npublic func coreAnswer() -> i32 { return std.core.util.utilAnswer(); }\n");
         writeText(CoreUtil, "public func utilAnswer() -> i32 { return 17; }\n");
         writeText(AppFile, "public func appAnswer() -> i32 { return 3; }\n");

@@ -92,6 +92,10 @@ namespace ink::sema
             {
                 Owners[Field.FieldType].push_back(Type);
             }
+            if (Table.get(Type).Kind == SemTypeKind::String)
+            {
+                continue;
+            }
             Table.updateNominalFlags(Type, TypeFlags::None);
         }
 
@@ -107,6 +111,10 @@ namespace ink::sema
                 Work.pop_front();
                 Queued.erase(Type);
                 const auto& Value = Table.get(Type);
+                if (Value.Kind == SemTypeKind::String)
+                {
+                    continue;
+                }
                 const auto* InfoPtr = Session.layoutTable().findNominalInfo(Type);
                 if (!InfoPtr)
                 {
@@ -116,6 +124,10 @@ namespace ink::sema
                 const auto* Header = Session.findLoadedDeclHeader(Value.NominalDef);
                 const auto* Attrs = Header->DecodedAttrs;
                 auto Flags = Attrs && Attrs->IsNonMovable ? TypeFlags::IsNonMovable : TypeFlags::None;
+                if (const auto WK = Session.wellKnownItems().identify(Value.NominalDef); WK.has_value() && WellKnownItems::isComptimeOnlyBuiltinKind(*WK))
+                {
+                    Flags |= TypeFlags::IsComptimeOnly;
+                }
                 const bool IsClass = Header->Kind == SemDeclKind::Class;
                 const bool IsInterface = Header->Kind == SemDeclKind::Interface;
                 bool Trivial = !IsClass && !IsInterface && !Info.HasUserDeinit;

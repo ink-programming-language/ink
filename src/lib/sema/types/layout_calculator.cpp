@@ -169,10 +169,45 @@ namespace ink::sema
                             Children.push_back({Capture.FieldType, Input.Source, Input.Span});
                         }
                         break;
+                    case SemTypeKind::String:
+                    case SemTypeKind::Slice:
+                        Nominal = Session.layoutTable().findNominalInfo(Input.Type);
+                        if (Nominal == nullptr && Value.Kind == SemTypeKind::Slice && Value.NominalDef.valid())
+                        {
+                            if (const auto* SliceCont = Session.findExpandedContainer(Value.NominalDef, nullptr))
+                            {
+                                hir::NominalTypeInfo SliceInfo;
+                                SliceInfo.Type = Input.Type;
+                                std::vector<hir::FieldMeta> SliceFields;
+                                const auto PtrTy = Types.internPointer(Value.ElementType, Value.IsConstQual ? hir::Qualifier::Const : hir::Qualifier::Mut);
+                                const auto USizeTy = Types.builtinSizeInt(hir::Signedness::Unsigned);
+                                for (const hir::DefId MDef : SliceCont->OrderedDecls)
+                                {
+                                    const auto* MHdr = Session.findLoadedDeclHeader(MDef);
+                                    if (MHdr && MHdr->Kind == SemDeclKind::Field)
+                                    {
+                                        const std::string_view FName = core::NamePool::instance().text(MHdr->Name);
+                                        const hir::TypeId FTy = FName == "data" ? PtrTy : USizeTy;
+                                        SliceFields.push_back({MDef, Input.Type, MHdr->Name, FTy, 0U, false, false, false});
+                                    }
+                                }
+                                if (SliceFields.size() == 2U)
+                                {
+                                    SliceInfo.Fields = SliceFields;
+                                    Session.storeNominalInfo(Input.Type, SliceInfo);
+                                    Nominal = Session.layoutTable().findNominalInfo(Input.Type);
+                                }
+                            }
+                        }
+                        break;
                     case SemTypeKind::Nominal:
                     case SemTypeKind::NominalInstance:
                         {
                             INK_RETURN_IF(hir::hasTypeFlag(Value.Flags, TypeFlags::IsOpaqueFfi | TypeFlags::IsInterface), true);
+                            if (const auto WK = Session.wellKnownItems().identify(Value.NominalDef); WK.has_value() && WellKnownItems::isRuntimeReflectHandleKind(*WK))
+                            {
+                                break;
+                            }
                             INK_RETURN_IF(!Session.layoutTable().findNominalInfo(Input.Type) && (Types.isTaskInstance(Input.Type) || Types.isGeneratorInstance(Input.Type, hir::GeneratorKind::Sync) || Types.isGeneratorInstance(Input.Type, hir::GeneratorKind::Async)), true);
                             Session.queryEngine().recordDependency(QueryKey::makeType(QueryKind::NominalInfoBuild, Input.Type), Input.Source, Input.Span);
                             Nominal = Session.layoutTable().findNominalInfo(Input.Type);
@@ -296,6 +331,25 @@ namespace ink::sema
                         Layout.ByteSize = Storage->ByteSize;
                         Layout.ByteAlign = Storage->ByteAlign;
                     }
+                    else if ((Value.Kind == SemTypeKind::Nominal || Value.Kind == SemTypeKind::NominalInstance) && Session.wellKnownItems().identify(Value.NominalDef).has_value() && WellKnownItems::isRuntimeReflectHandleKind(*Session.wellKnownItems().identify(Value.NominalDef)))
+                    {
+                        Layout.ByteSize = PtrSize;
+                        Layout.ByteAlign = PtrAlign;
+                        Layout.RequiredAlign = PtrAlign;
+                    }
+                    else if (Value.Kind == SemTypeKind::String || Value.Kind == SemTypeKind::Slice)
+                    {
+                        Layout.ByteSize = PtrSize * 2U;
+                        Layout.ByteAlign = PtrAlign;
+                        if (Nominal != nullptr && Nominal->Fields.size() == 2U)
+                        {
+                            const auto& F0 = Nominal->Fields[0];
+                            const auto& F1 = Nominal->Fields[1];
+                            Fields.push_back({F0.FieldDef, F0.OwnerType, F0.Name, F0.FieldType, 0U, PtrSize, PtrAlign, F0.IsConst, F0.IsRef, F0.IsMutableAttr});
+                            Fields.push_back({F1.FieldDef, F1.OwnerType, F1.Name, F1.FieldType, PtrSize, PtrSize, PtrAlign, F1.IsConst, F1.IsRef, F1.IsMutableAttr});
+                            Layout.Fields = Fields;
+                        }
+                    }
                     else if (Value.Kind == SemTypeKind::Tuple || Value.Kind == SemTypeKind::Closure || Nominal)
                     {
                         const bool IsClass = Nominal != nullptr && hir::hasTypeFlag(Value.Flags, TypeFlags::IsClass);
@@ -344,7 +398,7 @@ namespace ink::sema
                         Layout.ByteSize = std::max<std::uint64_t>(PtrSize, Target.functionPointerByteWidth()) + PtrSize;
                         Layout.ByteAlign = std::max(PtrAlign, Target.functionPointerAlignment());
                     }
-                    else if (Value.Kind == SemTypeKind::String || Value.Kind == SemTypeKind::Slice || Types.isTaskInstance(Input.Type) || Types.isGeneratorInstance(Input.Type, hir::GeneratorKind::Sync) || Types.isGeneratorInstance(Input.Type, hir::GeneratorKind::Async))
+                    else if (Types.isTaskInstance(Input.Type) || Types.isGeneratorInstance(Input.Type, hir::GeneratorKind::Sync) || Types.isGeneratorInstance(Input.Type, hir::GeneratorKind::Async))
                     {
                         Layout.ByteSize = PtrSize * 2U;
                         Layout.ByteAlign = PtrAlign;

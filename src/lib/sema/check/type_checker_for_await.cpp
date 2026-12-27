@@ -85,6 +85,17 @@ namespace ink::sema
             Diagnostics.reportError<core::DiagnosticKind::SemaBootstrapLayoutMismatch>(Active->Source, AwaitSpan, "optional", "expected hasValue(&const self) -> bool and take(&self) -> T");
             return nullptr;
         }
+        for (const auto OptMethod : {Methods.HasValue, Methods.Take})
+        {
+            if (OptMethod.InstanceKey != nullptr)
+            {
+                if (const auto* OptHdr = Session.findLoadedDeclHeader(OptMethod.MethodDef); OptHdr != nullptr && !OptHdr->IsSynthesized)
+                {
+                    static_cast<void>(Types.resolveFuncSignature(OptMethod.MethodDef, OptMethod.InstanceKey));
+                    enqueueIfInstantiated(OptMethod.MethodDef, OptMethod.InstanceKey, AwaitSpan);
+                }
+            }
+        }
         const auto TaskSlot = Builder.allocateSlot({.Kind = hir::LocalSlotKind::AwaitTask, .Type = Next.Type, .Span = AwaitSpan, .DeclarationScope = Fetch});
         Builder.allocateDropFlagForSlot(TaskSlot);
         const auto* Await = Builder.buildAwait(Next.expression(), TaskSlot, Optional, hir::PlaceCategory::Rvalue, AwaitSpan);

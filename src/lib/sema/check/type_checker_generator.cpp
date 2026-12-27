@@ -3,6 +3,7 @@
 #include "ink/sema/types/coroutine_handle.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/sema/flow/flow_analyzer.h"
+#include "ink/sema/generics/template_instantiator.h"
 #include "ink/sema/query/query_engine.h"
 #include "ink/sema/session/type_display.h"
 #include "ink/sema/types/type_resolver.h"
@@ -37,9 +38,16 @@ namespace ink::sema
         INK_RETURN_IF(!Header || Header->OwnerDef != Table.get(Generator).NominalDef || Header->Kind != SemDeclKind::Method || Header->Visibility != frontend::ast::VisibilityKind::Public || Header->IsStatic || Header->IsAsync || Header->IsGenerator || core::NamePool::instance().text(Header->Name) != "next", Invalid("expected a public instance method next(&self)"));
         INK_RETURN_IF(!Key || Key->CanonicalArgs.size() != 1U || !Key->CanonicalArgs.front().isType(), Invalid("missing generator item type"));
         const auto* OptionalKey = Session.internMonomorphKey({.TemplateDef = *OptionalDef, .CanonicalArgs = Key->CanonicalArgs});
-        const auto Optional = Table.findNominal(*OptionalDef, OptionalKey);
-        INK_RETURN_IF(!Optional, Invalid("missing optional instance for the yielded type"));
+        std::optional<hir::TypeId> Optional = Table.findNominal(*OptionalDef, OptionalKey);
         const auto Source = Active->Source;
+        if (!Optional && Instantiator != nullptr)
+        {
+            if (auto Inst = Instantiator->instantiateNominalType(*OptionalDef, *OptionalKey, Active->OwnerModule, Source, Span); Inst.has_value() && Inst->valid() && *Inst != Table.builtinError())
+            {
+                Optional = *Inst;
+            }
+        }
+        INK_RETURN_IF(!Optional, Invalid("missing optional instance for the yielded type"));
         const auto Task = instantiateCoroutineHandle(Session, *TaskDef, *Optional);
         const auto ReceiverType = Table.internReference(Generator, hir::Qualifier::Mut);
         INK_RETURN_IF(!Layouts.computeLayout(ReceiverType, Source, Span) || !Layouts.computeLayout(*Optional, Source, Span) || !Layouts.computeLayout(Task, Source, Span), Error);
@@ -71,6 +79,17 @@ namespace ink::sema
             Engine.recordDependency(QueryKey::makeDecl(QueryKind::DeclSignature, *Next, Key), Source, Span);
             const auto Methods = findIterationMethods(Session, *Optional, Source, Span);
             INK_RETURN_IF(!Methods.Empty.valid() || !Methods.Value.valid(), Invalid("expected public optional() and optional(item: T) constructors"));
+            for (const auto OptMethod : {Methods.Empty, Methods.Value})
+            {
+                if (OptMethod.InstanceKey != nullptr)
+                {
+                    if (const auto* OptHdr = Session.findLoadedDeclHeader(OptMethod.MethodDef); OptHdr != nullptr && !OptHdr->IsSynthesized)
+                    {
+                        static_cast<void>(Types.resolveFuncSignature(OptMethod.MethodDef, OptMethod.InstanceKey));
+                        enqueueIfInstantiated(OptMethod.MethodDef, OptMethod.InstanceKey, Span);
+                    }
+                }
+            }
             const hir::ResolvedMethodRef Wrap{*TaskCtor, Table.get(Task).InstanceKey};
             INK_RETURN_IF(!ensureCoroutineConstructor(Wrap, Task, *Header), Error);
             // This is an ordinary method. Only its result expression creates

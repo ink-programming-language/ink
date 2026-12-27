@@ -71,6 +71,7 @@ namespace ink::sema
             bool IsTemplate = false;
             bool IsOpaqueFfi = false;
             bool IsSynthesized = false;
+            bool IsWrapOriginalImpl = false;
             // Failed evaluation can leave a partial or empty AppliedAttrs span.
             bool AttributeEvaluationFailed = false;
             static constexpr std::uint32_t InvalidStableDeclOrdinal = UINT32_MAX;
@@ -82,6 +83,7 @@ namespace ink::sema
             std::span<const AppliedAttribute> AppliedAttrs;
             const DeclAttrSummary* DecodedAttrs = nullptr;
             const frontend::ast::Decl* AstDecl = nullptr;
+            const frontend::ast::BlockStmt* ReplacedWrapBody = nullptr;
 
             bool requiresAttributeDecode() const noexcept
             {

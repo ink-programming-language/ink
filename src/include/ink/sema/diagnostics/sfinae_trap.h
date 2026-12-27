@@ -66,6 +66,20 @@ namespace ink::sema
             CandidateDiagnostics* ActiveCandidate = nullptr;
     };
 
+    class CandidateSuspendGuard final
+    {
+        public:
+            explicit CandidateSuspendGuard(SemaDiagEmitter& Emitter) noexcept;
+            ~CandidateSuspendGuard() noexcept;
+
+            CandidateSuspendGuard(const CandidateSuspendGuard&) = delete;
+            CandidateSuspendGuard& operator=(const CandidateSuspendGuard&) = delete;
+
+        private:
+            SemaDiagEmitter& Emitter;
+            std::vector<CandidateDiagnostics*> SavedCandidates;
+    };
+
     class SfinaeDiagTrap final
     {
         public:

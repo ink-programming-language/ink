@@ -192,6 +192,91 @@ namespace ink::codegen
         return llvm::ConstantExpr::getGetElementPtr(llvm::Type::getInt8Ty(Abi.llvmContext()), Global, Offset);
     }
 
+    llvm::GlobalVariable* GlobalDataEmitter::emitReadonlyBlobGlobal(std::uint32_t BlobId)
+    {
+        if (const auto It = EmittedReadonlyBlobs.find(BlobId); It != EmittedReadonlyBlobs.end())
+        {
+            return It->second;
+        }
+        const auto Bytes = Session.constValPool().getReadonlyBytes(BlobId);
+        llvm::LLVMContext& Ctx = Abi.llvmContext();
+        llvm::Constant* Data = llvm::ConstantDataArray::get(Ctx, llvm::ArrayRef<std::uint8_t>(Bytes.data(), Bytes.size()));
+        const std::string Name = ".ink.robytes." + std::to_string(BlobId);
+        auto* Global = new llvm::GlobalVariable(LlvmMod, Data->getType(), true, llvm::GlobalValue::PrivateLinkage, Data, Name);
+        Global->setAlignment(llvm::Align(1U));
+        Global->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+        EmittedReadonlyBlobs.emplace(BlobId, Global);
+        return Global;
+    }
+
+    llvm::GlobalVariable* GlobalDataEmitter::emitReadonlySlotGlobal(std::uint32_t SlotId)
+    {
+        if (const auto It = EmittedReadonlySlots.find(SlotId); It != EmittedReadonlySlots.end())
+        {
+            return It->second;
+        }
+        INK_RETURN_IF(SlotId >= Session.constValPool().readonlySlotCount(), nullptr);
+        const auto& Slot = Session.constValPool().getReadonlySlot(SlotId);
+        llvm::Constant* Init = nullptr;
+        if (Slot.PackedElements)
+        {
+            Init = llvm::ConstantDataArray::get(Abi.llvmContext(), llvm::ArrayRef<std::uint8_t>(Slot.PackedElements->data(), Slot.PackedElements->size()));
+        }
+        else if (Slot.Elements.size() == 1U && Slot.LogicalLength <= 1U)
+        {
+            const auto ValId = Session.constValPool().intern(Slot.Elements.front());
+            Init = lowerConstantValue(ValId, Slot.ElementType);
+        }
+        else
+        {
+            const auto ArrTy = Session.typeTable().internArray(Slot.ElementType, Slot.Elements.size());
+            const auto ValId = Session.constValPool().intern(sema::ComptimeValue::makeAggregate(ArrTy, Slot.Elements));
+            Init = lowerConstantValue(ValId, ArrTy);
+        }
+        INK_RETURN_IF(!Init, nullptr);
+        const std::string Name = ".ink.roslot." + std::to_string(SlotId);
+        auto* Global = new llvm::GlobalVariable(LlvmMod, Init->getType(), true, llvm::GlobalValue::PrivateLinkage, Init, Name);
+        if (const auto* Layout = Session.layoutTable().findLayout(Slot.ElementType); Layout && Layout->ByteAlign > 0U)
+        {
+            Global->setAlignment(llvm::Align(Layout->ByteAlign));
+        }
+        EmittedReadonlySlots.emplace(SlotId, Global);
+        return Global;
+    }
+
+    llvm::Constant* GlobalDataEmitter::lowerConstPtrValue(const sema::ConstPtrVal& Ptr)
+    {
+        switch (Ptr.Origin)
+        {
+        case sema::PtrOriginKind::Null:
+            return llvm::ConstantPointerNull::get(llvm::PointerType::getUnqual(Abi.llvmContext()));
+        case sema::PtrOriginKind::StaticGlobal:
+            return globalAddress(Ptr.TargetSymbolDef, Ptr.TargetInstance, Ptr.Position.ByteOffset);
+        case sema::PtrOriginKind::StaticReadonlyBytes:
+            {
+                auto* Blob = emitReadonlyBlobGlobal(Ptr.AllocOrBlobId);
+                INK_RETURN_IF(!Blob, nullptr);
+                INK_RETURN_IF(Ptr.Position.ByteOffset == 0U, Blob);
+                auto* Offset = llvm::ConstantInt::get(Abi.pointerSizedIntType(), Ptr.Position.ByteOffset);
+                return llvm::ConstantExpr::getGetElementPtr(llvm::Type::getInt8Ty(Abi.llvmContext()), Blob, Offset);
+            }
+        case sema::PtrOriginKind::ComptimeReadonlyCopy:
+            {
+                if (Ptr.TargetSymbolDef.valid())
+                {
+                    return globalAddress(Ptr.TargetSymbolDef, Ptr.TargetInstance, Ptr.Position.ByteOffset);
+                }
+                auto* SlotGlobal = emitReadonlySlotGlobal(Ptr.AllocOrBlobId);
+                INK_RETURN_IF(!SlotGlobal, nullptr);
+                INK_RETURN_IF(Ptr.Position.ByteOffset == 0U, SlotGlobal);
+                auto* Offset = llvm::ConstantInt::get(Abi.pointerSizedIntType(), Ptr.Position.ByteOffset);
+                return llvm::ConstantExpr::getGetElementPtr(llvm::Type::getInt8Ty(Abi.llvmContext()), SlotGlobal, Offset);
+            }
+        default:
+            return nullptr;
+        }
+    }
+
     llvm::Constant* GlobalDataEmitter::lowerMaterializedConst(const sema::ComptimeValue& Val, hir::TypeId ExpectedType, llvm::Type* StorageTy)
     {
         switch (Val.Kind)
@@ -281,6 +366,39 @@ namespace ink::codegen
                 auto* Pointer = globalAddress(Slice.GlobalDef, Slice.HostInstance, Slice.Offset * Stride);
                 INK_RETURN_IF(!Pointer, nullptr);
                 return llvm::ConstantStruct::get(llvm::cast<llvm::StructType>(StorageTy), {Pointer, llvm::ConstantInt::get(Abi.pointerSizedIntType(), Slice.Length)});
+            }
+        case sema::ComptimeValueKind::Pointer:
+            return StorageTy->isPointerTy() ? lowerConstPtrValue(Val.PtrPayload) : nullptr;
+        case sema::ComptimeValueKind::SliceView:
+            {
+                INK_RETURN_IF(!StorageTy->isStructTy(), nullptr);
+                INK_RETURN_IF(Val.SliceLen == 0U, llvm::Constant::getNullValue(StorageTy));
+                auto* Ptr = lowerConstPtrValue(Val.PtrPayload);
+                INK_RETURN_IF(!Ptr, nullptr);
+                return llvm::ConstantStruct::get(llvm::cast<llvm::StructType>(StorageTy), {Ptr, llvm::ConstantInt::get(Abi.pointerSizedIntType(), Val.SliceLen)});
+            }
+        case sema::ComptimeValueKind::RuntimeTypeInfoVal:
+            {
+                auto* RttiGV = getOrEmitRuntimeTypeMetadata(Val.metaTypeValue());
+                INK_RETURN_IF(!RttiGV, nullptr);
+                if (auto* StructTy = llvm::dyn_cast<llvm::StructType>(StorageTy))
+                {
+                    return llvm::ConstantStruct::get(StructTy, {RttiGV});
+                }
+                return StorageTy->isPointerTy() ? static_cast<llvm::Constant*>(RttiGV) : nullptr;
+            }
+        case sema::ComptimeValueKind::FuncValue:
+            {
+                if (Val.PtrPayload.Origin == sema::PtrOriginKind::Null)
+                {
+                    return (StorageTy->isPointerTy() || StorageTy->isStructTy()) ? llvm::Constant::getNullValue(StorageTy) : nullptr;
+                }
+                if (Val.PtrPayload.Origin == sema::PtrOriginKind::FunctionSym)
+                {
+                    const auto SyntheticSym = sema::ComptimeValue::makeFuncSym(ExpectedType, Val.PtrPayload.TargetSymbolDef, Val.PtrPayload.TargetInstance);
+                    return lowerMaterializedConst(SyntheticSym, ExpectedType, StorageTy);
+                }
+                return nullptr;
             }
         case sema::ComptimeValueKind::Union:
         case sema::ComptimeValueKind::Aggregate:
@@ -550,7 +668,15 @@ namespace ink::codegen
         auto* DeleteFn = getOrDeclareDeleteThunk(TargetType);
         const auto* Layout = Session.layoutTable().findLayout(TargetType);
         INK_RETURN_IF(!TypeDesc || !IfaceIndex || !DropFn || !DeleteFn || !Layout, nullptr);
-        return llvm::ConstantStruct::get(vtableHeaderType(), {TypeDesc, llvm::ConstantPointerNull::get(PtrTy), IfaceIndex, llvm::ConstantInt::get(USizeTy, Layout->ByteSize), llvm::ConstantInt::get(USizeTy, Layout->ByteAlign), DropFn, DeleteFn});
+        llvm::Constant* RttiPtr = llvm::ConstantPointerNull::get(PtrTy);
+        if (ReflectPlan.findTypeMetadata(TargetType) != nullptr)
+        {
+            if (auto* RttiGV = getOrEmitRuntimeTypeMetadata(TargetType))
+            {
+                RttiPtr = RttiGV;
+            }
+        }
+        return llvm::ConstantStruct::get(vtableHeaderType(), {TypeDesc, RttiPtr, IfaceIndex, llvm::ConstantInt::get(USizeTy, Layout->ByteSize), llvm::ConstantInt::get(USizeTy, Layout->ByteAlign), DropFn, DeleteFn});
     }
 
     llvm::GlobalVariable* GlobalDataEmitter::getOrEmitInterfaceIndex(hir::TypeId ImplType)
@@ -912,6 +1038,386 @@ namespace ink::codegen
         return GV;
     }
 
+    llvm::StructType* GlobalDataEmitter::rttiKeySliceType()
+    {
+        auto& Ctx = Abi.llvmContext();
+        return llvm::StructType::get(Ctx, {llvm::PointerType::getUnqual(Ctx), Abi.pointerSizedIntType(), llvm::Type::getInt64Ty(Ctx)}, false);
+    }
+
+    llvm::StructType* GlobalDataEmitter::rttiTagMetadataType()
+    {
+        auto& Ctx = Abi.llvmContext();
+        auto* PtrTy = llvm::PointerType::getUnqual(Ctx);
+        auto* StrTy = Abi.lowerStorageType(Session.typeTable().builtinString());
+        auto* KeyTy = rttiKeySliceType();
+        // { name, tagTypeRtti, rawDataPtr, targetKey, targetKind(i8), recordTypeKey, typeOccurrence(i32) }
+        return llvm::StructType::get(Ctx, {StrTy, PtrTy, PtrTy, KeyTy, llvm::Type::getInt8Ty(Ctx), KeyTy, llvm::Type::getInt32Ty(Ctx)}, false);
+    }
+
+    llvm::StructType* GlobalDataEmitter::rttiFieldMetadataType()
+    {
+        auto& Ctx = Abi.llvmContext();
+        auto* PtrTy = llvm::PointerType::getUnqual(Ctx);
+        auto* USizeTy = Abi.pointerSizedIntType();
+        auto* StrTy = Abi.lowerStorageType(Session.typeTable().builtinString());
+        auto* KeyTy = rttiKeySliceType();
+        // { name, offset, size, effectiveAlign, fieldTypeRtti, flags(i8), tagsPtr, tagsLen, queryHostKey, ownerKey, fieldTypeKey }
+        return llvm::StructType::get(Ctx, {StrTy, USizeTy, USizeTy, USizeTy, PtrTy, llvm::Type::getInt8Ty(Ctx), PtrTy, USizeTy, KeyTy, KeyTy, KeyTy}, false);
+    }
+
+    llvm::StructType* GlobalDataEmitter::rttiMethodMetadataType()
+    {
+        auto& Ctx = Abi.llvmContext();
+        auto* PtrTy = llvm::PointerType::getUnqual(Ctx);
+        auto* USizeTy = Abi.pointerSizedIntType();
+        auto* StrTy = Abi.lowerStorageType(Session.typeTable().builtinString());
+        auto* KeyTy = rttiKeySliceType();
+        // { sourceIfaceRtti, name, flags(i8), paramCount(usize), tagsPtr, tagsLen, queryHostKey, declIdentityKey, sourceIfaceKey }
+        return llvm::StructType::get(Ctx, {PtrTy, StrTy, llvm::Type::getInt8Ty(Ctx), USizeTy, PtrTy, USizeTy, KeyTy, KeyTy, KeyTy}, false);
+    }
+
+    llvm::StructType* GlobalDataEmitter::rttiVariantMetadataType()
+    {
+        auto& Ctx = Abi.llvmContext();
+        auto* PtrTy = llvm::PointerType::getUnqual(Ctx);
+        auto* USizeTy = Abi.pointerSizedIntType();
+        auto* StrTy = Abi.lowerStorageType(Session.typeTable().builtinString());
+        auto* KeyTy = rttiKeySliceType();
+        // { name, isSigned(i8), signedVal(i64), unsignedVal(i64), tagsPtr, tagsLen, enumKey }
+        return llvm::StructType::get(Ctx, {StrTy, llvm::Type::getInt8Ty(Ctx), llvm::Type::getInt64Ty(Ctx), llvm::Type::getInt64Ty(Ctx), PtrTy, USizeTy, KeyTy}, false);
+    }
+
+    llvm::StructType* GlobalDataEmitter::rttiTypeMetadataType()
+    {
+        auto& Ctx = Abi.llvmContext();
+        auto* PtrTy = llvm::PointerType::getUnqual(Ctx);
+        auto* USizeTy = Abi.pointerSizedIntType();
+        auto* StrTy = Abi.lowerStorageType(Session.typeTable().builtinString());
+        auto* KeyTy = rttiKeySliceType();
+        // 0:name, 1:typeKind(i32), 2:size, 3:align, 4:baseTypeRtti, 5:directIfacesPtr, 6:directIfacesLen,
+        // 7:allIfacesPtr, 8:allIfacesLen, 9:fieldsPtr, 10:fieldsLen, 11:methodsPtr, 12:methodsLen,
+        // 13:tagStorageSignedState(i8: 0=none,1=false,2=true), 14:variantsPtr, 15:variantsLen, 16:tagsPtr, 17:tagsLen, 18:selfTypeKey
+        return llvm::StructType::get(Ctx, {StrTy, llvm::Type::getInt32Ty(Ctx), USizeTy, USizeTy, PtrTy, PtrTy, USizeTy, PtrTy, USizeTy, PtrTy, USizeTy, PtrTy, USizeTy, llvm::Type::getInt8Ty(Ctx), PtrTy, USizeTy, PtrTy, USizeTy, KeyTy}, false);
+    }
+
+    llvm::Constant* GlobalDataEmitter::emitKeySliceConstant(std::uint64_t Hash64, std::span<const std::uint8_t> Bytes)
+    {
+        auto& Ctx = Abi.llvmContext();
+        auto* PtrTy = llvm::PointerType::getUnqual(Ctx);
+        auto* USizeTy = Abi.pointerSizedIntType();
+        llvm::Constant* DataPtr = llvm::ConstantPointerNull::get(PtrTy);
+        if (!Bytes.empty())
+        {
+            llvm::Constant* DataConst = llvm::ConstantDataArray::get(Ctx, llvm::ArrayRef<std::uint8_t>(Bytes.data(), Bytes.size()));
+            auto* DataGV = new llvm::GlobalVariable(LlvmMod, DataConst->getType(), true, llvm::GlobalValue::PrivateLinkage, DataConst, ".ink.rkey." + std::to_string(NextKeyBufId++));
+            DataGV->setAlignment(llvm::Align(1U));
+            DataGV->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+            DataPtr = DataGV;
+        }
+        return llvm::ConstantStruct::get(rttiKeySliceType(), {DataPtr, llvm::ConstantInt::get(USizeTy, Bytes.size()), llvm::ConstantInt::get(llvm::Type::getInt64Ty(Ctx), Hash64)});
+    }
+
+    llvm::GlobalVariable* GlobalDataEmitter::getOrEmitKeySliceGlobal(std::uint64_t Hash64, std::span<const std::uint8_t> Bytes)
+    {
+        auto* Init = emitKeySliceConstant(Hash64, Bytes);
+        auto* GV = new llvm::GlobalVariable(LlvmMod, Init->getType(), true, llvm::GlobalValue::PrivateLinkage, Init, ".ink.rkslice." + std::to_string(NextKeyBufId++));
+        GV->setAlignment(llvm::Align(Session.target().pointerAlignment()));
+        GV->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+        return GV;
+    }
+
+    std::pair<llvm::Constant*, llvm::Constant*> GlobalDataEmitter::emitRuntimeTagsHandleSlice(std::span<const sema::RuntimeTagRecord> Tags)
+    {
+        auto& Ctx = Abi.llvmContext();
+        auto* PtrTy = llvm::PointerType::getUnqual(Ctx);
+        auto* USizeTy = Abi.pointerSizedIntType();
+        if (Tags.empty())
+        {
+            return {llvm::ConstantPointerNull::get(PtrTy), llvm::ConstantInt::get(USizeTy, 0U)};
+        }
+        auto* TagMetaTy = rttiTagMetadataType();
+        auto* HandleTy = llvm::StructType::get(Ctx, {PtrTy}, false);
+        std::vector<llvm::Constant*> Handles;
+        Handles.reserve(Tags.size());
+        for (const auto& Tag : Tags)
+        {
+            llvm::Constant* RawDataPtr = llvm::ConstantPointerNull::get(PtrTy);
+            if (Tag.MaterializedRecordConst.valid())
+            {
+                if (auto* RecConst = lowerConstantValue(Tag.MaterializedRecordConst, Tag.RecordType))
+                {
+                    auto* RecGV = new llvm::GlobalVariable(LlvmMod, RecConst->getType(), true, llvm::GlobalValue::PrivateLinkage, RecConst, ".ink.rtagdata." + std::to_string(NextKeyBufId++));
+                    if (const auto* RecLayout = Session.layoutTable().findLayout(Tag.RecordType); RecLayout && RecLayout->ByteAlign > 0U)
+                    {
+                        RecGV->setAlignment(llvm::Align(RecLayout->ByteAlign));
+                    }
+                    RawDataPtr = RecGV;
+                }
+            }
+            llvm::Constant* TagTypeRtti = llvm::ConstantPointerNull::get(PtrTy);
+            if (Tag.TagTypeHasRtti)
+            {
+                if (auto* GV = getOrEmitRuntimeTypeMetadata(Tag.RecordType))
+                {
+                    TagTypeRtti = GV;
+                }
+            }
+            auto* TagInit = llvm::ConstantStruct::get(TagMetaTy, {
+                                                                     emitStaticStringConstant(Tag.AttrName),
+                                                                     TagTypeRtti,
+                                                                     RawDataPtr,
+                                                                     emitKeySliceConstant(Tag.TargetIdentityKeyHash64, Tag.TargetIdentityKeyBytes),
+                                                                     llvm::ConstantInt::get(llvm::Type::getInt8Ty(Ctx), static_cast<std::uint8_t>(Tag.TargetKind)),
+                                                                     emitKeySliceConstant(Tag.RecordTypeKeyHash64, Tag.RecordTypeKeyBytes),
+                                                                     llvm::ConstantInt::get(llvm::Type::getInt32Ty(Ctx), Tag.TypeOccurrence),
+                                                                 });
+            auto* TagGV = new llvm::GlobalVariable(LlvmMod, TagMetaTy, true, llvm::GlobalValue::PrivateLinkage, TagInit, ".ink.rtag." + std::to_string(NextKeyBufId++));
+            TagGV->setAlignment(llvm::Align(Session.target().pointerAlignment()));
+            Handles.push_back(llvm::ConstantStruct::get(HandleTy, {TagGV}));
+        }
+        auto* ArrTy = llvm::ArrayType::get(HandleTy, Handles.size());
+        auto* ArrGV = new llvm::GlobalVariable(LlvmMod, ArrTy, true, llvm::GlobalValue::PrivateLinkage, llvm::ConstantArray::get(ArrTy, Handles), ".ink.rtags." + std::to_string(NextKeyBufId++));
+        ArrGV->setAlignment(llvm::Align(Session.target().pointerAlignment()));
+        return {ArrGV, llvm::ConstantInt::get(USizeTy, Handles.size())};
+    }
+
+    llvm::GlobalVariable* GlobalDataEmitter::getOrEmitRuntimeTypeMetadata(hir::TypeId Type)
+    {
+        INK_RETURN_IF(!Type.valid() || !Session.typeTable().contains(Type), nullptr);
+        if (const auto It = EmittedRuntimeTypeMetas.find(Type); It != EmittedRuntimeTypeMetas.end())
+        {
+            return It->second;
+        }
+        const sema::RuntimeTypeMetadataRecord* Rec = ReflectPlan.findTypeMetadata(Type);
+        INK_RETURN_IF(Rec == nullptr, nullptr);
+
+        const std::string Name = Mangler.mangleRuntimeTypeMetadata(Type);
+        INK_RETURN_IF(Name.empty(), nullptr);
+        if (auto* Existing = LlvmMod.getNamedGlobal(Name))
+        {
+            EmittedRuntimeTypeMetas[Type] = Existing;
+            return Existing;
+        }
+
+        auto& Ctx = Abi.llvmContext();
+        auto* PtrTy = llvm::PointerType::getUnqual(Ctx);
+        auto* USizeTy = Abi.pointerSizedIntType();
+        auto* HandleTy = llvm::StructType::get(Ctx, {PtrTy}, false);
+        auto* MetaTy = rttiTypeMetadataType();
+
+        const auto Linkage = linkageForRuntimeType(Type);
+        const auto Vis = visibilityForRuntimeType(Type);
+        auto* GV = new llvm::GlobalVariable(LlvmMod, MetaTy, true, toLlvmLinkage(Linkage), nullptr, Name);
+        GV->setAlignment(llvm::Align(Session.target().pointerAlignment()));
+        applyVisibilityAndComdat(LlvmMod, *GV, Linkage, false, Vis);
+        // Insert before recursive references (baseType, fields, interfaces, tags) to break self-referential cycles cleanly!
+        EmittedRuntimeTypeMetas[Type] = GV;
+
+        llvm::Constant* BaseRtti = llvm::ConstantPointerNull::get(PtrTy);
+        if (Rec->DirectBaseReflectType.valid())
+        {
+            if (auto* BaseGV = getOrEmitRuntimeTypeMetadata(Rec->DirectBaseReflectType))
+            {
+                BaseRtti = BaseGV;
+            }
+        }
+
+        const auto EmitTypeHandleSlice = [&](std::span<const hir::TypeId> TypesList) -> std::pair<llvm::Constant*, llvm::Constant*>
+        {
+            if (TypesList.empty())
+            {
+                return {llvm::ConstantPointerNull::get(PtrTy), llvm::ConstantInt::get(USizeTy, 0U)};
+            }
+            std::vector<llvm::Constant*> Handles;
+            Handles.reserve(TypesList.size());
+            for (const hir::TypeId Item : TypesList)
+            {
+                auto* ItemGV = getOrEmitRuntimeTypeMetadata(Item);
+                Handles.push_back(llvm::ConstantStruct::get(HandleTy, {ItemGV ? static_cast<llvm::Constant*>(ItemGV) : llvm::ConstantPointerNull::get(PtrTy)}));
+            }
+            auto* ArrTy = llvm::ArrayType::get(HandleTy, Handles.size());
+            auto* ArrGV = new llvm::GlobalVariable(LlvmMod, ArrTy, true, llvm::GlobalValue::PrivateLinkage, llvm::ConstantArray::get(ArrTy, Handles), ".ink.rifaces." + std::to_string(NextKeyBufId++));
+            ArrGV->setAlignment(llvm::Align(Session.target().pointerAlignment()));
+            return {ArrGV, llvm::ConstantInt::get(USizeTy, Handles.size())};
+        };
+
+        const auto [DirectIfacesPtr, DirectIfacesLen] = EmitTypeHandleSlice(Rec->DirectReflectInterfaces);
+        const auto [AllIfacesPtr, AllIfacesLen] = EmitTypeHandleSlice(Rec->AllReflectInterfaces);
+
+        // Fields array of handles.
+        llvm::Constant* FieldsPtr = llvm::ConstantPointerNull::get(PtrTy);
+        llvm::Constant* FieldsLen = llvm::ConstantInt::get(USizeTy, Rec->Fields.size());
+        if (!Rec->Fields.empty())
+        {
+            auto* FieldMetaTy = rttiFieldMetadataType();
+            std::vector<llvm::Constant*> FieldHandles;
+            FieldHandles.reserve(Rec->Fields.size());
+            for (const auto& F : Rec->Fields)
+            {
+                llvm::Constant* FieldTypeRtti = llvm::ConstantPointerNull::get(PtrTy);
+                if (F.FieldTypeHasRtti)
+                {
+                    if (auto* FTGV = getOrEmitRuntimeTypeMetadata(F.FieldType))
+                    {
+                        FieldTypeRtti = FTGV;
+                    }
+                }
+                std::uint8_t Flags = 0U;
+                if (F.IsPublic)
+                {
+                    Flags |= 1U << 0U;
+                }
+                if (F.IsConst)
+                {
+                    Flags |= 1U << 1U;
+                }
+                if (F.IsMutable)
+                {
+                    Flags |= 1U << 2U;
+                }
+                if (F.IsPacked)
+                {
+                    Flags |= 1U << 3U;
+                }
+                if (F.IsRef)
+                {
+                    Flags |= 1U << 4U;
+                }
+                const auto [FTagsPtr, FTagsLen] = emitRuntimeTagsHandleSlice(F.Tags);
+                auto* FInit = llvm::ConstantStruct::get(FieldMetaTy, {
+                                                                         emitStaticStringConstant(F.Name),
+                                                                         llvm::ConstantInt::get(USizeTy, F.Offset),
+                                                                         llvm::ConstantInt::get(USizeTy, F.Size),
+                                                                         llvm::ConstantInt::get(USizeTy, F.EffectiveAlign),
+                                                                         FieldTypeRtti,
+                                                                         llvm::ConstantInt::get(llvm::Type::getInt8Ty(Ctx), Flags),
+                                                                         FTagsPtr,
+                                                                         FTagsLen,
+                                                                         emitKeySliceConstant(F.QueryHostTypeKeyHash64, F.QueryHostTypeKeyBytes),
+                                                                         emitKeySliceConstant(F.OwnerTypeKeyHash64, F.OwnerTypeKeyBytes),
+                                                                         emitKeySliceConstant(F.FieldTypeKeyHash64, F.FieldTypeKeyBytes),
+                                                                     });
+                auto* FGV = new llvm::GlobalVariable(LlvmMod, FieldMetaTy, true, llvm::GlobalValue::PrivateLinkage, FInit, ".ink.rfield." + std::to_string(NextKeyBufId++));
+                FGV->setAlignment(llvm::Align(Session.target().pointerAlignment()));
+                FieldHandles.push_back(llvm::ConstantStruct::get(HandleTy, {FGV}));
+            }
+            auto* ArrTy = llvm::ArrayType::get(HandleTy, FieldHandles.size());
+            auto* ArrGV = new llvm::GlobalVariable(LlvmMod, ArrTy, true, llvm::GlobalValue::PrivateLinkage, llvm::ConstantArray::get(ArrTy, FieldHandles), ".ink.rfields." + std::to_string(NextKeyBufId++));
+            ArrGV->setAlignment(llvm::Align(Session.target().pointerAlignment()));
+            FieldsPtr = ArrGV;
+        }
+
+        // Methods array of handles.
+        llvm::Constant* MethodsPtr = llvm::ConstantPointerNull::get(PtrTy);
+        llvm::Constant* MethodsLen = llvm::ConstantInt::get(USizeTy, Rec->Methods.size());
+        if (!Rec->Methods.empty())
+        {
+            auto* MethodMetaTy = rttiMethodMetadataType();
+            std::vector<llvm::Constant*> MethodHandles;
+            MethodHandles.reserve(Rec->Methods.size());
+            for (const auto& M : Rec->Methods)
+            {
+                llvm::Constant* SrcIfaceRtti = llvm::ConstantPointerNull::get(PtrTy);
+                if (M.SourceIfaceHasRtti && M.SourceInterface.valid())
+                {
+                    if (auto* IGV = getOrEmitRuntimeTypeMetadata(M.SourceInterface))
+                    {
+                        SrcIfaceRtti = IGV;
+                    }
+                }
+                std::uint8_t Flags = 0U;
+                if (M.IsPublic)
+                {
+                    Flags |= 1U << 0U;
+                }
+                if (M.IsStatic)
+                {
+                    Flags |= 1U << 1U;
+                }
+                if (M.IsVirtual)
+                {
+                    Flags |= 1U << 2U;
+                }
+                const auto [MTagsPtr, MTagsLen] = emitRuntimeTagsHandleSlice(M.Tags);
+                auto* MInit = llvm::ConstantStruct::get(MethodMetaTy, {
+                                                                          SrcIfaceRtti,
+                                                                          emitStaticStringConstant(M.Name),
+                                                                          llvm::ConstantInt::get(llvm::Type::getInt8Ty(Ctx), Flags),
+                                                                          llvm::ConstantInt::get(USizeTy, M.ParamCount),
+                                                                          MTagsPtr,
+                                                                          MTagsLen,
+                                                                          emitKeySliceConstant(M.QueryHostTypeKeyHash64, M.QueryHostTypeKeyBytes),
+                                                                          emitKeySliceConstant(M.DeclIdentityKeyHash64, M.DeclIdentityKey),
+                                                                          emitKeySliceConstant(M.SourceIfaceKeyHash64, M.SourceIfaceKeyBytes),
+                                                                      });
+                auto* MGV = new llvm::GlobalVariable(LlvmMod, MethodMetaTy, true, llvm::GlobalValue::PrivateLinkage, MInit, ".ink.rmethod." + std::to_string(NextKeyBufId++));
+                MGV->setAlignment(llvm::Align(Session.target().pointerAlignment()));
+                MethodHandles.push_back(llvm::ConstantStruct::get(HandleTy, {MGV}));
+            }
+            auto* ArrTy = llvm::ArrayType::get(HandleTy, MethodHandles.size());
+            auto* ArrGV = new llvm::GlobalVariable(LlvmMod, ArrTy, true, llvm::GlobalValue::PrivateLinkage, llvm::ConstantArray::get(ArrTy, MethodHandles), ".ink.rmethods." + std::to_string(NextKeyBufId++));
+            ArrGV->setAlignment(llvm::Align(Session.target().pointerAlignment()));
+            MethodsPtr = ArrGV;
+        }
+
+        // Variants array of handles.
+        llvm::Constant* VariantsPtr = llvm::ConstantPointerNull::get(PtrTy);
+        llvm::Constant* VariantsLen = llvm::ConstantInt::get(USizeTy, Rec->Variants.size());
+        if (!Rec->Variants.empty())
+        {
+            auto* VarMetaTy = rttiVariantMetadataType();
+            std::vector<llvm::Constant*> VarHandles;
+            VarHandles.reserve(Rec->Variants.size());
+            for (const auto& V : Rec->Variants)
+            {
+                const auto [VTagsPtr, VTagsLen] = emitRuntimeTagsHandleSlice(V.Tags);
+                auto* VInit = llvm::ConstantStruct::get(VarMetaTy, {
+                                                                       emitStaticStringConstant(V.Name),
+                                                                       llvm::ConstantInt::get(llvm::Type::getInt8Ty(Ctx), V.IsSigned ? 1U : 0U),
+                                                                       llvm::ConstantInt::get(llvm::Type::getInt64Ty(Ctx), static_cast<std::uint64_t>(V.SignedVal)),
+                                                                       llvm::ConstantInt::get(llvm::Type::getInt64Ty(Ctx), V.UnsignedVal),
+                                                                       VTagsPtr,
+                                                                       VTagsLen,
+                                                                       emitKeySliceConstant(V.EnumTypeKeyHash64, V.EnumTypeKeyBytes),
+                                                                   });
+                auto* VGV = new llvm::GlobalVariable(LlvmMod, VarMetaTy, true, llvm::GlobalValue::PrivateLinkage, VInit, ".ink.rvar." + std::to_string(NextKeyBufId++));
+                VGV->setAlignment(llvm::Align(Session.target().pointerAlignment()));
+                VarHandles.push_back(llvm::ConstantStruct::get(HandleTy, {VGV}));
+            }
+            auto* ArrTy = llvm::ArrayType::get(HandleTy, VarHandles.size());
+            auto* ArrGV = new llvm::GlobalVariable(LlvmMod, ArrTy, true, llvm::GlobalValue::PrivateLinkage, llvm::ConstantArray::get(ArrTy, VarHandles), ".ink.rvars." + std::to_string(NextKeyBufId++));
+            ArrGV->setAlignment(llvm::Align(Session.target().pointerAlignment()));
+            VariantsPtr = ArrGV;
+        }
+
+        const auto [TypeTagsPtr, TypeTagsLen] = emitRuntimeTagsHandleSlice(Rec->Tags);
+        const std::uint8_t TagSignedState = !Rec->TagStorageIsSigned.has_value() ? 0U : (*Rec->TagStorageIsSigned ? 2U : 1U);
+
+        auto* Init = llvm::ConstantStruct::get(MetaTy, {
+                                                           emitStaticStringConstant(Rec->CanonicalName),
+                                                           llvm::ConstantInt::get(llvm::Type::getInt32Ty(Ctx), Rec->TypeKindOrdinal),
+                                                           llvm::ConstantInt::get(USizeTy, Rec->Size),
+                                                           llvm::ConstantInt::get(USizeTy, Rec->Align),
+                                                           BaseRtti,
+                                                           DirectIfacesPtr,
+                                                           DirectIfacesLen,
+                                                           AllIfacesPtr,
+                                                           AllIfacesLen,
+                                                           FieldsPtr,
+                                                           FieldsLen,
+                                                           MethodsPtr,
+                                                           MethodsLen,
+                                                           llvm::ConstantInt::get(llvm::Type::getInt8Ty(Ctx), TagSignedState),
+                                                           VariantsPtr,
+                                                           VariantsLen,
+                                                           TypeTagsPtr,
+                                                           TypeTagsLen,
+                                                           emitKeySliceConstant(Rec->TypeKeyHash64, Rec->TypeKeyBytes),
+                                                       });
+        GV->setInitializer(Init);
+        return GV;
+    }
+
     bool GlobalDataEmitter::emitAllPlannedRuntimeTables()
     {
         for (const auto& Rec : ReflectPlan.typeDescs())
@@ -926,6 +1432,10 @@ namespace ink::codegen
             {
                 INK_RETURN_IF(!getOrEmitInterfaceIndex(Rec.TargetType), false);
             }
+        }
+        for (const auto& Meta : ReflectPlan.typeMetadatas())
+        {
+            INK_RETURN_IF(!getOrEmitRuntimeTypeMetadata(Meta.TargetType), false);
         }
         return true;
     }

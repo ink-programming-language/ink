@@ -114,10 +114,20 @@ namespace ink::sema
                 Source = checkExpr(Value, Scope, std::nullopt);
                 INK_RETURN_IF(Source.isError(), false);
                 const auto& Array = Table.get(Source.Type);
-                if (!List || Array.Kind != hir::SemTypeKind::Array)
+                if (Array.Kind != hir::SemTypeKind::Array)
                 {
                     Session.diagEmitter().reportError<core::DiagnosticKind::SemaCollectionSpreadNoExpectedType>(Active->Source, Range);
                     return false;
+                }
+                if (!List)
+                {
+                    // Map spread accepts a fixed array of 2-tuples `array[tuple[K, V], N]`.
+                    const auto& ElemTy = Table.get(Array.ElementType);
+                    if (ElemTy.Kind != hir::SemTypeKind::Tuple || ElemTy.TupleElements.size() != 2U)
+                    {
+                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaCollectionSpreadNoExpectedType>(Active->Source, Range);
+                        return false;
+                    }
                 }
                 Count = Array.ArrayCount;
             }
@@ -234,7 +244,23 @@ namespace ink::sema
             const auto Range = Step.Span;
             const auto SourceScope = Builder.pushCleanupScope(BodyScope);
             std::vector<const hir::HirStmt*> Sequence;
-            const bool ConsumesArray = Step.Spread && Source.Category == hir::PlaceCategory::Rvalue && Table.get(Params[0].Type).Kind != hir::SemTypeKind::Reference && Table.get(Source.Type).ElementType == Expected(0);
+            const bool IsMapSpread = Step.Spread && !List;
+            const auto& SrcArrayInfo = Table.get(Source.Type);
+            bool ConsumesArray = false;
+            if (Step.Spread && Source.Category == hir::PlaceCategory::Rvalue)
+            {
+                if (IsMapSpread)
+                {
+                    const auto& PairInfo = Table.get(SrcArrayInfo.ElementType);
+                    const bool KeyByVal = Table.get(Params[0].Type).Kind != hir::SemTypeKind::Reference && PairInfo.TupleElements[0] == Expected(0);
+                    const bool ValByVal = Table.get(Params[1].Type).Kind != hir::SemTypeKind::Reference && PairInfo.TupleElements[1] == Expected(1);
+                    ConsumesArray = KeyByVal && ValByVal;
+                }
+                else
+                {
+                    ConsumesArray = Table.get(Params[0].Type).Kind != hir::SemTypeKind::Reference && SrcArrayInfo.ElementType == Expected(0);
+                }
+            }
             if (ConsumesArray)
             {
                 // Every element transfers to an insertion parameter. No second
@@ -251,13 +277,37 @@ namespace ink::sema
             const auto* Index = Builder.buildSlotRef(IndexSlot, Size, hir::PlaceCategory::MutablePlace, Range);
             if (Step.Spread)
             {
-                const auto Element = Table.get(Source.Type).ElementType;
+                const auto Element = SrcArrayInfo.ElementType;
                 const auto Category = ConsumesArray ? hir::PlaceCategory::Rvalue : hir::PlaceCategory::ConstPlace;
-                Source.Payload = Builder.buildArrayOrSliceIndex(Source.expression(), Index, Element, Category, hir::BoundsCheckMode::Unchecked, hir::PackedAccess::Aligned, Range);
-                Source.Type = Element;
-                Source.Category = Category;
-                Source = finalizeUntypedOrConvert(std::move(Source), Expected(0), Range);
-                INK_RETURN_IF(Source.isError(), Err);
+                const auto* ElemAccess = Builder.buildArrayOrSliceIndex(Source.expression(), Index, Element, Category, hir::BoundsCheckMode::Unchecked, hir::PackedAccess::Aligned, Range);
+                if (IsMapSpread)
+                {
+                    const auto& PairInfo = Table.get(Element);
+                    CheckedExprResult KeyElem;
+                    KeyElem.Type = PairInfo.TupleElements[0];
+                    KeyElem.Category = Category;
+                    KeyElem.Payload = Builder.buildTupleElement(ElemAccess, 0U, KeyElem.Type, Category, hir::PackedAccess::Aligned, Range);
+                    KeyElem = finalizeUntypedOrConvert(std::move(KeyElem), Expected(0), Range);
+                    INK_RETURN_IF(KeyElem.isError(), Err);
+
+                    CheckedExprResult ValElem;
+                    ValElem.Type = PairInfo.TupleElements[1];
+                    ValElem.Category = Category;
+                    ValElem.Payload = Builder.buildTupleElement(ElemAccess, 1U, ValElem.Type, Category, hir::PackedAccess::Aligned, Range);
+                    ValElem = finalizeUntypedOrConvert(std::move(ValElem), Expected(1), Range);
+                    INK_RETURN_IF(ValElem.isError(), Err);
+
+                    Step.Values[0] = std::move(KeyElem);
+                    Step.Values[1] = std::move(ValElem);
+                }
+                else
+                {
+                    Source.Payload = ElemAccess;
+                    Source.Type = Element;
+                    Source.Category = Category;
+                    Source = finalizeUntypedOrConvert(std::move(Source), Expected(0), Range);
+                    INK_RETURN_IF(Source.isError(), Err);
+                }
             }
             if (Step.Count)
             {

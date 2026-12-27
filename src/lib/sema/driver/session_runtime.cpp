@@ -1,3 +1,5 @@
+#include "ink/sema/comptime/sandbox_file_reader.h"
+#include "ink/sema/diagnostics/sema_diag_emitter.h"
 #include "ink/sema/query/query_engine.h"
 #include "ink/sema/resolve/extend_registry.h"
 #include "ink/sema/resolve/hygiene_table.h"
@@ -16,6 +18,7 @@ namespace ink::sema
                   Resolver(Session),
                   ModulesGraph(),
                   Extensions(Session),
+                  FileReader(Session),
                   Queries(std::make_unique<QueryEngine>(Session, Session.diagEmitter()))
             {
             }
@@ -24,6 +27,7 @@ namespace ink::sema
             NameResolver Resolver;
             ModuleGraph ModulesGraph;
             ExtendRegistry Extensions;
+            SandboxFileReader FileReader;
             std::unique_ptr<QueryEngine> Queries;
     };
 
@@ -47,7 +51,10 @@ namespace ink::sema
 
     void SemaSession::runtimeInvalidateSubgraph(const QueryKey& Root)
     {
-        queryEngine().invalidateSubgraph(Root);
+        if (diagEmitter().currentCandidate() == nullptr)
+        {
+            queryEngine().invalidateSubgraph(Root);
+        }
     }
 
     QueryEngine& SemaSession::queryEngine() noexcept
@@ -100,9 +107,19 @@ namespace ink::sema
         return Runtime->Extensions;
     }
 
+    SandboxFileReader& SemaSession::sandboxFileReader() noexcept
+    {
+        return Runtime->FileReader;
+    }
+
+    const SandboxFileReader& SemaSession::sandboxFileReader() const noexcept
+    {
+        return Runtime->FileReader;
+    }
+
     std::size_t SemaSession::runtimeCurrentWriteVersion() const noexcept
     {
-        return Runtime != nullptr && Runtime->Queries != nullptr ? Runtime->Queries->currentWriteVersion() : 0U;
+        return MetadataHydrationDepth > 0U ? 0U : (Runtime != nullptr && Runtime->Queries != nullptr ? Runtime->Queries->currentWriteVersion() : 0U);
     }
 
     std::size_t SemaSession::runtimeVisibleVersion(const QueryKey& Key) const noexcept

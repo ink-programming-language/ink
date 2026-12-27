@@ -1,4 +1,4 @@
-"""Negative and positive tests for the Stage 0–3 CTest and diagnostic checks."""
+"""Negative and positive tests for the Stage 0–5 CTest and diagnostic checks."""
 
 from contextlib import redirect_stdout
 from io import BytesIO, StringIO
@@ -187,6 +187,66 @@ TEST(Host, Only) {}
         with redirect_stdout(StringIO()) as output:
             report_stage3(manifest, ok_run, True, 1)
         self.assertIn("OK: 1 Stage 3 diagnostics, 1 CTest passes, 1 expected layers verified, 0 unverified", output.getvalue())
+
+    def test_stage4_rejects_wrong_expected_unregistered_unexecuted_and_skipped(self):
+        from check_stage0_coverage import check_stage4_assertions, report_stage4
+
+        owner = "Stage4CoreRangeIntegrationTest.SixRangeSubscriptsDynamicVarRejectedAndBoundsChecks"
+        manifest = {owner: {"task": "4.7", "rule": "op-indexing-slicing", "layer": "diagnostic", "diagnostics": ["INK-S0933"]}}
+        rules = {"op-indexing-slicing"}
+        defined = {"INK-S0933", "INK-S0934"}
+        ok_run = parse_ctest_junit(BytesIO(f'<testsuite><testcase name="{owner}"><system-out>INK_CHECKED_DIAGNOSTIC INK-S0933</system-out></testcase></testsuite>'.encode()))
+        self.assertFalse(check_stage4_assertions(manifest, {owner}, set(), {owner}, ok_run, defined, rules))
+
+        wrong_manifest = {owner: {"task": "4.7", "rule": "op-indexing-slicing", "layer": "diagnostic", "diagnostics": ["INK-S0934"]}}
+        self.assertIn(f"UNCOVERED_STAGE4_DIAGNOSTIC: INK-S0934 in {owner}", check_stage4_assertions(wrong_manifest, {owner}, set(), {owner}, ok_run, defined, rules))
+
+        bad_task = {owner: {"task": "3.6", "rule": "op-indexing-slicing", "layer": "diagnostic", "diagnostics": ["INK-S0933"]}}
+        self.assertIn(f"INVALID_STAGE4_TASK: {owner}", check_stage4_assertions(bad_task, {owner}, set(), {owner}, ok_run, defined, rules))
+
+        for registered, case, mismatch in (
+            (set(), "", "MISSING_REGISTRATION"),
+            ({owner}, "", "UNEXECUTED_TEST"),
+            ({owner}, f'<testcase name="{owner}"><skipped/></testcase>', "SKIPPED_TEST"),
+        ):
+            with self.subTest(mismatch=mismatch):
+                run = parse_ctest_junit(BytesIO(f"<testsuite>{case}</testsuite>".encode()))
+                self.assertIn(f"{mismatch}: {owner}", check_inventory({owner}, registered, run, set()))
+                self.assertIn(f"STAGE4_OWNER_NOT_PASSED: {owner}", check_stage4_assertions(manifest, {owner}, set(), registered, run, defined, rules))
+
+        with redirect_stdout(StringIO()) as output:
+            report_stage4(manifest, ok_run, True, 1)
+        self.assertIn("OK: 1 Stage 4 diagnostics, 1 CTest passes, 1 expected layers verified, 0 unverified", output.getvalue())
+
+    def test_stage5_rejects_wrong_expected_unregistered_unexecuted_and_skipped(self):
+        from check_stage0_coverage import check_stage5_assertions, report_stage5
+
+        owner = "Stage5OptionalTest.OptionalInkVerbatimAndInvertedCompileErrors"
+        manifest = {owner: {"task": "5.5", "rule": "type-optional", "layer": "diagnostic", "diagnostics": ["INK-S0970"]}}
+        rules = {"type-optional"}
+        defined = {"INK-S0970", "INK-S0820"}
+        ok_run = parse_ctest_junit(BytesIO(f'<testsuite><testcase name="{owner}"><system-out>INK_CHECKED_DIAGNOSTIC INK-S0970</system-out></testcase></testsuite>'.encode()))
+        self.assertFalse(check_stage5_assertions(manifest, {owner}, set(), {owner}, ok_run, defined, rules))
+
+        wrong_manifest = {owner: {"task": "5.5", "rule": "type-optional", "layer": "diagnostic", "diagnostics": ["INK-S0820"]}}
+        self.assertIn(f"UNCOVERED_STAGE5_DIAGNOSTIC: INK-S0820 in {owner}", check_stage5_assertions(wrong_manifest, {owner}, set(), {owner}, ok_run, defined, rules))
+
+        bad_task = {owner: {"task": "4.7", "rule": "type-optional", "layer": "diagnostic", "diagnostics": ["INK-S0970"]}}
+        self.assertIn(f"INVALID_STAGE5_TASK: {owner}", check_stage5_assertions(bad_task, {owner}, set(), {owner}, ok_run, defined, rules))
+
+        for registered, case, mismatch in (
+            (set(), "", "MISSING_REGISTRATION"),
+            ({owner}, "", "UNEXECUTED_TEST"),
+            ({owner}, f'<testcase name="{owner}"><skipped/></testcase>', "SKIPPED_TEST"),
+        ):
+            with self.subTest(mismatch=mismatch):
+                run = parse_ctest_junit(BytesIO(f"<testsuite>{case}</testsuite>".encode()))
+                self.assertIn(f"{mismatch}: {owner}", check_inventory({owner}, registered, run, set()))
+                self.assertIn(f"STAGE5_OWNER_NOT_PASSED: {owner}", check_stage5_assertions(manifest, {owner}, set(), registered, run, defined, rules))
+
+        with redirect_stdout(StringIO()) as output:
+            report_stage5(manifest, ok_run, True, 1)
+        self.assertIn("OK: 1 Stage 5 diagnostics, 1 CTest passes, 1 expected layers verified, 0 unverified", output.getvalue())
 
     def test_stage2_requires_an_unambiguous_build_host_flag(self):
         from check_stage0_coverage import read_host_execution_flag

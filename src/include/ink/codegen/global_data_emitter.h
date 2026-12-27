@@ -22,6 +22,7 @@
 namespace ink::sema
 {
     struct ComptimeValue;
+    struct ConstPtrVal;
 } // namespace ink::sema
 
 namespace ink::codegen
@@ -104,8 +105,16 @@ namespace ink::codegen
             llvm::StructType* interfaceIndexHeaderType();
             llvm::StructType* vtableHeaderType();
             llvm::StructType* funcDispatchTableType();
+            llvm::StructType* rttiKeySliceType();
+            llvm::StructType* rttiTagMetadataType();
+            llvm::StructType* rttiFieldMetadataType();
+            llvm::StructType* rttiMethodMetadataType();
+            llvm::StructType* rttiVariantMetadataType();
+            llvm::StructType* rttiTypeMetadataType();
 
             llvm::GlobalVariable* getOrEmitTypeDescriptor(hir::TypeId Type);
+            llvm::GlobalVariable* getOrEmitRuntimeTypeMetadata(hir::TypeId Type);
+            llvm::GlobalVariable* getOrEmitKeySliceGlobal(std::uint64_t Hash64, std::span<const std::uint8_t> Bytes);
             llvm::GlobalVariable* getOrEmitInterfaceIndex(hir::TypeId ImplType);
             llvm::GlobalVariable* getOrEmitClassVTable(hir::TypeId ClassType);
             llvm::GlobalVariable* getOrEmitInterfaceTable(hir::TypeId ImplType, hir::TypeId InterfaceType);
@@ -156,6 +165,9 @@ namespace ink::codegen
             llvm::Constant* lowerMaterializedConst(const sema::ComptimeValue& Value, hir::TypeId ExpectedType, llvm::Type* PlannedType);
             llvm::Constant* lowerAggregate(const sema::ComptimeValue& Value, hir::TypeId ExpectedType, llvm::Type* PlannedType);
             llvm::Constant* globalAddress(hir::DefId GlobalDef, const hir::MonomorphKey* Host, std::uint64_t ByteOffset);
+            llvm::Constant* lowerConstPtrValue(const sema::ConstPtrVal& Ptr);
+            llvm::GlobalVariable* emitReadonlyBlobGlobal(std::uint32_t BlobId);
+            llvm::GlobalVariable* emitReadonlySlotGlobal(std::uint32_t SlotId);
             sema::MachineLinkageKind linkageForRuntimeType(hir::TypeId Type) const noexcept;
             frontend::ast::VisibilityKind visibilityForRuntimeType(hir::TypeId Type) const noexcept;
             llvm::Constant* buildVTableHeaderConstant(hir::TypeId TargetType);
@@ -170,7 +182,10 @@ namespace ink::codegen
             std::unordered_map<std::string, llvm::Constant*> StaticStringCache;
             std::unordered_map<sema::InstantiatedDeclKey, llvm::GlobalVariable*, sema::InstantiatedDeclKeyHash> DeclaredGlobals;
             std::unordered_map<sema::BodyLookupKey, llvm::Function*, sema::BodyLookupKeyHash> DeclaredFunctions;
+            llvm::Constant* emitKeySliceConstant(std::uint64_t Hash64, std::span<const std::uint8_t> Bytes);
+            std::pair<llvm::Constant*, llvm::Constant*> emitRuntimeTagsHandleSlice(std::span<const sema::RuntimeTagRecord> Tags);
             std::unordered_map<hir::TypeId, llvm::GlobalVariable*> EmittedTypeDescs;
+            std::unordered_map<hir::TypeId, llvm::GlobalVariable*> EmittedRuntimeTypeMetas;
             std::unordered_map<hir::TypeId, llvm::GlobalVariable*> EmittedInterfaceIndices;
             std::unordered_map<hir::TypeId, llvm::GlobalVariable*> EmittedClassVTables;
             std::unordered_map<std::uint64_t, llvm::GlobalVariable*> EmittedInterfaceTables;
@@ -182,6 +197,8 @@ namespace ink::codegen
             std::unordered_map<std::string, llvm::GlobalVariable*> EmittedFuncDispatchTables;
             std::vector<PendingClosureEntryStub> PendingClosureEntries;
             std::vector<PendingFuncDispatchThunks> PendingFuncThunks;
+            std::unordered_map<std::uint32_t, llvm::GlobalVariable*> EmittedReadonlyBlobs;
+            std::unordered_map<std::uint32_t, llvm::GlobalVariable*> EmittedReadonlySlots;
             std::uint64_t NextStringId = 0;
             std::uint64_t NextKeyBufId = 0;
     };

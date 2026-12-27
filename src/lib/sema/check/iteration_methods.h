@@ -30,9 +30,35 @@ namespace ink::sema
         const auto Mut = Types.internReference(Optional, hir::Qualifier::Mut);
         const auto Const = Types.internReference(Optional, hir::Qualifier::Const);
         IterationMethods Methods;
-        for (const auto& Header : Session.declHeadersInModule(ModuleId{Type.NominalDef.ModuleIndex}))
+        std::vector<hir::DefId> CandidateDefs;
+        if (const auto* Cont = Session.findExpandedContainer(Type.NominalDef, Key))
         {
+            CandidateDefs.assign(Cont->OrderedDecls.begin(), Cont->OrderedDecls.end());
+        }
+        else
+        {
+            for (const auto& Header : Session.declHeadersInModule(ModuleId{Type.NominalDef.ModuleIndex}))
+            {
+                if (Header.OwnerDef == Type.NominalDef)
+                {
+                    CandidateDefs.push_back(Header.Def);
+                }
+            }
+        }
+        for (const hir::DefId MemberDef : CandidateDefs)
+        {
+            const auto* HeaderPtr = Session.findLoadedDeclHeader(MemberDef);
+            if (!HeaderPtr)
+            {
+                continue;
+            }
+            const auto& Header = *HeaderPtr;
             if (Header.OwnerDef != Type.NominalDef || Header.IsStatic || Header.IsAsync || Header.IsGenerator || Header.IsComptime || Header.Visibility != frontend::ast::VisibilityKind::Public || (Header.Kind != SemDeclKind::Method && Header.Kind != SemDeclKind::Constructor))
+            {
+                continue;
+            }
+            const auto Name = core::NamePool::instance().text(Header.Name);
+            if (Header.Kind != SemDeclKind::Constructor && Name != "hasValue" && Name != "take")
             {
                 continue;
             }
@@ -47,7 +73,6 @@ namespace ink::sema
                 continue;
             }
             const hir::ResolvedMethodRef Method{Header.Def, Key};
-            const auto Name = core::NamePool::instance().text(Header.Name);
             // An imported table with two definitions of the same required
             // operation is invalid, regardless of declaration order.
             hir::ResolvedMethodRef* Selected = nullptr;

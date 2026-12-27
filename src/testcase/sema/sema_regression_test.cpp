@@ -383,10 +383,10 @@ public func run() -> void { take(1); take(2); silent(); }
         }
     }
 
-    // Unsupported for-in and local alias declarations must fail even if no value is consumed.
+    // Unsupported local type and alias declarations must fail even if no value is consumed.
     TEST(SemaRegressionTest, UnsupportedStatementsAreDiagnosed)
     {
-        for (const auto* Text : {"func f() -> i32 { for (i in items) { return 7; } return 3; }", "func f() -> i32 { using I = i32; return 1; }"})
+        for (const auto* Text : {"func f() -> i32 { struct LocalS { var x: i32; } return 7; }", "func f() -> i32 { using I = i32; return 1; }"})
         {
             SemaTestHarness Harness;
             ASSERT_TRUE(Harness.addSourceModule("app", Text));
@@ -969,21 +969,28 @@ public func run() -> void { take(1); take(2); silent(); }
         EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaComptimeOnlyTypeInRuntime));
     }
 
-    // A runtime break cannot jump to the label of a compile-time loop.
+    // A runtime break cannot target a splice-body comptime for label, a comptime break cannot target a runtime loop, while a runtime break can target a block-body comptime for (ct-for).
     TEST(SemaRegressionTest, ComptimeJumpCannotCrossStage)
     {
         SemaTestHarness Harness;
         auto& Session = *Harness.Session;
         LabelScopeStack Labels;
-        ActiveLabelFrame Loop;
-        Loop.Kind = LabelTargetKind::ComptimeForBlock;
-        Loop.Label = core::NamePool::instance().intern("outer");
-        ASSERT_TRUE(Labels.pushTarget(Loop, Session.diagEmitter(), Session.hygieneTable()));
-        auto Result = Labels.resolveBreakOrContinue(false, false, Loop.Label, {}, {}, {}, Session.hygieneTable());
+        ActiveLabelFrame SpliceLoop;
+        SpliceLoop.Kind = LabelTargetKind::ComptimeForSplice;
+        SpliceLoop.Label = core::NamePool::instance().intern("outer");
+        ASSERT_TRUE(Labels.pushTarget(SpliceLoop, Session.diagEmitter(), Session.hygieneTable()));
+        auto Result = Labels.resolveBreakOrContinue(false, false, SpliceLoop.Label, {}, {}, {}, Session.hygieneTable());
         ASSERT_FALSE(Result);
         static_cast<void>(Session.diagEmitter().emitErrorDiagnostic(std::move(Result.error())));
         Session.diagEmitter().finishRequest(false);
         EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaComptimeForInvalidJump));
+
+        ActiveLabelFrame BlockLoop;
+        BlockLoop.Kind = LabelTargetKind::ComptimeForBlock;
+        BlockLoop.Label = core::NamePool::instance().intern("blk");
+        ASSERT_TRUE(Labels.pushTarget(BlockLoop, Session.diagEmitter(), Session.hygieneTable()));
+        auto BlockResult = Labels.resolveBreakOrContinue(false, false, BlockLoop.Label, {}, {}, {}, Session.hygieneTable());
+        EXPECT_TRUE(BlockResult.has_value());
     }
 
     // A movable rvalue passes through move once, even when an identity cast still wraps a slot reference.
@@ -1050,10 +1057,12 @@ public func input(x: i32) -> i32 {
             EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaPrivateTypeInPublicSignature)) << Harness.dumpDiagnostics();
         }
 
-        // Unsupported top-level declaration must report SemaUnsupportedSyntax instead of succeeding silently.
+        // Unsupported dynamic member type path must report SemaUnsupportedSyntax instead of succeeding silently.
         {
             SemaTestHarness Harness;
-            ASSERT_TRUE(Harness.addSourceModule("app", "attribute UnsupportedAttr();\npublic func ok() -> i32 { return 1; }\n"));
+            ASSERT_TRUE(Harness.addSourceModule("app", R"ink(public func bad(x: (i32).$#("Bar")) -> void {}
+public func ok() -> i32 { return 1; }
+)ink"));
             EXPECT_FALSE(Harness.compile().Succeeded);
             EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaUnsupportedSyntax)) << Harness.dumpDiagnostics();
         }

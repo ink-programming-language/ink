@@ -514,6 +514,8 @@ namespace ink::hir
 
             void bindBuiltinStringDef(DefId StringDecl) noexcept;
             void bindBuiltinSliceDefs(DefId SliceDecl, DefId MutSliceDecl) noexcept;
+            void bindRuntimeReflectHandle(DefId HandleDecl);
+            bool isRuntimeReflectHandle(TypeId Type) const noexcept;
             void updateNominalFlags(TypeId NominalType, TypeFlags Flags) noexcept;
             void setFfiSafeFlag(TypeId Type, bool IsFfiSafe) noexcept;
             std::uint64_t flagGeneration() const noexcept;
@@ -547,6 +549,7 @@ namespace ink::hir
             DefId TaskTemplateDef;
             DefId GeneratorTemplateDef;
             DefId AsyncGeneratorTemplateDef;
+            std::vector<DefId> RuntimeReflectHandleDefs;
             const StructuralHash HashStructure;
             std::deque<SemType> Types;
             std::unordered_map<std::size_t, std::vector<TypeId>> TypesByStructureHash;

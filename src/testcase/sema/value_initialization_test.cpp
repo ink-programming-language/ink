@@ -284,8 +284,8 @@ public func f() -> i32 { return *Left + *Right + Immediate; }
     TEST(ValueInitializationTest, ReadonlyCopyComparisonRequiresRuntimeIdentity)
     {
         using enum core::DiagnosticKind;
-        expectSourceDiagnostic("comptime const X: i32 = 1; comptime const Eq: bool = &X == &X;", SemaComptimeForbiddenOperation);
-        expectSourceDiagnostic("comptime const X: i32 = 1; const Y: i32 = 1; comptime const Eq: bool = &X != &Y;", SemaComptimeForbiddenOperation);
+        expectSourceDiagnostic("comptime const X: i32 = 1; comptime const Eq: bool = &X == &X;", SemaComptimeInvalidPtrCompare);
+        expectSourceDiagnostic("comptime const X: i32 = 1; const Y: i32 = 1; comptime const Eq: bool = &X != &Y;", SemaComptimeInvalidPtrCompare);
         BuiltinSemaTestHarness Harness;
         const auto Module = Harness.addSourceModule("app", "comptime const X: i32 = 1; comptime const Present: bool = &X != nullptr;");
         ASSERT_TRUE(Module);

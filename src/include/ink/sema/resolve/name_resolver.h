@@ -51,6 +51,8 @@ namespace ink::sema
             bool IsValueBinding = false;
             bool IsComptimeConst = false;
             bool IsComptimeVar = false;
+            bool IsTemplateParam = false;
+            std::uint32_t TemplateParamIndex = 0;
             core::SourceId ImportSource;
             core::SourceRange ImportSpan;
     };
@@ -88,6 +90,10 @@ namespace ink::sema
             bool ForbidsSelfRedecl = false;
             bool HasDependentBaseOrTarget = false;
             hir::TypeId BoundSelfType;
+            const hir::MonomorphKey* ActiveInstance = nullptr;
+            const struct TemplateSkeleton* ActiveSkeleton = nullptr;
+            std::optional<SyntaxRootId> ActiveSyntaxRoot;
+            std::unordered_map<core::Name, hir::GenericArg> BoundTemplateArgs;
             std::uint32_t CurrentOrder = 0;
             std::uint32_t CurrentSegmentScopeMark = 0;
             std::unordered_map<core::Name, std::vector<ScopeBindingEntry>> Symbols;
@@ -106,6 +112,7 @@ namespace ink::sema
         ForbiddenInitHookRef,
         BlockedOuterLocalCapture,
         HiddenInstanceMemberRequiresSelf,
+        PrivateCrossModuleOrigin,
     };
 
     struct UnqualifiedLookupResult
@@ -128,9 +135,29 @@ namespace ink::sema
             bool WasInitHook = false;
     };
 
+    struct ModulePendingImportLink
+    {
+            ModuleId TargetModule;
+            core::Name ImportedName = core::NAME_None;
+            core::Name LocalName = core::NAME_None;
+            bool IsWildcard = false;
+    };
+
+    struct SpeculativeLookupObservation
+    {
+            ScopeId UseScope;
+            core::Name Name = core::NAME_None;
+            HygieneId RefHygiene;
+            std::uint32_t UseOrder = 0;
+            std::optional<ModuleId> QualifiedModule;
+            LookupOutcomeKind Kind = LookupOutcomeKind::NotFound;
+            std::vector<hir::DefId> Decls;
+    };
+
     struct QualifiedPathResult
     {
             LookupOutcomeKind Kind = LookupOutcomeKind::NotFound;
+            std::vector<std::uint32_t> PendingProducers;
             std::vector<hir::DefId> Decls;
             std::optional<ModuleId> TargetModule;
             std::size_t ConsumedSegments = 0;
@@ -152,7 +179,12 @@ namespace ink::sema
 
             bool validateProtocolName(core::Name Name, SemDeclKind Kind, core::SourceId Source, core::SourceRange Span) const;
             bool declareSymbol(ScopeId Scope, core::Name Name, ScopeBindingEntry Entry, core::SourceId Source, core::SourceRange Span);
+            void removeDeclFromScope(ScopeId Scope, hir::DefId Def);
             void registerPendingExpansion(ScopeId Scope, PendingExpansionMask Mask);
+            void removePendingExpansion(ScopeId Scope, std::uint32_t ProducerIndex);
+            void clearPendingExpansions(ScopeId Scope);
+            void setPendingImportLinks(ModuleId Importer, std::vector<ModulePendingImportLink> Links);
+            void resetImportBindings(ModuleId Importer);
             bool bindNamespacePath(ModuleId Importer, std::span<const core::Name> PathSegments, ModuleId TargetModule, core::SourceId Source, core::SourceRange Span);
             bool bindModuleAlias(ModuleId Importer, core::Name Alias, ModuleId TargetModule, core::SourceId Source, core::SourceRange Span);
             bool isHardReservedTopLevelName(core::Name Name) const noexcept;
@@ -167,14 +199,71 @@ namespace ink::sema
             std::expected<QualifiedPathResult, ModuleLoadError> resolveQualifiedPath(ScopeId UseScope, std::span<const core::Name> Segments, HygieneId RefHygiene, std::uint32_t UseOrder, core::SourceId UseSource, core::SourceRange UseSpan);
 
         private:
+            friend class SuspendPendingExpansionsGuard;
+            friend class SpeculativeLookupObserverGuard;
+
             void bindPreludeNamespace(ModuleId OwnerModule);
             bool bindModulePath(ModuleId Importer, std::span<const core::Name> Path, bool IsAlias, ModuleId TargetModule, core::SourceId Source, core::SourceRange Span);
             bool diagnoseConflict(core::Name Name, core::SourceId Source, core::SourceRange Span, core::SourceId PreviousSource, core::SourceRange PreviousSpan) const;
+            void collectMatchingPendingProducers(const LexicalScopeNode& Node, core::Name Name, HygieneId RefHygiene, std::uint32_t EffectiveOrder, std::vector<std::uint32_t>& OutProducers, bool& OutWaitForInstantiation, std::optional<std::uint32_t> MinOrderExclusive = std::nullopt) const;
 
             SemaSession& Session;
             std::deque<LexicalScopeNode> Scopes;
             std::unordered_map<ModuleId, std::unique_ptr<NamespaceTreeNode>> ModuleNamespaces;
+            std::unordered_map<std::uint32_t, std::vector<ModulePendingImportLink>> PendingImportLinksByModule;
             std::unordered_set<core::Name> HardReservedNames;
+            bool SuspendAllPendingMasks = false;
+            std::unordered_set<std::uint32_t> SuspendedPendingProducers;
+            std::vector<std::vector<SpeculativeLookupObservation>*> SpeculativeObservers;
+    };
+
+    class SuspendPendingExpansionsGuard final
+    {
+        public:
+            explicit SuspendPendingExpansionsGuard(NameResolver& Resolver) noexcept
+                : Resolver(Resolver),
+                  PreviousAll(Resolver.SuspendAllPendingMasks)
+            {
+                Resolver.SuspendAllPendingMasks = true;
+            }
+
+            ~SuspendPendingExpansionsGuard() noexcept
+            {
+                Resolver.SuspendAllPendingMasks = PreviousAll;
+            }
+
+            SuspendPendingExpansionsGuard(const SuspendPendingExpansionsGuard&) = delete;
+            SuspendPendingExpansionsGuard& operator=(const SuspendPendingExpansionsGuard&) = delete;
+
+        private:
+            NameResolver& Resolver;
+            bool PreviousAll = false;
+    };
+
+    class SpeculativeLookupObserverGuard final
+    {
+        public:
+            SpeculativeLookupObserverGuard(NameResolver& Resolver, std::vector<SpeculativeLookupObservation>& Sink)
+                : Resolver(Resolver),
+                  Sink(&Sink)
+            {
+                Resolver.SpeculativeObservers.push_back(this->Sink);
+            }
+
+            ~SpeculativeLookupObserverGuard() noexcept
+            {
+                if (!Resolver.SpeculativeObservers.empty() && Resolver.SpeculativeObservers.back() == Sink)
+                {
+                    Resolver.SpeculativeObservers.pop_back();
+                }
+            }
+
+            SpeculativeLookupObserverGuard(const SpeculativeLookupObserverGuard&) = delete;
+            SpeculativeLookupObserverGuard& operator=(const SpeculativeLookupObserverGuard&) = delete;
+
+        private:
+            NameResolver& Resolver;
+            std::vector<SpeculativeLookupObservation>* Sink = nullptr;
     };
 } // namespace ink::sema
 

@@ -414,4 +414,113 @@ func readB() -> i32 { var obj = B(); return obj[0]; }
             LastB = B;
         }
     }
+
+    // op-index-protocol + arch-sema-candidate-effects. Re-runs the 3-round Entry[T] e[0] = 1 regression on a generic struct specialization, verifying winner-only private warnings and retained read dependencies.
+    TEST(IndexWriteTest, GenericEntryThreeRoundIndexWriteAndCandidateEffects)
+    {
+        auto GenericEntrySource = [](unsigned Round, bool Warnings) -> std::string
+        {
+            std::string Text = R"ink(
+template[T: type]
+struct Entry {
+    var n: T;
+    var label: string = "";
+)ink";
+            if (Warnings)
+            {
+                Text += "    #[deprecated(\"getter-trial\")]\n";
+            }
+            Text += "    func __getitem__(&self, i: usize) -> ";
+            Text += Round == 3 ? "T" : "&T";
+            Text += R"ink( { return self.n; }
+    func __setitem__(&self, v: string, i: usize) -> void { self.label = move(v); }
+)ink";
+            if (Round != 1)
+            {
+                if (Warnings)
+                {
+                    Text += "    #[deprecated(\"setter-trial\")]\n";
+                }
+                Text += "    func __setitem__(&self, v: T, i: usize) -> void { self.n = v; }\n";
+            }
+            Text += R"ink(}
+
+func writeEntry() -> void {
+    var e = Entry[i32](0);
+    e[0] = 1;
+}
+
+func writeLabel() -> void {
+    var e = Entry[i32](0);
+    e[0] = "s";
+}
+)ink";
+            return Text;
+        };
+
+        for (const bool Warnings : {false, true})
+        {
+            for (unsigned Round = 1; Round <= 3; ++Round)
+            {
+                const auto Text = GenericEntrySource(Round, Warnings);
+                SCOPED_TRACE(Text);
+                BuiltinSemaTestHarness Harness;
+                const auto Module = Harness.addSourceModule("app", Text);
+                ASSERT_TRUE(Module);
+                const auto Result = Harness.compile();
+                ASSERT_EQ(Result.Succeeded, Round != 2) << Harness.dumpDiagnostics();
+                auto& Session = *Harness.Session;
+                auto& Engine = Session.queryEngine();
+                const auto Def = Harness.findDecl(*Module, "writeEntry");
+                ASSERT_TRUE(Def);
+                const auto BodyKey = QueryKey::makeBody({*Def});
+                for (const auto Name : {"__getitem__", "__setitem__"})
+                {
+                    const auto Identifier = core::NamePool::instance().intern(Name);
+                    const auto Probes = Engine.lookupProbesOf(BodyKey);
+                    const auto Probe = std::ranges::find(Probes, Identifier, &LookupProbe::ProbedName);
+                    ASSERT_NE(Probe, Probes.end());
+                    EXPECT_TRUE(Probe->Found);
+                }
+                const auto Messages = Harness.dumpDiagnostics();
+                EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaWarnDeprecatedUse), Warnings && Round != 2 ? 1U : 0U) << Messages;
+                EXPECT_EQ(Messages.contains("getter-trial"), Warnings && Round == 1);
+                EXPECT_EQ(Messages.contains("setter-trial"), Warnings && Round == 3);
+                const auto* Body = Session.findLoweredBody(BodyLookupKey{*Def});
+                if (Round == 2)
+                {
+                    EXPECT_TRUE(Result.HirModules.empty());
+                    EXPECT_FALSE(Body);
+                    INK_ASSERT_OK_AND_ASSIGN(const auto* Diag, Harness.findUniqueDiagnostic(core::DiagnosticKind::SemaAmbiguousOverload));
+                    EXPECT_EQ(Diag->Span.getBegin().getByteOffset(), Text.find("e[0] = 1"));
+                    ASSERT_EQ(Diag->Related.size(), 2U);
+                    continue;
+                }
+                ASSERT_TRUE(Body);
+                ASSERT_EQ(Body->RootBlock->Statements.size(), 2U);
+                if (Round == 1)
+                {
+                    const auto* Write = hir::dynCast<hir::HirAssignStmt>(Body->RootBlock->Statements[1]);
+                    ASSERT_TRUE(Write);
+                    const auto* Ref = hir::dynCast<hir::HirDerefExpr>(Write->Target);
+                    ASSERT_TRUE(Ref);
+                    const auto* Read = hir::dynCast<hir::HirCallExpr>(Ref->PtrExpr);
+                    ASSERT_TRUE(Read && Read->directTarget());
+                    EXPECT_EQ(Read->directTarget()->Callee, Harness.findDecl(*Module, "__getitem__"));
+                    EXPECT_NE(Read->directTarget()->Instance, nullptr);
+                }
+                else
+                {
+                    const auto* Stmt = hir::dynCast<hir::HirExprStmt>(Body->RootBlock->Statements[1]);
+                    ASSERT_TRUE(Stmt);
+                    const auto* Call = hir::dynCast<hir::HirCallExpr>(Stmt->Expr);
+                    ASSERT_TRUE(Call && Call->directTarget());
+                    const auto* Header = Session.findLoadedDeclHeader(Call->directTarget()->Callee);
+                    ASSERT_TRUE(Header);
+                    EXPECT_EQ(core::NamePool::instance().text(Header->Name), "__setitem__");
+                    EXPECT_NE(Call->directTarget()->Instance, nullptr);
+                }
+            }
+        }
+    }
 } // namespace ink::sema::test

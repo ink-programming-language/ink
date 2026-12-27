@@ -111,7 +111,7 @@ namespace ink::sema
         const auto ReadLayout = [&](hir::TypeId Type)
         {
             const auto* Layout = Session.findComputedLayout(Type);
-            Session.queryEngine().recordDependency(QueryKey::makeType(QueryKind::TypeLayoutCompute, Type), Source, Place->span(), Layout != nullptr);
+            Session.queryEngine().recordDependency(QueryKey::makeType(QueryKind::TypeLayoutCompute, Type), Source, Place->span(), Layout != nullptr || !Session.typeTable().requiresTargetLayout(Type));
             return Layout;
         };
         while (Place)
@@ -293,6 +293,12 @@ namespace ink::sema
         {
             INK_RETURN_IF(Op == frontend::ast::BinaryOpKind::Equal, Pool.intern(ComptimeValue::makeBool(ResultType, L.boolValue() == R.boolValue())));
             INK_RETURN_IF(Op == frontend::ast::BinaryOpKind::NotEqual, Pool.intern(ComptimeValue::makeBool(ResultType, L.boolValue() != R.boolValue())));
+        }
+
+        if (Info.Kind == hir::SemTypeKind::MetaType && L.Kind == ComptimeValueKind::MetaType && R.Kind == ComptimeValueKind::MetaType)
+        {
+            INK_RETURN_IF(Op == frontend::ast::BinaryOpKind::Equal, Pool.intern(ComptimeValue::makeBool(ResultType, L.metaTypeValue() == R.metaTypeValue())));
+            INK_RETURN_IF(Op == frontend::ast::BinaryOpKind::NotEqual, Pool.intern(ComptimeValue::makeBool(ResultType, L.metaTypeValue() != R.metaTypeValue())));
         }
 
         INK_RETURN_IF(Info.Kind == hir::SemTypeKind::Char && L.Kind == ComptimeValueKind::Char && R.Kind == ComptimeValueKind::Char, CompareOrd(L.charValue() <=> R.charValue()));

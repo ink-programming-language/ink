@@ -72,9 +72,36 @@ namespace ink::codegen
         auto* Align = llvm::ConstantInt::get(Width, Layout->ByteAlign);
         if (!Allocate)
         {
+            auto* DataPtr = Builder.CreateExtractValue(Operand, 0U, "buffer.data");
+            if (Target.Kind == hir::HirIntrinsicKind::RawFreeArray && !hir::hasTypeFlag(Session.typeTable().get(Target.TargetType).Flags, hir::TypeFlags::HasTrivialDrop))
+            {
+                auto* ElemStorage = Abi.lowerStorageType(Target.TargetType);
+                INK_RETURN_IF(!ElemStorage || !ElemStorage->isSized(), failExpression(Expr, "unsized element in freeArray"));
+                const auto ElemAlign = alignmentOfType(Target.TargetType);
+                auto* EntryBB = Builder.GetInsertBlock();
+                auto* CondBB = llvm::BasicBlock::Create(Builder.getContext(), "freearray.cond", ActiveFunction);
+                auto* DropBB = llvm::BasicBlock::Create(Builder.getContext(), "freearray.drop", ActiveFunction);
+                auto* FreeBB = llvm::BasicBlock::Create(Builder.getContext(), "freearray.free", ActiveFunction);
+                Builder.CreateBr(CondBB);
+                Builder.SetInsertPoint(CondBB);
+                auto* CurIdx = Builder.CreatePHI(Width, 2U, "freearray.cur");
+                CurIdx->addIncoming(Count, EntryBB);
+                auto* HasMore = Builder.CreateICmpUGT(CurIdx, llvm::ConstantInt::get(Width, 0U), "freearray.more");
+                Builder.CreateCondBr(HasMore, DropBB, FreeBB);
+                Builder.SetInsertPoint(DropBB);
+                auto* NextIdx = Builder.CreateSub(CurIdx, llvm::ConstantInt::get(Width, 1U), "freearray.next");
+                auto* ElemPtr = Builder.CreateInBoundsGEP(ElemStorage, DataPtr, NextIdx, "freearray.elem");
+                emitDrop(Target.TargetType, {ElemPtr, ElemAlign}, Builder);
+                if (canEmit(Builder))
+                {
+                    CurIdx->addIncoming(NextIdx, Builder.GetInsertBlock());
+                    Builder.CreateBr(CondBB);
+                }
+                Builder.SetInsertPoint(FreeBB);
+            }
             auto* Free = getOrDeclareRuntime(hir::runtime::HeapFree);
             INK_RETURN_IF(!Free, ExpressionStatus::Failed);
-            Builder.CreateCall(Free, {Builder.CreateExtractValue(Operand, 0U), Bytes, Align});
+            Builder.CreateCall(Free, {DataPtr, Bytes, Align});
             Builder.CreateBr(Done);
             Builder.SetInsertPoint(Done);
             return ExpressionStatus::Void;

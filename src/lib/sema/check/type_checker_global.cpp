@@ -1,5 +1,6 @@
 #include "ink/sema/check/type_checker.h"
 
+#include "ink/core/name/name_pool.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/sema/comptime/value_materializer.h"
 #include "ink/sema/diagnostics/lint_registry.h"
@@ -9,6 +10,7 @@
 #include "ink/sema/query/query_engine.h"
 #include "ink/sema/session/sem_decl.h"
 #include "ink/sema/session/sema_session.h"
+#include "ink/sema/session/type_display.h"
 #include "ink/sema/types/type_resolver.h"
 
 #include <deque>
@@ -30,12 +32,13 @@ namespace ink::sema
             std::vector<std::size_t> Readers;
             std::vector<RequiredStaticSource> RequiredSources;
 
-            GlobalInitCandidate(hir::DefId Def, std::size_t Reader, core::SourceId Source, core::SourceRange Span)
+            GlobalInitCandidate(hir::DefId Def, std::size_t Reader, core::SourceId Source, core::SourceRange Span, const hir::MonomorphKey* Instance = nullptr)
                 : Reader(Reader),
                   Source(Source),
                   Span(Span)
             {
                 Global.GlobalDef = Def;
+                Global.HostInstanceKey = Instance;
             }
     };
 
@@ -43,10 +46,11 @@ namespace ink::sema
     {
         auto& Global = Candidate.Global;
         const auto Def = Header.Def;
+        const auto* InstKey = Global.HostInstanceKey;
         const auto Source = Header.Origin.Source;
         const auto Span = Header.Origin.Span;
         const bool Cached = Candidate.Guard->enterResult() == QueryEnterResult::CacheHitCompleted;
-        const auto* Detail = Cached ? Session.findVarDetail(Def) : requireGlobalDeclType(Def, Source, Span);
+        const auto* Detail = Cached ? Session.findVarDetail(Def, InstKey) : requireGlobalDeclType(Def, Source, Span, InstKey);
         INK_RETURN_IF(!Detail || (Detail->TypeSyntax && !Detail->Type.valid()), false);
         const auto* Attrs = Cached ? Session.findDecodedHeaderAttrs(Def) : Types.readDeclarationAttributes(Header);
         INK_RETURN_IF(!Attrs && Header.requiresAttributeDecode(), false);
@@ -137,7 +141,7 @@ namespace ink::sema
         return true;
     }
 
-    bool TypeChecker::checkGlobalVarInit(hir::DefId GlobalDef, hir::HirGlobalVar& OutGlobalVar, const hir::HirFuncBody*& OutDynamicInitBody)
+    bool TypeChecker::checkGlobalVarInit(hir::DefId GlobalDef, hir::HirGlobalVar& OutGlobalVar, const hir::HirFuncBody*& OutDynamicInitBody, const hir::MonomorphKey* InstanceKey)
     {
         OutGlobalVar = {};
         OutDynamicInitBody = nullptr;
@@ -146,7 +150,7 @@ namespace ink::sema
         auto& Engine = Session.queryEngine();
         std::deque<GlobalInitCandidate> Nodes;
         std::unordered_map<hir::DefId, std::size_t, hir::DefIdHash> Indices;
-        Nodes.emplace_back(GlobalDef, 0U, Root->Origin.Source, Root->Origin.Span);
+        Nodes.emplace_back(GlobalDef, 0U, Root->Origin.Source, Root->Origin.Span, InstanceKey);
         Indices.emplace(GlobalDef, 0U);
         std::vector<std::optional<std::size_t>> Failures;
         std::vector<std::vector<std::size_t>> Readers;
@@ -156,7 +160,7 @@ namespace ink::sema
             auto& Global = Node.Global;
             const auto* Header = Session.findLoadedDeclHeader(Global.GlobalDef);
             INK_RETURN_IF(!Header, false);
-            const auto Key = QueryKey::makeDecl(QueryKind::GlobalInitValue, Global.GlobalDef);
+            const auto Key = QueryKey::makeDecl(QueryKind::GlobalInitValue, Global.GlobalDef, Global.HostInstanceKey);
             const auto& Guard = Node.Guard.emplace(Engine, Key, Node.Source, Node.Span, Index == 0U ? nullptr : &*Nodes[Node.Reader].Guard);
             INK_RETURN_IF(Guard.enterResult() != QueryEnterResult::Entered && Guard.enterResult() != QueryEnterResult::CacheHitCompleted, false);
             INK_RETURN_IF(!checkAndLowerGlobalInit(Node, *Header), false);
@@ -279,10 +283,21 @@ namespace ink::sema
             {
                 if (Failures[I])
                 {
-                    Global.InitKind = hir::GlobalInitKind::DynamicRuntime;
-                    Global.MaterializedInit = {};
-                    Global.DynamicInitBody = Node.Builder->finalizeAfterFlow(std::move(*Node.Body));
-                    Session.registerLoweredBody(BodyLookupKey{Global.GlobalDef, nullptr, 0U, hir::SynthLifecycleTag::DynamicGlobalInit}, Global.DynamicInitBody);
+                    if (Global.HostInstanceKey != nullptr)
+                    {
+                        const auto* Hdr = Session.findLoadedDeclHeader(Global.GlobalDef);
+                        const std::string_view FName = Hdr && Hdr->Name != core::NAME_None ? core::NamePool::instance().text(Hdr->Name) : "<static>";
+                        const auto OwnerTy = Hdr && Hdr->OwnerDef.valid() ? Session.typeTable().findNominal(Hdr->OwnerDef, Global.HostInstanceKey) : std::nullopt;
+                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaGenericStaticFieldNotStaticInit>(Node.Source, Node.Span, FName, OwnerTy ? formatTypeName(Session, *OwnerTy) : std::string("<generic>"));
+                        Ok = false;
+                    }
+                    else
+                    {
+                        Global.InitKind = hir::GlobalInitKind::DynamicRuntime;
+                        Global.MaterializedInit = {};
+                        Global.DynamicInitBody = Node.Builder->finalizeAfterFlow(std::move(*Node.Body));
+                        Session.registerLoweredBody(BodyLookupKey{Global.GlobalDef, nullptr, 0U, hir::SynthLifecycleTag::DynamicGlobalInit}, Global.DynamicInitBody);
+                    }
                 }
                 else
                 {
@@ -291,7 +306,7 @@ namespace ink::sema
                     if (Runtime)
                     {
                         Global.MaterializedInit = *Runtime;
-                        Session.registerMaterializedGlobalInit(Global.GlobalDef, nullptr, *Runtime);
+                        Session.registerMaterializedGlobalInit(Global.GlobalDef, Global.HostInstanceKey, *Runtime);
                     }
                     else
                     {

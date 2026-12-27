@@ -66,6 +66,197 @@ namespace ink::sema
             OutHasExplicitAbi = true;
             return true;
         }
+
+        bool exprReferencesTemplateParam(const SemaSession& Session, const frontend::ast::Expr* Expr, ScopeId Scope)
+        {
+            INK_RETURN_IF(Expr == nullptr, false);
+            switch (Expr->getKind())
+            {
+            case frontend::ast::ExprKind::Identifier:
+                return Session.nameResolver().isOuterTemplateParamName(Scope, frontend::ast::cast<frontend::ast::IdentifierExpr>(Expr)->Name);
+            case frontend::ast::ExprKind::Paren:
+                return exprReferencesTemplateParam(Session, frontend::ast::cast<frontend::ast::ParenExpr>(Expr)->Inner, Scope);
+            case frontend::ast::ExprKind::Unary:
+                return exprReferencesTemplateParam(Session, frontend::ast::cast<frontend::ast::UnaryExpr>(Expr)->Operand, Scope);
+            case frontend::ast::ExprKind::Binary:
+                {
+                    const auto* Bin = frontend::ast::cast<frontend::ast::BinaryExpr>(Expr);
+                    return exprReferencesTemplateParam(Session, Bin->Left, Scope) || exprReferencesTemplateParam(Session, Bin->Right, Scope);
+                }
+            case frontend::ast::ExprKind::Call:
+                {
+                    const auto* Call = frontend::ast::cast<frontend::ast::CallExpr>(Expr);
+                    if (exprReferencesTemplateParam(Session, Call->Callee, Scope))
+                    {
+                        return true;
+                    }
+                    for (const auto& Arg : Call->Args)
+                    {
+                        if (exprReferencesTemplateParam(Session, Arg.Value, Scope))
+                        {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+            case frontend::ast::ExprKind::SubscriptOrGeneric:
+                {
+                    const auto* Sub = frontend::ast::cast<frontend::ast::SubscriptOrGenericExpr>(Expr);
+                    if (exprReferencesTemplateParam(Session, Sub->Target, Scope))
+                    {
+                        return true;
+                    }
+                    for (const auto& Arg : Sub->Args)
+                    {
+                        if (exprReferencesTemplateParam(Session, Arg.Value, Scope))
+                        {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+            case frontend::ast::ExprKind::MemberAccess:
+                return exprReferencesTemplateParam(Session, frontend::ast::cast<frontend::ast::MemberAccessExpr>(Expr)->Base, Scope);
+            case frontend::ast::ExprKind::ArrayLiteral:
+                for (const auto& Elem : frontend::ast::cast<frontend::ast::ArrayLiteralExpr>(Expr)->Elements)
+                {
+                    if (exprReferencesTemplateParam(Session, Elem.Value, Scope))
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            case frontend::ast::ExprKind::Tuple:
+                for (const auto& Elem : frontend::ast::cast<frontend::ast::TupleExpr>(Expr)->Elements)
+                {
+                    if (exprReferencesTemplateParam(Session, Elem.Value, Scope))
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            case frontend::ast::ExprKind::If:
+                {
+                    const auto* Cond = frontend::ast::cast<frontend::ast::IfExpr>(Expr);
+                    return exprReferencesTemplateParam(Session, Cond->Condition, Scope) || exprReferencesTemplateParam(Session, Cond->ThenExpr, Scope) || exprReferencesTemplateParam(Session, Cond->ElseExpr, Scope);
+                }
+            default:
+                return false;
+            }
+        }
+
+        // Expand a single MetaTarget enum ordinal (0..28) into per-scope masks for AttributeDecl.
+        // Returns false if the target is forbidden for AttributeDecl (Decorator, FuncType, FuncBody, or out of range).
+        bool addAttributeMetaTargetMask(std::uint64_t Ordinal, AttributeTargetMasks& OutMasks) noexcept
+        {
+            using namespace MetaTargetBit;
+            constexpr std::size_t Top = static_cast<std::size_t>(AttributeScope::TopLevel);
+            constexpr std::size_t Mem = static_cast<std::size_t>(AttributeScope::Member);
+            constexpr std::size_t Loc = static_cast<std::size_t>(AttributeScope::Local);
+            switch (Ordinal)
+            {
+            case 0U: // Struct
+                OutMasks[Top] |= Struct;
+                OutMasks[Mem] |= Struct;
+                OutMasks[Loc] |= Struct;
+                return true;
+            case 1U: // Class
+                OutMasks[Top] |= Class;
+                OutMasks[Mem] |= Class;
+                OutMasks[Loc] |= Class;
+                return true;
+            case 2U: // Union
+                OutMasks[Top] |= Union;
+                OutMasks[Mem] |= Union;
+                OutMasks[Loc] |= Union;
+                return true;
+            case 3U: // Enum
+                OutMasks[Top] |= Enum;
+                OutMasks[Mem] |= Enum;
+                OutMasks[Loc] |= Enum;
+                return true;
+            case 4U: // Interface
+                OutMasks[Top] |= Interface;
+                OutMasks[Mem] |= Interface;
+                OutMasks[Loc] |= Interface;
+                return true;
+            case 5U: // TypeAlias
+                OutMasks[Top] |= TypeAlias;
+                OutMasks[Mem] |= TypeAlias;
+                OutMasks[Loc] |= TypeAlias;
+                return true;
+            case 6U: // Extend
+                OutMasks[Top] |= Extend;
+                return true;
+            case 7U: // Attribute
+                OutMasks[Top] |= Attribute;
+                return true;
+            case 8U: // Decorator (forbidden)
+                return false;
+            case 9U: // TopLevelVar
+                OutMasks[Top] |= TopLevelVar;
+                return true;
+            case 10U: // TopLevelFunc
+                OutMasks[Top] |= TopLevelFunc;
+                return true;
+            case 11U: // Field
+                OutMasks[Mem] |= Field;
+                return true;
+            case 12U: // MemberFunc
+                OutMasks[Mem] |= MemberFunc;
+                return true;
+            case 13U: // InterfaceFunc
+                OutMasks[Mem] |= InterfaceFunc;
+                return true;
+            case 14U: // LocalFunc
+                OutMasks[Loc] |= LocalFunc;
+                return true;
+            case 15U: // EnumCase
+                OutMasks[Mem] |= EnumCase;
+                return true;
+            case 16U: // MemberType
+                OutMasks[Mem] |= MemberType;
+                return true;
+            case 17U: // MemberTypeAlias
+                OutMasks[Mem] |= MemberTypeAlias;
+                return true;
+            case 18U: // LocalType
+                OutMasks[Loc] |= LocalType;
+                return true;
+            case 19U: // LocalTypeAlias
+                OutMasks[Loc] |= LocalTypeAlias;
+                return true;
+            case 20U: // Import
+                OutMasks[Top] |= Import;
+                return true;
+            case 21U: // FuncType (builtin-only)
+                return false;
+            case 22U: // Lambda
+                OutMasks[Loc] |= Lambda;
+                return true;
+            case 23U: // FuncBody (DecoratorRole.Wrap only)
+                return false;
+            case 24U: // TopLevelDecl wildcard
+                OutMasks[Top] |= TopLevelDecl;
+                return true;
+            case 25U: // TypeMember wildcard
+                OutMasks[Mem] |= TypeMember;
+                return true;
+            case 26U: // InterfaceMember wildcard
+                OutMasks[Mem] |= InterfaceMember;
+                return true;
+            case 27U: // AnyFunc wildcard
+                OutMasks[Top] |= TopLevelFunc;
+                OutMasks[Mem] |= MemberFunc | InterfaceFunc;
+                OutMasks[Loc] |= LocalFunc;
+                return true;
+            case 28U: // LocalDecl wildcard (excludes LocalVar)
+                OutMasks[Loc] |= LocalFunc | LocalType | LocalTypeAlias;
+                return true;
+            default:
+                return false;
+            }
+        }
     } // namespace
 
     AttributeResolver::AttributeResolver(SemaSession& Session, AttributeEvalCallback Evaluate, AttributeTypeEvalCallback EvaluateType)
@@ -74,6 +265,397 @@ namespace ink::sema
           EvaluateType(std::move(EvaluateType))
     {
         INK_PANIC_IF(!this->Evaluate || !this->EvaluateType, "AttributeResolver requires both constant and type evaluators");
+    }
+
+    void AttributeResolver::setCustomAttrHelpers(CustomAttrHelperCallbacks Helpers)
+    {
+        CustomHelpers = std::move(Helpers);
+    }
+
+    bool AttributeResolver::parseCustomAttributeDecl(hir::DefId AttrDeclDef, const frontend::ast::AttributeDecl& AstDecl, ScopeId Scope)
+    {
+        const SemDeclHeader* AttrHdr = Session.findLoadedDeclHeader(AttrDeclDef);
+        INK_RETURN_IF(AttrHdr == nullptr, false);
+        const core::SourceId Source = AttrHdr->Origin.Source;
+        const core::SourceRange Span = AstDecl.getSourceRange();
+        const std::string AttrName = AttrHdr->Name != core::NAME_None ? std::string(core::NamePool::instance().text(AttrHdr->Name)) : std::string("<attribute>");
+
+        const QueryKey Key = QueryKey::makeDecl(QueryKind::AttributeDefRegister, AttrDeclDef);
+        QueryGuard Guard(Session.queryEngine(), Key, Source, Span);
+        if (Guard.enterResult() == QueryEnterResult::CacheHitCompleted)
+        {
+            return Session.findAttributeDef(AttrDeclDef) != nullptr;
+        }
+        INK_RETURN_IF(Guard.enterResult() != QueryEnterResult::Entered, false);
+
+        bool Ok = true;
+        if (AstDecl.modifiers().IsComptime)
+        {
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaAttributeDeclInvalidContext>(Source, Span, AttrName, "attribute declaration cannot have 'comptime' modifier");
+            Ok = false;
+        }
+
+        const auto MetaTargetDef = Session.wellKnownItems().tryGet(WellKnownItemKind::MetaTargetEnum);
+        const auto DeclScopeDef = Session.wellKnownItems().tryGet(WellKnownItemKind::DeclScopeEnum);
+        const auto AttrRetDef = Session.wellKnownItems().tryGet(WellKnownItemKind::AttrRetentionEnum);
+        const hir::TypeId MetaTargetTy = MetaTargetDef ? Session.typeTable().findNominal(*MetaTargetDef).value_or(Session.typeTable().internNominal(*MetaTargetDef, hir::TypeFlags::None)) : hir::TypeId{};
+        const hir::TypeId DeclScopeTy = DeclScopeDef ? Session.typeTable().findNominal(*DeclScopeDef).value_or(Session.typeTable().internNominal(*DeclScopeDef, hir::TypeFlags::None)) : hir::TypeId{};
+        const hir::TypeId AttrRetTy = AttrRetDef ? Session.typeTable().findNominal(*AttrRetDef).value_or(Session.typeTable().internNominal(*AttrRetDef, hir::TypeFlags::None)) : hir::TypeId{};
+
+        auto EvalOptionEnumList = [&](const frontend::ast::MetaOption& Opt, hir::TypeId ExpectedEnumTy, std::string_view KeyName, std::vector<std::uint64_t>& OutOrdinals) -> bool
+        {
+            if (Opt.Value == nullptr)
+            {
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaMetaOptionInvalid>(Source, Opt.Span, KeyName, AttrName, "missing option value");
+                return false;
+            }
+            if (!ExpectedEnumTy.valid())
+            {
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaMetaOptionInvalid>(Source, Opt.Span, KeyName, AttrName, "built-in meta enum is unavailable");
+                return false;
+            }
+            if (const auto* Arr = frontend::ast::dynCast<frontend::ast::ArrayLiteralExpr>(Opt.Value))
+            {
+                if (Arr->Elements.empty())
+                {
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaMetaOptionInvalid>(Source, Opt.Span, KeyName, AttrName, "option list cannot be empty");
+                    return false;
+                }
+                bool ElemOk = true;
+                for (const auto& Elem : Arr->Elements)
+                {
+                    if (Elem.IsPackExpansion || Elem.Value == nullptr)
+                    {
+                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaMetaOptionInvalid>(Source, Elem.Span, KeyName, AttrName, "invalid element in meta option list");
+                        ElemOk = false;
+                        continue;
+                    }
+                    const auto Val = Evaluate(Elem.Value, ExpectedEnumTy, Scope, Source);
+                    if (!Val)
+                    {
+                        ElemOk = false;
+                        continue;
+                    }
+                    const auto Ord = Session.constValPool().get(*Val).intValue().tryGetUInt64();
+                    if (!Ord)
+                    {
+                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaMetaOptionInvalid>(Source, Elem.Span, KeyName, AttrName, "invalid enum value");
+                        ElemOk = false;
+                        continue;
+                    }
+                    OutOrdinals.push_back(*Ord);
+                }
+                return ElemOk;
+            }
+            const auto Val = Evaluate(Opt.Value, ExpectedEnumTy, Scope, Source);
+            INK_RETURN_IF(!Val, false);
+            const auto Ord = Session.constValPool().get(*Val).intValue().tryGetUInt64();
+            if (!Ord)
+            {
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaMetaOptionInvalid>(Source, Opt.Span, KeyName, AttrName, "invalid enum value");
+                return false;
+            }
+            OutOrdinals.push_back(*Ord);
+            return true;
+        };
+
+        bool SeenTarget = false;
+        bool SeenScope = false;
+        bool SeenRetention = false;
+        bool SeenRepeatable = false;
+        AttributeTargetMasks RawTargetMasks{};
+        std::array<bool, 3> AllowedScopes{true, true, true};
+        AttrRetentionKind Retention = AttrRetentionKind::Comptime;
+        bool IsRepeatable = false;
+
+        for (const auto& Opt : AstDecl.Options)
+        {
+            const std::string_view KeyText = core::NamePool::instance().text(Opt.Key);
+            if (KeyText == "target")
+            {
+                if (SeenTarget)
+                {
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaMetaOptionInvalid>(Source, Opt.KeySpan, KeyText, AttrName, "duplicate meta option");
+                    Ok = false;
+                    continue;
+                }
+                SeenTarget = true;
+                std::vector<std::uint64_t> TargetOrds;
+                if (!EvalOptionEnumList(Opt, MetaTargetTy, KeyText, TargetOrds))
+                {
+                    Ok = false;
+                    continue;
+                }
+                for (const std::uint64_t Ord : TargetOrds)
+                {
+                    if (!addAttributeMetaTargetMask(Ord, RawTargetMasks))
+                    {
+                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaMetaOptionInvalid>(Source, Opt.Span, KeyText, AttrName, "target is not permitted on an attribute declaration");
+                        Ok = false;
+                    }
+                }
+            }
+            else if (KeyText == "scope")
+            {
+                if (SeenScope)
+                {
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaMetaOptionInvalid>(Source, Opt.KeySpan, KeyText, AttrName, "duplicate meta option");
+                    Ok = false;
+                    continue;
+                }
+                SeenScope = true;
+                std::vector<std::uint64_t> ScopeOrds;
+                if (!EvalOptionEnumList(Opt, DeclScopeTy, KeyText, ScopeOrds))
+                {
+                    Ok = false;
+                    continue;
+                }
+                AllowedScopes = {false, false, false};
+                for (const std::uint64_t Ord : ScopeOrds)
+                {
+                    if (Ord < 3U)
+                    {
+                        AllowedScopes[Ord] = true;
+                    }
+                    else
+                    {
+                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaMetaOptionInvalid>(Source, Opt.Span, KeyText, AttrName, "unknown DeclScope value");
+                        Ok = false;
+                    }
+                }
+            }
+            else if (KeyText == "retention")
+            {
+                if (SeenRetention)
+                {
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaMetaOptionInvalid>(Source, Opt.KeySpan, KeyText, AttrName, "duplicate meta option");
+                    Ok = false;
+                    continue;
+                }
+                SeenRetention = true;
+                if (Opt.Value == nullptr || !AttrRetTy.valid())
+                {
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaMetaOptionInvalid>(Source, Opt.Span, KeyText, AttrName, "expected AttrRetention.Comptime or AttrRetention.Runtime");
+                    Ok = false;
+                    continue;
+                }
+                const auto Val = Evaluate(Opt.Value, AttrRetTy, Scope, Source);
+                if (!Val)
+                {
+                    Ok = false;
+                    continue;
+                }
+                const auto Ord = Session.constValPool().get(*Val).intValue().tryGetUInt64();
+                if (!Ord || *Ord > 1U)
+                {
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaMetaOptionInvalid>(Source, Opt.Span, KeyText, AttrName, "invalid AttrRetention value");
+                    Ok = false;
+                    continue;
+                }
+                Retention = *Ord == 1U ? AttrRetentionKind::Runtime : AttrRetentionKind::Comptime;
+            }
+            else if (KeyText == "repeatable")
+            {
+                if (SeenRepeatable)
+                {
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaMetaOptionInvalid>(Source, Opt.KeySpan, KeyText, AttrName, "duplicate meta option");
+                    Ok = false;
+                    continue;
+                }
+                SeenRepeatable = true;
+                if (Opt.Value == nullptr)
+                {
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaMetaOptionInvalid>(Source, Opt.Span, KeyText, AttrName, "expected compile-time bool");
+                    Ok = false;
+                    continue;
+                }
+                const auto Val = Evaluate(Opt.Value, Session.typeTable().builtinBool(), Scope, Source);
+                if (!Val || Session.constValPool().get(*Val).Kind != ComptimeValueKind::Bool)
+                {
+                    Ok = false;
+                    continue;
+                }
+                IsRepeatable = Session.constValPool().get(*Val).boolValue();
+            }
+            else
+            {
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaMetaOptionInvalid>(Source, Opt.KeySpan, KeyText, AttrName, "unknown attribute option");
+                Ok = false;
+            }
+        }
+
+        if (!SeenTarget)
+        {
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaMetaOptionInvalid>(Source, Span, "target", AttrName, "attribute declaration requires a 'target' option");
+            Ok = false;
+        }
+
+        AttributeTargetMasks FinalMasks{};
+        for (std::size_t S = 0U; S < 3U; ++S)
+        {
+            FinalMasks[S] = AllowedScopes[S] ? RawTargetMasks[S] : 0U;
+        }
+        if (Ok && FinalMasks[0] == 0U && FinalMasks[1] == 0U && FinalMasks[2] == 0U)
+        {
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaAttributeDeclInvalidContext>(Source, Span, AttrName, "target and scope have an empty intersection");
+            Ok = false;
+        }
+
+        // Validate attribute parameters: all named, no discard '_', no pack, no C variadic, no forward, no reference types.
+        if (AstDecl.Params.has_value())
+        {
+            if (AstDecl.Params->HasCVariadic)
+            {
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaAttributeParamInvalid>(Source, AstDecl.Params->VariadicSpan, "...", AttrName, "attribute cannot have C variadic parameters");
+                Ok = false;
+            }
+            for (const auto& ParamNode : AstDecl.Params->Params)
+            {
+                if (ParamNode.isSplice())
+                {
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaAttributeParamInvalid>(Source, ParamNode.Span, "<splice>", AttrName, "attribute parameters cannot contain splices");
+                    Ok = false;
+                    continue;
+                }
+                const auto* Normal = ParamNode.normal();
+                if (Normal == nullptr)
+                {
+                    continue;
+                }
+                const std::string PName = Normal->Name.isIdentifier() ? std::string(core::NamePool::instance().text(Normal->Name.identifier())) : std::string("_");
+                if (Normal->Name.isDiscard() || !Normal->Name.isIdentifier())
+                {
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaAttributeParamInvalid>(Source, Normal->Name.Span, PName, AttrName, "attribute parameter must have a valid identifier name");
+                    Ok = false;
+                }
+                if (Normal->IsPack)
+                {
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaAttributeParamInvalid>(Source, ParamNode.Span, PName, AttrName, "attribute cannot have parameter packs");
+                    Ok = false;
+                }
+                if (Normal->IsForward)
+                {
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaAttributeParamInvalid>(Source, ParamNode.Span, PName, AttrName, "attribute cannot have 'forward' parameters");
+                    Ok = false;
+                }
+                const bool DirectRef = Normal->Type != nullptr && Normal->Type->getKind() == frontend::ast::TypeKind::Reference;
+                const bool ResolvedRef = !DirectRef && !AttrHdr->IsTemplate && Normal->Type != nullptr && CustomHelpers.IsReferenceTypeSyntax && CustomHelpers.IsReferenceTypeSyntax(Normal->Type, Scope);
+                if (DirectRef || ResolvedRef)
+                {
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaAttributeParamInvalid>(Source, Normal->Type->getSourceRange(), PName, AttrName, "attribute parameter cannot have a reference type");
+                    Ok = false;
+                }
+            }
+        }
+
+        if (!Ok)
+        {
+            static_cast<void>(Guard.finish(QueryOutcome::Failure));
+            return false;
+        }
+
+        // Create companion record struct declaration (without calling declareSymbol to avoid INK-S0210).
+        const ModuleId OwnerMod{AttrDeclDef.ModuleIndex};
+        SemDeclHeader CompHdr;
+        CompHdr.OwnerDef = AttrHdr->OwnerDef;
+        CompHdr.LexicalScope = AttrHdr->LexicalScope;
+        CompHdr.InheritedAllowLintMask = AttrHdr->InheritedAllowLintMask;
+        CompHdr.Kind = SemDeclKind::Struct;
+        CompHdr.Name = AttrHdr->Name;
+        CompHdr.Visibility = AttrHdr->Visibility;
+        CompHdr.IsTemplate = AttrHdr->IsTemplate;
+        CompHdr.IsSynthesized = true;
+        CompHdr.Hygiene = AttrHdr->Hygiene;
+        CompHdr.BodyHygiene = AttrHdr->BodyHygiene;
+        CompHdr.Origin = AttrHdr->Origin;
+        CompHdr.AppliedAttrs = AttrHdr->AppliedAttrs;
+        CompHdr.DecodedAttrs = AttrHdr->DecodedAttrs;
+        CompHdr.AstDecl = &AstDecl;
+        const hir::DefId CompanionDef = Session.allocateDefId(OwnerMod, std::move(CompHdr));
+
+        ExpandedContainer CompContainer;
+        CompContainer.ContainerDef = CompanionDef;
+        CompContainer.Kind = DeclContainerKind::StructBody;
+        CompContainer.ContainerScope = Session.nameResolver().createScope(AttrHdr->LexicalScope, OwnerMod, ScopeKind::NominalBody, CompanionDef);
+
+        hir::TypeId MetaRecordType;
+        if (!AttrHdr->IsTemplate)
+        {
+            const hir::TypeFlags InitFlags = Retention == AttrRetentionKind::Comptime ? hir::TypeFlags::IsComptimeOnly : hir::TypeFlags::None;
+            MetaRecordType = Session.typeTable().internNominal(CompanionDef, InitFlags);
+            Session.nameResolver().scope(CompContainer.ContainerScope).BoundSelfType = MetaRecordType;
+        }
+
+        if (AstDecl.Params.has_value())
+        {
+            std::uint32_t FieldOrd = 0U;
+            for (const auto& ParamNode : AstDecl.Params->Params)
+            {
+                const auto* Normal = ParamNode.normal();
+                if (Normal == nullptr || !Normal->Name.isIdentifier())
+                {
+                    continue;
+                }
+                const core::Name FName = Normal->Name.identifier();
+                SemDeclHeader FHdr;
+                FHdr.OwnerDef = CompanionDef;
+                FHdr.LexicalScope = CompContainer.ContainerScope;
+                FHdr.Kind = SemDeclKind::Field;
+                FHdr.Name = FName;
+                FHdr.Visibility = frontend::ast::VisibilityKind::Public;
+                FHdr.IsSynthesized = true;
+                FHdr.Hygiene = AttrHdr->Hygiene;
+                FHdr.BodyHygiene = AttrHdr->Hygiene;
+                FHdr.Origin.Source = Source;
+                FHdr.Origin.Span = ParamNode.Span;
+                FHdr.Origin.KeywordOriginModule = OwnerMod;
+                FHdr.Origin.ExpansionChain = AttrHdr->Origin.ExpansionChain;
+                FHdr.AstDecl = &AstDecl;
+                const hir::DefId FieldDef = Session.allocateDefId(OwnerMod, std::move(FHdr));
+
+                ScopeBindingEntry FEntry;
+                FEntry.Def = FieldDef;
+                FEntry.Hygiene = AttrHdr->Hygiene;
+                FEntry.IsValueBinding = true;
+                if (!Session.nameResolver().declareSymbol(CompContainer.ContainerScope, FName, FEntry, Source, Normal->Name.Span))
+                {
+                    Ok = false;
+                }
+
+                SemVarDetail FDetail;
+                FDetail.Mutability = frontend::ast::MutabilityKind::Const;
+                FDetail.HasInitializer = Normal->DefaultValue != nullptr;
+                FDetail.DirectFieldOrdinal = FieldOrd++;
+                FDetail.TypeSyntax = Normal->Type;
+                FDetail.DefaultExprAst = Normal->DefaultValue;
+                FDetail.DefinitionScope = AttrHdr->LexicalScope;
+                Session.storeVarDetail(FieldDef, std::move(FDetail));
+                CompContainer.OrderedDecls.push_back(FieldDef);
+                CompContainer.DeclarationPositions.emplace_back();
+                CompContainer.DeclarationPositions.back().ExpandedOrder = FieldOrd - 1U;
+            }
+        }
+
+        if (!Ok)
+        {
+            static_cast<void>(Guard.finish(QueryOutcome::Failure));
+            return false;
+        }
+
+        CompContainer.ExpansionCompleted = true;
+        Session.storeExpandedContainer(CompanionDef, nullptr, std::move(CompContainer));
+
+        AttributeDef Def;
+        Def.AttrDefId = AttrDeclDef;
+        Def.BuiltinKind = BuiltinAttrKind::None;
+        Def.TargetMaskByScope = FinalMasks;
+        Def.IsRepeatable = IsRepeatable;
+        Def.RawIdentifierArgs = false;
+        Def.Retention = Retention;
+        Def.CompanionRecordStructDef = CompanionDef;
+        Def.MetaRecordType = MetaRecordType;
+        static_cast<void>(Session.registerCustomAttribute(Def));
+        return Guard.finish(QueryOutcome::Success) == QueryStatus::Completed;
     }
 
     const AttributeDef* AttributeResolver::resolveAttribute(ScopeId LookupScope, const frontend::ast::AttrItem& Item, core::SourceId Source, const BuiltinImportAliases* ProbeAliases) const
@@ -106,6 +688,14 @@ namespace ink::sema
         {
             const auto Lookup = Session.unwrapModuleLoad(Resolver.lookupUnqualified(LookupScope, Path.front(), {}, UseOrder));
             INK_RETURN_IF(!Lookup, nullptr);
+            if (Lookup->Kind == LookupOutcomeKind::DependsOnPendingExpansion)
+            {
+                if (ProbeAliases == nullptr)
+                {
+                    Session.queryEngine().recordExpansionWait(Lookup->PendingProducers, LookupScope, Path.front(), {}, Source, Item.Path.Span);
+                }
+                return nullptr;
+            }
             if (Lookup->Kind == LookupOutcomeKind::Decls && Lookup->Decls.size() == 1U)
             {
                 Candidate = Lookup->Decls.front();
@@ -115,6 +705,15 @@ namespace ink::sema
         {
             const auto Lookup = Session.unwrapModuleLoad(Resolver.resolveQualifiedPath(LookupScope, Path, {}, UseOrder, Source, Item.Path.Span));
             INK_RETURN_IF(!Lookup, nullptr);
+            if (Lookup->Kind == LookupOutcomeKind::DependsOnPendingExpansion)
+            {
+                if (ProbeAliases == nullptr)
+                {
+                    const core::Name BlockedName = Lookup->FailedSegmentIndex < Path.size() ? Path[Lookup->FailedSegmentIndex] : Path.back();
+                    Session.queryEngine().recordExpansionWait(Lookup->PendingProducers, LookupScope, BlockedName, {}, Source, Item.Path.Span, Lookup->TargetModule);
+                }
+                return nullptr;
+            }
             if (Lookup->Kind == LookupOutcomeKind::AmbiguousModuleAndSymbol || Lookup->WasPrivate || Lookup->WasInitHook)
             {
                 if (ProbeAliases == nullptr)
@@ -132,10 +731,12 @@ namespace ink::sema
         const auto* Header = Candidate.valid() ? Session.findLoadedDeclHeader(Candidate) : nullptr;
         if (Header != nullptr && Header->Kind == SemDeclKind::Attribute)
         {
-            if (const auto* Attr = Session.findAttributeDef(Candidate))
+            if (const auto Loaded = Session.unwrapModuleLoad(Session.getAttributeDef(Candidate)); Loaded && *Loaded != nullptr)
             {
-                return Attr;
+                return *Loaded;
             }
+            // If registration already failed (e.g. invalid attribute options or cycle), avoid spurious SemaUndefinedSymbol.
+            return nullptr;
         }
         if (ProbeAliases == nullptr)
         {
@@ -304,9 +905,210 @@ namespace ink::sema
         return true;
     }
 
+    bool AttributeResolver::evalCustomAttrArgs(const AttributeDef& AttrDef, std::string_view AttrName, const frontend::ast::AttrItem& Item, ScopeId LookupScope, core::SourceId Source, bool AllowDeferDependent, AppliedAttribute& InOutApplied) const
+    {
+        const SemDeclHeader* AttrHdr = Session.findLoadedDeclHeader(AttrDef.AttrDefId);
+        INK_RETURN_IF(AttrHdr == nullptr || !AttrDef.CompanionRecordStructDef.valid(), false);
+
+        const std::span<const frontend::ast::Argument> RawArgs = Item.Args.has_value() ? *Item.Args : std::span<const frontend::ast::Argument>{};
+        bool HasDependentArg = false;
+        if (AllowDeferDependent)
+        {
+            for (const auto& Arg : RawArgs)
+            {
+                if (exprReferencesTemplateParam(Session, Arg.Value, LookupScope))
+                {
+                    HasDependentArg = true;
+                    break;
+                }
+            }
+            if (!HasDependentArg && Item.Path.GenericArgs.has_value())
+            {
+                for (const auto& GArg : *Item.Path.GenericArgs)
+                {
+                    if (exprReferencesTemplateParam(Session, GArg.Value, LookupScope))
+                    {
+                        HasDependentArg = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        hir::TypeId RecordType;
+        const hir::MonomorphKey* InstKey = nullptr;
+        if (AttrHdr->IsTemplate)
+        {
+            if (!CustomHelpers.ResolveGenericAttrRecord)
+            {
+                return false;
+            }
+            const auto Resolved = CustomHelpers.ResolveGenericAttrRecord(AttrDef.AttrDefId, Item, LookupScope, Source, AllowDeferDependent && HasDependentArg);
+            if (!Resolved)
+            {
+                return AllowDeferDependent && HasDependentArg;
+            }
+            RecordType = Resolved->first;
+            InstKey = Resolved->second;
+            InOutApplied.AttrInstanceKey = InstKey;
+            if (AllowDeferDependent && HasDependentArg)
+            {
+                // Preserve resolved non-dependent AttrInstanceKey while deferring argument evaluation to instantiation.
+                return true;
+            }
+        }
+        else
+        {
+            if (Item.Path.GenericArgs.has_value())
+            {
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict>(Source, Item.Path.Span, AttrName, "non-generic attribute does not accept template arguments");
+                return false;
+            }
+            RecordType = AttrDef.MetaRecordType;
+            if (AllowDeferDependent && HasDependentArg)
+            {
+                return true;
+            }
+        }
+
+        INK_RETURN_IF(!RecordType.valid() || RecordType == Session.typeTable().builtinError(), false);
+        if (CustomHelpers.EnsureNominalAndLayout && !CustomHelpers.EnsureNominalAndLayout(RecordType, Source, Item.Span))
+        {
+            return false;
+        }
+        const auto* Info = Session.layoutTable().findNominalInfo(RecordType);
+        INK_RETURN_IF(Info == nullptr, false);
+
+        std::vector<ParamBindSpec> Specs;
+        Specs.reserve(Info->Fields.size());
+        std::vector<const SemVarDetail*> FieldDetails;
+        FieldDetails.reserve(Info->Fields.size());
+        for (const auto& Field : Info->Fields)
+        {
+            const SemVarDetail* Det = Session.findVarDetail(Field.FieldDef, InstKey);
+            if (Det == nullptr && InstKey != nullptr)
+            {
+                Det = Session.findVarDetail(Field.FieldDef, nullptr);
+            }
+            INK_RETURN_IF(Det == nullptr, false);
+            FieldDetails.push_back(Det);
+            Specs.push_back({Field.Name, false, Det->HasInitializer});
+        }
+
+        const ArgBindResult Bound = bindArgumentsToParams(Specs, RawArgs, false);
+        if (!Bound.ok())
+        {
+            const FormattedArgBindError Formatted = formatArgBindError(Bound, Specs, RawArgs, Item.Span);
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaNoMatchingOverload>(Source, Formatted.Span, AttrName, Formatted.Message);
+            return false;
+        }
+
+        // Evaluate explicit arguments in source order first, then defaults in declaration order.
+        std::vector<std::optional<ComptimeValue>> FieldVals(Info->Fields.size());
+        std::vector<hir::ConstValId> EvalArgIds(Info->Fields.size());
+        std::vector<std::uint32_t> ArgToField(RawArgs.size(), ArgBindResult::Unbound);
+        for (std::size_t F = 0U; F < Info->Fields.size(); ++F)
+        {
+            if (Bound.ParamToArgIndex[F] != ArgBindResult::Unbound)
+            {
+                ArgToField[Bound.ParamToArgIndex[F]] = static_cast<std::uint32_t>(F);
+            }
+        }
+
+        for (std::size_t A = 0U; A < RawArgs.size(); ++A)
+        {
+            const std::uint32_t F = ArgToField[A];
+            INK_RETURN_IF(F >= Info->Fields.size(), false);
+            const auto Val = Evaluate(RawArgs[A].Value, Info->Fields[F].FieldType, LookupScope, Source);
+            INK_RETURN_IF(!Val, false);
+            EvalArgIds[F] = *Val;
+            FieldVals[F] = Session.constValPool().get(*Val);
+        }
+
+        const ScopeId DefaultBaseScope = [&]()
+        {
+            if (InstKey != nullptr)
+            {
+                if (const auto* Cont = Session.findExpandedContainer(AttrDef.CompanionRecordStructDef, InstKey))
+                {
+                    return Cont->ContainerScope;
+                }
+            }
+            return AttrHdr->LexicalScope;
+        }();
+        for (std::size_t F = 0U; F < Info->Fields.size(); ++F)
+        {
+            if (FieldVals[F].has_value())
+            {
+                continue;
+            }
+            const SemVarDetail* Det = FieldDetails[F];
+            INK_RETURN_IF(!Det || !Det->DefaultExprAst, false);
+            const ScopeId DefScope = InstKey != nullptr ? DefaultBaseScope : Det->DefinitionScope;
+            const auto Val = Evaluate(Det->DefaultExprAst, Info->Fields[F].FieldType, DefScope, AttrHdr->Origin.Source);
+            INK_RETURN_IF(!Val, false);
+            EvalArgIds[F] = *Val;
+            FieldVals[F] = Session.constValPool().get(*Val);
+        }
+
+        std::vector<ComptimeValue> FinalFields;
+        FinalFields.reserve(FieldVals.size());
+        for (auto& OptVal : FieldVals)
+        {
+            INK_RETURN_IF(!OptVal.has_value(), false);
+            FinalFields.push_back(std::move(*OptVal));
+        }
+        const ComptimeValue RecordVal = ComptimeValue::makeAggregate(RecordType, std::move(FinalFields));
+
+        if (AttrDef.Retention == AttrRetentionKind::Runtime)
+        {
+            INK_RETURN_IF(!CustomHelpers.MaterializeRuntimeTag, false);
+            const auto Mat = CustomHelpers.MaterializeRuntimeTag(RecordVal, RecordType, Source, Item.Span);
+            INK_RETURN_IF(!Mat, false);
+            InOutApplied.MaterializedRuntimeTagVal = *Mat;
+        }
+
+        InOutApplied.ReadonlyRecordSlotId = Session.findOrAllocateAttrRecordSlot(InOutApplied.Target, InOutApplied.MountOrdinal, RecordVal);
+        InOutApplied.EvaluatedArgs = Session.hirArena().copySlice<hir::ConstValId>(EvalArgIds);
+        InOutApplied.IsEvaluated = true;
+        return true;
+    }
+
+    std::span<const AppliedAttribute> AttributeResolver::evaluateDeferredAttributes(hir::DefId InstantiatedDecl, const hir::MonomorphKey* InstanceKey, std::span<const AppliedAttribute> TemplateAttrs, ScopeId LookupScope)
+    {
+        INK_RETURN_IF(TemplateAttrs.empty(), {});
+        std::vector<AppliedAttribute> Out(TemplateAttrs.begin(), TemplateAttrs.end());
+        for (AppliedAttribute& Entry : Out)
+        {
+            Entry.Target = MountTarget{InstantiatedDeclKey{InstantiatedDecl, InstanceKey}};
+            if (Entry.IsEvaluated || Entry.RawAstItem == nullptr)
+            {
+                continue;
+            }
+            const auto Loaded = Session.unwrapModuleLoad(Session.getAttributeDef(Entry.AttrDefId));
+            if (!Loaded || *Loaded == nullptr)
+            {
+                continue;
+            }
+            const AttributeDef& AttrDef = **Loaded;
+            const std::string_view AttrName = Entry.RawAstItem->Path.Segments.back().isIdentifier() ? core::NamePool::instance().text(Entry.RawAstItem->Path.Segments.back().identifier()) : std::string_view("<attr>");
+            if (AttrDef.BuiltinKind != BuiltinAttrKind::None)
+            {
+                std::vector<hir::ConstValId> EvalArgs;
+                const bool ArgsOk = evalBuiltinArgs(AttrDef, AttrName, *Entry.RawAstItem, LookupScope, Entry.Source, EvalArgs);
+                Entry.EvaluatedArgs = Session.hirArena().copySlice<hir::ConstValId>(EvalArgs);
+                Entry.IsEvaluated = ArgsOk;
+            }
+            else
+            {
+                static_cast<void>(evalCustomAttrArgs(AttrDef, AttrName, *Entry.RawAstItem, LookupScope, Entry.Source, false, Entry));
+            }
+        }
+        return Session.hirArena().copySlice<AppliedAttribute>(Out);
+    }
+
     std::span<const AppliedAttribute> AttributeResolver::evalAttributeList(MountTarget Target, ScopeId LookupScope, std::span<const frontend::ast::Attribute> RawAttrs, std::uint64_t TargetKindBit, AttributeScope Scope, bool AllowDeferDependent)
     {
-        static_cast<void>(AllowDeferDependent);
         INK_RETURN_IF(RawAttrs.empty(), {});
 
         const ModuleId OwnerMod = Session.nameResolver().scope(LookupScope).OwnerModule;
@@ -395,11 +1197,37 @@ namespace ink::sema
                     continue;
                 }
 
-                std::vector<hir::ConstValId> EvalArgs;
-                const bool ArgsOk = evalBuiltinArgs(*AttrDef, AttrName, Item, LookupScope, Source, EvalArgs);
-                Applied.EvaluatedArgs = Session.hirArena().copySlice<hir::ConstValId>(EvalArgs);
-                Applied.IsEvaluated = ArgsOk;
-                Results.push_back(Applied);
+                if (AttrDef->BuiltinKind != BuiltinAttrKind::None)
+                {
+                    if (AllowDeferDependent && Item.Args.has_value())
+                    {
+                        bool AnyDep = false;
+                        for (const auto& Arg : *Item.Args)
+                        {
+                            if (exprReferencesTemplateParam(Session, Arg.Value, LookupScope))
+                            {
+                                AnyDep = true;
+                                break;
+                            }
+                        }
+                        if (AnyDep)
+                        {
+                            Applied.IsEvaluated = false;
+                            Results.push_back(Applied);
+                            continue;
+                        }
+                    }
+                    std::vector<hir::ConstValId> EvalArgs;
+                    const bool ArgsOk = evalBuiltinArgs(*AttrDef, AttrName, Item, LookupScope, Source, EvalArgs);
+                    Applied.EvaluatedArgs = Session.hirArena().copySlice<hir::ConstValId>(EvalArgs);
+                    Applied.IsEvaluated = ArgsOk;
+                    Results.push_back(Applied);
+                }
+                else
+                {
+                    static_cast<void>(evalCustomAttrArgs(*AttrDef, AttrName, Item, LookupScope, Source, AllowDeferDependent, Applied));
+                    Results.push_back(Applied);
+                }
             }
         }
 
@@ -798,6 +1626,17 @@ namespace ink::sema
             if (Summary.IsUnitTest && !HasValidHookSignature())
             {
                 InvalidAttr("test", "#[test] function must be a non-generic, non-comptime body function with signature 'func() -> void'");
+            }
+        }
+        else if (Header->Kind == SemDeclKind::Attribute)
+        {
+            if (Summary.IsReflect)
+            {
+                const auto* AttrDef = Session.findAttributeDef(TargetDecl);
+                if (AttrDef == nullptr || AttrDef->Retention != AttrRetentionKind::Runtime)
+                {
+                    InvalidAttr("reflect", "#[reflect] on an attribute declaration requires 'retention = AttrRetention.Runtime'");
+                }
             }
         }
         else if (Header->Kind == SemDeclKind::GlobalVar)

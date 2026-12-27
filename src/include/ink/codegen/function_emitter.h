@@ -185,6 +185,15 @@ namespace ink::codegen
             ExpressionResult emitNew(const hir::HirExpr& Expr, const hir::ConstructPlan& Plan, const hir::HirExpr* Placement, std::span<const hir::HirExpr* const> Args, std::span<const std::uint32_t> Map, llvm::IRBuilder<>& Builder);
             ExpressionResult emitDelete(const hir::HirHeapDeleteExpr& Expr, llvm::IRBuilder<>& Builder);
             ExpressionResult emitBuffer(const hir::HirCallExpr& Expr, const hir::HirIntrinsicCallTarget& Target, ResultAddress Dest, llvm::IRBuilder<>& Builder);
+            ExpressionResult emitComptimeTypeQuery(const hir::HirComptimeTypeQueryExpr& Expr, llvm::IRBuilder<>& Builder);
+            ExpressionResult emitDynamicReflectQuery(const hir::HirDynamicReflectQueryExpr& Expr, llvm::IRBuilder<>& Builder);
+            ExpressionResult emitRuntimeReflectOp(const hir::HirCallExpr& Expr, const hir::HirIntrinsicCallTarget& Target, ResultAddress Dest, llvm::IRBuilder<>& Builder);
+            llvm::Function* getOrEmitRttiKeyEqHelper();
+            llvm::Function* getOrEmitRttiStrEqHelper();
+            llvm::Function* getOrEmitRttiFindFieldHelper();
+            llvm::Function* getOrEmitRttiFindMethodHelper();
+            llvm::Function* getOrEmitRttiFindTagHelper();
+            llvm::Function* getOrEmitRttiHandleEqHelper();
             bool emitArrayConstruct(const hir::HirConstructExpr& Expr, ResultAddress Dest, llvm::IRBuilder<>& Builder);
             bool emitRange(std::uint64_t Count, llvm::Type* IndexType, llvm::IRBuilder<>& Builder, llvm::function_ref<bool(llvm::Value*)> EmitElement);
             ResultAddress emitArrayIndex(const hir::HirArrayOrSliceIndexExpr& Expr, llvm::IRBuilder<>& Builder);

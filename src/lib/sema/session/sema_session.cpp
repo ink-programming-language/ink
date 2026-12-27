@@ -540,6 +540,34 @@ namespace ink::sema
         return Id;
     }
 
+    std::size_t SemaSession::declHeaderCount(ModuleId OwnerModule) const noexcept
+    {
+        INK_RETURN_IF(!OwnerModule.valid() || OwnerModule.Index >= DeclHeadersByModule.size(), 0U);
+        return DeclHeadersByModule[OwnerModule.Index].size();
+    }
+
+    void SemaSession::rollbackDeclHeaders(ModuleId OwnerModule, std::size_t PreviousCount)
+    {
+        INK_RETURN_IF(!OwnerModule.valid() || OwnerModule.Index >= DeclHeadersByModule.size());
+        auto& Bucket = DeclHeadersByModule[OwnerModule.Index];
+        while (Bucket.size() > PreviousCount)
+        {
+            const hir::DefId RemovedDef = Bucket.back().Def;
+            const InstantiatedDeclKey Key{RemovedDef, nullptr};
+            invalidateDeclDetails(Key);
+            invalidateGlobalDeclType(Key);
+            invalidateDecodedAttrs(Key);
+            invalidateInstantiatedAttrs(Key);
+            invalidateValidatedExtend(RemovedDef);
+            invalidateAttributeOrDecoratorDef(RemovedDef);
+            invalidateExpandedContainer(RemovedDef, nullptr);
+            invalidateLoweredBody(BodyLookupKey{RemovedDef});
+            invalidateComptimeConstVal(RemovedDef, nullptr);
+            invalidateGlobalInit(RemovedDef, nullptr);
+            Bucket.pop_back();
+        }
+    }
+
     const SemDeclHeader* SemaSession::findLoadedDeclHeader(hir::DefId Id) const noexcept
     {
         INK_RETURN_IF(!Id.valid() || Id.ModuleIndex >= DeclHeadersByModule.size(), nullptr);
@@ -797,6 +825,20 @@ namespace ink::sema
         return &CodeFragments[SessionFragmentId.Index];
     }
 
+    const CodeSubstitutionSlot* SemaSession::findCodeSubstitution(std::uint32_t SubstitutionOwner, std::uint32_t SubstitutionIndex) const noexcept
+    {
+        const CodeFragmentId FragId = findFragmentByOwner(SubstitutionOwner);
+        INK_RETURN_IF(!FragId.valid(), nullptr);
+        const CodeFragmentRecord* Frag = findCodeFragment(FragId);
+        INK_RETURN_IF(Frag == nullptr || SubstitutionIndex >= Frag->Substitutions.size(), nullptr);
+        return &Frag->Substitutions[SubstitutionIndex];
+    }
+
+    void SemaSession::setOnDemandTemplateSkeletonBuilder(std::function<const TemplateSkeleton*(hir::DefId)> Builder)
+    {
+        OnDemandSkeletonBuilder = std::move(Builder);
+    }
+
     void SemaSession::storeTemplateSkeleton(hir::DefId TemplateDef, TemplateSkeleton Skeleton)
     {
         TemplateSkeletons[TemplateDef] = std::make_unique<TemplateSkeleton>(std::move(Skeleton));
@@ -810,12 +852,35 @@ namespace ink::sema
 
     std::expected<const TemplateSkeleton*, ModuleLoadError> SemaSession::getTemplateSkeleton(hir::DefId TemplateDef)
     {
+        if (const TemplateSkeleton* Existing = findTemplateSkeleton(TemplateDef))
+        {
+            return Existing;
+        }
+        if (OnDemandSkeletonBuilder && getSourceModule(ModuleId{TemplateDef.ModuleIndex}) != nullptr)
+        {
+            if (const TemplateSkeleton* Built = OnDemandSkeletonBuilder(TemplateDef))
+            {
+                return Built;
+            }
+        }
         return loadFromExternalOrDefault(*this, TemplateDef.ModuleIndex, findTemplateSkeleton(TemplateDef), &ModuleInterface::loadTemplateSkeleton, TemplateDef);
     }
 
     void SemaSession::storeExpandedContainer(hir::DefId TargetDef, const hir::MonomorphKey* Instance, ExpandedContainer Container)
     {
         Caches->ExpandedContainers.write(*this, InstantiatedDeclKey{TargetDef, Instance}, std::make_unique<ExpandedContainer>(std::move(Container)));
+    }
+
+    const StaticValidationItem* SemaSession::allocateValidationItem(StaticValidationItem Item)
+    {
+        OwnedValidationItems.push_back(std::move(Item));
+        return &OwnedValidationItems.back();
+    }
+
+    const ExpandedDeclPosition* SemaSession::allocateDeclPosition(ExpandedDeclPosition Pos)
+    {
+        OwnedDeclPositions.push_back(Pos);
+        return &OwnedDeclPositions.back();
     }
 
     const ExpandedContainer* SemaSession::findExpandedContainer(hir::DefId TargetDef, const hir::MonomorphKey* Instance) const noexcept
@@ -864,11 +929,12 @@ namespace ink::sema
 
     void SemaSession::storeNominalInfo(hir::TypeId Type, hir::NominalTypeInfo Info)
     {
+        const bool IsFixedBuiltinSlice = Types.contains(Type) && Types.get(Type).Kind == hir::SemTypeKind::Slice;
         if (Layouts.findNominalInfo(Type) != nullptr)
         {
             runtimeInvalidateSubgraph(QueryKey::makeType(QueryKind::NominalInfoBuild, Type));
         }
-        else if (!runtimeIsActiveOnStack(QueryKey::makeType(QueryKind::NominalInfoBuild, Type)))
+        else if (!IsFixedBuiltinSlice && !runtimeIsActiveOnStack(QueryKey::makeType(QueryKind::NominalInfoBuild, Type)))
         {
             // Pre-existing layout queries may have failed on an incomplete declaration.
             // Preserve the logical fields of other declarations referring to this one.
@@ -978,13 +1044,46 @@ namespace ink::sema
         storeFfiSafetyResult(Type, FfiSafetyResult{IsSafe, IsSafe ? FfiUnsafeReason::None : FfiUnsafeReason::NotCAbiCompatible, Type, hir::AbiKind::Ink});
     }
 
+    std::size_t SemaSession::AttrRecordMountKeyHash::operator()(const AttrRecordMountKey& Key) const noexcept
+    {
+        std::size_t Seed = std::hash<bool>{}(Key.IsDecl);
+        Seed ^= hir::DefIdHash{}(Key.DeclDef) + 0x9E3779B97F4A7C15ULL + (Seed << 6U) + (Seed >> 2U);
+        Seed ^= std::hash<const hir::MonomorphKey*>{}(Key.InstanceKey) + 0x9E3779B97F4A7C15ULL + (Seed << 6U) + (Seed >> 2U);
+        Seed ^= std::hash<std::uint32_t>{}(Key.SyntaxRoot.Index) + 0x9E3779B97F4A7C15ULL + (Seed << 6U) + (Seed >> 2U);
+        Seed ^= std::hash<std::uint32_t>{}(Key.AstNodeOrdinal) + 0x9E3779B97F4A7C15ULL + (Seed << 6U) + (Seed >> 2U);
+        Seed ^= std::hash<std::uint32_t>{}(Key.MountOrdinal) + 0x9E3779B97F4A7C15ULL + (Seed << 6U) + (Seed >> 2U);
+        return Seed;
+    }
+
     const AttributeDef* SemaSession::findAttributeDef(hir::DefId AttrDef) const noexcept
     {
         return VersionedCacheStore::findOwnedPtr<AttributeDef>(*this, Caches->RegisteredAttributes, AttrDef, {QueryKey::makeDecl(QueryKind::AttributeDefRegister, AttrDef)});
     }
 
+    const AttributeDef* SemaSession::findAttributeDefByCompanion(hir::DefId CompanionStructDef) const noexcept
+    {
+        const auto It = CompanionToAttrDef.find(CompanionStructDef);
+        return It != CompanionToAttrDef.end() ? findAttributeDef(It->second) : nullptr;
+    }
+
+    void SemaSession::setOnDemandAttributeRegistrar(std::function<const AttributeDef*(hir::DefId)> Registrar)
+    {
+        OnDemandAttributeRegistrar = std::move(Registrar);
+    }
+
     std::expected<const AttributeDef*, ModuleLoadError> SemaSession::getAttributeDef(hir::DefId AttrDef)
     {
+        if (const AttributeDef* Existing = findAttributeDef(AttrDef))
+        {
+            return Existing;
+        }
+        if (OnDemandAttributeRegistrar && getSourceModule(ModuleId{AttrDef.ModuleIndex}) != nullptr)
+        {
+            if (const AttributeDef* Built = OnDemandAttributeRegistrar(AttrDef))
+            {
+                return Built;
+            }
+        }
         return loadFromExternalOrDefault(*this, AttrDef.ModuleIndex, findAttributeDef(AttrDef), &ModuleInterface::loadAttributeDef, AttrDef);
     }
 
@@ -993,7 +1092,190 @@ namespace ink::sema
         const hir::DefId Key = Def.AttrDefId;
         INK_RETURN_IF(findAttributeDef(Key) != nullptr, false);
         Caches->RegisteredAttributes.write(*this, Key, std::make_unique<AttributeDef>(Def));
+        if (Def.CompanionRecordStructDef.valid())
+        {
+            CompanionToAttrDef[Def.CompanionRecordStructDef] = Key;
+        }
         return true;
+    }
+
+    std::uint32_t SemaSession::findOrAllocateAttrRecordSlot(const MountTarget& TargetMount, std::uint32_t MountOrdinal, const ComptimeValue& RecordVal)
+    {
+        AttrRecordMountKey Key;
+        Key.MountOrdinal = MountOrdinal;
+        if (const auto* DeclT = std::get_if<InstantiatedDeclKey>(&TargetMount))
+        {
+            Key.IsDecl = true;
+            Key.DeclDef = DeclT->Def;
+            Key.InstanceKey = DeclT->Instance;
+        }
+        else if (const auto* SynT = std::get_if<SyntaxMountTarget>(&TargetMount))
+        {
+            Key.IsDecl = false;
+            Key.SyntaxRoot = SynT->Root;
+            Key.AstNodeOrdinal = SynT->AstNodeOrdinal;
+            Key.InstanceKey = SynT->HostInstance;
+        }
+        if (const auto It = MountAttrRecordSlots.find(Key); It != MountAttrRecordSlots.end())
+        {
+            return It->second;
+        }
+        const std::uint32_t SlotId = ConstPool->allocateAttrRecordSlot(RecordVal);
+        MountAttrRecordSlots.emplace(Key, SlotId);
+        return SlotId;
+    }
+
+    InstanceOutputPlan& InstanceOutputRegistry::internPlan(const hir::MonomorphKey* HostKey, ModuleId HostDefModule, hir::DefId HostDeclDef)
+    {
+        if (const auto It = Plans.find(HostKey); It != Plans.end() && It->second != nullptr && !It->second->Invalidated)
+        {
+            return *It->second;
+        }
+        const std::size_t Gen = ++NextGenerationByHost[HostKey];
+        InstanceOutputPlan& Created = History.emplace_back();
+        Created.HostDefModule = HostDefModule;
+        Created.HostDeclDef = HostDeclDef;
+        Created.HostKey = HostKey;
+        Created.Generation = Gen;
+        Plans[HostKey] = &Created;
+        return Created;
+    }
+
+    InstanceOutputPlan* InstanceOutputRegistry::findMutablePlan(const hir::MonomorphKey* HostKey) noexcept
+    {
+        const auto It = Plans.find(HostKey);
+        return (It != Plans.end() && It->second != nullptr && !It->second->Invalidated) ? It->second : nullptr;
+    }
+
+    const InstanceOutputPlan* InstanceOutputRegistry::findPlan(const hir::MonomorphKey* HostKey) const noexcept
+    {
+        const auto It = Plans.find(HostKey);
+        return (It != Plans.end() && It->second != nullptr && !It->second->Invalidated) ? It->second : nullptr;
+    }
+
+    void InstanceOutputRegistry::commitPlan(const hir::MonomorphKey* HostKey, std::size_t Generation)
+    {
+        const auto It = Plans.find(HostKey);
+        if (It == Plans.end() || It->second == nullptr || It->second->Invalidated || It->second->Generation != Generation)
+        {
+            return;
+        }
+        if (!It->second->Committed)
+        {
+            It->second->Committed = true;
+            Committed.push_back(It->second);
+        }
+    }
+
+    void InstanceOutputRegistry::invalidatePlan(const hir::MonomorphKey* HostKey, std::size_t Generation)
+    {
+        if (const auto It = Plans.find(HostKey); It != Plans.end() && It->second != nullptr && It->second->Generation == Generation)
+        {
+            It->second->Invalidated = true;
+            It->second->Committed = false;
+            Plans.erase(It);
+        }
+        std::erase_if(Committed, [&](const InstanceOutputPlan* Plan)
+                      {
+                          return Plan == nullptr || (Plan->HostKey == HostKey && Plan->Generation == Generation);
+                      });
+    }
+
+    void InstanceOutputRegistry::invalidatePlansForHostDecl(hir::DefId HostDeclDef)
+    {
+        for (auto It = Plans.begin(); It != Plans.end();)
+        {
+            if (It->second != nullptr && It->second->HostDeclDef == HostDeclDef)
+            {
+                It->second->Invalidated = true;
+                It->second->Committed = false;
+                It = Plans.erase(It);
+            }
+            else
+            {
+                ++It;
+            }
+        }
+        std::erase_if(Committed, [&](const InstanceOutputPlan* Plan)
+                      {
+                          return Plan == nullptr || Plan->HostDeclDef == HostDeclDef;
+                      });
+    }
+
+    std::span<const InstanceOutputPlan* const> InstanceOutputRegistry::committedPlans() const noexcept
+    {
+        return Committed;
+    }
+
+    void SemaSession::pushActiveStageView(hir::DefId TargetDecl, const hir::MonomorphKey* InstanceKey, StageViewId ViewId)
+    {
+        ActiveStageViews.emplace_back(InstantiatedDeclKey{TargetDecl, InstanceKey}, ViewId);
+    }
+
+    void SemaSession::popActiveStageView(hir::DefId TargetDecl, const hir::MonomorphKey* InstanceKey)
+    {
+        for (auto It = ActiveStageViews.rbegin(); It != ActiveStageViews.rend(); ++It)
+        {
+            if (It->first.Def == TargetDecl && It->first.Instance == InstanceKey)
+            {
+                ActiveStageViews.erase(std::next(It).base());
+                return;
+            }
+        }
+    }
+
+    const StageViewRecord* SemaSession::findActiveStageView(hir::DefId TargetDecl, const hir::MonomorphKey* InstanceKey) const noexcept
+    {
+        for (auto It = ActiveStageViews.rbegin(); It != ActiveStageViews.rend(); ++It)
+        {
+            if (It->first.Def == TargetDecl && It->first.Instance == InstanceKey)
+            {
+                return findStageView(It->second);
+            }
+        }
+        return nullptr;
+    }
+
+    void SemaSession::recordLoweredOriginalImplChain(hir::DefId WrapperDef, std::vector<hir::DefId> Chain)
+    {
+        LoweredWrapChains[WrapperDef] = std::move(Chain);
+    }
+
+    std::span<const hir::DefId> SemaSession::findLoweredOriginalImplChain(hir::DefId WrapperDef) const noexcept
+    {
+        const auto It = LoweredWrapChains.find(WrapperDef);
+        return It != LoweredWrapChains.end() ? std::span<const hir::DefId>(It->second) : std::span<const hir::DefId>{};
+    }
+
+    void SemaSession::setWrapLayerDepth(hir::DefId OrigDef, std::uint32_t Depth)
+    {
+        WrapLayerDepths[OrigDef] = Depth;
+    }
+
+    std::uint32_t SemaSession::findWrapLayerDepth(hir::DefId OrigDef) const noexcept
+    {
+        const auto It = WrapLayerDepths.find(OrigDef);
+        return It != WrapLayerDepths.end() ? It->second : 0U;
+    }
+
+    InstanceOutputRegistry& SemaSession::instanceOutputRegistry() noexcept
+    {
+        return InstanceOutputs;
+    }
+
+    const InstanceOutputRegistry& SemaSession::instanceOutputRegistry() const noexcept
+    {
+        return InstanceOutputs;
+    }
+
+    void SemaSession::setPlanInvalidationCallback(std::function<void(const hir::MonomorphKey*, std::size_t)> Callback)
+    {
+        PlanInvalidationCallback = std::move(Callback);
+    }
+
+    void SemaSession::setOnDemandDecoratorRegistrar(std::function<const DecoratorDef*(hir::DefId)> Registrar)
+    {
+        OnDemandDecoratorRegistrar = std::move(Registrar);
     }
 
     void SemaSession::registerDecoratorDef(hir::DefId DecDef, DecoratorDef Def)
@@ -1008,6 +1290,20 @@ namespace ink::sema
 
     std::expected<const DecoratorDef*, ModuleLoadError> SemaSession::getDecoratorDef(hir::DefId DecDef)
     {
+        if (const DecoratorDef* Existing = findDecoratorDef(DecDef))
+        {
+            return Existing;
+        }
+        if (DecDef.ModuleIndex < Modules.size() && Modules[DecDef.ModuleIndex] != nullptr && !Modules[DecDef.ModuleIndex]->isLoadedFromMetadata())
+        {
+            if (OnDemandDecoratorRegistrar)
+            {
+                if (const DecoratorDef* Built = OnDemandDecoratorRegistrar(DecDef))
+                {
+                    return Built;
+                }
+            }
+        }
         return loadFromExternalOrDefault(*this, DecDef.ModuleIndex, findDecoratorDef(DecDef), &ModuleInterface::loadDecoratorDef, DecDef);
     }
 
@@ -1051,7 +1347,10 @@ namespace ink::sema
         const auto* Found = findLoweredBody(Key.Body);
         if (!runtimeIsActiveOnStack(Key))
         {
-            runtimeRecordDependency(Key, UseSource, UseSpan, Found != nullptr);
+            const SemDeclHeader* Header = findLoadedDeclHeader(Method.MethodDef);
+            const SemFunctionDetail* Detail = findFunctionDetail(Method.MethodDef, Method.InstanceKey);
+            const bool NoBodyDecl = (Header != nullptr && Header->Kind == SemDeclKind::BuiltinIntrinsic) || (Detail != nullptr && !Detail->HasBody);
+            runtimeRecordDependency(Key, UseSource, UseSpan, Found != nullptr || NoBodyDecl);
         }
         return Found;
     }
@@ -1299,6 +1598,22 @@ namespace ink::sema
     void SemaSession::invalidateExpandedContainer(hir::DefId TargetDef, const hir::MonomorphKey* Instance) noexcept
     {
         Caches->ExpandedContainers.erase(InstantiatedDeclKey{TargetDef, Instance});
+        if (Instance != nullptr)
+        {
+            if (const InstanceOutputPlan* Plan = InstanceOutputs.findPlan(Instance))
+            {
+                const std::size_t Gen = Plan->Generation;
+                InstanceOutputs.invalidatePlan(Instance, Gen);
+                if (PlanInvalidationCallback)
+                {
+                    PlanInvalidationCallback(Instance, Gen);
+                }
+            }
+        }
+        else
+        {
+            InstanceOutputs.invalidatePlansForHostDecl(TargetDef);
+        }
     }
 
     void SemaSession::invalidateLoweredBody(const BodyLookupKey& Key) noexcept

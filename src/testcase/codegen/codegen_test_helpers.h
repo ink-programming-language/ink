@@ -186,17 +186,23 @@ namespace ink::codegen::test
             std::unique_ptr<sema::SemaSession> Session;
             std::unique_ptr<sema::SemaDriver> Driver;
 
-            explicit SourceCodegenFixture(toolchain::driver::ResolvedTargetSpec Spec)
+            explicit SourceCodegenFixture(toolchain::driver::ResolvedTargetSpec Spec, std::optional<sema::SemaSessionOptions> CustomOpts = std::nullopt, bool BindTestBuiltins = true)
                 : Diagnostics(Sources),
                   Subscription(Diagnostics, Collector),
                   Frontend(Sources, Diagnostics),
                   HostSpec(std::move(Spec)),
                   Context(Frontend, core::SemaConfigLimits{})
             {
-                sema::SemaSessionOptions Opts;
-                Opts.CurrentPackageName = "app";
+                sema::SemaSessionOptions Opts = CustomOpts ? std::move(*CustomOpts) : sema::SemaSessionOptions{};
+                if (Opts.CurrentPackageName.empty())
+                {
+                    Opts.CurrentPackageName = "app";
+                }
                 Session = std::make_unique<sema::SemaSession>(Context, HostSpec.Target, std::move(Opts));
-                sema::bindTestBuiltins(*Session);
+                if (BindTestBuiltins)
+                {
+                    sema::bindTestBuiltins(*Session);
+                }
                 Driver = std::make_unique<sema::SemaDriver>(*Session);
             }
 
@@ -227,10 +233,10 @@ namespace ink::codegen::test
                 INK_RETURN_UNEXPECTED_IF(!Env, fixtureError("preprocessor initialization"));
                 for (const auto& [ModPath, SourceText] : ModuleSources)
                 {
-                    const bool IsDir = ModPath.find('.') == std::string::npos && std::ranges::any_of(ModuleSources, [&](const auto& Other)
-                                                                                                     {
-                                                                                                         return Other.first.size() > ModPath.size() + 1U && Other.first.starts_with(ModPath) && Other.first[ModPath.size()] == '.';
-                                                                                                     });
+                    const bool IsDir = std::ranges::any_of(ModuleSources, [&](const auto& Other)
+                                                           {
+                                                               return Other.first.size() > ModPath.size() + 1U && Other.first.starts_with(ModPath) && Other.first[ModPath.size()] == '.';
+                                                           });
                     const std::string FileName = ModPath + ".ink";
                     const auto SrcId = Sources.tryAddSource(FileName, SourceText);
                     INK_RETURN_UNEXPECTED_IF(!SrcId, fixtureError("source registration"));
@@ -241,7 +247,8 @@ namespace ink::codegen::test
                     auto Unit = frontend::parser::parse(Frontend, Preproc);
                     INK_RETURN_UNEXPECTED_IF(Collector.hasErrors() || !Unit.Root, fixtureError("parsing"));
                     Units.push_back(std::move(Unit));
-                    INK_TRY_ASSIGN(const auto ModId, Session->registerSourceModule(std::string(PackageName), ModPath, FileName, IsDir, *SrcId, Units.back().Root));
+                    const std::string EffectivePkg = ModPath == "std.builtin" ? std::string("std.builtin") : ((ModPath == "std.core" || ModPath.starts_with("std.core.")) ? std::string("std.core") : std::string(PackageName));
+                    INK_TRY_ASSIGN(const auto ModId, Session->registerSourceModule(EffectivePkg, ModPath, FileName, IsDir, *SrcId, Units.back().Root));
                     INK_RETURN_UNEXPECTED_IF(BindSourceModule && !BindSourceModule(*Session, ModId), fixtureError("module prebinding"));
                     Modules.push_back(ModId);
                 }
@@ -305,6 +312,27 @@ namespace ink::codegen::test
                 auto Options = backendOptions(OptLevel);
                 Options.CompilerVersion = std::move(CompilerVersion);
                 return compileSourceAndEmitPackage(std::move(SourceText), Options, OutPaths);
+            }
+
+            std::expected<ObjectEmission, core::Diagnostic> compileModulesAndEmitObj(const std::vector<std::pair<std::string, std::string>>& ModuleSources, CodeGenOptLevel OptLevel = CodeGenOptLevel::O0, const std::filesystem::path& OutObj = {}, std::string_view PackageName = "app")
+            {
+                INK_TRY_ASSIGN(const auto SemaOut, checkModules(ModuleSources, PackageName));
+                ObjectEmission Output;
+                const auto& Mangler = Driver->mangler();
+                INK_TRY_ASSIGN(const auto Backend, BackendEmitter::create(backendOptions(OptLevel)));
+                llvm::LLVMContext LlvmCtx;
+                llvm::Module LlvmMod(std::string(PackageName), LlvmCtx);
+                Backend->configureModule(LlvmMod);
+                INK_TRY(emitCheckedModules(LlvmMod, *Session, Mangler, SemaOut));
+
+                Output.PreOptIr = BackendEmitter::printModuleIr(LlvmMod);
+                const BackendOutputPaths OutPaths{.ObjectFilePath = OutObj, .CaptureLlvmIr = true};
+                const PackageSymbols Symbols{*Session, SemaOut};
+                INK_TRY_ASSIGN(auto Emitted, Backend->emitAotObjectFile(LlvmMod, OutPaths, &Diagnostics, &Symbols));
+                INK_RETURN_UNEXPECTED_IF(!Emitted.Succeeded, fixtureError("object emission"));
+                Output.PostOptIr = std::move(Emitted.EmittedLlvmIr);
+                Output.Support = std::move(Emitted.RequiredCompilerSupport);
+                return Output;
             }
 
             std::expected<ObjectEmission, core::Diagnostic> compileSourceAndEmitObj(std::string SourceText, CodeGenOptLevel OptLevel = CodeGenOptLevel::O0, const std::filesystem::path& OutObj = {})

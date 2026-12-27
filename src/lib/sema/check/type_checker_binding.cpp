@@ -45,7 +45,7 @@ namespace ink::sema
         INK_RETURN_IF(Value.isError() || !Value.expression(), false);
         INK_RETURN_IF(Table.get(Value.Type).Kind != hir::SemTypeKind::Tuple, Invalid(Binding.Target->Span, "tuple", formatTypeName(Session, Value.Type)));
         INK_RETURN_IF(Comptime && !requireConstant(Value, Binding.Span, "tuple initializer"), false);
-        INK_RETURN_IF(!Comptime && !Layouts.computeLayout(Value.Type, Active->Source, Binding.Span), false);
+        INK_RETURN_IF(!Comptime && Session.typeTable().requiresTargetLayout(Value.Type) && !Layouts.computeLayout(Value.Type, Active->Source, Binding.Span), false);
 
         // Keep the single evaluated source in a child scope. Named and anonymous
         // destinations are declared in the enclosing scope and outlive it.
@@ -182,7 +182,7 @@ namespace ink::sema
                     }
                     else
                     {
-                        INK_RETURN_IF(!Layouts.computeLayout(Tuple.Type, Active->Source, Item.Span), false);
+                        INK_RETURN_IF(Session.typeTable().requiresTargetLayout(Tuple.Type) && !Layouts.computeLayout(Tuple.Type, Active->Source, Item.Span), false);
                         Tuple.Place = Builder.buildConstruct({.ConstructedType = Tuple.Type}, {}, Values, {}, Item.Span);
                     }
                     INK_RETURN_IF(!Bind(Tuple, Rest->Name->identifier(), Rest->Name->Span), false);

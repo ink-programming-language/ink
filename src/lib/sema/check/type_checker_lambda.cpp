@@ -9,7 +9,9 @@
 #include "ink/sema/diagnostics/lint_registry.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
 #include "ink/sema/expand/attribute_resolver.h"
+#include "ink/sema/expand/quote_splice_engine.h"
 #include "ink/sema/flow/flow_analyzer.h"
+#include "ink/sema/generics/pack_expander.h"
 #include "ink/sema/query/query_engine.h"
 #include "ink/sema/resolve/name_resolver.h"
 #include "ink/sema/resolve/operator_protocol.h"
@@ -360,7 +362,95 @@ namespace ink::sema
         INK_RETURN_IF(CaptureFailed, Err);
 
         // 2. Resolve parameter types (explicit, expected FuncType, IIFE arg, or default initializer).
-        if (ExpectedSig != nullptr && Expr.Params.size() != ExpectedSig->Params.size())
+        // Expand any spliced LambdaParams (`Code[CodeKind.Param]`) first, requiring explicit types on spliced lambda params!
+        const bool HasSplicedLambdaParam = std::ranges::any_of(Expr.Params, [](const frontend::ast::LambdaParam& P)
+                                                               {
+                                                                   return P.isSplice();
+                                                               });
+        if (HasSplicedLambdaParam)
+        {
+            std::vector<frontend::ast::LambdaParam> ExpandedLambdaParams;
+            const HygieneId SiteHyg = Active->CurrentHygiene.valid() ? Active->CurrentHygiene : Session.hygieneTable().rootHygieneForModule(Active->OwnerModule);
+            QuoteSpliceEngine Engine(Session);
+            auto ConvertParamToLambdaParam = [&](const frontend::ast::Param& SubP) -> bool
+            {
+                const auto* Norm = SubP.normal();
+                if (Norm == nullptr)
+                {
+                    return false;
+                }
+                if (Norm->IsForward || Norm->Type == nullptr)
+                {
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaLambdaTypeInferenceFailed>(Active->Source, SubP.Span, "spliced lambda parameter requires an explicit type and cannot use 'forward'");
+                    return false;
+                }
+                frontend::ast::NormalLambdaParam LP;
+                LP.IsPack = Norm->IsPack;
+                LP.EllipsisTokenOrdinal = Norm->EllipsisTokenOrdinal;
+                LP.Name = Norm->Name;
+                LP.Type = Norm->Type;
+                LP.DefaultValue = Norm->DefaultValue;
+                ExpandedLambdaParams.push_back(frontend::ast::LambdaParam{LP, SubP.Introducer, SubP.Span});
+                return true;
+            };
+            for (const frontend::ast::LambdaParam& RawP : Expr.Params)
+            {
+                if (!RawP.isSplice())
+                {
+                    ExpandedLambdaParams.push_back(RawP);
+                    continue;
+                }
+                const auto* Splice = RawP.splice();
+                INK_RETURN_IF(Splice == nullptr || Splice->Splice == nullptr, Err);
+                const auto Val = resolveSpliceConstant(*Splice->Splice, CurrentScope);
+                INK_RETURN_IF(!Val, Err);
+                if (Splice->IsPackExpansion)
+                {
+                    auto Seq = Engine.spliceSequence(*Val, frontend::ast::CodeSlotKind::Param, SiteHyg, Active->OwnerModule, Splice->Splice->DollarTokenOrdinal, Active->Source, RawP.Span);
+                    if (!Seq)
+                    {
+                        Session.diagEmitter().emitErrorDiagnostic(std::move(Seq.error()));
+                        return Err;
+                    }
+                    for (const auto& One : *Seq)
+                    {
+                        for (const auto& SubP : One.Slot.Params.Params)
+                        {
+                            INK_RETURN_IF(!ConvertParamToLambdaParam(SubP), Err);
+                        }
+                    }
+                }
+                else
+                {
+                    if (Val->Kind != ComptimeValueKind::CodeFragment)
+                    {
+                        return errorExpr<core::DiagnosticKind::SemaSpliceKindMismatch>(RawP.Span, "Param", formatTypeName(Session, Val->Type));
+                    }
+                    auto One = Engine.spliceFragment(CodeFragmentId{Val->BlobOrFragmentId}, frontend::ast::CodeSlotKind::Param, SiteHyg, Active->OwnerModule, Splice->Splice->DollarTokenOrdinal, Active->Source, RawP.Span);
+                    if (!One)
+                    {
+                        Session.diagEmitter().emitErrorDiagnostic(std::move(One.error()));
+                        return Err;
+                    }
+                    for (const auto& SubP : One->Slot.Params.Params)
+                    {
+                        INK_RETURN_IF(!ConvertParamToLambdaParam(SubP), Err);
+                    }
+                }
+            }
+            const auto* SynthLambda = Session.syntheticAstContext().make<frontend::ast::LambdaExpr>(Expr.Attributes, Expr.IsComptime, Expr.IsAsync, Expr.AsyncSpan, Expr.Captures, Session.syntheticAstContext().copySpan(ExpandedLambdaParams), Expr.ReturnType, Expr.Body, Expr.Introducer, Expr.getSourceRange());
+            return checkLambdaExpr(*SynthLambda, CurrentScope, ExpectedType, IifeArgs, IifeArgSpans, IsIife);
+        }
+        bool HasPackParam = false;
+        for (const auto& P : Expr.Params)
+        {
+            if (const auto* Normal = P.normal(); Normal && Normal->IsPack)
+            {
+                HasPackParam = true;
+                break;
+            }
+        }
+        if (ExpectedSig != nullptr && !HasPackParam && Expr.Params.size() != ExpectedSig->Params.size())
         {
             return errorExpr<core::DiagnosticKind::SemaLambdaTypeInferenceFailed>(Span, "parameter count does not match expected function type");
         }
@@ -380,8 +470,61 @@ namespace ink::sema
             }
             if (Normal->IsPack)
             {
-                unsupportedSyntax(Normal->Name.Span, "lambda parameter pack");
-                return Err;
+                if (Normal->Type == nullptr)
+                {
+                    return errorExpr<core::DiagnosticKind::SemaLambdaTypeInferenceFailed>(Normal->Name.Span, "lambda parameter pack requires an explicit pack type pattern");
+                }
+                const PackLengthMap KnownPacks = PackExpander::buildPackLengthMap(Session, CurrentScope, &Active->ValuePacks);
+                std::vector<core::Name> PackNames;
+                std::size_t PackLen = 0U;
+                if (!PackExpander(Session).collectParticipatingPacks(Expr.Params[I], KnownPacks, PackNames, PackLen, Active->Source, Normal->Name.Span))
+                {
+                    ParamFailed = true;
+                    continue;
+                }
+                const core::Name PackParamName = Normal->Name.isIdentifier() ? Normal->Name.identifier() : core::NAME_None;
+                for (std::size_t E = 0U; E < PackLen; ++E)
+                {
+                    const ScopeId ElemScope = Session.nameResolver().createScope(CurrentScope, Active->OwnerModule, ScopeKind::TemplateParams);
+                    for (const core::Name PN : PackNames)
+                    {
+                        for (ScopeId Cur = CurrentScope; Cur.valid(); Cur = Session.nameResolver().scope(Cur).Parent)
+                        {
+                            const auto& Bound = Session.nameResolver().scope(Cur).BoundTemplateArgs;
+                            if (const auto It = Bound.find(PN); It != Bound.end() && It->second.isPack())
+                            {
+                                Session.nameResolver().scope(ElemScope).BoundTemplateArgs[PN] = It->second.packElements()[E];
+                                break;
+                            }
+                        }
+                    }
+                    hir::TypeId ElemTy = Types.resolveTypeNode(Normal->Type, ElemScope, {}, TypePositionKind::ValueParam, Active->InstanceKey, Expr.IsComptime || Active->IsComptimeOnly);
+                    if (ElemTy == Err.Type || !ElemTy.valid() || Table.get(ElemTy).Kind == hir::SemTypeKind::Void)
+                    {
+                        ParamFailed = true;
+                        continue;
+                    }
+                    if (Normal->Modifier != frontend::ast::RefModifierKind::None && Table.get(ElemTy).Kind != hir::SemTypeKind::Reference)
+                    {
+                        ElemTy = Table.internReference(ElemTy, Normal->Modifier == frontend::ast::RefModifierKind::Ref ? hir::Qualifier::Mut : hir::Qualifier::Const);
+                    }
+                    if (!Expr.IsComptime && Table.requiresTargetLayout(ElemTy) && !Layouts.computeLayout(ElemTy, Active->Source, Normal->Name.Span))
+                    {
+                        ParamFailed = true;
+                        continue;
+                    }
+                    SemParamDetail PDetail;
+                    PDetail.Name = PackParamName;
+                    PDetail.Type = ElemTy;
+                    PDetail.IsAnonymous = true;
+                    PDetail.IsPack = true;
+                    PDetail.TypeSyntax = Normal->Type;
+                    PDetail.DefinitionScope = ElemScope;
+                    PDetail.Span = Normal->Name.Span;
+                    ParamDetails.push_back(PDetail);
+                    CanonicalParams.push_back({ElemTy});
+                }
+                continue;
             }
             const bool IsAnon = Normal->Name.isDiscard();
             const core::Name PName = Normal->Name.isIdentifier() ? Normal->Name.identifier() : core::NAME_None;
@@ -407,7 +550,7 @@ namespace ink::sema
             hir::TypeId ParamTy;
             if (Normal->Type != nullptr)
             {
-                ParamTy = Types.resolveTypeNode(Normal->Type, CurrentScope, {}, TypePositionKind::ValueParam, nullptr, Expr.IsComptime || Active->IsComptimeOnly);
+                ParamTy = Types.resolveTypeNode(Normal->Type, CurrentScope, {}, TypePositionKind::ValueParam, Active->InstanceKey, Expr.IsComptime || Active->IsComptimeOnly);
                 if (ParamTy == Err.Type)
                 {
                     ParamFailed = true;
@@ -493,7 +636,7 @@ namespace ink::sema
                 ParamFailed = true;
                 continue;
             }
-            if (!Expr.IsComptime && !Layouts.computeLayout(ParamTy, Active->Source, Normal->Name.Span))
+            if (!Expr.IsComptime && Table.requiresTargetLayout(ParamTy) && !Layouts.computeLayout(ParamTy, Active->Source, Normal->Name.Span))
             {
                 ParamFailed = true;
                 continue;
@@ -517,7 +660,7 @@ namespace ink::sema
         if (Expr.ReturnType != nullptr)
         {
             HasExplicitRetAnnotation = true;
-            const hir::TypeId ResolvedRet = Types.resolveTypeNode(Expr.ReturnType, CurrentScope, {}, TypePositionKind::ReturnType, nullptr, Expr.IsComptime || Active->IsComptimeOnly);
+            const hir::TypeId ResolvedRet = Types.resolveTypeNode(Expr.ReturnType, CurrentScope, {}, TypePositionKind::ReturnType, Active->InstanceKey, Expr.IsComptime || Active->IsComptimeOnly);
             INK_RETURN_IF(ResolvedRet == Err.Type, Err);
             ExplicitOrExpectedRet = ResolvedRet;
         }
@@ -604,7 +747,7 @@ namespace ink::sema
                 BodyState.ClosureCaptureFieldByDef[CapDef] = I;
             }
 
-            // Bind lambda parameters into BodyScope.
+            // Bind lambda parameters into BodyScope (and record any expanded parameter packs in BodyState.ValuePacks).
             for (const auto& P : ParamDetails)
             {
                 const auto& PTypeInfo = Table.get(P.Type);
@@ -615,7 +758,13 @@ namespace ink::sema
                     const auto Flag = BodyBuilder.allocateDropFlagForSlot(Slot);
                     BodyBuilder.registerCleanupAction(BodyState.CurrentCleanup, {.Kind = hir::CleanupActionKind::DropSlotIfFlagged, .TargetSlot = Slot, .ConditionFlag = Flag, .Source = Active->Source, .Span = P.Span, .Origin = BodyBuilder.currentOrigin()});
                 }
-                if (!P.IsAnonymous && P.Name != core::NAME_None)
+                if (P.IsPack && P.Name != core::NAME_None)
+                {
+                    auto& PackBinding = BodyState.ValuePacks[P.Name];
+                    PackBinding.PackName = P.Name;
+                    PackBinding.Elements.push_back(ValuePackElement{.RootSlot = Slot, .SlotType = P.Type, .Mode = std::nullopt});
+                }
+                else if (!P.IsAnonymous && P.Name != core::NAME_None)
                 {
                     SemDeclHeader PHdr;
                     PHdr.OwnerDef = ClosureDef;
@@ -663,6 +812,8 @@ namespace ink::sema
             hir::HirBuilder ScratchBuilder(ScratchArena, Table);
             const auto ProbeScope = Session.nameResolver().createScope(CurrentScope, Active->OwnerModule, ScopeKind::LambdaParams, ClosureDef);
             auto ProbeState = ActiveFuncState::beginFunction(ScratchBuilder, {.OwnerDef = ClosureDef, .Signature = ProbeSig, .IsComptimeOnly = Expr.IsComptime || Active->IsComptimeOnly, .IsNoReturn = AttrSummary.IsNoReturn, .HasClosureEnvParam = true, .Source = Active->Source, .Span = Span});
+            ProbeState.CurrentHygiene = Active->CurrentHygiene;
+            ProbeState.CurrentCallSiteHygiene = Active->CurrentCallSiteHygiene;
             ProbeState.IsSpeculative = true;
             INK_RETURN_IF(!PrepareBodyScope(ProbeScope, ScratchBuilder, ProbeState, ProbeClosureTy), Err);
             CheckedExprResult ProbeVal;
@@ -683,6 +834,8 @@ namespace ink::sema
             hir::HirBuilder ScratchBuilder(ScratchArena, Table);
             const auto ProbeScope = Session.nameResolver().createScope(CurrentScope, Active->OwnerModule, ScopeKind::LambdaParams, ClosureDef);
             auto ProbeState = ActiveFuncState::beginFunction(ScratchBuilder, {.OwnerDef = ClosureDef, .Signature = ProbeSig, .IsComptimeOnly = Expr.IsComptime || Active->IsComptimeOnly, .IsNoReturn = AttrSummary.IsNoReturn, .HasClosureEnvParam = true, .Source = Active->Source, .Span = Span});
+            ProbeState.CurrentHygiene = Active->CurrentHygiene;
+            ProbeState.CurrentCallSiteHygiene = Active->CurrentCallSiteHygiene;
             ProbeState.IsSpeculative = true;
             LambdaReturnCollector Collector;
             ProbeState.InferReturnCollector = &Collector;
@@ -716,7 +869,22 @@ namespace ink::sema
             return Err;
         }
 
-        if (!Expr.IsComptime && FinalRetType != Table.builtinVoid() && !Layouts.computeLayout(FinalRetType, Active->Source, Span))
+        if (Expr.IsAsync && !ExplicitOrExpectedRet.has_value())
+        {
+            const auto TaskDef = Session.wellKnownItems().tryGet(WellKnownItemKind::TaskType);
+            if (!TaskDef.has_value())
+            {
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapItemMissing>(Active->Source, Span, "Task", "std.task");
+                return Err;
+            }
+            const hir::GenericArg ItemArg = hir::GenericArg::makeType(FinalRetType);
+            const auto* TaskKey = Session.internMonomorphKey({.TemplateDef = *TaskDef, .CanonicalArgs = {&ItemArg, 1U}});
+            const auto* TaskHdr = Session.findLoadedDeclHeader(*TaskDef);
+            const hir::TypeFlags TaskFlags = TaskHdr && TaskHdr->IsOpaqueFfi ? hir::TypeFlags::IsOpaqueFfi : hir::TypeFlags::None;
+            FinalRetType = Table.internNominalInstance(*TaskDef, *TaskKey, TaskFlags);
+        }
+
+        if (!Expr.IsComptime && FinalRetType != Table.builtinVoid() && Table.requiresTargetLayout(FinalRetType) && !Layouts.computeLayout(FinalRetType, Active->Source, Span))
         {
             return Err;
         }
@@ -740,7 +908,7 @@ namespace ink::sema
         }
 
         const hir::TypeId ClosureType = Table.internClosure(FinalClosureDef, nullptr, CaptureMetas, FinalSig, Expr.IsComptime);
-        if (!Expr.IsComptime && !Layouts.computeLayout(ClosureType, Active->Source, Span))
+        if (!Expr.IsComptime && Table.requiresTargetLayout(ClosureType) && !Layouts.computeLayout(ClosureType, Active->Source, Span))
         {
             return Err;
         }
@@ -784,6 +952,8 @@ namespace ink::sema
             hir::HirBuilder BodyBuilder(Session.hirArena(), Table, originRegistrar(Session));
             const auto BodyScope = Session.nameResolver().createScope(CurrentScope, Active->OwnerModule, ScopeKind::LambdaParams, FinalClosureDef);
             auto BodyState = ActiveFuncState::beginFunction(BodyBuilder, {.OwnerDef = FinalClosureDef, .Signature = *Table.get(ClosureType).FuncSig, .IsComptimeOnly = Expr.IsComptime, .IsNoReturn = AttrSummary.IsNoReturn, .HasClosureEnvParam = true, .InheritedAllowLintMask = Session.lintScopes().currentEffectiveMask(), .Source = Active->Source, .Span = Span, .Origin = OriginId, .InlineHint = AttrSummary.InlineHint, .IsCold = AttrSummary.IsCold}, Coroutine);
+            BodyState.CurrentHygiene = Active->CurrentHygiene;
+            BodyState.CurrentCallSiteHygiene = Active->CurrentCallSiteHygiene;
             if (Coroutine)
             {
                 BodyBuilder.setHandleCtor(HandleCtor);

@@ -22,6 +22,14 @@ namespace ink::sema
         }
     }
 
+    void ExtendRegistry::rollbackOwnedExtensions(ModuleId OwnerModule, std::size_t PreviousCount)
+    {
+        if (const auto Found = OwnedByModule.find(OwnerModule.Index); Found != OwnedByModule.end() && PreviousCount < Found->second.size())
+        {
+            Found->second.resize(PreviousCount);
+        }
+    }
+
     void ExtendRegistry::activateModuleExtensions(ModuleId ImporterModule, ModuleId SourceModule)
     {
         auto& Sources = ActivatedSourcesByModule[ImporterModule.Index];

@@ -874,6 +874,23 @@ namespace ink::hir
         }
     }
 
+    void TypeTable::bindRuntimeReflectHandle(DefId HandleDecl)
+    {
+        INK_RETURN_IF(!HandleDecl.valid());
+        if (std::ranges::find(RuntimeReflectHandleDefs, HandleDecl) == RuntimeReflectHandleDefs.end())
+        {
+            RuntimeReflectHandleDefs.push_back(HandleDecl);
+        }
+    }
+
+    bool TypeTable::isRuntimeReflectHandle(TypeId Type) const noexcept
+    {
+        INK_RETURN_IF(RuntimeReflectHandleDefs.empty() || !contains(Type), false);
+        const SemType& Entry = Types[Type.Index];
+        INK_RETURN_IF(Entry.Kind != SemTypeKind::Nominal || !Entry.NominalDef.valid(), false);
+        return std::ranges::find(RuntimeReflectHandleDefs, Entry.NominalDef) != RuntimeReflectHandleDefs.end();
+    }
+
     void TypeTable::updateNominalFlags(TypeId NominalType, TypeFlags Flags) noexcept
     {
         INK_CHECK(contains(NominalType));

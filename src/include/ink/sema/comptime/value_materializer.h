@@ -10,6 +10,7 @@
 
 namespace ink::sema
 {
+    class ComptimeAllocTable;
     class SemaSession;
 
     enum class MaterializeTargetKind : std::uint8_t
@@ -28,9 +29,15 @@ namespace ink::sema
         public:
             explicit ValueMaterializer(SemaSession& Session, StaticSourceCheck IsStaticSource = {});
 
+            void setStaticSourceCheck(StaticSourceCheck Check)
+            {
+                IsStaticSource = std::move(Check);
+            }
+
             bool isTypeAdmissible(hir::TypeId Type, MaterializeTargetKind Target, core::SourceId Source = {}, core::SourceRange Span = {}) const;
             bool checkTypeAdmissible(hir::TypeId Type, MaterializeTargetKind Target, core::SourceId Source, core::SourceRange Span) const;
             std::optional<hir::ConstValId> materializeToRuntimeConst(const ComptimeValue& Value, hir::TypeId StaticType, MaterializeTargetKind Target, core::SourceId Source, core::SourceRange Span) const;
+            std::optional<hir::ConstValId> materializeToRuntimeConst(const ComptimeValue& Value, hir::TypeId StaticType, MaterializeTargetKind Target, ComptimeAllocTable* Ledger, core::SourceId Source, core::SourceRange Span) const;
 
         private:
             SemaSession& Session;
