@@ -22,7 +22,7 @@ namespace ink::codegen
         const auto* Layout = Session.layoutTable().findLayout(Type);
         if (!Layout || Index >= Layout->Fields.size() || !Base.Address)
         {
-            fail(ActiveBody->Source, ActiveBody->Span, "invalid field address or missing aggregate layout");
+            fail(ActiveBody ? ActiveBody->Source : core::SourceId{}, ActiveBody ? ActiveBody->Span : core::SourceRange{}, "invalid field address or missing aggregate layout");
             return {};
         }
         const auto Offset = Layout->Fields[Index].ByteOffset;
@@ -70,6 +70,32 @@ namespace ink::codegen
             {
                 const auto* Layout = Session.layoutTable().findLayout(Plan.ConstructedType);
                 const bool Union = Plan.InitKind == hir::ConstructInitKind::ActiveUnionField;
+                if (!Union && Plan.SelectedCtorOrCopy.valid())
+                {
+                    // Synthesized class default constructor whose ancestor has a user default constructor.
+                    const auto* BaseCtorDetail = Session.findFunctionDetail(Plan.SelectedCtorOrCopy.MethodDef, Plan.SelectedCtorOrCopy.InstanceKey);
+                    INK_RETURN_IF(!Layout || !BaseCtorDetail, Invalid());
+                    const std::size_t BaseArgCount = BaseCtorDetail->Signature.Params.size();
+                    INK_RETURN_IF(Args.size() < BaseArgCount, Invalid());
+                    const std::size_t DirectCount = Args.size() - BaseArgCount;
+                    INK_RETURN_IF(DirectCount > Layout->Fields.size(), Invalid());
+                    std::vector<std::uint32_t> IdentityMap(BaseArgCount);
+                    for (std::size_t I = 0U; I < BaseArgCount; ++I)
+                    {
+                        IdentityMap[I] = static_cast<std::uint32_t>(I);
+                    }
+                    auto Call = methodCall(Plan.SelectedCtorOrCopy);
+                    Call.OrderedEvalArgs = Args.subspan(0U, BaseArgCount);
+                    Call.ParamToEvalOrderMap = IdentityMap;
+                    INK_RETURN_IF(emitCallPayload(Call, &Expr, Dest, {}, Builder).stopsControlFlow(), false);
+                    const std::size_t FieldStart = Layout->Fields.size() - DirectCount;
+                    for (std::size_t I = 0U; I < DirectCount; ++I)
+                    {
+                        const auto Field = fieldAddress(Plan.ConstructedType, Dest, FieldStart + I, Builder);
+                        INK_RETURN_IF(!emitInto(Args[BaseArgCount + I], Field, Builder), false);
+                    }
+                    break;
+                }
                 INK_RETURN_IF(!Layout || Args.size() != (Union ? 1U : Layout->Fields.size()), Invalid());
                 // Named arguments are evaluated in source order, directly into
                 // the field selected by the inverse of the binding permutation.
@@ -93,6 +119,12 @@ namespace ink::codegen
                 }
                 break;
             }
+        }
+        if (Plan.InstallTargetVptr)
+        {
+            auto* VTable = Globals.getOrEmitClassVTable(Plan.ConstructedType);
+            INK_RETURN_IF(!VTable, Invalid());
+            Builder.CreateAlignedStore(VTable, Dest.Address, llvm::Align(Session.target().pointerAlignment()));
         }
         for (const auto Hook : Plan.InitHooksToRun)
         {
@@ -127,6 +159,24 @@ namespace ink::codegen
                 return emitCopy(Value.ElementType, arrayElement(Src, Index, Element->ByteSize, Builder), arrayElement(Dest, Index, Element->ByteSize, Builder), Builder);
             };
             return emitRange(Value.ArrayCount, LlvmMod.getDataLayout().getIntPtrType(Builder.getContext()), Builder, Copy);
+        }
+        if (Layout && !Layout->IsUnion && hir::hasTypeFlag(Value.Flags, hir::TypeFlags::IsClass))
+        {
+            const std::size_t StartIdx = (Info && Info->DirectBaseType.valid()) ? static_cast<std::size_t>(Info->DirectFieldStartIndex) : 0U;
+            if (Info && Info->DirectBaseType.valid())
+            {
+                INK_RETURN_IF(!emitCopy(Info->DirectBaseType, Src, Dest, Builder), false);
+            }
+            for (std::size_t I = StartIdx; I < Layout->Fields.size(); ++I)
+            {
+                const auto From = fieldAddress(Type, Src, I, Builder);
+                const auto To = fieldAddress(Type, Dest, I, Builder);
+                INK_RETURN_IF(!emitCopy(Layout->Fields[I].FieldType, From, To, Builder), false);
+            }
+            auto* VTable = Globals.getOrEmitClassVTable(Type);
+            INK_RETURN_IF(!VTable, false);
+            Builder.CreateAlignedStore(VTable, Dest.Address, llvm::Align(Session.target().pointerAlignment()));
+            return true;
         }
         if (Layout && !Layout->IsUnion && !Layout->Fields.empty())
         {
@@ -195,7 +245,7 @@ namespace ink::codegen
         const auto* Layout = Session.layoutTable().findLayout(Type);
         if (!Addr.Address || !Layout)
         {
-            fail(ActiveBody->Source, ActiveBody->Span, "drop requires a laid out object");
+            fail(ActiveBody ? ActiveBody->Source : core::SourceId{}, ActiveBody ? ActiveBody->Span : core::SourceRange{}, "drop requires a laid out object");
             return;
         }
         if (Value.Kind == hir::SemTypeKind::String)
@@ -205,17 +255,68 @@ namespace ink::codegen
             Builder.CreateCall(Free, {Addr.Address});
             return;
         }
+        if (Value.Kind == hir::SemTypeKind::Function && Value.FuncSig != nullptr && !hir::isSingleSlotFunction(*Value.FuncSig))
+        {
+            auto& Ctx = Abi.llvmContext();
+            auto* PtrTy = llvm::PointerType::getUnqual(Ctx);
+            const auto PtrAlign = llvm::Align(Session.target().pointerAlignment());
+            const std::uint64_t StorageBytes = std::max<std::uint64_t>(Session.target().pointerByteWidth(), Session.target().functionPointerByteWidth());
+            auto* VTableSlot = Builder.CreateConstInBoundsGEP1_64(Builder.getInt8Ty(), Addr.Address, StorageBytes);
+            auto* VTablePtr = Builder.CreateAlignedLoad(PtrTy, VTableSlot, PtrAlign, "fn.vtable");
+            auto* DestroySlot = Builder.CreateConstInBoundsGEP1_64(Builder.getInt8Ty(), VTablePtr, Session.target().pointerByteWidth());
+            auto* DestroyFn = Builder.CreateAlignedLoad(PtrTy, DestroySlot, PtrAlign, "fn.destroy");
+            auto* HasDestroy = Builder.CreateIsNotNull(DestroyFn);
+            auto* DoDrop = llvm::BasicBlock::Create(Ctx, "fn.drop", ActiveFunction);
+            auto* Done = llvm::BasicBlock::Create(Ctx, "fn.drop_done", ActiveFunction);
+            Builder.CreateCondBr(HasDestroy, DoDrop, Done);
+            Builder.SetInsertPoint(DoDrop);
+            auto* DestroyTy = llvm::FunctionType::get(Builder.getVoidTy(), {PtrTy}, false);
+            Builder.CreateCall(DestroyTy, DestroyFn, {Addr.Address});
+            Builder.CreateBr(Done);
+            Builder.SetInsertPoint(Done);
+            return;
+        }
         const auto* Info = Session.layoutTable().findNominalInfo(Type);
         if (Info && Info->LayerDeinit.valid())
         {
             INK_RETURN_IF(emitCallPayload(methodCall(Info->LayerDeinit), nullptr, Addr, {}, Builder).stopsControlFlow());
+        }
+        // For class destruction (drop-raii-aggregate): roll back vptr to DirectBaseType
+        // BEFORE destroying this layer's direct fields and recursing into DirectBaseType!
+        if (hir::hasTypeFlag(Value.Flags, hir::TypeFlags::IsClass) && Info)
+        {
+            if (Info->DirectBaseType.valid())
+            {
+                auto* BaseVTable = Globals.getOrEmitClassVTable(Info->DirectBaseType);
+                if (!BaseVTable)
+                {
+                    fail(ActiveBody ? ActiveBody->Source : core::SourceId{}, ActiveBody ? ActiveBody->Span : core::SourceRange{}, "missing base class vtable during drop rollback");
+                    return;
+                }
+                Builder.CreateAlignedStore(BaseVTable, Addr.Address, llvm::Align(Session.target().pointerAlignment()));
+            }
+            const std::size_t DirectStart = Info->DirectBaseType.valid() ? static_cast<std::size_t>(Info->DirectFieldStartIndex) : 0U;
+            for (std::size_t I = Layout->Fields.size(); I > DirectStart && canEmit(Builder); --I)
+            {
+                const auto& Field = Layout->Fields[I - 1U];
+                if (Field.IsRef || hir::hasTypeFlag(Session.typeTable().get(Field.FieldType).Flags, hir::TypeFlags::HasTrivialDrop))
+                {
+                    continue;
+                }
+                emitDrop(Field.FieldType, fieldAddress(Type, Addr, I - 1U, Builder), Builder);
+            }
+            if (Info->DirectBaseType.valid() && canEmit(Builder))
+            {
+                emitDrop(Info->DirectBaseType, Addr, Builder);
+            }
+            return;
         }
         if (Value.Kind == hir::SemTypeKind::Array)
         {
             const auto* Element = Session.layoutTable().findLayout(Value.ElementType);
             if (!Element)
             {
-                fail(ActiveBody->Source, ActiveBody->Span, "missing array element layout or invalid array cleanup path");
+                fail(ActiveBody ? ActiveBody->Source : core::SourceId{}, ActiveBody ? ActiveBody->Span : core::SourceRange{}, "missing array element layout or invalid array cleanup path");
                 return;
             }
             const auto Drop = [&](llvm::Value* Index)
@@ -230,7 +331,7 @@ namespace ink::codegen
                     auto* IndexValue = partialMoveIndex(Steps.front(), Builder);
                     if (!IndexValue)
                     {
-                        fail(ActiveBody->Source, ActiveBody->Span, "missing array cleanup index");
+                        fail(ActiveBody ? ActiveBody->Source : core::SourceId{}, ActiveBody ? ActiveBody->Span : core::SourceRange{}, "missing array cleanup index");
                         return false;
                     }
                     if (!Done)

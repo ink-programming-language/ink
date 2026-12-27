@@ -133,9 +133,11 @@ namespace ink::sema
             LookupOutcomeKind Kind = LookupOutcomeKind::NotFound;
             std::vector<hir::DefId> Decls;
             std::optional<ModuleId> TargetModule;
+            std::size_t ConsumedSegments = 0;
             std::size_t FailedSegmentIndex = 0;
             bool WasPrivate = false;
             bool WasInitHook = false;
+            bool WasUnimportedModule = false;
             bool RootWasModuleNamespace = false;
     };
 

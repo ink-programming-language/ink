@@ -62,6 +62,21 @@ namespace ink::sema
             Session.diagEmitter().reportError<core::DiagnosticKind::SemaImportAmbiguousModuleOrSymbol>(Source, SpanAt(AmbigIdx), Names.text(Segments[AmbigIdx]), TargetMod != nullptr ? TargetMod->canonicalPath() : std::string_view{});
             return true;
         }
+        if (Qual.WasUnimportedModule)
+        {
+            const std::size_t PrefixEnd = std::min(Qual.FailedSegmentIndex, LeafIdx);
+            std::string ModulePath;
+            for (std::size_t I = 0; I <= PrefixEnd; ++I)
+            {
+                if (I > 0U)
+                {
+                    ModulePath.push_back('.');
+                }
+                ModulePath.append(Names.text(Segments[I]));
+            }
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaUnimportedSubmoduleAccess>(Source, SpanAt(PrefixEnd), ModulePath);
+            return true;
+        }
         if (Qual.WasPrivate)
         {
             const ModuleInterface* TargetMod = Qual.TargetModule.has_value() ? Session.getModule(*Qual.TargetModule) : nullptr;

@@ -35,6 +35,8 @@ def Output : Separate<["-"], "o">, MetaVarName<"path">, HelpText<"Primary output
 defm OutputDir : LongValue<"out-dir", "dir", "Directory for other outputs">;
 defm Package : LongValue<"package-name", "name", "Package name", "package">;
 defm PackageRoot : LongValue<"package-root", "dir", "Package source root (required for multiple inputs, requires --package-name)">;
+defm NoCore : LongFlag<"no-core", "Disable automatic loading of std.core">;
+defm BootstrapMode : LongValue<"bootstrap-mode", "mode", "Bootstrap standard library build mode">;
 defm Sysroot : LongValue<"sysroot", "dir", "Explicit Ink sysroot directory">;
 defm Verify : LongFlag<"verify-diagnostics", "Verify inline // expected-* diagnostic markers">;
 let Flags = [Repeatable] in defm Limit : LongValue<"config-limit", "K=V", "Override a request config limit">;

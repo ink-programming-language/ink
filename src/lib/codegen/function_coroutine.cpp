@@ -191,6 +191,7 @@ namespace ink::codegen
         {
             const auto& Slot = Body.LocalSlots[I];
             const LoweredArgMapping* Mapping = nullptr;
+            bool IsClosureEnvInput = false;
             if (Slot.Kind == hir::LocalSlotKind::Param)
             {
                 INK_RETURN_IF(Param >= ActiveAbi.ParamMappings.size(), Invalid("missing coroutine parameter mapping"));
@@ -200,6 +201,10 @@ namespace ink::codegen
             {
                 Mapping = &*ActiveAbi.ReceiverMapping;
             }
+            else if (Slot.Kind == hir::LocalSlotKind::ClosureEnv && ActiveAbi.HasClosureEnvParam)
+            {
+                IsClosureEnvInput = true;
+            }
             const bool Transfer = Mapping && Mapping->Role == hir::LoweredParamRole::IndirectTransferParamPtr;
             const auto Reservation = std::ranges::find(Plan.Reservations, Slot.Id, &hir::HirReservation::Slot);
             const bool PointerStorage = Transfer || (Reservation != Plan.Reservations.end() && (Reservation->Kind == hir::ReservationKind::Allocation || isTransferReservation(*Reservation)));
@@ -207,7 +212,7 @@ namespace ink::codegen
             INK_RETURN_IF(!Type || !Type->isSized(), Invalid("unsized coroutine slot"));
             // Even a parameter last used before the first await must cross
             // the factory/first-poll boundary (including unstarted discard).
-            const bool StoredInFrame = Mapping || LiveSlots[I];
+            const bool StoredInFrame = Mapping || IsClosureEnvInput || LiveSlots[I];
             auto* Storage = Builder.CreateAlloca(Type, nullptr, StoredInFrame ? "frame.slot" : "poll.slot");
             if (!StoredInFrame)
             {
@@ -217,7 +222,7 @@ namespace ink::codegen
             const auto StorageAlign = PointerStorage ? LlvmMod.getDataLayout().getPointerABIAlignment(0) : Align;
             Storage->setAlignment(StorageAlign);
             CurrentSlots[I] = {Transfer ? static_cast<llvm::Value*>(Builder.CreateLoad(Ptr, Storage)) : Storage, Transfer ? Align : StorageAlign};
-            if (Mapping)
+            if (Mapping || IsClosureEnvInput)
             {
                 State.Inputs.push_back({I, Storage, Transfer});
             }
@@ -321,6 +326,14 @@ namespace ink::codegen
             if (Input.Transfer)
             {
                 Builder.CreateStore(Source.Address, Address);
+            }
+            else if (Slot.Kind == hir::LocalSlotKind::ClosureEnv)
+            {
+                if (!Session.typeTable().get(Slot.Type).ClosureCaptures.empty() && Source.Address)
+                {
+                    const auto Bytes = LlvmMod.getDataLayout().getTypeAllocSize(Abi.lowerStorageType(Slot.Type)).getFixedValue();
+                    Builder.CreateMemCpy(Address, alignmentOfType(Slot.Type), Source.Address, Source.GuaranteedAlign, Bytes);
+                }
             }
             else
             {

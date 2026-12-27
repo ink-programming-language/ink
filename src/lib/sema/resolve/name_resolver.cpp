@@ -7,6 +7,7 @@
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
 #include "ink/sema/query/query_engine.h"
 #include "ink/sema/resolve/builtin_names.h"
+#include "ink/sema/resolve/extend_registry.h"
 #include "ink/sema/resolve/hygiene_table.h"
 #include "ink/sema/session/sema_session.h"
 
@@ -80,6 +81,9 @@ namespace ink::sema
         }
         else if (Kind == ScopeKind::ExtendBody)
         {
+            Node.IsLocalValueBarrier = true;
+            Node.AllowOuterComptimeConstOnly = true;
+            Node.AllowOuterComptimeVarRead = true;
             Node.ForbidsSelfRedecl = true;
         }
         Scopes.push_back(std::move(Node));
@@ -260,6 +264,41 @@ namespace ink::sema
         if (const auto Builtin = Session.findModuleByPath(BuiltinModulePath))
         {
             bindNamespacePath(OwnerModule, builtinModuleSegments(), *Builtin, {}, {});
+        }
+        const auto Mode = Session.options().Mode;
+        if (Mode == BootstrapMode::Normal || Mode == BootstrapMode::BuildingStdConcurrency)
+        {
+            auto& Names = core::NamePool::instance();
+            for (const ModuleId CoreModId : Session.coreModules())
+            {
+                const ModuleInterface* CoreMod = Session.getModule(CoreModId);
+                if (CoreMod == nullptr)
+                {
+                    continue;
+                }
+                const std::string_view PathView = CoreMod->canonicalPath();
+                std::vector<core::Name> Segs;
+                std::size_t Start = 0U;
+                while (Start <= PathView.size())
+                {
+                    const std::size_t Dot = PathView.find('.', Start);
+                    const std::string_view Part = Dot == std::string_view::npos ? PathView.substr(Start) : PathView.substr(Start, Dot - Start);
+                    if (!Part.empty())
+                    {
+                        Segs.push_back(Names.intern(Part));
+                    }
+                    if (Dot == std::string_view::npos)
+                    {
+                        break;
+                    }
+                    Start = Dot + 1U;
+                }
+                if (!Segs.empty())
+                {
+                    bindNamespacePath(OwnerModule, Segs, CoreModId, {}, {});
+                    Session.extendRegistry().activateModuleExtensions(OwnerModule, CoreModId);
+                }
+            }
         }
     }
 
@@ -482,7 +521,7 @@ namespace ink::sema
             }
         }
 
-        // Implicit Prelude fallback: std.builtin (and std.core whitelist when configured).
+        // Implicit Prelude fallback: std.builtin and std.core 10-item whitelist.
         if (const std::optional<ModuleId> BuiltinModId = Session.findModuleByPath(BuiltinModulePath))
         {
             if (*BuiltinModId != OwnerMod)
@@ -497,6 +536,31 @@ namespace ink::sema
                         return Result;
                     }
                 }
+            }
+        }
+
+        const auto Mode = Session.options().Mode;
+        if (Mode == BootstrapMode::Normal || Mode == BootstrapMode::BuildingStdConcurrency)
+        {
+            std::vector<hir::DefId> CoreMatches;
+            for (const auto& Export : CorePreludeExports)
+            {
+                const auto Def = Session.wellKnownItems().tryGet(Export.Kind);
+                if (!Def || Def->ModuleIndex == OwnerMod.Index)
+                {
+                    continue;
+                }
+                const SemDeclHeader* Header = Session.findLoadedDeclHeader(*Def);
+                if (Header != nullptr && Header->Name == Name && Header->Visibility == frontend::ast::VisibilityKind::Public)
+                {
+                    CoreMatches.push_back(*Def);
+                }
+            }
+            if (!CoreMatches.empty())
+            {
+                Result.Kind = LookupOutcomeKind::Decls;
+                Result.Decls = std::move(CoreMatches);
+                return Result;
             }
         }
 
@@ -562,18 +626,19 @@ namespace ink::sema
         INK_TRY_ASSIGN(const auto RootLookup, lookupUnqualified(UseScope, Segments[0], RefHygiene, UseOrder));
 
         const ModuleId FromModule = scope(UseScope).OwnerModule;
-        const auto LookupLeafInModule = [&](ModuleId TargetMod) -> std::expected<QualifiedPathResult, ModuleLoadError>
+        const auto LookupInModuleAt = [&](ModuleId TargetMod, std::size_t MemberIdx) -> std::expected<QualifiedPathResult, ModuleLoadError>
         {
             VisibilityAccessContext Access;
             Access.FromModule = FromModule;
-            INK_TRY_ASSIGN(auto Qual, lookupQualifiedInModule(TargetMod, Segments.back(), Access, UseSource, UseSpan));
+            INK_TRY_ASSIGN(auto Qual, lookupQualifiedInModule(TargetMod, Segments[MemberIdx], Access, UseSource, UseSpan));
             Result.RootWasModuleNamespace = true;
             Result.TargetModule = TargetMod;
             Result.Kind = Qual.Kind;
             Result.Decls = std::move(Qual.Decls);
             Result.WasPrivate = Qual.WasPrivate;
             Result.WasInitHook = Qual.WasInitHook;
-            Result.FailedSegmentIndex = Segments.size() - 1U;
+            Result.ConsumedSegments = Result.Kind == LookupOutcomeKind::Decls ? MemberIdx + 1U : 0U;
+            Result.FailedSegmentIndex = MemberIdx;
             return Result;
         };
 
@@ -586,7 +651,12 @@ namespace ink::sema
                 const auto Child = Cursor->Children.find(Segments[Idx]);
                 if (Child == Cursor->Children.end())
                 {
-                    Result.FailedSegmentIndex = Idx;
+                    if (Cursor->BoundModule.has_value())
+                    {
+                        return LookupInModuleAt(*Cursor->BoundModule, Idx);
+                    }
+                    Result.WasUnimportedModule = true;
+                    Result.FailedSegmentIndex = Idx - 1U;
                     return Result;
                 }
                 if (Cursor->BoundModule.has_value())
@@ -606,7 +676,7 @@ namespace ink::sema
             }
             if (Cursor->BoundModule.has_value())
             {
-                INK_TRY_ASSIGN(auto LeafRes, LookupLeafInModule(*Cursor->BoundModule));
+                INK_TRY_ASSIGN(auto LeafRes, LookupInModuleAt(*Cursor->BoundModule, Segments.size() - 1U));
                 if (LeafRes.Kind == LookupOutcomeKind::Decls && !LeafRes.Decls.empty() && Cursor->Children.contains(Segments.back()))
                 {
                     LeafRes.Kind = LookupOutcomeKind::AmbiguousModuleAndSymbol;
@@ -614,7 +684,14 @@ namespace ink::sema
                 }
                 return LeafRes;
             }
-            Result.FailedSegmentIndex = Segments.size() - 1U;
+            if (const auto Child = Cursor->Children.find(Segments.back()); Child != Cursor->Children.end() && !Child->second->BoundModule.has_value())
+            {
+                Result.WasUnimportedModule = true;
+                Result.FailedSegmentIndex = Segments.size() - 1U;
+                return Result;
+            }
+            Result.WasUnimportedModule = true;
+            Result.FailedSegmentIndex = Segments.size() - 2U;
             return Result;
         }
 

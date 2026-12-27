@@ -418,6 +418,28 @@ namespace ink::sema
         return Id.Index < HirOrigins.size() ? &HirOrigins[Id.Index] : nullptr;
     }
 
+    std::uint32_t SemaSession::allocateClosureExpandedOrder(ModuleId Module)
+    {
+        auto& Next = NextClosureOrderByModule[Module.Index];
+        return ++Next;
+    }
+
+    void SemaSession::recordClosureBody(ModuleId Module, const hir::HirFuncBody* Body)
+    {
+        INK_RETURN_IF(Body == nullptr);
+        auto& List = ClosureBodiesByModule[Module.Index];
+        if (!std::ranges::contains(List, Body))
+        {
+            List.push_back(Body);
+        }
+    }
+
+    std::span<const hir::HirFuncBody* const> SemaSession::closureBodiesInModule(ModuleId Module) const noexcept
+    {
+        const auto It = ClosureBodiesByModule.find(Module.Index);
+        return It != ClosureBodiesByModule.end() ? std::span<const hir::HirFuncBody* const>(It->second) : std::span<const hir::HirFuncBody* const>{};
+    }
+
     std::size_t SemaSession::hirOriginCount() const noexcept
     {
         return HirOrigins.size();
@@ -430,7 +452,16 @@ namespace ink::sema
 
     std::expected<ModuleId, core::Diagnostic> SemaSession::registerSourceModule(std::string PackageName, std::string CanonicalPath, std::string PhysicalFileKey, bool IsDirectoryMod, core::SourceId Source, const frontend::ast::TranslationUnit* AstRoot)
     {
-        INK_RETURN_UNEXPECTED_IF(PathToModule.contains(CanonicalPath) || (!PhysicalFileKey.empty() && PhysicalKeyToModule.contains(PhysicalFileKey)), core::makeDiagnosticBuilder<core::DiagnosticKind::SemaModulePhysicalFileAlias>(core::SourceRange{}, CanonicalPath, PhysicalFileKey).source(Source).build());
+        INK_RETURN_UNEXPECTED_IF(!PhysicalFileKey.empty() && PhysicalKeyToModule.contains(PhysicalFileKey), core::makeDiagnosticBuilder<core::DiagnosticKind::SemaModulePhysicalFileAlias>(core::SourceRange{}, CanonicalPath, PhysicalFileKey).source(Source).build());
+        if (const auto ExistingIt = PathToModule.find(CanonicalPath); ExistingIt != PathToModule.end())
+        {
+            const ModuleInterface* Existing = getModule(ExistingIt->second);
+            if (Existing != nullptr && Existing->isDirectoryModule() != IsDirectoryMod)
+            {
+                return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaModuleLeafDirConflict>(core::SourceRange{}, CanonicalPath).source(Source).build());
+            }
+            return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaModulePhysicalFileAlias>(core::SourceRange{}, CanonicalPath, PhysicalFileKey).source(Source).build());
+        }
 
         const ModuleId Id{static_cast<std::uint32_t>(Modules.size())};
         DeclHeadersByModule.emplace_back();
@@ -464,6 +495,11 @@ namespace ink::sema
     ModuleInterface* SemaSession::getModule(ModuleId Id) const noexcept
     {
         return Id.valid() && Id.Index < Modules.size() ? Modules[Id.Index].get() : nullptr;
+    }
+
+    std::size_t SemaSession::moduleCount() const noexcept
+    {
+        return Modules.size();
     }
 
     SourceModuleProvider* SemaSession::getSourceModule(ModuleId Id) const noexcept
@@ -843,6 +879,16 @@ namespace ink::sema
             invalidateCachedTypeKey(Type);
         }
         Layouts.storeNominalInfo(Type, Info);
+    }
+
+    void SemaSession::storeClassVTable(hir::TypeId ClassType, hir::VTableLayout Layout)
+    {
+        Layouts.storeClassVTable(ClassType, Layout);
+    }
+
+    void SemaSession::storeInterfaceTable(hir::TypeId ImplType, hir::TypeId InterfaceType, hir::InterfaceTableLayout Layout)
+    {
+        Layouts.storeInterfaceTable(ImplType, InterfaceType, Layout);
     }
 
     void SemaSession::commitComputedLayout(hir::TypeLayout Layout)

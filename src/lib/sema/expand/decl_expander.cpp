@@ -9,6 +9,7 @@
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
 #include "ink/sema/expand/attribute_resolver.h"
 #include "ink/sema/query/query_engine.h"
+#include "ink/sema/resolve/extend_registry.h"
 #include "ink/sema/resolve/hygiene_table.h"
 #include "ink/sema/resolve/module_graph.h"
 #include "ink/sema/resolve/name_resolver.h"
@@ -235,6 +236,13 @@ namespace ink::sema
                 Header.Kind = Record.Kind == DeclContainerKind::ModuleTopLevel || Record.Kind == DeclContainerKind::LocalBlock ? SemDeclKind::Function : methodKind(*Fn);
                 Header.Name = Fn->Name.identifier();
                 Header.Visibility = Fn->modifiers().Visibility;
+                if (Record.Kind == DeclContainerKind::InterfaceBody && Header.Visibility == frontend::ast::VisibilityKind::Default)
+                {
+                    if (const auto* Owner = Session.findLoadedDeclHeader(Record.ContainerDef))
+                    {
+                        Header.Visibility = Owner->Visibility;
+                    }
+                }
                 Header.IsStatic = Fn->modifiers().IsStatic;
                 Header.IsComptime = Fn->modifiers().IsComptime;
                 Header.IsAsync = Fn->modifiers().IsAsync;
@@ -368,6 +376,63 @@ namespace ink::sema
                 Header.AstDecl = Comp;
                 static_cast<void>(RegisterDecl(std::move(Header), Comp->Name.Span, ScopeBindingEntry{}));
             }
+            else if (DeclNode->getKind() == frontend::ast::DeclKind::Interface)
+            {
+                const auto* Iface = frontend::ast::cast<frontend::ast::InterfaceDecl>(DeclNode);
+                if (!Iface->Name.isIdentifier())
+                {
+                    continue;
+                }
+                SemDeclHeader Header;
+                Header.Kind = SemDeclKind::Interface;
+                Header.Name = Iface->Name.identifier();
+                Header.Visibility = Iface->modifiers().Visibility;
+                Header.IsTemplate = Iface->modifiers().Template != nullptr;
+                Header.Origin.Span = Iface->getSourceRange();
+                Header.Origin.KeywordTokenOrdinal = Iface->Introducer.PrePruneOrdinal;
+                Header.AstDecl = Iface;
+                static_cast<void>(RegisterDecl(std::move(Header), Iface->Name.Span, ScopeBindingEntry{}));
+            }
+            else if (DeclNode->getKind() == frontend::ast::DeclKind::Extend)
+            {
+                const auto* Ext = frontend::ast::cast<frontend::ast::ExtendDecl>(DeclNode);
+                if (Record.Kind != DeclContainerKind::ModuleTopLevel)
+                {
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaUnsupportedSyntax>(Source, Ext->getSourceRange(), "nested extend declaration");
+                    AllOk = false;
+                    continue;
+                }
+                if (Ext->modifiers().Template != nullptr)
+                {
+                    for (const auto& Param : Ext->modifiers().Template->Params)
+                    {
+                        if (const auto* Normal = Param.normal(); Normal != nullptr && Normal->DefaultValue != nullptr)
+                        {
+                            Session.diagEmitter().reportError<core::DiagnosticKind::SemaExtendDefaultTemplateParam>(Source, Param.Span);
+                            AllOk = false;
+                        }
+                    }
+                }
+                SemDeclHeader Header;
+                Header.OwnerDef = Record.ContainerDef;
+                Header.LexicalScope = Record.ContainerScope;
+                Header.Kind = SemDeclKind::Extend;
+                Header.Name = core::NAME_None;
+                Header.Visibility = Ext->modifiers().Visibility;
+                Header.IsTemplate = Ext->modifiers().Template != nullptr;
+                Header.Hygiene = BaseHygiene;
+                Header.BodyHygiene = BaseHygiene;
+                Header.Origin.Source = Source;
+                Header.Origin.Span = Ext->getSourceRange();
+                Header.Origin.KeywordOriginModule = OwnerMod;
+                Header.Origin.KeywordTokenOrdinal = Ext->Introducer.PrePruneOrdinal;
+                Header.Origin.ExpansionChain = Chain;
+                Header.AstDecl = Ext;
+                const hir::DefId Def = Session.allocateDefId(OwnerMod, std::move(Header));
+                Record.OrderedDecls.push_back(Def);
+                Record.DeclarationPositions.emplace_back();
+                Session.extendRegistry().registerOwnedExtension(OwnerMod, Def);
+            }
             else
             {
                 Session.diagEmitter().reportError<core::DiagnosticKind::SemaUnsupportedSyntax>(Source, DeclNode->getSourceRange(), frontend::ast::declKindName(DeclNode->getKind()));
@@ -449,11 +514,12 @@ namespace ink::sema
             INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
             const auto* Owner = Pending.back();
             Pending.pop_back();
-            if (Owner->IsTemplate || Owner->IsOpaqueFfi || Owner->AstDecl == nullptr || Owner->AstDecl->getKind() != frontend::ast::DeclKind::CompositeType)
+            const bool IsComposite = Owner->AstDecl != nullptr && Owner->AstDecl->getKind() == frontend::ast::DeclKind::CompositeType;
+            const bool IsInterface = Owner->AstDecl != nullptr && Owner->AstDecl->getKind() == frontend::ast::DeclKind::Interface;
+            if (Owner->IsTemplate || Owner->IsOpaqueFfi || (!IsComposite && !IsInterface))
             {
                 continue;
             }
-            const auto* Composite = frontend::ast::cast<frontend::ast::CompositeTypeDecl>(Owner->AstDecl);
             const auto Key = QueryKey::makeDecl(QueryKind::ExpandDeclScope, Owner->Def);
             if (Session.queryEngine().statusOf(Key) != QueryStatus::NotStarted)
             {
@@ -463,26 +529,45 @@ namespace ink::sema
             }
             ExpandedContainer Record;
             Record.ContainerDef = Owner->Def;
-            switch (Composite->TypeKind)
+            std::span<const frontend::ast::BaseItem> RawBases;
+            std::span<const frontend::ast::Decl* const> RawMembers;
+            hir::TypeFlags NominalFlags = hir::TypeFlags::None;
+            if (IsComposite)
             {
-            case frontend::ast::CompositeTypeKind::Struct:
-                Record.Kind = DeclContainerKind::StructBody;
-                break;
-            case frontend::ast::CompositeTypeKind::Union:
-                Record.Kind = DeclContainerKind::UnionBody;
-                break;
-            case frontend::ast::CompositeTypeKind::Class:
-                Record.Kind = DeclContainerKind::ClassBody;
-                break;
-            case frontend::ast::CompositeTypeKind::Enum:
-                Record.Kind = DeclContainerKind::EnumBody;
-                break;
+                const auto* Composite = frontend::ast::cast<frontend::ast::CompositeTypeDecl>(Owner->AstDecl);
+                switch (Composite->TypeKind)
+                {
+                case frontend::ast::CompositeTypeKind::Struct:
+                    Record.Kind = DeclContainerKind::StructBody;
+                    break;
+                case frontend::ast::CompositeTypeKind::Union:
+                    Record.Kind = DeclContainerKind::UnionBody;
+                    break;
+                case frontend::ast::CompositeTypeKind::Class:
+                    Record.Kind = DeclContainerKind::ClassBody;
+                    NominalFlags = hir::TypeFlags::IsClass;
+                    break;
+                case frontend::ast::CompositeTypeKind::Enum:
+                    Record.Kind = DeclContainerKind::EnumBody;
+                    break;
+                }
+                RawBases = Composite->Bases;
+                RawMembers = *Composite->Members;
+            }
+            else
+            {
+                const auto* Iface = frontend::ast::cast<frontend::ast::InterfaceDecl>(Owner->AstDecl);
+                Record.Kind = DeclContainerKind::InterfaceBody;
+                NominalFlags = hir::TypeFlags::IsInterface;
+                RawBases = Iface->Bases;
+                RawMembers = Iface->Members;
             }
             auto& Names = Session.nameResolver();
             const auto Mod = Names.scope(Owner->LexicalScope).OwnerModule;
-            Record.ContainerScope = Names.createScope(Owner->LexicalScope, Mod, ScopeKind::NominalBody, Owner->Def);
-            Names.scope(Record.ContainerScope).BoundSelfType = Session.typeTable().internNominal(Owner->Def, Owner->Kind == SemDeclKind::Class ? hir::TypeFlags::IsClass : hir::TypeFlags::None);
-            for (const auto& Base : Composite->Bases)
+            const ScopeKind ScopeK = IsInterface ? ScopeKind::InterfaceBody : ScopeKind::NominalBody;
+            Record.ContainerScope = Names.createScope(Owner->LexicalScope, Mod, ScopeK, Owner->Def);
+            Names.scope(Record.ContainerScope).BoundSelfType = Session.typeTable().internNominal(Owner->Def, NominalFlags);
+            for (const auto& Base : RawBases)
             {
                 if (Base.base() != nullptr)
                 {
@@ -490,7 +575,7 @@ namespace ink::sema
                 }
             }
             const LintSnapshotGuard Lint(Session.lintScopes(), Owner->InheritedAllowLintMask);
-            bool Ok = preregisterStaticDecls(Record, *Composite->Members, Owner->Hygiene, Owner->Origin.ExpansionChain);
+            bool Ok = preregisterStaticDecls(Record, RawMembers, Owner->Hygiene, Owner->Origin.ExpansionChain);
             QueryGuard Guard(Session.queryEngine(), Key, Owner->Origin.Source, Owner->Origin.Span);
             INK_RETURN_IF(Guard.enterResult() != QueryEnterResult::Entered, false);
             Ok &= evaluateDeclarationAttributes(Record);
@@ -501,7 +586,7 @@ namespace ink::sema
             for (const auto Def : std::views::reverse(Record.OrderedDecls))
             {
                 const auto* Member = Session.findLoadedDeclHeader(Def);
-                if (Member->AstDecl && Member->AstDecl->getKind() == frontend::ast::DeclKind::CompositeType)
+                if (Member->AstDecl && (Member->AstDecl->getKind() == frontend::ast::DeclKind::CompositeType || Member->AstDecl->getKind() == frontend::ast::DeclKind::Interface))
                 {
                     Pending.push_back(Member);
                 }
@@ -515,6 +600,44 @@ namespace ink::sema
             AllOk &= Guard.finish(Ok ? QueryOutcome::Success : QueryOutcome::Failure) == QueryStatus::Completed;
         }
         return AllOk;
+    }
+
+    bool DeclExpander::expandExtendBody(const SemDeclHeader& Header)
+    {
+        if (Header.IsTemplate || Header.AstDecl == nullptr || Header.AstDecl->getKind() != frontend::ast::DeclKind::Extend)
+        {
+            return true;
+        }
+        const auto Key = QueryKey::makeDecl(QueryKind::ExpandDeclScope, Header.Def);
+        if (Session.queryEngine().statusOf(Key) != QueryStatus::NotStarted)
+        {
+            QueryGuard Guard(Session.queryEngine(), Key, Header.Origin.Source, Header.Origin.Span);
+            return Guard.enterResult() == QueryEnterResult::CacheHitCompleted;
+        }
+        const auto* Ext = frontend::ast::cast<frontend::ast::ExtendDecl>(Header.AstDecl);
+        auto& Names = Session.nameResolver();
+        const auto Mod = Names.scope(Header.LexicalScope).OwnerModule;
+        ExpandedContainer Record;
+        Record.ContainerDef = Header.Def;
+        Record.Kind = DeclContainerKind::ExtendBody;
+        Record.ContainerScope = Names.createScope(Header.LexicalScope, Mod, ScopeKind::ExtendBody, Header.Def);
+
+        const LintSnapshotGuard Lint(Session.lintScopes(), Header.InheritedAllowLintMask);
+        bool Ok = preregisterStaticDecls(Record, Ext->Members, Header.Hygiene, Header.Origin.ExpansionChain);
+        QueryGuard Guard(Session.queryEngine(), Key, Header.Origin.Source, Header.Origin.Span);
+        INK_RETURN_IF(Guard.enterResult() != QueryEnterResult::Entered, false);
+        Ok &= evaluateDeclarationAttributes(Record);
+        for (const auto Def : Record.OrderedDecls)
+        {
+            Ok &= validateDeclContextRules(DeclContainerKind::ExtendBody, false, Def);
+        }
+        assignDeterministicExpandedOrders(Record);
+        Record.ExpansionCompleted = Ok;
+        if (Ok)
+        {
+            Session.storeExpandedContainer(Header.Def, nullptr, std::move(Record));
+        }
+        return Guard.finish(Ok ? QueryOutcome::Success : QueryOutcome::Failure) == QueryStatus::Completed;
     }
 
     bool DeclExpander::expandModuleScc(std::span<const ModuleId> SccModules)
@@ -617,9 +740,13 @@ namespace ink::sema
             for (const auto Def : Entry.Record.OrderedDecls)
             {
                 const auto* Header = Session.findLoadedDeclHeader(Def);
-                if (Header->AstDecl && Header->AstDecl->getKind() == frontend::ast::DeclKind::CompositeType)
+                if (Header->AstDecl && (Header->AstDecl->getKind() == frontend::ast::DeclKind::CompositeType || Header->AstDecl->getKind() == frontend::ast::DeclKind::Interface))
                 {
                     ModuleOk &= expandNominalBody(*Header);
+                }
+                else if (Header->Kind == SemDeclKind::Extend)
+                {
+                    ModuleOk &= expandExtendBody(*Header);
                 }
             }
             const QueryKey Key = QueryKey::makeDecl(QueryKind::ExpandDeclScope, ModDef, nullptr);
@@ -677,6 +804,61 @@ namespace ink::sema
         bool Ok = true;
         const std::string NameStr = Header->Name != core::NAME_None ? std::string(core::NamePool::instance().text(Header->Name)) : std::string{};
 
+        if (ContainerKind == DeclContainerKind::InterfaceBody && Header->Kind != SemDeclKind::Method)
+        {
+            const auto* Owner = Session.findLoadedDeclHeader(Header->OwnerDef);
+            const std::string OwnerName = Owner && Owner->Name != core::NAME_None ? std::string(core::NamePool::instance().text(Owner->Name)) : std::string("<interface>");
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaInterfaceMethodInvalidDecl>(Header->Origin.Source, Header->Origin.Span, OwnerName, NameStr, "interfaces may only declare runtime instance methods");
+            return false;
+        }
+        if (ContainerKind == DeclContainerKind::ExtendBody)
+        {
+            if (Header->Kind == SemDeclKind::Method)
+            {
+                const bool ForbiddenLifecycle = NameStr == protocolName(ProtocolMethod::Copy) || NameStr == protocolName(ProtocolMethod::Assign) || NameStr == protocolName(ProtocolMethod::MoveAssign);
+                if (ForbiddenLifecycle)
+                {
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaExtendForbiddenMember>(Header->Origin.Source, Header->Origin.Span, "lifecycle protocol method", NameStr);
+                    return false;
+                }
+                if (Header->DecodedAttrs != nullptr && (Header->DecodedAttrs->IsVirtual || Header->DecodedAttrs->IsOverride || Header->DecodedAttrs->IsFinal))
+                {
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaExtendForbiddenMember>(Header->Origin.Source, Header->Origin.Span, "virtual/override/final method", NameStr);
+                    return false;
+                }
+            }
+            else if (Header->Kind == SemDeclKind::StaticField)
+            {
+                const SemVarDetail* Var = Session.findVarDetail(MemberDef);
+                if (!Header->IsComptime || Var == nullptr || Var->Mutability != frontend::ast::MutabilityKind::Const)
+                {
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaExtendForbiddenMember>(Header->Origin.Source, Header->Origin.Span, "runtime or mutable static field", NameStr);
+                    return false;
+                }
+            }
+            else if (Header->Kind != SemDeclKind::TypeAlias)
+            {
+                const char* Context = "member";
+                if (Header->Kind == SemDeclKind::Field)
+                {
+                    Context = "instance field";
+                }
+                else if (Header->Kind == SemDeclKind::Constructor || Header->Kind == SemDeclKind::InitHookMethod || Header->Kind == SemDeclKind::DeinitMethod)
+                {
+                    Context = "lifecycle method";
+                }
+                else if (Header->Kind == SemDeclKind::ExplicitInterfaceImplMethod)
+                {
+                    Context = "explicit interface implementation";
+                }
+                else if (Header->Kind == SemDeclKind::Struct || Header->Kind == SemDeclKind::Class || Header->Kind == SemDeclKind::Union || Header->Kind == SemDeclKind::Enum || Header->Kind == SemDeclKind::Interface)
+                {
+                    Context = "nested type";
+                }
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaExtendForbiddenMember>(Header->Origin.Source, Header->Origin.Span, Context, NameStr);
+                return false;
+            }
+        }
         if (Header->Kind == SemDeclKind::Function && NameStr == protocolName(ProtocolMethod::CastFrom))
         {
             Session.diagEmitter().reportError<core::DiagnosticKind::SemaCastProtocolInvalid>(Header->Origin.Source, Header->Origin.Span, NameStr, "a conversion must be a static method of its target type");

@@ -20,6 +20,18 @@
 
 namespace ink::toolchain::driver
 {
+    enum class DriverBootstrapMode : std::uint8_t
+    {
+        Normal = 0,
+        NoCore = 1,
+        BuildingBuiltin = 2,
+        BuildingCore = 3,
+        BuildingStdConcurrency = 4,
+    };
+
+    std::optional<DriverBootstrapMode> parseBootstrapMode(std::string_view Text) noexcept;
+    std::string_view bootstrapModeName(DriverBootstrapMode Mode) noexcept;
+
     enum class CrateType : std::uint8_t
     {
         Bin = 0,

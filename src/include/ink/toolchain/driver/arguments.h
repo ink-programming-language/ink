@@ -28,6 +28,8 @@ namespace ink::toolchain::driver
             std::optional<std::filesystem::path> OutDir;
             std::optional<std::string> PackageName;
             std::optional<std::filesystem::path> PackageRoot;
+            DriverBootstrapMode BootstrapMode = DriverBootstrapMode::Normal;
+            std::optional<std::string> StdPackageName;
             CrateType OutputCrateType = CrateType::Obj;
             std::vector<EmitKind> EmitKinds;
             std::vector<std::pair<std::string, bool>> Features;

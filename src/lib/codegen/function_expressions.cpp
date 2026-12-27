@@ -63,10 +63,14 @@ namespace ink::codegen
         case hir::HirExprKind::GlobalRef:
             {
                 const auto* G = hir::cast<hir::HirGlobalRefExpr>(PlaceExpr);
-                const sema::SemVarDetail* Detail = Session.findVarDetail(G->GlobalDef, G->HostInstance);
-                const std::uint32_t FieldOrd = Detail != nullptr ? Detail->DirectFieldOrdinal : hir::HirGlobalVar::InvalidFieldOrdinal;
-                const sema::MangledSymbol Mangled = Mangler.mangleGlobalVarSymbol(G->GlobalDef, G->HostInstance, FieldOrd);
-                llvm::GlobalVariable* GV = !Mangled.empty() ? LlvmMod.getNamedGlobal(formatAotLlvmGlobalName(Mangled.Name, Mangled.IsExplicitFfi)) : nullptr;
+                llvm::GlobalVariable* GV = Globals.findDeclaredGlobal(G->GlobalDef, G->HostInstance);
+                if (GV == nullptr)
+                {
+                    const sema::SemVarDetail* Detail = Session.findVarDetail(G->GlobalDef, G->HostInstance);
+                    const std::uint32_t FieldOrd = Detail != nullptr ? Detail->DirectFieldOrdinal : hir::HirGlobalVar::InvalidFieldOrdinal;
+                    const sema::MangledSymbol Mangled = Mangler.mangleGlobalVarSymbol(G->GlobalDef, G->HostInstance, FieldOrd);
+                    GV = !Mangled.empty() ? LlvmMod.getNamedGlobal(formatAotLlvmGlobalName(Mangled.Name, Mangled.IsExplicitFfi)) : nullptr;
+                }
                 if (GV == nullptr)
                 {
                     fail(*PlaceExpr, "undeclared global variable reference");
@@ -99,6 +103,12 @@ namespace ink::codegen
                 llvm::Value* PtrVal = emitRvalue(D->PtrExpr, Builder);
                 INK_RETURN_IF(PtrVal == nullptr, {});
                 const llvm::Align AccessAlign = D->isUnalignedPacked() ? llvm::Align(1U) : alignmentOfType(D->type());
+                if (PtrVal->getType()->isStructTy() && hir::hasTypeFlag(Session.typeTable().get(D->type()).Flags, hir::TypeFlags::IsInterface))
+                {
+                    auto* DataPtr = Builder.CreateExtractValue(PtrVal, 0U, "deref.iface.data");
+                    auto* ITablePtr = Builder.CreateExtractValue(PtrVal, 1U, "deref.iface.itable");
+                    return ResultAddress{DataPtr, AccessAlign, ITablePtr};
+                }
                 return ResultAddress{PtrVal, AccessAlign};
             }
 
@@ -161,7 +171,15 @@ namespace ink::codegen
                 const auto Address = emitPlaceAddr(Place, Builder);
                 INK_RETURN_IF(Builder.GetInsertBlock()->getTerminator(), ExpressionStatus::Terminated);
                 INK_RETURN_IF(!Address.Address, ExpressionStatus::Failed);
-                emitDrop(Place->type(), Address, Builder);
+                const auto& PlaceInfo = Session.typeTable().get(Place->type());
+                if (hir::hasTypeFlag(PlaceInfo.Flags, hir::TypeFlags::IsClass | hir::TypeFlags::IsInterface))
+                {
+                    emitPolymorphicDrop(Place->type(), Address, Builder);
+                }
+                else
+                {
+                    emitDrop(Place->type(), Address, Builder);
+                }
                 return ExpressionStatus::Void;
             }
 
@@ -236,14 +254,35 @@ namespace ink::codegen
             }
 
         case hir::HirExprKind::AddressOf:
-            return emitPlaceAddr(hir::cast<hir::HirAddressOfExpr>(Expr)->PlaceExpr, Builder).Address;
+            {
+                const auto Place = emitPlaceAddr(hir::cast<hir::HirAddressOfExpr>(Expr)->PlaceExpr, Builder);
+                INK_RETURN_IF(Builder.GetInsertBlock()->getTerminator() != nullptr, ExpressionStatus::Terminated);
+                INK_RETURN_IF(Place.Address == nullptr, ExpressionStatus::Failed);
+                if (Place.InterfaceTable != nullptr)
+                {
+                    auto* FatTy = Abi.lowerStorageType(Expr->type());
+                    INK_RETURN_IF(!FatTy || !FatTy->isStructTy(), failExpression(*Expr, "invalid interface address-of type"));
+                    llvm::Value* Fat = llvm::PoisonValue::get(FatTy);
+                    Fat = Builder.CreateInsertValue(Fat, Place.Address, 0U);
+                    return Builder.CreateInsertValue(Fat, Place.InterfaceTable, 1U);
+                }
+                return Place.Address;
+            }
 
         case hir::HirExprKind::BindRef:
             {
-                llvm::Value* Address = emitPlaceAddr(hir::cast<hir::HirBindRefExpr>(Expr)->TargetPlace, Builder).Address;
+                const auto Place = emitPlaceAddr(hir::cast<hir::HirBindRefExpr>(Expr)->TargetPlace, Builder);
                 INK_RETURN_IF(Builder.GetInsertBlock()->getTerminator() != nullptr, ExpressionStatus::Terminated);
-                INK_RETURN_IF(Address == nullptr, failExpression(*Expr, "invalid reference binding target place"));
-                return Address;
+                INK_RETURN_IF(Place.Address == nullptr, failExpression(*Expr, "invalid reference binding target place"));
+                if (Place.InterfaceTable != nullptr)
+                {
+                    auto* FatTy = Abi.lowerStorageType(Expr->type());
+                    INK_RETURN_IF(!FatTy || !FatTy->isStructTy(), failExpression(*Expr, "invalid interface reference binding type"));
+                    llvm::Value* Fat = llvm::PoisonValue::get(FatTy);
+                    Fat = Builder.CreateInsertValue(Fat, Place.Address, 0U);
+                    return Builder.CreateInsertValue(Fat, Place.InterfaceTable, 1U);
+                }
+                return Place.Address;
             }
 
         case hir::HirExprKind::UnaryArith:
@@ -295,6 +334,14 @@ namespace ink::codegen
                     Phi->addIncoming(RhsI1, RhsDoneBB);
                 }
                 return convertI1ToStorageBool(Phi, Builder);
+            }
+
+        case hir::HirExprKind::MakeClosure:
+            {
+                const auto* Closure = hir::cast<hir::HirMakeClosureExpr>(Expr);
+                const auto Dest = Closure->Destination.isNone() ? temporaryStorage(Closure->type(), "closure.tmp") : resolveDestination(Closure->Destination, Builder);
+                INK_RETURN_IF(!Dest.Address || !emitMakeClosure(*Closure, Dest, Builder), ExpressionStatus::Failed);
+                return Builder.CreateAlignedLoad(Abi.lowerStorageType(Closure->type()), Dest.Address, Dest.GuaranteedAlign);
             }
 
         case hir::HirExprKind::Cast:
@@ -618,6 +665,14 @@ namespace ink::codegen
             return emitBinaryOperation(Op, I32, I32, Order, Builder.getInt32(0U), Builder);
         }
         INK_RETURN_IF(hir::isFloatType(LhsInfo), LhsTy->isFloatingPointTy() ? emitFloatBinaryOp(Op, Lhs, Rhs, Builder) : nullptr);
+        if (LhsInfo.Kind == hir::SemTypeKind::Pointer && LhsTy->isStructTy() && (Op == hir::HirBinaryOpKind::Eq || Op == hir::HirBinaryOpKind::Ne))
+        {
+            // Interface pointers compare their underlying data_ptr (slot 0).
+            auto* LeftData = Builder.CreateExtractValue(Lhs, 0U, "iptr.lhs");
+            auto* RightData = Builder.CreateExtractValue(Rhs, 0U, "iptr.rhs");
+            const auto Pred = Op == hir::HirBinaryOpKind::Eq ? llvm::CmpInst::ICMP_EQ : llvm::CmpInst::ICMP_NE;
+            return convertI1ToStorageBool(Builder.CreateICmp(Pred, LeftData, RightData), Builder);
+        }
         INK_RETURN_IF(!LhsTy->isIntegerTy() && !LhsTy->isPointerTy(), nullptr);
 
         // Pointers and function addresses use the same ordering as unsigned integers.
@@ -671,6 +726,33 @@ namespace ink::codegen
     llvm::Value* FunctionEmitter::emitCast(const hir::HirCastExpr& Expr, llvm::IRBuilder<>& Builder)
     {
         INK_RETURN_IF(Expr.CastKind == hir::HirCastKind::ArrayToSliceView, emitArrayView(Expr, Builder));
+        if (Expr.CastKind == hir::HirCastKind::DynamicCastPtr)
+        {
+            return emitDynamicCastOrTest(Expr, false, Builder);
+        }
+        if (Expr.CastKind == hir::HirCastKind::DynamicTypeTestIs)
+        {
+            return emitDynamicCastOrTest(Expr, true, Builder);
+        }
+        if (Expr.CastKind == hir::HirCastKind::ClassValueSliceCopy)
+        {
+            const auto SrcAddr = emitAggregateSource(Expr.Operand, Builder);
+            const auto Dest = temporaryStorage(Expr.type(), "slice.copy");
+            INK_RETURN_IF(!SrcAddr.Address || !Dest.Address || !emitCopy(Expr.type(), SrcAddr, Dest, Builder), nullptr);
+            return Builder.CreateAlignedLoad(Abi.lowerStorageType(Expr.type()), Dest.Address, Dest.GuaranteedAlign);
+        }
+        if (Expr.CastKind == hir::HirCastKind::ClosureToFuncPtr)
+        {
+            return emitClosureToFuncPtr(Expr, Builder);
+        }
+        if (Expr.CastKind == hir::HirCastKind::FuncNameToFuncValue || Expr.CastKind == hir::HirCastKind::FuncPtrToFuncValue || Expr.CastKind == hir::HirCastKind::EraseClosureToFuncValue)
+        {
+            const auto Dest = temporaryStorage(Expr.type(), "fnval.tmp");
+            INK_RETURN_IF(!Dest.Address, nullptr);
+            const bool Ok = Expr.CastKind == hir::HirCastKind::FuncNameToFuncValue ? emitFuncNameToFuncValue(Expr, Dest, Builder) : (Expr.CastKind == hir::HirCastKind::FuncPtrToFuncValue ? emitFuncPtrToFuncValue(Expr, Dest, Builder) : emitEraseClosureToFuncValue(Expr, Dest, Builder));
+            INK_RETURN_IF(!Ok || !canEmit(Builder), nullptr);
+            return Builder.CreateAlignedLoad(Abi.lowerStorageType(Expr.type()), Dest.Address, Dest.GuaranteedAlign);
+        }
         llvm::Value* Val = emitRvalue(Expr.Operand, Builder);
         INK_RETURN_IF(!Val, nullptr);
 
@@ -723,6 +805,10 @@ namespace ink::codegen
             return Builder.CreateBitCast(Val, DstTy);
 
         case hir::HirCastKind::PtrToAddr:
+            if (SrcTy->isStructTy() && DstTy->isIntegerTy())
+            {
+                return Builder.CreatePtrToInt(Builder.CreateExtractValue(Val, 0U, "iptr.data"), DstTy);
+            }
             INK_RETURN_IF(!SrcTy->isPointerTy() || !DstTy->isIntegerTy(), nullptr);
             return Builder.CreatePtrToInt(Val, DstTy);
 
@@ -730,13 +816,26 @@ namespace ink::codegen
             INK_RETURN_IF(!SrcTy->isIntegerTy() || !DstTy->isPointerTy(), nullptr);
             return Builder.CreateIntToPtr(Val, DstTy);
 
-        case hir::HirCastKind::PtrBitCast:
         case hir::HirCastKind::ExtractPtrData:
+            if (SrcTy->isStructTy() && DstTy->isPointerTy())
+            {
+                return Builder.CreateExtractValue(Val, 0U, "iptr.data");
+            }
+            return SrcTy->isPointerTy() && DstTy->isPointerTy() && SrcTy == DstTy ? Val : nullptr;
+
+        case hir::HirCastKind::PtrBitCast:
             return SrcTy->isPointerTy() && DstTy->isPointerTy() && SrcTy == DstTy ? Val : nullptr;
 
         case hir::HirCastKind::ExplicitConstCast:
         case hir::HirCastKind::ImplicitAddConst:
+        case hir::HirCastKind::ClassPtrOrRefUpcast:
             return SrcTy == DstTy ? Val : nullptr;
+
+        case hir::HirCastKind::MakeInterfaceFatPtr:
+            return emitMakeInterfaceFatPtr(Expr, Val, Builder);
+
+        case hir::HirCastKind::ParentInterfaceUpcast:
+            return emitParentInterfaceUpcast(Expr, Val, Builder);
 
         default:
             return nullptr;
@@ -745,17 +844,20 @@ namespace ink::codegen
 
     llvm::Value* FunctionEmitter::emitCheckCast(const hir::HirCheckCastExpr& Expr, llvm::IRBuilder<>& Builder)
     {
-        llvm::Value* Val = emitRvalue(Expr.Operand, Builder);
-        INK_RETURN_IF(!Val, nullptr);
-
         if (Expr.Operand->type() != Expr.type())
         {
-            fail(Expr, "unsupported runtime check_cast target type");
-            return nullptr;
+            return emitDynamicCheckCast(Expr, Builder);
         }
+        llvm::Value* Val = emitRvalue(Expr.Operand, Builder);
+        INK_RETURN_IF(!Val, nullptr);
         if (Val->getType()->isPointerTy())
         {
             emitTrapIf(Builder.CreateIsNull(Val), hir::HirTrapKind::CheckCastFailed, "checkcast.fail", "checkcast.ok", Builder);
+        }
+        else if (Val->getType()->isStructTy() && Session.typeTable().get(Expr.type()).Kind == hir::SemTypeKind::Pointer)
+        {
+            auto* DataPtr = Builder.CreateExtractValue(Val, 0U, "checkcast.data");
+            emitTrapIf(Builder.CreateIsNull(DataPtr), hir::HirTrapKind::CheckCastFailed, "checkcast.fail", "checkcast.ok", Builder);
         }
 
         return Val;

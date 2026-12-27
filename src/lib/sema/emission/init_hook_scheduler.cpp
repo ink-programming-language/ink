@@ -452,6 +452,37 @@ namespace ink::sema
         INK_TRY_ASSIGN(Plan.StaticExits, scheduleStaticExits(AllStaticExits));
         INK_TRY_ASSIGN(const auto UniqueInstances, deduplicateInstanceStartups(AllInstanceStartups));
 
+        std::unordered_map<std::string, ProgramInitHookDesc> UniqueHooksBySymbol;
+        std::vector<ProgramInitHookDesc> DeduplicatedHooks;
+        DeduplicatedHooks.reserve(AllHooks.size());
+        for (const auto& Hook : AllHooks)
+        {
+            const auto [It, Inserted] = UniqueHooksBySymbol.try_emplace(Hook.MangledHookSymbol, Hook);
+            if (!Inserted)
+            {
+                INK_RETURN_UNEXPECTED_IF(It->second != Hook, core::makeDiagnostic<core::DiagnosticKind::CodeGenProgramLinkConflict>({}, Hook.MangledHookSymbol, "conflicting init hook descriptors for the same hook symbol"));
+                continue;
+            }
+            DeduplicatedHooks.push_back(Hook);
+        }
+
+        std::unordered_map<std::string, std::string> UniqueDynByMod;
+        std::unordered_map<std::string, std::string> UniqueDynModBySym;
+        std::vector<ProgramModuleDynamicInitDesc> DeduplicatedDynInits;
+        DeduplicatedDynInits.reserve(AllDynamicInits.size());
+        for (const auto& Dyn : AllDynamicInits)
+        {
+            const auto [ModIt, ModInserted] = UniqueDynByMod.try_emplace(Dyn.CanonicalModulePath, Dyn.MangledModuleDynamicInitSymbol);
+            if (!ModInserted)
+            {
+                INK_RETURN_UNEXPECTED_IF(ModIt->second != Dyn.MangledModuleDynamicInitSymbol, core::makeDiagnostic<core::DiagnosticKind::CodeGenProgramLinkConflict>({}, Dyn.MangledModuleDynamicInitSymbol, "conflicting dynamic initializer descriptors for the same module"));
+                continue;
+            }
+            const auto [SymIt, SymInserted] = UniqueDynModBySym.try_emplace(Dyn.MangledModuleDynamicInitSymbol, Dyn.CanonicalModulePath);
+            INK_RETURN_UNEXPECTED_IF(!SymInserted && SymIt->second != Dyn.CanonicalModulePath, core::makeDiagnostic<core::DiagnosticKind::CodeGenProgramLinkConflict>({}, Dyn.MangledModuleDynamicInitSymbol, "distinct modules share the same dynamic initializer symbol"));
+            DeduplicatedDynInits.push_back(Dyn);
+        }
+
         std::vector<std::string> Modules;
         std::unordered_map<std::string, std::size_t> ModIndex;
         const auto AddModule = [&](const std::string& Path)
@@ -467,11 +498,11 @@ namespace ink::sema
             AddModule(Edge.FromModulePath);
             AddModule(Edge.ToModulePath);
         }
-        for (const auto& Hook : AllHooks)
+        for (const auto& Hook : DeduplicatedHooks)
         {
             AddModule(Hook.CanonicalModulePath);
         }
-        for (const auto& Dyn : AllDynamicInits)
+        for (const auto& Dyn : DeduplicatedDynInits)
         {
             AddModule(Dyn.CanonicalModulePath);
         }
@@ -488,7 +519,7 @@ namespace ink::sema
         Graph.finalize();
 
         std::map<std::int64_t, std::unordered_map<std::size_t, std::vector<ScheduledHookItem>>> HooksByPrio;
-        for (const auto& Hook : AllHooks)
+        for (const auto& Hook : DeduplicatedHooks)
         {
             ScheduledHookItem Item;
             Item.IsInstance = false;
@@ -528,7 +559,7 @@ namespace ink::sema
         }
 
         std::unordered_map<std::size_t, std::string> DynSymbolByMod;
-        for (const auto& Dyn : AllDynamicInits)
+        for (const auto& Dyn : DeduplicatedDynInits)
         {
             DynSymbolByMod[ModIndex[Dyn.CanonicalModulePath]] = Dyn.MangledModuleDynamicInitSymbol;
         }

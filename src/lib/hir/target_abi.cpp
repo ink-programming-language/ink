@@ -21,7 +21,12 @@ namespace ink::hir
             return Entry.Kind != SemTypeKind::Void && Entry.Kind != SemTypeKind::Error && !hasTypeFlag(Entry.Flags, TypeFlags::IsComptimeOnly);
         }
 
-        std::optional<PhysicalType> makeScalarPhysicalType(const SemType& Entry, AbiKind Abi)
+        bool isInterfaceHandle(const TypeTable& Types, const SemType& Entry) noexcept
+        {
+            return (Entry.Kind == SemTypeKind::Pointer || Entry.Kind == SemTypeKind::Reference) && Entry.ElementType.valid() && Types.contains(Entry.ElementType) && hasTypeFlag(Types.get(Entry.ElementType).Flags, TypeFlags::IsInterface);
+        }
+
+        std::optional<PhysicalType> makeScalarPhysicalType(const TypeTable& Types, const SemType& Entry, AbiKind Abi)
         {
             PhysicalType Result;
             switch (Entry.Kind)
@@ -48,6 +53,7 @@ namespace ink::hir
                 [[fallthrough]];
             case SemTypeKind::Pointer:
             case SemTypeKind::Reference:
+                INK_RETURN_IF(isInterfaceHandle(Types, Entry), std::nullopt);
                 Result.Form = PhysicalType::Kind::Pointer;
                 return Result;
             default:
@@ -103,7 +109,7 @@ namespace ink::hir
 
         const TypeLayout* Layout = Layouts.findLayout(Sig.ReturnType);
         const SemType& Storage = abiStorageType(Types, Sig.ReturnType, Layout);
-        if (auto Scalar = makeScalarPhysicalType(Storage, Sig.Abi))
+        if (auto Scalar = makeScalarPhysicalType(Types, Storage, Sig.Abi))
         {
             Out.ReturnRole = LoweredReturnRole::DirectScalarOrPtr;
             Out.ReturnType = std::move(*Scalar);
@@ -144,7 +150,7 @@ namespace ink::hir
     {
         const target::TargetContext& Target = Types.target();
         PhysicalParam Param;
-        INK_TRY_OPTIONAL_ASSIGN(Param.Type, makeScalarPhysicalType(Entry, Abi));
+        INK_TRY_OPTIONAL_ASSIGN(Param.Type, makeScalarPhysicalType(Types, Entry, Abi));
         const auto Ext = scalarExtension(Target, Abi, Entry.Kind, Entry.BitWidth);
         Param.SignExt = Ext.SignExt;
         Param.ZeroExt = Ext.ZeroExt;

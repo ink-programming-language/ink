@@ -15,7 +15,11 @@ namespace ink::sema
 
     void ExtendRegistry::registerOwnedExtension(ModuleId OwnerModule, hir::DefId ExtendDef)
     {
-        OwnedByModule[OwnerModule.Index].push_back(ExtendDef);
+        auto& Owned = OwnedByModule[OwnerModule.Index];
+        if (!std::ranges::contains(Owned, ExtendDef))
+        {
+            Owned.push_back(ExtendDef);
+        }
     }
 
     void ExtendRegistry::activateModuleExtensions(ModuleId ImporterModule, ModuleId SourceModule)
@@ -58,6 +62,13 @@ namespace ink::sema
     {
         const auto Found = OwnedByModule.find(OwnerModule.Index);
         INK_RETURN_IF(Found == OwnedByModule.end(), {});
+        return Found->second;
+    }
+
+    std::span<const ModuleId> ExtendRegistry::activatedSourcesOf(ModuleId ImporterModule) const noexcept
+    {
+        const auto Found = ActivatedSourcesByModule.find(ImporterModule.Index);
+        INK_RETURN_IF(Found == ActivatedSourcesByModule.end(), {});
         return Found->second;
     }
 } // namespace ink::sema

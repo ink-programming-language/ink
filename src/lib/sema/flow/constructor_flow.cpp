@@ -74,7 +74,13 @@ namespace ink::sema
     {
         INK_RETURN_IF(!ConstructorSelf.valid() || !Expr, false);
         const auto* Deref = hir::dynCast<hir::HirDerefExpr>(Expr);
-        const auto* Slot = Deref ? hir::dynCast<hir::HirSlotRefExpr>(Deref->PtrExpr) : nullptr;
+        INK_RETURN_IF(!Deref, false);
+        const hir::HirExpr* Ptr = Deref->PtrExpr;
+        if (const auto* Cast = hir::dynCast<hir::HirCastExpr>(Ptr); Cast && Cast->CastKind == hir::HirCastKind::ClassPtrOrRefUpcast)
+        {
+            Ptr = Cast->Operand;
+        }
+        const auto* Slot = hir::dynCast<hir::HirSlotRefExpr>(Ptr);
         return Slot && Slot->Slot == ConstructorSelf;
     }
 
@@ -156,13 +162,19 @@ namespace ink::sema
         analyzeExpr(Assign.Value, State, EmitDiags);
         INK_RETURN_IF(State.IsDiverged, true);
         const auto Index = Field->FieldIndex;
+        const auto* OwnerInfo = Session.layoutTable().findNominalInfo(ConstructedType);
         auto& Status = State.ConstructorFields[Index];
         const bool Partial = Field != Assign.Target || Assign.isCompoundAssign();
         if (EmitDiags)
         {
             ReachedAssigns.insert(&Assign);
-            const auto Name = core::NamePool::instance().text(Session.layoutTable().findNominalInfo(ConstructedType)->Fields[Index].Name);
-            if (Partial)
+            const auto Name = core::NamePool::instance().text(OwnerInfo->Fields[Index].Name);
+            if (Index < OwnerInfo->DirectFieldStartIndex)
+            {
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaCtorFieldDuplicateInit>(Assign.source(), Assign.Target->span(), Name);
+                HadError = true;
+            }
+            else if (Partial)
             {
                 Session.diagEmitter().reportError<core::DiagnosticKind::SemaCtorSliceFieldPartialInit>(Assign.source(), Assign.Target->span(), Name);
                 HadError = true;

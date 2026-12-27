@@ -37,9 +37,13 @@ namespace ink::sema
             return Op == frontend::ast::BinaryOpKind::Less || Op == frontend::ast::BinaryOpKind::LessEqual || Op == frontend::ast::BinaryOpKind::Greater || Op == frontend::ast::BinaryOpKind::GreaterEqual;
         }
 
-        bool supportsComparison(const hir::SemType& Type, bool Ordering) noexcept
+        bool supportsComparison(const hir::SemType& Type, bool Ordering, const hir::TypeTable& Table) noexcept
         {
-            INK_RETURN_IF(hir::isNumericScalarType(Type) || Type.Kind == hir::SemTypeKind::Char || Type.Kind == hir::SemTypeKind::Pointer || Type.Kind == hir::SemTypeKind::String, true);
+            if (Type.Kind == hir::SemTypeKind::Pointer)
+            {
+                return !Ordering || !hir::hasTypeFlag(Table.get(Type.ElementType).Flags, hir::TypeFlags::IsInterface);
+            }
+            INK_RETURN_IF(hir::isNumericScalarType(Type) || Type.Kind == hir::SemTypeKind::Char || Type.Kind == hir::SemTypeKind::String, true);
             return !Ordering && (Type.Kind == hir::SemTypeKind::Bool || (Type.Kind == hir::SemTypeKind::Function && Type.FuncSig && hir::isSingleSlotFunction(*Type.FuncSig)));
         }
     } // namespace
@@ -214,6 +218,28 @@ namespace ink::sema
         case frontend::ast::ExprKind::Self:
             {
                 INK_RETURN_IF(Active->InDelegationArgs, errorExpr<core::DiagnosticKind::SemaCtorDelegationUsesSelf>(Expr->getSourceRange()));
+                if (Active->ClosureSelfCaptureIndex.has_value())
+                {
+                    const auto& EnvTy = Session.typeTable().get(Active->ClosureEnvType);
+                    const auto& SelfField = EnvTy.ClosureCaptures[*Active->ClosureSelfCaptureIndex];
+                    const auto* EnvRef = Active->Builder->buildSlotRef(Active->ClosureEnvSlot, Active->ClosureEnvType, hir::PlaceCategory::ConstPlace, Expr->getSourceRange());
+                    const auto* FieldExpr = Active->Builder->buildFieldAccess(EnvRef, *Active->ClosureSelfCaptureIndex, SelfField.FieldType, hir::PlaceCategory::ConstPlace, hir::PackedAccess::Aligned, Expr->getSourceRange());
+                    CheckedExprResult Out;
+                    if (SelfField.IsRef)
+                    {
+                        const auto& RefInfo = Session.typeTable().get(SelfField.FieldType);
+                        Out.Type = RefInfo.ElementType;
+                        Out.Category = RefInfo.IsConstQual ? hir::PlaceCategory::ConstPlace : hir::PlaceCategory::MutablePlace;
+                        Out.Payload = Active->Builder->buildDeref(FieldExpr, Out.Type, Out.Category, Expr->getSourceRange());
+                    }
+                    else
+                    {
+                        Out.Type = SelfField.FieldType;
+                        Out.Category = hir::PlaceCategory::ConstPlace;
+                        Out.Payload = FieldExpr;
+                    }
+                    return Out;
+                }
                 INK_RETURN_IF(!Active->ReceiverSlot.valid(), errorExpr<core::DiagnosticKind::SemaUndefinedSymbol>(Expr->getSourceRange(), "self"));
                 const auto& Receiver = Session.typeTable().get(Active->ReceiverType);
                 const bool Ref = Receiver.Kind == hir::SemTypeKind::Reference;
@@ -224,6 +250,8 @@ namespace ink::sema
                 Out.Payload = Ref ? Active->Builder->buildDeref(Slot, Out.Type, Out.Category, Expr->getSourceRange()) : Slot;
                 return Out;
             }
+        case frontend::ast::ExprKind::Lambda:
+            return checkLambdaExpr(*frontend::ast::cast<frontend::ast::LambdaExpr>(Expr), CurrentScope, ExpectedType);
         case frontend::ast::ExprKind::Identifier:
         case frontend::ast::ExprKind::MemberAccess:
             {
@@ -248,7 +276,16 @@ namespace ink::sema
             return checkNewExpr(*frontend::ast::cast<frontend::ast::NewExpr>(Expr), CurrentScope);
 
         case frontend::ast::ExprKind::Call:
-            return checkCallExpr(*frontend::ast::cast<frontend::ast::CallExpr>(Expr), CurrentScope);
+            return checkCallExpr(*frontend::ast::cast<frontend::ast::CallExpr>(Expr), CurrentScope, std::nullopt, ExpectedType);
+
+        case frontend::ast::ExprKind::TypeTest:
+            return checkTypeTestExpr(*frontend::ast::cast<frontend::ast::TypeTestExpr>(Expr), CurrentScope);
+
+        case frontend::ast::ExprKind::SuperMember:
+            return checkSuperMemberExpr(*frontend::ast::cast<frontend::ast::SuperMemberExpr>(Expr), Use);
+
+        case frontend::ast::ExprKind::SuperCall:
+            return checkSuperCallExpr(*frontend::ast::cast<frontend::ast::SuperCallExpr>(Expr), CurrentScope);
 
         case frontend::ast::ExprKind::If:
             return checkIfExpr(*frontend::ast::cast<frontend::ast::IfExpr>(Expr), CurrentScope, ExpectedType, Use);
@@ -313,6 +350,11 @@ namespace ink::sema
                 }
             }
         }
+        if (Lookup->Kind == LookupOutcomeKind::AmbiguousModuleAndSymbol)
+        {
+            const ModuleInterface* OwnerMod = Session.getModule(Active->OwnerModule);
+            return errorExpr<core::DiagnosticKind::SemaImportAmbiguousModuleOrSymbol>(Expr.getSourceRange(), NameStr, OwnerMod != nullptr ? std::string(OwnerMod->canonicalPath()) : std::string{});
+        }
         INK_RETURN_IF(Lookup->Kind == LookupOutcomeKind::ForbiddenInitHookRef, errorExpr<core::DiagnosticKind::SemaInitHookDirectReferenceForbidden>(Expr.getSourceRange(), NameStr));
         INK_RETURN_IF(Lookup->Kind == LookupOutcomeKind::HiddenInstanceMemberRequiresSelf, errorExpr<core::DiagnosticKind::SemaInstanceMemberRequiresSelf>(Expr.getSourceRange(), NameStr));
         INK_RETURN_IF(Active->ConstantMode == ConstantExprMode::AttributeArgument && Use == ExprUse::Callee && Lookup->Kind == LookupOutcomeKind::NotFound, Err);
@@ -323,7 +365,7 @@ namespace ink::sema
         const SemDeclHeader* FirstHdr = Session.findLoadedDeclHeader(Lookup->Decls.front());
         INK_RETURN_IF(FirstHdr == nullptr, Err);
 
-        if ((Use == ExprUse::Callee || TypeOperand) && (FirstHdr->Kind == SemDeclKind::Struct || FirstHdr->Kind == SemDeclKind::Union || FirstHdr->Kind == SemDeclKind::TypeAlias || (TypeOperand && FirstHdr->Kind == SemDeclKind::Enum)))
+        if ((Use == ExprUse::Callee || TypeOperand) && (FirstHdr->Kind == SemDeclKind::Struct || FirstHdr->Kind == SemDeclKind::Class || FirstHdr->Kind == SemDeclKind::Union || FirstHdr->Kind == SemDeclKind::Interface || FirstHdr->Kind == SemDeclKind::TypeAlias || (TypeOperand && FirstHdr->Kind == SemDeclKind::Enum)))
         {
             const auto Target = Types.resolveTypeExpr(&Expr, CurrentScope, {}, TypePositionKind::GeneralTypeExpr);
             INK_RETURN_IF(Target == Err.Type, Err);
@@ -345,6 +387,30 @@ namespace ink::sema
             Value.Category = hir::PlaceCategory::ConstPlace;
             Value.Payload = Active->Builder->buildConstVal(*Value.ConstValue, Value.Type, Value.Category, Expr.getSourceRange());
             return Value;
+        }
+
+        // Check closure capture binding in lambda body.
+        if (const auto CapIt = Active->ClosureCaptureFieldByDef.find(FirstHdr->Def); CapIt != Active->ClosureCaptureFieldByDef.end())
+        {
+            const auto& EnvTy = Session.typeTable().get(Active->ClosureEnvType);
+            const auto& CapField = EnvTy.ClosureCaptures[CapIt->second];
+            const auto* EnvRef = Active->Builder->buildSlotRef(Active->ClosureEnvSlot, Active->ClosureEnvType, hir::PlaceCategory::ConstPlace, Expr.getSourceRange());
+            const auto* FieldExpr = Active->Builder->buildFieldAccess(EnvRef, CapIt->second, CapField.FieldType, hir::PlaceCategory::ConstPlace, hir::PackedAccess::Aligned, Expr.getSourceRange());
+            CheckedExprResult Out;
+            if (CapField.IsRef)
+            {
+                const auto& RefInfo = Session.typeTable().get(CapField.FieldType);
+                Out.Type = RefInfo.ElementType;
+                Out.Category = RefInfo.IsConstQual ? hir::PlaceCategory::ConstPlace : hir::PlaceCategory::MutablePlace;
+                Out.Payload = Active->Builder->buildDeref(FieldExpr, Out.Type, Out.Category, Expr.getSourceRange());
+            }
+            else
+            {
+                Out.Type = CapField.FieldType;
+                Out.Category = hir::PlaceCategory::ConstPlace;
+                Out.Payload = FieldExpr;
+            }
+            return Out;
         }
 
         // Check local variable / param slot.
@@ -518,6 +584,248 @@ namespace ink::sema
     CheckedExprResult TypeChecker::checkMemberAccessExpr(const frontend::ast::MemberAccessExpr& Expr, ScopeId CurrentScope, ExprUse Use)
     {
         const auto Err = CheckedExprResult::error(Session.typeTable().builtinError());
+        const auto ResolveMetaTypeDecl = [&](const SemDeclHeader& DeclHdr, core::SourceRange Span) -> std::optional<hir::TypeId>
+        {
+            if (DeclHdr.Kind == SemDeclKind::TypeAlias)
+            {
+                return Types.resolveTypeAlias(DeclHdr.Def, nullptr, Active->Source, Span);
+            }
+            if (DeclHdr.Kind == SemDeclKind::Struct || DeclHdr.Kind == SemDeclKind::Class || DeclHdr.Kind == SemDeclKind::Union || DeclHdr.Kind == SemDeclKind::Enum || DeclHdr.Kind == SemDeclKind::Interface)
+            {
+                hir::TypeFlags InitFlags = DeclHdr.IsOpaqueFfi ? hir::TypeFlags::IsOpaqueFfi : hir::TypeFlags::None;
+                if (DeclHdr.Kind == SemDeclKind::Interface)
+                {
+                    InitFlags |= hir::TypeFlags::IsInterface;
+                }
+                else if (DeclHdr.Kind == SemDeclKind::Class)
+                {
+                    InitFlags |= hir::TypeFlags::IsClass;
+                }
+                return Session.typeTable().internNominal(DeclHdr.Def, InitFlags);
+            }
+            return std::nullopt;
+        };
+
+        const auto CheckNominalTypeMember = [&](hir::TypeId Owner, core::SourceRange BaseSpan) -> std::optional<CheckedExprResult>
+        {
+            if (!Owner.valid())
+            {
+                return std::nullopt;
+            }
+            const auto Name = Expr.Member.identifier();
+            const auto NameText = core::NamePool::instance().text(Name);
+            if (Session.typeTable().get(Owner).Kind == hir::SemTypeKind::Pointer && Use == ExprUse::Callee && NameText == "fromAddr")
+            {
+                const auto Type = Session.constValPool().intern(ComptimeValue::makeMetaType(Session.typeTable().builtinMetaType(), Owner));
+                return checkFieldOrMethod(buildConstantRvalue(Type, BaseSpan), Expr, Use);
+            }
+
+            VisibilityAccessContext Access{.FromModule = Active->OwnerModule};
+            if (const auto* Ctx = Session.findLoadedDeclHeader(Active->OwnerDef))
+            {
+                Access.AccessHostType = Session.typeTable().findNominal(Ctx->OwnerDef).value_or(hir::TypeId{});
+            }
+            VisibilityChecker Visibility(Session);
+
+            // Walk Owner and any direct base classes for static fields, enum variants, nested types, and qualified methods.
+            std::vector<hir::DefId> StaticMethods;
+            hir::DefId FirstPrivate;
+            if (Session.typeTable().get(Owner).NominalDef.valid())
+            {
+                for (hir::TypeId Cur = Owner; Cur.valid();)
+                {
+                    const auto Def = Session.typeTable().get(Cur).NominalDef;
+                    const auto* Members = Def.valid() ? Session.findExpandedContainer(Def, nullptr) : nullptr;
+                    if (Members)
+                    {
+                        Session.queryEngine().recordDependency(QueryKey::makeDecl(QueryKind::ExpandDeclScope, Def), Active->Source, Expr.Member.Span);
+                        const auto& Symbols = Session.nameResolver().scope(Members->ContainerScope).Symbols;
+                        if (const auto It = Symbols.find(Name); It != Symbols.end() && !It->second.empty())
+                        {
+                            const auto* Member = Session.findLoadedDeclHeader(It->second.front().Def);
+                            INK_RETURN_IF(!Member, Err);
+                            if (const auto* Info = Session.layoutTable().findNominalInfo(Cur); Info && Info->MoveAssign.MethodDef == Member->Def)
+                            {
+                                return errorExpr<core::DiagnosticKind::SemaExplicitMoveAssignCall>(Expr.Member.Span);
+                            }
+                            if (Cur == Owner && Member->Kind == SemDeclKind::EnumVariant)
+                            {
+                                INK_RETURN_IF(!Types.resolveEnumVariant(*Member), Err);
+                                const auto& Bits = Session.findEnumVariantDetail(Member->Def)->Discriminant;
+                                const auto Tag = Types.enumTagType(*Session.findLoadedDeclHeader(Def));
+                                const bool Signed = hir::isSignedIntegerType(Session.typeTable().get(Tag));
+                                return buildConstantRvalue(Session.constValPool().intern(Signed ? ComptimeValue::makeSignedInt(Owner, Bits) : ComptimeValue::makeUnsignedInt(Owner, Bits)), Expr.getSourceRange());
+                            }
+                            if (Member->Kind == SemDeclKind::StaticField)
+                            {
+                                INK_RETURN_IF(!Visibility.checkAccessOrDiagnose(Member->Def, Access, Active->Source, Expr.Member.Span), Err);
+                                return checkResolvedReference(*Member, std::span(&Member->Def, 1U), Expr, Use);
+                            }
+                            if (Member->Kind == SemDeclKind::Method)
+                            {
+                                for (const auto& Entry : It->second)
+                                {
+                                    const auto* Cand = Session.findLoadedDeclHeader(Entry.Def);
+                                    if (Cand && Cand->Kind == SemDeclKind::Method && Cand->IsStatic)
+                                    {
+                                        if (Visibility.canAccess(Entry.Def, Access))
+                                        {
+                                            StaticMethods.push_back(Entry.Def);
+                                        }
+                                        else if (!FirstPrivate.valid())
+                                        {
+                                            FirstPrivate = Entry.Def;
+                                        }
+                                    }
+                                }
+                            }
+                            if (const auto NestedType = ResolveMetaTypeDecl(*Member, Expr.Member.Span))
+                            {
+                                INK_RETURN_IF(!Visibility.checkAccessOrDiagnose(Member->Def, Access, Active->Source, Expr.Member.Span), Err);
+                                INK_RETURN_IF(*NestedType == Err.Type, Err);
+                                return buildConstantRvalue(Session.constValPool().intern(ComptimeValue::makeMetaType(Session.typeTable().builtinMetaType(), *NestedType)), Expr.getSourceRange());
+                            }
+                        }
+                    }
+                    const auto* CurInfo = Session.layoutTable().findNominalInfo(Cur);
+                    Cur = CurInfo ? CurInfo->DirectBaseType : hir::TypeId{};
+                }
+            }
+
+            // Check visible extensions for static comptime const or type alias when not found in primary chain.
+            if (StaticMethods.empty())
+            {
+                const auto ExtNonMethod = lookupExtendNonMethod(Owner, Name, Expr.Member.Span, &FirstPrivate);
+                if (ExtNonMethod.size() > 1U)
+                {
+                    std::vector<core::DiagnosticRelatedInformation> Notes;
+                    for (const hir::DefId Cand : ExtNonMethod)
+                    {
+                        if (const auto* CandHdr = Session.findLoadedDeclHeader(Cand))
+                        {
+                            const auto* CandMod = Session.getModule(ModuleId{Cand.ModuleIndex});
+                            const std::string Desc = CandMod ? "from extension in module '" + std::string(CandMod->canonicalPath()) + "'" : "from extension";
+                            Notes.push_back({core::DiagnosticRelatedKind::ConflictCandidate, CandHdr->Origin.Source, CandHdr->Origin.Span, {{core::DiagnosticArgumentName::FunctionName, std::string(NameText)}, {core::DiagnosticArgumentName::Description, Desc}}});
+                        }
+                    }
+                    Session.diagEmitter().emitError<core::DiagnosticKind::SemaAmbiguousOverload>(Active->Source, Expr.Member.Span, Notes, NameText);
+                    return Err;
+                }
+                if (ExtNonMethod.size() == 1U)
+                {
+                    const auto* ExtMember = Session.findLoadedDeclHeader(ExtNonMethod.front());
+                    INK_RETURN_IF(!ExtMember, Err);
+                    if (ExtMember->Kind == SemDeclKind::StaticField)
+                    {
+                        return checkResolvedReference(*ExtMember, std::span(&ExtMember->Def, 1U), Expr, Use);
+                    }
+                    if (const auto NestedType = ResolveMetaTypeDecl(*ExtMember, Expr.Member.Span))
+                    {
+                        INK_RETURN_IF(*NestedType == Err.Type, Err);
+                        return buildConstantRvalue(Session.constValPool().intern(ComptimeValue::makeMetaType(Session.typeTable().builtinMetaType(), *NestedType)), Expr.getSourceRange());
+                    }
+                }
+            }
+
+            // Gather extension static method layers (derived-to-base).
+            auto ExtStaticLayers = lookupExtendMethodLayers(Owner, hir::PlaceCategory::MutablePlace, Name, Expr.Member.Span, true, &FirstPrivate);
+
+            // For Type.method(...) in callee position, also gather eligible instance methods on Owner.
+            std::vector<hir::DefId> InstanceMethods;
+            std::vector<CheckedExprResult::OverloadSet> ExtInstanceLayers;
+            if (Use == ExprUse::Callee)
+            {
+                const bool IsForbiddenLifecycle = NameText == protocolName(ProtocolMethod::Construct) || NameText == protocolName(ProtocolMethod::Init) || NameText == protocolName(ProtocolMethod::Deinit);
+                if (IsForbiddenLifecycle)
+                {
+                    return errorExpr<core::DiagnosticKind::SemaInvalidSuperOrNewDeleteUse>(Expr.Member.Span, NameText, "qualified call", "lifecycle method cannot be called directly via type qualification");
+                }
+                if (Session.typeTable().get(Owner).NominalDef.valid())
+                {
+                    CheckedExprResult SyntheticBase;
+                    SyntheticBase.Type = Owner;
+                    SyntheticBase.Category = hir::PlaceCategory::MutablePlace;
+                    auto Found = lookupInstanceMethods(SyntheticBase, Name, Expr.Member.Span, &FirstPrivate);
+                    for (const auto Def : Found)
+                    {
+                        const auto* Detail = Session.findFunctionDetail(Def);
+                        // For interface-qualified calls I.method(recv, ...), only default methods with bodies are callable.
+                        if (hir::hasTypeFlag(Session.typeTable().get(Owner).Flags, hir::TypeFlags::IsInterface) && (!Detail || !Detail->HasBody))
+                        {
+                            continue;
+                        }
+                        InstanceMethods.push_back(Def);
+                    }
+                }
+                ExtInstanceLayers = lookupExtendMethodLayers(Owner, hir::PlaceCategory::MutablePlace, Name, Expr.Member.Span, false, &FirstPrivate);
+            }
+
+            if (InstanceMethods.empty() && ExtInstanceLayers.empty())
+            {
+                if (!StaticMethods.empty())
+                {
+                    if (ExtStaticLayers.empty())
+                    {
+                        return checkResolvedReference(*Session.findLoadedDeclHeader(StaticMethods.front()), StaticMethods, Expr, Use);
+                    }
+                    CheckedExprResult Combined;
+                    Combined.Payload = std::move(StaticMethods);
+                    Combined.FallbackLayers = std::move(ExtStaticLayers);
+                    return Combined;
+                }
+                if (!ExtStaticLayers.empty())
+                {
+                    if (ExtStaticLayers.size() == 1U)
+                    {
+                        return checkResolvedReference(*Session.findLoadedDeclHeader(ExtStaticLayers.front().front()), ExtStaticLayers.front(), Expr, Use);
+                    }
+                    CheckedExprResult Combined;
+                    Combined.Payload = std::move(ExtStaticLayers.front());
+                    ExtStaticLayers.erase(ExtStaticLayers.begin());
+                    Combined.FallbackLayers = std::move(ExtStaticLayers);
+                    return Combined;
+                }
+            }
+            if (!InstanceMethods.empty() || !ExtInstanceLayers.empty())
+            {
+                CheckedExprResult Combined;
+                CheckedExprResult::OverloadSet PrimaryLayer = std::move(StaticMethods);
+                PrimaryLayer.insert(PrimaryLayer.end(), InstanceMethods.begin(), InstanceMethods.end());
+                std::vector<CheckedExprResult::OverloadSet> ExtMerged;
+                const std::size_t MaxExt = std::max(ExtStaticLayers.size(), ExtInstanceLayers.size());
+                for (std::size_t L = 0U; L < MaxExt; ++L)
+                {
+                    CheckedExprResult::OverloadSet Layer;
+                    if (L < ExtStaticLayers.size())
+                    {
+                        Layer.insert(Layer.end(), ExtStaticLayers[L].begin(), ExtStaticLayers[L].end());
+                    }
+                    if (L < ExtInstanceLayers.size())
+                    {
+                        Layer.insert(Layer.end(), ExtInstanceLayers[L].begin(), ExtInstanceLayers[L].end());
+                    }
+                    if (!Layer.empty())
+                    {
+                        ExtMerged.push_back(std::move(Layer));
+                    }
+                }
+                if (PrimaryLayer.empty() && !ExtMerged.empty())
+                {
+                    PrimaryLayer = std::move(ExtMerged.front());
+                    ExtMerged.erase(ExtMerged.begin());
+                }
+                Combined.Payload = std::move(PrimaryLayer);
+                Combined.FallbackLayers = std::move(ExtMerged);
+                Combined.QualifiedReceiverType = Owner;
+                Combined.BypassVirtualDispatch = true;
+                return Combined;
+            }
+            if (FirstPrivate.valid())
+            {
+                INK_RETURN_IF(!Visibility.checkAccessOrDiagnose(FirstPrivate, Access, Active->Source, Expr.Member.Span), Err);
+            }
+            return errorExpr<core::DiagnosticKind::SemaMemberNotFound>(Expr.Member.Span, sema::formatTypeName(Session, Owner), NameText);
+        };
 
         // An enum or static member may be needed during its owner's own
         // NominalInfoBuild. Resolve through the shell, never through the layout.
@@ -530,62 +838,31 @@ namespace ink::sema
             if (Root->Kind == LookupOutcomeKind::Decls && Root->Decls.size() == 1U)
             {
                 const auto Def = Root->Decls.front();
-                Owner = Session.typeTable().findNominal(Def).value_or(hir::TypeId{});
                 const auto* Header = Session.findLoadedDeclHeader(Def);
-                if (Header && Header->Kind == SemDeclKind::TypeAlias)
+                if (Header)
                 {
-                    Owner = Types.resolveTypeAlias(Def, nullptr, Active->Source, Id->getSourceRange());
-                }
-            }
-            if (Owner.valid() && Session.typeTable().get(Owner).NominalDef.valid())
-            {
-                const auto Def = Session.typeTable().get(Owner).NominalDef;
-                const auto* Members = Session.findExpandedContainer(Def, nullptr);
-                const auto Name = Expr.Member.identifier();
-                if (Members)
-                {
-                    Session.queryEngine().recordDependency(QueryKey::makeDecl(QueryKind::ExpandDeclScope, Def), Active->Source, Expr.Member.Span);
-                    const auto& Symbols = Names.scope(Members->ContainerScope).Symbols;
-                    if (const auto It = Symbols.find(Name); It != Symbols.end() && !It->second.empty())
+                    if (const auto Resolved = ResolveMetaTypeDecl(*Header, Id->getSourceRange()))
                     {
-                        const auto* Member = Session.findLoadedDeclHeader(It->second.front().Def);
-                        INK_RETURN_IF(!Member, Err);
-                        if (const auto* Info = Session.layoutTable().findNominalInfo(Owner); Info && Info->MoveAssign.MethodDef == Member->Def)
-                        {
-                            return errorExpr<core::DiagnosticKind::SemaExplicitMoveAssignCall>(Expr.Member.Span);
-                        }
-                        if (Member->Kind == SemDeclKind::EnumVariant)
-                        {
-                            INK_RETURN_IF(!Types.resolveEnumVariant(*Member), Err);
-                            const auto& Bits = Session.findEnumVariantDetail(Member->Def)->Discriminant;
-                            const auto Tag = Types.enumTagType(*Session.findLoadedDeclHeader(Def));
-                            const bool Signed = hir::isSignedIntegerType(Session.typeTable().get(Tag));
-                            return buildConstantRvalue(Session.constValPool().intern(Signed ? ComptimeValue::makeSignedInt(Owner, Bits) : ComptimeValue::makeUnsignedInt(Owner, Bits)), Expr.getSourceRange());
-                        }
-                        if (Member->Kind == SemDeclKind::StaticField || (Member->Kind == SemDeclKind::Method && Member->IsStatic))
-                        {
-                            std::vector<hir::DefId> Static;
-                            for (const auto& Entry : It->second)
-                            {
-                                if (Session.findLoadedDeclHeader(Entry.Def)->IsStatic)
-                                {
-                                    Static.push_back(Entry.Def);
-                                }
-                            }
-                            return checkResolvedReference(*Member, Static, Expr, Use);
-                        }
+                        INK_RETURN_IF(*Resolved == Err.Type, Err);
+                        Owner = *Resolved;
                     }
                 }
-                return errorExpr<core::DiagnosticKind::SemaMemberNotFound>(Expr.Member.Span, sema::formatTypeName(Session, Owner), core::NamePool::instance().text(Name));
             }
-            if (Owner.valid() && Session.typeTable().get(Owner).Kind == hir::SemTypeKind::Pointer)
+            else if (Root->Kind == LookupOutcomeKind::NotFound)
             {
-                const auto Type = Session.constValPool().intern(ComptimeValue::makeMetaType(Session.typeTable().builtinMetaType(), Owner));
-                return checkFieldOrMethod(buildConstantRvalue(Type, Id->getSourceRange()), Expr, Use);
+                const auto Builtin = Session.typeTable().lookupBuiltin(core::NamePool::instance().text(Id->Name));
+                if (Builtin.valid())
+                {
+                    Owner = Builtin;
+                }
+            }
+            if (auto Handled = CheckNominalTypeMember(Owner, Id->getSourceRange()))
+            {
+                return std::move(*Handled);
             }
         }
 
-        // Module-qualified symbol access: mod.sym or a.b.sym.
+        // Module-qualified symbol access: mod.sym, a.b.sym, mod.Type, mod.Type.Member.
         if (const auto PathSegs = flattenQualifiedExprPath(&Expr); PathSegs.has_value())
         {
             const std::uint32_t UseOrder = Session.nameResolver().scope(CurrentScope).CurrentOrder;
@@ -594,8 +871,35 @@ namespace ink::sema
             INK_RETURN_IF(diagnoseQualifiedLookupFailure(Session, *Qual, *PathSegs, Active->Source, Expr.getSourceRange()), Err);
             if (Qual->Kind == LookupOutcomeKind::Decls && !Qual->Decls.empty())
             {
-                const SemDeclHeader* FirstHdr = Session.findLoadedDeclHeader(Qual->Decls.front());
-                INK_RETURN_IF(FirstHdr != nullptr && (FirstHdr->Kind == SemDeclKind::Function || FirstHdr->Kind == SemDeclKind::GlobalVar || (Use == ExprUse::Callee && FirstHdr->Kind == SemDeclKind::BuiltinIntrinsic)), checkResolvedReference(*FirstHdr, Qual->Decls, Expr, Use));
+                if (Qual->ConsumedSegments == PathSegs->size())
+                {
+                    const SemDeclHeader* FirstHdr = Session.findLoadedDeclHeader(Qual->Decls.front());
+                    INK_RETURN_IF(FirstHdr != nullptr && (FirstHdr->Kind == SemDeclKind::Function || FirstHdr->Kind == SemDeclKind::GlobalVar || (Use == ExprUse::Callee && FirstHdr->Kind == SemDeclKind::BuiltinIntrinsic)), checkResolvedReference(*FirstHdr, Qual->Decls, Expr, Use));
+                    if (FirstHdr != nullptr)
+                    {
+                        if (const auto Resolved = ResolveMetaTypeDecl(*FirstHdr, Expr.getSourceRange()))
+                        {
+                            INK_RETURN_IF(*Resolved == Err.Type, Err);
+                            return buildConstantRvalue(Session.constValPool().intern(ComptimeValue::makeMetaType(Session.typeTable().builtinMetaType(), *Resolved)), Expr.getSourceRange());
+                        }
+                    }
+                }
+                else
+                {
+                    // Qualified module prefix ended at a declaration (e.g. mod.Type.Member or mod.global.field).
+                    // Evaluate Expr.Base to resolve the declaration first, then resolve the trailing member.
+                    auto Base = checkExpr(Expr.Base, CurrentScope, std::nullopt, Use == ExprUse::AddressOf ? Use : ExprUse::TypeOperand);
+                    INK_RETURN_IF(Base.isError(), Err);
+                    if (Expr.AccessKind == frontend::ast::MemberAccessKind::Dot && Expr.Member.isIdentifier() && Base.Type == Session.typeTable().builtinMetaType() && Base.ConstValue)
+                    {
+                        const hir::TypeId Owner = Session.constValPool().get(*Base.ConstValue).metaTypeValue();
+                        if (auto Handled = CheckNominalTypeMember(Owner, Expr.Base->getSourceRange()))
+                        {
+                            return std::move(*Handled);
+                        }
+                    }
+                    return checkFieldOrMethod(std::move(Base), Expr, Use);
+                }
             }
             if (Qual->RootWasModuleNamespace)
             {
@@ -604,7 +908,17 @@ namespace ink::sema
             }
         }
 
-        return checkFieldOrMethod(checkExpr(Expr.Base, CurrentScope, std::nullopt, Use == ExprUse::AddressOf ? Use : ExprUse::Value), Expr, Use);
+        auto Base = checkExpr(Expr.Base, CurrentScope, std::nullopt, Use == ExprUse::AddressOf ? Use : ExprUse::Value);
+        INK_RETURN_IF(Base.isError(), Err);
+        if (Expr.AccessKind == frontend::ast::MemberAccessKind::Dot && Expr.Member.isIdentifier() && Base.Type == Session.typeTable().builtinMetaType() && Base.ConstValue)
+        {
+            const hir::TypeId Owner = Session.constValPool().get(*Base.ConstValue).metaTypeValue();
+            if (auto Handled = CheckNominalTypeMember(Owner, Expr.Base->getSourceRange()))
+            {
+                return std::move(*Handled);
+            }
+        }
+        return checkFieldOrMethod(std::move(Base), Expr, Use);
     }
 
     CheckedExprResult TypeChecker::buildAddressOfResult(CheckedExprResult Place, core::SourceRange Span, std::string_view RvalueMessage)
@@ -960,17 +1274,38 @@ namespace ink::sema
 
         INK_RETURN_IF(Lhs.isError() || Rhs.isError() || Lhs.expression() == nullptr || Rhs.expression() == nullptr, Err);
 
-        // Handle pointer equality/comparison with *T vs *const T.
+        // Handle pointer equality/comparison with *T vs *const T and polymorphic pointer equality.
         if (Domain == BinaryOpDomain::Comparison && Lhs.Type != Rhs.Type)
         {
             const hir::SemType& LI = Session.typeTable().get(Lhs.Type);
             const hir::SemType& RI = Session.typeTable().get(Rhs.Type);
-            if (LI.Kind == hir::SemTypeKind::Pointer && RI.Kind == hir::SemTypeKind::Pointer && LI.ElementType == RI.ElementType)
+            if (LI.Kind == hir::SemTypeKind::Pointer && RI.Kind == hir::SemTypeKind::Pointer)
             {
-                const auto ConstPtr = LI.IsConstQual ? Lhs.Type : Rhs.Type;
-                Lhs = finalizeUntypedOrConvert(std::move(Lhs), ConstPtr, Expr.Left->getSourceRange());
-                Rhs = finalizeUntypedOrConvert(std::move(Rhs), ConstPtr, Expr.Right->getSourceRange());
-                INK_RETURN_IF(Lhs.isError() || Rhs.isError(), Err);
+                if (LI.ElementType == RI.ElementType)
+                {
+                    const auto ConstPtr = LI.IsConstQual ? Lhs.Type : Rhs.Type;
+                    Lhs = finalizeUntypedOrConvert(std::move(Lhs), ConstPtr, Expr.Left->getSourceRange());
+                    Rhs = finalizeUntypedOrConvert(std::move(Rhs), ConstPtr, Expr.Right->getSourceRange());
+                    INK_RETURN_IF(Lhs.isError() || Rhs.isError(), Err);
+                }
+                else if (IsEquality)
+                {
+                    const auto Qual = (LI.IsConstQual || RI.IsConstQual) ? hir::Qualifier::Const : hir::Qualifier::Mut;
+                    if (ConversionChecker::polymorphicUpcastKind(Session, LI.ElementType, RI.ElementType).has_value())
+                    {
+                        const auto Common = Session.typeTable().internPointer(RI.ElementType, Qual);
+                        Lhs = finalizeUntypedOrConvert(std::move(Lhs), Common, Expr.Left->getSourceRange());
+                        Rhs = finalizeUntypedOrConvert(std::move(Rhs), Common, Expr.Right->getSourceRange());
+                        INK_RETURN_IF(Lhs.isError() || Rhs.isError(), Err);
+                    }
+                    else if (ConversionChecker::polymorphicUpcastKind(Session, RI.ElementType, LI.ElementType).has_value())
+                    {
+                        const auto Common = Session.typeTable().internPointer(LI.ElementType, Qual);
+                        Lhs = finalizeUntypedOrConvert(std::move(Lhs), Common, Expr.Left->getSourceRange());
+                        Rhs = finalizeUntypedOrConvert(std::move(Rhs), Common, Expr.Right->getSourceRange());
+                        INK_RETURN_IF(Lhs.isError() || Rhs.isError(), Err);
+                    }
+                }
             }
             else if (IsEquality && LI.ElementType == RI.ElementType && (LI.Kind == hir::SemTypeKind::Slice || RI.Kind == hir::SemTypeKind::Slice))
             {
@@ -995,7 +1330,7 @@ namespace ink::sema
         if (Domain == BinaryOpDomain::Comparison)
         {
             INK_RETURN_IF(IsEquality && (TyInfo.Kind == hir::SemTypeKind::Tuple || TyInfo.Kind == hir::SemTypeKind::Array || TyInfo.Kind == hir::SemTypeKind::Slice), lowerSequenceOperation(Expr, std::move(Lhs), std::move(Rhs)));
-            INK_RETURN_IF(!EnumEquality && !supportsComparison(TyInfo, isOrderingOp(Expr.Op)), errorExpr<core::DiagnosticKind::SemaInvalidUnaryOrBinaryOp>(Expr.OpSpan, "comparison", "operands cannot be compared"));
+            INK_RETURN_IF(!EnumEquality && !supportsComparison(TyInfo, isOrderingOp(Expr.Op), Session.typeTable()), errorExpr<core::DiagnosticKind::SemaInvalidUnaryOrBinaryOp>(Expr.OpSpan, "comparison", "operands cannot be compared"));
             CheckedExprResult Out;
             Out.Type = Session.typeTable().builtinBool();
             Out.Payload = Active->Builder->buildBinaryArith(mapBinaryOp(Expr.Op), Lhs.expression(), Rhs.expression(), Out.Type, Expr.getSourceRange());
@@ -1363,6 +1698,7 @@ namespace ink::sema
             return readComptimeValue(*Converted.ConstValue, *Pending, MaterializeTargetKind::OwnedTargetSlot);
         }
         const hir::TypeId SrcType = Value.Type;
+        const hir::PlaceCategory SrcCategory = Value.Category;
         const std::optional<hir::ConstValId> SrcConst = Value.ConstValue;
         Value.Type = Target;
         if (const auto* Selection = std::get_if<FunctionSelection>(&Action))
@@ -1401,6 +1737,29 @@ namespace ink::sema
         else if (const auto* Cast = std::get_if<hir::HirCastKind>(&Action))
         {
             const auto* Operand = Value.expression();
+            if (*Cast == hir::HirCastKind::EraseClosureToFuncValue)
+            {
+                const auto& ClosureInfo = Session.typeTable().get(SrcType);
+                const auto* ClosureHdr = ClosureInfo.NominalDef.valid() ? Session.findLoadedDeclHeader(ClosureInfo.NominalDef) : nullptr;
+                if (ClosureHdr && ClosureHdr->IsAsync && !ClosureInfo.ClosureCaptures.empty() && !isCopyConstructible(SrcType, Span))
+                {
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaAsyncClosureNotCopyable>(Active->Source, Span, "erasing to function value", "all captured values of an async closure must be copy-constructible");
+                    return CheckedExprResult::error(Session.typeTable().builtinError());
+                }
+                if (SrcCategory != hir::PlaceCategory::Rvalue && !isCopyConstructible(SrcType, Span))
+                {
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaNotCopyConstructible>(Active->Source, Span, formatTypeName(Session, SrcType));
+                    return CheckedExprResult::error(Session.typeTable().builtinError());
+                }
+            }
+            if (*Cast == hir::HirCastKind::ClassValueSliceCopy)
+            {
+                if (!isCopyConstructible(Target, Span))
+                {
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaNotCopyConstructible>(Active->Source, Span, formatTypeName(Session, Target));
+                    return CheckedExprResult::error(Session.typeTable().builtinError());
+                }
+            }
             if (*Cast == hir::HirCastKind::ArrayToSliceView && Operand && Operand->category() == hir::PlaceCategory::Rvalue && !Active->IsComptimeOnly && !hir::hasTypeFlag(Session.typeTable().get(SrcType).Flags, hir::TypeFlags::HasTrivialDrop))
             {
                 // A view does not own the backing array. Keep the original
@@ -1413,7 +1772,8 @@ namespace ink::sema
                 INK_RETURN_IF(!Bound, CheckedExprResult::error(Session.typeTable().builtinError()));
                 Operand = hir::cast<hir::HirBindRefExpr>(Bound)->TargetPlace;
             }
-            Value.Payload = Active->Builder->buildCast(*Cast, Operand, Target, Span);
+            const hir::TypeId TestedTarget = (*Cast == hir::HirCastKind::DynamicCastPtr && Session.typeTable().get(Target).Kind == hir::SemTypeKind::Pointer) ? Session.typeTable().get(Target).ElementType : hir::TypeId{};
+            Value.Payload = Active->Builder->buildCast(*Cast, Operand, Target, Span, TestedTarget);
             if (*Cast == hir::HirCastKind::ArrayToSliceView)
             {
                 const auto Count = Session.typeTable().get(SrcType).ArrayCount;
@@ -1461,5 +1821,228 @@ namespace ink::sema
         const auto Plan = Conv.checkImplicitConversion(Value, Target, Active->Source, Span, EmitDiag);
         INK_RETURN_IF(Plan.Rank == ConversionRank::Inviable, CheckedExprResult::error(Session.typeTable().builtinError()));
         return applyConversion(std::move(Value), Target, Plan.Action, Span);
+    }
+
+    CheckedExprResult TypeChecker::checkTypeTestExpr(const frontend::ast::TypeTestExpr& Expr, ScopeId CurrentScope)
+    {
+        auto& Table = Session.typeTable();
+        const auto Err = CheckedExprResult::error(Table.builtinError());
+        const auto Span = Expr.getSourceRange();
+        const auto BoolTy = Table.builtinBool();
+
+        auto Lhs = checkExpr(Expr.Value, CurrentScope, std::nullopt, ExprUse::TypeOperand);
+        INK_RETURN_IF(Lhs.isError(), Err);
+
+        const auto TargetType = Types.resolveTypeNode(Expr.TargetType, CurrentScope, {}, TypePositionKind::GeneralTypeExpr, nullptr, Active->IsComptimeOnly || Lhs.Type == Table.builtinMetaType());
+        INK_RETURN_IF(TargetType == Err.Type, Err);
+
+        // Compile-time type value test: T is U.
+        if (Lhs.Type == Table.builtinMetaType() && Lhs.ConstValue)
+        {
+            const hir::TypeId T = Session.constValPool().get(*Lhs.ConstValue).metaTypeValue();
+            const hir::TypeId U = TargetType;
+            const bool UClass = hir::hasTypeFlag(Table.get(U).Flags, hir::TypeFlags::IsClass);
+            const bool UIface = hir::hasTypeFlag(Table.get(U).Flags, hir::TypeFlags::IsInterface);
+            bool Match = (T == U) || (UClass && ConversionChecker::isDerivedClassOf(Session, T, U)) || (UIface && ConversionChecker::implementsInterface(Session, T, U));
+            if (Expr.Negated)
+            {
+                Match = !Match;
+            }
+            return buildConstantRvalue(Session.constValPool().intern(ComptimeValue::makeBool(BoolTy, Match)), Span);
+        }
+
+        // Runtime value test: expr is TargetType / expr !is TargetType.
+        INK_RETURN_IF(Lhs.isNullPtr(), errorExpr<core::DiagnosticKind::SemaBareNullptrWithoutExpectedType>(Expr.Value->getSourceRange()));
+        Lhs = landUntypedToDefault(std::move(Lhs), Expr.Value->getSourceRange());
+        INK_RETURN_IF(Lhs.isError() || !Lhs.expression(), Err);
+
+        const auto& DstInfo = Table.get(TargetType);
+        if (DstInfo.Kind == hir::SemTypeKind::Reference || DstInfo.Kind == hir::SemTypeKind::Void)
+        {
+            return errorExpr<core::DiagnosticKind::SemaInvalidCastForm>(Expr.TargetType->getSourceRange(), Expr.Negated ? "!is" : "is", formatTypeName(Session, TargetType));
+        }
+
+        const auto& SrcInfo = Table.get(Lhs.Type);
+        hir::TypeId SrcElem = Lhs.Type;
+        hir::TypeId DstElem = TargetType;
+        const hir::HirExpr* Operand = Lhs.expression();
+
+        if (SrcInfo.Kind == hir::SemTypeKind::Pointer)
+        {
+            if (DstInfo.Kind != hir::SemTypeKind::Pointer || (SrcInfo.IsConstQual && !DstInfo.IsConstQual))
+            {
+                return errorExpr<core::DiagnosticKind::SemaIllegalCastConversion>(Span, formatTypeName(Session, Lhs.Type), formatTypeName(Session, TargetType), Expr.Negated ? "!is" : "is");
+            }
+            SrcElem = SrcInfo.ElementType;
+            DstElem = DstInfo.ElementType;
+        }
+        else
+        {
+            if (DstInfo.Kind == hir::SemTypeKind::Pointer)
+            {
+                return errorExpr<core::DiagnosticKind::SemaIllegalCastConversion>(Span, formatTypeName(Session, Lhs.Type), formatTypeName(Session, TargetType), Expr.Negated ? "!is" : "is");
+            }
+            // For class or interface places, pass a const reference to avoid value copying.
+            const bool IsPoly = hir::hasTypeFlag(SrcInfo.Flags, hir::TypeFlags::IsClass | hir::TypeFlags::IsInterface);
+            if (IsPoly && Lhs.Category != hir::PlaceCategory::Rvalue)
+            {
+                const auto ConstRef = Table.internReference(Lhs.Type, hir::Qualifier::Const);
+                Operand = Active->Builder->buildBindRef(Lhs.expression(), hir::Qualifier::Const, ConstRef, Lhs.expression()->span());
+            }
+        }
+
+        const auto Reach = ConversionChecker::checkDynamicRelation(Session, SrcElem, DstElem);
+        if (Reach == DynamicReachability::Unreachable)
+        {
+            return errorExpr<core::DiagnosticKind::SemaUnreachableDynCastOrIs>(Span, formatTypeName(Session, Lhs.Type), formatTypeName(Session, TargetType));
+        }
+        if (Reach == DynamicReachability::AlwaysTrue)
+        {
+            Session.diagEmitter().reportWarning<core::DiagnosticKind::SemaWarnAlwaysTrueDynCast>(Active->Source, Span, formatTypeName(Session, Lhs.Type), formatTypeName(Session, TargetType));
+        }
+
+        const hir::HirExpr* ResultExpr = Active->Builder->buildCast(hir::HirCastKind::DynamicTypeTestIs, Operand, BoolTy, Span, DstElem);
+        if (Expr.Negated)
+        {
+            ResultExpr = Active->Builder->buildUnaryArith(hir::HirUnaryOpKind::LogicalNot, ResultExpr, BoolTy, Span);
+        }
+        CheckedExprResult Out;
+        Out.Type = BoolTy;
+        Out.Payload = ResultExpr;
+        return Out;
+    }
+
+    CheckedExprResult TypeChecker::checkSuperCallExpr(const frontend::ast::SuperCallExpr& Expr, ScopeId CurrentScope)
+    {
+        const auto Err = CheckedExprResult::error(Session.typeTable().builtinError());
+        const auto Span = Expr.getSourceRange();
+        const auto* Owner = Session.findLoadedDeclHeader(Active->OwnerDef);
+        if (!Owner || Owner->Kind != SemDeclKind::Constructor || !Active->ReceiverSlot.valid())
+        {
+            return errorExpr<core::DiagnosticKind::SemaInvalidSuperOrNewDeleteUse>(Span, "super", "expression", "'super(...)' can only appear as the first statement of a derived class constructor");
+        }
+        const auto SelfType = Session.typeTable().get(Active->ReceiverType).ElementType;
+        const auto* Info = Session.layoutTable().findNominalInfo(SelfType);
+        if (!Info || !Info->DirectBaseType.valid())
+        {
+            return errorExpr<core::DiagnosticKind::SemaInvalidSuperOrNewDeleteUse>(Span, "super", "constructor", "type has no direct base class");
+        }
+        if (Active->SuperCall != &Expr)
+        {
+            return errorExpr<core::DiagnosticKind::SemaCtorDelegationNotFirstStmt>(Span);
+        }
+        const ScopedValue Guard(Active->InDelegationArgs, true);
+        return checkAggregateConstruction(Info->DirectBaseType, Expr.Args, CurrentScope, Span, false, nullptr, true);
+    }
+
+    CheckedExprResult TypeChecker::checkSuperMemberExpr(const frontend::ast::SuperMemberExpr& Expr, ExprUse Use)
+    {
+        const auto Err = CheckedExprResult::error(Session.typeTable().builtinError());
+        const auto Span = Expr.getSourceRange();
+        INK_RETURN_IF(Active->InDelegationArgs, errorExpr<core::DiagnosticKind::SemaCtorDelegationUsesSelf>(Span));
+        if (!Active->ReceiverSlot.valid() && !Active->ClosureSelfCaptureIndex.has_value())
+        {
+            return errorExpr<core::DiagnosticKind::SemaInvalidSuperOrNewDeleteUse>(Span, "super", "method", "'super' is only allowed inside an instance method of a derived class");
+        }
+        const auto& RecvTypeInfo = Session.typeTable().get(Active->ReceiverType);
+        const hir::TypeId SelfElem = RecvTypeInfo.Kind == hir::SemTypeKind::Reference ? RecvTypeInfo.ElementType : Active->ReceiverType;
+        const auto* SelfInfo = Session.layoutTable().findNominalInfo(SelfElem);
+        if (!SelfInfo || !SelfInfo->DirectBaseType.valid() || !hir::hasTypeFlag(Session.typeTable().get(SelfElem).Flags, hir::TypeFlags::IsClass))
+        {
+            return errorExpr<core::DiagnosticKind::SemaInvalidSuperOrNewDeleteUse>(Span, "super", "method", "enclosing type has no direct base class");
+        }
+        const hir::TypeId BaseType = SelfInfo->DirectBaseType;
+        const auto Name = Expr.Member.isIdentifier() ? Expr.Member.identifier() : core::NAME_None;
+        const auto Text = core::NamePool::instance().text(Name);
+        if (Text == protocolName(ProtocolMethod::Construct) || Text == protocolName(ProtocolMethod::Init) || Text == protocolName(ProtocolMethod::Deinit))
+        {
+            return errorExpr<core::DiagnosticKind::SemaInvalidSuperOrNewDeleteUse>(Expr.Member.Span, Text, "super", "lifecycle method cannot be called via 'super'");
+        }
+
+        // Build base receiver expression (static view of BaseType without virtual dispatch).
+        const bool IsConstSelf = RecvTypeInfo.Kind == hir::SemTypeKind::Reference ? RecvTypeInfo.IsConstQual : true;
+        const auto BaseRefType = Session.typeTable().internReference(BaseType, IsConstSelf ? hir::Qualifier::Const : hir::Qualifier::Mut);
+        const hir::HirExpr* SelfRefExpr = nullptr;
+        if (Active->ClosureSelfCaptureIndex.has_value())
+        {
+            const auto& EnvTy = Session.typeTable().get(Active->ClosureEnvType);
+            const auto& SelfField = EnvTy.ClosureCaptures[*Active->ClosureSelfCaptureIndex];
+            const auto* EnvRef = Active->Builder->buildSlotRef(Active->ClosureEnvSlot, Active->ClosureEnvType, hir::PlaceCategory::ConstPlace, Span);
+            const auto* FieldExpr = Active->Builder->buildFieldAccess(EnvRef, *Active->ClosureSelfCaptureIndex, SelfField.FieldType, hir::PlaceCategory::ConstPlace, hir::PackedAccess::Aligned, Span);
+            SelfRefExpr = SelfField.IsRef ? FieldExpr : Active->Builder->buildBindRef(FieldExpr, hir::Qualifier::Const, Session.typeTable().internReference(SelfElem, hir::Qualifier::Const), Span);
+        }
+        else
+        {
+            SelfRefExpr = Active->Builder->buildSlotRef(Active->ReceiverSlot, Active->ReceiverType, hir::PlaceCategory::ConstPlace, Span);
+        }
+        const auto* BaseRef = Active->Builder->buildCast(hir::HirCastKind::ClassPtrOrRefUpcast, SelfRefExpr, BaseRefType, Span);
+        const auto BaseCat = IsConstSelf ? hir::PlaceCategory::ConstPlace : hir::PlaceCategory::MutablePlace;
+        const auto* BasePlace = Active->Builder->buildDeref(BaseRef, BaseType, BaseCat, Span);
+
+        // Check for inherited field on BaseType first.
+        const auto* BaseInfo = Session.layoutTable().findNominalInfo(BaseType);
+        INK_RETURN_IF(!BaseInfo, Err);
+        VisibilityAccessContext Access{.FromModule = Active->OwnerModule};
+        if (const auto* Ctx = Session.findLoadedDeclHeader(Active->OwnerDef))
+        {
+            Access.AccessHostType = Session.typeTable().findNominal(Ctx->OwnerDef).value_or(hir::TypeId{});
+        }
+        VisibilityChecker Visibility(Session);
+        if (const auto Field = std::ranges::find(BaseInfo->Fields, Name, &hir::FieldMeta::Name); Field != BaseInfo->Fields.end())
+        {
+            INK_RETURN_IF(!Visibility.checkAccessOrDiagnose(Field->FieldDef, Access, Active->Source, Expr.Member.Span), Err);
+            const auto Index = static_cast<std::uint32_t>(Field - BaseInfo->Fields.begin());
+            CheckedExprResult Out;
+            Out.Type = Field->FieldType;
+            Out.Category = (Field->IsConst || (BaseCat == hir::PlaceCategory::ConstPlace && !Field->IsMutableAttr)) ? hir::PlaceCategory::ConstPlace : hir::PlaceCategory::MutablePlace;
+            Out.Payload = Active->Builder->buildFieldAccess(BasePlace, Index, Out.Type, Out.Category, hir::PackedAccess::Aligned, Span);
+            if (Field->IsRef)
+            {
+                const auto& Ref = Session.typeTable().get(Out.Type);
+                Out.Type = Ref.ElementType;
+                Out.Category = Ref.IsConstQual ? hir::PlaceCategory::ConstPlace : hir::PlaceCategory::MutablePlace;
+                Out.Payload = Active->Builder->buildDeref(Out.expression(), Out.Type, Out.Category, Span);
+            }
+            return Out;
+        }
+
+        // Reject static members accessed via super.member.
+        for (hir::TypeId Cur = BaseType; Cur.valid();)
+        {
+            const auto Def = Session.typeTable().get(Cur).NominalDef;
+            const auto* Members = Def.valid() ? Session.findExpandedContainer(Def, nullptr) : nullptr;
+            if (Members)
+            {
+                const auto& Syms = Session.nameResolver().scope(Members->ContainerScope).Symbols;
+                if (const auto It = Syms.find(Name); It != Syms.end() && !It->second.empty())
+                {
+                    const auto* Hdr = Session.findLoadedDeclHeader(It->second.front().Def);
+                    if (Hdr && (Hdr->IsStatic || Hdr->Kind == SemDeclKind::StaticField))
+                    {
+                        return errorExpr<core::DiagnosticKind::SemaInvalidSuperOrNewDeleteUse>(Expr.Member.Span, Text, "super", "cannot access static member via 'super'");
+                    }
+                }
+            }
+            const auto* CurInfo = Session.layoutTable().findNominalInfo(Cur);
+            Cur = CurInfo ? CurInfo->DirectBaseType : hir::TypeId{};
+        }
+
+        INK_RETURN_IF(Use != ExprUse::Callee, errorExpr<core::DiagnosticKind::SemaMemberNotFound>(Expr.Member.Span, formatTypeName(Session, BaseType), Text));
+        CheckedExprResult BaseObj;
+        BaseObj.Type = BaseType;
+        BaseObj.Category = BaseCat;
+        BaseObj.Payload = BasePlace;
+        hir::DefId HiddenPrivate;
+        auto Candidates = lookupInstanceMethods(BaseObj, Name, Span, &HiddenPrivate);
+        if (Candidates.empty() && HiddenPrivate.valid())
+        {
+            INK_RETURN_IF(!Visibility.checkAccessOrDiagnose(HiddenPrivate, Access, Active->Source, Expr.Member.Span), Err);
+        }
+        INK_RETURN_IF(Candidates.empty(), errorExpr<core::DiagnosticKind::SemaMemberNotFound>(Expr.Member.Span, formatTypeName(Session, BaseType), Text));
+        CheckedExprResult Method;
+        Method.Payload = std::move(Candidates);
+        Method.Receiver = BasePlace;
+        Method.BypassVirtualDispatch = true;
+        return Method;
     }
 } // namespace ink::sema

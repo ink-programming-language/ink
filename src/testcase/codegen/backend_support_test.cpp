@@ -8,41 +8,41 @@
 
 namespace ink::codegen::test
 {
-    // Keep the precise error location for two-slot dispatch and accept borrowed strings in switch dispatch.
+    // Two-slot func dispatch and borrowed string switch now emit real LLVM IR; mismatched backend targets are still rejected with INK-G0001 before emitting any object file.
     TEST(CodeGenBackendTest, RejectsUnsupportedDispatchAndStringSwitchBeforeEmission)
     {
         INK_ASSERT_OK_AND_ASSIGN(const auto HostSpec, toolchain::driver::TargetSpecResolver::resolve({}));
         ink::test::TemporaryDirectory Temp;
         ASSERT_FALSE(Temp.path().empty());
-        const auto Check = [&](const std::string& Parameter, const std::string& Statement, const std::string& FailingText, const std::string& Reason)
-        {
-            SCOPED_TRACE(Statement);
-            const std::string Header = "public func f(" + Parameter + ") -> i32 { ";
-            const std::string Tail = " return 3; }";
-            const std::string Source = Header + Statement + Tail;
-            SourceCodegenFixture Fix(HostSpec);
-            const auto Obj = Temp.path() / "unsupported.obj";
-            const auto Result = Fix.compileSourceAndEmitObj(Source, CodeGenOptLevel::O0, Obj);
-            INK_ASSERT_ERROR_DIAGNOSTIC(Result, CodeGenTargetInitFailed) << Source;
-            EXPECT_FALSE(Fix.Collector.hasErrors());
-            EXPECT_TRUE(Result.error().Source.valid());
-            EXPECT_EQ(core::sourceTextInRange(Source, Result.error().Span), FailingText);
-            EXPECT_THAT(core::formatDiagnosticMessage(Result.error()).Message, ::testing::HasSubstr(Reason));
-            std::error_code Ec;
-            EXPECT_FALSE(std::filesystem::exists(Obj, Ec));
-            EXPECT_FALSE(Ec);
 
-            SourceCodegenFixture Control(HostSpec);
-            INK_ASSERT_OK_AND_ASSIGN(const auto Output, Control.compileSourceAndEmitObj(Header + Tail));
-            EXPECT_TRUE(Output.PreOptIr.contains("ret i32 3"));
-        };
-        Check("cb: &const func() -> void", "cb();", "cb()", "unsupported HIR call dispatch");
+        SourceCodegenFixture TwoSlot(HostSpec);
+        INK_ASSERT_OK_AND_ASSIGN(const auto Dispatch, TwoSlot.compileSourceAndEmitObj("public func f(cb: &const func() -> void) -> i32 { cb(); return 3; }\n"));
+        EXPECT_THAT(Dispatch.PreOptIr, ::testing::HasSubstr("fncall.vtable"));
+        EXPECT_THAT(Dispatch.PreOptIr, ::testing::HasSubstr("fncall.invoke"));
+        EXPECT_THAT(Dispatch.PreOptIr, ::testing::HasSubstr("ret i32 3"));
+
         SourceCodegenFixture Strings(HostSpec);
         INK_ASSERT_OK_AND_ASSIGN(const auto Switch, Strings.compileSourceAndEmitObj(R"ink(public func f(s: &const string) -> i32 { switch (s) { case "a": { return 5; } } return 3; })ink"));
         EXPECT_THAT(Switch.PreOptIr, ::testing::HasSubstr("switch.string.next"));
         EXPECT_THAT(Switch.PreOptIr, ::testing::HasSubstr("memcmp"));
         EXPECT_THAT(Switch.PreOptIr, ::testing::HasSubstr("ret i32 5"));
         EXPECT_THAT(Switch.PreOptIr, ::testing::HasSubstr("ret i32 3"));
+
+        // Mismatched backend options reject compilation with INK-G0001 before creating any object file.
+        INK_ASSERT_OK_AND_ASSIGN(const auto OtherSpec, toolchain::driver::TargetSpecResolver::resolve({.Triple = HostSpec.Target.arch() == target::TargetArch::X86_64 ? "i686-unknown-linux-gnu" : "x86_64-unknown-linux-gnu"}));
+        SourceCodegenFixture MismatchFix(HostSpec);
+        INK_ASSERT_OK_AND_ASSIGN(const auto SemaOut, MismatchFix.checkSource("public func f() -> i32 { return 3; }\n"));
+        const auto Obj = Temp.path() / "unsupported.obj";
+        BackendOptions BadOpts;
+        BadOpts.Target = OtherSpec.Target;
+        BadOpts.NormalizedTriple = OtherSpec.NormalizedTriple;
+        BadOpts.OptLevel = CodeGenOptLevel::O0;
+        const auto Result = emitCheckedPackage("mismatch", *MismatchFix.Session, SemaOut, BadOpts, {.ObjectFilePath = Obj});
+        INK_ASSERT_ERROR_DIAGNOSTIC(Result, CodeGenTargetInitFailed);
+        EXPECT_THAT(core::formatDiagnosticMessage(Result.error()).Message, ::testing::HasSubstr("semantic session disagrees with the backend target"));
+        std::error_code Ec;
+        EXPECT_FALSE(std::filesystem::exists(Obj, Ec));
+        EXPECT_FALSE(Ec);
     }
 
     // A dynamic do-while test and a classic for loop each preserve the exit edge, including a continue to the step block.

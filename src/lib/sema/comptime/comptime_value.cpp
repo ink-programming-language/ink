@@ -67,6 +67,11 @@ namespace ink::sema
         return ComptimeValue{ComptimeValueKind::FuncSym, Type, ComptimeFuncSym{FuncDef, InstanceKey}};
     }
 
+    ComptimeValue ComptimeValue::makeClosureEntry(hir::TypeId Type, hir::TypeId ClosureType, hir::TypeId TargetFuncType) noexcept
+    {
+        return ComptimeValue{ComptimeValueKind::ClosureEntry, Type, ComptimeClosureEntry{ClosureType, TargetFuncType}};
+    }
+
     ComptimeValue ComptimeValue::makeGlobalAddr(hir::TypeId Type, hir::DefId GlobalDef, const hir::MonomorphKey* HostInstance, std::uint64_t ByteOffset) noexcept
     {
         return ComptimeValue{ComptimeValueKind::StaticGlobalAddr, Type, ComptimeGlobalAddr{GlobalDef, HostInstance, ByteOffset}};
@@ -145,6 +150,11 @@ namespace ink::sema
                     const ComptimeFuncSym Sym = Value.funcSymValue();
                     return core::hashCombine(core::hashCombine(Seed, hir::DefIdHash{}(Sym.FuncDef)), std::hash<const hir::MonomorphKey*>{}(Sym.InstanceKey));
                 }
+            case ComptimeValueKind::ClosureEntry:
+                {
+                    const ComptimeClosureEntry Entry = Value.closureEntryValue();
+                    return core::hashCombine(core::hashCombine(Seed, Entry.ClosureType.Index), Entry.TargetFuncType.Index);
+                }
             case ComptimeValueKind::StaticGlobalAddr:
                 {
                     const ComptimeGlobalAddr Addr = Value.globalAddrValue();
@@ -195,6 +205,8 @@ namespace ink::sema
                     const ComptimeFuncSym R = Right.funcSymValue();
                     return L.FuncDef == R.FuncDef && L.InstanceKey == R.InstanceKey;
                 }
+            case ComptimeValueKind::ClosureEntry:
+                return Left.closureEntryValue() == Right.closureEntryValue();
             case ComptimeValueKind::StaticGlobalAddr:
                 return Left.globalAddrValue() == Right.globalAddrValue();
             case ComptimeValueKind::StaticGlobalSlice:

@@ -29,6 +29,7 @@ namespace ink::sema
         NullPtr,
         MetaType,
         FuncSym,
+        ClosureEntry,
         StaticGlobalAddr,
         StaticGlobalSlice,
         Uninitialized,
@@ -40,6 +41,14 @@ namespace ink::sema
     {
             hir::DefId FuncDef;
             const hir::MonomorphKey* InstanceKey = nullptr;
+    };
+
+    struct ComptimeClosureEntry
+    {
+            hir::TypeId ClosureType;
+            hir::TypeId TargetFuncType;
+
+            bool operator==(const ComptimeClosureEntry&) const noexcept = default;
     };
 
     struct ComptimeGlobalAddr
@@ -65,7 +74,7 @@ namespace ink::sema
 
     struct ComptimeValue
     {
-            using PayloadType = std::variant<std::monostate, bool, char32_t, core::IntegerBits, float, double, std::string, hir::TypeId, ComptimeFuncSym, ComptimeGlobalAddr, ComptimeGlobalSlice>;
+            using PayloadType = std::variant<std::monostate, bool, char32_t, core::IntegerBits, float, double, std::string, hir::TypeId, ComptimeFuncSym, ComptimeClosureEntry, ComptimeGlobalAddr, ComptimeGlobalSlice>;
 
             ComptimeValueKind Kind = ComptimeValueKind::Uninitialized;
             hir::TypeId Type;
@@ -135,6 +144,12 @@ namespace ink::sema
                 return std::get<ComptimeFuncSym>(Payload);
             }
 
+            ComptimeClosureEntry closureEntryValue() const noexcept
+            {
+                INK_CHECK(Kind == ComptimeValueKind::ClosureEntry);
+                return std::get<ComptimeClosureEntry>(Payload);
+            }
+
             ComptimeGlobalAddr globalAddrValue() const noexcept
             {
                 INK_CHECK(Kind == ComptimeValueKind::StaticGlobalAddr);
@@ -158,6 +173,7 @@ namespace ink::sema
             static ComptimeValue makeNullPtr(hir::TypeId Type) noexcept;
             static ComptimeValue makeMetaType(hir::TypeId Type, hir::TypeId TargetType) noexcept;
             static ComptimeValue makeFuncSym(hir::TypeId Type, hir::DefId FuncDef, const hir::MonomorphKey* InstanceKey = nullptr) noexcept;
+            static ComptimeValue makeClosureEntry(hir::TypeId Type, hir::TypeId ClosureType, hir::TypeId TargetFuncType) noexcept;
             static ComptimeValue makeGlobalAddr(hir::TypeId Type, hir::DefId GlobalDef, const hir::MonomorphKey* HostInstance = nullptr, std::uint64_t ByteOffset = 0) noexcept;
             static ComptimeValue makeGlobalSlice(hir::TypeId Type, hir::DefId GlobalDef, const hir::MonomorphKey* HostInstance, std::uint64_t Length, std::uint64_t Offset = 0) noexcept;
             static ComptimeValue makeUninitialized(hir::TypeId Type) noexcept;

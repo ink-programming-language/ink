@@ -40,7 +40,7 @@ namespace ink::sema
             // Delegation initializes the receiver in place. It never produces
             // an independent temporary, including for a nontrivial receiver.
             const auto* Init = hir::dynCast<hir::HirConstructExpr>(Value.expression());
-            if (Value.Category != hir::PlaceCategory::Rvalue || Type.Kind == hir::SemTypeKind::Void || hir::hasTypeFlag(Type.Flags, hir::TypeFlags::HasTrivialDrop) || (Init && Init->Plan.TargetKind == hir::ConstructTargetKind::DelegatedSelf))
+            if (Value.Category != hir::PlaceCategory::Rvalue || Type.Kind == hir::SemTypeKind::Void || hir::hasTypeFlag(Type.Flags, hir::TypeFlags::HasTrivialDrop) || (Init && (Init->Plan.TargetKind == hir::ConstructTargetKind::DelegatedSelf || Init->Plan.TargetKind == hir::ConstructTargetKind::BaseSubobject)))
             {
                 return Builder.buildExprStmt(Value.expression(), Cleanup, Span);
             }
@@ -107,10 +107,27 @@ namespace ink::sema
 
         std::vector<const hir::HirStmt*> LoweredStmts;
         const auto* Owner = Session.findLoadedDeclHeader(Active->OwnerDef);
-        if (Owner && Owner->Kind == SemDeclKind::Constructor && !Active->Delegation && frontend::ast::cast<frontend::ast::FuncDecl>(Owner->AstDecl)->Body == Block)
+        const bool IsCtorRoot = Owner && Owner->Kind == SemDeclKind::Constructor && !Active->Delegation && frontend::ast::cast<frontend::ast::FuncDecl>(Owner->AstDecl)->Body == Block;
+        bool PendingFieldDefaults = false;
+        if (IsCtorRoot)
         {
             const ScopedValue CleanupGuard(Active->CurrentCleanup, BlockCleanup);
-            Active->StatementFailed |= !emitFieldDefaults(LoweredStmts);
+            const auto SelfType = Session.typeTable().get(Active->ReceiverType).ElementType;
+            const auto* Info = Session.layoutTable().findNominalInfo(SelfType);
+            const bool HasBaseClass = Info && Info->DirectBaseType.valid();
+            if (HasBaseClass && Active->SuperCall != nullptr)
+            {
+                // Emit direct field defaults right after explicit super(...).
+                PendingFieldDefaults = true;
+            }
+            else
+            {
+                if (HasBaseClass)
+                {
+                    Active->StatementFailed |= !emitImplicitSuperCall(SelfType, Info->DirectBaseType, Block->getSourceRange(), LoweredStmts);
+                }
+                Active->StatementFailed |= !emitFieldDefaults(LoweredStmts);
+            }
         }
         std::size_t Index = 0;
         for (const frontend::ast::Stmt* Stmt : Block->Statements)
@@ -123,6 +140,16 @@ namespace ink::sema
             if (appendStmt(Stmt, BlockScope, BlockCleanup, LoweredStmts) == StmtOutcome::Failed)
             {
                 Active->StatementFailed = true;
+            }
+            if (PendingFieldDefaults)
+            {
+                const auto* ExprStmt = frontend::ast::dynCast<frontend::ast::ExprStmt>(Stmt);
+                if (ExprStmt && ExprStmt->Expression == Active->SuperCall)
+                {
+                    PendingFieldDefaults = false;
+                    const ScopedValue CleanupGuard(Active->CurrentCleanup, BlockCleanup);
+                    Active->StatementFailed |= !emitFieldDefaults(LoweredStmts);
+                }
             }
         }
         return Active->Builder->buildBlock(BlockCleanup, LoweredStmts, Block->getSourceRange(), BreakTargetId);
@@ -195,6 +222,14 @@ namespace ink::sema
         {
             INK_RETURN_IF(Session.typeTable().get(Index->Base->type()).Kind == hir::SemTypeKind::Array, localBorrowOrigin(Index->Base));
         }
+        if (const auto* Cast = hir::dynCast<hir::HirCastExpr>(Place); Cast && (Cast->CastKind == hir::HirCastKind::ClassPtrOrRefUpcast || Cast->CastKind == hir::HirCastKind::MakeInterfaceFatPtr || Cast->CastKind == hir::HirCastKind::ParentInterfaceUpcast))
+        {
+            return localBorrowOrigin(Cast->Operand);
+        }
+        if (const auto* Bind = hir::dynCast<hir::HirBindRefExpr>(Place))
+        {
+            return localBorrowOrigin(Bind->TargetPlace);
+        }
         // Indirect pointers, intermediate reference bindings and borrowed call results are not direct origins.
         if (Place->kind() == hir::HirExprKind::SlotRef)
         {
@@ -230,16 +265,18 @@ namespace ink::sema
             return nullptr;
         }
         const auto& Ref = Session.typeTable().get(RefType);
+        const std::optional<hir::HirCastKind> PolyUpcast = (Value.untyped() == nullptr && !Value.isNullPtr() && Value.overloads().empty() && Value.Type.valid()) ? ConversionChecker::polymorphicUpcastKind(Session, Value.Type, Ref.ElementType) : std::nullopt;
         if (!Ref.IsConstQual)
         {
-            INK_RETURN_IF(!Conv.checkMutableRefBinding(Value, Ref.ElementType, Active->Source, Span, true), nullptr);
+            INK_RETURN_IF(Conv.checkRefBinding(Value, RefType, Active->Source, Span, true).Rank == ConversionRank::Inviable, nullptr);
         }
-        else if (Value.Type != Ref.ElementType)
+        else if (Value.Type != Ref.ElementType && !PolyUpcast.has_value())
         {
             Value = finalizeUntypedOrConvert(std::move(Value), Ref.ElementType, Span);
         }
         INK_RETURN_IF(Value.isError() || Value.expression() == nullptr, nullptr);
         INK_RETURN_IF(Use != ReferenceUse::Argument && !checkSliceLifetime(Value.expression(), Use == ReferenceUse::Return), nullptr);
+        const hir::TypeId BoundElemType = PolyUpcast.has_value() ? Value.Type : Ref.ElementType;
         const bool NeedsTemporary = Value.Category == hir::PlaceCategory::Rvalue || Value.expression()->category() == hir::PlaceCategory::Rvalue;
         if (Use == ReferenceUse::Return)
         {
@@ -256,22 +293,29 @@ namespace ink::sema
             auto& Builder = *Active->Builder;
             const bool Scrutinee = Active->ScrutineeCleanup.valid() && Active->ScrutineeCleanup == Active->CurrentCleanup;
             const auto Kind = Use == ReferenceUse::Local || Scrutinee ? hir::LocalSlotKind::ScopeTemporary : hir::LocalSlotKind::StmtTemporary;
-            const auto Slot = Builder.allocateSlot(hir::HirSlotDesc{.Kind = Kind, .Type = Ref.ElementType, .Mutability = hir::Qualifier::Const, .BindingKind = hir::SlotBindingKind::Value, .Span = Span, .DeclarationScope = Active->CurrentCleanup});
+            const auto Slot = Builder.allocateSlot(hir::HirSlotDesc{.Kind = Kind, .Type = BoundElemType, .Mutability = hir::Qualifier::Const, .BindingKind = hir::SlotBindingKind::Value, .Span = Span, .DeclarationScope = Active->CurrentCleanup});
             const auto InitScope = Builder.pushCleanupScope(Active->CurrentCleanup);
             const hir::HirStmt* Init = Builder.buildSlotInit(Slot, Value.expression(), {}, Span);
             const auto* Block = Builder.buildBlock(InitScope, {&Init, 1U}, Span);
-            const auto* Place = Builder.buildSlotRef(Slot, Ref.ElementType, hir::PlaceCategory::ConstPlace, Span);
+            const auto* Place = Builder.buildSlotRef(Slot, BoundElemType, hir::PlaceCategory::ConstPlace, Span);
             Value.Payload = Builder.buildStmtExpr(Block, Place, Span);
             if (Use == ReferenceUse::Local)
             {
-                registerSlotDrop(Slot, Ref.ElementType, Active->CurrentCleanup, Span);
+                registerSlotDrop(Slot, BoundElemType, Active->CurrentCleanup, Span);
             }
-            else if (!hir::hasTypeFlag(Session.typeTable().get(Ref.ElementType).Flags, hir::TypeFlags::HasTrivialDrop))
+            else if (!hir::hasTypeFlag(Session.typeTable().get(BoundElemType).Flags, hir::TypeFlags::HasTrivialDrop))
             {
                 Active->ExpressionTemporaries.emplace(Value.expression(), hir::StmtTemporaryCleanup{Slot, Builder.allocateDropFlagForSlot(Slot), {}});
             }
         }
-        return Active->Builder->buildBindRef(Value.expression(), Ref.IsConstQual ? hir::Qualifier::Const : hir::Qualifier::Mut, RefType, Span);
+        const auto Qual = Ref.IsConstQual ? hir::Qualifier::Const : hir::Qualifier::Mut;
+        if (PolyUpcast.has_value())
+        {
+            const auto InnerRefType = Session.typeTable().internReference(BoundElemType, Qual);
+            const auto* InnerRef = Active->Builder->buildBindRef(Value.expression(), Qual, InnerRefType, Span);
+            return Active->Builder->buildCast(*PolyUpcast, InnerRef, RefType, Span);
+        }
+        return Active->Builder->buildBindRef(Value.expression(), Qual, RefType, Span);
     }
 
     bool TypeChecker::publishLocal(const frontend::ast::VarDecl& Decl, ScopeId CurrentScope, hir::CleanupScopeId CurrentCleanup, std::uint32_t StmtOrder, core::Name VarName, core::SourceRange Span, core::SourceRange NameSpan, hir::TypeId FinalType, const hir::HirExpr* InitHir, bool Initialized, std::optional<hir::ConstValId> ComptimeVal, std::vector<const hir::HirStmt*>& OutStmts)
@@ -795,6 +839,28 @@ namespace ink::sema
         {
             Session.diagEmitter().reportError<core::DiagnosticKind::SemaControlFlowCrossesBoundary>(Active->Source, Ret.getSourceRange(), "return");
             return nullptr;
+        }
+        if (Active->InferReturnCollector != nullptr)
+        {
+            if (Ret.Value == nullptr)
+            {
+                Active->InferReturnCollector->HasVoidReturn = true;
+                return Active->Builder->buildReturn(CurrentCleanup, nullptr, {}, Ret.getSourceRange());
+            }
+            CheckedExprResult Val = checkExpr(Ret.Value, CurrentScope, std::nullopt);
+            INK_RETURN_IF(Val.isError(), nullptr);
+            if (!Val.IsDivergent)
+            {
+                if (Val.Type == Session.typeTable().builtinVoid())
+                {
+                    Active->InferReturnCollector->HasVoidReturn = true;
+                }
+                else
+                {
+                    Active->InferReturnCollector->NonVoidReturns.push_back(std::move(Val));
+                }
+            }
+            return Active->Builder->buildReturn(CurrentCleanup, nullptr, {}, Ret.getSourceRange());
         }
         if (Active->ReturnType == Session.typeTable().builtinVoid())
         {

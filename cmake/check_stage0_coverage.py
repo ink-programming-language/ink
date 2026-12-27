@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify Stage 0–2 diagnostic ownership, rule coverage and CTest inventory parity.
+"""Verify Stage 0–3 diagnostic ownership, rule coverage and CTest inventory parity.
 
 Requires Python 3.10 or newer.
 """
@@ -545,7 +545,7 @@ def semantic_rules(repository: Path) -> set[str]:
     return rules
 
 
-def stage2_evidence(entry: dict, passed: bool, can_run_host: bool) -> str | None:
+def stage_evidence(entry: dict, passed: bool, can_run_host: bool) -> str | None:
     """The layer reached by this invocation, independently of the expected layer."""
     if not passed:
         return None
@@ -554,49 +554,74 @@ def stage2_evidence(entry: dict, passed: bool, can_run_host: bool) -> str | None
     return entry["layer"]
 
 
-def check_stage2_assertions(
-    manifest: dict[str, dict], declared: set[str], excluded: set[str], registered: set[str], run: TestRun,
-    defined: set[str], rules: set[str], *, can_run_host: bool = True, rule_markers: dict[str, str] | None = None,
-    stage1_owners: set[str] | None = None,
+stage2_evidence = stage_evidence
+
+
+def check_stage_manifest_assertions(
+    stage: int, allowed_tasks: tuple[str, ...], manifest: dict[str, dict], declared: set[str], excluded: set[str],
+    registered: set[str], run: TestRun, defined: set[str], rules: set[str], *, can_run_host: bool = True,
+    rule_markers: dict[str, str] | None = None, other_owners: set[str] | None = None,
 ) -> list[str]:
     checks = {}
     errors = []
     for owner, marker in sorted((rule_markers or {}).items()):
-        if owner not in manifest and owner not in (stage1_owners or ()) and (marker in rules or marker.startswith("arch-")):
-            errors.append(f"MISSING_STAGE2_OWNER: {owner} ({marker})")
+        if owner not in manifest and owner not in (other_owners or ()) and (marker in rules or marker.startswith("arch-")):
+            errors.append(f"MISSING_STAGE{stage}_OWNER: {owner} ({marker})")
     for owner, entry in manifest.items():
         if not isinstance(entry, dict):
-            errors.append(f"INVALID_STAGE2_ENTRY: {owner}")
+            errors.append(f"INVALID_STAGE{stage}_ENTRY: {owner}")
             continue
         if not isinstance(entry.get("rule"), str) or entry["rule"] not in rules:
-            errors.append(f"INVALID_STAGE2_RULE: {owner} {entry.get('rule')}")
-        if entry.get("task") not in ("2.1", "2.2", "2.3", "2.4", "2.5"):
-            errors.append(f"INVALID_STAGE2_TASK: {owner}")
+            errors.append(f"INVALID_STAGE{stage}_RULE: {owner} {entry.get('rule')}")
+        if entry.get("task") not in allowed_tasks:
+            errors.append(f"INVALID_STAGE{stage}_TASK: {owner}")
         if entry.get("layer") not in ("component", "source", "diagnostic", "hir", "classifier", "ir", "object", "native"):
-            errors.append(f"INVALID_STAGE2_LAYER: {owner}")
+            errors.append(f"INVALID_STAGE{stage}_LAYER: {owner}")
             continue
         if "without_host" in entry and (entry["layer"] != "native" or entry["without_host"] not in ("ir", "object")):
-            errors.append(f"INVALID_STAGE2_WITHOUT_HOST: {owner}")
+            errors.append(f"INVALID_STAGE{stage}_WITHOUT_HOST: {owner}")
         codes = entry.get("diagnostics", [])
         if not isinstance(codes, list) or not all(isinstance(code, str) for code in codes) or (entry.get("layer") == "diagnostic" and not codes):
-            errors.append(f"INVALID_STAGE2_CHECKS: {owner}")
+            errors.append(f"INVALID_STAGE{stage}_CHECKS: {owner}")
             continue
         # A conditional native test is reported as unverified. It cannot be
         # the sole evidence for a diagnostic or excuse a missing registration.
         if owner in excluded and owner not in declared and not codes:
             continue
-        if codes and owner in run.passed and stage2_evidence(entry, True, can_run_host) is None:
-            errors.append(f"UNVERIFIED_STAGE2_DIAGNOSTIC_OWNER: {owner}")
+        if codes and owner in run.passed and stage_evidence(entry, True, can_run_host) is None:
+            errors.append(f"UNVERIFIED_STAGE{stage}_DIAGNOSTIC_OWNER: {owner}")
         checks[owner] = codes
-    errors.extend(check_stage_assertions(2, checks, declared, registered, run, defined))
+    errors.extend(check_stage_assertions(stage, checks, declared, registered, run, defined))
     return errors
 
 
-def report_stage2(manifest: dict[str, dict], run: TestRun, can_run_host: bool, diagnostic_count: int) -> None:
+def check_stage2_assertions(
+    manifest: dict[str, dict], declared: set[str], excluded: set[str], registered: set[str], run: TestRun,
+    defined: set[str], rules: set[str], *, can_run_host: bool = True, rule_markers: dict[str, str] | None = None,
+    stage1_owners: set[str] | None = None,
+) -> list[str]:
+    return check_stage_manifest_assertions(
+        2, ("2.1", "2.2", "2.3", "2.4", "2.5"), manifest, declared, excluded, registered, run, defined, rules,
+        can_run_host=can_run_host, rule_markers=rule_markers, other_owners=stage1_owners,
+    )
+
+
+def check_stage3_assertions(
+    manifest: dict[str, dict], declared: set[str], excluded: set[str], registered: set[str], run: TestRun,
+    defined: set[str], rules: set[str], *, can_run_host: bool = True, rule_markers: dict[str, str] | None = None,
+    other_owners: set[str] | None = None,
+) -> list[str]:
+    return check_stage_manifest_assertions(
+        3, ("3.1", "3.2", "3.3", "3.4", "3.5", "3.6"), manifest, declared, excluded, registered, run, defined, rules,
+        can_run_host=can_run_host, rule_markers=rule_markers, other_owners=other_owners,
+    )
+
+
+def report_stage_manifest(stage: int, manifest: dict[str, dict], run: TestRun, can_run_host: bool, diagnostic_count: int) -> None:
     verified = 0
     lower_layer = 0
     for owner, entry in manifest.items():
-        actual = stage2_evidence(entry, owner in run.passed, can_run_host)
+        actual = stage_evidence(entry, owner in run.passed, can_run_host)
         expected = entry["layer"]
         if owner not in run.passed:
             state = f"{expected} unverified (excluded by configuration)"
@@ -609,9 +634,17 @@ def report_stage2(manifest: dict[str, dict], run: TestRun, can_run_host: bool, d
             lower_layer += 1
             state = "passed (native unverified, no native execution)"
         print(f"  {entry['task']} {entry['rule']} [{actual or 'unverified'}] {owner} {state} {' '.join(entry.get('diagnostics', []))}".rstrip())
-    print(f"OK: {diagnostic_count} Stage 2 diagnostics, {len(manifest.keys() & run.passed)} CTest passes, "
+    print(f"OK: {diagnostic_count} Stage {stage} diagnostics, {len(manifest.keys() & run.passed)} CTest passes, "
           f"{verified} expected layers verified, {len(manifest) - verified} unverified "
           f"({lower_layer} lower-layer passes, {len(manifest.keys() - run.passed)} excluded)")
+
+
+def report_stage2(manifest: dict[str, dict], run: TestRun, can_run_host: bool, diagnostic_count: int) -> None:
+    report_stage_manifest(2, manifest, run, can_run_host, diagnostic_count)
+
+
+def report_stage3(manifest: dict[str, dict], run: TestRun, can_run_host: bool, diagnostic_count: int) -> None:
+    report_stage_manifest(3, manifest, run, can_run_host, diagnostic_count)
 
 
 def stage1_emission_sites(repository: Path, entries: list[DiagnosticEntry]) -> set[str]:
@@ -724,6 +757,7 @@ def main() -> int:
         errors.extend(comment_errors)
         stage1 = parse_coverage_manifest((repository / "cmake/stage1_diagnostic_checks.json").read_text(encoding="utf-8"))
         stage2 = parse_coverage_manifest((repository / "cmake/stage2_diagnostic_checks.json").read_text(encoding="utf-8"))
+        stage3 = parse_coverage_manifest((repository / "cmake/stage3_diagnostic_checks.json").read_text(encoding="utf-8"))
         registered, run = collect_run(arguments, build_dir)
     except (OSError, ValueError, KeyError, ET.ParseError, subprocess.CalledProcessError) as error:
         print(f"ERROR: could not verify CTest run: {error}", file=sys.stderr)
@@ -731,7 +765,9 @@ def main() -> int:
     errors.extend(check_inventory(declared, registered, run, required, all_defined))
     errors.extend(check_stage1_assertions(stage1, declared, registered, run, all_defined))
     checked = {code for codes in stage1.values() for code in codes}
-    errors.extend(check_stage2_assertions(stage2, declared, excluded, registered, run, all_defined, semantic_rules(repository), can_run_host=can_run_host, rule_markers=rule_markers, stage1_owners=set(stage1)))
+    rules = semantic_rules(repository)
+    errors.extend(check_stage2_assertions(stage2, declared, excluded, registered, run, all_defined, rules, can_run_host=can_run_host, rule_markers=rule_markers, stage1_owners=set(stage1) | set(stage3)))
+    errors.extend(check_stage3_assertions(stage3, declared, excluded, registered, run, all_defined, rules, can_run_host=can_run_host, rule_markers=rule_markers, other_owners=set(stage1) | set(stage2)))
     stage2_checked = {
         code
         for entry in stage2.values()
@@ -739,8 +775,15 @@ def main() -> int:
         for code in entry["diagnostics"]
         if isinstance(code, str)
     }
+    stage3_checked = {
+        code
+        for entry in stage3.values()
+        if isinstance(entry, dict) and isinstance(entry.get("diagnostics"), list)
+        for code in entry["diagnostics"]
+        if isinstance(code, str)
+    }
     emitted = stage1_emission_sites(repository, def_entries)
-    errors.extend(check_stage1_gaps(emitted, checked | stage2_checked))
+    errors.extend(check_stage1_gaps(emitted, checked | stage2_checked | stage3_checked))
     if errors:
         for error in errors:
             print(f"ERROR: {error}", file=sys.stderr)
@@ -759,7 +802,8 @@ def main() -> int:
         print(f"  {owner} [{' '.join(codes)}]")
     print(f"OK: {len(checked)} Stage 1 diagnostics checked by {len(stage1)} passing tests")
     report_stage2(stage2, run, can_run_host, len(stage2_checked))
-    print(f"OK: all {len(emitted)} literal Stage 1 and 2 emission codes have verified owners")
+    report_stage3(stage3, run, can_run_host, len(stage3_checked))
+    print(f"OK: all {len(emitted)} literal Stage 1, 2 and 3 emission codes have verified owners")
     return 0
 
 

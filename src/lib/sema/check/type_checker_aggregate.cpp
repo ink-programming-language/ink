@@ -8,8 +8,10 @@
 #include "ink/hir/hir_builder.h"
 #include "ink/sema/comptime/comptime_value.h"
 #include "ink/sema/diagnostics/lint_registry.h"
+#include "ink/sema/diagnostics/sfinae_trap.h"
 #include "ink/sema/query/query_engine.h"
 #include "ink/sema/resolve/arg_binder.h"
+#include "ink/sema/resolve/extend_registry.h"
 #include "ink/sema/resolve/name_resolver.h"
 #include "ink/sema/resolve/visibility_checker.h"
 #include "ink/sema/session/sema_session.h"
@@ -18,10 +20,12 @@
 #include "ink/sema/types/type_key_encoder.h"
 #include "ink/sema/session/type_display.h"
 #include "ink/sema/types/type_resolver.h"
+#include "candidate_batch.h"
 #include "iteration_methods.h"
 #include "type_checker_diagnostics.h"
 
 #include <algorithm>
+#include <unordered_set>
 #include <vector>
 
 namespace ink::sema
@@ -35,12 +39,12 @@ namespace ink::sema
         Active->Builder->registerCleanupAction(Scope, {.Kind = hir::CleanupActionKind::DropSlotIfFlagged, .TargetSlot = Slot, .ConditionFlag = Flag, .Source = Active->Source, .Span = Span, .Origin = Active->Builder->currentOrigin()});
     }
 
-    CheckedExprResult::OverloadSet TypeChecker::lookupInstanceMethods(const CheckedExprResult& Base, core::Name Name, core::SourceRange Span)
+    CheckedExprResult::OverloadSet TypeChecker::lookupInstanceMethods(const CheckedExprResult& Base, core::Name Name, core::SourceRange Span, hir::DefId* HiddenPrivateOut, bool* ExplicitImplHitOut)
     {
-        return lookupMethods(Base, Name, Span, false);
+        return lookupMethods(Base, Name, Span, false, HiddenPrivateOut, ExplicitImplHitOut);
     }
 
-    CheckedExprResult::OverloadSet TypeChecker::lookupMethods(const CheckedExprResult& Base, core::Name Name, core::SourceRange Span, bool Static)
+    CheckedExprResult::OverloadSet TypeChecker::lookupMethods(const CheckedExprResult& Base, core::Name Name, core::SourceRange Span, bool Static, hir::DefId* HiddenPrivateOut, bool* ExplicitImplHitOut)
     {
         const auto& Table = Session.typeTable();
         const auto Host = Table.get(Base.Type).NominalDef;
@@ -64,22 +68,75 @@ namespace ink::sema
                 }
             }
         }
-        const auto* Members = Session.findExpandedContainer(Host, nullptr);
-        INK_RETURN_IF(!Members, {});
-        const auto& Symbols = Session.nameResolver().scope(Members->ContainerScope).Symbols;
-        const auto Methods = Symbols.find(Name);
-        const ModuleId OwnerModule{Host.ModuleIndex};
-        const auto* Module = Session.getModule(OwnerModule);
-        INK_RETURN_IF(!Module, {});
+
+        const auto SameMethodParams = [](const SemFunctionDetail& A, const SemFunctionDetail& B) -> bool
+        {
+            const auto& SA = A.Signature;
+            const auto& SB = B.Signature;
+            INK_RETURN_IF(SA.ReceiverIsMutRef != SB.ReceiverIsMutRef || SA.ReceiverIsConstRef != SB.ReceiverIsConstRef || SA.ReceiverIsByValue != SB.ReceiverIsByValue, false);
+            INK_RETURN_IF(SA.Params.size() != SB.Params.size(), false);
+            for (std::size_t I = 0U; I < SA.Params.size(); ++I)
+            {
+                INK_RETURN_IF(SA.Params[I].Type != SB.Params[I].Type || SA.Params[I].IsAnonymous != SB.Params[I].IsAnonymous || SA.Params[I].Name != SB.Params[I].Name, false);
+            }
+            return true;
+        };
+
         auto& Engine = Session.queryEngine();
         Engine.recordDependency(QueryKey::makeType(QueryKind::NominalInfoBuild, Base.Type), Active->Source, Span);
-        LookupProbe Probe{std::string(Module->canonicalPath()), Name, LookupProbeKind::Name, Methods != Symbols.end()};
-        if (!Probe.Found)
+
+        // Interface receiver: collect non-dominated requirements from InterfaceBindings[Base.Type].
+        if (!Static && hir::hasTypeFlag(Table.get(Base.Type).Flags, hir::TypeFlags::IsInterface))
         {
-            Engine.recordLookupProbe(std::move(Probe));
-            Engine.recordNegativeNameProbe(OwnerModule, Name, Active->Source, Span);
-            return {};
+            const auto* Hier = Session.findNominalHierarchy(Base.Type);
+            INK_RETURN_IF(!Hier, {});
+            const auto BindIt = Hier->InterfaceBindings.find(Base.Type);
+            INK_RETURN_IF(BindIt == Hier->InterfaceBindings.end(), {});
+            struct IfaceCand
+            {
+                    hir::TypeId DeclIface;
+                    hir::DefId MethodDef;
+                    const SemFunctionDetail* Detail = nullptr;
+            };
+            std::vector<IfaceCand> Matching;
+            for (const auto& Slot : BindIt->second)
+            {
+                const auto* Hdr = Session.findLoadedDeclHeader(Slot.Requirement.MethodDef);
+                if (!Hdr || Hdr->Name != Name)
+                {
+                    continue;
+                }
+                const auto* Detail = Session.readFunctionSignature(Slot.Requirement.MethodDef, Active->Source, Span);
+                if (!Detail)
+                {
+                    continue;
+                }
+                Matching.push_back({Slot.Requirement.DeclaringInterface, Slot.Requirement.MethodDef, Detail});
+            }
+            CheckedExprResult::OverloadSet Candidates;
+            for (std::size_t I = 0U; I < Matching.size(); ++I)
+            {
+                bool Dominated = false;
+                for (std::size_t J = 0U; J < Matching.size(); ++J)
+                {
+                    if (I == J || Matching[I].DeclIface == Matching[J].DeclIface)
+                    {
+                        continue;
+                    }
+                    if (ConversionChecker::implementsInterface(Session, Matching[J].DeclIface, Matching[I].DeclIface) && SameMethodParams(*Matching[J].Detail, *Matching[I].Detail))
+                    {
+                        Dominated = true;
+                        break;
+                    }
+                }
+                if (!Dominated && (!Matching[I].Detail->Signature.ReceiverIsMutRef || Base.Category == hir::PlaceCategory::MutablePlace))
+                {
+                    Candidates.push_back(Matching[I].MethodDef);
+                }
+            }
+            return Candidates;
         }
+
         VisibilityAccessContext Access{.FromModule = Active->OwnerModule};
         if (const auto* Owner = Session.findLoadedDeclHeader(Active->OwnerDef))
         {
@@ -87,38 +144,372 @@ namespace ink::sema
         }
         VisibilityChecker Visibility(Session);
         CheckedExprResult::OverloadSet Candidates;
-        // Record the pre-visibility set. Changing a hidden declaration or an
-        // unsuccessful overload still invalidates the selected path.
-        Probe.PendingDeclarations.reserve(Methods->second.size());
-        for (const auto& Entry : Methods->second)
+        std::vector<const SemFunctionDetail*> SeenVirtualOrConcrete;
+
+        // For classes, collect effective virtual declarations from Base.Type's hierarchy first.
+        const auto* BaseHier = Session.findNominalHierarchy(Base.Type);
+        std::unordered_set<hir::DefId, hir::DefIdHash> SupersededVirtuals;
+        if (!Static && BaseHier && !BaseHier->MethodSlots.empty())
         {
-            auto& Observed = Probe.PendingDeclarations.emplace_back();
-            Observed.Def = Entry.Def;
-            const auto* Method = Session.findLoadedDeclHeader(Entry.Def);
-            if (!Method)
+            for (const auto& SlotMethod : BaseHier->MethodSlots)
             {
-                continue;
-            }
-            const auto Buffer = Session.context().sourceManager().findSource(Method->Origin.Source);
-            if (Buffer && Method->AstDecl)
-            {
-                const auto Text = core::sourceTextInRange(Buffer->text(), Method->AstDecl->getSourceRange());
-                if (!Text.empty())
+                const auto* Hdr = Session.findLoadedDeclHeader(SlotMethod.MethodDef);
+                if (!Hdr || Hdr->Name != Name)
                 {
-                    Observed.ContentVersion = TypeKeyEncoder::computeFnv1a64({reinterpret_cast<const std::uint8_t*>(Text.data()), Text.size()});
+                    continue;
+                }
+                if (Visibility.canAccess(SlotMethod.MethodDef, Access))
+                {
+                    const auto* Detail = Session.readFunctionSignature(SlotMethod.MethodDef, Active->Source, Span);
+                    if (Detail && (!Detail->Signature.ReceiverIsMutRef || Base.Category == hir::PlaceCategory::MutablePlace))
+                    {
+                        Candidates.push_back(SlotMethod.MethodDef);
+                        SeenVirtualOrConcrete.push_back(Detail);
+                    }
+                }
+                else if (HiddenPrivateOut != nullptr && !HiddenPrivateOut->valid())
+                {
+                    *HiddenPrivateOut = SlotMethod.MethodDef;
+                }
+                SupersededVirtuals.insert(SlotMethod.MethodDef);
+            }
+        }
+
+        hir::TypeId CurType = Base.Type;
+        for (std::size_t Depth = 0U; CurType.valid() && Depth < 256U; ++Depth)
+        {
+            const auto CurDef = Table.get(CurType).NominalDef;
+            const auto* Members = CurDef.valid() ? Session.findExpandedContainer(CurDef, nullptr) : nullptr;
+            if (!Members)
+            {
+                break;
+            }
+            const auto& Symbols = Session.nameResolver().scope(Members->ContainerScope).Symbols;
+            const auto Methods = Symbols.find(Name);
+            const ModuleId OwnerModule{CurDef.ModuleIndex};
+            const auto* Module = Session.getModule(OwnerModule);
+            if (Module)
+            {
+                Engine.recordDependency(QueryKey::makeType(QueryKind::NominalInfoBuild, CurType), Active->Source, Span);
+                LookupProbe Probe{std::string(Module->canonicalPath()), Name, LookupProbeKind::Name, Methods != Symbols.end()};
+                if (!Probe.Found)
+                {
+                    Engine.recordLookupProbe(std::move(Probe));
+                    Engine.recordNegativeNameProbe(OwnerModule, Name, Active->Source, Span);
+                }
+                else
+                {
+                    Probe.PendingDeclarations.reserve(Methods->second.size());
+                    for (const auto& Entry : Methods->second)
+                    {
+                        auto& Observed = Probe.PendingDeclarations.emplace_back();
+                        Observed.Def = Entry.Def;
+                        const auto* Method = Session.findLoadedDeclHeader(Entry.Def);
+                        if (!Method)
+                        {
+                            continue;
+                        }
+                        const auto Buffer = Session.context().sourceManager().findSource(Method->Origin.Source);
+                        if (Buffer && Method->AstDecl)
+                        {
+                            const auto Text = core::sourceTextInRange(Buffer->text(), Method->AstDecl->getSourceRange());
+                            if (!Text.empty())
+                            {
+                                Observed.ContentVersion = TypeKeyEncoder::computeFnv1a64({reinterpret_cast<const std::uint8_t*>(Text.data()), Text.size()});
+                            }
+                        }
+                        if (Method->Kind == SemDeclKind::Method && Method->IsStatic == Static && !Method->IsTemplate)
+                        {
+                            const auto* Detail = Session.readFunctionSignature(Entry.Def, Active->Source, Span);
+                            if (!Detail)
+                            {
+                                continue;
+                            }
+                            if (Detail->ExplicitInterfaceType.valid())
+                            {
+                                if (ExplicitImplHitOut != nullptr)
+                                {
+                                    *ExplicitImplHitOut = true;
+                                }
+                                continue;
+                            }
+                            if (SupersededVirtuals.contains(Entry.Def))
+                            {
+                                continue;
+                            }
+                            // Skip base virtual methods that have already been represented by Base.Type's effective slot.
+                            if (!Static && (Detail->IsVirtual || Detail->IsOverride))
+                            {
+                                const bool Covered = std::ranges::any_of(SeenVirtualOrConcrete, [&](const SemFunctionDetail* Existing)
+                                                                         {
+                                                                             return SameMethodParams(*Existing, *Detail);
+                                                                         });
+                                if (Covered)
+                                {
+                                    continue;
+                                }
+                            }
+                            // Skip base member shadowed by derived member with identical signature.
+                            if (Depth > 0U && std::ranges::any_of(SeenVirtualOrConcrete, [&](const SemFunctionDetail* Existing)
+                                                                  {
+                                                                      return SameMethodParams(*Existing, *Detail);
+                                                                  }))
+                            {
+                                continue;
+                            }
+                            if (Visibility.canAccess(Entry.Def, Access))
+                            {
+                                if (!Detail->Signature.ReceiverIsMutRef || Base.Category == hir::PlaceCategory::MutablePlace)
+                                {
+                                    Candidates.push_back(Entry.Def);
+                                    SeenVirtualOrConcrete.push_back(Detail);
+                                }
+                            }
+                            else if (HiddenPrivateOut != nullptr && !HiddenPrivateOut->valid())
+                            {
+                                *HiddenPrivateOut = Entry.Def;
+                            }
+                        }
+                    }
+                    Engine.recordLookupProbe(std::move(Probe));
                 }
             }
-            if (Method->Kind == SemDeclKind::Method && Method->IsStatic == Static && !Method->IsTemplate && Visibility.canAccess(Entry.Def, Access))
+            if (!Static && ExplicitImplHitOut != nullptr && !*ExplicitImplHitOut)
             {
-                const auto* Detail = Session.readFunctionSignature(Entry.Def, Active->Source, Span);
-                if (Detail && (!Detail->Signature.ReceiverIsMutRef || Base.Category == hir::PlaceCategory::MutablePlace))
+                for (const hir::DefId MemberDef : Members->OrderedDecls)
                 {
-                    Candidates.push_back(Entry.Def);
+                    const auto* Hdr = Session.findLoadedDeclHeader(MemberDef);
+                    if (Hdr && Hdr->Kind == SemDeclKind::ExplicitInterfaceImplMethod && Hdr->Name == Name)
+                    {
+                        *ExplicitImplHitOut = true;
+                        break;
+                    }
+                }
+            }
+            const auto* CurInfo = Session.layoutTable().findNominalInfo(CurType);
+            CurType = CurInfo ? CurInfo->DirectBaseType : hir::TypeId{};
+        }
+
+        // Also include adopted interface default methods (public non-virtual members) not shadowed by concrete methods.
+        if (!Static && BaseHier)
+        {
+            std::unordered_set<hir::DefId, hir::DefIdHash> SeenAdopted;
+            for (const hir::TypeId IfaceType : BaseHier->AllInterfaces)
+            {
+                const auto BindIt = BaseHier->InterfaceBindings.find(IfaceType);
+                if (BindIt == BaseHier->InterfaceBindings.end())
+                {
+                    continue;
+                }
+                for (const auto& Slot : BindIt->second)
+                {
+                    if (!Slot.IsAdoptedDefault || !Slot.BoundImpl.valid() || !SeenAdopted.insert(Slot.BoundImpl.MethodDef).second)
+                    {
+                        continue;
+                    }
+                    const auto* Hdr = Session.findLoadedDeclHeader(Slot.BoundImpl.MethodDef);
+                    if (!Hdr || Hdr->Name != Name)
+                    {
+                        continue;
+                    }
+                    const auto* Detail = Session.readFunctionSignature(Slot.BoundImpl.MethodDef, Active->Source, Span);
+                    if (!Detail)
+                    {
+                        continue;
+                    }
+                    const bool Shadowed = std::ranges::any_of(SeenVirtualOrConcrete, [&](const SemFunctionDetail* Existing)
+                                                              {
+                                                                  return SameMethodParams(*Existing, *Detail);
+                                                              });
+                    if (!Shadowed && (!Detail->Signature.ReceiverIsMutRef || Base.Category == hir::PlaceCategory::MutablePlace))
+                    {
+                        Candidates.push_back(Slot.BoundImpl.MethodDef);
+                        SeenVirtualOrConcrete.push_back(Detail);
+                    }
                 }
             }
         }
-        Engine.recordLookupProbe(std::move(Probe));
         return Candidates;
+    }
+
+    std::vector<CheckedExprResult::OverloadSet> TypeChecker::lookupExtendMethodLayers(hir::TypeId StaticType, hir::PlaceCategory RecvCategory, core::Name Name, core::SourceRange Span, bool Static, hir::DefId* HiddenPrivateOut)
+    {
+        std::vector<CheckedExprResult::OverloadSet> Layers;
+        INK_RETURN_IF(!StaticType.valid(), Layers);
+        const auto VisibleExt = Session.unwrapModuleLoad(Session.extendRegistry().visibleExtensionsFor(Active->OwnerModule, std::nullopt));
+        INK_RETURN_IF(!VisibleExt, Layers);
+
+        auto& Engine = Session.queryEngine();
+        if (const auto* OwnerMod = Session.getSourceModule(Active->OwnerModule))
+        {
+            Engine.recordDependency(QueryKey::makeDecl(QueryKind::ExpandDeclScope, OwnerMod->moduleDef()), Active->Source, Span);
+        }
+        for (const ModuleId ActMod : Session.extendRegistry().activatedSourcesOf(Active->OwnerModule))
+        {
+            if (const auto* SrcAct = Session.getSourceModule(ActMod))
+            {
+                Engine.recordDependency(QueryKey::makeDecl(QueryKind::ExpandDeclScope, SrcAct->moduleDef()), Active->Source, Span);
+            }
+        }
+
+        VisibilityAccessContext Access{.FromModule = Active->OwnerModule};
+        if (const auto* Owner = Session.findLoadedDeclHeader(Active->OwnerDef))
+        {
+            Access.AccessHostType = Session.typeTable().findNominal(Owner->OwnerDef).value_or(hir::TypeId{});
+        }
+        VisibilityChecker Visibility(Session);
+
+        // Walk StaticType -> DirectBaseType (classes only; non-classes visit 1 layer).
+        // Exact static target match only (no array->slice / mut_slice->slice conversion to activate extend).
+        hir::TypeId CurType = StaticType;
+        for (std::size_t Depth = 0U; CurType.valid() && Depth < 256U; ++Depth)
+        {
+            CheckedExprResult::OverloadSet Layer;
+            for (const hir::DefId ExtDef : *VisibleExt)
+            {
+                Engine.recordDependency(QueryKey::makeDecl(QueryKind::ExtendValidate, ExtDef), Active->Source, Span);
+                const ValidatedExtend* Valid = Session.findValidatedExtend(ExtDef);
+                if (Valid == nullptr || Valid->IsGenericExtend || Valid->ConcreteTargetType != CurType)
+                {
+                    continue;
+                }
+                const ExpandedContainer* Members = Session.findExpandedContainer(ExtDef, nullptr);
+                if (Members == nullptr)
+                {
+                    continue;
+                }
+                Engine.recordDependency(QueryKey::makeDecl(QueryKind::ExpandDeclScope, ExtDef), Active->Source, Span);
+                const auto& Syms = Session.nameResolver().scope(Members->ContainerScope).Symbols;
+                const auto It = Syms.find(Name);
+                const ModuleId ExtMod{ExtDef.ModuleIndex};
+                if (const auto* ModIface = Session.getModule(ExtMod))
+                {
+                    LookupProbe Probe{std::string(ModIface->canonicalPath()), Name, LookupProbeKind::Name, It != Syms.end()};
+                    if (!Probe.Found)
+                    {
+                        Engine.recordLookupProbe(std::move(Probe));
+                        Engine.recordNegativeNameProbe(ExtMod, Name, Active->Source, Span);
+                    }
+                    else
+                    {
+                        for (const auto& Entry : It->second)
+                        {
+                            auto& Observed = Probe.PendingDeclarations.emplace_back();
+                            Observed.Def = Entry.Def;
+                            const auto* Method = Session.findLoadedDeclHeader(Entry.Def);
+                            if (!Method || Method->Kind != SemDeclKind::Method || Method->IsStatic != Static || Method->IsTemplate)
+                            {
+                                continue;
+                            }
+                            const auto Buffer = Session.context().sourceManager().findSource(Method->Origin.Source);
+                            if (Buffer && Method->AstDecl)
+                            {
+                                const auto Text = core::sourceTextInRange(Buffer->text(), Method->AstDecl->getSourceRange());
+                                if (!Text.empty())
+                                {
+                                    Observed.ContentVersion = TypeKeyEncoder::computeFnv1a64({reinterpret_cast<const std::uint8_t*>(Text.data()), Text.size()});
+                                }
+                            }
+                            if (Visibility.canAccess(Entry.Def, Access))
+                            {
+                                const auto* Detail = Session.readFunctionSignature(Entry.Def, Active->Source, Span);
+                                if (Detail && (Static || !Detail->Signature.ReceiverIsMutRef || RecvCategory == hir::PlaceCategory::MutablePlace))
+                                {
+                                    Layer.push_back(Entry.Def);
+                                }
+                            }
+                            else if (HiddenPrivateOut != nullptr && !HiddenPrivateOut->valid())
+                            {
+                                *HiddenPrivateOut = Entry.Def;
+                            }
+                        }
+                        Engine.recordLookupProbe(std::move(Probe));
+                    }
+                }
+            }
+            if (!Layer.empty())
+            {
+                Layers.push_back(std::move(Layer));
+            }
+            const auto* CurInfo = Session.layoutTable().findNominalInfo(CurType);
+            CurType = CurInfo ? CurInfo->DirectBaseType : hir::TypeId{};
+        }
+        return Layers;
+    }
+
+    std::vector<hir::DefId> TypeChecker::lookupExtendNonMethod(hir::TypeId StaticType, core::Name Name, core::SourceRange Span, hir::DefId* HiddenPrivateOut)
+    {
+        std::vector<hir::DefId> Matches;
+        INK_RETURN_IF(!StaticType.valid(), Matches);
+        const auto VisibleExt = Session.unwrapModuleLoad(Session.extendRegistry().visibleExtensionsFor(Active->OwnerModule, std::nullopt));
+        INK_RETURN_IF(!VisibleExt, Matches);
+
+        auto& Engine = Session.queryEngine();
+        if (const auto* OwnerMod = Session.getSourceModule(Active->OwnerModule))
+        {
+            Engine.recordDependency(QueryKey::makeDecl(QueryKind::ExpandDeclScope, OwnerMod->moduleDef()), Active->Source, Span);
+        }
+        for (const ModuleId ActMod : Session.extendRegistry().activatedSourcesOf(Active->OwnerModule))
+        {
+            if (const auto* SrcAct = Session.getSourceModule(ActMod))
+            {
+                Engine.recordDependency(QueryKey::makeDecl(QueryKind::ExpandDeclScope, SrcAct->moduleDef()), Active->Source, Span);
+            }
+        }
+
+        VisibilityAccessContext Access{.FromModule = Active->OwnerModule};
+        if (const auto* Owner = Session.findLoadedDeclHeader(Active->OwnerDef))
+        {
+            Access.AccessHostType = Session.typeTable().findNominal(Owner->OwnerDef).value_or(hir::TypeId{});
+        }
+        VisibilityChecker Visibility(Session);
+
+        hir::TypeId CurType = StaticType;
+        for (std::size_t Depth = 0U; CurType.valid() && Depth < 256U; ++Depth)
+        {
+            for (const hir::DefId ExtDef : *VisibleExt)
+            {
+                Engine.recordDependency(QueryKey::makeDecl(QueryKind::ExtendValidate, ExtDef), Active->Source, Span);
+                const ValidatedExtend* Valid = Session.findValidatedExtend(ExtDef);
+                if (Valid == nullptr || Valid->IsGenericExtend || Valid->ConcreteTargetType != CurType)
+                {
+                    continue;
+                }
+                const ExpandedContainer* Members = Session.findExpandedContainer(ExtDef, nullptr);
+                if (Members == nullptr)
+                {
+                    continue;
+                }
+                Engine.recordDependency(QueryKey::makeDecl(QueryKind::ExpandDeclScope, ExtDef), Active->Source, Span);
+                const auto& Syms = Session.nameResolver().scope(Members->ContainerScope).Symbols;
+                if (const auto It = Syms.find(Name); It != Syms.end())
+                {
+                    for (const auto& Entry : It->second)
+                    {
+                        const auto* Hdr = Session.findLoadedDeclHeader(Entry.Def);
+                        if (!Hdr || (Hdr->Kind != SemDeclKind::StaticField && Hdr->Kind != SemDeclKind::TypeAlias))
+                        {
+                            continue;
+                        }
+                        if (Visibility.canAccess(Entry.Def, Access))
+                        {
+                            Matches.push_back(Entry.Def);
+                        }
+                        else if (HiddenPrivateOut != nullptr && !HiddenPrivateOut->valid())
+                        {
+                            *HiddenPrivateOut = Entry.Def;
+                        }
+                    }
+                }
+            }
+            if (!Matches.empty())
+            {
+                break;
+            }
+            const auto* CurInfo = Session.layoutTable().findNominalInfo(CurType);
+            CurType = CurInfo ? CurInfo->DirectBaseType : hir::TypeId{};
+        }
+        return Matches;
     }
 
     CheckedExprResult TypeChecker::checkFieldOrMethod(CheckedExprResult Base, const frontend::ast::MemberAccessExpr& Expr, ExprUse Use)
@@ -156,12 +547,17 @@ namespace ink::sema
             using Method = CheckedExprResult::PointerMethod;
             if (Table.get(Base.Type).Kind == hir::SemTypeKind::Pointer && (Text == "addr" || Text == "add"))
             {
-                return {.Type = Base.Type, .Payload = Text == "addr" ? Method::Addr : Method::Add, .Receiver = Base.expression()};
+                auto ExtLayers = lookupExtendMethodLayers(Base.Type, Base.Category, Name, Span, false);
+                return {.Type = Base.Type, .Payload = Text == "addr" ? Method::Addr : Method::Add, .Receiver = Base.expression(), .FallbackLayers = std::move(ExtLayers)};
             }
             if (Base.Type == Table.builtinMetaType() && Base.ConstValue && Text == "fromAddr")
             {
                 const auto Pointer = Session.constValPool().get(*Base.ConstValue).metaTypeValue();
-                INK_RETURN_IF(Table.get(Pointer).Kind == hir::SemTypeKind::Pointer, (CheckedExprResult{.Type = Pointer, .Payload = Method::FromAddr}));
+                if (Table.get(Pointer).Kind == hir::SemTypeKind::Pointer)
+                {
+                    auto ExtLayers = lookupExtendMethodLayers(Pointer, hir::PlaceCategory::MutablePlace, Name, Span, true);
+                    return {.Type = Pointer, .Payload = Method::FromAddr, .FallbackLayers = std::move(ExtLayers)};
+                }
             }
         }
         // Explicit destruction is a language operation even for scalars.
@@ -175,16 +571,35 @@ namespace ink::sema
             Result.Payload = Active->Builder->buildExplicitDeinit(Base.expression(), Span);
             return Result;
         }
-        const auto* Info = Session.layoutTable().findNominalInfo(Base.Type);
-        INK_RETURN_IF(!Info, Missing());
-        Session.queryEngine().recordDependency(QueryKey::makeType(QueryKind::NominalInfoBuild, Base.Type), Active->Source, Span);
-        const auto Field = std::ranges::find(Info->Fields, Name, &hir::FieldMeta::Name);
         VisibilityAccessContext Access{.FromModule = Active->OwnerModule};
         if (const auto* Owner = Session.findLoadedDeclHeader(Active->OwnerDef))
         {
             Access.AccessHostType = Table.findNominal(Owner->OwnerDef).value_or(hir::TypeId{});
         }
         VisibilityChecker Visibility(Session);
+        const auto* Info = Session.layoutTable().findNominalInfo(Base.Type);
+        if (!Info)
+        {
+            INK_RETURN_IF(Use != ExprUse::Callee, Missing());
+            hir::DefId HiddenPrivate;
+            auto ExtLayers = lookupExtendMethodLayers(Base.Type, Base.Category, Name, Span, false, &HiddenPrivate);
+            if (ExtLayers.empty())
+            {
+                if (HiddenPrivate.valid())
+                {
+                    INK_RETURN_IF(!Visibility.checkAccessOrDiagnose(HiddenPrivate, Access, Active->Source, Expr.Member.Span), Err);
+                }
+                return Missing();
+            }
+            CheckedExprResult Method;
+            Method.Payload = std::move(ExtLayers.front());
+            ExtLayers.erase(ExtLayers.begin());
+            Method.FallbackLayers = std::move(ExtLayers);
+            Method.Receiver = Base.expression();
+            return Method;
+        }
+        Session.queryEngine().recordDependency(QueryKey::makeType(QueryKind::NominalInfoBuild, Base.Type), Active->Source, Span);
+        const auto Field = std::ranges::find(Info->Fields, Name, &hir::FieldMeta::Name);
         if (Field == Info->Fields.end())
         {
             if (Info->MoveAssign.valid())
@@ -198,10 +613,27 @@ namespace ink::sema
                 INK_RETURN_IF(Method && Method->Name == Name, errorExpr<core::DiagnosticKind::SemaNotCopyAssignable>(Expr.Member.Span, formatTypeName(Session, Base.Type)));
             }
             INK_RETURN_IF(Use != ExprUse::Callee, Missing());
-            auto Candidates = lookupInstanceMethods(Base, Name, Span);
+            hir::DefId HiddenPrivate;
+            bool ExplicitImplHit = false;
+            auto Candidates = lookupInstanceMethods(Base, Name, Span, &HiddenPrivate, &ExplicitImplHit);
+            auto ExtLayers = lookupExtendMethodLayers(Base.Type, Base.Category, Name, Span, false, &HiddenPrivate);
+            if (Candidates.empty() && ExtLayers.empty() && ExplicitImplHit)
+            {
+                return errorExpr<core::DiagnosticKind::SemaExplicitIfaceImplDirectCall>(Expr.Member.Span, Text, formatTypeName(Session, Base.Type));
+            }
+            if (Candidates.empty() && ExtLayers.empty() && HiddenPrivate.valid())
+            {
+                INK_RETURN_IF(!Visibility.checkAccessOrDiagnose(HiddenPrivate, Access, Active->Source, Expr.Member.Span), Err);
+            }
+            if (Candidates.empty() && !ExtLayers.empty())
+            {
+                Candidates = std::move(ExtLayers.front());
+                ExtLayers.erase(ExtLayers.begin());
+            }
             INK_RETURN_IF(Candidates.empty(), Missing());
             CheckedExprResult Method;
             Method.Payload = std::move(Candidates);
+            Method.FallbackLayers = std::move(ExtLayers);
             Method.Receiver = Base.expression();
             return Method;
         }
@@ -340,7 +772,7 @@ namespace ink::sema
         const auto Type = Session.typeTable().get(Active->ReceiverType).ElementType;
         const auto* Info = Session.layoutTable().findNominalInfo(Type);
         INK_RETURN_IF(!Info, false);
-        for (std::uint32_t I = 0; I < Info->Fields.size(); ++I)
+        for (std::uint32_t I = Info->DirectFieldStartIndex; I < Info->Fields.size(); ++I)
         {
             const auto& Field = Info->Fields[I];
             const auto* Detail = Session.findVarDetail(Field.FieldDef);
@@ -360,15 +792,55 @@ namespace ink::sema
         return true;
     }
 
-    CheckedExprResult TypeChecker::checkAggregateConstruction(hir::TypeId Type, std::span<const frontend::ast::Argument> Args, ScopeId Scope, core::SourceRange Span, bool Delegated, const NewDestination* New)
+    bool TypeChecker::emitImplicitSuperCall(hir::TypeId DerivedType, hir::TypeId BaseType, core::SourceRange Span, std::vector<const hir::HirStmt*>& Statements)
+    {
+        const auto* BaseInfo = Session.layoutTable().findNominalInfo(BaseType);
+        const auto* BaseOwner = Session.findLoadedDeclHeader(Session.typeTable().get(BaseType).NominalDef);
+        if (!BaseInfo || !BaseOwner)
+        {
+            return false;
+        }
+        // Check if BaseType has a callable zero-argument constructor (user or synthesized).
+        const auto ErrorsBefore = Session.diagEmitter().hardErrorCount();
+        CandidateBatch Batch{Session.queryEngine(), {}};
+        bool CanDefaultConstruct = false;
+        {
+            CandidateEffectScope Trial(Session.diagEmitter(), Batch.Pending.emplace_back());
+            SfinaeDiagTrap Trap(Session.diagEmitter());
+            hir::HirArena ScratchArena;
+            hir::HirBuilder ScratchBuilder(ScratchArena, Session.typeTable());
+            auto TrialState = *Active;
+            TrialState.Builder = &ScratchBuilder;
+            TrialState.CurrentCleanup = ScratchBuilder.beginFunction({.OwnerDef = TrialState.OwnerDef, .Signature = {.ReturnType = TrialState.ReturnType}, .IsComptimeOnly = TrialState.IsComptimeOnly, .Source = TrialState.Source, .Span = Span});
+            TrialState.ReceiverSlot = ScratchBuilder.allocateSlot({.Kind = hir::LocalSlotKind::ReceiverSelf, .Type = TrialState.ReceiverType, .Span = Span, .DeclarationScope = TrialState.CurrentCleanup});
+            const ScopedValue Guard(Active, &TrialState);
+            const auto Probe = checkAggregateConstruction(BaseType, {}, {}, Span, false, nullptr, true);
+            CanDefaultConstruct = !Probe.isError() && !Trap.encounteredHardError() && !Trap.trappedSfinaeFailure();
+        }
+        if (!CanDefaultConstruct)
+        {
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaCtorMissingSuperCall>(Active->Source, Span, formatTypeName(Session, DerivedType), formatTypeName(Session, BaseType));
+            return false;
+        }
+        const auto Built = checkAggregateConstruction(BaseType, {}, {}, Span, false, nullptr, true);
+        if (Built.isError() || !Built.expression() || Session.diagEmitter().hardErrorCount() != ErrorsBefore)
+        {
+            return false;
+        }
+        Statements.push_back(Active->Builder->buildExprStmt(Built.expression(), statementTemporaries(Built.expression()), Span));
+        return true;
+    }
+
+    CheckedExprResult TypeChecker::checkAggregateConstruction(hir::TypeId Type, std::span<const frontend::ast::Argument> Args, ScopeId Scope, core::SourceRange Span, bool Delegated, const NewDestination* New, bool IsBaseSubobject)
     {
         const auto Err = CheckedExprResult::error(Session.typeTable().builtinError());
         const auto* Info = Session.layoutTable().findNominalInfo(Type);
         const auto* Owner = Session.findLoadedDeclHeader(Session.typeTable().get(Type).NominalDef);
-        INK_RETURN_IF(!Info || !Owner || (Owner->Kind != SemDeclKind::Struct && Owner->Kind != SemDeclKind::Union), errorExpr<core::DiagnosticKind::SemaExprNotCallableIndexableOrDeref>(Span, formatTypeName(Session, Type), "constructed"));
+        INK_RETURN_IF(!Info || !Owner || (Owner->Kind != SemDeclKind::Struct && Owner->Kind != SemDeclKind::Class && Owner->Kind != SemDeclKind::Union), errorExpr<core::DiagnosticKind::SemaExprNotCallableIndexableOrDeref>(Span, formatTypeName(Session, Type), "constructed"));
         Session.queryEngine().recordDependency(QueryKey::makeType(QueryKind::NominalInfoBuild, Type), Active->Source, Span);
         const auto Name = core::NamePool::instance().text(Owner->Name);
-        hir::ConstructPlan Plan{.ConstructedType = Type, .InitHooksToRun = Info->CompleteInitHookChain};
+        const bool IsClass = Owner->Kind == SemDeclKind::Class;
+        hir::ConstructPlan Plan{.ConstructedType = Type, .InstallTargetVptr = IsClass && !Delegated && !IsBaseSubobject, .InitHooksToRun = (Delegated || IsBaseSubobject) ? std::span<const hir::ResolvedMethodRef>{} : Info->CompleteInitHookChain};
         std::vector<const hir::HirExpr*> Values;
         std::vector<std::uint32_t> Map;
         std::vector<std::optional<hir::ConstValId>> Constants;
@@ -379,13 +851,13 @@ namespace ink::sema
         }
         VisibilityChecker Visibility(Session);
         std::optional<CheckedExprResult> Single;
-        if (!Delegated && Args.size() == 1U && !Args.front().Label && !Args.front().IsPackExpansion && !(Info->HasUserConstructor && isAggregateLiteral(Args.front().Value)))
+        if (!Delegated && !IsBaseSubobject && Args.size() == 1U && !Args.front().Label && !Args.front().IsPackExpansion && !(Info->HasUserConstructor && isAggregateLiteral(Args.front().Value)))
         {
             // A single same-type operand takes precedence over all ordinary
             // constructors. Keep the independently checked place, including
             // its source identity, for the eventual argument binding.
             std::optional<hir::TypeId> Expected;
-            if (!Info->HasUserConstructor && Owner->Kind != SemDeclKind::Union)
+            if (!Info->HasUserConstructor && Owner->Kind == SemDeclKind::Struct)
             {
                 for (const auto& Field : Info->Fields)
                 {
@@ -421,26 +893,109 @@ namespace ink::sema
                 }
                 return Out;
             }
+            if (IsClass && !Info->HasUserConstructor && Single->expression() && ConversionChecker::isDerivedClassOf(Session, Single->Type, Type))
+            {
+                INK_RETURN_IF(!isCopyConstructible(Type, Span), errorExpr<core::DiagnosticKind::SemaNotCopyConstructible>(Span, formatTypeName(Session, Type)));
+                auto Sliced = applyConversion(std::move(*Single), Type, hir::HirCastKind::ClassValueSliceCopy, Span);
+                INK_RETURN_IF(Sliced.isError() || !Sliced.expression(), Err);
+                if (New)
+                {
+                    Plan.InitKind = hir::ConstructInitKind::DirectValueInit;
+                    Plan.InitHooksToRun = {};
+                    return buildNewResult(*New, Plan, std::array{Sliced.expression()}, {}, Span);
+                }
+                return Sliced;
+            }
         }
         if (Info->HasUserConstructor)
         {
             const auto* Body = Session.findExpandedContainer(Owner->Def, nullptr);
             INK_RETURN_IF(!Body, Err);
             std::vector<hir::DefId> Candidates;
+            hir::DefId FirstPrivateCtor;
             for (auto Def : Body->OrderedDecls)
             {
                 const auto* Member = Session.findLoadedDeclHeader(Def);
-                if (Member && Member->Kind == SemDeclKind::Constructor && !Member->IsTemplate && Visibility.canAccess(Member->Def, Access))
+                if (Member && Member->Kind == SemDeclKind::Constructor && !Member->IsTemplate)
                 {
-                    Candidates.push_back(Def);
+                    if (Visibility.canAccess(Member->Def, Access))
+                    {
+                        Candidates.push_back(Def);
+                    }
+                    else if (!FirstPrivateCtor.valid())
+                    {
+                        FirstPrivateCtor = Def;
+                    }
                 }
             }
+            if (Candidates.empty() && FirstPrivateCtor.valid())
+            {
+                INK_RETURN_IF(!Visibility.checkAccessOrDiagnose(FirstPrivateCtor, Access, Active->Source, Span), Err);
+            }
             BoundCall Call;
-            INK_RETURN_IF(!bindCallArguments(Call, Name, Candidates, Args, Scope, Span, nullptr, nullptr, std::move(Single)), Err);
+            INK_RETURN_IF(!bindCallArguments(Call, Name, Candidates, Args, Scope, Span, nullptr, nullptr, std::move(Single), true), Err);
             Plan.InitKind = hir::ConstructInitKind::UserConstructorCall;
             Plan.SelectedCtorOrCopy = {Call.Desc.directTarget()->Callee};
             Map = std::move(Call.ParamMap);
             Values = std::move(Call.Arguments);
+        }
+        else if (IsClass)
+        {
+            // Synthesized default class constructor (init-default-synth): takes zero arguments;
+            // all direct fields must have inline defaults, and any base class must be default-constructible.
+            INK_RETURN_IF(!Args.empty(), errorExpr<core::DiagnosticKind::SemaNoMatchingOverload>(Span, Name, "synthesized class default constructor takes no arguments"));
+            // Walk up base chain to find any nearest ancestor with a user constructor and verify all fields below it have defaults.
+            hir::TypeId UserCtorAncestor;
+            std::uint32_t SynthFieldStart = 0U;
+            std::vector<hir::TypeId> AncestorChain;
+            for (hir::TypeId Cur = Type; Cur.valid();)
+            {
+                const auto* CurInfo = Session.layoutTable().findNominalInfo(Cur);
+                INK_RETURN_IF(!CurInfo, Err);
+                if (CurInfo->HasUserConstructor)
+                {
+                    UserCtorAncestor = Cur;
+                    SynthFieldStart = static_cast<std::uint32_t>(CurInfo->Fields.size());
+                    break;
+                }
+                AncestorChain.push_back(Cur);
+                Cur = CurInfo->DirectBaseType;
+            }
+            if (UserCtorAncestor.valid())
+            {
+                const auto* AncOwner = Session.findLoadedDeclHeader(Session.typeTable().get(UserCtorAncestor).NominalDef);
+                const auto* AncBody = AncOwner ? Session.findExpandedContainer(AncOwner->Def, nullptr) : nullptr;
+                INK_RETURN_IF(!AncOwner || !AncBody, Err);
+                std::vector<hir::DefId> BaseCtors;
+                for (const auto Def : AncBody->OrderedDecls)
+                {
+                    const auto* Member = Session.findLoadedDeclHeader(Def);
+                    if (Member && Member->Kind == SemDeclKind::Constructor && !Member->IsTemplate && Visibility.canAccess(Member->Def, Access))
+                    {
+                        BaseCtors.push_back(Def);
+                    }
+                }
+                BoundCall BaseCall;
+                INK_RETURN_IF(!bindCallArguments(BaseCall, core::NamePool::instance().text(AncOwner->Name), BaseCtors, {}, Scope, Span, nullptr, nullptr, std::nullopt, true), Err);
+                Plan.SelectedCtorOrCopy = {BaseCall.Desc.directTarget()->Callee};
+                for (const auto ArgIdx : BaseCall.ParamMap)
+                {
+                    Values.push_back(BaseCall.Arguments[ArgIdx]);
+                }
+            }
+            for (std::uint32_t I = SynthFieldStart; I < Info->Fields.size(); ++I)
+            {
+                const auto& Field = Info->Fields[I];
+                const auto* Detail = Session.findVarDetail(Field.FieldDef);
+                if (!Detail || !Detail->HasInitializer || !Detail->DefaultExprAst)
+                {
+                    return errorExpr<core::DiagnosticKind::SemaNoMatchingOverload>(Span, Name, "class has no synthesized default constructor because field lacks default initializer");
+                }
+                auto Val = replayFieldDefault(Field.FieldDef);
+                INK_RETURN_IF(Val.isError() || !Val.expression(), Err);
+                Values.push_back(Val.expression());
+            }
+            Plan.InitKind = hir::ConstructInitKind::AggregateFieldList;
         }
         else
         {
@@ -481,6 +1036,7 @@ namespace ink::sema
                                                              return Args.empty() ? Session.findVarDetail(Field.FieldDef)->HasInitializer : Field.Name == Args.front().Label->identifier();
                                                          });
                 INK_RETURN_IF(Chosen == Info->Fields.end(), errorExpr<core::DiagnosticKind::SemaNoMatchingOverload>(Span, Name, "no default union field"));
+                INK_RETURN_IF(!Visibility.checkAccessOrDiagnose(Chosen->FieldDef, Access, Active->Source, Span), Err);
                 Plan.InitKind = hir::ConstructInitKind::ActiveUnionField;
                 Plan.ActiveUnionFieldIndex = static_cast<std::uint32_t>(Chosen - Info->Fields.begin());
             }
@@ -568,8 +1124,18 @@ namespace ink::sema
             auto* Slot = Active->Builder->buildSlotRef(Active->ReceiverSlot, Active->ReceiverType, hir::PlaceCategory::ConstPlace, Span);
             Dest = hir::HirDestination::place(Active->Builder->buildDeref(Slot, Type, hir::PlaceCategory::MutablePlace, Span));
         }
+        else if (IsBaseSubobject)
+        {
+            Plan.TargetKind = hir::ConstructTargetKind::BaseSubobject;
+            Plan.InstallTargetVptr = false;
+            Plan.InitHooksToRun = {};
+            const auto BaseRefType = Session.typeTable().internReference(Type, hir::Qualifier::Mut);
+            auto* Slot = Active->Builder->buildSlotRef(Active->ReceiverSlot, Active->ReceiverType, hir::PlaceCategory::ConstPlace, Span);
+            auto* UpcastRef = Active->Builder->buildCast(hir::HirCastKind::ClassPtrOrRefUpcast, Slot, BaseRefType, Span);
+            Dest = hir::HirDestination::place(Active->Builder->buildDeref(UpcastRef, Type, hir::PlaceCategory::MutablePlace, Span));
+        }
         Out.Payload = Active->Builder->buildConstruct(Plan, Dest, Values, Map, Span);
-        if (!Info->HasUserConstructor && Info->CompleteInitHookChain.empty() && !Info->HasUserDeinit)
+        if (!IsClass && !Info->HasUserConstructor && Info->CompleteInitHookChain.empty() && !Info->HasUserDeinit)
         {
             std::vector<ComptimeValue> Elements;
             for (const auto I : Map)

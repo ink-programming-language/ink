@@ -89,6 +89,7 @@ namespace ink::codegen
             static llvm::CallingConv::ID toLlvmCallingConv(hir::AbiKind Abi) noexcept;
 
             std::optional<LoweredFuncAbi> lowerFunctionSignature(const hir::SemFuncSig& Sig, bool HasClosureEnvParam = false);
+            std::optional<LoweredFuncAbi> lowerInterfaceSlotSignature(const hir::SemFuncSig& StaticMethodSig);
             std::optional<LoweredCallAbi> lowerCallSignature(const hir::SemFuncSig& Sig, bool HasClosureEnvParam, std::span<const hir::TypeId> PromotedVariadicArgTypes = {});
             void invalidate() noexcept;
 

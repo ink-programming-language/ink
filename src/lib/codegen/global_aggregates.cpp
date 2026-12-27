@@ -31,6 +31,7 @@ namespace ink::codegen
             {
             case sema::ComptimeValueKind::String:
             case sema::ComptimeValueKind::FuncSym:
+            case sema::ComptimeValueKind::ClosureEntry:
             case sema::ComptimeValueKind::StaticGlobalAddr:
                 return true;
             case sema::ComptimeValueKind::StaticGlobalSlice:

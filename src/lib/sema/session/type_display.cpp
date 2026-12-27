@@ -396,6 +396,8 @@ namespace ink::sema
             return formatTypeName(Session, Val.metaTypeValue());
         case ComptimeValueKind::FuncSym:
             return declDisplayName(Session, Val.funcSymValue().FuncDef);
+        case ComptimeValueKind::ClosureEntry:
+            return "<closure_entry:" + formatTypeName(Session, Val.closureEntryValue().ClosureType) + ">";
         case ComptimeValueKind::StaticGlobalAddr:
             {
                 const auto Addr = Val.globalAddrValue();

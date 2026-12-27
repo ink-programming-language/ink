@@ -122,6 +122,9 @@ namespace ink::codegen
                 Cleanups->recordDefer(Defer.Scope, Defer.ActionIndex);
                 return;
             }
+        case hir::HirStmtKind::RollbackClassVptr:
+            emitRollbackClassVptr(*hir::cast<hir::HirRollbackClassVptrStmt>(Stmt), Builder);
+            return;
         case hir::HirStmtKind::Unreachable:
             Builder.CreateUnreachable();
             return;

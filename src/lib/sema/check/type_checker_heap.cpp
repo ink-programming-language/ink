@@ -22,22 +22,57 @@ namespace ink::sema
         const auto Name = Method == Addr ? "addr" : Method == Add ? "add"
                                                                   : "fromAddr";
         const auto Label = Method == Add ? "delta" : "addr";
-        INK_RETURN_IF(Expr.Args.size() != (Method == Addr ? 0U : 1U), errorExpr<core::DiagnosticKind::SemaNoMatchingOverload>(Span, Name, "incorrect argument count"));
+        const auto FallbackToExtend = [&]() -> CheckedExprResult
+        {
+            const auto Err = CheckedExprResult::error(Table.builtinError());
+            BoundCall Call;
+            const auto FirstLayer = std::span<const hir::DefId>(Callee.FallbackLayers.front());
+            const auto RestLayers = std::span<const std::vector<hir::DefId>>(Callee.FallbackLayers).subspan(1U);
+            INK_RETURN_IF(!bindCallArguments(Call, Name, FirstLayer, Expr.Args, Scope, Span, Method == FromAddr ? nullptr : Callee.Receiver, nullptr, std::nullopt, true, false, RestLayers), Err);
+            return callResult(Call.Desc);
+        };
+        if (Expr.Args.size() != (Method == Addr ? 0U : 1U))
+        {
+            if (!Callee.FallbackLayers.empty())
+            {
+                return FallbackToExtend();
+            }
+            return errorExpr<core::DiagnosticKind::SemaNoMatchingOverload>(Span, Name, "incorrect argument count");
+        }
         const auto Size = Table.builtinSizeInt(hir::Signedness::Unsigned);
         if (Method == Addr)
         {
             return {.Type = Size, .Payload = Active->Builder->buildCast(hir::HirCastKind::PtrToAddr, Callee.Receiver, Size, Span)};
         }
         const auto& Arg = Expr.Args.front();
-        INK_RETURN_IF(Arg.IsPackExpansion || (Arg.Label && Arg.Label->identifier() != core::NamePool::instance().intern(Label)), errorExpr<core::DiagnosticKind::SemaNoMatchingOverload>(Arg.Span, Name, "expected a single positional or named argument"));
+        if (Arg.IsPackExpansion || (Arg.Label && Arg.Label->identifier() != core::NamePool::instance().intern(Label)))
+        {
+            if (!Callee.FallbackLayers.empty())
+            {
+                return FallbackToExtend();
+            }
+            return errorExpr<core::DiagnosticKind::SemaNoMatchingOverload>(Arg.Span, Name, "expected a single positional or named argument");
+        }
         const auto Expected = Method == Add ? Table.builtinSizeInt(hir::Signedness::Signed) : Size;
+        if (!Callee.FallbackLayers.empty())
+        {
+            const auto ProbeArg = checkExpr(Arg.Value, Scope, std::nullopt, ExprUse::Argument);
+            INK_RETURN_IF(ProbeArg.isError(), CheckedExprResult::error(Table.builtinError()));
+            const auto Match = Overloads.matchArgument(ProbeArg, Expected, Active->Source, Arg.Span, false);
+            if (Match.Rank == ConversionRank::Inviable)
+            {
+                return FallbackToExtend();
+            }
+        }
         auto Value = finalizeUntypedOrConvert(checkExpr(Arg.Value, Scope, Expected, ExprUse::Argument), Expected, Arg.Span);
         INK_RETURN_IF(Value.isError() || !Value.expression(), CheckedExprResult::error(Table.builtinError()));
+        const auto Element = Table.get(Callee.Type).ElementType;
         if (Method == FromAddr)
         {
+            INK_RETURN_IF(hir::hasTypeFlag(Table.get(Element).Flags, hir::TypeFlags::IsInterface), errorExpr<core::DiagnosticKind::SemaInvalidNewDeleteOperandType>(Span, formatTypeName(Session, Callee.Type), "fromAddr", "interface pointer cannot be constructed from raw address"));
             return {.Type = Callee.Type, .Payload = Active->Builder->buildCast(hir::HirCastKind::AddrToPtr, Value.expression(), Callee.Type, Span)};
         }
-        const auto Element = Table.get(Callee.Type).ElementType;
+        INK_RETURN_IF(hir::hasTypeFlag(Table.get(Element).Flags, hir::TypeFlags::IsInterface), errorExpr<core::DiagnosticKind::SemaInvalidNewDeleteOperandType>(Span, formatTypeName(Session, Callee.Type), "add", "pointer arithmetic is forbidden on interface pointers"));
         INK_RETURN_IF(hir::hasTypeFlag(Table.get(Element).Flags, hir::TypeFlags::IsOpaqueFfi), errorExpr<core::DiagnosticKind::SemaOpaqueTypeByValue>(Span, formatTypeName(Session, Element), "pointer arithmetic"));
         INK_RETURN_IF(!Layouts.validateLayout(Element, Active->Source, Span), CheckedExprResult::error(Table.builtinError()));
         const std::array Args{Callee.Receiver, Value.expression()};
@@ -133,7 +168,7 @@ namespace ink::sema
             }
         }
         const auto* Owner = T.NominalDef.valid() ? Session.findLoadedDeclHeader(T.NominalDef) : nullptr;
-        if (Owner && (Owner->Kind == SemDeclKind::Struct || Owner->Kind == SemDeclKind::Union) && (T.Kind == hir::SemTypeKind::Nominal || T.Kind == hir::SemTypeKind::NominalInstance))
+        if (Owner && (Owner->Kind == SemDeclKind::Struct || Owner->Kind == SemDeclKind::Class || Owner->Kind == SemDeclKind::Union) && (T.Kind == hir::SemTypeKind::Nominal || T.Kind == hir::SemTypeKind::NominalInstance))
         {
             return checkAggregateConstruction(Type, Expr.Args, Scope, Span, false, &New);
         }

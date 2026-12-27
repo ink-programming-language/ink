@@ -6,10 +6,12 @@
 #include "ink/sema/query/query_engine.h"
 #include "ink/sema/resolve/operator_protocol.h"
 #include "ink/sema/session/sema_session.h"
+#include "ink/sema/session/type_display.h"
 #include "ink/sema/types/type_resolver.h"
 
 #include <algorithm>
 #include <bitset>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -143,7 +145,7 @@ namespace ink::sema
                 return true;
             }
             const auto RequiredReceiver = Copy ? frontend::ast::RefModifierKind::ConstRef : frontend::ast::RefModifierKind::Ref;
-            INK_RETURN_IF(Owner.Kind != SemDeclKind::Struct || !Fn->Body || Header.IsStatic || !Fn->Receiver || Fn->Receiver->Modifier != RequiredReceiver || Fn->Params.HasCVariadic || Header.IsAsync || Header.IsGenerator || Return != (Copy ? Info.Type : Void), Invalid("invalid owner, receiver, body or return type"));
+            INK_RETURN_IF((Owner.Kind != SemDeclKind::Struct && Owner.Kind != SemDeclKind::Class) || !Fn->Body || Header.IsStatic || !Fn->Receiver || Fn->Receiver->Modifier != RequiredReceiver || Fn->Params.HasCVariadic || Header.IsAsync || Header.IsGenerator || Return != (Copy ? Info.Type : Void), Invalid("invalid owner, receiver, body or return type"));
             const auto Params = Fn->Params.Params;
             INK_RETURN_IF(!Construct && Params.size() != static_cast<std::size_t>(Assign || MoveAssign), Invalid("invalid parameter count"));
             if ((Copy || Assign) && Owner.DecodedAttrs && Owner.DecodedAttrs->IsNonCopyable)
@@ -195,6 +197,28 @@ namespace ink::sema
             }
             return true;
         }
+
+        struct ResolvedBaseClause
+        {
+                const SemDeclHeader* Header = nullptr;
+                TypeId Type;
+                TypeId DirectBase;
+                std::vector<TypeId> DirectInterfaces;
+                bool Valid = true;
+        };
+
+        TypeFlags initialNominalFlags(SemDeclKind Kind) noexcept
+        {
+            if (Kind == SemDeclKind::Class)
+            {
+                return TypeFlags::IsClass;
+            }
+            if (Kind == SemDeclKind::Interface)
+            {
+                return TypeFlags::IsInterface;
+            }
+            return TypeFlags::None;
+        }
     } // namespace
 
     NominalChecker::NominalChecker(SemaSession& Session, TypeResolver& Types)
@@ -203,7 +227,7 @@ namespace ink::sema
     {
     }
 
-    bool NominalChecker::buildInfo(const SemDeclHeader& Header, TypeId Type)
+    bool NominalChecker::buildInfo(const SemDeclHeader& Header, TypeId Type, TypeId DirectBase, std::span<const TypeId> DirectInterfaces)
     {
         const auto* Container = Session.findExpandedContainer(Header.Def, nullptr);
         INK_RETURN_IF(!Container, false);
@@ -211,12 +235,28 @@ namespace ink::sema
         INK_RETURN_IF(!Attrs && Header.requiresAttributeDecode(), false);
 
         const bool Union = Header.Kind == SemDeclKind::Union;
+        const bool IsInterface = Header.Kind == SemDeclKind::Interface;
         const auto& Names = core::NamePool::instance();
         const auto OwnerName = Names.text(Header.Name);
-        hir::NominalTypeInfo Info{.Type = Type};
+        hir::NominalTypeInfo Info{.Type = Type, .DirectBaseType = DirectBase, .DirectParentInterfaces = DirectInterfaces};
+        if (IsInterface)
+        {
+            Session.storeNominalInfo(Type, Info);
+            return true;
+        }
+
         std::vector<hir::FieldMeta> Fields;
         std::vector<hir::EnumVariantMeta> Variants;
         std::vector<hir::ResolvedMethodRef> Hooks;
+        if (DirectBase.valid())
+        {
+            if (const auto* BaseInfo = Session.layoutTable().findNominalInfo(DirectBase))
+            {
+                Fields.assign(BaseInfo->Fields.begin(), BaseInfo->Fields.end());
+                Info.DirectFieldStartIndex = static_cast<std::uint32_t>(Fields.size());
+                Hooks.assign(BaseInfo->CompleteInitHookChain.begin(), BaseInfo->CompleteInitHookChain.end());
+            }
+        }
         std::unordered_set<std::uint64_t> Discriminants;
         std::bitset<std::size(ProtocolMethods)> CollectionMethods;
         bool HasDefault = false;
@@ -286,7 +326,7 @@ namespace ink::sema
                 Fields.push_back({Def, Type, Member->Name, Field.Type, Field.ExplicitAlign, IsConst, Ref, Field.IsMutableAttr});
                 Session.storeVarDetail(Def, std::move(Field));
             }
-            else if (Member->AstDecl && Member->AstDecl->getKind() == frontend::ast::DeclKind::Func)
+            else if (Member->AstDecl && Member->AstDecl->getKind() == frontend::ast::DeclKind::Func && Member->Kind != SemDeclKind::ExplicitInterfaceImplMethod)
             {
                 Valid &= checkProtocolMethod(Session, Types, Header, *Member, Info, Hooks, CollectionMethods);
             }
@@ -306,30 +346,273 @@ namespace ink::sema
 
     bool NominalChecker::checkDeclarations(std::span<const SemDeclHeader* const> Declarations)
     {
-        std::vector<TypeId> Nominals;
+        const auto& Names = core::NamePool::instance();
+        std::vector<ResolvedBaseClause> Entries;
+        std::unordered_map<TypeId, std::size_t> EntryByType;
         bool Valid = true;
+
+        // 1. Collect all concrete nominal/interface declarations and resolve their base clauses.
         for (const auto* Header : Declarations)
         {
-            if ((Header->Kind != SemDeclKind::Struct && Header->Kind != SemDeclKind::Union && Header->Kind != SemDeclKind::Enum) || Header->IsOpaqueFfi)
+            if ((Header->Kind != SemDeclKind::Struct && Header->Kind != SemDeclKind::Class && Header->Kind != SemDeclKind::Union && Header->Kind != SemDeclKind::Enum && Header->Kind != SemDeclKind::Interface) || Header->IsOpaqueFfi)
             {
                 continue;
             }
-            const auto Type = Session.typeTable().internNominal(Header->Def, TypeFlags::None);
-            QueryGuard Guard(Session.queryEngine(), QueryKey::makeType(QueryKind::NominalInfoBuild, Type), Header->Origin.Source, Header->Origin.Span);
+            const auto Type = Session.typeTable().internNominal(Header->Def, initialNominalFlags(Header->Kind));
+            ResolvedBaseClause Entry;
+            Entry.Header = Header;
+            Entry.Type = Type;
+
+            if (const auto* Container = Session.findExpandedContainer(Header->Def, nullptr); Container != nullptr && !Container->ExpandedBases.empty())
+            {
+                std::unordered_set<TypeId> SeenDirectInterfaces;
+                const std::string_view OwnerName = Names.text(Header->Name);
+                for (const ExpandedBaseItem& BaseItem : Container->ExpandedBases)
+                {
+                    if (!BaseItem.BaseAst || !BaseItem.BaseAst->Type)
+                    {
+                        continue;
+                    }
+                    const core::SourceRange BaseSpan = BaseItem.BaseAst->Span;
+                    const TypeId BaseType = Types.resolveTypeNode(BaseItem.BaseAst->Type, Header->LexicalScope, BaseItem.Hygiene, TypePositionKind::GeneralTypeExpr, nullptr, false);
+                    if (!BaseType.valid() || BaseType == Session.typeTable().builtinError())
+                    {
+                        Entry.Valid = false;
+                        continue;
+                    }
+                    const auto& BaseInfo = Session.typeTable().get(BaseType);
+                    const bool BaseIsClass = hir::hasTypeFlag(BaseInfo.Flags, TypeFlags::IsClass);
+                    const bool BaseIsInterface = hir::hasTypeFlag(BaseInfo.Flags, TypeFlags::IsInterface);
+                    if (Header->Kind == SemDeclKind::Interface)
+                    {
+                        if (!BaseIsInterface)
+                        {
+                            Session.diagEmitter().reportError<core::DiagnosticKind::SemaInterfaceNonInterfaceBase>(Header->Origin.Source, BaseSpan, OwnerName, formatTypeName(Session, BaseType));
+                            Entry.Valid = false;
+                            continue;
+                        }
+                        if (!SeenDirectInterfaces.insert(BaseType).second)
+                        {
+                            Session.diagEmitter().reportError<core::DiagnosticKind::SemaDuplicateDirectInterface>(Header->Origin.Source, BaseSpan, formatTypeName(Session, BaseType));
+                            Entry.Valid = false;
+                            continue;
+                        }
+                        Entry.DirectInterfaces.push_back(BaseType);
+                    }
+                    else if (Header->Kind == SemDeclKind::Class)
+                    {
+                        if (BaseIsClass)
+                        {
+                            if (Entry.DirectBase.valid())
+                            {
+                                Session.diagEmitter().reportError<core::DiagnosticKind::SemaMultipleBaseClasses>(Header->Origin.Source, BaseSpan, OwnerName);
+                                Entry.Valid = false;
+                                continue;
+                            }
+                            if (const auto* BaseHdr = Session.findLoadedDeclHeader(BaseInfo.NominalDef))
+                            {
+                                const auto* BaseAttrs = Types.readDeclarationAttributes(*BaseHdr);
+                                if (BaseAttrs != nullptr && BaseAttrs->IsFinal)
+                                {
+                                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaInheritFinalClass>(Header->Origin.Source, BaseSpan, OwnerName, formatTypeName(Session, BaseType));
+                                    Entry.Valid = false;
+                                    continue;
+                                }
+                            }
+                            Entry.DirectBase = BaseType;
+                        }
+                        else if (BaseIsInterface)
+                        {
+                            if (!SeenDirectInterfaces.insert(BaseType).second)
+                            {
+                                Session.diagEmitter().reportError<core::DiagnosticKind::SemaDuplicateDirectInterface>(Header->Origin.Source, BaseSpan, formatTypeName(Session, BaseType));
+                                Entry.Valid = false;
+                                continue;
+                            }
+                            Entry.DirectInterfaces.push_back(BaseType);
+                        }
+                        else
+                        {
+                            Session.diagEmitter().reportError<core::DiagnosticKind::SemaValueTypeBaseNotInterface>(Header->Origin.Source, BaseSpan, OwnerName, formatTypeName(Session, BaseType));
+                            Entry.Valid = false;
+                        }
+                    }
+                    else
+                    {
+                        if (!BaseIsInterface)
+                        {
+                            Session.diagEmitter().reportError<core::DiagnosticKind::SemaValueTypeBaseNotInterface>(Header->Origin.Source, BaseSpan, OwnerName, formatTypeName(Session, BaseType));
+                            Entry.Valid = false;
+                            continue;
+                        }
+                        if (!SeenDirectInterfaces.insert(BaseType).second)
+                        {
+                            Session.diagEmitter().reportError<core::DiagnosticKind::SemaDuplicateDirectInterface>(Header->Origin.Source, BaseSpan, formatTypeName(Session, BaseType));
+                            Entry.Valid = false;
+                            continue;
+                        }
+                        Entry.DirectInterfaces.push_back(BaseType);
+                    }
+                }
+            }
+
+            EntryByType[Type] = Entries.size();
+            Entries.push_back(std::move(Entry));
+        }
+
+        // 2. Detect inheritance cycles (INK-S0501 for classes, INK-S0530 for interfaces) and sort base-before-derived.
+        enum class VisitState : std::uint8_t
+        {
+            Unvisited,
+            Visiting,
+            Done,
+        };
+        std::vector<VisitState> States(Entries.size(), VisitState::Unvisited);
+        std::vector<std::size_t> ActiveStack;
+        std::vector<std::size_t> Ordered;
+        Ordered.reserve(Entries.size());
+
+        const auto Visit = [&](this auto&& Self, std::size_t Idx) -> void
+        {
+            if (States[Idx] == VisitState::Done)
+            {
+                return;
+            }
+            if (States[Idx] == VisitState::Visiting)
+            {
+                return;
+            }
+            States[Idx] = VisitState::Visiting;
+            ActiveStack.push_back(Idx);
+
+            auto CheckEdge = [&](TypeId TargetType, bool IsInterfaceEdge)
+            {
+                const auto It = EntryByType.find(TargetType);
+                INK_RETURN_IF(It == EntryByType.end());
+                const std::size_t Next = It->second;
+                if (States[Next] == VisitState::Visiting)
+                {
+                    std::string Cycle;
+                    bool Started = false;
+                    for (const std::size_t Node : ActiveStack)
+                    {
+                        if (Node == Next)
+                        {
+                            Started = true;
+                        }
+                        if (Started)
+                        {
+                            if (!Cycle.empty())
+                            {
+                                Cycle += " -> ";
+                            }
+                            Cycle += formatTypeName(Session, Entries[Node].Type);
+                        }
+                    }
+                    Cycle += " -> " + formatTypeName(Session, Entries[Next].Type);
+                    const auto* Hdr = Entries[Idx].Header;
+                    if (IsInterfaceEdge)
+                    {
+                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaInterfaceInheritanceCycle>(Hdr->Origin.Source, Hdr->Origin.Span, Cycle);
+                    }
+                    else
+                    {
+                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaClassInheritanceCycle>(Hdr->Origin.Source, Hdr->Origin.Span, Cycle);
+                    }
+                    Entries[Idx].Valid = false;
+                    Valid = false;
+                    return;
+                }
+                Self(Next);
+                if (!Entries[Next].Valid)
+                {
+                    Entries[Idx].Valid = false;
+                }
+            };
+
+            if (Entries[Idx].DirectBase.valid())
+            {
+                CheckEdge(Entries[Idx].DirectBase, false);
+            }
+            for (const TypeId Iface : Entries[Idx].DirectInterfaces)
+            {
+                CheckEdge(Iface, Entries[Idx].Header->Kind == SemDeclKind::Interface);
+            }
+
+            ActiveStack.pop_back();
+            States[Idx] = VisitState::Done;
+            Ordered.push_back(Idx);
+        };
+
+        for (std::size_t I = 0U; I < Entries.size(); ++I)
+        {
+            Visit(I);
+        }
+
+        // 3. Build NominalTypeInfo in base-before-derived order so derived classes inherit flattened fields and init hooks.
+        std::vector<TypeId> Nominals;
+        for (const std::size_t Idx : Ordered)
+        {
+            const auto& Entry = Entries[Idx];
+            const auto* Header = Entry.Header;
+            if (!Entry.Valid)
+            {
+                Valid = false;
+                continue;
+            }
+            QueryGuard Guard(Session.queryEngine(), QueryKey::makeType(QueryKind::NominalInfoBuild, Entry.Type), Header->Origin.Source, Header->Origin.Span);
             bool Success = Guard.enterResult() == QueryEnterResult::CacheHitCompleted;
             if (Guard.enterResult() == QueryEnterResult::Entered)
             {
                 Session.queryEngine().recordDependency(QueryKey::makeDecl(QueryKind::ExpandDeclScope, Header->Def), Header->Origin.Source, Header->Origin.Span);
-                const bool Built = buildInfo(*Header, Type);
+                const bool Built = buildInfo(*Header, Entry.Type, Entry.DirectBase, Entry.DirectInterfaces);
                 Success = Guard.finish(Built ? QueryOutcome::Success : QueryOutcome::Failure) == QueryStatus::Completed;
             }
             if (Success)
             {
-                Nominals.push_back(Type);
+                Nominals.push_back(Entry.Type);
             }
             Valid &= Success;
         }
+
         propagateFlags(Nominals);
+
+        // 4. Reject comptime-only types implementing or inheriting any interface (INK-S0531).
+        for (const TypeId Type : Nominals)
+        {
+            const auto& Val = Session.typeTable().get(Type);
+            if (!hir::hasTypeFlag(Val.Flags, TypeFlags::IsComptimeOnly))
+            {
+                continue;
+            }
+            const auto* Header = Session.findLoadedDeclHeader(Val.NominalDef);
+            const auto* Info = Session.layoutTable().findNominalInfo(Type);
+            if (!Header || !Info)
+            {
+                continue;
+            }
+            TypeId FirstIface;
+            for (TypeId Cur = Type; Cur.valid() && !FirstIface.valid();)
+            {
+                const auto* CurInfo = Session.layoutTable().findNominalInfo(Cur);
+                if (!CurInfo)
+                {
+                    break;
+                }
+                if (!CurInfo->DirectParentInterfaces.empty())
+                {
+                    FirstIface = CurInfo->DirectParentInterfaces.front();
+                    break;
+                }
+                Cur = CurInfo->DirectBaseType;
+            }
+            if (FirstIface.valid())
+            {
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaComptimeOnlyInterfaceImpl>(Header->Origin.Source, Header->Origin.Span, formatTypeName(Session, Type), formatTypeName(Session, FirstIface));
+                Valid = false;
+            }
+        }
+
         return Valid;
     }
 } // namespace ink::sema

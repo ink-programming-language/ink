@@ -104,21 +104,43 @@ namespace ink::codegen
         const auto& Pointer = Session.typeTable().get(Expr.PtrExpr->type());
         INK_RETURN_IF(Pointer.Kind != hir::SemTypeKind::Pointer || Pointer.IsConstQual, failExpression(Expr, "invalid delete operand"));
         const auto Type = Pointer.ElementType;
-        const auto* Layout = Session.layoutTable().findLayout(Type);
-        INK_RETURN_IF(!Layout, failExpression(Expr, "missing delete layout"));
-        auto* Address = emitRvalue(Expr.PtrExpr, Builder);
-        INK_RETURN_IF(!Address || !canEmit(Builder), ExpressionStatus::Failed);
+        const auto& ElemInfo = Session.typeTable().get(Type);
+        const bool IsClass = hir::hasTypeFlag(ElemInfo.Flags, hir::TypeFlags::IsClass);
+        const bool IsInterface = hir::hasTypeFlag(ElemInfo.Flags, hir::TypeFlags::IsInterface);
+        const auto* Layout = IsInterface ? nullptr : Session.layoutTable().findLayout(Type);
+        INK_RETURN_IF(!IsInterface && !Layout, failExpression(Expr, "missing delete layout"));
+        auto* RawVal = emitRvalue(Expr.PtrExpr, Builder);
+        INK_RETURN_IF(!RawVal || !canEmit(Builder), ExpressionStatus::Failed);
+
+        llvm::Value* DataPtr = IsInterface ? Builder.CreateExtractValue(RawVal, 0U, "del.iface.data") : RawVal;
+        llvm::Value* StaticITable = IsInterface ? Builder.CreateExtractValue(RawVal, 1U, "del.iface.itable") : nullptr;
         auto* Destroy = llvm::BasicBlock::Create(Builder.getContext(), "delete.destroy", ActiveFunction);
         auto* Done = llvm::BasicBlock::Create(Builder.getContext(), "delete.done", ActiveFunction);
-        Builder.CreateCondBr(Builder.CreateIsNull(Address), Done, Destroy);
+        Builder.CreateCondBr(Builder.CreateIsNull(DataPtr), Done, Destroy);
         Builder.SetInsertPoint(Destroy);
-        emitDrop(Type, {Address, alignmentOfType(Type)}, Builder);
-        if (canEmit(Builder))
+        if (IsClass || IsInterface)
         {
-            auto* Free = getOrDeclareRuntime(hir::runtime::HeapFree);
-            INK_RETURN_IF(!Free, ExpressionStatus::Failed);
-            freeHeapStorage(Free, Abi.pointerSizedIntType(), *Layout, Address, Builder);
+            auto& Ctx = Abi.llvmContext();
+            auto* PtrTy = llvm::PointerType::getUnqual(Ctx);
+            auto* HeaderTy = Globals.vtableHeaderType();
+            const auto PtrAlign = llvm::Align(Session.target().pointerAlignment());
+            llvm::Value* TablePtr = IsInterface ? emitEffectiveInterfaceTable(DataPtr, StaticITable, Type, Builder) : Builder.CreateAlignedLoad(PtrTy, DataPtr, PtrAlign, "del.vptr");
+            INK_RETURN_IF(!TablePtr, ExpressionStatus::Failed);
+            auto* DeleteThunkPtr = Builder.CreateAlignedLoad(PtrTy, Builder.CreateStructGEP(HeaderTy, TablePtr, 6U), PtrAlign, "del.thunk");
+            auto* DeleteThunkTy = llvm::FunctionType::get(llvm::Type::getVoidTy(Ctx), {PtrTy}, false);
+            Builder.CreateCall(DeleteThunkTy, DeleteThunkPtr, {DataPtr});
             Builder.CreateBr(Done);
+        }
+        else
+        {
+            emitDrop(Type, {DataPtr, alignmentOfType(Type)}, Builder);
+            if (canEmit(Builder))
+            {
+                auto* Free = getOrDeclareRuntime(hir::runtime::HeapFree);
+                INK_RETURN_IF(!Free, ExpressionStatus::Failed);
+                freeHeapStorage(Free, Abi.pointerSizedIntType(), *Layout, DataPtr, Builder);
+                Builder.CreateBr(Done);
+            }
         }
         Builder.SetInsertPoint(Done);
         return ExpressionStatus::Void;

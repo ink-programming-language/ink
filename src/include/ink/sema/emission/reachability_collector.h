@@ -68,6 +68,8 @@ namespace ink::sema
             hir::DefId DeclDef;
             const hir::MonomorphKey* InstanceKey = nullptr;
             bool DefinedInCurrentPackage = false;
+            hir::DefId AllocMethodDef;
+            hir::DefId FreeMethodDef;
     };
 
     class GlobalAllocatorValidator final
@@ -75,7 +77,7 @@ namespace ink::sema
         public:
             explicit GlobalAllocatorValidator(SemaSession& Session);
 
-            std::expected<std::optional<ResolvedGlobalAllocator>, core::Diagnostic> validatePackageAllocator(std::span<const ModuleId> PackageModules) const;
+            std::expected<std::optional<ResolvedGlobalAllocator>, core::Diagnostic> validatePackageAllocator(std::span<const ModuleId> PackageModules, std::span<const hir::HirModule* const> HirModules = {}) const;
 
         private:
             SemaSession& Session;

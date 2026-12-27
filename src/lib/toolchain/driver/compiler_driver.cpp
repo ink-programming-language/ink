@@ -161,10 +161,28 @@ namespace ink::toolchain::driver
                 }
         };
 
+        sema::BootstrapMode toSemaBootstrapMode(DriverBootstrapMode Mode) noexcept
+        {
+            switch (Mode)
+            {
+            case DriverBootstrapMode::Normal:
+                return sema::BootstrapMode::Normal;
+            case DriverBootstrapMode::NoCore:
+                return sema::BootstrapMode::NoCore;
+            case DriverBootstrapMode::BuildingBuiltin:
+                return sema::BootstrapMode::BuildingBuiltin;
+            case DriverBootstrapMode::BuildingCore:
+                return sema::BootstrapMode::BuildingCore;
+            case DriverBootstrapMode::BuildingStdConcurrency:
+                return sema::BootstrapMode::BuildingStdConcurrency;
+            }
+            return sema::BootstrapMode::Normal;
+        }
+
         sema::SemaSessionOptions sessionOptions(const DriverCompileRequest& Request, const PackageInputs& Package)
         {
             auto RootSource = Request.PackageRoot ? std::nullopt : std::optional(Package.Files.front().PhysicalKey);
-            return {.Cancel = Request.Cancel, .CurrentPackageName = Package.PackageName, .PackageRootDir = pathToUtf8(Package.Root), .SingleFileRootSource = std::move(RootSource), .LintOverrides = Request.LintOverrides};
+            return {.Cancel = Request.Cancel, .CurrentPackageName = Package.PackageName, .PackageRootDir = pathToUtf8(Package.Root), .SingleFileRootSource = std::move(RootSource), .Mode = toSemaBootstrapMode(Request.BootstrapMode), .LintOverrides = Request.LintOverrides};
         }
 
         std::expected<sema::SemaCompileOutput, core::Diagnostic> checkPackage(sema::SemaSession& Session, const PackageInputs& Package, std::span<const frontend::parser::ParsedUnit> Units)
@@ -222,7 +240,7 @@ namespace ink::toolchain::driver
                     if (!Planned)
                     {
                         const auto Kind = Planned.error().Kind;
-                        const bool ModuleConflict = Kind == core::DiagnosticKind::SemaModulePhysicalFileAlias || Kind == core::DiagnosticKind::SemaModuleLeafDirConflict;
+                        const bool ModuleConflict = Kind == core::DiagnosticKind::SemaModulePhysicalFileAlias || Kind == core::DiagnosticKind::SemaModuleLeafDirConflict || Kind == core::DiagnosticKind::SemaSubmoduleUnderLeafModule || Kind == core::DiagnosticKind::SemaModulePathCaseOrNfcMismatch;
                         Diagnostics.report(std::move(Planned.error()));
                         return finish(ModuleConflict ? ToolExitCode::CheckFailed : ToolExitCode::InvocationFailed);
                     }

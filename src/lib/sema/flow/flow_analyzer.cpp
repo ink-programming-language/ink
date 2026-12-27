@@ -1195,6 +1195,14 @@ namespace ink::sema
     {
         // Inline projections share their owner's lifetime. A slice descriptor
         // and a dereferenced pointer do not own their pointees.
+        if (const auto* Cast = hir::dynCast<hir::HirCastExpr>(Place); Cast && (Cast->CastKind == hir::HirCastKind::ClassPtrOrRefUpcast || Cast->CastKind == hir::HirCastKind::MakeInterfaceFatPtr || Cast->CastKind == hir::HirCastKind::ParentInterfaceUpcast))
+        {
+            if (const auto* Inner = hir::dynCast<hir::HirBindRefExpr>(Cast->Operand))
+            {
+                return retainCallBorrow(Inner->TargetPlace);
+            }
+            return retainCallBorrow(Cast->Operand);
+        }
         if (const auto* Field = hir::dynCast<hir::HirFieldAccessExpr>(Place))
         {
             return retainCallBorrow(Field->Base);
@@ -1363,14 +1371,21 @@ namespace ink::sema
                 const auto Previous = ActiveCallBorrows.size();
                 const auto AnalyzeArgument = [&](const hir::HirExpr& Child)
                 {
-                    // A delegation destination identifies the storage already
+                    // A delegation or base subobject destination identifies the storage already
                     // supplied by the caller. It never reads a complete self.
                     const auto* Construction = hir::dynCast<hir::HirConstructExpr>(Expr);
-                    INK_RETURN_IF(Construction && Construction->Plan.TargetKind == hir::ConstructTargetKind::DelegatedSelf && Construction->Destination.placeExpr() == &Child);
+                    INK_RETURN_IF(Construction && (Construction->Plan.TargetKind == hir::ConstructTargetKind::DelegatedSelf || Construction->Plan.TargetKind == hir::ConstructTargetKind::BaseSubobject) && Construction->Destination.placeExpr() == &Child);
                     // A reference-returning method may designate a subobject
                     // of the receiver. Save its base through the RHS evaluation.
                     const auto* Direct = C ? C->directTarget() : nullptr;
                     const auto* Bound = hir::dynCast<hir::HirBindRefExpr>(&Child);
+                    if (!Bound)
+                    {
+                        if (const auto* Cast = hir::dynCast<hir::HirCastExpr>(&Child); Cast && (Cast->CastKind == hir::HirCastKind::ClassPtrOrRefUpcast || Cast->CastKind == hir::HirCastKind::MakeInterfaceFatPtr || Cast->CastKind == hir::HirCastKind::ParentInterfaceUpcast))
+                        {
+                            Bound = hir::dynCast<hir::HirBindRefExpr>(Cast->Operand);
+                        }
+                    }
                     if (AssignmentBases && Direct && Direct->Receiver == &Child && Bound && Session.typeTable().get(C->type()).Kind == hir::SemTypeKind::Reference)
                     {
                         analyzeExpr(Bound->TargetPlace, State, EmitDiags, AssignmentBases);
@@ -1391,9 +1406,20 @@ namespace ink::sema
                 };
                 hir::forEachChild(*Expr, AnalyzeArgument, IgnoreStmt);
                 ActiveCallBorrows.resize(Previous);
-                if (const auto* Ctor = hir::dynCast<hir::HirConstructExpr>(Expr); Ctor && Ctor->Plan.TargetKind == hir::ConstructTargetKind::DelegatedSelf && !State.IsDiverged)
+                if (const auto* Ctor = hir::dynCast<hir::HirConstructExpr>(Expr); Ctor && !State.IsDiverged)
                 {
-                    std::ranges::fill(State.ConstructorFields, SlotState::Initialized);
+                    if (Ctor->Plan.TargetKind == hir::ConstructTargetKind::DelegatedSelf)
+                    {
+                        std::ranges::fill(State.ConstructorFields, SlotState::Initialized);
+                    }
+                    else if (Ctor->Plan.TargetKind == hir::ConstructTargetKind::BaseSubobject)
+                    {
+                        if (const auto* Info = Session.layoutTable().findNominalInfo(ConstructedType))
+                        {
+                            const auto Limit = std::min<std::size_t>(Info->DirectFieldStartIndex, State.ConstructorFields.size());
+                            std::fill_n(State.ConstructorFields.begin(), Limit, SlotState::Initialized);
+                        }
+                    }
                 }
                 if (C && C->IsNoReturn)
                 {

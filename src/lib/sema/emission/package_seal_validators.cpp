@@ -7,6 +7,7 @@
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
 #include "ink/sema/emission/init_hook_scheduler.h"
 #include "ink/sema/emission/reachability_collector.h"
+#include "ink/sema/resolve/name_resolver.h"
 #include "ink/sema/session/module_interface.h"
 #include "ink/sema/session/sem_decl.h"
 #include "ink/sema/session/sema_session.h"
@@ -26,14 +27,14 @@ namespace ink::sema
     {
     }
 
-    std::expected<std::optional<ResolvedGlobalAllocator>, core::Diagnostic> GlobalAllocatorValidator::validatePackageAllocator(std::span<const ModuleId> PackageModules) const
+    std::expected<std::optional<ResolvedGlobalAllocator>, core::Diagnostic> GlobalAllocatorValidator::validatePackageAllocator(std::span<const ModuleId> PackageModules, std::span<const hir::HirModule* const> HirModules) const
     {
         std::optional<ResolvedGlobalAllocator> Found;
         const std::string PkgName = Session.options().CurrentPackageName;
 
         for (const ModuleId DepId : Session.loadedDependencyModules())
         {
-            if (ModuleInterface* DepMod = Session.getModule(DepId))
+            if (ModuleInterface* DepMod = Session.getModule(DepId); DepMod != nullptr && DepMod->isConcreteModule())
             {
                 const auto Alloc = Session.unwrapModuleLoad(DepMod->globalAllocator());
                 INK_RETURN_IF(!Alloc, std::optional<ResolvedGlobalAllocator>{});
@@ -45,6 +46,7 @@ namespace ink::sema
             }
         }
 
+        const SemDeclHeader* LocalHeader = nullptr;
         for (const ModuleId ModId : PackageModules)
         {
             for (const SemDeclHeader& Header : Session.declHeadersInModule(ModId))
@@ -55,9 +57,110 @@ namespace ink::sema
                 }
                 INK_RETURN_UNEXPECTED_IF(Found.has_value(), core::makeDiagnosticBuilder<core::DiagnosticKind::SemaMultipleGlobalAllocators>(Header.Origin.Span, PkgName).source(Header.Origin.Source).build());
                 Found = ResolvedGlobalAllocator{Header.Def, nullptr, true};
+                LocalHeader = &Header;
             }
         }
 
+        if (!Found || !Found->DefinedInCurrentPackage || LocalHeader == nullptr)
+        {
+            return Found;
+        }
+
+        const std::string DeclName = LocalHeader->Name != core::NAME_None ? std::string(core::NamePool::instance().text(LocalHeader->Name)) : std::string("<allocator>");
+        const auto InvalidAlloc = [&](std::string Reason)
+        {
+            return core::makeDiagnosticBuilder<core::DiagnosticKind::SemaInvalidGlobalAllocator>(LocalHeader->Origin.Span, DeclName, std::move(Reason)).source(LocalHeader->Origin.Source).build();
+        };
+
+        // 1. Verify static initialization qualification (INK-S0966).
+        for (const hir::HirModule* Mod : HirModules)
+        {
+            if (Mod == nullptr)
+            {
+                continue;
+            }
+            for (const hir::HirGlobalVar& Global : Mod->globals())
+            {
+                if (Global.GlobalDef == LocalHeader->Def && Global.HostInstanceKey == nullptr)
+                {
+                    INK_RETURN_UNEXPECTED_IF(Global.InitKind != hir::GlobalInitKind::StaticMaterialized, core::makeDiagnosticBuilder<core::DiagnosticKind::SemaGlobalAllocatorNotStaticInit>(LocalHeader->Origin.Span, DeclName).source(LocalHeader->Origin.Source).build());
+                }
+            }
+        }
+
+        // 2. Verify concrete host type kind: struct, enum, or union (mem-new-delete).
+        const SemVarDetail* Var = Session.findVarDetail(LocalHeader->Def);
+        INK_RETURN_UNEXPECTED_IF(Var == nullptr || !Var->Type.valid() || Var->Mutability != frontend::ast::MutabilityKind::Const, InvalidAlloc("#[globalAllocator] must be a static-initialized runtime 'const' variable"));
+        const hir::SemType& AllocType = Session.typeTable().get(Var->Type);
+        const bool IsNominal = AllocType.Kind == hir::SemTypeKind::Nominal || AllocType.Kind == hir::SemTypeKind::NominalInstance;
+        const SemDeclHeader* TypeHeader = IsNominal ? Session.findLoadedDeclHeader(AllocType.NominalDef) : nullptr;
+        const bool AllowedHostKind = TypeHeader != nullptr && (TypeHeader->Kind == SemDeclKind::Struct || TypeHeader->Kind == SemDeclKind::Enum || TypeHeader->Kind == SemDeclKind::Union) && !TypeHeader->IsOpaqueFfi && !hir::hasTypeFlag(AllocType.Flags, hir::TypeFlags::IsComptimeOnly);
+        INK_RETURN_UNEXPECTED_IF(!AllowedHostKind, InvalidAlloc("global allocator type must be a concrete non-opaque runtime 'struct', 'enum', or 'union'"));
+
+        const ExpandedContainer* PrimaryBody = Session.findExpandedContainer(TypeHeader->Def, AllocType.InstanceKey);
+        INK_RETURN_UNEXPECTED_IF(PrimaryBody == nullptr, InvalidAlloc("global allocator type must provide a primary definition"));
+
+        // 3. Validate original declarations of primary-definition `alloc` and `free` methods.
+        const hir::TypeId U8Ptr = Session.typeTable().internPointer(hir::TypeTable::builtin(hir::BuiltinType::U8), hir::Qualifier::Mut);
+        const hir::TypeId USize = hir::TypeTable::builtin(hir::BuiltinType::USize);
+        const hir::TypeId Void = hir::TypeTable::builtin(hir::BuiltinType::Void);
+        const auto& Symbols = Session.nameResolver().scope(PrimaryBody->ContainerScope).Symbols;
+        const auto FindMethod = [&](std::string_view MethodName, bool IsFree) -> std::expected<hir::DefId, core::Diagnostic>
+        {
+            const auto It = Symbols.find(core::NamePool::instance().intern(MethodName));
+            INK_RETURN_UNEXPECTED_IF(It == Symbols.end() || It->second.empty(), InvalidAlloc("missing required public method '" + std::string(MethodName) + "' in primary definition"));
+            std::optional<hir::DefId> Matched;
+            bool SawNoReturnFree = false;
+            bool SawPrivate = false;
+            for (const ScopeBindingEntry& Entry : It->second)
+            {
+                const SemDeclHeader* Member = Session.findLoadedDeclHeader(Entry.Def);
+                if (Member == nullptr || Member->Kind != SemDeclKind::Method || Member->IsStatic || Member->IsTemplate || Member->IsComptime || Member->IsAsync || Member->IsGenerator)
+                {
+                    continue;
+                }
+                const SemFunctionDetail* Fn = Session.findFunctionDetail(Entry.Def, AllocType.InstanceKey);
+                if (Fn == nullptr || !Fn->HasBody)
+                {
+                    continue;
+                }
+                const auto& Sig = Fn->Signature;
+                const bool ValidReceiver = Sig.HasReceiver && Sig.ReceiverIsConstRef;
+                const bool ValidAbi = Sig.CanonicalSig.Abi == hir::AbiKind::Ink && !Sig.CanonicalSig.IsCVariadic;
+                bool ValidParams = false;
+                if (!IsFree)
+                {
+                    ValidParams = Sig.Params.size() == 2U && Sig.CanonicalSig.Params.size() == 2U && !Sig.Params[0].IsForward && !Sig.Params[0].IsPack && !Sig.Params[1].IsForward && !Sig.Params[1].IsPack && Sig.CanonicalSig.Params[0].Type == USize && Sig.CanonicalSig.Params[1].Type == USize && Sig.CanonicalSig.ReturnType == U8Ptr;
+                }
+                else
+                {
+                    ValidParams = Sig.Params.size() == 3U && Sig.CanonicalSig.Params.size() == 3U && !Sig.Params[0].IsForward && !Sig.Params[0].IsPack && !Sig.Params[1].IsForward && !Sig.Params[1].IsPack && !Sig.Params[2].IsForward && !Sig.Params[2].IsPack && Sig.CanonicalSig.Params[0].Type == U8Ptr && Sig.CanonicalSig.Params[1].Type == USize && Sig.CanonicalSig.Params[2].Type == USize && Sig.CanonicalSig.ReturnType == Void;
+                }
+                if (!ValidReceiver || !ValidAbi || !ValidParams)
+                {
+                    continue;
+                }
+                if (Member->Visibility != frontend::ast::VisibilityKind::Public)
+                {
+                    SawPrivate = true;
+                    continue;
+                }
+                if (IsFree && (Fn->IsNoReturn || (Member->DecodedAttrs != nullptr && Member->DecodedAttrs->IsNoReturn)))
+                {
+                    SawNoReturnFree = true;
+                    continue;
+                }
+                INK_RETURN_UNEXPECTED_IF(Matched.has_value(), InvalidAlloc("ambiguous '" + std::string(MethodName) + "' method on global allocator"));
+                Matched = Entry.Def;
+            }
+            INK_RETURN_UNEXPECTED_IF(SawNoReturnFree, InvalidAlloc("global allocator 'free' method must not be marked '#[noreturn]'"));
+            INK_RETURN_UNEXPECTED_IF(!Matched && SawPrivate, InvalidAlloc("global allocator method '" + std::string(MethodName) + "' must be 'public'"));
+            INK_RETURN_UNEXPECTED_IF(!Matched, InvalidAlloc(IsFree ? "expected 'public func free(&const self, ptr: *u8, size: usize, align: usize) -> void' in primary definition" : "expected 'public func alloc(&const self, size: usize, align: usize) -> *u8' in primary definition"));
+            return *Matched;
+        };
+
+        INK_TRY_ASSIGN(Found->AllocMethodDef, FindMethod("alloc", false));
+        INK_TRY_ASSIGN(Found->FreeMethodDef, FindMethod("free", true));
         return Found;
     }
 

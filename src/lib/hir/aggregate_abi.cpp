@@ -110,6 +110,14 @@ namespace ink::hir
                     {
                         return Layout->EnumStorageType != Type && collect(Layout->EnumStorageType, Start, Size, Ink, Floats);
                     }
+                    if ((Entry.Kind == SemTypeKind::Pointer || Entry.Kind == SemTypeKind::Reference) && Entry.ElementType.valid() && Types.contains(Entry.ElementType) && hasTypeFlag(Types.get(Entry.ElementType).Flags, TypeFlags::IsInterface))
+                    {
+                        const auto Width = Target.pointerByteWidth();
+                        INK_RETURN_IF(Size != Width * 2U, false);
+                        add({Form::Pointer, Start, Width, Target.pointerAlignment()});
+                        add({Form::Pointer, Start + Width, Width, Target.pointerAlignment()});
+                        return true;
+                    }
                     if (const auto Primitive = primitiveByteSize(Entry, Target))
                     {
                         INK_RETURN_IF(Size != *Primitive, false);

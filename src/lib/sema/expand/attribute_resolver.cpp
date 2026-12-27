@@ -762,14 +762,29 @@ namespace ink::sema
             {
                 InvalidAttr("noreturn", "#[noreturn] function must return 'void'");
             }
-            if (Summary.IsVirtual || Summary.IsOverride || Summary.IsFinal)
+            if (Summary.IsVirtual)
+            {
+                const auto* Owner = Session.findLoadedDeclHeader(Header->OwnerDef);
+                if (!Owner || Owner->Kind != SemDeclKind::Class || Header->IsStatic || Header->Kind != SemDeclKind::Method || Header->Visibility != frontend::ast::VisibilityKind::Public || Header->IsTemplate || Header->IsComptime)
+                {
+                    InvalidAttr("virtual", "requires a public non-generic runtime instance method of a class");
+                }
+            }
+            if (Summary.IsFinal)
             {
                 const auto* Owner = Session.findLoadedDeclHeader(Header->OwnerDef);
                 if (!Owner || Owner->Kind != SemDeclKind::Class || Header->IsStatic || Header->Kind != SemDeclKind::Method)
                 {
-                    InvalidAttr(Summary.IsVirtual ? "virtual" : Summary.IsOverride ? "override"
-                                                                                   : "final",
-                                "requires a class instance method");
+                    InvalidAttr("final", "requires a class virtual instance method");
+                }
+            }
+            if (Summary.IsOverride)
+            {
+                const auto* Owner = Session.findLoadedDeclHeader(Header->OwnerDef);
+                const bool ValidOwner = Owner != nullptr && ((Owner->Kind == SemDeclKind::Class || Owner->Kind == SemDeclKind::Struct || Owner->Kind == SemDeclKind::Enum || Owner->Kind == SemDeclKind::Union) || (Owner->Kind == SemDeclKind::Interface && Fn->HasBody));
+                if (!ValidOwner || Header->IsStatic || (Header->Kind != SemDeclKind::Method && Header->Kind != SemDeclKind::ExplicitInterfaceImplMethod))
+                {
+                    InvalidAttr("override", "requires a non-static instance method on a type or a default interface method");
                 }
             }
             const auto HasValidHookSignature = [&]()

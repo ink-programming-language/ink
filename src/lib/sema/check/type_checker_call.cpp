@@ -319,9 +319,20 @@ namespace ink::sema
 
         const auto& Type = Session.typeTable().get(Plan.ParameterType);
         const bool IsRef = Type.Kind == hir::SemTypeKind::Reference;
-        Value = applyConversion(std::move(Value), IsRef ? Type.ElementType : Plan.ParameterType, Plan.Conversion.Action, Span);
+        if (IsRef)
+        {
+            const auto* Cast = std::get_if<hir::HirCastKind>(&Plan.Conversion.Action);
+            const bool IsPolyRef = Cast && (*Cast == hir::HirCastKind::ClassPtrOrRefUpcast || *Cast == hir::HirCastKind::MakeInterfaceFatPtr || *Cast == hir::HirCastKind::ParentInterfaceUpcast);
+            if (!IsPolyRef)
+            {
+                Value = applyConversion(std::move(Value), Type.ElementType, Plan.Conversion.Action, Span);
+                INK_RETURN_IF(Value.isError(), nullptr);
+            }
+            return bindReference(std::move(Value), Plan.ParameterType, ReferenceUse::Argument, Span);
+        }
+        Value = applyConversion(std::move(Value), Plan.ParameterType, Plan.Conversion.Action, Span);
         INK_RETURN_IF(Value.isError(), nullptr);
-        return IsRef ? bindReference(std::move(Value), Plan.ParameterType, ReferenceUse::Argument, Span) : initializeOwnedValue(Value, Span);
+        return initializeOwnedValue(Value, Span);
     }
 
     const hir::HirExpr* TypeChecker::evaluateDefaultArgument(const SemDeclHeader& Header, const SemParamDetail& Param)
@@ -415,9 +426,80 @@ namespace ink::sema
         return Ok;
     }
 
-    CheckedExprResult TypeChecker::checkCallExpr(const frontend::ast::CallExpr& Expr, ScopeId CurrentScope, std::optional<CheckedExprResult> BoundCallee)
+    CheckedExprResult TypeChecker::checkCallExpr(const frontend::ast::CallExpr& Expr, ScopeId CurrentScope, std::optional<CheckedExprResult> BoundCallee, std::optional<hir::TypeId> ExpectedType)
     {
         const auto Err = CheckedExprResult::error(Session.typeTable().builtinError());
+        // IIFE: (lambda(x) => x + 1)(5) directly checks arguments, infers omitted parameter types, and calls without boxing.
+        if (!BoundCallee)
+        {
+            const frontend::ast::Expr* Peeled = Expr.Callee;
+            while (const auto* Paren = frontend::ast::dynCast<frontend::ast::ParenExpr>(Peeled))
+            {
+                Peeled = Paren->Inner;
+            }
+            if (const auto* Lambda = frontend::ast::dynCast<frontend::ast::LambdaExpr>(Peeled))
+            {
+                std::vector<CheckedExprResult> IifeArgs;
+                std::vector<core::SourceRange> IifeSpans;
+                IifeArgs.reserve(Expr.Args.size());
+                IifeSpans.reserve(Expr.Args.size());
+                for (const auto& Arg : Expr.Args)
+                {
+                    if (Arg.IsPackExpansion)
+                    {
+                        unsupportedSyntax(Arg.Span, "argument pack expansion");
+                        return Err;
+                    }
+                    auto Val = checkExpr(Arg.Value, CurrentScope, std::nullopt, ExprUse::Argument);
+                    INK_RETURN_IF(Val.isError(), Err);
+                    IifeArgs.push_back(std::move(Val));
+                    IifeSpans.push_back(Arg.Span);
+                }
+                auto ClosureVal = checkLambdaExpr(*Lambda, CurrentScope, ExpectedType, IifeArgs, IifeSpans, true);
+                INK_RETURN_IF(ClosureVal.isError() || !ClosureVal.expression(), Err);
+                const auto& ClosureInfo = Session.typeTable().get(ClosureVal.Type);
+                const hir::DefId ClosureDef = ClosureInfo.NominalDef;
+                const auto* Detail = Session.findFunctionDetail(ClosureDef, ClosureInfo.InstanceKey);
+                INK_RETURN_IF(!Detail, Err);
+                const auto EnvRefType = Session.typeTable().internReference(ClosureVal.Type, hir::Qualifier::Const);
+                const auto* EnvRef = bindReference(std::move(ClosureVal), EnvRefType, ReferenceUse::Argument, Expr.Callee->getSourceRange());
+                INK_RETURN_IF(!EnvRef, Err);
+
+                const auto Span = Expr.getSourceRange();
+                const auto Plan = Overloads.resolveDirectCall("<lambda>", std::span(&ClosureDef, 1U), Expr.Args, IifeArgs, Active->IsComptimeOnly, Active->Source, Span, true, EnvRef);
+                INK_RETURN_IF(!Plan, Err);
+                std::vector<const hir::HirExpr*> OrderedArgs;
+                OrderedArgs.reserve(std::max(Plan->Arguments.size(), Plan->ParamToEvalOrderMap.size()));
+                for (std::size_t I = 0U; I < Plan->Arguments.size(); ++I)
+                {
+                    const auto* Mat = materializeArgument(std::move(IifeArgs[I]), Plan->Arguments[I], Expr.Args[I].Span, Detail->Signature.CanonicalSig.Abi);
+                    INK_RETURN_IF(!Mat, Err);
+                    OrderedArgs.push_back(Mat);
+                }
+                std::vector<std::uint32_t> ParamMap = Plan->ParamToEvalOrderMap;
+                for (std::size_t P = 0U; P < ParamMap.size(); ++P)
+                {
+                    if (ParamMap[P] == DirectCallPlan::UseDefault)
+                    {
+                        const auto* ClosureHdr = Session.findLoadedDeclHeader(ClosureDef);
+                        INK_RETURN_IF(!ClosureHdr || !ensureDefaultChecked(*ClosureHdr, *Detail, P), Err);
+                        const LintSnapshotGuard Replay(Session.lintScopes(), Session.context().lintRegistry().allActiveBitsMask());
+                        const auto* Val = evaluateDefaultArgument(*ClosureHdr, Detail->Signature.Params[P]);
+                        INK_RETURN_IF(!Val, Err);
+                        ParamMap[P] = static_cast<std::uint32_t>(OrderedArgs.size());
+                        OrderedArgs.push_back(Val);
+                    }
+                }
+                hir::HirCallDesc Desc;
+                Desc.Target = hir::HirDirectCallTarget{ClosureDef, ClosureInfo.InstanceKey, EnvRef};
+                Desc.ResultType = Detail->Signature.CanonicalSig.ReturnType;
+                Desc.IsNoReturn = Detail->IsNoReturn;
+                Desc.OrderedEvalArgs = OrderedArgs;
+                Desc.ParamToEvalOrderMap = ParamMap;
+                Desc.Span = Span;
+                return callResult(Desc);
+            }
+        }
         if (const auto* Member = frontend::ast::dynCast<frontend::ast::MemberAccessExpr>(Expr.Callee); Member && Member->Base->getKind() == frontend::ast::ExprKind::Self && Member->Member.isIdentifier())
         {
             const auto* Owner = Session.findLoadedDeclHeader(Active->OwnerDef);
@@ -491,11 +573,37 @@ namespace ink::sema
             return Err;
         }
         const hir::SemFuncSig* Indirect = nullptr;
+        bool ExplicitCalleeMove = false;
         if (Callee.overloads().empty())
         {
             const auto& Info = Session.typeTable().get(Callee.Type);
+            if (Info.Kind == hir::SemTypeKind::Closure && Info.NominalDef.valid())
+            {
+                const hir::DefId ClosureDef = Info.NominalDef;
+                const auto* ClosureHdr = Session.findLoadedDeclHeader(ClosureDef);
+                const hir::HirExpr* EnvArg = nullptr;
+                if (ClosureHdr && ClosureHdr->IsAsync)
+                {
+                    EnvArg = initializeOwnedValue(Callee, Expr.Callee->getSourceRange());
+                    INK_RETURN_IF(!EnvArg, Err);
+                }
+                else
+                {
+                    const auto EnvRefType = Session.typeTable().internReference(Callee.Type, hir::Qualifier::Const);
+                    EnvArg = bindReference(std::move(Callee), EnvRefType, ReferenceUse::Argument, Expr.Callee->getSourceRange());
+                    INK_RETURN_IF(!EnvArg, Err);
+                }
+                BoundCall Call;
+                INK_RETURN_IF(!bindCallArguments(Call, "<closure>", std::span(&ClosureDef, 1U), Expr.Args, CurrentScope, Span, EnvArg, nullptr, std::nullopt, true), Err);
+                return callResult(Call.Desc);
+            }
             INK_RETURN_IF(Info.Kind != hir::SemTypeKind::Function || !Info.FuncSig, errorExpr<core::DiagnosticKind::SemaExprNotCallableIndexableOrDeref>(Expr.Callee->getSourceRange(), sema::formatTypeName(Session, Callee.Type), "called"));
             Indirect = Info.FuncSig;
+            if (!hir::isSingleSlotFunction(*Indirect) && Callee.expression() != nullptr)
+            {
+                const auto Kind = Callee.expression()->kind();
+                ExplicitCalleeMove = Kind == hir::HirExprKind::MoveSlot || Kind == hir::HirExprKind::MovePlace;
+            }
             for (const auto& Arg : Expr.Args)
             {
                 if (Arg.IsPackExpansion)
@@ -510,8 +618,114 @@ namespace ink::sema
 
         const auto* First = Indirect ? nullptr : Session.findLoadedDeclHeader(Callee.overloads().front());
         const auto Name = First && First->Name != core::NAME_None ? core::NamePool::instance().text(First->Name) : std::string_view("<func>");
+
+        // Handle Type.method(receiver, args...) qualified static calls (class-super-dispatch).
+        if (!Indirect && Callee.QualifiedReceiverType.valid())
+        {
+            auto SplitLayer = [&](std::span<const hir::DefId> Layer, std::vector<hir::DefId>& StaticOut, std::vector<hir::DefId>& InstanceOut)
+            {
+                for (const auto Cand : Layer)
+                {
+                    const auto* Hdr = Session.findLoadedDeclHeader(Cand);
+                    if (Hdr && Hdr->IsStatic)
+                    {
+                        StaticOut.push_back(Cand);
+                    }
+                    else if (Hdr)
+                    {
+                        InstanceOut.push_back(Cand);
+                    }
+                }
+            };
+            std::vector<std::vector<hir::DefId>> StaticLayers;
+            std::vector<std::vector<hir::DefId>> InstanceLayers;
+            {
+                std::vector<hir::DefId> S0;
+                std::vector<hir::DefId> I0;
+                SplitLayer(Callee.overloads(), S0, I0);
+                if (!S0.empty())
+                {
+                    StaticLayers.push_back(std::move(S0));
+                }
+                if (!I0.empty())
+                {
+                    InstanceLayers.push_back(std::move(I0));
+                }
+                for (const auto& Fb : Callee.FallbackLayers)
+                {
+                    std::vector<hir::DefId> SL;
+                    std::vector<hir::DefId> IL;
+                    SplitLayer(Fb, SL, IL);
+                    if (!SL.empty())
+                    {
+                        StaticLayers.push_back(std::move(SL));
+                    }
+                    if (!IL.empty())
+                    {
+                        InstanceLayers.push_back(std::move(IL));
+                    }
+                }
+            }
+            const bool TryInstance = !InstanceLayers.empty() && !Expr.Args.empty() && !Expr.Args.front().Label && !Expr.Args.front().IsPackExpansion;
+            if (!StaticLayers.empty() && !TryInstance)
+            {
+                BoundCall Call;
+                const auto Rest = std::span<const std::vector<hir::DefId>>(StaticLayers).subspan(1U);
+                INK_RETURN_IF(!bindCallArguments(Call, Name, StaticLayers.front(), Expr.Args, CurrentScope, Span, nullptr, nullptr, std::nullopt, true, false, Rest), Err);
+                return callResult(Call.Desc);
+            }
+            if (TryInstance)
+            {
+                // Probe receiver (first positional arg) without auto-deref on pointers.
+                const auto RecvVal = checkExpr(Expr.Args.front().Value, CurrentScope, std::nullopt, ExprUse::Argument);
+                INK_RETURN_IF(RecvVal.isError(), Err);
+                const hir::TypeId QualType = Callee.QualifiedReceiverType;
+                const bool RecvMatches = RecvVal.expression() != nullptr && (RecvVal.Type == QualType || ConversionChecker::polymorphicUpcastKind(Session, RecvVal.Type, QualType).has_value());
+                if (RecvMatches)
+                {
+                    std::vector<std::vector<hir::DefId>> EligibleLayers;
+                    for (const auto& Layer : InstanceLayers)
+                    {
+                        std::vector<hir::DefId> Eligible;
+                        for (const auto Cand : Layer)
+                        {
+                            const auto* Detail = Session.readFunctionSignature(Cand, Active->Source, Span);
+                            if (!Detail)
+                            {
+                                continue;
+                            }
+                            if (Detail->Signature.ReceiverIsMutRef && RecvVal.Category != hir::PlaceCategory::MutablePlace)
+                            {
+                                continue;
+                            }
+                            Eligible.push_back(Cand);
+                        }
+                        if (!Eligible.empty())
+                        {
+                            EligibleLayers.push_back(std::move(Eligible));
+                        }
+                    }
+                    if (!EligibleLayers.empty())
+                    {
+                        BoundCall Call;
+                        const auto Rest = std::span<const std::vector<hir::DefId>>(EligibleLayers).subspan(1U);
+                        INK_RETURN_IF(!bindCallArguments(Call, Name, EligibleLayers.front(), Expr.Args.subspan(1U), CurrentScope, Span, RecvVal.expression(), nullptr, std::nullopt, true, false, Rest), Err);
+                        return callResult(Call.Desc);
+                    }
+                }
+                if (!StaticLayers.empty())
+                {
+                    BoundCall Call;
+                    const auto Rest = std::span<const std::vector<hir::DefId>>(StaticLayers).subspan(1U);
+                    INK_RETURN_IF(!bindCallArguments(Call, Name, StaticLayers.front(), Expr.Args, CurrentScope, Span, nullptr, nullptr, std::nullopt, true, false, Rest), Err);
+                    return callResult(Call.Desc);
+                }
+                return errorExpr<core::DiagnosticKind::SemaNoMatchingOverload>(Span, Name, "receiver does not match qualified type '" + formatTypeName(Session, QualType) + "'");
+            }
+        }
+
         BoundCall Call;
-        INK_RETURN_IF(!bindCallArguments(Call, Name, Callee.overloads(), Expr.Args, CurrentScope, Span, Indirect ? Callee.expression() : Callee.Receiver, Indirect), Err);
+        INK_RETURN_IF(!bindCallArguments(Call, Name, Callee.overloads(), Expr.Args, CurrentScope, Span, Indirect ? Callee.expression() : Callee.Receiver, Indirect, std::nullopt, Callee.BypassVirtualDispatch, ExplicitCalleeMove, Callee.FallbackLayers), Err);
         return callResult(Call.Desc);
     }
 
@@ -541,6 +755,7 @@ namespace ink::sema
         hir::HirBuilder Scratch(Arena, Session.typeTable());
         auto Trial = *Active;
         Trial.Progress = nullptr;
+        Trial.IsSpeculative = true;
         Trial.Builder = &Scratch;
         Trial.CurrentCleanup = Scratch.beginFunction({.OwnerDef = Trial.OwnerDef, .Signature = {.ReturnType = Trial.ReturnType}, .IsComptimeOnly = Trial.IsComptimeOnly, .Source = Trial.Source, .Span = Value->getSourceRange()}, Trial.Coroutine);
         const ScopedValue SwitchState(Active, &Trial);
@@ -598,13 +813,139 @@ namespace ink::sema
 
     // Constructors and ordinary calls use the same independent probe, private
     // contextual checks, winner replay and definition-site default arguments.
-    bool TypeChecker::bindCallArguments(BoundCall& Call, std::string_view Name, std::span<const hir::DefId> Candidates, std::span<const frontend::ast::Argument> Args, ScopeId CurrentScope, core::SourceRange Span, const hir::HirExpr* ReceiverOrCallee, const hir::SemFuncSig* Indirect, std::optional<CheckedExprResult> Single)
+    bool TypeChecker::bindCallArguments(BoundCall& Call, std::string_view Name, std::span<const hir::DefId> Candidates, std::span<const frontend::ast::Argument> Args, ScopeId CurrentScope, core::SourceRange Span, const hir::HirExpr* ReceiverOrCallee, const hir::SemFuncSig* Indirect, std::optional<CheckedExprResult> Single, bool BypassVirtualDispatch, bool ExplicitCalleeMove, std::span<const std::vector<hir::DefId>> FallbackLayers)
     {
+        // Pre-resolve contextual parameter types for lambda arguments with omitted annotations per closure-type-inference.
+        std::vector<std::optional<hir::TypeId>> ContextualLambdaTypes(Args.size());
+        for (std::size_t I = 0U; I < Args.size(); ++I)
+        {
+            if (Single && I == 0U)
+            {
+                continue;
+            }
+            if (!isLambdaWithInferredTypes(Args[I].Value))
+            {
+                continue;
+            }
+            const frontend::ast::Expr* Peeled = Args[I].Value;
+            while (const auto* Paren = frontend::ast::dynCast<frontend::ast::ParenExpr>(Peeled))
+            {
+                Peeled = Paren->Inner;
+            }
+            const auto* Lambda = frontend::ast::cast<frontend::ast::LambdaExpr>(Peeled);
+            std::vector<const hir::SemFuncSig*> MatchingParamSigs;
+            if (Indirect && I < Indirect->Params.size())
+            {
+                const auto& PT = Session.typeTable().get(argumentValueType(Indirect->Params[I].Type));
+                if (PT.Kind == hir::SemTypeKind::Function && PT.FuncSig && PT.FuncSig->Params.size() == Lambda->Params.size())
+                {
+                    MatchingParamSigs.push_back(PT.FuncSig);
+                }
+            }
+            else if (!Indirect)
+            {
+                for (const hir::DefId CandDef : Candidates)
+                {
+                    const auto* Detail = Session.readFunctionSignature(CandDef, Active->Source, Span);
+                    if (!Detail)
+                    {
+                        continue;
+                    }
+                    const auto& Params = Detail->Signature.Params;
+                    if (Args.size() > Params.size() && !Detail->Signature.CanonicalSig.IsCVariadic)
+                    {
+                        continue;
+                    }
+                    std::optional<std::size_t> ParamIdx;
+                    if (Args[I].Label && Args[I].Label->isIdentifier())
+                    {
+                        for (std::size_t P = 0U; P < Params.size(); ++P)
+                        {
+                            if (!Params[P].IsAnonymous && Params[P].Name == Args[I].Label->identifier())
+                            {
+                                ParamIdx = P;
+                                break;
+                            }
+                        }
+                    }
+                    else if (I < Params.size())
+                    {
+                        ParamIdx = I;
+                    }
+                    if (!ParamIdx.has_value())
+                    {
+                        continue;
+                    }
+                    const auto& PT = Session.typeTable().get(argumentValueType(Params[*ParamIdx].Type));
+                    if (PT.Kind == hir::SemTypeKind::Function && PT.FuncSig && PT.FuncSig->Params.size() == Lambda->Params.size())
+                    {
+                        MatchingParamSigs.push_back(PT.FuncSig);
+                    }
+                }
+            }
+            if (MatchingParamSigs.empty())
+            {
+                continue;
+            }
+            // Verify consensus on every omitted parameter type (no speculative trial on conflicting overloads!).
+            const auto* FirstSig = MatchingParamSigs.front();
+            std::vector<hir::SemFuncParam> ConsensusParams(Lambda->Params.size());
+            bool Conflict = false;
+            for (std::size_t P = 0U; P < Lambda->Params.size(); ++P)
+            {
+                const hir::TypeId ExpectedP = FirstSig->Params[P].Type;
+                for (std::size_t C = 1U; C < MatchingParamSigs.size(); ++C)
+                {
+                    if (MatchingParamSigs[C]->Params[P].Type != ExpectedP)
+                    {
+                        if (const auto* Normal = Lambda->Params[P].normal(); Normal && Normal->Type == nullptr)
+                        {
+                            Conflict = true;
+                            break;
+                        }
+                    }
+                }
+                if (Conflict)
+                {
+                    break;
+                }
+                ConsensusParams[P] = {ExpectedP};
+            }
+            if (Conflict)
+            {
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaLambdaTypeInferenceFailed>(Active->Source, Args[I].Span, "overloaded call candidates disagree on omitted lambda parameter type");
+                return false;
+            }
+            hir::TypeId ConsensusRet = FirstSig->ReturnType;
+            for (std::size_t C = 1U; C < MatchingParamSigs.size(); ++C)
+            {
+                if (MatchingParamSigs[C]->ReturnType != ConsensusRet)
+                {
+                    ConsensusRet = Session.typeTable().builtinError();
+                    break;
+                }
+            }
+            hir::SemFuncSig ConsensusSig;
+            ConsensusSig.Abi = FirstSig->Abi;
+            ConsensusSig.Spelling = FirstSig->Spelling;
+            ConsensusSig.Params = ConsensusParams;
+            ConsensusSig.ReturnType = ConsensusRet;
+            ContextualLambdaTypes[I] = Session.typeTable().internFunc(ConsensusSig);
+        }
+
         std::vector<CheckedExprResult> Probed(Args.size());
         bool Failed = false;
         for (std::size_t I = 0; I < Args.size(); ++I)
         {
-            Failed |= !probeArgument(Args[I], CurrentScope, Probed[I], std::move(Single));
+            if (ContextualLambdaTypes[I].has_value())
+            {
+                Probed[I] = checkExpr(Args[I].Value, CurrentScope, ContextualLambdaTypes[I], ExprUse::Argument);
+                Failed |= Probed[I].isError();
+            }
+            else
+            {
+                Failed |= !probeArgument(Args[I], CurrentScope, Probed[I], std::move(Single));
+            }
         }
         INK_RETURN_IF(Failed, false);
         const auto MatchLiteral = [&](std::size_t I, hir::TypeId Parameter)
@@ -620,7 +961,8 @@ namespace ink::sema
         std::optional<DirectCallPlan> Direct;
         if (Indirect)
         {
-            Desc.Target = hir::HirIndirectCallTarget{ReceiverOrCallee, hir::isSingleSlotFunction(*Indirect) ? hir::IndirectCallKind::SingleSlotFuncPtr : hir::IndirectCallKind::TwoSlotFunc};
+            const auto IndKind = hir::isSingleSlotFunction(*Indirect) ? hir::IndirectCallKind::SingleSlotFuncPtr : (ExplicitCalleeMove ? hir::IndirectCallKind::TwoSlotFuncExplicitMove : hir::IndirectCallKind::TwoSlotFunc);
+            Desc.Target = hir::HirIndirectCallTarget{ReceiverOrCallee, IndKind};
             Desc.ResultType = Indirect->ReturnType;
             for (std::size_t I = 0; I < Probed.size(); ++I)
             {
@@ -646,19 +988,91 @@ namespace ink::sema
         }
         else
         {
-            Direct = Overloads.resolveDirectCall(Name, Candidates, Args, Probed, Active->IsComptimeOnly, Active->Source, Span, true, ReceiverOrCallee, MatchLiteral);
+            if (FallbackLayers.empty())
+            {
+                Direct = Overloads.resolveDirectCall(Name, Candidates, Args, Probed, Active->IsComptimeOnly, Active->Source, Span, true, ReceiverOrCallee, MatchLiteral);
+            }
+            else
+            {
+                std::vector<std::vector<hir::DefId>> AllLayers;
+                AllLayers.reserve(1U + FallbackLayers.size());
+                AllLayers.emplace_back(Candidates.begin(), Candidates.end());
+                for (const auto& Layer : FallbackLayers)
+                {
+                    AllLayers.push_back(Layer);
+                }
+                Direct = Overloads.resolveLayeredCall(Name, AllLayers, Args, Probed, Active->IsComptimeOnly, Active->Source, Span, true, ReceiverOrCallee, MatchLiteral);
+            }
             INK_RETURN_IF(!Direct, false);
             const hir::HirExpr* Receiver = ReceiverOrCallee;
+            const hir::TypeId StaticRecvType = Receiver ? Receiver->type() : hir::TypeId{};
             if (Receiver && Direct->Detail->Signature.HasReceiver && !Direct->Detail->Signature.ReceiverIsByValue)
             {
                 CheckedExprResult Base;
                 Base.Payload = Receiver;
                 Base.Type = Receiver->type();
                 Base.Category = Receiver->category();
-                Receiver = bindReference(Base, Direct->Detail->Signature.CanonicalSig.ReceiverType, ReferenceUse::Argument, Receiver->span());
+                const hir::TypeId ExpectedRef = Direct->Detail->Signature.CanonicalSig.ReceiverType;
+                const bool IsInterfaceRecv = hir::hasTypeFlag(Session.typeTable().get(StaticRecvType).Flags, hir::TypeFlags::IsInterface);
+                // When calling through an interface receiver &I, bind to &I / &const I directly (NOT parent interface)
+                // so the virtual call carries the receiver's static interface table slot!
+                const hir::TypeId BindRefType = (!BypassVirtualDispatch && IsInterfaceRecv) ? Session.typeTable().internReference(StaticRecvType, Direct->Detail->Signature.ReceiverIsMutRef ? hir::Qualifier::Mut : hir::Qualifier::Const) : ExpectedRef;
+                Receiver = bindReference(Base, BindRefType, ReferenceUse::Argument, Receiver->span());
                 INK_RETURN_IF(!Receiver, false);
             }
-            Desc.Target = hir::HirDirectCallTarget{Direct->Header->Def, nullptr, Receiver};
+            else if (Receiver && Direct->Detail->Signature.HasReceiver && Direct->Detail->Signature.ReceiverIsByValue)
+            {
+                CheckedExprResult Base;
+                Base.Payload = Receiver;
+                Base.Type = Receiver->type();
+                Base.Category = Receiver->category();
+                Receiver = initializeOwnedValue(Base, Receiver->span());
+                INK_RETURN_IF(!Receiver, false);
+            }
+
+            // Decide between DirectStatic, ClassVirtualSlot, and InterfaceVirtualSlot.
+            bool EmittedVirtual = false;
+            if (!BypassVirtualDispatch && Receiver != nullptr && StaticRecvType.valid())
+            {
+                const auto& RecvTypeInfo = Session.typeTable().get(StaticRecvType);
+                if (hir::hasTypeFlag(RecvTypeInfo.Flags, hir::TypeFlags::IsInterface))
+                {
+                    if (const auto* Hier = Session.findNominalHierarchy(StaticRecvType))
+                    {
+                        if (const auto It = Hier->InterfaceBindings.find(StaticRecvType); It != Hier->InterfaceBindings.end())
+                        {
+                            for (std::uint32_t SlotIdx = 0U; SlotIdx < It->second.size(); ++SlotIdx)
+                            {
+                                if (It->second[SlotIdx].Requirement.MethodDef == Direct->Header->Def)
+                                {
+                                    Desc.Target = hir::HirVirtualCallTarget{Receiver, SlotIdx, StaticRecvType};
+                                    EmittedVirtual = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                else if (hir::hasTypeFlag(RecvTypeInfo.Flags, hir::TypeFlags::IsClass))
+                {
+                    if (const auto* VTable = Session.layoutTable().findClassVTable(StaticRecvType))
+                    {
+                        for (std::uint32_t SlotIdx = 0U; SlotIdx < VTable->MethodSlots.size(); ++SlotIdx)
+                        {
+                            if (VTable->MethodSlots[SlotIdx].MethodDef == Direct->Header->Def)
+                            {
+                                Desc.Target = hir::HirVirtualCallTarget{Receiver, SlotIdx, std::nullopt};
+                                EmittedVirtual = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!EmittedVirtual)
+            {
+                Desc.Target = hir::HirDirectCallTarget{Direct->Header->Def, nullptr, Receiver};
+            }
             Desc.ResultType = Direct->Detail->Signature.CanonicalSig.ReturnType;
             Desc.IsNoReturn = Direct->Detail->IsNoReturn;
             Plans = std::move(Direct->Arguments);
@@ -680,15 +1094,41 @@ namespace ink::sema
         }
         if (Direct)
         {
+            const SemDeclHeader* DefaultHeader = Direct->Header;
+            const SemFunctionDetail* DefaultDetail = Direct->Detail;
+            if (Direct->Header->Kind == SemDeclKind::Method && Direct->Header->OwnerDef.valid())
+            {
+                if (const auto OwnerType = Session.typeTable().findNominal(Direct->Header->OwnerDef))
+                {
+                    if (const auto* Hier = Session.findNominalHierarchy(*OwnerType))
+                    {
+                        for (std::size_t S = 0U; S < Hier->MethodSlots.size() && S < Hier->VirtualIntroDecls.size(); ++S)
+                        {
+                            if (Hier->MethodSlots[S].MethodDef == Direct->Header->Def && Hier->VirtualIntroDecls[S].MethodDef != Direct->Header->Def)
+                            {
+                                if (const auto* IntroHdr = Session.findLoadedDeclHeader(Hier->VirtualIntroDecls[S].MethodDef))
+                                {
+                                    if (const auto* IntroFn = Session.findFunctionDetail(Hier->VirtualIntroDecls[S].MethodDef))
+                                    {
+                                        DefaultHeader = IntroHdr;
+                                        DefaultDetail = IntroFn;
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             for (std::size_t P = 0; P < ParamMap.size(); ++P)
             {
                 if (ParamMap[P] == DirectCallPlan::UseDefault)
                 {
-                    INK_RETURN_IF(!ensureDefaultChecked(*Direct->Header, *Direct->Detail, P), false);
+                    INK_RETURN_IF(!ensureDefaultChecked(*DefaultHeader, *DefaultDetail, P), false);
                     // Definition-site lints belong to ensureDefaultChecked. Rebuild
                     // only this operand with fresh caller slots and the same effects.
                     const LintSnapshotGuard Replay(Session.lintScopes(), Session.context().lintRegistry().allActiveBitsMask());
-                    const auto* Value = evaluateDefaultArgument(*Direct->Header, Direct->Detail->Signature.Params[P]);
+                    const auto* Value = evaluateDefaultArgument(*DefaultHeader, DefaultDetail->Signature.Params[P]);
                     INK_RETURN_IF(!Value, false);
                     ParamMap[P] = static_cast<std::uint32_t>(OrderedArgs.size());
                     OrderedArgs.push_back(Value);

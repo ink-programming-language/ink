@@ -1,0 +1,899 @@
+#include "ink/sema/check/type_checker.h"
+
+#include "ink/core/diagnostic/diagnostic.h"
+#include "ink/core/name/name_pool.h"
+#include "ink/core/support/macro_utils.h"
+#include "ink/hir/hir_builder.h"
+#include "ink/sema/check/conversion_checker.h"
+#include "ink/sema/comptime/comptime_value.h"
+#include "ink/sema/diagnostics/lint_registry.h"
+#include "ink/sema/diagnostics/sema_diag_emitter.h"
+#include "ink/sema/expand/attribute_resolver.h"
+#include "ink/sema/flow/flow_analyzer.h"
+#include "ink/sema/query/query_engine.h"
+#include "ink/sema/resolve/name_resolver.h"
+#include "ink/sema/resolve/operator_protocol.h"
+#include "ink/sema/session/sem_decl.h"
+#include "ink/sema/session/sema_session.h"
+#include "ink/sema/session/type_display.h"
+#include "ink/sema/types/type_resolver.h"
+#include "type_checker_diagnostics.h"
+
+#include <algorithm>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+namespace ink::sema
+{
+    namespace
+    {
+        bool sameRefModifier(frontend::ast::RefModifierKind Mod, const hir::SemType& ExpectedParam) noexcept
+        {
+            switch (Mod)
+            {
+            case frontend::ast::RefModifierKind::None:
+                return ExpectedParam.Kind != hir::SemTypeKind::Reference;
+            case frontend::ast::RefModifierKind::Ref:
+                return ExpectedParam.Kind == hir::SemTypeKind::Reference && !ExpectedParam.IsConstQual;
+            case frontend::ast::RefModifierKind::ConstRef:
+                return ExpectedParam.Kind == hir::SemTypeKind::Reference && ExpectedParam.IsConstQual;
+            }
+            return false;
+        }
+
+        const frontend::ast::LambdaExpr* unwrapLambda(const frontend::ast::Expr* Expr) noexcept
+        {
+            while (const auto* Paren = frontend::ast::dynCast<frontend::ast::ParenExpr>(Expr))
+            {
+                Expr = Paren->Inner;
+            }
+            return frontend::ast::dynCast<frontend::ast::LambdaExpr>(Expr);
+        }
+    } // namespace
+
+    bool TypeChecker::isLambdaWithInferredTypes(const frontend::ast::Expr* Expr) noexcept
+    {
+        const auto* Lambda = unwrapLambda(Expr);
+        INK_RETURN_IF(!Lambda, false);
+        for (const auto& Param : Lambda->Params)
+        {
+            if (const auto* Normal = Param.normal(); Normal && Normal->Type == nullptr)
+            {
+                return true;
+            }
+        }
+        return Lambda->ReturnType == nullptr;
+    }
+
+    CheckedExprResult TypeChecker::checkLambdaExpr(const frontend::ast::LambdaExpr& Expr, ScopeId CurrentScope, std::optional<hir::TypeId> ExpectedType, std::span<const CheckedExprResult> IifeArgs, std::span<const core::SourceRange> IifeArgSpans, bool IsIife)
+    {
+        const auto Err = CheckedExprResult::error(Session.typeTable().builtinError());
+        const auto Span = Expr.getSourceRange();
+        auto& Table = Session.typeTable();
+
+        // Decode lambda attributes (e.g. #[abi("C")], #[noreturn], #[inline], #[cold], #[allow(...)]).
+        std::uint64_t LambdaAllowMask = 0U;
+        DeclAttrSummary AttrSummary;
+        if (!Expr.Attributes.empty())
+        {
+            const std::uint64_t ErrorsBefore = Session.diagEmitter().hardErrorCount();
+            const auto EvalAttrs = AttrResolver.evalDeclAttributes(InstantiatedDeclKey{}, CurrentScope, Expr.Attributes, MetaTargetBit::Lambda, AttributeScope::Local, false);
+            INK_RETURN_IF(Session.diagEmitter().hardErrorCount() > ErrorsBefore, Err);
+            LambdaAllowMask = AttrResolver.collectAllowLintMask(EvalAttrs);
+            for (const auto& Attr : EvalAttrs)
+            {
+                if (Attr.BuiltinKind == BuiltinAttrKind::NoReturn)
+                {
+                    AttrSummary.IsNoReturn = true;
+                }
+                else if (Attr.BuiltinKind == BuiltinAttrKind::Cold)
+                {
+                    AttrSummary.IsCold = true;
+                }
+                else if (Attr.BuiltinKind == BuiltinAttrKind::Inline)
+                {
+                    AttrSummary.InlineHint = hir::InlineHintKind::Hint;
+                    if (!Attr.EvaluatedArgs.empty())
+                    {
+                        const auto& Val = Session.constValPool().get(Attr.EvaluatedArgs.front());
+                        if (Val.Kind == ComptimeValueKind::String)
+                        {
+                            if (Val.stringValue() == "always")
+                            {
+                                AttrSummary.InlineHint = hir::InlineHintKind::Always;
+                            }
+                            else if (Val.stringValue() == "never")
+                            {
+                                AttrSummary.InlineHint = hir::InlineHintKind::Never;
+                            }
+                        }
+                    }
+                }
+                else if (Attr.BuiltinKind == BuiltinAttrKind::Abi && !Attr.EvaluatedArgs.empty())
+                {
+                    const auto& Val = Session.constValPool().get(Attr.EvaluatedArgs.front());
+                    if (Val.Kind == ComptimeValueKind::String)
+                    {
+                        if (const auto Parsed = hir::parseAbi(Val.stringValue()))
+                        {
+                            AttrSummary.HasExplicitAbi = true;
+                            AttrSummary.ExplicitAbi = *Parsed;
+                        }
+                    }
+                }
+            }
+        }
+        const AllowScopeGuard LambdaLintGuard(Session.lintScopes(), LambdaAllowMask);
+
+        // Extract expected signature hints when ExpectedType is a Function type.
+        const hir::SemFuncSig* ExpectedSig = nullptr;
+        std::optional<hir::TypeId> ExpectedRetType;
+        if (ExpectedType.has_value() && Table.contains(*ExpectedType))
+        {
+            const auto& ExpInfo = Table.get(*ExpectedType);
+            if (ExpInfo.Kind == hir::SemTypeKind::Function && ExpInfo.FuncSig != nullptr)
+            {
+                ExpectedSig = ExpInfo.FuncSig;
+                if (ExpInfo.FuncSig->ReturnType != Table.builtinError())
+                {
+                    ExpectedRetType = ExpInfo.FuncSig->ReturnType;
+                }
+            }
+            else if (IsIife && *ExpectedType != Table.builtinError())
+            {
+                ExpectedRetType = *ExpectedType;
+            }
+        }
+
+        // 1. Check and evaluate captures in the OUTER lexical scope (left to right).
+        struct CaptureBindingInfo
+        {
+                core::Name Name = core::NAME_None;
+                hir::FieldMeta Field;
+                const hir::HirExpr* InitHir = nullptr;
+                bool IsSelf = false;
+                core::SourceRange Span;
+        };
+        std::vector<CaptureBindingInfo> Captures;
+        std::unordered_set<core::Name> SeenCaptureNames;
+        bool CaptureFailed = false;
+        if (Expr.Captures.has_value())
+        {
+            for (const auto& Cap : *Expr.Captures)
+            {
+                if (Cap.IsPackExpansion)
+                {
+                    unsupportedSyntax(Cap.Span, "capture pack expansion");
+                    return Err;
+                }
+                if (Cap.IsSelf)
+                {
+                    const auto SelfName = core::NamePool::instance().intern("self");
+                    if (!SeenCaptureNames.insert(SelfName).second)
+                    {
+                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaLambdaCaptureInvalid>(Active->Source, Cap.Span, "self", "duplicate capture of 'self'");
+                        CaptureFailed = true;
+                        continue;
+                    }
+                    if (!Active->ReceiverSlot.valid() && !Active->ClosureSelfCaptureIndex.has_value())
+                    {
+                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaLambdaCaptureInvalid>(Active->Source, Cap.Span, "self", "no enclosing 'self' to capture");
+                        CaptureFailed = true;
+                        continue;
+                    }
+                    const auto* OwnerHdr = Session.findLoadedDeclHeader(Active->OwnerDef);
+                    if (OwnerHdr && OwnerHdr->Kind == SemDeclKind::Constructor)
+                    {
+                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaLambdaCaptureInvalid>(Active->Source, Cap.Span, "self", "cannot capture 'self' during Phase 1 constructor initialization");
+                        CaptureFailed = true;
+                        continue;
+                    }
+                    CheckedExprResult SelfVal;
+                    if (Active->ClosureSelfCaptureIndex.has_value())
+                    {
+                        const auto& EnvTy = Table.get(Active->ClosureEnvType);
+                        const auto& SelfField = EnvTy.ClosureCaptures[*Active->ClosureSelfCaptureIndex];
+                        const auto* EnvRef = Active->Builder->buildSlotRef(Active->ClosureEnvSlot, Active->ClosureEnvType, hir::PlaceCategory::ConstPlace, Cap.Span);
+                        const auto* FieldExpr = Active->Builder->buildFieldAccess(EnvRef, *Active->ClosureSelfCaptureIndex, SelfField.FieldType, hir::PlaceCategory::ConstPlace, hir::PackedAccess::Aligned, Cap.Span);
+                        if (SelfField.IsRef)
+                        {
+                            const auto& RefInfo = Table.get(SelfField.FieldType);
+                            SelfVal.Type = RefInfo.ElementType;
+                            SelfVal.Category = RefInfo.IsConstQual ? hir::PlaceCategory::ConstPlace : hir::PlaceCategory::MutablePlace;
+                            SelfVal.Payload = Active->Builder->buildDeref(FieldExpr, SelfVal.Type, SelfVal.Category, Cap.Span);
+                        }
+                        else
+                        {
+                            SelfVal.Type = SelfField.FieldType;
+                            SelfVal.Category = hir::PlaceCategory::ConstPlace;
+                            SelfVal.Payload = FieldExpr;
+                        }
+                    }
+                    else
+                    {
+                        const auto& Receiver = Table.get(Active->ReceiverType);
+                        const bool Ref = Receiver.Kind == hir::SemTypeKind::Reference;
+                        const auto* Slot = Active->Builder->buildSlotRef(Active->ReceiverSlot, Active->ReceiverType, Ref ? hir::PlaceCategory::ConstPlace : hir::PlaceCategory::MutablePlace, Cap.Span);
+                        SelfVal.Type = Ref ? Receiver.ElementType : Active->ReceiverType;
+                        SelfVal.Category = Receiver.IsConstQual ? hir::PlaceCategory::ConstPlace : hir::PlaceCategory::MutablePlace;
+                        SelfVal.Payload = Ref ? Active->Builder->buildDeref(Slot, SelfVal.Type, SelfVal.Category, Cap.Span) : Slot;
+                    }
+                    if (Cap.Modifier == frontend::ast::RefModifierKind::None)
+                    {
+                        const auto& ElemInfo = Table.get(SelfVal.Type);
+                        if (hir::hasTypeFlag(ElemInfo.Flags, hir::TypeFlags::IsInterface) || (hir::hasTypeFlag(ElemInfo.Flags, hir::TypeFlags::IsClass) && !ConversionChecker::isFinalClass(Session, SelfVal.Type)))
+                        {
+                            Session.diagEmitter().reportError<core::DiagnosticKind::SemaLambdaCaptureInvalid>(Active->Source, Cap.Span, "self", "by-value capture of 'self' requires a value type or #[final] class");
+                            CaptureFailed = true;
+                            continue;
+                        }
+                        const auto* Owned = initializeOwnedValue(SelfVal, Cap.Span);
+                        if (!Owned)
+                        {
+                            CaptureFailed = true;
+                            continue;
+                        }
+                        hir::FieldMeta Meta{.Name = SelfName, .FieldType = SelfVal.Type, .IsConst = true, .IsRef = false};
+                        Captures.push_back({SelfName, Meta, Owned, true, Cap.Span});
+                    }
+                    else
+                    {
+                        const bool WantMut = Cap.Modifier == frontend::ast::RefModifierKind::Ref;
+                        if (WantMut && SelfVal.Category != hir::PlaceCategory::MutablePlace)
+                        {
+                            Session.diagEmitter().reportError<core::DiagnosticKind::SemaLambdaCaptureInvalid>(Active->Source, Cap.Span, "self", "cannot capture read-only 'self' as mutable reference");
+                            CaptureFailed = true;
+                            continue;
+                        }
+                        const auto RefTy = Table.internReference(SelfVal.Type, WantMut ? hir::Qualifier::Mut : hir::Qualifier::Const);
+                        const auto* Bound = bindReference(std::move(SelfVal), RefTy, ReferenceUse::Argument, Cap.Span);
+                        if (!Bound)
+                        {
+                            CaptureFailed = true;
+                            continue;
+                        }
+                        hir::FieldMeta Meta{.Name = SelfName, .FieldType = RefTy, .IsConst = !WantMut, .IsRef = true};
+                        Captures.push_back({SelfName, Meta, Bound, true, Cap.Span});
+                    }
+                    continue;
+                }
+
+                if (!Cap.Name.isIdentifier())
+                {
+                    unsupportedSyntax(Cap.Span, "dynamic capture name");
+                    return Err;
+                }
+                const core::Name CapName = Cap.Name.identifier();
+                const std::string CapText(core::NamePool::instance().text(CapName));
+                if (!SeenCaptureNames.insert(CapName).second)
+                {
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaLambdaCaptureInvalid>(Active->Source, Cap.Span, CapText, "duplicate capture name");
+                    CaptureFailed = true;
+                    continue;
+                }
+
+                CheckedExprResult TargetVal;
+                if (Cap.Init != nullptr)
+                {
+                    TargetVal = checkExpr(Cap.Init, CurrentScope, std::nullopt, ExprUse::Value);
+                }
+                else
+                {
+                    frontend::ast::IdentifierExpr IdentExpr(CapName, Cap.Name.Span);
+                    TargetVal = checkIdentifierExpr(IdentExpr, CurrentScope, ExprUse::Value);
+                }
+                if (TargetVal.isError())
+                {
+                    CaptureFailed = true;
+                    continue;
+                }
+                if (Cap.Modifier == frontend::ast::RefModifierKind::None)
+                {
+                    TargetVal = landUntypedToDefault(std::move(TargetVal), Cap.Span);
+                    if (TargetVal.isError() || !TargetVal.expression())
+                    {
+                        CaptureFailed = true;
+                        continue;
+                    }
+                    const auto& CapTypeInfo = Table.get(TargetVal.Type);
+                    if (CapTypeInfo.Kind == hir::SemTypeKind::Void || hir::hasTypeFlag(CapTypeInfo.Flags, hir::TypeFlags::IsInterface | hir::TypeFlags::IsOpaqueFfi))
+                    {
+                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaLambdaCaptureInvalid>(Active->Source, Cap.Span, CapText, "cannot capture value of type '" + formatTypeName(Session, TargetVal.Type) + "'");
+                        CaptureFailed = true;
+                        continue;
+                    }
+                    if (!Expr.IsComptime && hir::hasTypeFlag(CapTypeInfo.Flags, hir::TypeFlags::IsComptimeOnly))
+                    {
+                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaLambdaCaptureInvalid>(Active->Source, Cap.Span, CapText, "runtime lambda cannot capture compile-time value");
+                        CaptureFailed = true;
+                        continue;
+                    }
+                    const auto* Owned = initializeOwnedValue(TargetVal, Cap.Span);
+                    if (!Owned)
+                    {
+                        CaptureFailed = true;
+                        continue;
+                    }
+                    hir::FieldMeta Meta{.Name = CapName, .FieldType = TargetVal.Type, .IsConst = true, .IsRef = false};
+                    Captures.push_back({CapName, Meta, Owned, false, Cap.Span});
+                }
+                else
+                {
+                    const bool WantMut = Cap.Modifier == frontend::ast::RefModifierKind::Ref;
+                    if (!TargetVal.expression() || TargetVal.Category == hir::PlaceCategory::Rvalue)
+                    {
+                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaLambdaCaptureInvalid>(Active->Source, Cap.Span, CapText, "reference capture requires an lvalue place");
+                        CaptureFailed = true;
+                        continue;
+                    }
+                    if (TargetVal.expression()->isUnalignedPacked())
+                    {
+                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaPackedUnalignedAccessForbidden>(Active->Source, Cap.Span, formatTypeName(Session, TargetVal.Type), "lambda reference capture");
+                        CaptureFailed = true;
+                        continue;
+                    }
+                    if (WantMut && TargetVal.Category != hir::PlaceCategory::MutablePlace)
+                    {
+                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaLambdaCaptureInvalid>(Active->Source, Cap.Span, CapText, "cannot capture read-only place as mutable reference");
+                        CaptureFailed = true;
+                        continue;
+                    }
+                    if (!Expr.IsComptime && hir::hasTypeFlag(Table.get(TargetVal.Type).Flags, hir::TypeFlags::IsComptimeOnly))
+                    {
+                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaLambdaCaptureInvalid>(Active->Source, Cap.Span, CapText, "runtime lambda cannot capture compile-time place by reference");
+                        CaptureFailed = true;
+                        continue;
+                    }
+                    const auto RefTy = Table.internReference(TargetVal.Type, WantMut ? hir::Qualifier::Mut : hir::Qualifier::Const);
+                    const auto* Bound = bindReference(std::move(TargetVal), RefTy, ReferenceUse::Argument, Cap.Span);
+                    if (!Bound)
+                    {
+                        CaptureFailed = true;
+                        continue;
+                    }
+                    hir::FieldMeta Meta{.Name = CapName, .FieldType = RefTy, .IsConst = !WantMut, .IsRef = true};
+                    Captures.push_back({CapName, Meta, Bound, false, Cap.Span});
+                }
+            }
+        }
+        INK_RETURN_IF(CaptureFailed, Err);
+
+        // 2. Resolve parameter types (explicit, expected FuncType, IIFE arg, or default initializer).
+        if (ExpectedSig != nullptr && Expr.Params.size() != ExpectedSig->Params.size())
+        {
+            return errorExpr<core::DiagnosticKind::SemaLambdaTypeInferenceFailed>(Span, "parameter count does not match expected function type");
+        }
+        std::vector<SemParamDetail> ParamDetails;
+        std::vector<hir::SemFuncParam> CanonicalParams;
+        ParamDetails.reserve(Expr.Params.size());
+        CanonicalParams.reserve(Expr.Params.size());
+        std::unordered_set<core::Name> SeenParamNames;
+        bool ParamFailed = false;
+        for (std::size_t I = 0U; I < Expr.Params.size(); ++I)
+        {
+            const auto* Normal = Expr.Params[I].normal();
+            if (!Normal)
+            {
+                unsupportedSyntax(Span, "spliced lambda parameter");
+                return Err;
+            }
+            if (Normal->IsPack)
+            {
+                unsupportedSyntax(Normal->Name.Span, "lambda parameter pack");
+                return Err;
+            }
+            const bool IsAnon = Normal->Name.isDiscard();
+            const core::Name PName = Normal->Name.isIdentifier() ? Normal->Name.identifier() : core::NAME_None;
+            if (!IsAnon)
+            {
+                if (SeenCaptureNames.contains(PName))
+                {
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaLambdaCaptureInvalid>(Active->Source, Normal->Name.Span, std::string(core::NamePool::instance().text(PName)), "lambda parameter collides with capture name");
+                    ParamFailed = true;
+                }
+                else if (!SeenParamNames.insert(PName).second)
+                {
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaDuplicateDeclaration>(Active->Source, Normal->Name.Span, std::string(core::NamePool::instance().text(PName)));
+                    ParamFailed = true;
+                }
+            }
+            if (Normal->Modifier == frontend::ast::RefModifierKind::Ref && Normal->DefaultValue != nullptr)
+            {
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaMutRefParamDefaultForbidden>(Active->Source, Normal->Name.Span, PName != core::NAME_None ? std::string(core::NamePool::instance().text(PName)) : std::string("_"));
+                ParamFailed = true;
+            }
+
+            hir::TypeId ParamTy;
+            if (Normal->Type != nullptr)
+            {
+                ParamTy = Types.resolveTypeNode(Normal->Type, CurrentScope, {}, TypePositionKind::ValueParam, nullptr, Expr.IsComptime || Active->IsComptimeOnly);
+                if (ParamTy == Err.Type)
+                {
+                    ParamFailed = true;
+                    continue;
+                }
+                if (Normal->Modifier != frontend::ast::RefModifierKind::None && Table.get(ParamTy).Kind != hir::SemTypeKind::Reference)
+                {
+                    ParamTy = Table.internReference(ParamTy, Normal->Modifier == frontend::ast::RefModifierKind::Ref ? hir::Qualifier::Mut : hir::Qualifier::Const);
+                }
+            }
+            else if (ExpectedSig != nullptr && I < ExpectedSig->Params.size())
+            {
+                const hir::TypeId ExpParamTy = ExpectedSig->Params[I].Type;
+                if (!sameRefModifier(Normal->Modifier, Table.get(ExpParamTy)))
+                {
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaLambdaTypeInferenceFailed>(Active->Source, Normal->Name.Span, "reference modifier does not match expected parameter type '" + formatTypeName(Session, ExpParamTy) + "'");
+                    ParamFailed = true;
+                    continue;
+                }
+                ParamTy = ExpParamTy;
+            }
+            else if (I < IifeArgs.size() && !IifeArgs[I].isError())
+            {
+                auto ArgVal = IifeArgs[I];
+                const auto ArgSpan = I < IifeArgSpans.size() ? IifeArgSpans[I] : Normal->Name.Span;
+                if (Normal->DefaultValue != nullptr)
+                {
+                    auto DefVal = checkExpr(Normal->DefaultValue, CurrentScope, std::nullopt, ExprUse::Value);
+                    if (DefVal.isError())
+                    {
+                        ParamFailed = true;
+                        continue;
+                    }
+                    const std::array<CheckedExprResult, 2> Both{ArgVal, DefVal};
+                    const hir::TypeId Unified = unifyBranchArmTypes(Both, Normal->Name.Span, nullptr);
+                    if (!Unified.valid() || Unified == Err.Type)
+                    {
+                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaLambdaTypeInferenceFailed>(Active->Source, Normal->Name.Span, "cannot unify immediate call argument with parameter default");
+                        ParamFailed = true;
+                        continue;
+                    }
+                    ParamTy = Unified;
+                }
+                else
+                {
+                    ArgVal = landUntypedToDefault(std::move(ArgVal), ArgSpan);
+                    if (ArgVal.isError())
+                    {
+                        ParamFailed = true;
+                        continue;
+                    }
+                    ParamTy = ArgVal.Type;
+                }
+                if (Normal->Modifier != frontend::ast::RefModifierKind::None)
+                {
+                    ParamTy = Table.internReference(ParamTy, Normal->Modifier == frontend::ast::RefModifierKind::Ref ? hir::Qualifier::Mut : hir::Qualifier::Const);
+                }
+            }
+            else if (Normal->DefaultValue != nullptr)
+            {
+                auto DefVal = checkExpr(Normal->DefaultValue, CurrentScope, std::nullopt, ExprUse::Value);
+                DefVal = landUntypedToDefault(std::move(DefVal), Normal->DefaultValue->getSourceRange());
+                if (DefVal.isError())
+                {
+                    ParamFailed = true;
+                    continue;
+                }
+                ParamTy = DefVal.Type;
+                if (Normal->Modifier != frontend::ast::RefModifierKind::None)
+                {
+                    ParamTy = Table.internReference(ParamTy, Normal->Modifier == frontend::ast::RefModifierKind::Ref ? hir::Qualifier::Mut : hir::Qualifier::Const);
+                }
+            }
+            else
+            {
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaLambdaTypeInferenceFailed>(Active->Source, Normal->Name.Span, "omitted parameter type requires expected function type, immediate call argument, or default value");
+                ParamFailed = true;
+                continue;
+            }
+
+            if (!ParamTy.valid() || ParamTy == Err.Type || Table.get(ParamTy).Kind == hir::SemTypeKind::Void)
+            {
+                ParamFailed = true;
+                continue;
+            }
+            if (!Expr.IsComptime && !Layouts.computeLayout(ParamTy, Active->Source, Normal->Name.Span))
+            {
+                ParamFailed = true;
+                continue;
+            }
+            SemParamDetail PDetail;
+            PDetail.Name = PName;
+            PDetail.Type = ParamTy;
+            PDetail.IsAnonymous = IsAnon;
+            PDetail.TypeSyntax = Normal->Type;
+            PDetail.DefaultAst = Normal->DefaultValue;
+            PDetail.DefinitionScope = CurrentScope;
+            PDetail.Span = Normal->Name.Span;
+            ParamDetails.push_back(PDetail);
+            CanonicalParams.push_back({ParamTy});
+        }
+        INK_RETURN_IF(ParamFailed, Err);
+
+        // 3. Determine explicit vs inferred return type.
+        std::optional<hir::TypeId> ExplicitOrExpectedRet;
+        bool HasExplicitRetAnnotation = false;
+        if (Expr.ReturnType != nullptr)
+        {
+            HasExplicitRetAnnotation = true;
+            const hir::TypeId ResolvedRet = Types.resolveTypeNode(Expr.ReturnType, CurrentScope, {}, TypePositionKind::ReturnType, nullptr, Expr.IsComptime || Active->IsComptimeOnly);
+            INK_RETURN_IF(ResolvedRet == Err.Type, Err);
+            ExplicitOrExpectedRet = ResolvedRet;
+        }
+        else if (AttrSummary.IsNoReturn)
+        {
+            ExplicitOrExpectedRet = Table.builtinVoid();
+        }
+        else if (ExpectedRetType.has_value())
+        {
+            ExplicitOrExpectedRet = *ExpectedRetType;
+        }
+
+        // Allocate unique synthetic Closure declaration & DefId.
+        const std::uint32_t ClosureOrder = Session.allocateClosureExpandedOrder(Active->OwnerModule);
+        SemDeclHeader ClosureHdr;
+        ClosureHdr.OwnerDef = Active->OwnerDef;
+        ClosureHdr.LexicalScope = CurrentScope;
+        ClosureHdr.InheritedAllowLintMask = Session.lintScopes().currentEffectiveMask();
+        ClosureHdr.Kind = SemDeclKind::Closure;
+        ClosureHdr.Name = core::NamePool::instance().intern("$lambda_" + std::to_string(ClosureOrder));
+        ClosureHdr.Visibility = frontend::ast::VisibilityKind::Private;
+        ClosureHdr.IsComptime = Expr.IsComptime;
+        ClosureHdr.IsAsync = Expr.IsAsync;
+        ClosureHdr.IsSynthesized = true;
+        ClosureHdr.ExpandedOrder = ClosureOrder;
+        ClosureHdr.Origin.Source = Active->Source;
+        ClosureHdr.Origin.Span = Span;
+        ClosureHdr.Origin.KeywordOriginModule = Active->OwnerModule;
+        ClosureHdr.Origin.KeywordTokenOrdinal = Expr.Introducer.PrePruneOrdinal;
+        const hir::DefId ClosureDef = Session.allocateDefId(Active->OwnerModule, std::move(ClosureHdr));
+
+        std::vector<hir::FieldMeta> CaptureMetas;
+        CaptureMetas.reserve(Captures.size());
+        for (auto& Cap : Captures)
+        {
+            CaptureMetas.push_back(Cap.Field);
+        }
+
+        const hir::AbiKind LambdaAbi = AttrSummary.HasExplicitAbi ? AttrSummary.ExplicitAbi : hir::AbiKind::Ink;
+
+        // Helper to lower the lambda body given a concrete or to-be-inferred return type.
+        const auto PrepareBodyScope = [&](ScopeId BodyScope, hir::HirBuilder& BodyBuilder, ActiveFuncState& BodyState, hir::TypeId ClosureTy) -> bool
+        {
+            // Slot 0: hidden ClosureEnv parameter.
+            BodyState.ClosureEnvType = ClosureTy;
+            BodyState.ClosureEnvSlot = BodyBuilder.allocateSlot(hir::HirSlotDesc{.Kind = hir::LocalSlotKind::ClosureEnv, .Name = core::NamePool::instance().intern("$env"), .Type = ClosureTy, .Mutability = hir::Qualifier::Const, .BindingKind = hir::SlotBindingKind::Value, .Span = Span, .DeclarationScope = BodyState.CurrentCleanup});
+            if (BodyState.Coroutine.has_value() && !hir::hasTypeFlag(Table.get(ClosureTy).Flags, hir::TypeFlags::HasTrivialDrop))
+            {
+                const auto EnvFlag = BodyBuilder.allocateDropFlagForSlot(BodyState.ClosureEnvSlot);
+                BodyBuilder.registerCleanupAction(BodyState.CurrentCleanup, {.Kind = hir::CleanupActionKind::DropSlotIfFlagged, .TargetSlot = BodyState.ClosureEnvSlot, .ConditionFlag = EnvFlag, .Source = Active->Source, .Span = Span, .Origin = BodyBuilder.currentOrigin()});
+            }
+
+            // Bind captured variables into BodyScope pointing to ClosureEnv fields.
+            for (std::uint32_t I = 0U; I < Captures.size(); ++I)
+            {
+                const auto& Cap = Captures[I];
+                if (Cap.IsSelf)
+                {
+                    BodyState.ClosureSelfCaptureIndex = I;
+                    BodyState.ReceiverType = Cap.Field.FieldType;
+                    continue;
+                }
+                SemDeclHeader CapHdr;
+                CapHdr.OwnerDef = ClosureDef;
+                CapHdr.LexicalScope = BodyScope;
+                CapHdr.Kind = SemDeclKind::LocalVar;
+                CapHdr.Name = Cap.Name;
+                CapHdr.Origin.Source = Active->Source;
+                CapHdr.Origin.Span = Cap.Span;
+                const hir::DefId CapDef = Session.allocateDefId(Active->OwnerModule, std::move(CapHdr));
+                SemVarDetail CapVar;
+                CapVar.Type = Cap.Field.FieldType;
+                CapVar.Mutability = (Cap.Field.IsRef && !Cap.Field.IsConst) ? frontend::ast::MutabilityKind::Var : frontend::ast::MutabilityKind::Const;
+                CapVar.HasInitializer = true;
+                Session.storeVarDetail(CapDef, std::move(CapVar));
+                ScopeBindingEntry CapEntry;
+                CapEntry.Def = CapDef;
+                CapEntry.VisibleFromOrder = 0U;
+                CapEntry.IsValueBinding = true;
+                if (!Session.nameResolver().declareSymbol(BodyScope, Cap.Name, CapEntry, Active->Source, Cap.Span))
+                {
+                    return false;
+                }
+                BodyState.ClosureCaptureFieldByDef[CapDef] = I;
+            }
+
+            // Bind lambda parameters into BodyScope.
+            for (const auto& P : ParamDetails)
+            {
+                const auto& PTypeInfo = Table.get(P.Type);
+                const bool IsRef = PTypeInfo.Kind == hir::SemTypeKind::Reference;
+                const hir::LocalSlotId Slot = BodyBuilder.allocateSlot(hir::HirSlotDesc{.Kind = hir::LocalSlotKind::Param, .Name = P.IsAnonymous ? core::NAME_None : P.Name, .Type = P.Type, .Mutability = IsRef ? hir::Qualifier::Const : hir::Qualifier::Mut, .BindingKind = IsRef ? hir::SlotBindingKind::Reference : hir::SlotBindingKind::Value, .Span = P.Span});
+                if (!IsRef && !hir::hasTypeFlag(PTypeInfo.Flags, hir::TypeFlags::HasTrivialDrop))
+                {
+                    const auto Flag = BodyBuilder.allocateDropFlagForSlot(Slot);
+                    BodyBuilder.registerCleanupAction(BodyState.CurrentCleanup, {.Kind = hir::CleanupActionKind::DropSlotIfFlagged, .TargetSlot = Slot, .ConditionFlag = Flag, .Source = Active->Source, .Span = P.Span, .Origin = BodyBuilder.currentOrigin()});
+                }
+                if (!P.IsAnonymous && P.Name != core::NAME_None)
+                {
+                    SemDeclHeader PHdr;
+                    PHdr.OwnerDef = ClosureDef;
+                    PHdr.LexicalScope = BodyScope;
+                    PHdr.Kind = SemDeclKind::Param;
+                    PHdr.Name = P.Name;
+                    PHdr.Origin.Source = Active->Source;
+                    PHdr.Origin.Span = P.Span;
+                    const hir::DefId PDef = Session.allocateDefId(Active->OwnerModule, std::move(PHdr));
+                    SemVarDetail PVar;
+                    PVar.Type = P.Type;
+                    PVar.Mutability = IsRef ? frontend::ast::MutabilityKind::Const : frontend::ast::MutabilityKind::Var;
+                    PVar.HasInitializer = true;
+                    Session.storeVarDetail(PDef, std::move(PVar));
+                    ScopeBindingEntry PEntry;
+                    PEntry.Def = PDef;
+                    PEntry.VisibleFromOrder = 0U;
+                    PEntry.IsValueBinding = true;
+                    if (!Session.nameResolver().declareSymbol(BodyScope, P.Name, PEntry, Active->Source, P.Span))
+                    {
+                        return false;
+                    }
+                    BodyState.LocalSlotsByDef[PDef] = Slot;
+                    if (!IsRef)
+                    {
+                        BodyState.LocalBorrowOrigins.emplace(Slot, P.Span);
+                    }
+                }
+            }
+            return true;
+        };
+
+        // 4. Infer return type if omitted and not dictated by ExpectedRetType.
+        hir::TypeId FinalRetType;
+        if (ExplicitOrExpectedRet.has_value())
+        {
+            FinalRetType = *ExplicitOrExpectedRet;
+        }
+        else if (const auto* ArrowExpr = Expr.exprBody())
+        {
+            // Probe arrow expression in scratch builder to determine decayed return type.
+            hir::SemFuncSig ProbeSig{.Abi = LambdaAbi, .Spelling = frontend::ast::FuncTypeSpelling::Func, .Params = CanonicalParams, .ReturnType = Table.builtinVoid()};
+            const hir::TypeId ProbeClosureTy = Table.internClosure(ClosureDef, nullptr, CaptureMetas, ProbeSig, Expr.IsComptime);
+            hir::HirArena ScratchArena;
+            hir::HirBuilder ScratchBuilder(ScratchArena, Table);
+            const auto ProbeScope = Session.nameResolver().createScope(CurrentScope, Active->OwnerModule, ScopeKind::LambdaParams, ClosureDef);
+            auto ProbeState = ActiveFuncState::beginFunction(ScratchBuilder, {.OwnerDef = ClosureDef, .Signature = ProbeSig, .IsComptimeOnly = Expr.IsComptime || Active->IsComptimeOnly, .IsNoReturn = AttrSummary.IsNoReturn, .HasClosureEnvParam = true, .Source = Active->Source, .Span = Span});
+            ProbeState.IsSpeculative = true;
+            INK_RETURN_IF(!PrepareBodyScope(ProbeScope, ScratchBuilder, ProbeState, ProbeClosureTy), Err);
+            CheckedExprResult ProbeVal;
+            {
+                const ScopedValue Guard(Active, &ProbeState);
+                ProbeVal = checkExpr(ArrowExpr, ProbeScope, std::nullopt);
+                ProbeVal = landUntypedToDefault(std::move(ProbeVal), ArrowExpr->getSourceRange());
+            }
+            INK_RETURN_IF(ProbeVal.isError(), Err);
+            FinalRetType = ProbeVal.IsDivergent ? Table.builtinVoid() : ProbeVal.Type;
+        }
+        else if (const auto* BlockBody = Expr.blockBody())
+        {
+            // Pass 1: probe block body collecting direct return expressions for multi-return unification.
+            hir::SemFuncSig ProbeSig{.Abi = LambdaAbi, .Spelling = frontend::ast::FuncTypeSpelling::Func, .Params = CanonicalParams, .ReturnType = Table.builtinVoid()};
+            const hir::TypeId ProbeClosureTy = Table.internClosure(ClosureDef, nullptr, CaptureMetas, ProbeSig, Expr.IsComptime);
+            hir::HirArena ScratchArena;
+            hir::HirBuilder ScratchBuilder(ScratchArena, Table);
+            const auto ProbeScope = Session.nameResolver().createScope(CurrentScope, Active->OwnerModule, ScopeKind::LambdaParams, ClosureDef);
+            auto ProbeState = ActiveFuncState::beginFunction(ScratchBuilder, {.OwnerDef = ClosureDef, .Signature = ProbeSig, .IsComptimeOnly = Expr.IsComptime || Active->IsComptimeOnly, .IsNoReturn = AttrSummary.IsNoReturn, .HasClosureEnvParam = true, .Source = Active->Source, .Span = Span});
+            ProbeState.IsSpeculative = true;
+            LambdaReturnCollector Collector;
+            ProbeState.InferReturnCollector = &Collector;
+            INK_RETURN_IF(!PrepareBodyScope(ProbeScope, ScratchBuilder, ProbeState, ProbeClosureTy), Err);
+            const std::uint64_t ErrorsBeforeProbe = Session.diagEmitter().hardErrorCount();
+            {
+                const ScopedValue Guard(Active, &ProbeState);
+                static_cast<void>(checkBlockStmt(BlockBody, ProbeScope, ProbeState.CurrentCleanup, false));
+            }
+            INK_RETURN_IF(Session.diagEmitter().hardErrorCount() > ErrorsBeforeProbe, Err);
+            if (Collector.HasVoidReturn && !Collector.NonVoidReturns.empty())
+            {
+                return errorExpr<core::DiagnosticKind::SemaLambdaTypeInferenceFailed>(Span, "cannot mix void and non-void return statements in lambda body");
+            }
+            if (Collector.NonVoidReturns.empty())
+            {
+                FinalRetType = Table.builtinVoid();
+            }
+            else
+            {
+                const hir::TypeId Unified = unifyBranchArmTypes(Collector.NonVoidReturns, Span, nullptr);
+                if (!Unified.valid() || Unified == Err.Type)
+                {
+                    return errorExpr<core::DiagnosticKind::SemaLambdaTypeInferenceFailed>(Span, "return expressions in lambda body do not unify to a single type");
+                }
+                FinalRetType = Unified;
+            }
+        }
+        else
+        {
+            return Err;
+        }
+
+        if (!Expr.IsComptime && FinalRetType != Table.builtinVoid() && !Layouts.computeLayout(FinalRetType, Active->Source, Span))
+        {
+            return Err;
+        }
+
+        // 5. Finalize ClosureType and SemFunctionDetail.
+        hir::SemFuncSig FinalSig;
+        FinalSig.Abi = LambdaAbi;
+        FinalSig.Spelling = frontend::ast::FuncTypeSpelling::Func;
+        FinalSig.Params = CanonicalParams;
+        FinalSig.ReturnType = FinalRetType;
+
+        // Note: re-interning with a distinct synthetic ClosureDef if probe created a placeholder ClosureType with wrong return type.
+        hir::DefId FinalClosureDef = ClosureDef;
+        if (!ExplicitOrExpectedRet.has_value() && FinalRetType != Table.builtinVoid())
+        {
+            const std::uint32_t RealOrder = Session.allocateClosureExpandedOrder(Active->OwnerModule);
+            SemDeclHeader RealHdr = *Session.findLoadedDeclHeader(ClosureDef);
+            RealHdr.Name = core::NamePool::instance().intern("$lambda_" + std::to_string(RealOrder));
+            RealHdr.ExpandedOrder = RealOrder;
+            FinalClosureDef = Session.allocateDefId(Active->OwnerModule, std::move(RealHdr));
+        }
+
+        const hir::TypeId ClosureType = Table.internClosure(FinalClosureDef, nullptr, CaptureMetas, FinalSig, Expr.IsComptime);
+        if (!Expr.IsComptime && !Layouts.computeLayout(ClosureType, Active->Source, Span))
+        {
+            return Err;
+        }
+
+        SemFunctionDetail FnDetail;
+        FnDetail.Signature.CanonicalSig = *Table.get(ClosureType).FuncSig;
+        FnDetail.Signature.Params = ParamDetails;
+        FnDetail.HasBody = true;
+        FnDetail.IsComptimeOnly = Expr.IsComptime;
+        FnDetail.IsNoReturn = AttrSummary.IsNoReturn;
+        Session.storeFunctionDetail(FinalClosureDef, FnDetail, nullptr);
+
+        // 6. Lower the actual lambda body (with full FlowAnalyzer checks) when non-speculative.
+        if (!Active->IsSpeculative)
+        {
+            std::optional<hir::HirCoroutineInfo> Coroutine;
+            hir::ResolvedMethodRef HandleCtor;
+            if (Expr.IsAsync)
+            {
+                if (!Table.isTaskInstance(FinalRetType))
+                {
+                    return errorExpr<core::DiagnosticKind::SemaLambdaTypeInferenceFailed>(Span, "async lambda must return Task[T]");
+                }
+                const auto* Key = Table.get(FinalRetType).InstanceKey;
+                INK_RETURN_IF(!Key || Key->CanonicalArgs.size() != 1U || !Key->CanonicalArgs.front().isType(), Err);
+                const auto Item = Key->CanonicalArgs.front().typeArg();
+                const auto Ctor = Session.wellKnownItems().tryGet(WellKnownItemKind::TaskCtor);
+                if (!Ctor)
+                {
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapItemMissing>(Active->Source, Span, protocolName(ProtocolMethod::Construct), "std.task");
+                    return Err;
+                }
+                HandleCtor = {*Ctor, Key};
+                const auto* FinalHdr = Session.findLoadedDeclHeader(FinalClosureDef);
+                INK_RETURN_IF(!ensureCoroutineConstructor(HandleCtor, FinalRetType, *FinalHdr), Err);
+                Coroutine = hir::HirCoroutineInfo{.Kind = hir::CoroutineKind::Async, .BodyResultType = Item};
+            }
+
+            const auto* FinalHdr = Session.findLoadedDeclHeader(FinalClosureDef);
+            const auto OriginId = registerDeclOrigin(*FinalHdr);
+            hir::HirBuilder BodyBuilder(Session.hirArena(), Table, originRegistrar(Session));
+            const auto BodyScope = Session.nameResolver().createScope(CurrentScope, Active->OwnerModule, ScopeKind::LambdaParams, FinalClosureDef);
+            auto BodyState = ActiveFuncState::beginFunction(BodyBuilder, {.OwnerDef = FinalClosureDef, .Signature = *Table.get(ClosureType).FuncSig, .IsComptimeOnly = Expr.IsComptime, .IsNoReturn = AttrSummary.IsNoReturn, .HasClosureEnvParam = true, .InheritedAllowLintMask = Session.lintScopes().currentEffectiveMask(), .Source = Active->Source, .Span = Span, .Origin = OriginId, .InlineHint = AttrSummary.InlineHint, .IsCold = AttrSummary.IsCold}, Coroutine);
+            if (Coroutine)
+            {
+                BodyBuilder.setHandleCtor(HandleCtor);
+            }
+            INK_RETURN_IF(!PrepareBodyScope(BodyScope, BodyBuilder, BodyState, ClosureType), Err);
+
+            const std::uint64_t ErrorsBeforeBody = Session.diagEmitter().hardErrorCount();
+            const hir::HirBlockStmt* RootBlock = nullptr;
+            {
+                const ScopedValue Guard(Active, &BodyState);
+                if (const auto* BlockBody = Expr.blockBody())
+                {
+                    RootBlock = checkBlockStmt(BlockBody, BodyScope, BodyState.CurrentCleanup, false);
+                }
+                else if (const auto* ArrowExpr = Expr.exprBody())
+                {
+                    const auto ArrowScope = BodyBuilder.pushCleanupScope(BodyState.CurrentCleanup);
+                    const ScopedValue CleanupGuard(Active->CurrentCleanup, ArrowScope);
+                    std::vector<const hir::HirStmt*> Stmts;
+                    const hir::TypeId BodyRetTy = BodyState.ReturnType;
+                    if (BodyRetTy == Table.builtinVoid())
+                    {
+                        auto Val = checkExpr(ArrowExpr, BodyScope, std::nullopt);
+                        if (!Val.isError())
+                        {
+                            if (!Val.IsDivergent && Val.Type != Table.builtinVoid())
+                            {
+                                Session.diagEmitter().reportError<core::DiagnosticKind::SemaTypeMismatch>(Active->Source, ArrowExpr->getSourceRange(), "void", formatTypeName(Session, Val.Type));
+                            }
+                            else if (Val.expression() != nullptr)
+                            {
+                                Stmts.push_back(BodyBuilder.buildReturn(ArrowScope, Val.expression(), statementTemporaries(Val.expression()), ArrowExpr->getSourceRange()));
+                            }
+                        }
+                    }
+                    else
+                    {
+                        const auto& RetInfo = Table.get(BodyRetTy);
+                        if (RetInfo.Kind == hir::SemTypeKind::Reference)
+                        {
+                            auto Val = checkExpr(ArrowExpr, BodyScope, RetInfo.ElementType);
+                            if (const auto* Ref = bindReference(std::move(Val), BodyRetTy, ReferenceUse::Return, ArrowExpr->getSourceRange()))
+                            {
+                                Stmts.push_back(BodyBuilder.buildReturn(ArrowScope, Ref, statementTemporaries(Ref), ArrowExpr->getSourceRange()));
+                            }
+                        }
+                        else
+                        {
+                            auto Val = checkExpr(ArrowExpr, BodyScope, BodyRetTy);
+                            Val = finalizeUntypedOrConvert(std::move(Val), BodyRetTy, ArrowExpr->getSourceRange());
+                            if (!Val.isError() && Val.expression() != nullptr && checkSliceLifetime(Val.expression(), true))
+                            {
+                                const bool DirectSlot = Val.expression()->kind() == hir::HirExprKind::SlotRef;
+                                if (const auto* Owned = DirectSlot ? Val.expression() : initializeOwnedValue(Val, ArrowExpr->getSourceRange()))
+                                {
+                                    Stmts.push_back(BodyBuilder.buildReturn(ArrowScope, Owned, statementTemporaries(Owned), ArrowExpr->getSourceRange()));
+                                }
+                            }
+                        }
+                    }
+                    RootBlock = BodyBuilder.buildBlock(ArrowScope, Stmts, ArrowExpr->getSourceRange());
+                }
+            }
+            if (RootBlock == nullptr || Session.diagEmitter().hardErrorCount() > ErrorsBeforeBody)
+            {
+                BodyBuilder.abandonDraft();
+                return Err;
+            }
+            const auto Lookup = [this, Owner = Active->OwnerModule](ProtocolOpKind Op, hir::TypeId Type, core::SourceId Source, core::SourceRange QuerySpan)
+            {
+                return queryProtocol(Op, Type, Owner, {}, Source, QuerySpan);
+            };
+            const auto ReadBody = [this](hir::ResolvedMethodRef Method, core::SourceId Source, core::SourceRange QuerySpan) -> const hir::HirFuncBody*
+            {
+                const auto Key = QueryKey::makeBody({Method.MethodDef, Method.InstanceKey});
+                INK_RETURN_IF(Session.queryEngine().isActiveOnStack(Key), nullptr);
+                if (!Session.findLoweredBody(Key.Body) && !Method.InstanceKey)
+                {
+                    checkAndLowerFunctionBody(Method.MethodDef, nullptr, Source, QuerySpan);
+                }
+                return Session.readFunctionBody(Method, Source, QuerySpan);
+            };
+            FlowAnalyzer Flow(Session, Lookup, ReadBody);
+            if (Coroutine)
+            {
+                Flow.prepareCoroutine(BodyBuilder, *RootBlock);
+            }
+            hir::MutableHirFuncBody MutableBody = BodyBuilder.sealBeforeFlow(RootBlock);
+            INK_RETURN_IF(!Flow.analyzeFunction(MutableBody) || Session.diagEmitter().hardErrorCount() > ErrorsBeforeBody, Err);
+            const hir::HirFuncBody* LoweredBody = BodyBuilder.finalizeAfterFlow(std::move(MutableBody));
+            Session.registerLoweredBody({FinalClosureDef, nullptr, 0U, hir::SynthLifecycleTag::None}, LoweredBody);
+            Session.recordClosureBody(Active->OwnerModule, LoweredBody);
+        }
+
+        // 7. Build HirMakeClosureExpr in the enclosing function.
+        std::vector<const hir::HirExpr*> CaptureInits;
+        CaptureInits.reserve(Captures.size());
+        for (const auto& Cap : Captures)
+        {
+            CaptureInits.push_back(Cap.InitHir);
+        }
+        CheckedExprResult Out;
+        Out.Type = ClosureType;
+        Out.Category = hir::PlaceCategory::Rvalue;
+        Out.Payload = Active->Builder->buildMakeClosure(ClosureType, hir::HirDestination::none(), CaptureInits, Span);
+        if (Captures.empty() && !Expr.IsComptime)
+        {
+            Out.ConstValue = Session.constValPool().intern(ComptimeValue::makeAggregate(ClosureType, {}));
+        }
+        static_cast<void>(HasExplicitRetAnnotation);
+        return Out;
+    }
+} // namespace ink::sema

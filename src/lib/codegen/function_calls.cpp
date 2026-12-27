@@ -27,8 +27,36 @@ namespace ink::codegen
         {
             Sig = Session.typeTable().get(Indirect->Callee->type()).FuncSig;
         }
+        else if (const auto* Virtual = Call->virtualTarget(); Virtual && Virtual->Receiver)
+        {
+            if (Virtual->InterfaceType)
+            {
+                if (const auto* Hier = Session.findNominalHierarchy(*Virtual->InterfaceType))
+                {
+                    if (const auto It = Hier->InterfaceBindings.find(*Virtual->InterfaceType); It != Hier->InterfaceBindings.end() && Virtual->SlotIndex < It->second.size())
+                    {
+                        if (const auto* Detail = Session.findFunctionDetail(It->second[Virtual->SlotIndex].Requirement.MethodDef))
+                        {
+                            Sig = &Detail->Signature.CanonicalSig;
+                        }
+                    }
+                }
+            }
+            else
+            {
+                const auto RecvElem = Session.typeTable().get(Virtual->Receiver->type()).ElementType;
+                if (const auto* VTable = Session.layoutTable().findClassVTable(RecvElem); VTable && Virtual->SlotIndex < VTable->MethodSlots.size())
+                {
+                    const auto Slot = VTable->MethodSlots[Virtual->SlotIndex];
+                    if (const auto* Detail = Session.findFunctionDetail(Slot.MethodDef, Slot.InstanceKey))
+                    {
+                        Sig = &Detail->Signature.CanonicalSig;
+                    }
+                }
+            }
+        }
         INK_RETURN_IF(!Sig, false);
-        const auto Layout = Abi.lowerFunctionSignature(*Sig);
+        const auto Layout = (Call->virtualTarget() && Call->virtualTarget()->InterfaceType) ? Abi.lowerInterfaceSlotSignature(*Sig) : Abi.lowerFunctionSignature(*Sig);
         INK_RETURN_IF(!Layout, false);
         if (Reservation.Kind == hir::ReservationKind::Receiver)
         {
@@ -87,7 +115,7 @@ namespace ink::codegen
         const auto Invalid = [&](const char* Reason) -> ExpressionResult
         {
             INK_RETURN_IF(Site, failExpression(*Site, Reason));
-            fail(ActiveBody->Source, ActiveBody->Span, Reason);
+            fail(ActiveBody ? ActiveBody->Source : core::SourceId{}, ActiveBody ? ActiveBody->Span : core::SourceRange{}, Reason);
             return ExpressionStatus::Failed;
         };
         llvm::Value* CalleeVal = nullptr;
@@ -95,16 +123,55 @@ namespace ink::codegen
         bool IsNoReturn = Expr.IsNoReturn;
 
         const auto* Indirect = Expr.indirectTarget();
+        const auto* Virtual = Expr.virtualTarget();
+        const bool IsInterfaceVirtual = Virtual != nullptr && Virtual->InterfaceType.has_value();
+        const bool IsClassVirtual = Virtual != nullptr && !Virtual->InterfaceType.has_value();
+        const bool IsIndirectTwoSlot = Indirect != nullptr && !Indirect->isSingleSlot();
+        bool IsDirectClosureCall = false;
+        llvm::Value* SavedInterfaceDataPtr = nullptr;
+        llvm::Value* SavedInterfaceStaticTable = nullptr;
+        ResultAddress SavedTwoSlotCalleeAddr;
+        llvm::Value* SavedTwoSlotTakeFn = nullptr;
+        bool DropTempTwoSlotCallee = false;
+        llvm::Value* SavedDirectClosureEnvPtr = nullptr;
+
         if (const auto* Direct = Expr.directTarget())
         {
             const sema::SemFunctionDetail* FnDetail = Session.findFunctionDetail(Direct->Callee, Direct->Instance);
             INK_RETURN_IF(FnDetail == nullptr, Invalid("missing function detail for direct call target"));
+            const auto* CalleeHdr = Session.findLoadedDeclHeader(Direct->Callee);
+            IsDirectClosureCall = CalleeHdr && CalleeHdr->Kind == sema::SemDeclKind::Closure;
             CallSig = FnDetail->Signature.CanonicalSig;
             IsNoReturn |= FnDetail->IsNoReturn;
-            auto* Target = getOrDeclareFunction(Direct->Callee, Direct->Instance, CallSig, sema::MachineLinkageKind::ExternalDecl);
+            auto* Target = getOrDeclareFunction(Direct->Callee, Direct->Instance, CallSig, sema::MachineLinkageKind::ExternalDecl, 0U, hir::SynthLifecycleTag::None, IsDirectClosureCall);
             INK_RETURN_IF(!Target, Invalid("cannot resolve direct call target declaration"));
             IsNoReturn |= Target->doesNotReturn();
             CalleeVal = Target;
+        }
+        else if (IsClassVirtual)
+        {
+            INK_RETURN_IF(!Virtual->Receiver, Invalid("missing virtual call receiver"));
+            const auto& RecvTy = Session.typeTable().get(Virtual->Receiver->type());
+            const hir::TypeId StaticClass = RecvTy.Kind == hir::SemTypeKind::Reference ? RecvTy.ElementType : Virtual->Receiver->type();
+            const auto* VTable = Session.layoutTable().findClassVTable(StaticClass);
+            INK_RETURN_IF(!VTable || Virtual->SlotIndex >= VTable->MethodSlots.size(), Invalid("invalid class virtual slot index"));
+            const auto SlotMethod = VTable->MethodSlots[Virtual->SlotIndex];
+            const auto* FnDetail = Session.findFunctionDetail(SlotMethod.MethodDef, SlotMethod.InstanceKey);
+            INK_RETURN_IF(!FnDetail, Invalid("missing function detail for class virtual slot"));
+            CallSig = FnDetail->Signature.CanonicalSig;
+            IsNoReturn |= FnDetail->IsNoReturn;
+        }
+        else if (IsInterfaceVirtual)
+        {
+            INK_RETURN_IF(!Virtual->Receiver, Invalid("missing interface virtual call receiver"));
+            const hir::TypeId IfaceType = *Virtual->InterfaceType;
+            const auto* Hier = Session.findNominalHierarchy(IfaceType);
+            const auto BindIt = Hier ? Hier->InterfaceBindings.find(IfaceType) : decltype(Hier->InterfaceBindings.end()){};
+            INK_RETURN_IF(!Hier || BindIt == Hier->InterfaceBindings.end() || Virtual->SlotIndex >= BindIt->second.size(), Invalid("invalid interface virtual slot index"));
+            const auto* FnDetail = Session.findFunctionDetail(BindIt->second[Virtual->SlotIndex].Requirement.MethodDef);
+            INK_RETURN_IF(!FnDetail, Invalid("missing function detail for interface virtual slot"));
+            CallSig = FnDetail->Signature.CanonicalSig;
+            IsNoReturn |= FnDetail->IsNoReturn;
         }
         else if (Indirect && Indirect->isSingleSlot())
         {
@@ -114,6 +181,13 @@ namespace ink::codegen
             CalleeVal = CalleeRes.Value;
             const hir::SemType& FnTyInfo = Session.typeTable().get(Indirect->Callee->type());
             INK_RETURN_IF(FnTyInfo.Kind != hir::SemTypeKind::Function || FnTyInfo.FuncSig == nullptr || !hir::isSingleSlotFunction(*FnTyInfo.FuncSig) || !CalleeVal->getType()->isPointerTy(), Invalid("indirect call callee must be a single-slot function pointer"));
+            CallSig = *FnTyInfo.FuncSig;
+        }
+        else if (IsIndirectTwoSlot)
+        {
+            INK_RETURN_IF(!Indirect->Callee, Invalid("missing two-slot function callee"));
+            const hir::SemType& FnTyInfo = Session.typeTable().get(Indirect->Callee->type());
+            INK_RETURN_IF(FnTyInfo.Kind != hir::SemTypeKind::Function || FnTyInfo.FuncSig == nullptr || hir::isSingleSlotFunction(*FnTyInfo.FuncSig), Invalid("two-slot indirect callee must have Ink func type"));
             CallSig = *FnTyInfo.FuncSig;
         }
         else
@@ -131,7 +205,18 @@ namespace ink::codegen
             PromotedVariadicTypes.push_back(Expr.OrderedEvalArgs[VarIdx]->type());
         }
 
-        const auto Lowered = Abi.lowerCallSignature(CallSig, false, PromotedVariadicTypes);
+        std::optional<LoweredCallAbi> Lowered;
+        if (IsInterfaceVirtual)
+        {
+            if (auto SlotFixed = Abi.lowerInterfaceSlotSignature(CallSig))
+            {
+                Lowered = LoweredCallAbi{.Fixed = std::move(*SlotFixed)};
+            }
+        }
+        else
+        {
+            Lowered = Abi.lowerCallSignature(CallSig, IsDirectClosureCall || IsIndirectTwoSlot, PromotedVariadicTypes);
+        }
         INK_RETURN_IF(!Lowered, Invalid("cannot lower call site ABI signature"));
         const LoweredCallAbi& CallAbi = *Lowered;
         const auto& Fixed = CallAbi.Fixed;
@@ -183,7 +268,7 @@ namespace ink::codegen
         {
             INK_RETURN_IF(!Value || Map.FirstLlvmArgIndex >= LlvmArgs.size() || Map.LlvmArgCount > LlvmArgs.size() - Map.FirstLlvmArgIndex, false);
             const auto Kind = EvalIndex ? hir::ReservationKind::Argument : hir::ReservationKind::Receiver;
-            const auto* Reservation = findReservation(ActiveBody->CoroutinePlan, Site, Kind, EvalIndex);
+            const auto* Reservation = ActiveBody ? findReservation(ActiveBody->CoroutinePlan, Site, Kind, EvalIndex) : nullptr;
             ResultAddress Reserved;
             hir::DropFlagId Live;
             if (Reservation)
@@ -262,6 +347,83 @@ namespace ink::codegen
             INK_RETURN_IF(!Fixed.ReceiverMapping || Fixed.ReceiverMapping->LlvmArgCount != 1U || Fixed.ReceiverMapping->FirstLlvmArgIndex >= LlvmArgs.size(), Invalid("invalid lifecycle receiver"));
             LlvmArgs[Fixed.ReceiverMapping->FirstLlvmArgIndex] = Receiver.Address;
         }
+        else if (IsInterfaceVirtual)
+        {
+            auto* FatRecv = emitRvalue(Virtual->Receiver, Builder);
+            INK_RETURN_IF(!FatRecv || !FatRecv->getType()->isStructTy(), Invalid("invalid interface call receiver"));
+            SavedInterfaceDataPtr = Builder.CreateExtractValue(FatRecv, 0U, "icall.data");
+            SavedInterfaceStaticTable = Builder.CreateExtractValue(FatRecv, 1U, "icall.static_itable");
+            INK_RETURN_IF(!Fixed.ReceiverMapping || Fixed.ReceiverMapping->FirstLlvmArgIndex >= LlvmArgs.size(), Invalid("missing interface slot receiver mapping"));
+            LlvmArgs[Fixed.ReceiverMapping->FirstLlvmArgIndex] = SavedInterfaceDataPtr;
+        }
+        else if (IsDirectClosureCall)
+        {
+            const auto* Direct = Expr.directTarget();
+            INK_RETURN_IF(!Direct || !Direct->Receiver || !Fixed.HasClosureEnvParam, Invalid("missing closure environment receiver"));
+            const auto* CalleeHdr = Session.findLoadedDeclHeader(Direct->Callee);
+            if (CalleeHdr && CalleeHdr->IsAsync)
+            {
+                const auto* Reservation = ActiveBody ? findReservation(ActiveBody->CoroutinePlan, Site, hir::ReservationKind::Receiver, {}) : nullptr;
+                ResultAddress EnvStorage = Reservation ? slotAddress(Reservation->Slot) : temporaryStorage(Direct->Receiver->type(), "async.closure_env");
+                INK_RETURN_IF(!EnvStorage.Address, Invalid("cannot reserve async closure environment storage"));
+                if (Reservation && Reservation->Slot.Index < ActiveBody->LocalSlots.size())
+                {
+                    const auto Live = ActiveBody->LocalSlots[Reservation->Slot.Index].DropFlag;
+                    if (Live.valid())
+                    {
+                        emitDropFlagStore(Live, false, Builder);
+                        HandoffFlags.push_back(Live);
+                    }
+                    INK_RETURN_IF(!emitInto(Direct->Receiver, EnvStorage, Builder), Invalid("cannot materialize async closure environment"));
+                    emitDropFlagStore(Live, true, Builder);
+                }
+                else
+                {
+                    INK_RETURN_IF(!emitInto(Direct->Receiver, EnvStorage, Builder), Invalid("cannot materialize async closure environment"));
+                }
+                SavedDirectClosureEnvPtr = EnvStorage.Address;
+            }
+            else
+            {
+                SavedDirectClosureEnvPtr = emitRvalue(Direct->Receiver, Builder);
+                INK_RETURN_IF(!SavedDirectClosureEnvPtr || !SavedDirectClosureEnvPtr->getType()->isPointerTy(), Invalid("invalid closure environment pointer"));
+            }
+            LlvmArgs[Fixed.ClosureEnvArgIndex] = SavedDirectClosureEnvPtr;
+        }
+        else if (IsIndirectTwoSlot)
+        {
+            // Locate and borrow the two-slot func storage BEFORE evaluating arguments (closure-fn-value),
+            // then load the live {storage, vtable} pair AFTER all arguments have been evaluated!
+            INK_RETURN_IF(!Fixed.HasClosureEnvParam, Invalid("missing closure env param for two-slot func call"));
+            if (Indirect->Callee->category() != hir::PlaceCategory::Rvalue)
+            {
+                SavedTwoSlotCalleeAddr = emitPlaceAddr(Indirect->Callee, Builder);
+            }
+            else
+            {
+                const auto* Reservation = ActiveBody ? findReservation(ActiveBody->CoroutinePlan, Site, hir::ReservationKind::Receiver, {}) : nullptr;
+                SavedTwoSlotCalleeAddr = Reservation ? slotAddress(Reservation->Slot) : temporaryStorage(Indirect->Callee->type(), "func.callee");
+                INK_RETURN_IF(!SavedTwoSlotCalleeAddr.Address, Invalid("cannot reserve rvalue two-slot callee"));
+                if (Reservation && Reservation->Slot.Index < ActiveBody->LocalSlots.size())
+                {
+                    const auto Live = ActiveBody->LocalSlots[Reservation->Slot.Index].DropFlag;
+                    if (Live.valid())
+                    {
+                        emitDropFlagStore(Live, false, Builder);
+                        HandoffFlags.push_back(Live);
+                    }
+                    INK_RETURN_IF(!emitInto(Indirect->Callee, SavedTwoSlotCalleeAddr, Builder), Invalid("cannot materialize rvalue two-slot callee"));
+                    emitDropFlagStore(Live, true, Builder);
+                }
+                else
+                {
+                    INK_RETURN_IF(!emitInto(Indirect->Callee, SavedTwoSlotCalleeAddr, Builder), Invalid("cannot materialize rvalue two-slot callee"));
+                }
+                DropTempTwoSlotCallee = true;
+            }
+            INK_RETURN_IF(!SavedTwoSlotCalleeAddr.Address, Invalid("invalid two-slot callee address"));
+            LlvmArgs[Fixed.ClosureEnvArgIndex] = SavedTwoSlotCalleeAddr.Address;
+        }
         else if (Fixed.ReceiverMapping && !Bind(Expr.calleeOrReceiver(), *Fixed.ReceiverMapping, {}))
         {
             INK_RETURN_IF(!canEmit(Builder) && !Failed, ExpressionStatus::Terminated);
@@ -328,8 +490,53 @@ namespace ink::codegen
                 }
             }
         }
-        // Argument side effects precede the null function pointer trap.
-        if (Indirect)
+        // Virtual dispatch reads the live vptr / effective table AFTER all arguments are bound.
+        if (IsClassVirtual)
+        {
+            auto* PtrTy = llvm::PointerType::getUnqual(Abi.llvmContext());
+            const auto PtrAlign = llvm::Align(Session.target().pointerAlignment());
+            const std::uint64_t HeaderBytes = LlvmMod.getDataLayout().getTypeAllocSize(Globals.vtableHeaderType()).getFixedValue();
+            const std::uint64_t SlotOffset = HeaderBytes + static_cast<std::uint64_t>(Virtual->SlotIndex) * Session.target().pointerByteWidth();
+            llvm::Value* RecvPtr = LlvmArgs[Fixed.ReceiverMapping->FirstLlvmArgIndex];
+            auto* LiveVPtr = Builder.CreateAlignedLoad(PtrTy, RecvPtr, PtrAlign, "vcall.vptr");
+            auto* SlotAddr = Builder.CreateConstInBoundsGEP1_64(Builder.getInt8Ty(), LiveVPtr, SlotOffset);
+            CalleeVal = Builder.CreateAlignedLoad(PtrTy, SlotAddr, PtrAlign, "vcall.fn");
+        }
+        else if (IsInterfaceVirtual)
+        {
+            auto* PtrTy = llvm::PointerType::getUnqual(Abi.llvmContext());
+            const auto PtrAlign = llvm::Align(Session.target().pointerAlignment());
+            auto* EffectiveITable = emitEffectiveInterfaceTable(SavedInterfaceDataPtr, SavedInterfaceStaticTable, *Virtual->InterfaceType, Builder);
+            INK_RETURN_IF(!EffectiveITable, Invalid("failed to compute effective interface table"));
+            const auto* IfaceInfo = Session.layoutTable().findNominalInfo(*Virtual->InterfaceType);
+            const std::uint64_t ParentCount = IfaceInfo ? IfaceInfo->DirectParentInterfaces.size() : 0U;
+            const std::uint64_t HeaderBytes = LlvmMod.getDataLayout().getTypeAllocSize(Globals.vtableHeaderType()).getFixedValue();
+            const std::uint64_t SlotOffset = HeaderBytes + (ParentCount + static_cast<std::uint64_t>(Virtual->SlotIndex)) * Session.target().pointerByteWidth();
+            auto* SlotAddr = Builder.CreateConstInBoundsGEP1_64(Builder.getInt8Ty(), EffectiveITable, SlotOffset);
+            CalleeVal = Builder.CreateAlignedLoad(PtrTy, SlotAddr, PtrAlign, "icall.fn");
+        }
+        // Two-slot func indirect dispatch reads the LIVE vtable from SavedTwoSlotCalleeAddr AFTER all arguments are bound!
+        if (IsIndirectTwoSlot)
+        {
+            auto* PtrTy = llvm::PointerType::getUnqual(Abi.llvmContext());
+            const auto PtrAlign = llvm::Align(Session.target().pointerAlignment());
+            const std::uint64_t StorageBytes = std::max<std::uint64_t>(Session.target().pointerByteWidth(), Session.target().functionPointerByteWidth());
+            auto* VTableSlot = Builder.CreateConstInBoundsGEP1_64(Builder.getInt8Ty(), SavedTwoSlotCalleeAddr.Address, StorageBytes);
+            auto* VTablePtr = Builder.CreateAlignedLoad(PtrTy, VTableSlot, PtrAlign, "fncall.vtable");
+            if (Indirect->isExplicitCalleeMove())
+            {
+                auto* TakeSlot = Builder.CreateConstInBoundsGEP1_64(Builder.getInt8Ty(), VTablePtr, Session.target().pointerByteWidth() * 2U);
+                SavedTwoSlotTakeFn = Builder.CreateAlignedLoad(PtrTy, TakeSlot, PtrAlign, "fncall.take");
+                auto* InvokeFn = Builder.CreateAlignedLoad(PtrTy, VTablePtr, PtrAlign, "fncall.invoke");
+                CalleeVal = Builder.CreateSelect(Builder.CreateIsNotNull(SavedTwoSlotTakeFn), SavedTwoSlotTakeFn, InvokeFn, "fncall.entry");
+            }
+            else
+            {
+                CalleeVal = Builder.CreateAlignedLoad(PtrTy, VTablePtr, PtrAlign, "fncall.invoke");
+            }
+        }
+        // Argument side effects precede the null function pointer trap (single-slot func_ptr only).
+        if (Indirect && Indirect->isSingleSlot())
         {
             emitTrapIf(Builder.CreateIsNull(CalleeVal), hir::HirTrapKind::NullFuncCall, "fncall.null", "fncall.ok", Builder);
         }
@@ -345,8 +552,34 @@ namespace ink::codegen
             Builder.CreateUnreachable();
             return ExpressionStatus::Terminated;
         }
+        const auto CleanupTempCallee = [&]()
+        {
+            if (!DropTempTwoSlotCallee || !canEmit(Builder))
+            {
+                return;
+            }
+            if (SavedTwoSlotTakeFn != nullptr)
+            {
+                auto& Ctx = Abi.llvmContext();
+                auto* DropBB = llvm::BasicBlock::Create(Ctx, "fncall.drop_tmp", ActiveFunction);
+                auto* DoneBB = llvm::BasicBlock::Create(Ctx, "fncall.drop_done", ActiveFunction);
+                Builder.CreateCondBr(Builder.CreateIsNull(SavedTwoSlotTakeFn), DropBB, DoneBB);
+                Builder.SetInsertPoint(DropBB);
+                emitDrop(Indirect->Callee->type(), SavedTwoSlotCalleeAddr, Builder);
+                branchIfOpen(DoneBB, Builder);
+                Builder.SetInsertPoint(DoneBB);
+            }
+            else
+            {
+                emitDrop(Indirect->Callee->type(), SavedTwoSlotCalleeAddr, Builder);
+            }
+        };
 
-        INK_RETURN_IF(ReturnRole == hir::LoweredReturnRole::Void, ExpressionStatus::Void);
+        if (ReturnRole == hir::LoweredReturnRole::Void)
+        {
+            CleanupTempCallee();
+            return ExpressionStatus::Void;
+        }
         if (ReturnRole == hir::LoweredReturnRole::DirectScalarOrPtr)
         {
             llvm::Value* Value = Abi.isBoolCAbiReturn(CallSig.ReturnType, Physical) ? convertI1ToStorageBool(CallInst, Builder) : CallInst;
@@ -354,6 +587,7 @@ namespace ink::codegen
             {
                 Builder.CreateAlignedStore(Value, Dest.Address, Dest.GuaranteedAlign);
             }
+            CleanupTempCallee();
             return Value;
         }
         if (ReturnRole == hir::LoweredReturnRole::DirectAggregate)
@@ -366,6 +600,7 @@ namespace ink::codegen
             const auto Size = LlvmMod.getDataLayout().getTypeAllocSize(Type).getFixedValue();
             Builder.CreateMemCpy(Dest.Address, Dest.GuaranteedAlign, Result.Address, Result.GuaranteedAlign, Size);
         }
+        CleanupTempCallee();
         INK_RETURN_IF(IntoDestination, ExpressionStatus::Void);
         return Builder.CreateAlignedLoad(Type, Result.Address, Result.GuaranteedAlign);
     }

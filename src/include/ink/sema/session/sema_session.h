@@ -218,6 +218,7 @@ namespace ink::sema
             std::expected<ModuleId, core::Diagnostic> registerSourceModule(std::string PackageName, std::string CanonicalPath, std::string PhysicalFileKey, bool IsDirectoryMod, core::SourceId Source, const frontend::ast::TranslationUnit* AstRoot);
             std::expected<ModuleId, core::Diagnostic> attachMetadataModule(std::unique_ptr<ModuleInterface> DependencyProvider);
             ModuleInterface* getModule(ModuleId Id) const noexcept;
+            std::size_t moduleCount() const noexcept;
             SourceModuleProvider* getSourceModule(ModuleId Id) const noexcept;
             std::optional<ModuleId> findModuleByPath(std::string_view CanonicalPath) const noexcept;
             std::span<const ModuleId> loadedDependencyModules() const noexcept;
@@ -282,6 +283,8 @@ namespace ink::sema
             const hir::TypeLayout* findComputedLayout(hir::TypeId Type) const noexcept;
             void storeComputedLayout(const hir::TypeLayout& Layout);
             void storeNominalInfo(hir::TypeId Type, hir::NominalTypeInfo Info);
+            void storeClassVTable(hir::TypeId ClassType, hir::VTableLayout Layout);
+            void storeInterfaceTable(hir::TypeId ImplType, hir::TypeId InterfaceType, hir::InterfaceTableLayout Layout);
             std::optional<FfiSafetyResult> findFfiSafetyResult(hir::TypeId Type) const noexcept;
             void storeFfiSafetyResult(hir::TypeId Type, const FfiSafetyResult& Result);
             std::optional<bool> findFfiSafety(hir::TypeId Type) const noexcept;
@@ -332,6 +335,9 @@ namespace ink::sema
 
             void storeCachedTypeKey(hir::TypeId Type, std::vector<std::uint8_t> KeyBytes, std::uint64_t Hash64);
             const CachedTypeKey* findCachedTypeKey(hir::TypeId Type) const noexcept;
+            std::uint32_t allocateClosureExpandedOrder(ModuleId Module);
+            void recordClosureBody(ModuleId Module, const hir::HirFuncBody* Body);
+            std::span<const hir::HirFuncBody* const> closureBodiesInModule(ModuleId Module) const noexcept;
 
         private:
             friend struct VersionedCacheStore;
@@ -405,6 +411,8 @@ namespace ink::sema
             std::deque<CodeFragmentRecord> CodeFragments;
             std::unordered_map<hir::TypeId, CachedTypeKey> CachedTypeKeys;
             std::unordered_map<hir::DefId, std::vector<DefaultArgRecord>, hir::DefIdHash> CheckedDefaultArgs;
+            std::unordered_map<std::uint32_t, std::uint32_t> NextClosureOrderByModule;
+            std::unordered_map<std::uint32_t, std::vector<const hir::HirFuncBody*>> ClosureBodiesByModule;
             std::unique_ptr<VersionedCacheStore> Caches;
             // Must remain the last member so QueryEngine unwinds active frames before Caches and session tables are destroyed.
             std::unique_ptr<RuntimeState, RuntimeDeleter> Runtime;

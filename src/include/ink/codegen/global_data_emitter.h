@@ -26,16 +26,125 @@ namespace ink::sema
 
 namespace ink::codegen
 {
+    struct PendingDropThunk
+    {
+            hir::TypeId Type;
+            llvm::Function* Fn = nullptr;
+    };
+
+    struct PendingDeleteThunk
+    {
+            hir::TypeId Type;
+            llvm::Function* Fn = nullptr;
+    };
+
+    struct PendingInterfaceDefaultAdapter
+    {
+            hir::TypeId ImplType;
+            hir::TypeId InterfaceType;
+            hir::TypeId DefaultOriginInterface;
+            hir::DefId MethodDef;
+            llvm::Function* Fn = nullptr;
+            hir::SemFuncSig SlotSig;
+    };
+
+    struct PendingInterfaceSlotAdapter
+    {
+            hir::TypeId ImplType;
+            hir::TypeId InterfaceType;
+            std::uint32_t SlotIndex = 0;
+            hir::ResolvedMethodRef ImplMethod;
+            llvm::Function* Fn = nullptr;
+            hir::SemFuncSig SlotSig;
+    };
+
+    struct PendingClosureEntryStub
+    {
+            sema::ClosureEntryKey Key;
+            llvm::Function* Fn = nullptr;
+    };
+
+    enum class ClosureStorageMode : std::uint8_t
+    {
+        ZeroCapture,
+        Inline,
+        Heap,
+    };
+
+    struct PendingFuncDispatchThunks
+    {
+            sema::FuncDispatchTargetKind TargetKind = sema::FuncDispatchTargetKind::NamedFunc;
+            hir::DefId TargetDef;
+            const hir::MonomorphKey* InstanceKey = nullptr;
+            hir::TypeId ClosureOrFuncType;
+            hir::SemFuncSig Sig;
+            ClosureStorageMode StorageMode = ClosureStorageMode::ZeroCapture;
+            llvm::Function* InvokeFn = nullptr;
+            llvm::Function* DestroyFn = nullptr;
+            llvm::Function* TakeInvokeFn = nullptr;
+    };
+
     class GlobalDataEmitter final
     {
         public:
             GlobalDataEmitter(llvm::Module& LlvmMod, sema::SemaSession& Session, const sema::SymbolMangler& Mangler, AbiLowering& Abi, const sema::RuntimeReflectPlan& ReflectPlan);
 
-            llvm::GlobalVariable* getOrDeclareGlobalVar(const hir::HirGlobalVar& Global, sema::MachineLinkageKind Linkage, frontend::ast::VisibilityKind SourceVisibility = frontend::ast::VisibilityKind::Public);
+            llvm::GlobalVariable* getOrDeclareGlobalVar(const hir::HirGlobalVar& Global, sema::MachineLinkageKind Linkage, frontend::ast::VisibilityKind SourceVisibility = frontend::ast::VisibilityKind::Public, std::string_view LlvmNameOverride = {});
             llvm::GlobalVariable* emitGlobalVar(const hir::HirGlobalVar& Global, sema::MachineLinkageKind Linkage, frontend::ast::VisibilityKind SourceVisibility = frontend::ast::VisibilityKind::Public);
+            llvm::GlobalVariable* findDeclaredGlobal(hir::DefId GlobalDef, const hir::MonomorphKey* Host) const noexcept;
+            void registerDeclaredGlobal(hir::DefId GlobalDef, const hir::MonomorphKey* Host, llvm::GlobalVariable* Value);
+            llvm::Function* findDeclaredFunction(const sema::BodyLookupKey& Key) const noexcept;
+            void registerDeclaredFunction(const sema::BodyLookupKey& Key, llvm::Function* Value);
             llvm::Constant* emitStaticStringConstant(std::string_view Utf8Text);
             llvm::Type* planInitializerType(hir::ConstValId ValId, hir::TypeId ExpectedType);
             llvm::Constant* lowerConstantValue(hir::ConstValId ValId, hir::TypeId ExpectedType);
+
+            llvm::StructType* typeDescStructType();
+            llvm::StructType* interfaceIndexEntryType();
+            llvm::StructType* interfaceIndexHeaderType();
+            llvm::StructType* vtableHeaderType();
+            llvm::StructType* funcDispatchTableType();
+
+            llvm::GlobalVariable* getOrEmitTypeDescriptor(hir::TypeId Type);
+            llvm::GlobalVariable* getOrEmitInterfaceIndex(hir::TypeId ImplType);
+            llvm::GlobalVariable* getOrEmitClassVTable(hir::TypeId ClassType);
+            llvm::GlobalVariable* getOrEmitInterfaceTable(hir::TypeId ImplType, hir::TypeId InterfaceType);
+            llvm::Function* getOrDeclareDropInPlaceThunk(hir::TypeId Type);
+            llvm::Function* getOrDeclareDeleteThunk(hir::TypeId Type);
+            llvm::Function* getOrDeclareClosureEntry(const sema::ClosureEntryKey& Key, sema::MachineLinkageKind Linkage = sema::MachineLinkageKind::LinkOnceOdr);
+            llvm::GlobalVariable* getOrEmitFuncDispatchTable(sema::FuncDispatchTargetKind TargetKind, hir::DefId TargetDef, const hir::MonomorphKey* InstanceKey, hir::TypeId ClosureOrFuncType, const hir::SemFuncSig& Sig, sema::MachineLinkageKind Linkage = sema::MachineLinkageKind::LinkOnceOdr);
+            ClosureStorageMode closureStorageMode(hir::TypeId ClosureType) const noexcept;
+            bool emitAllPlannedRuntimeTables();
+
+            std::span<const PendingClosureEntryStub> pendingClosureEntries() const noexcept
+            {
+                return PendingClosureEntries;
+            }
+
+            std::span<const PendingFuncDispatchThunks> pendingFuncDispatchThunks() const noexcept
+            {
+                return PendingFuncThunks;
+            }
+
+            std::span<const PendingDropThunk> pendingDropThunks() const noexcept
+            {
+                return PendingDrops;
+            }
+
+            std::span<const PendingDeleteThunk> pendingDeleteThunks() const noexcept
+            {
+                return PendingDeletes;
+            }
+
+            std::span<const PendingInterfaceDefaultAdapter> pendingDefaultAdapters() const noexcept
+            {
+                return PendingDefaults;
+            }
+
+            std::span<const PendingInterfaceSlotAdapter> pendingSlotAdapters() const noexcept
+            {
+                return PendingSlotAdapters;
+            }
 
             static llvm::GlobalValue::LinkageTypes toLlvmLinkage(sema::MachineLinkageKind Linkage) noexcept;
             static void applyVisibilityAndComdat(llvm::Module& Mod, llvm::GlobalObject& Obj, sema::MachineLinkageKind Linkage, bool IsExplicitFfi, frontend::ast::VisibilityKind SourceVisibility);
@@ -47,6 +156,11 @@ namespace ink::codegen
             llvm::Constant* lowerMaterializedConst(const sema::ComptimeValue& Value, hir::TypeId ExpectedType, llvm::Type* PlannedType);
             llvm::Constant* lowerAggregate(const sema::ComptimeValue& Value, hir::TypeId ExpectedType, llvm::Type* PlannedType);
             llvm::Constant* globalAddress(hir::DefId GlobalDef, const hir::MonomorphKey* Host, std::uint64_t ByteOffset);
+            sema::MachineLinkageKind linkageForRuntimeType(hir::TypeId Type) const noexcept;
+            frontend::ast::VisibilityKind visibilityForRuntimeType(hir::TypeId Type) const noexcept;
+            llvm::Constant* buildVTableHeaderConstant(hir::TypeId TargetType);
+            llvm::Function* getOrDeclareInterfaceDefaultAdapter(hir::TypeId ImplType, hir::TypeId InterfaceType, hir::TypeId DefaultOriginInterface, hir::DefId MethodDef, const hir::SemFuncSig& SlotSig);
+            llvm::Function* getOrDeclareInterfaceSlotAdapter(hir::TypeId ImplType, hir::TypeId InterfaceType, std::uint32_t SlotIndex, hir::ResolvedMethodRef ImplMethod, const hir::SemFuncSig& SlotSig);
 
             llvm::Module& LlvmMod;
             sema::SemaSession& Session;
@@ -54,7 +168,22 @@ namespace ink::codegen
             AbiLowering& Abi;
             const sema::RuntimeReflectPlan& ReflectPlan;
             std::unordered_map<std::string, llvm::Constant*> StaticStringCache;
+            std::unordered_map<sema::InstantiatedDeclKey, llvm::GlobalVariable*, sema::InstantiatedDeclKeyHash> DeclaredGlobals;
+            std::unordered_map<sema::BodyLookupKey, llvm::Function*, sema::BodyLookupKeyHash> DeclaredFunctions;
+            std::unordered_map<hir::TypeId, llvm::GlobalVariable*> EmittedTypeDescs;
+            std::unordered_map<hir::TypeId, llvm::GlobalVariable*> EmittedInterfaceIndices;
+            std::unordered_map<hir::TypeId, llvm::GlobalVariable*> EmittedClassVTables;
+            std::unordered_map<std::uint64_t, llvm::GlobalVariable*> EmittedInterfaceTables;
+            std::vector<PendingDropThunk> PendingDrops;
+            std::vector<PendingDeleteThunk> PendingDeletes;
+            std::vector<PendingInterfaceDefaultAdapter> PendingDefaults;
+            std::vector<PendingInterfaceSlotAdapter> PendingSlotAdapters;
+            std::unordered_map<std::string, llvm::Function*> EmittedClosureEntries;
+            std::unordered_map<std::string, llvm::GlobalVariable*> EmittedFuncDispatchTables;
+            std::vector<PendingClosureEntryStub> PendingClosureEntries;
+            std::vector<PendingFuncDispatchThunks> PendingFuncThunks;
             std::uint64_t NextStringId = 0;
+            std::uint64_t NextKeyBufId = 0;
     };
 } // namespace ink::codegen
 

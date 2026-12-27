@@ -253,6 +253,13 @@ namespace ink::sema
                     case SemTypeKind::Function:
                         {
                             INK_RETURN_IF(Value.Kind == Kind::NullPtr, true);
+                            if (Value.Kind == Kind::ClosureEntry)
+                            {
+                                const auto Entry = Value.closureEntryValue();
+                                INK_RETURN_IF(!T.FuncSig || !hir::isSingleSlotFunction(*T.FuncSig) || Entry.TargetFuncType != Type, invalidValue(Type));
+                                const auto& ClosureInfo = Session.typeTable().get(Entry.ClosureType);
+                                return (ClosureInfo.Kind == SemTypeKind::Closure && ClosureInfo.ClosureCaptures.empty() && !ClosureInfo.IsComptimeLambda) || invalidValue(Type);
+                            }
                             INK_RETURN_IF(Value.Kind != Kind::FuncSym, invalidValue(Type));
                             const auto Sym = Value.funcSymValue();
                             const auto* Header = Session.findLoadedDeclHeader(Sym.FuncDef);
@@ -287,6 +294,8 @@ namespace ink::sema
                     case SemTypeKind::Nominal:
                     case SemTypeKind::NominalInstance:
                         return nominal(Value, T);
+                    case SemTypeKind::Closure:
+                        return (Value.Kind == Kind::Aggregate && Value.Elements.empty() && T.ClosureCaptures.empty() && !T.IsComptimeLambda) || invalidValue(Type);
                     default:
                         return invalidValue(Type);
                     }

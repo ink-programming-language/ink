@@ -20,6 +20,14 @@ namespace ink::sema
     {
         Identity,
         RequireNonNull,
+        DynamicCheckCast,
+    };
+
+    enum class DynamicReachability : std::uint8_t
+    {
+        Unreachable,
+        AlwaysTrue,
+        RuntimeCheck,
     };
 
     enum class ConversionRank : std::uint8_t
@@ -94,9 +102,16 @@ namespace ink::sema
             explicit ConversionChecker(SemaSession& Session);
 
             ConversionPlan checkImplicitConversion(const CheckedExprResult& Input, hir::TypeId TargetType, core::SourceId Source, core::SourceRange Span, bool EmitDiag = true) const;
+            ConversionPlan checkRefBinding(const CheckedExprResult& Value, hir::TypeId RefType, core::SourceId Source, core::SourceRange Span, bool EmitDiag = true) const;
             bool checkMutableRefBinding(const CheckedExprResult& Value, hir::TypeId ElementType, core::SourceId Source, core::SourceRange Span, bool EmitDiag = true) const;
             std::optional<CheckedCastAction> checkCheckedCast(hir::TypeId TargetType, const CheckedExprResult& Input, core::SourceId Source, core::SourceRange Span) const;
             std::optional<ConversionAction> checkExplicitCast(const SpecialFormDescriptor& Form, hir::TypeId TargetType, const CheckedExprResult& Input, core::SourceId Source, core::SourceRange Span) const;
+
+            static bool isDerivedClassOf(const SemaSession& Session, hir::TypeId Derived, hir::TypeId Base) noexcept;
+            static bool implementsInterface(const SemaSession& Session, hir::TypeId Type, hir::TypeId Iface) noexcept;
+            static bool isFinalClass(const SemaSession& Session, hir::TypeId Type) noexcept;
+            static DynamicReachability checkDynamicRelation(const SemaSession& Session, hir::TypeId SourceElem, hir::TypeId TargetElem) noexcept;
+            static std::optional<hir::HirCastKind> polymorphicUpcastKind(const SemaSession& Session, hir::TypeId SourceElem, hir::TypeId TargetElem) noexcept;
 
         private:
             ConversionPlan selectFunction(std::span<const hir::DefId> Candidates, hir::TypeId TargetType, core::SourceId Source, core::SourceRange Span, bool EmitDiag) const;

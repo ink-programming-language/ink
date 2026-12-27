@@ -177,7 +177,47 @@ namespace ink::sema
         std::vector<hir::DefId> PublicExtends;
         for (hir::DefId Def : Session.extendRegistry().ownedExtensionsOf(Id))
         {
-            if (const auto* Header = Session.findLoadedDeclHeader(Def); Header && Header->Visibility == frontend::ast::VisibilityKind::Public)
+            const auto* Header = Session.findLoadedDeclHeader(Def);
+            if (!Header)
+            {
+                continue;
+            }
+            if (Header->Visibility == frontend::ast::VisibilityKind::Public)
+            {
+                PublicExtends.push_back(Def);
+                continue;
+            }
+            bool HasPublicMember = false;
+            if (const ExpandedContainer* Members = Session.findExpandedContainer(Def, nullptr))
+            {
+                for (const hir::DefId MemberDef : Members->OrderedDecls)
+                {
+                    if (const auto* MemberHdr = Session.findLoadedDeclHeader(MemberDef); MemberHdr && MemberHdr->Visibility == frontend::ast::VisibilityKind::Public)
+                    {
+                        HasPublicMember = true;
+                        break;
+                    }
+                }
+            }
+            else if (Header->AstDecl && Header->AstDecl->getKind() == frontend::ast::DeclKind::Extend)
+            {
+                const auto* ExtAst = frontend::ast::cast<frontend::ast::ExtendDecl>(Header->AstDecl);
+                for (const frontend::ast::Decl* RawMember : ExtAst->Members)
+                {
+                    if (!RawMember)
+                    {
+                        continue;
+                    }
+                    if ((RawMember->getKind() == frontend::ast::DeclKind::Func && frontend::ast::cast<frontend::ast::FuncDecl>(RawMember)->modifiers().Visibility == frontend::ast::VisibilityKind::Public) ||
+                        (RawMember->getKind() == frontend::ast::DeclKind::Var && frontend::ast::cast<frontend::ast::VarDecl>(RawMember)->modifiers().Visibility == frontend::ast::VisibilityKind::Public) ||
+                        (RawMember->getKind() == frontend::ast::DeclKind::TypeAlias && frontend::ast::cast<frontend::ast::TypeAliasDecl>(RawMember)->modifiers().Visibility == frontend::ast::VisibilityKind::Public))
+                    {
+                        HasPublicMember = true;
+                        break;
+                    }
+                }
+            }
+            if (HasPublicMember)
             {
                 PublicExtends.push_back(Def);
             }

@@ -1,4 +1,4 @@
-"""Negative and positive tests for the Stage 0–2 CTest and diagnostic checks."""
+"""Negative and positive tests for the Stage 0–3 CTest and diagnostic checks."""
 
 from contextlib import redirect_stdout
 from io import BytesIO, StringIO
@@ -154,6 +154,39 @@ TEST(Host, Only) {}
         self.assertEqual(check(), ["MISSING_STAGE2_OWNER: Mixed.Guard (drop-order)"])
         del manifest["Host.Only"]
         self.assertIn("MISSING_STAGE2_OWNER: Host.Only (arch-sema-query)", check())
+
+    def test_stage3_rejects_wrong_expected_unregistered_unexecuted_and_skipped(self):
+        from check_stage0_coverage import check_stage3_assertions, report_stage3
+
+        owner = "Stage3InitSchedulerTest.Cycle"
+        manifest = {owner: {"task": "3.6", "rule": "basic-init-order", "layer": "diagnostic", "diagnostics": ["INK-S0965"]}}
+        rules = {"basic-init-order"}
+        defined = {"INK-S0965", "INK-S0966"}
+        ok_run = parse_ctest_junit(BytesIO(b'<testsuite><testcase name="Stage3InitSchedulerTest.Cycle"><system-out>INK_CHECKED_DIAGNOSTIC INK-S0965</system-out></testcase></testsuite>'))
+        self.assertFalse(check_stage3_assertions(manifest, {owner}, set(), {owner}, ok_run, defined, rules))
+
+        # Wrong expected diagnostic code is caught.
+        wrong_manifest = {owner: {"task": "3.6", "rule": "basic-init-order", "layer": "diagnostic", "diagnostics": ["INK-S0966"]}}
+        self.assertIn("UNCOVERED_STAGE3_DIAGNOSTIC: INK-S0966 in Stage3InitSchedulerTest.Cycle", check_stage3_assertions(wrong_manifest, {owner}, set(), {owner}, ok_run, defined, rules))
+
+        # Invalid Stage 3 task is caught.
+        bad_task = {owner: {"task": "2.5", "rule": "basic-init-order", "layer": "diagnostic", "diagnostics": ["INK-S0965"]}}
+        self.assertIn(f"INVALID_STAGE3_TASK: {owner}", check_stage3_assertions(bad_task, {owner}, set(), {owner}, ok_run, defined, rules))
+
+        # Missing registration, unexecuted, and skipped tests are each caught.
+        for registered, case, mismatch in (
+            (set(), "", "MISSING_REGISTRATION"),
+            ({owner}, "", "UNEXECUTED_TEST"),
+            ({owner}, '<testcase name="Stage3InitSchedulerTest.Cycle"><skipped/></testcase>', "SKIPPED_TEST"),
+        ):
+            with self.subTest(mismatch=mismatch):
+                run = parse_ctest_junit(BytesIO(f"<testsuite>{case}</testsuite>".encode()))
+                self.assertIn(f"{mismatch}: {owner}", check_inventory({owner}, registered, run, set()))
+                self.assertIn(f"STAGE3_OWNER_NOT_PASSED: {owner}", check_stage3_assertions(manifest, {owner}, set(), registered, run, defined, rules))
+
+        with redirect_stdout(StringIO()) as output:
+            report_stage3(manifest, ok_run, True, 1)
+        self.assertIn("OK: 1 Stage 3 diagnostics, 1 CTest passes, 1 expected layers verified, 0 unverified", output.getvalue())
 
     def test_stage2_requires_an_unambiguous_build_host_flag(self):
         from check_stage0_coverage import read_host_execution_flag

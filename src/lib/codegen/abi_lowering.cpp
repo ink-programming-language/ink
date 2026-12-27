@@ -222,6 +222,13 @@ namespace ink::codegen
             break;
         case hir::SemTypeKind::Pointer:
         case hir::SemTypeKind::Reference:
+            if (Info.ElementType.valid() && Types.contains(Info.ElementType) && hir::hasTypeFlag(Types.get(Info.ElementType).Flags, hir::TypeFlags::IsInterface))
+            {
+                auto* Ptr = llvm::PointerType::getUnqual(LlvmCtx);
+                Lowered = llvm::StructType::get(LlvmCtx, {Ptr, Ptr}, false);
+                break;
+            }
+            [[fallthrough]];
         case hir::SemTypeKind::UntypedNullptr:
             Lowered = llvm::PointerType::getUnqual(LlvmCtx);
             break;
@@ -387,6 +394,16 @@ namespace ink::codegen
         INK_TRY_OPTIONAL_ASSIGN(auto Lowered, lowerFixed(std::move(Physical)));
         FuncAbiCache.emplace(std::move(Key), Lowered);
         return Lowered;
+    }
+
+    std::optional<LoweredFuncAbi> AbiLowering::lowerInterfaceSlotSignature(const hir::SemFuncSig& StaticMethodSig)
+    {
+        syncLayoutGeneration();
+        hir::SemFuncSig WithoutReceiver = StaticMethodSig;
+        WithoutReceiver.ReceiverType = hir::TypeId{};
+        INK_RETURN_IF(!hasStorageTypes(WithoutReceiver, {}), std::nullopt);
+        INK_TRY_OPTIONAL_ASSIGN(auto&& Physical, Classifier.classifyInterfaceSlotSignature(StaticMethodSig));
+        return lowerFixed(std::move(Physical));
     }
 
     namespace

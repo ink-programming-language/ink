@@ -80,6 +80,14 @@ namespace ink::sema
         for (const auto Type : Nominals)
         {
             const auto* Info = Session.layoutTable().findNominalInfo(Type);
+            if (!Info)
+            {
+                continue;
+            }
+            if (Info->DirectBaseType.valid())
+            {
+                Owners[Info->DirectBaseType].push_back(Type);
+            }
             for (const auto& Field : Info->Fields)
             {
                 Owners[Field.FieldType].push_back(Type);
@@ -99,12 +107,24 @@ namespace ink::sema
                 Work.pop_front();
                 Queued.erase(Type);
                 const auto& Value = Table.get(Type);
-                const auto& Info = *Session.layoutTable().findNominalInfo(Type);
+                const auto* InfoPtr = Session.layoutTable().findNominalInfo(Type);
+                if (!InfoPtr)
+                {
+                    continue;
+                }
+                const auto& Info = *InfoPtr;
                 const auto* Header = Session.findLoadedDeclHeader(Value.NominalDef);
                 const auto* Attrs = Header->DecodedAttrs;
                 auto Flags = Attrs && Attrs->IsNonMovable ? TypeFlags::IsNonMovable : TypeFlags::None;
-                bool Trivial = !Info.HasUserDeinit;
-                bool Unmanaged = permitsImplicitCopy(Info, Attrs);
+                const bool IsClass = Header->Kind == SemDeclKind::Class;
+                const bool IsInterface = Header->Kind == SemDeclKind::Interface;
+                bool Trivial = !IsClass && !IsInterface && !Info.HasUserDeinit;
+                bool Unmanaged = !IsClass && !IsInterface && permitsImplicitCopy(Info, Attrs);
+                if (Info.DirectBaseType.valid())
+                {
+                    const auto BaseFlags = Table.get(Info.DirectBaseType).Flags;
+                    Flags |= BaseFlags & (TypeFlags::IsComptimeOnly | TypeFlags::IsNonMovable | TypeFlags::HasInteriorMutability);
+                }
                 for (const auto& Field : Info.Fields)
                 {
                     const auto Child = Table.get(Field.FieldType).Flags;

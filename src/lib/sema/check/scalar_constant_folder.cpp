@@ -304,7 +304,11 @@ namespace ink::sema
                 return Op == frontend::ast::BinaryOpKind::Equal ? Equal : !Equal;
             };
             INK_RETURN_IF(L.Kind == ComptimeValueKind::NullPtr && R.Kind == ComptimeValueKind::NullPtr, Pool.intern(ComptimeValue::makeBool(ResultType, Invert(true))));
-            INK_RETURN_IF((L.Kind == ComptimeValueKind::NullPtr && (R.Kind == ComptimeValueKind::StaticGlobalAddr || R.Kind == ComptimeValueKind::FuncSym)) || (R.Kind == ComptimeValueKind::NullPtr && (L.Kind == ComptimeValueKind::StaticGlobalAddr || L.Kind == ComptimeValueKind::FuncSym)), Pool.intern(ComptimeValue::makeBool(ResultType, Invert(false))));
+            INK_RETURN_IF((L.Kind == ComptimeValueKind::NullPtr && (R.Kind == ComptimeValueKind::StaticGlobalAddr || R.Kind == ComptimeValueKind::FuncSym || R.Kind == ComptimeValueKind::ClosureEntry)) || (R.Kind == ComptimeValueKind::NullPtr && (L.Kind == ComptimeValueKind::StaticGlobalAddr || L.Kind == ComptimeValueKind::FuncSym || L.Kind == ComptimeValueKind::ClosureEntry)), Pool.intern(ComptimeValue::makeBool(ResultType, Invert(false))));
+            if (L.Kind == ComptimeValueKind::ClosureEntry && R.Kind == ComptimeValueKind::ClosureEntry)
+            {
+                return Pool.intern(ComptimeValue::makeBool(ResultType, Invert(L.closureEntryValue() == R.closureEntryValue())));
+            }
             if (L.Kind == ComptimeValueKind::StaticGlobalAddr && R.Kind == ComptimeValueKind::StaticGlobalAddr)
             {
                 const auto LA = L.globalAddrValue();
@@ -459,6 +463,12 @@ namespace ink::sema
             {
                 const auto Sym = Val.funcSymValue();
                 return Pool.intern(ComptimeValue::makeFuncSym(DstType, Sym.FuncDef, Sym.InstanceKey));
+            }
+            return std::nullopt;
+        case hir::HirCastKind::ClosureToFuncPtr:
+            if (Src.Kind == hir::SemTypeKind::Closure && Src.ClosureCaptures.empty() && Dst.Kind == hir::SemTypeKind::Function && Dst.FuncSig != nullptr && hir::isSingleSlotFunction(*Dst.FuncSig))
+            {
+                return Pool.intern(ComptimeValue::makeClosureEntry(DstType, SrcType, DstType));
             }
             return std::nullopt;
         case hir::HirCastKind::FuncNameToFuncValue:

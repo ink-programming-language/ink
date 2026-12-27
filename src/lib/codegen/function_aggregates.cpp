@@ -65,6 +65,31 @@ namespace ink::codegen
         {
             return emitGeneratorNext(*Next, Dest, Builder);
         }
+        if (const auto* Closure = hir::dynCast<hir::HirMakeClosureExpr>(Expr))
+        {
+            return emitMakeClosure(*Closure, Dest, Builder);
+        }
+        if (const auto* Cast = hir::dynCast<hir::HirCastExpr>(Expr))
+        {
+            if (Cast->CastKind == hir::HirCastKind::ClassValueSliceCopy)
+            {
+                const auto SrcAddr = emitAggregateSource(Cast->Operand, Builder);
+                Dest = selectResultAddress(Dest, Builder);
+                return SrcAddr.Address && Dest.Address && emitCopy(Expr->type(), SrcAddr, Dest, Builder);
+            }
+            if (Cast->CastKind == hir::HirCastKind::FuncNameToFuncValue)
+            {
+                return emitFuncNameToFuncValue(*Cast, Dest, Builder);
+            }
+            if (Cast->CastKind == hir::HirCastKind::FuncPtrToFuncValue)
+            {
+                return emitFuncPtrToFuncValue(*Cast, Dest, Builder);
+            }
+            if (Cast->CastKind == hir::HirCastKind::EraseClosureToFuncValue)
+            {
+                return emitEraseClosureToFuncValue(*Cast, Dest, Builder);
+            }
+        }
         if (Expr->kind() == hir::HirExprKind::Construct)
         {
             return emitConstruct(*hir::cast<hir::HirConstructExpr>(Expr), Dest, Builder);

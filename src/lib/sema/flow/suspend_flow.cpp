@@ -232,14 +232,16 @@ namespace ink::sema
                 const auto Count = crossingArgs(Call.OrderedEvalArgs, Suspending);
                 if (const auto* Receiver = Call.calleeOrReceiver())
                 {
-                    if (Call.directTarget() && (Count || Suspending.contains(Receiver)))
+                    const auto* Indirect = Call.indirectTarget();
+                    const bool NeedsOwnedTwoSlotReserve = Indirect && !Indirect->isSingleSlot() && Count > 0U && Receiver->category() == hir::PlaceCategory::Rvalue;
+                    if ((Call.directTarget() && (Count || Suspending.contains(Receiver))) || NeedsOwnedTwoSlotReserve)
                     {
                         visitArgument(Call, Receiver, {});
                     }
                     else
                     {
                         visitExpr(Receiver, {});
-                        if (const auto* Indirect = Call.indirectTarget(); !Indirect || !Indirect->isSingleSlot())
+                        if (!Indirect || !Indirect->isSingleSlot())
                         {
                             savePlace(Receiver);
                         }
@@ -373,6 +375,36 @@ namespace ink::sema
                         Destination = {Construct->Destination.slotId()};
                     }
                     visitConstruction(*Construct, Destination);
+                }
+                else if (const auto* Closure = hir::dynCast<hir::HirMakeClosureExpr>(Expr))
+                {
+                    if (Closure->Destination.isSlot())
+                    {
+                        Destination = {Closure->Destination.slotId()};
+                    }
+                    const auto Count = crossingArgs(Closure->CaptureInits, Suspending);
+                    for (std::uint32_t I = 0U; I < Count; ++I)
+                    {
+                        const auto* CapInit = Closure->CaptureInits[I];
+                        const auto Part = subobject(Destination, {.FieldOrTupleOrdinal = I});
+                        visitExpr(CapInit, Part);
+                        if (I == 0U && Destination.Slot.valid() && Count > 1U)
+                        {
+                            Active.PartialHosts.push_back(Destination.Slot);
+                        }
+                        if ((!Destination.Slot.valid() && !Destination.Assignment) || I + 1U == Count)
+                        {
+                            continue;
+                        }
+                        if (!hir::hasTypeFlag(Session.typeTable().get(CapInit->type()).Flags, hir::TypeFlags::HasTrivialDrop))
+                        {
+                            Active.Cleanup.push_back({.Kind = hir::SuspendCleanupKind::InitializedPart, .Value = {Destination.Slot}, .Part = Part.Path});
+                        }
+                    }
+                    for (const auto* CapInit : Closure->CaptureInits.subspan(Count))
+                    {
+                        visitExpr(CapInit, {});
+                    }
                 }
                 else if (const auto* Heap = hir::dynCast<hir::HirHeapNewExpr>(Expr))
                 {

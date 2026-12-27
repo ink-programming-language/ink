@@ -15,6 +15,7 @@
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/diagnostic/diagnostic_consumer.h"
 #include "ink/core/diagnostic/diagnostic_engine.h"
+#include "ink/core/diagnostic/diagnostic_formatter.h"
 #include "ink/core/name/name_pool.h"
 #include "ink/core/source/source_manager.h"
 #include "ink/core/support/expected.h"
@@ -110,9 +111,8 @@ namespace ink::codegen::test
         }
     }
 
-    inline ::testing::AssertionResult linkHostExecutable(const std::filesystem::path& InkObj, const std::filesystem::path& DriverObj, const std::filesystem::path& OutExe)
+    inline ::testing::AssertionResult linkHostExecutableObjects(std::span<const std::filesystem::path> Objects, const std::filesystem::path& OutExe)
     {
-        const std::filesystem::path StubObj(INK_TEST_RUNTIME_STUB_OBJ);
 #if defined(_MSC_VER)
         const std::filesystem::path Linker(INK_TEST_HOST_LINKER);
         std::vector<std::string> Args = {
@@ -122,18 +122,25 @@ namespace ink::codegen::test
             "/LIBPATH:" + std::string(INK_TEST_MSVC_LIB_DIR),
             "/LIBPATH:" + std::string(INK_TEST_UCRT_LIB_DIR),
             "/LIBPATH:" + std::string(INK_TEST_UM_LIB_DIR),
-            pathString(InkObj),
-            pathString(DriverObj),
-            pathString(StubObj),
-            "msvcrt.lib",
-            "vcruntime.lib",
-            "ucrt.lib",
-            "kernel32.lib",
         };
+        for (const auto& Obj : Objects)
+        {
+            Args.push_back(pathString(Obj));
+        }
+        Args.push_back("msvcrt.lib");
+        Args.push_back("vcruntime.lib");
+        Args.push_back("ucrt.lib");
+        Args.push_back("kernel32.lib");
         const ProcessResult Res = runProcess(Linker, Args);
 #else
         const std::filesystem::path Compiler(INK_TEST_HOST_C_COMPILER);
-        std::vector<std::string> Args = {pathString(InkObj), pathString(DriverObj), pathString(StubObj), "-o", pathString(OutExe)};
+        std::vector<std::string> Args;
+        for (const auto& Obj : Objects)
+        {
+            Args.push_back(pathString(Obj));
+        }
+        Args.push_back("-o");
+        Args.push_back(pathString(OutExe));
         const ProcessResult Res = runProcess(Compiler, Args);
 #endif
         if (!Res.Exited || Res.ExitCode != 0)
@@ -143,6 +150,13 @@ namespace ink::codegen::test
                                                  << Res.Stderr;
         }
         return ::testing::AssertionSuccess();
+    }
+
+    inline ::testing::AssertionResult linkHostExecutable(const std::filesystem::path& InkObj, const std::filesystem::path& DriverObj, const std::filesystem::path& OutExe)
+    {
+        const std::filesystem::path StubObj(INK_TEST_RUNTIME_STUB_OBJ);
+        const std::array<std::filesystem::path, 3> Objects = {InkObj, DriverObj, StubObj};
+        return linkHostExecutableObjects(Objects, OutExe);
     }
 #endif
 
@@ -187,12 +201,63 @@ namespace ink::codegen::test
             }
 
         private:
-            static core::Diagnostic fixtureError(std::string Stage)
+            core::Diagnostic fixtureError(std::string Stage) const
             {
+                if (!Collector.diagnostics().empty())
+                {
+                    Stage.append(": ");
+                    for (const auto& Diag : Collector.diagnostics())
+                    {
+                        Stage.append(core::diagnosticCode(Diag.Kind));
+                        Stage.append(" ");
+                        Stage.append(core::formatDiagnosticMessage(Diag).Message);
+                        Stage.append("; ");
+                    }
+                }
                 return core::makeDiagnostic<core::DiagnosticKind::CodeGenTargetInitFailed>({}, "fixture", std::move(Stage));
             }
 
         public:
+            std::expected<sema::SemaCompileOutput, core::Diagnostic> checkModules(const std::vector<std::pair<std::string, std::string>>& ModuleSources, std::string_view PackageName = "app")
+            {
+                INK_RETURN_UNEXPECTED_IF(!Driver, fixtureError("driver unavailable"));
+                frontend::preprocessor::PreprocessorStandardOptions PPOpts;
+                PPOpts.Target = HostSpec.Target;
+                const auto Env = frontend::preprocessor::PreprocessorEnvironment::createStandard(PPOpts);
+                INK_RETURN_UNEXPECTED_IF(!Env, fixtureError("preprocessor initialization"));
+                for (const auto& [ModPath, SourceText] : ModuleSources)
+                {
+                    const bool IsDir = ModPath.find('.') == std::string::npos && std::ranges::any_of(ModuleSources, [&](const auto& Other)
+                                                                                                     {
+                                                                                                         return Other.first.size() > ModPath.size() + 1U && Other.first.starts_with(ModPath) && Other.first[ModPath.size()] == '.';
+                                                                                                     });
+                    const std::string FileName = ModPath + ".ink";
+                    const auto SrcId = Sources.tryAddSource(FileName, SourceText);
+                    INK_RETURN_UNEXPECTED_IF(!SrcId, fixtureError("source registration"));
+                    const auto Tokens = frontend::tokenizer::tokenizeSource(Frontend, *SrcId);
+                    INK_RETURN_UNEXPECTED_IF(Collector.hasErrors(), fixtureError("tokenization"));
+                    const auto Preproc = frontend::preprocessor::preprocess(Frontend, Tokens, *Env);
+                    INK_RETURN_UNEXPECTED_IF(Collector.hasErrors(), fixtureError("preprocessing"));
+                    auto Unit = frontend::parser::parse(Frontend, Preproc);
+                    INK_RETURN_UNEXPECTED_IF(Collector.hasErrors() || !Unit.Root, fixtureError("parsing"));
+                    Units.push_back(std::move(Unit));
+                    INK_TRY_ASSIGN(const auto ModId, Session->registerSourceModule(std::string(PackageName), ModPath, FileName, IsDir, *SrcId, Units.back().Root));
+                    INK_RETURN_UNEXPECTED_IF(BindSourceModule && !BindSourceModule(*Session, ModId), fixtureError("module prebinding"));
+                    Modules.push_back(ModId);
+                }
+                auto Output = Driver->compilePackage(Modules);
+                INK_RETURN_UNEXPECTED_IF(!Output.Succeeded || !Output.Reachability || Collector.hasErrors(), fixtureError("semantic analysis"));
+                Output.CompactSymbols.insert(Output.CompactSymbols.end(), ExtraSymbols.begin(), ExtraSymbols.end());
+                return Output;
+            }
+
+            std::expected<BackendEmitResult, core::Diagnostic> compileModulesAndEmitPackage(const std::vector<std::pair<std::string, std::string>>& ModuleSources, CodeGenOptLevel OptLevel, const BackendOutputPaths& OutPaths, std::string_view PackageName = "app")
+            {
+                INK_TRY_ASSIGN(auto SemaOut, checkModules(ModuleSources, PackageName));
+                Driver.reset();
+                return emitCheckedPackage(PackageName, *Session, SemaOut, backendOptions(OptLevel), OutPaths, &Diagnostics);
+            }
+
             std::expected<sema::SemaCompileOutput, core::Diagnostic> checkSource(std::string SourceText)
             {
                 INK_RETURN_UNEXPECTED_IF(!Driver, fixtureError("driver unavailable"));

@@ -163,6 +163,12 @@ namespace ink::sema
                             Children.push_back({Elem, Input.Source, Input.Span});
                         }
                         break;
+                    case SemTypeKind::Closure:
+                        for (const hir::FieldMeta& Capture : Value.ClosureCaptures)
+                        {
+                            Children.push_back({Capture.FieldType, Input.Source, Input.Span});
+                        }
+                        break;
                     case SemTypeKind::Nominal:
                     case SemTypeKind::NominalInstance:
                         {
@@ -191,9 +197,14 @@ namespace ink::sema
                                 }
                                 break;
                             }
-                            for (const auto& Field : Nominal->Fields)
+                            if (Nominal->DirectBaseType.valid())
                             {
-                                Children.push_back(requestForField(Session, Field, Input));
+                                Children.push_back({Nominal->DirectBaseType, Input.Source, Input.Span});
+                            }
+                            const std::size_t StartIdx = Nominal->DirectBaseType.valid() ? static_cast<std::size_t>(Nominal->DirectFieldStartIndex) : 0U;
+                            for (std::size_t I = StartIdx; I < Nominal->Fields.size(); ++I)
+                            {
+                                Children.push_back(requestForField(Session, Nominal->Fields[I], Input));
                             }
                             break;
                         }
@@ -285,15 +296,39 @@ namespace ink::sema
                         Layout.ByteSize = Storage->ByteSize;
                         Layout.ByteAlign = Storage->ByteAlign;
                     }
-                    else if (Value.Kind == SemTypeKind::Tuple || Nominal)
+                    else if (Value.Kind == SemTypeKind::Tuple || Value.Kind == SemTypeKind::Closure || Nominal)
                     {
-                        Fields.reserve(Children.size());
-                        for (std::size_t I = 0U; I < Children.size(); ++I)
+                        const bool IsClass = Nominal != nullptr && hir::hasTypeFlag(Value.Flags, TypeFlags::IsClass);
+                        std::size_t ChildStart = 0U;
+                        std::size_t FieldStart = 0U;
+                        if (IsClass)
+                        {
+                            Layout.ByteAlign = std::max(Layout.ByteAlign, PtrAlign);
+                            Layout.RequiredAlign = std::max(Layout.RequiredAlign, PtrAlign);
+                            if (Nominal->DirectBaseType.valid())
+                            {
+                                const auto* BaseLayout = Session.findComputedLayout(Nominal->DirectBaseType);
+                                INK_RETURN_IF(!BaseLayout, unavailable(Session));
+                                Layout.ByteSize = BaseLayout->ByteSize;
+                                Layout.ByteAlign = std::max(Layout.ByteAlign, BaseLayout->ByteAlign);
+                                Layout.RequiredAlign = std::max(Layout.RequiredAlign, BaseLayout->RequiredAlign);
+                                Fields.assign(BaseLayout->Fields.begin(), BaseLayout->Fields.end());
+                                ChildStart = 1U;
+                                FieldStart = Nominal->DirectFieldStartIndex;
+                            }
+                            else
+                            {
+                                // Root class begins with the hidden vptr slot at offset 0.
+                                Layout.ByteSize = PtrSize;
+                            }
+                        }
+                        Fields.reserve(Fields.size() + (Children.size() - ChildStart));
+                        for (std::size_t I = ChildStart; I < Children.size(); ++I)
                         {
                             const auto Type = Children[I].Type;
                             const auto* Elem = Session.findComputedLayout(Type);
                             INK_RETURN_IF(!Elem, unavailable(Session));
-                            const auto Field = Nominal ? Nominal->Fields[I] : hir::FieldMeta{.OwnerType = Input.Type, .FieldType = Type, .IsRef = Types.get(Type).Kind == SemTypeKind::Reference};
+                            const auto Field = Nominal ? Nominal->Fields[FieldStart + (I - ChildStart)] : (Value.Kind == SemTypeKind::Closure ? Value.ClosureCaptures[I] : hir::FieldMeta{.OwnerType = Input.Type, .FieldType = Type, .IsRef = Types.get(Type).Kind == SemTypeKind::Reference});
                             const auto Effective = Layout.IsPacked ? std::uint64_t{1} : std::max(Elem->ByteAlign, Field.ExplicitAlign);
                             Layout.ByteAlign = std::max(Layout.ByteAlign, Effective);
                             Layout.RequiredAlign = std::max({Layout.RequiredAlign, Elem->RequiredAlign, Field.ExplicitAlign});

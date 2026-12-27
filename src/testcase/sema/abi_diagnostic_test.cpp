@@ -124,8 +124,13 @@ public func run(fp: #[abi("C")] func(i32, ...) -> i32) -> i32 { return v(1) + fp
         BuiltinSemaTestHarness Harness;
         const auto Mod = Harness.addSourceModule("app", R"ink(
 struct Box {}
+struct TestAlloc
+{
+    public func alloc(&const self, size: usize, align: usize) -> *u8 { return nullptr; }
+    public func free(&const self, ptr: *u8, size: usize, align: usize) -> void {}
+}
 #[globalAllocator]
-const myAlloc: i32 = 1;
+const myAlloc: TestAlloc = TestAlloc();
 func privHelper(x: i32) -> i32 { return x + 1; }
 #[abi("C")]
 #[linkExport("entry_fn")]

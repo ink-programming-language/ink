@@ -60,8 +60,11 @@ namespace ink::codegen
         public:
             FunctionEmitter(llvm::Module& LlvmMod, sema::SemaSession& Session, const sema::SymbolMangler& Mangler, AbiLowering& Abi, GlobalDataEmitter& Globals);
 
-            llvm::Function* getOrDeclareFunction(hir::DefId FuncDef, const hir::MonomorphKey* Instance, const hir::SemFuncSig& Sig, sema::MachineLinkageKind Linkage, std::uint32_t WrapLayerDepth = 0, hir::SynthLifecycleTag SynthTag = hir::SynthLifecycleTag::None, bool HasClosureEnvParam = false, frontend::ast::VisibilityKind SourceVisibility = frontend::ast::VisibilityKind::Public);
+            llvm::Function* getOrDeclareFunction(hir::DefId FuncDef, const hir::MonomorphKey* Instance, const hir::SemFuncSig& Sig, sema::MachineLinkageKind Linkage, std::uint32_t WrapLayerDepth = 0, hir::SynthLifecycleTag SynthTag = hir::SynthLifecycleTag::None, bool HasClosureEnvParam = false, frontend::ast::VisibilityKind SourceVisibility = frontend::ast::VisibilityKind::Public, std::string_view LlvmNameOverride = {});
             bool emitFunctionBody(const hir::HirFuncBody& Body, sema::MachineLinkageKind Linkage, frontend::ast::VisibilityKind SourceVisibility = frontend::ast::VisibilityKind::Public);
+            bool emitGlobalAllocatorBridge(const sema::ResolvedGlobalAllocator& Allocator);
+            bool emitPendingRuntimeThunks();
+            bool emitPendingClosureAndFuncThunks();
             llvm::Function* getOrDeclareTrapFunction();
             llvm::Function* getOrDeclareRuntime(const hir::RuntimeEntry& Entry);
             const std::optional<core::Diagnostic>& error() const noexcept
@@ -151,6 +154,22 @@ namespace ink::codegen
             llvm::Value* emitGuardedShift(bool IsShl, bool IsSigned, const hir::SemType& RhsInfo, llvm::Value* Lhs, llvm::Value* Rhs, llvm::IRBuilder<>& Builder);
             llvm::Value* emitCast(const hir::HirCastExpr& Expr, llvm::IRBuilder<>& Builder);
             llvm::Value* emitCheckCast(const hir::HirCheckCastExpr& Expr, llvm::IRBuilder<>& Builder);
+            llvm::Value* emitTypeDescEquals(llvm::Value* DescA, llvm::Value* DescB, llvm::IRBuilder<>& Builder);
+            llvm::Value* emitLookupInterfaceInIndex(llvm::Value* IfaceIndexPtr, llvm::Value* TargetIfaceDesc, llvm::IRBuilder<>& Builder);
+            llvm::Value* emitEffectiveInterfaceTable(llvm::Value* DataPtr, llvm::Value* StaticITablePtr, hir::TypeId TargetIface, llvm::IRBuilder<>& Builder);
+            std::pair<llvm::Value*, llvm::Value*> emitDynamicTypeMatch(llvm::Value* LiveTypeDesc, llvm::Value* LiveIfaceIndex, hir::TypeId TargetElem, llvm::IRBuilder<>& Builder);
+            llvm::Value* emitMakeInterfaceFatPtr(const hir::HirCastExpr& Expr, llvm::Value* SrcVal, llvm::IRBuilder<>& Builder);
+            llvm::Value* emitParentInterfaceUpcast(const hir::HirCastExpr& Expr, llvm::Value* SrcVal, llvm::IRBuilder<>& Builder);
+            llvm::Value* emitDynamicCastOrTest(const hir::HirCastExpr& Expr, bool IsTestOnly, llvm::IRBuilder<>& Builder);
+            llvm::Value* emitDynamicCheckCast(const hir::HirCheckCastExpr& Expr, llvm::IRBuilder<>& Builder);
+            void emitPolymorphicDrop(hir::TypeId Type, ResultAddress Addr, llvm::IRBuilder<>& Builder);
+            void emitRollbackClassVptr(const hir::HirRollbackClassVptrStmt& Stmt, llvm::IRBuilder<>& Builder);
+            bool emitMakeClosure(const hir::HirMakeClosureExpr& Expr, ResultAddress Dest, llvm::IRBuilder<>& Builder);
+            llvm::Value* emitClosureToFuncPtr(const hir::HirCastExpr& Expr, llvm::IRBuilder<>& Builder);
+            bool emitFuncNameToFuncValue(const hir::HirCastExpr& Expr, ResultAddress Dest, llvm::IRBuilder<>& Builder);
+            bool emitFuncPtrToFuncValue(const hir::HirCastExpr& Expr, ResultAddress Dest, llvm::IRBuilder<>& Builder);
+            bool emitEraseClosureToFuncValue(const hir::HirCastExpr& Expr, ResultAddress Dest, llvm::IRBuilder<>& Builder);
+            bool emitForwardingCall(llvm::Function& WrapperFn, const LoweredFuncAbi& WrapperAbi, llvm::Value* TargetCallee, const hir::SemFuncSig& TargetSig, bool TargetHasClosureEnv, llvm::Value* EnvPtr, llvm::IRBuilder<>& Builder, llvm::function_ref<void(llvm::IRBuilder<>&)> AfterCallBeforeRet = {});
             ResultAddress temporaryStorage(hir::TypeId Type, llvm::StringRef Name);
             ResultAddress resolveDestination(const hir::HirDestination& Dest, llvm::IRBuilder<>& Builder);
             bool emitCopy(hir::TypeId Type, ResultAddress Src, ResultAddress Dest, llvm::IRBuilder<>& Builder);
@@ -201,6 +220,8 @@ namespace ink::codegen
             void emitCancellation(std::uint32_t Id, llvm::IRBuilder<>& Builder);
             void finishCoroutine(std::uint8_t Status, ResultAddress Value, hir::TypeId Type, llvm::IRBuilder<>& Builder);
             const hir::HirFuncBody* ActiveBody = nullptr;
+            llvm::Function* AllocatorBridgeAlloc = nullptr;
+            llvm::Function* AllocatorBridgeFree = nullptr;
             std::optional<LexicalCleanupStack> Cleanups;
             LoweredFuncAbi ActiveAbi;
             llvm::Function* ActiveFunction = nullptr;

@@ -11,6 +11,7 @@
 #include "ink/sema/diagnostics/sfinae_trap.h"
 #include "ink/sema/query/query_engine.h"
 #include "ink/sema/resolve/arg_binder.h"
+#include "ink/sema/session/module_interface.h"
 #include "ink/sema/session/sem_decl.h"
 #include "ink/sema/session/sema_session.h"
 #include "ink/sema/session/type_display.h"
@@ -104,15 +105,37 @@ namespace ink::sema
             return std::nullopt;
         }
 
-        std::expected<void, CandidateFailure> bindArguments(DirectCallPlan& Plan, std::span<const frontend::ast::Argument> Args, core::SourceId Source, core::SourceRange CallSpan)
+        std::expected<void, CandidateFailure> bindArguments(const SemaSession& Session, DirectCallPlan& Plan, std::span<const frontend::ast::Argument> Args, core::SourceId Source, core::SourceRange CallSpan)
         {
             const auto& Signature = Plan.Detail->Signature;
             const auto& Params = Signature.Params;
+            const SemFunctionDetail* DefaultSource = Plan.Detail;
+            if (Plan.Header && Plan.Header->Kind == SemDeclKind::Method && Plan.Header->OwnerDef.valid())
+            {
+                if (const auto OwnerType = Session.typeTable().findNominal(Plan.Header->OwnerDef))
+                {
+                    if (const auto* Hier = Session.findNominalHierarchy(*OwnerType))
+                    {
+                        for (std::size_t S = 0U; S < Hier->MethodSlots.size() && S < Hier->VirtualIntroDecls.size(); ++S)
+                        {
+                            if (Hier->MethodSlots[S].MethodDef == Plan.Header->Def && Hier->VirtualIntroDecls[S].MethodDef != Plan.Header->Def)
+                            {
+                                if (const auto* Intro = Session.findFunctionDetail(Hier->VirtualIntroDecls[S].MethodDef))
+                                {
+                                    DefaultSource = Intro;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             std::vector<ParamBindSpec> Specs;
             Specs.reserve(Params.size());
-            for (const SemParamDetail& Param : Params)
+            for (std::size_t P = 0U; P < Params.size(); ++P)
             {
-                Specs.push_back(ParamBindSpec{.Name = Param.Name, .IsAnonymous = Param.IsAnonymous, .HasDefault = Param.DefaultAst != nullptr});
+                const bool HasDefault = Params[P].DefaultAst != nullptr || (DefaultSource != Plan.Detail && P < DefaultSource->Signature.Params.size() && DefaultSource->Signature.Params[P].DefaultAst != nullptr);
+                Specs.push_back(ParamBindSpec{.Name = Params[P].Name, .IsAnonymous = Params[P].IsAnonymous, .HasDefault = HasDefault});
             }
             auto Bound = bindArgumentsToParams(Specs, Args, Signature.CanonicalSig.IsCVariadic);
             INK_RETURN_UNEXPECTED_IF(!Bound.ok(), bindingFailure(Plan, Bound, Specs, Args, Source, CallSpan));
@@ -253,7 +276,6 @@ namespace ink::sema
     {
         const auto& Type = Session.typeTable().get(ParameterType);
         const bool IsRef = Type.Kind == hir::SemTypeKind::Reference;
-        const auto Target = IsRef ? Type.ElementType : ParameterType;
         const ConversionChecker Checker(Session);
         if (IsRef && Value.expression() && Value.expression()->isUnalignedPacked())
         {
@@ -263,143 +285,181 @@ namespace ink::sema
             }
             return {};
         }
-        if (IsRef && !Type.IsConstQual && !Value.IsDivergent)
+        if (IsRef)
         {
-            INK_RETURN_IF(Checker.checkMutableRefBinding(Value, Target, Source, Span, EmitDiag), {ConversionRank::Exact, IdentityConversion{}});
-            return {};
+            return Checker.checkRefBinding(Value, ParameterType, Source, Span, EmitDiag);
         }
-        return Checker.checkImplicitConversion(Value, Target, Source, Span, EmitDiag);
+        return Checker.checkImplicitConversion(Value, ParameterType, Source, Span, EmitDiag);
     }
 
     std::optional<DirectCallPlan> OverloadResolver::resolveDirectCall(std::string_view CalleeName, std::span<const hir::DefId> Candidates, std::span<const frontend::ast::Argument> RawArgs, std::span<const CheckedExprResult> ProbedArgs, bool InComptimeContext, core::SourceId Source, core::SourceRange CallSpan, bool DiagnoseUnavailable, const hir::HirExpr* Receiver, const ArgumentProbe& Probe, const std::function<void()>& NoViable)
     {
-        for (;;)
+        const std::vector<hir::DefId> SingleLayer(Candidates.begin(), Candidates.end());
+        return resolveLayeredCall(CalleeName, std::span(&SingleLayer, 1U), RawArgs, ProbedArgs, InComptimeContext, Source, CallSpan, DiagnoseUnavailable, Receiver, Probe, NoViable);
+    }
+
+    std::optional<DirectCallPlan> OverloadResolver::resolveLayeredCall(std::string_view CalleeName, std::span<const std::vector<hir::DefId>> CandidateLayers, std::span<const frontend::ast::Argument> RawArgs, std::span<const CheckedExprResult> ProbedArgs, bool InComptimeContext, core::SourceId Source, core::SourceRange CallSpan, bool DiagnoseUnavailable, const hir::HirExpr* Receiver, const ArgumentProbe& Probe, const std::function<void()>& NoViable)
+    {
+        std::vector<CandidateFailure> AllFailures;
+        for (const auto& Layer : CandidateLayers)
         {
-            CandidateBatch Batch{Session.queryEngine(), {}};
-            std::vector<CandidateMatch> Viable;
-            std::vector<CandidateFailure> Failures;
-
-            for (const hir::DefId CandDef : Candidates)
-            {
-                CandidateMatch Match;
-                INK_RETURN_IF(Session.options().Cancel.isCancelled(), std::nullopt);
-                Match.Diags = &Batch.Pending.emplace_back();
-                CandidateEffectScope EffectScope(Session.diagEmitter(), *Match.Diags);
-                SfinaeDiagTrap Trap(Session.diagEmitter());
-                const SemDeclHeader* Header = Session.findLoadedDeclHeader(CandDef);
-                const SemFunctionDetail* Detail = Session.readFunctionSignature(CandDef, Source, CallSpan);
-                INK_RETURN_IF(Trap.encounteredHardError(), std::nullopt);
-                if (Header == nullptr || Detail == nullptr)
-                {
-                    continue;
-                }
-
-                auto& Plan = Match.Plan;
-                Plan.Header = Header;
-                Plan.Detail = Detail;
-
-                // Stage check: comptime func cannot be called from runtime context.
-                if (Header->IsComptime && !InComptimeContext)
-                {
-                    Failures.push_back({Header, CallSpan, core::makeDiagnosticBuilder<core::DiagnosticKind::SemaComptimeFuncCalledInRuntime>(CallSpan, CalleeName).source(Source).build()});
-                    continue;
-                }
-
-                if (auto Binding = bindArguments(Plan, RawArgs, Source, CallSpan); !Binding)
-                {
-                    Failures.push_back(std::move(Binding.error()));
-                    continue;
-                }
-                Match.DefaultsUsed = std::count(Plan.ParamToEvalOrderMap.begin(), Plan.ParamToEvalOrderMap.end(), DirectCallPlan::UseDefault);
-                for (std::size_t I = 0; I < Plan.Arguments.size(); ++I)
-                {
-                    auto& Arg = Plan.Arguments[I];
-                    const auto& Probed = ProbedArgs[I];
-                    if (Arg.Conversion.Rank == ConversionRank::CVariadic)
-                    {
-                        const auto Span = RawArgs[I].Span;
-                        const auto Abi = Plan.Detail->Signature.CanonicalSig.Abi;
-                        auto VarPlan = matchVariadicArgument(Probed, Abi, Source, Span);
-                        INK_RETURN_IF(Trap.encounteredHardError(), std::nullopt);
-                        if (!VarPlan)
-                        {
-                            Failures.push_back({Header, Span, std::move(VarPlan.error())});
-                            break;
-                        }
-                        Arg.ParameterType = Probed.Type;
-                        Arg.Conversion = std::move(*VarPlan);
-                    }
-                    else
-                    {
-                        const auto Contextual = Probe ? Probe(I, Arg.ParameterType) : std::nullopt;
-                        INK_RETURN_IF(Trap.encounteredHardError(), std::nullopt);
-                        Arg.Conversion = Contextual ? *Contextual : matchArgument(Probed, Arg.ParameterType, Source, RawArgs[I].Span, true);
-                        INK_RETURN_IF(Trap.encounteredHardError(), std::nullopt);
-                        if (Arg.Conversion.Rank == ConversionRank::Inviable)
-                        {
-                            Match.Diags->Failures = Trap.takeDiagnostics();
-                            const auto& Errors = Match.Diags->Failures;
-                            const auto Span = Errors.empty() ? RawArgs[I].Span : Errors.front().Span;
-                            const auto Reason = Errors.empty() ? "cannot bind to '" + formatTypeName(Session, Arg.ParameterType) + "'" : Errors.front().Summary;
-                            Failures.push_back({Header, Span, "argument " + std::to_string(I + 1U) + " " + Reason});
-                            break;
-                        }
-                    }
-                    Match.Ranks.push_back(Arg.Conversion.Rank);
-                }
-                if (Match.Ranks.size() == RawArgs.size() && !Trap.trappedSfinaeFailure())
-                {
-                    if (Receiver)
-                    {
-                        const bool MutableToValue = !Detail->Signature.ReceiverIsMutRef && Receiver->category() == hir::PlaceCategory::MutablePlace;
-                        Match.Ranks.push_back(MutableToValue ? ConversionRank::MutableToValue : ConversionRank::Exact);
-                    }
-                    Viable.push_back(std::move(Match));
-                }
-            }
-
-            INK_RETURN_IF(Session.options().Cancel.isCancelled(), std::nullopt);
-            if (Batch.needsRetry())
+            if (Layer.empty())
             {
                 continue;
             }
-            if (Viable.empty())
+            for (;;)
             {
-                INK_RETURN_IF(!DiagnoseUnavailable, std::nullopt);
-                if (NoViable)
+                CandidateBatch Batch{Session.queryEngine(), {}};
+                std::vector<CandidateMatch> Viable;
+                std::vector<CandidateFailure> LayerFailures;
+
+                for (const hir::DefId CandDef : Layer)
                 {
-                    NoViable();
+                    CandidateMatch Match;
+                    INK_RETURN_IF(Session.options().Cancel.isCancelled(), std::nullopt);
+                    Match.Diags = &Batch.Pending.emplace_back();
+                    CandidateEffectScope EffectScope(Session.diagEmitter(), *Match.Diags);
+                    SfinaeDiagTrap Trap(Session.diagEmitter());
+                    const SemDeclHeader* Header = Session.findLoadedDeclHeader(CandDef);
+                    const SemFunctionDetail* Detail = Session.readFunctionSignature(CandDef, Source, CallSpan);
+                    INK_RETURN_IF(Trap.encounteredHardError(), std::nullopt);
+                    if (Header == nullptr || Detail == nullptr)
+                    {
+                        continue;
+                    }
+
+                    auto& Plan = Match.Plan;
+                    Plan.Header = Header;
+                    Plan.Detail = Detail;
+
+                    // Stage check: comptime func cannot be called from runtime context.
+                    if (Header->IsComptime && !InComptimeContext)
+                    {
+                        LayerFailures.push_back({Header, CallSpan, core::makeDiagnosticBuilder<core::DiagnosticKind::SemaComptimeFuncCalledInRuntime>(CallSpan, CalleeName).source(Source).build()});
+                        continue;
+                    }
+
+                    if (auto Binding = bindArguments(Session, Plan, RawArgs, Source, CallSpan); !Binding)
+                    {
+                        LayerFailures.push_back(std::move(Binding.error()));
+                        continue;
+                    }
+                    Match.DefaultsUsed = std::count(Plan.ParamToEvalOrderMap.begin(), Plan.ParamToEvalOrderMap.end(), DirectCallPlan::UseDefault);
+                    for (std::size_t I = 0; I < Plan.Arguments.size(); ++I)
+                    {
+                        auto& Arg = Plan.Arguments[I];
+                        const auto& Probed = ProbedArgs[I];
+                        if (Arg.Conversion.Rank == ConversionRank::CVariadic)
+                        {
+                            const auto Span = RawArgs[I].Span;
+                            const auto Abi = Plan.Detail->Signature.CanonicalSig.Abi;
+                            auto VarPlan = matchVariadicArgument(Probed, Abi, Source, Span);
+                            INK_RETURN_IF(Trap.encounteredHardError(), std::nullopt);
+                            if (!VarPlan)
+                            {
+                                LayerFailures.push_back({Header, Span, std::move(VarPlan.error())});
+                                break;
+                            }
+                            Arg.ParameterType = Probed.Type;
+                            Arg.Conversion = std::move(*VarPlan);
+                        }
+                        else
+                        {
+                            const auto Contextual = Probe ? Probe(I, Arg.ParameterType) : std::nullopt;
+                            INK_RETURN_IF(Trap.encounteredHardError(), std::nullopt);
+                            Arg.Conversion = Contextual ? *Contextual : matchArgument(Probed, Arg.ParameterType, Source, RawArgs[I].Span, true);
+                            INK_RETURN_IF(Trap.encounteredHardError(), std::nullopt);
+                            if (Arg.Conversion.Rank == ConversionRank::Inviable)
+                            {
+                                Match.Diags->Failures = Trap.takeDiagnostics();
+                                const auto& Errors = Match.Diags->Failures;
+                                const auto Span = Errors.empty() ? RawArgs[I].Span : Errors.front().Span;
+                                const auto Reason = Errors.empty() ? "cannot bind to '" + formatTypeName(Session, Arg.ParameterType) + "'" : Errors.front().Summary;
+                                LayerFailures.push_back({Header, Span, "argument " + std::to_string(I + 1U) + " " + Reason});
+                                break;
+                            }
+                        }
+                        Match.Ranks.push_back(Arg.Conversion.Rank);
+                    }
+                    if (Match.Ranks.size() == RawArgs.size() && !Trap.trappedSfinaeFailure())
+                    {
+                        if (Receiver)
+                        {
+                            const bool MutableToValue = !Detail->Signature.ReceiverIsMutRef && Receiver->category() == hir::PlaceCategory::MutablePlace;
+                            Match.Ranks.push_back(MutableToValue ? ConversionRank::MutableToValue : ConversionRank::Exact);
+                        }
+                        if (Header->DecodedAttrs != nullptr && Header->DecodedAttrs->IsDeprecated)
+                        {
+                            Session.diagEmitter().reportWarning<core::DiagnosticKind::SemaWarnDeprecatedUse>(Source, CallSpan, CalleeName, Header->DecodedAttrs->DeprecatedMessage);
+                        }
+                        Viable.push_back(std::move(Match));
+                    }
+                }
+
+                INK_RETURN_IF(Session.options().Cancel.isCancelled(), std::nullopt);
+                if (Batch.needsRetry())
+                {
+                    continue;
+                }
+                if (Viable.empty())
+                {
+                    // Retain read dependencies from rejected layer candidates while discarding private warnings, then advance to the next layer.
+                    if (!Batch.finish(nullptr))
+                    {
+                        continue;
+                    }
+                    for (auto& Failure : LayerFailures)
+                    {
+                        AllFailures.push_back(std::move(Failure));
+                    }
+                    break;
+                }
+
+                // A viable candidate exists in this layer: stop searching lower layers even on ambiguity.
+                const auto Best = chooseBestCandidate(Viable);
+                if (!Best)
+                {
+                    if (!Batch.finish(nullptr))
+                    {
+                        continue;
+                    }
+                    INK_RETURN_IF(!DiagnoseUnavailable, std::nullopt);
+                    std::vector<core::DiagnosticRelatedInformation> Notes;
+                    for (const auto& Cand : Viable)
+                    {
+                        if (Cand.Plan.Header == nullptr)
+                        {
+                            continue;
+                        }
+                        const auto* Mod = Session.getModule(ModuleId{Cand.Plan.Header->Def.ModuleIndex});
+                        const std::string Desc = Mod ? "candidate from module '" + std::string(Mod->canonicalPath()) + "'" : "candidate";
+                        Notes.push_back({core::DiagnosticRelatedKind::ConflictCandidate, Cand.Plan.Header->Origin.Source, Cand.Plan.Header->Origin.Span, {{core::DiagnosticArgumentName::FunctionName, std::string(CalleeName)}, {core::DiagnosticArgumentName::Description, Desc}}});
+                    }
+                    Session.diagEmitter().emitError<core::DiagnosticKind::SemaAmbiguousOverload>(Source, CallSpan, Notes, CalleeName);
                     return std::nullopt;
                 }
-                diagnoseRejectedCandidates(Session, CalleeName, Source, CallSpan, Failures);
-                return std::nullopt;
-            }
 
-            const auto Best = chooseBestCandidate(Viable);
-            if (!Best)
-            {
-                INK_RETURN_IF(!DiagnoseUnavailable, std::nullopt);
-                Session.diagEmitter().reportError<core::DiagnosticKind::SemaAmbiguousOverload>(Source, CallSpan, CalleeName);
-                return std::nullopt;
-            }
+                auto& Winner = Viable[*Best];
+                INK_RETURN_IF(Session.options().Cancel.isCancelled(), std::nullopt);
+                // Predicates retain reads and hard errors, but do not call the selected
+                // method or commit speculative diagnostics and candidate-local writes.
+                INK_RETURN_IF(!DiagnoseUnavailable, std::move(Winner.Plan));
+                if (!Batch.finish(Winner.Diags))
+                {
+                    continue;
+                }
 
-            auto& Winner = Viable[*Best];
-            INK_RETURN_IF(Session.options().Cancel.isCancelled(), std::nullopt);
-            // Predicates retain reads and hard errors, but do not call the selected
-            // method or commit speculative diagnostics and candidate-local writes.
-            INK_RETURN_IF(!DiagnoseUnavailable, std::move(Winner.Plan));
-            if (!Batch.finish(Winner.Diags))
-            {
-                continue;
+                return std::move(Winner.Plan);
             }
-
-            // Emit deprecated warning if target is #[deprecated].
-            if (Winner.Plan.Header != nullptr && Winner.Plan.Header->DecodedAttrs != nullptr && Winner.Plan.Header->DecodedAttrs->IsDeprecated)
-            {
-                Session.diagEmitter().reportWarning<core::DiagnosticKind::SemaWarnDeprecatedUse>(Source, CallSpan, CalleeName, Winner.Plan.Header->DecodedAttrs->DeprecatedMessage);
-            }
-
-            return std::move(Winner.Plan);
         }
+
+        INK_RETURN_IF(!DiagnoseUnavailable, std::nullopt);
+        if (NoViable)
+        {
+            NoViable();
+            return std::nullopt;
+        }
+        diagnoseRejectedCandidates(Session, CalleeName, Source, CallSpan, AllFailures);
+        return std::nullopt;
     }
 } // namespace ink::sema

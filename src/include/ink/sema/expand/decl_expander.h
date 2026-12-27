@@ -45,6 +45,7 @@ namespace ink::sema
             const DeclAttrSummary* decodeSourceAttributes(const SemDeclHeader& Header, SemDeclHeader* Initial) const;
             bool evaluateDeclarationAttributes(const ExpandedContainer& Record);
             bool expandNominalBody(const SemDeclHeader& Header);
+            bool expandExtendBody(const SemDeclHeader& Header);
             void assignDeterministicExpandedOrders(ExpandedContainer& Record);
 
             SemaSession& Session;

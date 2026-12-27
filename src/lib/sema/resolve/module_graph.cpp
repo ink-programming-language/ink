@@ -5,17 +5,337 @@
 #include "ink/core/name/name_pool.h"
 #include "ink/core/support/expected.h"
 #include "ink/core/support/macro_utils.h"
+#include "ink/core/support/native_path.h"
+#include "ink/frontend/tokenizer/unicode.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
 #include "ink/sema/resolve/builtin_names.h"
+#include "ink/sema/resolve/extend_registry.h"
 #include "ink/sema/resolve/hygiene_table.h"
 #include "ink/sema/resolve/name_resolver.h"
 #include "ink/sema/session/sema_session.h"
 
 #include <algorithm>
+#include <filesystem>
 #include <unordered_set>
 
 namespace ink::sema
 {
+    namespace
+    {
+        namespace fs = std::filesystem;
+
+        std::vector<std::string> splitModulePath(std::string_view Path)
+        {
+            std::vector<std::string> Parts;
+            INK_RETURN_IF(Path.empty(), Parts);
+            std::size_t Start = 0U;
+            while (Start <= Path.size())
+            {
+                const std::size_t Dot = Path.find('.', Start);
+                if (Dot == std::string_view::npos)
+                {
+                    Parts.emplace_back(Path.substr(Start));
+                    break;
+                }
+                Parts.emplace_back(Path.substr(Start, Dot - Start));
+                Start = Dot + 1U;
+            }
+            return Parts;
+        }
+
+        std::string joinModulePath(std::span<const std::string> Parts, std::size_t Count)
+        {
+            std::string Joined;
+            for (std::size_t Index = 0; Index < Count; ++Index)
+            {
+                if (Index > 0U)
+                {
+                    Joined.push_back('.');
+                }
+                Joined.append(Parts[Index]);
+            }
+            return Joined;
+        }
+
+        bool asciiCaseInsensitiveEquals(std::string_view Left, std::string_view Right) noexcept
+        {
+            INK_RETURN_IF(Left.size() != Right.size(), false);
+            for (std::size_t I = 0; I < Left.size(); ++I)
+            {
+                const unsigned char A = static_cast<unsigned char>(Left[I]);
+                const unsigned char B = static_cast<unsigned char>(Right[I]);
+                const unsigned char LowA = (A >= 'A' && A <= 'Z') ? static_cast<unsigned char>(A - 'A' + 'a') : A;
+                const unsigned char LowB = (B >= 'A' && B <= 'Z') ? static_cast<unsigned char>(B - 'A' + 'a') : B;
+                INK_RETURN_IF(LowA != LowB, false);
+            }
+            return true;
+        }
+
+        bool matchesSegmentCaseOrNfc(std::string_view DiskSegment, std::string_view ExpectedNfc)
+        {
+            std::string Normalized;
+            const std::string_view Compared = frontend::tokenizer::unicode::normalizeNfc(DiskSegment, Normalized) ? std::string_view(Normalized) : DiskSegment;
+            return asciiCaseInsensitiveEquals(Compared, ExpectedNfc);
+        }
+
+        bool isStrictPathPrefix(std::string_view Path, std::string_view Prefix) noexcept
+        {
+            return Path.size() > Prefix.size() && Path.starts_with(Prefix) && Path[Prefix.size()] == '.';
+        }
+
+        bool isKnownPackageRoot(const SemaSession& Session, std::string_view RootSegment) noexcept
+        {
+            INK_RETURN_IF(RootSegment == core::BuiltinPackage, true);
+            const std::string_view CurrentPkg = Session.options().CurrentPackageName;
+            if (!CurrentPkg.empty())
+            {
+                const std::size_t Dot = CurrentPkg.find('.');
+                const std::string_view First = Dot == std::string_view::npos ? CurrentPkg : CurrentPkg.substr(0, Dot);
+                INK_RETURN_IF(RootSegment == First, true);
+            }
+            const std::size_t Count = Session.moduleCount();
+            for (std::size_t I = 0; I < Count; ++I)
+            {
+                if (const ModuleInterface* Mod = Session.getModule(ModuleId{static_cast<std::uint32_t>(I)}))
+                {
+                    const std::string_view Pkg = Mod->packageName();
+                    const std::size_t Dot = Pkg.find('.');
+                    const std::string_view First = Dot == std::string_view::npos ? Pkg : Pkg.substr(0, Dot);
+                    INK_RETURN_IF(RootSegment == First, true);
+                }
+            }
+            return false;
+        }
+
+        bool hasRegisteredChildModule(const SemaSession& Session, std::string_view DirectoryCanonicalPath) noexcept
+        {
+            const std::size_t Count = Session.moduleCount();
+            for (std::size_t I = 0; I < Count; ++I)
+            {
+                if (const ModuleInterface* Mod = Session.getModule(ModuleId{static_cast<std::uint32_t>(I)}))
+                {
+                    INK_RETURN_IF(isStrictPathPrefix(Mod->canonicalPath(), DirectoryCanonicalPath), true);
+                }
+            }
+            return false;
+        }
+
+        std::optional<std::string> findRegisteredCaseMismatch(const SemaSession& Session, std::string_view FullPath)
+        {
+            const std::size_t Count = Session.moduleCount();
+            for (std::size_t I = 0; I < Count; ++I)
+            {
+                if (const ModuleInterface* Mod = Session.getModule(ModuleId{static_cast<std::uint32_t>(I)}))
+                {
+                    const std::string_view Candidate = Mod->canonicalPath();
+                    if (Candidate != FullPath && asciiCaseInsensitiveEquals(Candidate, FullPath))
+                    {
+                        return std::string(Candidate);
+                    }
+                }
+            }
+            return std::nullopt;
+        }
+
+        // Inspect on-disk package root for exact NFC/case mismatches, leaf-dir conflicts,
+        // leaf penetration, or empty intermediate directories without mod.ink.
+        std::optional<std::expected<ResolvedModuleTarget, core::Diagnostic>> probeDiskPackagePath(const SemaSession& Session, std::span<const std::string> Segments, std::string_view FullPath, core::SourceId Source, core::SourceRange Span)
+        {
+            const std::string_view PackageName = Session.options().CurrentPackageName;
+            const std::string_view RootDirText = Session.options().PackageRootDir;
+            INK_RETURN_IF(PackageName.empty() || RootDirText.empty() || Session.options().SingleFileRootSource.has_value(), std::nullopt);
+            const auto PkgParts = splitModulePath(PackageName);
+            INK_RETURN_IF(PkgParts.empty() || Segments.size() <= PkgParts.size(), std::nullopt);
+            for (std::size_t I = 0; I < PkgParts.size(); ++I)
+            {
+                INK_RETURN_IF(Segments[I] != PkgParts[I], std::nullopt);
+            }
+            const auto RootDirOpt = core::pathFromUtf8(RootDirText);
+            INK_RETURN_IF(!RootDirOpt, std::nullopt);
+            std::error_code Ec;
+            INK_RETURN_IF(!fs::is_directory(*RootDirOpt, Ec) || Ec, std::nullopt);
+
+            fs::path CurDir = *RootDirOpt;
+            for (std::size_t I = PkgParts.size(); I < Segments.size(); ++I)
+            {
+                const std::string& Seg = Segments[I];
+                const bool IsLast = I + 1U == Segments.size();
+                const std::string ExpectedLeaf = Seg + ".ink";
+                bool FoundExactDir = false;
+                fs::path ExactDirPath;
+                bool FoundExactLeaf = false;
+                std::optional<std::string> MismatchDiskPath;
+
+                for (fs::directory_iterator It(CurDir, Ec), End; !Ec && It != End; It.increment(Ec))
+                {
+                    const auto DiskNameOpt = core::pathToUtf8(It->path().filename());
+                    if (!DiskNameOpt)
+                    {
+                        continue;
+                    }
+                    const std::string& DiskName = *DiskNameOpt;
+                    std::error_code TypeEc;
+                    const bool IsDir = It->is_directory(TypeEc) && !TypeEc;
+                    const bool IsFile = !IsDir && It->is_regular_file(TypeEc) && !TypeEc;
+                    if (IsDir)
+                    {
+                        if (DiskName == Seg)
+                        {
+                            FoundExactDir = true;
+                            ExactDirPath = It->path();
+                        }
+                        else if (!MismatchDiskPath && matchesSegmentCaseOrNfc(DiskName, Seg))
+                        {
+                            MismatchDiskPath = core::pathToUtf8(It->path()).value_or(DiskName);
+                        }
+                    }
+                    else if (IsFile)
+                    {
+                        if (DiskName == ExpectedLeaf)
+                        {
+                            FoundExactLeaf = true;
+                        }
+                        else if (!MismatchDiskPath && DiskName.size() > 4U && asciiCaseInsensitiveEquals(std::string_view(DiskName).substr(DiskName.size() - 4U), ".ink"))
+                        {
+                            const std::string_view DiskStem(DiskName.data(), DiskName.size() - 4U);
+                            if (matchesSegmentCaseOrNfc(DiskStem, Seg))
+                            {
+                                MismatchDiskPath = core::pathToUtf8(It->path()).value_or(DiskName);
+                            }
+                        }
+                    }
+                }
+                Ec.clear();
+
+                if (!IsLast)
+                {
+                    if (FoundExactLeaf)
+                    {
+                        const std::string LeafPrefix = joinModulePath(Segments, I + 1U);
+                        return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaSubmoduleUnderLeafModule>(Span, LeafPrefix).source(Source).build());
+                    }
+                    if (FoundExactDir)
+                    {
+                        CurDir = ExactDirPath;
+                        continue;
+                    }
+                    if (MismatchDiskPath)
+                    {
+                        return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaModulePathCaseOrNfcMismatch>(Span, std::string(FullPath), *MismatchDiskPath).source(Source).build());
+                    }
+                    return std::nullopt;
+                }
+
+                bool ExactDirHasMod = false;
+                std::optional<std::string> MismatchModPath;
+                if (FoundExactDir)
+                {
+                    for (fs::directory_iterator It(ExactDirPath, Ec), End; !Ec && It != End; It.increment(Ec))
+                    {
+                        const auto DiskNameOpt = core::pathToUtf8(It->path().filename());
+                        if (!DiskNameOpt)
+                        {
+                            continue;
+                        }
+                        std::error_code TypeEc;
+                        if (!It->is_regular_file(TypeEc) || TypeEc)
+                        {
+                            continue;
+                        }
+                        if (*DiskNameOpt == core::DirectoryModuleFile)
+                        {
+                            ExactDirHasMod = true;
+                        }
+                        else if (!MismatchModPath && matchesSegmentCaseOrNfc(*DiskNameOpt, core::DirectoryModuleFile))
+                        {
+                            MismatchModPath = core::pathToUtf8(It->path()).value_or(*DiskNameOpt);
+                        }
+                    }
+                    Ec.clear();
+                }
+
+                if (FoundExactLeaf && ExactDirHasMod)
+                {
+                    return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaModuleLeafDirConflict>(Span, std::string(FullPath)).source(Source).build());
+                }
+                if (!FoundExactLeaf && !ExactDirHasMod && MismatchDiskPath)
+                {
+                    return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaModulePathCaseOrNfcMismatch>(Span, std::string(FullPath), *MismatchDiskPath).source(Source).build());
+                }
+                if (!FoundExactLeaf && !ExactDirHasMod && MismatchModPath)
+                {
+                    return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaModulePathCaseOrNfcMismatch>(Span, std::string(FullPath), *MismatchModPath).source(Source).build());
+                }
+                if (FoundExactDir && !ExactDirHasMod && !FoundExactLeaf)
+                {
+                    ResolvedModuleTarget DirTarget;
+                    DirTarget.IsConcreteModule = false;
+                    DirTarget.CanonicalPath = std::string(FullPath);
+                    DirTarget.DirectoryPath = core::pathToUtf8(ExactDirPath).value_or(std::string{});
+                    return DirTarget;
+                }
+            }
+            return std::nullopt;
+        }
+
+        std::expected<ResolvedModuleTarget, core::Diagnostic> resolveSegments(const SemaSession& Session, std::span<const std::string> Segments, core::SourceId Source, core::SourceRange Span)
+        {
+            INK_RETURN_UNEXPECTED_IF(Segments.empty(), core::makeDiagnosticBuilder<core::DiagnosticKind::SemaModuleNotFound>(Span, "").source(Source).build());
+            const std::string FullPath = joinModulePath(Segments, Segments.size());
+            for (const std::string& Seg : Segments)
+            {
+                INK_RETURN_UNEXPECTED_IF(Seg == core::DirectoryModuleName, core::makeDiagnosticBuilder<core::DiagnosticKind::SemaReservedModSegment>(Span, FullPath).source(Source).build());
+            }
+
+            INK_RETURN_UNEXPECTED_IF(!isKnownPackageRoot(Session, Segments.front()), core::makeDiagnosticBuilder<core::DiagnosticKind::SemaUnknownPackageRoot>(Span, Segments.front()).source(Source).build());
+
+            // Reject penetrating beneath a leaf file module (a/b.ink -> a.b.c).
+            for (std::size_t PrefixLen = 1U; PrefixLen < Segments.size(); ++PrefixLen)
+            {
+                const std::string Prefix = joinModulePath(Segments, PrefixLen);
+                if (const std::optional<ModuleId> Ancestor = Session.findModuleByPath(Prefix))
+                {
+                    if (const ModuleInterface* Mod = Session.getModule(*Ancestor); Mod != nullptr && !Mod->isDirectoryModule())
+                    {
+                        return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaSubmoduleUnderLeafModule>(Span, Prefix).source(Source).build());
+                    }
+                }
+            }
+
+            if (const std::optional<ModuleId> Found = Session.findModuleByPath(FullPath))
+            {
+                const ModuleInterface* Mod = Session.getModule(*Found);
+                ResolvedModuleTarget Target;
+                Target.IsConcreteModule = Mod != nullptr && Mod->isConcreteModule();
+                Target.Module = *Found;
+                Target.CanonicalPath = FullPath;
+                return Target;
+            }
+
+            // Check on-disk structure before assuming an empty directory or missing module.
+            if (auto DiskProbe = probeDiskPackagePath(Session, Segments, FullPath, Source, Span))
+            {
+                return std::move(*DiskProbe);
+            }
+
+            // An intermediate directory without mod.ink still allows `from dir import child;`.
+            if (hasRegisteredChildModule(Session, FullPath))
+            {
+                ResolvedModuleTarget Target;
+                Target.IsConcreteModule = false;
+                Target.CanonicalPath = FullPath;
+                return Target;
+            }
+
+            if (const auto Mismatch = findRegisteredCaseMismatch(Session, FullPath))
+            {
+                return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaModulePathCaseOrNfcMismatch>(Span, FullPath, *Mismatch).source(Source).build());
+            }
+
+            return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaModuleNotFound>(Span, FullPath).source(Source).build());
+        }
+    } // namespace
+
     void ModuleGraph::registerModule(ModuleId Id, std::string PackageName)
     {
         PackageByModule[Id.Index] = std::move(PackageName);
@@ -119,80 +439,37 @@ namespace ink::sema
 
     std::expected<ResolvedModuleTarget, core::Diagnostic> ModulePathResolver::resolveAbsolutePath(std::span<const core::Name> Segments, core::SourceId Source, core::SourceRange Span) const
     {
-        std::string FullPath;
-        for (std::size_t Index = 0; Index < Segments.size(); ++Index)
+        std::vector<std::string> Parts;
+        Parts.reserve(Segments.size());
+        for (const core::Name Seg : Segments)
         {
-            const std::string_view Seg = core::NamePool::instance().text(Segments[Index]);
-            if (Index > 0U)
-            {
-                FullPath.push_back('.');
-            }
-            FullPath.append(Seg);
-            INK_RETURN_UNEXPECTED_IF(Seg == core::DirectoryModuleName, core::makeDiagnosticBuilder<core::DiagnosticKind::SemaReservedModSegment>(Span, FullPath).source(Source).build());
+            Parts.emplace_back(core::NamePool::instance().text(Seg));
         }
-
-        if (const std::optional<ModuleId> Found = Session.findModuleByPath(FullPath))
-        {
-            ModuleInterface* Mod = Session.getModule(*Found);
-            ResolvedModuleTarget Target;
-            Target.IsConcreteModule = Mod != nullptr && Mod->isConcreteModule();
-            Target.Module = *Found;
-            Target.CanonicalPath = FullPath;
-            return Target;
-        }
-        return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaModuleNotFound>(Span, FullPath).source(Source).build());
+        return resolveSegments(Session, Parts, Source, Span);
     }
 
     std::expected<ResolvedModuleTarget, core::Diagnostic> ModulePathResolver::resolveRelativePath(ModuleId CurrentModule, std::uint32_t DotCount, std::span<const core::Name> TailSegments, core::SourceId Source, core::SourceRange Span) const
     {
-        ModuleInterface* Current = Session.getModule(CurrentModule);
+        const ModuleInterface* Current = Session.getModule(CurrentModule);
         INK_RETURN_UNEXPECTED_IF(Current == nullptr, core::makeDiagnosticBuilder<core::DiagnosticKind::SemaModuleNotFound>(Span, "").source(Source).build());
-        std::vector<std::string> Parts;
         const std::string_view PathView = Current->canonicalPath();
-        std::size_t Start = 0U;
-        while (Start <= PathView.size())
-        {
-            const std::size_t Dot = PathView.find('.', Start);
-            if (Dot == std::string_view::npos)
-            {
-                Parts.emplace_back(PathView.substr(Start));
-                break;
-            }
-            Parts.emplace_back(PathView.substr(Start, Dot - Start));
-            Start = Dot + 1U;
-        }
-        if (!Current->isDirectoryModule() && Parts.size() > 1U)
+        std::vector<std::string> Parts = splitModulePath(PathView);
+        const std::size_t PackageSegmentCount = std::max<std::size_t>(1U, splitModulePath(Current->packageName()).size());
+        if (!Current->isDirectoryModule() && Parts.size() > PackageSegmentCount)
         {
             Parts.pop_back();
         }
         const std::uint32_t Ascend = DotCount > 0U ? DotCount - 1U : 0U;
-        INK_RETURN_UNEXPECTED_IF(Ascend >= Parts.size(), core::makeDiagnosticBuilder<core::DiagnosticKind::SemaRelativeImportEscapesPackage>(Span, std::string(PathView)).source(Source).build());
+        const std::size_t DepthBelowRoot = Parts.size() >= PackageSegmentCount ? Parts.size() - PackageSegmentCount : 0U;
+        INK_RETURN_UNEXPECTED_IF(Ascend > DepthBelowRoot, core::makeDiagnosticBuilder<core::DiagnosticKind::SemaRelativeImportEscapesPackage>(Span, std::string(PathView)).source(Source).build());
         Parts.resize(Parts.size() - Ascend);
-        for (core::Name Seg : TailSegments)
+        for (const core::Name Seg : TailSegments)
         {
             const std::string_view Text = core::NamePool::instance().text(Seg);
             INK_RETURN_UNEXPECTED_IF(Text == core::DirectoryModuleName, core::makeDiagnosticBuilder<core::DiagnosticKind::SemaReservedModSegment>(Span, std::string(Text)).source(Source).build());
             Parts.emplace_back(Text);
         }
-        std::string Joined;
-        for (std::size_t Index = 0; Index < Parts.size(); ++Index)
-        {
-            if (Index > 0U)
-            {
-                Joined.push_back('.');
-            }
-            Joined.append(Parts[Index]);
-        }
-        if (const std::optional<ModuleId> Found = Session.findModuleByPath(Joined))
-        {
-            ModuleInterface* Mod = Session.getModule(*Found);
-            ResolvedModuleTarget Target;
-            Target.IsConcreteModule = Mod != nullptr && Mod->isConcreteModule();
-            Target.Module = *Found;
-            Target.CanonicalPath = Joined;
-            return Target;
-        }
-        return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaModuleNotFound>(Span, Joined).source(Source).build());
+        return resolveSegments(Session, Parts, Source, Span);
     }
 
     std::expected<std::optional<ModuleId>, ModuleLoadError> ModulePathResolver::probeSubmodule(const ResolvedModuleTarget& Parent, core::Name Segment, core::SourceId Source, core::SourceRange Span) const
@@ -200,10 +477,21 @@ namespace ink::sema
         static_cast<void>(Source);
         static_cast<void>(Span);
         const std::string_view Seg = core::NamePool::instance().text(Segment);
-        INK_RETURN_IF(Seg == core::DirectoryModuleName || !Parent.Module.has_value(), std::nullopt);
-        ModuleInterface* Mod = Session.getModule(*Parent.Module);
-        INK_RETURN_IF(Mod == nullptr, std::nullopt);
-        return Mod->probeChildModule(Segment);
+        INK_RETURN_IF(Seg.empty() || Seg == core::DirectoryModuleName, std::nullopt);
+        if (Parent.Module.has_value())
+        {
+            ModuleInterface* Mod = Session.getModule(*Parent.Module);
+            INK_RETURN_IF(Mod == nullptr, std::nullopt);
+            return Mod->probeChildModule(Segment);
+        }
+        if (!Parent.IsConcreteModule && !Parent.CanonicalPath.empty())
+        {
+            std::string ChildPath = Parent.CanonicalPath;
+            ChildPath.push_back('.');
+            ChildPath.append(Seg);
+            return Session.findModuleByPath(ChildPath);
+        }
+        return std::nullopt;
     }
 
     ImportBinder::ImportBinder(SemaSession& Session, ModulePathResolver& PathResolver)
@@ -228,13 +516,13 @@ namespace ink::sema
                 Ok = false;
                 return;
             }
-            if (!Target->Module || (Direct != nullptr && !Target->IsConcreteModule))
+            if (Direct != nullptr && (!Target->Module || !Target->IsConcreteModule))
             {
                 Session.diagEmitter().reportError<core::DiagnosticKind::SemaModuleNotFound>(Source, Span, Target->CanonicalPath);
                 Ok = false;
                 return;
             }
-            if (*Target->Module == Module)
+            if (Target->Module && *Target->Module == Module)
             {
                 Session.diagEmitter().reportError<core::DiagnosticKind::SemaSelfModuleImport>(Source, Span, Target->CanonicalPath);
                 Ok = false;
@@ -242,7 +530,10 @@ namespace ink::sema
             }
             if (Direct != nullptr || From->IsWildcard)
             {
-                Session.moduleGraph().addDependency(Module, ModuleDepEdge{*Target->Module, ModuleDepKind::ExplicitImport, Source, Span});
+                if (Target->Module)
+                {
+                    Session.moduleGraph().addDependency(Module, ModuleDepEdge{*Target->Module, ModuleDepKind::ExplicitImport, Source, Span});
+                }
                 Imports.push_back(ResolvedImport{Module, Source, Span, *Target, Direct, nullptr, {}});
                 return;
             }
@@ -264,7 +555,10 @@ namespace ink::sema
                 {
                     Session.moduleGraph().addDependency(Module, ModuleDepEdge{**Child, ModuleDepKind::ExplicitImport, Source, Item.Span});
                 }
-                Session.moduleGraph().addDependency(Module, ModuleDepEdge{*Target->Module, *Child ? ModuleDepKind::DisambiguationProbe : ModuleDepKind::ExplicitImport, Source, Item.Span});
+                if (Target->Module)
+                {
+                    Session.moduleGraph().addDependency(Module, ModuleDepEdge{*Target->Module, *Child ? ModuleDepKind::DisambiguationProbe : ModuleDepKind::ExplicitImport, Source, Item.Span});
+                }
                 Imports.push_back(ResolvedImport{Module, Source, Item.Span, *Target, nullptr, &Item, *Child});
             }
         };
@@ -345,7 +639,7 @@ namespace ink::sema
         bool Ok = ResolvedImports.contains(Module.Index) || collectModuleImports(Module, TopLevelItems);
         for (const auto& Import : ResolvedImports[Module.Index])
         {
-            const bool SameScc = !Scc.empty() && std::ranges::contains(Scc, *Import.Target.Module);
+            const bool SameScc = !Scc.empty() && Import.Target.Module.has_value() && std::ranges::contains(Scc, *Import.Target.Module);
             Ok = bindImport(Import, SameScc) && Ok;
         }
         return Ok;
@@ -374,14 +668,15 @@ namespace ink::sema
         const auto Source = Import.Source;
         const auto Span = Import.Span;
         const auto& Target = Import.Target;
-        const auto TargetId = *Target.Module;
         const auto* ImporterMod = Session.getSourceModule(Importer);
-        auto* TargetMod = Session.getModule(TargetId);
-        INK_RETURN_IF(ImporterMod == nullptr || TargetMod == nullptr, false);
+        INK_RETURN_IF(ImporterMod == nullptr, false);
         if (const auto* Direct = Import.Direct)
         {
+            INK_RETURN_IF(!Target.Module.has_value(), false);
+            const auto TargetId = *Target.Module;
             const bool Bound = Direct->Alias != core::NAME_None ? Session.nameResolver().bindModuleAlias(Importer, Direct->Alias, TargetId, Source, Span) : Session.nameResolver().bindNamespacePath(Importer, Direct->Path.Segments, TargetId, Source, Span);
             INK_RETURN_IF(!Bound, false);
+            Session.extendRegistry().activateModuleExtensions(Importer, TargetId);
             return true;
         }
         const auto* Item = Import.Item;
@@ -393,10 +688,19 @@ namespace ink::sema
                 return false;
             }
             const auto LocalName = Item->Alias != core::NAME_None ? Item->Alias : Item->Name;
-            INK_RETURN_IF(Import.Submodule, Session.nameResolver().bindModuleAlias(Importer, LocalName, *Import.Submodule, Source, Span));
+            if (Import.Submodule)
+            {
+                INK_RETURN_IF(!Session.nameResolver().bindModuleAlias(Importer, LocalName, *Import.Submodule, Source, Span), false);
+                Session.extendRegistry().activateModuleExtensions(Importer, *Import.Submodule);
+                return true;
+            }
             Session.diagEmitter().reportError<core::DiagnosticKind::SemaUndefinedSymbol>(Source, Span, core::NamePool::instance().text(Item->Name));
             return false;
         }
+        INK_RETURN_IF(!Target.Module.has_value(), false);
+        const auto TargetId = *Target.Module;
+        auto* TargetMod = Session.getModule(TargetId);
+        INK_RETURN_IF(TargetMod == nullptr, false);
         if (AllowDefer && !TargetMod->isLoadedFromMetadata())
         {
             // Defer all same-SCC concrete-module from-imports until declaration attributes (including #[init]) are decoded across the SCC.
@@ -413,7 +717,9 @@ namespace ink::sema
                 Session.diagEmitter().reportError<core::DiagnosticKind::SemaFromImportSubmoduleDeclConflict>(Source, Span, core::NamePool::instance().text(Item->Name), Target.CanonicalPath);
                 return false;
             }
-            return Session.nameResolver().bindModuleAlias(Importer, LocalName, *Import.Submodule, Source, Span);
+            INK_RETURN_IF(!Session.nameResolver().bindModuleAlias(Importer, LocalName, *Import.Submodule, Source, Span), false);
+            Session.extendRegistry().activateModuleExtensions(Importer, *Import.Submodule);
+            return true;
         }
         if (Item != nullptr && Exported->empty())
         {
@@ -433,6 +739,10 @@ namespace ink::sema
                 Session.diagEmitter().reportError<core::DiagnosticKind::SemaUndefinedSymbol>(Source, Span, NameStr);
             }
             return false;
+        }
+        if (Item == nullptr)
+        {
+            Session.extendRegistry().activateModuleExtensions(Importer, TargetId);
         }
         const auto Hygiene = Session.hygieneTable().rootHygieneForModule(Importer);
         bool Ok = true;

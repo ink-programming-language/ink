@@ -196,6 +196,18 @@ namespace ink::toolchain::driver
             case OptPackage:
                 Request.PackageName = Value;
                 break;
+            case OptNoCore:
+                INK_RETURN_IF(Request.BootstrapMode != DriverBootstrapMode::Normal && Request.BootstrapMode != DriverBootstrapMode::NoCore, invalid(Info.getPrefixedName(), "cannot be combined with --bootstrap-mode"));
+                Request.BootstrapMode = DriverBootstrapMode::NoCore;
+                break;
+            case OptBootstrapMode:
+                {
+                    INK_RETURN_IF(Request.BootstrapMode == DriverBootstrapMode::NoCore, invalid(Info.getPrefixedName(), "cannot be combined with --no-core"));
+                    const auto Mode = parseBootstrapMode(Value);
+                    INK_RETURN_IF(!Mode, invalid(Info.getPrefixedName(), "unsupported bootstrap mode '" + std::string(Value) + "'"));
+                    Request.BootstrapMode = *Mode;
+                    break;
+                }
             case OptLimit:
                 return Request.LimitOverrides.parseAndAddOverride(Value);
             case OptAllow:
@@ -352,6 +364,13 @@ namespace ink::toolchain::driver
                     {
                         AppendChoice(Desc.Name);
                     }
+                }
+            }
+            if (Info.getID() == OptBootstrapMode)
+            {
+                for (const auto Mode : {DriverBootstrapMode::BuildingBuiltin, DriverBootstrapMode::BuildingCore, DriverBootstrapMode::BuildingStdConcurrency})
+                {
+                    AppendChoice(bootstrapModeName(Mode));
                 }
             }
             if (Info.hasFlag(Repeatable))

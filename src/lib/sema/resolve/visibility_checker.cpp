@@ -7,6 +7,42 @@
 
 namespace ink::sema
 {
+    namespace
+    {
+        // Returns the first non-public declaration along the declaration's owner chain,
+        // or nullptr if the declaration is externally accessible from other modules.
+        const SemDeclHeader* findPrivateBoundary(const SemaSession& Session, hir::DefId DeclDef) noexcept
+        {
+            hir::DefId Cursor = DeclDef;
+            while (Cursor.valid())
+            {
+                const SemDeclHeader* Header = Session.findLoadedDeclHeader(Cursor);
+                INK_RETURN_IF(Header == nullptr || Header->Kind == SemDeclKind::Module, nullptr);
+                if (Header->Kind == SemDeclKind::Extend)
+                {
+                    const ValidatedExtend* Ext = Session.findValidatedExtend(Cursor);
+                    INK_RETURN_IF(Ext == nullptr || !Ext->ConcreteTargetType.valid(), nullptr);
+                    const auto& Target = Session.typeTable().get(Ext->ConcreteTargetType);
+                    if (Target.NominalDef.valid())
+                    {
+                        return findPrivateBoundary(Session, Target.NominalDef);
+                    }
+                    return nullptr;
+                }
+                if (Header->Visibility != frontend::ast::VisibilityKind::Public)
+                {
+                    return Header;
+                }
+                if (!Header->OwnerDef.valid() || Header->OwnerDef == Cursor)
+                {
+                    break;
+                }
+                Cursor = Header->OwnerDef;
+            }
+            return nullptr;
+        }
+    } // namespace
+
     VisibilityChecker::VisibilityChecker(SemaSession& Session)
         : Session(Session)
     {
@@ -43,7 +79,7 @@ namespace ink::sema
     bool VisibilityChecker::checkPublicSignatureConsistency(InstantiatedDeclKey Decl) const
     {
         const SemDeclHeader* Header = Session.findLoadedDeclHeader(Decl.Def);
-        INK_RETURN_IF(Header == nullptr || Header->Visibility != frontend::ast::VisibilityKind::Public, true);
+        INK_RETURN_IF(Header == nullptr || findPrivateBoundary(Session, Decl.Def) != nullptr, true);
         auto CheckType = [&](auto&& Self, hir::TypeId Type, core::SourceId Source, core::SourceRange Span) -> bool
         {
             INK_RETURN_IF(!Type.valid(), true);
@@ -68,6 +104,10 @@ namespace ink::sema
                 if (Entry.FuncSig != nullptr)
                 {
                     bool Ok = Self(Self, Entry.FuncSig->ReturnType, Source, Span);
+                    if (Entry.FuncSig->ReceiverType.valid())
+                    {
+                        Ok = Self(Self, Entry.FuncSig->ReceiverType, Source, Span) && Ok;
+                    }
                     for (const hir::SemFuncParam& Param : Entry.FuncSig->Params)
                     {
                         Ok = Self(Self, Param.Type, Source, Span) && Ok;
@@ -79,13 +119,14 @@ namespace ink::sema
             case hir::SemTypeKind::NominalInstance:
                 {
                     bool Ok = true;
-                    if (const SemDeclHeader* TypeHeader = Session.findLoadedDeclHeader(Entry.NominalDef))
+                    if (const SemDeclHeader* PrivateDecl = findPrivateBoundary(Session, Entry.NominalDef))
                     {
-                        if (TypeHeader->Visibility != frontend::ast::VisibilityKind::Public && TypeHeader->Def.ModuleIndex == Header->Def.ModuleIndex)
+                        if (PrivateDecl->Def.ModuleIndex == Header->Def.ModuleIndex)
                         {
+                            const SemDeclHeader* TypeHeader = Session.findLoadedDeclHeader(Entry.NominalDef);
                             const std::string DeclName(core::NamePool::instance().text(Header->Name));
-                            const std::string TypeName(core::NamePool::instance().text(TypeHeader->Name));
-                            const std::array<core::DiagnosticRelatedInformation, 1> Notes = {core::DiagnosticRelatedInformation{core::DiagnosticRelatedKind::PreviousDeclaration, TypeHeader->Origin.Source, TypeHeader->Origin.Span, {}}};
+                            const std::string TypeName(core::NamePool::instance().text(TypeHeader != nullptr ? TypeHeader->Name : PrivateDecl->Name));
+                            const std::array<core::DiagnosticRelatedInformation, 1> Notes = {core::DiagnosticRelatedInformation{core::DiagnosticRelatedKind::PreviousDeclaration, PrivateDecl->Origin.Source, PrivateDecl->Origin.Span, {}}};
                             Session.diagEmitter().emitError<core::DiagnosticKind::SemaPrivateTypeInPublicSignature>(Source, Span, Notes, DeclName, TypeName);
                             Ok = false;
                         }
@@ -139,6 +180,29 @@ namespace ink::sema
             const auto Alias = Session.unwrapModuleLoad(Session.getTypeAliasDetail(Decl.Def, Decl.Instance));
             INK_RETURN_IF(!Alias, false);
             INK_RETURN_IF(*Alias != nullptr, CheckType(CheckType, (*Alias)->ResolvedTargetType, Header->Origin.Source, Header->Origin.Span));
+        }
+        if (Header->Kind == SemDeclKind::Struct || Header->Kind == SemDeclKind::Class || Header->Kind == SemDeclKind::Union || Header->Kind == SemDeclKind::Enum || Header->Kind == SemDeclKind::Interface)
+        {
+            if (const auto NominalType = Session.typeTable().findNominal(Decl.Def))
+            {
+                if (const auto* Info = Session.layoutTable().findNominalInfo(*NominalType))
+                {
+                    bool Ok = true;
+                    if (Info->DirectBaseType.valid())
+                    {
+                        Ok = CheckType(CheckType, Info->DirectBaseType, Header->Origin.Source, Header->Origin.Span) && Ok;
+                    }
+                    for (const hir::TypeId ParentIface : Info->DirectParentInterfaces)
+                    {
+                        Ok = CheckType(CheckType, ParentIface, Header->Origin.Source, Header->Origin.Span) && Ok;
+                    }
+                    if (Info->EnumTagType.valid())
+                    {
+                        Ok = CheckType(CheckType, Info->EnumTagType, Header->Origin.Source, Header->Origin.Span) && Ok;
+                    }
+                    return Ok;
+                }
+            }
         }
         return true;
     }

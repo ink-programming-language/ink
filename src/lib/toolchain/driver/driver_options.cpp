@@ -9,6 +9,18 @@ namespace ink::toolchain::driver
 {
     namespace
     {
+        struct BootstrapModeDescriptor
+        {
+                DriverBootstrapMode Kind;
+                std::string_view Name;
+        };
+
+        constexpr BootstrapModeDescriptor BootstrapModes[] = {
+            {DriverBootstrapMode::BuildingBuiltin, "builtin"},
+            {DriverBootstrapMode::BuildingCore, "core"},
+            {DriverBootstrapMode::BuildingStdConcurrency, "std-concurrency"},
+        };
+
         constexpr CrateDescriptor Crates[] = {
             {CrateType::Bin, "bin", false},
             {CrateType::Lib, "lib", false},
@@ -44,6 +56,29 @@ namespace ink::toolchain::driver
             return Entry == std::end(Table) ? std::nullopt : std::optional{Entry->Kind};
         }
     } // namespace
+
+    std::optional<DriverBootstrapMode> parseBootstrapMode(std::string_view Text) noexcept
+    {
+        return parseKind(BootstrapModes, Text);
+    }
+
+    std::string_view bootstrapModeName(DriverBootstrapMode Mode) noexcept
+    {
+        switch (Mode)
+        {
+        case DriverBootstrapMode::Normal:
+            return "normal";
+        case DriverBootstrapMode::NoCore:
+            return "no-core";
+        case DriverBootstrapMode::BuildingBuiltin:
+            return "builtin";
+        case DriverBootstrapMode::BuildingCore:
+            return "core";
+        case DriverBootstrapMode::BuildingStdConcurrency:
+            return "std-concurrency";
+        }
+        return "unknown";
+    }
 
     std::span<const CrateDescriptor> crateDescriptors() noexcept
     {

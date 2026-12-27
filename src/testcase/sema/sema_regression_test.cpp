@@ -1053,7 +1053,7 @@ public func input(x: i32) -> i32 {
         // Unsupported top-level declaration must report SemaUnsupportedSyntax instead of succeeding silently.
         {
             SemaTestHarness Harness;
-            ASSERT_TRUE(Harness.addSourceModule("app", "interface UnsupportedIface {}\npublic func ok() -> i32 { return 1; }\n"));
+            ASSERT_TRUE(Harness.addSourceModule("app", "attribute UnsupportedAttr();\npublic func ok() -> i32 { return 1; }\n"));
             EXPECT_FALSE(Harness.compile().Succeeded);
             EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaUnsupportedSyntax)) << Harness.dumpDiagnostics();
         }

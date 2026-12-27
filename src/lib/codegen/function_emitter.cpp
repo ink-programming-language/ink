@@ -173,7 +173,8 @@ namespace ink::codegen
         const auto LlvmName = formatAotLlvmGlobalName(Decorated, true);
         const unsigned PointerBits = static_cast<unsigned>(Session.target().pointerWidth());
         auto* Existing = LlvmMod.getNamedValue(LlvmName);
-        if (Existing && (!Existing->isDeclaration() || !Abi.matchesNativeSignature(*Existing, Entry.Signature, Session.target())))
+        const bool IsOwnBridge = Existing != nullptr && (Existing == AllocatorBridgeAlloc || Existing == AllocatorBridgeFree);
+        if (Existing && ((!Existing->isDeclaration() && !IsOwnBridge) || !Abi.matchesNativeSignature(*Existing, Entry.Signature, Session.target())))
         {
             Failed = true;
             Error = core::makeDiagnostic<core::DiagnosticKind::CodeGenProgramLinkConflict>({}, Decorated, "incompatible runtime entry");
@@ -194,14 +195,20 @@ namespace ink::codegen
         return Fn;
     }
 
-    llvm::Function* FunctionEmitter::getOrDeclareFunction(hir::DefId FuncDef, const hir::MonomorphKey* Instance, const hir::SemFuncSig& Sig, sema::MachineLinkageKind Linkage, std::uint32_t WrapLayerDepth, hir::SynthLifecycleTag SynthTag, bool HasClosureEnvParam, frontend::ast::VisibilityKind SourceVisibility)
+    llvm::Function* FunctionEmitter::getOrDeclareFunction(hir::DefId FuncDef, const hir::MonomorphKey* Instance, const hir::SemFuncSig& Sig, sema::MachineLinkageKind Linkage, std::uint32_t WrapLayerDepth, hir::SynthLifecycleTag SynthTag, bool HasClosureEnvParam, frontend::ast::VisibilityKind SourceVisibility, std::string_view LlvmNameOverride)
     {
-        const sema::MangledSymbol Mangled = Mangler.mangleFunctionSymbol(FuncDef, Instance, WrapLayerDepth, SynthTag);
-        INK_RETURN_IF(Mangled.empty(), nullptr);
-        const std::string LlvmName = formatAotLlvmGlobalName(Mangled.Name, Mangled.IsExplicitFfi);
-
         const auto LoweredAbi = Abi.lowerFunctionSignature(Sig, HasClosureEnvParam);
         INK_RETURN_IF(!LoweredAbi, nullptr);
+        const sema::BodyLookupKey Key{FuncDef, Instance, WrapLayerDepth, SynthTag};
+        if (auto* Registered = Globals.findDeclaredFunction(Key))
+        {
+            return Registered->getFunctionType() == LoweredAbi->LlvmFuncType && Registered->getCallingConv() == LoweredAbi->CallingConv ? Registered : nullptr;
+        }
+
+        const sema::MangledSymbol Mangled = Mangler.mangleFunctionSymbol(FuncDef, Instance, WrapLayerDepth, SynthTag);
+        INK_RETURN_IF(Mangled.empty() && LlvmNameOverride.empty(), nullptr);
+        const std::string LlvmName = !LlvmNameOverride.empty() ? std::string(LlvmNameOverride) : formatAotLlvmGlobalName(Mangled.Name, Mangled.IsExplicitFfi);
+
         const auto* Runtime = Mangled.IsExplicitFfi ? hir::runtime::findEntry(Session.target(), Mangled.Name) : nullptr;
         if (Runtime && (Linkage != sema::MachineLinkageKind::ExternalDecl || !Runtime->Signature.matches(LoweredAbi->Physical, Session.target())))
         {
@@ -215,7 +222,12 @@ namespace ink::codegen
         if (auto* Existing = LlvmMod.getNamedValue(LlvmName))
         {
             auto* Fn = llvm::dyn_cast<llvm::Function>(Existing);
-            return Fn && Fn->getFunctionType() == LoweredAbi->LlvmFuncType && Fn->getCallingConv() == LoweredAbi->CallingConv && (!Runtime || Abi.matchesNativeSignature(*Fn, Runtime->Signature, Session.target())) ? Fn : nullptr;
+            if (Fn && Fn->getFunctionType() == LoweredAbi->LlvmFuncType && Fn->getCallingConv() == LoweredAbi->CallingConv && (!Runtime || Abi.matchesNativeSignature(*Fn, Runtime->Signature, Session.target())))
+            {
+                Globals.registerDeclaredFunction(Key, Fn);
+                return Fn;
+            }
+            return nullptr;
         }
 
         if (ActiveBody != nullptr)
@@ -231,7 +243,93 @@ namespace ink::codegen
         {
             Fn->addFnAttr(llvm::Attribute::NoReturn);
         }
+        Globals.registerDeclaredFunction(Key, Fn);
         return Fn;
+    }
+
+    bool FunctionEmitter::emitGlobalAllocatorBridge(const sema::ResolvedGlobalAllocator& Allocator)
+    {
+        INK_RETURN_IF(!Allocator.DefinedInCurrentPackage, true);
+        const auto* Header = Session.findLoadedDeclHeader(Allocator.DeclDef);
+        const core::SourceId ErrSource = Header != nullptr ? Header->Origin.Source : core::SourceId{};
+        const core::SourceRange ErrSpan = Header != nullptr ? Header->Origin.Span : core::SourceRange{};
+        llvm::GlobalVariable* AllocStorage = Globals.findDeclaredGlobal(Allocator.DeclDef, Allocator.InstanceKey);
+        const auto* AllocDetail = Session.findFunctionDetail(Allocator.AllocMethodDef, Allocator.InstanceKey);
+        const auto* FreeDetail = Session.findFunctionDetail(Allocator.FreeMethodDef, Allocator.InstanceKey);
+        llvm::Function* AllocMethod = Globals.findDeclaredFunction({Allocator.AllocMethodDef, Allocator.InstanceKey, 0U, hir::SynthLifecycleTag::None});
+        llvm::Function* FreeMethod = Globals.findDeclaredFunction({Allocator.FreeMethodDef, Allocator.InstanceKey, 0U, hir::SynthLifecycleTag::None});
+        if (!AllocStorage || !AllocDetail || !FreeDetail || !AllocMethod || !FreeMethod)
+        {
+            fail(ErrSource, ErrSpan, "missing declared global allocator storage or methods");
+            return false;
+        }
+        const auto AllocAbi = Abi.lowerFunctionSignature(AllocDetail->Signature.CanonicalSig, false);
+        const auto FreeAbi = Abi.lowerFunctionSignature(FreeDetail->Signature.CanonicalSig, false);
+        if (!AllocAbi || !FreeAbi)
+        {
+            fail(ErrSource, ErrSpan, "cannot lower global allocator method signature");
+            return false;
+        }
+
+        llvm::Function* BridgeAlloc = getOrDeclareRuntime(hir::runtime::HeapAlloc);
+        llvm::Function* BridgeFree = getOrDeclareRuntime(hir::runtime::HeapFree);
+        if (!BridgeAlloc || !BridgeFree || !BridgeAlloc->isDeclaration() || !BridgeFree->isDeclaration())
+        {
+            if (!Error)
+            {
+                Error = core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenProgramLinkConflict>(ErrSpan, std::string(hir::runtime::HeapAlloc.SymbolName), "global allocator bridge collides with an existing definition").source(ErrSource).build();
+            }
+            Failed = true;
+            return false;
+        }
+
+        auto ConfigureBridge = [](llvm::Function& Fn)
+        {
+            Fn.setLinkage(llvm::GlobalValue::ExternalLinkage);
+            Fn.setVisibility(llvm::GlobalValue::DefaultVisibility);
+            Fn.removeFnAttr(llvm::Attribute::MustProgress);
+            Fn.setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::None);
+            Fn.addFnAttr(llvm::Attribute::NoUnwind);
+        };
+        ConfigureBridge(*BridgeAlloc);
+        ConfigureBridge(*BridgeFree);
+        AllocatorBridgeAlloc = BridgeAlloc;
+        AllocatorBridgeFree = BridgeFree;
+
+        // __ink_heap_alloc(size: usize, align: usize) -> *u8
+        {
+            llvm::LLVMContext& Ctx = Abi.llvmContext();
+            llvm::BasicBlock* EntryBB = llvm::BasicBlock::Create(Ctx, "entry", BridgeAlloc);
+            llvm::BasicBlock* OomBB = llvm::BasicBlock::Create(Ctx, "oom", BridgeAlloc);
+            llvm::BasicBlock* ReadyBB = llvm::BasicBlock::Create(Ctx, "ready", BridgeAlloc);
+            llvm::IRBuilder<> Builder(EntryBB);
+            llvm::CallInst* Call = Builder.CreateCall(AllocMethod, {AllocStorage, BridgeAlloc->getArg(0U), BridgeAlloc->getArg(1U)}, "alloc.ptr");
+            Call->setCallingConv(AllocAbi->CallingConv);
+            Builder.CreateCondBr(Builder.CreateIsNull(Call), OomBB, ReadyBB);
+            Builder.SetInsertPoint(OomBB);
+            ActiveFunction = BridgeAlloc;
+            emitTrap(hir::HirTrapKind::OutOfMemory, Builder);
+            ActiveFunction = nullptr;
+            Builder.SetInsertPoint(ReadyBB);
+            Builder.CreateRet(Call);
+        }
+
+        // __ink_heap_free(ptr: *u8, size: usize, align: usize) -> void
+        {
+            llvm::LLVMContext& Ctx = Abi.llvmContext();
+            llvm::BasicBlock* EntryBB = llvm::BasicBlock::Create(Ctx, "entry", BridgeFree);
+            llvm::BasicBlock* NullBB = llvm::BasicBlock::Create(Ctx, "null", BridgeFree);
+            llvm::BasicBlock* FreeBB = llvm::BasicBlock::Create(Ctx, "free", BridgeFree);
+            llvm::IRBuilder<> Builder(EntryBB);
+            Builder.CreateCondBr(Builder.CreateIsNull(BridgeFree->getArg(0U)), NullBB, FreeBB);
+            Builder.SetInsertPoint(NullBB);
+            Builder.CreateRetVoid();
+            Builder.SetInsertPoint(FreeBB);
+            llvm::CallInst* Call = Builder.CreateCall(FreeMethod, {AllocStorage, BridgeFree->getArg(0U), BridgeFree->getArg(1U), BridgeFree->getArg(2U)});
+            Call->setCallingConv(FreeAbi->CallingConv);
+            Builder.CreateRetVoid();
+        }
+        return !Failed;
     }
 
     llvm::Value* FunctionEmitter::convertStorageBoolToI1(llvm::Value* Val, llvm::IRBuilder<>& Builder) const
@@ -285,7 +383,7 @@ namespace ink::codegen
         for (std::size_t I = 0U; I < Body.LocalSlots.size(); ++I)
         {
             const hir::HirLocalSlot& Slot = Body.LocalSlots[I];
-            if (Body.CoroutinePlan && Slot.Kind != hir::LocalSlotKind::Param && Slot.Kind != hir::LocalSlotKind::ReceiverSelf)
+            if (Body.CoroutinePlan && Slot.Kind != hir::LocalSlotKind::Param && Slot.Kind != hir::LocalSlotKind::ReceiverSelf && Slot.Kind != hir::LocalSlotKind::ClosureEnv)
             {
                 // Only factory inputs are copied or transferred to the frame.
                 continue;
@@ -306,7 +404,7 @@ namespace ink::codegen
             {
                 if (LoweredAbi.HasClosureEnvParam)
                 {
-                    CurrentSlots[I] = {Fn.getArg(LoweredAbi.ClosureEnvArgIndex), llvm::Align(Session.target().pointerAlignment())};
+                    CurrentSlots[I] = {Fn.getArg(LoweredAbi.ClosureEnvArgIndex), alignmentOfType(Slot.Type)};
                 }
                 continue;
             }

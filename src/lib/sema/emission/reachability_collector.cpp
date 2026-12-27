@@ -184,13 +184,46 @@ namespace ink::sema
             }
         }
 
-        void traceConstantValue(VisitMap& Visited, std::deque<BodyLookupKey>& Worklist, const ComptimeValue& Value, ModuleId CallerMod, bool Propagate)
+        void recordClosureEntry(const SemaSession& Session, VisitMap& Visited, std::deque<BodyLookupKey>& Worklist, std::vector<EmittedClosureEntryPlan>& ClosureEntries, ClosureEntryKey Key, ModuleId CallerMod, bool Propagate)
+        {
+            if (!Key.ClosureType.valid() || !Key.TargetFuncType.valid())
+            {
+                return;
+            }
+            const auto& ClosureInfo = Session.typeTable().get(Key.ClosureType);
+            if (ClosureInfo.Kind != hir::SemTypeKind::Closure || !ClosureInfo.NominalDef.valid())
+            {
+                return;
+            }
+            const bool Exists = std::ranges::any_of(ClosureEntries, [&](const EmittedClosureEntryPlan& Existing)
+                                                    {
+                                                        return Existing.Key == Key;
+                                                    });
+            if (!Exists)
+            {
+                ClosureEntries.push_back(EmittedClosureEntryPlan{
+                    .Key = Key,
+                    .CallTarget = ClosureInfo.NominalDef,
+                    .CallInstance = ClosureInfo.InstanceKey,
+                    .EmittingModule = ModuleId{ClosureInfo.NominalDef.ModuleIndex},
+                    .Linkage = MachineLinkageKind::LinkOnceOdr,
+                });
+            }
+            enqueueReachableKey(Visited, Worklist, {ClosureInfo.NominalDef, ClosureInfo.InstanceKey}, Propagate || ClosureInfo.NominalDef.ModuleIndex != CallerMod.Index, Propagate);
+        }
+
+        void traceConstantValue(const SemaSession& Session, VisitMap& Visited, std::deque<BodyLookupKey>& Worklist, std::vector<EmittedClosureEntryPlan>& ClosureEntries, const ComptimeValue& Value, ModuleId CallerMod, bool Propagate)
         {
             if (Value.Kind == ComptimeValueKind::FuncSym)
             {
                 const auto& Sym = Value.funcSymValue();
                 const bool CrossMod = Sym.FuncDef.ModuleIndex != CallerMod.Index;
                 enqueueReachableKey(Visited, Worklist, {Sym.FuncDef, Sym.InstanceKey}, Propagate || CrossMod, Propagate);
+            }
+            else if (Value.Kind == ComptimeValueKind::ClosureEntry)
+            {
+                const auto Entry = Value.closureEntryValue();
+                recordClosureEntry(Session, Visited, Worklist, ClosureEntries, {Entry.ClosureType, Entry.TargetFuncType}, CallerMod, Propagate);
             }
             else if (Value.Kind == ComptimeValueKind::StaticGlobalAddr)
             {
@@ -209,15 +242,122 @@ namespace ink::sema
             {
                 for (const auto& Child : Value.Elements)
                 {
-                    traceConstantValue(Visited, Worklist, Child, CallerMod, Propagate);
+                    traceConstantValue(Session, Visited, Worklist, ClosureEntries, Child, CallerMod, Propagate);
                 }
             }
         }
 
-        void traceConstantRefs(const SemaSession& Session, VisitMap& Visited, std::deque<BodyLookupKey>& Worklist, hir::ConstValId Id, ModuleId CallerMod, bool Propagate)
+        void traceConstantRefs(const SemaSession& Session, VisitMap& Visited, std::deque<BodyLookupKey>& Worklist, std::vector<EmittedClosureEntryPlan>& ClosureEntries, hir::ConstValId Id, ModuleId CallerMod, bool Propagate)
         {
             INK_RETURN_IF(!Id.valid() || Id.Index >= Session.constValPool().size());
-            traceConstantValue(Visited, Worklist, Session.constValPool().get(Id), CallerMod, Propagate);
+            traceConstantValue(Session, Visited, Worklist, ClosureEntries, Session.constValPool().get(Id), CallerMod, Propagate);
+        }
+
+        void traceLifecycleRefs(const SemaSession& Session, VisitMap& Visited, std::deque<BodyLookupKey>& Worklist, hir::TypeId Type, ModuleId CallerMod, bool Propagate, bool Copy);
+
+        void traceRuntimeType(const SemaSession& Session, VisitMap& Visited, std::deque<BodyLookupKey>& Worklist, std::unordered_set<hir::TypeId>& SeenRuntimeTypes, std::vector<hir::TypeId>& OrderedRuntimeTypes, hir::TypeId Type, ModuleId CallerMod, bool Propagate)
+        {
+            std::vector<hir::TypeId> Pending{Type};
+            while (!Pending.empty())
+            {
+                const hir::TypeId Cur = Pending.back();
+                Pending.pop_back();
+                if (!Cur.valid() || !Session.typeTable().contains(Cur))
+                {
+                    continue;
+                }
+                const auto& T = Session.typeTable().get(Cur);
+                if (T.Kind == hir::SemTypeKind::Pointer || T.Kind == hir::SemTypeKind::Reference || T.Kind == hir::SemTypeKind::Slice || T.Kind == hir::SemTypeKind::Array)
+                {
+                    Pending.push_back(T.ElementType);
+                    continue;
+                }
+                if (T.Kind == hir::SemTypeKind::Tuple)
+                {
+                    for (const auto Elem : T.TupleElements)
+                    {
+                        Pending.push_back(Elem);
+                    }
+                    continue;
+                }
+                if (T.Kind != hir::SemTypeKind::Nominal && T.Kind != hir::SemTypeKind::NominalInstance)
+                {
+                    continue;
+                }
+                if (hir::hasTypeFlag(T.Flags, hir::TypeFlags::IsComptimeOnly | hir::TypeFlags::IsOpaqueFfi))
+                {
+                    continue;
+                }
+                const auto* Hier = Session.findNominalHierarchy(Cur);
+                const bool IsClass = hir::hasTypeFlag(T.Flags, hir::TypeFlags::IsClass);
+                const bool IsIface = hir::hasTypeFlag(T.Flags, hir::TypeFlags::IsInterface);
+                const bool ImplementsAnyIface = Hier && !Hier->AllInterfaces.empty();
+                if (!IsClass && !IsIface && !ImplementsAnyIface)
+                {
+                    continue;
+                }
+                if (!SeenRuntimeTypes.insert(Cur).second)
+                {
+                    continue;
+                }
+                OrderedRuntimeTypes.push_back(Cur);
+                if (!IsIface)
+                {
+                    traceLifecycleRefs(Session, Visited, Worklist, Cur, CallerMod, Propagate, false);
+                }
+
+                if (const auto* Info = Session.layoutTable().findNominalInfo(Cur))
+                {
+                    if (Info->DirectBaseType.valid())
+                    {
+                        Pending.push_back(Info->DirectBaseType);
+                    }
+                    if (Info->LayerDeinit.valid())
+                    {
+                        enqueueReachableKey(Visited, Worklist, {Info->LayerDeinit.MethodDef, Info->LayerDeinit.InstanceKey}, Propagate || Info->LayerDeinit.MethodDef.ModuleIndex != CallerMod.Index, Propagate);
+                    }
+                    for (const auto& Field : Info->Fields)
+                    {
+                        if (!Field.IsRef)
+                        {
+                            Pending.push_back(Field.FieldType);
+                        }
+                    }
+                }
+                if (IsClass)
+                {
+                    if (const auto* VTable = Session.layoutTable().findClassVTable(Cur))
+                    {
+                        for (const auto& Slot : VTable->MethodSlots)
+                        {
+                            if (Slot.valid())
+                            {
+                                enqueueReachableKey(Visited, Worklist, {Slot.MethodDef, Slot.InstanceKey}, Propagate || Slot.MethodDef.ModuleIndex != CallerMod.Index, Propagate);
+                            }
+                        }
+                    }
+                }
+                if (Hier)
+                {
+                    for (const hir::TypeId Iface : Hier->AllInterfaces)
+                    {
+                        Pending.push_back(Iface);
+                        if (!IsIface)
+                        {
+                            if (const auto* ITable = Session.layoutTable().findInterfaceTable(Cur, Iface))
+                            {
+                                for (const auto& Entry : ITable->MethodImplSlots)
+                                {
+                                    if (Entry.ImplMethod.valid())
+                                    {
+                                        enqueueReachableKey(Visited, Worklist, {Entry.ImplMethod.MethodDef, Entry.ImplMethod.InstanceKey}, Propagate || Entry.ImplMethod.MethodDef.ModuleIndex != CallerMod.Index, Propagate);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         void traceLifecycleRefs(const SemaSession& Session, VisitMap& Visited, std::deque<BodyLookupKey>& Worklist, hir::TypeId Type, ModuleId CallerMod, bool Propagate, bool Copy)
@@ -245,8 +385,31 @@ namespace ink::sema
                     Pending.push_back(Value.ElementType);
                     continue;
                 }
+                if (Value.Kind == hir::SemTypeKind::Tuple)
+                {
+                    for (const auto Elem : Value.TupleElements)
+                    {
+                        Pending.push_back(Elem);
+                    }
+                    continue;
+                }
+                if (Value.Kind == hir::SemTypeKind::Closure)
+                {
+                    for (const auto& Cap : Value.ClosureCaptures)
+                    {
+                        if (!Cap.IsRef)
+                        {
+                            Pending.push_back(Cap.FieldType);
+                        }
+                    }
+                    continue;
+                }
                 if (const auto* Info = Session.layoutTable().findNominalInfo(Current))
                 {
+                    if (Info->DirectBaseType.valid())
+                    {
+                        Pending.push_back(Info->DirectBaseType);
+                    }
                     if (Copy && Info->CopyCtor.valid())
                     {
                         Trace(Info->CopyCtor);
@@ -272,15 +435,83 @@ namespace ink::sema
         }
 
         template <typename NodeT>
-        void traceHirNodeRefs(const SemaSession& Session, VisitMap& Visited, std::deque<BodyLookupKey>& Worklist, const NodeT& Node, ModuleId CallerMod, bool Propagate)
+        void traceHirNodeRefs(const SemaSession& Session, VisitMap& Visited, std::deque<BodyLookupKey>& Worklist, std::unordered_set<hir::TypeId>& SeenRuntimeTypes, std::vector<hir::TypeId>& OrderedRuntimeTypes, std::vector<EmittedClosureEntryPlan>& ClosureEntries, const NodeT& Node, ModuleId CallerMod, bool Propagate)
         {
             if constexpr (std::is_same_v<std::remove_cvref_t<NodeT>, hir::HirExpr>)
             {
+                traceRuntimeType(Session, Visited, Worklist, SeenRuntimeTypes, OrderedRuntimeTypes, Node.type(), CallerMod, Propagate);
                 switch (Node.kind())
                 {
                 case hir::HirExprKind::ConstVal:
-                    traceConstantRefs(Session, Visited, Worklist, hir::cast<hir::HirConstValExpr>(&Node)->Value, CallerMod, Propagate);
+                    traceConstantRefs(Session, Visited, Worklist, ClosureEntries, hir::cast<hir::HirConstValExpr>(&Node)->Value, CallerMod, Propagate);
                     break;
+                case hir::HirExprKind::MakeClosure:
+                    {
+                        const auto& ClosureInfo = Session.typeTable().get(Node.type());
+                        if (ClosureInfo.Kind == hir::SemTypeKind::Closure && ClosureInfo.NominalDef.valid())
+                        {
+                            enqueueReachableKey(Visited, Worklist, {ClosureInfo.NominalDef, ClosureInfo.InstanceKey}, Propagate || ClosureInfo.NominalDef.ModuleIndex != CallerMod.Index, Propagate);
+                            traceLifecycleRefs(Session, Visited, Worklist, Node.type(), CallerMod, Propagate, false);
+                            for (const auto& Cap : ClosureInfo.ClosureCaptures)
+                            {
+                                traceRuntimeType(Session, Visited, Worklist, SeenRuntimeTypes, OrderedRuntimeTypes, Cap.FieldType, CallerMod, Propagate);
+                            }
+                        }
+                        break;
+                    }
+                case hir::HirExprKind::Cast:
+                    {
+                        const auto* Cast = hir::cast<hir::HirCastExpr>(&Node);
+                        if (Cast->CastKind == hir::HirCastKind::ClosureToFuncPtr && Cast->Operand != nullptr)
+                        {
+                            recordClosureEntry(Session, Visited, Worklist, ClosureEntries, {Cast->Operand->type(), Cast->type()}, CallerMod, Propagate);
+                        }
+                        else if (Cast->CastKind == hir::HirCastKind::EraseClosureToFuncValue && Cast->Operand != nullptr)
+                        {
+                            const hir::TypeId ClosureTy = Cast->Operand->type();
+                            const auto& ClosureInfo = Session.typeTable().get(ClosureTy);
+                            if (ClosureInfo.Kind == hir::SemTypeKind::Closure && ClosureInfo.NominalDef.valid())
+                            {
+                                enqueueReachableKey(Visited, Worklist, {ClosureInfo.NominalDef, ClosureInfo.InstanceKey}, Propagate || ClosureInfo.NominalDef.ModuleIndex != CallerMod.Index, Propagate);
+                                traceLifecycleRefs(Session, Visited, Worklist, ClosureTy, CallerMod, Propagate, false);
+                                if (const auto* Hdr = Session.findLoadedDeclHeader(ClosureInfo.NominalDef); Hdr && Hdr->IsAsync && !ClosureInfo.ClosureCaptures.empty())
+                                {
+                                    traceLifecycleRefs(Session, Visited, Worklist, ClosureTy, CallerMod, Propagate, true);
+                                }
+                            }
+                        }
+                        if (Cast->TestedTargetType.valid())
+                        {
+                            traceRuntimeType(Session, Visited, Worklist, SeenRuntimeTypes, OrderedRuntimeTypes, Cast->TestedTargetType, CallerMod, Propagate);
+                            // Also track non-class concrete target types of dynCast / is so their TypeDesc is emitted!
+                            const auto& Tested = Session.typeTable().get(Cast->TestedTargetType);
+                            if ((Tested.Kind == hir::SemTypeKind::Nominal || Tested.Kind == hir::SemTypeKind::NominalInstance) && !hir::hasTypeFlag(Tested.Flags, hir::TypeFlags::IsComptimeOnly | hir::TypeFlags::IsOpaqueFfi))
+                            {
+                                if (SeenRuntimeTypes.insert(Cast->TestedTargetType).second)
+                                {
+                                    OrderedRuntimeTypes.push_back(Cast->TestedTargetType);
+                                }
+                            }
+                        }
+                        break;
+                    }
+                case hir::HirExprKind::CheckCast:
+                    {
+                        const auto& TargetInfo = Session.typeTable().get(Node.type());
+                        if (TargetInfo.Kind == hir::SemTypeKind::Pointer && TargetInfo.ElementType.valid())
+                        {
+                            traceRuntimeType(Session, Visited, Worklist, SeenRuntimeTypes, OrderedRuntimeTypes, TargetInfo.ElementType, CallerMod, Propagate);
+                            const auto& Tested = Session.typeTable().get(TargetInfo.ElementType);
+                            if ((Tested.Kind == hir::SemTypeKind::Nominal || Tested.Kind == hir::SemTypeKind::NominalInstance) && !hir::hasTypeFlag(Tested.Flags, hir::TypeFlags::IsComptimeOnly | hir::TypeFlags::IsOpaqueFfi))
+                            {
+                                if (SeenRuntimeTypes.insert(TargetInfo.ElementType).second)
+                                {
+                                    OrderedRuntimeTypes.push_back(TargetInfo.ElementType);
+                                }
+                            }
+                        }
+                        break;
+                    }
                 case hir::HirExprKind::GeneratorNext:
                     {
                         const auto& Next = *hir::cast<hir::HirGeneratorNextExpr>(&Node);
@@ -296,7 +527,9 @@ namespace ink::sema
                 case hir::HirExprKind::HeapDelete:
                     {
                         const auto* Pointer = hir::cast<hir::HirHeapDeleteExpr>(&Node)->PtrExpr;
-                        traceLifecycleRefs(Session, Visited, Worklist, Session.typeTable().get(Pointer->type()).ElementType, CallerMod, Propagate, false);
+                        const auto ElemType = Session.typeTable().get(Pointer->type()).ElementType;
+                        traceRuntimeType(Session, Visited, Worklist, SeenRuntimeTypes, OrderedRuntimeTypes, ElemType, CallerMod, Propagate);
+                        traceLifecycleRefs(Session, Visited, Worklist, ElemType, CallerMod, Propagate, false);
                         break;
                     }
                 case hir::HirExprKind::HeapNew:
@@ -305,6 +538,7 @@ namespace ink::sema
                     {
                         const auto& Plan = Node.kind() == hir::HirExprKind::Construct ? hir::cast<hir::HirConstructExpr>(&Node)->Plan : Node.kind() == hir::HirExprKind::HeapNew ? hir::cast<hir::HirHeapNewExpr>(&Node)->Plan
                                                                                                                                                                                  : hir::cast<hir::HirPlacementNewExpr>(&Node)->Plan;
+                        traceRuntimeType(Session, Visited, Worklist, SeenRuntimeTypes, OrderedRuntimeTypes, Plan.ConstructedType, CallerMod, Propagate);
                         const auto Trace = [&](hir::ResolvedMethodRef Ref)
                         {
                             if (Ref.valid())
@@ -331,6 +565,17 @@ namespace ink::sema
                         {
                             const bool CrossMod = Direct->Callee.ModuleIndex != CallerMod.Index;
                             enqueueReachableKey(Visited, Worklist, {Direct->Callee, Direct->Instance}, Propagate || CrossMod, Propagate);
+                        }
+                        else if (const auto* Virtual = Call.virtualTarget())
+                        {
+                            if (Virtual->InterfaceType)
+                            {
+                                traceRuntimeType(Session, Visited, Worklist, SeenRuntimeTypes, OrderedRuntimeTypes, *Virtual->InterfaceType, CallerMod, Propagate);
+                            }
+                            if (Virtual->Receiver)
+                            {
+                                traceRuntimeType(Session, Visited, Worklist, SeenRuntimeTypes, OrderedRuntimeTypes, Virtual->Receiver->type(), CallerMod, Propagate);
+                            }
                         }
                         break;
                     }
@@ -376,7 +621,7 @@ namespace ink::sema
             }
             const auto Visit = [&](const auto& Child)
             {
-                traceHirNodeRefs(Session, Visited, Worklist, Child, CallerMod, Propagate);
+                traceHirNodeRefs(Session, Visited, Worklist, SeenRuntimeTypes, OrderedRuntimeTypes, ClosureEntries, Child, CallerMod, Propagate);
             };
             hir::forEachChild(Node, Visit, Visit);
         }
@@ -426,6 +671,17 @@ namespace ink::sema
         // Seed runtime reachability roots.
         VisitMap Visited;
         std::deque<BodyLookupKey> Worklist;
+        std::unordered_set<hir::TypeId> SeenRuntimeTypes;
+        std::vector<hir::TypeId> OrderedRuntimeTypes;
+        RuntimeTypes.clear();
+
+        for (const auto& [Key, Global] : Globals)
+        {
+            if (Global != nullptr && Global->InitKind == hir::GlobalInitKind::StaticMaterialized && Global->NeedsExitDestructor)
+            {
+                enqueueReachableKey(Visited, Worklist, {Key.Def, Key.Instance}, true, false);
+            }
+        }
 
         if (ProgramEntry.has_value())
         {
@@ -438,6 +694,14 @@ namespace ink::sema
             const SemDeclHeader* AllocHdr = Session.findLoadedDeclHeader(GlobalAllocator->DeclDef);
             const bool AllocIsPublic = AllocHdr != nullptr && AllocHdr->Visibility == frontend::ast::VisibilityKind::Public;
             enqueueReachableKey(Visited, Worklist, {GlobalAllocator->DeclDef, GlobalAllocator->InstanceKey}, true, AllocIsPublic);
+            if (GlobalAllocator->AllocMethodDef.valid())
+            {
+                enqueueReachableKey(Visited, Worklist, {GlobalAllocator->AllocMethodDef, GlobalAllocator->InstanceKey}, true, true);
+            }
+            if (GlobalAllocator->FreeMethodDef.valid())
+            {
+                enqueueReachableKey(Visited, Worklist, {GlobalAllocator->FreeMethodDef, GlobalAllocator->InstanceKey}, true, true);
+            }
         }
         for (const hir::HirInitHookEntry& Hook : InitHooks)
         {
@@ -462,29 +726,42 @@ namespace ink::sema
                 const bool IsPublic = Header.Visibility == frontend::ast::VisibilityKind::Public;
                 if (Header.IsComptime)
                 {
-                    if (IsPublic && Header.Kind == SemDeclKind::GlobalVar)
+                    if (IsPublic && (Header.Kind == SemDeclKind::GlobalVar || Header.Kind == SemDeclKind::StaticField))
                     {
                         if (const auto Val = Session.findComptimeConstVal(Header.Def, nullptr); Val.has_value())
                         {
-                            traceConstantRefs(Session, Visited, Worklist, *Val, ModId, true);
+                            traceConstantRefs(Session, Visited, Worklist, ClosureEntries, *Val, ModId, true);
+                        }
+                    }
+                    continue;
+                }
+                if (Header.Kind == SemDeclKind::Class || Header.Kind == SemDeclKind::Interface || Header.Kind == SemDeclKind::Struct || Header.Kind == SemDeclKind::Enum || Header.Kind == SemDeclKind::Union)
+                {
+                    if (IsPublic)
+                    {
+                        if (const auto NomType = Session.typeTable().findNominal(Header.Def))
+                        {
+                            traceRuntimeType(Session, Visited, Worklist, SeenRuntimeTypes, OrderedRuntimeTypes, *NomType, ModId, true);
                         }
                     }
                     continue;
                 }
                 const bool IsExport = Header.DecodedAttrs != nullptr && Header.DecodedAttrs->IsLinkExport;
-                if (Header.Kind == SemDeclKind::Function || Header.Kind == SemDeclKind::GlobalVar)
+                const auto* OwnerHdr = Header.OwnerDef.valid() ? Session.findLoadedDeclHeader(Header.OwnerDef) : nullptr;
+                const bool IsPublicExtendMethod = IsPublic && Header.Kind == SemDeclKind::Method && OwnerHdr != nullptr && OwnerHdr->Kind == SemDeclKind::Extend;
+                if (Header.Kind == SemDeclKind::Function || Header.Kind == SemDeclKind::GlobalVar || IsPublicExtendMethod)
                 {
                     if (IsPublic || IsExport)
                     {
                         enqueueReachableKey(Visited, Worklist, {Header.Def}, true, IsPublic);
                     }
-                    if (IsPublic && Header.Kind == SemDeclKind::Function)
+                    if (IsPublic && (Header.Kind == SemDeclKind::Function || IsPublicExtendMethod))
                     {
                         for (const auto& Default : Session.checkedDefaultArgs(Header.Def))
                         {
                             if (const auto* DefaultHir = Default.expression())
                             {
-                                traceHirNodeRefs(Session, Visited, Worklist, *DefaultHir, ModId, true);
+                                traceHirNodeRefs(Session, Visited, Worklist, SeenRuntimeTypes, OrderedRuntimeTypes, ClosureEntries, *DefaultHir, ModId, true);
                             }
                         }
                     }
@@ -514,6 +791,8 @@ namespace ink::sema
             const bool IsExport = Header->DecodedAttrs != nullptr && Header->DecodedAttrs->IsLinkExport;
             const bool IsPublic = Header->Visibility == frontend::ast::VisibilityKind::Public;
             const bool IsGlobalAlloc = GlobalAllocator.has_value() && GlobalAllocator->DefinedInCurrentPackage && GlobalAllocator->DeclDef == CurDef && GlobalAllocator->InstanceKey == Key.InstanceKey;
+            const auto* GlobalVar = Key.SynthTag == hir::SynthLifecycleTag::None ? findGlobal({CurDef, Key.InstanceKey}) : nullptr;
+            const bool IsStaticExitGlobal = GlobalVar != nullptr && GlobalVar->InitKind == hir::GlobalInitKind::StaticMaterialized && GlobalVar->NeedsExitDestructor;
 
             EmittedSymbolPlan Plan;
             Plan.Def = CurDef;
@@ -523,7 +802,7 @@ namespace ink::sema
             Plan.EmittingModule = ModuleId{CurDef.ModuleIndex};
             Plan.SourceVisibility = Header->Visibility;
             Plan.EmitRuntimeMachineCode = IsLocalPkg && !IsImport;
-            Plan.RetainForExternalUse = Key.SynthTag == hir::SynthLifecycleTag::None && (IsPublic || IsExport || Header->isInitHook() || IsGlobalAlloc || ProgramEntry == CurDef);
+            Plan.RetainForExternalUse = Key.SynthTag == hir::SynthLifecycleTag::None && (IsPublic || IsExport || Header->isInitHook() || IsGlobalAlloc || IsStaticExitGlobal || ProgramEntry == CurDef);
 
             if (!IsLocalPkg || IsImport)
             {
@@ -551,7 +830,8 @@ namespace ink::sema
             {
                 if (const auto* Global = findGlobal({CurDef, Key.InstanceKey}))
                 {
-                    traceConstantRefs(Session, Visited, Worklist, Global->MaterializedInit, Plan.EmittingModule, Propagate);
+                    traceRuntimeType(Session, Visited, Worklist, SeenRuntimeTypes, OrderedRuntimeTypes, Global->Type, Plan.EmittingModule, Propagate);
+                    traceConstantRefs(Session, Visited, Worklist, ClosureEntries, Global->MaterializedInit, Plan.EmittingModule, Propagate);
                     if (Global->NeedsExitDestructor)
                     {
                         traceLifecycleRefs(Session, Visited, Worklist, Global->Type, Plan.EmittingModule, Propagate, false);
@@ -572,6 +852,18 @@ namespace ink::sema
             if (const auto* Body = findBody(Key))
             {
                 const ModuleId CallerMod{CurDef.ModuleIndex};
+                if (Body->Signature.ReceiverType.valid())
+                {
+                    traceRuntimeType(Session, Visited, Worklist, SeenRuntimeTypes, OrderedRuntimeTypes, Body->Signature.ReceiverType, CallerMod, Propagate);
+                }
+                if (Body->Signature.ReturnType.valid())
+                {
+                    traceRuntimeType(Session, Visited, Worklist, SeenRuntimeTypes, OrderedRuntimeTypes, Body->Signature.ReturnType, CallerMod, Propagate);
+                }
+                for (const auto& P : Body->Signature.Params)
+                {
+                    traceRuntimeType(Session, Visited, Worklist, SeenRuntimeTypes, OrderedRuntimeTypes, P.Type, CallerMod, Propagate);
+                }
                 if (Body->CoroutinePlan)
                 {
                     const auto Ctor = Body->CoroutinePlan->HandleCtor;
@@ -579,6 +871,7 @@ namespace ink::sema
                 }
                 for (const auto& Slot : Body->LocalSlots)
                 {
+                    traceRuntimeType(Session, Visited, Worklist, SeenRuntimeTypes, OrderedRuntimeTypes, Slot.Type, CallerMod, Propagate);
                     if (Slot.Kind == hir::LocalSlotKind::AwaitTask || (Slot.Kind == hir::LocalSlotKind::StmtTemporary && Slot.DropFlag.valid()))
                     {
                         traceLifecycleRefs(Session, Visited, Worklist, Slot.Type, CallerMod, Propagate, false);
@@ -596,9 +889,23 @@ namespace ink::sema
                 }
                 hir::forEachBodyRoot(*Body, [&](const hir::HirStmt& Root)
                                      {
-                                         traceHirNodeRefs(Session, Visited, Worklist, Root, CallerMod, Propagate);
+                                         traceHirNodeRefs(Session, Visited, Worklist, SeenRuntimeTypes, OrderedRuntimeTypes, ClosureEntries, Root, CallerMod, Propagate);
                                      });
             }
+        }
+
+        // Emit deterministic RuntimeTypes plan.
+        RuntimeTypes.reserve(OrderedRuntimeTypes.size());
+        for (const hir::TypeId Type : OrderedRuntimeTypes)
+        {
+            const auto& T = Session.typeTable().get(Type);
+            const bool LocalDef = T.NominalDef.valid() && PackageModuleSet.contains(T.NominalDef.ModuleIndex);
+            const auto* Hdr = T.NominalDef.valid() ? Session.findLoadedDeclHeader(T.NominalDef) : nullptr;
+            const bool IsPublic = Hdr != nullptr && Hdr->Visibility == frontend::ast::VisibilityKind::Public;
+            EmittedTypePlan TypePlan;
+            TypePlan.Type = Type;
+            TypePlan.Linkage = !LocalDef ? MachineLinkageKind::LinkOnceOdr : (IsPublic ? MachineLinkageKind::ExternalStrong : MachineLinkageKind::LocalInternal);
+            RuntimeTypes.push_back(TypePlan);
         }
     }
 

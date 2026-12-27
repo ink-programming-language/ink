@@ -134,6 +134,7 @@ namespace ink::sema
         const bool IsCold = Attrs != nullptr && Attrs->IsCold;
 
         const frontend::ast::CallExpr* Delegation = nullptr;
+        const frontend::ast::SuperCallExpr* SuperCall = nullptr;
         if (Header->Kind == SemDeclKind::Constructor)
         {
             for (const auto* Statement : FnAst->Body->Statements)
@@ -147,6 +148,11 @@ namespace ink::sema
                     }
                 }
                 const auto* Expression = frontend::ast::dynCast<frontend::ast::ExprStmt>(Statement);
+                if (const auto* Super = Expression ? frontend::ast::dynCast<frontend::ast::SuperCallExpr>(Expression->Expression) : nullptr)
+                {
+                    SuperCall = Super;
+                    break;
+                }
                 const auto* Call = Expression ? frontend::ast::dynCast<frontend::ast::CallExpr>(Expression->Expression) : nullptr;
                 const auto* Member = Call ? frontend::ast::dynCast<frontend::ast::MemberAccessExpr>(Call->Callee) : nullptr;
                 if (Member && Member->Base->getKind() == frontend::ast::ExprKind::Self && Member->Member.isIdentifier() && Member->Member.identifier() == Header->Name)
@@ -183,6 +189,7 @@ namespace ink::sema
         }
 
         State.Delegation = Delegation;
+        State.SuperCall = SuperCall;
         const hir::HirBlockStmt* RootBlock = nullptr;
         {
             const ScopedValue ActiveGuard(Active, &State);

@@ -105,7 +105,8 @@ namespace ink::hir
             if (Entry.Kind == ReservationKind::Receiver)
             {
                 const auto* Call = dynCast<HirCallExpr>(Entry.Owner);
-                return Call && !Entry.EvalIndex && Call->directTarget() ? Call->calleeOrReceiver() : nullptr;
+                const bool ValidTarget = Call && !Entry.EvalIndex && (Call->directTarget() || (Call->indirectTarget() && !Call->indirectTarget()->isSingleSlot()));
+                return ValidTarget ? Call->calleeOrReceiver() : nullptr;
             }
             INK_RETURN_IF(Entry.Kind != ReservationKind::Argument || !Entry.EvalIndex, nullptr);
             const auto Select = [&](const auto& Expr) -> const HirExpr*

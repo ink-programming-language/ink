@@ -57,7 +57,10 @@ namespace ink::sema
             // removing the move will not turn a temporary into a borrow.
             std::optional<core::SourceRange> RedundantMove;
             bool IsDivergent = false;
+            bool BypassVirtualDispatch = false;
+            hir::TypeId QualifiedReceiverType;
             const hir::HirExpr* Receiver = nullptr;
+            std::vector<OverloadSet> FallbackLayers;
 
             static CheckedExprResult error(hir::TypeId ErrorType)
             {

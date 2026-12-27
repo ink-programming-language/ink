@@ -90,6 +90,12 @@ namespace ink::sema
                     core::SourceRange Span;
             };
 
+            struct LambdaReturnCollector
+            {
+                    bool HasVoidReturn = false;
+                    std::vector<CheckedExprResult> NonVoidReturns;
+            };
+
             struct ActiveFuncState
             {
                     static ActiveFuncState beginFunction(hir::HirBuilder& Builder, const hir::HirFunctionHeader& Header, std::optional<hir::HirCoroutineInfo> Coroutine = std::nullopt);
@@ -101,7 +107,14 @@ namespace ink::sema
                     std::optional<hir::HirCoroutineInfo> Coroutine;
                     hir::LocalSlotId ReceiverSlot;
                     hir::TypeId ReceiverType;
+                    hir::LocalSlotId ClosureEnvSlot;
+                    hir::TypeId ClosureEnvType;
+                    std::optional<std::uint32_t> ClosureSelfCaptureIndex;
+                    std::unordered_map<hir::DefId, std::uint32_t, hir::DefIdHash> ClosureCaptureFieldByDef;
+                    LambdaReturnCollector* InferReturnCollector = nullptr;
+                    bool IsSpeculative = false;
                     const frontend::ast::CallExpr* Delegation = nullptr;
+                    const frontend::ast::SuperCallExpr* SuperCall = nullptr;
                     bool InDelegationArgs = false;
                     bool IsComptimeOnly = false;
                     bool InDeferBody = false;
@@ -278,13 +291,19 @@ namespace ink::sema
             };
 
             static bool isAggregateLiteral(const frontend::ast::Expr* Value);
+            static bool isLambdaWithInferredTypes(const frontend::ast::Expr* Expr) noexcept;
+            CheckedExprResult checkLambdaExpr(const frontend::ast::LambdaExpr& Expr, ScopeId CurrentScope, std::optional<hir::TypeId> ExpectedType, std::span<const CheckedExprResult> IifeArgs = {}, std::span<const core::SourceRange> IifeArgSpans = {}, bool IsIife = false);
             hir::TypeId argumentValueType(hir::TypeId Parameter) const;
             CheckedExprResult probeLiteral(const frontend::ast::Expr* Value, ScopeId CurrentScope, std::optional<hir::TypeId> Expected);
             bool probeArgument(const frontend::ast::Argument& Arg, ScopeId Scope, CheckedExprResult& Out, std::optional<CheckedExprResult> Single = std::nullopt);
             std::optional<ConversionPlan> matchLiteral(const frontend::ast::Argument& Arg, const CheckedExprResult& Independent, ScopeId Scope, hir::TypeId Parameter);
             bool replayLiteral(const frontend::ast::Argument& Arg, CheckedExprResult& Value, ScopeId Scope, const ArgumentPlan& Plan);
-            bool bindCallArguments(BoundCall& Call, std::string_view Name, std::span<const hir::DefId> Candidates, std::span<const frontend::ast::Argument> Args, ScopeId CurrentScope, core::SourceRange Span, const hir::HirExpr* ReceiverOrCallee, const hir::SemFuncSig* Indirect, std::optional<CheckedExprResult> Single = std::nullopt);
-            CheckedExprResult checkCallExpr(const frontend::ast::CallExpr& Expr, ScopeId CurrentScope, std::optional<CheckedExprResult> BoundCallee = std::nullopt);
+            bool bindCallArguments(BoundCall& Call, std::string_view Name, std::span<const hir::DefId> Candidates, std::span<const frontend::ast::Argument> Args, ScopeId CurrentScope, core::SourceRange Span, const hir::HirExpr* ReceiverOrCallee, const hir::SemFuncSig* Indirect, std::optional<CheckedExprResult> Single = std::nullopt, bool BypassVirtualDispatch = false, bool ExplicitCalleeMove = false, std::span<const std::vector<hir::DefId>> FallbackLayers = {});
+            CheckedExprResult checkCallExpr(const frontend::ast::CallExpr& Expr, ScopeId CurrentScope, std::optional<CheckedExprResult> BoundCallee = std::nullopt, std::optional<hir::TypeId> ExpectedType = std::nullopt);
+            CheckedExprResult checkTypeTestExpr(const frontend::ast::TypeTestExpr& Expr, ScopeId CurrentScope);
+            CheckedExprResult checkSuperMemberExpr(const frontend::ast::SuperMemberExpr& Expr, ExprUse Use);
+            CheckedExprResult checkSuperCallExpr(const frontend::ast::SuperCallExpr& Expr, ScopeId CurrentScope);
+            bool emitImplicitSuperCall(hir::TypeId DerivedType, hir::TypeId BaseType, core::SourceRange Span, std::vector<const hir::HirStmt*>& Statements);
             std::optional<CheckedExprResult> checkNullableExpr(const frontend::ast::Expr* Expr, ScopeId Scope, std::optional<hir::TypeId> Expected);
             const hir::HirExpr* materializeArgument(CheckedExprResult Value, const ArgumentPlan& Plan, core::SourceRange Span, hir::AbiKind CallAbi = hir::AbiKind::Ink);
             const hir::HirExpr* evaluateDefaultArgument(const SemDeclHeader& Header, const SemParamDetail& Param);
@@ -306,7 +325,7 @@ namespace ink::sema
                     bool IsDirectUnionFieldAddr = false;
             };
 
-            CheckedExprResult checkAggregateConstruction(hir::TypeId Type, std::span<const frontend::ast::Argument> Args, ScopeId Scope, core::SourceRange Span, bool Delegated = false, const NewDestination* New = nullptr);
+            CheckedExprResult checkAggregateConstruction(hir::TypeId Type, std::span<const frontend::ast::Argument> Args, ScopeId Scope, core::SourceRange Span, bool Delegated = false, const NewDestination* New = nullptr, bool IsBaseSubobject = false);
             CheckedExprResult buildNewResult(const NewDestination& New, const hir::ConstructPlan& Plan, std::span<const hir::HirExpr* const> Values, std::span<const std::uint32_t> Map, core::SourceRange Span);
             CheckedExprResult checkNewExpr(const frontend::ast::NewExpr& Expr, ScopeId Scope);
             CheckedExprResult checkBufferCall(const SpecialFormDescriptor& Form, const frontend::ast::GenericArg& TypeArg, const frontend::ast::Argument& ValueArg, ScopeId Scope, core::SourceRange Span);
@@ -326,8 +345,10 @@ namespace ink::sema
             std::optional<bool> checkComparisonProtocol(const QueryKey& Key, std::string_view Name, core::SourceId Source, core::SourceRange Span);
             CheckedExprResult checkIndexedExpr(const frontend::ast::SubscriptOrGenericExpr& Expr, ScopeId CurrentScope, std::optional<CheckedExprResult> BoundBase = std::nullopt);
             CheckedExprResult checkBuiltinIndex(const frontend::ast::SubscriptOrGenericExpr& Expr, ScopeId CurrentScope, CheckedExprResult Base);
-            CheckedExprResult::OverloadSet lookupInstanceMethods(const CheckedExprResult& Base, core::Name Name, core::SourceRange Span);
-            CheckedExprResult::OverloadSet lookupMethods(const CheckedExprResult& Base, core::Name Name, core::SourceRange Span, bool Static);
+            CheckedExprResult::OverloadSet lookupInstanceMethods(const CheckedExprResult& Base, core::Name Name, core::SourceRange Span, hir::DefId* HiddenPrivateOut = nullptr, bool* ExplicitImplHitOut = nullptr);
+            CheckedExprResult::OverloadSet lookupMethods(const CheckedExprResult& Base, core::Name Name, core::SourceRange Span, bool Static, hir::DefId* HiddenPrivateOut = nullptr, bool* ExplicitImplHitOut = nullptr);
+            std::vector<CheckedExprResult::OverloadSet> lookupExtendMethodLayers(hir::TypeId StaticType, hir::PlaceCategory RecvCategory, core::Name Name, core::SourceRange Span, bool Static, hir::DefId* HiddenPrivateOut = nullptr);
+            std::vector<hir::DefId> lookupExtendNonMethod(hir::TypeId StaticType, core::Name Name, core::SourceRange Span, hir::DefId* HiddenPrivateOut = nullptr);
             CheckedExprResult checkUnaryProtocol(frontend::ast::UnaryOpKind Op, const CheckedExprResult& Operand, core::SourceRange Span);
             CheckedExprResult checkBinaryProtocol(const frontend::ast::BinaryExpr& Expr, CheckedExprResult Left, CheckedExprResult Right, std::optional<ScopeId> ArgumentScope = std::nullopt);
             CheckedExprResult lowerSequenceOperation(const frontend::ast::BinaryExpr& Expr, CheckedExprResult Left, CheckedExprResult Right);

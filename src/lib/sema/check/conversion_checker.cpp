@@ -58,26 +58,158 @@ namespace ink::sema
     {
     }
 
+    bool ConversionChecker::isDerivedClassOf(const SemaSession& Session, hir::TypeId Derived, hir::TypeId Base) noexcept
+    {
+        INK_RETURN_IF(!Derived.valid() || !Base.valid() || Derived == Base, false);
+        hir::TypeId Cur = Derived;
+        for (std::size_t Depth = 0U; Depth < 1024U; ++Depth)
+        {
+            const auto* Info = Session.layoutTable().findNominalInfo(Cur);
+            INK_RETURN_IF(!Info || !Info->DirectBaseType.valid(), false);
+            INK_RETURN_IF(Info->DirectBaseType == Base, true);
+            Cur = Info->DirectBaseType;
+        }
+        return false;
+    }
+
+    bool ConversionChecker::implementsInterface(const SemaSession& Session, hir::TypeId Type, hir::TypeId Iface) noexcept
+    {
+        INK_RETURN_IF(!Type.valid() || !Iface.valid() || Type == Iface, false);
+        const auto* Hier = Session.findNominalHierarchy(Type);
+        INK_RETURN_IF(!Hier, false);
+        return std::ranges::contains(Hier->AllInterfaces, Iface);
+    }
+
+    bool ConversionChecker::isFinalClass(const SemaSession& Session, hir::TypeId Type) noexcept
+    {
+        INK_RETURN_IF(!Type.valid() || !Session.typeTable().contains(Type), false);
+        const auto& T = Session.typeTable().get(Type);
+        INK_RETURN_IF(!hir::hasTypeFlag(T.Flags, hir::TypeFlags::IsClass) || !T.NominalDef.valid(), false);
+        const auto* Attrs = Session.findDecodedHeaderAttrs(T.NominalDef);
+        return Attrs != nullptr && Attrs->IsFinal;
+    }
+
+    std::optional<hir::HirCastKind> ConversionChecker::polymorphicUpcastKind(const SemaSession& Session, hir::TypeId SourceElem, hir::TypeId TargetElem) noexcept
+    {
+        INK_RETURN_IF(!SourceElem.valid() || !TargetElem.valid() || SourceElem == TargetElem, std::nullopt);
+        INK_RETURN_IF(!Session.typeTable().contains(SourceElem) || !Session.typeTable().contains(TargetElem), std::nullopt);
+        const auto& Src = Session.typeTable().get(SourceElem);
+        const auto& Dst = Session.typeTable().get(TargetElem);
+        const bool SrcIsClass = hir::hasTypeFlag(Src.Flags, hir::TypeFlags::IsClass);
+        const bool DstIsClass = hir::hasTypeFlag(Dst.Flags, hir::TypeFlags::IsClass);
+        const bool SrcIsIface = hir::hasTypeFlag(Src.Flags, hir::TypeFlags::IsInterface);
+        const bool DstIsIface = hir::hasTypeFlag(Dst.Flags, hir::TypeFlags::IsInterface);
+        if (SrcIsClass && DstIsClass && isDerivedClassOf(Session, SourceElem, TargetElem))
+        {
+            return hir::HirCastKind::ClassPtrOrRefUpcast;
+        }
+        if (SrcIsIface && DstIsIface && implementsInterface(Session, SourceElem, TargetElem))
+        {
+            return hir::HirCastKind::ParentInterfaceUpcast;
+        }
+        if (!SrcIsIface && DstIsIface && implementsInterface(Session, SourceElem, TargetElem))
+        {
+            return hir::HirCastKind::MakeInterfaceFatPtr;
+        }
+        return std::nullopt;
+    }
+
+    DynamicReachability ConversionChecker::checkDynamicRelation(const SemaSession& Session, hir::TypeId SourceElem, hir::TypeId TargetElem) noexcept
+    {
+        INK_RETURN_IF(!SourceElem.valid() || !TargetElem.valid() || !Session.typeTable().contains(SourceElem) || !Session.typeTable().contains(TargetElem), DynamicReachability::Unreachable);
+        INK_RETURN_IF(SourceElem == TargetElem, DynamicReachability::AlwaysTrue);
+        const auto& Src = Session.typeTable().get(SourceElem);
+        const auto& Dst = Session.typeTable().get(TargetElem);
+        const bool SrcIsClass = hir::hasTypeFlag(Src.Flags, hir::TypeFlags::IsClass);
+        const bool DstIsClass = hir::hasTypeFlag(Dst.Flags, hir::TypeFlags::IsClass);
+        const bool SrcIsIface = hir::hasTypeFlag(Src.Flags, hir::TypeFlags::IsInterface);
+        const bool DstIsIface = hir::hasTypeFlag(Dst.Flags, hir::TypeFlags::IsInterface);
+
+        if (SrcIsClass && DstIsClass)
+        {
+            INK_RETURN_IF(isDerivedClassOf(Session, SourceElem, TargetElem), DynamicReachability::AlwaysTrue);
+            INK_RETURN_IF(isDerivedClassOf(Session, TargetElem, SourceElem), DynamicReachability::RuntimeCheck);
+            return DynamicReachability::Unreachable;
+        }
+        if (SrcIsClass && DstIsIface)
+        {
+            INK_RETURN_IF(implementsInterface(Session, SourceElem, TargetElem), DynamicReachability::AlwaysTrue);
+            return isFinalClass(Session, SourceElem) ? DynamicReachability::Unreachable : DynamicReachability::RuntimeCheck;
+        }
+        if (SrcIsIface && DstIsClass)
+        {
+            INK_RETURN_IF(implementsInterface(Session, TargetElem, SourceElem), DynamicReachability::RuntimeCheck);
+            return isFinalClass(Session, TargetElem) ? DynamicReachability::Unreachable : DynamicReachability::RuntimeCheck;
+        }
+        if (SrcIsIface && DstIsIface)
+        {
+            return implementsInterface(Session, SourceElem, TargetElem) ? DynamicReachability::AlwaysTrue : DynamicReachability::RuntimeCheck;
+        }
+        if (!SrcIsClass && !SrcIsIface && DstIsIface)
+        {
+            return implementsInterface(Session, SourceElem, TargetElem) ? DynamicReachability::AlwaysTrue : DynamicReachability::Unreachable;
+        }
+        if (SrcIsIface && !DstIsClass && !DstIsIface)
+        {
+            return implementsInterface(Session, TargetElem, SourceElem) ? DynamicReachability::RuntimeCheck : DynamicReachability::Unreachable;
+        }
+        return DynamicReachability::Unreachable;
+    }
+
+    ConversionPlan ConversionChecker::checkRefBinding(const CheckedExprResult& Value, hir::TypeId RefType, core::SourceId Source, core::SourceRange Span, bool EmitDiag) const
+    {
+        INK_RETURN_IF(Value.IsDivergent, (ConversionPlan{ConversionRank::Exact, IdentityConversion{}}));
+        const auto& Ref = Session.typeTable().get(RefType);
+        const hir::TypeId Target = Ref.ElementType;
+        if (Target == Session.typeTable().builtinError() || Value.Type == Session.typeTable().builtinError())
+        {
+            return {ConversionRank::Exact, IdentityConversion{}};
+        }
+        if (!Ref.IsConstQual)
+        {
+            if (Value.Category != hir::PlaceCategory::MutablePlace)
+            {
+                if (EmitDiag)
+                {
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidPlaceWriteOrMutBorrow>(Source, Span, "mutable reference requires a mutable place");
+                }
+                return {};
+            }
+            if (Value.Type == Target)
+            {
+                return {ConversionRank::Exact, IdentityConversion{}};
+            }
+            if (const auto Upcast = polymorphicUpcastKind(Session, Value.Type, Target))
+            {
+                return {ConversionRank::CallableOrPolymorphic, *Upcast};
+            }
+            if (EmitDiag)
+            {
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaTypeMismatch>(Source, Span, formatTypeName(Session, Target), formatTypeName(Session, Value.Type));
+            }
+            return {};
+        }
+
+        if (Value.untyped() == nullptr && !Value.isNullPtr() && Value.overloads().empty() && Value.Type == Target)
+        {
+            const auto Rank = Value.Category == hir::PlaceCategory::MutablePlace ? ConversionRank::MutableToValue : ConversionRank::Exact;
+            return {Rank, IdentityConversion{}};
+        }
+        if (Value.untyped() == nullptr && !Value.isNullPtr() && Value.overloads().empty() && Value.Type.valid())
+        {
+            if (const auto Upcast = polymorphicUpcastKind(Session, Value.Type, Target))
+            {
+                const auto Rank = Value.Category == hir::PlaceCategory::MutablePlace ? ConversionRank::PolymorphicAddConst : ConversionRank::CallableOrPolymorphic;
+                return {Rank, *Upcast};
+            }
+        }
+        return checkImplicitConversion(Value, Target, Source, Span, EmitDiag);
+    }
+
     bool ConversionChecker::checkMutableRefBinding(const CheckedExprResult& Value, hir::TypeId ElementType, core::SourceId Source, core::SourceRange Span, bool EmitDiag) const
     {
-        INK_RETURN_IF(Value.IsDivergent, true);
-        if (Value.Category != hir::PlaceCategory::MutablePlace)
-        {
-            if (EmitDiag)
-            {
-                Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidPlaceWriteOrMutBorrow>(Source, Span, "mutable reference requires a mutable place");
-            }
-            return false;
-        }
-        if (Value.Type != ElementType)
-        {
-            if (EmitDiag)
-            {
-                Session.diagEmitter().reportError<core::DiagnosticKind::SemaTypeMismatch>(Source, Span, formatTypeName(Session, ElementType), formatTypeName(Session, Value.Type));
-            }
-            return false;
-        }
-        return true;
+        const auto RefType = Session.typeTable().internReference(ElementType, hir::Qualifier::Mut);
+        return checkRefBinding(Value, RefType, Source, Span, EmitDiag).Rank != ConversionRank::Inviable;
     }
 
     ConversionPlan ConversionChecker::selectFunction(std::span<const hir::DefId> Candidates, hir::TypeId TargetType, core::SourceId Source, core::SourceRange Span, bool EmitDiag) const
@@ -221,18 +353,38 @@ namespace ink::sema
             }
         }
 
-        // 3. *T -> *const T and &T -> &const T.
-        if (SrcInfo.Kind == hir::SemTypeKind::Pointer && DstInfo.Kind == hir::SemTypeKind::Pointer && !SrcInfo.IsConstQual && DstInfo.IsConstQual && SrcInfo.ElementType == DstInfo.ElementType)
+        // 3. *T -> *const T, &T -> &const T, and polymorphic pointer/ref/value upcasts.
+        if (SrcInfo.Kind == hir::SemTypeKind::Pointer && DstInfo.Kind == hir::SemTypeKind::Pointer && (!SrcInfo.IsConstQual || DstInfo.IsConstQual))
         {
-            Plan.Rank = ConversionRank::AddConst;
-            Plan.Action = hir::HirCastKind::ImplicitAddConst;
-            return Plan;
+            if (SrcInfo.ElementType == DstInfo.ElementType && !SrcInfo.IsConstQual && DstInfo.IsConstQual)
+            {
+                Plan.Rank = ConversionRank::AddConst;
+                Plan.Action = hir::HirCastKind::ImplicitAddConst;
+                return Plan;
+            }
+            if (const auto Upcast = polymorphicUpcastKind(Session, SrcInfo.ElementType, DstInfo.ElementType))
+            {
+                const bool AddConst = !SrcInfo.IsConstQual && DstInfo.IsConstQual;
+                return {AddConst ? ConversionRank::PolymorphicAddConst : ConversionRank::CallableOrPolymorphic, *Upcast};
+            }
         }
-        if (SrcInfo.Kind == hir::SemTypeKind::Reference && DstInfo.Kind == hir::SemTypeKind::Reference && !SrcInfo.IsConstQual && DstInfo.IsConstQual && SrcInfo.ElementType == DstInfo.ElementType)
+        if (SrcInfo.Kind == hir::SemTypeKind::Reference && DstInfo.Kind == hir::SemTypeKind::Reference && (!SrcInfo.IsConstQual || DstInfo.IsConstQual))
         {
-            Plan.Rank = ConversionRank::AddConst;
-            Plan.Action = hir::HirCastKind::ImplicitAddConst;
-            return Plan;
+            if (SrcInfo.ElementType == DstInfo.ElementType && !SrcInfo.IsConstQual && DstInfo.IsConstQual)
+            {
+                Plan.Rank = ConversionRank::AddConst;
+                Plan.Action = hir::HirCastKind::ImplicitAddConst;
+                return Plan;
+            }
+            if (const auto Upcast = polymorphicUpcastKind(Session, SrcInfo.ElementType, DstInfo.ElementType))
+            {
+                const bool AddConst = !SrcInfo.IsConstQual && DstInfo.IsConstQual;
+                return {AddConst ? ConversionRank::PolymorphicAddConst : ConversionRank::CallableOrPolymorphic, *Upcast};
+            }
+        }
+        if (hir::hasTypeFlag(SrcInfo.Flags, hir::TypeFlags::IsClass) && hir::hasTypeFlag(DstInfo.Flags, hir::TypeFlags::IsClass) && isDerivedClassOf(Session, Input.Type, TargetType))
+        {
+            return {ConversionRank::CallableOrPolymorphic, hir::HirCastKind::ClassValueSliceCopy};
         }
 
         if (DstInfo.Kind == hir::SemTypeKind::Slice && SrcInfo.ElementType == DstInfo.ElementType)
@@ -256,7 +408,7 @@ namespace ink::sema
             }
         }
 
-        // 4. Function name / func_ptr -> Function value conversions.
+        // 4. Function name / func_ptr / Closure -> Function value conversions.
         if (SrcInfo.Kind == hir::SemTypeKind::Function && DstInfo.Kind == hir::SemTypeKind::Function && SrcInfo.FuncSig != nullptr && DstInfo.FuncSig != nullptr)
         {
             if (sameFunctionSignature(*SrcInfo.FuncSig, *DstInfo.FuncSig) && DstInfo.FuncSig->Abi == hir::AbiKind::Ink)
@@ -271,6 +423,32 @@ namespace ink::sema
                 {
                     Plan.Rank = ConversionRank::CallableOrPolymorphic;
                     Plan.Action = hir::HirCastKind::FuncPtrToFuncValue;
+                    return Plan;
+                }
+            }
+        }
+        if (SrcInfo.Kind == hir::SemTypeKind::Closure && DstInfo.Kind == hir::SemTypeKind::Function && SrcInfo.FuncSig != nullptr && DstInfo.FuncSig != nullptr)
+        {
+            const auto& SrcSig = *SrcInfo.FuncSig;
+            const auto& DstSig = *DstInfo.FuncSig;
+            const bool SigShapeMatches = SrcSig.IsCVariadic == DstSig.IsCVariadic && SrcSig.ReturnType == DstSig.ReturnType && std::ranges::equal(SrcSig.Params, DstSig.Params);
+            const bool HasRuntimeEntry = !SrcInfo.IsComptimeLambda && !hir::hasTypeFlag(SrcInfo.Flags, hir::TypeFlags::IsComptimeOnly);
+            if (SigShapeMatches && HasRuntimeEntry)
+            {
+                if (hir::isSingleSlotFunction(DstSig))
+                {
+                    const bool AbiOk = DstSig.Abi == hir::AbiKind::Ink ? SrcSig.Abi == hir::AbiKind::Ink : (SrcSig.Abi == hir::AbiKind::Ink || SrcSig.Abi == DstSig.Abi);
+                    if (AbiOk && SrcInfo.ClosureCaptures.empty())
+                    {
+                        Plan.Rank = ConversionRank::CallableOrPolymorphic;
+                        Plan.Action = hir::HirCastKind::ClosureToFuncPtr;
+                        return Plan;
+                    }
+                }
+                else if (SrcSig.Abi == hir::AbiKind::Ink && !hir::hasTypeFlag(SrcInfo.Flags, hir::TypeFlags::IsNonMovable))
+                {
+                    Plan.Rank = ConversionRank::CallableOrPolymorphic;
+                    Plan.Action = hir::HirCastKind::EraseClosureToFuncValue;
                     return Plan;
                 }
             }
@@ -293,8 +471,28 @@ namespace ink::sema
             return std::nullopt;
         }
         INK_RETURN_IF(Input.IsDivergent, CheckedCastAction::Identity);
-        if (Input.isNullPtr() || Input.untyped() != nullptr || Input.Type != TargetType)
+        if (Input.isNullPtr() || Input.untyped() != nullptr)
         {
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaIllegalCastConversion>(Source, Span, formatTypeName(Session, Input.Type), formatTypeName(Session, TargetType), FormName);
+            return std::nullopt;
+        }
+        if (Input.Type != TargetType)
+        {
+            const auto& Src = Session.typeTable().get(Input.Type);
+            if (Src.Kind == hir::SemTypeKind::Pointer && Target.Kind == hir::SemTypeKind::Pointer && (!Src.IsConstQual || Target.IsConstQual))
+            {
+                const auto Reach = checkDynamicRelation(Session, Src.ElementType, Target.ElementType);
+                if (Reach == DynamicReachability::Unreachable)
+                {
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaUnreachableDynCastOrIs>(Source, Span, formatTypeName(Session, Input.Type), formatTypeName(Session, TargetType));
+                    return std::nullopt;
+                }
+                if (Reach == DynamicReachability::AlwaysTrue)
+                {
+                    Session.diagEmitter().reportWarning<core::DiagnosticKind::SemaWarnAlwaysTrueDynCast>(Source, Span, formatTypeName(Session, Input.Type), formatTypeName(Session, TargetType));
+                }
+                return CheckedCastAction::DynamicCheckCast;
+            }
             Session.diagEmitter().reportError<core::DiagnosticKind::SemaIllegalCastConversion>(Source, Span, formatTypeName(Session, Input.Type), formatTypeName(Session, TargetType), FormName);
             return std::nullopt;
         }
@@ -372,6 +570,31 @@ namespace ink::sema
             return std::nullopt;
         }
 
+        if (Form.Kind == WellKnownItemKind::DynCastSpecialForm)
+        {
+            if (DstInfo.Kind != hir::SemTypeKind::Pointer)
+            {
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidCastForm>(Source, Span, Form.Name, formatTypeName(Session, TargetType));
+                return std::nullopt;
+            }
+            if (Input.isNullPtr() || Input.untyped() != nullptr || SrcInfo.Kind != hir::SemTypeKind::Pointer || (SrcInfo.IsConstQual && !DstInfo.IsConstQual))
+            {
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaIllegalCastConversion>(Source, Span, formatTypeName(Session, Input.Type), formatTypeName(Session, TargetType), Form.Name);
+                return std::nullopt;
+            }
+            const auto Reach = checkDynamicRelation(Session, SrcInfo.ElementType, DstInfo.ElementType);
+            if (Reach == DynamicReachability::Unreachable)
+            {
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaUnreachableDynCastOrIs>(Source, Span, formatTypeName(Session, Input.Type), formatTypeName(Session, TargetType));
+                return std::nullopt;
+            }
+            if (Reach == DynamicReachability::AlwaysTrue)
+            {
+                Session.diagEmitter().reportWarning<core::DiagnosticKind::SemaWarnAlwaysTrueDynCast>(Source, Span, formatTypeName(Session, Input.Type), formatTypeName(Session, TargetType));
+            }
+            return hir::HirCastKind::DynamicCastPtr;
+        }
+
         if (Form.Kind == WellKnownItemKind::ConstCastSpecialForm)
         {
             INK_RETURN_IF(SrcInfo.Kind == hir::SemTypeKind::Pointer && DstInfo.Kind == hir::SemTypeKind::Pointer && SrcInfo.ElementType == DstInfo.ElementType, hir::HirCastKind::ExplicitConstCast);
@@ -381,8 +604,8 @@ namespace ink::sema
 
         if (Form.Kind == WellKnownItemKind::PtrCastSpecialForm)
         {
-            const bool SrcIsDataPtr = SrcInfo.Kind == hir::SemTypeKind::Pointer;
-            const bool DstIsDataPtr = DstInfo.Kind == hir::SemTypeKind::Pointer;
+            const bool SrcIsDataPtr = SrcInfo.Kind == hir::SemTypeKind::Pointer && !hir::hasTypeFlag(Session.typeTable().get(SrcInfo.ElementType).Flags, hir::TypeFlags::IsInterface);
+            const bool DstIsDataPtr = DstInfo.Kind == hir::SemTypeKind::Pointer && !hir::hasTypeFlag(Session.typeTable().get(DstInfo.ElementType).Flags, hir::TypeFlags::IsInterface);
             const bool SrcIsCAbiFn = SrcInfo.Kind == hir::SemTypeKind::Function && SrcInfo.FuncSig != nullptr && SrcInfo.FuncSig->Spelling == frontend::ast::FuncTypeSpelling::Func && SrcInfo.FuncSig->Abi != hir::AbiKind::Ink;
             const bool DstIsCAbiFn = DstInfo.Kind == hir::SemTypeKind::Function && DstInfo.FuncSig != nullptr && DstInfo.FuncSig->Spelling == frontend::ast::FuncTypeSpelling::Func && DstInfo.FuncSig->Abi != hir::AbiKind::Ink;
 

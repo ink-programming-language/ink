@@ -1,6 +1,7 @@
 #include "ink/codegen/backend_emitter.h"
 
 #include "compiler_support_tracker.h"
+#include "local_name_allocator.h"
 #include "target_checks.h"
 #include "ink/codegen/abi_lowering.h"
 #include "ink/core/config/config_manager.h"
@@ -486,6 +487,7 @@ namespace ink::codegen
         INK_RETURN_UNEXPECTED_IF(TargetMismatch, targetInitDiagnostic(Options.NormalizedTriple, "input module or semantic session disagrees with the backend target"));
         configureModule(Mod);
         runMiddleEndOptimizations(Mod, DiagEngine);
+        LocalNameAllocator::avoidPostOptCollisions(Mod, Options.Target, Symbols, Options.NativeProviders);
 
         BackendEmitResult Result;
         Result.BuildKey = buildKey();
