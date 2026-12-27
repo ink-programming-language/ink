@@ -784,6 +784,40 @@ public func entry(x: i32, y: i32) -> i32 {
                              123412);
     }
 
+    // op-index-protocol. Copy a value key during location, borrow the original for the other setter and drop each once.
+    TEST(CodeGenHostExecutionTest, TupleSetterArgumentLifetimes)
+    {
+        expectSubDriverValue(R"ink(
+var trace: i32 = 0;
+struct Key {
+    var code: i32;
+    func __copy__(&const self) -> Key { trace = trace * 10 + 1; return Key(4); }
+    func __deinit__(&self) -> void { trace = trace * 10 + self.code; }
+}
+struct Owned {
+    func __setitem__(&self, v: array[u8, 1], key: Key) -> void { trace = trace * 10 + 3; }
+}
+struct Borrowed {
+    var original: usize;
+    func __setitem__(&self, v: array[u8, 1], key: &const Key) -> void {
+        if (ptrAddr(&key) == self.original) { trace = trace * 10 + 5; }
+    }
+}
+func rhs() -> u8 { trace = trace * 10 + 2; return 1; }
+#[abi("C")] #[linkExport("ink_sub")]
+public func entry(x: i32, y: i32) -> i32 {
+    {
+        var key = Key(6);
+        var a = Owned();
+        var b = Borrowed(ptrAddr(&key));
+        (a[key], b[key]) = ([rhs()], [rhs()]);
+    }
+    return trace;
+}
+)ink",
+                             1223456);
+    }
+
     // op-protocol-table. The getter selects the old slot before rhs changes the selected side.
     TEST(CodeGenHostExecutionTest, EvaluatesProtocolReceiverExactlyOnceAtO0AndO2)
     {

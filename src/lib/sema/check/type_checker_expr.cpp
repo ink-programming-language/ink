@@ -97,6 +97,11 @@ namespace ink::sema
     CheckedExprResult TypeChecker::checkExpr(const frontend::ast::Expr* Expr, ScopeId CurrentScope, std::optional<hir::TypeId> ExpectedType, ExprUse Use)
     {
         auto* Progress = Active->Progress;
+        if (!Progress && !Active->SpreadSteps)
+        {
+            const ScopedValue Evaluation(Active->SpreadSteps, std::optional<std::uint64_t>{0U});
+            return checkExprImpl(Expr, CurrentScope, ExpectedType, Use);
+        }
         INK_RETURN_IF(Progress == nullptr, checkExprImpl(Expr, CurrentScope, ExpectedType, Use));
         // A pending child stops subsequent siblings. On resumption only the
         // path to that reference needs work, not the completed subtrees.
@@ -830,6 +835,7 @@ namespace ink::sema
                 }
                 SkipValue.emplace(Active->Progress->TypeOnly, true);
             }
+            const ScopedValue SkipSpread(Active->SkipSpreadExpansion, Active->SkipSpreadExpansion || ShortCircuit);
             const auto Rhs = checkBoolExpr(Expr.Right, CurrentScope);
             INK_RETURN_IF(Lhs.isError() || Rhs.isError() || !Lhs.expression() || !Rhs.expression(), Err);
             CheckedExprResult Out;
@@ -849,12 +855,25 @@ namespace ink::sema
 
         const bool IsEquality = Domain == BinaryOpDomain::Comparison && !isOrderingOp(Expr.Op);
         const auto OperandUse = IsEquality ? ExprUse::EqualityOperand : ExprUse::Value;
-        CheckedExprResult Lhs = checkExpr(Expr.Left, CurrentScope, std::nullopt, Contains ? ExprUse::Argument : OperandUse);
-        const auto* Nominal = Lhs.expression() ? Session.layoutTable().findNominalInfo(Lhs.Type) : nullptr;
-        const bool Operator = Nominal && !(IsEquality && Nominal->EnumTagType.valid());
-        CheckedExprResult Rhs = checkExpr(Expr.Right, CurrentScope, std::nullopt, Operator && !Contains ? ExprUse::Argument : OperandUse);
+        if (Contains)
+        {
+            CheckedExprResult Argument;
+            INK_RETURN_IF(!probeArgument({.Value = Expr.Left, .Span = Expr.Left->getSourceRange()}, CurrentScope, Argument), Err);
+            auto Receiver = checkExpr(Expr.Right, CurrentScope);
+            INK_RETURN_IF(Receiver.isError(), Err);
+            return checkBinaryProtocol(Expr, std::move(Argument), std::move(Receiver), CurrentScope);
+        }
+        CheckedExprResult Lhs = checkExpr(Expr.Left, CurrentScope, std::nullopt, OperandUse);
+        const bool EnumEquality = Lhs.expression() && isEnumEquality(Session, Expr.Op, Session.typeTable().get(Lhs.Type));
+        const bool Operator = Lhs.expression() && !EnumEquality && Session.layoutTable().findNominalInfo(Lhs.Type);
+        if (Operator)
+        {
+            CheckedExprResult Argument;
+            INK_RETURN_IF(!probeArgument({.Value = Expr.Right, .Span = Expr.Right->getSourceRange()}, CurrentScope, Argument), Err);
+            return checkBinaryProtocol(Expr, std::move(Lhs), std::move(Argument), CurrentScope);
+        }
+        CheckedExprResult Rhs = checkExpr(Expr.Right, CurrentScope, std::nullopt, OperandUse);
         INK_RETURN_IF(Lhs.isError() || Rhs.isError(), Err);
-        INK_RETURN_IF(Contains || Operator, checkBinaryProtocol(Expr, std::move(Lhs), std::move(Rhs)));
         if (IsEquality)
         {
             const auto MatchName = [&](CheckedExprResult& Name, const CheckedExprResult& Other, core::SourceRange Span)
@@ -976,7 +995,7 @@ namespace ink::sema
         if (Domain == BinaryOpDomain::Comparison)
         {
             INK_RETURN_IF(IsEquality && (TyInfo.Kind == hir::SemTypeKind::Tuple || TyInfo.Kind == hir::SemTypeKind::Array || TyInfo.Kind == hir::SemTypeKind::Slice), lowerSequenceOperation(Expr, std::move(Lhs), std::move(Rhs)));
-            INK_RETURN_IF(!Nominal && !supportsComparison(TyInfo, isOrderingOp(Expr.Op)), errorExpr<core::DiagnosticKind::SemaInvalidUnaryOrBinaryOp>(Expr.OpSpan, "comparison", "operands cannot be compared"));
+            INK_RETURN_IF(!EnumEquality && !supportsComparison(TyInfo, isOrderingOp(Expr.Op)), errorExpr<core::DiagnosticKind::SemaInvalidUnaryOrBinaryOp>(Expr.OpSpan, "comparison", "operands cannot be compared"));
             CheckedExprResult Out;
             Out.Type = Session.typeTable().builtinBool();
             Out.Payload = Active->Builder->buildBinaryArith(mapBinaryOp(Expr.Op), Lhs.expression(), Rhs.expression(), Out.Type, Expr.getSourceRange());
@@ -1056,19 +1075,26 @@ namespace ink::sema
             return true;
         };
 
+        // A skipped arm still contributes its type and HIR, but does not
+        // consume the selected arm's budget for expanding constant arrays.
+        bool Skipped = Active->SkipSpreadExpansion;
+        const auto CheckArm = [&](const frontend::ast::Expr* Arm, bool Inactive)
+        {
+            const ScopedValue SkipSpread(Active->SkipSpreadExpansion, Skipped || Inactive);
+            Arms.push_back(checkExpr(Arm, CurrentScope, ExpectedType, Use));
+            ArmSpans.push_back(Arm->getSourceRange());
+        };
         INK_RETURN_IF(!CheckCond(Expr.Condition, Expr.getSourceRange()), Err);
-        Arms.push_back(checkExpr(Expr.ThenExpr, CurrentScope, ExpectedType, Use));
-        ArmSpans.push_back(Expr.ThenExpr->getSourceRange());
-
+        CheckArm(Expr.ThenExpr, Conds.back().ConstBool == false);
+        Skipped |= Conds.back().ConstBool == true;
         for (const auto& Elif : Expr.ElifBranches)
         {
+            const ScopedValue SkipSpread(Active->SkipSpreadExpansion, Skipped);
             INK_RETURN_IF(!CheckCond(Elif.Condition, Elif.Span), Err);
-            Arms.push_back(checkExpr(Elif.ThenExpr, CurrentScope, ExpectedType, Use));
-            ArmSpans.push_back(Elif.ThenExpr->getSourceRange());
+            CheckArm(Elif.ThenExpr, Conds.back().ConstBool == false);
+            Skipped |= Conds.back().ConstBool == true;
         }
-
-        Arms.push_back(checkExpr(Expr.ElseExpr, CurrentScope, ExpectedType, Use));
-        ArmSpans.push_back(Expr.ElseExpr->getSourceRange());
+        CheckArm(Expr.ElseExpr, false);
 
         for (const auto& Arm : Arms)
         {

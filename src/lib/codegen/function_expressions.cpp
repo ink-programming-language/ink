@@ -609,8 +609,8 @@ namespace ink::codegen
             auto* RightSize = Builder.CreateAnd(Builder.CreateExtractValue(Rhs, 1U), Mask);
             auto* Shorter = Builder.CreateICmpULT(LeftSize, RightSize);
             auto* Common = Builder.CreateSelect(Shorter, LeftSize, RightSize);
-            auto* Signature = llvm::FunctionType::get(Builder.getInt32Ty(), {Builder.getPtrTy(), Builder.getPtrTy(), Size}, false);
-            auto Compare = LlvmMod.getOrInsertFunction("memcmp", Signature);
+            auto* Signature = AbiLowering::nativeFunctionType(LlvmMod.getContext(), hir::MemoryCompare.Signature, Size->getIntegerBitWidth());
+            auto Compare = LlvmMod.getOrInsertFunction(hir::MemoryCompare.SymbolName, Signature);
             auto* Bytes = Builder.CreateCall(Compare, {Builder.CreateExtractValue(Lhs, 0U), Builder.CreateExtractValue(Rhs, 0U), Common});
             auto* BySize = Builder.CreateSelect(Shorter, llvm::ConstantInt::getSigned(Builder.getInt32Ty(), -1), Builder.CreateZExt(Builder.CreateICmpUGT(LeftSize, RightSize), Builder.getInt32Ty()));
             auto* Order = Builder.CreateSelect(Builder.CreateIsNull(Bytes), BySize, Bytes);

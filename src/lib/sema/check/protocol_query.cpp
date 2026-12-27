@@ -1,5 +1,5 @@
 #include "ink/sema/check/type_checker.h"
-#include "ink/sema/resolve/operator_protocol.h"
+#include "protocol_capability.h"
 
 #include "ink/core/name/name_pool.h"
 #include "ink/core/support/macro_utils.h"
@@ -67,29 +67,11 @@ namespace ink::sema
             }
             return true;
         }
-
-        std::string_view comparisonName(ProtocolOpKind Op)
-        {
-            switch (Op)
-            {
-            case HasEq:
-                return protocolName(ProtocolMethod::Equal);
-            case HasLt:
-                return protocolName(ProtocolMethod::Less);
-            case HasLe:
-                return protocolName(ProtocolMethod::LessEqual);
-            case HasGt:
-                return protocolName(ProtocolMethod::Greater);
-            case HasGe:
-                return protocolName(ProtocolMethod::GreaterEqual);
-            default:
-                INK_PANIC("expected a comparison operation");
-            }
-        }
     } // namespace
 
     std::optional<bool> TypeChecker::queryProtocol(ProtocolOpKind Op, TypeId Type, ModuleId From, ModuleId TemplateDefinition, core::SourceId Source, core::SourceRange Span)
     {
+        INK_RETURN_IF(Op >= ProtocolOpKind::Count, std::nullopt);
         INK_RETURN_IF(!Session.typeTable().contains(Type) || Type == Session.typeTable().builtinError(), std::nullopt);
         const auto Key = QueryKey::makeProtocol(Op, Type, From, TemplateDefinition);
         const auto Read = [&]()
@@ -122,7 +104,8 @@ namespace ink::sema
         const auto& T = Table.get(Key.TargetType);
         const bool Construct = Op == CopyConstructible;
         const bool Move = Op == MoveAssignable;
-        const bool Comparison = !Construct && !Move && Op != CopyAssignable;
+        const auto Method = ProtocolCapabilities[Key.SubOpCode].Comparison;
+        const bool Comparison = Method.has_value();
         const auto Child = [&](TypeId Type, ModuleId From) -> std::optional<bool>
         {
             const auto& Part = Table.get(Type);
@@ -197,7 +180,7 @@ namespace ink::sema
             return false;
         }
         INK_RETURN_IF(Header->Kind == SemDeclKind::Enum && (!Comparison || Op == HasEq), true);
-        INK_RETURN_IF(Comparison, checkComparisonProtocol(Key, Source, Span));
+        INK_RETURN_IF(Comparison, checkComparisonProtocol(Key, protocolName(*Method), Source, Span));
         if (Header->Kind == SemDeclKind::Union)
         {
             INK_RETURN_IF(Move, canAssignOwnedUnion(Session, Key.TargetType, Source, Span));
@@ -251,15 +234,13 @@ namespace ink::sema
         return true;
     }
 
-    std::optional<bool> TypeChecker::checkComparisonProtocol(const QueryKey& Key, core::SourceId Source, core::SourceRange Span)
+    std::optional<bool> TypeChecker::checkComparisonProtocol(const QueryKey& Key, std::string_view Name, core::SourceId Source, core::SourceRange Span)
     {
-        const auto Op = static_cast<ProtocolOpKind>(Key.SubOpCode);
         const auto& Table = Session.typeTable();
         const auto& T = Table.get(Key.TargetType);
         const auto* Members = Session.findExpandedContainer(T.NominalDef, T.InstanceKey);
         Session.queryEngine().recordDependency(QueryKey::makeDecl(QueryKind::ExpandDeclScope, T.NominalDef, T.InstanceKey), Source, Span, Members != nullptr);
         INK_RETURN_IF(!Members, std::nullopt);
-        const auto Name = comparisonName(Op);
         const auto& Symbols = Session.nameResolver().scope(Members->ContainerScope).Symbols;
         const auto It = Symbols.find(core::NamePool::instance().intern(Name));
         INK_RETURN_IF(It == Symbols.end(), false);

@@ -5,6 +5,11 @@
 
 namespace ink::hir
 {
+    inline const SemType& abiStorageType(const TypeTable& Types, TypeId Type, const TypeLayout* Layout) noexcept
+    {
+        return Types.get(Layout && Types.contains(Layout->EnumStorageType) ? Layout->EnumStorageType : Type);
+    }
+
     // The fixed signature and promoted variadic arguments share one allocation state.
     struct TargetAbiClassifier::ArgumentState
     {

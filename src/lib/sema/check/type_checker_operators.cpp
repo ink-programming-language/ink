@@ -73,7 +73,7 @@ namespace ink::sema
         return buildProtocolCall(*Method, Operand, {}, {}, Span, false);
     }
 
-    CheckedExprResult TypeChecker::checkBinaryProtocol(const frontend::ast::BinaryExpr& Expr, CheckedExprResult Left, CheckedExprResult Right)
+    CheckedExprResult TypeChecker::checkBinaryProtocol(const frontend::ast::BinaryExpr& Expr, CheckedExprResult Left, CheckedExprResult Right, std::optional<ScopeId> ArgumentScope)
     {
         using enum frontend::ast::BinaryOpKind;
         const auto Span = Expr.getSourceRange();
@@ -90,8 +90,13 @@ namespace ink::sema
         const auto Methods = lookupInstanceMethods(Left, core::NamePool::instance().intern(protocolName(Protocol->Method)), Span);
         const auto* Arg = Contains ? Expr.Left : Expr.Right;
         const frontend::ast::Argument Raw{.Value = Arg, .Span = Arg->getSourceRange()};
-        auto Method = Overloads.resolveDirectCall(protocolName(Protocol->Method), Methods, {&Raw, 1}, {&Right, 1}, Active->IsComptimeOnly, Active->Source, Span, true, Left.expression());
-        INK_RETURN_IF(!Method, Err);
+        // Synthesized element comparisons have typed projections, no literal to replay.
+        const auto Match = [&](std::size_t, hir::TypeId Parameter)
+        {
+            return ArgumentScope ? matchLiteral(Raw, Right, *ArgumentScope, Parameter) : std::nullopt;
+        };
+        auto Method = Overloads.resolveDirectCall(protocolName(Protocol->Method), Methods, {&Raw, 1}, {&Right, 1}, Active->IsComptimeOnly, Active->Source, Span, true, Left.expression(), Match);
+        INK_RETURN_IF(!Method || (ArgumentScope && !replayLiteral(Raw, Right, *ArgumentScope, Method->Arguments.front())), Err);
         hir::CleanupScopeId Scope;
         std::vector<const hir::HirStmt*> Prefix;
         if (Contains)
@@ -115,24 +120,24 @@ namespace ink::sema
         return Result;
     }
 
-    const hir::HirStmt* TypeChecker::checkCompoundOperator(const frontend::ast::AssignStmt& Stmt, ScopeId Scope, CheckedExprResult Target)
+    const hir::HirStmt* TypeChecker::checkCompoundOperator(const frontend::ast::AssignStmt& Stmt, ScopeId Scope, CheckedExprResult Target, hir::CleanupScopeId SavedScope, std::vector<const hir::HirStmt*>* SavedOperands)
     {
-        return buildCompoundOperator(Stmt, std::move(Target), checkExpr(Stmt.Value, Scope, std::nullopt, ExprUse::Argument));
-    }
-
-    const hir::HirStmt* TypeChecker::buildCompoundOperator(const frontend::ast::AssignStmt& Stmt, CheckedExprResult Target, CheckedExprResult Value, hir::CleanupScopeId SavedScope, std::vector<const hir::HirStmt*>* SavedOperands)
-    {
-        INK_RETURN_IF(Value.isError(), nullptr);
         const auto Span = Stmt.getSourceRange();
         const auto Op = compoundAssignToBinaryOp(Stmt.Op);
         INK_CHECK(Op);
         const auto* Protocol = binaryProtocol(*Op);
         INK_CHECK(Protocol && Protocol->InPlace != ProtocolMethod::Count);
         const frontend::ast::Argument Raw{.Value = Stmt.Value, .Span = Stmt.Value->getSourceRange()};
+        CheckedExprResult Value;
+        INK_RETURN_IF(!probeArgument(Raw, Scope, Value), nullptr);
+        const auto Match = [&](std::size_t, hir::TypeId Parameter)
+        {
+            return matchLiteral(Raw, Value, Scope, Parameter);
+        };
         const auto Resolve = [&](std::string_view Name)
         {
             const auto Methods = lookupInstanceMethods(Target, core::NamePool::instance().intern(Name), Span);
-            return Overloads.resolveDirectCall(Name, Methods, {&Raw, 1U}, {&Value, 1U}, Active->IsComptimeOnly, Active->Source, Span, true, Target.expression());
+            return Overloads.resolveDirectCall(Name, Methods, {&Raw, 1U}, {&Value, 1U}, Active->IsComptimeOnly, Active->Source, Span, true, Target.expression(), Match);
         };
         auto& Builder = *Active->Builder;
         std::optional<DirectCallPlan> InPlace;
@@ -164,7 +169,7 @@ namespace ink::sema
         }
         const bool IsInPlace = InPlace.has_value();
         auto Selected = IsInPlace ? std::move(InPlace) : Resolve(protocolName(Protocol->Method));
-        INK_RETURN_IF(!Selected, nullptr);
+        INK_RETURN_IF(!Selected || !replayLiteral(Raw, Value, Scope, Selected->Arguments.front()), nullptr);
         if (SavedOperands)
         {
             // Evaluate the RHS before the getter. Keep a reference for a

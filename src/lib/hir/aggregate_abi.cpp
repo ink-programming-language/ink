@@ -1,11 +1,14 @@
 #include "aggregate_abi.h"
 
+#include "ink/core/support/hash.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/hir/aggregate_mapping.h"
 
 #include <algorithm>
 #include <bit>
 #include <bitset>
+#include <optional>
+#include <unordered_map>
 #include <utility>
 
 namespace ink::hir
@@ -47,6 +50,23 @@ namespace ink::hir
                 }
         };
 
+        struct Subobject
+        {
+                TypeId Type;
+                std::uint64_t Start;
+                std::uint64_t Size;
+
+                bool operator==(const Subobject&) const noexcept = default;
+        };
+
+        struct SubobjectHash
+        {
+                std::size_t operator()(const Subobject& Key) const noexcept
+                {
+                    return core::hashCombine(core::hashCombine(Key.Type.Index, static_cast<std::size_t>(Key.Start)), static_cast<std::size_t>(Key.Size));
+                }
+        };
+
         // Track readable bytes separately from scalar slots. In particular, a union has
         // overlapping alternatives for C classification but just one raw representation.
         struct AggregateShape
@@ -57,8 +77,30 @@ namespace ink::hir
                 std::bitset<MaxDirectBytes> Bytes;
                 bool HasUnion = false;
                 bool HasUnalignedField = false;
+                std::optional<std::unordered_map<Subobject, FloatShape, SubobjectHash>> Overlapping;
 
                 bool collect(TypeId Type, std::uint64_t Start, std::uint64_t Size, bool Ink, FloatShape* Floats = nullptr)
+                {
+                    INK_RETURN_IF(!Overlapping, collectUnique(Type, Start, Size, Ink, Floats));
+                    // Multiple arms may reach the exact same storage through different
+                    // records. Slots and alignment are global, HFA membership is per arm.
+                    const Subobject Key{Type, Start, Size};
+                    auto It = Overlapping->find(Key);
+                    if (It == Overlapping->end())
+                    {
+                        // A non-HFA parent may reach this node before an HFA parent.
+                        FloatShape Part;
+                        INK_RETURN_IF(!collectUnique(Type, Start, Size, Ink, &Part), false);
+                        It = Overlapping->emplace(Key, Part).first;
+                    }
+                    if (Floats)
+                    {
+                        *Floats = It->second;
+                    }
+                    return true;
+                }
+
+                bool collectUnique(TypeId Type, std::uint64_t Start, std::uint64_t Size, bool Ink, FloatShape* Floats)
                 {
                     INK_RETURN_IF(!Types.contains(Type) || Start > MaxDirectBytes || Size > MaxDirectBytes - Start || Size == 0U, false);
                     const auto& Target = Types.target();
@@ -95,7 +137,10 @@ namespace ink::hir
                         }
                         return true;
                     }
-                    INK_RETURN_IF(!Layout || Layout->ByteSize != Size, false);
+                    INK_RETURN_IF(!Layout || Layout->ByteSize != Size || !Layout->ByteAlign, false);
+                    // A packed parent can misalign a nested record even when all
+                    // of the record's scalar leaves are individually aligned.
+                    HasUnalignedField |= !Ink && Start % Layout->ByteAlign != 0U;
                     // A two-slot function may leave some of the inline storage uninitialized.
                     INK_RETURN_IF(Entry.Kind == SemTypeKind::Function, false);
                     const bool View = Entry.Kind == SemTypeKind::String || Entry.Kind == SemTypeKind::Slice;
@@ -136,6 +181,10 @@ namespace ink::hir
                             HasUnion = true;
                             mark(Start, Size);
                             INK_RETURN_IF(Ink, true);
+                            if (!Overlapping)
+                            {
+                                Overlapping.emplace();
+                            }
                         }
                         std::uint64_t End = 0U;
                         for (const auto& Field : Layout->Fields)
@@ -197,6 +246,41 @@ namespace ink::hir
                     return map(Value.physical(), Value.Offset, Value.Size);
                 }
         };
+
+        // i386 expands direct scalar members only. A one-element array or a
+        // nested record still needs byval, even when it contributes just one slot.
+        bool canExpandX86StackRecord(const TypeTable& Types, const LayoutTable& Layouts, const TypeLayout& Layout)
+        {
+            INK_RETURN_IF(Layout.ByteSize > 16U, false);
+            std::uint64_t End = 0U;
+            for (const auto& Field : Layout.Fields)
+            {
+                INK_RETURN_IF(Field.ByteOffset != End || (Field.ByteSize != 4U && Field.ByteSize != 8U), false);
+                const auto& Storage = abiStorageType(Types, Field.FieldType, Layouts.findLayout(Field.FieldType));
+                INK_RETURN_IF(primitiveByteSize(Storage, Types.target()) != Field.ByteSize, false);
+                End += Field.ByteSize;
+            }
+            return End == Layout.ByteSize;
+        }
+
+        // The fastcall register budget ignores a single wrapped float, but not
+        // a multi-arm union with a one-lane homogeneous floating representation.
+        bool isSingleX86Float(const TypeTable& Types, const LayoutTable& Layouts, TypeId Type)
+        {
+            while (!isFloatType(Types.get(Type)))
+            {
+                const auto& Entry = Types.get(Type);
+                if (Entry.Kind == SemTypeKind::Array && Entry.ArrayCount == 1U)
+                {
+                    Type = Entry.ElementType;
+                    continue;
+                }
+                const auto* Layout = Layouts.findLayout(Type);
+                INK_RETURN_IF(!Layout || Layout->Fields.size() != 1U || Layout->Fields.front().ByteSize != Layout->ByteSize, false);
+                Type = Layout->Fields.front().FieldType;
+            }
+            return true;
+        }
 
         std::uint64_t componentBytes(const PhysicalType& Component, std::uint64_t Word)
         {
@@ -496,17 +580,13 @@ namespace ink::hir
         }
 
         bool NeedsPadding = false;
-        if (!Windows && State->RemainingFastCallRegs != 0U && !(Floats.Count == 1U && !Shape.HasUnion))
+        if (!Windows && State->RemainingFastCallRegs != 0U && !(HasShape && isSingleX86Float(Types, Layouts, Layout.Type)))
         {
             const auto Words = Size / 4U + (Size % 4U != 0U);
             State->RemainingFastCallRegs -= static_cast<std::uint32_t>(std::min<std::uint64_t>(Words, State->RemainingFastCallRegs));
             NeedsPadding = Words == 1U && State->RemainingFastCallRegs != 0U;
         }
-        const auto IsStackField = [](Slot S)
-        {
-            return S.Size == 4U || S.Size == 8U;
-        };
-        if (HasShape && Size <= 16U && !Shape.HasUnion && Shape.Bytes.count() == Size && Shape.Slots.size() == Layout.Fields.size() && std::ranges::all_of(Shape.Slots, IsStackField))
+        if (HasShape && canExpandX86StackRecord(Types, Layouts, Layout))
         {
             Result.ParamRole = LoweredParamRole::ExpandedStackAggregate;
             Result.AddPadding = NeedsPadding;

@@ -1,4 +1,5 @@
 #include "codegen_test_helpers.h"
+#include "ink/hir/target_helpers.h"
 
 #include <llvm/ADT/SmallString.h>
 #include <llvm/IR/Mangler.h>
@@ -13,7 +14,7 @@ namespace ink::codegen::test
 {
     namespace
     {
-        ::testing::AssertionResult readRelocationNames(const std::filesystem::path& Path, std::set<std::string>& Names)
+        ::testing::AssertionResult readRelocationNames(const std::filesystem::path& Path, auto& Names)
         {
             auto Object = llvm::object::ObjectFile::createObjectFile(pathString(Path));
             if (!Object)
@@ -98,16 +99,82 @@ namespace ink::codegen::test
         EXPECT_TRUE(Bytes->getAggregateElement(15U)->isNullValue());
         auto* Table = new llvm::GlobalVariable(Module, Planned, true, llvm::GlobalValue::ExternalLinkage, Init, "union_table");
         Table->setAlignment(llvm::Align(8U));
+        const auto Padded = Types.internNominal({1U, 52U}, hir::TypeFlags::None);
+        const hir::FieldLayout PaddedFields[] = {
+            {.FieldType = I32, .ByteSize = 4U, .EffectiveAlign = 4U},
+            {.FieldType = Overlay, .ByteOffset = 8U, .ByteSize = 16U, .EffectiveAlign = 8U},
+            {.FieldType = I32, .ByteOffset = 24U, .ByteSize = 4U, .EffectiveAlign = 4U},
+        };
+        Session.storeComputedLayout({.Type = Padded, .ByteSize = 32U, .ByteAlign = 8U, .Fields = PaddedFields});
+        const auto PaddedId = Pool.intern(Value::makeAggregate(Padded, {Integer, Value::makeUnion(Overlay, 0U, Address), Integer}));
+        auto* Record = Globals.lowerConstantValue(PaddedId, Padded);
+        ASSERT_NE(Record, nullptr);
+        auto* RecordType = llvm::cast<llvm::StructType>(Record->getType());
+        ASSERT_EQ(RecordType->getNumElements(), 5U);
+        const auto* Layout = Module.getDataLayout().getStructLayout(RecordType);
+        EXPECT_EQ(Layout->getElementOffset(2U), 8U);
+        EXPECT_EQ(Layout->getElementOffset(3U), 24U);
+        EXPECT_EQ(Layout->getSizeInBytes(), 32U);
+        EXPECT_TRUE(Record->getAggregateElement(1U)->isNullValue());
+        EXPECT_EQ(Record->getAggregateElement(2U)->getAggregateElement(0U), TargetVar);
+        EXPECT_TRUE(Record->getAggregateElement(4U)->isNullValue());
+        auto* Container = new llvm::GlobalVariable(Module, RecordType, true, llvm::GlobalValue::ExternalLinkage, Record, "padded");
+        Container->setAlignment(llvm::Align(8U));
+        const auto Pointers = Types.internArray(Pointer, 3U);
+        Session.storeComputedLayout({.Type = Pointers, .ByteSize = 3U * Width, .ByteAlign = Width});
+        auto* Addresses = Globals.lowerConstantValue(Pool.intern(Value::makeRepeatedArray(Pointers, Address)), Pointers);
+        ASSERT_NE(Addresses, nullptr);
+        EXPECT_EQ(Addresses->getAggregateElement(2U), TargetVar);
+        auto* References = new llvm::GlobalVariable(Module, Addresses->getType(), true, llvm::GlobalValue::ExternalLinkage, Addresses, "addresses");
+        References->setAlignment(llvm::Align(Width));
         ink::test::TemporaryDirectory Temp;
         ASSERT_FALSE(Temp.path().empty());
         INK_ASSERT_OK_AND_ASSIGN(const auto Result, Backend->emitAotObjectFile(Module, {.ObjectFilePath = Temp.path() / "union.obj", .CaptureLlvmIr = true}));
         EXPECT_THAT(Result.EmittedLlvmIr, ::testing::HasSubstr("union_table"));
         EXPECT_THAT(Result.EmittedLlvmIr, ::testing::HasSubstr("ptr @"));
-        std::set<std::string> Names;
+        std::multiset<std::string> Names;
         ASSERT_TRUE(readRelocationNames(Temp.path() / "union.obj", Names));
-        EXPECT_TRUE(Names.contains(TargetName.str().str()));
+        EXPECT_EQ(Names.count(TargetName.str().str()), 5U);
         const auto Invalid = Pool.intern(Value::makeUnion(Overlay, 2U, Integer));
         EXPECT_EQ(Globals.planInitializerType(Invalid, Overlay), nullptr);
+    }
+
+    // A zero repeat stays compact even when a nonzero operand list would exceed LLVM's count field.
+    TEST(AggregateGlobalTest, ChecksRepeatCapacityBeforeAllocatingOperands)
+    {
+        INK_ASSERT_OK_AND_ASSIGN(const auto Spec, toolchain::driver::TargetSpecResolver::resolve({}));
+        SourceCodegenFixture Fix(Spec);
+        INK_ASSERT_OK_AND_ASSIGN(const auto Output, Fix.checkSource("public var targetValue: i32 = 7;"));
+        INK_ASSERT_OK_AND_ASSIGN(auto Backend, BackendEmitter::create(Fix.backendOptions(CodeGenOptLevel::O0)));
+        llvm::LLVMContext Context;
+        llvm::Module Module("repeat", Context);
+        Backend->configureModule(Module);
+        auto& Session = *Fix.Session;
+        auto& Types = Session.typeTable();
+        auto& Pool = Session.constValPool();
+        AbiLowering Abi(Context, Types, Session.layoutTable());
+        GlobalDataEmitter Globals(Module, Session, Fix.Driver->mangler(), Abi, *Output.ReflectPlan);
+        constexpr auto Count = 1ULL << 27U;
+        const auto I32 = Types.builtinInt(32U, hir::Signedness::Signed);
+        const auto Pointer = Types.internPointer(I32, hir::Qualifier::Const);
+        const auto Array = Types.internArray(Pointer, Count);
+        const auto Width = Spec.Target.pointerByteWidth();
+        Session.storeComputedLayout({.Type = Array, .ByteSize = Count * Width, .ByteAlign = Width});
+        using Value = sema::ComptimeValue;
+        const auto& Target = Output.HirModules.front()->globals().front();
+        ASSERT_NE(Globals.emitGlobalVar(Target, sema::MachineLinkageKind::ExternalStrong), nullptr);
+        const auto Address = Value::makeGlobalAddr(Pointer, Target.GlobalDef, nullptr);
+        EXPECT_EQ(Globals.lowerConstantValue(Pool.intern(Value::makeRepeatedArray(Array, Address)), Array), nullptr);
+        auto* Zeros = Globals.lowerConstantValue(Pool.intern(Value::makeRepeatedArray(Array, Value::makeNullPtr(Pointer))), Array);
+        ASSERT_NE(Zeros, nullptr);
+        EXPECT_TRUE(Zeros->isNullValue());
+        const auto U8 = Types.builtinInt(8U, hir::Signedness::Unsigned);
+        const auto Bytes = Types.internArray(U8, 4U);
+        Session.storeComputedLayout({.Type = Bytes, .ByteSize = 4U, .ByteAlign = 1U});
+        const auto Id = Pool.intern(Value::makeRepeatedArray(Bytes, Value::makeUnsignedInt(U8, *core::IntegerBits::fromUnsigned(8U, 255U))));
+        auto* Data = llvm::dyn_cast_or_null<llvm::ConstantDataArray>(Globals.lowerConstantValue(Id, Bytes));
+        ASSERT_NE(Data, nullptr);
+        EXPECT_EQ(Data->getAsString(), llvm::StringRef("\xff\xff\xff\xff", 4U));
     }
 
     // Dynamic globals retain writable zero storage, and the hidden module entry
@@ -232,7 +299,14 @@ var second: Item = Item(nextId());
     {
         INK_ASSERT_OK_AND_ASSIGN(const auto Spec, toolchain::driver::TargetSpecResolver::resolve({}));
         const auto* Source = R"ink(
+#[tag(u8)] enum StatusByte { case High = 255; }
+const codes: array[StatusByte, 4] = [StatusByte.High; 4];
+struct Padded { var start: u8; var middle: i32; var end: u8; }
+const fields: Padded = Padded(start = 1, middle = 513, end = 2);
+func less(a: &const string, b: &const string) -> bool { return a < b; }
 func join(left: string, right: string) -> i32 {
+    if (codes[3] != StatusByte.High || fields.start != 1 || fields.middle != 513 || fields.end != 2) { return 5; }
+    if (!less("a\x00b", "a\x00c") || !less("a", "ab") || less("ab", "a")) { return 4; }
     var text: string = left + right;
     text = text;
     var duplicate: string;
@@ -283,6 +357,35 @@ func dispatch(mode: i32, left: string, right: string) -> i32 {
 #endif
 
 #if INK_LLVM_HAS_X86
+    // String ordering uses the target's size_t and only retained relocations require CRT support.
+    TEST(AggregateGlobalTest, StringComparisonUsesTargetSizeAndActualImports)
+    {
+        ink::test::TemporaryDirectory Temp;
+        ASSERT_FALSE(Temp.path().empty());
+        for (const auto* Triple : {"i686-unknown-linux-gnu", "x86_64-unknown-linux-gnu"})
+        {
+            INK_ASSERT_OK_AND_ASSIGN(const auto Spec, toolchain::driver::TargetSpecResolver::resolve({.Triple = Triple}));
+            const auto Helpers = hir::TargetHelperTable::entriesForTarget(Spec.Target);
+            EXPECT_EQ(std::ranges::count(Helpers, std::string_view("memcmp"), &hir::TargetHelperEntry::SymbolName), 1);
+            for (const auto Level : {CodeGenOptLevel::O0, CodeGenOptLevel::O2})
+            {
+                const auto Stem = std::string(Triple) + std::string(codeGenOptLevelName(Level));
+                SCOPED_TRACE(Stem);
+                SourceCodegenFixture Fix(Spec);
+                const auto Object = Temp.path() / (Stem + ".o");
+                INK_ASSERT_OK_AND_ASSIGN(const auto Out, Fix.compileSourceAndEmitObj("public func less(a: &const string, b: &const string) -> bool { return a < b; }", Level, Object));
+                EXPECT_TRUE(Out.PreOptIr.contains(Spec.Target.pointerByteWidth() == 4U ? "declare i32 @memcmp(ptr, ptr, i32)" : "declare i32 @memcmp(ptr, ptr, i64)"));
+                std::set<std::string> Names;
+                ASSERT_TRUE(readRelocationNames(Object, Names));
+                EXPECT_EQ(std::ranges::count(Out.Support, std::string("memcmp"), &inkmeta::CompilerSupportRef::HelperName), Names.contains("memcmp") ? 1 : 0);
+                if (Level == CodeGenOptLevel::O0)
+                {
+                    EXPECT_TRUE(Names.contains("memcmp"));
+                }
+            }
+        }
+    }
+
     // FastISel emits an already-decorated memset MC symbol. SelectionDAG
     // instead selects Darwin's private bzero for the same dynamic zero fill.
     TEST(AggregateGlobalTest, DarwinUsesOnlyTheSelectedZeroFillHelper)

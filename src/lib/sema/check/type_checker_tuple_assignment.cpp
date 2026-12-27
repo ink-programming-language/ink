@@ -3,6 +3,7 @@
 #include "ink/core/name/name_pool.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
+#include "ink/sema/resolve/operator_protocol.h"
 #include "ink/sema/session/sem_decl.h"
 #include "ink/sema/session/sema_session.h"
 #include "ink/sema/session/type_display.h"
@@ -128,12 +129,60 @@ namespace ink::sema
         };
         INK_RETURN_IF(!Prepare(&Target), nullptr);
 
-        const auto LocateIndex = [&](WriteLeaf& Leaf, CheckedExprResult& Value, const ast::Expr* Syntax) -> bool
+        // A destructured literal can use a target type only when the receiver and
+        // keys identify one. Check key compatibility without committing a call.
+        const auto MultipleWriteTypes = [&](const WriteLeaf& Leaf) -> std::optional<bool>
         {
             const auto Range = Leaf.Index->getSourceRange();
-            const auto ValueRange = Syntax->getSourceRange();
-            Leaf.Raw.front() = {.Value = Syntax, .Span = ValueRange};
-            Leaf.Values.front() = Value;
+            const auto GetterName = protocolName(ProtocolMethod::GetItem);
+            const auto SetterName = protocolName(ProtocolMethod::SetItem);
+            const auto Before = Session.diagEmitter().hardErrorCount();
+            const auto Interrupted = [&]()
+            {
+                return Session.diagEmitter().hardErrorCount() != Before || Session.options().Cancel.isCancelled();
+            };
+            const auto MatchKey = [&](std::size_t I, hir::TypeId Parameter)
+            {
+                return matchLiteral(Leaf.Raw[I + 1U], Leaf.Values[I + 1U], CurrentScope, Parameter);
+            };
+            const auto SkipValue = [&](std::size_t I, hir::TypeId Parameter) -> std::optional<ConversionPlan>
+            {
+                INK_RETURN_IF(I == 0U, ConversionPlan{ConversionRank::Exact, IdentityConversion{}});
+                return MatchKey(I - 1U, Parameter);
+            };
+            hir::TypeId WriteType;
+            const auto Readers = lookupInstanceMethods(Leaf.Base, core::NamePool::instance().intern(GetterName), Range);
+            INK_RETURN_IF(Interrupted(), std::nullopt);
+            if (const auto Reader = Overloads.resolveDirectCall(GetterName, Readers, Leaf.Index->Args, std::span(Leaf.Values).subspan(1U), Active->IsComptimeOnly, Active->Source, Range, false, Leaf.Base.expression(), MatchKey))
+            {
+                const auto& Result = Table.get(Reader->Detail->Signature.CanonicalSig.ReturnType);
+                if (Result.Kind == hir::SemTypeKind::Reference && !Result.IsConstQual)
+                {
+                    WriteType = Result.ElementType;
+                }
+            }
+            INK_RETURN_IF(Interrupted(), std::nullopt);
+            const auto Writers = lookupInstanceMethods(Leaf.Base, core::NamePool::instance().intern(SetterName), Range);
+            INK_RETURN_IF(Interrupted(), std::nullopt);
+            INK_RETURN_IF(!WriteType.valid() && Writers.size() == 1U, false);
+            for (const auto Writer : Writers)
+            {
+                const auto Plan = Overloads.resolveDirectCall(SetterName, {&Writer, 1U}, Leaf.Raw, Leaf.Values, Active->IsComptimeOnly, Active->Source, Range, false, Leaf.Base.expression(), SkipValue);
+                INK_RETURN_IF(Interrupted(), std::nullopt);
+                if (Plan)
+                {
+                    const auto Type = argumentValueType(Plan->Arguments.front().ParameterType);
+                    INK_RETURN_IF(WriteType.valid() && WriteType != Type, true);
+                    WriteType = Type;
+                }
+            }
+            return false;
+        };
+
+        const auto LocateIndex = [&](WriteLeaf& Leaf, CheckedExprResult& Value, ArgumentPlan& ValuePlan) -> bool
+        {
+            const auto Range = Leaf.Index->getSourceRange();
+            Leaf.Values.front() = std::move(Value);
             std::optional<DirectCallPlan> Getter;
             ConversionPlan Update;
             INK_RETURN_IF(!selectIndexWrite(Range, CurrentScope, Leaf.Base, Leaf.Raw, Leaf.Values, Getter, Leaf.Setter, Update), false);
@@ -146,39 +195,21 @@ namespace ink::sema
             {
                 Leaf.Target = buildProtocolCall(*Getter, Leaf.Base, Leaf.Index->Args, std::span(Leaf.Values).subspan(1U), Range, false);
                 INK_RETURN_IF(Leaf.Target.isError(), false);
-                Value = applyConversion(std::move(Value), Leaf.Target.Type, Update.Action, ValueRange);
-                return !Value.isError();
+                ValuePlan = {Leaf.Target.Type, std::move(Update)};
             }
-            // Setter dispatch is delayed. Its receiver and all index operands
-            // are already bound by the time the first RHS expression executes.
-            INK_RETURN_IF(!saveOperand(Leaf.Base, TargetScope, Locations, true).valid(), false);
-            for (std::size_t I = 0; I < Leaf.Values.size(); ++I)
+            else
             {
-                auto& Plan = Leaf.Setter->Arguments[I];
-                auto& Argument = I ? Leaf.Values[I] : Value;
-                const auto& Param = Table.get(Plan.ParameterType);
-                const bool ByRef = Param.Kind == hir::SemTypeKind::Reference;
-                const auto ArgSpan = Leaf.Raw[I].Span;
-                Argument = applyConversion(std::move(Argument), ByRef ? Param.ElementType : Plan.ParameterType, Plan.Conversion.Action, ArgSpan);
-                INK_RETURN_IF(Argument.isError() || !Argument.expression(), false);
-                Plan.Conversion.Action = IdentityConversion{};
-                if (I)
+                // Bind all keys now. The value is captured later in the RHS scope.
+                INK_RETURN_IF(!saveOperand(Leaf.Base, TargetScope, Locations, true).valid(), false);
+                for (std::size_t I = 1; I < Leaf.Values.size(); ++I)
                 {
-                    if (!ByRef)
-                    {
-                        Argument.Payload = initializeOwnedValue(Argument, ArgSpan);
-                        INK_RETURN_IF(!Argument.expression(), false);
-                    }
-                    const auto Slot = saveOperand(Argument, TargetScope, Locations, ByRef);
-                    INK_RETURN_IF(!Slot.valid(), false);
-                    if (!ByRef)
-                    {
-                        Argument.Category = hir::PlaceCategory::Rvalue;
-                        Argument.Payload = Builder.buildMoveSlot(Slot, Argument.Type, ArgSpan);
-                    }
+                    INK_RETURN_IF(!saveProtocolArgument(Leaf.Values[I], Leaf.Setter->Arguments[I], Leaf.Raw[I].Span, TargetScope, Locations), false);
                 }
+                ValuePlan = Leaf.Setter->Arguments.front();
+                Leaf.Setter->Arguments.front().Conversion.Action = IdentityConversion{};
             }
-            return true;
+            Value = std::move(Leaf.Values.front());
+            return Value.expression() || replayLiteral(Leaf.Raw.front(), Value, CurrentScope, ValuePlan);
         };
 
         std::size_t NextLeaf = 0;
@@ -207,13 +238,36 @@ namespace ink::sema
                 return true;
             }
             const bool Discard = Left->getKind() == ast::ExprKind::Discard;
-            std::optional<hir::TypeId> Expected;
-            if (!Tuple && !Discard && !Leaves[NextLeaf].Index)
+            auto* IndexLeaf = !Tuple && Leaves[NextLeaf].Index ? &Leaves[NextLeaf] : nullptr;
+            if (IndexLeaf)
             {
-                Expected = Leaves[NextLeaf].Target.Type;
+                IndexLeaf->Raw.front() = {.Value = Right, .Span = Range};
             }
-            auto Value = Part ? *Part : checkExpr(Right, CurrentScope, Expected);
-            INK_RETURN_IF(Value.isError(), false);
+            const auto Expected = !Tuple && !Discard && !IndexLeaf ? std::optional(Leaves[NextLeaf].Target.Type) : std::nullopt;
+            CheckedExprResult Value;
+            if (Part)
+            {
+                Value = std::move(*Part);
+            }
+            else if (IndexLeaf && isAggregateLiteral(Right))
+            {
+                const auto Multiple = MultipleWriteTypes(*IndexLeaf);
+                INK_RETURN_IF(!Multiple, false);
+                if (*Multiple)
+                {
+                    Value = checkExpr(Right, CurrentScope);
+                    INK_RETURN_IF(Value.isError(), false);
+                }
+                else
+                {
+                    INK_RETURN_IF(!probeArgument(IndexLeaf->Raw.front(), CurrentScope, Value), false);
+                }
+            }
+            else
+            {
+                Value = checkExpr(Right, CurrentScope, Expected);
+                INK_RETURN_IF(Value.isError(), false);
+            }
             if (Tuple)
             {
                 INK_RETURN_IF(!Value.Type.valid(), Mismatch("non-tuple"));
@@ -280,11 +334,13 @@ namespace ink::sema
                 Value.Payload = Builder.buildMoveSlot(Host->Slot, Value.Type, Range, Steps);
                 Host->Exclusions.push_back({hir::cast<hir::HirMoveSlotExpr>(Value.expression())->PartialMovePath});
             }
+            ArgumentPlan ValuePlan;
+            INK_RETURN_IF(Leaf.Index && !LocateIndex(Leaf, Value, ValuePlan), false);
             const auto OriginalType = Value.Type;
             const auto OriginalCategory = Value.Category;
             if (Leaf.Index)
             {
-                INK_RETURN_IF(!LocateIndex(Leaf, Value, Right), false);
+                Value = applyConversion(std::move(Value), argumentValueType(ValuePlan.ParameterType), ValuePlan.Conversion.Action, Range);
             }
             else
             {

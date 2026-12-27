@@ -138,8 +138,12 @@ namespace ink::sema
             }
         }
         const bool UserOperator = Session.layoutTable().findNominalInfo(T) != nullptr;
-        auto Rhs = UserOperator ? checkExpr(Stmt.Value, Scope, std::nullopt, ExprUse::Argument) : checkAssignmentValue(Stmt, Scope, T);
-        INK_RETURN_IF(Rhs.isError() || (!UserOperator && !saveOperand(Rhs, TempScope, Prefix, false).valid()), nullptr);
+        CheckedExprResult Rhs;
+        if (!UserOperator)
+        {
+            Rhs = checkAssignmentValue(Stmt, Scope, T);
+            INK_RETURN_IF(Rhs.isError() || !saveOperand(Rhs, TempScope, Prefix, false).valid(), nullptr);
+        }
         auto Value = buildProtocolCall(*Getter, Base, Index.Args, Keys, Index.getSourceRange(), false);
         INK_RETURN_IF(Value.isError(), nullptr);
         if (Ref)
@@ -152,7 +156,7 @@ namespace ink::sema
         std::vector<const hir::HirStmt*> Read;
         const auto Object = saveOperand(Value, TempScope, Read, false, true);
         INK_RETURN_IF(!Object.valid(), nullptr);
-        const auto* Operation = UserOperator ? buildCompoundOperator(Stmt, Value, std::move(Rhs), TempScope, &Prefix) : Builder.buildAssign(hir::AssignmentMode::Undetermined, Value.expression(), Rhs.expression(), Rhs.Type, hir::AssignmentPlan{}, {}, Span, Binary, Rhs.Category);
+        const auto* Operation = UserOperator ? checkCompoundOperator(Stmt, Scope, Value, TempScope, &Prefix) : Builder.buildAssign(hir::AssignmentMode::Undetermined, Value.expression(), Rhs.expression(), Rhs.Type, hir::AssignmentPlan{}, {}, Span, Binary, Rhs.Category);
         INK_RETURN_IF(!Operation, nullptr);
         Prefix.insert(Prefix.end(), Read.begin(), Read.end());
         Prefix.push_back(Operation);
@@ -241,7 +245,6 @@ namespace ink::sema
             CandidateBatch Batch{Session.queryEngine(), {}};
             auto& GetterEffects = Batch.Pending.emplace_back();
             auto& SetterEffects = Batch.Pending.emplace_back();
-            bool HardError = false;
             bool Ambiguous = false;
             std::vector<core::DiagnosticRelatedInformation> Notes;
             const auto Probe = [&](CandidateDiagnostics& Effects, std::string_view Name, bool IsSetter)
@@ -249,6 +252,7 @@ namespace ink::sema
                 CandidateEffectScope Trial(Diags, Effects);
                 SfinaeDiagTrap Trap(Diags);
                 const auto Methods = lookupInstanceMethods(Base, core::NamePool::instance().intern(Name), Span);
+                INK_RETURN_IF(Trap.encounteredHardError(), false);
                 auto& Plan = IsSetter ? Setter : Getter;
                 if (!Methods.empty())
                 {
@@ -258,6 +262,7 @@ namespace ink::sema
                         return matchLiteral(Raw[I + Offset], Values[I + Offset], Scope, Parameter);
                     };
                     Plan = Overloads.resolveDirectCall(Name, Methods, Raw.subspan(Offset), Values.subspan(Offset), Active->IsComptimeOnly, Active->Source, Span, true, Base.expression(), Match);
+                    INK_RETURN_IF(Trap.encounteredHardError(), false);
                 }
                 if (Plan && !IsSetter)
                 {
@@ -265,6 +270,7 @@ namespace ink::sema
                     if (Return.Kind == hir::SemTypeKind::Reference && !Return.IsConstQual)
                     {
                         const auto Literal = matchLiteral(Raw.front(), Values.front(), Scope, Return.ElementType);
+                        INK_RETURN_IF(Trap.encounteredHardError(), false);
                         Update = Literal ? *Literal : Conv.checkImplicitConversion(Values.front(), Return.ElementType, Active->Source, ValueSpan, true);
                         const auto Op = Values.front().Category == hir::PlaceCategory::Rvalue ? ProtocolOpKind::MoveAssignable : ProtocolOpKind::CopyAssignable;
                         if (Update.Rank == ConversionRank::Inviable || !queryProtocol(Op, Return.ElementType, Active->OwnerModule, {}, Active->Source, Span).value_or(false))
@@ -277,7 +283,7 @@ namespace ink::sema
                         Plan.reset();
                     }
                 }
-                HardError |= Trap.encounteredHardError();
+                INK_RETURN_IF(Trap.encounteredHardError(), false);
                 if (Trap.trappedSfinaeFailure())
                 {
                     Plan.reset();
@@ -296,10 +302,10 @@ namespace ink::sema
                         Notes.push_back({core::DiagnosticRelatedKind::ConflictCandidate, Header->Origin.Source, Header->Origin.Span, {{core::DiagnosticArgumentName::FunctionName, std::string(Name)}, {core::DiagnosticArgumentName::Description, Reason}}});
                     }
                 }
+                return !Session.options().Cancel.isCancelled();
             };
-            Probe(GetterEffects, protocolName(ProtocolMethod::GetItem), false);
-            Probe(SetterEffects, protocolName(ProtocolMethod::SetItem), true);
-            INK_RETURN_IF(HardError || Session.options().Cancel.isCancelled(), false);
+            INK_RETURN_IF(!Probe(GetterEffects, protocolName(ProtocolMethod::GetItem), false), false);
+            INK_RETURN_IF(!Probe(SetterEffects, protocolName(ProtocolMethod::SetItem), true), false);
             if (Batch.needsRetry())
             {
                 continue;

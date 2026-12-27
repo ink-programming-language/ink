@@ -20,6 +20,7 @@
 #include "ink/sema/session/type_display.h"
 #include "ink/sema/types/type_resolver.h"
 #include "candidate_batch.h"
+#include "protocol_capability.h"
 #include "type_checker_diagnostics.h"
 
 #include <algorithm>
@@ -29,35 +30,6 @@
 
 namespace ink::sema
 {
-    namespace
-    {
-        std::optional<ProtocolOpKind> protocolForForm(WellKnownItemKind Kind)
-        {
-            using enum WellKnownItemKind;
-            switch (Kind)
-            {
-            case IsCopyConstructibleSpecialForm:
-                return ProtocolOpKind::CopyConstructible;
-            case IsCopyAssignableSpecialForm:
-                return ProtocolOpKind::CopyAssignable;
-            case IsMoveAssignableSpecialForm:
-                return ProtocolOpKind::MoveAssignable;
-            case HasEqSpecialForm:
-                return ProtocolOpKind::HasEq;
-            case HasLtSpecialForm:
-                return ProtocolOpKind::HasLt;
-            case HasLeSpecialForm:
-                return ProtocolOpKind::HasLe;
-            case HasGtSpecialForm:
-                return ProtocolOpKind::HasGt;
-            case HasGeSpecialForm:
-                return ProtocolOpKind::HasGe;
-            default:
-                return std::nullopt;
-            }
-        }
-    } // namespace
-
     CheckedExprResult TypeChecker::checkSpecialFormCall(const SpecialFormDescriptor& Form, std::span<const frontend::ast::GenericArg> TypeArgs, std::span<const frontend::ast::Argument> CallArgs, ScopeId CurrentScope, core::SourceRange Span)
     {
         const auto Err = CheckedExprResult::error(Session.typeTable().builtinError());

@@ -4,12 +4,38 @@
 #include "ink/sema/comptime/comptime_value.h"
 #include "ink/sema/session/type_display.h"
 #include "ink/sema/types/type_resolver.h"
+#include "scalar_constant_folder.h"
 #include "type_checker_diagnostics.h"
 
 #include <algorithm>
 
 namespace ink::sema
 {
+    namespace
+    {
+        // Guard the compiler's eager deep copies independently of the program's
+        // comptime heap. Keep the previous 64 MiB default protection even when
+        // a user raises the language limit. Compact repeats need no expansion.
+        constexpr std::size_t MaxSpreadStorage = 64U * 1024U * 1024U;
+
+        bool fitsSpreadStorage(const ComptimeValue& Value, std::uint64_t Copies, std::size_t& Remaining)
+        {
+            INK_RETURN_IF(Copies > Remaining / sizeof(ComptimeValue), false);
+            Remaining -= Copies * sizeof(ComptimeValue);
+            if (Value.Kind == ComptimeValueKind::String && Copies)
+            {
+                const auto Bytes = Value.stringValue().size();
+                INK_RETURN_IF(Bytes > Remaining / Copies, false);
+                Remaining -= Bytes * Copies;
+            }
+            for (const auto& Child : Value.Elements)
+            {
+                INK_RETURN_IF(!fitsSpreadStorage(Child, Copies, Remaining), false);
+            }
+            return true;
+        }
+    } // namespace
+
     CheckedExprResult TypeChecker::checkTupleLiteral(const frontend::ast::TupleExpr& Expr, ScopeId CurrentScope, std::optional<hir::TypeId> ExpectedType)
     {
         auto& Table = Session.typeTable();
@@ -143,23 +169,6 @@ namespace ink::sema
         INK_RETURN_IF(Target && !IsSlice && Target->ArrayCount != Length, errorExpr<core::DiagnosticKind::SemaTypeMismatch>(Span, formatTypeName(Session, *ExpectedType), formatTypeName(Session, Result.Type)));
         INK_RETURN_IF(!Layouts.validateLayout(Result.Type, Active->Source, Span), Err);
         std::vector<const hir::HirExpr*> Arguments;
-        std::vector<ComptimeValue> Constants;
-        // A mixed spread duplicates the stored subtree of each repeated
-        // element, including owned strings. Charge it before copying anything.
-        auto Steps = Session.context().limits().ComptimeMaxSteps;
-        auto Bytes = Session.context().limits().ComptimeMaxHeapBytes;
-        const auto Charge = [&](const auto& Self, const ComptimeValue& Item, std::uint64_t Copies) -> bool
-        {
-            const auto Size = sizeof(ComptimeValue) + (Item.Kind == ComptimeValueKind::String ? Item.stringValue().size() : 0U);
-            INK_RETURN_IF(Copies > Steps || Copies > Bytes / Size, false);
-            Steps -= Copies;
-            Bytes -= Copies * Size;
-            for (const auto& Child : Item.Elements)
-            {
-                INK_RETURN_IF(!Self(Self, Child, Copies), false);
-            }
-            return true;
-        };
         bool IsConstant = true;
         for (std::size_t I = 0U; I < Values.size(); ++I)
         {
@@ -187,46 +196,7 @@ namespace ink::sema
             {
                 Result.Trap = Value.Trap;
             }
-            IsConstant &= Value.ConstValue.has_value() && !Projection.ElementCast;
-            if (IsConstant && Projection.IsSpread && Values.size() == 1U && Session.constValPool().get(*Value.ConstValue).Type == Result.Type)
-            {
-                // Preserve even a target-sized repeat without expanding it.
-                Result.ConstValue = Value.ConstValue;
-            }
-            else if (IsConstant && Projection.Length)
-            {
-                const auto& Constant = Session.constValPool().get(*Value.ConstValue);
-                if (HasSpread && Values.size() > 1U)
-                {
-                    const auto Copies = Projection.IsSpread && Constant.IsArrayRepeat ? Projection.Length : 1U;
-                    const auto Children = Projection.IsSpread ? std::span<const ComptimeValue>(Constant.Elements) : std::span<const ComptimeValue>(&Constant, 1U);
-                    IsConstant = std::ranges::all_of(Children, [&](const ComptimeValue& Child)
-                                                     {
-                                                         return Charge(Charge, Child, Copies);
-                                                     });
-                    if (!IsConstant)
-                    {
-                        continue;
-                    }
-                }
-                if (Projection.IsSpread)
-                {
-                    for (std::uint64_t J = 0; J < Projection.Length; ++J)
-                    {
-                        const auto* Child = Constant.projectedElement(J);
-                        if (!Child)
-                        {
-                            IsConstant = false;
-                            break;
-                        }
-                        Constants.push_back(*Child);
-                    }
-                }
-                else
-                {
-                    Constants.push_back(Constant);
-                }
-            }
+            IsConstant &= Value.ConstValue.has_value();
         }
         hir::ConstructPlan Plan;
         Plan.InitKind = hir::ConstructInitKind::ArrayElementsOrRepeat;
@@ -234,11 +204,95 @@ namespace ink::sema
         const auto Mode = Repeat ? hir::ConstructArrayMode::Repeat : hir::ConstructArrayMode::Elements;
         const auto ProjectionMap = HasSpread ? std::span<const hir::HirArrayProjection>(Projections) : std::span<const hir::HirArrayProjection>{};
         Result.Payload = Active->Builder->buildConstruct(Plan, hir::HirDestination::none(), Arguments, {}, Span, Mode, ProjectionMap);
-        if (IsConstant && !Result.ConstValue)
+        INK_RETURN_IF(!IsConstant || (HasSpread && Active->SkipSpreadExpansion), Result);
+        auto& Pool = Session.constValPool();
+        const bool SingleSpread = HasSpread && Values.size() == 1U;
+        if (SingleSpread && !Projections.front().ElementCast && Pool.get(*Values.front().ConstValue).Type == Result.Type)
         {
-            auto Value = Repeat && Length ? ComptimeValue::makeRepeatedArray(Result.Type, std::move(Constants.front())) : ComptimeValue::makeAggregate(Result.Type, std::move(Constants));
-            Result.ConstValue = Session.constValPool().intern(std::move(Value));
+            Result.ConstValue = Values.front().ConstValue;
+            return Result;
         }
+
+        // Fold each physical scalar once. A repeated source keeps just one
+        // ID, and mixed spreads never intern a second intermediate array.
+        std::vector<std::vector<hir::ConstValId>> Converted;
+        for (std::size_t I = 0; I < Values.size(); ++I)
+        {
+            const auto& Projection = Projections[I];
+            if (!Projection.ElementCast || !Projection.Length)
+            {
+                continue;
+            }
+            INK_RETURN_IF(*Projection.ElementCast == hir::HirCastKind::ArrayToSliceView, Result);
+            if (Converted.empty())
+            {
+                Converted.resize(Values.size());
+            }
+            const auto& Source = Values[I];
+            const auto& Array = Pool.get(*Source.ConstValue);
+            for (std::size_t J = 0; J < Array.Elements.size(); ++J)
+            {
+                const auto* Child = Array.projectedElement(J);
+                INK_RETURN_IF(!Child, Result);
+                const auto Folded = tryFoldScalarCast(Session, *Projection.ElementCast, Source.Type, *Element, Pool.intern(*Child));
+                INK_RETURN_IF(!Folded, Result);
+                Converted[I].push_back(*Folded);
+            }
+            if (SingleSpread && Array.IsArrayRepeat)
+            {
+                Result.ConstValue = Pool.intern(ComptimeValue::makeRepeatedArray(Result.Type, Pool.get(Converted[I].front())));
+                return Result;
+            }
+        }
+
+        std::vector<ComptimeValue> Constants;
+        if (HasSpread && !SingleSpread)
+        {
+            std::size_t Remaining = MaxSpreadStorage;
+            auto Steps = Active->SpreadSteps.value_or(0U);
+            const auto Limit = Session.context().limits().ComptimeMaxSteps;
+            for (std::size_t I = 0; I < Values.size(); ++I)
+            {
+                const auto& Projection = Projections[I];
+                const auto& Constant = Pool.get(*Values[I].ConstValue);
+                if (Projection.IsSpread && !(Active->Progress && Active->Progress->TypeOnly))
+                {
+                    // Direct items already have their own expression. Only the
+                    // spread consumes a bulk operation and its logical elements.
+                    INK_RETURN_IF(Projection.Length >= Limit - Steps, errorExpr<core::DiagnosticKind::SemaComptimeStepLimitExceeded>(Items[I].Span, Limit));
+                    Steps += 1U + Projection.Length;
+                }
+                const auto Copies = Projection.IsSpread && Constant.IsArrayRepeat ? Projection.Length : 1U;
+                const auto Children = Projection.IsSpread ? std::span<const ComptimeValue>(Constant.Elements) : std::span<const ComptimeValue>(&Constant, 1U);
+                for (const auto& Child : Children)
+                {
+                    INK_RETURN_IF(!fitsSpreadStorage(Child, Copies, Remaining), errorExpr<core::DiagnosticKind::SemaUnsupportedSyntax>(Items[I].Span, "expanded constant array exceeds compiler storage capacity"));
+                }
+            }
+            Active->SpreadSteps = Steps;
+            INK_RETURN_IF(Length > Constants.max_size(), errorExpr<core::DiagnosticKind::SemaUnsupportedSyntax>(Span, "expanded constant array exceeds compiler storage capacity"));
+            Constants.reserve(static_cast<std::size_t>(Length));
+        }
+        for (std::size_t I = 0; I < Values.size(); ++I)
+        {
+            const auto& Constant = Pool.get(*Values[I].ConstValue);
+            const auto& Projection = Projections[I];
+            if (Projection.IsSpread)
+            {
+                for (std::uint64_t J = 0; J < Projection.Length; ++J)
+                {
+                    const auto* Child = Projection.ElementCast ? &Pool.get(Converted[I][Constant.IsArrayRepeat ? 0U : static_cast<std::size_t>(J)]) : Constant.projectedElement(J);
+                    INK_RETURN_IF(!Child, Result);
+                    Constants.push_back(*Child);
+                }
+            }
+            else if (Projection.Length)
+            {
+                Constants.push_back(Constant);
+            }
+        }
+        auto Value = Repeat && Length ? ComptimeValue::makeRepeatedArray(Result.Type, std::move(Constants.front())) : ComptimeValue::makeAggregate(Result.Type, std::move(Constants));
+        Result.ConstValue = Pool.intern(std::move(Value));
         return Result;
     }
 } // namespace ink::sema

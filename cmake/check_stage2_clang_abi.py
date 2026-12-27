@@ -13,7 +13,18 @@ import subprocess
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
+from collections import Counter
 from pathlib import Path
+from typing import NamedTuple
+
+
+class Record(NamedTuple):
+    fields: tuple[str, ...]
+    kind: str = "struct"
+    align: int = 0
+    first_align: int = 0
+    packed: bool = False
+
 
 TARGETS = (
     "i686-pc-windows-msvc",
@@ -39,35 +50,75 @@ SCALARS = {
     "f64": "double",
 }
 RECORDS = {
-    "Pair": ("i32", "i32"),
-    "Mixed": ("f64", "i64"),
-    "Large": ("i64",) * 3,
-    "Words": ("i32",) * 5,
-    "H2": ("f32",) * 2,
-    "H3": ("f32",) * 3,
-    "H4": ("f32",) * 4,
-    "Triple": ("f64",) * 3,
+    "Pair": Record(("i32", "i32")),
+    "Mixed": Record(("f64", "i64")),
+    "Large": Record(("i64",) * 3),
+    "Words": Record(("i32",) * 5),
+    "H2": Record(("f32",) * 2),
+    "H3": Record(("f32",) * 3),
+    "H4": Record(("f32",) * 4),
+    "Triple": Record(("f64",) * 3),
+    "TypeAligned": Record(("i32",), align=16),
+    "FieldAligned": Record(("i32",), first_align=16),
+    "FieldHfa": Record(("f32",) * 4, first_align=16),
+    "FloatUnion": Record(("f64", "f64"), kind="union"),
 }
-PROBES = (
-    "bool", "u8", "i8", "u16", *RECORDS, "TypeAligned", "FieldAligned", "FieldHfa",
-    "FloatUnion",
-)
+SYSV_RECORDS = {
+    "AlignedByte": Record(("u8",), align=8),
+    "PackedNested": Record(("u8", "AlignedByte"), packed=True),
+    "PackedAligned": Record(("AlignedByte", "u8"), packed=True),
+}
+FAST_RECORDS = {
+    "Word": Record(("i32",)),
+    "Wrapped": Record(("Word",)),
+    "IntArray": Record(("array[i32,1]",)),
+    "FloatArray": Record(("array[f32,1]",)),
+    "IntUnion": Record(("i32",), kind="union"),
+    "SingleFloat": Record(("f32",), kind="union"),
+    "TwoFloats": Record(("f32", "f32"), kind="union"),
+}
+PROBES = ("bool", "u8", "i8", "u16", *RECORDS)
 VECTOR_RECORDS = ("Pair", "H2", "H3", "H4", "FloatUnion")
+SYSV_PROBES = ("PackedNested", "PackedAligned")
+
+
+def probe_inputs() -> list[str]:
+    inputs = [f"target {target}" for target in TARGETS]
+    for family, names in (("c", PROBES), ("vector", VECTOR_RECORDS), ("sysv", SYSV_PROBES), ("fast", FAST_RECORDS)):
+        inputs.extend(f"{family} {name}" for name in names)
+    for records in (RECORDS, SYSV_RECORDS, FAST_RECORDS):
+        for name, record in records.items():
+            inputs.append(f"{record.kind} {name} {record.align} {record.first_align} {int(record.packed)} {' '.join(record.fields)}")
+    return inputs
+
+
+def check_probe_inputs(actual: str) -> None:
+    expected = Counter(probe_inputs())
+    observed = Counter(actual.splitlines())
+    duplicates = {item for entries in (expected, observed) for item, count in entries.items() if count > 1}
+    if duplicates or expected != observed:
+        raise ValueError(f"ABI input mismatch: missing in Ink {sorted(expected - observed)}, extra in Ink {sorted(observed - expected)}, duplicates {sorted(duplicates)}")
+
+
+def c_record(name: str, record: Record) -> str:
+    attrs = ""
+    if record.align:
+        attrs += f" __attribute__((aligned({record.align})))"
+    if record.packed:
+        attrs += " __attribute__((packed))"
+    fields = []
+    for index, kind in enumerate(record.fields):
+        align = f"_Alignas({record.first_align}) " if not index and record.first_align else ""
+        if kind.startswith("array["):
+            element, count = kind.removeprefix("array[").removesuffix("]").split(",")
+            fields.append(f"{align}{SCALARS[element]} x{index}[{int(count)}];")
+        else:
+            fields.append(f"{align}{SCALARS.get(kind, kind)} x{index};")
+    return f"typedef {record.kind}{attrs} {{ {' '.join(fields)} }} {name};"
 
 
 def write_c_probe(directory: Path) -> None:
-    c_source = []
-    for name, fields in RECORDS.items():
-        c_fields = " ".join(
-            f"{SCALARS[kind]} x{i};" for i, kind in enumerate(fields)
-        )
-        c_source.append(f"typedef struct {{ {c_fields} }} {name};")
-    c_source.extend((
-        "typedef struct __attribute__((aligned(16))) { int a; } TypeAligned;",
-        "typedef struct { _Alignas(16) int a; } FieldAligned;",
-        "typedef struct { _Alignas(16) float a; float b, c, d; } FieldHfa;",
-        "typedef union { double a, b; } FloatUnion;",
-    ))
+    c_source = [c_record(name, record) for name, record in RECORDS.items()]
     for name in PROBES:
         c_type = SCALARS.get(name, name)
         symbol = f"abi_{name}"
@@ -81,6 +132,16 @@ def write_c_probe(directory: Path) -> None:
             " { return x; }"
         )
     c_source.append("#endif")
+    c_source.append("#if defined(__x86_64__) && !defined(_WIN32)")
+    c_source.extend(c_record(name, record) for name, record in SYSV_RECORDS.items())
+    for name in SYSV_PROBES:
+        c_source.append(f"{name} abi_sysv_{name}({name} x) {{ return x; }}")
+    c_source.append("#endif")
+    c_source.append("#if defined(__i386__)")
+    c_source.extend(c_record(name, record) for name, record in FAST_RECORDS.items())
+    for name in FAST_RECORDS:
+        c_source.append(f"int __attribute__((fastcall)) abi_fast_{name}({name} x, int b, int c) {{ return b; }}")
+    c_source.append("#endif")
     (directory / "probe.c").write_text("\n".join(c_source), encoding="utf-8")
 
 
@@ -89,17 +150,22 @@ def compare_signatures(executable: str, root: Path) -> dict[str, tuple[int, bool
     # from Ink source. Keep the test-only bindings out of the installed driver.
     output = root / "ink.xml"
     test = "CrossTargetReferenceSignatures"
-    subprocess.run(
+    run = subprocess.run(
         [
             executable, f"--gtest_filter=AggregateAbiTest.{test}",
             f"--gtest_output=xml:{output}",
         ],
         env={**os.environ, "INK_TEST_ABI_OBJECTS": str(root)},
-        check=True,
+        check=False,
     )
     case = ET.parse(output).find(f".//testcase[@name='{test}']")
     if case is None or case.find("skipped") is not None:
         raise ValueError(f"missing or skipped ABI test {test}")
+    inputs = case.find("properties/property[@name='abi_inputs']")
+    if inputs is None:
+        raise ValueError("missing ABI input inventory")
+    check_probe_inputs(inputs.attrib["value"])
+    run.check_returncode()
     actual = {}
     compared = set()
     for entry in case.findall("properties/property"):
@@ -151,6 +217,10 @@ def main() -> int:
             expected = len(PROBES) + 1
             if target in ("i686-pc-windows-msvc", "x86_64-pc-windows-msvc"):
                 expected += len(VECTOR_RECORDS)
+            if target.startswith("x86_64-") and "windows" not in target:
+                expected += len(SYSV_PROBES)
+            if target.startswith("i686-"):
+                expected += len(FAST_RECORDS)
             if count != expected:
                 raise ValueError(
                     f"{target} compared {count} signatures, expected {expected}"

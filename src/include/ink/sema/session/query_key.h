@@ -66,6 +66,7 @@ namespace ink::sema
         HasGt = 5,
         HasGe = 6,
         MoveAssignable = 7,
+        Count,
     };
 
     struct QueryKey

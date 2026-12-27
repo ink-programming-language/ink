@@ -131,6 +131,8 @@ namespace ink::hir
             bool UsesCustomRegisterAbi = false;
     };
 
+    inline constexpr TargetHelperEntry MemoryCompare{"memcmp", TargetHelperCategory::MemoryOp, CompilerSupportLibraryKind::CrtRuntime, {AbiKind::C, NativeScalar::I32, {NativeScalar::Pointer, NativeScalar::Pointer, NativeScalar::USize}}};
+
     // Pure target-side helper call registry without LLVM dependency.
     class TargetHelperTable final
     {

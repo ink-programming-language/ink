@@ -7,6 +7,7 @@ namespace ink::sema
 {
     class SemaSession;
 
+    bool isEnumEquality(const SemaSession& Session, frontend::ast::BinaryOpKind Op, const hir::SemType& Type);
     std::optional<hir::ConstValId> tryFoldStaticAddress(SemaSession& Session, hir::TypeId PointerType, const hir::HirExpr* Place, core::SourceId Source);
     std::optional<hir::ConstValId> tryFoldUnaryConst(SemaSession& Session, hir::HirUnaryOpKind Op, hir::TypeId Type, hir::ConstValId OperandVal);
     std::optional<hir::ConstValId> foldBinaryValues(SemaSession& Session, frontend::ast::BinaryOpKind Op, hir::ConstValId Lhs, hir::ConstValId Rhs, hir::TypeId ResultType, core::SourceId Source, core::SourceRange OpSpan, std::optional<ConstantTrap>& Trap);

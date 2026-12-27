@@ -4,6 +4,7 @@
 #include "ink/core/support/hash.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/core/support/optional.h"
+#include "record_members.h"
 
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/IR/Attributes.h>
@@ -276,23 +277,17 @@ namespace ink::codegen
                 // The semantic layout controls offsets even for nested packed
                 // records. Never let LLVM insert another layer of padding.
                 llvm::SmallVector<llvm::Type*, 8> Members;
-                std::uint64_t End = 0U;
-                for (const auto& Field : Layout->Fields)
+                const auto LowerField = [&](std::size_t, const hir::FieldLayout& Field) -> llvm::Type*
                 {
-                    INK_RETURN_IF(Field.ByteOffset < End || Field.ByteOffset > Layout->ByteSize || Field.ByteSize > Layout->ByteSize - Field.ByteOffset || Field.FieldType == Type, nullptr);
-                    llvm::Type* Member = lowerStorageType(Field.FieldType);
-                    INK_RETURN_IF(!Member || !Member->isSized(), nullptr);
-                    if (Field.ByteOffset > End)
-                    {
-                        Members.push_back(llvm::ArrayType::get(Byte, Field.ByteOffset - End));
-                    }
-                    Members.push_back(Member);
-                    End = Field.ByteOffset + Field.ByteSize;
-                }
-                if (End < Layout->ByteSize)
+                    INK_RETURN_IF(Field.FieldType == Type, nullptr);
+                    auto* Member = lowerStorageType(Field.FieldType);
+                    return Member && Member->isSized() ? Member : nullptr;
+                };
+                const auto Padding = [&](std::uint64_t Bytes)
                 {
-                    Members.push_back(llvm::ArrayType::get(Byte, Layout->ByteSize - End));
-                }
+                    return llvm::ArrayType::get(Byte, Bytes);
+                };
+                INK_RETURN_IF(!appendRecordMembers(*Layout, Members, LowerField, Padding), nullptr);
                 Lowered = llvm::StructType::get(LlvmCtx, Members, true);
                 break;
             }

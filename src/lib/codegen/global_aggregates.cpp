@@ -2,17 +2,29 @@
 
 #include "ink/core/support/macro_utils.h"
 #include "ink/sema/comptime/comptime_value.h"
+#include "record_members.h"
 
 #include <llvm/Analysis/ConstantFolding.h>
 #include <llvm/IR/Constants.h>
 
 #include <algorithm>
+#include <string>
 #include <vector>
 
 namespace ink::codegen
 {
     namespace
     {
+        // llvm::User stores its operand count in 27 bits (LLVM 22 Value.h).
+        // A raw ConstantDataArray has no operands and is not subject to this cap.
+        constexpr bool canExpandOperands(std::uint64_t Count, std::size_t Capacity)
+        {
+            return Count <= Capacity && Count < (1ULL << 27U);
+        }
+
+        static_assert(canExpandOperands(1U, 1U) && !canExpandOperands(2U, 1U));
+        static_assert(!canExpandOperands(1ULL << 27U, 1ULL << 27U));
+
         bool containsRelocation(const sema::ComptimeValue& Value)
         {
             switch (Value.Kind)
@@ -96,23 +108,16 @@ namespace ink::codegen
 
         INK_RETURN_IF(Value.Elements.size() != Layout->Fields.size(), nullptr);
         INK_RETURN_IF(Layout->Fields.empty(), Storage);
-        std::uint64_t End = 0U;
-        for (std::size_t I = 0; I < Layout->Fields.size(); ++I)
+        const auto PlanField = [&](std::size_t I, const hir::FieldLayout& Field)
         {
-            const auto& Field = Layout->Fields[I];
             auto* Member = planInitializerType(Value.Elements[I], Field.FieldType);
-            INK_RETURN_IF(!hasSize(DL, Member, Field.ByteSize), nullptr);
-            if (Field.ByteOffset > End)
-            {
-                Members.push_back(llvm::ArrayType::get(Byte, Field.ByteOffset - End));
-            }
-            Members.push_back(Member);
-            End = Field.ByteOffset + Field.ByteSize;
-        }
-        if (Layout->ByteSize > End)
+            return hasSize(DL, Member, Field.ByteSize) ? Member : nullptr;
+        };
+        const auto Padding = [&](std::uint64_t Bytes)
         {
-            Members.push_back(llvm::ArrayType::get(Byte, Layout->ByteSize - End));
-        }
+            return llvm::ArrayType::get(Byte, Bytes);
+        };
+        INK_RETURN_IF(!appendRecordMembers(*Layout, Members, PlanField, Padding), nullptr);
         return llvm::StructType::get(Context, Members, true);
     }
 
@@ -166,7 +171,31 @@ namespace ink::codegen
                 if (Value.IsArrayRepeat)
                 {
                     INK_RETURN_IF(Members.front()->isNullValue(), llvm::Constant::getNullValue(Array));
-                    Members.resize(Type.ArrayCount, Members.front());
+                    auto* Element = Members.front();
+                    if (llvm::ConstantDataSequential::isElementTypeCompatible(Element->getType()) && llvm::isa<llvm::ConstantInt, llvm::ConstantFP>(Element))
+                    {
+                        // Ask LLVM for the element's native byte order, including FP bits.
+                        // Compact data needs neither an operand per item nor a trailing NUL.
+                        auto* Single = llvm::ConstantArray::get(llvm::ArrayType::get(Element->getType(), 1U), {Element});
+                        const auto Pattern = llvm::cast<llvm::ConstantDataArray>(Single)->getRawDataValues();
+                        std::string Bytes;
+                        INK_RETURN_IF(Type.ArrayCount > Bytes.max_size() / Pattern.size(), nullptr);
+                        if (Pattern.size() == 1U)
+                        {
+                            Bytes.assign(static_cast<std::size_t>(Type.ArrayCount), Pattern.front());
+                        }
+                        else
+                        {
+                            Bytes.reserve(static_cast<std::size_t>(Type.ArrayCount) * Pattern.size());
+                            for (std::uint64_t I = 0; I < Type.ArrayCount; ++I)
+                            {
+                                Bytes.append(Pattern.data(), Pattern.size());
+                            }
+                        }
+                        return llvm::ConstantDataArray::getRaw(Bytes, Type.ArrayCount, Element->getType());
+                    }
+                    INK_RETURN_IF(!canExpandOperands(Type.ArrayCount, Members.max_size()), nullptr);
+                    Members.resize(static_cast<std::size_t>(Type.ArrayCount), Members.front());
                 }
                 return llvm::ConstantArray::get(Array, Members);
             }
@@ -174,23 +203,15 @@ namespace ink::codegen
         else
         {
             INK_RETURN_IF(!Record, nullptr);
-            std::uint64_t End = 0U;
-            for (std::size_t I = 0U; I < Value.Elements.size(); ++I)
+            const auto LowerField = [&](std::size_t I, const hir::FieldLayout& Field)
             {
-                const auto& Field = Layout->Fields[I];
-                if (Field.ByteOffset > End)
-                {
-                    Members.push_back(llvm::Constant::getNullValue(Record->getElementType(static_cast<unsigned>(Members.size()))));
-                }
-                auto* Member = lowerMaterializedConst(Value.Elements[I], Field.FieldType, Record->getElementType(static_cast<unsigned>(Members.size())));
-                INK_RETURN_IF(!Member, nullptr);
-                Members.push_back(Member);
-                End = Field.ByteOffset + Field.ByteSize;
-            }
-            if (End < Layout->ByteSize)
+                return lowerMaterializedConst(Value.Elements[I], Field.FieldType, Record->getElementType(static_cast<unsigned>(Members.size())));
+            };
+            const auto Padding = [&](std::uint64_t Bytes)
             {
-                Members.push_back(llvm::Constant::getNullValue(Record->getElementType(static_cast<unsigned>(Members.size()))));
-            }
+                return llvm::Constant::getNullValue(llvm::ArrayType::get(llvm::Type::getInt8Ty(LlvmMod.getContext()), Bytes));
+            };
+            INK_RETURN_IF(!appendRecordMembers(*Layout, Members, LowerField, Padding), nullptr);
         }
         return llvm::ConstantStruct::get(Record, Members);
     }

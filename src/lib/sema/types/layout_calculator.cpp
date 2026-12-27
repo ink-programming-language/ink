@@ -226,6 +226,15 @@ namespace ink::sema
                     };
 
                     INK_RETURN_IF(Nominal && !checkFieldRepresentation(Session, Input, *Nominal, Layout), false);
+                    // Indirect types inherit compile-time eligibility without a by-value
+                    // child layout. Track the source flags even when there is no layout.
+                    if (Value.Kind == SemTypeKind::Pointer || Value.Kind == SemTypeKind::Reference || Value.Kind == SemTypeKind::Slice || Value.Kind == SemTypeKind::Function)
+                    {
+                        for (const auto Type : Session.nominalFlagInputs(Input.Type))
+                        {
+                            Session.queryEngine().recordDependency(QueryKey::makeType(QueryKind::NominalInfoBuild, Type), Input.Source, Input.Span);
+                        }
+                    }
                     INK_RETURN_IF(!Types.requiresTargetLayout(Input.Type), true);
 
                     std::vector<hir::FieldLayout> Fields;

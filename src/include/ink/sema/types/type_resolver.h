@@ -76,7 +76,7 @@ namespace ink::sema
                     core::SourceId Source;
                     core::SourceRange Span;
             };
-            struct Callback
+            struct DeferredTypeCheck
             {
                     hir::TypeId Type;
                     core::SourceId Source;
@@ -86,7 +86,8 @@ namespace ink::sema
             struct NominalChecks
             {
                     std::vector<CoroutineItem> CoroutineItems;
-                    std::vector<Callback> Callbacks;
+                    std::vector<DeferredTypeCheck> Layouts;
+                    std::vector<DeferredTypeCheck> Callbacks;
             };
             bool validateCoroutineItem(const CoroutineItem& Item) const;
             std::optional<NominalChecks> Deferred;

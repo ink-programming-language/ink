@@ -169,6 +169,14 @@ namespace ink::sema
         return std::nullopt;
     }
 
+    bool isEnumEquality(const SemaSession& Session, frontend::ast::BinaryOpKind Op, const hir::SemType& Type)
+    {
+        // A discriminant can compare two other variants while NominalInfoBuild is still active.
+        INK_RETURN_IF(!Type.NominalDef.valid() || (Op != frontend::ast::BinaryOpKind::Equal && Op != frontend::ast::BinaryOpKind::NotEqual), false);
+        const auto* Header = Session.findLoadedDeclHeader(Type.NominalDef);
+        return Header && Header->Kind == SemDeclKind::Enum;
+    }
+
     std::optional<hir::ConstValId> foldBinaryValues(SemaSession& Session, frontend::ast::BinaryOpKind Op, hir::ConstValId LhsVal, hir::ConstValId RhsVal, hir::TypeId ResultType, core::SourceId Source, core::SourceRange OpSpan, std::optional<ConstantTrap>& Trap)
     {
         auto& Pool = Session.constValPool();
@@ -194,9 +202,11 @@ namespace ink::sema
             }
             return Pool.intern(ComptimeValue::makeString(ResultType, L.stringValue() + R.stringValue()));
         }
-        if (hir::isIntegerType(Info))
+        const bool EnumEquality = L.Type == R.Type && isEnumEquality(Session, Op, Info);
+        if (hir::isIntegerType(Info) || EnumEquality)
         {
-            const bool Signed = hir::isSignedIntegerType(Info);
+            // Enum constants carry the logical tag width and sign, independent of storage narrowing.
+            const bool Signed = EnumEquality ? L.Kind == ComptimeValueKind::SignedInt : hir::isSignedIntegerType(Info);
             const ComptimeValueKind ExpectedLhsKind = Signed ? ComptimeValueKind::SignedInt : ComptimeValueKind::UnsignedInt;
             INK_RETURN_IF(L.Kind != ExpectedLhsKind, std::nullopt);
             auto MakeInt = [&](core::IntegerBits Bits) -> hir::ConstValId

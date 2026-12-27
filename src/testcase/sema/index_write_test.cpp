@@ -38,6 +38,10 @@ struct Entry {
 func writeEntry() -> void {
     var e = Entry();
     e[0] = 1;
+}
+
+func writeLabel() -> void {
+    var e = Entry();
     e[0] = "s";
 }
 )ink";
@@ -111,7 +115,7 @@ func writeEntry() -> void {
             }
             ASSERT_TRUE(Body);
             const auto Statements = Body->RootBlock->Statements;
-            ASSERT_EQ(Statements.size(), 3U);
+            ASSERT_EQ(Statements.size(), 2U);
             if (Round == 1)
             {
                 const auto* Write = hir::dynCast<hir::HirAssignStmt>(Statements[1]);
@@ -124,9 +128,9 @@ func writeEntry() -> void {
                 EXPECT_EQ(Read->OrderedEvalArgs.size(), 1U);
                 EXPECT_EQ(Write->Target->category(), hir::PlaceCategory::MutablePlace);
             }
-            for (std::size_t I = Round == 1 ? 2U : 1U; I <= 2U; ++I)
+            const auto CheckSetter = [&](const hir::HirStmt* Stmt, std::string_view ExpectedValue)
             {
-                const auto* Statement = hir::dynCast<hir::HirExprStmt>(Statements[I]);
+                const auto* Statement = hir::dynCast<hir::HirExprStmt>(Stmt);
                 ASSERT_TRUE(Statement);
                 const auto* Call = hir::dynCast<hir::HirCallExpr>(Statement->Expr);
                 ASSERT_TRUE(Call && Call->directTarget());
@@ -138,9 +142,20 @@ func writeEntry() -> void {
                 EXPECT_EQ(Call->ParamToEvalOrderMap[0], 1U);
                 EXPECT_EQ(Call->ParamToEvalOrderMap[1], 0U);
                 EXPECT_EQ(core::sourceTextInRange(Text, Call->OrderedEvalArgs[0]->span()), "0");
-                EXPECT_EQ(core::sourceTextInRange(Text, Call->OrderedEvalArgs[1]->span()), I == 1U ? "1" : "\"s\"");
+                EXPECT_EQ(core::sourceTextInRange(Text, Call->OrderedEvalArgs[1]->span()), ExpectedValue);
                 EXPECT_EQ(Call->OrderedEvalArgs[1]->type(), Session.findFunctionDetail(Header->Def)->Signature.Params[0].Type);
+            };
+            if (Round == 3)
+            {
+                CheckSetter(Statements[1], "1");
             }
+            // The string write must not supply the integer write's losing signature edges.
+            const auto LabelDef = Harness.findDecl(*Module, "writeLabel");
+            ASSERT_TRUE(LabelDef);
+            const auto* LabelBody = Session.findLoweredBody(BodyLookupKey{*LabelDef});
+            ASSERT_TRUE(LabelBody);
+            ASSERT_EQ(LabelBody->RootBlock->Statements.size(), 2U);
+            CheckSetter(LabelBody->RootBlock->Statements[1], "\"s\"");
         }
     } // namespace
 
@@ -160,6 +175,36 @@ func writeEntry() -> void {
         {
             checkEntry(Round, true);
         }
+    }
+
+    // op-index-protocol. A cycle during the getter's assignability check must stop before setter lookup.
+    TEST(IndexWriteTest, StopsBeforeSetterOnGetterCycle)
+    {
+        BuiltinSemaTestHarness Harness;
+        const auto Module = Harness.addSourceModule("app", entrySource(1, true));
+        ASSERT_TRUE(Module && Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+        const auto Def = Harness.findDecl(*Module, "writeEntry");
+        ASSERT_TRUE(Def);
+        auto& Session = *Harness.Session;
+        auto& Engine = Session.queryEngine();
+        const auto Body = QueryKey::makeBody({*Def});
+        const auto Check = QueryKey::makeProtocol(ProtocolOpKind::MoveAssignable, Session.typeTable().lookupBuiltin("i32"), *Module);
+        ASSERT_TRUE(std::ranges::contains(Engine.dependenciesOf(Body), Check, &QueryEdge::Callee));
+        ASSERT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaWarnDeprecatedUse), 1U);
+        Engine.invalidateSubgraph(Check);
+        const auto& Origin = Session.findLoadedDeclHeader(*Def)->Origin;
+        QueryGuard Cycle(Engine, Check, Origin.Source, Origin.Span);
+        ASSERT_EQ(Cycle.enterResult(), QueryEnterResult::Entered);
+        TestSemaServices Services(Session);
+        EXPECT_FALSE(Services.Checker.checkAndLowerFunctionBody(*Def));
+        EXPECT_EQ(Cycle.finish(QueryOutcome::Failure), QueryStatus::Failed);
+        EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaProtocolQueryCycle), 1U) << Harness.dumpDiagnostics();
+        EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaWarnDeprecatedUse), 1U);
+        EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaNoMatchingOverload), 0U);
+        EXPECT_FALSE(Session.findLoweredBody({*Def}));
+        const auto Reads = Engine.lookupProbesOf(Body);
+        EXPECT_TRUE(std::ranges::contains(Reads, core::NamePool::instance().intern("__getitem__"), &LookupProbe::ProbedName));
+        EXPECT_FALSE(std::ranges::contains(Reads, core::NamePool::instance().intern("__setitem__"), &LookupProbe::ProbedName));
     }
 
     // op-index-protocol. The two conversion failures must produce one diagnostic at the write.

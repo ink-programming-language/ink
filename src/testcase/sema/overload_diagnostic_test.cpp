@@ -1,7 +1,95 @@
 #include "sema_test_helpers.h"
 
+#include "ink/sema/diagnostics/sema_diag_emitter.h"
+#include "ink/sema/query/query_engine.h"
+
+#include <algorithm>
+
 namespace ink::sema::test
 {
+    // arch-sema-candidate-effects. A hard error stops either candidate order and discards earlier tentative results, retaining signature reads.
+    TEST(SemaOverloadDiagnosticTest, StopsOnCandidateHardError)
+    {
+        for (const bool Hard : {false, true})
+        {
+            for (const bool Reverse : {false, true})
+            {
+                SCOPED_TRACE(Hard);
+                SCOPED_TRACE(Reverse);
+                BuiltinSemaTestHarness Harness;
+                const auto Module = Harness.addSourceModule("app", R"ink(
+func choose(x: i32) -> i32 { return x; }
+#[deprecated("winner")]
+func choose(x: bool) -> bool { return x; }
+)ink");
+                ASSERT_TRUE(Module && Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+                auto& Session = *Harness.Session;
+                auto& Engine = Session.queryEngine();
+                auto& Diags = Session.diagEmitter();
+                TestSemaServices Services(Session);
+                OverloadResolver Resolver(Session, Services.Ffi);
+                const auto Bool = Session.typeTable().builtinBool();
+                std::vector<hir::DefId> Candidates;
+                for (const auto& Header : Session.declHeadersInModule(*Module))
+                {
+                    if (core::NamePool::instance().text(Header.Name) == "choose")
+                    {
+                        Candidates.push_back(Header.Def);
+                    }
+                }
+                ASSERT_EQ(Candidates.size(), 2U);
+                if (Reverse)
+                {
+                    std::ranges::reverse(Candidates);
+                }
+                const auto Source = Harness.Sources.tryAddSource("call.ink", "choose(true)");
+                ASSERT_TRUE(Source);
+                const auto Span = core::SourceRange::fromByteOffsets(0U, 12U);
+                const frontend::ast::Argument Arg{.Span = Span};
+                const CheckedExprResult Value{.Type = Bool, .Payload = static_cast<const hir::HirExpr*>(nullptr)};
+                const auto Child = QueryKey::makeProtocol(ProtocolOpKind::HasEq, Bool, *Module);
+                ASSERT_EQ(Engine.statusOf(Child), QueryStatus::NotStarted);
+                const auto Outer = QueryKey::makeBody({Candidates.front()});
+                Engine.invalidateSubgraph(Outer);
+                QueryGuard Guard(Engine, Outer, *Source, Span);
+                ASSERT_EQ(Guard.enterResult(), QueryEnterResult::Entered);
+                unsigned Visits = 0;
+                const auto Probe = [&](std::size_t, hir::TypeId Param) -> std::optional<ConversionPlan>
+                {
+                    ++Visits;
+                    if (Param != Bool)
+                    {
+                        if (Hard)
+                        {
+                            SfinaeDiagTrap Nested(Diags);
+                            Diags.reportError<core::DiagnosticKind::SemaDependencyCycle>(*Source, Span, "nested argument");
+                        }
+                        else
+                        {
+                            Diags.reportError<core::DiagnosticKind::SemaTypeMismatch>(*Source, Span, "i32", "bool");
+                        }
+                        return ConversionPlan{};
+                    }
+                    Diags.reportWarning<core::DiagnosticKind::SemaWarnUnusedVariable>(*Source, Span, "private");
+                    EXPECT_EQ(Services.Checker.queryProtocol(ProtocolOpKind::HasEq, Bool, *Module, {}, *Source, Span), true);
+                    return ConversionPlan{ConversionRank::Exact, IdentityConversion{}};
+                };
+                const auto Plan = Resolver.resolveDirectCall("choose", Candidates, {&Arg, 1U}, {&Value, 1U}, false, *Source, Span, true, nullptr, Probe);
+                EXPECT_EQ(Plan.has_value(), !Hard);
+                EXPECT_EQ(Guard.finish(Plan ? QueryOutcome::Success : QueryOutcome::Failure), Hard ? QueryStatus::Failed : QueryStatus::Completed);
+                EXPECT_EQ(Visits, Hard && !Reverse ? 1U : 2U);
+                EXPECT_TRUE(std::ranges::contains(Engine.dependenciesOf(Outer), QueryKey::makeDecl(QueryKind::DeclSignature, Candidates.front()), &QueryEdge::Callee));
+                EXPECT_EQ(Engine.statusOf(Child), Hard ? QueryStatus::NotStarted : QueryStatus::Completed);
+                EXPECT_EQ(Session.findProtocolCapability(Child).has_value(), !Hard);
+                EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaDependencyCycle), Hard ? 1U : 0U);
+                EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaWarnUnusedVariable), Hard ? 0U : 1U);
+                EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaWarnDeprecatedUse), Hard ? 0U : 1U);
+                EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaTypeMismatch), 0U);
+                EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaNoMatchingOverload), 0U);
+            }
+        }
+    }
+
     // References do not distinguish overloads. Only differing explicit parameter labels do, and init hooks cannot overload.
     TEST(SemaOverloadDiagnosticTest, ComparesLabelsAndReferentsForCoexistence)
     {

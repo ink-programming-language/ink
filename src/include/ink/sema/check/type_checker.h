@@ -119,6 +119,9 @@ namespace ink::sema
                     LabelScopeStack Labels;
                     hir::HirBuilder* Builder = nullptr;
                     ConstProgress* Progress = nullptr;
+                    // Shared by nested array folds, including a resumed declaration.
+                    std::optional<std::uint64_t> SpreadSteps;
+                    bool SkipSpreadExpansion = false;
                     // Owned by the global initializer's draft. These are
                     // qualification edges, not requests to evaluate a value.
                     std::vector<RequiredStaticSource>* RequiredSources = nullptr;
@@ -320,16 +323,15 @@ namespace ink::sema
             const hir::HirExpr* initializeOwnedValue(const CheckedExprResult& Value, core::SourceRange Span);
             bool isCopyConstructible(hir::TypeId Type, core::SourceRange Span);
             std::optional<bool> checkProtocol(const QueryKey& Key, core::SourceId Source, core::SourceRange Span);
-            std::optional<bool> checkComparisonProtocol(const QueryKey& Key, core::SourceId Source, core::SourceRange Span);
+            std::optional<bool> checkComparisonProtocol(const QueryKey& Key, std::string_view Name, core::SourceId Source, core::SourceRange Span);
             CheckedExprResult checkIndexedExpr(const frontend::ast::SubscriptOrGenericExpr& Expr, ScopeId CurrentScope, std::optional<CheckedExprResult> BoundBase = std::nullopt);
             CheckedExprResult checkBuiltinIndex(const frontend::ast::SubscriptOrGenericExpr& Expr, ScopeId CurrentScope, CheckedExprResult Base);
             CheckedExprResult::OverloadSet lookupInstanceMethods(const CheckedExprResult& Base, core::Name Name, core::SourceRange Span);
             CheckedExprResult::OverloadSet lookupMethods(const CheckedExprResult& Base, core::Name Name, core::SourceRange Span, bool Static);
             CheckedExprResult checkUnaryProtocol(frontend::ast::UnaryOpKind Op, const CheckedExprResult& Operand, core::SourceRange Span);
-            CheckedExprResult checkBinaryProtocol(const frontend::ast::BinaryExpr& Expr, CheckedExprResult Left, CheckedExprResult Right);
+            CheckedExprResult checkBinaryProtocol(const frontend::ast::BinaryExpr& Expr, CheckedExprResult Left, CheckedExprResult Right, std::optional<ScopeId> ArgumentScope = std::nullopt);
             CheckedExprResult lowerSequenceOperation(const frontend::ast::BinaryExpr& Expr, CheckedExprResult Left, CheckedExprResult Right);
-            const hir::HirStmt* buildCompoundOperator(const frontend::ast::AssignStmt& Stmt, CheckedExprResult Target, CheckedExprResult Value, hir::CleanupScopeId SavedScope = {}, std::vector<const hir::HirStmt*>* SavedOperands = nullptr);
-            const hir::HirStmt* checkCompoundOperator(const frontend::ast::AssignStmt& Stmt, ScopeId Scope, CheckedExprResult Target);
+            const hir::HirStmt* checkCompoundOperator(const frontend::ast::AssignStmt& Stmt, ScopeId Scope, CheckedExprResult Target, hir::CleanupScopeId SavedScope = {}, std::vector<const hir::HirStmt*>* SavedOperands = nullptr);
             const hir::HirStmt* checkIndexCompound(const frontend::ast::AssignStmt& Stmt, const frontend::ast::SubscriptOrGenericExpr& Index, ScopeId Scope, CheckedExprResult Base, std::span<frontend::ast::Argument> Raw, std::span<CheckedExprResult> Values);
             bool saveProtocolArgument(CheckedExprResult& Value, ArgumentPlan& Plan, core::SourceRange Span, hir::CleanupScopeId Scope, std::vector<const hir::HirStmt*>& Prefix);
             hir::LocalSlotId saveOperand(CheckedExprResult& Operand, hir::CleanupScopeId Scope, std::vector<const hir::HirStmt*>& Prefix, bool PreservePlace, bool Mutable = false, bool RetainDirectBorrow = false);

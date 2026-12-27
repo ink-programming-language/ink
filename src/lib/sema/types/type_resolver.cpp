@@ -544,6 +544,22 @@ namespace ink::sema
                 else
                 {
                     Result = Types.internSlice(Result, Target.Constructor == BuiltinTypeConstructor::MutSlice ? hir::Qualifier::Mut : hir::Qualifier::Const);
+                    return;
+                }
+
+                // Even an alias or an indirect use must name a representable object.
+                // Validate the compound itself, without following pointers as by-value edges.
+                INK_RETURN_IF(Result == Error);
+                const auto Span = Frame.Input.Node->getSourceRange();
+                if (Resolver.Deferred)
+                {
+                    auto& Queries = Session.queryEngine();
+                    Resolver.Deferred->Layouts.push_back({Result, Frame.Source, Span, Queries.currentQuery()});
+                    Queries.recordDependency(QueryKey::makeType(QueryKind::TypeLayoutCompute, Result), Frame.Source, Span);
+                }
+                else if (Types.requiresTargetLayout(Result) && !Resolver.Layouts.validateLayout(Result, Frame.Source, Span))
+                {
+                    Result = Error;
                 }
             }
 
@@ -893,22 +909,35 @@ namespace ink::sema
             Valid &= !Session.options().Cancel.isCancelled() && validateCoroutineItem(Item);
         }
         std::vector<QueryKey> Rejected;
-        for (const auto& Item : Checks.Callbacks)
+        const auto Validate = [&](const auto& Items, const auto& Check)
         {
-            if (Item.Owner && Session.queryEngine().statusOf(*Item.Owner) != QueryStatus::Completed)
+            for (const auto& Item : Items)
             {
-                Valid = false;
-                continue;
-            }
-            if (Session.options().Cancel.isCancelled() || !Ffi.checkExternalFuncSignature({}, *Session.typeTable().get(Item.Type).FuncSig, Item.Source, Item.Span))
-            {
-                Valid = false;
-                if (Item.Owner)
+                if (Item.Owner && Session.queryEngine().statusOf(*Item.Owner) != QueryStatus::Completed)
                 {
-                    Rejected.push_back(*Item.Owner);
+                    Valid = false;
+                    continue;
+                }
+                if (Session.options().Cancel.isCancelled() || !Check(Item))
+                {
+                    Valid = false;
+                    if (Item.Owner)
+                    {
+                        Rejected.push_back(*Item.Owner);
+                    }
                 }
             }
-        }
+        };
+        // The first use supplies the diagnostic range. Subsequent uses share the
+        // same layout query result but must still withdraw every rejected owner.
+        Validate(Checks.Layouts, [&](const DeferredTypeCheck& Item)
+                 {
+                     return !Session.typeTable().requiresTargetLayout(Item.Type) || Layouts.validateLayout(Item.Type, Item.Source, Item.Span);
+                 });
+        Validate(Checks.Callbacks, [&](const DeferredTypeCheck& Item)
+                 {
+                     return Ffi.checkExternalFuncSignature({}, *Session.typeTable().get(Item.Type).FuncSig, Item.Source, Item.Span);
+                 });
         // Diagnose all use sites before withdrawing provisional declaration results.
         for (const auto& Owner : Rejected)
         {

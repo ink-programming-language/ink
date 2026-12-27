@@ -288,11 +288,23 @@ namespace ink::sema
                     Queries.recordDependency(SafetyKey(Target), Source, Span);
                 }
             }
-            const auto Kind = Session.typeTable().get(Node.Type).Kind;
-            if (Kind == SemTypeKind::Nominal || Kind == SemTypeKind::NominalInstance)
+            const auto& Value = Session.typeTable().get(Node.Type);
+            if (Value.Kind == SemTypeKind::Nominal || Value.Kind == SemTypeKind::NominalInstance)
             {
                 Queries.recordDependency(QueryKey::makeType(QueryKind::NominalInfoBuild, Node.Type), Source, Span);
                 Queries.recordDependency(QueryKey::makeType(QueryKind::TypeLayoutCompute, Node.Type), Source, Span);
+            }
+            // A compile-time-only value or opaque pointee can terminate the graph
+            // before a child safety query records the nominal facts it depends on.
+            if (Node.Edges.empty() && (hir::hasTypeFlag(Value.Flags, hir::TypeFlags::IsComptimeOnly) || Value.Kind == SemTypeKind::Pointer))
+            {
+                for (const auto Input : Session.nominalFlagInputs(Node.Type))
+                {
+                    if (Input != Node.Type)
+                    {
+                        Queries.recordDependency(QueryKey::makeType(QueryKind::NominalInfoBuild, Input), Source, Span);
+                    }
+                }
             }
             if (Guard)
             {

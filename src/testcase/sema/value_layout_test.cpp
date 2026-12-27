@@ -208,6 +208,47 @@ enum Wide { case Below = -128, Above = 128; }
         }
     }
 
+    // type-builtin-compound. Aliases and indirect uses obey the same target size and trailing padding limits as fields.
+    TEST(ValueLayoutTest, IndirectAggregatesRespectObjectLimit)
+    {
+        for (const auto Arch : {target::TargetArch::X86, target::TargetArch::X86_64})
+        {
+            const auto Limit = makeTestTarget(Arch).maximumPointerSizeValue() >> 1U;
+            const auto TooMany = "array[u8, " + std::to_string(Limit + 1U) + "]";
+            const auto Padded = "tuple[u32, array[u8, " + std::to_string(Limit - 4U) + "]]";
+            const std::string Cases[] = {
+                "using Big = " + TooMany + "; using Again = *Big; using Repeated = " + TooMany + ";",
+                "func read(a: *" + TooMany + ") -> u8 { return (*a)[0]; }",
+                "func read(a: &const " + Padded + ") -> void {}",
+                "using Callback = func(*" + Padded + ") -> void;",
+                "struct Node { var data: *" + TooMany + "; }",
+                "using Big = array[u64, " + std::to_string(Limit) + "];",
+            };
+            for (const auto& Text : Cases)
+            {
+                SCOPED_TRACE(Text);
+                SemaTestHarness Harness(makeTestTarget(Arch));
+                const auto Module = Harness.addSourceModule("app", Text);
+                ASSERT_TRUE(Module && Harness.ParsedUnits.back().Succeeded) << Harness.dumpDiagnostics();
+                const auto Output = Harness.compile();
+                EXPECT_FALSE(Output.Succeeded);
+                EXPECT_TRUE(Output.HirModules.empty());
+                INK_ASSERT_OK_AND_ASSIGN(const auto* Diag, Harness.findUniqueDiagnostic(core::DiagnosticKind::SemaObjectSizeExceedsIsizeMax));
+                EXPECT_EQ(Diag->Span.getBegin().getByteOffset(), Text.find(Text.contains("tuple") ? "tuple" : "array"));
+                for (const auto Name : {"Big", "Again", "Repeated", "Callback"})
+                {
+                    if (const auto Alias = Harness.findDecl(*Module, Name))
+                    {
+                        EXPECT_NE(Harness.Session->queryEngine().statusOf(QueryKey::makeDecl(QueryKind::TypeAliasExpand, *Alias)), QueryStatus::Completed);
+                    }
+                }
+            }
+            SemaTestHarness Valid(makeTestTarget(Arch));
+            ASSERT_TRUE(Valid.addSourceModule("app", "using Big = array[u8, " + std::to_string(Limit) + "]; struct Node { var data: *Big; var next: *array[Self, 0]; }"));
+            EXPECT_TRUE(Valid.compile().Succeeded) << Valid.dumpDiagnostics();
+        }
+    }
+
     // layout-packed, mem-union-plain and layout-enum-tag are checked on declarations even if no C entry refers to them.
     TEST(ValueLayoutTest, RepresentationRestrictionsDoNotRequireAnExternalUse)
     {
@@ -274,6 +315,83 @@ enum Wide { case Below = -128, Above = 128; }
         Queries.invalidateSubgraph(QueryKey::makeType(QueryKind::TypeLayoutCompute, A));
         EXPECT_FALSE(Session.findFfiSafety(B));
         EXPECT_EQ(Session.findFfiSafety(Words), true);
+    }
+
+    // layout-ffi-validity. Removing and restoring a compile-time-only field must invalidate indirect layouts and both safety answers.
+    TEST(ValueLayoutTest, IndirectEligibilityFollowsNominalFlags)
+    {
+        BuiltinSemaTestHarness Harness;
+        const auto Module = Harness.addSourceModule("app", R"ink(#[repr("C")] struct Data { const value: type; })ink");
+        ASSERT_TRUE(Module);
+        ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+        auto& Session = *Harness.Session;
+        auto& Types = Session.typeTable();
+        auto& Queries = Session.queryEngine();
+        LayoutCalculator Layouts(Session);
+        FfiValidator Validator(Session);
+        const auto Data = nominalType(Harness, *Module, "Data");
+        const auto Input = QueryKey::makeType(QueryKind::NominalInfoBuild, Data);
+        const auto InitialFlags = Types.get(Data).Flags;
+        const auto Ptr = Types.internPointer(Data, hir::Qualifier::Const);
+        const auto Array = Types.internArray(Ptr, 2U);
+        const std::array Params = {hir::SemFuncParam{Ptr}};
+        hir::SemFuncSig Sig;
+        Sig.Abi = hir::AbiKind::C;
+        Sig.Params = Params;
+        Sig.ReturnType = Types.builtinVoid();
+        const auto Callback = Types.internFunc(Sig);
+        const auto Other = Types.lookupBuiltin("i32");
+        ASSERT_TRUE(Layouts.computeLayout(Other, {}, {}));
+        ASSERT_TRUE(Validator.isFfiSafe(Other, hir::AbiKind::C, false, {}, {}));
+        const std::array Checked = {Array, Callback, Ptr};
+        for (const bool Runtime : {false, true, false})
+        {
+            if (Types.requiresTargetLayout(Data) != Runtime)
+            {
+                auto Info = *Session.layoutTable().findNominalInfo(Data);
+                std::array Fields = {Info.Fields.front()};
+                Fields.front().FieldType = Runtime ? Other : Types.builtinMetaType();
+                Info.Fields = Fields;
+                Session.storeNominalInfo(Data, Info);
+                Types.updateNominalFlags(Data, Runtime ? hir::TypeFlags::HasTrivialDrop | hir::TypeFlags::IsUnmanaged : InitialFlags);
+                ASSERT_TRUE(Layouts.validateLayout(Data, {}, {}));
+            }
+            for (const auto Type : Checked)
+            {
+                EXPECT_EQ(Queries.statusOf(QueryKey::makeType(QueryKind::TypeLayoutCompute, Type)), QueryStatus::NotStarted);
+                EXPECT_EQ(Queries.statusOf(QueryKey::makeType(QueryKind::FfiSafetyCheck, Type)), QueryStatus::NotStarted);
+                EXPECT_FALSE(Session.findFfiSafetyResult(Type));
+                EXPECT_FALSE(hir::hasTypeFlag(Types.get(Type).Flags, hir::TypeFlags::IsFfiSafe));
+            }
+            CandidateDiagnostics Trial;
+            {
+                CandidateEffectScope Scope(Session.diagEmitter(), Trial);
+                ASSERT_TRUE(Layouts.validateLayout(Callback, {}, {}));
+                EXPECT_EQ(Validator.isFfiSafe(Callback, hir::AbiKind::C, false, {}, {}), Runtime);
+            }
+            Queries.finishCandidateEffects(Trial, false);
+            EXPECT_FALSE(Session.findFfiSafetyResult(Callback));
+            EXPECT_EQ(Session.findComputedLayout(Callback), nullptr);
+            for (const auto Type : Checked)
+            {
+                ASSERT_TRUE(Layouts.validateLayout(Type, {}, {}));
+                EXPECT_EQ(Session.findComputedLayout(Type) != nullptr, Runtime);
+                const auto Answer = Validator.queryFfiSafety(Type, {}, {});
+                ASSERT_TRUE(Answer);
+                EXPECT_EQ(Answer->Safe, Runtime);
+                EXPECT_EQ(hir::hasTypeFlag(Types.get(Type).Flags, hir::TypeFlags::IsFfiSafe), Runtime);
+                if (Type != Array)
+                {
+                    EXPECT_TRUE(std::ranges::contains(Queries.dependenciesOf(QueryKey::makeType(QueryKind::TypeLayoutCompute, Type)), Input, &QueryEdge::Callee));
+                }
+                if (!Runtime)
+                {
+                    EXPECT_TRUE(std::ranges::contains(Queries.dependenciesOf(QueryKey::makeType(QueryKind::FfiSafetyCheck, Type)), Input, &QueryEdge::Callee));
+                }
+            }
+            EXPECT_TRUE(Session.findComputedLayout(Other));
+            EXPECT_EQ(Session.findFfiSafety(Other), true);
+        }
     }
 
     // One non-FFI field after the back edge invalidates every member, even when the whole graph was probed speculatively.
@@ -362,6 +480,12 @@ enum Wide { case Below = -128, Above = 128; }
         EXPECT_FALSE(Session.findFfiSafety(Types.builtinVoid()).has_value());
         EXPECT_FALSE(Session.findFfiSafety(Opaque).has_value());
         EXPECT_EQ(Session.findFfiSafety(Array), true);
+        const auto OpaqueKey = QueryKey::makeType(QueryKind::NominalInfoBuild, Opaque);
+        auto& Queries = Session.queryEngine();
+        EXPECT_TRUE(std::ranges::contains(Queries.dependenciesOf(QueryKey::makeType(QueryKind::FfiSafetyCheck, Pointer)), OpaqueKey, &QueryEdge::Callee));
+        Queries.invalidateSubgraph(OpaqueKey);
+        EXPECT_FALSE(Session.findFfiSafety(Pointer).has_value());
+        EXPECT_FALSE(Session.findFfiSafety(Array).has_value());
     }
 
     // mem-unmanaged-def excludes references, slices, void and compile-time data even when they have trivial destruction.

@@ -63,12 +63,12 @@ namespace ink::sema::test
             std::unique_ptr<SemaSession> Session;
             std::unique_ptr<SemaDriver> Driver;
 
-            explicit SemaTestHarness(target::TargetContext TargetValue = makeTestTarget(), SemaSessionOptions Options = {})
+            explicit SemaTestHarness(target::TargetContext TargetValue = makeTestTarget(), SemaSessionOptions Options = {}, core::SemaConfigLimits Limits = {})
                 : Diagnostics(Sources),
                   Subscription(Diagnostics, Collector),
                   Frontend(Sources, Diagnostics),
                   Target(std::move(TargetValue)),
-                  Context(Frontend, core::SemaConfigLimits{})
+                  Context(Frontend, Limits)
             {
                 if (Options.CurrentPackageName.empty())
                 {
@@ -174,7 +174,8 @@ namespace ink::sema::test
 
     struct BuiltinSemaTestHarness final : SemaTestHarness
     {
-            BuiltinSemaTestHarness()
+            explicit BuiltinSemaTestHarness(core::SemaConfigLimits Limits = {})
+                : SemaTestHarness(makeTestTarget(), {}, Limits)
             {
                 bindTestBuiltins(*Session);
             }

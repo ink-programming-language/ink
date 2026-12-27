@@ -1,6 +1,9 @@
 #include "codegen_test_helpers.h"
 
+#include "ink/hir/aggregate_mapping.h"
+
 #include <llvm/ADT/SmallString.h>
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/IR/Mangler.h>
 #include <llvm/IRReader/IRReader.h>
 #include <llvm/Object/ObjectFile.h>
@@ -10,6 +13,7 @@
 #include <llvm/Support/raw_ostream.h>
 
 #include <array>
+#include <initializer_list>
 #include <memory>
 #include <set>
 
@@ -124,8 +128,8 @@ namespace ink::codegen::test
             }
             for (unsigned I = 0U; I < Type->getNumParams(); ++I)
             {
-                // Each probe takes and returns the same C type. For raw caller
-                // copies Clang records its alignment on the paired sret object.
+                // Probes with raw caller copies take and return the same C type.
+                // Clang records the alignment on the paired sret object.
                 const auto Attrs = Expected.getParamAttrs(I);
                 const bool RawCopy = I == 1U && Type->getParamType(I)->isPointerTy() && Expected.getParamStructRetType(0U) && !Attrs.getByValType();
                 const auto CopyAlign = RawCopy ? Expected.getParamAlignment(0U) : llvm::MaybeAlign{};
@@ -214,7 +218,7 @@ namespace ink::codegen::test
                 {
                     return ::testing::AssertionFailure() << llvm::toString(Name.takeError());
                 }
-                if (!Name->starts_with("_abi_") && !Name->starts_with("abi_"))
+                if (!Name->starts_with("_abi_") && !Name->starts_with("abi_") && !Name->starts_with("@abi_fast_"))
                 {
                     continue;
                 }
@@ -254,6 +258,47 @@ namespace ink::codegen::test
                 }
             }
             return ::testing::AssertionFailure() << "missing external call relocation for " << External;
+        }
+
+        // Render both the Ink declaration and its input inventory from one
+        // description. Clang still receives independently constructed C types.
+        struct ProbeRecord
+        {
+                std::string_view Name;
+                std::initializer_list<std::string_view> Fields;
+                bool IsUnion = false;
+                unsigned Align = 0U;
+                unsigned FirstAlign = 0U;
+                bool Packed = false;
+        };
+
+        void appendRecord(std::string& Source, std::string& Inputs, const ProbeRecord& Record)
+        {
+            const std::string Kind = Record.IsUnion ? "union " : "struct ";
+            const std::string Name(Record.Name);
+            Inputs += Kind + Name + " " + std::to_string(Record.Align) + " " + std::to_string(Record.FirstAlign) + " " + std::to_string(Record.Packed);
+            Source += "#[repr(\"C\")] ";
+            if (Record.Align)
+            {
+                Source += "#[align(" + std::to_string(Record.Align) + ")] ";
+            }
+            if (Record.Packed)
+            {
+                Source += "#[packed] ";
+            }
+            Source += "public " + Kind + Name + " { ";
+            if (Record.FirstAlign)
+            {
+                Source += "#[align(" + std::to_string(Record.FirstAlign) + ")] ";
+            }
+            unsigned Index = 0U;
+            for (const auto Field : Record.Fields)
+            {
+                Inputs += " " + std::string(Field);
+                Source += "var x" + std::to_string(Index++) + ": " + std::string(Field) + "; ";
+            }
+            Source += "}\n";
+            Inputs += '\n';
         }
     } // namespace
 
@@ -347,6 +392,84 @@ namespace ink::codegen::test
         const auto Overlay = roundTrip(Abi, record(*Fix.Session, 3U, 8U, 8U, std::array{field(Byte, 0U, 1U)}, true), hir::AbiKind::Ink);
         ASSERT_TRUE(Overlay);
         EXPECT_EQ(Overlay->Physical.ReturnType.ObjectBytes, (std::vector<hir::PhysicalByteRange>{{0U, 0U, 8U}}));
+    }
+
+    // ffi-abi. Packing may violate an inner record's alignment without misaligning any primitive field.
+    TEST(AggregateAbiTest, SysVChecksEachNestedRecordAlignment)
+    {
+        for (const auto* Triple : {"x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl", "x86_64-apple-macosx11.0"})
+        {
+            SCOPED_TRACE(Triple);
+            INK_ASSERT_OK_AND_ASSIGN(const auto Spec, toolchain::driver::TargetSpecResolver::resolve({.Triple = Triple}));
+            SourceCodegenFixture Fix(Spec);
+            auto& Types = Fix.Session->typeTable();
+            llvm::LLVMContext Context;
+            AbiLowering Abi(Context, Types, Fix.Session->layoutTable());
+            const auto Byte = Types.builtinInt(8U, hir::Signedness::Unsigned);
+            const auto I32 = Types.builtinInt(32U, hir::Signedness::Signed);
+            const auto I64 = Types.builtinInt(64U, hir::Signedness::Signed);
+            const auto Inner = record(*Fix.Session, 1U, 8U, 8U, std::array{field(Byte, 0U, 1U)});
+            const auto Aligned = record(*Fix.Session, 2U, 9U, 1U, std::array{field(Inner, 0U, 8U), field(Byte, 8U, 1U)});
+            const auto Packed = record(*Fix.Session, 3U, 9U, 1U, std::array{field(Byte, 0U, 1U), field(Inner, 1U, 8U)});
+            const auto Array = Types.internArray(Inner, 1U);
+            Fix.Session->storeComputedLayout({.Type = Array, .ByteSize = 8U, .ByteAlign = 8U});
+            const auto ArrayHolder = record(*Fix.Session, 4U, 16U, 8U, std::array{field(Byte, 0U, 1U), field(Array, 1U, 8U)});
+            const auto Two = record(*Fix.Session, 5U, 8U, 8U, std::array{field(I32, 0U, 4U), field(I32, 4U, 4U)});
+            const auto Shifted = record(*Fix.Session, 6U, 12U, 1U, std::array{field(I32, 0U, 4U), field(Two, 4U, 8U)});
+            for (const auto Type : {Packed, ArrayHolder, Shifted})
+            {
+                const auto Value = roundTrip(Abi, Type, hir::AbiKind::C);
+                ASSERT_TRUE(Value);
+                ASSERT_TRUE(Value->HasSretParam);
+                ASSERT_EQ(Value->Physical.Params.size(), 2U);
+                EXPECT_EQ(Value->Physical.Params[0].ExplicitAlign, Type == ArrayHolder ? 8U : 1U);
+                EXPECT_EQ(Value->Physical.Params[1].Role, hir::LoweredParamRole::IndirectByValPtr);
+                EXPECT_EQ(Value->Physical.Params[1].ExplicitAlign, 8U);
+            }
+            const auto Direct = roundTrip(Abi, Aligned, hir::AbiKind::C);
+            ASSERT_TRUE(Direct);
+            EXPECT_FALSE(Direct->HasSretParam);
+            EXPECT_EQ(Direct->ParamMappings[0].LlvmArgCount, 2U);
+            const auto Ink = roundTrip(Abi, Packed, hir::AbiKind::Ink);
+            ASSERT_TRUE(Ink);
+            EXPECT_FALSE(Ink->HasSretParam);
+            const std::vector<hir::SemFuncParam> Params(5U, hir::SemFuncParam{I64});
+            const auto Tail = Abi.lowerCallSignature({.Abi = hir::AbiKind::C, .IsCVariadic = true, .Params = Params, .ReturnType = Packed}, false, std::array{Packed, Inner});
+            ASSERT_TRUE(Tail);
+            ASSERT_EQ(Tail->VariadicMappings.size(), 2U);
+            EXPECT_EQ(Tail->VariadicMappings[0].Role, hir::LoweredParamRole::IndirectByValPtr);
+            EXPECT_EQ(Tail->VariadicMappings[1].Role, hir::LoweredParamRole::IndirectByValPtr);
+#if INK_LLVM_HAS_X86
+            const auto* Source = R"ink(
+#[repr("C")] #[align(8)] public struct Inner { var x: u8; }
+#[repr("C")] #[packed] public struct Outer { var tag: u8; var data: Inner; }
+#[abi("C")] #[linkImport("consume")] func consume(x: Outer) -> Outer;
+#[abi("C")] #[linkExport("forward")] public func relay(x: Outer, cb: #[abi("C")] func(Outer) -> Outer) -> Outer {
+    return cb(consume(x));
+}
+)ink";
+            SourceCodegenFixture Actual(Spec);
+            INK_ASSERT_OK_AND_ASSIGN(const auto Out, Actual.compileSourceAndEmitObj(Source));
+            llvm::SmallVector<llvm::StringRef> Lines;
+            llvm::StringRef(Out.PreOptIr).split(Lines, '\n');
+            unsigned Calls = 0U;
+            for (const auto Line : Lines)
+            {
+                const auto Call = Line.split("call void ").second;
+                if (!Call.contains("ptr sret("))
+                {
+                    continue;
+                }
+                EXPECT_EQ(Call.starts_with("@"), Calls == 0U);
+                EXPECT_EQ(Call.contains("consume"), Calls == 0U);
+                EXPECT_TRUE(Call.contains("align 1 %")) << Call.str();
+                EXPECT_TRUE(Call.contains("ptr byval(")) << Call.str();
+                EXPECT_TRUE(Call.contains("align 8 %")) << Call.str();
+                ++Calls;
+            }
+            EXPECT_EQ(Calls, 2U);
+#endif
+        }
     }
 
     // SysV AMD64 charges a hidden sret and rolls back both register classes if a mixed pair needs stack passing.
@@ -483,6 +606,76 @@ public func internal(x: U) -> U { return x; }
         }
     }
 
+    // ffi-abi. Direct stack expansion and fastcall register accounting use different notions of a single field.
+    TEST(AggregateAbiTest, FastcallSeparatesDirectStackFieldsFromFloatWrappers)
+    {
+        using enum hir::LoweredParamRole;
+        for (const auto* Triple : {"i686-unknown-linux-gnu", "i686-unknown-linux-musl", "i686-pc-windows-msvc"})
+        {
+            SCOPED_TRACE(Triple);
+            INK_ASSERT_OK_AND_ASSIGN(const auto Spec, toolchain::driver::TargetSpecResolver::resolve({.Triple = Triple}));
+            SourceCodegenFixture Fix(Spec);
+            auto& Types = Fix.Session->typeTable();
+            llvm::LLVMContext Context;
+            AbiLowering Abi(Context, Types, Fix.Session->layoutTable());
+            const bool Windows = Spec.Target.os() == target::TargetOS::Windows;
+            const auto I32 = Types.builtinInt(32U, hir::Signedness::Signed);
+            const auto F32 = Types.builtinFloat(32U);
+            const auto Scalar = record(*Fix.Session, 1U, 4U, 4U, std::array{field(I32, 0U, 4U)});
+            const auto Nested = record(*Fix.Session, 2U, 4U, 4U, std::array{field(Scalar, 0U, 4U)});
+            const auto IntUnion = record(*Fix.Session, 3U, 4U, 4U, std::array{field(I32, 0U, 4U)}, true);
+            const auto FloatUnion = record(*Fix.Session, 4U, 4U, 4U, std::array{field(F32, 0U, 4U)}, true);
+            const auto TwoFloats = record(*Fix.Session, 5U, 4U, 4U, std::array{field(F32, 0U, 4U), field(F32, 0U, 4U)}, true);
+            const auto WrappedFloat = record(*Fix.Session, 6U, 4U, 4U, std::array{field(FloatUnion, 0U, 4U)});
+            const auto Enum = Types.internNominal({1U, 7U}, hir::TypeFlags::IsUnmanaged | hir::TypeFlags::HasTrivialDrop);
+            Fix.Session->storeComputedLayout({.Type = Enum, .ByteSize = 4U, .ByteAlign = 4U, .IsReprC = true, .EnumStorageType = I32});
+            const auto EnumRecord = record(*Fix.Session, 8U, 4U, 4U, std::array{field(Enum, 0U, 4U)});
+            for (const auto Type : {Scalar, Nested, IntUnion, FloatUnion, TwoFloats, WrappedFloat, EnumRecord})
+            {
+                SCOPED_TRACE(Type.Index);
+                const bool Expands = Type == Scalar || Type == IntUnion || Type == FloatUnion || Type == EnumRecord;
+                const bool Charged = !Windows && Type != FloatUnion && Type != WrappedFloat;
+                const auto Padding = Expands && Charged ? 1U : 0U;
+                const std::array Params = {hir::SemFuncParam{Type}, hir::SemFuncParam{I32}, hir::SemFuncParam{I32}};
+                const auto Fast = Abi.lowerFunctionSignature({.Abi = hir::AbiKind::FastCall, .Params = Params, .ReturnType = I32});
+                ASSERT_TRUE(Fast);
+                ASSERT_EQ(Fast->Physical.Params.size(), 3U + Padding);
+                EXPECT_EQ(Fast->ParamMappings[0].Role, Expands ? ExpandedStackAggregate : IndirectByValPtr);
+                EXPECT_EQ(Fast->ParamMappings[0].FirstLlvmArgIndex, Padding);
+                EXPECT_TRUE(Fast->Physical.Params[1U + Padding].InReg);
+                EXPECT_EQ(Fast->Physical.Params[2U + Padding].InReg, !Charged);
+                const auto C = Abi.lowerFunctionSignature({.Abi = hir::AbiKind::C, .Params = Params, .ReturnType = I32});
+                ASSERT_TRUE(C);
+                EXPECT_EQ(C->ParamMappings[0].Role, Fast->ParamMappings[0].Role);
+                EXPECT_EQ(C->ParamMappings[0].FirstLlvmArgIndex, 0U);
+                EXPECT_FALSE(C->Physical.Params[1].InReg);
+            }
+#if INK_LLVM_HAS_X86
+            const auto* Source = R"ink(
+#[repr("C")] public struct Inner { var x: i32; }
+#[repr("C")] public struct Outer { var data: Inner; }
+#[abi("fastcall")] #[linkImport("consume")] func consume(x: Outer, b: i32, c: i32) -> i32;
+#[abi("C")] #[linkExport("forward")] public func relay(x: Outer, b: i32, c: i32, cb: #[abi("fastcall")] func(Outer, i32, i32) -> i32) -> i32 {
+    return consume(x, b, c) + cb(x, b, c);
+}
+)ink";
+            SourceCodegenFixture Actual(Spec);
+            INK_ASSERT_OK_AND_ASSIGN(const auto Out, Actual.compileSourceAndEmitObj(Source));
+            llvm::StringRef Ir(Out.PreOptIr);
+            for (const bool DirectCall : {true, false})
+            {
+                Ir = Ir.split("call x86_fastcallcc i32 ").second;
+                const auto Call = Ir.split('\n').first;
+                EXPECT_EQ(Call.starts_with("@"), DirectCall);
+                EXPECT_EQ(Call.contains("consume"), DirectCall);
+                EXPECT_TRUE(Call.contains("(ptr byval(")) << Call.str();
+                EXPECT_TRUE(Call.contains("align 4 %")) << Call.str();
+                EXPECT_EQ(Call.count("i32 inreg"), Windows ? 2U : 1U);
+            }
+#endif
+        }
+    }
+
     // A vectorcall HFA remains one inreg struct even on x86; scalar floats get the first six register assignments.
     TEST(AggregateAbiTest, VectorCallAllocatesFloatingScalarsBeforeAggregates)
     {
@@ -558,6 +751,44 @@ public func internal(x: U) -> U { return x; }
                 ASSERT_TRUE(Normal);
                 EXPECT_NE(Normal->Physical.ReturnType.Form, hir::PhysicalType::Kind::Aggregate);
                 EXPECT_NE(Normal->ParamMappings[0].Role, hir::LoweredParamRole::DirectInRegHvaAggregate);
+            }
+        }
+    }
+
+    // ffi-abi. Shared union arms are one subobject at each offset, while the two positions in Pair remain independent.
+    TEST(AggregateAbiTest, OverlappingUnionDiamondsPreserveLanesAndOffsets)
+    {
+        for (const auto* Triple : {"aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"})
+        {
+            SCOPED_TRACE(Triple);
+            INK_ASSERT_OK_AND_ASSIGN(const auto Spec, toolchain::driver::TargetSpecResolver::resolve({.Triple = Triple}));
+            SourceCodegenFixture Fix(Spec);
+            auto& Types = Fix.Session->typeTable();
+            llvm::LLVMContext Context;
+            AbiLowering Abi(Context, Types, Fix.Session->layoutTable());
+            auto Element = Types.builtinFloat(32U);
+            std::uint32_t Id = 1U;
+            for (unsigned Depth = 0U; Depth <= 18U; ++Depth)
+            {
+                const auto Left = record(*Fix.Session, Id++, 4U, 4U, std::array{field(Element, 0U, 4U)});
+                const auto Right = record(*Fix.Session, Id++, 4U, 4U, std::array{field(Element, 0U, 4U)});
+                Element = record(*Fix.Session, Id++, 4U, 4U, std::array{field(Left, 0U, 4U), field(Right, 0U, 4U)}, true);
+                if (Depth != 0U && Depth != 6U && Depth != 14U && Depth != 18U)
+                {
+                    continue;
+                }
+                SCOPED_TRACE(Depth);
+                const auto Pair = record(*Fix.Session, Id++, 8U, 4U, std::array{field(Element, 0U, 4U), field(Element, 4U, 4U)});
+                const auto Value = roundTrip(Abi, Pair, hir::AbiKind::C);
+                ASSERT_TRUE(Value);
+                ASSERT_EQ(Value->Physical.Params.size(), 1U);
+                const auto& Param = Value->Physical.Params.front().Type;
+                EXPECT_EQ(Param.Form, Spec.Target.arch() == target::TargetArch::AArch64 ? hir::PhysicalType::Kind::Array : hir::PhysicalType::Kind::Vector);
+                EXPECT_EQ(Param.ElementCount, 2U);
+                ASSERT_EQ(Param.ObjectBytes, (std::vector<hir::PhysicalByteRange>{{0U, 0U, 8U}}));
+                auto Partial = Param;
+                Partial.ObjectBytes.clear();
+                EXPECT_FALSE(hir::verifyAggregateMapping(Types, Abi.layoutTable(), Pair, hir::AbiKind::C, std::array{Partial}));
             }
         }
     }
@@ -659,43 +890,41 @@ declare void @excessive(ptr sret({i64, i64}) align 8, ptr align 16)
     // LLVM backend, retain its real package definitions for Clang comparison.
     TEST(AggregateAbiTest, CrossTargetReferenceSignatures)
     {
-        static constexpr std::string_view Names[] = {
+        std::vector<std::string_view> Names = {
             "bool",
             "u8",
             "i8",
             "u16",
-            "Pair",
-            "Mixed",
-            "Large",
-            "Words",
-            "H2",
-            "H3",
-            "H4",
-            "Triple",
-            "TypeAligned",
-            "FieldAligned",
-            "FieldHfa",
-            "FloatUnion",
         };
-        std::string Source = R"ink(
-#[repr("C")] public struct Pair { var a: i32; var b: i32; }
-#[repr("C")] public struct Mixed { var a: f64; var b: i64; }
-#[repr("C")] public struct Large { var a: i64; var b: i64; var c: i64; }
-#[repr("C")] public struct Words { var a: i32; var b: i32; var c: i32; var d: i32; var e: i32; }
-#[repr("C")] public struct H2 { var a: f32; var b: f32; }
-#[repr("C")] public struct H3 { var a: f32; var b: f32; var c: f32; }
-#[repr("C")] public struct H4 { var a: f32; var b: f32; var c: f32; var d: f32; }
-#[repr("C")] public struct Triple { var a: f64; var b: f64; var c: f64; }
-#[repr("C")] #[align(16)] public struct TypeAligned { var a: i32; }
-#[repr("C")] public struct FieldAligned { #[align(16)] var a: i32; }
-#[repr("C")] public struct FieldHfa { #[align(16)] var a: f32; var b: f32; var c: f32; var d: f32; }
-#[repr("C")] public union FloatUnion { var a: f64; var b: f64; }
+        static const ProbeRecord Records[] = {
+            {"Pair", {"i32", "i32"}},
+            {"Mixed", {"f64", "i64"}},
+            {"Large", {"i64", "i64", "i64"}},
+            {"Words", {"i32", "i32", "i32", "i32", "i32"}},
+            {"H2", {"f32", "f32"}},
+            {"H3", {"f32", "f32", "f32"}},
+            {"H4", {"f32", "f32", "f32", "f32"}},
+            {"Triple", {"f64", "f64", "f64"}},
+            {.Name = "TypeAligned", .Fields = {"i32"}, .Align = 16U},
+            {.Name = "FieldAligned", .Fields = {"i32"}, .FirstAlign = 16U},
+            {.Name = "FieldHfa", .Fields = {"f32", "f32", "f32", "f32"}, .FirstAlign = 16U},
+            {.Name = "FloatUnion", .Fields = {"f64", "f64"}, .IsUnion = true},
+        };
+        std::string Inputs;
+        std::string Source;
+        for (const auto& Record : Records)
+        {
+            appendRecord(Source, Inputs, Record);
+            Names.push_back(Record.Name);
+        }
+        Source += R"ink(
 #[abi("C")] #[linkImport("host_probe")] func probe(x: Mixed) -> Mixed;
 #[abi("C")] #[linkExport("abi_relay")] public func relay(x: Mixed) -> Mixed { return probe(x); }
 )ink";
         for (const auto Name : Names)
         {
             const std::string Type(Name);
+            Inputs += "c " + Type + "\n";
             Source += "#[abi(\"C\")] #[linkExport(\"abi_" + Type + "\")] public func abi_" + Type + "(x: " + Type + ") -> " + Type + " { return x; }\n";
         }
         static constexpr const char* VectorRecords[] = {
@@ -709,7 +938,38 @@ declare void @excessive(ptr sret({i64, i64}) align 8, ptr align 16)
         for (const auto* Name : VectorRecords)
         {
             const std::string Type(Name);
+            Inputs += "vector " + Type + "\n";
             VectorSource += "#[abi(\"vectorcall\")] #[linkExport(\"abi_vector_" + Type + "\")] public func abiVector_" + Type + "(x: " + Type + ") -> " + Type + " { return x; }\n";
+        }
+        static const ProbeRecord SysVRecords[] = {
+            {.Name = "PackedNested", .Fields = {"u8", "AlignedByte"}, .Packed = true},
+            {.Name = "PackedAligned", .Fields = {"AlignedByte", "u8"}, .Packed = true},
+        };
+        std::string SysVSource;
+        appendRecord(SysVSource, Inputs, {.Name = "AlignedByte", .Fields = {"u8"}, .Align = 8U});
+        for (const auto& Record : SysVRecords)
+        {
+            appendRecord(SysVSource, Inputs, Record);
+            const std::string Type(Record.Name);
+            Inputs += "sysv " + Type + "\n";
+            SysVSource += "#[abi(\"C\")] #[linkExport(\"abi_sysv_" + Type + "\")] public func abiSysV_" + Type + "(x: " + Type + ") -> " + Type + " { return x; }\n";
+        }
+        static const ProbeRecord FastRecords[] = {
+            {"Word", {"i32"}},
+            {"Wrapped", {"Word"}},
+            {"IntArray", {"array[i32,1]"}},
+            {"FloatArray", {"array[f32,1]"}},
+            {.Name = "IntUnion", .Fields = {"i32"}, .IsUnion = true},
+            {.Name = "SingleFloat", .Fields = {"f32"}, .IsUnion = true},
+            {.Name = "TwoFloats", .Fields = {"f32", "f32"}, .IsUnion = true},
+        };
+        std::string FastSource;
+        for (const auto& Record : FastRecords)
+        {
+            appendRecord(FastSource, Inputs, Record);
+            const std::string Type(Record.Name);
+            Inputs += "fast " + Type + "\n";
+            FastSource += "#[abi(\"fastcall\")] #[linkExport(\"abi_fast_" + Type + "\")] public func abiFast_" + Type + "(x: " + Type + ", b: i32, c: i32) -> i32 { return b; }\n";
         }
         static constexpr const char* Targets[] = {
             "i686-pc-windows-msvc",
@@ -724,9 +984,15 @@ declare void @excessive(ptr sret({i64, i64}) align 8, ptr align 16)
             "aarch64-unknown-linux-musl",
             "arm64-apple-macosx11.0",
         };
+        for (const auto* Triple : Targets)
+        {
+            Inputs += "target " + std::string(Triple) + "\n";
+        }
+        RecordProperty("abi_inputs", Inputs);
         ink::test::TemporaryDirectory Temp;
         ASSERT_FALSE(Temp.path().empty());
         const auto Directory = llvm::sys::Process::GetEnv("INK_TEST_ABI_OBJECTS");
+        std::size_t ComparedTargets = 0U;
         for (const auto* Triple : Targets)
         {
             SCOPED_TRACE(Triple);
@@ -741,10 +1007,14 @@ declare void @excessive(ptr sret({i64, i64}) align 8, ptr align 16)
                 const auto Ir = std::filesystem::path(*Directory) / (std::string(Triple) + ".ll");
                 Reference = std::filesystem::path(*Directory) / (std::string(Triple) + ".o");
                 std::error_code Ec;
-                if (!std::filesystem::is_regular_file(Ir, Ec) && !std::filesystem::is_regular_file(Reference, Ec))
+                const bool HasIr = std::filesystem::is_regular_file(Ir, Ec);
+                const bool HasObject = std::filesystem::is_regular_file(Reference, Ec);
+                if (!HasIr && !HasObject)
                 {
                     continue;
                 }
+                ASSERT_TRUE(HasIr) << pathString(Ir);
+                ASSERT_TRUE(HasObject) << pathString(Reference);
                 Clang = llvm::parseIRFile(pathString(Ir), Error, Context);
                 ASSERT_TRUE(Clang) << Error.getMessage().str();
                 ASSERT_FALSE(Clang->getDataLayoutStr().empty());
@@ -754,9 +1024,24 @@ declare void @excessive(ptr sret({i64, i64}) align 8, ptr align 16)
             SourceCodegenFixture Fix(Spec);
             const bool Arm64 = Spec.Target.arch() == target::TargetArch::AArch64;
             const bool WindowsX86 = !Arm64 && Spec.Target.os() == target::TargetOS::Windows;
-            const auto TargetSource = WindowsX86 ? Source + VectorSource : Source;
+            std::string TargetSource = Source;
+            std::size_t ProbeCount = Names.size() + 1U;
+            if (WindowsX86)
+            {
+                TargetSource += VectorSource;
+                ProbeCount += std::size(VectorRecords);
+            }
+            if (!WindowsX86 && Spec.Target.arch() == target::TargetArch::X86_64)
+            {
+                TargetSource += SysVSource;
+                ProbeCount += std::size(SysVRecords);
+            }
+            if (Spec.Target.arch() == target::TargetArch::X86)
+            {
+                TargetSource += FastSource;
+                ProbeCount += std::size(FastRecords);
+            }
             const bool BackendEnabled = Arm64 ? INK_LLVM_HAS_AARCH64 : INK_LLVM_HAS_X86;
-            const auto ProbeCount = std::size(Names) + 1U + (WindowsX86 ? std::size(VectorRecords) : 0U);
             if (BackendEnabled)
             {
                 const auto Prefix = Target.isOSBinFormatMachO() || (WindowsX86 && Target.getArch() == llvm::Triple::x86) ? "_abi_" : "abi_";
@@ -826,7 +1111,7 @@ declare void @excessive(ptr sret({i64, i64}) align 8, ptr align 16)
                 const auto& Sig = Details->Signature.CanonicalSig;
                 const auto Lowered = Abi.lowerFunctionSignature(Sig);
                 ASSERT_TRUE(Lowered);
-                ASSERT_EQ(Lowered->ParamMappings.size(), 1U);
+                ASSERT_EQ(Lowered->ParamMappings.size(), Sig.Abi == hir::AbiKind::FastCall ? 3U : 1U);
                 if (Clang || !BackendEnabled)
                 {
                     // Classification and LLVM type lowering do not require a
@@ -852,7 +1137,12 @@ declare void @excessive(ptr sret({i64, i64}) align 8, ptr align 16)
                 {
                     RecordProperty(std::string("classifier_") + Triple, std::to_string(ProbeCount));
                 }
+                ++ComparedTargets;
             }
+        }
+        if (Directory)
+        {
+            EXPECT_GT(ComparedTargets, 0U) << "No ABI reference pairs in " << *Directory;
         }
     }
 

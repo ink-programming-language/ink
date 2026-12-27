@@ -58,6 +58,45 @@ func run() -> i32 {
         }
     }
 
+    // place-category. A unique index type supplies context, while multiple write types use the independent RHS and typed projections stay fixed.
+    TEST(TupleAssignmentTest, ContextualIndexValues)
+    {
+        BuiltinSemaTestHarness Harness;
+        ASSERT_TRUE(Harness.addSourceModule("app", R"ink(
+struct Cell {
+    var n: array[u8, 1];
+    func __getitem__(&self, i: bool) -> &array[u8, 1] { return self.n; }
+    func __setitem__(&self, v: array[u8, 1], i: usize) -> void { self.n = v; }
+}
+struct Empty {
+    func __setitem__(&self, v: array[u8, 0], i: usize) -> void {}
+}
+struct Mixed {
+    var n: array[u8, 1];
+    func __getitem__(&self, i: usize) -> &array[u8, 1] { return self.n; }
+    func __setitem__(&self, v: array[i64, 1], i: usize) -> void {}
+}
+func run(values: tuple[array[u8, 1], i32]) -> void {
+    var c = Cell([0]);
+    var e = Empty();
+    (c[0], c[true], e[0]) = ([1], [2], []);
+    (c[0], _) = values;
+    var m = Mixed([0]);
+    (m[0], _) = ([1], 0);
+}
+)ink"));
+        EXPECT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+        expectSourceDiagnostic(R"ink(
+struct Both {
+    var n: array[u8, 1];
+    func __getitem__(&self, i: usize) -> &array[u8, 1] { return self.n; }
+    func __setitem__(&self, v: array[u8, 1], i: usize) -> void {}
+}
+func run() -> void { var x = Both([0]); (x[0], _) = ([1], 0); }
+)ink",
+                               core::DiagnosticKind::SemaAmbiguousOverload);
+    }
+
     // place-category. A value snapshot needs independent copy construction even if the final update can use __assign__.
     TEST(TupleAssignmentTest, RejectsShapeMutabilityAndUnsnapshotableValues)
     {

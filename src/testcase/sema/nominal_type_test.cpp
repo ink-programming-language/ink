@@ -113,16 +113,16 @@ func arithmetic() -> void {
     TEST(NominalTypeTest, ForwardDiscriminant)
     {
         BuiltinSemaTestHarness Harness;
-        const auto Mod = Harness.addSourceModule("app", "enum E { case A = cast[i64](Self.B) + 2, B = 4, C; }");
+        const auto Mod = Harness.addSourceModule("app", "enum E { case A = cast[i64](Self.B) + 2, B = 4, C, D = if (Self.F != Self.G) 7 else 8, F = -7, G = 255; }");
         ASSERT_TRUE(Mod && Harness.ParsedUnits.back().Succeeded) << Harness.dumpDiagnostics();
         ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
         const auto Owner = Harness.findDecl(*Mod, "E");
         ASSERT_TRUE(Owner);
         const auto* Record = Harness.Session->findExpandedContainer(*Owner, nullptr);
         ASSERT_NE(Record, nullptr);
-        ASSERT_EQ(Record->OrderedDecls.size(), 3U);
-        const char* Expected[] = {"6", "4", "5"};
-        for (std::size_t I = 0; I < 3; ++I)
+        const char* Expected[] = {"6", "4", "5", "7", "-7", "255"};
+        ASSERT_EQ(Record->OrderedDecls.size(), std::size(Expected));
+        for (std::size_t I = 0; I < std::size(Expected); ++I)
         {
             const auto* Variant = Harness.Session->findEnumVariantDetail(Record->OrderedDecls[I]);
             ASSERT_NE(Variant, nullptr);
@@ -139,6 +139,7 @@ func arithmetic() -> void {
         expectSourceDiagnostic("#[tag(u8)] enum E { case A = 256; }", SemaEnumDiscriminantOverflow);
         expectSourceDiagnostic(R"ink(#[repr("C")] enum E { case A = -2147483649; })ink", SemaReprCEnumOutOfCIntRange);
         expectSourceDiagnostic("enum E { case A = cast[i64](Self.B), B; }", SemaEnumDiscriminantCycle);
+        expectSourceDiagnostic("enum E { case A = if (Self.A == Self.B) 3 else 4, B = 2; }", SemaEnumDiscriminantCycle);
     }
 
     // A union needs storage and only one member may supply its default.
@@ -163,6 +164,20 @@ func arithmetic() -> void {
         expectSourceDiagnostic("struct S { var n: i32; func __construct__(&self) -> void { self.n = self.n; } }", SemaCtorReadUninitializedField);
         expectSourceDiagnostic("struct S { var a:i32; var b:i32; func __construct__(&self,c:bool) -> void { self.a=1; self.b=2; (if(c) self.a else self.b) = 4; } }", SemaCtorSliceFieldPartialInit);
         expectSourceDiagnostic("struct S { var n:i32; func __construct__(&self,c:bool) -> void { self.n=1; var x:i32=3; (if(c) x else self.n) = 4; } }", SemaCtorSliceFieldPartialInit);
+    }
+
+    // init-definite. A fixed alias can read an initialized field but cannot reinitialize it, including after delegation.
+    TEST(NominalTypeTest, RejectsIndirectConstructorUpdates)
+    {
+        using enum core::DiagnosticKind;
+        expectSourceDiagnostic("struct S { var n:i32; func __construct__(&self)->void { self.n=1; *(&self.n)=2; } }", SemaCtorFieldDuplicateInit);
+        expectSourceDiagnostic("struct S { var n:i32; func __construct__(&self)->void { self.n=1; *(&self.n)+=2; } }", SemaCtorSliceFieldPartialInit);
+        expectSourceDiagnostic("struct S { var n:i32; func __construct__(&self)->void { self.n=1; const p=&self.n; defer { *p=2; } } }", SemaCtorStage1SelfEscape);
+        expectSourceDiagnostic("struct S { var n:i32; func __construct__(&self,b:bool)->void { self.n=1; const p=&self.n; if (b) { *p=2; } } }", SemaCtorFieldDuplicateInit);
+        expectSourceDiagnostic("struct S { var n:i32; func __construct__(&self,n:i32)->void { self.n=n; } func __construct__(&self)->void { self.__construct__(1); *(&self.n)=2; } }", SemaCtorFieldDuplicateInit);
+        BuiltinSemaTestHarness Harness;
+        ASSERT_TRUE(Harness.addSourceModule("app", "struct S { var n:i32; var p:*i32; const r:&i32; func __construct__(&self,p:*i32,r:&i32)->void { self.n=1; self.p=p; self.r=r; const a=&self.n; *self.p=*a; *(&self.r)=*a; } }"));
+        EXPECT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
     }
 
     // Stage one forbids both a whole-object borrow and a deferred projection even after the last field is initialized.

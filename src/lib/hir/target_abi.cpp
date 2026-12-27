@@ -21,11 +21,6 @@ namespace ink::hir
             return Entry.Kind != SemTypeKind::Void && Entry.Kind != SemTypeKind::Error && !hasTypeFlag(Entry.Flags, TypeFlags::IsComptimeOnly);
         }
 
-        const SemType& abiStorageType(const TypeTable& Types, TypeId Type, const TypeLayout* Layout) noexcept
-        {
-            return Types.get(Layout && Types.contains(Layout->EnumStorageType) ? Layout->EnumStorageType : Type);
-        }
-
         std::optional<PhysicalType> makeScalarPhysicalType(const SemType& Entry, AbiKind Abi)
         {
             PhysicalType Result;

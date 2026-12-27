@@ -148,6 +148,49 @@ func run() -> i32 { return pick([1, 2]) + view([]) + view([1, 2]); }
         expectSourceDiagnostic("func f(a: slice[i32]) -> void {} func f(a: slice[i64]) -> void {} func g() -> void { f([]); }", core::DiagnosticKind::SemaAmbiguousOverload);
     }
 
+    // call-overload-ranking. Binary, reversed and compound operators share contextual matching and replay only the selected literal.
+    TEST(CollectionBuilderTest, ContextualOperatorArguments)
+    {
+        BuiltinSemaTestHarness Harness;
+        ASSERT_TRUE(Harness.addSourceModule("app", R"ink(
+struct Narrow {
+    func __add__(&const self, v: array[u8, 1]) -> Narrow { return Narrow(); }
+    func __contains__(&const self, v: array[u8, 1]) -> bool { return true; }
+    func __iadd__(&self, v: array[u8, 0]) -> void {}
+}
+struct Wide {
+    #[deprecated("losing-narrow")]
+    func __add__(&const self, v: array[u8, 1]) -> i32 { return 1; }
+    #[deprecated("winning-wide")]
+    func __add__(&const self, v: array[i64, 1]) -> i32 { return 2; }
+    func __contains__(&const self, v: array[u8, 0]) -> bool { return true; }
+}
+func run() -> void {
+    var n = Narrow();
+    _ = n.__add__([1]);
+    _ = n + [1];
+    _ = [1] in n;
+    _ = [1] !in n;
+    n += [];
+    n += [1];
+    _ = [] in Wide();
+    _ = Wide() + [1];
+}
+)ink"));
+        ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+        EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaWarnDeprecatedUse), 1U);
+        EXPECT_TRUE(Harness.dumpDiagnostics().contains("winning-wide"));
+        EXPECT_FALSE(Harness.dumpDiagnostics().contains("losing-narrow"));
+        expectSourceDiagnostic(R"ink(
+struct Options {
+    func __add__(&const self, v: slice[i32]) -> i32 { return 1; }
+    func __add__(&const self, v: slice[i64]) -> i32 { return 2; }
+}
+func run() -> i32 { return Options() + []; }
+)ink",
+                               core::DiagnosticKind::SemaAmbiguousOverload);
+    }
+
     // op-collection-literal. Reject malformed declarations even when no literal uses the builder.
     TEST(CollectionBuilderTest, ChecksCollectionSignaturesAtDeclaration)
     {

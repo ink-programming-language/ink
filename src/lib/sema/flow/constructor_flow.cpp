@@ -95,7 +95,7 @@ namespace ink::sema
 
     bool FlowAnalyzer::analyzeFieldInit(const hir::HirAssignStmt& Assign, FlowState& State, bool EmitDiags)
     {
-        INK_RETURN_IF(!Assign.Target || !DeferBoundaries.empty(), false);
+        INK_RETURN_IF(!Assign.Target, false);
         // Follow writable projections only. A conditional need not designate
         // one fixed path for either arm to write a field of the receiver.
         const auto ReceiverField = [&](this auto&& Find, const hir::HirExpr* Part) -> const hir::HirFieldAccessExpr*
@@ -124,7 +124,33 @@ namespace ink::sema
             return nullptr;
         };
         const auto* Field = ReceiverField(Assign.Target);
-        INK_RETURN_IF(!Field, false);
+        INK_RETURN_IF(Field && !DeferBoundaries.empty(), false);
+        if (!Field)
+        {
+            // Only a direct field write can initialize self. A resolved address
+            // still names the same inline field, but never initializes it.
+            INK_RETURN_IF(!EmitDiags, false);
+            const auto Path = resolveFixedPlace(Assign.Target);
+            INK_RETURN_IF(!Path || Path->Slot != ConstructorSelf || Path->Components.empty(), false);
+            const auto Index = Path->Components.front();
+            const auto* Info = Session.layoutTable().findNominalInfo(ConstructedType);
+            INK_RETURN_IF(Index < Info->DirectFieldStartIndex || Index >= Info->Fields.size(), false);
+            const auto Name = core::NamePool::instance().text(Info->Fields[Index].Name);
+            if (!DeferBoundaries.empty())
+            {
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaCtorStage1SelfEscape>(Assign.source(), Assign.Target->span());
+            }
+            else if (!Assign.isCompoundAssign() && Path->Components.size() == 1U && State.ConstructorFields[Index] != SlotState::Uninitialized)
+            {
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaCtorFieldDuplicateInit>(Assign.source(), Assign.Target->span(), Name);
+            }
+            else
+            {
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaCtorSliceFieldPartialInit>(Assign.source(), Assign.Target->span(), Name);
+            }
+            HadError = true;
+            return false;
+        }
         // The right hand side still sees the old state. In particular x = x
         // cannot initialize an uninitialized field by reading its own storage.
         analyzeExpr(Assign.Value, State, EmitDiags);

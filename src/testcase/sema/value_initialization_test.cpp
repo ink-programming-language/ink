@@ -21,6 +21,40 @@ namespace ink::sema::test
         }
     } // namespace
 
+    // type-enum-discriminant. Equality folds logical values in array lengths and static initializers, never across nominal identities.
+    TEST(ValueInitializationTest, EnumEqualityUsesLogicalDiscriminants)
+    {
+        BuiltinSemaTestHarness Harness;
+        const auto Module = Harness.addSourceModule("app", R"ink(
+enum Signed { case Low = -7, High = 255; }
+#[tag(u8)] enum Small { case Zero, High = 255; }
+struct Row { var entries: array[u8, if (Signed.Low != Signed.High) 2 else 3]; }
+const Same: bool = Small.High == Small.High;
+const Different: bool = Signed.Low != Signed.High;
+const Equal: bool = Small.High == Small.Zero;
+)ink");
+        ASSERT_TRUE(Module);
+        ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+        auto& Session = *Harness.Session;
+        const auto Row = Harness.findDecl(*Module, "Row");
+        ASSERT_TRUE(Row);
+        const auto Type = Session.typeTable().findNominal(*Row);
+        ASSERT_TRUE(Type);
+        const auto* Layout = Session.findComputedLayout(*Type);
+        ASSERT_TRUE(Layout);
+        EXPECT_EQ(Layout->ByteSize, 2U);
+        for (const std::string_view Name : {"Same", "Different", "Equal"})
+        {
+            const auto Def = Harness.findDecl(*Module, Name);
+            ASSERT_TRUE(Def);
+            const auto Value = Session.findMaterializedGlobalInit(*Def, nullptr);
+            ASSERT_TRUE(Value) << Name;
+            EXPECT_EQ(Session.constValPool().get(*Value).boolValue(), Name != "Equal");
+            EXPECT_EQ(initializer(Session, *Def), nullptr);
+        }
+        expectSourceDiagnostic("enum A { case X; } enum B { case X; } const Same: bool = A.X == B.X;", core::DiagnosticKind::SemaTypeMismatch);
+    }
+
     // basic-global-init. Borrowed call temporaries are released at the initializer boundary, in reverse evaluation order.
     TEST(ValueInitializationTest, DynamicInitializerDropsBorrowedTemporariesBeforeExit)
     {
@@ -682,6 +716,99 @@ const X: array[i32, 6] = [E..., One..., B..., 5, R...];
         {
             EXPECT_EQ(Items[I].intValue().tryGetInt64(), Expected[I]);
         }
+    }
+
+    // ct-limits-io. Host copies consume no language heap and must not change global initialization order.
+    TEST(ValueInitializationTest, MixedSpreadsKeepStaticStorageWithoutComptimeHeap)
+    {
+        for (const auto HeapBytes : {0U, 12U, 256U, 1024U})
+        {
+            BuiltinSemaTestHarness Harness({.ComptimeMaxHeapBytes = HeapBytes});
+            const auto Mod = Harness.addSourceModule("app", R"ink(
+comptime const R: array[i32, 2] = [3; 2];
+comptime const X: array[i32, 3] = [R..., 5];
+const Expanded: array[i32, 3] = [R..., 5];
+const Direct: array[i32, 3] = [3, 3, 5];
+)ink");
+            ASSERT_TRUE(Mod && Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+            auto& Session = *Harness.Session;
+            const auto X = Session.findComptimeConstVal(*Harness.findDecl(*Mod, "X"), nullptr);
+            ASSERT_TRUE(X);
+            for (const auto* Name : {"Expanded", "Direct"})
+            {
+                const auto Def = *Harness.findDecl(*Mod, Name);
+                EXPECT_EQ(Session.findMaterializedGlobalInit(Def, nullptr), X);
+                EXPECT_FALSE(initializer(Session, Def));
+            }
+        }
+    }
+
+    // ct-limits-io. Sibling spreads share one step count. Check storage limits before copying repeated subtrees.
+    TEST(ValueInitializationTest, RejectsOverBudgetSpreadsBeforeCopying)
+    {
+        BuiltinSemaTestHarness Selected({.ComptimeMaxSteps = 3U});
+        ASSERT_TRUE(Selected.addSourceModule("app", R"ink(
+comptime const R: array[i32,2]=[3;2];
+comptime const X: array[i32,3] = if (true) [R...,0] else [R...,1];
+const Y: bool = false && ([R...,R...][0] == 0);
+const T: (typeof((1,true)[[cast[usize](0)][0]])) = 2;
+)ink"));
+        EXPECT_TRUE(Selected.compile().Succeeded) << Selected.dumpDiagnostics();
+        for (const auto Limit : {5U, 6U})
+        {
+            BuiltinSemaTestHarness Harness({.ComptimeMaxSteps = Limit});
+            ASSERT_TRUE(Harness.addSourceModule("app", "comptime const R: array[i32,2]=[3;2]; comptime const T: tuple[array[i32,3],array[i32,3]] = ([R..., 0], [R..., 1]);"));
+            const auto Out = Harness.compile();
+            EXPECT_EQ(Out.Succeeded, Limit == 6U) << Harness.dumpDiagnostics();
+            if (Limit == 5U)
+            {
+                EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaComptimeStepLimitExceeded)) << Harness.dumpDiagnostics();
+                EXPECT_TRUE(Out.HirModules.empty());
+            }
+        }
+        expectSourceDiagnostic("comptime const R:array[i32,2000000]=[1;2000000]; const X:array[i32,2000001]=[R...,0];", core::DiagnosticKind::SemaComptimeStepLimitExceeded);
+        expectSourceDiagnostic("comptime const R:array[tuple[i32,i32],900000]=[(1,2);900000]; const X:array[tuple[i32,i32],900001]=[R...,(0,0)];", core::DiagnosticKind::SemaUnsupportedSyntax);
+    }
+
+    // op-collection-literal. Projected qualification casts preserve compact repeats and typed nulls, even after invalidation.
+    TEST(ValueInitializationTest, FoldsQualifiedArrayProjections)
+    {
+        BuiltinSemaTestHarness Harness;
+        const auto Mod = Harness.addSourceModule("app", R"ink(
+comptime const E: array[*i32, 0] = [nullptr; 0];
+comptime const O: array[*i32, 1] = [nullptr; 1];
+comptime const R: array[*i32, 2] = [nullptr; 2];
+comptime const Converted: array[*const i32, 2] = [R...];
+comptime const Mixed: array[*const i32, 3] = [R..., nullptr];
+const Expanded: array[*const i32, 3] = [E..., R..., O...];
+const Direct: array[*const i32, 3] = [R[0], R[1], nullptr];
+const Empty: array[*const i32, 0] = [E...];
+)ink");
+        ASSERT_TRUE(Mod && Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+        auto& Session = *Harness.Session;
+        const auto Id = Session.findComptimeConstVal(*Harness.findDecl(*Mod, "Converted"), nullptr);
+        ASSERT_TRUE(Id);
+        const auto& Converted = Session.constValPool().get(*Id);
+        EXPECT_TRUE(Converted.IsArrayRepeat);
+        ASSERT_EQ(Converted.Elements.size(), 1U);
+        EXPECT_EQ(Converted.Elements.front().Kind, ComptimeValueKind::NullPtr);
+        EXPECT_TRUE(Session.typeTable().get(Converted.Elements.front().Type).IsConstQual);
+        const auto Expanded = *Harness.findDecl(*Mod, "Expanded");
+        const auto Direct = Session.findMaterializedGlobalInit(*Harness.findDecl(*Mod, "Direct"), nullptr);
+        ASSERT_TRUE(Direct);
+        EXPECT_EQ(Session.findMaterializedGlobalInit(Expanded, nullptr), Direct);
+        EXPECT_EQ(Session.findComptimeConstVal(*Harness.findDecl(*Mod, "Mixed"), nullptr), Direct);
+        EXPECT_TRUE(Session.findMaterializedGlobalInit(*Harness.findDecl(*Mod, "Empty"), nullptr));
+        Session.queryEngine().invalidateSubgraph(initKey(Expanded));
+        TestSemaServices Services(Session);
+        hir::HirGlobalVar Global;
+        const hir::HirFuncBody* Body = nullptr;
+        ASSERT_TRUE(Services.Checker.checkGlobalVarInit(Expanded, Global, Body));
+        EXPECT_EQ(Global.InitKind, hir::GlobalInitKind::StaticMaterialized);
+        EXPECT_FALSE(Body);
+        EXPECT_EQ(Session.findMaterializedGlobalInit(Expanded, nullptr), Direct);
+        expectSourceDiagnostic("comptime const A:array[*const i32,1]=[nullptr]; const X:array[*i32,1]=[A...];", core::DiagnosticKind::SemaTypeMismatch);
+        expectSourceDiagnostic("comptime const A:array[*const i32,0]=[nullptr;0]; const X:array[*i32,0]=[A...];", core::DiagnosticKind::SemaTypeMismatch);
     }
 
     // op-indexing-slicing. Require usize, preserve runtime traps, reject out-of-bounds constant evaluation.

@@ -269,6 +269,50 @@ comptime const blocked: bool = !hasEq(Owned);
         EXPECT_FALSE(Harness.hasDiagnostic(core::DiagnosticKind::SemaNotCopyConstructible));
     }
 
+    // op-comparison-query: use distinct types to expose swapped form bindings and reject unknown query codes before caching.
+    TEST(ProtocolQueryTest, StableCapabilityCodesAndBindings)
+    {
+        BuiltinSemaTestHarness Harness;
+        const auto Module = Harness.addSourceModule("app", R"ink(
+comptime const ok: bool = isCopyConstructible(i8) && isCopyAssignable(i16) && hasEq(i32) && hasLt(i64) && hasLe(u8) && hasGt(u16) && hasGe(u32) && isMoveAssignable(u64);
+)ink");
+        ASSERT_TRUE(Module);
+        ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+        auto& Session = *Harness.Session;
+        TestSemaServices Services(Session);
+        const auto& Types = Session.typeTable();
+        using enum ProtocolOpKind;
+        using enum hir::Signedness;
+        const QueryKey Expected[] = {
+            QueryKey::makeProtocol(CopyConstructible, Types.builtinInt(8U, Signed), *Module),
+            QueryKey::makeProtocol(CopyAssignable, Types.builtinInt(16U, Signed), *Module),
+            QueryKey::makeProtocol(HasEq, Types.builtinInt(32U, Signed), *Module),
+            QueryKey::makeProtocol(HasLt, Types.builtinInt(64U, Signed), *Module),
+            QueryKey::makeProtocol(HasLe, Types.builtinInt(8U, Unsigned), *Module),
+            QueryKey::makeProtocol(HasGt, Types.builtinInt(16U, Unsigned), *Module),
+            QueryKey::makeProtocol(HasGe, Types.builtinInt(32U, Unsigned), *Module),
+            QueryKey::makeProtocol(MoveAssignable, Types.builtinInt(64U, Unsigned), *Module),
+        };
+        for (std::size_t Code = 0; Code < std::size(Expected); ++Code)
+        {
+            const auto& Key = Expected[Code];
+            EXPECT_EQ(Key.SubOpCode, Code);
+            EXPECT_EQ(Session.findProtocolCapability(Key), true) << Code;
+            EXPECT_EQ(Services.Checker.queryProtocol(static_cast<ProtocolOpKind>(Code), Key.TargetType, *Module), true) << Code;
+        }
+        for (const auto Invalid : {Count, static_cast<ProtocolOpKind>(255U)})
+        {
+            const auto Key = QueryKey::makeProtocol(Invalid, Types.builtinBool(), *Module);
+            EXPECT_FALSE(Services.Checker.queryProtocol(Invalid, Key.TargetType, *Module).has_value());
+            EXPECT_FALSE(Session.findProtocolCapability(Key).has_value());
+            EXPECT_EQ(Session.queryEngine().statusOf(Key), QueryStatus::NotStarted);
+        }
+
+        BuiltinSemaTestHarness Shadow;
+        ASSERT_TRUE(Shadow.addSourceModule("app", "func hasEq(x: i32) -> i32 { return x; } public func run() -> i32 { return hasEq(42); }"));
+        EXPECT_TRUE(Shadow.compile().Succeeded) << Shadow.dumpDiagnostics();
+    }
+
     // arch-sema-query: retain separate operation, accessing module and definition module keys, including negative results.
     TEST(ProtocolQueryTest, VisibilityAndSelectiveInvalidation)
     {

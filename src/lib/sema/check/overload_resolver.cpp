@@ -285,8 +285,10 @@ namespace ink::sema
                 INK_RETURN_IF(Session.options().Cancel.isCancelled(), std::nullopt);
                 Match.Diags = &Batch.Pending.emplace_back();
                 CandidateEffectScope EffectScope(Session.diagEmitter(), *Match.Diags);
+                SfinaeDiagTrap Trap(Session.diagEmitter());
                 const SemDeclHeader* Header = Session.findLoadedDeclHeader(CandDef);
                 const SemFunctionDetail* Detail = Session.readFunctionSignature(CandDef, Source, CallSpan);
+                INK_RETURN_IF(Trap.encounteredHardError(), std::nullopt);
                 if (Header == nullptr || Detail == nullptr)
                 {
                     continue;
@@ -295,8 +297,6 @@ namespace ink::sema
                 auto& Plan = Match.Plan;
                 Plan.Header = Header;
                 Plan.Detail = Detail;
-
-                SfinaeDiagTrap Trap(Session.diagEmitter());
 
                 // Stage check: comptime func cannot be called from runtime context.
                 if (Header->IsComptime && !InComptimeContext)
@@ -320,6 +320,7 @@ namespace ink::sema
                         const auto Span = RawArgs[I].Span;
                         const auto Abi = Plan.Detail->Signature.CanonicalSig.Abi;
                         auto VarPlan = matchVariadicArgument(Probed, Abi, Source, Span);
+                        INK_RETURN_IF(Trap.encounteredHardError(), std::nullopt);
                         if (!VarPlan)
                         {
                             Failures.push_back({Header, Span, std::move(VarPlan.error())});
@@ -331,7 +332,9 @@ namespace ink::sema
                     else
                     {
                         const auto Contextual = Probe ? Probe(I, Arg.ParameterType) : std::nullopt;
+                        INK_RETURN_IF(Trap.encounteredHardError(), std::nullopt);
                         Arg.Conversion = Contextual ? *Contextual : matchArgument(Probed, Arg.ParameterType, Source, RawArgs[I].Span, true);
+                        INK_RETURN_IF(Trap.encounteredHardError(), std::nullopt);
                         if (Arg.Conversion.Rank == ConversionRank::Inviable)
                         {
                             Match.Diags->Failures = Trap.takeDiagnostics();
@@ -344,7 +347,7 @@ namespace ink::sema
                     }
                     Match.Ranks.push_back(Arg.Conversion.Rank);
                 }
-                if (Match.Ranks.size() == RawArgs.size() && !Trap.trappedSfinaeFailure() && !Trap.encounteredHardError())
+                if (Match.Ranks.size() == RawArgs.size() && !Trap.trappedSfinaeFailure())
                 {
                     if (Receiver)
                     {
