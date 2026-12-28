@@ -9,7 +9,7 @@
 #include "ink/sema/comptime/comptime_value.h"
 
 #include <cstdint>
-#include <deque>
+#include <set>
 #include <expected>
 #include <map>
 #include <optional>
@@ -37,7 +37,6 @@ namespace ink::sema
             std::uint64_t ScalarLeafBytes = 0;
             std::uint64_t ScalarLeafCountPerElem = 1;
             bool IsReadonly = false;
-            bool IsFreed = false;
             bool IsSealedString = false;
             std::vector<bool> InitBitmap;
             std::vector<std::uint8_t> ScalarBytes;
@@ -64,6 +63,7 @@ namespace ink::sema
                 return Layouts;
             }
 
+            void trackProjectedOwner(ConstPtrVal& Ptr, ComptimeAllocBlock& Block, ComptimeValue& Node);
             std::uint64_t allocateGeneration() noexcept;
             std::uint32_t markEvaluationEpoch() const noexcept;
             std::uint64_t liveHeapBytes() const noexcept
@@ -99,7 +99,8 @@ namespace ink::sema
             std::expected<ConstPtrVal, core::Diagnostic> projectField(const ConstPtrVal& Base, hir::TypeId OwnerType, std::uint32_t FieldIndex, hir::TypeId FieldType, bool ReadonlyAccess, bool AllowUninitUnionLeaf, core::SourceId Source, core::SourceRange Span);
             std::expected<ConstPtrVal, core::Diagnostic> projectTupleElement(const ConstPtrVal& Base, hir::TypeId TupleType, std::uint32_t ElemIndex, hir::TypeId ElemType, bool ReadonlyAccess, core::SourceId Source, core::SourceRange Span);
             std::expected<ConstPtrVal, core::Diagnostic> projectIndex(const ConstPtrVal& Base, hir::TypeId ContainerType, std::uint64_t Index, std::uint64_t BoundLength, bool IsSliceBase, bool ReadonlyAccess, core::SourceId Source, core::SourceRange Span);
-            std::expected<ConstPtrVal, core::Diagnostic> stepPointer(const ConstPtrVal& Ptr, hir::TypeId ElemType, std::int64_t Delta, core::SourceId Source, core::SourceRange Span);
+            std::expected<ConstPtrVal, core::Diagnostic> stepPointer(const ConstPtrVal& Ptr, hir::TypeId ElemType, std::int64_t Delta, core::SourceId Source, core::SourceRange Span, const ConstValPool* Pool = nullptr);
+            bool containsSliceRange(const ConstPtrVal& Base, hir::TypeId ElementType, std::uint64_t Count, core::SourceId Source, core::SourceRange Span, const ConstValPool& Pool);
             std::expected<ConstPtrVal, core::Diagnostic> bindInterfaceView(const ConstPtrVal& ObjectPtr, hir::TypeId ImplType, hir::TypeId InterfaceType, bool IsReadonly, core::SourceId Source, core::SourceRange Span);
             std::optional<core::Diagnostic> checkMutableAccess(const ConstPtrVal& Ptr, core::SourceId Source, core::SourceRange Span) const;
 
@@ -116,6 +117,7 @@ namespace ink::sema
             std::optional<std::uint32_t> activeUnionFieldAt(const ConstPtrVal& Ptr) const noexcept;
             std::optional<core::Diagnostic> setUnderStage1Construction(const ConstPtrVal& Ptr, bool UnderStage1, core::SourceId Source, core::SourceRange Span);
             std::optional<core::Diagnostic> setNodeReadonly(const ConstPtrVal& Ptr, bool Readonly, core::SourceId Source, core::SourceRange Span);
+            std::optional<core::Diagnostic> completeBaseCopy(const ConstPtrVal& Ptr, hir::TypeId Derived, core::SourceId Source, core::SourceRange Span);
             std::optional<core::Diagnostic> setPendingOuterReady(const ConstPtrVal& Ptr, std::uint32_t OuterTargetAllocId, core::SourceId Source, core::SourceRange Span);
             void clearPendingOuterReady(std::uint32_t OuterTargetAllocId) noexcept;
             std::optional<core::Diagnostic> rollbackClassVptr(const ConstPtrVal& Ptr, hir::TypeId TargetBaseClass, core::SourceId Source, core::SourceRange Span);
@@ -148,7 +150,11 @@ namespace ink::sema
             std::uint64_t MaxHeapSlots = 0;
             std::uint64_t LiveHeapBytes = 0;
             std::uint64_t LiveHeapSlots = 0;
-            std::deque<ComptimeAllocBlock> Blocks;
+            // Epochs and pointer provenance use monotonic IDs, independent of the lifetime of the payload.
+            void projectAddress(PtrPosition& Position, hir::TypeId ChildType, std::uint64_t Index, std::uint64_t ByteDelta, std::optional<std::uint64_t> ArrayLength = std::nullopt) const;
+            std::uint32_t NextAllocId = 0;
+            std::unordered_map<std::uint32_t, ComptimeAllocBlock> Blocks;
+            std::set<std::uint32_t> UnsealedHeapBlocks;
     };
 } // namespace ink::sema
 

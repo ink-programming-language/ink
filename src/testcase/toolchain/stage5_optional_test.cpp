@@ -1,28 +1,9 @@
-#include "../diagnostic_coverage.h"
-#include "ink/core/name/name_pool.h"
-#include "ink/target/target_context.h"
-#include "ink/toolchain/workspace/workspace_check.h"
-
-#include <filesystem>
-#include <fstream>
-#include <gtest/gtest.h>
-#include <memory>
-#include <sstream>
-#include <string>
+#include "stage5_workspace_helpers.h"
 
 namespace ink::toolchain::workspace::test
 {
     namespace
     {
-        target::TargetContext makeOptionalTarget()
-        {
-            target::TargetContextMetadata Meta;
-            Meta.AbiEnvironment = "msvc";
-            auto Res = target::TargetContext::tryCreate(target::TargetArch::X86_64, target::TargetOS::Windows, target::ByteOrder::LittleEndian, true, std::move(Meta));
-            INK_PANIC_IF(!Res.has_value(), "invalid Stage 5.5 target context");
-            return std::move(*Res);
-        }
-
         std::string readTextFile(const std::filesystem::path& Path)
         {
             std::ifstream In(Path, std::ios::binary);
@@ -32,124 +13,18 @@ namespace ink::toolchain::workspace::test
             return Buffer.str();
         }
 
-        std::string formatDiags(const PackageCheckOutcome& Out)
-        {
-            std::ostringstream Os;
-            for (const auto& D : Out.Diagnostics)
-            {
-                const auto& Meta = core::diagnosticMetadata(D.Kind);
-                Os << Meta.Code << ": " << Meta.DefaultMessage;
-                if (!D.Arguments.empty())
-                {
-                    Os << " (";
-                    for (std::size_t I = 0U; I < D.Arguments.size(); ++I)
-                    {
-                        if (I > 0U)
-                        {
-                            Os << ", ";
-                        }
-                        Os << core::diagnosticArgumentName(D.Arguments[I].Name) << "=";
-                        if (const auto* S = std::get_if<std::string>(&D.Arguments[I].Value))
-                        {
-                            Os << *S;
-                        }
-                        else if (const auto* B = std::get_if<bool>(&D.Arguments[I].Value))
-                        {
-                            Os << (*B ? "true" : "false");
-                        }
-                        else if (const auto* V = std::get_if<std::int64_t>(&D.Arguments[I].Value))
-                        {
-                            Os << *V;
-                        }
-                        else if (const auto* U = std::get_if<std::uint64_t>(&D.Arguments[I].Value))
-                        {
-                            Os << *U;
-                        }
-                    }
-                    Os << ")";
-                }
-                if (Out.DiagnosticSources != nullptr && D.Source.valid())
-                {
-                    if (const auto Buf = Out.DiagnosticSources->findSource(D.Source))
-                    {
-                        const auto Text = core::sourceTextInRange(Buf->text(), D.Span);
-                        if (!Text.empty())
-                        {
-                            Os << " [" << Text << "]";
-                        }
-                    }
-                }
-                Os << "\n";
-            }
-            return Os.str();
-        }
-
-        bool hasDiagnostic(const PackageCheckOutcome& Out, core::DiagnosticKind Kind) noexcept
-        {
-            for (const auto& D : Out.Diagnostics)
-            {
-                if (D.Kind == Kind)
-                {
-                    ink::test::detail::recordDiagnostic(Kind);
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        struct BaseStdPair
-        {
-                std::shared_ptr<const CheckedPackage> Builtin;
-                std::shared_ptr<const CheckedPackage> Core;
-        };
-
-        BaseStdPair buildRealBaseStd(const target::TargetContext& Target)
-        {
-            BaseStdPair Pair;
-            const std::filesystem::path StdRoot = std::filesystem::path(INK_REPO_SOURCE_DIR) / "src" / "std";
-
-            PackageCheckRequest BuiltinReq;
-            BuiltinReq.Node.PackageName = "std.builtin";
-            BuiltinReq.Node.PackageRootDir = StdRoot;
-            BuiltinReq.Node.BootstrapMode = driver::DriverBootstrapMode::BuildingBuiltin;
-            BuiltinReq.Node.SourceFiles = {PackageSourceFile{.PhysicalPath = StdRoot / "builtin.ink", .CanonicalModulePath = "std.builtin", .IsDirectoryMod = false}};
-            BuiltinReq.Target = &Target;
-            const auto BuiltinOut = WorkspaceChecker::checkPackage(BuiltinReq);
-            EXPECT_TRUE(BuiltinOut.Succeeded) << formatDiags(BuiltinOut);
-            Pair.Builtin = BuiltinOut.Snapshot;
-
-            PackageCheckRequest CoreReq;
-            CoreReq.Node.PackageName = "std.core";
-            CoreReq.Node.PackageRootDir = StdRoot / "core";
-            CoreReq.Node.BootstrapMode = driver::DriverBootstrapMode::BuildingCore;
-            CoreReq.Node.SourceFiles = {
-                PackageSourceFile{.PhysicalPath = StdRoot / "core" / "mod.ink", .CanonicalModulePath = "std.core", .IsDirectoryMod = true},
-                PackageSourceFile{.PhysicalPath = StdRoot / "core" / "util.ink", .CanonicalModulePath = "std.core.util", .IsDirectoryMod = false},
-            };
-            CoreReq.PinnedDependencies = {Pair.Builtin};
-            CoreReq.DirectDependencyNames = {"std.builtin"};
-            CoreReq.EnforceDirectDependencies = true;
-            CoreReq.Target = &Target;
-            const auto CoreOut = WorkspaceChecker::checkPackage(CoreReq);
-            EXPECT_TRUE(CoreOut.Succeeded) << formatDiags(CoreOut);
-            Pair.Core = CoreOut.Snapshot;
-            return Pair;
-        }
     } // namespace
 
-    // Verify Stage 5.5 verbatim check of src/testcase/std/optional.ink against real std.builtin + std.core snapshots (documenting the mem-raii-assign INK-S0820 spec-vs-fixture conflict on line 76 without modifying optional.ink), full comptime assertion execution when line 76 uses move(owner), and inverted compileError (INK-S0970) detection across all 8 assertions.
+    // Run the on-disk program unmodified, then prove the eight assertions and both assignment restrictions independently.
     TEST(Stage5OptionalTest, OptionalInkVerbatimAndInvertedCompileErrors)
     {
-        const auto Target = makeOptionalTarget();
-        const auto Std = buildRealBaseStd(Target);
+        const auto Target = makeStage5Target();
+        const auto Std = buildRealStdSnapshots(Target);
         ASSERT_NE(Std.Builtin, nullptr);
         ASSERT_NE(Std.Core, nullptr);
 
         const std::filesystem::path OptionalPath = std::filesystem::path(INK_REPO_SOURCE_DIR) / "src" / "testcase" / "std" / "optional.ink";
 
-        // 1) Read and check src/testcase/std/optional.ink verbatim from disk without modification.
-        // Per docs/semantic/03-memory-and-ownership.md (#mem-raii-assign), assigning an lvalue of noncopyable type `optional[Resource]`
-        // on line 76 (`movedTarget = owner;`) must emit INK-S0820 (SemaNotCopyAssignable), and ZERO other errors may occur.
         PackageCheckRequest VerbatimReq;
         VerbatimReq.Node.PackageName = "opt_verbatim";
         VerbatimReq.Node.PackageRootDir = OptionalPath.parent_path();
@@ -159,64 +34,67 @@ namespace ink::toolchain::workspace::test
         VerbatimReq.DirectDependencyNames = {"std.builtin", "std.core"};
         VerbatimReq.EnforceDirectDependencies = true;
         VerbatimReq.Target = &Target;
-        const auto VerbatimOut = WorkspaceChecker::checkPackage(VerbatimReq);
-        EXPECT_FALSE(VerbatimOut.Succeeded);
-        EXPECT_EQ(VerbatimOut.Snapshot, nullptr);
-        std::size_t HardErrors = 0U;
-        for (const auto& D : VerbatimOut.Diagnostics)
+        const auto VerbatimOut = checkSourcePackage(VerbatimReq);
+        ASSERT_TRUE(VerbatimOut.Succeeded) << formatOutcomes(VerbatimOut);
+        ASSERT_NE(VerbatimOut.Snapshot, nullptr);
+        expectLibraryWarnings(VerbatimOut, 5U, 2U);
+
+        auto Strict = VerbatimReq;
+        Strict.LintOverrides = {{"manual_move", core::LintOverrideLevel::Deny}};
+        const auto Rejected = checkSourcePackage(Strict);
+        ASSERT_FALSE(Rejected.Succeeded);
+        EXPECT_EQ(Rejected.Snapshot, nullptr);
+        EXPECT_TRUE(hasDiag(Rejected, core::DiagnosticKind::SemaWarnManualMove)) << formatOutcomes(Rejected);
+        for (const auto& Diag : Rejected.Diagnostics)
         {
-            if (core::diagnosticMetadata(D.Kind).DefaultSeverity == core::DiagnosticSeverity::Error)
+            if (Diag.Kind == core::DiagnosticKind::SemaWarnManualMove)
             {
-                ++HardErrors;
+                EXPECT_EQ(Diag.effectiveSeverity(), core::DiagnosticSeverity::Error);
             }
         }
-        EXPECT_EQ(HardErrors, 1U) << formatDiags(VerbatimOut);
-        EXPECT_TRUE(hasDiagnostic(VerbatimOut, core::DiagnosticKind::SemaNotCopyAssignable)) << formatDiags(VerbatimOut);
 
-        // 2) Confirm replacing only line 76 with `movedTarget = move(owner);` emits INK-S0823 (per mem-copy-protocol,
-        // Resource declares custom __deinit__ without __move_assign__, so optional[Resource] has no __move_assign__).
-        const std::string OriginalText = readTextFile(OptionalPath);
-        const std::string MoveAssignPat = "movedTarget = owner;";
-        const auto MoveAssignPos = OriginalText.find(MoveAssignPat);
-        ASSERT_NE(MoveAssignPos, std::string::npos);
+        const std::string RunnableText = readTextFile(OptionalPath);
+        const auto CheckVariant = [&](std::string Text, core::DiagnosticKind Expected, std::size_t CallOffset = std::string::npos)
         {
-            std::string MoveAssignOnlyText = OriginalText;
-            MoveAssignOnlyText.replace(MoveAssignPos, MoveAssignPat.size(), "movedTarget = move(owner);");
-            PackageCheckRequest MaReq;
-            MaReq.Node.PackageName = "opt_move_assign_check";
-            MaReq.Node.BootstrapMode = driver::DriverBootstrapMode::Normal;
-            MaReq.Node.SourceFiles = {PackageSourceFile{.CanonicalModulePath = "opt_move_assign_check", .IsDirectoryMod = false, .InMemoryContent = std::move(MoveAssignOnlyText)}};
-            MaReq.PinnedDependencies = {Std.Builtin, Std.Core};
-            MaReq.DirectDependencyNames = {"std.builtin", "std.core"};
-            MaReq.EnforceDirectDependencies = true;
-            MaReq.Target = &Target;
-            const auto MaOut = WorkspaceChecker::checkPackage(MaReq);
-            EXPECT_FALSE(MaOut.Succeeded);
-            EXPECT_EQ(MaOut.Snapshot, nullptr);
-            EXPECT_TRUE(hasDiagnostic(MaOut, core::DiagnosticKind::SemaNotMoveAssignable)) << formatDiags(MaOut);
-        }
+            auto Req = VerbatimReq;
+            Req.Node.SourceFiles.front().InMemoryContent = std::move(Text);
+            const auto Result = checkSourcePackage(Req);
+            EXPECT_FALSE(Result.Succeeded);
+            EXPECT_EQ(Result.Snapshot, nullptr);
+            EXPECT_TRUE(hasDiag(Result, Expected)) << formatOutcomes(Result);
+            std::size_t HardErrors = 0U;
+            for (const auto& D : Result.Diagnostics)
+            {
+                HardErrors += D.effectiveSeverity() == core::DiagnosticSeverity::Error;
+                if (D.Kind == Expected && CallOffset != std::string::npos)
+                {
+                    ASSERT_NE(Result.DiagnosticSources, nullptr);
+                    const auto Source = Result.DiagnosticSources->findSource(D.Source);
+                    ASSERT_TRUE(Source);
+                    const auto EndOfCall = Source->text().find(';', CallOffset);
+                    ASSERT_NE(EndOfCall, std::string::npos);
+                    EXPECT_GE(D.Span.getBegin().getByteOffset(), CallOffset);
+                    EXPECT_LT(D.Span.getBegin().getByteOffset(), EndOfCall);
+                }
+            }
+            EXPECT_EQ(HardErrors, 1U) << formatOutcomes(Result);
+        };
 
-        // 3) Execute the complete declaration-level comptime block in an isolated in-memory copy using delayed first-init
-        // (`var movedTarget: optional[Resource]; movedTarget = move(owner);`), verifying every assertion & drop count (drops==1, drops==2, calls==0).
-        const std::string InitAndAssignPat = "var movedTarget = optional[Resource]();\n        movedTarget = owner;";
-        const auto InitAndAssignPos = OriginalText.find(InitAndAssignPat);
-        ASSERT_NE(InitAndAssignPos, std::string::npos);
-        std::string RunnableText = OriginalText;
-        RunnableText.replace(InitAndAssignPos, InitAndAssignPat.size(), "var movedTarget: optional[Resource];\n        movedTarget = move(owner);");
+        // An empty optional is already alive. Assignment requires the corresponding assignment protocol on Resource.
+        constexpr std::string_view Declaration = "var movedTarget: optional[Resource];";
+        constexpr std::string_view Transfer = "movedTarget = move(owner);";
+        const auto Init = RunnableText.find(Declaration);
+        ASSERT_NE(Init, std::string::npos);
+        ASSERT_EQ(RunnableText.rfind(Declaration), Init);
+        std::string Assigned = RunnableText;
+        Assigned.replace(Init, Declaration.size(), "var movedTarget = optional[Resource]();");
+        CheckVariant(Assigned, core::DiagnosticKind::SemaNotMoveAssignable);
+        const auto Move = Assigned.find(Transfer);
+        ASSERT_NE(Move, std::string::npos);
+        ASSERT_EQ(Assigned.rfind(Transfer), Move);
+        Assigned.replace(Move, Transfer.size(), "movedTarget = owner;");
+        CheckVariant(std::move(Assigned), core::DiagnosticKind::SemaNotCopyAssignable);
 
-        PackageCheckRequest RunReq;
-        RunReq.Node.PackageName = "opt_runnable";
-        RunReq.Node.BootstrapMode = driver::DriverBootstrapMode::Normal;
-        RunReq.Node.SourceFiles = {PackageSourceFile{.CanonicalModulePath = "opt_runnable", .IsDirectoryMod = false, .InMemoryContent = RunnableText}};
-        RunReq.PinnedDependencies = {Std.Builtin, Std.Core};
-        RunReq.DirectDependencyNames = {"std.builtin", "std.core"};
-        RunReq.EnforceDirectDependencies = true;
-        RunReq.Target = &Target;
-        const auto RunOut = WorkspaceChecker::checkPackage(RunReq);
-        ASSERT_TRUE(RunOut.Succeeded) << formatDiags(RunOut);
-        ASSERT_NE(RunOut.Snapshot, nullptr);
-
-        // 4) Invert key assertions in isolated in-memory copies to prove every comptime assertion genuinely executed.
         struct InversionCase
         {
                 std::string_view Label;
@@ -234,34 +112,42 @@ namespace ink::toolchain::workspace::test
             {"null callback short-circuit (calls==0)", "calls != 0", "calls == 0"},
         };
 
-        for (const auto& Inv : Inversions)
+        for (const bool UseCRLF : {false, true})
         {
-            SCOPED_TRACE(std::string(Inv.Label));
-            std::string Mutated = RunnableText;
-            const auto Pos = Mutated.find(Inv.Find);
-            ASSERT_NE(Pos, std::string::npos) << "pattern not found in optional.ink: " << Inv.Find;
-            Mutated.replace(Pos, Inv.Find.size(), Inv.Replace);
-
-            PackageCheckRequest MutReq;
-            MutReq.Node.PackageName = "opt_inverted";
-            MutReq.Node.BootstrapMode = driver::DriverBootstrapMode::Normal;
-            MutReq.Node.SourceFiles = {PackageSourceFile{.CanonicalModulePath = "opt_inverted", .IsDirectoryMod = false, .InMemoryContent = std::move(Mutated)}};
-            MutReq.PinnedDependencies = {Std.Builtin, Std.Core};
-            MutReq.DirectDependencyNames = {"std.builtin", "std.core"};
-            MutReq.EnforceDirectDependencies = true;
-            MutReq.Target = &Target;
-            const auto MutOut = WorkspaceChecker::checkPackage(MutReq);
-            EXPECT_FALSE(MutOut.Succeeded) << "inverted assertion unexpectedly passed: " << Inv.Label;
-            EXPECT_EQ(MutOut.Snapshot, nullptr);
-            EXPECT_TRUE(hasDiagnostic(MutOut, core::DiagnosticKind::SemaUserCompileError)) << formatDiags(MutOut);
+            SCOPED_TRACE(UseCRLF ? "CRLF" : "LF");
+            std::string Source;
+            for (const char Ch : RunnableText)
+            {
+                if (Ch == '\r')
+                {
+                    continue;
+                }
+                if (Ch == '\n' && UseCRLF)
+                {
+                    Source.push_back('\r');
+                }
+                Source.push_back(Ch);
+            }
+            for (const auto& Inv : Inversions)
+            {
+                SCOPED_TRACE(std::string(Inv.Label));
+                std::string Mutated = Source;
+                const auto Pos = Mutated.find(Inv.Find);
+                ASSERT_NE(Pos, std::string::npos);
+                ASSERT_EQ(Mutated.rfind(Inv.Find), Pos);
+                Mutated.replace(Pos, Inv.Find.size(), Inv.Replace);
+                const auto Call = Mutated.find("compileError(", Pos);
+                ASSERT_NE(Call, std::string::npos);
+                CheckVariant(std::move(Mutated), core::DiagnosticKind::SemaUserCompileError, Call);
+            }
         }
     }
 
     // Verify Stage 5.5 full 4-way empty/engaged copy and move assignment matrix, capability restrictions, drop ordering, and live-payload pointer stability distinguishing assignment from emplace.
     TEST(Stage5OptionalTest, OptionalAssignmentMatrixCapabilitiesAndPointerStability)
     {
-        const auto Target = makeOptionalTarget();
-        const auto Std = buildRealBaseStd(Target);
+        const auto Target = makeStage5Target();
+        const auto Std = buildRealStdSnapshots(Target);
         ASSERT_NE(Std.Builtin, nullptr);
         ASSERT_NE(Std.Core, nullptr);
 
@@ -299,6 +185,7 @@ public struct CopyOnlyPinned {
 }
 
 comptime {
+    if (!hasEq(RuntimeTypeInfo)) { compileError("runtime type handles must support equality"); }
     // Capability traits per docs/std/optional.md.
     if (!isCopyConstructible(optional[i32]) || !isCopyAssignable(optional[i32]) || !isMovable(optional[i32]) || !isMoveAssignable(optional[i32])) {
         compileError("optional[i32] must support all copy and move protocols");
@@ -376,15 +263,15 @@ comptime {
         Req.DirectDependencyNames = {"std.builtin", "std.core"};
         Req.EnforceDirectDependencies = true;
         Req.Target = &Target;
-        const auto Out = WorkspaceChecker::checkPackage(Req);
-        ASSERT_TRUE(Out.Succeeded) << formatDiags(Out);
+        const auto Out = checkSourcePackage(Req);
+        ASSERT_TRUE(Out.Succeeded) << formatOutcomes(Out);
     }
 
     // Verify Stage 5.5 exportable runtime counterpart src/testcase/std/optional_runtime.ink seals cleanly with C ABI exports against real std.builtin + std.core snapshots for Stage 6.6 handoff.
     TEST(Stage5OptionalTest, OptionalRuntimeCounterpartSealsWithCExports)
     {
-        const auto Target = makeOptionalTarget();
-        const auto Std = buildRealBaseStd(Target);
+        const auto Target = makeStage5Target();
+        const auto Std = buildRealStdSnapshots(Target);
         ASSERT_NE(Std.Builtin, nullptr);
         ASSERT_NE(Std.Core, nullptr);
 
@@ -399,10 +286,11 @@ comptime {
         Req.DirectDependencyNames = {"std.builtin", "std.core"};
         Req.EnforceDirectDependencies = true;
         Req.Target = &Target;
-        const auto Out = WorkspaceChecker::checkPackage(Req);
-        ASSERT_TRUE(Out.Succeeded) << formatDiags(Out);
+        const auto Out = checkSourcePackage(Req);
+        ASSERT_TRUE(Out.Succeeded) << formatOutcomes(Out);
         ASSERT_NE(Out.Snapshot, nullptr);
 
+        expectLibraryWarnings(Out, 4U);
         const hir::HirModule* HirMod = Out.Snapshot->findHirModule("optional_runtime");
         ASSERT_NE(HirMod, nullptr);
 
@@ -422,6 +310,10 @@ comptime {
                 const auto* Hdr = Out.Snapshot->session().findLoadedDeclHeader(Fn->OwnerDef);
                 if (Hdr != nullptr && core::NamePool::instance().text(Hdr->Name) == ExportName)
                 {
+                    const auto* Attrs = Out.Snapshot->session().findDecodedHeaderAttrs(Fn->OwnerDef);
+                    ASSERT_NE(Attrs, nullptr) << ExportName;
+                    EXPECT_TRUE(Attrs->IsLinkExport) << ExportName;
+                    EXPECT_EQ(Attrs->ExplicitLinkSymbol.value_or(std::string(ExportName)), ExportName);
                     EXPECT_EQ(Fn->Signature.Abi, hir::AbiKind::C) << ExportName;
                     Found = true;
                     break;

@@ -27,6 +27,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <string>
 #include <string_view>
@@ -203,6 +204,16 @@ namespace ink::sema
             const QueryEngine& queryEngine() const noexcept;
             HygieneTable& hygieneTable() noexcept;
             const HygieneTable& hygieneTable() const noexcept;
+
+            struct HygieneIdentity
+            {
+                    ModuleId OriginModule;
+                    bool IsCallSite;
+                    std::uint32_t LastExpansionMark;
+                    std::vector<HygieneMark> Marks;
+            };
+
+            HygieneIdentity hygieneIdentity(HygieneId Id) const;
             NameResolver& nameResolver() noexcept;
             const NameResolver& nameResolver() const noexcept;
             ModuleGraph& moduleGraph() noexcept;
@@ -221,7 +232,10 @@ namespace ink::sema
                 return std::forward_like<decltype(Self)&>(*Self.CoreItems);
             }
 
-            frontend::ast::ASTContext& syntheticAstContext() noexcept;
+            auto& syntheticAstContext(this auto&& Self) noexcept
+            {
+                return std::forward_like<decltype(Self)&>(Self.SyntheticAst);
+            }
 
             std::expected<ModuleId, core::Diagnostic> registerSourceModule(std::string PackageName, std::string CanonicalPath, std::string PhysicalFileKey, bool IsDirectoryMod, core::SourceId Source, const frontend::ast::TranslationUnit* AstRoot);
             std::expected<ModuleId, core::Diagnostic> attachMetadataModule(std::unique_ptr<ModuleInterface> DependencyProvider);
@@ -243,6 +257,7 @@ namespace ink::sema
             const DeclAttrSummary* storeDeclAttrSummary(DeclAttrSummary Summary);
             void storeDecodedHeaderAttrs(hir::DefId Def, const DeclAttrSummary* Summary);
             const DeclAttrSummary* readDecodedHeaderAttrs(hir::DefId Def, core::SourceId UseSource, core::SourceRange UseSpan) const;
+            bool typeHasReflectMetadata(hir::TypeId Type) const noexcept;
             const DeclAttrSummary* findDecodedHeaderAttrs(hir::DefId Def) const noexcept;
             void recordUnitTest(UnitTestEntry Entry);
             std::span<const UnitTestEntry> unitTests() const noexcept;
@@ -251,6 +266,7 @@ namespace ink::sema
             std::expected<const InstantiatedDeclAttrs*, ModuleLoadError> getInstantiatedAttrs(hir::DefId Def, const hir::MonomorphKey* Instance);
             // Canonical parameter slices may borrow caller storage until this call returns.
             void storeFunctionDetail(hir::DefId Def, SemFunctionDetail Detail, const hir::MonomorphKey* Instance = nullptr);
+            void registerVarSyntax(hir::DefId Def, SemVarDetail Syntax);
             void storeVarDetail(hir::DefId Def, SemVarDetail Detail, const hir::MonomorphKey* Instance = nullptr);
             void storeTypeAliasDetail(hir::DefId Def, SemTypeAliasDetail Detail, const hir::MonomorphKey* Instance = nullptr);
             void storeEnumVariantDetail(hir::DefId Def, SemEnumVariantDetail Detail, const hir::MonomorphKey* Instance = nullptr);
@@ -275,6 +291,7 @@ namespace ink::sema
             std::span<const hir::DefId> findLoweredOriginalImplChain(hir::DefId WrapperDef) const noexcept;
             void setWrapLayerDepth(hir::DefId OrigDef, std::uint32_t Depth);
             std::uint32_t findWrapLayerDepth(hir::DefId OrigDef) const noexcept;
+            BodyLookupKey functionBodyKey(hir::DefId FuncDef, const hir::MonomorphKey* Instance = nullptr) const noexcept;
             InstanceOutputRegistry& instanceOutputRegistry() noexcept;
             const InstanceOutputRegistry& instanceOutputRegistry() const noexcept;
             void setPlanInvalidationCallback(std::function<void(const hir::MonomorphKey*, std::size_t)> Callback);
@@ -290,7 +307,9 @@ namespace ink::sema
             CodeFragmentId findFragmentByOwner(std::uint32_t Owner) const noexcept;
             std::optional<ImportedCodeFragmentOrigin> findFragmentOrigin(CodeFragmentId Id) const noexcept;
             const CodeFragmentRecord* findCodeFragment(CodeFragmentId SessionFragmentId) const noexcept;
-            const CodeSubstitutionSlot* findCodeSubstitution(std::uint32_t SubstitutionOwner, std::uint32_t SubstitutionIndex) const noexcept;
+            using BorrowedQuoteLoader = std::function<std::expected<CodeFragmentId, ModuleLoadError>(const frontend::ast::QuoteSubstitution&, bool)>;
+            void bindBorrowedQuoteContext(const frontend::ast::ASTContext& Owner, BorrowedQuoteLoader Load);
+            const CodeSubstitutionSlot* findCodeSubstitution(const frontend::ast::QuoteSubstitution& Substitution, bool IsDynamicIdent);
 
             void setOnDemandTemplateSkeletonBuilder(std::function<const TemplateSkeleton*(hir::DefId)> Builder);
             void storeTemplateSkeleton(hir::DefId TemplateDef, TemplateSkeleton Skeleton);
@@ -374,7 +393,20 @@ namespace ink::sema
             void storeCtorDelegationTarget(const InstantiatedDeclKey& CtorKey, std::optional<InstantiatedDeclKey> Target);
             const std::optional<InstantiatedDeclKey>* findCtorDelegationTarget(const InstantiatedDeclKey& CtorKey) const noexcept;
 
-            const std::deque<SemDeclHeader>& declHeadersInModule(ModuleId Module) const noexcept;
+            auto declHeadersInModule(ModuleId Module) const noexcept
+            {
+                // Definition checking may append synthesized declarations. Use
+                // the original index interval, never iterators into a growing deque.
+                const auto* Headers = &allDeclHeaders(Module);
+                const auto HeaderAt = [Headers](std::size_t Index) -> const SemDeclHeader&
+                {
+                    return (*Headers)[Index];
+                };
+                return std::views::iota(std::size_t{0}, Headers->size()) | std::views::transform(HeaderAt) | std::views::filter([](const SemDeclHeader& Header)
+                                                                                                                                {
+                                                                                                                                    return Header.Def.valid();
+                                                                                                                                });
+            }
             const std::unordered_map<InstantiatedDeclKey, InstantiatedDeclAttrs, InstantiatedDeclKeyHash>& allInstantiatedAttrs() const noexcept;
             const std::unordered_map<hir::MonomorphKey, const hir::MonomorphKey*, hir::MonomorphKeyHash>& allInternedMonomorphKeys() const noexcept;
             const std::unordered_map<BodyLookupKey, const hir::HirFuncBody*, BodyLookupKeyHash>& allLoweredBodies() const noexcept;
@@ -392,6 +424,25 @@ namespace ink::sema
         private:
             friend struct VersionedCacheStore;
             friend class QueryEngine;
+            friend struct PhaseServices;
+
+            // Each driver owns its callbacks. Removing a driver exposes the previous live binding.
+            struct DriverCallbacks
+            {
+                    std::function<const TemplateSkeleton*(hir::DefId)> OnDemandSkeletonBuilder;
+                    std::function<const AttributeDef*(hir::DefId)> OnDemandAttributeRegistrar;
+                    std::function<const DecoratorDef*(hir::DefId)> OnDemandDecoratorRegistrar;
+                    std::function<void(const hir::MonomorphKey*, std::size_t)> PlanInvalidationCallback;
+                    std::function<void(const QueryKey&)> InstantiatorInvalidator;
+            };
+
+            DriverCallbacks& driverCallbacks() noexcept
+            {
+                return Drivers.empty() ? StandaloneCallbacks : *Drivers.back();
+            }
+
+            DriverCallbacks StandaloneCallbacks;
+            std::vector<DriverCallbacks*> Drivers;
 
             void commitComputedLayout(hir::TypeLayout Layout);
             void invalidateCachedTypeKey(hir::TypeId Type);
@@ -449,14 +500,11 @@ namespace ink::sema
             std::vector<ModuleId> CoreModules;
             std::unordered_map<std::string, ModuleId, core::TransparentStringHash, std::equal_to<>> PathToModule;
             std::unordered_map<std::string, ModuleId, core::TransparentStringHash, std::equal_to<>> PhysicalKeyToModule;
+            const std::deque<SemDeclHeader>& allDeclHeaders(ModuleId Module) const noexcept;
             std::vector<std::deque<SemDeclHeader>> DeclHeadersByModule;
             std::vector<UnitTestEntry> UnitTests;
             std::deque<DeclAttrSummary> OwnedAttrSummaries;
             std::unordered_map<hir::DefId, std::unique_ptr<TemplateSkeleton>, hir::DefIdHash> TemplateSkeletons;
-            std::function<const TemplateSkeleton*(hir::DefId)> OnDemandSkeletonBuilder;
-            std::function<const AttributeDef*(hir::DefId)> OnDemandAttributeRegistrar;
-            std::function<const DecoratorDef*(hir::DefId)> OnDemandDecoratorRegistrar;
-            std::function<void(const hir::MonomorphKey*, std::size_t)> PlanInvalidationCallback;
             InstanceOutputRegistry InstanceOutputs;
             std::vector<std::pair<InstantiatedDeclKey, StageViewId>> ActiveStageViews;
             std::unordered_map<hir::DefId, std::vector<hir::DefId>, hir::DefIdHash> LoweredWrapChains;
@@ -484,6 +532,7 @@ namespace ink::sema
             std::deque<StaticValidationItem> OwnedValidationItems;
             std::deque<ExpandedDeclPosition> OwnedDeclPositions;
             std::unordered_map<std::uint32_t, CodeFragmentId> OwnerToFragment;
+            std::unordered_map<const frontend::ast::ASTContext*, BorrowedQuoteLoader> BorrowedQuoteContexts;
             std::vector<std::optional<ImportedCodeFragmentOrigin>> FragmentOrigins;
             std::vector<bool> CompletedFragments;
             std::deque<CodeFragmentRecord> CodeFragments;

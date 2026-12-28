@@ -26,7 +26,7 @@ func choose(x: bool) -> bool { return x; }
                 auto& Session = *Harness.Session;
                 auto& Engine = Session.queryEngine();
                 auto& Diags = Session.diagEmitter();
-                TestSemaServices Services(Session);
+                auto Services = Harness.Driver->passes();
                 OverloadResolver Resolver(Session, Services.Ffi);
                 const auto Bool = Session.typeTable().builtinBool();
                 std::vector<hir::DefId> Candidates;

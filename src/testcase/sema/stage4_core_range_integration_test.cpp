@@ -148,6 +148,35 @@ namespace ink::sema::test
                     return (tempSum, tempDrops, incSum, charCount, mutSum);
                 }
 
+                struct Element {
+                    public var value: i32;
+                    public var log: *i32;
+                    public func __construct__(&self) -> void {
+                        self.value = 0;
+                        self.log = nullptr;
+                    }
+                    public func __deinit__(&self) -> void {
+                        if (self.log != nullptr) {
+                            *(self.log) = *(self.log) * 10 + self.value;
+                        }
+                    }
+                }
+                comptime func arrayDrops() -> tuple[i32, i32] {
+                    var log: i32 = 0;
+                    const empty = allocArray[Element](0);
+                    freeArray(empty);
+                    const before = log;
+                    const items = allocArray[Element](3);
+                    items[0].log = &log;
+                    items[1].log = &log;
+                    items[2].log = &log;
+                    items[0].value = 1;
+                    items[1].value = 2;
+                    items[2].value = 3;
+                    freeArray(items);
+                    return (before, log);
+                }
+                public comptime const DropRes: tuple[i32, i32] = arrayDrops();
                 public comptime const FullRes: tuple[i32, i32] = runFullRange();
                 public comptime const BreakRes: tuple[i32, i32] = runBreakRange();
                 public comptime const EmptyRes: tuple[i32, i32] = runEmptyRange();
@@ -170,6 +199,8 @@ namespace ink::sema::test
                 return Agg.Elements[Idx].intValue().tryGetInt64().value_or(-9999);
             };
 
+            EXPECT_EQ(ReadTupleI32("DropRes", 0U), 0);
+            EXPECT_EQ(ReadTupleI32("DropRes", 1U), 321);
             // Full 0..4: sum = 0+1+2+3 = 6, drops = 4.
             EXPECT_EQ(ReadTupleI32("FullRes", 0U), 6);
             EXPECT_EQ(ReadTupleI32("FullRes", 1U), 4);

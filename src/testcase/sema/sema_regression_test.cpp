@@ -42,7 +42,7 @@ namespace ink::sema::test
         EXPECT_FALSE(Session.findComptimeConstVal(*A, nullptr));
         EXPECT_FALSE(Session.findComptimeConstVal(*B, nullptr));
         EXPECT_EQ(Session.findLoweredBody(BodyLookupKey{*F}), nullptr);
-        TestSemaServices Services(Session);
+        auto Services = Harness.Driver->passes();
         ASSERT_NE(Services.Checker.checkAndLowerFunctionBody(*F), nullptr) << Harness.dumpDiagnostics();
         EXPECT_EQ(Session.findComptimeConstVal(*B, nullptr), Original);
     }
@@ -86,7 +86,7 @@ namespace ink::sema::test
                                                   Cancel.cancel();
                                               }
                                           });
-        TestSemaServices Services(Session);
+        auto Services = Harness.Driver->passes();
         EXPECT_EQ(Services.Checker.checkAndLowerFunctionBody(*F), nullptr);
         Engine.setInstantiatorInvalidator({});
         ASSERT_TRUE(Cancel.isCancelled());
@@ -330,7 +330,7 @@ public func run() -> void { take(1); take(2); silent(); }
         const auto Def = Harness.findDecl(*Module, "broken");
         ASSERT_TRUE(Def);
         EXPECT_TRUE(Harness.Session->checkedDefaultArg(*Def, 0U).failed());
-        TestSemaServices Services(*Harness.Session);
+        auto Services = Harness.Driver->passes();
         EXPECT_FALSE(Services.Checker.checkDefaultArguments(*Def));
         EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaUndefinedSymbol), 1U) << Harness.dumpDiagnostics();
     }
@@ -498,6 +498,36 @@ public func run() -> void { take(1); take(2); silent(); }
         ASSERT_NE(Record, nullptr);
         ASSERT_EQ(Record->DeclarationPositions.size(), 2U);
         EXPECT_EQ(Record->DeclarationPositions.back().ExpandedOrder, 1U);
+    }
+
+    // A session can outlive nested drivers and must restore the prior invalidator on teardown.
+    TEST(SemaRegressionTest, RestoresSessionHooksAfterDriverTeardown)
+    {
+        SemaTestHarness Harness;
+        Harness.Driver.reset();
+        auto& Engine = Harness.Session->queryEngine();
+        unsigned Calls = 0;
+        Engine.setInstantiatorInvalidator([&](const QueryKey&)
+                                          {
+                                              ++Calls;
+                                          });
+        const auto Root = QueryKey::makeDecl(QueryKind::DeclSignature, hir::DefId{0, 0});
+        auto First = std::make_unique<SemaDriver>(*Harness.Session);
+        {
+            SemaDriver Second(*Harness.Session);
+            First.reset();
+            Engine.invalidateSubgraph(Root);
+            EXPECT_EQ(Calls, 0U);
+        }
+        Engine.invalidateSubgraph(Root);
+        EXPECT_EQ(Calls, 1U);
+        {
+            SemaDriver Third(*Harness.Session);
+            Engine.invalidateSubgraph(Root);
+        }
+        Engine.invalidateSubgraph(Root);
+        EXPECT_EQ(Calls, 2U);
+        Engine.setInstantiatorInvalidator({});
     }
 
     // An invalidated callee signature evicts its own body and direct callers, preserving unrelated bodies.
@@ -886,7 +916,7 @@ public func run() -> void { take(1); take(2); silent(); }
         ASSERT_TRUE(Names.declareSymbol(Params, Header.Name, Entry, Source, {}));
         EXPECT_FALSE(Names.declareSymbol(Body, Header.Name, Entry, Source, {}));
         EXPECT_FALSE(Names.declareSymbol(Body, core::NamePool::instance().intern("Self"), Entry, Source, {}));
-        TestSemaServices Services(Session);
+        auto Services = Harness.Driver->passes();
         auto& Expander = Services.Expander;
         EXPECT_FALSE(Expander.validateDeclContextRules(DeclContainerKind::LocalBlock, false, Def));
         Session.diagEmitter().finishRequest(false);
@@ -913,7 +943,7 @@ public func run() -> void { take(1); take(2); silent(); }
         Entry.Def = Session.allocateDefId(*Mod, Header);
         Entry.IsValueBinding = true;
         ASSERT_TRUE(Names.declareSymbol(Outer, Header.Name, Entry, Source, {}));
-        TestSemaServices Services(Session);
+        auto Services = Harness.Driver->passes();
         auto& Checker = Services.Checker;
         const frontend::ast::IdentifierExpr Ref(Header.Name, {});
         EXPECT_FALSE(Checker.evalConstantExpr(&Ref, std::nullopt, Inner, Source));
@@ -959,7 +989,7 @@ public func run() -> void { take(1); take(2); silent(); }
     {
         SemaTestHarness Harness;
         auto& Session = *Harness.Session;
-        TestSemaServices Services(Session);
+        auto Services = Harness.Driver->passes();
         auto& Resolver = Services.Types;
         const auto Opaque = Session.typeTable().internNominal(hir::DefId{0U, 4U}, hir::TypeFlags::IsOpaqueFfi);
         EXPECT_FALSE(Resolver.validateTypeForPosition(Opaque, TypePositionKind::LocalVar, false, {}, {}));

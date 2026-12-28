@@ -1,3 +1,4 @@
+#include "ink/sema/query/query_engine.h"
 #include "ink/sema/generics/generic_deducer.h"
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
@@ -15,6 +16,7 @@
 #include "ink/sema/resolve/extend_registry.h"
 #include "ink/sema/resolve/hygiene_table.h"
 #include "ink/sema/resolve/name_resolver.h"
+#include "ink/sema/resolve/qualified_path_util.h"
 #include "ink/sema/session/module_interface.h"
 #include "ink/sema/session/sem_decl.h"
 #include "ink/sema/session/sema_session.h"
@@ -33,70 +35,6 @@ namespace ink::sema
     {
         namespace ast = frontend::ast;
 
-        const ast::NamedType* namedTypeFromExprLocal(ast::ASTContext& Context, const ast::Expr* Expr)
-        {
-            std::vector<ast::TypeSegment> Segments;
-            const ast::Expr* Cursor = Expr;
-            while (Cursor != nullptr)
-            {
-                const auto End = Cursor->getSourceRange().getEnd();
-                std::vector<ast::TypeSegmentSuffix> Suffixes;
-                while (const auto* Args = ast::dynCast<ast::SubscriptOrGenericExpr>(Cursor))
-                {
-                    INK_RETURN_IF(Args->IsOptional || Args->Target == nullptr, nullptr);
-                    Suffixes.push_back({Args->Args, {Args->Target->getSourceRange().getEnd(), Args->getSourceRange().getEnd()}});
-                    Cursor = Args->Target;
-                }
-                std::reverse(Suffixes.begin(), Suffixes.end());
-                if (const auto* Member = ast::dynCast<ast::MemberAccessExpr>(Cursor))
-                {
-                    INK_RETURN_IF(Member->AccessKind != ast::MemberAccessKind::Dot, nullptr);
-                    Segments.push_back({Member->Member, Context.copySpan(Suffixes), {Member->Member.Span.getBegin(), End}});
-                    Cursor = Member->Base;
-                    continue;
-                }
-                if (const auto* Id = ast::dynCast<ast::IdentifierExpr>(Cursor))
-                {
-                    const auto Name = ast::DeclName::makeIdentifier(Id->Name, Id->getSourceRange());
-                    Segments.push_back({Name, Context.copySpan(Suffixes), {Name.Span.getBegin(), End}});
-                    std::reverse(Segments.begin(), Segments.end());
-                    return Context.make<ast::NamedType>(Context.copySpan(Segments), Expr->getSourceRange());
-                }
-                return nullptr;
-            }
-            return nullptr;
-        }
-
-        const ast::TypeNode* typeSyntaxFromExprLocal(ast::ASTContext& Context, const ast::Expr* Expr)
-        {
-            while (const auto* Paren = ast::dynCast<ast::ParenExpr>(Expr))
-            {
-                Expr = Paren->Inner;
-            }
-            INK_RETURN_IF(Expr == nullptr, nullptr);
-            if (const auto* Func = ast::dynCast<ast::FuncTypeExpr>(Expr))
-            {
-                return Func->Type;
-            }
-            if (const auto* Unary = ast::dynCast<ast::UnaryExpr>(Expr))
-            {
-                const auto* Inner = typeSyntaxFromExprLocal(Context, Unary->Operand);
-                INK_RETURN_IF(Inner == nullptr, nullptr);
-                switch (Unary->Op)
-                {
-                case ast::UnaryOpKind::Deref:
-                case ast::UnaryOpKind::ConstPointer:
-                    return Context.make<ast::PointerType>(Inner, Unary->Op == ast::UnaryOpKind::ConstPointer, Unary->OpSpan, Unary->getSourceRange());
-                case ast::UnaryOpKind::AddressOf:
-                case ast::UnaryOpKind::ConstReference:
-                    return Context.make<ast::ReferenceType>(Inner, Unary->Op == ast::UnaryOpKind::ConstReference, Unary->OpSpan, Unary->getSourceRange());
-                default:
-                    return nullptr;
-                }
-            }
-            return namedTypeFromExprLocal(Context, Expr);
-        }
-
         std::optional<std::size_t> findParamIndex(const TemplateSkeleton& Skeleton, core::Name Name) noexcept
         {
             for (std::size_t I = 0U; I < Skeleton.Params.size(); ++I)
@@ -107,116 +45,6 @@ namespace ink::sema
                 }
             }
             return std::nullopt;
-        }
-
-        bool exprReferencesUnbound(const ast::Expr* Expr, const std::unordered_set<core::Name>& Unbound);
-        bool typeReferencesUnbound(const ast::TypeNode* Node, const std::unordered_set<core::Name>& Unbound);
-
-        bool exprReferencesUnbound(const ast::Expr* Expr, const std::unordered_set<core::Name>& Unbound)
-        {
-            INK_RETURN_IF(Expr == nullptr || Unbound.empty(), false);
-            switch (Expr->getKind())
-            {
-            case ast::ExprKind::Identifier:
-                return Unbound.contains(ast::cast<ast::IdentifierExpr>(Expr)->Name);
-            case ast::ExprKind::Paren:
-                return exprReferencesUnbound(ast::cast<ast::ParenExpr>(Expr)->Inner, Unbound);
-            case ast::ExprKind::Unary:
-                return exprReferencesUnbound(ast::cast<ast::UnaryExpr>(Expr)->Operand, Unbound);
-            case ast::ExprKind::Binary:
-                {
-                    const auto* Bin = ast::cast<ast::BinaryExpr>(Expr);
-                    return exprReferencesUnbound(Bin->Left, Unbound) || exprReferencesUnbound(Bin->Right, Unbound);
-                }
-            case ast::ExprKind::Call:
-                {
-                    const auto* Call = ast::cast<ast::CallExpr>(Expr);
-                    INK_RETURN_IF(exprReferencesUnbound(Call->Callee, Unbound), true);
-                    for (const auto& Arg : Call->Args)
-                    {
-                        INK_RETURN_IF(exprReferencesUnbound(Arg.Value, Unbound), true);
-                    }
-                    return false;
-                }
-            case ast::ExprKind::SubscriptOrGeneric:
-                {
-                    const auto* Sub = ast::cast<ast::SubscriptOrGenericExpr>(Expr);
-                    INK_RETURN_IF(exprReferencesUnbound(Sub->Target, Unbound), true);
-                    for (const auto& Arg : Sub->Args)
-                    {
-                        INK_RETURN_IF(exprReferencesUnbound(Arg.Value, Unbound), true);
-                    }
-                    return false;
-                }
-            case ast::ExprKind::PackIndex:
-                {
-                    const auto* Idx = ast::cast<ast::PackIndexExpr>(Expr);
-                    return exprReferencesUnbound(Idx->Target, Unbound) || exprReferencesUnbound(Idx->Index, Unbound);
-                }
-            case ast::ExprKind::MemberAccess:
-                return exprReferencesUnbound(ast::cast<ast::MemberAccessExpr>(Expr)->Base, Unbound);
-            case ast::ExprKind::TypeTest:
-                {
-                    const auto* Test = ast::cast<ast::TypeTestExpr>(Expr);
-                    return exprReferencesUnbound(Test->Value, Unbound) || typeReferencesUnbound(Test->TargetType, Unbound);
-                }
-            case ast::ExprKind::FuncType:
-                return typeReferencesUnbound(ast::cast<ast::FuncTypeExpr>(Expr)->Type, Unbound);
-            default:
-                return false;
-            }
-        }
-
-        bool typeReferencesUnbound(const ast::TypeNode* Node, const std::unordered_set<core::Name>& Unbound)
-        {
-            INK_RETURN_IF(Node == nullptr || Unbound.empty(), false);
-            switch (Node->getKind())
-            {
-            case ast::TypeKind::Pointer:
-                return typeReferencesUnbound(ast::cast<ast::PointerType>(Node)->Inner, Unbound);
-            case ast::TypeKind::Reference:
-                return typeReferencesUnbound(ast::cast<ast::ReferenceType>(Node)->Inner, Unbound);
-            case ast::TypeKind::Named:
-                {
-                    const auto* Named = ast::cast<ast::NamedType>(Node);
-                    for (std::size_t I = 0U; I < Named->Segments.size(); ++I)
-                    {
-                        const auto& Seg = Named->Segments[I];
-                        if (I == 0U && Seg.name() != nullptr && Seg.name()->isIdentifier() && Unbound.contains(Seg.name()->identifier()))
-                        {
-                            return true;
-                        }
-                        for (const auto& Suffix : Seg.Suffixes)
-                        {
-                            if (const auto* Idx = Suffix.packIndex(); Idx != nullptr && exprReferencesUnbound(Idx, Unbound))
-                            {
-                                return true;
-                            }
-                            if (const auto* Args = Suffix.genericArgs())
-                            {
-                                for (const auto& Arg : *Args)
-                                {
-                                    INK_RETURN_IF(exprReferencesUnbound(Arg.Value, Unbound), true);
-                                }
-                            }
-                        }
-                    }
-                    return false;
-                }
-            case ast::TypeKind::Func:
-                {
-                    const auto* Fn = ast::cast<ast::FuncType>(Node);
-                    for (const auto& Param : Fn->Params)
-                    {
-                        INK_RETURN_IF(typeReferencesUnbound(Param.Type, Unbound), true);
-                    }
-                    return typeReferencesUnbound(Fn->ReturnType, Unbound);
-                }
-            case ast::TypeKind::Paren:
-                return exprReferencesUnbound(ast::cast<ast::ParenType>(Node)->Inner, Unbound);
-            default:
-                return false;
-            }
         }
 
         // Recursively clones an AST TypeNode / Expr replacing names in SubstMap (used for transparent generic `using` alias expansion in deduction).
@@ -286,7 +114,7 @@ namespace ink::sema
                     {
                         if (const auto It = SubstMap.find(Named->Segments[0].name()->identifier()); It != SubstMap.end())
                         {
-                            if (const auto* Replaced = typeSyntaxFromExprLocal(Ctx, It->second))
+                            if (const auto* Replaced = typeSyntaxFromExpr(Ctx, It->second))
                             {
                                 return Replaced;
                             }
@@ -493,6 +321,67 @@ namespace ink::sema
         OutHardError = false;
         INK_RETURN_IF(Skeleton.WhereAst == nullptr, true);
 
+        const auto EvaluatePredicate = [&](const ast::WhereItem& Item) -> std::expected<bool, PendingExpansionWait>
+        {
+            if (Item.PackExpansion.has_value())
+            {
+                const PackLengthMap KnownPacks = PackExpander::buildPackLengthMap(Session, SubstScope);
+                std::vector<core::Name> PackNames;
+                std::size_t ExpandedLen = 0U;
+                std::optional<SfinaeDiagTrap> PackTrap;
+                if (IsSfinaeContext)
+                {
+                    PackTrap.emplace(Session.diagEmitter());
+                }
+                const bool PackOk = Packs.collectParticipatingPacks(Item, KnownPacks, PackNames, ExpandedLen, UseSource, Item.Span);
+                if (PackTrap && PackTrap->encounteredHardError())
+                {
+                    OutHardError = true;
+                    return false;
+                }
+                if (!PackOk)
+                {
+                    OutHardError = !IsSfinaeContext;
+                    return false;
+                }
+                const ModuleId OwnerMod = Session.nameResolver().scope(SubstScope).OwnerModule;
+                while (NextWhere.PackElement < ExpandedLen)
+                {
+                    const std::size_t ElemIdx = NextWhere.PackElement;
+                    const ScopeId ElemScope = Session.nameResolver().createScope(SubstScope, OwnerMod, ScopeKind::TemplateParams);
+                    Session.nameResolver().scope(ElemScope).ActiveSkeleton = Session.nameResolver().scope(SubstScope).ActiveSkeleton;
+                    Session.nameResolver().scope(ElemScope).ActiveSyntaxRoot = Session.nameResolver().scope(SubstScope).ActiveSyntaxRoot;
+                    for (const core::Name PName : PackNames)
+                    {
+                        for (ScopeId Cur = SubstScope; Cur.valid(); Cur = Session.nameResolver().scope(Cur).Parent)
+                        {
+                            const auto& Bound = Session.nameResolver().scope(Cur).BoundTemplateArgs;
+                            if (const auto It = Bound.find(PName); It != Bound.end() && It->second.isPack())
+                            {
+                                Session.nameResolver().scope(ElemScope).BoundTemplateArgs[PName] = It->second.packElements()[ElemIdx];
+                                break;
+                            }
+                        }
+                    }
+                    const auto Eval = evaluateShortCircuitBool(Session, Services, Item.Predicate, ElemScope, IsSfinaeContext, UseSource, Item.Span, OutHardError);
+                    INK_RETURN_IF(Session.queryEngine().hasPendingExpansionWait(), std::unexpected(PendingExpansionWait{}));
+                    if (!Eval.has_value() || !*Eval)
+                    {
+                        return false;
+                    }
+                    ++NextWhere.PackElement;
+                }
+                NextWhere.PackElement = 0U;
+            }
+            else
+            {
+                const auto Eval = evaluateShortCircuitBool(Session, Services, Item.Predicate, SubstScope, IsSfinaeContext, UseSource, Item.Span, OutHardError);
+                INK_RETURN_IF(Session.queryEngine().hasPendingExpansionWait(), std::unexpected(PendingExpansionWait{}));
+                INK_RETURN_IF(!Eval.has_value() || !*Eval, false);
+                NextWhere.PackElement = 0U;
+            }
+            return true;
+        };
         const auto Items = Skeleton.WhereAst->Items;
         while (NextWhere.Item < Items.size())
         {
@@ -502,7 +391,7 @@ namespace ink::sema
                 std::optional<hir::ConstValId> ValId;
                 if (SplicePred->Substitution.isBound())
                 {
-                    if (const CodeSubstitutionSlot* Slot = Session.findCodeSubstitution(SplicePred->Substitution.Owner, SplicePred->Substitution.Index); Slot != nullptr && Slot->CapturedPayload.valid())
+                    if (const CodeSubstitutionSlot* Slot = Session.findCodeSubstitution(SplicePred->Substitution, false); Slot != nullptr && Slot->CapturedPayload.valid())
                     {
                         ValId = Slot->CapturedPayload;
                     }
@@ -511,6 +400,7 @@ namespace ink::sema
                 {
                     ValId = Services.Evaluate(SplicePred->Inner, std::nullopt, SubstScope, UseSource, nullptr);
                 }
+                INK_RETURN_IF(Session.queryEngine().hasPendingExpansionWait(), std::unexpected(PendingExpansionWait{}));
                 if (!ValId.has_value())
                 {
                     OutHardError = !IsSfinaeContext;
@@ -564,78 +454,26 @@ namespace ink::sema
                     NextWhere.PackElement = 0U;
                     continue;
                 }
-                for (const SplicedCodeSlot& OnePred : SplicedPreds)
+                while (NextWhere.SpliceElement < SplicedPreds.size())
                 {
-                    const auto Eval = evaluateShortCircuitBool(Session, Services, OnePred.Slot.Expression, SubstScope, IsSfinaeContext, UseSource, Item.Span, OutHardError);
-                    if (!Eval.has_value() || !*Eval)
+                    const auto& OnePred = SplicedPreds[NextWhere.SpliceElement];
+                    ast::WhereItem Restored{OnePred.Slot.Expression, std::nullopt, Item.Span};
+                    if (const auto* Fragment = Session.findCodeFragment(OnePred.OriginFragment); Fragment && Fragment->IsWherePackExpansion)
                     {
-                        return false;
+                        Restored.PackExpansion = ast::TokenOrigin{Fragment->WherePackSource, Fragment->WherePackSpan, Fragment->WherePackTokenOrdinal};
+                        Restored.Span = Fragment->Span;
                     }
+                    const auto Value = EvaluatePredicate(Restored);
+                    INK_RETURN_IF(!Value || !*Value, Value);
+                    ++NextWhere.SpliceElement;
                 }
                 ++NextWhere.Item;
-                NextWhere.PackElement = 0U;
+                NextWhere.SpliceElement = 0;
                 continue;
             }
-            if (Item.PackExpansion.has_value())
-            {
-                const PackLengthMap KnownPacks = PackExpander::buildPackLengthMap(Session, SubstScope);
-                std::vector<core::Name> PackNames;
-                std::size_t ExpandedLen = 0U;
-                std::optional<SfinaeDiagTrap> PackTrap;
-                if (IsSfinaeContext)
-                {
-                    PackTrap.emplace(Session.diagEmitter());
-                }
-                const bool PackOk = Packs.collectParticipatingPacks(Item, KnownPacks, PackNames, ExpandedLen, UseSource, Item.Span);
-                if (PackTrap && PackTrap->encounteredHardError())
-                {
-                    OutHardError = true;
-                    return false;
-                }
-                if (!PackOk)
-                {
-                    OutHardError = !IsSfinaeContext;
-                    return false;
-                }
-                const ModuleId OwnerMod = Session.nameResolver().scope(SubstScope).OwnerModule;
-                while (NextWhere.PackElement < ExpandedLen)
-                {
-                    const std::size_t ElemIdx = NextWhere.PackElement;
-                    const ScopeId ElemScope = Session.nameResolver().createScope(SubstScope, OwnerMod, ScopeKind::TemplateParams);
-                    Session.nameResolver().scope(ElemScope).ActiveSkeleton = Session.nameResolver().scope(SubstScope).ActiveSkeleton;
-                    Session.nameResolver().scope(ElemScope).ActiveSyntaxRoot = Session.nameResolver().scope(SubstScope).ActiveSyntaxRoot;
-                    for (const core::Name PName : PackNames)
-                    {
-                        for (ScopeId Cur = SubstScope; Cur.valid(); Cur = Session.nameResolver().scope(Cur).Parent)
-                        {
-                            const auto& Bound = Session.nameResolver().scope(Cur).BoundTemplateArgs;
-                            if (const auto It = Bound.find(PName); It != Bound.end() && It->second.isPack())
-                            {
-                                Session.nameResolver().scope(ElemScope).BoundTemplateArgs[PName] = It->second.packElements()[ElemIdx];
-                                break;
-                            }
-                        }
-                    }
-                    const auto Eval = evaluateShortCircuitBool(Session, Services, Item.Predicate, ElemScope, IsSfinaeContext, UseSource, Item.Span, OutHardError);
-                    ++NextWhere.PackElement;
-                    if (!Eval.has_value() || !*Eval)
-                    {
-                        return false;
-                    }
-                }
-                ++NextWhere.Item;
-                NextWhere.PackElement = 0U;
-            }
-            else
-            {
-                const auto Eval = evaluateShortCircuitBool(Session, Services, Item.Predicate, SubstScope, IsSfinaeContext, UseSource, Item.Span, OutHardError);
-                ++NextWhere.Item;
-                NextWhere.PackElement = 0U;
-                if (!Eval.has_value() || !*Eval)
-                {
-                    return false;
-                }
-            }
+            const auto Value = EvaluatePredicate(Item);
+            INK_RETURN_IF(!Value || !*Value, Value);
+            ++NextWhere.Item;
         }
         return true;
     }
@@ -785,7 +623,7 @@ namespace ink::sema
         return *Interned;
     }
 
-    bool GenericDeducer::bindExplicitArgs(const TemplateSkeleton& Skeleton, std::span<const ast::GenericArg> ExplicitArgs, ScopeId CallScope, std::vector<ParamSlot>& Slots, bool& PackLocked, bool IsSfinaeContext, core::SourceId Source, core::SourceRange Span, DeductionResult& OutFail)
+    bool GenericDeducer::bindExplicitArgs(const TemplateSkeleton& Skeleton, std::span<const ast::GenericArg> ExplicitArgs, ScopeId CallScope, std::vector<ParamSlot>& Slots, bool& PackLocked, bool IsSfinaeContext, core::SourceId Source, core::SourceRange Span, DeductionResult& OutFail, std::size_t FirstExplicit)
     {
         // Expand any pack-expanded explicit generic args (e.g. count[Us...](1, 2)) from CallScope first.
         struct ExpandedExplicitArg
@@ -892,10 +730,10 @@ namespace ink::sema
         };
 
         bool SeenNamed = false;
-        std::size_t PosIdx = 0U;
+        std::size_t PosIdx = FirstExplicit;
         std::vector<hir::GenericArg> PackAccum;
         std::optional<std::size_t> PackParamIndex;
-        for (std::size_t I = 0U; I < Skeleton.Params.size(); ++I)
+        for (std::size_t I = FirstExplicit; I < Skeleton.Params.size(); ++I)
         {
             if (Skeleton.Params[I].IsPack)
             {
@@ -911,7 +749,7 @@ namespace ink::sema
             {
                 SeenNamed = true;
                 const auto Found = findParamIndex(Skeleton, *Arg.Label);
-                if (!Found.has_value())
+                if (!Found.has_value() || *Found < FirstExplicit)
                 {
                     return Fail("unknown template parameter '" + std::string(core::NamePool::instance().text(*Arg.Label)) + "'", Arg.Span);
                 }
@@ -1007,7 +845,7 @@ namespace ink::sema
         {
             if (Paren->Suffixes.empty() && Paren->TailSegments.empty())
             {
-                if (const auto* Inner = typeSyntaxFromExprLocal(Session.syntheticAstContext(), Paren->Inner))
+                if (const auto* Inner = typeSyntaxFromExpr(Session.syntheticAstContext(), Paren->Inner))
                 {
                     return unifyPatternWithType(Skeleton, Inner, Concrete, IsCallArgPosition, AllowConstPtrRelax, Slots, PackLocked, CallScope, Source, Span);
                 }
@@ -1266,7 +1104,7 @@ namespace ink::sema
                 if (*Ctor == BuiltinTypeConstructor::Array)
                 {
                     INK_RETURN_IF(ConcreteInfo.Kind != hir::SemTypeKind::Array || PatArgs.size() != 2U, false);
-                    const auto* ElemPat = typeSyntaxFromExprLocal(Session.syntheticAstContext(), PatArgs[0].Value);
+                    const auto* ElemPat = typeSyntaxFromExpr(Session.syntheticAstContext(), PatArgs[0].Value);
                     INK_RETURN_IF(!unifyPatternWithType(Skeleton, ElemPat, ConcreteInfo.ElementType, false, false, Slots, PackLocked, CallScope, Source, Span), false);
                     // Match value param N if Count expr is a bare template value param identifier.
                     const ast::Expr* CountExpr = PatArgs[1].Value;
@@ -1309,7 +1147,7 @@ namespace ink::sema
                     {
                         return false;
                     }
-                    const auto* ElemPat = typeSyntaxFromExprLocal(Session.syntheticAstContext(), PatArgs[0].Value);
+                    const auto* ElemPat = typeSyntaxFromExpr(Session.syntheticAstContext(), PatArgs[0].Value);
                     return unifyPatternWithType(Skeleton, ElemPat, ConcreteInfo.ElementType, false, false, Slots, PackLocked, CallScope, Source, Span);
                 }
                 if (*Ctor == BuiltinTypeConstructor::Tuple)
@@ -1335,7 +1173,7 @@ namespace ink::sema
                         INK_RETURN_IF(PatArgs.size() != ConcreteInfo.TupleElements.size(), false);
                         for (std::size_t I = 0U; I < PatArgs.size(); ++I)
                         {
-                            const auto* ElemPat = typeSyntaxFromExprLocal(Session.syntheticAstContext(), PatArgs[I].Value);
+                            const auto* ElemPat = typeSyntaxFromExpr(Session.syntheticAstContext(), PatArgs[I].Value);
                             INK_RETURN_IF(!unifyPatternWithType(Skeleton, ElemPat, ConcreteInfo.TupleElements[I], false, false, Slots, PackLocked, CallScope, Source, Span), false);
                         }
                         return true;
@@ -1345,7 +1183,7 @@ namespace ink::sema
                     INK_RETURN_IF(ConcreteInfo.TupleElements.size() < PrefixLen + SuffixLen, false);
                     for (std::size_t I = 0U; I < PrefixLen; ++I)
                     {
-                        const auto* ElemPat = typeSyntaxFromExprLocal(Session.syntheticAstContext(), PatArgs[I].Value);
+                        const auto* ElemPat = typeSyntaxFromExpr(Session.syntheticAstContext(), PatArgs[I].Value);
                         INK_RETURN_IF(!unifyPatternWithType(Skeleton, ElemPat, ConcreteInfo.TupleElements[I], false, false, Slots, PackLocked, CallScope, Source, Span), false);
                     }
                     const std::size_t MidLen = ConcreteInfo.TupleElements.size() - PrefixLen - SuffixLen;
@@ -1378,7 +1216,7 @@ namespace ink::sema
                     }
                     for (std::size_t I = 0U; I < SuffixLen; ++I)
                     {
-                        const auto* ElemPat = typeSyntaxFromExprLocal(Session.syntheticAstContext(), PatArgs[PrefixLen + 1U + I].Value);
+                        const auto* ElemPat = typeSyntaxFromExpr(Session.syntheticAstContext(), PatArgs[PrefixLen + 1U + I].Value);
                         INK_RETURN_IF(!unifyPatternWithType(Skeleton, ElemPat, ConcreteInfo.TupleElements[PrefixLen + MidLen + I], false, false, Slots, PackLocked, CallScope, Source, Span), false);
                     }
                     return true;
@@ -1404,7 +1242,7 @@ namespace ink::sema
                         {
                             SubstMap[AliasSkel->Params[I].Name] = PatArgs[I].Value;
                         }
-                        if (const auto* RhsType = typeSyntaxFromExprLocal(Session.syntheticAstContext(), AliasAst->AliasedExpr))
+                        if (const auto* RhsType = typeSyntaxFromExpr(Session.syntheticAstContext(), AliasAst->AliasedExpr))
                         {
                             const auto* ExpandedRhs = substituteTypePattern(Session.syntheticAstContext(), RhsType, SubstMap);
                             return unifyPatternWithType(Skeleton, ExpandedRhs, Concrete, IsCallArgPosition, AllowConstPtrRelax, Slots, PackLocked, CallScope, Source, Span);
@@ -1424,7 +1262,7 @@ namespace ink::sema
                         }
                         if (ConcreteArgs[I].isType())
                         {
-                            const auto* SubPat = typeSyntaxFromExprLocal(Session.syntheticAstContext(), PatArgs[I].Value);
+                            const auto* SubPat = typeSyntaxFromExpr(Session.syntheticAstContext(), PatArgs[I].Value);
                             INK_RETURN_IF(!unifyPatternWithType(Skeleton, SubPat, ConcreteArgs[I].typeArg(), false, false, Slots, PackLocked, CallScope, Source, Span), false);
                         }
                         else if (ConcreteArgs[I].isValue())
@@ -1727,6 +1565,45 @@ namespace ink::sema
         return Result;
     }
 
+    template <typename GetElement>
+    bool GenericDeducer::deduceParameterPack(const TemplateSkeleton& Skeleton, const ast::TypeNode* Pattern, std::size_t Count, GetElement Get, bool IsCall, std::vector<ParamSlot>& Slots, bool PackLocked, ScopeId Scope, core::SourceId Source)
+    {
+        std::size_t Index = 0U;
+        while (Index < Skeleton.Params.size() && !Skeleton.Params[Index].IsPack)
+        {
+            ++Index;
+        }
+        INK_RETURN_IF(Index == Skeleton.Params.size(), true);
+        if (PackLocked)
+        {
+            return Slots[Index].Bound && Slots[Index].Bound->packElements().size() == Count;
+        }
+
+        // Match a scalar slot at each position. Other bindings (e.g. T in
+        // Pair[T, Us]...) are shared across every element of the expansion.
+        TemplateSkeleton ElementSkeleton = Skeleton;
+        ElementSkeleton.Params[Index].IsPack = false;
+        std::vector<hir::GenericArg> Elements;
+        Elements.reserve(Count);
+        const auto Previous = Slots[Index].Bound;
+        for (std::size_t I = 0; I < Count; ++I)
+        {
+            const auto [Type, Span] = Get(I);
+            Slots[Index] = {};
+            INK_RETURN_IF(!unifyPatternWithType(ElementSkeleton, Pattern, Type, IsCall, IsCall, Slots, false, Scope, Source, Span) || !Slots[Index].Bound, false);
+            Elements.push_back(*Slots[Index].Bound);
+        }
+        const auto Pack = hir::GenericArg::makePack(Session.hirArena().copySlice<hir::GenericArg>(Elements));
+        if (Previous && *Previous != Pack)
+        {
+            Slots[Index].Conflict = true;
+            return false;
+        }
+        Slots[Index] = {};
+        Slots[Index].Bound = Pack;
+        return true;
+    }
+
     DeductionResult GenericDeducer::deduceForExpectedFuncType(const TemplateSkeleton& Skeleton, bool HasExplicitGenericArgs, std::span<const ast::GenericArg> ExplicitArgs, const hir::SemFuncSig& ExpectedSig, ScopeId UseScope, bool IsSfinaeContext, core::SourceId UseSource, core::SourceRange UseSpan)
     {
         DeductionResult Result;
@@ -1795,27 +1672,14 @@ namespace ink::sema
             const auto* PackN = FnAst->Params.Params[*PackParamIdx].normal();
             if (PackN != nullptr && PackN->Type != nullptr)
             {
-                const ast::TypeNode* Inner = PackN->Type;
-                if (const auto* Ref = ast::dynCast<ast::ReferenceType>(Inner))
+                auto getElement = [&](std::size_t I)
                 {
-                    Inner = Ref->Inner;
-                }
-                if (const auto* Named = ast::dynCast<ast::NamedType>(Inner); Named != nullptr && Named->Segments.size() == 1U && Named->Segments[0].Suffixes.empty() && Named->Segments[0].name() != nullptr && Named->Segments[0].name()->isIdentifier())
+                    return std::pair{ExpectedSig.Params[PrefixLen + I].Type, UseSpan};
+                };
+                if (!deduceParameterPack(Skeleton, PackN->Type, MidLen, getElement, false, Slots, PackLocked, UseScope, UseSource))
                 {
-                    if (const auto TIdx = findParamIndex(Skeleton, Named->Segments[0].name()->identifier()); TIdx.has_value() && Skeleton.Params[*TIdx].IsPack && !PackLocked)
-                    {
-                        std::vector<hir::GenericArg> Deduced;
-                        for (std::size_t M = 0U; M < MidLen; ++M)
-                        {
-                            hir::TypeId Ty = ExpectedSig.Params[PrefixLen + M].Type;
-                            if (ast::isa<ast::ReferenceType>(PackN->Type) && Session.typeTable().get(Ty).Kind == hir::SemTypeKind::Reference)
-                            {
-                                Ty = Session.typeTable().get(Ty).ElementType;
-                            }
-                            Deduced.push_back(hir::GenericArg::makeType(Ty));
-                        }
-                        Slots[*TIdx].Bound = hir::GenericArg::makePack(Session.hirArena().copySlice<hir::GenericArg>(Deduced));
-                    }
+                    Result.Failure = IsSfinaeContext ? DeductionFailureKind::SfinaeRejected : DeductionFailureKind::HardError;
+                    return Result;
                 }
             }
             for (std::size_t I = 0U; I < SuffixLen; ++I)
@@ -1845,11 +1709,12 @@ namespace ink::sema
         return Result;
     }
 
-    DeductionResult GenericDeducer::deduceForCall(const TemplateSkeleton& Skeleton, bool HasExplicitGenericArgs, std::span<const ast::GenericArg> ExplicitArgs, std::span<const CallArgCandidateView> CallArgs, ScopeId CallScope, bool IsSfinaeContext, bool DeferContextualLambdaBody, core::SourceId CallSource, core::SourceRange CallSpan, const hir::MonomorphKey* HostInstance)
+    DeductionResult GenericDeducer::deduceForCall(const TemplateSkeleton& Skeleton, bool HasExplicitGenericArgs, std::span<const ast::GenericArg> ExplicitArgs, std::span<const CallArgCandidateView> CallArgs, ScopeId CallScope, bool IsSfinaeContext, bool DeferContextualLambdaBody, core::SourceId CallSource, core::SourceRange CallSpan, const hir::MonomorphKey* HostInstance, std::size_t FirstExplicit)
     {
         DeductionResult Result;
         const auto* FnAst = ast::dynCast<ast::FuncDecl>(Skeleton.AstDecl);
-        if (FnAst == nullptr)
+        const auto* Decorator = ast::dynCast<ast::DecoratorDecl>(Skeleton.AstDecl);
+        if (!FnAst && (!Decorator || Decorator->Params.Params.empty()))
         {
             Result.Failure = DeductionFailureKind::SfinaeRejected;
             return Result;
@@ -1859,11 +1724,11 @@ namespace ink::sema
         bool PackLocked = false;
         if (HasExplicitGenericArgs)
         {
-            INK_RETURN_IF(!bindExplicitArgs(Skeleton, ExplicitArgs, CallScope, Slots, PackLocked, IsSfinaeContext, CallSource, CallSpan, Result), Result);
+            INK_RETURN_IF(!bindExplicitArgs(Skeleton, ExplicitArgs, CallScope, Slots, PackLocked, IsSfinaeContext, CallSource, CallSpan, Result, FirstExplicit), Result);
         }
 
-        // Map CallArgs to FnAst->Params (handling labels, defaults, and optional single parameter pack).
-        const auto RawParams = FnAst->Params.Params;
+        // The first decorator argument is supplied by the compiler.
+        const auto RawParams = FnAst ? FnAst->Params.Params : Decorator->Params.Params.subspan(1U);
         std::optional<std::size_t> PackParamPos;
         for (std::size_t P = 0U; P < RawParams.size(); ++P)
         {
@@ -1915,7 +1780,7 @@ namespace ink::sema
                 {
                     if (NextPosParam >= RawParams.size())
                     {
-                        if (!FnAst->Params.HasCVariadic)
+                        if (!FnAst || !FnAst->Params.HasCVariadic)
                         {
                             Result.Failure = IsSfinaeContext ? DeductionFailureKind::SfinaeRejected : DeductionFailureKind::HardError;
                             return Result;
@@ -1982,84 +1847,24 @@ namespace ink::sema
             const auto* PackN = RawParams[*PackParamPos].normal();
             if (PackN != nullptr && PackN->Type != nullptr)
             {
-                // Find the template pack param in Skeleton.
-                std::optional<std::size_t> TemplatePackIdx;
-                for (std::size_t T = 0U; T < Skeleton.Params.size(); ++T)
+                auto getElement = [&](std::size_t I)
                 {
-                    if (Skeleton.Params[T].IsPack)
+                    const auto& Arg = CallArgs[PackArgIndices[I]];
+                    hir::TypeId Type = Arg.Type;
+                    if (Arg.IsUntypedInt)
                     {
-                        TemplatePackIdx = T;
-                        break;
+                        Type = Session.typeTable().builtinInt(64U, hir::Signedness::Signed);
                     }
-                }
-                if (TemplatePackIdx.has_value() && PackLocked && Slots[*TemplatePackIdx].Bound.has_value())
+                    else if (Arg.IsUntypedFloat)
+                    {
+                        Type = hir::TypeTable::builtin(hir::BuiltinType::F64);
+                    }
+                    return std::pair{Type, Arg.Span};
+                };
+                if (!deduceParameterPack(Skeleton, PackN->Type, PackArgIndices.size(), getElement, true, Slots, PackLocked, CallScope, CallSource))
                 {
-                    // Explicit pack length locked: call arg count for pack must match!
-                    if (Slots[*TemplatePackIdx].Bound->packElements().size() != PackArgIndices.size())
-                    {
-                        Result.Failure = IsSfinaeContext ? DeductionFailureKind::SfinaeRejected : DeductionFailureKind::HardError;
-                        return Result;
-                    }
-                }
-                else if (TemplatePackIdx.has_value() && !PackLocked)
-                {
-                    // Strip top-level & / &const from pack pattern to deduce element types.
-                    const ast::TypeNode* ElemPattern = PackN->Type;
-                    if (const auto* Ref = ast::dynCast<ast::ReferenceType>(ElemPattern))
-                    {
-                        ElemPattern = Ref->Inner;
-                    }
-                    std::vector<hir::GenericArg> DeducedPack;
-                    DeducedPack.reserve(PackArgIndices.size());
-                    const core::Name PackParamName = Skeleton.Params[*TemplatePackIdx].Name;
-                    for (const std::size_t ArgIdx : PackArgIndices)
-                    {
-                        const auto& Arg = CallArgs[ArgIdx];
-                        hir::TypeId EffectiveArgType = Arg.Type;
-                        if (Arg.IsUntypedInt)
-                        {
-                            EffectiveArgType = Session.typeTable().builtinInt(64U, hir::Signedness::Signed);
-                        }
-                        else if (Arg.IsUntypedFloat)
-                        {
-                            EffectiveArgType = hir::TypeTable::builtin(hir::BuiltinType::F64);
-                        }
-                        // Check if ElemPattern is simply `Ts`!
-                        if (const auto* Named = ast::dynCast<ast::NamedType>(ElemPattern); Named != nullptr && Named->Segments.size() == 1U && Named->Segments[0].Suffixes.empty() && Named->Segments[0].name() != nullptr && Named->Segments[0].name()->isIdentifier() && Named->Segments[0].name()->identifier() == PackParamName)
-                        {
-                            DeducedPack.push_back(hir::GenericArg::makeType(EffectiveArgType));
-                        }
-                        else
-                        {
-                            // Nested pack pattern e.g. `Pair[T, Us]...`: create temporary single-element slot for PackParamName and unify!
-                            TemplateSkeleton TempSkel = Skeleton;
-                            TempSkel.Params[*TemplatePackIdx].IsPack = false;
-                            std::vector<ParamSlot> TempSlots = Slots;
-                            TempSlots[*TemplatePackIdx] = ParamSlot{};
-                            if (!unifyPatternWithType(TempSkel, ElemPattern, EffectiveArgType, true, true, TempSlots, false, CallScope, CallSource, Arg.Span) || !TempSlots[*TemplatePackIdx].Bound.has_value())
-                            {
-                                Result.Failure = IsSfinaeContext ? DeductionFailureKind::SfinaeRejected : DeductionFailureKind::HardError;
-                                return Result;
-                            }
-                            DeducedPack.push_back(*TempSlots[*TemplatePackIdx].Bound);
-                            // Merge non-pack bindings (e.g. T in Pair[T, Us]...) back to Slots!
-                            for (std::size_t K = 0U; K < Slots.size(); ++K)
-                            {
-                                if (K != *TemplatePackIdx)
-                                {
-                                    Slots[K] = TempSlots[K];
-                                }
-                            }
-                        }
-                    }
-                    const auto NewPack = hir::GenericArg::makePack(Session.hirArena().copySlice<hir::GenericArg>(DeducedPack));
-                    if (Slots[*TemplatePackIdx].Bound.has_value() && *Slots[*TemplatePackIdx].Bound != NewPack)
-                    {
-                        Slots[*TemplatePackIdx].Conflict = true;
-                        Result.Failure = IsSfinaeContext ? DeductionFailureKind::SfinaeRejected : DeductionFailureKind::HardError;
-                        return Result;
-                    }
-                    Slots[*TemplatePackIdx].Bound = NewPack;
+                    Result.Failure = IsSfinaeContext ? DeductionFailureKind::SfinaeRejected : DeductionFailureKind::HardError;
+                    return Result;
                 }
             }
         }
@@ -2090,7 +1895,7 @@ namespace ink::sema
                 while (Cont->NextWhere.Item < Skeleton.WhereAst->Items.size())
                 {
                     const auto& Item = Skeleton.WhereAst->Items[Cont->NextWhere.Item];
-                    if (exprReferencesUnbound(Item.Predicate, UnboundNames))
+                    if (exprMentionsAnyName(Item.Predicate, UnboundNames))
                     {
                         break;
                     }
@@ -2108,7 +1913,7 @@ namespace ink::sema
             for (auto& LamPos : DeferredLambdas)
             {
                 const auto* N = RawParams[LamPos.Parameter].normal();
-                if (N != nullptr && N->Type != nullptr && !typeReferencesUnbound(N->Type, UnboundNames))
+                if (N != nullptr && N->Type != nullptr && !typeMentionsAnyName(N->Type, UnboundNames))
                 {
                     const hir::TypeId Expected = Types.resolveTypeNode(N->Type, PartialScope, {}, TypePositionKind::ValueParam, nullptr, false);
                     if (Expected.valid() && Expected != Session.typeTable().builtinError())
@@ -2124,7 +1929,7 @@ namespace ink::sema
                     std::vector<hir::SemFuncParam> KnownParams;
                     for (const auto& FP : FPat->Params)
                     {
-                        if (FP.IsPackExpansion || typeReferencesUnbound(FP.Type, UnboundNames))
+                        if (FP.IsPackExpansion || typeMentionsAnyName(FP.Type, UnboundNames))
                         {
                             AllParamsKnown = false;
                             break;
@@ -2142,7 +1947,7 @@ namespace ink::sema
                         hir::SemFuncSig PartialSig;
                         PartialSig.Spelling = FPat->Spelling;
                         PartialSig.Params = KnownParams;
-                        PartialSig.ReturnType = !typeReferencesUnbound(FPat->ReturnType, UnboundNames) ? Types.resolveTypeNode(FPat->ReturnType, PartialScope, {}, TypePositionKind::ReturnType, nullptr, false) : Session.typeTable().builtinError();
+                        PartialSig.ReturnType = !typeMentionsAnyName(FPat->ReturnType, UnboundNames) ? Types.resolveTypeNode(FPat->ReturnType, PartialScope, {}, TypePositionKind::ReturnType, nullptr, false) : Session.typeTable().builtinError();
                         LamPos.ExpectedType = Session.typeTable().internFunc(PartialSig);
                     }
                 }
@@ -2289,7 +2094,7 @@ namespace ink::sema
         if (OwnerHdr->Kind == SemDeclKind::TypeAlias && OwnerHdr->AstDecl != nullptr)
         {
             const auto* AliasAst = ast::cast<ast::TypeAliasDecl>(OwnerHdr->AstDecl);
-            if (const auto* RhsNamed = namedTypeFromExprLocal(Session.syntheticAstContext(), AliasAst->AliasedExpr); RhsNamed != nullptr && RhsNamed->Segments.size() == 1U && RhsNamed->Segments[0].name() != nullptr && RhsNamed->Segments[0].name()->isIdentifier())
+            if (const auto* RhsNamed = namedTypeFromExpr(Session.syntheticAstContext(), AliasAst->AliasedExpr); RhsNamed != nullptr && RhsNamed->Segments.size() == 1U && RhsNamed->Segments[0].name() != nullptr && RhsNamed->Segments[0].name()->isIdentifier())
             {
                 const core::Name TargetName = RhsNamed->Segments[0].name()->identifier();
                 const auto Lookup = Session.unwrapModuleLoad(Session.nameResolver().lookupUnqualified(OwnerTypeOrAliasSkeleton.DefinitionScope, TargetName, {}, 0U));
@@ -2346,7 +2151,22 @@ namespace ink::sema
                     {
                         TemplateParamDesc Desc;
                         Desc.Name = Normal->Name.identifier();
-                        Desc.IsTypeParam = true;
+                        Desc.ValueParamTypeAst = Normal->Type;
+                        if (Normal->Type)
+                        {
+                            std::unordered_set<core::Name> OuterNames;
+                            for (const auto& Param : Combined.Params)
+                            {
+                                OuterNames.insert(Param.Name);
+                            }
+                            Desc.TypeIsDependent = typeMentionsAnyName(Normal->Type, OuterNames);
+                            if (!Desc.TypeIsDependent)
+                            {
+                                Desc.ResolvedValueParamType = Types.resolveTypeNode(Normal->Type, SkelForParams.DefinitionScope, {}, TypePositionKind::GeneralTypeExpr, nullptr, true);
+                                INK_RETURN_IF(Desc.ResolvedValueParamType == Session.typeTable().builtinError(), );
+                            }
+                            Desc.IsTypeParam = !Desc.TypeIsDependent && Desc.ResolvedValueParamType == Session.typeTable().builtinMetaType();
+                        }
                         Desc.IsPack = Normal->IsPack;
                         Desc.HasDefault = Normal->DefaultValue != nullptr;
                         Desc.DefaultArgAst = Normal->DefaultValue;
@@ -2357,58 +2177,28 @@ namespace ink::sema
             }
             // If non-static instance method called as Type.method(selfObj, args...), prepend implicit Self param!
             std::span<const CallArgCandidateView> EffectiveArgs = CallArgs;
-            std::vector<ParamSlot> PreSlots(Combined.Params.size());
-            bool PackLocked = false;
             if (!IsStaticOrCtor && FnAst->Receiver.has_value() && !CallArgs.empty())
             {
-                // Match first arg against Owner[OwnerParams...]!
-                const auto& SelfArg = CallArgs.front();
-                if (SelfArg.Type.valid())
+                const auto& Receiver = CallArgs.front();
+                if (Receiver.Type.valid())
                 {
-                    const auto& SelfInfo = Session.typeTable().get(SelfArg.Type);
-                    if (SelfInfo.Kind == hir::SemTypeKind::NominalInstance && SelfInfo.NominalDef == OwnerTypeOrAliasSkeleton.TemplateDef && SelfInfo.InstanceKey != nullptr)
+                    const auto& Info = Session.typeTable().get(Receiver.Type);
+                    if (Info.Kind == hir::SemTypeKind::NominalInstance && Info.NominalDef == OwnerTypeOrAliasSkeleton.TemplateDef && Info.InstanceKey && Info.InstanceKey->CanonicalArgs.size() == OwnerParamCount)
                     {
-                        for (std::size_t I = 0U; I < OwnerParamCount && I < SelfInfo.InstanceKey->CanonicalArgs.size(); ++I)
-                        {
-                            PreSlots[I].Bound = SelfInfo.InstanceKey->CanonicalArgs[I];
-                        }
+                        const auto Args = Info.InstanceKey->CanonicalArgs;
+                        AddSolution(std::vector<hir::GenericArg>(Args.begin(), Args.end()));
+                        return;
                     }
                 }
                 EffectiveArgs = CallArgs.subspan(1U);
             }
-            if (PreSlots.size() >= OwnerParamCount && std::all_of(PreSlots.begin(), PreSlots.begin() + static_cast<std::ptrdiff_t>(OwnerParamCount), [](const ParamSlot& S)
-                                                                  {
-                                                                      return S.Bound.has_value();
-                                                                  }))
-            {
-                std::vector<hir::GenericArg> OwnerArgs;
-                for (std::size_t I = 0U; I < OwnerParamCount; ++I)
-                {
-                    OwnerArgs.push_back(*PreSlots[I].Bound);
-                }
-                AddSolution(std::move(OwnerArgs));
-                return;
-            }
-            // Also bind explicit method args if present (mapped onto the method's suffix params).
-            if (HasExplicitMethodArgs && FnAst->modifiers().Template != nullptr)
-            {
-                for (std::size_t M = 0U; M < ExplicitMethodArgs.size() && OwnerParamCount + M < Combined.Params.size(); ++M)
-                {
-                    bool Hard = false;
-                    if (const auto Val = evaluateSingleExplicitArg(Combined.Params[OwnerParamCount + M], ExplicitMethodArgs[M].Value, CallScope, CallSource, ExplicitMethodArgs[M].Span, true, Hard))
-                    {
-                        PreSlots[OwnerParamCount + M].Bound = *Val;
-                        PreSlots[OwnerParamCount + M].Explicit = true;
-                    }
-                }
-            }
-            auto Deduced = deduceForCall(Combined, false, {}, EffectiveArgs, CallScope, true, false, CallSource, CallSpan);
+            // Explicit arguments describe the method suffix only. Owner slots remain available for deduction.
+            auto Deduced = deduceForCall(Combined, HasExplicitMethodArgs, ExplicitMethodArgs, EffectiveArgs, CallScope, true, false, CallSource, CallSpan, nullptr, OwnerParamCount);
             if (Deduced.succeeded() && Deduced.CanonicalArgs.size() >= OwnerParamCount)
             {
                 std::vector<hir::GenericArg> OwnerArgs(Deduced.CanonicalArgs.begin(), Deduced.CanonicalArgs.begin() + static_cast<std::ptrdiff_t>(OwnerParamCount));
                 AddSolution(std::move(OwnerArgs));
             }
-            static_cast<void>(PackLocked);
         };
 
         // 3. Collect candidates from OwnerTypeOrAliasSkeleton's known deductible members (and synthesized field constructor).

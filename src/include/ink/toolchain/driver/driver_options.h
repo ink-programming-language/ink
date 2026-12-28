@@ -132,6 +132,8 @@ namespace ink::toolchain::driver
             std::string DynamicLibExtension;
     };
 
+    core::Diagnostic targetCapabilityDiagnostic(core::SourceId Source, core::SourceRange Span, std::string_view Triple, std::string_view Description);
+
     class TargetSpecResolver final
     {
         public:

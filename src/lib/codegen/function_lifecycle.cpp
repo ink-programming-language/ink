@@ -99,14 +99,8 @@ namespace ink::codegen
                 INK_RETURN_IF(!Layout || Args.size() != (Union ? 1U : Layout->Fields.size()), Invalid());
                 // Named arguments are evaluated in source order, directly into
                 // the field selected by the inverse of the binding permutation.
-                std::vector<std::size_t> Fields(Args.size(), Args.size());
-                INK_RETURN_IF(!Map.empty() && Map.size() != Args.size(), Invalid());
-                for (std::size_t I = 0; I < Args.size(); ++I)
-                {
-                    const std::size_t Eval = Map.empty() ? I : Map[I];
-                    INK_RETURN_IF(Eval >= Args.size() || Fields[Eval] != Args.size(), Invalid());
-                    Fields[Eval] = Union ? Plan.ActiveUnionFieldIndex : I;
-                }
+                std::vector<std::uint32_t> Fields(Args.size());
+                INK_RETURN_IF(!hir::invertArgumentMapping(Map, Fields), Invalid());
                 if (Union && hir::hasTypeFlag(Session.typeTable().get(Plan.ConstructedType).Flags, hir::TypeFlags::IsPlainUnion))
                 {
                     INK_RETURN_IF(Plan.ActiveUnionFieldIndex >= Layout->Fields.size(), Invalid());
@@ -114,7 +108,7 @@ namespace ink::codegen
                 }
                 for (std::size_t I = 0; I < Args.size(); ++I)
                 {
-                    const auto Field = fieldAddress(Plan.ConstructedType, Dest, Fields[I], Builder);
+                    const auto Field = fieldAddress(Plan.ConstructedType, Dest, Union ? Plan.ActiveUnionFieldIndex : Fields[I], Builder);
                     INK_RETURN_IF(!emitInto(Args[I], Field, Builder), false);
                 }
                 break;

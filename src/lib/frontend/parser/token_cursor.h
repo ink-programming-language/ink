@@ -126,7 +126,7 @@ namespace ink::frontend::parser
             explicit TokenCursor(const tokenizer::TokenBuffer& Buffer);
             TokenCursor(std::span<const tokenizer::Token> Tokens, std::string_view SourceText, std::shared_ptr<const tokenizer::TokenPayloadArena> Payloads = {});
 
-            static TokenCursor fromQuoteTokens(std::span<const ast::QuoteToken> QuoteTokens, core::SourceRange ContainerSpan, std::uint32_t SubstitutionOwner);
+            static TokenCursor fromQuoteTokens(std::span<const ast::QuoteToken> QuoteTokens, core::SourceRange ContainerSpan, std::uint32_t SubstitutionOwner, const ast::ASTContext* OwnerContext = nullptr);
 
             // Token references remain stable across advancement. The direct input and
             // replay arena must outlive the cursor and any references borrowed from it.
@@ -169,7 +169,7 @@ namespace ink::frontend::parser
 
             TokenCursor(std::vector<ReplayEntry> ReplayEntries, std::vector<ast::QuotePlaceholderPayload> Placeholders);
 
-            static void appendQuoteTokens(std::span<const ast::QuoteToken> QuoteTokens, std::vector<ReplayEntry>& Out, std::vector<ast::QuotePlaceholderPayload>& Placeholders, std::uint32_t SubstitutionOwner);
+            static void appendQuoteTokens(std::span<const ast::QuoteToken> QuoteTokens, std::vector<ReplayEntry>& Out, std::vector<ast::QuotePlaceholderPayload>& Placeholders, std::uint32_t SubstitutionOwner, const ast::ASTContext* OwnerContext = nullptr);
 
             std::size_t streamSize() const noexcept;
             std::size_t lookaheadIndex(std::size_t Offset) const noexcept;

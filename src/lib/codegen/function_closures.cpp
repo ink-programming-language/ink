@@ -114,7 +114,7 @@ namespace ink::codegen
         Dest = selectResultAddress(Dest, Builder);
         const std::uint64_t StorageBytes = std::max<std::uint64_t>(Session.target().pointerByteWidth(), Session.target().functionPointerByteWidth());
         const auto PtrAlign = llvm::Align(Session.target().pointerAlignment());
-        const ClosureStorageMode Mode = Globals.closureStorageMode(ClosureTy);
+        const ClosureStorageMode Mode = Session.layoutTable().closureStorageMode(ClosureTy);
 
         const auto WriteClosureInto = [&](ResultAddress TargetAddr) -> bool
         {

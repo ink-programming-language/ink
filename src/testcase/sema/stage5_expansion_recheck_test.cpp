@@ -1,4 +1,4 @@
-#include "sema_test_helpers.h"
+#include "stage5_sema_helpers.h"
 
 #include "ink/core/diagnostic/diagnostic.h"
 #include "ink/core/diagnostic/lint_overrides.h"
@@ -12,54 +12,6 @@
 
 namespace ink::sema::test
 {
-    namespace
-    {
-        std::string readRealStdBuiltinSource()
-        {
-            const std::filesystem::path BuiltinPath = std::filesystem::path(INK_REPO_SOURCE_DIR) / "src" / "std" / "builtin.ink";
-            std::ifstream In(BuiltinPath, std::ios::binary);
-            INK_PANIC_IF(!In.is_open(), "failed to open real src/std/builtin.ink");
-            std::ostringstream Buffer;
-            Buffer << In.rdbuf();
-            return Buffer.str();
-        }
-
-        struct RealBuiltinSemaHarness final : SemaTestHarness
-        {
-                explicit RealBuiltinSemaHarness(SemaSessionOptions Opts = {})
-                    : SemaTestHarness(makeTestTarget(), withNoCore(std::move(Opts)))
-                {
-                    const auto BuiltinMod = addSourceModule("std.builtin", readRealStdBuiltinSource(), "std.builtin");
-                    INK_CHECK(BuiltinMod.has_value());
-                }
-
-                static SemaSessionOptions withNoCore(SemaSessionOptions Opts)
-                {
-                    Opts.Mode = BootstrapMode::BuildingBuiltin;
-                    return Opts;
-                }
-        };
-
-        std::optional<std::int64_t> readComptimeI32(const SemaTestHarness& Harness, ModuleId Mod, std::string_view Name)
-        {
-            const auto Def = Harness.findDecl(Mod, Name);
-            if (!Def)
-            {
-                return std::nullopt;
-            }
-            const auto Val = Harness.Session->findComptimeConstVal(*Def, nullptr);
-            if (!Val)
-            {
-                return std::nullopt;
-            }
-            const auto& CV = Harness.Session->constValPool().get(*Val);
-            if (CV.Kind != ComptimeValueKind::SignedInt)
-            {
-                return std::nullopt;
-            }
-            return CV.intValue().tryGetInt64();
-        }
-    } // namespace
 
     // Verify Stage 5.1 speculative recheck with wildcard splices: a splice generating only byteAt and an unrelated splice blocked by wildcard masks both resolve and commit once, with contiguous 0-based ExpandedOrder invariant under source-order swap.
     TEST(Stage5ExpansionRecheckTest, OnlyGeneratesByteAtAndUnrelatedWildcardSplicesWithOrderSwap)
@@ -111,7 +63,7 @@ comptime func makeOther() -> Code[CodeKind.Decl] {
     TEST(Stage5ExpansionRecheckTest, BetterSameNameOverloadTriggersRecheckAndOrderInvariance)
     {
         const std::string Preamble = R"ink(
-template[T]
+template[T: type]
 public comptime func pick(x: T) -> i32 { return 10; }
 comptime func makeBetterPick() -> Code[CodeKind.Decl] {
     return quote[CodeKind.Decl] {
@@ -224,7 +176,7 @@ comptime if (a() > 0) ${
             EXPECT_GE(Harness.countDiagnostic(core::DiagnosticKind::SemaExpansionOrderCycle), 1U) << Harness.dumpDiagnostics();
         }
 
-        // Case B: Mutual choice-changing overload cycle between two splices -> INK-S0152.
+        // The default integer literal type is i64. Generated i32 overloads leave both calls unchanged.
         {
             RealBuiltinSemaHarness Harness;
             ASSERT_TRUE(Harness.addSourceModule("app", R"ink(
@@ -240,6 +192,32 @@ comptime func makeFb() -> Code[CodeKind.Decl] {
     const _ = fa(1);
     return quote[CodeKind.Decl] {
         public comptime func fb(x: i32) -> i32 { return 2; }
+    };
+}
+$(makeFa());
+$(makeFb());
+)ink"));
+            const auto Out = Harness.compile();
+            ASSERT_TRUE(Out.Succeeded) << Harness.dumpDiagnostics();
+            EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaExpansionOrderCycle), 0U) << Harness.dumpDiagnostics();
+        }
+
+        // Case B: each generated i64 overload now wins over the existing i32 overload.
+        {
+            RealBuiltinSemaHarness Harness;
+            ASSERT_TRUE(Harness.addSourceModule("app", R"ink(
+public comptime func fa(x: i32) -> i32 { return 1; }
+public comptime func fb(x: i32) -> i32 { return 1; }
+comptime func makeFa() -> Code[CodeKind.Decl] {
+    const _ = fb(1);
+    return quote[CodeKind.Decl] {
+        public comptime func fa(x: i64) -> i32 { return 2; }
+    };
+}
+comptime func makeFb() -> Code[CodeKind.Decl] {
+    const _ = fa(1);
+    return quote[CodeKind.Decl] {
+        public comptime func fb(x: i64) -> i32 { return 2; }
     };
 }
 $(makeFa());

@@ -51,7 +51,7 @@ namespace ink::sema::test
         return std::unexpected(ModuleLoadError{});                               \
     }
                 INK_NAMESPACE_QUERY(std::vector<hir::DefId>, lookupExportedDecls, (core::Name))
-                INK_NAMESPACE_QUERY(ModuleRootLookupResult, lookupInModuleRootScope, (core::Name))
+                INK_NAMESPACE_QUERY(ModuleRootLookupResult, lookupInModuleRootScope, (core::Name, ModuleRootLookupMode))
                 INK_NAMESPACE_QUERY(std::vector<hir::DefId>, allExportedDecls, ())
                 INK_NAMESPACE_QUERY(HiddenDeclPresence, probeHiddenDeclPresence, (core::Name))
                 INK_NAMESPACE_QUERY(std::optional<ModuleId>, probeChildModule, (core::Name))

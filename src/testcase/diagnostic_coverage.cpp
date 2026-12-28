@@ -13,7 +13,7 @@
 
 namespace ink::test
 {
-    void detail::recordDiagnostic(core::DiagnosticKind Kind)
+    static void recordCoverage(std::string_view Event, std::string_view Value)
     {
         INK_RETURN_IF(std::getenv("INK_TEST_DIAGNOSTIC_COVERAGE") == nullptr);
         static const auto Logger = []()
@@ -23,7 +23,17 @@ namespace ink::test
             Output->flush_on(spdlog::level::info);
             return Output;
         }();
-        Logger->info("INK_CHECKED_DIAGNOSTIC {}", core::diagnosticCode(Kind));
+        Logger->info("{} {}", Event, Value);
+    }
+
+    void detail::recordDiagnostic(core::DiagnosticKind Kind)
+    {
+        recordCoverage("INK_CHECKED_DIAGNOSTIC", core::diagnosticCode(Kind));
+    }
+
+    void detail::recordLayer(std::string_view Layer)
+    {
+        recordCoverage("INK_CHECKED_LAYER", Layer);
     }
 
     ::testing::AssertionResult detail::checkDiagnostic(const core::Diagnostic& Actual, core::DiagnosticKind Expected)

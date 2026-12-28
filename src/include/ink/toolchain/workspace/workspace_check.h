@@ -8,6 +8,7 @@
 #include "ink/core/support/cancellation.h"
 #include "ink/core/support/hash.h"
 #include "ink/frontend/context.h"
+#include "ink/frontend/preprocessor/preprocessor.h"
 #include "ink/hir/hir_module.h"
 #include "ink/hir/types.h"
 #include "ink/sema/session/sema_context.h"
@@ -83,11 +84,9 @@ namespace ink::toolchain::workspace
     {
             std::uint64_t SelfSnapshotId = 0;
             std::unordered_map<hir::DefId, SnapshotOriginRef, hir::DefIdHash> DeclOrigins;
-            std::unordered_map<hir::TypeId, SnapshotOriginRef> TypeOrigins;
             std::unordered_map<std::uint32_t, SnapshotOriginRef> ReadonlySlotOrigins;
             std::unordered_map<std::uint32_t, SnapshotOriginRef> ReadonlyBytesOrigins;
             std::unordered_map<std::uint32_t, SnapshotOriginRef> AttrRecordSlotOrigins;
-            std::unordered_map<std::uint32_t, SnapshotOriginRef> QuoteTemplateOrigins;
             std::unordered_map<sema::CodeFragmentId, SnapshotOriginRef> CodeFragmentOrigins;
             std::unordered_map<sema::StageViewId, SnapshotOriginRef> StageViewOrigins;
             std::unordered_map<sema::HygieneId, SnapshotOriginRef> HygieneOrigins;
@@ -117,7 +116,6 @@ namespace ink::toolchain::workspace
             const target::TargetContext& target() const noexcept;
             const core::SourceManager& sourceManager() const noexcept;
             const sema::SemaSession& session() const noexcept;
-            std::span<const std::unique_ptr<hir::HirModule>> hirModules() const noexcept;
             std::span<const std::string> modulePaths() const noexcept;
             std::span<const std::string> intermediateDirectories() const noexcept;
             std::span<const std::shared_ptr<const CheckedPackage>> pinnedDependencies() const noexcept;
@@ -144,11 +142,8 @@ namespace ink::toolchain::workspace
             CrossSessionIdentityMap(const CrossSessionIdentityMap&) = delete;
             CrossSessionIdentityMap& operator=(const CrossSessionIdentityMap&) = delete;
 
-            void registerMountedSnapshot(const std::shared_ptr<const CheckedPackage>& Snapshot);
             std::shared_ptr<const CheckedPackage> findMountedSnapshot(std::uint64_t SnapshotId) const noexcept;
-            void bindModuleId(std::uint64_t SnapshotId, sema::ModuleId UpstreamMod, sema::ModuleId ConsumerMod);
             std::optional<sema::ModuleId> findConsumerModule(std::uint64_t SnapshotId, sema::ModuleId UpstreamMod) const noexcept;
-            void syncMountedBindings();
 
             std::expected<hir::DefId, sema::ModuleLoadError> importDecl(const CheckedPackage& SourceSnapshot, hir::DefId UpstreamDef);
             std::expected<hir::TypeId, sema::ModuleLoadError> importType(const CheckedPackage& SourceSnapshot, hir::TypeId UpstreamType);
@@ -166,6 +161,8 @@ namespace ink::toolchain::workspace
 
         private:
             friend class CheckedPackageModuleAdapter;
+            friend class WorkspaceChecker;
+            void syncMountedBindings(const CheckedPackage& Snapshot);
             struct ImplState;
 
             std::unique_ptr<ImplState> State;
@@ -178,11 +175,13 @@ namespace ink::toolchain::workspace
             std::vector<std::string> DirectDependencyNames;
             bool EnforceDirectDependencies = false;
             const target::TargetContext* Target = nullptr;
+            std::string NormalizedTriple;
             core::FrontendConfigLimits FrontendLimits;
             core::SemaConfigLimits SemaLimits;
             core::CancellationToken Cancel;
             std::vector<core::LintOverrideEntry> LintOverrides;
             std::unordered_map<std::string, PackageFileGrant> BuildFileAccess;
+            std::optional<frontend::preprocessor::PreprocessorStandardOptions> Preprocessor;
     };
 
     struct PackageCheckOutcome
@@ -199,10 +198,12 @@ namespace ink::toolchain::workspace
     struct WorkspaceCheckOptions
     {
             const target::TargetContext* Target = nullptr;
+            std::string NormalizedTriple;
             core::FrontendConfigLimits FrontendLimits;
             core::SemaConfigLimits SemaLimits;
             core::CancellationToken Cancel;
             std::vector<core::LintOverrideEntry> LintOverrides;
+            std::unordered_map<std::string, frontend::preprocessor::PreprocessorStandardOptions> PackagePreprocessors;
     };
 
     class WorkspaceChecker final
@@ -211,6 +212,9 @@ namespace ink::toolchain::workspace
             static PackageCheckOutcome checkPackage(const PackageCheckRequest& Request);
             static std::vector<PackageCheckOutcome> checkGraph(const WorkspaceCheckGraph& Graph, const WorkspaceCheckOptions& Options);
             static std::expected<void, core::Diagnostic> mountCheckedPackage(sema::SemaSession& ConsumerSession, const std::shared_ptr<const CheckedPackage>& Snapshot, const std::shared_ptr<CrossSessionIdentityMap>& SharedMap);
+
+        private:
+            static std::expected<void, core::Diagnostic> mountDependencies(sema::SemaSession& ConsumerSession, std::span<const std::shared_ptr<const CheckedPackage>> Dependencies, const std::shared_ptr<CrossSessionIdentityMap>& SharedMap);
     };
 } // namespace ink::toolchain::workspace
 

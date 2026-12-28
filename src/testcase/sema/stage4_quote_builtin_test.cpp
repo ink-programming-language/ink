@@ -203,9 +203,9 @@ namespace ink::sema::test
                 std::string MissingWrap = BuiltinSrc;
                 const auto Pos = MissingWrap.find("public struct FuncWrap {");
                 ASSERT_NE(Pos, std::string::npos);
-                const auto End = MissingWrap.find("}", Pos);
+                const auto End = MissingWrap.find("\n}", Pos);
                 ASSERT_NE(End, std::string::npos);
-                MissingWrap.erase(Pos, End - Pos + 1U);
+                MissingWrap.erase(Pos, End - Pos + 2U);
 
                 SemaSessionOptions Opts;
                 Opts.CurrentPackageName = "std";

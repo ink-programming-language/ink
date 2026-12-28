@@ -84,10 +84,20 @@ namespace ink::sema
             const DeclAttrSummary* DecodedAttrs = nullptr;
             const frontend::ast::Decl* AstDecl = nullptr;
             const frontend::ast::BlockStmt* ReplacedWrapBody = nullptr;
+            const ExpandedSignatureSyntax* SignatureSyntax = nullptr;
+            // This stable anchor is available to nested containers even before
+            // this declaration receives its final order in its own container.
+            ExpandedDeclPosition Position;
+            std::span<const StaticValidationItem* const> TemplateValidations;
 
             bool requiresAttributeDecode() const noexcept
             {
                 return AttributeEvaluationFailed || !AppliedAttrs.empty();
+            }
+
+            bool supportsComptimeCall(hir::AbiKind Abi, bool IsAsyncGeneratorNext) const noexcept
+            {
+                return Abi == hir::AbiKind::Ink && !IsAsync && !IsGenerator && !IsAsyncGeneratorNext && !(DecodedAttrs && DecodedAttrs->IsLinkImport);
             }
 
             bool isInitHook() const noexcept
@@ -119,7 +129,7 @@ namespace ink::sema
             bool ReceiverIsConstRef = false;
             bool ReceiverIsByValue = false;
             const frontend::ast::TypeNode* ReturnTypeSyntax = nullptr;
-            CodeFragmentId ParamsCodeFragmentId;
+            const ExpandedSignatureSyntax* Syntax = nullptr;
     };
 
     struct SemFunctionDetail

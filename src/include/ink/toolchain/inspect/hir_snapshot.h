@@ -39,6 +39,7 @@ namespace ink::toolchain::inspect
             std::vector<HirFunctionSnapshot> Functions;
             std::vector<std::string> GlobalInitLines;
             std::vector<std::string> InitHookLines;
+            std::string CaptureError;
     };
 
     struct HirSnapshotDiff

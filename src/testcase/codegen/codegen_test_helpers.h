@@ -98,7 +98,8 @@ namespace ink::codegen::test
         ASSERT_TRUE(Run.Launched);
         ASSERT_FALSE(Run.TimedOut);
         ASSERT_TRUE(Run.Exited);
-        EXPECT_EQ(Run.ExitCode, Status);
+        ASSERT_EQ(Run.ExitCode, Status);
+        ink::test::detail::recordLayer("native");
     }
 
     inline void expectDifference(const std::filesystem::path& Exe, bool MutatedToAdd)
@@ -133,7 +134,7 @@ namespace ink::codegen::test
         Args.push_back("kernel32.lib");
         const ProcessResult Res = runProcess(Linker, Args);
 #else
-        const std::filesystem::path Compiler(INK_TEST_HOST_C_COMPILER);
+        const std::filesystem::path Compiler(INK_TEST_HOST_CXX_COMPILER);
         std::vector<std::string> Args;
         for (const auto& Obj : Objects)
         {
@@ -160,6 +161,15 @@ namespace ink::codegen::test
     }
 #endif
 
+    inline void expectEmittedObject(const std::filesystem::path& Path)
+    {
+        std::error_code Error;
+        const auto Size = std::filesystem::file_size(Path, Error);
+        ASSERT_FALSE(Error) << Path;
+        ASSERT_GT(Size, 0U);
+        ink::test::detail::recordLayer("object");
+    }
+
     struct ObjectEmission
     {
             std::string PreOptIr;
@@ -172,7 +182,7 @@ namespace ink::codegen::test
     struct SourceCodegenFixture
     {
             std::vector<sema::CompactSymbol> ExtraSymbols;
-            bool (*BindSourceModule)(sema::SemaSession&, sema::ModuleId) = nullptr;
+            bool (*BindSourceModule)(sema::SemaSession&, sema::SemaDriver&, sema::ModuleId) = nullptr;
             core::SourceManager Sources;
             core::CollectingDiagnosticConsumer Collector;
             core::DiagnosticEngine Diagnostics;
@@ -249,7 +259,7 @@ namespace ink::codegen::test
                     Units.push_back(std::move(Unit));
                     const std::string EffectivePkg = ModPath == "std.builtin" ? std::string("std.builtin") : ((ModPath == "std.core" || ModPath.starts_with("std.core.")) ? std::string("std.core") : std::string(PackageName));
                     INK_TRY_ASSIGN(const auto ModId, Session->registerSourceModule(EffectivePkg, ModPath, FileName, IsDir, *SrcId, Units.back().Root));
-                    INK_RETURN_UNEXPECTED_IF(BindSourceModule && !BindSourceModule(*Session, ModId), fixtureError("module prebinding"));
+                    INK_RETURN_UNEXPECTED_IF(BindSourceModule && !BindSourceModule(*Session, *Driver, ModId), fixtureError("module prebinding"));
                     Modules.push_back(ModId);
                 }
                 auto Output = Driver->compilePackage(Modules);
@@ -282,7 +292,7 @@ namespace ink::codegen::test
                 INK_RETURN_UNEXPECTED_IF(Collector.hasErrors() || !Unit.Root, fixtureError("parsing"));
                 Units.push_back(std::move(Unit));
                 INK_TRY_ASSIGN(const auto ModId, Session->registerSourceModule("app", "app", "app.ink", false, *SrcId, Units.back().Root));
-                INK_RETURN_UNEXPECTED_IF(BindSourceModule && !BindSourceModule(*Session, ModId), fixtureError("module prebinding"));
+                INK_RETURN_UNEXPECTED_IF(BindSourceModule && !BindSourceModule(*Session, *Driver, ModId), fixtureError("module prebinding"));
                 Modules.push_back(ModId);
                 auto Output = Driver->compilePackage(Modules);
                 INK_RETURN_UNEXPECTED_IF(!Output.Succeeded || !Output.Reachability || Collector.hasErrors(), fixtureError("semantic analysis"));

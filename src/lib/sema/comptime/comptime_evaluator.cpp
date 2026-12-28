@@ -94,17 +94,18 @@ namespace ink::sema
         return Session.sandboxFileReader();
     }
 
-    void ComptimeEvaluator::beginExpansionBudgetScope() noexcept
+    void ComptimeEvaluator::beginExpansionBudgetScope(std::uint64_t PreviousSteps) noexcept
     {
         if (ExpansionScopeDepth == 0U)
         {
-            ExpansionSteps = 0U;
+            ExpansionSteps = PreviousSteps;
         }
         ++ExpansionScopeDepth;
     }
 
-    void ComptimeEvaluator::endExpansionBudgetScope() noexcept
+    std::uint64_t ComptimeEvaluator::endExpansionBudgetScope() noexcept
     {
+        const auto Used = ExpansionSteps;
         if (ExpansionScopeDepth > 0U)
         {
             --ExpansionScopeDepth;
@@ -113,6 +114,7 @@ namespace ink::sema
                 ExpansionSteps = 0U;
             }
         }
+        return Used;
     }
 
     std::optional<core::Diagnostic> ComptimeEvaluator::consumeExpansionStep(core::SourceId Source, core::SourceRange Span)
@@ -189,11 +191,7 @@ namespace ink::sema
             return Report(makeDiag<core::DiagnosticKind::SemaComptimeLinkImportAccess>(CallSource, CallSpan, declNameText(Session, FuncDef)));
         }
         const auto* Detail = Session.findFunctionDetail(FuncDef, InstanceKey) != nullptr ? Session.readFunctionSignature(FuncDef, CallSource, CallSpan, InstanceKey) : nullptr;
-        if (Detail && Detail->Signature.CanonicalSig.Abi != hir::AbiKind::Ink)
-        {
-            return Report(makeDiag<core::DiagnosticKind::SemaComptimeForbiddenOperation>(CallSource, CallSpan, declNameText(Session, FuncDef)));
-        }
-        if (Header->IsAsync || Header->IsGenerator || Session.wellKnownItems().identify(FuncDef) == WellKnownItemKind::AsyncGeneratorNext)
+        if (!Header->supportsComptimeCall(Detail ? Detail->Signature.CanonicalSig.Abi : hir::AbiKind::Ink, Session.wellKnownItems().identify(FuncDef) == WellKnownItemKind::AsyncGeneratorNext))
         {
             return Report(makeDiag<core::DiagnosticKind::SemaComptimeForbiddenOperation>(CallSource, CallSpan, declNameText(Session, FuncDef)));
         }
@@ -207,7 +205,7 @@ namespace ink::sema
             OutError = std::move(Diag);
             return nullptr;
         }
-        const BodyLookupKey Key{FuncDef, InstanceKey, 0U, hir::SynthLifecycleTag::None};
+        const BodyLookupKey Key = Session.functionBodyKey(FuncDef, InstanceKey);
         if (Session.findLoweredBody(Key) == nullptr && Hooks.DemandFunctionBody)
         {
             static_cast<void>(Hooks.DemandFunctionBody(FuncDef, InstanceKey, CallSource, CallSpan));
@@ -244,6 +242,16 @@ namespace ink::sema
         LexicalBlockScopes.back().VarsInDeclOrder.push_back(Entry);
         PersistentComptimeVarAllocIds[OuterComptimeVarKey] = AllocId;
         return AllocId;
+    }
+
+    std::optional<core::Diagnostic> ComptimeEvaluator::initializePersistent(std::uint64_t Key, const ComptimeValue& Value, core::SourceId Source, core::SourceRange Span)
+    {
+        const auto Address = Ledger.makeRootPtr(persistentBinding(Key).AllocId, false);
+        if (auto Error = Ledger.writeAt(Address, Value, false, Source, Span))
+        {
+            return Error;
+        }
+        return commitPersistentWrite(Key, InitializedDestination{Address}, Source, Span);
     }
 
     PersistentComptimeVarEntry ComptimeEvaluator::persistentBinding(std::uint64_t OuterComptimeVarKey) const
@@ -331,7 +339,7 @@ namespace ink::sema
         {
             PersistentComptimeVarAllocIds.erase(It->OuterComptimeVarKey);
             const auto* Block = Ledger.findBlock(It->AllocId);
-            if (!Block || Block->IsFreed)
+            if (!Block)
             {
                 continue;
             }
@@ -442,7 +450,7 @@ namespace ink::sema
             if (It->TakesAllocationOwnership && It->OwnedAllocId != ComptimeValue::InvalidIndex)
             {
                 const auto* Block = Ledger.findBlock(It->OwnedAllocId);
-                if (Block && !Block->IsFreed)
+                if (Block)
                 {
                     const auto Src = Block->AllocSource;
                     const auto Spn = Block->AllocSpan;
@@ -458,14 +466,26 @@ namespace ink::sema
         }
     }
 
-    ExpansionResult<EvalResult> ComptimeEvaluator::evaluateExpr(const hir::HirFuncBody* OwningBody, const hir::HirExpr* Expr, EvalDestination Destination, std::span<const hir::StmtTemporaryCleanup> StmtTemps)
+    void ComptimeEvaluator::popEvaluationFrame(std::size_t FrameIdx, core::SourceId Source, core::SourceRange Span, bool PopBudget)
     {
-        if (!Expr)
+        INK_CHECK(FrameIdx + 1U == CallStack.size());
+        const auto& Frame = CallStack.back();
+        for (std::size_t I = Frame.LocalSlotAllocIds.size(); I-- > 0U;)
         {
-            return EvalResult{std::monostate{}};
+            if (Frame.OwnsLocalAllocation[I] && Frame.LocalSlotAllocIds[I] != ComptimeValue::InvalidIndex)
+            {
+                static_cast<void>(Ledger.releaseLocalSlot(Frame.LocalSlotAllocIds[I], Source, Span));
+            }
         }
-        LintSnapshotGuard LintGuard(Session.lintScopes(), OwningBody ? OwningBody->InheritedAllowLintMask : 0U);
-        const bool TopLevel = BudgetStack.empty();
+        CallStack.pop_back();
+        if (PopBudget)
+        {
+            BudgetStack.pop_back();
+        }
+    }
+
+    std::size_t ComptimeEvaluator::pushEvaluationFrame(const hir::HirFuncBody* OwningBody, core::SourceId Source, core::SourceRange Span)
+    {
         const std::size_t FrameIdx = CallStack.size();
         ComptimeFrame Frame;
         populateFrameLocals(Frame, OwningBody);
@@ -473,7 +493,7 @@ namespace ink::sema
         {
             for (const auto& Entry : Scope.VarsInDeclOrder)
             {
-                if (!Entry.IsConst || Entry.State == PersistentComptimeVarState::Uninitialized)
+                if (Entry.ExpansionBoundary == ActiveExpansionBoundary && (!Entry.IsConst || Entry.State == PersistentComptimeVarState::Uninitialized))
                 {
                     Frame.WritableOriginalSlots.push_back(Entry.AllocId);
                 }
@@ -493,9 +513,21 @@ namespace ink::sema
                 }
             }
         }
-        Frame.CallSource = Expr->source();
-        Frame.CallSpan = Expr->span();
+        Frame.CallSource = Source;
+        Frame.CallSpan = Span;
         CallStack.push_back(std::move(Frame));
+        return FrameIdx;
+    }
+
+    ExpansionResult<EvalResult> ComptimeEvaluator::evaluateExpr(const hir::HirFuncBody* OwningBody, const hir::HirExpr* Expr, EvalDestination Destination, std::span<const hir::StmtTemporaryCleanup> StmtTemps)
+    {
+        if (!Expr)
+        {
+            return EvalResult{std::monostate{}};
+        }
+        LintSnapshotGuard LintGuard(Session.lintScopes(), OwningBody ? OwningBody->InheritedAllowLintMask : 0U);
+        const bool TopLevel = BudgetStack.empty();
+        const auto FrameIdx = pushEvaluationFrame(OwningBody, Expr->source(), Expr->span());
         if (TopLevel)
         {
             BudgetStack.push_back(EvalBudgetFrame{0U, CallStack.size()});
@@ -521,60 +553,34 @@ namespace ink::sema
             }
         }
         // Release any remaining owned local allocations of this frame.
-        for (std::size_t I = CallStack[FrameIdx].LocalSlotAllocIds.size(); I-- > 0U;)
-        {
-            if (CallStack[FrameIdx].OwnsLocalAllocation[I] && CallStack[FrameIdx].LocalSlotAllocIds[I] != ComptimeValue::InvalidIndex)
-            {
-                static_cast<void>(Ledger.releaseLocalSlot(CallStack[FrameIdx].LocalSlotAllocIds[I], Expr->source(), Expr->span()));
-            }
-        }
-        CallStack.pop_back();
-        if (TopLevel)
-        {
-            BudgetStack.pop_back();
-        }
+        popEvaluationFrame(FrameIdx, Expr->source(), Expr->span(), TopLevel);
         return Result;
     }
 
     ExpansionResult<hir::ConstValId> ComptimeEvaluator::evaluateExprToConstVal(const hir::HirFuncBody* OwningBody, const hir::HirExpr* Expr, hir::TypeId ExpectedType, core::SourceId Source, core::SourceRange Span, std::span<const hir::StmtTemporaryCleanup> StmtTemps)
     {
+        return evaluateConstantInFrame(OwningBody, Expr, ExpectedType, std::nullopt, Source, Span, StmtTemps, nullptr);
+    }
+
+    ExpansionResult<hir::ConstValId> ComptimeEvaluator::evaluateAndMaterialize(const hir::HirFuncBody* OwningBody, const hir::HirExpr* Expr, hir::TypeId ExpectedType, MaterializeTargetKind TargetKind, core::SourceId Source, core::SourceRange Span, std::span<const hir::StmtTemporaryCleanup> StmtTemps, bool* OutAlreadyDiagnosed)
+    {
+        return evaluateConstantInFrame(OwningBody, Expr, ExpectedType, TargetKind, Source, Span, StmtTemps, OutAlreadyDiagnosed);
+    }
+
+    ExpansionResult<hir::ConstValId> ComptimeEvaluator::evaluateConstantInFrame(const hir::HirFuncBody* OwningBody, const hir::HirExpr* Expr, hir::TypeId ExpectedType, std::optional<MaterializeTargetKind> TargetKind, core::SourceId Source, core::SourceRange Span, std::span<const hir::StmtTemporaryCleanup> StmtTemps, bool* OutAlreadyDiagnosed)
+    {
+        if (OutAlreadyDiagnosed)
+        {
+            *OutAlreadyDiagnosed = false;
+        }
         if (!Expr)
         {
-            return failDiag<hir::ConstValId>(makeDiag<core::DiagnosticKind::SemaIceComptimeLedgerCorruption>(Source, Span, "ComptimeEvaluator::evaluateExprToConstVal", "null expression"));
+            return failDiag<hir::ConstValId>(makeDiag<core::DiagnosticKind::SemaIceComptimeLedgerCorruption>(Source, Span, "ComptimeEvaluator::evaluateConstantInFrame", "null expression"));
         }
         const std::uint32_t EpochMark = Ledger.markEvaluationEpoch();
         LintSnapshotGuard LintGuard(Session.lintScopes(), OwningBody ? OwningBody->InheritedAllowLintMask : 0U);
 
-        const std::size_t FrameIdx = CallStack.size();
-        ComptimeFrame Frame;
-        populateFrameLocals(Frame, OwningBody);
-        for (const auto& Scope : LexicalBlockScopes)
-        {
-            for (const auto& Entry : Scope.VarsInDeclOrder)
-            {
-                if (!Entry.IsConst || Entry.State == PersistentComptimeVarState::Uninitialized)
-                {
-                    Frame.WritableOriginalSlots.push_back(Entry.AllocId);
-                }
-            }
-        }
-        if (OwningBody)
-        {
-            for (const auto& Slot : OwningBody->LocalSlots)
-            {
-                if (Slot.Kind == hir::LocalSlotKind::OuterComptimeVar)
-                {
-                    if (const auto It = PersistentComptimeVarAllocIds.find(Slot.OuterComptimeVarKey); It != PersistentComptimeVarAllocIds.end())
-                    {
-                        Frame.LocalSlotAllocIds[Slot.Id.Index] = It->second;
-                        Frame.OwnsLocalAllocation[Slot.Id.Index] = false;
-                    }
-                }
-            }
-        }
-        Frame.CallSource = Source;
-        Frame.CallSpan = Span;
-        CallStack.push_back(std::move(Frame));
+        const auto FrameIdx = pushEvaluationFrame(OwningBody, Source, Span);
         BudgetStack.push_back(EvalBudgetFrame{0U, CallStack.size()});
 
         std::optional<std::uint32_t> ResultSlotAlloc;
@@ -629,7 +635,20 @@ namespace ink::sema
             {
                 FinalVal = ComptimeValue::makeVoid(ExpectedType);
             }
-            if (!EvalFailure)
+            if (!EvalFailure && TargetKind)
+            {
+                OutputId = Materializer.materializeToRuntimeConst(FinalVal, ExpectedType, *TargetKind, &Ledger, Source, Span);
+                if (!OutputId)
+                {
+                    if (OutAlreadyDiagnosed)
+                    {
+                        *OutAlreadyDiagnosed = true;
+                    }
+                    // ValueMaterializer already emitted the diagnostic on Session.diagEmitter().
+                    EvalFailure = makeDiag<core::DiagnosticKind::SemaMaterializeTypeInadmissible>(Source, Span, formatTypeName(Session, ExpectedType), "materialization failed");
+                }
+            }
+            else if (!EvalFailure)
             {
                 // Seal any dynamic strings inside the comptime value so the constant pool owns detached bytes.
                 std::function<std::optional<core::Diagnostic>(ComptimeValue&)> SealStrings = [&](ComptimeValue& Node) -> std::optional<core::Diagnostic>
@@ -694,15 +713,7 @@ namespace ink::sema
                 EvalFailure = std::move(UnwindErr);
             }
         }
-        for (std::size_t I = CallStack[FrameIdx].LocalSlotAllocIds.size(); I-- > 0U;)
-        {
-            if (CallStack[FrameIdx].OwnsLocalAllocation[I] && CallStack[FrameIdx].LocalSlotAllocIds[I] != ComptimeValue::InvalidIndex)
-            {
-                static_cast<void>(Ledger.releaseLocalSlot(CallStack[FrameIdx].LocalSlotAllocIds[I], Source, Span));
-            }
-        }
-        CallStack.pop_back();
-        BudgetStack.pop_back();
+        popEvaluationFrame(FrameIdx, Source, Span, true);
 
         if (!EvalFailure && !PendingWait)
         {
@@ -720,174 +731,6 @@ namespace ink::sema
             return failDiag<hir::ConstValId>(std::move(*EvalFailure));
         }
         return *OutputId;
-    }
-
-    ExpansionResult<hir::ConstValId> ComptimeEvaluator::evaluateAndMaterialize(const hir::HirFuncBody* OwningBody, const hir::HirExpr* Expr, hir::TypeId ExpectedType, MaterializeTargetKind TargetKind, core::SourceId Source, core::SourceRange Span, std::span<const hir::StmtTemporaryCleanup> StmtTemps, bool* OutAlreadyDiagnosed)
-    {
-        if (OutAlreadyDiagnosed)
-        {
-            *OutAlreadyDiagnosed = false;
-        }
-        if (!Expr)
-        {
-            return failDiag<hir::ConstValId>(makeDiag<core::DiagnosticKind::SemaIceComptimeLedgerCorruption>(Source, Span, "ComptimeEvaluator::evaluateAndMaterialize", "null expression"));
-        }
-        const std::uint32_t EpochMark = Ledger.markEvaluationEpoch();
-        LintSnapshotGuard LintGuard(Session.lintScopes(), OwningBody ? OwningBody->InheritedAllowLintMask : 0U);
-
-        const std::size_t FrameIdx = CallStack.size();
-        ComptimeFrame Frame;
-        populateFrameLocals(Frame, OwningBody);
-        for (const auto& Scope : LexicalBlockScopes)
-        {
-            for (const auto& Entry : Scope.VarsInDeclOrder)
-            {
-                if (!Entry.IsConst || Entry.State == PersistentComptimeVarState::Uninitialized)
-                {
-                    Frame.WritableOriginalSlots.push_back(Entry.AllocId);
-                }
-            }
-        }
-        if (OwningBody)
-        {
-            for (const auto& Slot : OwningBody->LocalSlots)
-            {
-                if (Slot.Kind == hir::LocalSlotKind::OuterComptimeVar)
-                {
-                    if (const auto It = PersistentComptimeVarAllocIds.find(Slot.OuterComptimeVarKey); It != PersistentComptimeVarAllocIds.end())
-                    {
-                        Frame.LocalSlotAllocIds[Slot.Id.Index] = It->second;
-                        Frame.OwnsLocalAllocation[Slot.Id.Index] = false;
-                    }
-                }
-            }
-        }
-        Frame.CallSource = Source;
-        Frame.CallSpan = Span;
-        CallStack.push_back(std::move(Frame));
-        BudgetStack.push_back(EvalBudgetFrame{0U, CallStack.size()});
-
-        std::optional<std::uint32_t> ResultSlotAlloc;
-        EvalDestination Dest = std::monostate{};
-        const bool IsVoid = ExpectedType == Session.typeTable().builtinVoid();
-        if (!IsVoid && hir::requiresInPlaceStorage(Session.typeTable(), Session.layoutTable(), ExpectedType))
-        {
-            ResultSlotAlloc = Ledger.allocateLocalSlot(ExpectedType, false, Source, Span);
-            Dest = Ledger.makeRootPtr(*ResultSlotAlloc, false);
-        }
-
-        auto Evaluated = evalExprInFrame(FrameIdx, Expr, std::move(Dest));
-        std::optional<hir::ConstValId> Materialized;
-        std::optional<core::Diagnostic> EvalFailure;
-        std::optional<PendingExpansionWait> PendingWait;
-
-        if (!Evaluated)
-        {
-            if (auto* Diag = std::get_if<core::Diagnostic>(&Evaluated.error()))
-            {
-                EvalFailure = std::move(*Diag);
-            }
-            else
-            {
-                PendingWait = std::get<PendingExpansionWait>(std::move(Evaluated.error()));
-            }
-        }
-        else if (IsVoid)
-        {
-            Materialized = Session.constValPool().intern(ComptimeValue::makeVoid(ExpectedType));
-        }
-        else
-        {
-            ComptimeValue FinalVal;
-            if (const auto* Direct = std::get_if<ComptimeValue>(&*Evaluated))
-            {
-                FinalVal = *Direct;
-            }
-            else if (const auto* InitDest = std::get_if<InitializedDestination>(&*Evaluated))
-            {
-                auto ReadRes = Ledger.readAt(InitDest->Address, ExpectedType, Session.constValPool(), Source, Span);
-                if (!ReadRes)
-                {
-                    EvalFailure = std::move(ReadRes.error());
-                }
-                else
-                {
-                    FinalVal = std::move(*ReadRes);
-                }
-            }
-            else
-            {
-                FinalVal = ComptimeValue::makeVoid(ExpectedType);
-            }
-
-            if (!EvalFailure)
-            {
-                Materialized = Materializer.materializeToRuntimeConst(FinalVal, ExpectedType, TargetKind, &Ledger, Source, Span);
-                if (!Materialized)
-                {
-                    if (OutAlreadyDiagnosed)
-                    {
-                        *OutAlreadyDiagnosed = true;
-                    }
-                    // ValueMaterializer already emitted the diagnostic on Session.diagEmitter().
-                    EvalFailure = makeDiag<core::DiagnosticKind::SemaMaterializeTypeInadmissible>(Source, Span, formatTypeName(Session, ExpectedType), "materialization failed");
-                }
-            }
-        }
-
-        // Step 3: Logical cleanup of temporaries, local retirement, and heap leak check.
-        if (!StmtTemps.empty())
-        {
-            if (auto TempErr = cleanupStmtTemporaries(FrameIdx, StmtTemps, Source, Span); TempErr && !EvalFailure && !PendingWait)
-            {
-                EvalFailure = std::move(TempErr);
-            }
-        }
-        if (ResultSlotAlloc)
-        {
-            ConstPtrVal ResPtr = Ledger.makeRootPtr(*ResultSlotAlloc, false);
-            if (Ledger.isSlotInitialized(ResPtr))
-            {
-                if (auto DropErr = runDropInPlace(FrameIdx, ResPtr, ExpectedType, true, Source, Span); DropErr && !EvalFailure && !PendingWait)
-                {
-                    EvalFailure = std::move(DropErr);
-                }
-            }
-            static_cast<void>(Ledger.releaseLocalSlot(*ResultSlotAlloc, Source, Span));
-        }
-        if (OwningBody && !OwningBody->CleanupScopes.empty())
-        {
-            if (auto UnwindErr = unwindScopes(FrameIdx, OwningBody->ParamCleanupScope, {}, true, Source, Span); UnwindErr && !EvalFailure && !PendingWait)
-            {
-                EvalFailure = std::move(UnwindErr);
-            }
-        }
-        for (std::size_t I = CallStack[FrameIdx].LocalSlotAllocIds.size(); I-- > 0U;)
-        {
-            if (CallStack[FrameIdx].OwnsLocalAllocation[I] && CallStack[FrameIdx].LocalSlotAllocIds[I] != ComptimeValue::InvalidIndex)
-            {
-                static_cast<void>(Ledger.releaseLocalSlot(CallStack[FrameIdx].LocalSlotAllocIds[I], Source, Span));
-            }
-        }
-        CallStack.pop_back();
-        BudgetStack.pop_back();
-
-        if (!EvalFailure && !PendingWait)
-        {
-            if (auto LeakErr = verifyNoLeakedFrameResources(EpochMark))
-            {
-                EvalFailure = std::move(LeakErr);
-            }
-        }
-        if (PendingWait)
-        {
-            return propagateError<hir::ConstValId>(std::move(*PendingWait));
-        }
-        if (EvalFailure)
-        {
-            return failDiag<hir::ConstValId>(std::move(*EvalFailure));
-        }
-        return *Materialized;
     }
 
     std::optional<core::Diagnostic> ComptimeEvaluator::verifyNoLeakedFrameResources(std::uint32_t EpochMark)
@@ -997,33 +840,7 @@ namespace ink::sema
         BudgetStack.push_back(EvalBudgetFrame{0U, CallStack.size()});
         LintSnapshotGuard LintGuard(Session.lintScopes(), OwningBody->InheritedAllowLintMask);
 
-        const std::size_t FrameIdx = CallStack.size();
-        ComptimeFrame Frame;
-        populateFrameLocals(Frame, OwningBody);
-        for (const auto& Scope : LexicalBlockScopes)
-        {
-            for (const auto& Entry : Scope.VarsInDeclOrder)
-            {
-                if (!Entry.IsConst || Entry.State == PersistentComptimeVarState::Uninitialized)
-                {
-                    Frame.WritableOriginalSlots.push_back(Entry.AllocId);
-                }
-            }
-        }
-        for (const auto& Slot : OwningBody->LocalSlots)
-        {
-            if (Slot.Kind == hir::LocalSlotKind::OuterComptimeVar)
-            {
-                if (const auto It = PersistentComptimeVarAllocIds.find(Slot.OuterComptimeVarKey); It != PersistentComptimeVarAllocIds.end())
-                {
-                    Frame.LocalSlotAllocIds[Slot.Id.Index] = It->second;
-                    Frame.OwnsLocalAllocation[Slot.Id.Index] = false;
-                }
-            }
-        }
-        Frame.CallSource = Source;
-        Frame.CallSpan = Span;
-        CallStack.push_back(std::move(Frame));
+        const auto FrameIdx = pushEvaluationFrame(OwningBody, Source, Span);
 
         auto Sig = executeBlock(FrameIdx, Block);
         std::optional<core::Diagnostic> Error;
@@ -1034,15 +851,7 @@ namespace ink::sema
                 Error = std::move(*Diag);
             }
         }
-        for (std::size_t I = CallStack[FrameIdx].LocalSlotAllocIds.size(); I-- > 0U;)
-        {
-            if (CallStack[FrameIdx].OwnsLocalAllocation[I] && CallStack[FrameIdx].LocalSlotAllocIds[I] != ComptimeValue::InvalidIndex)
-            {
-                static_cast<void>(Ledger.releaseLocalSlot(CallStack[FrameIdx].LocalSlotAllocIds[I], Source, Span));
-            }
-        }
-        CallStack.pop_back();
-        BudgetStack.pop_back();
+        popEvaluationFrame(FrameIdx, Source, Span, true);
 
         if (!Error)
         {
@@ -1056,11 +865,11 @@ namespace ink::sema
         return true;
     }
 
-    ExpansionResult<std::vector<ComptimeValue>> ComptimeEvaluator::evaluateIterableElements(const hir::HirFuncBody* SetupBody, const hir::HirExpr* SourceExpr, hir::ResolvedMethodRef IterMethod, hir::TypeId IterType, hir::ResolvedMethodRef NextMethod, hir::TypeId OptionalType, hir::ResolvedMethodRef HasValueMethod, hir::ResolvedMethodRef TakeMethod, hir::TypeId ElementType, core::SourceId Source, core::SourceRange Span)
+    ExpansionResult<bool> ComptimeEvaluator::evaluateIterableElements(const hir::HirFuncBody* SetupBody, const hir::HirExpr* SourceExpr, hir::ResolvedMethodRef IterMethod, hir::TypeId IterType, hir::ResolvedMethodRef NextMethod, hir::TypeId OptionalType, hir::ResolvedMethodRef HasValueMethod, hir::ResolvedMethodRef TakeMethod, hir::TypeId ElementType, core::SourceId Source, core::SourceRange Span, bool Borrow, const std::function<bool(const ComptimeValue&)>& Visit)
     {
         if (!SetupBody || !SourceExpr || !IterMethod.valid() || !NextMethod.valid() || !HasValueMethod.valid() || !TakeMethod.valid())
         {
-            return failDiag<std::vector<ComptimeValue>>(makeDiag<core::DiagnosticKind::SemaComptimeForbiddenOperation>(Source, Span, "comptime for iterable"));
+            return failDiag<bool>(makeDiag<core::DiagnosticKind::SemaComptimeForbiddenOperation>(Source, Span, "comptime for iterable"));
         }
 
         const bool PushedBudget = BudgetStack.empty();
@@ -1070,12 +879,7 @@ namespace ink::sema
         }
         const std::uint32_t EpochMark = Ledger.markEvaluationEpoch();
 
-        ComptimeFrame SetupFrame;
-        populateFrameLocals(SetupFrame, SetupBody);
-        SetupFrame.CallSource = Source;
-        SetupFrame.CallSpan = Span;
-        const std::size_t FrameIdx = CallStack.size();
-        CallStack.push_back(std::move(SetupFrame));
+        const auto FrameIdx = pushEvaluationFrame(SetupBody, Source, Span);
 
         std::optional<std::uint32_t> SrcAlloc;
         std::optional<std::uint32_t> IterAlloc;
@@ -1112,18 +916,7 @@ namespace ink::sema
             {
                 static_cast<void>(unwindScopes(FrameIdx, SetupBody->ParamCleanupScope, {}, true, Source, Span));
             }
-            for (std::size_t I = CallStack[FrameIdx].LocalSlotAllocIds.size(); I-- > 0U;)
-            {
-                if (CallStack[FrameIdx].OwnsLocalAllocation[I] && CallStack[FrameIdx].LocalSlotAllocIds[I] != ComptimeValue::InvalidIndex)
-                {
-                    static_cast<void>(Ledger.releaseLocalSlot(CallStack[FrameIdx].LocalSlotAllocIds[I], Source, Span));
-                }
-            }
-            CallStack.pop_back();
-            if (PushedBudget)
-            {
-                BudgetStack.pop_back();
-            }
+            popEvaluationFrame(FrameIdx, Source, Span, PushedBudget);
             return FirstErr;
         };
 
@@ -1159,14 +952,14 @@ namespace ink::sema
         {
             auto Err = std::move(SrcRes.error());
             static_cast<void>(CleanupFrame());
-            return propagateError<std::vector<ComptimeValue>>(std::move(Err));
+            return propagateError<bool>(std::move(Err));
         }
         if (auto* Direct = std::get_if<ComptimeValue>(&*SrcRes))
         {
             if (auto Err = Ledger.writeAt(SrcPtr, std::move(*Direct), false, Source, Span))
             {
                 static_cast<void>(CleanupFrame());
-                return failDiag<std::vector<ComptimeValue>>(std::move(*Err));
+                return failDiag<bool>(std::move(*Err));
             }
         }
 
@@ -1179,24 +972,23 @@ namespace ink::sema
         {
             auto Err = std::move(IterRes.error());
             static_cast<void>(CleanupFrame());
-            return propagateError<std::vector<ComptimeValue>>(std::move(Err));
+            return propagateError<bool>(std::move(Err));
         }
         if (auto* Direct = std::get_if<ComptimeValue>(&*IterRes))
         {
             if (auto Err = Ledger.writeAt(IterPtr, std::move(*Direct), false, Source, Span))
             {
                 static_cast<void>(CleanupFrame());
-                return failDiag<std::vector<ComptimeValue>>(std::move(*Err));
+                return failDiag<bool>(std::move(*Err));
             }
         }
 
-        std::vector<ComptimeValue> Elements;
         while (true)
         {
             if (auto StepErr = stepAndCheckBudget(Source, Span))
             {
                 static_cast<void>(CleanupFrame());
-                return failDiag<std::vector<ComptimeValue>>(std::move(*StepErr));
+                return failDiag<bool>(std::move(*StepErr));
             }
             const std::uint32_t OptAlloc = Ledger.allocateLocalSlot(OptionalType, false, Source, Span);
             ConstPtrVal OptPtr = Ledger.makeRootPtr(OptAlloc, false);
@@ -1217,7 +1009,7 @@ namespace ink::sema
                 auto Err = std::move(NextRes.error());
                 static_cast<void>(DropOpt());
                 static_cast<void>(CleanupFrame());
-                return propagateError<std::vector<ComptimeValue>>(std::move(Err));
+                return propagateError<bool>(std::move(Err));
             }
             if (auto* Direct = std::get_if<ComptimeValue>(&*NextRes))
             {
@@ -1225,7 +1017,7 @@ namespace ink::sema
                 {
                     static_cast<void>(DropOpt());
                     static_cast<void>(CleanupFrame());
-                    return failDiag<std::vector<ComptimeValue>>(std::move(*Err));
+                    return failDiag<bool>(std::move(*Err));
                 }
             }
 
@@ -1237,7 +1029,7 @@ namespace ink::sema
                 auto Err = std::move(HasRes.error());
                 static_cast<void>(DropOpt());
                 static_cast<void>(CleanupFrame());
-                return propagateError<std::vector<ComptimeValue>>(std::move(Err));
+                return propagateError<bool>(std::move(Err));
             }
             const auto* HasVal = std::get_if<ComptimeValue>(&*HasRes);
             if (!HasVal || !HasVal->boolValue())
@@ -1245,24 +1037,49 @@ namespace ink::sema
                 if (auto DropErr = DropOpt())
                 {
                     static_cast<void>(CleanupFrame());
-                    return failDiag<std::vector<ComptimeValue>>(std::move(*DropErr));
+                    return failDiag<bool>(std::move(*DropErr));
                 }
                 break;
             }
 
             const std::uint32_t ElemAlloc = Ledger.allocateLocalSlot(ElementType, false, Source, Span);
             ConstPtrVal ElemPtr = Ledger.makeRootPtr(ElemAlloc, false);
-            auto TakeRes = InvokeMethod(TakeMethod, OptPtr, ElemPtr);
+            auto TakeRes = InvokeMethod(TakeMethod, Borrow ? ConstOptPtr : OptPtr, Borrow ? std::nullopt : std::optional{ElemPtr});
             if (!TakeRes)
             {
                 auto Err = std::move(TakeRes.error());
                 static_cast<void>(Ledger.releaseLocalSlot(ElemAlloc, Source, Span));
                 static_cast<void>(DropOpt());
                 static_cast<void>(CleanupFrame());
-                return propagateError<std::vector<ComptimeValue>>(std::move(Err));
+                return propagateError<bool>(std::move(Err));
             }
             ComptimeValue ElemVal;
-            if (auto* Direct = std::get_if<ComptimeValue>(&*TakeRes))
+            if (Borrow)
+            {
+                const ConstPtrVal* Address = nullptr;
+                const auto* Direct = std::get_if<ComptimeValue>(&*TakeRes);
+                if (!Address && Direct && Direct->Kind == ComptimeValueKind::Pointer)
+                {
+                    Address = &Direct->PtrPayload;
+                }
+                if (!Address)
+                {
+                    static_cast<void>(Ledger.releaseLocalSlot(ElemAlloc, Source, Span));
+                    static_cast<void>(DropOpt());
+                    static_cast<void>(CleanupFrame());
+                    return failDiag<bool>(makeDiag<core::DiagnosticKind::SemaComptimeForbiddenOperation>(Source, Span, "iterator value() did not return a reference"));
+                }
+                auto Read = Ledger.readAt(*Address, ElementType, Session.constValPool(), Source, Span);
+                if (!Read)
+                {
+                    static_cast<void>(Ledger.releaseLocalSlot(ElemAlloc, Source, Span));
+                    static_cast<void>(DropOpt());
+                    static_cast<void>(CleanupFrame());
+                    return failDiag<bool>(std::move(Read.error()));
+                }
+                ElemVal = std::move(*Read);
+            }
+            else if (auto* Direct = std::get_if<ComptimeValue>(&*TakeRes))
             {
                 ElemVal = std::move(*Direct);
             }
@@ -1274,28 +1091,33 @@ namespace ink::sema
                     static_cast<void>(Ledger.releaseLocalSlot(ElemAlloc, Source, Span));
                     static_cast<void>(DropOpt());
                     static_cast<void>(CleanupFrame());
-                    return failDiag<std::vector<ComptimeValue>>(Read.error());
+                    return failDiag<bool>(Read.error());
                 }
                 ElemVal = std::move(*Read);
             }
+            // Keep both the source and the optional alive throughout this round.
+            const bool Continue = Visit(ElemVal);
             static_cast<void>(Ledger.releaseLocalSlot(ElemAlloc, Source, Span));
             if (auto DropErr = DropOpt())
             {
                 static_cast<void>(CleanupFrame());
-                return failDiag<std::vector<ComptimeValue>>(std::move(*DropErr));
+                return failDiag<bool>(std::move(*DropErr));
             }
-            Elements.push_back(std::move(ElemVal));
+            if (!Continue)
+            {
+                break;
+            }
         }
 
         if (auto CleanupErr = CleanupFrame())
         {
-            return failDiag<std::vector<ComptimeValue>>(std::move(*CleanupErr));
+            return failDiag<bool>(std::move(*CleanupErr));
         }
         if (auto LeakErr = verifyNoLeakedFrameResources(EpochMark))
         {
-            return failDiag<std::vector<ComptimeValue>>(std::move(*LeakErr));
+            return failDiag<bool>(std::move(*LeakErr));
         }
-        return Elements;
+        return true;
     }
 
     ExpansionResult<EvalResult> ComptimeEvaluator::invokeFunction(const hir::HirFuncBody* Body, std::vector<PreparedArgument>&& Args, core::SourceId CallSource, core::SourceRange CallSpan, std::optional<ConstPtrVal> Destination)
@@ -1462,20 +1284,7 @@ namespace ink::sema
         }
 
         // Retire every remaining owned local allocation in this frame.
-        for (std::size_t I = CallStack[FrameIdx].LocalSlotAllocIds.size(); I-- > 0U;)
-        {
-            if (CallStack[FrameIdx].OwnsLocalAllocation[I] && CallStack[FrameIdx].LocalSlotAllocIds[I] != ComptimeValue::InvalidIndex)
-            {
-                static_cast<void>(Ledger.releaseLocalSlot(CallStack[FrameIdx].LocalSlotAllocIds[I], CallSource, CallSpan));
-                CallStack[FrameIdx].OwnsLocalAllocation[I] = false;
-            }
-        }
-
-        CallStack.pop_back();
-        if (PushedBudget)
-        {
-            BudgetStack.pop_back();
-        }
+        popEvaluationFrame(FrameIdx, CallSource, CallSpan, PushedBudget);
         if (Wait)
         {
             return propagateError<EvalResult>(std::move(*Wait));
@@ -1768,132 +1577,21 @@ namespace ink::sema
         // Compound assignment: evaluate target once, evaluate RHS, apply binary op, write back.
         if (Assign.isCompoundAssign())
         {
-            auto LhsVal = Ledger.readAt(*TargetPtr, Assign.Target->type(), Session.constValPool(), Src, Spn);
-            if (!LhsVal)
-            {
-                return failDiag<ControlSignal>(LhsVal.error());
-            }
             auto RhsVal = evalValueInFrame(FrameIdx, Assign.Value);
-            if (!RhsVal)
+            INK_RETURN_IF(!RhsVal, propagateError<ControlSignal>(std::move(RhsVal.error())));
+            const hir::TypeId Type = Assign.Target->type();
+            auto LhsVal = Ledger.readAt(*TargetPtr, Type, Session.constValPool(), Src, Spn);
+            INK_RETURN_IF(!LhsVal, failDiag<ControlSignal>(LhsVal.error()));
+            auto Updated = applyBinaryOp(*Assign.CompoundOp, Type, *LhsVal, *RhsVal, Src, Spn);
+            INK_RETURN_IF(!Updated, propagateError<ControlSignal>(std::move(Updated.error())));
+            if (Type == Session.typeTable().builtinString())
             {
-                return propagateError<ControlSignal>(std::move(RhsVal.error()));
-            }
-            ComptimeValue Updated;
-            const auto& LInfo = Session.typeTable().get(Assign.Target->type());
-            if (Assign.Target->type() == Session.typeTable().builtinString() && *Assign.CompoundOp == hir::HirBinaryOpKind::Add)
-            {
-                std::string LStr;
-                std::string RStr;
-                if (auto Err = materializeStringBytes(*LhsVal, LStr, Src, Spn))
+                if (auto Err = runDropInPlace(FrameIdx, *TargetPtr, Type, true, Src, Spn, true))
                 {
                     return failDiag<ControlSignal>(*Err);
                 }
-                if (auto Err = materializeStringBytes(*RhsVal, RStr, Src, Spn))
-                {
-                    return failDiag<ControlSignal>(*Err);
-                }
-                const std::string Combined = LStr + RStr;
-                if (Combined.empty())
-                {
-                    Updated = ComptimeValue::makeString(Assign.Target->type(), "");
-                }
-                else
-                {
-                    auto Alloc = Ledger.allocateDynamicString(Combined, Src, Spn);
-                    if (!Alloc)
-                    {
-                        return failDiag<ControlSignal>(Alloc.error());
-                    }
-                    Updated = ComptimeValue::makeDynamicString(Assign.Target->type(), *Alloc);
-                }
             }
-            else if (hir::isIntegerType(LInfo))
-            {
-                const bool Signed = hir::isSignedIntegerType(LInfo);
-                const auto& LBits = LhsVal->intValue();
-                const auto& RBits = RhsVal->intValue();
-                std::optional<core::IntegerBits> Res;
-                switch (*Assign.CompoundOp)
-                {
-                case hir::HirBinaryOpKind::Add:
-                    Res = LBits.wrappingAdd(RBits);
-                    break;
-                case hir::HirBinaryOpKind::Sub:
-                    Res = LBits.wrappingSub(RBits);
-                    break;
-                case hir::HirBinaryOpKind::Mul:
-                    Res = LBits.wrappingMul(RBits);
-                    break;
-                case hir::HirBinaryOpKind::Div:
-                    if (RBits.isZero())
-                    {
-                        return failDiag<ControlSignal>(makeDiag<core::DiagnosticKind::SemaComptimeIntDivByZero>(Src, Spn));
-                    }
-                    Res = Signed ? LBits.wrappingDivSigned(RBits) : LBits.wrappingDivUnsigned(RBits);
-                    break;
-                case hir::HirBinaryOpKind::Mod:
-                    if (RBits.isZero())
-                    {
-                        return failDiag<ControlSignal>(makeDiag<core::DiagnosticKind::SemaComptimeIntDivByZero>(Src, Spn));
-                    }
-                    Res = Signed ? LBits.wrappingRemSigned(RBits) : LBits.wrappingRemUnsigned(RBits);
-                    break;
-                case hir::HirBinaryOpKind::BitAnd:
-                    Res = LBits.bitwiseAnd(RBits);
-                    break;
-                case hir::HirBinaryOpKind::BitOr:
-                    Res = LBits.bitwiseOr(RBits);
-                    break;
-                case hir::HirBinaryOpKind::BitXor:
-                    Res = LBits.bitwiseXor(RBits);
-                    break;
-                case hir::HirBinaryOpKind::Shl:
-                case hir::HirBinaryOpKind::Shr:
-                    {
-                        const bool RSigned = hir::isSignedIntegerType(Session.typeTable().get(Assign.Value->type()));
-                        if (RSigned && RBits.isNegative())
-                        {
-                            return failDiag<ControlSignal>(makeDiag<core::DiagnosticKind::SemaNegativeShift>(Src, Spn, RBits.toDecimalString(true), formatTypeName(Session, Assign.Target->type())));
-                        }
-                        const auto Amt = RBits.tryGetUInt64().value_or(UINT64_MAX);
-                        if (*Assign.CompoundOp == hir::HirBinaryOpKind::Shl)
-                        {
-                            Res = Amt >= LBits.bitWidth() ? core::IntegerBits::fromUnsigned(LBits.bitWidth(), 0U) : LBits.shiftLeftWrapping(Amt);
-                        }
-                        else
-                        {
-                            Res = Signed ? LBits.shiftRightArithmetic(Amt) : LBits.shiftRightLogical(Amt);
-                        }
-                        break;
-                    }
-                default:
-                    break;
-                }
-                if (!Res)
-                {
-                    return failDiag<ControlSignal>(makeDiag<core::DiagnosticKind::SemaIceComptimeLedgerCorruption>(Src, Spn, "compound assign", "integer op failed"));
-                }
-                Updated = Signed ? ComptimeValue::makeSignedInt(Assign.Target->type(), std::move(*Res)) : ComptimeValue::makeUnsignedInt(Assign.Target->type(), std::move(*Res));
-            }
-            else
-            {
-                // Reuse evalBinaryOp for float compound ops.
-                const auto IdL = Session.constValPool().intern(*LhsVal);
-                const auto IdR = Session.constValPool().intern(*RhsVal);
-                hir::HirArena ScratchArena;
-                hir::HirBuilder ScratchBuilder(ScratchArena, Session.typeTable());
-                static_cast<void>(ScratchBuilder.beginFunction(hir::HirFunctionHeader{.Signature = hir::SemFuncSig{.ReturnType = Session.typeTable().builtinVoid()}, .Source = Src, .Span = Spn}));
-                const auto* EL = ScratchBuilder.buildConstVal(IdL, LhsVal->Type, hir::PlaceCategory::Rvalue, Spn);
-                const auto* ER = ScratchBuilder.buildConstVal(IdR, RhsVal->Type, hir::PlaceCategory::Rvalue, Spn);
-                const auto* BinExpr = ScratchBuilder.buildBinaryArith(*Assign.CompoundOp, EL, ER, Assign.Target->type(), Spn);
-                auto BinRes = evalBinaryOp(FrameIdx, *hir::cast<hir::HirBinaryArithExpr>(BinExpr));
-                if (!BinRes)
-                {
-                    return propagateError<ControlSignal>(std::move(BinRes.error()));
-                }
-                Updated = std::move(*BinRes);
-            }
-            if (auto Err = Ledger.writeAt(*TargetPtr, std::move(Updated), false, Src, Spn))
+            if (auto Err = Ledger.writeAt(*TargetPtr, std::move(*Updated), false, Src, Spn))
             {
                 return failDiag<ControlSignal>(*Err);
             }
@@ -1904,33 +1602,81 @@ namespace ink::sema
             return ControlSignal{};
         }
 
-        // Determine whether this assignment is Init or Update.
-        bool IsInit = Assign.Mode == hir::AssignmentMode::FirstOrRebuildInit;
-        if (Assign.Mode == hir::AssignmentMode::ConditionalInitOrUpdate)
+        const auto& Plan = Assign.Plan;
+        const auto Type = Assign.Target->type();
+        const auto Owned = Plan.OwnedSourceSlot;
+        const bool Conditional = Assign.Mode == hir::AssignmentMode::ConditionalInitOrUpdate;
+        const bool Initialize = Assign.Mode == hir::AssignmentMode::FirstOrRebuildInit || (Assign.Mode == hir::AssignmentMode::Undetermined && !Ledger.isSlotInitialized(*TargetPtr));
+        std::optional<ConstPtrVal> RhsPlace;
+        EvalResult RhsResult;
+        if (Assign.Value->category() != hir::PlaceCategory::Rvalue)
         {
-            const auto Flag = Assign.Plan.TargetDropFlag;
-            const bool Live = Flag.valid() && Flag.Index < CallStack[FrameIdx].DropFlags.size() ? CallStack[FrameIdx].DropFlags[Flag.Index] != 0U : Ledger.isSlotInitialized(*TargetPtr);
-            IsInit = !Live;
+            auto Place = evalPlace(FrameIdx, Assign.Value, false);
+            INK_RETURN_IF(!Place, failDiag<ControlSignal>(Place.error()));
+            RhsPlace = std::move(*Place);
         }
-        else if (Assign.Mode == hir::AssignmentMode::Undetermined)
+        else
         {
-            IsInit = !Ledger.isSlotInitialized(*TargetPtr);
-        }
-
-        if (IsInit)
-        {
-            EvalDestination Dest = *TargetPtr;
-            auto ValRes = evalExprInFrame(FrameIdx, Assign.Value, std::move(Dest));
-            if (!ValRes)
+            EvalDestination Dest;
+            if (Owned.valid())
+            {
+                auto& Frame = CallStack[FrameIdx];
+                auto& Id = Frame.LocalSlotAllocIds[Owned.Index];
+                if (Id == ComptimeValue::InvalidIndex)
+                {
+                    Id = Ledger.allocateLocalSlot(Type, false, Src, Spn);
+                    Frame.OwnsLocalAllocation[Owned.Index] = true;
+                }
+                if (Conditional || (Initialize && Plan.TargetDropFlag.valid()))
+                {
+                    Dest = PendingAssignmentDestination{*TargetPtr, &Plan};
+                }
+                else
+                {
+                    Dest = Ledger.makeRootPtr(Id, false);
+                }
+            }
+            else if (Initialize)
+            {
+                Dest = *TargetPtr;
+            }
+            auto Value = evalExprInFrame(FrameIdx, Assign.Value, std::move(Dest));
+            if (!Value)
             {
                 static_cast<void>(cleanupStmtTemporaries(FrameIdx, Assign.StmtTemporaries, Src, Spn));
-                return propagateError<ControlSignal>(std::move(ValRes.error()));
+                return propagateError<ControlSignal>(std::move(Value.error()));
             }
-            if (auto* Direct = std::get_if<ComptimeValue>(&*ValRes))
+            RhsResult = std::move(*Value);
+        }
+
+        // The RHS can move the target after it has already chosen a result address.
+        if (Initialize || (Conditional && !assignmentTargetLive(FrameIdx, *TargetPtr, Plan)))
+        {
+            if (RhsPlace && Plan.Init == hir::AssignmentInitKind::Copy)
             {
-                if (auto Err = Ledger.writeAt(*TargetPtr, std::move(*Direct), false, Src, Spn))
+                if (auto Err = runCopyValue(FrameIdx, *RhsPlace, *TargetPtr, Type, false, ComptimeValue::InvalidIndex, Src, Spn))
                 {
                     return failDiag<ControlSignal>(*Err);
+                }
+            }
+            else
+            {
+                if (const auto* Init = std::get_if<InitializedDestination>(&RhsResult); Init && Init->Address.AllocOrBlobId != TargetPtr->AllocOrBlobId)
+                {
+                    RhsPlace = Init->Address;
+                }
+                if (RhsPlace)
+                {
+                    auto Value = Ledger.readAt(*RhsPlace, Type, Session.constValPool(), Src, Spn);
+                    INK_RETURN_IF(!Value, failDiag<ControlSignal>(Value.error()));
+                    RhsResult = std::move(*Value);
+                }
+                if (auto* Direct = std::get_if<ComptimeValue>(&RhsResult))
+                {
+                    if (auto Err = Ledger.writeAt(*TargetPtr, std::move(*Direct), false, Src, Spn))
+                    {
+                        return failDiag<ControlSignal>(*Err);
+                    }
                 }
             }
             if (const auto* SlotRef = hir::dynCast<hir::HirSlotRefExpr>(Assign.Target))
@@ -1939,7 +1685,10 @@ namespace ink::sema
                 const auto& Slot = CallStack[FrameIdx].Function->LocalSlots[SlotRef->Slot.Index];
                 if (Slot.Kind == hir::LocalSlotKind::OuterComptimeVar)
                 {
-                    static_cast<void>(commitPersistentWrite(Slot.OuterComptimeVarKey, InitializedDestination{*TargetPtr}, Src, Spn));
+                    if (auto Error = commitPersistentWrite(Slot.OuterComptimeVarKey, InitializedDestination{*TargetPtr}, Src, Spn))
+                    {
+                        return failDiag<ControlSignal>(std::move(*Error));
+                    }
                 }
                 if (!Slot.IsMutable && !Slot.IsReferenceBinding)
                 {
@@ -1950,45 +1699,53 @@ namespace ink::sema
                     CallStack[FrameIdx].DropFlags[Slot.DropFlag.Index] = 1U;
                 }
             }
-            if (auto Err = cleanupStmtTemporaries(FrameIdx, Assign.StmtTemporaries, Src, Spn))
-            {
-                return failDiag<ControlSignal>(*Err);
-            }
-            return ControlSignal{};
-        }
-
-        // Update of an already live target.
-        std::optional<ConstPtrVal> RhsPlace;
-        EvalResult RhsResult = std::monostate{};
-        if (Assign.Value->category() != hir::PlaceCategory::Rvalue)
-        {
-            auto Place = evalPlace(FrameIdx, Assign.Value, false);
-            if (!Place)
-            {
-                return failDiag<ControlSignal>(Place.error());
-            }
-            RhsPlace = std::move(*Place);
         }
         else
         {
-            auto ValRes = evalExprInFrame(FrameIdx, Assign.Value, std::monostate{});
-            if (!ValRes)
+            if (Owned.valid())
             {
-                static_cast<void>(cleanupStmtTemporaries(FrameIdx, Assign.StmtTemporaries, Src, Spn));
-                return propagateError<ControlSignal>(std::move(ValRes.error()));
+                auto& Frame = CallStack[FrameIdx];
+                const auto SlotPtr = Ledger.makeRootPtr(Frame.LocalSlotAllocIds[Owned.Index], false);
+                if (auto* Direct = std::get_if<ComptimeValue>(&RhsResult))
+                {
+                    if (auto Err = Ledger.writeAt(SlotPtr, std::move(*Direct), false, Src, Spn))
+                    {
+                        return failDiag<ControlSignal>(*Err);
+                    }
+                }
+                RhsResult = InitializedDestination{SlotPtr};
+                const auto Kind = Plan.Update.Kind;
+                const bool Borrows = Kind == hir::AssignmentUpdateKind::MoveAssign || Kind == hir::AssignmentUpdateKind::CopyAssign || Kind == hir::AssignmentUpdateKind::Elementwise;
+                Frame.CleanupObligations[Owned.Index] = Borrows;
+                const auto Flag = Frame.Function->LocalSlots[Owned.Index].DropFlag;
+                if (Flag.valid())
+                {
+                    Frame.DropFlags[Flag.Index] = Borrows;
+                }
             }
-            RhsResult = std::move(*ValRes);
-        }
-
-        if (auto Err = executeAssignUpdate(FrameIdx, *TargetPtr, Assign.Plan.Update, RhsResult, RhsPlace, Assign.Target->type(), Src, Spn))
-        {
-            return failDiag<ControlSignal>(*Err);
+            if (auto Err = executeAssignUpdate(FrameIdx, *TargetPtr, Plan.Update, RhsResult, RhsPlace, Type, Src, Spn))
+            {
+                return failDiag<ControlSignal>(*Err);
+            }
         }
         if (auto Err = cleanupStmtTemporaries(FrameIdx, Assign.StmtTemporaries, Src, Spn))
         {
             return failDiag<ControlSignal>(*Err);
         }
         return ControlSignal{};
+    }
+
+    bool ComptimeEvaluator::assignmentTargetLive(std::size_t FrameIdx, const ConstPtrVal& Target, const hir::AssignmentPlan& Plan) const
+    {
+        const auto Flag = Plan.TargetDropFlag;
+        const auto& Flags = CallStack[FrameIdx].DropFlags;
+        return Flag.valid() && Flag.Index < Flags.size() ? Flags[Flag.Index] != 0U : Ledger.isSlotInitialized(Target);
+    }
+
+    ConstPtrVal ComptimeEvaluator::selectAssignmentDestination(std::size_t FrameIdx, const PendingAssignmentDestination& Pending)
+    {
+        INK_RETURN_IF(!assignmentTargetLive(FrameIdx, Pending.Target, *Pending.Plan), Pending.Target);
+        return Ledger.makeRootPtr(CallStack[FrameIdx].LocalSlotAllocIds[Pending.Plan->OwnedSourceSlot.Index], false);
     }
 
     ExpansionResult<ComptimeEvaluator::ControlSignal> ComptimeEvaluator::executeExprStmt(std::size_t FrameIdx, const hir::HirExprStmt& ExprStmt)
@@ -2042,7 +1799,7 @@ namespace ink::sema
                         }
                         if (!OwnedByFrameSlot)
                         {
-                            if (const auto* Blk = Ledger.findBlock(InitDest->Address.AllocOrBlobId); Blk && !Blk->IsFreed)
+                            if (const auto* Blk = Ledger.findBlock(InitDest->Address.AllocOrBlobId); Blk)
                             {
                                 if (Ledger.isSlotInitialized(InitDest->Address))
                                 {
@@ -2669,7 +2426,7 @@ namespace ink::sema
         return std::nullopt;
     }
 
-    std::optional<core::Diagnostic> ComptimeEvaluator::runDropInPlace(std::size_t FrameIdx, const ConstPtrVal& TargetPtr, hir::TypeId Type, bool CheckUnionNontrivial, core::SourceId Source, core::SourceRange Span)
+    std::optional<core::Diagnostic> ComptimeEvaluator::runDropInPlace(std::size_t FrameIdx, const ConstPtrVal& TargetPtr, hir::TypeId Type, bool CheckUnionNontrivial, core::SourceId Source, core::SourceRange Span, bool KeepTarget)
     {
         if (auto Err = checkProtectedAssignmentTargets(TargetPtr, Source, Span))
         {
@@ -2685,6 +2442,12 @@ namespace ink::sema
         }
         const auto& TypeInfo = Session.typeTable().get(Type);
 
+        // Assignment releases the old resources without ending the target object's lifetime.
+        const auto Finish = [&]() -> std::optional<core::Diagnostic>
+        {
+            INK_RETURN_IF(KeepTarget, std::nullopt);
+            return Ledger.markSlotDeinited(TargetPtr, SlotEndKind::ExplicitDrop, Source, Span);
+        };
         // Dynamic strings release their backing heap block on drop.
         if (TypeInfo.Kind == hir::SemTypeKind::String)
         {
@@ -2693,22 +2456,49 @@ namespace ink::sema
             {
                 static_cast<void>(Ledger.freeHeapBlock(Val->DynamicStringAllocId, ComptimeAllocKind::DynamicString, Source, Span));
             }
-            return Ledger.markSlotDeinited(TargetPtr, SlotEndKind::ExplicitDrop, Source, Span);
+            return Finish();
         }
 
-        // Two-slot erased function values holding a heap ClosureEnv drop and free the env.
+        // Environment ownership belongs to the erased function, never to a synchronous invocation.
         if (TypeInfo.Kind == hir::SemTypeKind::Function && TypeInfo.FuncSig && !hir::isSingleSlotFunction(*TypeInfo.FuncSig))
         {
             auto Val = Ledger.readAt(TargetPtr, Type, Session.constValPool(), Source, Span);
-            if (Val && Val->Kind == ComptimeValueKind::FuncValue && Val->ClosureEnvPtr.Origin == PtrOriginKind::ComptimeHeap)
+            if (!Val)
             {
-                if (const auto* EnvBlk = Ledger.findBlock(Val->ClosureEnvPtr.AllocOrBlobId); EnvBlk && !EnvBlk->IsFreed)
+                return Val.error();
+            }
+            if (Val->ClosureEnvPtr.Origin == PtrOriginKind::ComptimeHeap)
+            {
+                const auto* EnvBlk = Ledger.findBlock(Val->ClosureEnvPtr.AllocOrBlobId);
+                if (!EnvBlk)
                 {
-                    static_cast<void>(runDropInPlace(FrameIdx, Val->ClosureEnvPtr, EnvBlk->ElementType, true, Source, Span));
-                    static_cast<void>(Ledger.freeHeapBlock(EnvBlk->AllocId, ComptimeAllocKind::ClosureEnv, Source, Span));
+                    return makeDiag<core::DiagnosticKind::SemaComptimeInvalidDrop>(Source, Span);
+                }
+                if (auto Err = runDropInPlace(FrameIdx, Val->ClosureEnvPtr, EnvBlk->ElementType, true, Source, Span))
+                {
+                    return Err;
+                }
+                if (auto Err = Ledger.freeHeapBlock(Val->ClosureEnvPtr.AllocOrBlobId, ComptimeAllocKind::ClosureEnv, Source, Span))
+                {
+                    return Err;
                 }
             }
-            return Ledger.markSlotDeinited(TargetPtr, SlotEndKind::ExplicitDrop, Source, Span);
+            else if (const auto& Inline = Val->InlineClosureEnv; Inline && !hir::hasTypeFlag(Session.typeTable().get(Inline->Type).Flags, hir::TypeFlags::HasTrivialDrop))
+            {
+                const auto Alloc = Ledger.allocateLocalSlot(Inline->Type, false, Source, Span);
+                const auto Place = Ledger.makeRootPtr(Alloc, false);
+                auto Error = Ledger.writeAt(Place, *Inline, false, Source, Span);
+                if (!Error)
+                {
+                    Error = runDropInPlace(FrameIdx, Place, Inline->Type, true, Source, Span);
+                }
+                auto Release = Ledger.releaseLocalSlot(Alloc, Source, Span);
+                if (Error || Release)
+                {
+                    return Error ? Error : Release;
+                }
+            }
+            return Finish();
         }
 
         if (TypeInfo.Kind == hir::SemTypeKind::Array)
@@ -2724,7 +2514,7 @@ namespace ink::sema
                     }
                 }
             }
-            return Ledger.markSlotDeinited(TargetPtr, SlotEndKind::ExplicitDrop, Source, Span);
+            return Finish();
         }
 
         if (TypeInfo.Kind == hir::SemTypeKind::Tuple)
@@ -2740,7 +2530,7 @@ namespace ink::sema
                     }
                 }
             }
-            return Ledger.markSlotDeinited(TargetPtr, SlotEndKind::ExplicitDrop, Source, Span);
+            return Finish();
         }
 
         if (TypeInfo.Kind == hir::SemTypeKind::Closure)
@@ -2759,7 +2549,7 @@ namespace ink::sema
                     }
                 }
             }
-            return Ledger.markSlotDeinited(TargetPtr, SlotEndKind::ExplicitDrop, Source, Span);
+            return Finish();
         }
 
         if (TypeInfo.Kind == hir::SemTypeKind::Nominal || TypeInfo.Kind == hir::SemTypeKind::NominalInstance)
@@ -2780,7 +2570,7 @@ namespace ink::sema
                         }
                     }
                 }
-                return Ledger.markSlotDeinited(TargetPtr, SlotEndKind::ExplicitDrop, Source, Span);
+                return Finish();
             }
 
             if (Info)
@@ -2844,7 +2634,7 @@ namespace ink::sema
                 }
             }
         }
-        return Ledger.markSlotDeinited(TargetPtr, SlotEndKind::ExplicitDrop, Source, Span);
+        return Finish();
     }
 
     std::optional<core::Diagnostic> ComptimeEvaluator::runCopyValue(std::size_t FrameIdx, const ConstPtrVal& SrcPtr, const ConstPtrVal& DstPtr, hir::TypeId Type, bool IsBaseSubobject, std::uint32_t OuterTargetAllocId, core::SourceId Source, core::SourceRange Span)
@@ -2915,59 +2705,97 @@ namespace ink::sema
                 }
                 return std::nullopt;
             }
-            const auto* CopyLayout = Session.layoutTable().findLayout(Type);
-            if (Info && !Info->IsUnion && !(CopyLayout && CopyLayout->IsUnion))
+        }
+
+        const auto* Info = Session.layoutTable().findNominalInfo(Type);
+        const auto* Layout = Session.layoutTable().findLayout(Type);
+        const bool Record = (TypeInfo.Kind == hir::SemTypeKind::Nominal || TypeInfo.Kind == hir::SemTypeKind::NominalInstance) && Info && !Info->EnumTagType.valid() && !Info->IsUnion && !(Layout && Layout->IsUnion);
+        const bool Tuple = TypeInfo.Kind == hir::SemTypeKind::Tuple;
+        if (Record || Tuple || TypeInfo.Kind == hir::SemTypeKind::Closure)
+        {
+            const auto Fields = Record ? Info->Fields : TypeInfo.ClosureCaptures;
+            const std::size_t Count = Tuple ? TypeInfo.TupleElements.size() : Fields.size();
+            const auto FieldType = [&](std::size_t Index)
             {
-                // Synthesized memberwise copy: preserves hidden reflection/stage-view/attr-slot bindings.
-                auto SrcSnap = Ledger.readAt(SrcPtr, Type, Session.constValPool(), Source, Span);
-                if (!SrcSnap)
+                return Tuple ? TypeInfo.TupleElements[Index] : Fields[Index].FieldType;
+            };
+            const auto First = Record && Info->DirectBaseType.valid() ? Info->DirectFieldStartIndex : 0U;
+            if (Record && Info->DirectBaseType.valid())
+            {
+                // The direct base occupies the prefix of the same object. Let its
+                // copy constructor see the final address, then expose this layer.
+                if (auto Err = runCopyValue(FrameIdx, SrcPtr, DstPtr, Info->DirectBaseType, true, DstPtr.AllocOrBlobId, Source, Span))
                 {
-                    return SrcSnap.error();
+                    return Err;
                 }
-                std::vector<ComptimeValue> CopiedFields;
-                CopiedFields.reserve(Info->Fields.size());
-                for (std::size_t I = 0U; I < Info->Fields.size(); ++I)
+                if (auto Err = Ledger.completeBaseCopy(DstPtr, Type, Source, Span))
                 {
-                    auto SrcField = Ledger.projectField(SrcPtr, Type, static_cast<std::uint32_t>(I), Info->Fields[I].FieldType, true, false, Source, Span);
-                    if (!SrcField)
+                    return Err;
+                }
+            }
+            else
+            {
+                std::vector<ComptimeValue> Placeholders;
+                Placeholders.reserve(Count);
+                for (std::size_t I = 0U; I < Count; ++I)
+                {
+                    Placeholders.push_back(ComptimeValue::makeUninitialized(FieldType(I)));
+                }
+                auto Shell = ComptimeValue::makeAggregate(Type, std::move(Placeholders));
+                if (Record)
+                {
+                    auto SrcSnap = Ledger.readAt(SrcPtr, Type, Session.constValPool(), Source, Span);
+                    INK_RETURN_IF(!SrcSnap, SrcSnap.error());
+                    Shell.HiddenStageViewIndex = SrcSnap->HiddenStageViewIndex;
+                    Shell.HiddenAttrRecordSlotId = SrcSnap->HiddenAttrRecordSlotId;
+                    Shell.HiddenBoundMemberDef = SrcSnap->HiddenBoundMemberDef;
+                    Shell.HiddenBoundOwnerType = SrcSnap->HiddenBoundOwnerType;
+                    Shell.HiddenBoundMemberInstance = SrcSnap->HiddenBoundMemberInstance;
+                    if (hir::hasTypeFlag(TypeInfo.Flags, hir::TypeFlags::IsClass))
                     {
-                        return SrcField.error();
+                        Shell.DynamicClassType = Type;
                     }
-                    const auto TempAlloc = Ledger.allocateLocalSlot(Info->Fields[I].FieldType, false, Source, Span);
-                    ConstPtrVal TempPtr = Ledger.makeRootPtr(TempAlloc, false);
-                    if (auto Err = runCopyValue(FrameIdx, *SrcField, TempPtr, Info->Fields[I].FieldType, false, OuterTargetAllocId, Source, Span))
+                }
+                if (auto Err = Ledger.writeAt(DstPtr, std::move(Shell), false, Source, Span))
+                {
+                    return Err;
+                }
+            }
+            for (std::size_t I = First; I < Count; ++I)
+            {
+                const auto Child = FieldType(I);
+                const auto Index = static_cast<std::uint32_t>(I);
+                auto From = Ledger.projectField(SrcPtr, Type, Index, Child, true, false, Source, Span);
+                INK_RETURN_IF(!From, From.error());
+                auto To = Ledger.projectField(DstPtr, Type, Index, Child, false, false, Source, Span);
+                INK_RETURN_IF(!To, To.error());
+                To->IsReadonly = false;
+                if ((!Tuple && Fields[I].IsRef) || Session.typeTable().get(Child).Kind == hir::SemTypeKind::Reference)
+                {
+                    auto Binding = Ledger.readAt(*From, Child, Session.constValPool(), Source, Span);
+                    INK_RETURN_IF(!Binding, Binding.error());
+                    if (auto Err = Ledger.writeAt(*To, std::move(*Binding), false, Source, Span))
                     {
-                        static_cast<void>(Ledger.releaseLocalSlot(TempAlloc, Source, Span));
                         return Err;
                     }
-                    auto FieldVal = Ledger.readAt(TempPtr, Info->Fields[I].FieldType, Session.constValPool(), Source, Span);
-                    static_cast<void>(Ledger.releaseLocalSlot(TempAlloc, Source, Span));
-                    if (!FieldVal)
-                    {
-                        return FieldVal.error();
-                    }
-                    CopiedFields.push_back(std::move(*FieldVal));
                 }
-                ComptimeValue Result = ComptimeValue::makeAggregate(Type, std::move(CopiedFields));
-                Result.HiddenStageViewIndex = SrcSnap->HiddenStageViewIndex;
-                Result.HiddenAttrRecordSlotId = SrcSnap->HiddenAttrRecordSlotId;
-                Result.HiddenBoundMemberDef = SrcSnap->HiddenBoundMemberDef;
-                Result.HiddenBoundOwnerType = SrcSnap->HiddenBoundOwnerType;
-                Result.HiddenBoundMemberInstance = SrcSnap->HiddenBoundMemberInstance;
-                if (hir::hasTypeFlag(TypeInfo.Flags, hir::TypeFlags::IsClass))
+                else if (auto Err = runCopyValue(FrameIdx, *From, *To, Child, false, OuterTargetAllocId, Source, Span))
                 {
-                    Result.DynamicClassType = Type;
+                    return Err;
                 }
-                return Ledger.writeAt(DstPtr, std::move(Result), false, Source, Span);
+                if (!Tuple && Fields[I].IsConst)
+                {
+                    static_cast<void>(Ledger.setNodeReadonly(*To, true, Source, Span));
+                }
             }
+            return std::nullopt;
         }
 
         if (TypeInfo.Kind == hir::SemTypeKind::Array)
         {
-            std::vector<ComptimeValue> Copied;
-            if (TypeInfo.ArrayCount <= 1024ULL * 1024ULL)
+            if (TypeInfo.ArrayCount == 0U)
             {
-                Copied.reserve(static_cast<std::size_t>(TypeInfo.ArrayCount));
+                return Ledger.writeAt(DstPtr, ComptimeValue::makeAggregate(Type, {}), false, Source, Span);
             }
             for (std::uint64_t I = 0U; I < TypeInfo.ArrayCount; ++I)
             {
@@ -3068,41 +2896,63 @@ namespace ink::sema
             }
         }
 
-        // Anonymous closure whole-value update: capture new env, drop old captures in reverse, write new.
         const auto& TargetInfo = Session.typeTable().get(TargetType);
-        if (TargetInfo.Kind == hir::SemTypeKind::Closure)
+        if (Update.Kind == hir::AssignmentUpdateKind::Elementwise)
         {
-            ComptimeValue NewClosure;
-            if (RhsPlace)
+            const auto* Init = std::get_if<InitializedDestination>(&RhsVal);
+            if (!RhsPlace && !Init)
             {
-                auto Snap = Ledger.readAt(*RhsPlace, TargetType, Session.constValPool(), Source, Span);
-                if (!Snap)
+                return makeDiag<core::DiagnosticKind::SemaIceComptimeLedgerCorruption>(Source, Span, "assignment", "missing aggregate source");
+            }
+            const auto& From = RhsPlace ? *RhsPlace : Init->Address;
+            const auto Apply = [&](const hir::AssignmentUpdate& Child, const ConstPtrVal& To, const ConstPtrVal& Item, hir::TypeId Type)
+            {
+                EvalResult Borrow = InitializedDestination{Item};
+                return executeAssignUpdate(FrameIdx, To, Child, Borrow, Item, Type, Source, Span);
+            };
+            if (TargetInfo.Kind == hir::SemTypeKind::Array)
+            {
+                for (std::uint64_t I = 0U; I < TargetInfo.ArrayCount; ++I)
                 {
-                    return Snap.error();
+                    auto Item = Ledger.projectIndex(From, TargetType, I, TargetInfo.ArrayCount, false, false, Source, Span);
+                    INK_RETURN_IF(!Item, Item.error());
+                    auto To = Ledger.projectIndex(TargetPtr, TargetType, I, TargetInfo.ArrayCount, false, false, Source, Span);
+                    INK_RETURN_IF(!To, To.error());
+                    if (auto Err = Apply(Update.Elements.front(), *To, *Item, TargetInfo.ElementType))
+                    {
+                        return Err;
+                    }
                 }
-                NewClosure = std::move(*Snap);
+                return std::nullopt;
             }
-            else if (auto* Direct = std::get_if<ComptimeValue>(&RhsVal))
+            const auto* Info = Session.layoutTable().findNominalInfo(TargetType);
+            auto Children = Update.Elements;
+            std::uint32_t First = 0U;
+            if (Info && Info->DirectBaseType.valid())
             {
-                NewClosure = std::move(*Direct);
-            }
-            else if (auto* InitDest = std::get_if<InitializedDestination>(&RhsVal))
-            {
-                auto Snap = Ledger.readAt(InitDest->Address, TargetType, Session.constValPool(), Source, Span);
-                if (!Snap)
+                if (auto Err = Apply(Children.front(), TargetPtr, From, Info->DirectBaseType))
                 {
-                    return Snap.error();
+                    return Err;
                 }
-                NewClosure = std::move(*Snap);
+                Children = Children.subspan(1U);
+                First = Info->DirectFieldStartIndex;
             }
-            if (auto Err = runDropInPlace(FrameIdx, TargetPtr, TargetType, true, Source, Span))
+            for (std::uint32_t I = 0U; I < Children.size(); ++I)
             {
-                return Err;
+                const auto Index = First + I;
+                const auto Type = Info ? Info->Fields[Index].FieldType : TargetInfo.TupleElements[Index];
+                auto Item = Ledger.projectField(From, TargetType, Index, Type, false, false, Source, Span);
+                INK_RETURN_IF(!Item, Item.error());
+                auto To = Ledger.projectField(TargetPtr, TargetType, Index, Type, false, false, Source, Span);
+                INK_RETURN_IF(!To, To.error());
+                if (auto Err = Apply(Children[I], *To, *Item, Type))
+                {
+                    return Err;
+                }
             }
-            return Ledger.writeAt(TargetPtr, std::move(NewClosure), false, Source, Span);
+            return std::nullopt;
         }
 
-        // Elementwise or BuiltinCopy / BuiltinMove / TrivialBitwiseStore.
         if (Update.Kind == hir::AssignmentUpdateKind::BuiltinCopy && RhsPlace)
         {
             const auto TempAlloc = Ledger.allocateLocalSlot(TargetType, false, Source, Span);
@@ -3120,7 +2970,7 @@ namespace ink::sema
             }
             if (Ledger.isSlotInitialized(TargetPtr) && !hir::hasTypeFlag(TargetInfo.Flags, hir::TypeFlags::HasTrivialDrop))
             {
-                if (auto Err = runDropInPlace(FrameIdx, TargetPtr, TargetType, true, Source, Span))
+                if (auto Err = runDropInPlace(FrameIdx, TargetPtr, TargetType, true, Source, Span, true))
                 {
                     return Err;
                 }
@@ -3153,7 +3003,14 @@ namespace ink::sema
         }
         if (Ledger.isSlotInitialized(TargetPtr) && !hir::hasTypeFlag(TargetInfo.Flags, hir::TypeFlags::HasTrivialDrop))
         {
-            if (auto Err = runDropInPlace(FrameIdx, TargetPtr, TargetType, true, Source, Span))
+            if (auto Err = runDropInPlace(FrameIdx, TargetPtr, TargetType, true, Source, Span, true))
+            {
+                return Err;
+            }
+        }
+        if (Update.Kind == hir::AssignmentUpdateKind::BuiltinMove && RhsPlace && TargetInfo.Kind == hir::SemTypeKind::String)
+        {
+            if (auto Err = Ledger.writeAt(*RhsPlace, ComptimeValue::makeString(TargetType, ""), false, Source, Span))
             {
                 return Err;
             }

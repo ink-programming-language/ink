@@ -19,6 +19,14 @@ namespace ink::sema
 
     using HygieneId = core::IndexId<struct HygieneIdTag>;
 
+    struct HygieneMark
+    {
+            bool IsExpansionMark = false;
+            std::uint32_t MarkValue = 0;
+
+            constexpr bool operator==(const HygieneMark& Other) const noexcept = default;
+    };
+
     using StageViewId = core::IndexId<struct StageViewIdTag>;
 
     using SyntaxRootId = core::IndexId<struct SyntaxRootIdTag>;

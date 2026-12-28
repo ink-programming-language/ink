@@ -70,6 +70,7 @@ namespace ink::frontend::ast
         return static_cast<ResultType*>(Node);
     }
 
+    class ASTContext;
     class Decl;
     class Stmt;
     class Expr;
@@ -191,6 +192,9 @@ namespace ink::frontend::ast
 
             std::uint32_t Owner = InvalidOwner;
             std::uint32_t Index = InvalidIndex;
+            // Borrowed replay syntax keeps its original arena pinned. Only the
+            // in-memory owner namespace uses this value, never a stable key.
+            const ASTContext* OwnerContext = nullptr;
 
             constexpr bool isBound() const noexcept
             {

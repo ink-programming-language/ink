@@ -1,3 +1,4 @@
+#include "stage5_workspace_helpers.h"
 #include "../diagnostic_coverage.h"
 #include "../process.h"
 #include "ink/core/name/name_pool.h"
@@ -20,85 +21,6 @@ namespace ink::toolchain::workspace::test
 {
     namespace
     {
-        target::TargetContext makeStage5Target()
-        {
-            target::TargetContextMetadata Meta;
-            Meta.AbiEnvironment = "msvc";
-            auto Res = target::TargetContext::tryCreate(target::TargetArch::X86_64, target::TargetOS::Windows, target::ByteOrder::LittleEndian, true, std::move(Meta));
-            INK_PANIC_IF(!Res.has_value(), "invalid Stage 5 target context");
-            return std::move(*Res);
-        }
-
-        std::filesystem::path repoStdPath(std::string_view RelPath)
-        {
-            return std::filesystem::path(INK_REPO_SOURCE_DIR) / "src" / "std" / RelPath;
-        }
-
-        std::string formatOutcomes(const PackageCheckOutcome& Out)
-        {
-            std::ostringstream Os;
-            for (const auto& D : Out.Diagnostics)
-            {
-                const auto& Meta = core::diagnosticMetadata(D.Kind);
-                Os << Meta.Code << " [" << (Meta.DefaultSeverity == core::DiagnosticSeverity::Error ? "E" : "W") << "]: " << Meta.DefaultMessage;
-                if (!D.Arguments.empty())
-                {
-                    Os << " (";
-                    for (std::size_t I = 0U; I < D.Arguments.size(); ++I)
-                    {
-                        if (I > 0U)
-                        {
-                            Os << ", ";
-                        }
-                        Os << core::diagnosticArgumentName(D.Arguments[I].Name) << "=";
-                        if (const auto* S = std::get_if<std::string>(&D.Arguments[I].Value))
-                        {
-                            Os << *S;
-                        }
-                        else if (const auto* B = std::get_if<bool>(&D.Arguments[I].Value))
-                        {
-                            Os << (*B ? "true" : "false");
-                        }
-                        else if (const auto* V = std::get_if<std::int64_t>(&D.Arguments[I].Value))
-                        {
-                            Os << *V;
-                        }
-                        else if (const auto* U = std::get_if<std::uint64_t>(&D.Arguments[I].Value))
-                        {
-                            Os << *U;
-                        }
-                    }
-                    Os << ")";
-                }
-                if (Out.DiagnosticSources != nullptr && D.Source.valid())
-                {
-                    if (const auto Buf = Out.DiagnosticSources->findSource(D.Source))
-                    {
-                        const auto Text = core::sourceTextInRange(Buf->text(), D.Span);
-                        if (!Text.empty())
-                        {
-                            Os << " [" << Text << "]";
-                        }
-                    }
-                }
-                Os << "\n";
-            }
-            return Os.str();
-        }
-
-        bool hasDiag(const PackageCheckOutcome& Out, core::DiagnosticKind Kind) noexcept
-        {
-            for (const auto& D : Out.Diagnostics)
-            {
-                if (D.Kind == Kind)
-                {
-                    ink::test::detail::recordDiagnostic(Kind);
-                    return true;
-                }
-            }
-            return false;
-        }
-
         std::optional<std::int64_t> readComptimeI64(const CheckedPackage& Pkg, std::string_view ModPath, std::string_view Name)
         {
             const auto& Sess = Pkg.session();
@@ -130,104 +52,6 @@ namespace ink::toolchain::workspace::test
             return std::nullopt;
         }
 
-        struct RealStdSnapshots
-        {
-                std::shared_ptr<const CheckedPackage> Builtin;
-                std::shared_ptr<const CheckedPackage> Core;
-                std::shared_ptr<const CheckedPackage> Task;
-                std::shared_ptr<const CheckedPackage> Iter;
-        };
-
-        // Check std.builtin -> std.core -> std.task -> std.iter in four separate independent SemaSessions.
-        RealStdSnapshots buildRealStdSnapshots(const target::TargetContext& Target, bool WithTaskAndIter = false)
-        {
-            RealStdSnapshots Snaps;
-
-            PackageCheckRequest BuiltinReq;
-            BuiltinReq.Node.PackageName = "std.builtin";
-            BuiltinReq.Node.PackageRootDir = repoStdPath("");
-            BuiltinReq.Node.BootstrapMode = driver::DriverBootstrapMode::BuildingBuiltin;
-            BuiltinReq.Node.SourceFiles = {
-                PackageSourceFile{.PhysicalPath = repoStdPath("builtin.ink"), .CanonicalModulePath = "std.builtin", .IsDirectoryMod = false},
-            };
-            BuiltinReq.Target = &Target;
-            const auto BuiltinOut = WorkspaceChecker::checkPackage(BuiltinReq);
-            EXPECT_TRUE(BuiltinOut.Succeeded) << formatOutcomes(BuiltinOut);
-            Snaps.Builtin = BuiltinOut.Snapshot;
-            if (!Snaps.Builtin)
-            {
-                return Snaps;
-            }
-            if (const auto TiDef = Snaps.Builtin->session().wellKnownItems().tryGet(sema::WellKnownItemKind::TypeInfoStruct))
-            {
-                const auto TiTy = Snaps.Builtin->session().typeTable().findNominal(*TiDef);
-                EXPECT_TRUE(TiTy.has_value());
-                if (TiTy.has_value())
-                {
-                    const auto* TiInfo = Snaps.Builtin->session().layoutTable().findNominalInfo(*TiTy);
-                    EXPECT_NE(TiInfo, nullptr) << "std.builtin snapshot missing NominalTypeInfo for TypeInfo";
-                    if (TiInfo != nullptr)
-                    {
-                        EXPECT_FALSE(TiInfo->Fields.empty()) << "std.builtin snapshot TypeInfo has 0 fields";
-                    }
-                }
-            }
-
-            PackageCheckRequest CoreReq;
-            CoreReq.Node.PackageName = "std.core";
-            CoreReq.Node.PackageRootDir = repoStdPath("core");
-            CoreReq.Node.BootstrapMode = driver::DriverBootstrapMode::BuildingCore;
-            CoreReq.Node.SourceFiles = {
-                PackageSourceFile{.PhysicalPath = repoStdPath("core/mod.ink"), .CanonicalModulePath = "std.core", .IsDirectoryMod = true},
-                PackageSourceFile{.PhysicalPath = repoStdPath("core/util.ink"), .CanonicalModulePath = "std.core.util", .IsDirectoryMod = false},
-            };
-            CoreReq.PinnedDependencies = {Snaps.Builtin};
-            CoreReq.DirectDependencyNames = {"std.builtin"};
-            CoreReq.EnforceDirectDependencies = true;
-            CoreReq.Target = &Target;
-            const auto CoreOut = WorkspaceChecker::checkPackage(CoreReq);
-            EXPECT_TRUE(CoreOut.Succeeded) << formatOutcomes(CoreOut);
-            Snaps.Core = CoreOut.Snapshot;
-            if (!Snaps.Core || !WithTaskAndIter)
-            {
-                return Snaps;
-            }
-
-            PackageCheckRequest TaskReq;
-            TaskReq.Node.PackageName = "std.task";
-            TaskReq.Node.PackageRootDir = repoStdPath("task");
-            TaskReq.Node.BootstrapMode = driver::DriverBootstrapMode::Normal;
-            TaskReq.Node.SourceFiles = {
-                PackageSourceFile{.PhysicalPath = repoStdPath("task/mod.ink"), .CanonicalModulePath = "std.task", .IsDirectoryMod = true},
-            };
-            TaskReq.PinnedDependencies = {Snaps.Builtin, Snaps.Core};
-            TaskReq.DirectDependencyNames = {"std.builtin", "std.core"};
-            TaskReq.EnforceDirectDependencies = true;
-            TaskReq.Target = &Target;
-            const auto TaskOut = WorkspaceChecker::checkPackage(TaskReq);
-            EXPECT_TRUE(TaskOut.Succeeded) << formatOutcomes(TaskOut);
-            Snaps.Task = TaskOut.Snapshot;
-            if (!Snaps.Task)
-            {
-                return Snaps;
-            }
-
-            PackageCheckRequest IterReq;
-            IterReq.Node.PackageName = "std.iter";
-            IterReq.Node.PackageRootDir = repoStdPath("iter");
-            IterReq.Node.BootstrapMode = driver::DriverBootstrapMode::Normal;
-            IterReq.Node.SourceFiles = {
-                PackageSourceFile{.PhysicalPath = repoStdPath("iter/mod.ink"), .CanonicalModulePath = "std.iter", .IsDirectoryMod = true},
-            };
-            IterReq.PinnedDependencies = {Snaps.Builtin, Snaps.Core, Snaps.Task};
-            IterReq.DirectDependencyNames = {"std.builtin", "std.core", "std.task"};
-            IterReq.EnforceDirectDependencies = true;
-            IterReq.Target = &Target;
-            const auto IterOut = WorkspaceChecker::checkPackage(IterReq);
-            EXPECT_TRUE(IterOut.Succeeded) << formatOutcomes(IterOut);
-            Snaps.Iter = IterOut.Snapshot;
-            return Snaps;
-        }
     } // namespace
 
     // Verify Stage 5.4 independent-session bootstrap (BuildingBuiltin -> BuildingCore -> Normal & NoCore), Stage 4 range/repeat/3-round index re-execution over snapshots, and HirSnapshotComparer invariance + 3 mutation detections.
@@ -372,7 +196,7 @@ public comptime const IDX_SMOKE: i32 = runIdxSmoke();
         Dep1Req.DirectDependencyNames = {"std.builtin", "std.core"};
         Dep1Req.EnforceDirectDependencies = true;
         Dep1Req.Target = &Target;
-        const auto Dep1Out = WorkspaceChecker::checkPackage(Dep1Req);
+        const auto Dep1Out = checkSourcePackage(Dep1Req);
         ASSERT_TRUE(Dep1Out.Succeeded) << formatOutcomes(Dep1Out);
 
         PackageCheckRequest Dep2Req;
@@ -383,7 +207,7 @@ public comptime const IDX_SMOKE: i32 = runIdxSmoke();
         Dep2Req.DirectDependencyNames = {"std.builtin", "std.core"};
         Dep2Req.EnforceDirectDependencies = true;
         Dep2Req.Target = &Target;
-        const auto Dep2Out = WorkspaceChecker::checkPackage(Dep2Req);
+        const auto Dep2Out = checkSourcePackage(Dep2Req);
         ASSERT_TRUE(Dep2Out.Succeeded) << formatOutcomes(Dep2Out);
 
         const auto CheckConsumer = [&](std::string_view DirName, std::string SourceText, std::vector<std::shared_ptr<const CheckedPackage>> Deps) -> PackageCheckOutcome
@@ -397,7 +221,7 @@ public comptime const IDX_SMOKE: i32 = runIdxSmoke();
             Req.DirectDependencyNames = {"std.builtin", "std.core", "dep_one", "dep_two"};
             Req.EnforceDirectDependencies = true;
             Req.Target = &Target;
-            return WorkspaceChecker::checkPackage(Req);
+            return checkSourcePackage(Req);
         };
 
         const auto AppOut1 = CheckConsumer("dir_alpha", ConsumerSource, {Std.Builtin, Std.Core, Dep1Out.Snapshot, Dep2Out.Snapshot});
@@ -444,7 +268,7 @@ public func trigger() -> void {
             AmbigReq.DirectDependencyNames = {"std.builtin", "std.core"};
             AmbigReq.EnforceDirectDependencies = true;
             AmbigReq.Target = &Target;
-            const auto AmbigOut = WorkspaceChecker::checkPackage(AmbigReq);
+            const auto AmbigOut = checkSourcePackage(AmbigReq);
             EXPECT_FALSE(AmbigOut.Succeeded);
             EXPECT_EQ(AmbigOut.Snapshot, nullptr);
             EXPECT_TRUE(hasDiag(AmbigOut, core::DiagnosticKind::SemaAmbiguousOverload)) << formatOutcomes(AmbigOut);
@@ -479,6 +303,23 @@ public func trigger() -> void {
         const auto SameDiff = inspect::HirSnapshotComparer::compare(Snap1, Snap2);
         EXPECT_TRUE(SameDiff.Equal) << "fn=" << SameDiff.FunctionKey << " left=" << SameDiff.LeftDetail << " right=" << SameDiff.RightDetail;
 
+        // Keep the module comparison above origin-sensitive. For structural mutations, isolate the
+        // changed function so later token positions and source byte offsets cannot satisfy the check.
+        const auto CaptureSmoke = [](const CheckedPackage& Package)
+        {
+            for (const auto* Body : Package.findHirModule("app")->functions())
+            {
+                const auto* Header = Package.session().findLoadedDeclHeader(Body->OwnerDef);
+                if (Header && core::NamePool::instance().text(Header->Name) == "indexWriteSmoke")
+                {
+                    return inspect::HirSnapshotComparer::captureFunction(Package.session(), *Body, {.IncludeOrigins = false});
+                }
+            }
+            return inspect::HirCanonicalSnapshot{.CaptureError = "missing indexWriteSmoke"};
+        };
+        const auto Smoke = CaptureSmoke(*AppOut1.Snapshot);
+        ASSERT_TRUE(Smoke.CaptureError.empty()) << Smoke.CaptureError;
+
         // Mutation 1: swap __setitem__ overload (change idx parameter type from usize to i32).
         {
             std::string Mut1 = ConsumerSource;
@@ -487,8 +328,9 @@ public func trigger() -> void {
             Mut1.replace(Pos, std::string_view("public func __setitem__(&self, v: T, idx: usize) -> void").size(), "public func __setitem__(&self, v: T, idx: i32) -> void");
             const auto MutOut = CheckConsumer("dir_mut1", Mut1, {Std.Builtin, Std.Core, Dep1Out.Snapshot, Dep2Out.Snapshot});
             ASSERT_TRUE(MutOut.Succeeded) << formatOutcomes(MutOut);
-            const auto SnapMut = inspect::HirSnapshotComparer::captureModule(MutOut.Snapshot->session(), *MutOut.Snapshot->findHirModule("app"), MakeSnapOpts(*MutOut.Snapshot));
-            const auto Diff = inspect::HirSnapshotComparer::compare(Snap1, SnapMut);
+            const auto SnapMut = CaptureSmoke(*MutOut.Snapshot);
+            ASSERT_TRUE(SnapMut.CaptureError.empty()) << SnapMut.CaptureError;
+            const auto Diff = inspect::HirSnapshotComparer::compare(Smoke, SnapMut);
             EXPECT_FALSE(Diff.Equal);
             EXPECT_FALSE(Diff.FunctionKey.empty());
         }
@@ -501,8 +343,9 @@ public func trigger() -> void {
             Mut2.replace(Pos, std::string_view("x += 1;\n    y += 2;").size(), "y += 2;\n    x += 1;");
             const auto MutOut = CheckConsumer("dir_mut2", Mut2, {Std.Builtin, Std.Core, Dep1Out.Snapshot, Dep2Out.Snapshot});
             ASSERT_TRUE(MutOut.Succeeded) << formatOutcomes(MutOut);
-            const auto SnapMut = inspect::HirSnapshotComparer::captureModule(MutOut.Snapshot->session(), *MutOut.Snapshot->findHirModule("app"), MakeSnapOpts(*MutOut.Snapshot));
-            const auto Diff = inspect::HirSnapshotComparer::compare(Snap1, SnapMut);
+            const auto SnapMut = CaptureSmoke(*MutOut.Snapshot);
+            ASSERT_TRUE(SnapMut.CaptureError.empty()) << SnapMut.CaptureError;
+            const auto Diff = inspect::HirSnapshotComparer::compare(Smoke, SnapMut);
             EXPECT_FALSE(Diff.Equal);
             EXPECT_NE(Diff.FunctionKey.find("indexWriteSmoke"), std::string::npos);
         }
@@ -515,8 +358,9 @@ public func trigger() -> void {
             Mut3.erase(Pos, std::string_view("defer { x += 100; }\n").size());
             const auto MutOut = CheckConsumer("dir_mut3", Mut3, {Std.Builtin, Std.Core, Dep1Out.Snapshot, Dep2Out.Snapshot});
             ASSERT_TRUE(MutOut.Succeeded) << formatOutcomes(MutOut);
-            const auto SnapMut = inspect::HirSnapshotComparer::captureModule(MutOut.Snapshot->session(), *MutOut.Snapshot->findHirModule("app"), MakeSnapOpts(*MutOut.Snapshot));
-            const auto Diff = inspect::HirSnapshotComparer::compare(Snap1, SnapMut);
+            const auto SnapMut = CaptureSmoke(*MutOut.Snapshot);
+            ASSERT_TRUE(SnapMut.CaptureError.empty()) << SnapMut.CaptureError;
+            const auto Diff = inspect::HirSnapshotComparer::compare(Smoke, SnapMut);
             EXPECT_FALSE(Diff.Equal);
             EXPECT_NE(Diff.FunctionKey.find("indexWriteSmoke"), std::string::npos);
         }
@@ -539,13 +383,13 @@ public comptime const NC_VAL: i32 = checkBuiltinOnly();
             NoCoreReq.DirectDependencyNames = {"std.builtin"};
             NoCoreReq.EnforceDirectDependencies = true;
             NoCoreReq.Target = &Target;
-            const auto NcOut = WorkspaceChecker::checkPackage(NoCoreReq);
+            const auto NcOut = checkSourcePackage(NoCoreReq);
             ASSERT_TRUE(NcOut.Succeeded) << formatOutcomes(NcOut);
             EXPECT_EQ(readComptimeI64(*NcOut.Snapshot, "nocore_app", "NC_VAL"), 43);
 
             // Referencing std.core Prelude `Range` under NoCore must fail.
             NoCoreReq.Node.SourceFiles[0].InMemoryContent = "public func bad(r: Range[i32]) -> i32 { return r.start; }\n";
-            const auto NcBad = WorkspaceChecker::checkPackage(NoCoreReq);
+            const auto NcBad = checkSourcePackage(NoCoreReq);
             EXPECT_FALSE(NcBad.Succeeded);
             EXPECT_EQ(NcBad.Snapshot, nullptr);
         }
@@ -572,7 +416,7 @@ extend i32 {
         ReqA.DirectDependencyNames = {"std.builtin", "std.core"};
         ReqA.EnforceDirectDependencies = true;
         ReqA.Target = &Target;
-        const auto OutA = WorkspaceChecker::checkPackage(ReqA);
+        const auto OutA = checkSourcePackage(ReqA);
         ASSERT_TRUE(OutA.Succeeded) << formatOutcomes(OutA);
 
         PackageCheckRequest ReqB;
@@ -590,7 +434,7 @@ public func applyPubDouble(x: T) -> i32 {
         ReqB.DirectDependencyNames = {"std.builtin", "std.core", "ext_a"};
         ReqB.EnforceDirectDependencies = true;
         ReqB.Target = &Target;
-        const auto OutB = WorkspaceChecker::checkPackage(ReqB);
+        const auto OutB = checkSourcePackage(ReqB);
         ASSERT_TRUE(OutB.Succeeded) << formatOutcomes(OutB);
         if (const auto BMod = OutB.Snapshot->session().findModuleByPath("ext_b"))
         {
@@ -637,13 +481,13 @@ public comptime const VAL: i32 = cast[i32](6).pubDouble();
         DirectOk.DirectDependencyNames = {"std.builtin", "std.core", "ext_a"};
         DirectOk.EnforceDirectDependencies = true;
         DirectOk.Target = &Target;
-        const auto DirectOkOut = WorkspaceChecker::checkPackage(DirectOk);
+        const auto DirectOkOut = checkSourcePackage(DirectOk);
         ASSERT_TRUE(DirectOkOut.Succeeded) << formatOutcomes(DirectOkOut);
         EXPECT_EQ(readComptimeI64(*DirectOkOut.Snapshot, "c_direct", "VAL"), 12);
 
         // Consumer importing ext_a directly must NOT see private extension privTriple.
         DirectOk.Node.SourceFiles[0].InMemoryContent = "import ext_a;\npublic comptime const BAD: i32 = cast[i32](6).privTriple();\n";
-        const auto DirectPrivBad = WorkspaceChecker::checkPackage(DirectOk);
+        const auto DirectPrivBad = checkSourcePackage(DirectOk);
         EXPECT_FALSE(DirectPrivBad.Succeeded);
         EXPECT_EQ(DirectPrivBad.Snapshot, nullptr);
 
@@ -662,22 +506,22 @@ public comptime const VAL: i32 = cast[i32](6).pubDouble();
             return Req;
         };
 
-        const auto ViaBOk1 = WorkspaceChecker::checkPackage(MakeViaBReq("c_via_b_1", "import ext_b;\npublic comptime const R1: i32 = ext_b.applyPubDouble(cast[i32](9));\n"));
+        const auto ViaBOk1 = checkSourcePackage(MakeViaBReq("c_via_b_1", "import ext_b;\npublic comptime const R1: i32 = ext_b.applyPubDouble(cast[i32](9));\n"));
         ASSERT_TRUE(ViaBOk1.Succeeded) << formatOutcomes(ViaBOk1);
         EXPECT_EQ(readComptimeI64(*ViaBOk1.Snapshot, "c_via_b_1", "R1"), 18);
 
         // Swap first instantiator (another independent session instantiating ext_b.applyPubDouble first).
-        const auto ViaBOk2 = WorkspaceChecker::checkPackage(MakeViaBReq("c_via_b_2", "import ext_b;\npublic comptime const R2: i32 = ext_b.applyPubDouble(cast[i32](15));\n"));
+        const auto ViaBOk2 = checkSourcePackage(MakeViaBReq("c_via_b_2", "import ext_b;\npublic comptime const R2: i32 = ext_b.applyPubDouble(cast[i32](15));\n"));
         ASSERT_TRUE(ViaBOk2.Succeeded) << formatOutcomes(ViaBOk2);
         EXPECT_EQ(readComptimeI64(*ViaBOk2.Snapshot, "c_via_b_2", "R2"), 30);
 
         // 2) Importing ONLY ext_b must NOT expose ext_a's extension directly in consumer.
-        const auto ViaBNoExt = WorkspaceChecker::checkPackage(MakeViaBReq("c_no_ext", "import ext_b;\npublic comptime const BAD: i32 = cast[i32](9).pubDouble();\n"));
+        const auto ViaBNoExt = checkSourcePackage(MakeViaBReq("c_no_ext", "import ext_b;\npublic comptime const BAD: i32 = cast[i32](9).pubDouble();\n"));
         EXPECT_FALSE(ViaBNoExt.Succeeded);
         EXPECT_EQ(ViaBNoExt.Snapshot, nullptr);
 
         // 3) Explicitly importing ext_a when ext_a was removed from DirectDependencyNames must be rejected!
-        const auto ViaBNoDirectDep = WorkspaceChecker::checkPackage(MakeViaBReq("c_no_dep", "import ext_a;\npublic comptime const BAD: i32 = cast[i32](9).pubDouble();\n"));
+        const auto ViaBNoDirectDep = checkSourcePackage(MakeViaBReq("c_no_dep", "import ext_a;\npublic comptime const BAD: i32 = cast[i32](9).pubDouble();\n"));
         EXPECT_FALSE(ViaBNoDirectDep.Succeeded);
         EXPECT_EQ(ViaBNoDirectDep.Snapshot, nullptr);
     }
@@ -744,7 +588,7 @@ public func shift(v: T) -> T {
             Req.DirectDependencyNames = {"std.builtin", "std.core"};
             Req.EnforceDirectDependencies = true;
             Req.Target = &Target;
-            return WorkspaceChecker::checkPackage(Req);
+            return checkSourcePackage(Req);
         };
 
         const std::string SourceB = R"ink(
@@ -773,7 +617,7 @@ public func relayShift(v: T) -> T {
             Req.DirectDependencyNames = {"std.builtin", "std.core", "pkg_a"};
             Req.EnforceDirectDependencies = true;
             Req.Target = &Target;
-            return WorkspaceChecker::checkPackage(Req);
+            return checkSourcePackage(Req);
         };
 
         const std::string SourceC = R"ink(
@@ -830,7 +674,7 @@ public comptime const SHIFT_VAL: i32 = pkg_b.relayShift(cast[i32](5));
             Req.DirectDependencyNames = std::move(Direct);
             Req.EnforceDirectDependencies = true;
             Req.Target = &Target;
-            return WorkspaceChecker::checkPackage(Req);
+            return checkSourcePackage(Req);
         };
 
         const auto OutC1 = CheckC({Std.Builtin, Std.Core, OutA1.Snapshot, OutB1.Snapshot}, {"std.builtin", "std.core", "pkg_a", "pkg_b"});
@@ -951,7 +795,7 @@ public comptime const SHIFT_VAL: i32 = pkg_b.relayShift(cast[i32](5));
             Req.DirectDependencyNames = {"std.builtin", "std.core", "std.task", "std.iter"};
             Req.EnforceDirectDependencies = true;
             Req.Target = &Target;
-            return WorkspaceChecker::checkPackage(Req);
+            return checkSourcePackage(Req);
         };
 
         // Positive suite covering aliases, user same-name Task, Task[void], &T/&const T, interface views, nested tasks, for-await, @wrap on coroutine & generator, interface fulfillment, typeof & comptime reflection, SFINAE fallback, and lexical lint suppression.

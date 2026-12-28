@@ -644,6 +644,10 @@ namespace ink::hir
 
     using HirCallTarget = std::variant<HirDirectCallTarget, HirIndirectCallTarget, HirVirtualCallTarget, HirIntrinsicCallTarget>;
 
+    // Invert a fixed parameter/field permutation without changing the evaluation order.
+    // Aggregate constructors can omit the identity map.
+    bool invertArgumentMapping(std::span<const std::uint32_t> ParamToEval, std::span<std::uint32_t> EvalToParam) noexcept;
+
     struct HirCallPayload
     {
             HirCallTarget Target;

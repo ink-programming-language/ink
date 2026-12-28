@@ -157,6 +157,7 @@ namespace ink::codegen
             llvm::Value* emitTypeDescEquals(llvm::Value* DescA, llvm::Value* DescB, llvm::IRBuilder<>& Builder);
             llvm::Value* emitLookupInterfaceInIndex(llvm::Value* IfaceIndexPtr, llvm::Value* TargetIfaceDesc, llvm::IRBuilder<>& Builder);
             llvm::Value* emitEffectiveInterfaceTable(llvm::Value* DataPtr, llvm::Value* StaticITablePtr, hir::TypeId TargetIface, llvm::IRBuilder<>& Builder);
+            std::pair<llvm::Value*, llvm::Value*> emitLiveTypeMatch(llvm::Value* DataPtr, llvm::Value* StaticITable, hir::TypeId Source, hir::TypeId Target, llvm::IRBuilder<>& Builder);
             std::pair<llvm::Value*, llvm::Value*> emitDynamicTypeMatch(llvm::Value* LiveTypeDesc, llvm::Value* LiveIfaceIndex, hir::TypeId TargetElem, llvm::IRBuilder<>& Builder);
             llvm::Value* emitMakeInterfaceFatPtr(const hir::HirCastExpr& Expr, llvm::Value* SrcVal, llvm::IRBuilder<>& Builder);
             llvm::Value* emitParentInterfaceUpcast(const hir::HirCastExpr& Expr, llvm::Value* SrcVal, llvm::IRBuilder<>& Builder);
@@ -187,6 +188,7 @@ namespace ink::codegen
             ExpressionResult emitBuffer(const hir::HirCallExpr& Expr, const hir::HirIntrinsicCallTarget& Target, ResultAddress Dest, llvm::IRBuilder<>& Builder);
             ExpressionResult emitComptimeTypeQuery(const hir::HirComptimeTypeQueryExpr& Expr, llvm::IRBuilder<>& Builder);
             ExpressionResult emitDynamicReflectQuery(const hir::HirDynamicReflectQueryExpr& Expr, llvm::IRBuilder<>& Builder);
+            ExpressionResult emitOptionalResult(const hir::HirExpr& Expr, llvm::Value* Payload, llvm::Value* Engaged, ResultAddress Dest, llvm::IRBuilder<>& Builder);
             ExpressionResult emitRuntimeReflectOp(const hir::HirCallExpr& Expr, const hir::HirIntrinsicCallTarget& Target, ResultAddress Dest, llvm::IRBuilder<>& Builder);
             llvm::Function* getOrEmitRttiKeyEqHelper();
             llvm::Function* getOrEmitRttiStrEqHelper();

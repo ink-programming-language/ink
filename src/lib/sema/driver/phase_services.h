@@ -106,6 +106,7 @@ namespace ink::sema
                                    return Types.resolveTypeExpr(Expr, Scope, {}, TypePositionKind::GeneralTypeExpr);
                                })
             {
+                Session.Drivers.push_back(&Callbacks);
                 Expander.setServices(&Services);
                 Expander.setDecoratorEngine(&Decorators);
 
@@ -130,7 +131,15 @@ namespace ink::sema
                 };
                 DecoHooks.InvokeDecoratorBody = [this](const hir::HirFuncBody* Body, std::span<const ComptimeValue> Args, core::SourceId Src, core::SourceRange Spn, ComptimeValue* OutResult) -> bool
                 {
+                    Evaluator.beginExpansionBudgetScope();
+                    if (auto Error = Evaluator.consumeExpansionStep(Src, Spn))
+                    {
+                        Evaluator.endExpansionBudgetScope();
+                        this->Session.diagEmitter().emitErrorDiagnostic(std::move(*Error));
+                        return false;
+                    }
                     auto Res = Evaluator.invokeDecoratorFunction(Body, Args, Src, Spn);
+                    Evaluator.endExpansionBudgetScope();
                     if (!Res)
                     {
                         return false;
@@ -148,16 +157,21 @@ namespace ink::sema
                     {
                         return nullptr;
                     }
-                    DeductionResult Deduced;
-                    if (Deco.Path.GenericArgs.has_value())
-                    {
-                        Deduced = Instantiator.deducer().deduceExplicitOnly(**LoadedSkel, *Deco.Path.GenericArgs, LookupScope, false, Src, Deco.Path.Span);
-                    }
-                    if (!Deduced.succeeded())
+                    const auto Args = Deco.Path.GenericArgs.value_or(std::span<const frontend::ast::GenericArg>{});
+                    std::vector<CallArgCandidateView> Views;
+                    if (!probeMetaArguments(Deco.Args, LookupScope, Src, Views))
                     {
                         return nullptr;
                     }
-                    return Instantiator.internMonomorphKey(nullptr, DecoDef, Deduced.CanonicalArgs);
+                    auto Deduced = Instantiator.deducer().deduceForCall(**LoadedSkel, Deco.Path.GenericArgs.has_value(), Args, Views, LookupScope, false, false, Src, Deco.Span);
+                    INK_RETURN_IF(!Deduced.succeeded(), nullptr);
+                    const auto* Key = Instantiator.internMonomorphKey(nullptr, DecoDef, Deduced.CanonicalArgs);
+                    if (!this->Session.findFunctionDetail(DecoDef, Key))
+                    {
+                        const auto Scope = Instantiator.createSubstitutionScope(**LoadedSkel, *Key);
+                        INK_RETURN_IF(!Types.resolveFuncSignature(DecoDef, Key, Scope), nullptr);
+                    }
+                    return Key;
                 };
                 DecoHooks.ExpandGeneratedMembers = [this](ExpandedContainer& Cont, ScopeId EvalScope, std::span<const frontend::ast::Decl* const> Decls, HygieneId BatchHyg, std::span<const ExpansionPoint> Chain)
                 {
@@ -174,7 +188,35 @@ namespace ink::sema
                     {
                         return false;
                     }
-                    ComptimeReflectBuilder Builder(this->Session);
+                    const auto PrepareSignature = [&](const SemDeclHeader& Header)
+                    {
+                        const auto* Function = frontend::ast::dynCast<frontend::ast::FuncDecl>(Header.AstDecl);
+                        INK_RETURN_IF(!Function, true);
+                        if (Header.IsTemplate)
+                        {
+                            const auto Skeleton = this->Session.unwrapModuleLoad(this->Session.getTemplateSkeleton(Header.Def));
+                            return Skeleton && *Skeleton;
+                        }
+                        const ExpandedSignatureSyntax* Syntax = nullptr;
+                        INK_RETURN_IF(!Types.expandParameterSyntax(Header, ActiveHostInstance, Header.LexicalScope, Syntax), false);
+                        if (Syntax && Header.Origin.HostInstanceKey == ActiveHostInstance)
+                        {
+                            this->Session.getMutableDeclHeader(Header.Def)->SignatureSyntax = Syntax;
+                        }
+                        return true;
+                    };
+                    INK_RETURN_IF(!PrepareSignature(*TargetHdr), false);
+                    if (View)
+                    {
+                        for (const auto Method : View->SnapshotMethods)
+                        {
+                            if (const auto* Header = this->Session.findLoadedDeclHeader(Method))
+                            {
+                                INK_RETURN_IF(!PrepareSignature(*Header), false);
+                            }
+                        }
+                    }
+                    ComptimeReflectBuilder Builder(this->Session, this->Types);
                     const auto& Items = this->Session.wellKnownItems();
                     auto& TypeTbl = this->Session.typeTable();
                     const auto LookupWK = [&](WellKnownItemKind WK) -> hir::TypeId
@@ -235,7 +277,7 @@ namespace ink::sema
                     {
                         return false;
                     }
-                    ComptimeReflectBuilder Builder(this->Session);
+                    ComptimeReflectBuilder Builder(this->Session, this->Types);
                     const auto& Items = this->Session.wellKnownItems();
                     auto& TypeTbl = this->Session.typeTable();
                     const auto LookupWK = [&](WellKnownItemKind WK) -> hir::TypeId
@@ -301,6 +343,10 @@ namespace ink::sema
                     OutArg = std::move(*DI);
                     return true;
                 };
+                // Custom attribute arguments follow ordinary constant-expression
+                // rules. Only builtin decoders supply their own argument diagnostics.
+                CustomAttrHelperCallbacks CustomAttrHelpers;
+                CustomAttrHelpers.EvaluateArgument = DecoHooks.EvalConstant;
                 Decorators.setHooks(std::move(DecoHooks));
 
                 this->Session.setOnDemandDecoratorRegistrar([this](hir::DefId DecoDef) -> const DecoratorDef*
@@ -325,10 +371,21 @@ namespace ink::sema
                                                                             {
                                                                                 return Item.HostKey == HostKey && Item.Generation == Gen;
                                                                             });
-                                                              std::erase_if(ExecutedValidations, [&](const Phase4ValidationKey& Key)
-                                                                            {
-                                                                                return Key.InstanceKey == HostKey;
-                                                                            });
+                                                              const auto SameInstance = [HostKey](const auto& Item)
+                                                              {
+                                                                  return Item.InstanceKey == HostKey;
+                                                              };
+                                                              const auto SameKey = [HostKey](const InstantiatedDeclKey& Key)
+                                                              {
+                                                                  return Key.Instance == HostKey;
+                                                              };
+                                                              std::erase_if(ExecutedValidations, SameInstance);
+                                                              std::erase_if(QueuedValidations, SameInstance);
+                                                              std::erase_if(ValidationWorklist, SameInstance);
+                                                              std::erase_if(QueuedFunctions, SameKey);
+                                                              std::erase_if(FunctionWorklist, SameInstance);
+                                                              std::erase_if(QueuedStaticFields, SameKey);
+                                                              std::erase_if(StaticFieldWorklist, SameInstance);
                                                           });
                 InstantiatorHooks InstHooks;
                 InstHooks.ExpandContainer = [this](hir::DefId ContainerDef, const hir::MonomorphKey* InstanceKey, ScopeId SubstScope, const TemplateSkeleton& Skeleton)
@@ -338,9 +395,14 @@ namespace ink::sema
                     {
                         if (const ExpandedContainer* Cont = this->Session.findExpandedContainer(ContainerDef, InstanceKey))
                         {
-                            for (const StaticValidationItem* ValItem : Cont->ValidationItems)
+                            enqueueTemplateValidations(ContainerDef, InstanceKey);
+                            for (const auto* Item : Cont->ValidationItems)
                             {
-                                enqueueValidation(ValItem, InstanceKey);
+                                const auto* Target = Item->DecoratorAst ? this->Session.findLoadedDeclHeader(Item->TargetDeclDef) : nullptr;
+                                if (!Target || !Target->IsTemplate)
+                                {
+                                    enqueueValidation(Item, InstanceKey);
+                                }
                             }
                         }
                     }
@@ -363,34 +425,7 @@ namespace ink::sema
                                 }
                             }
                         }
-                        if (const auto InstTy = this->Session.typeTable().findNominal(NominalDef, InstanceKey))
-                        {
-                            if (!hir::hasTypeFlag(this->Session.typeTable().get(*InstTy).Flags, hir::TypeFlags::IsComptimeOnly))
-                            {
-                                if (const auto* Info = this->Session.layoutTable().findNominalInfo(*InstTy))
-                                {
-                                    const auto EnqueueLifecycle = [&](hir::ResolvedMethodRef Method)
-                                    {
-                                        if (Method.valid() && Method.InstanceKey != nullptr)
-                                        {
-                                            const auto* MHdr = this->Session.findLoadedDeclHeader(Method.MethodDef);
-                                            const core::SourceId Src = MHdr ? MHdr->Origin.Source : core::SourceId{};
-                                            const core::SourceRange Spn = MHdr ? MHdr->Origin.Span : core::SourceRange{};
-                                            enqueueFunction(Method.MethodDef, Method.InstanceKey, Instantiator.currentDepth(), Instantiator.currentTraceNode(), Src, Spn);
-                                        }
-                                    };
-                                    EnqueueLifecycle(Info->LayerDeinit);
-                                    EnqueueLifecycle(Info->DropInPlace);
-                                    EnqueueLifecycle(Info->CopyCtor);
-                                    EnqueueLifecycle(Info->CopyAssign);
-                                    EnqueueLifecycle(Info->MoveAssign);
-                                    for (const auto Hook : Info->CompleteInitHookChain)
-                                    {
-                                        EnqueueLifecycle(Hook);
-                                    }
-                                }
-                            }
-                        }
+                        enqueueRequiredMethods(NominalDef, InstanceKey);
                     }
                     return Ok;
                 };
@@ -412,6 +447,34 @@ namespace ink::sema
                 };
                 Instantiator.setHooks(std::move(InstHooks));
 
+                Checker.setLocalFunctionHandler([this](hir::DefId Owner, const frontend::ast::FuncDecl& Function, ScopeId Scope, HygieneId Hygiene)
+                                                {
+                                                    ExpandedContainer Local;
+                                                    Local.ContainerDef = Owner;
+                                                    Local.ContainerScope = Scope;
+                                                    INK_RETURN_IF(!Expander.expandLocalFunction(Local, Function, Hygiene), false);
+                                                    const auto Def = Local.OrderedDecls.front();
+                                                    const auto* Header = this->Session.findLoadedDeclHeader(Def);
+                                                    if (!Header->IsTemplate)
+                                                    {
+                                                        const auto Schedule = [&](hir::DefId FunctionDef)
+                                                        {
+                                                            INK_RETURN_IF(!Types.resolveFuncSignature(FunctionDef, nullptr, Scope), false);
+                                                            FunctionWorklist.push_back({FunctionDef, nullptr, 0U, nullptr, Header->Origin.Source, Header->Origin.Span});
+                                                            return true;
+                                                        };
+                                                        for (const auto Original : this->Session.findLoweredOriginalImplChain(Def))
+                                                        {
+                                                            INK_RETURN_IF(!Schedule(Original), false);
+                                                        }
+                                                        INK_RETURN_IF(!Schedule(Def), false);
+                                                    }
+                                                    for (const auto* Item : Local.ValidationItems)
+                                                    {
+                                                        enqueueValidation(Item, nullptr);
+                                                    }
+                                                    return true;
+                                                });
                 Checker.setInstantiator(&Instantiator, [this](hir::DefId FuncDef, const hir::MonomorphKey* InstanceKey, core::SourceId Source, core::SourceRange Span)
                                         {
                                             enqueueFunction(FuncDef, InstanceKey, Instantiator.currentDepth(), Instantiator.currentTraceNode(), Source, Span);
@@ -432,7 +495,6 @@ namespace ink::sema
                                                                 return this->Session.findAttributeDef(AttrDef);
                                                             });
 
-                CustomAttrHelperCallbacks CustomAttrHelpers;
                 CustomAttrHelpers.EnsureNominalAndLayout = [this](hir::TypeId RecTy, core::SourceId Src, core::SourceRange Spn) -> bool
                 {
                     const auto& TInfo = this->Session.typeTable().get(RecTy);
@@ -462,10 +524,9 @@ namespace ink::sema
                     }
                     return true;
                 };
-                CustomAttrHelpers.IsReferenceTypeSyntax = [this](const frontend::ast::TypeNode* TyNode, ScopeId LookupScope) -> bool
+                CustomAttrHelpers.ResolveParameterType = [this](const frontend::ast::TypeNode* TyNode, ScopeId LookupScope)
                 {
-                    const hir::TypeId Ty = Types.resolveTypeNode(TyNode, LookupScope, {}, TypePositionKind::GeneralTypeExpr, nullptr, true);
-                    return Ty.valid() && Ty != this->Session.typeTable().builtinError() && this->Session.typeTable().get(Ty).Kind == hir::SemTypeKind::Reference;
+                    return Types.resolveTypeNode(TyNode, LookupScope, {}, TypePositionKind::GeneralTypeExpr, nullptr, true);
                 };
                 CustomAttrHelpers.ResolveGenericAttrRecord = [this](hir::DefId AttrDefId, const frontend::ast::AttrItem& Item, ScopeId LookupScope, core::SourceId Src, bool DeferValueArgs) -> std::optional<std::pair<hir::TypeId, const hir::MonomorphKey*>>
                 {
@@ -487,28 +548,7 @@ namespace ink::sema
                     else if (!DeferValueArgs)
                     {
                         std::vector<CallArgCandidateView> Views;
-                        if (Item.Args.has_value())
-                        {
-                            Views.reserve(Item.Args->size());
-                            for (const auto& Arg : *Item.Args)
-                            {
-                                CallArgCandidateView View;
-                                if (Arg.Label && Arg.Label->isIdentifier())
-                                {
-                                    View.Label = Arg.Label->identifier();
-                                }
-                                View.RawExpr = Arg.Value;
-                                View.Span = Arg.Span;
-                                const auto ProbedVal = Checker.evalConstantExpr(Arg.Value, std::nullopt, LookupScope, Src, true);
-                                if (!ProbedVal)
-                                {
-                                    return std::nullopt;
-                                }
-                                View.Type = this->Session.constValPool().get(*ProbedVal).Type;
-                                View.Category = hir::PlaceCategory::Rvalue;
-                                Views.push_back(View);
-                            }
-                        }
+                        INK_RETURN_IF(!probeMetaArguments(Item.Args, LookupScope, Src, Views), std::nullopt);
                         Deduced = Instantiator.deducer().deduceOuterTypeArgs(**LoadedSkel, core::NAME_None, false, {}, Views, LookupScope, std::nullopt, Src, Item.Span);
                     }
                     if (!Deduced.succeeded())
@@ -599,11 +639,11 @@ namespace ink::sema
                     {
                         static_cast<void>(Layouts.computeLayout(TargetType, Source, Span));
                     }
-                    return ComptimeReflectBuilder(this->Session).buildTypeInfo(TargetType, Source, Span);
+                    return ComptimeReflectBuilder(this->Session, this->Types).buildTypeInfo(TargetType, Source, Span);
                 };
                 Hooks.BuildDeclShape = [this](hir::TypeId TargetType, core::SourceId Source, core::SourceRange Span) -> ExpansionResult<ComptimeValue>
                 {
-                    return ComptimeReflectBuilder(this->Session).buildDeclShape(TargetType, Source, Span);
+                    return ComptimeReflectBuilder(this->Session, this->Types).buildDeclShape(TargetType, Source, Span);
                 };
                 Hooks.EvalQuote = [this](const hir::HirEvalQuoteExpr& Quote, const std::function<ExpansionResult<ComptimeValue>(std::size_t)>& EvalArg, const QuoteSliceReader& ReadSlice, core::SourceId Src, core::SourceRange Spn) -> ExpansionResult<ComptimeValue>
                 {
@@ -641,6 +681,75 @@ namespace ink::sema
                 Evaluator.setHooks(std::move(Hooks));
             }
 
+            bool probeMetaArguments(const std::optional<std::span<const frontend::ast::Argument>>& Args, ScopeId LookupScope, core::SourceId Source, std::vector<CallArgCandidateView>& Views)
+            {
+                INK_RETURN_IF(!Args, true);
+                Views.reserve(Args->size());
+                for (const auto& Arg : *Args)
+                {
+                    CallArgCandidateView View;
+                    if (Arg.Label && Arg.Label->isIdentifier())
+                    {
+                        View.Label = Arg.Label->identifier();
+                    }
+                    View.RawExpr = Arg.Value;
+                    View.Span = Arg.Span;
+                    // Deduction needs only the type. Evaluate each argument
+                    // once after binding it to the concrete parameter.
+                    INK_RETURN_IF(!Arg.Value, false);
+                    View.Type = Checker.checkDefinitionExpression(Arg.Value, LookupScope, Source, {});
+                    INK_RETURN_IF(!View.Type.valid() || View.Type == Session.typeTable().builtinError(), false);
+                    Views.push_back(View);
+                }
+                return true;
+            }
+
+            void enqueueRequiredMethods(hir::DefId NominalDef, const hir::MonomorphKey* InstanceKey)
+            {
+                const auto InstTy = Session.typeTable().findNominal(NominalDef, InstanceKey);
+                INK_RETURN_IF(!InstTy || hir::hasTypeFlag(Session.typeTable().get(*InstTy).Flags, hir::TypeFlags::IsComptimeOnly | hir::TypeFlags::IsInterface));
+                if (const auto* Info = Session.layoutTable().findNominalInfo(*InstTy))
+                {
+                    const auto EnqueueMethod = [&](hir::ResolvedMethodRef Method)
+                    {
+                        if (Method.valid() && Method.InstanceKey != nullptr)
+                        {
+                            const auto* MHdr = Session.findLoadedDeclHeader(Method.MethodDef);
+                            const core::SourceId Src = MHdr ? MHdr->Origin.Source : core::SourceId{};
+                            const core::SourceRange Spn = MHdr ? MHdr->Origin.Span : core::SourceRange{};
+                            enqueueFunction(Method.MethodDef, Method.InstanceKey, Instantiator.currentDepth(), Instantiator.currentTraceNode(), Src, Spn);
+                        }
+                    };
+                    EnqueueMethod(Info->LayerDeinit);
+                    EnqueueMethod(Info->DropInPlace);
+                    EnqueueMethod(Info->CopyCtor);
+                    EnqueueMethod(Info->CopyAssign);
+                    EnqueueMethod(Info->MoveAssign);
+                    for (const auto Hook : Info->CompleteInitHookChain)
+                    {
+                        EnqueueMethod(Hook);
+                    }
+                    if (const auto* Hierarchy = Session.findNominalHierarchy(*InstTy))
+                    {
+                        for (const auto Method : Hierarchy->MethodSlots)
+                        {
+                            EnqueueMethod(Method);
+                        }
+                        for (const auto Interface : Hierarchy->AllInterfaces)
+                        {
+                            const auto It = Hierarchy->InterfaceBindings.find(Interface);
+                            if (It != Hierarchy->InterfaceBindings.end())
+                            {
+                                for (const auto& Binding : It->second)
+                                {
+                                    EnqueueMethod(Binding.BoundImpl);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             void enqueueFunction(hir::DefId FuncDef, const hir::MonomorphKey* InstanceKey, std::uint32_t BaseDepth, const InstantiationTraceNode* BaseTrace, core::SourceId Source, core::SourceRange Span)
             {
                 if (InstanceKey == nullptr)
@@ -650,6 +759,7 @@ namespace ink::sema
                 const InstantiatedDeclKey Key{FuncDef, InstanceKey};
                 if (QueuedFunctions.insert(Key).second)
                 {
+                    enqueueTemplateValidations(FuncDef, InstanceKey);
                     FunctionWorklist.push_back({FuncDef, InstanceKey, BaseDepth, BaseTrace, Source, Span});
                 }
             }
@@ -664,6 +774,17 @@ namespace ink::sema
                 if (QueuedStaticFields.insert(Key).second)
                 {
                     StaticFieldWorklist.push_back({FieldDef, InstanceKey, Source, Span});
+                }
+            }
+
+            void enqueueTemplateValidations(hir::DefId Def, const hir::MonomorphKey* InstanceKey)
+            {
+                if (const auto* Header = Session.findLoadedDeclHeader(Def); Header && InstanceKey)
+                {
+                    for (const auto* Item : Header->TemplateValidations)
+                    {
+                        enqueueValidation(Item, InstanceKey);
+                    }
                 }
             }
 
@@ -712,16 +833,23 @@ namespace ink::sema
                 return Inst.has_value() ? *Inst : Session.typeTable().builtinError();
             }
 
+            ~PhaseServices()
+            {
+                std::erase(Session.Drivers, &Callbacks);
+            }
+
             PhaseServices(const PhaseServices&) = delete;
             PhaseServices& operator=(const PhaseServices&) = delete;
 
             SemaSession& Session;
+            SemaSession::DriverCallbacks Callbacks;
             BuiltinAttrDecoder AttrDecoder{Session};
             LayoutCalculator Layouts{Session};
             FfiValidator Ffi{Session};
             AttributeResolver AttrResolver;
-            DecoratorEngine Decorators{Session};
-            DeclExpander Expander{Session, AttrResolver, AttrDecoder};
+            ComptimeEvaluator Evaluator{Session};
+            DecoratorEngine Decorators{Session, Evaluator};
+            DeclExpander Expander{Session, Evaluator, AttrResolver, AttrDecoder};
             const SemaServices Services{
                 Expander,
                 [this](const frontend::ast::Expr* Expr, std::optional<hir::TypeId> Expected, ScopeId Scope, core::SourceId Source, bool* Overflow)
@@ -757,25 +885,44 @@ namespace ink::sema
                 },
                 [this](CodeFragmentId FragId, frontend::ast::CodeSlotKind Kind, HygieneId SiteHyg, ModuleId Mod, std::uint32_t DollarOrd, core::SourceId Src, core::SourceRange Spn) -> std::expected<SplicedCodeSlot, core::Diagnostic>
                 {
-                    return QuoteSpliceEngine(this->Session).spliceFragment(FragId, Kind, SiteHyg, Mod, DollarOrd, Src, Spn);
+                    return QuoteSpliceEngine(this->Session, &Evaluator).spliceFragment(FragId, Kind, SiteHyg, Mod, DollarOrd, Src, Spn);
                 },
                 [this](hir::ConstValId SeqValId, frontend::ast::CodeSlotKind Kind, HygieneId SiteHyg, ModuleId Mod, std::uint32_t DollarOrd, core::SourceId Src, core::SourceRange Spn) -> std::expected<std::vector<SplicedCodeSlot>, core::Diagnostic>
                 {
-                    return QuoteSpliceEngine(this->Session).spliceSequence(this->Session.constValPool().get(SeqValId), Kind, SiteHyg, Mod, DollarOrd, Src, Spn);
+                    return QuoteSpliceEngine(this->Session, &Evaluator).spliceSequence(this->Session.constValPool().get(SeqValId), Kind, SiteHyg, Mod, DollarOrd, Src, Spn);
                 },
                 [this](hir::ConstValId ValId, bool AllowReflect, HygieneId SiteHyg, core::SourceId Src, core::SourceRange Spn) -> std::expected<ResolvedDynamicIdent, core::Diagnostic>
                 {
                     return QuoteSpliceEngine(this->Session).resolveDynamicIdentValue(this->Session.constValPool().get(ValId), AllowReflect, SiteHyg, Src, Spn);
                 },
+                [this](const frontend::ast::ForHeader& Header, ScopeId Parent, HygieneId Hygiene, core::SourceId Source, const std::function<bool(ScopeId)>& Visit)
+                {
+                    return Checker.expandDeclarationFor(Header, Parent, Hygiene, Source, Visit);
+                },
+                [this](const frontend::ast::Expr* Expr, ScopeId Scope, core::SourceId Source, hir::TypeId Expected)
+                {
+                    return Checker.checkDefinitionExpression(Expr, Scope, Source, Expected);
+                },
+                [this](hir::DefId ExtDef, const ValidatedExtend& Valid, hir::TypeId Type, ModuleId Module, core::SourceId Source, core::SourceRange Span) -> const ExpandedContainer*
+                {
+                    INK_RETURN_IF(!Valid.Template || !Valid.TargetPattern, nullptr);
+                    CandidateDiagnostics Diagnostics;
+                    CandidateEffectScope Effect(this->Session.diagEmitter(), Diagnostics);
+                    SfinaeDiagTrap Trap(this->Session.diagEmitter());
+                    const auto Match = Instantiator.deducer().matchTypePattern(*Valid.Template, Valid.TargetPattern, Type, Valid.Template->DefinitionScope, true, Source, Span);
+                    INK_RETURN_IF(Trap.encounteredHardError() || !Match.succeeded(), nullptr);
+                    const auto* Key = Instantiator.internMonomorphKey(nullptr, ExtDef, Match.CanonicalArgs);
+                    const auto Result = Instantiator.instantiateExtend(ExtDef, *Key, Type, Module, Source, Span, true);
+                    return Result && !Trap.encounteredHardError() ? *Result : nullptr;
+                },
             };
             TypeResolver Types{Session, Services, Ffi, Layouts};
             TemplatePhase1Checker Phase1{Session, Types, Services};
-            TemplateInstantiator Instantiator{Session, Types, Layouts, Services};
+            TemplateInstantiator Instantiator{Session, Types, Services};
             OverloadCoexistenceChecker OverloadChecker{Session};
             VisibilityChecker Visibility{Session};
             TypeKeyEncoder TypeKeys{Session};
             SymbolMangler Mangler{Session, TypeKeys};
-            ComptimeEvaluator Evaluator{Session};
             TypeChecker Checker{Session, Types, Layouts, Ffi, AttrResolver, &Evaluator};
             std::deque<MonomorphWorkItem> FunctionWorklist;
             std::unordered_set<InstantiatedDeclKey, InstantiatedDeclKeyHash> QueuedFunctions;

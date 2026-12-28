@@ -27,6 +27,7 @@ namespace ink::codegen::test
                 INK_ASSERT_OK_AND_ASSIGN(const auto EmitRes, Fixture.compileSourceAndEmitPackage(Source, Opt, Paths));
                 EXPECT_TRUE(EmitRes.Succeeded);
 
+                expectEmittedObject(ObjPath);
 #if INK_TEST_CAN_RUN_HOST
                 ASSERT_TRUE(linkHostExecutable(ObjPath, DriverObj, ExePath));
                 expectHostStatus(ExePath, {"value", std::to_string(ExpectedValue)}, InkHostSuccess);
@@ -186,6 +187,13 @@ union RawVal : IRoot
 
 func callRoot(r: &const IRoot) -> i32 { return r.baseId(); }
 
+template[T: type] interface Reader { func get(&const self) -> T; }
+template[T: type] struct Cell : Reader[T] {
+    public var value: T;
+    public func get(&const self) -> T { return self.value; }
+}
+func readCell(c: &const Reader[i32]) -> i32 { return c.get(); }
+
 #[abi("C")]
 #[linkExport("ink_sub")]
 public func entry(a: i32, b: i32) -> i32
@@ -204,11 +212,12 @@ public func entry(a: i32, b: i32) -> i32
     const u = RawVal(i = b);
     // Split: adopted default baseId=10 (x2 via L and R = 20), leftVal=10, rightVal=11, clash L=100, R=200
     // Color.Blue: baseId=40; RawVal(4): baseId=4; sameAddr=1
-    // Total: 10 + 10 + 10 + 11 + 100 + 200 + 40 + 4 + 1 = 386
-    return callRoot(rootFromL) + callRoot(rootFromR) + l.leftVal() + r.rightVal() + l.clash() + r.clash() + callRoot(c) + callRoot(u) + sameAddr;
+    // A03 adds a dispatch between two concrete generic instances.
+    const cell = Cell[i32](value = a);
+    return callRoot(rootFromL) + callRoot(rootFromR) + l.leftVal() + r.rightVal() + l.clash() + r.clash() + callRoot(c) + callRoot(u) + sameAddr + readCell(cell);
 }
 )ink";
-        runNativeAtO0AndO2(Source, "iface_diamond_explicit", 386);
+        runNativeAtO0AndO2(Source, "iface_diamond_explicit", 395);
     }
 
     // conv-dyncast / conv-checkcast / op-type-test-is / layout-type-desc: verifies dynCast, checkCast, is/!is on unreflected classes/interfaces/structs, nullptr safety, checkCast trap in isolated process, and cross-address identical TypeDesc lookup at O0 and O2.
@@ -280,6 +289,8 @@ public func entry(a: i32, b: i32) -> i32
     // checkCast success path
     const mustDerived = checkCast[*Derived](pBase);
     const mustJ = checkCast[*J](qI);
+    const mustRec = checkCast[*Record](rI);
+    if (mustRec != okRec || mustRec->val() != 77) { return -12; }
 
     // 18 + 50 + 77 + 5 + 50 = 200
     return backBase->val() + toJ->jval() + okRec->val() + mustDerived->z + mustJ->jval();
@@ -316,6 +327,7 @@ public func entry(a: i32, b: i32) -> i32
             INK_ASSERT_OK_AND_ASSIGN(const auto EmitRes, Fixture.compileSourceAndEmitPackage(TrapSource, Opt, Paths));
             EXPECT_TRUE(EmitRes.Succeeded);
 
+            expectEmittedObject(ObjPath);
 #if INK_TEST_CAN_RUN_HOST
             ASSERT_TRUE(linkHostExecutable(ObjPath, INK_TEST_HOST_STAGE3_DRIVER_OBJ, ExePath));
             expectHostStatus(ExePath, {"trap"}, InkHostTrapBase + static_cast<int>(hir::HirTrapKind::CheckCastFailed));
@@ -405,6 +417,7 @@ public func entry(a: i32, b: i32) -> i32
             INK_ASSERT_OK_AND_ASSIGN(const auto EmitRes, Backend->emitAotObjectFile(Mod, Paths, &Fixture.Diagnostics, &Symbols));
             EXPECT_TRUE(EmitRes.Succeeded);
 
+            expectEmittedObject(ObjPath);
 #if INK_TEST_CAN_RUN_HOST
             ASSERT_TRUE(linkHostExecutable(ObjPath, INK_TEST_HOST_STAGE3_DRIVER_OBJ, ExePath));
             expectHostStatus(ExePath, {"value", "268"}, InkHostSuccess);

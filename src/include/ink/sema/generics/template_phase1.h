@@ -12,6 +12,7 @@
 #include "ink/sema/session/sema_services.h"
 
 #include <cstdint>
+#include <optional>
 #include <unordered_set>
 #include <vector>
 
@@ -32,10 +33,10 @@ namespace ink::sema
 
         private:
             bool checkTemplateHeader(const frontend::ast::TemplateHeader& Header, hir::DefId TemplateDef, ScopeId DefScope, ScopeId ParamScope, core::SourceId Source, std::vector<TemplateParamDesc>& OutParams, Phase1BindingTable& Bindings, std::uint64_t InheritedLintMask);
-            void walkAstForPhase1Bindings(const frontend::ast::Decl* AstDecl, ScopeId BodyScope, SyntaxRootId SyntaxRoot, const std::unordered_set<core::Name>& DependentNames, core::SourceId Source, Phase1BindingTable& OutBindings, std::uint32_t& NextOrdinal);
-            void walkExprForPhase1Bindings(const frontend::ast::Expr* Expr, ScopeId Scope, SyntaxRootId SyntaxRoot, const std::unordered_set<core::Name>& DependentNames, core::SourceId Source, Phase1BindingTable& OutBindings, std::uint32_t& NextOrdinal, bool IsTypeContext);
+            void walkAstForPhase1Bindings(hir::DefId SignatureOwner, const frontend::ast::Decl* AstDecl, ScopeId BodyScope, SyntaxRootId SyntaxRoot, const std::unordered_set<core::Name>& DependentNames, core::SourceId Source, Phase1BindingTable& OutBindings, std::uint32_t& NextOrdinal);
+            hir::TypeId walkExprForPhase1Bindings(const frontend::ast::Expr* Expr, ScopeId Scope, SyntaxRootId SyntaxRoot, const std::unordered_set<core::Name>& DependentNames, core::SourceId Source, Phase1BindingTable& OutBindings, std::uint32_t& NextOrdinal, bool IsTypeContext, std::optional<hir::TypeId> Expected = std::nullopt);
             void walkTypeForPhase1Bindings(const frontend::ast::TypeNode* Node, ScopeId Scope, SyntaxRootId SyntaxRoot, const std::unordered_set<core::Name>& DependentNames, core::SourceId Source, Phase1BindingTable& OutBindings, std::uint32_t& NextOrdinal);
-            void walkStmtForPhase1Bindings(const frontend::ast::Stmt* Stmt, ScopeId Scope, SyntaxRootId SyntaxRoot, const std::unordered_set<core::Name>& DependentNames, core::SourceId Source, Phase1BindingTable& OutBindings, std::uint32_t& NextOrdinal);
+            void walkStmtForPhase1Bindings(const frontend::ast::Stmt* Stmt, ScopeId Scope, SyntaxRootId SyntaxRoot, const std::unordered_set<core::Name>& DependentNames, core::SourceId Source, Phase1BindingTable& OutBindings, std::uint32_t& NextOrdinal, hir::TypeId ReturnType = {});
             void collectDeducibleParamNames(const frontend::ast::TypeNode* Node, std::unordered_set<core::Name>& OutNames) const;
             void collectDeducibleParamNamesFromExpr(const frontend::ast::Expr* Expr, std::unordered_set<core::Name>& OutNames) const;
 

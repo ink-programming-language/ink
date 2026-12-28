@@ -78,6 +78,12 @@ namespace ink::sema
             const hir::MonomorphKey* InstanceKey = nullptr;
     };
 
+    enum class ModuleRootLookupMode : std::uint8_t
+    {
+        Lexical,
+        Qualified,
+    };
+
     struct ModuleRootLookupResult
     {
             std::vector<hir::DefId> Decls;
@@ -91,6 +97,11 @@ namespace ink::sema
             virtual ~ModuleInterface() = default;
 
             virtual ModuleId moduleId() const noexcept = 0;
+            hir::DefId moduleDef() const noexcept
+            {
+                return hir::DefId{moduleId().Index, hir::DefId::InvalidIndex - 1U};
+            }
+
             virtual std::string_view packageName() const noexcept = 0;
             virtual std::string_view canonicalPath() const noexcept = 0;
             virtual bool isConcreteModule() const noexcept = 0;
@@ -98,7 +109,7 @@ namespace ink::sema
             virtual bool isLoadedFromMetadata() const noexcept = 0;
 
             virtual std::expected<std::vector<hir::DefId>, ModuleLoadError> lookupExportedDecls(core::Name SymbolName) = 0;
-            virtual std::expected<ModuleRootLookupResult, ModuleLoadError> lookupInModuleRootScope(core::Name SymbolName) = 0;
+            virtual std::expected<ModuleRootLookupResult, ModuleLoadError> lookupInModuleRootScope(core::Name SymbolName, ModuleRootLookupMode Mode = ModuleRootLookupMode::Lexical) = 0;
             virtual std::expected<std::vector<hir::DefId>, ModuleLoadError> allExportedDecls() = 0;
             virtual std::expected<HiddenDeclPresence, ModuleLoadError> probeHiddenDeclPresence(core::Name SymbolName) = 0;
             virtual std::expected<std::optional<ModuleId>, ModuleLoadError> probeChildModule(core::Name Segment) = 0;
@@ -109,15 +120,8 @@ namespace ink::sema
 
             virtual std::expected<std::vector<ModuleImportEdgeSummary>, ModuleLoadError> moduleImportEdges() = 0;
 
-            virtual std::expected<std::optional<GlobalAllocatorRef>, ModuleLoadError> globalAllocator()
-            {
-                return std::nullopt;
-            }
-
-            virtual std::expected<std::vector<hir::HirInitHookEntry>, ModuleLoadError> startupInitHooks()
-            {
-                return std::vector<hir::HirInitHookEntry>{};
-            }
+            virtual std::expected<std::optional<GlobalAllocatorRef>, ModuleLoadError> globalAllocator() = 0;
+            virtual std::expected<std::vector<hir::HirInitHookEntry>, ModuleLoadError> startupInitHooks() = 0;
 
             virtual std::expected<const SemDeclHeader*, ModuleLoadError> loadDeclHeader(hir::DefId Def) = 0;
 
@@ -218,7 +222,7 @@ namespace ink::sema
             bool isLoadedFromMetadata() const noexcept override;
 
             std::expected<std::vector<hir::DefId>, ModuleLoadError> lookupExportedDecls(core::Name SymbolName) override;
-            std::expected<ModuleRootLookupResult, ModuleLoadError> lookupInModuleRootScope(core::Name SymbolName) override;
+            std::expected<ModuleRootLookupResult, ModuleLoadError> lookupInModuleRootScope(core::Name SymbolName, ModuleRootLookupMode Mode = ModuleRootLookupMode::Lexical) override;
             std::expected<std::vector<hir::DefId>, ModuleLoadError> allExportedDecls() override;
             std::expected<HiddenDeclPresence, ModuleLoadError> probeHiddenDeclPresence(core::Name SymbolName) override;
             std::expected<std::optional<ModuleId>, ModuleLoadError> probeChildModule(core::Name Segment) override;
@@ -252,12 +256,6 @@ namespace ink::sema
             const frontend::ast::TranslationUnit* astRoot() const noexcept;
             ScopeId rootScope() const noexcept;
             void setRootScope(ScopeId Root) noexcept;
-
-            hir::DefId moduleDef() const noexcept
-            {
-                constexpr auto ModuleDefIndex = hir::DefId::InvalidIndex - 1U;
-                return hir::DefId{Id.Index, ModuleDefIndex};
-            }
 
         private:
             SemaSession& Session;

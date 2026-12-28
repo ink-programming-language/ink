@@ -22,6 +22,7 @@ namespace ink::sema
 
             frontend::FrontendContext& frontend() noexcept;
             core::SourceManager& sourceManager() noexcept;
+            const core::SourceManager& sourceManager() const noexcept;
             core::DiagnosticEngine& diagnostics() noexcept;
             const core::SemaConfigLimits& limits() const noexcept;
             const LintRegistry& lintRegistry() const noexcept;

@@ -11,6 +11,7 @@ namespace ink::sema
     class SemaSession;
     class TypeResolver;
     struct SemDeclHeader;
+    struct ExpandedContainer;
 
     class NominalChecker final
     {
@@ -21,6 +22,7 @@ namespace ink::sema
             bool validateExtensions(std::span<const SemDeclHeader* const> Declarations);
             bool checkHierarchies(std::span<const SemDeclHeader* const> Declarations);
             bool checkSingleHierarchy(hir::TypeId Type);
+            bool checkExtensionMembers(const ExpandedContainer& Members, hir::TypeId Target);
             bool checkExtensionConflicts(std::span<const ModuleId> Modules, std::span<const SemDeclHeader* const> Declarations);
 
         private:

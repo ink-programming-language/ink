@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <deque>
 #include <expected>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <span>
@@ -332,8 +333,11 @@ namespace ink::sema
 
     struct Phase1BindingTable
     {
+            bool HasInvalidPublicSignature = false;
             std::vector<SyntaxRootRecord> Roots;
             std::vector<Phase1Binding> Entries;
+            // Syntactic uses in delayed branches are retention hints only. NAME_None denotes a computed name.
+            std::vector<core::Name> UnboundReferences;
             std::unordered_map<const void*, std::pair<SyntaxRootId, std::uint32_t>> AstNodeIndex;
 
             const Phase1Binding* find(SyntaxRootId Root, std::uint32_t Ordinal) const noexcept
@@ -507,37 +511,6 @@ namespace ink::sema
             std::vector<hir::DefId> LoweredOriginalImplChain;
     };
 
-    struct InstanceOutputPlan
-    {
-            ModuleId HostDefModule;
-            hir::DefId HostDeclDef;
-            const hir::MonomorphKey* HostKey = nullptr;
-            std::size_t Generation = 0;
-            ScopeId AuxiliaryScope;
-            std::vector<DecoratorGeneratedBatch> OrderedBatches;
-            std::vector<hir::DefId> Outputs;
-            bool Committed = false;
-            bool Invalidated = false;
-    };
-
-    class InstanceOutputRegistry final
-    {
-        public:
-            InstanceOutputPlan& internPlan(const hir::MonomorphKey* HostKey, ModuleId HostDefModule, hir::DefId HostDeclDef);
-            InstanceOutputPlan* findMutablePlan(const hir::MonomorphKey* HostKey) noexcept;
-            const InstanceOutputPlan* findPlan(const hir::MonomorphKey* HostKey) const noexcept;
-            void commitPlan(const hir::MonomorphKey* HostKey, std::size_t Generation);
-            void invalidatePlan(const hir::MonomorphKey* HostKey, std::size_t Generation);
-            void invalidatePlansForHostDecl(hir::DefId HostDeclDef);
-            std::span<const InstanceOutputPlan* const> committedPlans() const noexcept;
-
-        private:
-            std::deque<InstanceOutputPlan> History;
-            std::unordered_map<const hir::MonomorphKey*, InstanceOutputPlan*> Plans;
-            std::unordered_map<const hir::MonomorphKey*, std::size_t> NextGenerationByHost;
-            std::vector<const InstanceOutputPlan*> Committed;
-    };
-
     struct ValuePackElement
     {
             hir::LocalSlotId RootSlot;
@@ -581,8 +554,6 @@ namespace ink::sema
             const frontend::ast::WhereClause* WhereAst = nullptr;
             const frontend::ast::Decl* AstDecl = nullptr;
             const ExpandedSignatureSyntax* SignatureSyntax = nullptr;
-            std::vector<const frontend::ast::Decl*> DefSiteAddedMembers;
-            std::vector<ExpandedBaseItem> DefSiteAddedBases;
             Phase1BindingTable Phase1Bindings;
             std::vector<hir::DefId> VisibleExtensionsAtDef;
             std::vector<hir::DefId> KnownDeductibleMembers;
@@ -609,6 +580,7 @@ namespace ink::sema
     struct StaticValidationItem
     {
             const frontend::ast::ComptimeBlockDecl* BlockAst = nullptr;
+            core::SourceId Source;
             const frontend::ast::Decorator* DecoratorAst = nullptr;
             hir::DefId TargetDeclDef;
             std::uint32_t DecoratorOrdinal = 0;
@@ -638,9 +610,17 @@ namespace ink::sema
     struct ExpandedSignatureSyntax
     {
             InstantiatedDeclKey Owner;
-            std::vector<SignatureSegment<frontend::ast::TemplateParam>> TemplateParams;
-            std::vector<SignatureSegment<frontend::ast::Param>> Params;
-            std::vector<SignatureSegment<frontend::ast::WhereItem>> ExpandedWhereConstraints;
+            std::span<const SignatureSegment<frontend::ast::TemplateParam>> TemplateParams;
+            std::span<const SignatureSegment<frontend::ast::Param>> Params;
+            std::span<const SignatureSegment<frontend::ast::WhereItem>> ExpandedWhereConstraints;
+            std::span<const frontend::ast::Param> FlattenedParams;
+            bool HasCVariadic = false;
+    };
+
+    struct DeferredDecl
+    {
+            const frontend::ast::Decl* Syntax = nullptr;
+            std::size_t BeforeStaticIndex = 0;
     };
 
     struct ExpandedContainer
@@ -653,15 +633,52 @@ namespace ink::sema
             std::deque<ExpandedDeclPosition> DeclarationPositions;
             std::vector<ExpandedBaseItem> ExpandedBases;
             std::unordered_map<InstantiatedDeclKey, const ExpandedSignatureSyntax*, InstantiatedDeclKeyHash> Signatures;
-            std::vector<const frontend::ast::Decl*> DeferredPendingDecls;
+            std::vector<DeferredDecl> DeferredPendingDecls;
             std::vector<const StaticValidationItem*> ValidationItems;
             bool ExpansionCompleted = false;
+    };
+
+    struct InstanceOutputPlan
+    {
+            ModuleId HostDefModule;
+            hir::DefId HostDeclDef;
+            const hir::MonomorphKey* HostKey = nullptr;
+            std::size_t Generation = 0;
+            ScopeId AuxiliaryScope;
+            std::vector<DecoratorGeneratedBatch> OrderedBatches;
+            ExpandedContainer Declarations;
+            std::size_t ExpandedBatches = 0;
+            bool Committed = false;
+            bool Invalidated = false;
+    };
+
+    class InstanceOutputRegistry final
+    {
+        public:
+            InstanceOutputPlan& internPlan(const hir::MonomorphKey* HostKey, ModuleId HostDefModule, hir::DefId HostDeclDef);
+            InstanceOutputPlan* findMutablePlan(const hir::MonomorphKey* HostKey) noexcept;
+            const InstanceOutputPlan* findPlan(const hir::MonomorphKey* HostKey) const noexcept;
+            void commitPlan(const hir::MonomorphKey* HostKey, std::size_t Generation);
+            void invalidatePlan(const hir::MonomorphKey* HostKey, std::size_t Generation);
+            void invalidatePlansForHostDecl(hir::DefId HostDeclDef, const std::function<void(const hir::MonomorphKey*, std::size_t)>& Invalidate);
+            std::span<const InstanceOutputPlan* const> committedPlans() const noexcept;
+
+        private:
+            std::deque<InstanceOutputPlan> History;
+            std::unordered_map<const hir::MonomorphKey*, InstanceOutputPlan*> Plans;
+            std::unordered_map<const hir::MonomorphKey*, std::size_t> NextGenerationByHost;
+            std::vector<const InstanceOutputPlan*> Committed;
     };
 
     struct InterfaceMethodIdentity
     {
             hir::TypeId DeclaringInterface;
             hir::DefId MethodDef;
+
+            hir::ResolvedMethodRef method(const hir::TypeTable& Types) const noexcept
+            {
+                return {MethodDef, Types.get(DeclaringInterface).InstanceKey};
+            }
 
             bool operator==(const InterfaceMethodIdentity& Other) const noexcept = default;
     };

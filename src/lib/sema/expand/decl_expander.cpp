@@ -7,6 +7,7 @@
 #include "ink/core/support/macro_utils.h"
 #include "ink/sema/diagnostics/lint_registry.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
+#include "ink/sema/session/sema_services.h"
 #include "ink/sema/expand/attribute_resolver.h"
 #include "ink/sema/expand/decorator_engine.h"
 #include "ink/sema/query/query_engine.h"
@@ -25,49 +26,6 @@ namespace ink::sema
 {
     namespace
     {
-        std::uint64_t targetBitForDecl(const SemDeclHeader& Header, ScopeKind ContainerKind) noexcept
-        {
-            const std::uint64_t TypePosition = ContainerKind == ScopeKind::NominalBody ? MetaTargetBit::MemberType : (ContainerKind == ScopeKind::LexicalBlock ? MetaTargetBit::LocalType : 0U);
-            switch (Header.Kind)
-            {
-            case SemDeclKind::Function:
-                return ContainerKind == ScopeKind::LexicalBlock ? MetaTargetBit::LocalFunc : MetaTargetBit::TopLevelFunc;
-            case SemDeclKind::GlobalVar:
-                return MetaTargetBit::TopLevelVar;
-            case SemDeclKind::Field:
-            case SemDeclKind::StaticField:
-                return MetaTargetBit::Field;
-            case SemDeclKind::Method:
-            case SemDeclKind::ExplicitInterfaceImplMethod:
-            case SemDeclKind::Constructor:
-            case SemDeclKind::InitHookMethod:
-            case SemDeclKind::DeinitMethod:
-                return ContainerKind == ScopeKind::InterfaceBody ? MetaTargetBit::InterfaceFunc : MetaTargetBit::MemberFunc;
-            case SemDeclKind::Struct:
-                return MetaTargetBit::Struct | TypePosition;
-            case SemDeclKind::Class:
-                return MetaTargetBit::Class | TypePosition;
-            case SemDeclKind::Union:
-                return MetaTargetBit::Union | TypePosition;
-            case SemDeclKind::Enum:
-                return MetaTargetBit::Enum | TypePosition;
-            case SemDeclKind::Interface:
-                return MetaTargetBit::Interface | TypePosition;
-            case SemDeclKind::TypeAlias:
-                return MetaTargetBit::TypeAlias | (ContainerKind == ScopeKind::LexicalBlock ? MetaTargetBit::LocalTypeAlias : (ContainerKind == ScopeKind::ModuleRoot ? 0U : MetaTargetBit::MemberTypeAlias));
-            case SemDeclKind::Extend:
-                return MetaTargetBit::Extend;
-            case SemDeclKind::Attribute:
-                return MetaTargetBit::Attribute;
-            case SemDeclKind::Decorator:
-                return MetaTargetBit::Decorator;
-            case SemDeclKind::EnumVariant:
-                return MetaTargetBit::EnumCase;
-            default:
-                return 0U;
-            }
-        }
-
         AttributeScope attributeScopeForContainer(ScopeKind Kind) noexcept
         {
             INK_RETURN_IF(Kind == ScopeKind::ModuleRoot || Kind == ScopeKind::InstanceAuxiliary, AttributeScope::TopLevel);
@@ -140,8 +98,9 @@ namespace ink::sema
         }
     } // namespace
 
-    DeclExpander::DeclExpander(SemaSession& Session, AttributeResolver& AttrResolver, BuiltinAttrDecoder& AttrDecoder)
+    DeclExpander::DeclExpander(SemaSession& Session, ExpansionBudget& Evaluator, AttributeResolver& AttrResolver, BuiltinAttrDecoder& AttrDecoder)
         : Session(Session),
+          Evaluator(Evaluator),
           AttrResolver(AttrResolver),
           AttrDecoder(AttrDecoder),
           Paths(Session),
@@ -239,8 +198,6 @@ namespace ink::sema
             return Def;
         };
 
-        hir::DefId PreviousVariant;
-        std::uint32_t NextFieldOrdinal = 0;
         for (const frontend::ast::Decl* DeclNode : RawDecls)
         {
             if (DeclNode == nullptr)
@@ -263,7 +220,7 @@ namespace ink::sema
                 {
                     if (Fn->Name.isDynamicIdent())
                     {
-                        Record.DeferredPendingDecls.push_back(DeclNode);
+                        Record.DeferredPendingDecls.push_back({DeclNode, Record.OrderedDecls.size()});
                     }
                     continue;
                 }
@@ -299,14 +256,14 @@ namespace ink::sema
                     continue;
                 }
                 const auto* Owner = Session.findLoadedDeclHeader(Record.ContainerDef);
-                bool HasDynVariant = false;
                 for (const auto& Variant : Case->Variants)
                 {
                     if (!Variant.Name.isIdentifier())
                     {
                         if (Variant.Name.isDynamicIdent())
                         {
-                            HasDynVariant = true;
+                            const auto* Single = Session.syntheticAstContext().make<frontend::ast::EnumCaseDecl>(Case->Attributes, std::span(&Variant, 1U), Case->Introducer, Case->getSourceRange());
+                            Record.DeferredPendingDecls.push_back({Single, Record.OrderedDecls.size()});
                         }
                         continue;
                     }
@@ -318,12 +275,7 @@ namespace ink::sema
                     Header.Origin.KeywordTokenOrdinal = Variant.Introducer.PrePruneOrdinal;
                     Header.AstDecl = Case;
                     const auto Def = RegisterDecl(std::move(Header), Variant.Name.Span, ScopeBindingEntry{});
-                    Session.storeEnumVariantDetail(Def, SemEnumVariantDetail{.HasExplicitValue = Variant.Discriminant != nullptr, .DiscriminantExprAst = Variant.Discriminant, .PreviousVariant = PreviousVariant});
-                    PreviousVariant = Def;
-                }
-                if (HasDynVariant)
-                {
-                    Record.DeferredPendingDecls.push_back(DeclNode);
+                    Session.storeEnumVariantDetail(Def, SemEnumVariantDetail{.HasExplicitValue = Variant.Discriminant != nullptr, .DiscriminantExprAst = Variant.Discriminant});
                 }
             }
             else if (DeclNode->getKind() == frontend::ast::DeclKind::Var)
@@ -342,7 +294,8 @@ namespace ink::sema
                     {
                         if (BName != nullptr && BName->isDynamicIdent())
                         {
-                            Record.DeferredPendingDecls.push_back(DeclNode);
+                            const auto* Single = Session.syntheticAstContext().make<frontend::ast::VarDecl>(Var->Slot, Var->ModifiersPtr, Var->Mutability, std::span(&Binding, 1U), Var->Introducer, Var->getSourceRange());
+                            Record.DeferredPendingDecls.push_back({Single, Record.OrderedDecls.size()});
                         }
                         continue;
                     }
@@ -364,16 +317,12 @@ namespace ink::sema
                     const hir::DefId Def = RegisterDecl(std::move(Header), BName->Span, Entry);
 
                     SemVarDetail Detail;
-                    if (Record.Kind != DeclContainerKind::ModuleTopLevel)
-                    {
-                        Detail.DirectFieldOrdinal = NextFieldOrdinal++;
-                    }
                     Detail.Mutability = Var->Mutability;
                     Detail.HasInitializer = Binding.Init != nullptr;
                     Detail.TypeSyntax = Binding.Type;
                     Detail.DefaultExprAst = Binding.Init;
                     Detail.DefinitionScope = Record.ContainerScope;
-                    Session.storeVarDetail(Def, std::move(Detail));
+                    Session.registerVarSyntax(Def, std::move(Detail));
                 }
             }
             else if (DeclNode->getKind() == frontend::ast::DeclKind::TypeAlias)
@@ -383,7 +332,7 @@ namespace ink::sema
                 {
                     if (Alias->Name.isDynamicIdent())
                     {
-                        Record.DeferredPendingDecls.push_back(DeclNode);
+                        Record.DeferredPendingDecls.push_back({DeclNode, Record.OrderedDecls.size()});
                     }
                     continue;
                 }
@@ -404,7 +353,7 @@ namespace ink::sema
                 {
                     if (Comp->Name.isDynamicIdent())
                     {
-                        Record.DeferredPendingDecls.push_back(DeclNode);
+                        Record.DeferredPendingDecls.push_back({DeclNode, Record.OrderedDecls.size()});
                     }
                     continue;
                 }
@@ -440,7 +389,7 @@ namespace ink::sema
                 {
                     if (Iface->Name.isDynamicIdent())
                     {
-                        Record.DeferredPendingDecls.push_back(DeclNode);
+                        Record.DeferredPendingDecls.push_back({DeclNode, Record.OrderedDecls.size()});
                     }
                     continue;
                 }
@@ -456,7 +405,7 @@ namespace ink::sema
             }
             else if (DeclNode->getKind() == frontend::ast::DeclKind::ComptimeIf || DeclNode->getKind() == frontend::ast::DeclKind::ComptimeFor || DeclNode->getKind() == frontend::ast::DeclKind::ComptimeBlock || DeclNode->getKind() == frontend::ast::DeclKind::Splice)
             {
-                Record.DeferredPendingDecls.push_back(DeclNode);
+                Record.DeferredPendingDecls.push_back({DeclNode, Record.OrderedDecls.size()});
                 continue;
             }
             else if (DeclNode->getKind() == frontend::ast::DeclKind::Attribute)
@@ -471,6 +420,10 @@ namespace ink::sema
                 }
                 if (!AttrAst->Name.isIdentifier())
                 {
+                    if (AttrAst->Name.isDynamicIdent())
+                    {
+                        Record.DeferredPendingDecls.push_back({DeclNode, Record.OrderedDecls.size()});
+                    }
                     continue;
                 }
                 SemDeclHeader Header;
@@ -496,6 +449,10 @@ namespace ink::sema
                 }
                 if (!DecoAst->Name.isIdentifier())
                 {
+                    if (DecoAst->Name.isDynamicIdent())
+                    {
+                        Record.DeferredPendingDecls.push_back({DeclNode, Record.OrderedDecls.size()});
+                    }
                     continue;
                 }
                 SemDeclHeader Header;
@@ -567,7 +524,17 @@ namespace ink::sema
         {
             const auto Kind = Session.nameResolver().scope(Header.LexicalScope).Kind;
             const auto Before = Session.diagEmitter().hardErrorCount();
-            const auto Attrs = AttrResolver.evalDeclAttributes(InstantiatedDeclKey{Header.Def, nullptr}, Header.LexicalScope, Raw, targetBitForDecl(Header, Kind), attributeScopeForContainer(Kind), Header.IsTemplate);
+            ScopeId AttributeScope = Header.LexicalScope;
+            if (Header.IsTemplate)
+            {
+                if (const auto Loaded = Session.unwrapModuleLoad(Session.getTemplateSkeleton(Header.Def)); Loaded && *Loaded)
+                {
+                    AttributeScope = (*Loaded)->TemplateParamScope;
+                }
+            }
+            const auto* Owner = Session.findLoadedDeclHeader(Header.OwnerDef);
+            const bool CanDefer = Header.IsTemplate || (Owner && Owner->IsTemplate && !Header.Origin.HostInstanceKey);
+            const auto Attrs = AttrResolver.evalDeclAttributes(InstantiatedDeclKey{Header.Def, nullptr}, AttributeScope, Raw, targetBitForDecl(Header, Kind), attributeScopeForContainer(Kind), CanDefer);
             if (Initial != nullptr)
             {
                 Initial->AppliedAttrs = Attrs;
@@ -625,8 +592,8 @@ namespace ink::sema
         INK_RETURN_IF(Decls.empty(), true);
         const std::size_t Before = Record.OrderedDecls.size();
         LabelScopeStack Labels;
-        std::uint64_t Steps = 0U;
-        const auto Ctrl = expandDeclList(Record, EvalScope, Decls, BatchHygiene, Chain, false, Labels, Steps, Session.hygieneTable().rootHygieneForModule(ModuleId{Record.ContainerDef.ModuleIndex}));
+        std::uint32_t NextLoopId = 0U;
+        const auto Ctrl = expandDeclList(Record, EvalScope, Decls, BatchHygiene, Chain, false, Labels, NextLoopId, Session.hygieneTable().rootHygieneForModule(ModuleId{Record.ContainerDef.ModuleIndex}));
         bool Ok = Ctrl.Flow != ExpandControlFlow::Error;
         if (Record.OrderedDecls.size() > Before)
         {
@@ -642,6 +609,12 @@ namespace ink::sema
         INK_RETURN_IF(Hdr == nullptr || Hdr->AstDecl == nullptr, true);
         const auto RawDecos = rawDecoratorsOfDecl(Hdr->AstDecl);
         INK_RETURN_IF(RawDecos.empty(), true);
+        // The first generating token identifies the root through nested
+        // batches. Different instantiations and independent roots stay separate.
+        const auto Chain = Hdr->Origin.ExpansionChain;
+        const auto Root = Chain.empty() ? ExpansionPoint{ExpansionPointKind::DecoratorGen, ModuleId{TargetDecl.ModuleIndex}, RawDecos.front().AtTokenOrdinal, 0} : Chain.front();
+        auto& Steps = ChainSteps[{Root.OriginModule.Index, Root.PrePruneTokenOrdinal, ActiveHostInstance}];
+        Evaluator.beginExpansionBudgetScope(Steps);
         DecoratorExpansionOutput Out;
         bool Ok = Decorators->applyExpansionDecorators(TargetDecl, LookupScope, RawDecos, Hdr->IsTemplate, TargetIsInsideLocalType, OwnerContainerKind, ActiveHostInstance, RequestorModule, OwnerContainer, SelfBodyContainer, Out);
         ExpandedContainer* TopDest = OwningModuleRecord != nullptr ? OwningModuleRecord : (OwnerContainerKind == DeclContainerKind::ModuleTopLevel ? &OwnerContainer : nullptr);
@@ -658,40 +631,70 @@ namespace ink::sema
                 }
             }
         }
+        const auto Used = Evaluator.endExpansionBudgetScope();
+        if (Ok && !Session.queryEngine().hasPendingExpansionWait())
+        {
+            Steps = Used;
+            for (const auto& Batch : Out.Batches)
+            {
+                const auto& Point = Batch.OriginPoint;
+                ChainSteps[{Point.OriginModule.Index, Point.PrePruneTokenOrdinal, ActiveHostInstance}] = Used;
+            }
+        }
         return Ok;
+    }
+
+    bool DeclExpander::expandLocalFunction(ExpandedContainer& Record, const frontend::ast::FuncDecl& Function, HygieneId Hygiene)
+    {
+        const frontend::ast::Decl* Decl = &Function;
+        Record.Kind = DeclContainerKind::LocalBlock;
+        INK_RETURN_IF(!expandGeneratedDecls(Record, Record.ContainerScope, std::span(&Decl, 1U), Hygiene, {}) || Record.OrderedDecls.empty(), false);
+        const auto Def = Record.OrderedDecls.front();
+        INK_RETURN_IF(!validateDeclContextRules(Record.Kind, false, Def), false);
+        const auto* Header = Session.findLoadedDeclHeader(Def);
+        const ModuleId Module{Def.ModuleIndex};
+        if (Header->IsTemplate)
+        {
+            const auto Skeleton = Session.unwrapModuleLoad(Session.getTemplateSkeleton(Def));
+            INK_RETURN_IF(!Skeleton || !*Skeleton, false);
+        }
+        return applyDeclDecorators(Def, Record.ContainerScope, Record.Kind, false, nullptr, Module, Record, nullptr, nullptr);
     }
 
     bool DeclExpander::expandInstanceAuxiliaryPlan(InstanceOutputPlan& Plan)
     {
         INK_RETURN_IF(!Plan.AuxiliaryScope.valid(), true);
-        ExpandedContainer AuxRecord;
+        ExpandedContainer& AuxRecord = Plan.Declarations;
+        INK_RETURN_IF(Plan.ExpandedBatches == Plan.OrderedBatches.size(), AuxRecord.ExpansionCompleted);
         AuxRecord.ContainerDef = Plan.HostDeclDef;
         AuxRecord.InstanceKey = Plan.HostKey;
         AuxRecord.Kind = DeclContainerKind::ModuleTopLevel;
         AuxRecord.ContainerScope = Plan.AuxiliaryScope;
 
         bool AllOk = true;
-        for (const DecoratorGeneratedBatch& Batch : Plan.OrderedBatches)
+        // An auxiliary decorator can enqueue further batches for the same host.
+        // Register the whole available batch before inspecting its declarations.
+        std::size_t I = AuxRecord.OrderedDecls.size();
+        while (Plan.ExpandedBatches < Plan.OrderedBatches.size() || I < AuxRecord.OrderedDecls.size())
         {
-            std::vector<ExpansionPoint> FullChain(Batch.ParentExpansionChain.begin(), Batch.ParentExpansionChain.end());
-            FullChain.push_back(Batch.OriginPoint);
-            const auto Interned = Session.hirArena().copySlice(std::span<const ExpansionPoint>(FullChain));
-            AllOk &= expandGeneratedDecls(AuxRecord, AuxRecord.ContainerScope, Batch.AddedTopLevelDecls, Batch.BatchHygiene, Interned);
-        }
-
-        // Validate every top-level auxiliary declaration against meta-instantiation-output (INK-S0334).
-        for (std::size_t I = 0U; I < AuxRecord.OrderedDecls.size(); ++I)
-        {
-            const hir::DefId AuxDef = AuxRecord.OrderedDecls[I];
+            while (Plan.ExpandedBatches < Plan.OrderedBatches.size())
+            {
+                const auto Batch = Plan.OrderedBatches[Plan.ExpandedBatches++];
+                std::vector<ExpansionPoint> FullChain(Batch.ParentExpansionChain.begin(), Batch.ParentExpansionChain.end());
+                FullChain.push_back(Batch.OriginPoint);
+                const auto Interned = Session.hirArena().copySlice(std::span<const ExpansionPoint>(FullChain));
+                AllOk &= expandGeneratedDecls(AuxRecord, AuxRecord.ContainerScope, Batch.AddedTopLevelDecls, Batch.BatchHygiene, Interned);
+            }
+            if (I == AuxRecord.OrderedDecls.size())
+            {
+                break;
+            }
+            const hir::DefId AuxDef = AuxRecord.OrderedDecls[I++];
             SemDeclHeader* Hdr = Session.getMutableDeclHeader(AuxDef);
             if (Hdr == nullptr)
             {
                 continue;
             }
-            Hdr->ExpandedOrder = static_cast<std::uint32_t>(I);
-            Hdr->Origin.HostDefModule = Plan.HostDefModule;
-            Hdr->Origin.HostDeclDef = Plan.HostDeclDef;
-            Hdr->Origin.HostInstanceKey = Plan.HostKey;
 
             const std::string SymName = Hdr->Name != core::NAME_None ? std::string(core::NamePool::instance().text(Hdr->Name)) : std::string("<extend>");
             bool UsesDynamicIdent = false;
@@ -745,7 +748,8 @@ namespace ink::sema
                 AllOk &= applyDeclDecorators(AuxDef, AuxRecord.ContainerScope, DeclContainerKind::ModuleTopLevel, false, Plan.HostKey, Plan.HostDefModule, AuxRecord, nullptr, &AuxRecord);
             }
         }
-        Plan.Outputs = AuxRecord.OrderedDecls;
+        assignDeterministicExpandedOrders(AuxRecord);
+        AuxRecord.ExpansionCompleted = AllOk;
         return AllOk;
     }
 
@@ -773,6 +777,8 @@ namespace ink::sema
                 AllOk &= Guard.enterResult() == QueryEnterResult::CacheHitCompleted;
                 continue;
             }
+            QueryGuard Guard(Session.queryEngine(), Key, Owner->Origin.Source, Owner->Origin.Span);
+            INK_RETURN_IF(Guard.enterResult() != QueryEnterResult::Entered, false);
             ExpandedContainer Record;
             Record.ContainerDef = Owner->Def;
             std::span<const frontend::ast::BaseItem> RawBases;
@@ -817,8 +823,6 @@ namespace ink::sema
             const LintSnapshotGuard Lint(Session.lintScopes(), Owner->InheritedAllowLintMask);
             bool Ok = expandBaseItems(Record, Owner->LexicalScope, RawBases, Owner->Hygiene, Owner->Origin.ExpansionChain, Owner->Origin.Source);
             Ok &= preregisterStaticDecls(Record, RawMembers, Owner->Hygiene, Owner->Origin.ExpansionChain);
-            QueryGuard Guard(Session.queryEngine(), Key, Owner->Origin.Source, Owner->Origin.Span);
-            INK_RETURN_IF(Guard.enterResult() != QueryEnterResult::Entered, false);
             Ok &= evaluateDeclarationAttributes(Record);
             if (!Record.DeferredPendingDecls.empty())
             {
@@ -826,8 +830,8 @@ namespace ink::sema
                 Ok &= expandWorkItemsToFixedPoint(std::span(&ContEntry, 1U), {});
             }
             // Apply member decorators first (in declaration order) before the host type's own decorators.
-            const std::size_t DirectMemberCount = Record.OrderedDecls.size();
-            for (std::size_t MIdx = 0U; MIdx < DirectMemberCount; ++MIdx)
+            std::size_t MIdx = 0;
+            for (; MIdx < Record.OrderedDecls.size(); ++MIdx)
             {
                 const hir::DefId MemberDef = Record.OrderedDecls[MIdx];
                 const auto* MemberHdr = Session.findLoadedDeclHeader(MemberDef);
@@ -848,8 +852,25 @@ namespace ink::sema
                 const DeclContainerKind OwnerParentCont = OwnerParentKind == ScopeKind::ModuleRoot ? DeclContainerKind::ModuleTopLevel : (OwnerParentKind == ScopeKind::InterfaceBody ? DeclContainerKind::InterfaceBody : (OwnerParentKind == ScopeKind::ExtendBody ? DeclContainerKind::ExtendBody : DeclContainerKind::StructBody));
                 Ok &= applyDeclDecorators(Owner->Def, Owner->LexicalScope, OwnerParentCont, false, nullptr, Mod, OwningModuleRecord != nullptr ? *OwningModuleRecord : Record, &Record, OwningModuleRecord);
             }
+            // The host may itself have appended decorated members. Visit their products too.
+            for (; MIdx < Record.OrderedDecls.size(); ++MIdx)
+            {
+                const auto Def = Record.OrderedDecls[MIdx];
+                const auto* Member = Session.findLoadedDeclHeader(Def);
+                if (Member && Member->AstDecl && Member->AstDecl->getKind() != frontend::ast::DeclKind::CompositeType && Member->AstDecl->getKind() != frontend::ast::DeclKind::Interface)
+                {
+                    Ok &= applyDeclDecorators(Def, Record.ContainerScope, Record.Kind, false, nullptr, Mod, Record, nullptr, OwningModuleRecord);
+                }
+            }
             for (const auto Def : Record.OrderedDecls)
             {
+                if (Owner->Origin.HostInstanceKey)
+                {
+                    auto* Member = Session.getMutableDeclHeader(Def);
+                    Member->Origin.HostDefModule = Owner->Origin.HostDefModule;
+                    Member->Origin.HostDeclDef = Owner->Origin.HostDeclDef;
+                    Member->Origin.HostInstanceKey = Owner->Origin.HostInstanceKey;
+                }
                 Ok &= validateDeclContextRules(Record.Kind, false, Def);
             }
             for (const auto Def : std::views::reverse(Record.OrderedDecls))
@@ -886,6 +907,8 @@ namespace ink::sema
         const auto* Ext = frontend::ast::cast<frontend::ast::ExtendDecl>(Header.AstDecl);
         auto& Names = Session.nameResolver();
         const auto Mod = Names.scope(Header.LexicalScope).OwnerModule;
+        QueryGuard Guard(Session.queryEngine(), Key, Header.Origin.Source, Header.Origin.Span);
+        INK_RETURN_IF(Guard.enterResult() != QueryEnterResult::Entered, false);
         ExpandedContainer Record;
         Record.ContainerDef = Header.Def;
         Record.Kind = DeclContainerKind::ExtendBody;
@@ -893,16 +916,13 @@ namespace ink::sema
 
         const LintSnapshotGuard Lint(Session.lintScopes(), Header.InheritedAllowLintMask);
         bool Ok = preregisterStaticDecls(Record, Ext->Members, Header.Hygiene, Header.Origin.ExpansionChain);
-        QueryGuard Guard(Session.queryEngine(), Key, Header.Origin.Source, Header.Origin.Span);
-        INK_RETURN_IF(Guard.enterResult() != QueryEnterResult::Entered, false);
         Ok &= evaluateDeclarationAttributes(Record);
         if (!Record.DeferredPendingDecls.empty())
         {
             PendingContainerEntry ContEntry{Mod, Session.getSourceModule(Mod), &Record, Header.Hygiene, Header.Origin.ExpansionChain};
             Ok &= expandWorkItemsToFixedPoint(std::span(&ContEntry, 1U), {});
         }
-        const std::size_t DirectMemberCount = Record.OrderedDecls.size();
-        for (std::size_t MIdx = 0U; MIdx < DirectMemberCount; ++MIdx)
+        for (std::size_t MIdx = 0U; MIdx < Record.OrderedDecls.size(); ++MIdx)
         {
             const hir::DefId MemberDef = Record.OrderedDecls[MIdx];
             const auto* MemberHdr = Session.findLoadedDeclHeader(MemberDef);
@@ -935,9 +955,11 @@ namespace ink::sema
                 ModuleId ModId;
                 SourceModuleProvider* SrcMod = nullptr;
                 ExpandedContainer Record;
+                std::unique_ptr<ExpansionQuery> Query;
                 bool PreregOk = true;
                 bool ImportOk = true;
                 bool AttrsOk = true;
+                std::unordered_set<hir::DefId, hir::DefIdHash> Expanded;
         };
 
         bool AllOk = true;
@@ -966,6 +988,9 @@ namespace ink::sema
             }
 
             PendingModule Entry;
+            Entry.Query = std::make_unique<ExpansionQuery>(Session.queryEngine(), Key, SrcMod->sourceId());
+            INK_RETURN_IF(Entry.Query->enterResult() != QueryEnterResult::Entered, false);
+            const ExpansionQueryScope Active(Entry.Query.get());
             Entry.ModId = ModId;
             Entry.SrcMod = SrcMod;
             Entry.Record.ContainerDef = ModDef;
@@ -981,13 +1006,28 @@ namespace ink::sema
         for (PendingModule& Entry : Pending)
         {
             INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
+            const ExpansionQueryScope Active(Entry.Query.get());
             Entry.ImportOk = Imports.bindModuleImports(Entry.ModId, Entry.SrcMod->astRoot()->Items, SccModules);
+        }
+
+        // Bind dynamic attribute and decorator names before decoding mounts.
+        for (auto& Entry : Pending)
+        {
+            if (std::ranges::any_of(Entry.Record.DeferredPendingDecls, [](const DeferredDecl& Item)
+                                    {
+                                        return Item.Syntax->getKind() == frontend::ast::DeclKind::Attribute || Item.Syntax->getKind() == frontend::ast::DeclKind::Decorator;
+                                    }))
+            {
+                PendingContainerEntry Container{Entry.ModId, Entry.SrcMod, &Entry.Record, Session.hygieneTable().rootHygieneForModule(Entry.ModId), {}, Entry.Query.get()};
+                Entry.PreregOk &= expandWorkItemsToFixedPoint(std::span(&Container, 1U), SccModules, ExpansionPass::MetaDeclarations);
+            }
         }
 
         // 3. Evaluate and decode declaration & import attributes across the SCC before resolving same-SCC from-imports.
         for (PendingModule& Entry : Pending)
         {
             INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
+            const ExpansionQueryScope Active(Entry.Query.get());
             const std::uint64_t ErrorsBeforeModuleAttrs = Session.diagEmitter().hardErrorCount();
             for (const frontend::ast::Decl* ItemDecl : Entry.SrcMod->astRoot()->Items)
             {
@@ -1018,63 +1058,41 @@ namespace ink::sema
             }
         }
 
-        // 4. Expand deferred top-level items across the SCC to a deterministic fixed point with atomic same-SCC import rebinding and speculative recheck.
-        std::vector<ModuleId> ActiveSccMods;
-        ActiveSccMods.reserve(Pending.size());
-        bool HasAnyDeferredItems = false;
-        if (!Pending.empty())
-        {
-            std::vector<PendingContainerEntry> SccContainers;
-            SccContainers.reserve(Pending.size());
-            for (PendingModule& Entry : Pending)
-            {
-                HasAnyDeferredItems |= !Entry.Record.DeferredPendingDecls.empty();
-                SccContainers.push_back(PendingContainerEntry{Entry.ModId, Entry.SrcMod, &Entry.Record, Session.hygieneTable().rootHygieneForModule(Entry.ModId), {}});
-                ActiveSccMods.push_back(Entry.ModId);
-            }
-            if (HasAnyDeferredItems)
-            {
-                const bool SccExpandOk = expandWorkItemsToFixedPoint(SccContainers, ActiveSccMods);
-                if (!SccExpandOk)
-                {
-                    AllOk = false;
-                }
-            }
-        }
-
-        // 5. Finalize deferred same-SCC imports (now seeing all expanded declarations and decoded #[init] hooks), expand nested containers & decorators, and commit ExpandDeclScope per module.
-        const bool DeferredImportsOk = ActiveSccMods.empty() ? true : (HasAnyDeferredItems ? Imports.rebindModuleSccImports(ActiveSccMods, true) : Imports.rebindDeferredSameSccImports(ActiveSccMods, true));
         // Pre-register DecoratorDecl definitions across the SCC so decorators can be applied to sibling/earlier declarations.
-        if (Decorators != nullptr)
+        const auto RegisterDecorators = [&]()
         {
+            if (!Decorators)
+            {
+                return;
+            }
             for (PendingModule& Entry : Pending)
             {
+                const ExpansionQueryScope Active(Entry.Query.get());
                 for (const hir::DefId Def : Entry.Record.OrderedDecls)
                 {
                     const SemDeclHeader* Hdr = Session.findLoadedDeclHeader(Def);
-                    if (Hdr != nullptr && Hdr->Kind == SemDeclKind::Decorator && Hdr->AstDecl != nullptr && Hdr->AstDecl->getKind() == frontend::ast::DeclKind::Decorator)
+                    if (Hdr != nullptr && Hdr->Kind == SemDeclKind::Decorator && Entry.Expanded.insert(Def).second && Hdr->AstDecl != nullptr && Hdr->AstDecl->getKind() == frontend::ast::DeclKind::Decorator)
                     {
                         Entry.AttrsOk &= Decorators->registerDecoratorDecl(Def, *frontend::ast::cast<frontend::ast::DecoratorDecl>(Hdr->AstDecl), Entry.Record.ContainerScope);
                     }
                 }
             }
-        }
-        for (PendingModule& Entry : Pending)
+        };
+        const auto ExpandDeclarations = [&](PendingModule& Entry, bool MountedOnly)
         {
-            INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
-            const hir::DefId ModDef = Entry.SrcMod->moduleDef();
-            bool ModuleOk = Entry.PreregOk && Entry.ImportOk && Entry.AttrsOk && DeferredImportsOk;
+            bool ModuleOk = true;
             for (std::size_t DeclIdx = 0U; DeclIdx < Entry.Record.OrderedDecls.size(); ++DeclIdx)
             {
                 const hir::DefId Def = Entry.Record.OrderedDecls[DeclIdx];
                 const auto* Header = Session.findLoadedDeclHeader(Def);
-                if (Header == nullptr)
+                if (Header == nullptr || Entry.Expanded.contains(Def) || (MountedOnly && rawDecoratorsOfDecl(Header->AstDecl).empty()))
                 {
                     continue;
                 }
+                Entry.Expanded.insert(Def);
                 if (Header->IsTemplate && Header->AstDecl && (Header->AstDecl->getKind() == frontend::ast::DeclKind::CompositeType || Header->AstDecl->getKind() == frontend::ast::DeclKind::Interface || Header->AstDecl->getKind() == frontend::ast::DeclKind::Extend))
                 {
-                    preregisterTemplateContainerMembers(*Header);
+                    ModuleOk &= preregisterTemplateContainerMembers(*Header, Entry.Record);
                     if (!rawDecoratorsOfDecl(Header->AstDecl).empty())
                     {
                         if (const ExpandedContainer* TCont = Session.findExpandedContainer(Def, nullptr))
@@ -1119,47 +1137,70 @@ namespace ink::sema
                     ModuleOk &= applyDeclDecorators(Def, DecoScope, DeclContainerKind::ModuleTopLevel, false, nullptr, Entry.ModId, Entry.Record, nullptr, &Entry.Record);
                 }
             }
-            const QueryKey Key = QueryKey::makeDecl(QueryKind::ExpandDeclScope, ModDef, nullptr);
-            QueryGuard Guard(Session.queryEngine(), Key, Entry.SrcMod->sourceId(), core::SourceRange{});
-            if (Guard.enterResult() != QueryEnterResult::Entered)
-            {
-                if (Guard.enterResult() != QueryEnterResult::CacheHitCompleted)
-                {
-                    AllOk = false;
-                }
-                continue;
-            }
+            return ModuleOk;
+        };
 
-            const std::uint64_t HardErrorsBefore = Session.diagEmitter().hardErrorCount();
-            for (const hir::DefId MemberDef : Entry.Record.OrderedDecls)
+        // 4. Expand deferred top-level items across the SCC to a deterministic fixed point with atomic same-SCC import rebinding and speculative recheck.
+        std::vector<ModuleId> ActiveSccMods;
+        ActiveSccMods.reserve(Pending.size());
+        bool HasAnyDeferredItems = false;
+        if (!Pending.empty())
+        {
+            std::vector<PendingContainerEntry> SccContainers;
+            SccContainers.reserve(Pending.size());
+            for (PendingModule& Entry : Pending)
             {
-                if (!validateDeclContextRules(Entry.Record.Kind, false, MemberDef))
+                HasAnyDeferredItems |= !Entry.Record.DeferredPendingDecls.empty();
+                SccContainers.push_back(PendingContainerEntry{Entry.ModId, Entry.SrcMod, &Entry.Record, Session.hygieneTable().rootHygieneForModule(Entry.ModId), {}, Entry.Query.get()});
+                ActiveSccMods.push_back(Entry.ModId);
+            }
+            if (HasAnyDeferredItems)
+            {
+                static_cast<void>(Imports.rebindModuleSccImports(ActiveSccMods, false));
+                RegisterDecorators();
+                for (auto& Entry : Pending)
                 {
-                    ModuleOk = false;
+                    const ExpansionQueryScope Active(Entry.Query.get());
+                    Entry.AttrsOk &= ExpandDeclarations(Entry, true);
+                }
+                AllOk &= expandWorkItemsToFixedPoint(SccContainers, ActiveSccMods);
+                for (std::size_t I = 0; I < Pending.size(); ++I)
+                {
+                    Pending[I].AttrsOk &= !SccContainers[I].Failed;
                 }
             }
+        }
 
-            assignDeterministicExpandedOrders(Entry.Record);
-            const bool SucceededWithoutErrors = ModuleOk && Session.diagEmitter().hardErrorCount() == HardErrorsBefore;
-            if (SucceededWithoutErrors)
+        // 5. Finalize deferred same-SCC imports (now seeing all expanded declarations and decoded #[init] hooks), expand nested containers & decorators, and commit ExpandDeclScope per module.
+        const bool DeferredImportsOk = ActiveSccMods.empty() ? true : (HasAnyDeferredItems ? Imports.rebindModuleSccImports(ActiveSccMods, true) : Imports.rebindDeferredSameSccImports(ActiveSccMods, true));
+        RegisterDecorators();
+        for (PendingModule& Entry : Pending)
+        {
+            INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
+            bool ModuleOk = Entry.PreregOk && Entry.ImportOk && Entry.AttrsOk && DeferredImportsOk;
+            const auto ModDef = Entry.Record.ContainerDef;
             {
-                Entry.Record.ExpansionCompleted = true;
-                Session.storeExpandedContainer(ModDef, nullptr, std::move(Entry.Record));
-                const auto Status = Guard.finish(QueryOutcome::Success);
-                if (Status != QueryStatus::Completed)
+                const ExpansionQueryScope Active(Entry.Query.get());
+                ModuleOk &= ExpandDeclarations(Entry, false);
+                for (const hir::DefId MemberDef : Entry.Record.OrderedDecls)
                 {
-                    AllOk = false;
+                    ModuleOk &= validateDeclContextRules(Entry.Record.Kind, false, MemberDef);
                 }
-            }
-            else
-            {
-                const auto Status = Guard.finish(QueryOutcome::Failure);
-                AllOk = false;
-                if (Status == QueryStatus::Failed && !Session.options().Cancel.isCancelled())
+
+                assignDeterministicExpandedOrders(Entry.Record);
+                Entry.Record.ExpansionCompleted = ModuleOk;
+                if (ModuleOk)
                 {
-                    Entry.Record.ExpansionCompleted = false;
                     Session.storeExpandedContainer(ModDef, nullptr, std::move(Entry.Record));
                 }
+            }
+            if (Entry.Query->finish(ModuleOk) != QueryStatus::Completed)
+            {
+                if (!ModuleOk && !Session.options().Cancel.isCancelled())
+                {
+                    Session.storeExpandedContainer(ModDef, nullptr, std::move(Entry.Record));
+                }
+                AllOk = false;
             }
         }
 
@@ -1281,11 +1322,11 @@ namespace ink::sema
         return Ok;
     }
 
-    void DeclExpander::preregisterTemplateContainerMembers(const SemDeclHeader& Header)
+    bool DeclExpander::preregisterTemplateContainerMembers(const SemDeclHeader& Header, ExpandedContainer& Module)
     {
         if (Session.findExpandedContainer(Header.Def, nullptr) != nullptr)
         {
-            return;
+            return true;
         }
         ExpandedContainer Record;
         Record.ContainerDef = Header.Def;
@@ -1296,7 +1337,7 @@ namespace ink::sema
             const auto* Comp = frontend::ast::cast<frontend::ast::CompositeTypeDecl>(Header.AstDecl);
             if (!Comp->Members)
             {
-                return;
+                return true;
             }
             switch (Comp->TypeKind)
             {
@@ -1331,23 +1372,42 @@ namespace ink::sema
         }
         else
         {
-            return;
+            return true;
         }
 
         const ModuleId Mod = Session.nameResolver().scope(Header.LexicalScope).OwnerModule;
         Record.ContainerScope = Session.nameResolver().createScope(Header.LexicalScope, Mod, ScopeK, Header.Def);
-        static_cast<void>(preregisterStaticDecls(Record, RawMembers, Header.Hygiene, Header.Origin.ExpansionChain));
+        bool Ok = preregisterStaticDecls(Record, RawMembers, Header.Hygiene, Header.Origin.ExpansionChain);
+        const bool HasMounts = std::ranges::any_of(Record.OrderedDecls, [&](hir::DefId Def)
+                                                   {
+                                                       const auto* Member = Session.findLoadedDeclHeader(Def);
+                                                       return Member && (!rawAttributesOfDecl(Member->AstDecl).empty() || !rawDecoratorsOfDecl(Member->AstDecl).empty());
+                                                   });
+        if (HasMounts || !Record.DeferredPendingDecls.empty())
+        {
+            if (const auto Loaded = Session.unwrapModuleLoad(Session.getTemplateSkeleton(Header.Def)); Loaded && *Loaded)
+            {
+                Session.nameResolver().scope(Record.ContainerScope).Parent = (*Loaded)->TemplateParamScope;
+            }
+            Ok &= evaluateDeclarationAttributes(Record);
+            if (!Record.DeferredPendingDecls.empty())
+            {
+                PendingContainerEntry Entry{Mod, Session.getSourceModule(Mod), &Record, Header.Hygiene, Header.Origin.ExpansionChain};
+                Ok &= expandWorkItemsToFixedPoint(std::span(&Entry, 1U), {}, ExpansionPass::TemplateDefinition);
+            }
+            for (std::size_t I = 0; I < Record.OrderedDecls.size(); ++I)
+            {
+                Ok &= applyDeclDecorators(Record.OrderedDecls[I], Record.ContainerScope, Record.Kind, false, nullptr, Mod, Record, nullptr, &Module);
+            }
+        }
         assignDeterministicExpandedOrders(Record);
         Record.ExpansionCompleted = false;
         Session.storeExpandedContainer(Header.Def, nullptr, std::move(Record));
+        return Ok;
     }
 
     bool DeclExpander::expandInstantiatedContainer(hir::DefId ContainerDef, const hir::MonomorphKey* InstanceKey, ScopeId SubstScope, const TemplateSkeleton& Skeleton)
     {
-        if (Session.findExpandedContainer(ContainerDef, InstanceKey) != nullptr)
-        {
-            return true;
-        }
         const SemDeclHeader* Owner = Session.findLoadedDeclHeader(ContainerDef);
         INK_RETURN_IF(Owner == nullptr || Owner->AstDecl == nullptr, false);
 
@@ -1423,21 +1483,22 @@ namespace ink::sema
 
         bool Ok = expandBaseItems(Record, Record.ContainerScope, RawBases, Owner->Hygiene, Owner->Origin.ExpansionChain, Owner->Origin.Source);
 
-        // Evaluate any deferred template-dependent attributes mounted on the nominal container itself.
-        if (InstanceKey != nullptr && !Owner->AppliedAttrs.empty())
+        const auto EvaluateDependentAttributes = [&](const SemDeclHeader& Header)
         {
-            const bool HasDeferred = std::ranges::any_of(Owner->AppliedAttrs, [](const AppliedAttribute& A)
-                                                         {
-                                                             return !A.IsEvaluated && A.RawAstItem != nullptr;
-                                                         });
-            if (HasDeferred)
-            {
-                const std::uint64_t ErrBefore = Session.diagEmitter().hardErrorCount();
-                const auto InstAttrs = AttrResolver.evaluateDeferredAttributes(ContainerDef, InstanceKey, Owner->AppliedAttrs, Record.ContainerScope);
-                const auto* Decoded = AttrDecoder.decodePreSignatureForDecl(ContainerDef, InstanceKey, InstAttrs);
-                Session.storeInstantiatedAttrs(ContainerDef, InstanceKey, InstAttrs, Decoded);
-                Ok &= Session.diagEmitter().hardErrorCount() == ErrBefore;
-            }
+            const bool Deferred = std::ranges::any_of(Header.AppliedAttrs, [](const AppliedAttribute& Attr)
+                                                      {
+                                                          return !Attr.IsEvaluated && Attr.RawAstItem;
+                                                      });
+            INK_RETURN_IF(!Deferred, true);
+            const auto Before = Session.diagEmitter().hardErrorCount();
+            const auto Attributes = AttrResolver.evaluateDeferredAttributes(Header.Def, InstanceKey, Header.AppliedAttrs, Record.ContainerScope);
+            const auto* Decoded = AttrDecoder.decodePreSignatureForDecl(Header.Def, InstanceKey, Attributes);
+            Session.storeInstantiatedAttrs(Header.Def, InstanceKey, Attributes, Decoded);
+            return Session.diagEmitter().hardErrorCount() == Before;
+        };
+        if (InstanceKey)
+        {
+            Ok &= EvaluateDependentAttributes(*Owner);
         }
 
         if (const ExpandedContainer* TemplateStatic = Session.findExpandedContainer(ContainerDef, nullptr))
@@ -1449,14 +1510,12 @@ namespace ink::sema
             }
             Record.OrderedDecls = TemplateStatic->OrderedDecls;
             Record.DeclarationPositions.resize(Record.OrderedDecls.size());
-            for (std::uint32_t I = 0U; I < Record.DeclarationPositions.size(); ++I)
-            {
-                Record.DeclarationPositions[I].ExpandedOrder = I;
-            }
             Record.DeferredPendingDecls = TemplateStatic->DeferredPendingDecls;
+            Record.ExpandedBases.insert(Record.ExpandedBases.end(), TemplateStatic->ExpandedBases.begin(), TemplateStatic->ExpandedBases.end());
+            Record.ValidationItems = TemplateStatic->ValidationItems;
         }
 
-        const std::size_t StaticDeclCount = Record.OrderedDecls.size();
+        const std::unordered_set<hir::DefId, hir::DefIdHash> Shared(Record.OrderedDecls.begin(), Record.OrderedDecls.end());
         if (InstanceKey != nullptr)
         {
             for (const hir::DefId MDef : Record.OrderedDecls)
@@ -1466,28 +1525,7 @@ namespace ink::sema
                 {
                     continue;
                 }
-                const auto RawAttrs = rawAttributesOfDecl(MHdr->AstDecl);
-                if (MHdr->AppliedAttrs.empty() && !RawAttrs.empty())
-                {
-                    const std::uint64_t ErrBefore = Session.diagEmitter().hardErrorCount();
-                    const auto InstAttrs = AttrResolver.evalDeclAttributes(InstantiatedDeclKey{MDef, InstanceKey}, Record.ContainerScope, RawAttrs, targetBitForDecl(*MHdr, ScopeK), attributeScopeForContainer(ScopeK), false);
-                    const auto* Decoded = AttrDecoder.decodePreSignatureForDecl(MDef, InstanceKey, InstAttrs);
-                    Session.storeInstantiatedAttrs(MDef, InstanceKey, InstAttrs, Decoded);
-                    Ok &= Session.diagEmitter().hardErrorCount() == ErrBefore;
-                    continue;
-                }
-                const bool HasDeferred = std::ranges::any_of(MHdr->AppliedAttrs, [](const AppliedAttribute& A)
-                                                             {
-                                                                 return !A.IsEvaluated && A.RawAstItem != nullptr;
-                                                             });
-                if (HasDeferred)
-                {
-                    const std::uint64_t ErrBefore = Session.diagEmitter().hardErrorCount();
-                    const auto InstAttrs = AttrResolver.evaluateDeferredAttributes(MDef, InstanceKey, MHdr->AppliedAttrs, Record.ContainerScope);
-                    const auto* Decoded = AttrDecoder.decodePreSignatureForDecl(MDef, InstanceKey, InstAttrs);
-                    Session.storeInstantiatedAttrs(MDef, InstanceKey, InstAttrs, Decoded);
-                    Ok &= Session.diagEmitter().hardErrorCount() == ErrBefore;
-                }
+                Ok &= EvaluateDependentAttributes(*MHdr);
             }
         }
         else
@@ -1500,54 +1538,29 @@ namespace ink::sema
             Ok &= expandWorkItemsToFixedPoint(std::span(&ContEntry, 1U), {});
         }
         // Apply decorators on newly instantiated/expanded members (routing TopLevel outputs to InstanceOutputRegistry!).
-        const std::size_t PostExpandCount = Record.OrderedDecls.size();
-        for (std::size_t I = StaticDeclCount; I < PostExpandCount; ++I)
+        for (std::size_t I = 0; I < Record.OrderedDecls.size(); ++I)
         {
             const hir::DefId MemberDef = Record.OrderedDecls[I];
+            if (Shared.contains(MemberDef))
+            {
+                continue;
+            }
             const auto* MemberHdr = Session.findLoadedDeclHeader(MemberDef);
             if (MemberHdr != nullptr && !rawDecoratorsOfDecl(MemberHdr->AstDecl).empty())
             {
                 Ok &= applyDeclDecorators(MemberDef, Record.ContainerScope, Record.Kind, false, InstanceKey, Mod, Record, nullptr, nullptr);
             }
         }
-        // Also propagate any static-validation decorators mounted on the template definition or its static members to this instance!
-        if (InstanceKey != nullptr && Decorators != nullptr)
+        if (auto* Plan = Session.instanceOutputRegistry().findMutablePlan(InstanceKey))
         {
-            if (const auto* TemplateStatic = Session.findExpandedContainer(ContainerDef, nullptr))
-            {
-                for (const StaticValidationItem* ValItem : TemplateStatic->ValidationItems)
-                {
-                    if (!std::ranges::contains(Record.ValidationItems, ValItem))
-                    {
-                        Record.ValidationItems.push_back(ValItem);
-                    }
-                }
-            }
-            if (const auto* OwnerModCont = Session.getSourceModule(Mod) ? Session.findExpandedContainer(Session.getSourceModule(Mod)->moduleDef(), nullptr) : nullptr)
-            {
-                for (const StaticValidationItem* ValItem : OwnerModCont->ValidationItems)
-                {
-                    if (ValItem != nullptr && ValItem->TargetDeclDef == ContainerDef && !std::ranges::contains(Record.ValidationItems, ValItem))
-                    {
-                        Record.ValidationItems.push_back(ValItem);
-                    }
-                }
-            }
+            // Keep the auxiliary namespace private to this instance. Hygiene still
+            // selects declarations introduced by the same decorator application.
+            Names.scope(Plan->AuxiliaryScope).Parent = SubstScope;
+            Names.scope(Plan->AuxiliaryScope).ActiveInstance = InstanceKey;
+            Names.scope(Record.ContainerScope).Parent = Plan->AuxiliaryScope;
+            Ok &= expandInstanceAuxiliaryPlan(*Plan);
         }
-        for (std::uint32_t I = static_cast<std::uint32_t>(StaticDeclCount); I < Record.OrderedDecls.size(); ++I)
-        {
-            if (SemDeclHeader* NewHdr = Session.getMutableDeclHeader(Record.OrderedDecls[I]))
-            {
-                NewHdr->ExpandedOrder = I;
-                NewHdr->Origin.HostDefModule = Mod;
-                NewHdr->Origin.HostDeclDef = ContainerDef;
-                NewHdr->Origin.HostInstanceKey = InstanceKey;
-            }
-            if (I < Record.DeclarationPositions.size())
-            {
-                Record.DeclarationPositions[I].ExpandedOrder = I;
-            }
-        }
+        assignDeterministicExpandedOrders(Record);
         for (const hir::DefId MemberDef : Record.OrderedDecls)
         {
             Ok &= validateDeclContextRules(Record.Kind, false, MemberDef);
@@ -1572,16 +1585,88 @@ namespace ink::sema
 
     void DeclExpander::assignDeterministicExpandedOrders(ExpandedContainer& Record)
     {
-        for (std::uint32_t Index = 0; Index < Record.OrderedDecls.size(); ++Index)
+        const bool InInstance = Record.InstanceKey != nullptr;
+        const auto* Host = Session.findLoadedDeclHeader(Record.ContainerDef);
+        const auto* Parent = Host && Host->Kind != SemDeclKind::Module ? &Host->Position : nullptr;
+        hir::DefId PreviousVariant;
+        std::uint32_t NextField = 0;
+        std::uint32_t Order = 0;
+        auto Block = Record.ValidationItems.begin();
+        std::unordered_map<hir::DefId, const ExpandedDeclPosition*, hir::DefIdHash> Positions;
+        Record.DeclarationPositions.resize(Record.OrderedDecls.size());
+        for (std::size_t I = 0; I < Record.OrderedDecls.size(); ++I)
         {
-            if (SemDeclHeader* Header = Session.getMutableDeclHeader(Record.OrderedDecls[Index]))
+            while (Block != Record.ValidationItems.end())
             {
-                Header->ExpandedOrder = Index;
+                if ((*Block)->BlockAst && (*Block)->Position && (*Block)->Position->ExpandedOrder != Order)
+                {
+                    break;
+                }
+                Order += (*Block)->BlockAst != nullptr;
+                ++Block;
             }
-            if (Index < Record.DeclarationPositions.size())
+            const auto Def = Record.OrderedDecls[I];
+            auto& Position = Record.DeclarationPositions[I];
+            Position.Parent = Parent;
+            Position.ExpandedOrder = Order++;
+            if (!Record.ValidationItems.empty())
             {
-                Record.DeclarationPositions[Index].ExpandedOrder = Index;
+                Positions.emplace(Def, &Position);
+            }
+            auto* Header = Session.getMutableDeclHeader(Def);
+            if (!Header)
+            {
+                continue;
+            }
+            const bool Shared = InInstance && Header->Origin.HostInstanceKey != Record.InstanceKey;
+            if (!Shared)
+            {
+                Header->ExpandedOrder = *Position.ExpandedOrder;
+                Header->Position = Position;
+            }
+            if (Header->Kind == SemDeclKind::EnumVariant)
+            {
+                if (const auto* Variant = Session.findEnumVariantDetail(Def); Variant && Variant->PreviousVariant != PreviousVariant)
+                {
+                    auto Updated = *Variant;
+                    Updated.PreviousVariant = PreviousVariant;
+                    Session.storeEnumVariantDetail(Def, std::move(Updated), Shared ? Record.InstanceKey : nullptr);
+                }
+                PreviousVariant = Def;
+            }
+            if (Header->Kind == SemDeclKind::Field || Header->Kind == SemDeclKind::StaticField)
+            {
+                if (const auto* Field = Session.findVarDetail(Def); Field && Field->DirectFieldOrdinal != NextField)
+                {
+                    auto Updated = *Field;
+                    Updated.DirectFieldOrdinal = NextField;
+                    Session.storeVarDetail(Def, std::move(Updated), Shared ? Record.InstanceKey : nullptr);
+                }
+                ++NextField;
             }
         }
+        for (auto*& Item : Record.ValidationItems)
+        {
+            if (!Item->DecoratorAst)
+            {
+                if (Item->Position && Item->Position->Parent != Parent)
+                {
+                    auto Copy = *Item;
+                    Copy.Position = Session.allocateDeclPosition({Parent, Item->Position->ExpandedOrder});
+                    Item = Session.allocateValidationItem(std::move(Copy));
+                }
+                continue;
+            }
+            if (const auto Found = Positions.find(Item->TargetDeclDef); Found != Positions.end())
+            {
+                auto Copy = *Item;
+                Copy.Position = Found->second;
+                Item = Session.allocateValidationItem(std::move(Copy));
+            }
+        }
+        std::ranges::stable_sort(Record.ValidationItems, {}, [](const StaticValidationItem* Item)
+                                 {
+                                     return Item->Position && Item->Position->ExpandedOrder ? *Item->Position->ExpandedOrder : UINT32_MAX;
+                                 });
     }
 } // namespace ink::sema

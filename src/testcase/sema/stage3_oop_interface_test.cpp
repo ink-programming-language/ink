@@ -48,14 +48,19 @@ namespace ink::sema::test
         expectDiagnostic("interface IA {}\nstruct Bad : IA, IA {}\n", core::DiagnosticKind::SemaDuplicateDirectInterface);
 
         // INK-S0533: interface cannot declare static/comptime methods or default arguments on methods.
-        expectDiagnostic("interface Bad { static func f() -> i32 { return 1; } }\n", core::DiagnosticKind::SemaInterfaceMethodInvalidDecl);
+        for (const auto* Source : {"interface Bad { static func f(&const self) -> i32 { return 1; } }", "interface Bad { comptime func f(&const self) -> i32 { return 1; } }"})
+        {
+            BuiltinSemaTestHarness Invalid;
+            EXPECT_FALSE(Invalid.addSourceModule("app", Source));
+            EXPECT_TRUE(Invalid.hasDiagnostic(core::DiagnosticKind::ParserInvalidModifier)) << Invalid.dumpDiagnostics();
+        }
         expectDiagnostic("interface Bad { func f(&const self, x: i32 = 1) -> i32; }\n", core::DiagnosticKind::SemaInterfaceMethodInvalidDecl);
 
         // INK-S0534: interface cannot inherit from a non-interface.
         expectDiagnostic("class C {}\ninterface Bad : C {}\n", core::DiagnosticKind::SemaInterfaceNonInterfaceBase);
     }
 
-    // class-inherit-vdispatch / iface-class-ref-self / iface-disambig: checks virtual/override/final rules, covariance, noreturn preservation, non-virtual conflicts, by-value self, unimplemented requirements, default ambiguity, and explicit interface implementations.
+    // iface-polymorphism / class-inherit-vdispatch / iface-class-ref-self / iface-disambig: checks virtual/override/final rules, covariance, noreturn preservation, non-virtual conflicts, by-value self, unimplemented requirements, default ambiguity, and explicit interface implementations.
     TEST(Stage3OopInterfaceTest, VirtualOverrideAndInterfaceDisambiguation)
     {
         // INK-S0510: missing #[override] when overriding virtual method.
@@ -109,7 +114,7 @@ public func run() -> i32 { const s = S(); return s.f(); }
                          core::DiagnosticKind::SemaExplicitIfaceImplDirectCall);
     }
 
-    // init-definite / class-super-dispatch / conv-dyncast / op-type-test-is: checks super(...) placement and self prohibition, missing super(), invalid super static/deinit use, unreachable dynCast/is, always-true warning, and comptime T is U.
+    // conv-dyncast / init-definite / class-super-dispatch / conv-dyncast / op-type-test-is: checks super(...) placement and self prohibition, missing super(), invalid super static/deinit use, unreachable dynCast/is, always-true warning, and comptime T is U.
     TEST(Stage3OopInterfaceTest, SuperConstructorRulesAndUnreachableDynCast)
     {
         // INK-S0830: super(...) must be first executable statement.

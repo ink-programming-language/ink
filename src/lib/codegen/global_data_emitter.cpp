@@ -1,3 +1,5 @@
+#include "local_name_allocator.h"
+#include "ink/sema/reflect/runtime_reflect_planner.h"
 #include "ink/codegen/global_data_emitter.h"
 
 #include "ink/core/support/macro_utils.h"
@@ -22,9 +24,25 @@ namespace ink::codegen
           Session(Session),
           Mangler(Mangler),
           Abi(Abi),
-          ReflectPlan(ReflectPlan)
+          ReflectPlan(ReflectPlan),
+          LocalNames(std::make_unique<LocalNameAllocator>(LlvmMod, Session.target()))
     {
         static_cast<void>(this->ReflectPlan);
+    }
+
+    GlobalDataEmitter::~GlobalDataEmitter() = default;
+
+    llvm::Function* GlobalDataEmitter::findReflectHelper(std::string_view Role) const
+    {
+        const auto It = ReflectHelpers.find(Role);
+        return It == ReflectHelpers.end() ? nullptr : It->second;
+    }
+
+    llvm::Function* GlobalDataEmitter::createReflectHelper(std::string_view Role, llvm::FunctionType* Type)
+    {
+        auto* Fn = llvm::Function::Create(Type, llvm::GlobalValue::InternalLinkage, LocalNames->allocate(Role), &LlvmMod);
+        ReflectHelpers.emplace(Role, Fn);
+        return Fn;
     }
 
     llvm::GlobalValue::LinkageTypes GlobalDataEmitter::toLlvmLinkage(sema::MachineLinkageKind Linkage) noexcept
@@ -415,37 +433,6 @@ namespace ink::codegen
             return (static_cast<std::uint64_t>(ImplType.Index) << std::numeric_limits<decltype(InterfaceType.Index)>::digits) | InterfaceType.Index;
         }
 
-        sema::ReflectTypeKind fallbackTypeKind(const sema::SemaSession& Session, hir::TypeId Type) noexcept
-        {
-            const auto& T = Session.typeTable().get(Type);
-            if (hir::hasTypeFlag(T.Flags, hir::TypeFlags::IsOpaqueFfi))
-            {
-                return sema::ReflectTypeKind::Opaque;
-            }
-            if (hir::hasTypeFlag(T.Flags, hir::TypeFlags::IsInterface))
-            {
-                return sema::ReflectTypeKind::Interface;
-            }
-            if (hir::hasTypeFlag(T.Flags, hir::TypeFlags::IsClass))
-            {
-                return sema::ReflectTypeKind::Class;
-            }
-            if ((T.Kind == hir::SemTypeKind::Nominal || T.Kind == hir::SemTypeKind::NominalInstance) && T.NominalDef.valid())
-            {
-                if (const auto* Hdr = Session.findLoadedDeclHeader(T.NominalDef))
-                {
-                    if (Hdr->Kind == sema::SemDeclKind::Union)
-                    {
-                        return sema::ReflectTypeKind::Union;
-                    }
-                    if (Hdr->Kind == sema::SemDeclKind::Enum)
-                    {
-                        return sema::ReflectTypeKind::Enum;
-                    }
-                }
-            }
-            return sema::ReflectTypeKind::Struct;
-        }
     } // namespace
 
     sema::MachineLinkageKind GlobalDataEmitter::linkageForRuntimeType(hir::TypeId Type) const noexcept
@@ -512,6 +499,21 @@ namespace ink::codegen
         return llvm::StructType::get(Abi.llvmContext(), {Ptr, Ptr, Ptr, USize, USize, Ptr, Ptr}, false);
     }
 
+    const sema::TypeDescRecord& GlobalDataEmitter::typeDescriptor(hir::TypeId Type)
+    {
+        if (const auto* Record = ReflectPlan.findTypeDesc(Type))
+        {
+            return *Record;
+        }
+        // Standalone lowering and recursively requested bases may have no RTTI entry.
+        auto [It, Inserted] = BasicTypeDescs.try_emplace(Type);
+        if (Inserted)
+        {
+            It->second = sema::RuntimeReflectPlanner(Session).buildTypeDesc(Type, sema::ReflectMetadataLinkage::ExternalWeak, false);
+        }
+        return It->second;
+    }
+
     llvm::GlobalVariable* GlobalDataEmitter::getOrEmitTypeDescriptor(hir::TypeId Type)
     {
         INK_RETURN_IF(!Type.valid() || !Session.typeTable().contains(Type), nullptr);
@@ -539,29 +541,11 @@ namespace ink::codegen
         applyVisibilityAndComdat(LlvmMod, *GV, Linkage, false, Vis);
         EmittedTypeDescs[Type] = GV;
 
-        std::uint32_t KindOrd = 0U;
-        hir::TypeId BaseType;
-        std::uint64_t Hash64 = 0U;
-        std::vector<std::uint8_t> KeyBytes;
-        if (const auto* Rec = ReflectPlan.findTypeDesc(Type))
-        {
-            KindOrd = Rec->TypeKindOrdinal;
-            BaseType = Rec->DirectBaseType;
-            Hash64 = Rec->TypeKeyHash64;
-            KeyBytes = Rec->TypeKeyBytes;
-        }
-        else
-        {
-            KindOrd = static_cast<std::uint32_t>(fallbackTypeKind(Session, Type));
-            if (const auto* Info = Session.layoutTable().findNominalInfo(Type))
-            {
-                BaseType = Info->DirectBaseType;
-            }
-            const sema::TypeKeyEncoder Encoder(Session);
-            const auto Encoded = Encoder.encodeType(Type);
-            Hash64 = Encoded.Hash64;
-            KeyBytes = Encoded.Bytes;
-        }
+        const auto& Rec = typeDescriptor(Type);
+        const auto KindOrd = Rec.TypeKindOrdinal;
+        const auto BaseType = Rec.DirectBaseType;
+        const auto Hash64 = Rec.TypeKeyHash64;
+        const auto& KeyBytes = Rec.TypeKeyBytes;
 
         llvm::Constant* BaseConst = llvm::ConstantPointerNull::get(PtrTy);
         if (BaseType.valid())
@@ -622,9 +606,9 @@ namespace ink::codegen
         return Fn;
     }
 
-    llvm::Function* GlobalDataEmitter::getOrDeclareInterfaceDefaultAdapter(hir::TypeId ImplType, hir::TypeId InterfaceType, hir::TypeId DefaultOriginInterface, hir::DefId MethodDef, const hir::SemFuncSig& SlotSig)
+    llvm::Function* GlobalDataEmitter::getOrDeclareInterfaceDefaultAdapter(hir::TypeId ImplType, hir::TypeId InterfaceType, hir::TypeId DefaultOriginInterface, hir::ResolvedMethodRef Method, const hir::SemFuncSig& SlotSig)
     {
-        const std::string Name = Mangler.mangleInterfaceDefaultAdapter(ImplType, InterfaceType, DefaultOriginInterface, MethodDef);
+        const std::string Name = Mangler.mangleInterfaceDefaultAdapter(ImplType, InterfaceType, DefaultOriginInterface, Method.MethodDef);
         INK_RETURN_IF(Name.empty(), nullptr);
         const auto SlotAbi = Abi.lowerInterfaceSlotSignature(SlotSig);
         INK_RETURN_IF(!SlotAbi, nullptr);
@@ -636,7 +620,7 @@ namespace ink::codegen
         auto* Fn = llvm::Function::Create(SlotAbi->LlvmFuncType, toLlvmLinkage(Linkage), Name, &LlvmMod);
         Abi.applyFunctionAttributes(*Fn, *SlotAbi);
         applyVisibilityAndComdat(LlvmMod, *Fn, Linkage, false, visibilityForRuntimeType(ImplType));
-        PendingDefaults.push_back({ImplType, InterfaceType, DefaultOriginInterface, MethodDef, Fn, SlotSig});
+        PendingDefaults.push_back({ImplType, InterfaceType, DefaultOriginInterface, Method, Fn, SlotSig});
         return Fn;
     }
 
@@ -702,51 +686,18 @@ namespace ink::codegen
         applyVisibilityAndComdat(LlvmMod, *GV, Linkage, false, Vis);
         EmittedInterfaceIndices[ImplType] = GV;
 
-        std::vector<hir::TypeId> SortedIfaces;
-        if (const auto* Rec = ReflectPlan.findTypeDesc(ImplType))
-        {
-            SortedIfaces.reserve(Rec->InterfaceIndex.size());
-            for (const auto& Entry : Rec->InterfaceIndex)
-            {
-                SortedIfaces.push_back(Entry.InterfaceType);
-            }
-        }
-        else if (const auto* Hier = Session.findNominalHierarchy(ImplType); Hier && !hir::hasTypeFlag(Session.typeTable().get(ImplType).Flags, hir::TypeFlags::IsInterface))
-        {
-            const sema::TypeKeyEncoder Encoder(Session);
-            struct SortItem
-            {
-                    hir::TypeId Iface;
-                    std::uint64_t Hash64;
-                    std::vector<std::uint8_t> Bytes;
-            };
-            std::vector<SortItem> Items;
-            for (const hir::TypeId Iface : Hier->AllInterfaces)
-            {
-                const auto Key = Encoder.encodeType(Iface);
-                Items.push_back({Iface, Key.Hash64, Key.Bytes});
-            }
-            std::sort(Items.begin(), Items.end(), [](const SortItem& A, const SortItem& B)
-                      {
-                          INK_RETURN_IF(A.Hash64 != B.Hash64, A.Hash64 < B.Hash64);
-                          return A.Bytes < B.Bytes;
-                      });
-            for (const auto& Item : Items)
-            {
-                SortedIfaces.push_back(Item.Iface);
-            }
-        }
-
+        const auto& Interfaces = typeDescriptor(ImplType).InterfaceIndex;
         auto* PtrTy = llvm::PointerType::getUnqual(Abi.llvmContext());
         auto* USizeTy = Abi.pointerSizedIntType();
         llvm::Constant* EntriesPtr = llvm::ConstantPointerNull::get(PtrTy);
-        if (!SortedIfaces.empty())
+        if (!Interfaces.empty())
         {
             auto* EntryTy = interfaceIndexEntryType();
             std::vector<llvm::Constant*> Entries;
-            Entries.reserve(SortedIfaces.size());
-            for (const hir::TypeId Iface : SortedIfaces)
+            Entries.reserve(Interfaces.size());
+            for (const auto& Interface : Interfaces)
             {
+                const auto Iface = Interface.InterfaceType;
                 auto* IfaceDesc = getOrEmitTypeDescriptor(Iface);
                 auto* ITable = getOrEmitInterfaceTable(ImplType, Iface);
                 INK_RETURN_IF(!IfaceDesc || !ITable, nullptr);
@@ -757,7 +708,7 @@ namespace ink::codegen
             EntriesGV->setAlignment(llvm::Align(Session.target().pointerAlignment()));
             EntriesPtr = EntriesGV;
         }
-        GV->setInitializer(llvm::ConstantStruct::get(HeaderTy, {llvm::ConstantInt::get(USizeTy, SortedIfaces.size()), EntriesPtr}));
+        GV->setInitializer(llvm::ConstantStruct::get(HeaderTy, {llvm::ConstantInt::get(USizeTy, Interfaces.size()), EntriesPtr}));
         return GV;
     }
 
@@ -815,14 +766,15 @@ namespace ink::codegen
         {
             const auto& Entry = Layout->MethodImplSlots[SlotIdx];
             INK_RETURN_IF(SlotIdx >= BindIt->second.size() || !Entry.ImplMethod.valid(), nullptr);
-            const auto* ReqDetail = Session.findFunctionDetail(BindIt->second[SlotIdx].Requirement.MethodDef);
+            const auto Method = BindIt->second[SlotIdx].Requirement.method(Session.typeTable());
+            const auto* ReqDetail = Session.findFunctionDetail(Method.MethodDef, Method.InstanceKey);
             INK_RETURN_IF(!ReqDetail, nullptr);
             const hir::SemFuncSig& SlotSig = ReqDetail->Signature.CanonicalSig;
 
             llvm::Function* SlotFn = nullptr;
             if (Entry.IsAdoptedDefault)
             {
-                SlotFn = getOrDeclareInterfaceDefaultAdapter(ImplType, InterfaceType, Entry.DefaultOriginInterface, Entry.ImplMethod.MethodDef, SlotSig);
+                SlotFn = getOrDeclareInterfaceDefaultAdapter(ImplType, InterfaceType, Entry.DefaultOriginInterface, Entry.ImplMethod, SlotSig);
             }
             else
             {
@@ -912,27 +864,6 @@ namespace ink::codegen
         return llvm::StructType::get(Abi.llvmContext(), {PtrTy, PtrTy, PtrTy}, false);
     }
 
-    ClosureStorageMode GlobalDataEmitter::closureStorageMode(hir::TypeId ClosureType) const noexcept
-    {
-        if (!ClosureType.valid() || !Session.typeTable().contains(ClosureType))
-        {
-            return ClosureStorageMode::ZeroCapture;
-        }
-        const auto& Info = Session.typeTable().get(ClosureType);
-        if (Info.Kind != hir::SemTypeKind::Closure || Info.ClosureCaptures.empty())
-        {
-            return ClosureStorageMode::ZeroCapture;
-        }
-        const auto* Layout = Session.layoutTable().findLayout(ClosureType);
-        if (!Layout)
-        {
-            return ClosureStorageMode::Heap;
-        }
-        const std::uint64_t StorageBytes = std::max<std::uint64_t>(Session.target().pointerByteWidth(), Session.target().functionPointerByteWidth());
-        const std::uint64_t StorageAlign = std::max<std::uint64_t>(Session.target().pointerAlignment(), Session.target().functionPointerAlignment());
-        return (Layout->ByteSize <= StorageBytes && Layout->ByteAlign <= StorageAlign) ? ClosureStorageMode::Inline : ClosureStorageMode::Heap;
-    }
-
     llvm::Function* GlobalDataEmitter::getOrDeclareClosureEntry(const sema::ClosureEntryKey& Key, sema::MachineLinkageKind Linkage)
     {
         INK_RETURN_IF(!Key.ClosureType.valid() || !Key.TargetFuncType.valid(), nullptr);
@@ -986,7 +917,7 @@ namespace ink::codegen
             applyVisibilityAndComdat(LlvmMod, *InvokeFn, Linkage, false, frontend::ast::VisibilityKind::Private);
         }
 
-        const ClosureStorageMode Mode = TargetKind == sema::FuncDispatchTargetKind::Closure ? closureStorageMode(ClosureOrFuncType) : ClosureStorageMode::ZeroCapture;
+        const ClosureStorageMode Mode = TargetKind == sema::FuncDispatchTargetKind::Closure ? Session.layoutTable().closureStorageMode(ClosureOrFuncType) : ClosureStorageMode::ZeroCapture;
         auto& Ctx = Abi.llvmContext();
         auto* PtrTy = llvm::PointerType::getUnqual(Ctx);
         llvm::Function* DestroyFn = nullptr;

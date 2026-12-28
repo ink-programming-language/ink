@@ -75,33 +75,6 @@ namespace ink::sema
             return true;
         }
 
-        // Detects signature-conflict shape ignoring receiver/label differences that are still illegal overrides/conflicts (e.g. changing label to `_` or changing pass-by-value vs ref).
-        bool conflictsByPosition(const SemaSession& Session, const SemSignatureDetail& BaseSig, const SemSignatureDetail& DerivedSig) noexcept
-        {
-            INK_RETURN_IF(BaseSig.Params.size() != DerivedSig.Params.size(), false);
-            for (std::size_t I = 0U; I < BaseSig.Params.size(); ++I)
-            {
-                const auto& BP = BaseSig.Params[I];
-                const auto& DP = DerivedSig.Params[I];
-                if (!BP.IsAnonymous && !DP.IsAnonymous && BP.Name != DP.Name)
-                {
-                    return false;
-                }
-                const TypeId BType = BaseSig.CanonicalSig.Params[I].Type;
-                const TypeId DType = DerivedSig.CanonicalSig.Params[I].Type;
-                const auto Unwrap = [&](TypeId T)
-                {
-                    const auto& Info = Session.typeTable().get(T);
-                    return Info.Kind == SemTypeKind::Reference ? Info.ElementType : T;
-                };
-                if (Unwrap(BType) != Unwrap(DType))
-                {
-                    return false;
-                }
-            }
-            return true;
-        }
-
         bool checkOverrideDetails(SemaSession& Session, const SemDeclHeader& BaseHdr, const SemFunctionDetail& BaseFn, const SemDeclHeader& DerivedHdr, const SemFunctionDetail& DerivedFn, TypeId BaseOwnerType, bool RequireNoDefaults, bool RequirePublic)
         {
             const std::string_view MethodName = core::NamePool::instance().text(DerivedHdr.Name);
@@ -230,14 +203,8 @@ namespace ink::sema
                     {
                         continue;
                     }
-                    const InterfaceMethodIdentity Id{CurIface, Def};
-                    if (!std::ranges::any_of(Slots, [&](const InterfaceMethodSlotMeta& Existing)
-                                             {
-                                                 return Existing.Identity == Id;
-                                             }))
-                    {
-                        Slots.push_back({Id, Hdr, Fn});
-                    }
+                    // VisitOrder already contains each declaring interface exactly once.
+                    Slots.push_back({{CurIface, Def}, Hdr, Fn});
                 }
             }
             return Slots;
@@ -324,6 +291,29 @@ namespace ink::sema
             return false;
         }
 
+        // Generic signatures may require a concrete parent before the SCC-wide hierarchy pass.
+        const auto EnsureParent = [&](TypeId Parent)
+        {
+            INK_RETURN_IF(!Parent.valid() || Session.findNominalHierarchy(Parent), true);
+            const auto& ParentType = Session.typeTable().get(Parent);
+            const auto* Members = Session.findExpandedContainer(ParentType.NominalDef, ParentType.InstanceKey);
+            INK_RETURN_IF(!Members || !Session.layoutTable().findNominalInfo(Parent), false);
+            for (const auto Member : Members->OrderedDecls)
+            {
+                const auto* Hdr = Session.findLoadedDeclHeader(Member);
+                if (Hdr && !Hdr->IsTemplate && (Hdr->Kind == SemDeclKind::Method || Hdr->Kind == SemDeclKind::ExplicitInterfaceImplMethod) && !Session.findFunctionDetail(Member, ParentType.InstanceKey))
+                {
+                    INK_RETURN_IF(!Types.resolveFuncSignature(Member, ParentType.InstanceKey, Members->ContainerScope), false);
+                }
+            }
+            return checkSingleHierarchy(Parent);
+        };
+        if (!EnsureParent(Info->DirectBaseType) || !std::ranges::all_of(Info->DirectParentInterfaces, EnsureParent))
+        {
+            static_cast<void>(Guard.finish(QueryOutcome::Failure));
+            return false;
+        }
+
         NominalHierarchyInfo Hier;
         Hier.OwnerType = Type;
         Hier.DirectBaseClass = Info->DirectBaseType;
@@ -345,7 +335,7 @@ namespace ink::sema
                 Binding.Requirement = Slot.Identity;
                 if (Slot.Detail->HasBody)
                 {
-                    Binding.BoundImpl = hir::ResolvedMethodRef{Slot.Identity.MethodDef, Session.typeTable().get(Slot.Identity.DeclaringInterface).InstanceKey};
+                    Binding.BoundImpl = Slot.Identity.method(Session.typeTable());
                     Binding.IsAdoptedDefault = true;
                     Binding.DefaultOriginInterface = Slot.Identity.DeclaringInterface;
                 }
@@ -359,7 +349,6 @@ namespace ink::sema
                 {
                     continue;
                 }
-                bool MatchedParent = false;
                 bool MatchedParentDefault = false;
                 for (const auto& Slot : Slots)
                 {
@@ -369,10 +358,14 @@ namespace ink::sema
                     }
                     if (Slot.Header->Name == Hdr->Name && receiverMatches(Slot.Detail->Signature, Fn->Signature) && paramsMatchExactly(Slot.Detail->Signature, Fn->Signature))
                     {
-                        MatchedParent = true;
                         if (Slot.Detail->HasBody)
                         {
-                            MatchedParentDefault = true;
+                            const bool Dominated = std::ranges::any_of(Slots, [&](const auto& Other)
+                                                                       {
+                                                                           const auto Declaring = Other.Identity.DeclaringInterface;
+                                                                           return Declaring != Type && Declaring != Slot.Identity.DeclaringInterface && Other.Header->Name == Hdr->Name && receiverMatches(Other.Detail->Signature, Fn->Signature) && paramsMatchExactly(Other.Detail->Signature, Fn->Signature) && isInterfaceAncestorOrSame(Session, Declaring, Slot.Identity.DeclaringInterface);
+                                                                       });
+                            MatchedParentDefault |= !Dominated;
                         }
                         TypeOk &= checkOverrideDetails(Session, *Slot.Header, *Slot.Detail, *Hdr, *Fn, Slot.Identity.DeclaringInterface, true, false);
                     }
@@ -395,13 +388,40 @@ namespace ink::sema
                     Session.diagEmitter().reportError<core::DiagnosticKind::SemaSpuriousOverrideAttr>(Hdr->Origin.Source, Hdr->Origin.Span, core::NamePool::instance().text(Hdr->Name));
                     TypeOk = false;
                 }
-                static_cast<void>(MatchedParent);
             }
             Hier.InterfaceBindings[Type] = std::move(SelfBindings);
             Session.storeNominalHierarchy(Type, std::move(Hier));
             return Guard.finish(TypeOk ? QueryOutcome::Success : QueryOutcome::Failure) == QueryStatus::Completed;
         }
 
+        // Explicit implementations and lifecycle methods do not introduce ordinary names.
+        struct VisibleMember
+        {
+                const SemDeclHeader* Header;
+                const SemFunctionDetail* Detail;
+        };
+        std::unordered_map<core::Name, std::vector<VisibleMember>> Visible;
+        const auto IsOrdinary = [](SemDeclKind Kind)
+        {
+            return Kind == SemDeclKind::Field || Kind == SemDeclKind::StaticField || Kind == SemDeclKind::TypeAlias || Kind == SemDeclKind::Method || Kind == SemDeclKind::EnumVariant;
+        };
+        const auto ReportConflict = [&](const SemDeclHeader& Member, const SemDeclHeader& Other)
+        {
+            const core::DiagnosticRelatedInformation Previous{core::DiagnosticRelatedKind::PreviousDeclaration, Other.Origin.Source, Other.Origin.Span, {}};
+            Session.diagEmitter().emitError<core::DiagnosticKind::SemaDuplicateDeclaration>(Member.Origin.Source, Member.Origin.Span, std::span(&Previous, 1U), core::NamePool::instance().text(Member.Name));
+            TypeOk = false;
+        };
+        if (Hier.DirectBaseClass.valid() || !Hier.AllInterfaces.empty())
+        {
+            for (const auto Def : Container->OrderedDecls)
+            {
+                const auto* Header = Session.findLoadedDeclHeader(Def);
+                if (Header && IsOrdinary(Header->Kind))
+                {
+                    Visible[Header->Name].push_back({Header, Session.findFunctionDetail(Def, TypeInst)});
+                }
+            }
+        }
         // B) Class virtual method table and base member conflict checks.
         if (OwnerHdr->Kind == SemDeclKind::Class)
         {
@@ -443,12 +463,21 @@ namespace ink::sema
                     {
                         const auto* MHdr = Session.findLoadedDeclHeader(MDef);
                         const auto* MFn = Session.findFunctionDetail(MDef, AncVal.InstanceKey);
-                        if (!MHdr || !MFn || MHdr->Kind != SemDeclKind::Method)
+                        if (!MHdr || !IsOrdinary(MHdr->Kind) || (MHdr->Visibility != frontend::ast::VisibilityKind::Public && MHdr->Def.ModuleIndex != OwnerHdr->Def.ModuleIndex))
                         {
                             continue;
                         }
-                        const bool Visible = MHdr->Visibility == frontend::ast::VisibilityKind::Public || MHdr->Def.ModuleIndex == OwnerHdr->Def.ModuleIndex;
-                        if (Visible && !BaseVirtualDefs.contains(MDef))
+                        auto& Members = Visible[MHdr->Name];
+                        for (const auto& Derived : Members)
+                        {
+                            if (Derived.Header->OwnerDef == OwnerHdr->Def && (Derived.Header->Kind != SemDeclKind::Method || MHdr->Kind != SemDeclKind::Method))
+                            {
+                                ReportConflict(*Derived.Header, *MHdr);
+                                break;
+                            }
+                        }
+                        Members.push_back({MHdr, MFn});
+                        if (MHdr->Kind == SemDeclKind::Method && MFn && !BaseVirtualDefs.contains(MDef))
                         {
                             BaseVisibleNonVirtual.push_back({Anc, MHdr, MFn, false});
                         }
@@ -461,7 +490,7 @@ namespace ink::sema
             {
                 const auto* Hdr = Session.findLoadedDeclHeader(Def);
                 const auto* Fn = Session.findFunctionDetail(Def, TypeInst);
-                if (!Hdr || !Fn || Hdr->Kind != SemDeclKind::Method || Hdr->IsStatic || Hdr->IsTemplate)
+                if (!Hdr || !Fn || Hdr->Kind != SemDeclKind::Method || Hdr->IsTemplate)
                 {
                     continue;
                 }
@@ -474,7 +503,7 @@ namespace ink::sema
                     {
                         continue;
                     }
-                    if (BaseM.Header->IsStatic || (receiverMatches(BaseM.Detail->Signature, Fn->Signature) && paramsMatchExactly(BaseM.Detail->Signature, Fn->Signature)) || conflictsByPosition(Session, BaseM.Detail->Signature, Fn->Signature))
+                    if (OverloadCoexistenceChecker::parametersConflict(BaseM.Detail->Signature, Fn->Signature, Session.typeTable()))
                     {
                         Session.diagEmitter().reportError<core::DiagnosticKind::SemaBaseMemberSignatureConflict>(Hdr->Origin.Source, Hdr->Origin.Span, MethodName, formatTypeName(Session, BaseM.OwnerType));
                         TypeOk = false;
@@ -498,7 +527,7 @@ namespace ink::sema
                         MatchedSlot = S;
                         break;
                     }
-                    if (Fn->IsOverride || conflictsByPosition(Session, BaseSlotFn->Signature, Fn->Signature))
+                    if (Fn->IsOverride || OverloadCoexistenceChecker::parametersConflict(BaseSlotFn->Signature, Fn->Signature, Session.typeTable()))
                     {
                         MatchedWrongSigOverride = true;
                     }
@@ -558,25 +587,129 @@ namespace ink::sema
             Session.storeClassVTable(Type, VTable);
         }
 
-        // C) Validate explicit interface implementations and bind all implemented interfaces.
+        // Group same-signature declarations once. Connectivity through a shared parent
+        // controls implementation identity, but lookup and ABI still keep separate slots.
         struct ExplicitImplEntry
         {
-                TypeId TargetInterface;
-                hir::DefId MethodDef;
+                hir::ResolvedMethodRef Method;
                 const SemDeclHeader* Header;
                 const SemFunctionDetail* Detail;
-                hir::DefId TargetIfaceMethodDef;
         };
-        std::vector<ExplicitImplEntry> ExplicitImpls;
+        struct RequirementSet
+        {
+                std::vector<InterfaceMethodSlotMeta> Methods;
+                std::vector<InterfaceMethodSlotMeta> MostSpecific;
+                std::unordered_map<TypeId, TypeId> Family;
+                std::unordered_map<TypeId, ExplicitImplEntry> ExplicitImpls;
+                bool CheckedAdoption = false;
+
+                bool hasDefault(TypeId Interface) const
+                {
+                    const auto Root = Family.find(Interface)->second;
+                    return std::ranges::any_of(MostSpecific, [&](const auto& Method)
+                                               {
+                                                   return Method.Detail->HasBody && Family.find(Method.Identity.DeclaringInterface)->second == Root;
+                                               });
+                }
+        };
+        std::unordered_map<core::Name, std::vector<RequirementSet>> Requirements;
+        std::unordered_map<TypeId, std::vector<InterfaceMethodSlotMeta>> OrderedSlots;
+        const auto Matches = [](const RequirementSet& Set, const SemFunctionDetail& Fn)
+        {
+            const auto& Sig = Set.Methods.front().Detail->Signature;
+            return receiverMatches(Sig, Fn.Signature) && paramsMatchExactly(Sig, Fn.Signature);
+        };
+        for (const auto Iface : Hier.AllInterfaces)
+        {
+            auto& Slots = OrderedSlots[Iface];
+            Slots = collectInterfaceOrderedSlots(Session, Iface);
+            for (const auto& Slot : Slots)
+            {
+                if (Slot.Identity.DeclaringInterface != Iface)
+                {
+                    continue;
+                }
+                auto& Sets = Requirements[Slot.Header->Name];
+                auto It = std::ranges::find_if(Sets, [&](const auto& Set)
+                                               {
+                                                   return Matches(Set, *Slot.Detail);
+                                               });
+                auto& Set = It == Sets.end() ? Sets.emplace_back() : *It;
+                Set.Methods.push_back(Slot);
+                Set.Family.emplace(Iface, Iface);
+            }
+        }
+        for (auto& [Name, Sets] : Requirements)
+        {
+            for (auto& Set : Sets)
+            {
+                for (const auto& Method : Set.Methods)
+                {
+                    const auto Current = Method.Identity.DeclaringInterface;
+                    bool Dominated = false;
+                    for (const auto& Other : Set.Methods)
+                    {
+                        const auto Child = Other.Identity.DeclaringInterface;
+                        if (Child == Current || !isInterfaceAncestorOrSame(Session, Child, Current))
+                        {
+                            continue;
+                        }
+                        Dominated = true;
+                        const auto Previous = Set.Family.find(Child)->second;
+                        const auto Root = Set.Family.find(Current)->second;
+                        if (Root != Previous)
+                        {
+                            for (auto& [Interface, Family] : Set.Family)
+                            {
+                                if (Family == Previous)
+                                {
+                                    Family = Root;
+                                }
+                            }
+                        }
+                    }
+                    if (!Dominated)
+                    {
+                        Set.MostSpecific.push_back(Method);
+                    }
+                }
+            }
+        }
+        const auto FindSet = [&](const SemDeclHeader& Hdr, const SemFunctionDetail& Fn) -> RequirementSet&
+        {
+            auto& Sets = Requirements.find(Hdr.Name)->second;
+            return *std::ranges::find_if(Sets, [&](const auto& Set)
+                                         {
+                                             return Matches(Set, Fn);
+                                         });
+        };
+
+        // Re-register every inherited binding in the newly unified family.
+        const auto RegisterExplicit = [&](RequirementSet& Set, TypeId Target, ExplicitImplEntry Entry)
+        {
+            const auto [It, Added] = Set.ExplicitImpls.try_emplace(Set.Family.at(Target), Entry);
+            if (!Added && It->second.Method != Entry.Method)
+            {
+                const auto& Previous = It->second.Header->Origin;
+                const core::DiagnosticRelatedInformation Note{core::DiagnosticRelatedKind::PreviousDeclaration, Previous.Source, Previous.Span, {}};
+                Session.diagEmitter().emitError<core::DiagnosticKind::SemaDuplicateExplicitIfaceImpl>(Entry.Header->Origin.Source, Entry.Header->Origin.Span, std::span(&Note, 1U), core::NamePool::instance().text(Entry.Header->Name), formatTypeName(Session, Target));
+                TypeOk = false;
+            }
+        };
 
         // Inherit explicit interface implementations from base class chain.
         if (Hier.DirectBaseClass.valid())
         {
             if (const auto* BaseHier = Session.findNominalHierarchy(Hier.DirectBaseClass))
             {
-                for (const auto& [IfaceTy, Bindings] : BaseHier->InterfaceBindings)
+                for (const auto Iface : BaseHier->AllInterfaces)
                 {
-                    for (const auto& B : Bindings)
+                    const auto It = BaseHier->InterfaceBindings.find(Iface);
+                    if (It == BaseHier->InterfaceBindings.end())
+                    {
+                        continue;
+                    }
+                    for (const auto& B : It->second)
                     {
                         if (B.IsExplicitImpl && B.BoundImpl.valid())
                         {
@@ -584,7 +717,7 @@ namespace ink::sema
                             const auto* F = Session.findFunctionDetail(B.BoundImpl.MethodDef, B.BoundImpl.InstanceKey);
                             if (H && F)
                             {
-                                ExplicitImpls.push_back({B.Requirement.DeclaringInterface, B.BoundImpl.MethodDef, H, F, B.Requirement.MethodDef});
+                                RegisterExplicit(FindSet(*H, *F), B.Requirement.DeclaringInterface, {B.BoundImpl, H, F});
                             }
                         }
                     }
@@ -642,41 +775,27 @@ namespace ink::sema
                 TypeOk = false;
                 continue;
             }
-            TypeOk &= checkOverrideDetails(Session, *MatchedIfaceHdr, *MatchedIfaceFn, *Hdr, *Fn, TargetIface, true, false);
-            if (Fn->IsOverride)
+            auto& Set = FindSet(*MatchedIfaceHdr, *MatchedIfaceFn);
+            const bool ReplacesDefault = Set.hasDefault(TargetIface);
+            if (ReplacesDefault != Fn->IsOverride)
             {
-                if (MatchedIfaceFn->HasBody)
+                if (ReplacesDefault)
                 {
-                    UsedOverrideDecls.insert(Def);
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaMissingOverrideAttr>(Hdr->Origin.Source, Hdr->Origin.Span, MethodName);
                 }
                 else
                 {
                     Session.diagEmitter().reportError<core::DiagnosticKind::SemaSpuriousOverrideAttr>(Hdr->Origin.Source, Hdr->Origin.Span, MethodName);
-                    TypeOk = false;
                 }
-            }
-            // Check duplicate explicit impl on the same equivalence class.
-            const bool Dup = std::ranges::any_of(ExplicitImpls, [&](const ExplicitImplEntry& Existing)
-                                                 {
-                                                     if (Existing.Header->Name != Hdr->Name || !receiverMatches(Existing.Detail->Signature, Fn->Signature) || !paramsMatchExactly(Existing.Detail->Signature, Fn->Signature))
-                                                     {
-                                                         return false;
-                                                     }
-                                                     return isInterfaceAncestorOrSame(Session, Existing.TargetInterface, TargetIface) || isInterfaceAncestorOrSame(Session, TargetIface, Existing.TargetInterface);
-                                                 });
-            if (Dup)
-            {
-                Session.diagEmitter().reportError<core::DiagnosticKind::SemaDuplicateExplicitIfaceImpl>(Hdr->Origin.Source, Hdr->Origin.Span, MethodName, formatTypeName(Session, TargetIface));
                 TypeOk = false;
-                continue;
             }
-            ExplicitImpls.push_back({TargetIface, Def, Hdr, Fn, MatchedIfaceMethod});
+            RegisterExplicit(Set, TargetIface, {{Def, TypeInst}, Hdr, Fn});
         }
 
         // Helper to find an ordinary public instance method on Type (or inherited class chain) matching a requirement.
         struct FoundOrdinaryMethod
         {
-                hir::DefId MethodDef;
+                hir::ResolvedMethodRef Method;
                 const SemDeclHeader* Header = nullptr;
                 const SemFunctionDetail* Detail = nullptr;
                 bool IsDeclaredOnSelf = false;
@@ -705,7 +824,7 @@ namespace ink::sema
                         }
                         if (MHdr->Name == ReqHdr.Name && receiverMatches(ReqFn.Signature, MFn->Signature) && paramsMatchExactly(ReqFn.Signature, MFn->Signature))
                         {
-                            FoundOrdinaryMethod Found{MDef, MHdr, MFn, Cur == Type};
+                            FoundOrdinaryMethod Found{{MDef, CurVal.InstanceKey}, MHdr, MFn, Cur == Type};
                             // If this method corresponds to a class vtable slot, bind to the most-derived effective slot.
                             for (std::size_t S = 0U; S < Hier.MethodSlots.size(); ++S)
                             {
@@ -713,9 +832,9 @@ namespace ink::sema
                                 {
                                     Found.IsClassVirtualSlot = true;
                                     Found.ClassVTableSlot = static_cast<std::uint32_t>(S);
-                                    Found.MethodDef = Hier.MethodSlots[S].MethodDef;
-                                    Found.Header = Session.findLoadedDeclHeader(Found.MethodDef);
-                                    Found.Detail = Session.findFunctionDetail(Found.MethodDef, Hier.MethodSlots[S].InstanceKey);
+                                    Found.Method = Hier.MethodSlots[S];
+                                    Found.Header = Session.findLoadedDeclHeader(Found.Method.MethodDef);
+                                    Found.Detail = Session.findFunctionDetail(Found.Method.MethodDef, Hier.MethodSlots[S].InstanceKey);
                                     Found.IsDeclaredOnSelf = Found.Header && Found.Header->OwnerDef == OwnerHdr->Def;
                                     break;
                                 }
@@ -733,7 +852,7 @@ namespace ink::sema
         // Bind every implemented interface I in Hier.AllInterfaces.
         for (const TypeId IfaceType : Hier.AllInterfaces)
         {
-            const auto Slots = collectInterfaceOrderedSlots(Session, IfaceType);
+            const auto& Slots = OrderedSlots.find(IfaceType)->second;
             std::vector<InterfaceSlotBinding> Bindings;
             std::vector<hir::InterfaceMethodSlotEntry> LayoutSlots;
             Bindings.reserve(Slots.size());
@@ -744,60 +863,19 @@ namespace ink::sema
                 InterfaceSlotBinding Binding;
                 Binding.Requirement = Slot.Identity;
 
-                // Compute all competing/dominating interface declarations for this method across Hier.AllInterfaces.
-                std::vector<InterfaceMethodSlotMeta> RelatedDecls;
-                for (const TypeId CandidateIface : Hier.AllInterfaces)
-                {
-                    if (!isInterfaceAncestorOrSame(Session, CandidateIface, Slot.Identity.DeclaringInterface) && !isInterfaceAncestorOrSame(Session, Slot.Identity.DeclaringInterface, CandidateIface))
-                    {
-                        continue;
-                    }
-                    const auto& CandIfaceVal = Session.typeTable().get(CandidateIface);
-                    const auto* CandContainer = Session.findExpandedContainer(CandIfaceVal.NominalDef, CandIfaceVal.InstanceKey);
-                    if (!CandContainer)
-                    {
-                        continue;
-                    }
-                    for (const hir::DefId CandDef : CandContainer->OrderedDecls)
-                    {
-                        const auto* CandHdr = Session.findLoadedDeclHeader(CandDef);
-                        const auto* CandFn = Session.findFunctionDetail(CandDef, CandIfaceVal.InstanceKey);
-                        if (CandHdr && CandFn && CandHdr->Kind == SemDeclKind::Method && CandHdr->Name == Slot.Header->Name && receiverMatches(Slot.Detail->Signature, CandFn->Signature) && paramsMatchExactly(Slot.Detail->Signature, CandFn->Signature))
-                        {
-                            RelatedDecls.push_back({{CandidateIface, CandDef}, CandHdr, CandFn});
-                        }
-                    }
-                }
-                // Keep non-dominated declarations: A dominates B if A != B and A inherits from B.
-                std::vector<InterfaceMethodSlotMeta> MostSpecific;
-                for (const auto& Cand : RelatedDecls)
-                {
-                    const bool Dominated = std::ranges::any_of(RelatedDecls, [&](const InterfaceMethodSlotMeta& Other)
-                                                               {
-                                                                   return Other.Identity.DeclaringInterface != Cand.Identity.DeclaringInterface && isInterfaceAncestorOrSame(Session, Other.Identity.DeclaringInterface, Cand.Identity.DeclaringInterface);
-                                                               });
-                    if (!Dominated)
-                    {
-                        MostSpecific.push_back(Cand);
-                    }
-                }
-                const bool HasEffectiveDefault = std::ranges::any_of(MostSpecific, [](const InterfaceMethodSlotMeta& M)
-                                                                     {
-                                                                         return M.Detail->HasBody;
-                                                                     });
+                auto& Set = FindSet(*Slot.Header, *Slot.Detail);
+                const bool HasEffectiveDefault = Set.hasDefault(Slot.Identity.DeclaringInterface);
 
                 // Priority 1: Explicit interface implementation matching this equivalence class.
-                const auto ExplicitIt = std::ranges::find_if(ExplicitImpls, [&](const ExplicitImplEntry& E)
-                                                             {
-                                                                 if (E.Header->Name != Slot.Header->Name || !receiverMatches(Slot.Detail->Signature, E.Detail->Signature) || !paramsMatchExactly(Slot.Detail->Signature, E.Detail->Signature))
-                                                                 {
-                                                                     return false;
-                                                                 }
-                                                                 return isInterfaceAncestorOrSame(Session, E.TargetInterface, Slot.Identity.DeclaringInterface) || isInterfaceAncestorOrSame(Session, Slot.Identity.DeclaringInterface, E.TargetInterface);
-                                                             });
-                if (ExplicitIt != ExplicitImpls.end())
+                const auto Explicit = Set.ExplicitImpls.find(Set.Family.at(Slot.Identity.DeclaringInterface));
+                if (Explicit != Set.ExplicitImpls.end())
                 {
-                    Binding.BoundImpl = hir::ResolvedMethodRef{ExplicitIt->MethodDef};
+                    const auto* ExplicitIt = &Explicit->second;
+                    Binding.BoundImpl = ExplicitIt->Method;
+                    if (Slot.Identity.DeclaringInterface == IfaceType)
+                    {
+                        TypeOk &= checkOverrideDetails(Session, *Slot.Header, *Slot.Detail, *ExplicitIt->Header, *ExplicitIt->Detail, IfaceType, true, false);
+                    }
                     Binding.IsExplicitImpl = true;
                     Bindings.push_back(Binding);
                     LayoutSlots.push_back({Binding.BoundImpl, false, {}});
@@ -807,21 +885,24 @@ namespace ink::sema
                 // Priority 2: Public ordinary instance method on Type (or base class).
                 if (const auto Ordinary = FindOrdinaryImpl(*Slot.Header, *Slot.Detail))
                 {
-                    Binding.BoundImpl = hir::ResolvedMethodRef{Ordinary->MethodDef};
+                    Binding.BoundImpl = Ordinary->Method;
                     Binding.IsClassVirtualSlot = Ordinary->IsClassVirtualSlot;
                     Binding.ClassVTableSlot = Ordinary->ClassVTableSlot;
-                    if (Ordinary->IsDeclaredOnSelf)
+                    if (Ordinary->IsDeclaredOnSelf && Slot.Identity.DeclaringInterface == IfaceType)
                     {
-                        if (HasEffectiveDefault && !Ordinary->Detail->IsOverride && !UsedOverrideDecls.contains(Ordinary->MethodDef))
+                        if (HasEffectiveDefault && !Ordinary->Detail->IsOverride && !UsedOverrideDecls.contains(Ordinary->Method.MethodDef))
                         {
                             Session.diagEmitter().reportError<core::DiagnosticKind::SemaMissingOverrideAttr>(Ordinary->Header->Origin.Source, Ordinary->Header->Origin.Span, core::NamePool::instance().text(Ordinary->Header->Name));
                             TypeOk = false;
                         }
                         if (HasEffectiveDefault && Ordinary->Detail->IsOverride)
                         {
-                            UsedOverrideDecls.insert(Ordinary->MethodDef);
+                            UsedOverrideDecls.insert(Ordinary->Method.MethodDef);
                         }
-                        TypeOk &= checkOverrideDetails(Session, *Slot.Header, *Slot.Detail, *Ordinary->Header, *Ordinary->Detail, Slot.Identity.DeclaringInterface, HasEffectiveDefault, true);
+                    }
+                    if (Slot.Identity.DeclaringInterface == IfaceType)
+                    {
+                        TypeOk &= checkOverrideDetails(Session, *Slot.Header, *Slot.Detail, *Ordinary->Header, *Ordinary->Detail, Slot.Identity.DeclaringInterface, HasEffectiveDefault && Ordinary->IsDeclaredOnSelf, true);
                     }
                     Bindings.push_back(Binding);
                     LayoutSlots.push_back({Binding.BoundImpl, false, {}});
@@ -830,37 +911,7 @@ namespace ink::sema
 
                 // Priority 3: Interface default adoption (must have a unique non-dominated default and no competing
                 // non-dominated default or abstract across ALL implemented interfaces!).
-                std::vector<InterfaceMethodSlotMeta> AllMatchingDecls;
-                for (const TypeId CandidateIface : Hier.AllInterfaces)
-                {
-                    const auto& CandIfaceVal = Session.typeTable().get(CandidateIface);
-                    const auto* CandContainer = Session.findExpandedContainer(CandIfaceVal.NominalDef, CandIfaceVal.InstanceKey);
-                    if (!CandContainer)
-                    {
-                        continue;
-                    }
-                    for (const hir::DefId CandDef : CandContainer->OrderedDecls)
-                    {
-                        const auto* CandHdr = Session.findLoadedDeclHeader(CandDef);
-                        const auto* CandFn = Session.findFunctionDetail(CandDef, CandIfaceVal.InstanceKey);
-                        if (CandHdr && CandFn && CandHdr->Kind == SemDeclKind::Method && CandHdr->Name == Slot.Header->Name && receiverMatches(Slot.Detail->Signature, CandFn->Signature) && paramsMatchExactly(Slot.Detail->Signature, CandFn->Signature))
-                        {
-                            AllMatchingDecls.push_back({{CandidateIface, CandDef}, CandHdr, CandFn});
-                        }
-                    }
-                }
-                std::vector<InterfaceMethodSlotMeta> MostSpecificAll;
-                for (const auto& Cand : AllMatchingDecls)
-                {
-                    const bool Dominated = std::ranges::any_of(AllMatchingDecls, [&](const InterfaceMethodSlotMeta& Other)
-                                                               {
-                                                                   return Other.Identity.DeclaringInterface != Cand.Identity.DeclaringInterface && isInterfaceAncestorOrSame(Session, Other.Identity.DeclaringInterface, Cand.Identity.DeclaringInterface);
-                                                               });
-                    if (!Dominated)
-                    {
-                        MostSpecificAll.push_back(Cand);
-                    }
-                }
+                const auto& MostSpecificAll = Set.MostSpecific;
                 const bool AnyEffectiveDefault = std::ranges::any_of(MostSpecificAll, [](const InterfaceMethodSlotMeta& M)
                                                                      {
                                                                          return M.Detail->HasBody;
@@ -868,7 +919,22 @@ namespace ink::sema
                 if (MostSpecificAll.size() == 1U && MostSpecificAll.front().Detail->HasBody)
                 {
                     const auto& Chosen = MostSpecificAll.front();
-                    Binding.BoundImpl = hir::ResolvedMethodRef{Chosen.Identity.MethodDef, Session.typeTable().get(Chosen.Identity.DeclaringInterface).InstanceKey};
+                    if (!Set.CheckedAdoption)
+                    {
+                        Set.CheckedAdoption = true;
+                        if (const auto It = Visible.find(Chosen.Header->Name); It != Visible.end())
+                        {
+                            for (const auto& Member : It->second)
+                            {
+                                if (Member.Header->Kind != SemDeclKind::Method || (Member.Detail && OverloadCoexistenceChecker::parametersConflict(Member.Detail->Signature, Chosen.Detail->Signature, Session.typeTable())))
+                                {
+                                    ReportConflict(*Member.Header, *Chosen.Header);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Binding.BoundImpl = Chosen.Identity.method(Session.typeTable());
                     Binding.IsAdoptedDefault = true;
                     Binding.DefaultOriginInterface = Chosen.Identity.DeclaringInterface;
                     Bindings.push_back(Binding);

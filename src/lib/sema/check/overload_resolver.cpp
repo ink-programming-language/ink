@@ -116,7 +116,7 @@ namespace ink::sema
             const SemFunctionDetail* DefaultSource = Plan.Detail;
             if (Plan.Header && Plan.Header->Kind == SemDeclKind::Method && Plan.Header->OwnerDef.valid())
             {
-                if (const auto OwnerType = Session.typeTable().findNominal(Plan.Header->OwnerDef))
+                if (const auto OwnerType = Session.typeTable().findNominal(Plan.Header->OwnerDef, Plan.InstanceKey))
                 {
                     if (const auto* Hier = Session.findNominalHierarchy(*OwnerType))
                     {
@@ -124,9 +124,11 @@ namespace ink::sema
                         {
                             if (Hier->MethodSlots[S].MethodDef == Plan.Header->Def && Hier->VirtualIntroDecls[S].MethodDef != Plan.Header->Def)
                             {
-                                if (const auto* Intro = Session.findFunctionDetail(Hier->VirtualIntroDecls[S].MethodDef))
+                                const auto& Ref = Hier->VirtualIntroDecls[S];
+                                if (const auto* Intro = Session.findFunctionDetail(Ref.MethodDef, Ref.InstanceKey))
                                 {
                                     DefaultSource = Intro;
+                                    Plan.DefaultSource = Ref;
                                 }
                                 break;
                             }
@@ -325,22 +327,62 @@ namespace ink::sema
         return Checker.checkImplicitConversion(Value, ParameterType, Source, Span, EmitDiag);
     }
 
-    std::optional<DirectCallPlan> OverloadResolver::resolveDirectCall(std::string_view CalleeName, std::span<const hir::DefId> Candidates, std::span<const frontend::ast::Argument> RawArgs, std::span<const CheckedExprResult> ProbedArgs, bool InComptimeContext, core::SourceId Source, core::SourceRange CallSpan, bool DiagnoseUnavailable, const hir::HirExpr* Receiver, const ArgumentProbe& Probe, const std::function<void()>& NoViable, const GenericCallContext* GenericCtx)
+    std::optional<DirectCallPlan> OverloadResolver::bindContextualCandidate(hir::ResolvedMethodRef Method, std::span<const frontend::ast::Argument> Args, std::span<const CheckedExprResult> Probed, const GenericCallContext* Context, bool InComptime, core::SourceId Source, core::SourceRange Span) const
     {
-        const std::vector<hir::DefId> SingleLayer(Candidates.begin(), Candidates.end());
-        return resolveLayeredCall(CalleeName, std::span(&SingleLayer, 1U), RawArgs, ProbedArgs, InComptimeContext, Source, CallSpan, DiagnoseUnavailable, Receiver, Probe, NoViable, GenericCtx);
+        const auto* Header = Session.findLoadedDeclHeader(Method.MethodDef);
+        INK_RETURN_IF(!Header || Header->IsTemplate || (Header->IsComptime && !InComptime) || (Context && Context->HasExplicitGenericArgs), std::nullopt);
+        const auto* Detail = Session.readFunctionSignature(Method.MethodDef, Source, Span, Method.InstanceKey);
+        INK_RETURN_IF(!Detail, std::nullopt);
+        const bool Qualified = Context && Context->QualifiedReceiverType.valid() && !Header->IsStatic;
+        if (Qualified)
+        {
+            INK_RETURN_IF(Args.empty() || Args.front().Label || !Probed.front().expression() || matchArgument(Probed.front(), Detail->Signature.CanonicalSig.ReceiverType, Source, Args.front().Span, false).Rank == ConversionRank::Inviable, std::nullopt);
+            Args = Args.subspan(1U);
+        }
+        DirectCallPlan Plan{.Header = Header, .Detail = Detail, .InstanceKey = Method.InstanceKey, .ConsumesFirstArgument = Qualified};
+        INK_RETURN_IF(!bindArguments(Session, Plan, Args, Source, Span), std::nullopt);
+        return Plan;
     }
 
-    std::optional<DirectCallPlan> OverloadResolver::resolveLayeredCall(std::string_view CalleeName, std::span<const std::vector<hir::DefId>> CandidateLayers, std::span<const frontend::ast::Argument> RawArgs, std::span<const CheckedExprResult> ProbedArgs, bool InComptimeContext, core::SourceId Source, core::SourceRange CallSpan, bool DiagnoseUnavailable, const hir::HirExpr* Receiver, const ArgumentProbe& Probe, const std::function<void()>& NoViable, const GenericCallContext* GenericCtx)
+    std::vector<hir::ResolvedMethodRef> CandidateHosts::bind(std::span<const hir::DefId> Layer, const CandidateHosts* Hosts, const hir::MonomorphKey* Fallback)
+    {
+        std::vector<hir::ResolvedMethodRef> Result;
+        Result.reserve(Layer.size());
+        for (const auto Def : Layer)
+        {
+            if (Hosts)
+            {
+                if (const auto It = Hosts->Instances.find(Def); It != Hosts->Instances.end())
+                {
+                    for (const auto* Key : It->second)
+                    {
+                        Result.push_back({Def, Key});
+                    }
+                    continue;
+                }
+            }
+            Result.push_back({Def, Fallback});
+        }
+        return Result;
+    }
+
+    std::optional<DirectCallPlan> OverloadResolver::resolveDirectCall(std::string_view CalleeName, std::span<const hir::DefId> Candidates, std::span<const frontend::ast::Argument> RawArgs, std::span<const CheckedExprResult> ProbedArgs, bool InComptimeContext, core::SourceId Source, core::SourceRange CallSpan, bool DiagnoseUnavailable, const hir::HirExpr* Receiver, const ArgumentProbe& Probe, const std::function<void()>& NoViable, const GenericCallContext* GenericCtx)
+    {
+        return resolveLayeredCall(CalleeName, {}, RawArgs, ProbedArgs, InComptimeContext, Source, CallSpan, DiagnoseUnavailable, Receiver, Probe, NoViable, GenericCtx, Candidates);
+    }
+
+    std::optional<DirectCallPlan> OverloadResolver::resolveLayeredCall(std::string_view CalleeName, std::span<const std::vector<hir::DefId>> CandidateLayers, std::span<const frontend::ast::Argument> AllArgs, std::span<const CheckedExprResult> AllProbed, bool InComptimeContext, core::SourceId Source, core::SourceRange CallSpan, bool DiagnoseUnavailable, const hir::HirExpr* Receiver, const ArgumentProbe& Probe, const std::function<void()>& NoViable, const GenericCallContext* GenericCtx, std::span<const hir::DefId> PrimaryLayer)
     {
         const bool HasExplicitGen = GenericCtx != nullptr && GenericCtx->HasExplicitGenericArgs;
         std::vector<CandidateFailure> AllFailures;
-        for (const auto& Layer : CandidateLayers)
+        for (std::size_t Index = 0; Index <= CandidateLayers.size(); ++Index)
         {
+            const std::span<const hir::DefId> Layer = Index == 0 ? PrimaryLayer : std::span<const hir::DefId>(CandidateLayers[Index - 1]);
             if (Layer.empty())
             {
                 continue;
             }
+            const auto BoundLayer = CandidateHosts::bind(Layer, GenericCtx ? GenericCtx->HostInstances : nullptr, GenericCtx ? GenericCtx->DefaultHostInstance : nullptr);
             for (;;)
             {
                 CandidateBatch Batch{Session.queryEngine(), {}};
@@ -348,7 +390,7 @@ namespace ink::sema
                 std::vector<CandidateFailure> LayerFailures;
                 std::unordered_map<std::size_t, CheckedExprResult> CheckedLambdaCache;
 
-                for (const hir::DefId CandDef : Layer)
+                for (const auto [CandDef, HostInst] : BoundLayer)
                 {
                     CandidateMatch Match;
                     INK_RETURN_IF(Session.options().Cancel.isCancelled(), std::nullopt);
@@ -362,18 +404,18 @@ namespace ink::sema
                     {
                         continue;
                     }
+                    const bool QualifiedInstance = GenericCtx && GenericCtx->QualifiedReceiverType.valid() && !Header->IsStatic;
+                    if (QualifiedInstance && (AllArgs.empty() || AllArgs.front().Label || AllProbed.empty() || !AllProbed.front().expression() || (AllProbed.front().Type != GenericCtx->QualifiedReceiverType && !ConversionChecker::polymorphicUpcastKind(Session, AllProbed.front().Type, GenericCtx->QualifiedReceiverType))))
+                    {
+                        LayerFailures.push_back({Header, CallSpan, "expected a positional receiver of the qualified type"});
+                        continue;
+                    }
+                    const std::size_t Offset = QualifiedInstance ? 1U : 0U;
+                    const auto RawArgs = AllArgs.subspan(Offset);
+                    const auto ProbedArgs = AllProbed.subspan(Offset);
                     Match.Diags = &Batch.Pending.emplace_back();
                     CandidateEffectScope EffectScope(Session.diagEmitter(), *Match.Diags);
                     SfinaeDiagTrap Trap(Session.diagEmitter());
-
-                    const hir::MonomorphKey* HostInst = GenericCtx != nullptr ? GenericCtx->DefaultHostInstance : nullptr;
-                    if (GenericCtx != nullptr && GenericCtx->HostInstances != nullptr)
-                    {
-                        if (const auto It = GenericCtx->HostInstances->find(CandDef); It != GenericCtx->HostInstances->end())
-                        {
-                            HostInst = It->second;
-                        }
-                    }
 
                     const SemFunctionDetail* Detail = nullptr;
                     const hir::MonomorphKey* SelectedInstanceKey = HostInst;
@@ -435,17 +477,18 @@ namespace ink::sema
                                     LambdaOk = false;
                                     break;
                                 }
-                                auto CacheIt = CheckedLambdaCache.find(LamPos.ExpandedArgument);
+                                const auto SourceIndex = LamPos.ExpandedArgument + Offset;
+                                auto CacheIt = CheckedLambdaCache.find(SourceIndex);
                                 if (CacheIt == CheckedLambdaCache.end())
                                 {
-                                    auto Checked = GenericCtx->CheckLambda(LamPos.ExpandedArgument, *LamPos.ExpectedType);
+                                    auto Checked = GenericCtx->CheckLambda(SourceIndex, *LamPos.ExpectedType);
                                     INK_RETURN_IF(Trap.encounteredHardError(), std::nullopt);
                                     if (!Checked || Checked->isError())
                                     {
                                         LambdaOk = false;
                                         break;
                                     }
-                                    CacheIt = CheckedLambdaCache.emplace(LamPos.ExpandedArgument, std::move(*Checked)).first;
+                                    CacheIt = CheckedLambdaCache.emplace(SourceIndex, std::move(*Checked)).first;
                                 }
                                 LocalProbed[LamPos.ExpandedArgument] = CacheIt->second;
                                 CheckedViews[LamPos.ExpandedArgument].Type = CacheIt->second.Type;
@@ -492,6 +535,17 @@ namespace ink::sema
                     Plan.Header = Header;
                     Plan.Detail = Detail;
                     Plan.InstanceKey = SelectedInstanceKey;
+                    Plan.ConsumesFirstArgument = QualifiedInstance;
+                    if (QualifiedInstance)
+                    {
+                        const auto ReceiverRank = matchArgument(AllProbed.front(), Detail->Signature.CanonicalSig.ReceiverType, Source, AllArgs.front().Span, false).Rank;
+                        if (ReceiverRank == ConversionRank::Inviable)
+                        {
+                            LayerFailures.push_back({Header, AllArgs.front().Span, "cannot bind the qualified receiver"});
+                            continue;
+                        }
+                        Match.Ranks.push_back(ReceiverRank);
+                    }
 
                     // Stage check: comptime func cannot be called from runtime context.
                     if (Header->IsComptime && !InComptimeContext)
@@ -526,7 +580,7 @@ namespace ink::sema
                         }
                         else
                         {
-                            const auto Contextual = Probe ? Probe(I, Arg.ParameterType) : std::nullopt;
+                            const auto Contextual = Probe ? Probe(I + Offset, Arg.ParameterType) : std::nullopt;
                             INK_RETURN_IF(Trap.encounteredHardError(), std::nullopt);
                             Arg.Conversion = Contextual ? *Contextual : matchArgument(Probed, Arg.ParameterType, Source, RawArgs[I].Span, true);
                             INK_RETURN_IF(Trap.encounteredHardError(), std::nullopt);
@@ -542,7 +596,7 @@ namespace ink::sema
                         }
                         Match.Ranks.push_back(Arg.Conversion.Rank);
                     }
-                    if (Match.Ranks.size() == RawArgs.size() && !Trap.trappedSfinaeFailure())
+                    if (Match.Ranks.size() == AllArgs.size() && !Trap.trappedSfinaeFailure())
                     {
                         if (Receiver)
                         {
@@ -612,7 +666,15 @@ namespace ink::sema
                 INK_RETURN_IF(Session.options().Cancel.isCancelled(), std::nullopt);
                 // Predicates retain reads and hard errors, but do not call the selected
                 // method or commit speculative diagnostics and candidate-local writes.
-                INK_RETURN_IF(!DiagnoseUnavailable, std::move(Winner.Plan));
+                if (!DiagnoseUnavailable)
+                {
+                    auto& Plan = Winner.Plan;
+                    Plan.ProbedReturnType = Plan.Detail->Signature.CanonicalSig.ReturnType;
+                    Plan.ProbedConstReceiver = Plan.Detail->Signature.ReceiverIsConstRef;
+                    Plan.Detail = nullptr;
+                    INK_RETURN_IF(!Batch.finish(nullptr), std::nullopt);
+                    return std::move(Plan);
+                }
                 if (!Batch.finish(Winner.Diags))
                 {
                     continue;

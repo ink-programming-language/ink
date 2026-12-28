@@ -195,7 +195,7 @@ func writeLabel() -> void {
         const auto& Origin = Session.findLoadedDeclHeader(*Def)->Origin;
         QueryGuard Cycle(Engine, Check, Origin.Source, Origin.Span);
         ASSERT_EQ(Cycle.enterResult(), QueryEnterResult::Entered);
-        TestSemaServices Services(Session);
+        auto Services = Harness.Driver->passes();
         EXPECT_FALSE(Services.Checker.checkAndLowerFunctionBody(*Def));
         EXPECT_EQ(Cycle.finish(QueryOutcome::Failure), QueryStatus::Failed);
         EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaProtocolQueryCycle), 1U) << Harness.dumpDiagnostics();

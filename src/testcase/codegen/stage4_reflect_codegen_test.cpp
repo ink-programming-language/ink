@@ -22,6 +22,31 @@ namespace ink::codegen::test
             return Buf.str();
         }
 
+        // An independently requested scalar descriptor keeps its semantic kind even without a planned RTTI entry.
+        TEST(Stage4ReflectCodegenTest, LazyTypeDescriptorUsesSemanticClassification)
+        {
+            INK_ASSERT_OK_AND_ASSIGN(const auto Spec, toolchain::driver::TargetSpecResolver::resolve({}));
+            SourceCodegenFixture Fix(Spec);
+            INK_ASSERT_OK_AND_ASSIGN(const auto Output, Fix.checkSource("public var targetValue: i32 = 7;"));
+            INK_ASSERT_OK_AND_ASSIGN(auto Backend, BackendEmitter::create(Fix.backendOptions(CodeGenOptLevel::O0)));
+            llvm::LLVMContext Context;
+            llvm::Module Module("app", Context);
+            Backend->configureModule(Module);
+            auto& Session = *Fix.Session;
+            const auto I32 = Session.typeTable().builtinInt(32U, hir::Signedness::Signed);
+            AbiLowering Abi(Context, Session.typeTable(), Session.layoutTable());
+            const sema::RuntimeReflectPlan Empty;
+            GlobalDataEmitter Globals(Module, Session, Fix.Driver->mangler(), Abi, Empty);
+            auto* Descriptor = Globals.getOrEmitTypeDescriptor(I32);
+            ASSERT_NE(Descriptor, nullptr);
+            ASSERT_TRUE(Descriptor->hasInitializer());
+            const auto* Kind = llvm::dyn_cast<llvm::ConstantInt>(Descriptor->getInitializer()->getAggregateElement(0U));
+            ASSERT_NE(Kind, nullptr);
+            EXPECT_EQ(Kind->getZExtValue(), static_cast<unsigned>(sema::ReflectTypeKind::Int));
+            EXPECT_EQ(Globals.getOrEmitTypeDescriptor(I32), Descriptor);
+            ink::test::detail::recordLayer("ir");
+        }
+
         // Verify Stage 4.6 runtime reflection LLVM IR emission (TypeDesc vs #[reflect] RTTI, vtable rtti_ptr, canonical null fat ptr) and native host execution at O0 and O2.
         TEST(Stage4ReflectCodegenTest, RuntimeReflectMetadataDynamicQueriesFieldAccessAndIdentityAtO0AndO2)
         {
@@ -72,6 +97,10 @@ namespace ink::codegen::test
                     case Neg = -1;
                 }
 
+                #[linkExport("__ink_rtti_handle_eq")]
+                #[abi("C")]
+                public func userEquality() -> i32 { return 81; }
+
                 public var SideEffectCount: i32 = 0;
 
                 func bumpAndGetPtr(p: *const u8) -> *const u8 {
@@ -86,6 +115,7 @@ namespace ink::codegen::test
                 public func inkTestReflect(a: i32, b: i32) -> i32 {
                     _ = a;
                     _ = b;
+                    if (userEquality() != 81) { return 101; }
                     const rtDer = runtimeTypeInfo(Derived);
                     const rtBase = runtimeTypeInfo(Base);
                     const rtIB = runtimeTypeInfo(IB);
@@ -198,9 +228,10 @@ namespace ink::codegen::test
                 INK_ASSERT_OK_AND_ASSIGN(const auto Emitted, Fix.compileModulesAndEmitObj(Modules, Opt, ObjPath, "std"));
 
                 // Verify RTTI metadata tables and runtime helper emission in pre-opt IR.
-                EXPECT_TRUE(Emitted.PreOptIr.contains("__ink_rtti_handle_eq")) << Emitted.PreOptIr;
+                EXPECT_TRUE(Emitted.PreOptIr.contains("__ink_rtti_handle_eq.local.")) << Emitted.PreOptIr;
                 EXPECT_TRUE(Emitted.PreOptIr.contains("__ink_rtti_find_field")) << Emitted.PreOptIr;
                 EXPECT_TRUE(Emitted.PreOptIr.contains("__ink_rtti_find_method")) << Emitted.PreOptIr;
+                expectEmittedObject(ObjPath);
 #if INK_TEST_CAN_RUN_HOST
                 ASSERT_TRUE(linkHostExecutable(ObjPath, INK_TEST_HOST_STAGE3_DRIVER_OBJ, ExePath));
                 expectHostStatus(ExePath, {"value", "100"}, InkHostSuccess);

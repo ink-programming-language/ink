@@ -288,18 +288,18 @@ namespace ink::codegen::test
                 std::vector<const hir::HirFuncBody*> Bodies;
         };
 
-        bool bindIntegerIteration(sema::SemaSession& Session, sema::ModuleId Module)
+        bool bindIntegerIteration(sema::SemaSession& Session, sema::SemaDriver&, sema::ModuleId Module)
         {
             return sema::test::bindCoroutineIteration(Session, Module, Session.typeTable().builtinInt(32U, hir::Signedness::Signed));
         }
 
-        bool bindPayloadIteration(sema::SemaSession& Session, sema::ModuleId Module)
+        bool bindPayloadIteration(sema::SemaSession& Session, sema::SemaDriver& Driver, sema::ModuleId Module)
         {
             // Resolve the payload's real declaration identity before providing
             // its imported optional specialization. The driver reuses the
             // expansion query and checks the layout, deinitializer and bodies.
             INK_RETURN_IF(!sema::test::bindCoroutineTemplates(Session, Module), false);
-            sema::test::TestSemaServices Services(Session);
+            auto Services = Driver.passes();
             INK_RETURN_IF(!Services.Expander.expandModuleScc(std::array{Module}), false);
             const auto Payload = core::NamePool::instance().intern("Payload");
             for (const auto& Decl : Session.declHeadersInModule(Module))
@@ -323,7 +323,7 @@ namespace ink::codegen::test
                 const std::string Stem(codeGenOptLevelName(Level));
                 SCOPED_TRACE(Stem);
                 SourceCodegenFixture Fix(Spec);
-                Fix.BindSourceModule = [](sema::SemaSession& Session, sema::ModuleId Module)
+                Fix.BindSourceModule = [](sema::SemaSession& Session, sema::SemaDriver&, sema::ModuleId Module)
                 {
                     return sema::test::bindCoroutineTemplates(Session, Module);
                 };

@@ -201,7 +201,7 @@ func run() -> i32 { return Options() + []; }
         expectSourceDiagnostic("struct Sink { func __map_insert__(&self, k: i32) -> void {} }", SemaProtocolSignatureInvalid);
         expectSourceDiagnostic("struct Sink { func __list_push__(&self, x:i32) -> void {} func __list_push__(&self, x:i64) -> void {} }", SemaProtocolSignatureInvalid);
         expectSourceDiagnostic("struct Sink { template[T: type] func __list_push__(&self, x:T) -> void {} }", SemaProtocolSignatureInvalid);
-        expectSourceDiagnostic("union Bad { var n:i32; } struct Sink { static func __list_builder__(n: usize) -> Bad { return Bad(n: 0); } }", SemaProtocolSignatureInvalid);
+        expectSourceDiagnostic("union Bad { var n:i32; } struct Sink { static func __list_builder__(n: usize) -> Bad { return Bad(n = 0); } }", SemaProtocolSignatureInvalid);
         expectSourceDiagnostic("struct Sink { func __map_finish__(&const self) -> Sink { return Sink(); } }", SemaProtocolSignatureInvalid);
     }
 

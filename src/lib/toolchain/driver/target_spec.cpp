@@ -19,6 +19,11 @@
 
 namespace ink::toolchain::driver
 {
+    core::Diagnostic targetCapabilityDiagnostic(core::SourceId Source, core::SourceRange Span, std::string_view Triple, std::string_view Description)
+    {
+        return core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenTargetInitFailed>(Span, std::string(Triple), std::string(Description)).source(Source).build();
+    }
+
     namespace
     {
         using FeatureSet = std::set<std::string>;

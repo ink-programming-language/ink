@@ -1,4 +1,4 @@
-#include "sema_test_helpers.h"
+#include "stage5_sema_helpers.h"
 
 #include "ink/core/diagnostic/diagnostic.h"
 #include "ink/sema/comptime/comptime_value.h"
@@ -14,54 +14,6 @@
 
 namespace ink::sema::test
 {
-    namespace
-    {
-        std::string readRealStdBuiltinSource()
-        {
-            const std::filesystem::path BuiltinPath = std::filesystem::path(INK_REPO_SOURCE_DIR) / "src" / "std" / "builtin.ink";
-            std::ifstream In(BuiltinPath, std::ios::binary);
-            INK_PANIC_IF(!In.is_open(), "failed to open real src/std/builtin.ink");
-            std::ostringstream Buffer;
-            Buffer << In.rdbuf();
-            return Buffer.str();
-        }
-
-        struct RealBuiltinSemaHarness final : SemaTestHarness
-        {
-                explicit RealBuiltinSemaHarness(SemaSessionOptions Opts = {})
-                    : SemaTestHarness(makeTestTarget(), withNoCore(std::move(Opts)))
-                {
-                    const auto BuiltinMod = addSourceModule("std.builtin", readRealStdBuiltinSource(), "std.builtin");
-                    INK_CHECK(BuiltinMod.has_value());
-                }
-
-                static SemaSessionOptions withNoCore(SemaSessionOptions Opts)
-                {
-                    Opts.Mode = BootstrapMode::BuildingBuiltin;
-                    return Opts;
-                }
-        };
-
-        std::optional<std::int64_t> readComptimeI32(const SemaTestHarness& Harness, ModuleId Mod, std::string_view Name)
-        {
-            const auto Def = Harness.findDecl(Mod, Name);
-            if (!Def)
-            {
-                return std::nullopt;
-            }
-            const auto Val = Harness.Session->findComptimeConstVal(*Def, nullptr);
-            if (!Val)
-            {
-                return std::nullopt;
-            }
-            const auto& CV = Harness.Session->constValPool().get(*Val);
-            if (CV.Kind != ComptimeValueKind::SignedInt)
-            {
-                return std::nullopt;
-            }
-            return CV.intValue().tryGetInt64();
-        }
-    } // namespace
 
     // Verify Stage 5.3 inner-to-outer decorator stacking and immutable stage views: swapping @deriveEq and @dirtyFlag order changes the fields observed by @deriveEq (via both TypeDeclInfo and declShape) without final members overwriting early snapshots.
     TEST(Stage5DecoratorWrapStageViewTest, SwapDeriveEqAndDirtyFlagOrderPreservesStageViews)
@@ -205,7 +157,7 @@ public func use(x: CheckBox[i64]) -> i64 { return x.data; }
         ExpectDiag("public decorator[target = MetaTarget.FuncBody] badRole(x: DeclInfo) -> void {}", core::DiagnosticKind::SemaDecoratorSignatureInvalid);
         ExpectDiag("public decorator[target = MetaTarget.Struct, role = DecoratorRole.Member] onlyStruct(_: TypeDeclInfo) -> Code[CodeKind.TypeMember] { return quote[CodeKind.TypeMember] {}; }\n@onlyStruct func f() -> void {}", core::DiagnosticKind::SemaDecoratorTargetOrScopeMismatch);
         ExpectDiag("public decorator[target = MetaTarget.Struct, role = DecoratorRole.Member] addM(_: TypeDeclInfo) -> Code[CodeKind.TypeMember] { return quote[CodeKind.TypeMember] {}; }\n@addM #[repr(\"C\")] struct Opaque;", core::DiagnosticKind::SemaDecoratorTargetOrScopeMismatch);
-        ExpectDiag("public decorator[target = MetaTarget.TopLevelFunc, role = DecoratorRole.TopLevel] topOnly(_: FuncDeclInfo) -> Code[CodeKind.Decl] { return quote[CodeKind.Decl] {}; }\nfunc outer() -> void { @topOnly var x: i32 = 1; }", core::DiagnosticKind::SemaDecoratorTopLevelBoundary);
+        ExpectDiag("public decorator[target = MetaTarget.AnyFunc, role = DecoratorRole.TopLevel] topOnly(_: FuncDeclInfo) -> Code[CodeKind.Decl] { return quote[CodeKind.Decl] {}; }\nfunc outer() -> void { @topOnly func nested() -> void {} }", core::DiagnosticKind::SemaDecoratorTopLevelBoundary);
         ExpectDiag("public decorator[target = MetaTarget.Struct, role = DecoratorRole.Member] addIf(_: TypeDeclInfo, b: bool) -> Code[CodeKind.TypeMember] { return quote[CodeKind.TypeMember] {}; }\ntemplate[B: bool] @addIf(B) struct S {}", core::DiagnosticKind::SemaTemplateDefDecoratorDependentArg);
     }
 
@@ -483,15 +435,38 @@ public func entry() -> i32 { return Gate[1].run(); }
             ASSERT_TRUE(Out1.Succeeded) << H1.dumpDiagnostics();
             EXPECT_EQ(Out1.InstanceStartupPlans.size(), 1U);
 
-            // Modify emit_hook.txt -> "no", invalidate Gate container in-session, verify committed plan is revoked.
+            const auto Plans = H1.Session->instanceOutputRegistry().committedPlans();
+            ASSERT_EQ(Plans.size(), 1U);
+            const auto* Old = Plans.front();
+            ASSERT_EQ(Old->Declarations.OrderedDecls.size(), 1U);
+            const auto RetiredHook = Old->Declarations.OrderedDecls.front();
+            const auto* Key = Old->HostKey;
+            ASSERT_NE(Key, nullptr);
+            const auto ChangeInput = [&](std::string_view Text, std::size_t ReadIndex)
             {
-                std::ofstream OutF(FlagFile, std::ios::binary | std::ios::trunc);
-                OutF << "no";
-            }
-            const auto GateDef = H1.findDecl(*Mod, "Gate");
-            ASSERT_TRUE(GateDef);
-            H1.Session->queryEngine().invalidateSubgraph(QueryKey::makeDecl(QueryKind::ExpandDeclScope, *GateDef, nullptr));
+                {
+                    std::ofstream OutF(FlagFile, std::ios::binary | std::ios::trunc);
+                    OutF << Text;
+                }
+                return H1.Session->queryEngine().invalidateQueriesReadingFile({*Mod, ReadIndex});
+            };
+            ASSERT_GT(ChangeInput("no", 0U), 0U);
+            EXPECT_TRUE(Old->Invalidated);
+            EXPECT_EQ(H1.Session->findLoadedDeclHeader(RetiredHook), nullptr);
             EXPECT_TRUE(H1.Session->instanceOutputRegistry().committedPlans().empty());
+            const auto WithoutHook = H1.compile();
+            ASSERT_TRUE(WithoutHook.Succeeded) << H1.dumpDiagnostics();
+            EXPECT_TRUE(WithoutHook.InstanceStartupPlans.empty());
+            ASSERT_GT(ChangeInput("yes", 1U), 0U);
+            const auto Restored = H1.compile();
+            ASSERT_TRUE(Restored.Succeeded) << H1.dumpDiagnostics();
+            ASSERT_EQ(Restored.InstanceStartupPlans.size(), 1U);
+            const auto* New = H1.Session->instanceOutputRegistry().findPlan(Key);
+            ASSERT_NE(New, nullptr);
+            EXPECT_TRUE(New->Committed);
+            EXPECT_GT(New->Generation, Old->Generation);
+            EXPECT_EQ(Restored.InstanceStartupPlans.front().Actions.size(), 1U);
+            std::ofstream(FlagFile, std::ios::binary | std::ios::trunc) << "no";
         }
 
         // Round 2: clean check with emit_hook.txt == "no" -> 0 startup plans (matches invalidated state).

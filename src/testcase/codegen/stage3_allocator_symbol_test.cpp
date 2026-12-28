@@ -128,6 +128,7 @@ public func entry(a: i32, b: i32) -> i32
             INK_ASSERT_OK_AND_ASSIGN(const auto Output, Fix.compileSourceAndEmitObj(CustomAllocatorSource, Level, Obj));
             EXPECT_TRUE(Output.PreOptIr.contains("define ptr @\"\\01__ink_heap_alloc\"") || Output.PreOptIr.contains("define ptr @\"\\01___ink_heap_alloc\"")) << Output.PreOptIr;
             EXPECT_TRUE(Output.PreOptIr.contains("define void @\"\\01__ink_heap_free\"") || Output.PreOptIr.contains("define void @\"\\01___ink_heap_free\"")) << Output.PreOptIr;
+            expectEmittedObject(Obj);
 #if INK_TEST_CAN_RUN_HOST
             const auto Exe = Temp.path() / ("alloc-" + Stem + HostSpec.ExecutableExtension);
             ASSERT_TRUE(linkHostExecutable(Obj, INK_TEST_HOST_STAGE3_DRIVER_OBJ, Exe));
@@ -136,17 +137,18 @@ public func entry(a: i32, b: i32) -> i32
         }
     }
 
-    // mem-new-delete / emitGlobalAllocatorBridge: returning nullptr from custom alloc triggers OutOfMemory trap in isolated process at O0 and O2.
+    // mem-new-delete / emitGlobalAllocatorBridge: returning nullptr from an instantiated allocator triggers OutOfMemory trap in isolated process at O0 and O2.
     TEST(Stage3AllocatorSymbolTest, CustomGlobalAllocatorNullTrapsOutOfMemoryAtO0AndO2)
     {
         const std::string Source = R"ink(
-struct FailingAlloc
+template[T: type] struct FailingAlloc
 {
+    public var marker: T;
     public func alloc(&const self, size: usize, align: usize) -> *u8 { return nullptr; }
     public func free(&const self, ptr: *u8, size: usize, align: usize) -> void {}
 }
 #[globalAllocator]
-const FailHeap: FailingAlloc = FailingAlloc();
+const FailHeap: FailingAlloc[i32] = FailingAlloc[i32](marker = 0);
 #[abi("C")]
 #[linkExport("ink_sub")]
 public func entry(a: i32, b: i32) -> i32
@@ -167,6 +169,7 @@ public func entry(a: i32, b: i32) -> i32
             SourceCodegenFixture Fix(HostSpec);
             const auto Obj = Temp.path() / ("oom-" + Stem + HostSpec.ObjectFileExtension);
             ASSERT_TRUE(Fix.compileSourceAndEmitObj(Source, Level, Obj));
+            expectEmittedObject(Obj);
 #if INK_TEST_CAN_RUN_HOST
             const auto Exe = Temp.path() / ("oom-" + Stem + HostSpec.ExecutableExtension);
             ASSERT_TRUE(linkHostExecutable(Obj, INK_TEST_HOST_STAGE3_DRIVER_OBJ, Exe));
@@ -175,7 +178,7 @@ public func entry(a: i32, b: i32) -> i32
         }
     }
 
-    // arch-sema-emission: a package without a local #[globalAllocator] omits __ink_heap_alloc/__ink_heap_free definitions and falls back to the default allocator archive member.
+    // mem-new-delete / arch-sema-emission: a package without a local #[globalAllocator] omits __ink_heap_alloc/__ink_heap_free definitions and falls back to the default allocator archive member.
     TEST(Stage3AllocatorSymbolTest, NonDefiningPackageFallsBackToDefaultAllocator)
     {
         const std::string Source = R"ink(
@@ -201,6 +204,7 @@ public func entry(a: i32, b: i32) -> i32
             INK_ASSERT_OK_AND_ASSIGN(const auto Output, Fix.compileSourceAndEmitObj(Source, Level, Obj));
             EXPECT_FALSE(Output.PreOptIr.contains("define ptr @\"\\01__ink_heap_alloc\"")) << Output.PreOptIr;
             EXPECT_FALSE(Output.PreOptIr.contains("define void @\"\\01__ink_heap_free\"")) << Output.PreOptIr;
+            expectEmittedObject(Obj);
 #if INK_TEST_CAN_RUN_HOST
             const auto Exe = Temp.path() / ("default-" + Stem + HostSpec.ExecutableExtension);
             ASSERT_TRUE(linkHostExecutable(Obj, INK_TEST_HOST_SUB_DRIVER_OBJ, Exe));
@@ -209,7 +213,7 @@ public func entry(a: i32, b: i32) -> i32
         }
     }
 
-    // arch-codegen-link-symbols (目标文件内的本地名字): colliding local `@example` avoids both explicit `@"\01example"` and occupied `example.local.1`, picking `example.local.2` independently of input order, while preserving distinct addresses at runtime.
+    // ffi-link-symbol / arch-codegen-link-symbols (目标文件内的本地名字): colliding local `@example` avoids both explicit `@"\01example"` and occupied `example.local.1`, picking `example.local.2` independently of input order, while preserving distinct addresses at runtime.
     TEST(Stage3AllocatorSymbolTest, LocalNameCollisionAvoidanceIsOrderIndependentAndAddressDistinct)
     {
         INK_ASSERT_OK_AND_ASSIGN(const auto HostSpec, toolchain::driver::TargetSpecResolver::resolve({}));
@@ -279,6 +283,7 @@ public func entry(a: i32, b: i32) -> i32
                 const std::string ExpectedLocalMachine = HostSpec.Target.decorateExternalSymbol("example.local.2", target::CallingConvention::DefaultC, false);
                 EXPECT_TRUE(SymNames.contains(ExpectedLocalMachine)) << "missing expected local symbol " << ExpectedLocalMachine;
 
+                expectEmittedObject(Obj);
 #if INK_TEST_CAN_RUN_HOST
                 const auto Exe = Temp.path() / ("local-" + Stem + HostSpec.ExecutableExtension);
                 ASSERT_TRUE(linkHostExecutable(Obj, INK_TEST_HOST_SUB_DRIVER_OBJ, Exe));
@@ -289,7 +294,7 @@ public func entry(a: i32, b: i32) -> i32
     }
 
 #if INK_LLVM_HAS_X86
-    // arch-codegen-link-symbols: Mach-O platform '_' prefix collision between explicit `@"\01_example"` and local `@example` renames the local symbol to `example.local.1`.
+    // ffi-link-symbol / arch-codegen-link-symbols: Mach-O platform '_' prefix collision between explicit `@"\01_example"` and local `@example` renames the local symbol to `example.local.1`.
     TEST(Stage3AllocatorSymbolTest, MachOLocalNameAvoidsUnderscorePrefixedExternalSymbol)
     {
         INK_ASSERT_OK_AND_ASSIGN(const auto DarwinSpec, toolchain::driver::TargetSpecResolver::resolve({.Triple = "x86_64-apple-darwin"}));
@@ -318,10 +323,11 @@ public func entry(a: i32, b: i32) -> i32
         const auto SymNames = readObjectSymbolNames(Obj);
         EXPECT_TRUE(SymNames.contains("_example"));
         EXPECT_TRUE(SymNames.contains("_example.local.1"));
+        expectEmittedObject(Obj);
     }
 #endif
 
-    // arch-codegen-link-symbols: explicit #[linkExport] colliding with a compiler-generated module dynamic init or mangled external symbol passes Sema and is rejected at backend emission with INK-G0005.
+    // ffi-link-symbol / arch-codegen-link-symbols: explicit #[linkExport] colliding with a compiler-generated module dynamic init or mangled external symbol passes Sema and is rejected at backend emission with INK-G0005.
     TEST(Stage3AllocatorSymbolTest, BackendRejectsExplicitVsGeneratedSymbolCollisionWithG0005)
     {
         INK_ASSERT_OK_AND_ASSIGN(const auto HostSpec, toolchain::driver::TargetSpecResolver::resolve({}));
@@ -351,5 +357,60 @@ public func entry(a: i32, b: i32) -> i32
         INK_ASSERT_ERROR_DIAGNOSTIC(Result, CodeGenProgramLinkConflict);
         EXPECT_FALSE(Fix.Collector.hasErrors());
         EXPECT_EQ(Result.error().Related.size(), 1U);
+    }
+
+    // A class descriptor, vtable or lifetime thunk cannot share an external name with an explicit import or export.
+    TEST(Stage3AllocatorSymbolTest, GeneratedClassNamesReservedBeforeEmission)
+    {
+        INK_ASSERT_OK_AND_ASSIGN(const auto HostSpec, toolchain::driver::TargetSpecResolver::resolve({}));
+        SourceCodegenFixture Probe(HostSpec);
+        INK_ASSERT_OK_AND_ASSIGN(const auto Output, Probe.checkSource("public class C{}"));
+        const auto& Mangler = Probe.Driver->mangler();
+        bool Checked = false;
+        for (const auto& Record : Output.ReflectPlan->typeDescs())
+        {
+            const auto Type = Record.TargetType;
+            const auto& Info = Probe.Session->typeTable().get(Type);
+            if (!hir::hasTypeFlag(Info.Flags, hir::TypeFlags::IsClass) || sema::ModuleId{Info.NominalDef.ModuleIndex} != Probe.Modules.front())
+            {
+                continue;
+            }
+            Checked = true;
+            for (const auto& Name : {Mangler.mangleTypeDesc(Type), Mangler.mangleClassVTable(Type), Mangler.mangleDropInPlace(Type), Mangler.mangleDeleteThunk(Type), Mangler.mangleInterfaceIndex(Type)})
+            {
+                SCOPED_TRACE(Name);
+                for (const auto& Decl : {"#[linkImport(\"" + Name + "\")] func imported()->i32;", "#[linkExport(\"" + Name + "\")] public func exported()->i32{return 2;}"})
+                {
+                    SourceCodegenFixture Fix(HostSpec);
+                    const auto Result = Fix.compileSourceAndEmitObj("public class C{} #[abi(\"C\")] " + Decl, CodeGenOptLevel::O0);
+                    INK_ASSERT_ERROR_DIAGNOSTIC(Result, CodeGenProgramLinkConflict);
+                    EXPECT_FALSE(Fix.Collector.hasErrors());
+                    EXPECT_EQ(Result.error().Related.size(), 1U);
+                }
+            }
+        }
+        ASSERT_TRUE(Checked);
+    }
+
+    // Compatible imports of the two heap hooks and new/delete share this package's allocator bridge.
+    TEST(Stage3AllocatorSymbolTest, AllocatorImportsShareGeneratedBridge)
+    {
+        INK_ASSERT_OK_AND_ASSIGN(const auto HostSpec, toolchain::driver::TargetSpecResolver::resolve({}));
+        ink::test::TemporaryDirectory Temp;
+        ASSERT_FALSE(Temp.path().empty());
+        const auto Obj = Temp.path() / ("bridge" + HostSpec.ObjectFileExtension);
+        SourceCodegenFixture Fix(HostSpec);
+        INK_ASSERT_OK_AND_ASSIGN(const auto Output, Fix.compileSourceAndEmitObj(std::string(CustomAllocatorSource) + R"ink(
+#[abi("C")] #[linkImport("__ink_heap_alloc")] func importedAlloc(size:usize,align:usize)->*u8;
+#[abi("C")] #[linkImport("__ink_heap_free")] func importedFree(p:*u8,size:usize,align:usize)->void;
+public func direct()->void{
+    const p=importedAlloc(cast[usize](8),cast[usize](8));
+    importedFree(p,cast[usize](8),cast[usize](8));
+}
+)ink",
+                                                                                CodeGenOptLevel::O0, Obj));
+        expectEmittedObject(Obj);
+        EXPECT_NE(Output.PreOptIr.find("__ink_heap_alloc"), std::string::npos);
+        EXPECT_NE(Output.PreOptIr.find("__ink_heap_free"), std::string::npos);
     }
 } // namespace ink::codegen::test

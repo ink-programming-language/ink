@@ -67,11 +67,12 @@ namespace ink::sema
                         Session.diagEmitter().emitErrorDiagnostic(std::move(Seq.error()));
                         return Err;
                     }
+                    std::uint32_t Index = 0U;
                     for (const SplicedCodeSlot& Item : *Seq)
                     {
                         if (Item.Slot.Expression != nullptr)
                         {
-                            Active->ExprHygieneOverrides[Item.Slot.Expression] = Item.AppliedHygiene;
+                            Active->SplicedExpressions[Item.Slot.Expression] = {Item.AppliedHygiene, Item.CallSiteHygiene, {ExpansionPointKind::Splice, expressionModule(), Splice->DollarTokenOrdinal, Index++}};
                             ExpandedElems.push_back(frontend::ast::TupleElement{Item.Slot.Expression, false, frontend::tokenizer::Token::InvalidPrePruneOrdinal, Elem.Span});
                         }
                     }
@@ -136,48 +137,10 @@ namespace ink::sema
                 std::vector<core::Name> PackNames;
                 std::size_t Len = 0U;
                 INK_RETURN_IF(!PackExpander(Session).collectParticipatingPacks(Item.Value, KnownPacks, PackNames, Len, Active->Source, Item.Span), Err);
-                const auto SavedValuePacks = Active->ValuePacks;
                 for (std::size_t E = 0U; E < Len; ++E)
                 {
-                    const ScopeId ElemScope = Session.nameResolver().createScope(CurrentScope, Active->OwnerModule, ScopeKind::TemplateParams);
-                    Session.nameResolver().scope(ElemScope).ActiveSkeleton = Session.nameResolver().scope(CurrentScope).ActiveSkeleton;
-                    Session.nameResolver().scope(ElemScope).ActiveSyntaxRoot = Session.nameResolver().scope(CurrentScope).ActiveSyntaxRoot;
-                    for (const core::Name PName : PackNames)
-                    {
-                        for (ScopeId Cur = CurrentScope; Cur.valid(); Cur = Session.nameResolver().scope(Cur).Parent)
-                        {
-                            const auto& Bound = Session.nameResolver().scope(Cur).BoundTemplateArgs;
-                            if (const auto It = Bound.find(PName); It != Bound.end() && It->second.isPack())
-                            {
-                                Session.nameResolver().scope(ElemScope).BoundTemplateArgs[PName] = It->second.packElements()[E];
-                                break;
-                            }
-                        }
-                        if (const auto VIt = SavedValuePacks.find(PName); VIt != SavedValuePacks.end() && E < VIt->second.Elements.size())
-                        {
-                            const auto& Elem = VIt->second.Elements[E];
-                            SemDeclHeader ParamHdr;
-                            ParamHdr.OwnerDef = Active->OwnerDef;
-                            ParamHdr.LexicalScope = ElemScope;
-                            ParamHdr.Kind = SemDeclKind::Param;
-                            ParamHdr.Name = PName;
-                            ParamHdr.Origin.Source = Active->Source;
-                            ParamHdr.Origin.Span = Item.Span;
-                            const hir::DefId TempDef = Session.allocateDefId(Active->OwnerModule, std::move(ParamHdr));
-                            const hir::TypeId SlotTy = Elem.SlotType;
-                            SemVarDetail Var;
-                            Var.Type = SlotTy;
-                            Var.Mutability = (Session.typeTable().get(SlotTy).Kind == hir::SemTypeKind::Reference || (Elem.Mode && *Elem.Mode == hir::ForwardMode::OwnedRvalue)) ? frontend::ast::MutabilityKind::Const : frontend::ast::MutabilityKind::Var;
-                            Var.HasInitializer = true;
-                            Session.storeVarDetail(TempDef, std::move(Var));
-                            Session.nameResolver().scope(ElemScope).Symbols[PName].push_back(ScopeBindingEntry{.Def = TempDef, .IsValueBinding = true});
-                            Active->LocalSlotsByDef[TempDef] = Elem.RootSlot;
-                            if (Elem.Mode)
-                            {
-                                Active->ForwardParamModes[TempDef] = *Elem.Mode;
-                            }
-                        }
-                    }
+                    const ScopedExpressionExpansion Expansion(*Active, {ExpansionPointKind::PackExpansion, expressionModule(), Item.EllipsisTokenOrdinal, static_cast<std::uint32_t>(E)});
+                    const auto ElemScope = createPackElementScope(CurrentScope, PackNames, E, Item.Span);
                     const auto Expected = (Target && Arguments.size() < Target->TupleElements.size()) ? std::optional(Target->TupleElements[Arguments.size()]) : std::nullopt;
                     const bool IsRef = Expected && Table.get(*Expected).Kind == hir::SemTypeKind::Reference;
                     auto Value = checkExpr(Item.Value, ElemScope, IsRef ? std::optional(Table.get(*Expected).ElementType) : Expected);
@@ -245,11 +208,12 @@ namespace ink::sema
                             Session.diagEmitter().emitErrorDiagnostic(std::move(Seq.error()));
                             return Err;
                         }
+                        std::uint32_t Index = 0U;
                         for (const SplicedCodeSlot& Item : *Seq)
                         {
                             if (Item.Slot.Expression != nullptr)
                             {
-                                Active->ExprHygieneOverrides[Item.Slot.Expression] = Item.AppliedHygiene;
+                                Active->SplicedExpressions[Item.Slot.Expression] = {Item.AppliedHygiene, Item.CallSiteHygiene, {ExpansionPointKind::Splice, expressionModule(), Splice->DollarTokenOrdinal, Index++}};
                                 ExpandedElems.push_back(ast::ArrayElement{Item.Slot.Expression, false, frontend::tokenizer::Token::InvalidPrePruneOrdinal, Elem.Span});
                             }
                         }
@@ -307,48 +271,10 @@ namespace ink::sema
                 if (!PackNames.empty())
                 {
                     // Participating packs expand directly (empty pack produces 0 elements, NEVER falls back to container spread!).
-                    const auto SavedValuePacks = Active->ValuePacks;
                     for (std::size_t E = 0U; E < PackLen; ++E)
                     {
-                        const ScopeId ElemScope = Session.nameResolver().createScope(CurrentScope, Active->OwnerModule, ScopeKind::TemplateParams);
-                        Session.nameResolver().scope(ElemScope).ActiveSkeleton = Session.nameResolver().scope(CurrentScope).ActiveSkeleton;
-                        Session.nameResolver().scope(ElemScope).ActiveSyntaxRoot = Session.nameResolver().scope(CurrentScope).ActiveSyntaxRoot;
-                        for (const core::Name PName : PackNames)
-                        {
-                            for (ScopeId Cur = CurrentScope; Cur.valid(); Cur = Session.nameResolver().scope(Cur).Parent)
-                            {
-                                const auto& Bound = Session.nameResolver().scope(Cur).BoundTemplateArgs;
-                                if (const auto It = Bound.find(PName); It != Bound.end() && It->second.isPack())
-                                {
-                                    Session.nameResolver().scope(ElemScope).BoundTemplateArgs[PName] = It->second.packElements()[E];
-                                    break;
-                                }
-                            }
-                            if (const auto VIt = SavedValuePacks.find(PName); VIt != SavedValuePacks.end() && E < VIt->second.Elements.size())
-                            {
-                                const auto& Elem = VIt->second.Elements[E];
-                                SemDeclHeader ParamHdr;
-                                ParamHdr.OwnerDef = Active->OwnerDef;
-                                ParamHdr.LexicalScope = ElemScope;
-                                ParamHdr.Kind = SemDeclKind::Param;
-                                ParamHdr.Name = PName;
-                                ParamHdr.Origin.Source = Active->Source;
-                                ParamHdr.Origin.Span = Item.Span;
-                                const hir::DefId TempDef = Session.allocateDefId(Active->OwnerModule, std::move(ParamHdr));
-                                const hir::TypeId SlotTy = Elem.SlotType;
-                                SemVarDetail Var;
-                                Var.Type = SlotTy;
-                                Var.Mutability = (Session.typeTable().get(SlotTy).Kind == hir::SemTypeKind::Reference || (Elem.Mode && *Elem.Mode == hir::ForwardMode::OwnedRvalue)) ? frontend::ast::MutabilityKind::Const : frontend::ast::MutabilityKind::Var;
-                                Var.HasInitializer = true;
-                                Session.storeVarDetail(TempDef, std::move(Var));
-                                Session.nameResolver().scope(ElemScope).Symbols[PName].push_back(ScopeBindingEntry{.Def = TempDef, .IsValueBinding = true});
-                                Active->LocalSlotsByDef[TempDef] = Elem.RootSlot;
-                                if (Elem.Mode)
-                                {
-                                    Active->ForwardParamModes[TempDef] = *Elem.Mode;
-                                }
-                            }
-                        }
+                        const ScopedExpressionExpansion Expansion(*Active, {ExpansionPointKind::PackExpansion, expressionModule(), Item.EllipsisTokenOrdinal, static_cast<std::uint32_t>(E)});
+                        const auto ElemScope = createPackElementScope(CurrentScope, PackNames, E, Item.Span);
                         auto Val = checkExpr(Item.Value, ElemScope, Element);
                         INK_RETURN_IF(Val.isError(), Err);
                         INK_RETURN_IF(1U > MaxLength - Length, errorExpr<core::DiagnosticKind::SemaCollectionCapacityOverflow>(Item.Span));
@@ -424,7 +350,29 @@ namespace ink::sema
         const auto Mode = Repeat ? hir::ConstructArrayMode::Repeat : hir::ConstructArrayMode::Elements;
         const auto ProjectionMap = HasSpread ? std::span<const hir::HirArrayProjection>(Projections) : std::span<const hir::HirArrayProjection>{};
         Result.Payload = Active->Builder->buildConstruct(Plan, hir::HirDestination::none(), Arguments, {}, Span, Mode, ProjectionMap);
-        INK_RETURN_IF(!IsConstant || (HasSpread && Active->SkipSpreadExpansion), Result);
+        INK_RETURN_IF(!IsConstant || ((HasSpread || Repeat) && Active->SkipSpreadExpansion) || (HasSpread && Active->Progress && Active->Progress->TypeOnly), Result);
+        // A compact result still performs the logical element writes. Charge
+        // once per source expression, including folds resumed after a wait.
+        if ((HasSpread || (Repeat && Active->IsScratchComptimeBuilder)) && !(Active->Progress && Active->Progress->TypeOnly))
+        {
+            const auto Limit = Session.context().limits().ComptimeMaxSteps;
+            auto Steps = Active->SpreadSteps.value_or(0U);
+            for (std::size_t I = 0; I < Projections.size(); ++I)
+            {
+                const auto& Projection = Projections[I];
+                if (Projection.IsSpread || Repeat)
+                {
+                    INK_RETURN_IF(Projection.Length > Limit - Steps, errorExpr<core::DiagnosticKind::SemaComptimeStepLimitExceeded>(Items[I].Span, Limit));
+                    Steps += Projection.Length;
+                    if (!Active->IsScratchComptimeBuilder)
+                    {
+                        INK_RETURN_IF(Steps == Limit, errorExpr<core::DiagnosticKind::SemaComptimeStepLimitExceeded>(Items[I].Span, Limit));
+                        ++Steps;
+                    }
+                }
+            }
+            Active->SpreadSteps = Steps;
+        }
         auto& Pool = Session.constValPool();
         const bool SingleSpread = HasSpread && Values.size() == 1U;
         if (SingleSpread && !Projections.front().ElementCast && Pool.get(*Values.front().ConstValue).Type == Result.Type)
@@ -469,19 +417,10 @@ namespace ink::sema
         if (HasSpread && !SingleSpread)
         {
             std::size_t Remaining = MaxSpreadStorage;
-            auto Steps = Active->SpreadSteps.value_or(0U);
-            const auto Limit = Session.context().limits().ComptimeMaxSteps;
             for (std::size_t I = 0; I < Values.size(); ++I)
             {
                 const auto& Projection = Projections[I];
                 const auto& Constant = Pool.get(*Values[I].ConstValue);
-                if (Projection.IsSpread && !(Active->Progress && Active->Progress->TypeOnly))
-                {
-                    // Direct items already have their own expression. Only the
-                    // spread consumes a bulk operation and its logical elements.
-                    INK_RETURN_IF(Projection.Length >= Limit - Steps, errorExpr<core::DiagnosticKind::SemaComptimeStepLimitExceeded>(Items[I].Span, Limit));
-                    Steps += 1U + Projection.Length;
-                }
                 const auto Copies = Projection.IsSpread && Constant.IsArrayRepeat ? Projection.Length : 1U;
                 const auto Children = Projection.IsSpread ? std::span<const ComptimeValue>(Constant.Elements) : std::span<const ComptimeValue>(&Constant, 1U);
                 for (const auto& Child : Children)
@@ -489,7 +428,6 @@ namespace ink::sema
                     INK_RETURN_IF(!fitsSpreadStorage(Child, Copies, Remaining), errorExpr<core::DiagnosticKind::SemaUnsupportedSyntax>(Items[I].Span, "expanded constant array exceeds compiler storage capacity"));
                 }
             }
-            Active->SpreadSteps = Steps;
             INK_RETURN_IF(Length > Constants.max_size(), errorExpr<core::DiagnosticKind::SemaUnsupportedSyntax>(Span, "expanded constant array exceeds compiler storage capacity"));
             Constants.reserve(static_cast<std::size_t>(Length));
         }

@@ -32,6 +32,11 @@ namespace ink::sema
         return Frontend.sourceManager();
     }
 
+    const core::SourceManager& SemaContext::sourceManager() const noexcept
+    {
+        return Frontend.sourceManager();
+    }
+
     core::DiagnosticEngine& SemaContext::diagnostics() noexcept
     {
         return Frontend.diagnosticEngine();

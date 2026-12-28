@@ -57,25 +57,11 @@ namespace ink::sema
             return Joined;
         }
 
-        bool asciiCaseInsensitiveEquals(std::string_view Left, std::string_view Right) noexcept
-        {
-            INK_RETURN_IF(Left.size() != Right.size(), false);
-            for (std::size_t I = 0; I < Left.size(); ++I)
-            {
-                const unsigned char A = static_cast<unsigned char>(Left[I]);
-                const unsigned char B = static_cast<unsigned char>(Right[I]);
-                const unsigned char LowA = (A >= 'A' && A <= 'Z') ? static_cast<unsigned char>(A - 'A' + 'a') : A;
-                const unsigned char LowB = (B >= 'A' && B <= 'Z') ? static_cast<unsigned char>(B - 'A' + 'a') : B;
-                INK_RETURN_IF(LowA != LowB, false);
-            }
-            return true;
-        }
-
         bool matchesSegmentCaseOrNfc(std::string_view DiskSegment, std::string_view ExpectedNfc)
         {
             std::string Normalized;
             const std::string_view Compared = frontend::tokenizer::unicode::normalizeNfc(DiskSegment, Normalized) ? std::string_view(Normalized) : DiskSegment;
-            return asciiCaseInsensitiveEquals(Compared, ExpectedNfc);
+            return core::asciiCaseInsensitiveEquals(Compared, ExpectedNfc);
         }
 
         bool isStrictPathPrefix(std::string_view Path, std::string_view Prefix) noexcept
@@ -144,7 +130,7 @@ namespace ink::sema
                 if (const ModuleInterface* Mod = Session.getModule(ModuleId{static_cast<std::uint32_t>(I)}))
                 {
                     const std::string_view Candidate = Mod->canonicalPath();
-                    if (Candidate != FullPath && asciiCaseInsensitiveEquals(Candidate, FullPath))
+                    if (Candidate != FullPath && core::asciiCaseInsensitiveEquals(Candidate, FullPath))
                     {
                         return std::string(Candidate);
                     }
@@ -211,7 +197,7 @@ namespace ink::sema
                         {
                             FoundExactLeaf = true;
                         }
-                        else if (!MismatchDiskPath && DiskName.size() > 4U && asciiCaseInsensitiveEquals(std::string_view(DiskName).substr(DiskName.size() - 4U), ".ink"))
+                        else if (!MismatchDiskPath && DiskName.size() > 4U && core::asciiCaseInsensitiveEquals(std::string_view(DiskName).substr(DiskName.size() - 4U), ".ink"))
                         {
                             const std::string_view DiskStem(DiskName.data(), DiskName.size() - 4U);
                             if (matchesSegmentCaseOrNfc(DiskStem, Seg))
@@ -562,7 +548,7 @@ namespace ink::sema
                 Ok = false;
                 return;
             }
-            if (Target->Module && *Target->Module == Module)
+            if ((Direct != nullptr || From->IsWildcard) && Target->Module == Module)
             {
                 Session.diagEmitter().reportError<core::DiagnosticKind::SemaSelfModuleImport>(Source, Span, Target->CanonicalPath);
                 Ok = false;
@@ -595,7 +581,7 @@ namespace ink::sema
                 {
                     Session.moduleGraph().addDependency(Module, ModuleDepEdge{**Child, ModuleDepKind::ExplicitImport, Source, Item.Span});
                 }
-                if (Target->Module)
+                if (Target->Module && *Target->Module != Module)
                 {
                     Session.moduleGraph().addDependency(Module, ModuleDepEdge{*Target->Module, *Child ? ModuleDepKind::DisambiguationProbe : ModuleDepKind::ExplicitImport, Source, Item.Span});
                 }
@@ -755,21 +741,10 @@ namespace ink::sema
                 }
                 for (const ResolvedImport& Imp : Found->second)
                 {
-                    const bool IsSameScc = Imp.Target.Module.has_value() && std::ranges::contains(Scc, *Imp.Target.Module);
-                    bool Bound = true;
-                    if (IsFinalPass && !IsSameScc)
-                    {
-                        // Non-SCC imports already emitted any diagnostics during initial bindModuleImports.
-                        AttemptDiagnostics SilentExternal;
-                        AttemptScopeGuard SilentGuard(Session.diagEmitter(), SilentExternal);
-                        Bound = bindImport(Imp, false, false);
-                        SilentGuard.finish(AttemptDisposition::Discard);
-                    }
-                    else
-                    {
-                        Bound = bindImport(Imp, false, !IsFinalPass);
-                    }
-                    if (IsFinalPass && IsSameScc)
+                    // Earlier same-SCC imports can change whether a previously successful
+                    // external binding conflicts. Final validation must cover the whole scope.
+                    const bool Bound = bindImport(Imp, false, !IsFinalPass);
+                    if (IsFinalPass)
                     {
                         Ok = Bound && Ok;
                     }
@@ -786,7 +761,7 @@ namespace ink::sema
                         {
                             FinalEdges.push_back(ModuleDepEdge{*Imp.Submodule, ModuleDepKind::ExplicitImport, Imp.Source, Imp.Span});
                         }
-                        if (Imp.Target.Module)
+                        if (Imp.Target.Module && *Imp.Target.Module != Importer)
                         {
                             FinalEdges.push_back(ModuleDepEdge{*Imp.Target.Module, Imp.Submodule ? ModuleDepKind::DisambiguationProbe : ModuleDepKind::ExplicitImport, Imp.Source, Imp.Span});
                         }
@@ -882,6 +857,11 @@ namespace ink::sema
             {
                 Session.diagEmitter().reportError<core::DiagnosticKind::SemaUndefinedSymbol>(Source, Span, NameStr);
             }
+            return false;
+        }
+        if (TargetId == Importer)
+        {
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaSelfModuleImport>(Source, Span, Target.CanonicalPath);
             return false;
         }
         if (Item == nullptr)

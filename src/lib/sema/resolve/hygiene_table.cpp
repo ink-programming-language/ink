@@ -54,11 +54,17 @@ namespace ink::sema
         return Id.valid() && Id.Index < Entries.size() && Entries[Id.Index].LastExpansionMark != 0U;
     }
 
+    HygieneId HygieneTable::findRootHygieneForModule(ModuleId Module) const noexcept
+    {
+        const auto It = ModuleRootHygiene.find(Module);
+        return It == ModuleRootHygiene.end() ? HygieneId{} : It->second;
+    }
+
     HygieneId HygieneTable::rootHygieneForModule(ModuleId Module)
     {
-        if (const auto Found = ModuleRootHygiene.find(Module); Found != ModuleRootHygiene.end())
+        if (const auto Root = findRootHygieneForModule(Module); Root.valid())
         {
-            return Found->second;
+            return Root;
         }
         const HygieneMark RootMark{false, allocateScopeMark()};
         const std::array<HygieneMark, 1> Marks = {RootMark};

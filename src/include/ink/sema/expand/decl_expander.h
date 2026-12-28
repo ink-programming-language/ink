@@ -16,11 +16,15 @@
 
 #include <cstdint>
 #include <expected>
+#include <map>
 #include <span>
+#include <tuple>
 
 namespace ink::sema
 {
     class SemaSession;
+    class ExpansionBudget;
+    class ExpansionQuery;
     class AttributeResolver;
     class BuiltinAttrDecoder;
     class DecoratorEngine;
@@ -38,8 +42,7 @@ namespace ink::sema
     struct ExpandDeclControlResult
     {
             ExpandControlFlow Flow = ExpandControlFlow::Normal;
-            core::Name TargetLabel = core::NAME_None;
-            HygieneId LabelHygiene;
+            std::uint32_t LoopId = 0;
     };
 
     struct ComptimeForResumeState;
@@ -47,7 +50,7 @@ namespace ink::sema
     class DeclExpander final : public AttributeSummaryReader
     {
         public:
-            DeclExpander(SemaSession& Session, AttributeResolver& AttrResolver, BuiltinAttrDecoder& AttrDecoder);
+            DeclExpander(SemaSession& Session, ExpansionBudget& Evaluator, AttributeResolver& AttrResolver, BuiltinAttrDecoder& AttrDecoder);
 
             void setServices(const SemaServices* NewServices) noexcept
             {
@@ -60,6 +63,7 @@ namespace ink::sema
             }
 
             bool expandGeneratedDecls(ExpandedContainer& Record, ScopeId EvalScope, std::span<const frontend::ast::Decl* const> Decls, HygieneId BatchHygiene, std::span<const ExpansionPoint> Chain);
+            bool expandLocalFunction(ExpandedContainer& Record, const frontend::ast::FuncDecl& Function, HygieneId Hygiene);
             bool expandInstanceAuxiliaryPlan(InstanceOutputPlan& Plan);
 
             static void registerBuiltinAttributes(SemaSession& Session, ModuleId BuiltinModule);
@@ -88,20 +92,32 @@ namespace ink::sema
                     ExpandedContainer* Record = nullptr;
                     HygieneId BaseHygiene;
                     std::span<const ExpansionPoint> Chain;
+                    ExpansionQuery* Query = nullptr;
+                    bool Failed = false;
             };
 
             const DeclAttrSummary* decodeSourceAttributes(const SemDeclHeader& Header, SemDeclHeader* Initial) const;
             bool evaluateDeclarationAttributes(const ExpandedContainer& Record, std::size_t StartIndex = 0U);
             bool expandBaseItems(ExpandedContainer& Record, ScopeId EvalScope, std::span<const frontend::ast::BaseItem> RawBases, HygieneId BaseHygiene, std::span<const ExpansionPoint> Chain, core::SourceId Source);
-            ExpandDeclControlResult expandDeclList(ExpandedContainer& Record, ScopeId EvalScope, std::span<const frontend::ast::Decl* const> RawDecls, HygieneId BaseHygiene, std::span<const ExpansionPoint> Chain, bool InsideTemplateDef, LabelScopeStack& LocalLabels, std::uint64_t& StepCounter, HygieneId CallSiteHygiene = {}, ComptimeForResumeState* ForResume = nullptr);
-            bool expandWorkItemsToFixedPoint(std::span<PendingContainerEntry> Containers, std::span<const ModuleId> SccModules);
+            ExpandDeclControlResult expandDeclList(ExpandedContainer& Record, ScopeId EvalScope, std::span<const frontend::ast::Decl* const> RawDecls, HygieneId BaseHygiene, std::span<const ExpansionPoint> Chain, bool InsideTemplateDef, LabelScopeStack& LocalLabels, std::uint32_t& NextLoopId, HygieneId CallSiteHygiene = {}, ComptimeForResumeState* ForResume = nullptr);
+            enum class ExpansionPass : std::uint8_t
+            {
+                All,
+                MetaDeclarations,
+                TemplateDefinition,
+            };
+            bool expandWorkItemsToFixedPoint(std::span<PendingContainerEntry> Containers, std::span<const ModuleId> SccModules, ExpansionPass Pass = ExpansionPass::All);
             bool expandNominalBody(const SemDeclHeader& Header, ExpandedContainer* OwningModuleRecord = nullptr);
             bool expandExtendBody(const SemDeclHeader& Header, ExpandedContainer* OwningModuleRecord = nullptr);
             bool applyDeclDecorators(hir::DefId TargetDecl, ScopeId LookupScope, DeclContainerKind OwnerContainerKind, bool TargetIsInsideLocalType, const hir::MonomorphKey* ActiveHostInstance, ModuleId RequestorModule, ExpandedContainer& OwnerContainer, ExpandedContainer* SelfBodyContainer, ExpandedContainer* OwningModuleRecord);
-            void preregisterTemplateContainerMembers(const SemDeclHeader& Header);
+            bool preregisterTemplateContainerMembers(const SemDeclHeader& Header, ExpandedContainer& Module);
             void assignDeterministicExpandedOrders(ExpandedContainer& Record);
 
             SemaSession& Session;
+            ExpansionBudget& Evaluator;
+            // Queued output from one expansion may be processed in later batches.
+            using ChainKey = std::tuple<std::uint32_t, std::uint32_t, const hir::MonomorphKey*>;
+            std::map<ChainKey, std::uint64_t> ChainSteps;
             AttributeResolver& AttrResolver;
             BuiltinAttrDecoder& AttrDecoder;
             DecoratorEngine* Decorators = nullptr;

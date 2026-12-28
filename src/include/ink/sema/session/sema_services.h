@@ -24,7 +24,37 @@
 namespace ink::sema
 {
     struct DeclAttrSummary;
+    struct ExpandedContainer;
+    struct ValidatedExtend;
     struct SemDeclHeader;
+
+    struct EvalBudgetFrame
+    {
+            std::uint64_t ExecutedSteps = 0;
+            std::size_t CallDepthBase = 0;
+    };
+
+    struct EvalBudgetCheckpoint
+    {
+            std::vector<EvalBudgetFrame> Frames;
+            std::uint64_t ExpansionSteps = 0;
+            std::size_t ExpansionScopeDepth = 0;
+    };
+
+    // Expansion borrows the active evaluator's counters and checkpoints.
+    // It must not instantiate an evaluator or maintain a second step counter.
+    class ExpansionBudget
+    {
+        public:
+            virtual void beginExpansionBudgetScope(std::uint64_t PreviousSteps = 0) noexcept = 0;
+            virtual std::uint64_t endExpansionBudgetScope() noexcept = 0;
+            virtual std::optional<core::Diagnostic> consumeExpansionStep(core::SourceId Source, core::SourceRange Span) = 0;
+            virtual EvalBudgetCheckpoint saveBudget() const = 0;
+            virtual void restoreBudget(const EvalBudgetCheckpoint& Checkpoint) = 0;
+
+        protected:
+            ~ExpansionBudget() = default;
+    };
 
     struct FuncTypeAttrSummary
     {
@@ -59,6 +89,10 @@ namespace ink::sema
             std::function<std::expected<SplicedCodeSlot, core::Diagnostic>(CodeFragmentId, frontend::ast::CodeSlotKind, HygieneId, ModuleId, std::uint32_t, core::SourceId, core::SourceRange)> SpliceCodeFragment;
             std::function<std::expected<std::vector<SplicedCodeSlot>, core::Diagnostic>(hir::ConstValId, frontend::ast::CodeSlotKind, HygieneId, ModuleId, std::uint32_t, core::SourceId, core::SourceRange)> SpliceCodeSequence;
             std::function<std::expected<ResolvedDynamicIdent, core::Diagnostic>(hir::ConstValId, bool, HygieneId, core::SourceId, core::SourceRange)> ResolveDynamicIdent;
+
+            std::function<bool(const frontend::ast::ForHeader&, ScopeId, HygieneId, core::SourceId, const std::function<bool(ScopeId)>&)> ExpandDeclarationFor;
+            std::function<hir::TypeId(const frontend::ast::Expr*, ScopeId, core::SourceId, hir::TypeId)> CheckExpressionType;
+            std::function<const ExpandedContainer*(hir::DefId, const ValidatedExtend&, hir::TypeId, ModuleId, core::SourceId, core::SourceRange)> MatchGenericExtend;
 
             std::optional<hir::ConstValId> evaluateConstant(const frontend::ast::Expr* Expr, hir::TypeId Expected, ScopeId Scope, core::SourceId Source, bool* Overflow = nullptr) const
             {

@@ -13,6 +13,7 @@
 #include <queue>
 #include <ranges>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
@@ -94,6 +95,42 @@ namespace ink::sema
     QueryEnterResult QueryEngine::tryBeginQuery(const QueryKey& Key, core::SourceId TriggerSource, core::SourceRange TriggerSpan, const QueryKey* QualificationReader)
     {
         INK_RETURN_IF(Session.options().Cancel.isCancelled(), QueryEnterResult::Cancelled);
+
+        // Revalidate a completed top-level request, including dependencies retained
+        // from discarded candidates. Never mutate committed state during a probe.
+        if (!FileReads.empty() && ActiveStack.empty() && DiagEmitter.currentCandidate() == nullptr && States.contains(Key))
+        {
+            std::vector<QueryKey> Pending = {Key};
+            std::unordered_set<QueryKey, QueryKeyHash> Visited;
+            std::vector<FileReadRef> Changed;
+            while (!Pending.empty())
+            {
+                const auto Current = Pending.back();
+                Pending.pop_back();
+                if (!Visited.insert(Current).second)
+                {
+                    continue;
+                }
+                for (const auto Read : fileReadsOf(Current))
+                {
+                    if (!fileReadUnchanged(Read))
+                    {
+                        Changed.push_back(Read);
+                    }
+                }
+                if (const auto Edges = DependencyGraph.find(Current); Edges != DependencyGraph.end())
+                {
+                    for (const auto& Edge : Edges->second)
+                    {
+                        Pending.push_back(Edge.Callee);
+                    }
+                }
+            }
+            if (!Changed.empty())
+            {
+                invalidateQueriesReadingFiles(Changed);
+            }
+        }
 
         CandidateReadSet* CallerReads = currentReads();
         if (QualificationReader)
@@ -382,7 +419,14 @@ namespace ink::sema
         }
         DependencyGraph[Owner] = std::move(PublishedEdges);
         LookupProbes[Owner] = Inputs.Probes;
-        FileReads[Owner] = Inputs.FileReads;
+        if (Inputs.FileReads.empty())
+        {
+            FileReads.erase(Owner);
+        }
+        else
+        {
+            FileReads[Owner] = Inputs.FileReads;
+        }
         CompleteInputs[Owner] = Inputs.Complete;
         if (!SpeculativeTrialLogs.empty())
         {
@@ -682,7 +726,7 @@ namespace ink::sema
 
     void QueryEngine::setInstantiatorInvalidator(std::function<void(const QueryKey&)> Callback)
     {
-        InstantiatorInvalidator = std::move(Callback);
+        Session.driverCallbacks().InstantiatorInvalidator = std::move(Callback);
     }
 
     void QueryEngine::invalidateSessionCacheForKey(const QueryKey& Key)
@@ -744,18 +788,19 @@ namespace ink::sema
         case QueryKind::NegativeNameProbe:
             break;
         }
-        if (InstantiatorInvalidator)
+        if (const auto& InstantiatorInvalidator = Session.driverCallbacks().InstantiatorInvalidator)
         {
             InstantiatorInvalidator(Key);
         }
     }
 
-    void QueryEngine::invalidatePendingCandidates(const QueryKey& ChangedRoot, const std::unordered_set<QueryKey, QueryKeyHash>& Invalidated)
+    void QueryEngine::invalidatePendingCandidates(std::span<const QueryKey> ChangedRoots, const std::unordered_set<QueryKey, QueryKeyHash>& Invalidated)
     {
         INK_RETURN_IF(CandidateReads.empty() && TentativeResults.empty());
 
         // Version zero reads the committed graph. Each nonzero version belongs
         // to exactly one producer, including after transfer to an outer probe.
+        const std::unordered_set<QueryKey, QueryKeyHash> Roots(ChangedRoots.begin(), ChangedRoots.end());
         using Candidate = const CandidateDiagnostics*;
         std::unordered_map<std::size_t, std::vector<Candidate>> Readers;
         std::queue<Candidate> Pending;
@@ -791,7 +836,7 @@ namespace ink::sema
                 // Only the changed input and cleared HIR facts invalidate all
                 // versions. A committed reader's siblings may have other inputs.
                 const bool HirFact = Key.Kind == QueryKind::TypeLayoutCompute || Key.Kind == QueryKind::NominalInfoBuild || Key.Kind == QueryKind::ClassOrInterfaceHierarchy;
-                if (Key == ChangedRoot || (HirFact && Invalidated.contains(Key)))
+                if (Roots.contains(Key) || (HirFact && Invalidated.contains(Key)))
                 {
                     Retry(Owner);
                 }
@@ -822,8 +867,43 @@ namespace ink::sema
         }
     }
 
+    std::size_t QueryEngine::invalidateQueriesReadingFile(FileReadRef Changed)
+    {
+        return invalidateQueriesReadingFiles({&Changed, 1U});
+    }
+
+    std::size_t QueryEngine::invalidateQueriesReadingFiles(std::span<const FileReadRef> Changed)
+    {
+        std::unordered_map<ModuleId, std::unordered_set<std::size_t>> ChangedFiles;
+        for (const auto Ref : Changed)
+        {
+            ChangedFiles[Ref.ConsumingModule].insert(Ref.Index);
+        }
+        std::vector<QueryKey> Roots;
+        for (const auto& [Key, Reads] : FileReads)
+        {
+            for (const auto Read : Reads)
+            {
+                const auto Files = ChangedFiles.find(Read.ConsumingModule);
+                if (Files != ChangedFiles.end() && Files->second.contains(Read.Index))
+                {
+                    Roots.push_back(Key);
+                    break;
+                }
+            }
+        }
+        invalidateSubgraphs(Roots);
+        return Roots.size();
+    }
+
     void QueryEngine::invalidateSubgraph(const QueryKey& ChangedRoot)
     {
+        invalidateSubgraphs({&ChangedRoot, 1U});
+    }
+
+    void QueryEngine::invalidateSubgraphs(std::span<const QueryKey> ChangedRoots)
+    {
+        INK_RETURN_IF(ChangedRoots.empty());
         INK_CHECK(DiagEmitter.currentCandidate() == nullptr);
         std::queue<QueryKey> Worklist;
         std::unordered_set<QueryKey, QueryKeyHash> Visited;
@@ -836,7 +916,10 @@ namespace ink::sema
                 Worklist.push(Key);
             }
         };
-        Enqueue(ChangedRoot);
+        for (const auto& Root : ChangedRoots)
+        {
+            Enqueue(Root);
+        }
 
         while (!Worklist.empty())
         {
@@ -881,7 +964,7 @@ namespace ink::sema
             CompleteInputs.erase(Current);
             invalidateSessionCacheForKey(Current);
         }
-        invalidatePendingCandidates(ChangedRoot, Visited);
+        invalidatePendingCandidates(ChangedRoots, Visited);
     }
 
     void QueryEngine::invalidateQueriesForAddedName(ModuleId TargetModule, core::Name AddedName, std::span<const hir::DefId> ExistingOverloads)
@@ -891,13 +974,7 @@ namespace ink::sema
         {
             if (const auto It = ReverseDependencyGraph.find(Key); It != ReverseDependencyGraph.end())
             {
-                for (const QueryKey& Dep : It->second)
-                {
-                    if (!std::ranges::contains(DependentsToInvalidate, Dep))
-                    {
-                        DependentsToInvalidate.push_back(Dep);
-                    }
-                }
+                DependentsToInvalidate.insert(DependentsToInvalidate.end(), It->second.begin(), It->second.end());
             }
         };
 
@@ -915,10 +992,7 @@ namespace ink::sema
             CollectDependents(QueryKey::makeDecl(QueryKind::GlobalDeclType, Overload));
         }
 
-        for (const QueryKey& Dep : DependentsToInvalidate)
-        {
-            invalidateSubgraph(Dep);
-        }
+        invalidateSubgraphs(DependentsToInvalidate);
     }
 
     bool QueryEngine::hasActiveDeferTrap() const noexcept
@@ -992,6 +1066,50 @@ namespace ink::sema
             }
         }
         CommittedDuringTrial.clear();
+    }
+
+    ExpansionQuery::ExpansionQuery(QueryEngine& Engine, const QueryKey& Key, core::SourceId Source)
+        : Engine(Engine),
+          Guard(Engine, Key, Source, {})
+    {
+        if (Guard.enterResult() == QueryEnterResult::Entered)
+        {
+            pause();
+        }
+    }
+
+    ExpansionQuery::~ExpansionQuery()
+    {
+        if (Parked)
+        {
+            resume();
+        }
+    }
+
+    void ExpansionQuery::pause()
+    {
+        INK_CHECK(!Parked && !Engine.ActiveStack.empty());
+        auto& Frame = Engine.ActiveStack.back();
+        INK_CHECK(Frame.Key.Kind == QueryKind::ExpandDeclScope && Frame.Candidate == nullptr);
+        Failed |= Engine.DiagEmitter.hardErrorCount() > Frame.HardErrorCountAtEntry;
+        Engine.ActiveIndices.erase(Frame.Key);
+        Parked.emplace(std::move(Frame));
+        Engine.ActiveStack.pop_back();
+    }
+
+    void ExpansionQuery::resume()
+    {
+        INK_CHECK(Parked && !Engine.ActiveIndices.contains(Parked->Key));
+        Parked->HardErrorCountAtEntry = Engine.DiagEmitter.hardErrorCount();
+        Engine.ActiveIndices.emplace(Parked->Key, Engine.ActiveStack.size());
+        Engine.ActiveStack.push_back(std::move(*Parked));
+        Parked.reset();
+    }
+
+    QueryStatus ExpansionQuery::finish(bool Success)
+    {
+        resume();
+        return Guard.finish(Success && !Failed ? QueryOutcome::Success : QueryOutcome::Failure);
     }
 
     QueryGuard::QueryGuard(QueryEngine& Engine, const QueryKey& Key, core::SourceId TriggerSource, core::SourceRange TriggerSpan, const QueryGuard* QualificationReader)

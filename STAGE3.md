@@ -1,6 +1,16 @@
 # Stage 3 实施与验收记录
 
-本轮在 1034 项基线上新增 43 项 Stage 3 回归，Debug、Release 各注册并执行 1077 项，均为 0 失败、0 跳过。`stage3_diagnostic_checks.json` 追踪 43 项用例、23 条语义规则与 69 个 Stage 3 诊断，跨阶段全部 254 个字面发射诊断码均有运行期断言归属。独立 `X86;AArch64` 双后端构建实际发射 11 个目标的 IR 和 O0、O2 对象，224 组签名通过参考 Clang 22.1.8 严格 `--require-emission` 对照。目标机原生执行限 Windows x64。
+## 审查后复验
+
+本次基于 `97a266e7` 的工作区，Windows x64 Debug 和 Release 分别运行 `run_all_tests`，均为 1197 项通过、0 项失败、0 项跳过。另有 2 项按平台条件排除。当前[阶段清单](cmake/stage3_diagnostic_checks.json)有 64 个用例、32 个主规则锚点和 72 个不同的诊断码。按主验证层统计，`component` 1 项、`diagnostic` 28 项、`native` 17 项、`object` 2 项、`source` 16 项。验证层和诊断由本轮运行记录核对。
+
+补齐目录模块导入、接口槽的宿主、闭包捕获与实例启动归属。通过实例方法与接口分派、分配器、捕获和参数顺序的原生对照。
+
+以下阶段初验时的总数和归档日志保留原有时间范围。复验可执行 `cmake --build build/r35-Debug --target run_all_tests` 和 `cmake --build build/r35-Release --target run_all_tests`。
+
+## 初验基线
+
+阶段初验时在 1034 项基线上新增 43 项 Stage 3 回归，Debug、Release 各注册并执行 1077 项，均为 0 失败、0 跳过。`stage3_diagnostic_checks.json` 追踪 43 项用例、23 条语义规则与 69 个 Stage 3 诊断，跨阶段全部 254 个字面发射诊断码均有运行期断言归属。独立 `X86;AArch64` 双后端构建实际发射 11 个目标的 IR 和 O0、O2 对象，224 组签名通过参考 Clang 22.1.8 严格 `--require-emission` 对照。目标机原生执行限 Windows x64。
 
 起点为 `3102dcc9`。范围以[实施路线图](docs/architecture/implementation-roadmap.md#阶段-3-多模块与多态)、[跨模块调用与启动](docs/architecture/implementation-roadmap.md#跨模块调用与启动)及[协程的分阶段验收](docs/architecture/implementation-roadmap.md#协程的分阶段验收)（2–3 原生调用）为准。表中只记录实现、复用组件与实测证据，规则正文以链接目标为准。逐项归属见[规则和诊断追踪清单](cmake/stage3_diagnostic_checks.json)。
 

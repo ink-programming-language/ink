@@ -195,23 +195,53 @@ namespace ink::sema
 #undef INK_SPECIAL_FORM
     };
 
+    struct BootstrapSignature
+    {
+            std::size_t TemplateArity;
+            std::string_view Result;
+            std::string_view First = {};
+            std::string_view Second = {};
+
+            constexpr std::size_t arity() const noexcept
+            {
+                return !Second.empty() ? 2U : !First.empty() ? 1U
+                                                             : 0U;
+            }
+    };
+
     struct CorePreludeDescriptor
     {
             WellKnownItemKind Kind;
             SemDeclKind DeclKind;
+            std::string_view Name;
+            BootstrapSignature Signature;
     };
 
+    // $0 and $1 refer to the corresponding template type parameters, independent of spelling.
     inline constexpr CorePreludeDescriptor CorePreludeExports[] = {
-        {WellKnownItemKind::RangeType, SemDeclKind::Struct},
-        {WellKnownItemKind::RangeInclusiveType, SemDeclKind::Struct},
-        {WellKnownItemKind::RangeFromType, SemDeclKind::Struct},
-        {WellKnownItemKind::RangeToType, SemDeclKind::Struct},
-        {WellKnownItemKind::RangeToInclusiveType, SemDeclKind::Struct},
-        {WellKnownItemKind::RangeFullType, SemDeclKind::Struct},
-        {WellKnownItemKind::SwapFunc, SemDeclKind::Function},
-        {WellKnownItemKind::AllocArrayDefaultFunc, SemDeclKind::Function},
-        {WellKnownItemKind::AllocArrayCopyFunc, SemDeclKind::Function},
-        {WellKnownItemKind::FreeArrayFunc, SemDeclKind::Function},
+        {WellKnownItemKind::RangeType, SemDeclKind::Struct, "Range", {1U, {}}},
+        {WellKnownItemKind::RangeInclusiveType, SemDeclKind::Struct, "RangeInclusive", {1U, {}}},
+        {WellKnownItemKind::RangeFromType, SemDeclKind::Struct, "RangeFrom", {1U, {}}},
+        {WellKnownItemKind::RangeToType, SemDeclKind::Struct, "RangeTo", {1U, {}}},
+        {WellKnownItemKind::RangeToInclusiveType, SemDeclKind::Struct, "RangeToInclusive", {1U, {}}},
+        {WellKnownItemKind::RangeFullType, SemDeclKind::Struct, "RangeFull", {0U, {}}},
+        {WellKnownItemKind::SwapFunc, SemDeclKind::Function, "swap", {1U, "void", "&$0", "&$0"}},
+        {WellKnownItemKind::AllocArrayDefaultFunc, SemDeclKind::Function, "allocArray", {1U, "mut_slice[$0]", "usize"}},
+        {WellKnownItemKind::AllocArrayCopyFunc, SemDeclKind::Function, "allocArray", {1U, "mut_slice[$0]", "usize", "$0"}},
+        {WellKnownItemKind::FreeArrayFunc, SemDeclKind::Function, "freeArray", {1U, "void", "mut_slice[$0]"}},
+    };
+
+    inline constexpr CorePreludeDescriptor CoreIntrinsics[] = {
+        {WellKnownItemKind::IndexUncheckedIntrinsic, SemDeclKind::Function, "__ink_index_unchecked", {2U, "$1", "$0", "usize"}},
+        {WellKnownItemKind::CharFromU32Intrinsic, SemDeclKind::Function, "__ink_char_from_u32", {0U, "optional[char]", "u32"}},
+        {WellKnownItemKind::SwapIntrinsic, SemDeclKind::Function, "__ink_swap", {1U, "void", "&$0", "&$0"}},
+        {WellKnownItemKind::DefaultInitElementIntrinsic, SemDeclKind::Function, "__ink_default_init_element", {1U, "void", "*$0"}},
+        {WellKnownItemKind::CopyInitElementIntrinsic, SemDeclKind::Function, "__ink_copy_init_element", {1U, "void", "*$0", "&const $0"}},
+        {WellKnownItemKind::FloatToStringIntrinsic, SemDeclKind::Function, "__ink_float_to_string", {1U, "string", "$0"}},
+        {WellKnownItemKind::RawAllocArrayIntrinsic, SemDeclKind::Function, "__ink_raw_alloc_array", {1U, "mut_slice[$0]", "usize"}},
+        {WellKnownItemKind::RawFreeArrayIntrinsic, SemDeclKind::Function, "__ink_raw_free_array", {1U, "void", "mut_slice[$0]"}},
+        {WellKnownItemKind::PtrByteOffsetIntrinsic, SemDeclKind::Function, "__ink_ptr_byte_offset", {1U, "$0", "$0", "isize"}},
+        {WellKnownItemKind::PtrAlignUpIntrinsic, SemDeclKind::Function, "__ink_ptr_align_up", {1U, "$0", "$0", "usize"}},
     };
 
     struct WellKnownItems final
@@ -307,6 +337,7 @@ namespace ink::sema
             std::optional<WellKnownItemKind> identify(hir::DefId Def) const noexcept;
 
             bool verifyBuiltinModuleBindings(SemaSession& Session, ModuleId BuiltinModule) const;
+            static bool matchesBootstrapSignature(const SemDeclHeader& Header, BootstrapSignature Signature, bool Placeholder);
             bool verifyCoreModuleBindings(SemaSession& Session, std::span<const ModuleId> CoreModules) const;
     };
 } // namespace ink::sema

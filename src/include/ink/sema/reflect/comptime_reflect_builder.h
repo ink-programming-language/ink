@@ -20,6 +20,7 @@
 namespace ink::sema
 {
     class SemaSession;
+    class TypeResolver;
 
     struct ReflectMethodEntry
     {
@@ -27,6 +28,7 @@ namespace ink::sema
             hir::TypeId DeclaringOwnerType;
             hir::TypeId SourceInterface;
             bool IsAdoptedDefault = false;
+            bool IsPublic = false;
             bool IsEffectiveVirtual = false;
     };
 
@@ -49,7 +51,7 @@ namespace ink::sema
     class ComptimeReflectBuilder final
     {
         public:
-            explicit ComptimeReflectBuilder(SemaSession& Session) noexcept;
+            ComptimeReflectBuilder(SemaSession& Session, TypeResolver& Resolver) noexcept;
 
             // Construct complete TypeInfo (memoized via QueryEngine(ReflectTypeInfo) and SemaSession cache).
             ExpansionResult<ComptimeValue> buildTypeInfo(hir::TypeId TargetType, core::SourceId QuerySource, core::SourceRange QuerySpan);
@@ -70,7 +72,7 @@ namespace ink::sema
             ComptimeValue buildWrapFuncInfo(hir::DefId WrapperDef, hir::DefId OriginalImplDef, const hir::MonomorphKey* InstKey, const frontend::ast::FuncDecl& WrapperAst) const;
 
             // Construct a spliceable Code[...] fragment from source text or a special @wrap fragment.
-            CodeFragmentId makeSyntaxFragment(frontend::ast::CodeSlotKind Kind, std::string_view SourceText, HygieneId Hyg, ModuleId OriginMod, core::SourceId Src, core::SourceRange Span) const;
+            CodeFragmentId makeSyntaxFragment(frontend::ast::CodeSlotKind Kind, std::string_view SourceText, HygieneId Hyg, ModuleId OriginMod, core::SourceId Src, core::SourceRange Span, std::optional<frontend::ast::TokenOrigin> Pack = std::nullopt) const;
             CodeFragmentId makeSpecialWrapFragment(SpecialFragmentKind SpecialKind, hir::DefId BoundWrapTargetDef, std::uint32_t WrapParamIndex, core::Name WrapParamName, bool WrapParamIsForward, HygieneId Hyg, ModuleId OriginMod, core::SourceId Src, core::SourceRange Span) const;
 
             // Construct a single FieldInfo (shared by TypeInfo.fields and TypeInfo.staticFields).
@@ -78,9 +80,6 @@ namespace ink::sema
 
             // Construct a single AttrInfo with normalized builtin rawArgs and hidden readonly record slot id.
             ComptimeValue buildAttrInfo(const AppliedAttribute& Attr) const;
-
-            // Evaluate AttrInfo.asRecord[T]() returning a readonly ConstPtrVal or null.
-            std::expected<ConstPtrVal, core::Diagnostic> evalAttrAsRecord(const ComptimeValue& AttrInfoVal, hir::TypeId ExpectedRecordType, core::SourceId CallSource, core::SourceRange CallSpan) const;
 
         private:
             std::vector<std::string> formatBuiltinAttrRawArgs(const AppliedAttribute& Attr) const;
@@ -97,6 +96,7 @@ namespace ink::sema
             hir::TypeId resolveOptionalInstanceType(hir::TypeId InnerType) const;
 
             SemaSession& Session;
+            TypeResolver& Resolver;
     };
 } // namespace ink::sema
 

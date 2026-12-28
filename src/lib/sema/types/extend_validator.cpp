@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <array>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -39,17 +40,6 @@ namespace ink::sema
                                        {
                                            return !Param.Type.valid() || Param.Type == ErrorType;
                                        });
-        }
-
-        bool extendSignaturesConflict(const SemSignatureDetail& Left, const SemSignatureDetail& Right, const hir::TypeTable& Types)
-        {
-            INK_RETURN_IF((Left.ReceiverIsMutRef && Right.ReceiverIsConstRef) || (Left.ReceiverIsConstRef && Right.ReceiverIsMutRef), false);
-            const auto Match = [&Types](const SemParamDetail& L, const SemParamDetail& R)
-            {
-                const bool BothLabeled = !L.IsAnonymous && !L.IsPack && !R.IsAnonymous && !R.IsPack;
-                return (!BothLabeled || L.Name == R.Name) && stripRefForConflict(L.Type, Types) == stripRefForConflict(R.Type, Types);
-            };
-            return std::ranges::equal(Left.Params, Right.Params, Match);
         }
 
         bool conflictsWithPointerBuiltin(const SemaSession& Session, const SemDeclHeader& Member, const SemFunctionDetail* Fn)
@@ -199,204 +189,203 @@ namespace ink::sema
         return AllOk;
     }
 
-    bool NominalChecker::checkExtensionConflicts(std::span<const ModuleId> Modules, std::span<const SemDeclHeader* const> Declarations)
+    namespace
+    {
+        void emitExtendConflict(SemaSession& Session, const SemDeclHeader& Member, hir::TypeId TargetType, const SemDeclHeader* Prior = nullptr)
+        {
+            const auto NameStr = core::NamePool::instance().text(Member.Name);
+            const auto TargetStr = formatTypeName(Session, TargetType);
+            std::vector<core::DiagnosticRelatedInformation> Notes;
+            if (Prior)
+            {
+                Notes.push_back({core::DiagnosticRelatedKind::PreviousDeclaration, Prior->Origin.Source, Prior->Origin.Span, {}});
+            }
+            Session.diagEmitter().emitError<core::DiagnosticKind::SemaExtendMemberConflict>(Member.Origin.Source, Member.Origin.Span, Notes, NameStr, TargetStr);
+        }
+    } // namespace
+
+    bool NominalChecker::checkExtensionMembers(const ExpandedContainer& Members, hir::TypeId Target)
     {
         bool AllOk = true;
-        const hir::TypeId ErrorType = Session.typeTable().builtinError();
+        const auto ErrorType = Session.typeTable().builtinError();
         VisibilityChecker Visibility(Session);
-
-        auto EmitConflict = [&](const SemDeclHeader& Member, hir::TypeId TargetType, const SemDeclHeader* Prior = nullptr)
+        const auto EmitConflict = [&](const SemDeclHeader& Member, hir::TypeId TargetType, const SemDeclHeader* Prior = nullptr)
         {
-            const std::string NameStr(core::NamePool::instance().text(Member.Name));
-            const std::string TargetStr = formatTypeName(Session, TargetType);
-            if (Prior != nullptr)
-            {
-                const std::array<core::DiagnosticRelatedInformation, 1> Notes = {core::DiagnosticRelatedInformation{core::DiagnosticRelatedKind::PreviousDeclaration, Prior->Origin.Source, Prior->Origin.Span, {}}};
-                Session.diagEmitter().emitError<core::DiagnosticKind::SemaExtendMemberConflict>(Member.Origin.Source, Member.Origin.Span, Notes, NameStr, TargetStr);
-            }
-            else
-            {
-                Session.diagEmitter().reportError<core::DiagnosticKind::SemaExtendMemberConflict>(Member.Origin.Source, Member.Origin.Span, NameStr, TargetStr);
-            }
+            emitExtendConflict(Session, Member, TargetType, Prior);
             AllOk = false;
         };
+        const auto& TargetInfo = Session.typeTable().get(Target);
+        VisibilityAccessContext Access{.FromModule = ModuleId{Members.ContainerDef.ModuleIndex}};
+        const auto* BaseHier = Session.findNominalHierarchy(Target);
 
-        // 1. Check each extension member against visible primary / inherited / adopted-default members and pointer builtins.
-        for (const SemDeclHeader* ExtHdr : Declarations)
+        for (const hir::DefId MemberDef : Members.OrderedDecls)
         {
-            INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
-            if (ExtHdr == nullptr || ExtHdr->Kind != SemDeclKind::Extend || ExtHdr->IsTemplate)
+            const SemDeclHeader* Member = Session.findLoadedDeclHeader(MemberDef);
+            if (Member == nullptr || Member->Name == core::NAME_None)
             {
                 continue;
             }
-            const ValidatedExtend* Valid = Session.findValidatedExtend(ExtHdr->Def);
-            const ExpandedContainer* ExtMembers = Session.findExpandedContainer(ExtHdr->Def, nullptr);
-            if (Valid == nullptr || !Valid->ConcreteTargetType.valid() || ExtMembers == nullptr)
+            const SemFunctionDetail* MemberFn = Member->Kind == SemDeclKind::Method ? Session.findFunctionDetail(MemberDef, Members.InstanceKey) : nullptr;
+            if (Member->Kind == SemDeclKind::Method && (MemberFn == nullptr || hasErrorParam(*MemberFn, ErrorType)))
             {
                 continue;
             }
 
-            const hir::TypeId Target = Valid->ConcreteTargetType;
-            const auto& TargetInfo = Session.typeTable().get(Target);
-            VisibilityAccessContext Access{.FromModule = ModuleId{ExtHdr->Def.ModuleIndex}};
-            const auto* BaseHier = Session.findNominalHierarchy(Target);
-
-            for (const hir::DefId MemberDef : ExtMembers->OrderedDecls)
+            if (TargetInfo.Kind == hir::SemTypeKind::Pointer && conflictsWithPointerBuiltin(Session, *Member, MemberFn))
             {
-                const SemDeclHeader* Member = Session.findLoadedDeclHeader(MemberDef);
-                if (Member == nullptr || Member->Name == core::NAME_None)
-                {
-                    continue;
-                }
-                const SemFunctionDetail* MemberFn = Member->Kind == SemDeclKind::Method ? Session.findFunctionDetail(MemberDef) : nullptr;
-                if (Member->Kind == SemDeclKind::Method && (MemberFn == nullptr || hasErrorParam(*MemberFn, ErrorType)))
-                {
-                    continue;
-                }
+                EmitConflict(*Member, Target);
+                continue;
+            }
 
-                if (TargetInfo.Kind == hir::SemTypeKind::Pointer && conflictsWithPointerBuiltin(Session, *Member, MemberFn))
+            bool Reported = false;
+            for (hir::TypeId Cur = Target; Cur.valid() && !Reported;)
+            {
+                const hir::DefId CurDef = Session.typeTable().get(Cur).NominalDef;
+                const ExpandedContainer* Primary = CurDef.valid() ? Session.findExpandedContainer(CurDef, Session.typeTable().get(Cur).InstanceKey) : nullptr;
+                if (Primary != nullptr)
                 {
-                    EmitConflict(*Member, Target);
-                    continue;
-                }
-
-                bool Reported = false;
-                for (hir::TypeId Cur = Target; Cur.valid() && !Reported;)
-                {
-                    const hir::DefId CurDef = Session.typeTable().get(Cur).NominalDef;
-                    const ExpandedContainer* Primary = CurDef.valid() ? Session.findExpandedContainer(CurDef, nullptr) : nullptr;
-                    if (Primary != nullptr)
+                    const auto& Syms = Session.nameResolver().scope(Primary->ContainerScope).Symbols;
+                    if (const auto It = Syms.find(Member->Name); It != Syms.end())
                     {
-                        const auto& Syms = Session.nameResolver().scope(Primary->ContainerScope).Symbols;
-                        if (const auto It = Syms.find(Member->Name); It != Syms.end())
+                        for (const auto& Entry : It->second)
                         {
-                            for (const auto& Entry : It->second)
-                            {
-                                const SemDeclHeader* Existing = Session.findLoadedDeclHeader(Entry.Def);
-                                if (Existing == nullptr || !Visibility.canAccess(Entry.Def, Access))
-                                {
-                                    continue;
-                                }
-                                if (Member->Kind != SemDeclKind::Method || Existing->Kind != SemDeclKind::Method)
-                                {
-                                    EmitConflict(*Member, Target, Existing);
-                                    Reported = true;
-                                    break;
-                                }
-                                const SemFunctionDetail* ExistingFn = Session.findFunctionDetail(Entry.Def);
-                                if (ExistingFn != nullptr && !hasErrorParam(*ExistingFn, ErrorType) && extendSignaturesConflict(MemberFn->Signature, ExistingFn->Signature, Session.typeTable()))
-                                {
-                                    EmitConflict(*Member, Target, Existing);
-                                    Reported = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    const auto* CurInfo = Session.layoutTable().findNominalInfo(Cur);
-                    Cur = CurInfo ? CurInfo->DirectBaseType : hir::TypeId{};
-                }
-
-                if (!Reported && BaseHier != nullptr)
-                {
-                    for (const hir::TypeId IfaceType : BaseHier->AllInterfaces)
-                    {
-                        const auto BindIt = BaseHier->InterfaceBindings.find(IfaceType);
-                        if (BindIt == BaseHier->InterfaceBindings.end())
-                        {
-                            continue;
-                        }
-                        for (const auto& Slot : BindIt->second)
-                        {
-                            if (!Slot.IsAdoptedDefault || !Slot.BoundImpl.valid())
+                            const SemDeclHeader* Existing = Session.findLoadedDeclHeader(Entry.Def);
+                            if (Existing == nullptr || !Visibility.canAccess(Entry.Def, Access))
                             {
                                 continue;
                             }
-                            const SemDeclHeader* DefaultHdr = Session.findLoadedDeclHeader(Slot.BoundImpl.MethodDef);
-                            if (DefaultHdr == nullptr || DefaultHdr->Name != Member->Name)
+                            if (Member->Kind != SemDeclKind::Method || Existing->Kind != SemDeclKind::Method)
                             {
-                                continue;
-                            }
-                            if (Member->Kind != SemDeclKind::Method)
-                            {
-                                EmitConflict(*Member, Target, DefaultHdr);
+                                EmitConflict(*Member, Target, Existing);
                                 Reported = true;
                                 break;
                             }
-                            const SemFunctionDetail* DefaultFn = Session.findFunctionDetail(Slot.BoundImpl.MethodDef);
-                            if (DefaultFn != nullptr && !hasErrorParam(*DefaultFn, ErrorType) && extendSignaturesConflict(MemberFn->Signature, DefaultFn->Signature, Session.typeTable()))
+                            const SemFunctionDetail* ExistingFn = Session.findFunctionDetail(Entry.Def, Session.typeTable().get(Cur).InstanceKey);
+                            if (ExistingFn != nullptr && !hasErrorParam(*ExistingFn, ErrorType) && OverloadCoexistenceChecker::parametersConflict(MemberFn->Signature, ExistingFn->Signature, Session.typeTable()))
                             {
-                                EmitConflict(*Member, Target, DefaultHdr);
+                                EmitConflict(*Member, Target, Existing);
                                 Reported = true;
                                 break;
                             }
                         }
-                        if (Reported)
-                        {
-                            break;
-                        }
                     }
                 }
+                const auto* CurInfo = Session.layoutTable().findNominalInfo(Cur);
+                Cur = CurInfo ? CurInfo->DirectBaseType : hir::TypeId{};
             }
-        }
 
-        // 2. Check same-module extensions with equivalent normalized targets for member conflicts.
-        for (const ModuleId ModId : Modules)
-        {
-            INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
-            const auto Owned = Session.extendRegistry().ownedExtensionsOf(ModId);
-            for (std::size_t I = 0U; I < Owned.size(); ++I)
+            if (!Reported && BaseHier != nullptr)
             {
-                const ValidatedExtend* LeftValid = Session.findValidatedExtend(Owned[I]);
-                const ExpandedContainer* LeftMembers = Session.findExpandedContainer(Owned[I], nullptr);
-                if (LeftValid == nullptr || LeftValid->IsGenericExtend || !LeftValid->ConcreteTargetType.valid() || LeftMembers == nullptr)
+                for (const hir::TypeId IfaceType : BaseHier->AllInterfaces)
                 {
-                    continue;
-                }
-                for (std::size_t J = I + 1U; J < Owned.size(); ++J)
-                {
-                    const ValidatedExtend* RightValid = Session.findValidatedExtend(Owned[J]);
-                    const ExpandedContainer* RightMembers = Session.findExpandedContainer(Owned[J], nullptr);
-                    if (RightValid == nullptr || RightValid->IsGenericExtend || RightValid->ConcreteTargetType != LeftValid->ConcreteTargetType || RightMembers == nullptr)
+                    const auto BindIt = BaseHier->InterfaceBindings.find(IfaceType);
+                    if (BindIt == BaseHier->InterfaceBindings.end())
                     {
                         continue;
                     }
-                    for (const hir::DefId RightDef : RightMembers->OrderedDecls)
+                    for (const auto& Slot : BindIt->second)
                     {
-                        const SemDeclHeader* RightHdr = Session.findLoadedDeclHeader(RightDef);
-                        if (RightHdr == nullptr || RightHdr->Name == core::NAME_None)
+                        if (!Slot.IsAdoptedDefault || !Slot.BoundImpl.valid())
                         {
                             continue;
                         }
-                        const SemFunctionDetail* RightFn = RightHdr->Kind == SemDeclKind::Method ? Session.findFunctionDetail(RightDef) : nullptr;
-                        if (RightHdr->Kind == SemDeclKind::Method && (RightFn == nullptr || hasErrorParam(*RightFn, ErrorType)))
+                        const SemDeclHeader* DefaultHdr = Session.findLoadedDeclHeader(Slot.BoundImpl.MethodDef);
+                        if (DefaultHdr == nullptr || DefaultHdr->Name != Member->Name)
                         {
                             continue;
                         }
-                        for (const hir::DefId LeftDef : LeftMembers->OrderedDecls)
+                        if (Member->Kind != SemDeclKind::Method)
                         {
-                            const SemDeclHeader* LeftHdr = Session.findLoadedDeclHeader(LeftDef);
-                            if (LeftHdr == nullptr || LeftHdr->Name != RightHdr->Name)
-                            {
-                                continue;
-                            }
-                            if (LeftHdr->Kind != SemDeclKind::Method || RightHdr->Kind != SemDeclKind::Method)
-                            {
-                                EmitConflict(*RightHdr, RightValid->ConcreteTargetType, LeftHdr);
-                                break;
-                            }
-                            const SemFunctionDetail* LeftFn = Session.findFunctionDetail(LeftDef);
-                            if (LeftFn != nullptr && !hasErrorParam(*LeftFn, ErrorType) && extendSignaturesConflict(LeftFn->Signature, RightFn->Signature, Session.typeTable()))
-                            {
-                                EmitConflict(*RightHdr, RightValid->ConcreteTargetType, LeftHdr);
-                                break;
-                            }
+                            EmitConflict(*Member, Target, DefaultHdr);
+                            Reported = true;
+                            break;
                         }
+                        const SemFunctionDetail* DefaultFn = Session.findFunctionDetail(Slot.BoundImpl.MethodDef, Slot.BoundImpl.InstanceKey);
+                        if (DefaultFn != nullptr && !hasErrorParam(*DefaultFn, ErrorType) && OverloadCoexistenceChecker::parametersConflict(MemberFn->Signature, DefaultFn->Signature, Session.typeTable()))
+                        {
+                            EmitConflict(*Member, Target, DefaultHdr);
+                            Reported = true;
+                            break;
+                        }
+                    }
+                    if (Reported)
+                    {
+                        break;
                     }
                 }
             }
         }
 
+        return AllOk;
+    }
+
+    bool NominalChecker::checkExtensionConflicts(std::span<const ModuleId> Modules, std::span<const SemDeclHeader* const> Declarations)
+    {
+        bool AllOk = true;
+        const auto ErrorType = Session.typeTable().builtinError();
+        for (const auto* Header : Declarations)
+        {
+            INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
+            if (!Header || Header->Kind != SemDeclKind::Extend || Header->IsTemplate)
+            {
+                continue;
+            }
+            const auto* Target = Session.findValidatedExtend(Header->Def);
+            const auto* Members = Session.findExpandedContainer(Header->Def, nullptr);
+            if (Target && Target->ConcreteTargetType.valid() && Members)
+            {
+                AllOk &= checkExtensionMembers(*Members, Target->ConcreteTargetType);
+            }
+        }
+        // Each target/name bucket holds only earlier declarations in source order.
+        for (const auto Mod : Modules)
+        {
+            std::unordered_map<hir::TypeId, std::unordered_map<core::Name, std::vector<const SemDeclHeader*>>> Buckets;
+            for (const auto Def : Session.extendRegistry().ownedExtensionsOf(Mod))
+            {
+                INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
+                const auto* Ext = Session.findValidatedExtend(Def);
+                if (!Ext || Ext->IsGenericExtend || !Ext->ConcreteTargetType.valid())
+                {
+                    continue;
+                }
+                const auto* Members = Session.findExpandedContainer(Def, nullptr);
+                if (!Members)
+                {
+                    continue;
+                }
+                auto& ByName = Buckets[Ext->ConcreteTargetType];
+                for (const auto MemberDef : Members->OrderedDecls)
+                {
+                    const auto* Header = Session.findLoadedDeclHeader(MemberDef);
+                    if (!Header || Header->Name == core::NAME_None)
+                    {
+                        continue;
+                    }
+                    const auto* Fn = Session.findFunctionDetail(MemberDef);
+                    if (Header->Kind == SemDeclKind::Method && (!Fn || hasErrorParam(*Fn, ErrorType)))
+                    {
+                        continue;
+                    }
+                    auto& Earlier = ByName[Header->Name];
+                    for (const auto* Prior : Earlier)
+                    {
+                        if (Prior->OwnerDef == Header->OwnerDef)
+                        {
+                            continue;
+                        }
+                        const auto* Other = Session.findFunctionDetail(Prior->Def);
+                        if (Header->Kind != SemDeclKind::Method || Prior->Kind != SemDeclKind::Method || (Other && OverloadCoexistenceChecker::parametersConflict(Other->Signature, Fn->Signature, Session.typeTable())))
+                        {
+                            emitExtendConflict(Session, *Header, Ext->ConcreteTargetType, Prior);
+                            AllOk = false;
+                            break;
+                        }
+                    }
+                    Earlier.push_back(Header);
+                }
+            }
+        }
         return AllOk;
     }
 } // namespace ink::sema

@@ -77,6 +77,12 @@ namespace ink::sema
         return Runtime->Hygiene;
     }
 
+    SemaSession::HygieneIdentity SemaSession::hygieneIdentity(HygieneId Id) const
+    {
+        const auto& Entry = hygieneTable().get(Id);
+        return {Entry.OriginModule, Entry.IsCallSite, Entry.LastExpansionMark, hygieneTable().marksOf(Id)};
+    }
+
     NameResolver& SemaSession::nameResolver() noexcept
     {
         return Runtime->Resolver;
@@ -105,6 +111,11 @@ namespace ink::sema
     const ExtendRegistry& SemaSession::extendRegistry() const noexcept
     {
         return Runtime->Extensions;
+    }
+
+    bool QueryEngine::fileReadUnchanged(FileReadRef Read)
+    {
+        return Session.sandboxFileReader().dependencyUnchanged(Read.ConsumingModule, Read.Index);
     }
 
     SandboxFileReader& SemaSession::sandboxFileReader() noexcept

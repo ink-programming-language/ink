@@ -56,7 +56,7 @@ namespace ink::sema
         const ModuleId TargetModule{TargetDecl.ModuleIndex};
         INK_RETURN_IF(Access.IsComptimeDefinitionSiteAccess && Access.DefinitionSiteOriginModule == TargetModule && Header->IsComptime, true);
         INK_RETURN_IF(Access.FromModule == TargetModule, true);
-        return Header->Visibility == frontend::ast::VisibilityKind::Public;
+        return Header->Visibility == frontend::ast::VisibilityKind::Public || (Access.IsAdoptedInterfaceDefault && isPublicMethod(Session, TargetDecl, Access));
     }
 
     bool VisibilityChecker::checkAccessOrDiagnose(hir::DefId TargetDecl, const VisibilityAccessContext& Access, core::SourceId UseSource, core::SourceRange UseSpan) const
@@ -76,13 +76,78 @@ namespace ink::sema
         return false;
     }
 
-    bool VisibilityChecker::checkPublicSignatureConsistency(InstantiatedDeclKey Decl) const
+    bool VisibilityChecker::isPublicMethod(const SemaSession& Session, hir::DefId Method, const VisibilityAccessContext& Access) noexcept
     {
-        const SemDeclHeader* Header = Session.findLoadedDeclHeader(Decl.Def);
-        INK_RETURN_IF(Header == nullptr || findPrivateBoundary(Session, Decl.Def) != nullptr, true);
+        const auto* Header = Session.findLoadedDeclHeader(Method);
+        INK_RETURN_IF(Header == nullptr, false);
+        return Header->Visibility == frontend::ast::VisibilityKind::Public || Access.IsAdoptedInterfaceDefault || (Access.AccessHostType.valid() && hir::hasTypeFlag(Session.typeTable().get(Access.AccessHostType).Flags, hir::TypeFlags::IsInterface));
+    }
+
+    bool VisibilityChecker::isPublic(hir::DefId Decl) const
+    {
+        return Decl.valid() && findPrivateBoundary(Session, Decl) == nullptr;
+    }
+
+    bool VisibilityChecker::checkPublicNominal(hir::DefId Owner, hir::DefId Target, core::SourceId Source, core::SourceRange Span) const
+    {
+        const auto* Header = Session.findLoadedDeclHeader(Owner);
+        const auto* TypeHeader = Session.findLoadedDeclHeader(Target);
+        INK_RETURN_IF(!Header || !TypeHeader || findPrivateBoundary(Session, Owner), true);
+        switch (TypeHeader->Kind)
+        {
+        case SemDeclKind::Class:
+        case SemDeclKind::Struct:
+        case SemDeclKind::Union:
+        case SemDeclKind::Enum:
+        case SemDeclKind::Interface:
+            break;
+        default:
+            return true;
+        }
+        const auto* PrivateDecl = findPrivateBoundary(Session, Target);
+        INK_RETURN_IF(!PrivateDecl || PrivateDecl->Def.ModuleIndex != Header->Def.ModuleIndex, true);
+        const std::array<core::DiagnosticRelatedInformation, 1> Notes = {core::DiagnosticRelatedInformation{core::DiagnosticRelatedKind::PreviousDeclaration, PrivateDecl->Origin.Source, PrivateDecl->Origin.Span, {}}};
+        Session.diagEmitter().emitError<core::DiagnosticKind::SemaPrivateTypeInPublicSignature>(Source, Span, Notes, core::NamePool::instance().text(Header->Name), core::NamePool::instance().text(TypeHeader->Name));
+        return false;
+    }
+
+    bool VisibilityChecker::checkPublicType(InstantiatedDeclKey Decl, hir::TypeId RootType, core::SourceId RootSource, core::SourceRange RootSpan) const
+    {
+        // The definition already reported its invalid signature at the precise type
+        // reference. Replaying it at every instantiation would add the same error
+        // at the whole declaration, even for unrelated substitutions.
+        for (auto* Frame = Decl.Instance; Frame; Frame = Frame->ParentInstance)
+        {
+            const auto* Skeleton = Session.findTemplateSkeleton(Frame->TemplateDef);
+            INK_RETURN_IF(Skeleton && Skeleton->Phase1Bindings.HasInvalidPublicSignature, true);
+        }
         auto CheckType = [&](auto&& Self, hir::TypeId Type, core::SourceId Source, core::SourceRange Span) -> bool
         {
             INK_RETURN_IF(!Type.valid(), true);
+            // Passing a private argument to a public template is allowed. The same
+            // instance in another declaration's public signature is checked there.
+            const auto IsArgument = [&](auto&& Contains, const hir::GenericArg& Arg) -> bool
+            {
+                if (Arg.kind() == hir::GenericArgKind::Type)
+                {
+                    return Arg.typeArg() == Type;
+                }
+                if (Arg.kind() == hir::GenericArgKind::Pack)
+                {
+                    for (const auto& Elem : Arg.packElements())
+                    {
+                        INK_RETURN_IF(Contains(Contains, Elem), true);
+                    }
+                }
+                return false;
+            };
+            for (auto* Frame = Decl.Instance; Frame; Frame = Frame->ParentInstance)
+            {
+                for (const auto& Arg : Frame->CanonicalArgs)
+                {
+                    INK_RETURN_IF(IsArgument(IsArgument, Arg), true);
+                }
+            }
             const hir::SemType& Entry = Session.typeTable().get(Type);
             switch (Entry.Kind)
             {
@@ -118,19 +183,7 @@ namespace ink::sema
             case hir::SemTypeKind::Nominal:
             case hir::SemTypeKind::NominalInstance:
                 {
-                    bool Ok = true;
-                    if (const SemDeclHeader* PrivateDecl = findPrivateBoundary(Session, Entry.NominalDef))
-                    {
-                        if (PrivateDecl->Def.ModuleIndex == Header->Def.ModuleIndex)
-                        {
-                            const SemDeclHeader* TypeHeader = Session.findLoadedDeclHeader(Entry.NominalDef);
-                            const std::string DeclName(core::NamePool::instance().text(Header->Name));
-                            const std::string TypeName(core::NamePool::instance().text(TypeHeader != nullptr ? TypeHeader->Name : PrivateDecl->Name));
-                            const std::array<core::DiagnosticRelatedInformation, 1> Notes = {core::DiagnosticRelatedInformation{core::DiagnosticRelatedKind::PreviousDeclaration, PrivateDecl->Origin.Source, PrivateDecl->Origin.Span, {}}};
-                            Session.diagEmitter().emitError<core::DiagnosticKind::SemaPrivateTypeInPublicSignature>(Source, Span, Notes, DeclName, TypeName);
-                            Ok = false;
-                        }
-                    }
+                    bool Ok = checkPublicNominal(Decl.Def, Entry.NominalDef, Source, Span);
                     if (Entry.Kind == hir::SemTypeKind::NominalInstance && Entry.InstanceKey != nullptr)
                     {
                         auto CheckArg = [&](auto&& ArgSelf, const hir::GenericArg& Arg) -> bool
@@ -162,24 +215,31 @@ namespace ink::sema
             }
         };
 
+        return CheckType(CheckType, RootType, RootSource, RootSpan);
+    }
+
+    bool VisibilityChecker::checkPublicSignatureConsistency(InstantiatedDeclKey Decl) const
+    {
+        const SemDeclHeader* Header = Session.findLoadedDeclHeader(Decl.Def);
+        INK_RETURN_IF(Header == nullptr || findPrivateBoundary(Session, Decl.Def) != nullptr, true);
         if (const SemFunctionDetail* Fn = Session.findFunctionDetail(Decl.Def, Decl.Instance))
         {
-            bool Ok = CheckType(CheckType, Fn->Signature.CanonicalSig.ReturnType, Header->Origin.Source, Header->Origin.Span);
+            bool Ok = checkPublicType(Decl, Fn->Signature.CanonicalSig.ReturnType, Header->Origin.Source, Header->Origin.Span);
             for (const hir::SemFuncParam& Param : Fn->Signature.CanonicalSig.Params)
             {
-                Ok = CheckType(CheckType, Param.Type, Header->Origin.Source, Header->Origin.Span) && Ok;
+                Ok = checkPublicType(Decl, Param.Type, Header->Origin.Source, Header->Origin.Span) && Ok;
             }
             return Ok;
         }
         if (const SemVarDetail* Var = Session.findVarDetail(Decl.Def, Decl.Instance))
         {
-            return CheckType(CheckType, Var->Type, Header->Origin.Source, Header->Origin.Span);
+            return checkPublicType(Decl, Var->Type, Header->Origin.Source, Header->Origin.Span);
         }
         if (Header->Kind == SemDeclKind::TypeAlias)
         {
             const auto Alias = Session.unwrapModuleLoad(Session.getTypeAliasDetail(Decl.Def, Decl.Instance));
             INK_RETURN_IF(!Alias, false);
-            INK_RETURN_IF(*Alias != nullptr, CheckType(CheckType, (*Alias)->ResolvedTargetType, Header->Origin.Source, Header->Origin.Span));
+            INK_RETURN_IF(*Alias != nullptr, checkPublicType(Decl, (*Alias)->ResolvedTargetType, Header->Origin.Source, Header->Origin.Span));
         }
         if (Header->Kind == SemDeclKind::Struct || Header->Kind == SemDeclKind::Class || Header->Kind == SemDeclKind::Union || Header->Kind == SemDeclKind::Enum || Header->Kind == SemDeclKind::Interface)
         {
@@ -190,15 +250,15 @@ namespace ink::sema
                     bool Ok = true;
                     if (Info->DirectBaseType.valid())
                     {
-                        Ok = CheckType(CheckType, Info->DirectBaseType, Header->Origin.Source, Header->Origin.Span) && Ok;
+                        Ok = checkPublicType(Decl, Info->DirectBaseType, Header->Origin.Source, Header->Origin.Span) && Ok;
                     }
                     for (const hir::TypeId ParentIface : Info->DirectParentInterfaces)
                     {
-                        Ok = CheckType(CheckType, ParentIface, Header->Origin.Source, Header->Origin.Span) && Ok;
+                        Ok = checkPublicType(Decl, ParentIface, Header->Origin.Source, Header->Origin.Span) && Ok;
                     }
                     if (Info->EnumTagType.valid())
                     {
-                        Ok = CheckType(CheckType, Info->EnumTagType, Header->Origin.Source, Header->Origin.Span) && Ok;
+                        Ok = checkPublicType(Decl, Info->EnumTagType, Header->Origin.Source, Header->Origin.Span) && Ok;
                     }
                     return Ok;
                 }

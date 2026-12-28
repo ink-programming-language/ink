@@ -155,7 +155,7 @@ namespace ink::sema
             INK_RETURN_IF(Interrupted(), std::nullopt);
             if (const auto Reader = Overloads.resolveDirectCall(GetterName, Readers, Leaf.Index->Args, std::span(Leaf.Values).subspan(1U), Active->IsComptimeOnly, Active->Source, Range, false, Leaf.Base.expression(), MatchKey))
             {
-                const auto& Result = Table.get(Reader->Detail->Signature.CanonicalSig.ReturnType);
+                const auto& Result = Table.get(Reader->ProbedReturnType);
                 if (Result.Kind == hir::SemTypeKind::Reference && !Result.IsConstQual)
                 {
                     WriteType = Result.ElementType;

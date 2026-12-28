@@ -55,12 +55,21 @@ namespace ink::codegen
                     return emitRange(Value.ArrayCount, Abi.pointerSizedIntType(), Builder, Step);
                 }
                 const auto* Layout = Session.layoutTable().findLayout(Type);
-                INK_RETURN_IF(!Layout || Layout->IsUnion || Layout->Fields.size() != Update.Elements.size(), false);
-                for (std::size_t I = 0U; I < Update.Elements.size() && canEmit(Builder); ++I)
+                INK_RETURN_IF(!Layout || Layout->IsUnion, false);
+                auto Children = Update.Elements;
+                std::size_t First = 0U;
+                if (const auto* Info = Session.layoutTable().findNominalInfo(Type); Info && Info->DirectBaseType.valid())
+                {
+                    INK_RETURN_IF(Children.empty() || !emitUpdate(Info->DirectBaseType, Children.front(), Src, Dest, Builder), false);
+                    Children = Children.subspan(1U);
+                    First = Info->DirectFieldStartIndex;
+                }
+                INK_RETURN_IF(Layout->Fields.size() != First + Children.size(), false);
+                for (std::size_t I = First; I < Layout->Fields.size() && canEmit(Builder); ++I)
                 {
                     const auto From = fieldAddress(Type, Src, I, Builder);
                     const auto To = fieldAddress(Type, Dest, I, Builder);
-                    INK_RETURN_IF(!emitUpdate(Layout->Fields[I].FieldType, Update.Elements[I], From, To, Builder), false);
+                    INK_RETURN_IF(!emitUpdate(Layout->Fields[I].FieldType, Children[I - First], From, To, Builder), false);
                 }
                 return true;
             }

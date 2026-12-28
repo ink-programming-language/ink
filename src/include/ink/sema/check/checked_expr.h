@@ -5,6 +5,7 @@
 #include "ink/hir/hir_expr.h"
 #include "ink/sema/check/untyped_numeric.h"
 
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <span>
@@ -28,6 +29,29 @@ namespace ink::sema
     {
             hir::HirTrapKind Kind;
             core::SourceRange Span;
+    };
+
+    // A single method declaration may contribute several instantiated signatures.
+    struct CandidateHosts
+    {
+            std::unordered_map<hir::DefId, std::vector<const hir::MonomorphKey*>, hir::DefIdHash> Instances;
+
+            void add(hir::DefId Def, const hir::MonomorphKey* Key)
+            {
+                auto& Hosts = Instances[Def];
+                if (!std::ranges::contains(Hosts, Key))
+                {
+                    Hosts.push_back(Key);
+                }
+            }
+
+            const hir::MonomorphKey* first(hir::DefId Def, const hir::MonomorphKey* Fallback = nullptr) const
+            {
+                const auto It = Instances.find(Def);
+                return It == Instances.end() ? Fallback : It->second.front();
+            }
+
+            static std::vector<hir::ResolvedMethodRef> bind(std::span<const hir::DefId> Layer, const CandidateHosts* Hosts, const hir::MonomorphKey* Fallback);
     };
 
     struct CheckedExprResult
@@ -66,7 +90,7 @@ namespace ink::sema
             std::optional<hir::DefId> GenericTypeDef;
             bool IsGenericTypeMember = false;
             const hir::MonomorphKey* HostInstanceKey = nullptr;
-            std::unordered_map<hir::DefId, const hir::MonomorphKey*, hir::DefIdHash> CandidateHostInstances;
+            CandidateHosts CandidateHostInstances;
             bool HasExplicitGenericArgs = false;
             std::span<const frontend::ast::GenericArg> ExplicitGenericArgs;
 

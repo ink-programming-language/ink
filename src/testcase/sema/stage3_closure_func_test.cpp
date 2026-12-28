@@ -202,7 +202,7 @@ public func run() -> i32
         }
     }
 
-    // closure-async-env / mem-raii-move: verifies semantic negative diagnostics for non-copyable async closure erasure (INK-S0751), lvalue direct call on non-copyable async closure, and illegal move of non-movable types (diagnostics only, no execution).
+    // async-closure-env / mem-raii-move: verifies semantic negative diagnostics for non-copyable async closure erasure (INK-S0751), lvalue direct call on non-copyable async closure, and illegal move of non-movable types (diagnostics only, no execution).
     TEST(Stage3ClosureFuncTest, AsyncClosureAndCoroutineNegativeDiagnostics)
     {
         auto ExpectCoroutineDiag = [](const std::string& Source, core::DiagnosticKind Expected)

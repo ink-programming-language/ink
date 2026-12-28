@@ -806,6 +806,19 @@ namespace ink::hir
     }
 
     // The two maps partition the evaluation slots. The target signature is only available to the caller and lowering.
+    bool invertArgumentMapping(std::span<const std::uint32_t> ParamToEval, std::span<std::uint32_t> EvalToParam) noexcept
+    {
+        INK_RETURN_IF(!ParamToEval.empty() && ParamToEval.size() != EvalToParam.size(), false);
+        std::ranges::fill(EvalToParam, UINT32_MAX);
+        for (std::size_t Param = 0; Param < EvalToParam.size(); ++Param)
+        {
+            const auto Eval = ParamToEval.empty() ? Param : ParamToEval[Param];
+            INK_RETURN_IF(Eval >= EvalToParam.size() || EvalToParam[Eval] != UINT32_MAX, false);
+            EvalToParam[Eval] = static_cast<std::uint32_t>(Param);
+        }
+        return true;
+    }
+
     static bool hasValidCallMapping(const HirCallPayload& Call)
     {
         const auto Count = Call.OrderedEvalArgs.size();

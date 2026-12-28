@@ -243,6 +243,27 @@ namespace ink::hir
         return Found != NominalInfos.end() ? &Found->second : nullptr;
     }
 
+    ClosureStorageMode LayoutTable::closureStorageMode(hir::TypeId ClosureType) const noexcept
+    {
+        if (!ClosureType.valid() || !Types.contains(ClosureType))
+        {
+            return ClosureStorageMode::ZeroCapture;
+        }
+        const auto& Info = Types.get(ClosureType);
+        if (Info.Kind != hir::SemTypeKind::Closure || Info.ClosureCaptures.empty())
+        {
+            return ClosureStorageMode::ZeroCapture;
+        }
+        const auto* Layout = findLayout(ClosureType);
+        if (!Layout)
+        {
+            return ClosureStorageMode::Heap;
+        }
+        const std::uint64_t StorageBytes = std::max<std::uint64_t>(Types.target().pointerByteWidth(), Types.target().functionPointerByteWidth());
+        const std::uint64_t StorageAlign = std::max<std::uint64_t>(Types.target().pointerAlignment(), Types.target().functionPointerAlignment());
+        return (Layout->ByteSize <= StorageBytes && Layout->ByteAlign <= StorageAlign) ? ClosureStorageMode::Inline : ClosureStorageMode::Heap;
+    }
+
     const TypeLayout* LayoutTable::findLayout(TypeId Type) const noexcept
     {
         INK_RETURN_IF(!Type.valid() || (Type.Index < Types.typeCount() && !Types.requiresTargetLayout(Type)), nullptr);

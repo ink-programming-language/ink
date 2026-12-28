@@ -180,7 +180,7 @@ comptime const Order: i64 = -3;
         EXPECT_EQ(Queries.statusOf(Decode), QueryStatus::NotStarted);
         EXPECT_EQ(Session.findDecodedHeaderAttrs(*Slot), nullptr);
         EXPECT_EQ(Session.findDecodedHeaderAttrs(*Entry), Link);
-        TestSemaServices Services(Session);
+        auto Services = Harness.Driver->passes();
         const auto& Header = *Session.findLoadedDeclHeader(*Slot);
         const auto* Rebuilt = Services.Types.readDeclarationAttributes(Header);
         ASSERT_NE(Rebuilt, nullptr);

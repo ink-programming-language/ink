@@ -28,7 +28,11 @@ namespace ink::sema
             bool canAccess(hir::DefId TargetDecl, const VisibilityAccessContext& Access) const noexcept;
             bool checkAccessOrDiagnose(hir::DefId TargetDecl, const VisibilityAccessContext& Access, core::SourceId UseSource, core::SourceRange UseSpan) const;
 
+            static bool isPublicMethod(const SemaSession& Session, hir::DefId Method, const VisibilityAccessContext& Access) noexcept;
+            bool isPublic(hir::DefId Decl) const;
             bool checkPublicSignatureConsistency(InstantiatedDeclKey Decl) const;
+            bool checkPublicType(InstantiatedDeclKey Decl, hir::TypeId Type, core::SourceId Source, core::SourceRange Span) const;
+            bool checkPublicNominal(hir::DefId Owner, hir::DefId Target, core::SourceId Source, core::SourceRange Span) const;
 
         private:
             SemaSession& Session;

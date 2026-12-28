@@ -425,7 +425,7 @@ namespace ink::toolchain::driver
         if (Output.TargetFailure)
         {
             const auto& Failure = *Output.TargetFailure;
-            Diagnostics.report<core::DiagnosticKind::CodeGenTargetInitFailed>(Failure.Source, Failure.Span, std::string(Triple), Failure.Description);
+            Diagnostics.report(targetCapabilityDiagnostic(Failure.Source, Failure.Span, Triple, Failure.Description));
             return ToolExitCode::CheckFailed;
         }
         return std::nullopt;

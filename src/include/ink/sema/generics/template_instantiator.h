@@ -27,7 +27,6 @@ namespace ink::sema
 {
     class SemaSession;
     class TypeResolver;
-    class LayoutCalculator;
     class FfiValidator;
     struct SemFunctionDetail;
 
@@ -67,7 +66,7 @@ namespace ink::sema
     class TemplateInstantiator final
     {
         public:
-            TemplateInstantiator(SemaSession& Session, TypeResolver& Types, LayoutCalculator& Layouts, const SemaServices& Services);
+            TemplateInstantiator(SemaSession& Session, TypeResolver& Types, const SemaServices& Services);
 
             void setHooks(InstantiatorHooks NewHooks);
 
@@ -102,21 +101,26 @@ namespace ink::sema
             }
 
         private:
+            ExpansionResult<ScopeId> checkSubstitution(const TemplateSkeleton& Skeleton, const hir::MonomorphKey& Key, const SemDeclHeader& Header, core::SourceId Source, core::SourceRange Span, bool IsSfinaeContext);
+            std::expected<const InstantiationTraceNode*, core::Diagnostic> enterInstantiation(hir::DefId Def, const hir::MonomorphKey* Key, core::SourceId Source, core::SourceRange Span, std::uint32_t BaseDepth = 0U, const InstantiationTraceNode* BaseTrace = nullptr);
             std::expected<const InstantiationTraceNode*, core::Diagnostic> pushDepthFrame(hir::DefId TemplateDef, const hir::MonomorphKey* Key, core::SourceId UseSource, core::SourceRange UseSpan, std::uint32_t BaseDepthOverride = 0U, const InstantiationTraceNode* BaseParentOverride = nullptr);
             void attachTraceNotes(core::Diagnostic& Diag, const InstantiationTraceNode* Node) const;
 
             SemaSession& Session;
             TypeResolver& Types;
-            LayoutCalculator& Layouts;
             const SemaServices& Services;
             InstantiatorHooks Hooks;
             GenericDeducer Deducer;
             std::deque<InstantiationTraceNode> TraceNodes;
             const InstantiationTraceNode* ActiveTraceNode = nullptr;
-            std::unordered_map<NominalInstanceCacheKey, hir::TypeId, NominalInstanceCacheKeyHash> InstantiatedTypes;
-            std::unordered_map<InstantiatedDeclKey, hir::TypeId, InstantiatedDeclKeyHash> InstantiatedAliases;
-            std::unordered_map<InstantiatedDeclKey, const hir::HirFuncBody*, InstantiatedDeclKeyHash> InstantiatedFunctions;
-            std::unordered_map<InstantiatedDeclKey, const ExpandedContainer*, InstantiatedDeclKeyHash> InstantiatedExtends;
+            // TypeTable owns the identity and the session owns completed results.
+            // Only incomplete reservations need local state for recursive lookups.
+            enum class NominalProgress : std::uint8_t
+            {
+                Checking,
+                Retry,
+            };
+            std::unordered_map<NominalInstanceCacheKey, NominalProgress, NominalInstanceCacheKeyHash> PendingTypes;
     };
 } // namespace ink::sema
 

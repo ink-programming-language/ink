@@ -9,6 +9,7 @@
 #include "ink/sema/resolve/builtin_names.h"
 #include "ink/sema/resolve/extend_registry.h"
 #include "ink/sema/resolve/hygiene_table.h"
+#include "ink/sema/resolve/visibility_checker.h"
 #include "ink/sema/session/sema_session.h"
 
 #include <algorithm>
@@ -519,6 +520,24 @@ namespace ink::sema
         return Found != ModuleNamespaces.end() ? Found->second.get() : nullptr;
     }
 
+    void NameResolver::recordSelectedOverload(hir::DefId Selected, const hir::MonomorphKey* Instance)
+    {
+        if (SpeculativeObservers.empty())
+        {
+            return;
+        }
+        auto& Reads = *SpeculativeObservers.back();
+        for (auto It = Reads.rbegin(); It != Reads.rend(); ++It)
+        {
+            if (!It->Selected.valid() && std::ranges::contains(It->Decls, Selected))
+            {
+                It->Selected = Selected;
+                It->Instance = Instance;
+                break;
+            }
+        }
+    }
+
     std::expected<UnqualifiedLookupResult, ModuleLoadError> NameResolver::lookupUnqualified(ScopeId UseScope, core::Name Name, HygieneId RefHygiene, std::uint32_t UseOrder)
     {
         const auto FinishLookup = [&](UnqualifiedLookupResult Result) -> std::expected<UnqualifiedLookupResult, ModuleLoadError>
@@ -639,6 +658,7 @@ namespace ink::sema
                         }
                         Result.Kind = LookupOutcomeKind::Decls;
                         Result.Decls.push_back(Best->Def);
+                        Result.Local = Best->Local;
                         return FinishLookup(std::move(Result));
                     }
 
@@ -677,6 +697,7 @@ namespace ink::sema
                             return FinishLookup(std::move(Result));
                         }
                         Result.Decls.push_back(Entry.Def);
+                        Result.Local = Entry.Local;
                     }
                     Result.Kind = LookupOutcomeKind::Decls;
                     return FinishLookup(std::move(Result));
@@ -781,67 +802,36 @@ namespace ink::sema
 
                 if (RefEntry.OriginModule.valid() && RefEntry.OriginModule != OwnerMod)
                 {
-                    if (const SourceModuleProvider* OriginSrc = Session.getSourceModule(RefEntry.OriginModule); OriginSrc != nullptr && OriginSrc->rootScope().valid())
+                    if (ModuleInterface* Origin = Session.getModule(RefEntry.OriginModule))
                     {
-                        const auto& OriginSyms = scope(OriginSrc->rootScope()).Symbols;
-                        if (const auto Found = OriginSyms.find(Name); Found != OriginSyms.end() && !Found->second.empty())
+                        INK_TRY_ASSIGN(auto Root, Origin->lookupInModuleRootScope(Name));
+                        const VisibilityAccessContext Access{.FromModule = OwnerMod, .DefinitionSiteOriginModule = RefEntry.OriginModule, .IsComptimeDefinitionSiteAccess = true};
+                        const VisibilityChecker Visibility(Session);
+                        for (const hir::DefId Def : Root.Decls)
                         {
-                            std::vector<hir::DefId> PublicOrImported;
-                            hir::DefId FirstPrivate;
-                            for (const ScopeBindingEntry& Entry : Found->second)
+                            INK_TRY_ASSIGN(const auto* Header, Session.getDeclHeader(Def));
+                            if (Header->isInitHook())
                             {
-                                const auto* Hdr = Session.findLoadedDeclHeader(Entry.Def);
-                                if (Hdr != nullptr && Hdr->isInitHook())
-                                {
-                                    Result.Kind = LookupOutcomeKind::ForbiddenInitHookRef;
-                                    Result.BlockedOrHintDecl = Entry.Def;
-                                    return FinishLookup(std::move(Result));
-                                }
-                                if (Entry.IsImported || (Hdr != nullptr && Hdr->Visibility == frontend::ast::VisibilityKind::Public))
-                                {
-                                    PublicOrImported.push_back(Entry.Def);
-                                }
-                                else if (!FirstPrivate.valid())
-                                {
-                                    FirstPrivate = Entry.Def;
-                                }
-                            }
-                            if (!PublicOrImported.empty())
-                            {
-                                Result.Kind = LookupOutcomeKind::Decls;
-                                Result.Decls = std::move(PublicOrImported);
+                                Result.Kind = LookupOutcomeKind::ForbiddenInitHookRef;
+                                Result.BlockedOrHintDecl = Def;
                                 return FinishLookup(std::move(Result));
                             }
-                            if (FirstPrivate.valid())
+                            if (Visibility.canAccess(Def, Access))
                             {
-                                Result.Kind = LookupOutcomeKind::PrivateCrossModuleOrigin;
-                                Result.BlockedOrHintDecl = FirstPrivate;
-                                return FinishLookup(std::move(Result));
+                                Result.Decls.push_back(Def);
                             }
                         }
-                        if (const NamespaceTreeNode* OriginTree = moduleNamespaceTree(RefEntry.OriginModule))
+                        if (!Result.Decls.empty() || Root.NamespaceNode)
                         {
-                            if (const auto NsIt = OriginTree->Children.find(Name); NsIt != OriginTree->Children.end())
-                            {
-                                Result.Kind = LookupOutcomeKind::ModuleNamespace;
-                                Result.ModuleNode = NsIt->second.get();
-                                return FinishLookup(std::move(Result));
-                            }
-                        }
-                    }
-                    else if (ModuleInterface* OriginMod = Session.getModule(RefEntry.OriginModule))
-                    {
-                        INK_TRY_ASSIGN(auto Exported, OriginMod->lookupExportedDecls(Name));
-                        if (!Exported.empty())
-                        {
-                            Result.Kind = LookupOutcomeKind::Decls;
-                            Result.Decls = std::move(Exported);
+                            Result.ModuleNode = Root.NamespaceNode;
+                            Result.Kind = Result.Decls.empty() ? LookupOutcomeKind::ModuleNamespace : Root.NamespaceNode ? LookupOutcomeKind::AmbiguousModuleAndSymbol
+                                                                                                                         : LookupOutcomeKind::Decls;
                             return FinishLookup(std::move(Result));
                         }
-                        INK_TRY_ASSIGN(const auto Hidden, OriginMod->probeHiddenDeclPresence(Name));
-                        if (hasHiddenDeclFlag(Hidden, HiddenDeclPresence::HasPrivateDecl))
+                        if (!Root.Decls.empty())
                         {
                             Result.Kind = LookupOutcomeKind::PrivateCrossModuleOrigin;
+                            Result.BlockedOrHintDecl = Root.Decls.front();
                             return FinishLookup(std::move(Result));
                         }
                     }
@@ -946,13 +936,7 @@ namespace ink::sema
         // Same-module qualified lookup can access private declarations too, excluding imports and #[init] hooks.
         if (Access.FromModule == TargetModule)
         {
-            INK_TRY_ASSIGN(auto RootLookup, Mod->lookupInModuleRootScope(MemberName));
-            const auto IsInitHook = [&](hir::DefId Def)
-            {
-                const auto* Header = Session.findLoadedDeclHeader(Def);
-                return Header && Header->isInitHook();
-            };
-            std::erase_if(RootLookup.Decls, IsInitHook);
+            INK_TRY_ASSIGN(auto RootLookup, Mod->lookupInModuleRootScope(MemberName, ModuleRootLookupMode::Qualified));
             if (!RootLookup.Decls.empty())
             {
                 Result.Kind = LookupOutcomeKind::Decls;

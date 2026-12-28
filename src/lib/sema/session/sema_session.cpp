@@ -132,6 +132,14 @@ namespace ink::sema
                         Staged[Version][Key] = std::move(Value);
                     }
 
+                    void discardStaged(const KeyType& Key)
+                    {
+                        for (auto& [Version, Writes] : Staged)
+                        {
+                            Writes.erase(Key);
+                        }
+                    }
+
                     void finishVersion(std::size_t Version, bool Publish) final
                     {
                         INK_RETURN_IF(Staged.empty());
@@ -445,11 +453,6 @@ namespace ink::sema
         return HirOrigins.size();
     }
 
-    frontend::ast::ASTContext& SemaSession::syntheticAstContext() noexcept
-    {
-        return SyntheticAst;
-    }
-
     std::expected<ModuleId, core::Diagnostic> SemaSession::registerSourceModule(std::string PackageName, std::string CanonicalPath, std::string PhysicalFileKey, bool IsDirectoryMod, core::SourceId Source, const frontend::ast::TranslationUnit* AstRoot)
     {
         INK_RETURN_UNEXPECTED_IF(!PhysicalFileKey.empty() && PhysicalKeyToModule.contains(PhysicalFileKey), core::makeDiagnosticBuilder<core::DiagnosticKind::SemaModulePhysicalFileAlias>(core::SourceRange{}, CanonicalPath, PhysicalFileKey).source(Source).build());
@@ -554,6 +557,12 @@ namespace ink::sema
         {
             const hir::DefId RemovedDef = Bucket.back().Def;
             const InstantiatedDeclKey Key{RemovedDef, nullptr};
+            // Rollback can reuse a DefId before the enclosing query commits.
+            // Discard the old iteration's bindings, including staged snapshots.
+            Caches->VarDetails.discardStaged(Key);
+            Caches->ComptimeConstVals.discardStaged(Key);
+            Caches->EnumVariantDetails.discardStaged(Key);
+            Caches->EnumVariantDetails.erase(Key);
             invalidateDeclDetails(Key);
             invalidateGlobalDeclType(Key);
             invalidateDecodedAttrs(Key);
@@ -572,7 +581,7 @@ namespace ink::sema
     {
         INK_RETURN_IF(!Id.valid() || Id.ModuleIndex >= DeclHeadersByModule.size(), nullptr);
         const auto& Bucket = DeclHeadersByModule[Id.ModuleIndex];
-        return Id.LocalDefIndex < Bucket.size() ? &Bucket[Id.LocalDefIndex] : nullptr;
+        return Id.LocalDefIndex < Bucket.size() && Bucket[Id.LocalDefIndex].Def.valid() ? &Bucket[Id.LocalDefIndex] : nullptr;
     }
 
     std::expected<const SemDeclHeader*, ModuleLoadError> SemaSession::getDeclHeader(hir::DefId Id)
@@ -592,7 +601,7 @@ namespace ink::sema
     {
         INK_RETURN_IF(!Id.valid() || Id.ModuleIndex >= DeclHeadersByModule.size(), nullptr);
         auto& Bucket = DeclHeadersByModule[Id.ModuleIndex];
-        return Id.LocalDefIndex < Bucket.size() ? &Bucket[Id.LocalDefIndex] : nullptr;
+        return Id.LocalDefIndex < Bucket.size() && Bucket[Id.LocalDefIndex].Def.valid() ? &Bucket[Id.LocalDefIndex] : nullptr;
     }
 
     const DeclAttrSummary* SemaSession::storeDeclAttrSummary(DeclAttrSummary Summary)
@@ -617,6 +626,33 @@ namespace ink::sema
             runtimeRecordDependency(Key, UseSource, UseSpan, Summary != nullptr);
         }
         return Summary;
+    }
+
+    bool SemaSession::typeHasReflectMetadata(hir::TypeId Type) const noexcept
+    {
+        INK_RETURN_IF(!Type.valid() || !typeTable().contains(Type), false);
+        const hir::SemType& T = typeTable().get(Type);
+        if (T.Kind != hir::SemTypeKind::Nominal && T.Kind != hir::SemTypeKind::NominalInstance)
+        {
+            return false;
+        }
+        if (!T.NominalDef.valid() || hir::hasTypeFlag(T.Flags, hir::TypeFlags::IsComptimeOnly | hir::TypeFlags::IsOpaqueFfi))
+        {
+            return false;
+        }
+        const DeclAttrSummary* Attrs = nullptr;
+        if (T.InstanceKey != nullptr)
+        {
+            if (const auto* InstAttrs = findInstantiatedAttrs(T.NominalDef, T.InstanceKey))
+            {
+                Attrs = InstAttrs->DecodedAttrs;
+            }
+        }
+        if (Attrs == nullptr)
+        {
+            Attrs = findDecodedHeaderAttrs(T.NominalDef);
+        }
+        return Attrs != nullptr && Attrs->IsReflect;
     }
 
     const DeclAttrSummary* SemaSession::findDecodedHeaderAttrs(hir::DefId Def) const noexcept
@@ -661,6 +697,15 @@ namespace ink::sema
         auto& Signature = Detail.Signature.CanonicalSig;
         Signature.Params = Arena.copySlice(Signature.Params);
         Caches->FunctionDetails.write(*this, InstantiatedDeclKey{Def, Instance}, std::make_unique<SemFunctionDetail>(std::move(Detail)));
+    }
+
+    void SemaSession::registerVarSyntax(hir::DefId Def, SemVarDetail Syntax)
+    {
+        // Binding syntax belongs to the newly allocated header and is rolled
+        // back with it. Child queries need to see it during expansion. A
+        // versioned parent write here would overwrite the resolved child type.
+        INK_CHECK(!Syntax.Type.valid());
+        Caches->VarDetails.committed()[InstantiatedDeclKey{Def, nullptr}] = std::make_unique<SemVarDetail>(std::move(Syntax));
     }
 
     void SemaSession::storeVarDetail(hir::DefId Def, SemVarDetail Detail, const hir::MonomorphKey* Instance)
@@ -825,18 +870,40 @@ namespace ink::sema
         return &CodeFragments[SessionFragmentId.Index];
     }
 
-    const CodeSubstitutionSlot* SemaSession::findCodeSubstitution(std::uint32_t SubstitutionOwner, std::uint32_t SubstitutionIndex) const noexcept
+    void SemaSession::bindBorrowedQuoteContext(const frontend::ast::ASTContext& Owner, BorrowedQuoteLoader Load)
     {
-        const CodeFragmentId FragId = findFragmentByOwner(SubstitutionOwner);
-        INK_RETURN_IF(!FragId.valid(), nullptr);
-        const CodeFragmentRecord* Frag = findCodeFragment(FragId);
-        INK_RETURN_IF(Frag == nullptr || SubstitutionIndex >= Frag->Substitutions.size(), nullptr);
-        return &Frag->Substitutions[SubstitutionIndex];
+        BorrowedQuoteContexts.emplace(&Owner, std::move(Load));
+    }
+
+    const CodeSubstitutionSlot* SemaSession::findCodeSubstitution(const frontend::ast::QuoteSubstitution& Substitution, bool IsDynamicIdent)
+    {
+        INK_RETURN_IF(!Substitution.isBound(), nullptr);
+        CodeFragmentId Id;
+        if (Substitution.OwnerContext && Substitution.OwnerContext != &SyntheticAst)
+        {
+            const auto Lookup = BorrowedQuoteContexts.find(Substitution.OwnerContext);
+            if (Lookup == BorrowedQuoteContexts.end())
+            {
+                recordModuleLoadFailure({ModuleLoadErrorKind::InvalidRecordPayload, "unmounted quote substitution owner"});
+                return nullptr;
+            }
+            const auto Loaded = unwrapModuleLoad(Lookup->second(Substitution, IsDynamicIdent));
+            INK_RETURN_IF(!Loaded, nullptr);
+            Id = *Loaded;
+        }
+        else
+        {
+            Id = findFragmentByOwner(Substitution.Owner);
+        }
+        const CodeFragmentRecord* Fragment = findCodeFragment(Id);
+        INK_RETURN_IF(!Fragment || Substitution.Index >= Fragment->Substitutions.size(), nullptr);
+        const auto& Slot = Fragment->Substitutions[Substitution.Index];
+        return Slot.IsDynamicIdent == IsDynamicIdent ? &Slot : nullptr;
     }
 
     void SemaSession::setOnDemandTemplateSkeletonBuilder(std::function<const TemplateSkeleton*(hir::DefId)> Builder)
     {
-        OnDemandSkeletonBuilder = std::move(Builder);
+        driverCallbacks().OnDemandSkeletonBuilder = std::move(Builder);
     }
 
     void SemaSession::storeTemplateSkeleton(hir::DefId TemplateDef, TemplateSkeleton Skeleton)
@@ -856,9 +923,9 @@ namespace ink::sema
         {
             return Existing;
         }
-        if (OnDemandSkeletonBuilder && getSourceModule(ModuleId{TemplateDef.ModuleIndex}) != nullptr)
+        if (driverCallbacks().OnDemandSkeletonBuilder && getSourceModule(ModuleId{TemplateDef.ModuleIndex}) != nullptr)
         {
-            if (const TemplateSkeleton* Built = OnDemandSkeletonBuilder(TemplateDef))
+            if (const TemplateSkeleton* Built = driverCallbacks().OnDemandSkeletonBuilder(TemplateDef))
             {
                 return Built;
             }
@@ -1068,7 +1135,7 @@ namespace ink::sema
 
     void SemaSession::setOnDemandAttributeRegistrar(std::function<const AttributeDef*(hir::DefId)> Registrar)
     {
-        OnDemandAttributeRegistrar = std::move(Registrar);
+        driverCallbacks().OnDemandAttributeRegistrar = std::move(Registrar);
     }
 
     std::expected<const AttributeDef*, ModuleLoadError> SemaSession::getAttributeDef(hir::DefId AttrDef)
@@ -1077,9 +1144,9 @@ namespace ink::sema
         {
             return Existing;
         }
-        if (OnDemandAttributeRegistrar && getSourceModule(ModuleId{AttrDef.ModuleIndex}) != nullptr)
+        if (driverCallbacks().OnDemandAttributeRegistrar && getSourceModule(ModuleId{AttrDef.ModuleIndex}) != nullptr)
         {
-            if (const AttributeDef* Built = OnDemandAttributeRegistrar(AttrDef))
+            if (const AttributeDef* Built = driverCallbacks().OnDemandAttributeRegistrar(AttrDef))
             {
                 return Built;
             }
@@ -1181,12 +1248,16 @@ namespace ink::sema
                       });
     }
 
-    void InstanceOutputRegistry::invalidatePlansForHostDecl(hir::DefId HostDeclDef)
+    void InstanceOutputRegistry::invalidatePlansForHostDecl(hir::DefId HostDeclDef, const std::function<void(const hir::MonomorphKey*, std::size_t)>& Invalidate)
     {
         for (auto It = Plans.begin(); It != Plans.end();)
         {
             if (It->second != nullptr && It->second->HostDeclDef == HostDeclDef)
             {
+                if (Invalidate)
+                {
+                    Invalidate(It->first, It->second->Generation);
+                }
                 It->second->Invalidated = true;
                 It->second->Committed = false;
                 It = Plans.erase(It);
@@ -1270,12 +1341,12 @@ namespace ink::sema
 
     void SemaSession::setPlanInvalidationCallback(std::function<void(const hir::MonomorphKey*, std::size_t)> Callback)
     {
-        PlanInvalidationCallback = std::move(Callback);
+        driverCallbacks().PlanInvalidationCallback = std::move(Callback);
     }
 
     void SemaSession::setOnDemandDecoratorRegistrar(std::function<const DecoratorDef*(hir::DefId)> Registrar)
     {
-        OnDemandDecoratorRegistrar = std::move(Registrar);
+        driverCallbacks().OnDemandDecoratorRegistrar = std::move(Registrar);
     }
 
     void SemaSession::registerDecoratorDef(hir::DefId DecDef, DecoratorDef Def)
@@ -1296,9 +1367,9 @@ namespace ink::sema
         }
         if (DecDef.ModuleIndex < Modules.size() && Modules[DecDef.ModuleIndex] != nullptr && !Modules[DecDef.ModuleIndex]->isLoadedFromMetadata())
         {
-            if (OnDemandDecoratorRegistrar)
+            if (driverCallbacks().OnDemandDecoratorRegistrar)
             {
-                if (const DecoratorDef* Built = OnDemandDecoratorRegistrar(DecDef))
+                if (const DecoratorDef* Built = driverCallbacks().OnDemandDecoratorRegistrar(DecDef))
                 {
                     return Built;
                 }
@@ -1341,9 +1412,14 @@ namespace ink::sema
         Caches->LoweredBodies.write(*this, Key, Body);
     }
 
+    BodyLookupKey SemaSession::functionBodyKey(hir::DefId FuncDef, const hir::MonomorphKey* Instance) const noexcept
+    {
+        return {FuncDef, Instance, findWrapLayerDepth(FuncDef), hir::SynthLifecycleTag::None};
+    }
+
     const hir::HirFuncBody* SemaSession::readFunctionBody(hir::ResolvedMethodRef Method, core::SourceId UseSource, core::SourceRange UseSpan) const
     {
-        const auto Key = QueryKey::makeBody({Method.MethodDef, Method.InstanceKey});
+        const auto Key = QueryKey::makeBody(functionBodyKey(Method.MethodDef, Method.InstanceKey));
         const auto* Found = findLoweredBody(Key.Body);
         if (!runtimeIsActiveOnStack(Key))
         {
@@ -1444,7 +1520,7 @@ namespace ink::sema
         return Caches->CtorDelegationTargets.find(*this, CtorKey, {QueryKey::makeDecl(QueryKind::CtorDelegationTarget, CtorKey.Def, CtorKey.Instance)});
     }
 
-    const std::deque<SemDeclHeader>& SemaSession::declHeadersInModule(ModuleId Module) const noexcept
+    const std::deque<SemDeclHeader>& SemaSession::allDeclHeaders(ModuleId Module) const noexcept
     {
         INK_CHECK(Module.valid() && Module.Index < DeclHeadersByModule.size());
         return DeclHeadersByModule[Module.Index];
@@ -1600,19 +1676,35 @@ namespace ink::sema
         Caches->ExpandedContainers.erase(InstantiatedDeclKey{TargetDef, Instance});
         if (Instance != nullptr)
         {
-            if (const InstanceOutputPlan* Plan = InstanceOutputs.findPlan(Instance))
+            // Retire only products of this specialization. Preserve DefId slots
+            // for old dependency edges and keep shared template headers live.
+            // Owners precede their members, so the same pass retires nested
+            // declarations without scanning every other instance separately.
+            if (Instance->TemplateDef == TargetDef && TargetDef.ModuleIndex < DeclHeadersByModule.size())
             {
-                const std::size_t Gen = Plan->Generation;
-                InstanceOutputs.invalidatePlan(Instance, Gen);
-                if (PlanInvalidationCallback)
+                auto& Headers = DeclHeadersByModule[TargetDef.ModuleIndex];
+                for (auto& Header : Headers)
                 {
-                    PlanInvalidationCallback(Instance, Gen);
+                    if (Header.Def.valid() && (Header.Origin.HostInstanceKey == Instance || (Header.OwnerDef.valid() && Header.OwnerDef.ModuleIndex == TargetDef.ModuleIndex && Header.OwnerDef.LocalDefIndex < Headers.size() && !Headers[Header.OwnerDef.LocalDefIndex].Def.valid())))
+                    {
+                        Header.Def = {};
+                    }
                 }
+            }
+            const auto* Plan = InstanceOutputs.findPlan(Instance);
+            const auto Generation = Plan ? Plan->Generation : 0U;
+            if (Plan)
+            {
+                InstanceOutputs.invalidatePlan(Instance, Generation);
+            }
+            if (driverCallbacks().PlanInvalidationCallback)
+            {
+                driverCallbacks().PlanInvalidationCallback(Instance, Generation);
             }
         }
         else
         {
-            InstanceOutputs.invalidatePlansForHostDecl(TargetDef);
+            InstanceOutputs.invalidatePlansForHostDecl(TargetDef, driverCallbacks().PlanInvalidationCallback);
         }
     }
 

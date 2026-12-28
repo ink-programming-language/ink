@@ -1,6 +1,16 @@
 # Stage 5 实施与验收记录
 
-本轮在 Stage 4 的 1116 项基线上新增 **29 项** Stage 5 回归，Debug、Release 各注册并执行 **1145 项**，均为 **1145 通过、0 失败、0 跳过**（2 项按平台条件排除）。[`stage5_diagnostic_checks.json`](cmake/stage5_diagnostic_checks.json) 追踪 29 项 Stage 5 用例、37 个 Stage 5 诊断（含 16 个新发射诊断码归属）与对应规范锚点；Stage 1–5 全部 **327 个**字面发射诊断码均有运行期断言归属。跨独立语义会话（每个包新建 `SemaSession`、只读内存快照、`isLoadedFromMetadata() == false`）完整检查了真实 [`src/std/builtin.ink`](src/std/builtin.ink)、[`src/std/core/{mod.ink,util.ink}`](src/std/core/mod.ink)、[`src/std/task/mod.ink`](src/std/task/mod.ink)、[`src/std/iter/mod.ink`](src/std/iter/mod.ink)、消费包、三包转发包、原样 [`src/testcase/std/optional.ink`](src/testcase/std/optional.ink) 及面向 Stage 6.6 的运行期对照源码 [`src/testcase/std/optional_runtime.ink`](src/testcase/std/optional_runtime.ink)。
+## 审查后复验
+
+本次基于 `97a266e7` 的工作区，Windows x64 Debug 和 Release 分别运行 `run_all_tests`，均为 1197 项通过、0 项失败、0 项跳过。另有 2 项按平台条件排除。当前[阶段清单](cmake/stage5_diagnostic_checks.json)有 47 个用例、16 个主规则锚点和 39 个不同的诊断码。按主验证层统计，`component` 1 项、`diagnostic` 21 项、`hir` 3 项、`native` 1 项、`source` 21 项。验证层和诊断由本轮运行记录核对。
+
+按阶段顺序复核生成声明、包装层和实例失效。挂载前检查目标与依赖闭包，跨会话仅导入可解释体，协程计划留在拥有它的包。下方的 5.5 验证使用修订后的磁盘夹具。
+
+以下阶段初验时的总数和归档日志保留原有时间范围。复验可执行 `cmake --build build/r35-Debug --target run_all_tests` 和 `cmake --build build/r35-Release --target run_all_tests`。
+
+## 初验基线
+
+阶段初验时在 Stage 4 的 1116 项基线上新增 **29 项** Stage 5 回归，Debug、Release 各注册并执行 **1145 项**，均为 **1145 通过、0 失败、0 跳过**（2 项按平台条件排除）。[`stage5_diagnostic_checks.json`](cmake/stage5_diagnostic_checks.json) 追踪 29 项 Stage 5 用例、37 个 Stage 5 诊断（含 16 个新发射诊断码归属）与对应规范锚点；Stage 1–5 全部 **327 个**字面发射诊断码均有运行期断言归属。初验中只有替换了首次初始化语句的副本完成全部正向断言。下方的逐包结果和 5.5 专项验证记录修订后的磁盘夹具。
 
 起点承接 [`STAGE4.md`](STAGE4.md)（基线提交 `2323b3e9`）。范围以[实施路线图](docs/architecture/implementation-roadmap.md#阶段-5-元编程与源码包检查)、[源码包的跨会话检查](docs/architecture/implementation-roadmap.md#源码包的跨会话检查)、[协程的分阶段验收](docs/architecture/implementation-roadmap.md#协程的分阶段验收)（5.3–5.4 真实定义包与 `@wrap` 部分）、[`arch-workspace-check`](docs/architecture/toolchain/workspace/scheduler.md#arch-workspace-check)、[`arch-workspace-check-identity`](docs/architecture/toolchain/workspace/scheduler.md#arch-workspace-check-identity) 与 [`arch-inspect-hir-snapshots`](docs/architecture/toolchain/inspect/meta.md#arch-inspect-hir-snapshots) 为准。本记录只列出实现、复用组件、逐包实测与 Stage 6 交接输入，语言规则正文以链接目标为准。
 
@@ -11,11 +21,11 @@
 | 5.2 [属性管线](docs/architecture/sema/expand.md#arch-sema-attr-pipeline)、[运行期标签](docs/semantic/08-comptime-and-metaprog.md#attr-runtime-tag)、[完整 quote/splice](docs/architecture/sema/expand.md#arch-sema-quote-splice) | 扩展 `AttributeResolver`、`QuoteSpliceEngine`、`HygieneTable`、`TypeChecker`、`TypeResolver`、`GenericDeducer`、`TemplatePhase1Checker` 与 `parser::parseCodeSlot`：自定义属性及伴生记录、挂载目标/默认值/重复性/每挂载点独立只读槽与运行期标签、同一 `case` 多变体 vs 拆写、全部 9 类代码槽（`Expr`/`Stmt`/`Decl`/`TypeMember`/`InterfaceMember`/`Param`/`TemplateParam`/`Type`/`Base`）与空序列/多项列表/签名和约束分段/嵌套转义/立即捕获/未拼接仍校验、完整定义点-调用点卫生及来源链、动态字符串标识符 UTF-8/XID/NFC 校验与反射声明身份成员引用 | `Stage5AttrQuoteHygieneTest`（7 项）在 Debug/Release 全通过 |
 | 5.3 [装饰器与包装](docs/architecture/sema/expand.md#arch-sema-decorators)、[阶段视图](docs/architecture/sema/reflect.md#arch-sema-stage-views)、[静态校验项](docs/architecture/sema/expand.md#arch-sema-validation-items)、[初始化顺序](docs/architecture/sema/emission.md#arch-sema-init-order) | 新增 `DecoratorEngine`（[`decorator_engine.h`](src/include/ink/sema/expand/decorator_engine.h)、[`decorator_engine.cpp`](src/lib/sema/expand/decorator_engine.cpp)），扩展 `DeclExpander`、`ComptimeReflectBuilder`、`InitHookScheduler` 与 `PhaseServices`：覆盖 `Member`/`Augment`/`TopLevel`/`Wrap`/静态校验五类角色、由内向外叠放、交换 `@deriveEq`/`@dirtyFlag` 核对 `declShape` 阶段视图、私有原体链与 `original`/`argExprs`/`originalCall`/接收者/匿名形参/参数包转发/`self`/`super`/协程/`#[noreturn]`/接口兑现/反射、定义点 vs 实例私有辅助声明与代次缓存失效（含读取文件变更后移除 `#[init]` 钩子撤销旧计划） | `Stage5DecoratorWrapStageViewTest`（5 项）在 Debug/Release 全通过 |
 | 5.4 [自举输入](docs/architecture/toolchain/driver/inkc.md#arch-driver-bootstrap-inputs)、[自举身份](docs/architecture/toolchain/driver/inkc.md#arch-driver-bootstrap-identity)、[自举时机](docs/architecture/sema/driver.md#arch-sema-bootstrap-timing)、[协程语言项](docs/architecture/sema/session.md#arch-sema-task-items) | 按规范编写 [`src/std/task/mod.ink`](src/std/task/mod.ink) 与 [`src/std/iter/mod.ink`](src/std/iter/mod.ink)，接入 `DeclExpander::bindTaskModuleDeclarations` 与 `bindIterModuleDeclarations`；在独立语义会话中依次检查 `std.builtin` -> `std.core` -> `std.task` -> `std.iter` 与消费包，验证 `Normal`/`NoCore`、Prelude、`i32.MIN`/`MAX`、范围/重复序列/泛型下标三轮回归、HIR 快照对照（挂载序与目录不变性 + 3 项变异检出）、跨包公开/私有扩展与定义点绑定、三包属性/只读序列/阶段视图/嵌套拼接转发与上游失败传播，以及真实定义包协程专项 | `Stage5CrossSessionTest`（4 项）在 Debug/Release 全通过 |
-| 5.5 [`optional[T]`](docs/semantic/02-types-and-conversions.md#type-optional)、[可选值库规范](docs/std/optional.md)、[纯编译期类型](docs/semantic/08-comptime-and-metaprog.md#ct-only-types)、[外部链接符号](docs/semantic/09-layout-and-ffi.md#ffi-link-symbol) | 原样从磁盘读取并检查 [`src/testcase/std/optional.ink`](src/testcase/std/optional.ink)（未改动原文件），核实并记录第 75–76 行与 [`mem-copy-protocol`](docs/semantic/03-memory-and-ownership.md#mem-copy-protocol)/[`mem-raii-assign`](docs/semantic/03-memory-and-ownership.md#mem-raii-assign) 的规范-夹具冲突；在独立内存副本上执行完整声明级 `comptime` 块（核对 `drops == 1`/`drops == 2`/`calls == 0` 等全部断言）并反转 8 项核心预期检出 `INK-S0970`；补齐 4 种空/有值拷贝与移动赋值组合、能力约束、原指针稳定性与 `emplace` 析构区分；编写导出 C ABI 的运行期对照源码 [`src/testcase/std/optional_runtime.ink`](src/testcase/std/optional_runtime.ink) 并完成跨会话语义封口 | `Stage5OptionalTest`（3 项）在 Debug/Release 全通过 |
+| 5.5 [`optional[T]`](docs/semantic/02-types-and-conversions.md#type-optional)、[可选值库规范](docs/std/optional.md)、[纯编译期类型](docs/semantic/08-comptime-and-metaprog.md#ct-only-types)、[外部链接符号](docs/semantic/09-layout-and-ffi.md#ffi-link-symbol) | 直接检查磁盘文件 [optional.ink](src/testcase/std/optional.ink)，逐个反转 8 项核心预期，并验证已初始化目标的拷贝和移动赋值限制。另测赋值矩阵、原指针稳定性及 [optional_runtime.ink](src/testcase/std/optional_runtime.ink) 的跨会话检查。 | `Stage5OptionalTest`（3 项）在 Debug/Release 全通过 |
 
 ## 基线、架构边界与关键修复
 
-- **起点与目标配置**：基线提交 `2323b3e9`（继承 [`STAGE4.md`](STAGE4.md) 的 1116 项全通过基线，完整保留 `build/stage4-audit/`、`src/testcase/std/optional.ink` 及所有 `docs/` 文件未修改）。目标上下文统一为 `x86_64-pc-windows-msvc`（64 位、小端、MSVC ABI）；宿主构建配置（`Debug`/`Release`）、`INK_BUILD_MODE` 与原生测试产物优化等级（`O0`/`O2`）保持独立。
+- **起点与目标配置**：基线提交 `2323b3e9`（继承 [`STAGE4.md`](STAGE4.md) 的 1116 项全通过基线）。目标上下文统一为 `x86_64-pc-windows-msvc`（64 位、小端、MSVC ABI）；宿主构建配置（`Debug`/`Release`）、`INK_BUILD_MODE` 与原生测试产物优化等级（`O0`/`O2`）保持独立。
 - **Sema 子模块边界与无环约束修复**：Stage 5 集成阶段通过 `check_frontend_dependencies.py` 暴露了 12 处 Sema 反向头文件依赖与 `sema/comptime <-> sema/expand` 循环。未放宽任何边界策略，而是通过纯记录下沉与回调解耦彻底清零：
   - 将纯数据记录 `SplicedCodeSlot`、`ResolvedDynamicIdent` 移至 [`sema_records.h`](src/include/ink/sema/session/sema_records.h)，并在 [`SemaSession`](src/include/ink/sema/session/sema_session.h) 提供 `findCodeSubstitution`；
   - 在 [`SemaServices`](src/include/ink/sema/session/sema_services.h) 新增 4 项窄回调（`CheckReadonlySharedTypeAdmissible`、`SpliceCodeFragment`、`SpliceCodeSequence`、`ResolveDynamicIdent`），移除 `type_resolver.cpp`、`nominal_checker.cpp`、`generic_deducer.cpp`、`template_phase1.cpp` 与 `type_checker.h` 对 `sema/expand` / `sema/comptime` 的反向依赖；
@@ -33,8 +43,8 @@
 
 | 包名与模式 | 源码与模块映射（含中间目录） | 代表性声明 / 实例键与语言项绑定 | 直接依赖 | 封口状态与诊断 | 编译期断言与 HIR 快照对照 |
 | --- | --- | --- | --- | --- | --- |
-| `std.builtin`（`BuildingBuiltin`） | [`src/std/builtin.ink`](src/std/builtin.ink) -> `std.builtin`（中间目录 `std`） | 绑定 `optional[T]`、`TypeInfo`、`AttrInfo`、`TypeDeclInfo`、`WrapFuncInfo`、`CodeKind`、`TypeAugment`、`InterfaceAugment`、`FuncWrap` 等全部内建语言项 | 无 | 成功封口，交付只读快照；0 错误 0 告警 | `TypeInfo` 字段表非空且供下游只读重映射 |
-| `std.core`（`BuildingCore`） | [`src/std/core/mod.ink`](src/std/core/mod.ink) -> `std.core`；[`src/std/core/util.ink`](src/std/core/util.ink) -> `std.core.util`（中间目录 `std`） | `std.core.Range[T]`、`std.core.SliceIterator[T]`（4 成员模板骨架）、10 项 Prelude 白名单、`i32.MIN`/`MAX` 及核心 `extend` 绑定 | `std.builtin` | 成功封口，交付只读快照；0 错误 0 告警 | 跨会话导出完整 `TemplateSkeleton`、`ExpandedContainer` 与 `ExtendRegistry` 扩展集 |
+| `std.builtin`（`BuildingBuiltin`） | [`src/std/builtin.ink`](src/std/builtin.ink) -> `std.builtin`（中间目录 `std`） | 绑定 `optional[T]`、`TypeInfo`、`AttrInfo`、`TypeDeclInfo`、`WrapFuncInfo`、`CodeKind`、`TypeAugment`、`InterfaceAugment`、`FuncWrap` 等全部内建语言项 | 无 | 成功，0 错误，6 条 `INK-S9019` | `TypeInfo` 字段表非空且供下游只读重映射 |
+| `std.core`（`BuildingCore`） | [`src/std/core/mod.ink`](src/std/core/mod.ink) -> `std.core`；[`src/std/core/util.ink`](src/std/core/util.ink) -> `std.core.util`（中间目录 `std`） | `std.core.Range[T]`、`std.core.SliceIterator[T]`（4 成员模板骨架）、10 项 Prelude 白名单、`i32.MIN`/`MAX` 及核心 `extend` 绑定 | `std.builtin` | 成功，0 错误，2 条 `INK-S9019` | 跨会话导出完整 `TemplateSkeleton`、`ExpandedContainer` 与 `ExtendRegistry` 扩展集 |
 | `std.task`（`Normal`） | [`src/std/task/mod.ink`](src/std/task/mod.ink) -> `std.task`（中间目录 `std`） | `std.task.Task[T]`（`TaskType`/`TaskCtor`）、`yieldNow`、`LocalExecutor`、`TaskGroup`、`JoinHandle`、`CompletionSource`、`ThreadPool` | `std.builtin`, `std.core` | 成功封口，交付只读快照；0 错误 0 告警 | `WellKnownItems` 经真实 `std.task` 声明身份绑定 |
 | `std.iter`（`Normal`） | [`src/std/iter/mod.ink`](src/std/iter/mod.ink) -> `std.iter`（中间目录 `std`） | `std.iter.Generator[T]`（`GeneratorType`/`GeneratorCtor`）、`std.iter.AsyncGenerator[T]`（`AsyncGeneratorType`/`AsyncGeneratorCtor`/`AsyncGeneratorNext`）、`GeneratorItems`、`OwnedItems` | `std.builtin`, `std.core`, `std.task` | 成功封口，交付只读快照；0 错误 0 告警 | `WellKnownItems` 经真实 `std.iter` 声明身份绑定 |
 | `lib` / `app`（`NoCore`，两包最小客户程序） | 临时目录 `lib/mod.ink` -> `lib`、`lib/sub/leaf.ink` -> `lib.sub.leaf`（中间目录 `lib.sub`）；`app/mod.ink` -> `app` | `lib.baseValue`、`lib.sub.leaf.leafValue`、`app.answer` | `app` -> `lib` | 成功封口；空输出目录无副作用；多消费者 `c1`/`c2` 隔离；失败/取消（含 `INK-S0111`/`INK-S0115`/`INK-W0005`）不交付快照 | 全部挂载适配器 `isLoadedFromMetadata() == false` |
@@ -43,8 +53,8 @@
 | `ext_a` / `ext_b` / `c_direct` / `c_via_b_{1,2}`（扩展可见性与定义点绑定） | `ext_a`、`ext_b`、`c_direct`、`c_via_b_1`、`c_via_b_2`（及负例 `c_no_ext`、`c_no_dep`） | `ext_a` 上 `extend i32`（`pubDouble` / 私有 `privTriple`）、`ext_b.applyPubDouble[i32]` | `c_direct` -> `ext_a`；`c_via_b_*` -> 仅 `ext_b`（`ext_a` 仅在传递闭包） | `c_direct` 见公开 `pubDouble`（`VAL == 12`）、不可见 `privTriple`；`c_via_b_{1,2}` 交换首次实例化者均通过（`R1 == 18`、`R2 == 30`）；`c_no_ext`/`c_no_dep` 拒绝且不交付快照 | 验证 `ext_b.applyPubDouble` 模板骨架冻结定义点可见扩展 `ext_a`，消费端仅导入 `ext_b` 不泄露 `ext_a` 扩展 |
 | `pkg_a` / `pkg_b` / `pkg_c`（三包身份、转发、变更与失败传播） | `pkg_a`、`pkg_b`、`pkg_c` | `pkg_a.Mark`（可重复属性 x2）、`pkg_a.Target`（`@addExtra` + `@captureEarlyView`）、`pkg_a.shift[i32]`、`pkg_b.FWD_ATTR`/`FWD_PTR`/`FWD_FIELDS`/`FWD_EARLY_VIEW`/`FWD_EXPR`、`pkg_b.relayShift[i32]` | `pkg_b` -> `pkg_a`；`pkg_c` -> `pkg_a`, `pkg_b` | `pkg_a`/`pkg_b`/`pkg_c`（顺序 `{A,B}` 与 `{B,A}`）均封口成功；缺 `pkg_a` 失败，恢复后成功；上游 `pkg_a` 失败时 `pkg_b`/`pkg_c` 均报 `INK-W0005` 且 `Snapshot == nullptr` | `SPLICE_VAL == 22`、`SHIFT_VAL == 15`（改 `pkg_a` 模板体后新快照得 `30`、旧快照仍只读得 `15`）；全部 6 项 `comptime` 身份断言通过 |
 | `coro_app`（真实 `std.task`/`std.iter` 协程专项） | `coro_app` | `std.task.Task[i32]`/`Task[void]`/`Task[&i32]`/`Task[&const IView]`/`Task[Task[i32]]`、`std.iter.Generator[i32]`、`std.iter.AsyncGenerator[i32]`、`@wrapAsync`/`@wrapGen` 私有原体、`coro_app.Task` 同名用户类型 | `std.builtin`, `std.core`, `std.task`, `std.iter` | 正例封口成功（含 `#[allow(unused_variable)]` 抑制，0 错 0 告）；负例按规报 `INK-S0796`、`INK-S0850`、`INK-S0901` | `SFINAE_NM == 2`；`typeof` 与反射断言确认包装后签名与用户同名 `Task` 身份分离 |
-| `opt_verbatim` / `opt_move_assign_check` / `opt_runnable` / `opt_matrix` | 磁盘原文件 [`src/testcase/std/optional.ink`](src/testcase/std/optional.ink)（只读未改）及独立内存副本 | `optional[*i32]`、`optional[optional[*i32]]`、`optional[type]`、`optional[i32]`、`optional[Resource]`、`optional[Pinned]`、`optional[CopyOnlyPinned]`、`optional[MoveTrack]` | `std.builtin`, `std.core` | 原文件报唯一硬错误 `INK-S0820`；仅改 `move(owner)` 报 `INK-S0823`；延迟首次初始化副本与 `opt_matrix` 全通过（0 错）；8 项反转预期均报 `INK-S0970` | 原 `comptime` 块全部断言与 4x2 赋值矩阵及指针稳定性断言均实际执行并通过 |
-| `optional_runtime`（Stage 6.6 运行期对照） | 磁盘原文件 [`src/testcase/std/optional_runtime.ink`](src/testcase/std/optional_runtime.ink) -> `optional_runtime` | 6 个 `#[abi("C")] #[linkExport]` 导出函数及 `Resource`（含 `__move_assign__`）、`Pinned`、`CopyOnlyPinned` | `std.builtin`, `std.core` | 成功封口，交付只读快照；0 错误 0 告警 | 已在 HIR 中核实全部 6 个 C ABI 导出函数完整存在，待 Stage 6.6 正式链接并宿主执行 |
+| `opt_verbatim` / `opt_matrix` | 磁盘原文件 [`src/testcase/std/optional.ink`](src/testcase/std/optional.ink)及独立内存副本 | `optional[*i32]`、`optional[optional[*i32]]`、`optional[type]`、`optional[i32]`、`optional[Resource]`、`optional[Pinned]`、`optional[CopyOnlyPinned]`、`optional[MoveTrack]` | `std.builtin`, `std.core` | 原文件成功，5 条 `INK-S9019` 和 2 条 `INK-S9001`。已初始化目标的两份负例分别报 `INK-S0820` 和 `INK-S0823`。LF、CRLF 各 8 项反转均报 `INK-S0970` | 原 `comptime` 块全部断言与 4x2 赋值矩阵及指针稳定性断言均实际执行并通过 |
+| `optional_runtime`（Stage 6.6 运行期对照） | 磁盘原文件 [`src/testcase/std/optional_runtime.ink`](src/testcase/std/optional_runtime.ink) -> `optional_runtime` | 6 个 `#[abi("C")] #[linkExport]` 导出函数及 `Resource`（含 `__move_assign__`）、`Pinned`、`CopyOnlyPinned` | `std.builtin`, `std.core` | 成功，0 错误，4 条 `INK-S9019` | 已在 HIR 中核实全部 6 个 C ABI 导出函数完整存在，待 Stage 6.6 正式链接并宿主执行 |
 
 ## 专项验证明细
 
@@ -61,18 +71,14 @@
 - 消费包 `coro_app` 完整覆盖：类型别名 `using IntTask = StdTask[i32]`、用户同名 `struct Task` 与 `std.task.Task` 身份隔离、`Task[void]`、`Task[&i32]`/`Task[&const i32]`/`Task[&const IView]`、嵌套 `Task[Task[i32]]`、`for await`、`@wrapAsync`/`@wrapGen` 包装 `async func` 与 `generator func` 并通过 `originalCall` 调用私有原体、接口兑现（`Worker : IAsyncWorker`）、`typeof` 与反射签名校验、`#[allow(unused_variable)]` 词法告警抑制、以及泛型 SFINAE 回退（`SFINAE_NM == 2`）。
 - 负例全部检出：非法生成器元素 `Generator[&i32]` / `Generator[void]` / `Generator[NonMovable]` 均报 `INK-S0796`（`SemaInvalidGeneratorType`）；选中协程体返回局部悬空借用报 `INK-S0850`（`SemaDanglingDirectBorrow`）；编译期实际调用 `async func` 报 `INK-S0901`（`SemaComptimeForbiddenOperation`）。
 
-### 3. `src/testcase/std/optional.ink` 原文件验证与规范-夹具冲突记录（`Stage5OptionalTest`）
+### 3. 可选值的首次初始化和赋值（`Stage5OptionalTest`）
 
-原文件 [`src/testcase/std/optional.ink`](src/testcase/std/optional.ink) 保持 **0 字节修改**（`git diff src/testcase/std/optional.ink` 为空），原样检查暴露出一处明确的**规范与早期夹具冲突**，按要求完整记录出处、最小示例与实测差异，不擅自修改语言规则或原文件：
+[磁盘夹具](src/testcase/std/optional.ink) 用 `var movedTarget: optional[Resource];` 声明尚未初始化的局部变量，再用 `movedTarget = move(owner);` 完成首次初始化。检查直接执行它的声明级 `comptime` 块，核对空值与空指针、嵌套可选值、编译期类型、析构计数和空回调短路。测试针对 LF 和 CRLF 各生成 8 份独立副本，每份只反转一项预期。逐一断言唯一硬错误为 `INK-S0970`，位置在对应的 `compileError` 调用内。
 
-- **规范出处**：
-  1. [`docs/semantic/03-memory-and-ownership.md#mem-copy-protocol`](docs/semantic/03-memory-and-ownership.md#mem-copy-protocol)（`[DONE]`）：类型声明自定义 `__deinit__` 时，不会自动合成缺失的 `__copy__`/`__assign__`/`__move_assign__`。[`optional.ink`](src/testcase/std/optional.ink#L1-L12) 的 `#[noncopyable] public struct Resource` 声明了自定义 `__deinit__` 且未声明 `__move_assign__`，因此 `isMoveAssignable(Resource) == false`。
-  2. [`docs/std/optional.md`](docs/std/optional.md) 中 `optional[T].__move_assign__` 受 `comptime if (isMovable(T) && isMoveAssignable(T))` 约束，且 `optional[T]` 自身声明自定义 `__deinit__`，故 `optional[Resource]` 既无 `__assign__` 也无 `__move_assign__`。
-  3. [`docs/semantic/03-memory-and-ownership.md#mem-raii-assign`](docs/semantic/03-memory-and-ownership.md#mem-raii-assign)（`[DONE]`）：对已初始化结构体左值赋同类型左值走拷贝赋值协议（不得隐式移动）。
-- **最小示例与可观察差异**（[`src/testcase/std/optional.ink`](src/testcase/std/optional.ink#L75-L76)）：
-  - 原文：`var movedTarget = optional[Resource](); movedTarget = owner;` -> 原样检查产生**唯一 1 条**硬错误 `INK-S0820`（`SemaNotCopyAssignable`，其余全部类型检查与协议约束无错）。
-  - 仅将第 76 行改为 `movedTarget = move(owner);`（独立内存副本）-> 按 `mem-copy-protocol` 产生硬错误 `INK-S0823`（`SemaNotMoveAssignable`）。
-  - 在独立内存副本中将第 75–76 行改为延迟首次初始化（`var movedTarget: optional[Resource]; movedTarget = move(owner);`）-> 整个声明级 `comptime` 块完整执行通过，精确验证 `empty` vs 存 `nullptr`、嵌套 `optional`、`optional[type]`、`drops == 1`（`take` 后）、`drops == 2`（作用域退出后）、`Pinned`、`CopyOnlyPinned` 及空回调短路 `calls == 0`；在 8 份独立副本中分别反转这 8 项断言均检出 `INK-S0970`（`SemaUserCompileError`）。
+依据[拷贝协议](docs/semantic/03-memory-and-ownership.md#mem-copy-protocol)、[赋值与生命周期](docs/semantic/03-memory-and-ownership.md#mem-raii-assign)和 [optional 约束](docs/std/optional.md)，`Resource` 自定义析构且未声明移动赋值。把目标改为已初始化后，拷贝赋值报 `INK-S0820`，移动赋值报 `INK-S0823`。两条负例保留了原问题的触发条件。
+
+默认策略保留真实的 `manual_move` 与未使用变量警告。测试核对源位置、数量和严重性，并确认将 `manual_move` 设为 `deny` 后拒绝交付快照。
+
 - **完整赋值矩阵与原指针稳定性**（`Stage5OptionalTest.OptionalAssignmentMatrixCapabilitiesAndPointerStability`）：验证 `optional[i32]`（4 种拷贝赋值）与带 `__move_assign__` 的 `optional[MoveTrack]`（4 种移动赋值），核实两侧有值赋值时原 `asPtr()` 指向的活跃载荷原地更新且寿命连续（与 `emplace` 先析构旧载荷再重建严格区分），并核对 4 类能力限制（`isCopyConstructible`/`isCopyAssignable`/`isMovable`/`isMoveAssignable`）。
 
 ## 验收结果、归档日志与负例探针
@@ -119,7 +125,7 @@
 | 原生集成与发布 | 沿用 Stage 2–4 Windows x64 O0/O2 原生与宿主回归（全部继续通过）；`CheckOnly` 路径按设计不触发代码生成、发布与链接 | Stage 6 正式 `.inkmeta` 发布、混合已发布依赖复验、`optional_runtime.ink` 正式原生链接执行（6.6）与协程执行器；非 Windows x64 宿主未执行 |
 | 追加装载与工作区调度 | 保持既有接口兼容 | Stage 7 完整工作区调度、Stage 8 追加装载 |
 
-- **未决项与保留冲突**：[`reflect-dynamic-type`](docs/semantic/10-reflection.md#reflect-dynamic-type)（运行期构造新类型）与[独占拥有指针](docs/todo.md#独占拥有指针) 保持 `[OPEN]` 未改动；[`src/testcase/std/optional.ink`](src/testcase/std/optional.ink#L75-L76) 与 `mem-copy-protocol`/`mem-raii-assign` 的冲突按规范保留原文件未改，待后续统一修订夹具或相关设计决定。
+- **未决项**：[`reflect-dynamic-type`](docs/semantic/10-reflection.md#reflect-dynamic-type)（运行期构造新类型）与[独占拥有指针](docs/todo.md#独占拥有指针) 保持 `[OPEN]` 未改动。
 
 ## 复验命令
 

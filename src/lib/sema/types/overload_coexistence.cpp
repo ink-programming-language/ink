@@ -34,24 +34,31 @@ namespace ink::sema
             return std::ranges::any_of(Fn.Signature.Params, IsError);
         }
 
-        bool parametersConflict(const SemSignatureDetail& Left, const SemSignatureDetail& Right, const hir::TypeTable& Types)
-        {
-            INK_RETURN_IF((Left.ReceiverIsMutRef && Right.ReceiverIsConstRef) || (Left.ReceiverIsConstRef && Right.ReceiverIsMutRef), false);
-            const auto Match = [&Types](const SemParamDetail& L, const SemParamDetail& R)
-            {
-                // Only two explicit labels can distinguish otherwise identical parameters.
-                const bool BothLabeled = !L.IsAnonymous && !L.IsPack && !R.IsAnonymous && !R.IsPack;
-                return (!BothLabeled || L.Name == R.Name) && stripRefForOverload(L.Type, Types) == stripRefForOverload(R.Type, Types);
-            };
-            return std::ranges::equal(Left.Params, Right.Params, Match);
-        }
-
         std::pair<core::SourceId, core::SourceRange> diagnosticSiteForEntry(const ScopeBindingEntry& Entry, const SemDeclHeader& Header) noexcept
         {
             INK_RETURN_IF(Entry.IsImported && Entry.ImportSource.valid(), {Entry.ImportSource, Entry.ImportSpan});
             return {Header.Origin.Source, Header.Origin.Span};
         }
     } // namespace
+
+    bool OverloadCoexistenceChecker::parametersConflict(const SemSignatureDetail& Left, const SemSignatureDetail& Right, const hir::TypeTable& Types)
+    {
+        INK_RETURN_IF((Left.ReceiverIsMutRef && Right.ReceiverIsConstRef) || (Left.ReceiverIsConstRef && Right.ReceiverIsMutRef), false);
+        std::span<const SemParamDetail> L = Left.Params;
+        std::span<const SemParamDetail> R = Right.Params;
+        if (Left.HasReceiver != Right.HasReceiver)
+        {
+            auto& StaticParams = Left.HasReceiver ? R : L;
+            const auto& Method = Left.HasReceiver ? Left : Right;
+            INK_RETURN_IF(StaticParams.empty() || stripRefForOverload(StaticParams.front().Type, Types) != stripRefForOverload(Method.CanonicalSig.ReceiverType, Types), false);
+            StaticParams = StaticParams.subspan(1U);
+        }
+        return std::ranges::equal(L, R, [&Types](const SemParamDetail& A, const SemParamDetail& B)
+                                  {
+                                      const bool BothLabeled = !A.IsAnonymous && !A.IsPack && !B.IsAnonymous && !B.IsPack;
+                                      return (!BothLabeled || A.Name == B.Name) && stripRefForOverload(A.Type, Types) == stripRefForOverload(B.Type, Types);
+                                  });
+    }
 
     OverloadCoexistenceChecker::OverloadCoexistenceChecker(SemaSession& Session)
         : Session(Session)

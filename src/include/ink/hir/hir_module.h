@@ -14,6 +14,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 namespace ink::hir
@@ -430,6 +431,7 @@ namespace ink::hir
             std::uint32_t ModuleIndex = 0;
             std::string CanonicalModulePath;
             std::vector<const HirFuncBody*> Functions;
+            std::unordered_set<const HirFuncBody*> AddedFunctions;
             std::vector<HirGlobalVar> Globals;
             std::vector<HirDynamicInitEntry> DynamicInitEntries;
             std::vector<HirInitHookEntry> InitHooks;

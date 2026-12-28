@@ -15,6 +15,7 @@
 #include "ink/sema/session/query_key.h"
 #include "ink/sema/session/sema_ids.h"
 #include "ink/sema/session/sema_records.h"
+#include "ink/sema/session/sema_services.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -30,19 +31,6 @@
 namespace ink::sema
 {
     class SemaSession;
-
-    struct EvalBudgetFrame
-    {
-            std::uint64_t ExecutedSteps = 0;
-            std::size_t CallDepthBase = 0;
-    };
-
-    struct EvalBudgetCheckpoint
-    {
-            std::vector<EvalBudgetFrame> Frames;
-            std::uint64_t ExpansionSteps = 0;
-            std::size_t ExpansionScopeDepth = 0;
-    };
 
     struct PendingAssignmentDestination
     {
@@ -121,7 +109,7 @@ namespace ink::sema
             std::function<ExpansionResult<hir::TypeId>(const hir::HirConstructMetaTypeExpr&, std::span<const ComptimeValue>, core::SourceId, core::SourceRange)> ConstructMetaType;
     };
 
-    class ComptimeEvaluator final
+    class ComptimeEvaluator final : public ExpansionBudget
     {
         public:
             explicit ComptimeEvaluator(SemaSession& Session, ComptimeEvalHooks Hooks = {});
@@ -137,16 +125,24 @@ namespace ink::sema
             ExpansionResult<hir::ConstValId> evaluateAndMaterialize(const hir::HirFuncBody* OwningBody, const hir::HirExpr* Expr, hir::TypeId ExpectedType, MaterializeTargetKind TargetKind, core::SourceId Source, core::SourceRange Span, std::span<const hir::StmtTemporaryCleanup> StmtTemps = {}, bool* OutAlreadyDiagnosed = nullptr);
             bool executeExpansionComptimeBlock(const hir::HirFuncBody* OwningBody, const hir::HirBlockStmt* Block, core::SourceId Source, core::SourceRange Span);
             std::optional<ComptimeValue> invokeDecoratorFunction(const hir::HirFuncBody* Body, std::span<const ComptimeValue> Args, core::SourceId CallSource, core::SourceRange CallSpan);
-            ExpansionResult<std::vector<ComptimeValue>> evaluateIterableElements(const hir::HirFuncBody* SetupBody, const hir::HirExpr* SourceExpr, hir::ResolvedMethodRef IterMethod, hir::TypeId IterType, hir::ResolvedMethodRef NextMethod, hir::TypeId OptionalType, hir::ResolvedMethodRef HasValueMethod, hir::ResolvedMethodRef TakeMethod, hir::TypeId ElementType, core::SourceId Source, core::SourceRange Span);
+            ExpansionResult<bool> evaluateIterableElements(const hir::HirFuncBody* SetupBody, const hir::HirExpr* SourceExpr, hir::ResolvedMethodRef IterMethod, hir::TypeId IterType, hir::ResolvedMethodRef NextMethod, hir::TypeId OptionalType, hir::ResolvedMethodRef HasValueMethod, hir::ResolvedMethodRef TakeMethod, hir::TypeId ElementType, core::SourceId Source, core::SourceRange Span, bool Borrow, const std::function<bool(const ComptimeValue&)>& Visit);
 
-            void beginExpansionBudgetScope() noexcept;
-            void endExpansionBudgetScope() noexcept;
-            std::optional<core::Diagnostic> consumeExpansionStep(core::SourceId Source, core::SourceRange Span);
-            EvalBudgetCheckpoint saveBudget() const;
-            void restoreBudget(const EvalBudgetCheckpoint& Checkpoint);
+            void beginExpansionBudgetScope(std::uint64_t PreviousSteps = 0) noexcept override;
+            std::uint64_t endExpansionBudgetScope() noexcept override;
+            std::optional<core::Diagnostic> consumeExpansionStep(core::SourceId Source, core::SourceRange Span) override;
+            EvalBudgetCheckpoint saveBudget() const override;
+            void restoreBudget(const EvalBudgetCheckpoint& Checkpoint) override;
 
             std::uint32_t beginLexicalBlockHeapScope() noexcept;
             std::uint32_t registerPersistentComptimeVar(std::uint64_t OuterComptimeVarKey, std::uint64_t ExpansionBoundary, hir::TypeId VarType, bool IsConst, core::SourceId Source, core::SourceRange Span);
+            std::uint64_t replaceExpansionBoundary(std::uint64_t NewBoundary) noexcept
+            {
+                const auto Previous = ActiveExpansionBoundary;
+                ActiveExpansionBoundary = NewBoundary;
+                return Previous;
+            }
+
+            std::optional<core::Diagnostic> initializePersistent(std::uint64_t Key, const ComptimeValue& Value, core::SourceId Source, core::SourceRange Span);
             PersistentComptimeVarEntry persistentBinding(std::uint64_t OuterComptimeVarKey) const;
             std::expected<ComptimeValue, core::Diagnostic> readPersistentComptimeVarSnapshot(std::uint64_t OuterComptimeVarKey, core::SourceId Source, core::SourceRange Span) const;
             std::optional<core::Diagnostic> commitPersistentWrite(std::uint64_t OuterComptimeVarKey, const InitializedDestination& Written, core::SourceId Source, core::SourceRange Span);
@@ -180,6 +176,9 @@ namespace ink::sema
                     EvalResult ReturnValue;
             };
 
+            void popEvaluationFrame(std::size_t FrameIdx, core::SourceId Source, core::SourceRange Span, bool PopBudget);
+            std::size_t pushEvaluationFrame(const hir::HirFuncBody* OwningBody, core::SourceId Source, core::SourceRange Span);
+            ExpansionResult<hir::ConstValId> evaluateConstantInFrame(const hir::HirFuncBody* OwningBody, const hir::HirExpr* Expr, hir::TypeId ExpectedType, std::optional<MaterializeTargetKind> TargetKind, core::SourceId Source, core::SourceRange Span, std::span<const hir::StmtTemporaryCleanup> StmtTemps, bool* OutAlreadyDiagnosed);
             std::optional<core::Diagnostic> stepAndCheckBudget(core::SourceId Source, core::SourceRange Span, std::uint64_t Count = 1U);
             std::optional<core::Diagnostic> checkOriginalSlotAccess(const ComptimeFrame& Frame, const ConstPtrVal& Address, core::SourceId Source, core::SourceRange Span) const;
             std::optional<core::Diagnostic> checkProtectedAssignmentTargets(const ConstPtrVal& Address, core::SourceId Source, core::SourceRange Span) const;
@@ -198,16 +197,21 @@ namespace ink::sema
             ExpansionResult<ComptimeValue> evalValueInFrame(std::size_t FrameIdx, const hir::HirExpr* Expr);
             ExpansionResult<EvalResult> evalCallExpr(std::size_t FrameIdx, const hir::HirCallExpr& Call, EvalDestination Destination);
             ExpansionResult<EvalResult> evalIntrinsicCall(std::size_t FrameIdx, const hir::HirCallExpr& Call, const hir::HirIntrinsicCallTarget& Intrinsic, EvalDestination Destination);
+            ExpansionResult<EvalResult> initializeValue(std::size_t FrameIdx, const hir::HirExpr* Arg, const ConstPtrVal& To, core::SourceId Src, core::SourceRange Spn);
             ExpansionResult<EvalResult> evalConstructExpr(std::size_t FrameIdx, const hir::HirConstructExpr& Ctor, EvalDestination Destination);
+            ExpansionResult<ComptimeValue> applyBinaryOp(hir::HirBinaryOpKind Op, hir::TypeId ResultType, const ComptimeValue& LhsVal, const ComptimeValue& RhsVal, core::SourceId Src, core::SourceRange Spn);
             ExpansionResult<ComptimeValue> evalBinaryOp(std::size_t FrameIdx, const hir::HirBinaryArithExpr& Bin);
             ExpansionResult<ComptimeValue> evalUnaryOp(std::size_t FrameIdx, const hir::HirUnaryArithExpr& Un);
+            std::expected<ComptimeValue, core::Diagnostic> arraySliceView(const ConstPtrVal& Place, hir::TypeId ArrayType, hir::TypeId SliceType, core::SourceId Src, core::SourceRange Spn);
             ExpansionResult<EvalResult> evalCastExpr(std::size_t FrameIdx, const hir::HirCastExpr& Cast, EvalDestination Destination);
             std::optional<core::Diagnostic> runCopyValue(std::size_t FrameIdx, const ConstPtrVal& SrcPtr, const ConstPtrVal& DstPtr, hir::TypeId Type, bool IsBaseSubobject, std::uint32_t OuterTargetAllocId, core::SourceId Source, core::SourceRange Span);
-            std::optional<core::Diagnostic> runDropInPlace(std::size_t FrameIdx, const ConstPtrVal& TargetPtr, hir::TypeId Type, bool CheckUnionNontrivial, core::SourceId Source, core::SourceRange Span);
+            std::optional<core::Diagnostic> runDropInPlace(std::size_t FrameIdx, const ConstPtrVal& TargetPtr, hir::TypeId Type, bool CheckUnionNontrivial, core::SourceId Source, core::SourceRange Span, bool KeepTarget = false);
             std::optional<core::Diagnostic> executeAssignUpdate(std::size_t FrameIdx, const ConstPtrVal& TargetPtr, const hir::AssignmentUpdate& Update, EvalResult& RhsVal, const std::optional<ConstPtrVal>& RhsPlace, hir::TypeId TargetType, core::SourceId Source, core::SourceRange Span);
 
             ExpansionResult<ControlSignal> executeStmt(std::size_t FrameIdx, const hir::HirStmt* Stmt);
             ExpansionResult<ControlSignal> executeSlotInitStmt(std::size_t FrameIdx, const hir::HirSlotInitStmt& Init);
+            bool assignmentTargetLive(std::size_t FrameIdx, const ConstPtrVal& Target, const hir::AssignmentPlan& Plan) const;
+            ConstPtrVal selectAssignmentDestination(std::size_t FrameIdx, const PendingAssignmentDestination& Pending);
             ExpansionResult<ControlSignal> executeAssignStmt(std::size_t FrameIdx, const hir::HirAssignStmt& Assign);
             ExpansionResult<ControlSignal> executeExprStmt(std::size_t FrameIdx, const hir::HirExprStmt& ExprStmt);
             ExpansionResult<ControlSignal> executeIfStmt(std::size_t FrameIdx, const hir::HirIfStmt& If);
@@ -236,6 +240,7 @@ namespace ink::sema
             std::uint64_t ExpansionSteps = 0;
             std::size_t ExpansionScopeDepth = 0;
             std::vector<LexicalBlockComptimeScope> LexicalBlockScopes;
+            std::uint64_t ActiveExpansionBoundary = 0U;
             std::unordered_map<std::uint64_t, std::uint32_t> PersistentComptimeVarAllocIds;
             std::deque<ComptimeFrame> CallStack;
     };

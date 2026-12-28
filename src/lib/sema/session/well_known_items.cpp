@@ -4,6 +4,8 @@
 #include "ink/core/name/name_pool.h"
 #include "ink/core/support/core_define.h"
 #include "ink/core/support/macro_utils.h"
+#include "ink/frontend/ast/ast_expr.h"
+#include "ink/frontend/ast/ast_type.h"
 #include "ink/frontend/ast/ast_stmt.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
 #include "ink/sema/session/sema_session.h"
@@ -156,9 +158,22 @@ namespace ink::sema
 
             if (Desc.IsTemplate)
             {
-                const auto* Tpl = FnAst->modifiers().Template;
-                INK_RETURN_IF(Tpl == nullptr || Tpl->Params.size() != 1U || Tpl->Params[0].normal() == nullptr || Tpl->Params[0].normal()->IsPack || Tpl->Params[0].normal()->DefaultValue != nullptr, Fail("expected single non-pack template type parameter"));
-                return true;
+                using Op = hir::HirRuntimeReflectOpKind;
+                const auto Signature = [&]() -> BootstrapSignature
+                {
+                    switch (Desc.Op)
+                    {
+                    case Op::TypeInfoFindMethodInInterface:
+                        return {1U, "optional[RuntimeMethodInfo]", "&const string"};
+                    case Op::FieldGetPtr:
+                        return {1U, "*const $0", "*const u8"};
+                    case Op::FieldGetMutPtr:
+                        return {1U, "*$0", "*u8"};
+                    default:
+                        return {1U, "*const $0"};
+                    }
+                }();
+                return WellKnownItems::matchesBootstrapSignature(MethodHdr, Signature, true) || Fail("template, parameter or return type mismatch");
             }
 
             const SemFunctionDetail* Detail = Session.findFunctionDetail(MethodHdr.Def);
@@ -619,6 +634,79 @@ namespace ink::sema
         }
 
         return AllOk;
+    }
+
+    bool WellKnownItems::matchesBootstrapSignature(const SemDeclHeader& Header, BootstrapSignature Signature, bool Placeholder)
+    {
+        namespace ast = frontend::ast;
+        INK_RETURN_IF(!Header.AstDecl || Header.IsComptime || Header.IsGenerator || Header.IsAsync || Header.IsStatic, false);
+        const auto* Function = ast::dynCast<ast::FuncDecl>(Header.AstDecl);
+        const auto* Composite = ast::dynCast<ast::CompositeTypeDecl>(Header.AstDecl);
+        const auto* Template = Function ? Function->modifiers().Template : Composite ? Composite->modifiers().Template
+                                                                                     : nullptr;
+        INK_RETURN_IF((Template ? Template->Params.size() : 0U) != Signature.TemplateArity || (Template && Template->Where), false);
+        const auto MatchesName = [&](core::Name Name, std::string_view Pattern)
+        {
+            if (Pattern.starts_with('$'))
+            {
+                const auto I = static_cast<std::size_t>(Pattern[1] - '0');
+                return Template && I < Template->Params.size() && Template->Params[I].normal() && Template->Params[I].normal()->Name.isIdentifier() && Template->Params[I].normal()->Name.identifier() == Name;
+            }
+            return core::NamePool::instance().text(Name) == Pattern;
+        };
+        const auto MatchesType = [&](const ast::TypeNode* Type, std::string_view Pattern)
+        {
+            if (Pattern.starts_with('*') || Pattern.starts_with('&'))
+            {
+                const bool IsPtr = Pattern.front() == '*';
+                Pattern.remove_prefix(1);
+                const bool IsConst = Pattern.starts_with("const ");
+                if (IsConst)
+                {
+                    Pattern.remove_prefix(6);
+                }
+                if (IsPtr)
+                {
+                    const auto* Pointer = ast::dynCast<ast::PointerType>(Type);
+                    INK_RETURN_IF(!Pointer || Pointer->IsConst != IsConst, false);
+                    Type = Pointer->Inner;
+                }
+                else
+                {
+                    const auto* Ref = ast::dynCast<ast::ReferenceType>(Type);
+                    INK_RETURN_IF(!Ref || Ref->IsConst != IsConst, false);
+                    Type = Ref->Inner;
+                }
+            }
+            const auto* Named = ast::dynCast<ast::NamedType>(Type);
+            INK_RETURN_IF(!Named || Named->Segments.size() != 1U, false);
+            const auto& Leaf = Named->Segments.front();
+            const auto Start = Pattern.find('[');
+            INK_RETURN_IF(!Leaf.name() || !Leaf.name()->isIdentifier() || !MatchesName(Leaf.name()->identifier(), Pattern.substr(0, Start)), false);
+            INK_RETURN_IF(Start == std::string_view::npos, Leaf.Suffixes.empty());
+            const auto* Args = Leaf.Suffixes.size() == 1U ? Leaf.Suffixes.front().genericArgs() : nullptr;
+            INK_RETURN_IF(!Args || Args->size() != 1U || Args->front().Label || Args->front().IsPackExpansion, false);
+            const auto* Arg = ast::dynCast<ast::IdentifierExpr>(Args->front().Value);
+            return Arg && MatchesName(Arg->Name, Pattern.substr(Start + 1U, Pattern.size() - Start - 2U));
+        };
+        if (Template)
+        {
+            for (const auto& Item : Template->Params)
+            {
+                const auto* Param = Item.normal();
+                INK_RETURN_IF(!Param || !Param->Name.isIdentifier() || Param->IsPack || Param->DefaultValue || !MatchesType(Param->Type, "type"), false);
+            }
+        }
+        INK_RETURN_IF(Signature.Result.empty(), Header.Kind == SemDeclKind::Struct);
+        const auto* Fn = ast::dynCast<ast::FuncDecl>(Header.AstDecl);
+        INK_RETURN_IF(!Fn || Fn->Receiver.has_value() != (Header.Kind == SemDeclKind::Method) || Fn->Params.HasCVariadic || Fn->Params.Params.size() != Signature.arity() || !MatchesType(Fn->ReturnType, Signature.Result), false);
+        INK_RETURN_IF(Placeholder && (!Fn->Body || !Fn->Body->Statements.empty()), false);
+        for (std::size_t I = 0U; I < Signature.arity(); ++I)
+        {
+            const auto* P = Fn->Params.Params[I].normal();
+            INK_RETURN_IF(!P || P->IsForward || P->IsPack || P->DefaultValue || !MatchesType(P->Type, I == 0U ? Signature.First : Signature.Second), false);
+        }
+        return true;
     }
 
     bool WellKnownItems::verifyCoreModuleBindings(SemaSession& Session, std::span<const ModuleId> CoreModules) const

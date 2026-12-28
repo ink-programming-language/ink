@@ -197,7 +197,7 @@ namespace ink::sema
     {
     }
 
-    bool FlowAnalyzer::analyzeFunction(hir::MutableHirFuncBody& MutableBody)
+    bool FlowAnalyzer::analyzeFunction(hir::MutableHirFuncBody& MutableBody, const std::function<bool(std::uint64_t)>& OriginalInitialized)
     {
         Body = &MutableBody;
         ActiveScope = MutableBody.paramCleanupScope();
@@ -240,13 +240,16 @@ namespace ink::sema
                 INK_RETURN_IF(!Info, false);
                 Entry.ConstructorFields.assign(Info->Fields.size(), SlotState::Uninitialized);
             }
-            if (Slot.DeclarationScope.valid() && Slot.DeclarationScope.Index < SlotsByScope.size())
+            if (Slot.Kind != hir::LocalSlotKind::OuterComptimeVar && Slot.DeclarationScope.valid() && Slot.DeclarationScope.Index < SlotsByScope.size())
             {
                 SlotsByScope[Slot.DeclarationScope.Index].push_back(SlotId);
             }
-            if (Slot.Kind == hir::LocalSlotKind::Param || Slot.Kind == hir::LocalSlotKind::ReceiverSelf || Slot.Kind == hir::LocalSlotKind::ClosureEnv)
+            if (Slot.Kind == hir::LocalSlotKind::Param || Slot.Kind == hir::LocalSlotKind::ReceiverSelf || Slot.Kind == hir::LocalSlotKind::ClosureEnv || Slot.Kind == hir::LocalSlotKind::OuterComptimeVar)
             {
-                Entry.LocalSlotStates[I] = SlotState::Initialized;
+                if (Slot.Kind != hir::LocalSlotKind::OuterComptimeVar || !OriginalInitialized || OriginalInitialized(Slot.OuterComptimeVarKey))
+                {
+                    Entry.LocalSlotStates[I] = SlotState::Initialized;
+                }
                 Slots[I].ReadOrBorrowed = true;
             }
             else if (Slot.Kind == hir::LocalSlotKind::SretTarget)

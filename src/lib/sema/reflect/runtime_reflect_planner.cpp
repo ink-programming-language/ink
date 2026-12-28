@@ -97,33 +97,6 @@ namespace ink::sema
     {
     }
 
-    bool RuntimeReflectPlanner::typeHasReflectMetadata(const SemaSession& Session, hir::TypeId Type) noexcept
-    {
-        INK_RETURN_IF(!Type.valid() || !Session.typeTable().contains(Type), false);
-        const hir::SemType& T = Session.typeTable().get(Type);
-        if (T.Kind != hir::SemTypeKind::Nominal && T.Kind != hir::SemTypeKind::NominalInstance)
-        {
-            return false;
-        }
-        if (!T.NominalDef.valid() || hir::hasTypeFlag(T.Flags, hir::TypeFlags::IsComptimeOnly | hir::TypeFlags::IsOpaqueFfi))
-        {
-            return false;
-        }
-        const DeclAttrSummary* Attrs = nullptr;
-        if (T.InstanceKey != nullptr)
-        {
-            if (const auto* InstAttrs = Session.findInstantiatedAttrs(T.NominalDef, T.InstanceKey))
-            {
-                Attrs = InstAttrs->DecodedAttrs;
-            }
-        }
-        if (Attrs == nullptr)
-        {
-            Attrs = Session.findDecodedHeaderAttrs(T.NominalDef);
-        }
-        return Attrs != nullptr && Attrs->IsReflect;
-    }
-
     TypeDescRecord RuntimeReflectPlanner::buildTypeDesc(hir::TypeId Type, ReflectMetadataLinkage Linkage, bool HasRttiMetadata) const
     {
         TypeKeyEncoder Encoder(Session);
@@ -188,7 +161,7 @@ namespace ink::sema
             Tag.RecordType = RecordType;
             Tag.RecordTypeKeyHash64 = RecKey.Hash64;
             Tag.RecordTypeKeyBytes = RecKey.Bytes;
-            Tag.TagTypeHasRtti = ReflectTypeSet.contains(RecordType) || typeHasReflectMetadata(Session, RecordType);
+            Tag.TagTypeHasRtti = ReflectTypeSet.contains(RecordType) || Session.typeHasReflectMetadata(RecordType);
             Tag.MaterializedRecordConst = Attr.MaterializedRuntimeTagVal;
             Tag.TypeOccurrence = OccurrenceByRecordType[RecordType]++;
             Out.push_back(std::move(Tag));
@@ -227,7 +200,7 @@ namespace ink::sema
         Meta.TypeKeyBytes = HostKey.Bytes;
 
         // Direct base reflection handle ONLY if direct base itself has #[reflect] (never skip unannotated intermediate base!).
-        if (NomInfo && NomInfo->DirectBaseType.valid() && (ReflectTypeSet.contains(NomInfo->DirectBaseType) || typeHasReflectMetadata(Session, NomInfo->DirectBaseType)))
+        if (NomInfo && NomInfo->DirectBaseType.valid() && (ReflectTypeSet.contains(NomInfo->DirectBaseType) || Session.typeHasReflectMetadata(NomInfo->DirectBaseType)))
         {
             Meta.DirectBaseReflectType = NomInfo->DirectBaseType;
         }
@@ -238,14 +211,14 @@ namespace ink::sema
         computeReflectInterfaceLists(Session, Type, DirectIfaces, AllIfaces);
         for (const hir::TypeId I : DirectIfaces)
         {
-            if (ReflectTypeSet.contains(I) || typeHasReflectMetadata(Session, I))
+            if (ReflectTypeSet.contains(I) || Session.typeHasReflectMetadata(I))
             {
                 Meta.DirectReflectInterfaces.push_back(I);
             }
         }
         for (const hir::TypeId I : AllIfaces)
         {
-            if (ReflectTypeSet.contains(I) || typeHasReflectMetadata(Session, I))
+            if (ReflectTypeSet.contains(I) || Session.typeHasReflectMetadata(I))
             {
                 Meta.AllReflectInterfaces.push_back(I);
             }
@@ -281,7 +254,7 @@ namespace ink::sema
                     FRec.Size = Layout->Fields[I].ByteSize;
                     FRec.EffectiveAlign = Layout->Fields[I].EffectiveAlign;
                 }
-                FRec.FieldTypeHasRtti = ReflectTypeSet.contains(F.FieldType) || typeHasReflectMetadata(Session, F.FieldType);
+                FRec.FieldTypeHasRtti = ReflectTypeSet.contains(F.FieldType) || Session.typeHasReflectMetadata(F.FieldType);
                 FRec.IsPublic = FHdr != nullptr && FHdr->Visibility == frontend::ast::VisibilityKind::Public;
                 FRec.IsConst = F.IsConst;
                 FRec.IsMutable = F.IsMutableAttr;
@@ -336,9 +309,9 @@ namespace ink::sema
                 const auto SKey = Encoder.encodeAndCacheType(Entry.SourceInterface);
                 MRec.SourceIfaceKeyHash64 = SKey.Hash64;
                 MRec.SourceIfaceKeyBytes = SKey.Bytes;
-                MRec.SourceIfaceHasRtti = ReflectTypeSet.contains(Entry.SourceInterface) || typeHasReflectMetadata(Session, Entry.SourceInterface);
+                MRec.SourceIfaceHasRtti = ReflectTypeSet.contains(Entry.SourceInterface) || Session.typeHasReflectMetadata(Entry.SourceInterface);
             }
-            MRec.IsPublic = MHdr->Visibility == frontend::ast::VisibilityKind::Public || Entry.IsAdoptedDefault || hir::hasTypeFlag(Session.typeTable().get(Entry.DeclaringOwnerType).Flags, hir::TypeFlags::IsInterface);
+            MRec.IsPublic = Entry.IsPublic;
             MRec.IsStatic = MHdr->IsStatic;
             MRec.IsVirtual = Entry.IsEffectiveVirtual;
             MRec.ParamCount = static_cast<std::uint32_t>(FnDet->Signature.Params.size());

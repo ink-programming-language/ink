@@ -20,6 +20,17 @@
 
 namespace ink::sema
 {
+    class SemaSession;
+
+    struct OptionalRepresentation
+    {
+            static constexpr std::size_t Storage = 0U;
+            static constexpr std::size_t Engaged = 1U;
+            static constexpr std::size_t FieldCount = 2U;
+            static constexpr std::uint32_t Empty = 0U;
+            static constexpr std::uint32_t Item = 1U;
+    };
+
     enum class PtrOriginKind : std::uint8_t
     {
         Null,
@@ -134,6 +145,29 @@ namespace ink::sema
             std::vector<std::uint64_t> SubobjectPath;
             std::uint64_t InnerByteOffset = 0;
             bool IsRawOffset = false;
+
+            // On a layout-free parent the first laid-out child starts a new addressing domain.
+            hir::TypeId ByteDomainType;
+            std::size_t ByteDomainDepth = 0;
+            std::optional<std::uint64_t> LogicalArrayLength;
+
+            std::uint64_t offsetInDomain() const noexcept
+            {
+                if (!UsesLogicalSlot)
+                {
+                    return ByteOffset;
+                }
+                if (SubobjectPath.empty())
+                {
+                    return SlotIndex;
+                }
+                return LogicalArrayLength ? SubobjectPath.back() : static_cast<std::uint64_t>(IsRawOffset);
+            }
+
+            std::size_t domainDepth() const noexcept
+            {
+                return UsesLogicalSlot ? SubobjectPath.size() - LogicalArrayLength.has_value() : ByteDomainDepth;
+            }
 
             bool operator==(const PtrPosition&) const noexcept = default;
     };
@@ -338,6 +372,7 @@ namespace ink::sema
             static ComptimeValue makeAggregate(hir::TypeId Type, std::vector<ComptimeValue> Elements);
             static ComptimeValue makePackedAggregate(hir::TypeId Type, std::shared_ptr<const std::vector<std::uint8_t>> PackedBytes);
             static ComptimeValue makeRepeatedArray(hir::TypeId Type, ComptimeValue Element);
+            static ComptimeValue makeOptional(const SemaSession& Session, hir::TypeId Type, std::optional<ComptimeValue> Payload);
             static ComptimeValue makeUnion(hir::TypeId Type, std::uint32_t FieldIndex, ComptimeValue FieldValue);
     };
 

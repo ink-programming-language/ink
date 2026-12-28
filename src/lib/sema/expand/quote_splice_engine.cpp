@@ -8,6 +8,7 @@
 #include "ink/frontend/context.h"
 #include "ink/frontend/tokenizer/token.h"
 #include "ink/frontend/tokenizer/unicode.h"
+#include "ink/sema/session/sema_services.h"
 #include "ink/sema/comptime/comptime_value.h"
 #include "ink/sema/resolve/hygiene_table.h"
 #include "ink/sema/resolve/name_resolver.h"
@@ -59,8 +60,9 @@ namespace ink::sema
         }
     } // namespace
 
-    QuoteSpliceEngine::QuoteSpliceEngine(SemaSession& Session) noexcept
-        : Session(Session)
+    QuoteSpliceEngine::QuoteSpliceEngine(SemaSession& Session, ExpansionBudget* Evaluator) noexcept
+        : Session(Session),
+          Evaluator(Evaluator)
     {
     }
 
@@ -190,14 +192,14 @@ namespace ink::sema
         return FragId;
     }
 
-    std::optional<core::Diagnostic> QuoteSpliceEngine::validateQuoteSyntax(const CodeFragmentRecord& Fragment)
+    static std::expected<frontend::parser::ParsedCodeSlot, core::Diagnostic> parseFragment(SemaSession& Session, const CodeFragmentRecord& Fragment, core::SourceId Source, core::SourceRange Span)
     {
         core::DiagnosticEngine LocalDiag(Session.context().sourceManager());
         core::CollectingDiagnosticConsumer Collector;
         core::ScopedDiagnosticConsumer Scope(LocalDiag, Collector);
-        frontend::FrontendContext LocalFrontend(Session.context().sourceManager(), LocalDiag);
+        frontend::FrontendContext LocalFrontend(Session.context().sourceManager(), LocalDiag, Session.context().frontend().limits());
 
-        const auto Parsed = frontend::parser::parseCodeSlot(LocalFrontend, Session.syntheticAstContext(), Fragment.SlotKind, Fragment.Tokens, Fragment.Source, Fragment.Span);
+        auto Parsed = frontend::parser::parseCodeSlot(LocalFrontend, Session.syntheticAstContext(), Fragment.SlotKind, Fragment.Tokens, Fragment.Source.valid() ? Fragment.Source : Source, Fragment.Span);
         bool HasParserErrors = false;
         for (const core::Diagnostic& D : Collector.diagnostics())
         {
@@ -215,55 +217,27 @@ namespace ink::sema
             {
                 Detail = core::formatDiagnosticMessage(Collector.diagnostics().front()).Message;
             }
-            return core::makeDiagnosticBuilder<core::DiagnosticKind::SemaSpliceInvalidFragment>(Fragment.Span, std::string(frontend::ast::codeSlotKindName(Fragment.SlotKind)), std::move(Detail)).source(Fragment.Source).build();
+            return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaSpliceInvalidFragment>(Span, std::string(frontend::ast::codeSlotKindName(Fragment.SlotKind)), std::move(Detail)).source(Source).build());
         }
-        return std::nullopt;
+        return Parsed;
     }
 
-    ExpansionResult<CodeFragmentId> QuoteSpliceEngine::evaluateQuoteExpr(const frontend::ast::QuoteExpr& QuoteAst, std::optional<frontend::ast::CodeSlotKind> ExpectedKind, ScopeId ConstructScope, HygieneId ConstructHygiene, const ExplicitKindEvaluator& EvalExplicitKind)
+    std::optional<core::Diagnostic> QuoteSpliceEngine::validateQuoteSyntax(const CodeFragmentRecord& Fragment)
     {
-        const ModuleId OriginMod = Session.nameResolver().scope(ConstructScope).OwnerModule;
-        core::SourceId Source;
-        if (const SourceModuleProvider* SrcMod = Session.getSourceModule(OriginMod))
-        {
-            Source = SrcMod->sourceId();
-        }
-        const core::SourceRange Span = QuoteAst.getSourceRange();
-
-        std::optional<frontend::ast::CodeSlotKind> SlotKind;
-        if (QuoteAst.KindExpr != nullptr)
-        {
-            if (EvalExplicitKind)
-            {
-                SlotKind = EvalExplicitKind(QuoteAst.KindExpr);
-            }
-            if (!SlotKind.has_value())
-            {
-                return std::unexpected(std::variant<core::Diagnostic, PendingExpansionWait>{core::makeDiagnosticBuilder<core::DiagnosticKind::SemaQuoteMissingKind>(Span).source(Source).build()});
-            }
-        }
-        else if (ExpectedKind.has_value())
-        {
-            SlotKind = *ExpectedKind;
-        }
-        else
-        {
-            return std::unexpected(std::variant<core::Diagnostic, PendingExpansionWait>{core::makeDiagnosticBuilder<core::DiagnosticKind::SemaQuoteMissingKind>(Span).source(Source).build()});
-        }
-
-        QuoteTemplateRecord TemplateRec;
-        TemplateRec.OriginModule = OriginMod;
-        TemplateRec.Source = Source;
-        TemplateRec.Span = Span;
-        TemplateRec.SlotKind = *SlotKind;
-        TemplateRec.DefinitionHygiene = ConstructHygiene;
-        TemplateRec.Tokens.assign(QuoteAst.Tokens.begin(), QuoteAst.Tokens.end());
-        const std::uint32_t TemplateId = Session.registerQuoteTemplate(std::move(TemplateRec));
-        return evaluateQuoteTemplate(TemplateId, {}, Source, Span);
+        auto Parsed = parseFragment(Session, Fragment, Fragment.Source, Fragment.Span);
+        INK_RETURN_IF(!Parsed, std::move(Parsed.error()));
+        return std::nullopt;
     }
 
     std::expected<SplicedCodeSlot, core::Diagnostic> QuoteSpliceEngine::spliceFragment(CodeFragmentId FragmentId, frontend::ast::CodeSlotKind ExpectedKind, HygieneId CallSiteHygiene, ModuleId SpliceModule, std::uint32_t SpliceTokenOrdinal, core::SourceId SpliceSource, core::SourceRange SpliceSpan)
     {
+        if (Evaluator)
+        {
+            if (auto Error = Evaluator->consumeExpansionStep(SpliceSource, SpliceSpan))
+            {
+                return std::unexpected(std::move(*Error));
+            }
+        }
         const CodeFragmentRecord* Frag = Session.findCodeFragment(FragmentId);
         if (Frag == nullptr)
         {
@@ -274,35 +248,12 @@ namespace ink::sema
             return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaSpliceKindMismatch>(SpliceSpan, std::string(frontend::ast::codeSlotKindName(ExpectedKind)), std::string(frontend::ast::codeSlotKindName(Frag->SlotKind))).source(SpliceSource).build());
         }
 
-        core::DiagnosticEngine LocalDiag(Session.context().sourceManager());
-        core::CollectingDiagnosticConsumer Collector;
-        core::ScopedDiagnosticConsumer Scope(LocalDiag, Collector);
-        frontend::FrontendContext LocalFrontend(Session.context().sourceManager(), LocalDiag);
-
-        frontend::parser::ParsedCodeSlot Parsed = frontend::parser::parseCodeSlot(LocalFrontend, Session.syntheticAstContext(), ExpectedKind, Frag->Tokens, Frag->Source.valid() ? Frag->Source : SpliceSource, Frag->Span);
-        bool HasErrors = false;
-        for (const core::Diagnostic& D : Collector.diagnostics())
+        auto Result = parseFragment(Session, *Frag, SpliceSource, SpliceSpan);
+        INK_RETURN_IF(!Result, std::unexpected(std::move(Result.error())));
+        auto& Parsed = *Result;
+        if (Parsed.SubstitutionOwner != frontend::ast::QuoteSubstitution::InvalidOwner && !Session.registerReplayOwner(FragmentId, Parsed.SubstitutionOwner))
         {
-            if (D.effectiveSeverity() == core::DiagnosticSeverity::Error)
-            {
-                HasErrors = true;
-                break;
-            }
-        }
-        const bool EmptyRequiredSingle = Frag->Tokens.empty() && (ExpectedKind == frontend::ast::CodeSlotKind::Expr || ExpectedKind == frontend::ast::CodeSlotKind::Type);
-        if (!Parsed.Succeeded || HasErrors || EmptyRequiredSingle)
-        {
-            std::string Detail = EmptyRequiredSingle ? "empty fragment is not valid for this code slot kind" : "syntax error while splicing code fragment";
-            if (!Collector.diagnostics().empty())
-            {
-                Detail = core::formatDiagnosticMessage(Collector.diagnostics().front()).Message;
-            }
-            return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaSpliceInvalidFragment>(SpliceSpan, std::string(frontend::ast::codeSlotKindName(ExpectedKind)), std::move(Detail)).source(SpliceSource).build());
-        }
-
-        if (Parsed.SubstitutionOwner != frontend::ast::QuoteSubstitution::InvalidOwner)
-        {
-            static_cast<void>(Session.registerReplayOwner(FragmentId, Parsed.SubstitutionOwner));
+            return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaSpliceInvalidFragment>(SpliceSpan, std::string(frontend::ast::codeSlotKindName(ExpectedKind)), "cannot bind replay owner").source(SpliceSource).build());
         }
 
         const std::uint32_t ExpMark = Session.hygieneTable().allocateExpansionMark();
@@ -350,11 +301,6 @@ namespace ink::sema
     const CodeFragmentRecord* QuoteSpliceEngine::getFragment(CodeFragmentId Id) const noexcept
     {
         return Session.findCodeFragment(Id);
-    }
-
-    const CodeSubstitutionSlot* QuoteSpliceEngine::lookupSubstitution(std::uint32_t SubstitutionOwner, std::uint32_t SubstitutionIndex) const noexcept
-    {
-        return Session.findCodeSubstitution(SubstitutionOwner, SubstitutionIndex);
     }
 
     std::expected<core::Name, core::Diagnostic> QuoteSpliceEngine::validateDynamicIdentString(std::string_view Text, core::SourceId Source, core::SourceRange Span) const

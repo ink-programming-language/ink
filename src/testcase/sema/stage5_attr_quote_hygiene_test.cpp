@@ -1,4 +1,4 @@
-#include "sema_test_helpers.h"
+#include "stage5_sema_helpers.h"
 
 #include "ink/core/diagnostic/diagnostic.h"
 #include "ink/sema/comptime/comptime_value.h"
@@ -13,54 +13,6 @@
 
 namespace ink::sema::test
 {
-    namespace
-    {
-        std::string readRealStdBuiltinSource()
-        {
-            const std::filesystem::path BuiltinPath = std::filesystem::path(INK_REPO_SOURCE_DIR) / "src" / "std" / "builtin.ink";
-            std::ifstream In(BuiltinPath, std::ios::binary);
-            INK_PANIC_IF(!In.is_open(), "failed to open real src/std/builtin.ink");
-            std::ostringstream Buffer;
-            Buffer << In.rdbuf();
-            return Buffer.str();
-        }
-
-        struct RealBuiltinSemaHarness final : SemaTestHarness
-        {
-                explicit RealBuiltinSemaHarness(SemaSessionOptions Opts = {})
-                    : SemaTestHarness(makeTestTarget(), withNoCore(std::move(Opts)))
-                {
-                    const auto BuiltinMod = addSourceModule("std.builtin", readRealStdBuiltinSource(), "std.builtin");
-                    INK_CHECK(BuiltinMod.has_value());
-                }
-
-                static SemaSessionOptions withNoCore(SemaSessionOptions Opts)
-                {
-                    Opts.Mode = BootstrapMode::BuildingBuiltin;
-                    return Opts;
-                }
-        };
-
-        std::optional<std::int64_t> readComptimeI32(const SemaTestHarness& Harness, ModuleId Mod, std::string_view Name)
-        {
-            const auto Def = Harness.findDecl(Mod, Name);
-            if (!Def)
-            {
-                return std::nullopt;
-            }
-            const auto Val = Harness.Session->findComptimeConstVal(*Def, nullptr);
-            if (!Val)
-            {
-                return std::nullopt;
-            }
-            const auto& CV = Harness.Session->constValPool().get(*Val);
-            if (CV.Kind != ComptimeValueKind::SignedInt)
-            {
-                return std::nullopt;
-            }
-            return CV.intValue().tryGetInt64();
-        }
-    } // namespace
 
     // Verify Stage 5.2 custom attribute declarations, companion record construction, defaults, generic attributes, per-mount readonly asRecord slots, and runtime tag retention/materialization.
     TEST(Stage5AttrQuoteHygieneTest, CustomAttributeCompanionRecordPerMountSlotsAndRuntimeTags)
@@ -94,6 +46,9 @@ comptime {
     const p0 = a0.asRecord[Mark]();
     const p1 = a1.asRecord[Mark]();
     const p0Again = typeInfo(Tagged).attrs[1].asRecord[Mark]();
+    if (a0.asRecord[TypedTag[i64]]() != nullptr || ti.attrs[3].asRecord[Mark]() != nullptr) {
+        compileError("mismatched attribute record type");
+    }
     if (p0 == nullptr || p1 == nullptr) {
         compileError("asRecord returned null for Mark");
     }
@@ -445,11 +400,11 @@ public comptime const HYG_RES: i32 = run();
         // shadowed=1, hidden=7, exposed=55, fromCrossMod=100 => 163.
         EXPECT_EQ(readComptimeI32(Harness, *ModC, "HYG_RES"), 163);
 
-        // DefinitionSite quote referencing a private symbol from its own module fails with INK-S0230 when spliced into another module.
+        // Definition-site privileges exclude private runtime functions even in a comptime caller.
         {
             RealBuiltinSemaHarness PrivH;
             ASSERT_TRUE(PrivH.addSourceModule("app.modpriv", R"ink(
-comptime func secret() -> i32 { return 9; }
+func secret() -> i32 { return 9; }
 public comptime func leakQuote() -> Code[CodeKind.Expr] {
     return quote[CodeKind.Expr] { secret() };
 }

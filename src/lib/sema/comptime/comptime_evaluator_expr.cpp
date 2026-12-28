@@ -19,7 +19,7 @@
 
 #include <algorithm>
 #include <bit>
-#include <charconv>
+#include "ink/core/support/float_text.h"
 #include <cmath>
 #include <limits>
 #include <string>
@@ -234,13 +234,19 @@ namespace ink::sema
             return ApplyEq(false);
         }
 
-        // Compare by logical slot when logical storage, otherwise by byte offset.
-        const auto LKey = Left.Position.UsesLogicalSlot ? Left.Position.SlotIndex : Left.Position.ByteOffset;
-        const auto RKey = Right.Position.UsesLogicalSlot ? Right.Position.SlotIndex : Right.Position.ByteOffset;
-        if (IsEqOp && Left.Position.UsesLogicalSlot && LKey == RKey)
+        const auto& L = Left.Position;
+        const auto& R = Right.Position;
+        const auto Depth = L.domainDepth();
+        if (L.UsesLogicalSlot != R.UsesLogicalSlot || Depth != R.domainDepth() || L.ByteDomainType != R.ByteDomainType || (Depth && L.SlotIndex != R.SlotIndex) || L.LogicalArrayLength != R.LogicalArrayLength || !std::equal(L.SubobjectPath.begin(), L.SubobjectPath.begin() + Depth, R.SubobjectPath.begin()))
         {
-            return ApplyEq(Left.Position.SubobjectPath == Right.Position.SubobjectPath);
+            if (IsEqOp)
+            {
+                return ApplyEq(false);
+            }
+            return std::unexpected(makeDiag<core::DiagnosticKind::SemaComptimeInvalidPtrCompare>(Source, Span, "cannot order pointers from distinct addressing ranges"));
         }
+        const auto LKey = L.offsetInDomain();
+        const auto RKey = R.offsetInDomain();
         switch (Op)
         {
         case hir::HirBinaryOpKind::Eq:
@@ -1463,50 +1469,29 @@ namespace ink::sema
         {
             return failDiag<EvalResult>(makeDiag<core::DiagnosticKind::SemaComptimeInvalidOverwrite>(Src, Spn, formatTypeName(Session, PlaceNew.Plan.ConstructedType)));
         }
-        if (PlaceNew.Plan.InitKind == hir::ConstructInitKind::UserConstructorCall)
+        // Only activate a union leaf when construction needs an address. A scalar
+        // initializer can still read the previous value before committing its write.
+        const bool DirectScalar = PlaceNew.Plan.InitKind == hir::ConstructInitKind::DirectValueInit && Ledger.isScalarType(PlaceNew.Plan.ConstructedType);
+        if (!DirectScalar)
         {
-            if (auto PrepErr = Ledger.preparePlacementTarget(TargetPtr, PlaceNew.Plan.ConstructedType, PlaceNew.IsDirectUnionFieldAddr, Src, Spn))
+            if (auto Err = Ledger.preparePlacementTarget(TargetPtr, PlaceNew.Plan.ConstructedType, PlaceNew.IsDirectUnionFieldAddr, Src, Spn))
             {
-                return failDiag<EvalResult>(*PrepErr);
+                return failDiag<EvalResult>(*Err);
             }
         }
-        // Construct directly at TargetPtr (with direct union field support).
-        const auto TempAlloc = Ledger.allocateLocalSlot(PlaceNew.Plan.ConstructedType, false, Src, Spn);
-        ConstPtrVal TempPtr = Ledger.makeRootPtr(TempAlloc, false);
         hir::HirArena Scratch;
         hir::HirBuilder Builder(Scratch, Session.typeTable());
         static_cast<void>(Builder.beginFunction(hir::HirFunctionHeader{.Signature = hir::SemFuncSig{.ReturnType = Session.typeTable().builtinVoid()}, .Source = Src, .Span = Spn}));
         const auto* SyntheticCtor = Builder.buildConstruct(PlaceNew.Plan, hir::HirDestination::none(), PlaceNew.OrderedEvalArgs, PlaceNew.ParamToEvalOrderMap, Spn);
-        auto Built = evalConstructExpr(FrameIdx, *hir::cast<hir::HirConstructExpr>(SyntheticCtor), PlaceNew.Plan.InitKind == hir::ConstructInitKind::UserConstructorCall ? EvalDestination{TargetPtr} : EvalDestination{TempPtr});
-        if (!Built)
+        auto Built = evalConstructExpr(FrameIdx, *hir::cast<hir::HirConstructExpr>(SyntheticCtor), DirectScalar ? EvalDestination{} : EvalDestination{TargetPtr});
+        INK_RETURN_IF(!Built, Built);
+        if (auto* Direct = std::get_if<ComptimeValue>(&*Built))
         {
-            static_cast<void>(Ledger.releaseLocalSlot(TempAlloc, Src, Spn));
-            return Built;
-        }
-        if (PlaceNew.Plan.InitKind != hir::ConstructInitKind::UserConstructorCall)
-        {
-            ComptimeValue Constructed;
-            if (auto* Direct = std::get_if<ComptimeValue>(&*Built))
+            if (auto Err = Ledger.writeAtPlacement(TargetPtr, std::move(*Direct), PlaceNew.IsDirectUnionFieldAddr, Src, Spn))
             {
-                Constructed = std::move(*Direct);
-            }
-            else
-            {
-                auto Read = Ledger.readAt(TempPtr, PlaceNew.Plan.ConstructedType, Session.constValPool(), Src, Spn);
-                if (!Read)
-                {
-                    static_cast<void>(Ledger.releaseLocalSlot(TempAlloc, Src, Spn));
-                    return failDiag<EvalResult>(Read.error());
-                }
-                Constructed = std::move(*Read);
-            }
-            if (auto Err = Ledger.writeAtPlacement(TargetPtr, std::move(Constructed), PlaceNew.IsDirectUnionFieldAddr, Src, Spn))
-            {
-                static_cast<void>(Ledger.releaseLocalSlot(TempAlloc, Src, Spn));
                 return failDiag<EvalResult>(*Err);
             }
         }
-        static_cast<void>(Ledger.releaseLocalSlot(TempAlloc, Src, Spn));
         return WriteToDestOrReturn(ComptimeValue::makePointer(PlaceNew.type(), TargetPtr));
     }
 
@@ -1731,7 +1716,12 @@ namespace ink::sema
             LhsVal = std::move(*Reload);
         }
 
-        const auto& LTy = Session.typeTable().get(Bin.Lhs->type());
+        return applyBinaryOp(Bin.Op, Bin.type(), LhsVal, *R, Src, Spn);
+    }
+
+    ExpansionResult<ComptimeValue> ComptimeEvaluator::applyBinaryOp(hir::HirBinaryOpKind Op, hir::TypeId ResultType, const ComptimeValue& LhsVal, const ComptimeValue& RhsVal, core::SourceId Src, core::SourceRange Spn)
+    {
+        const auto& LTy = Session.typeTable().get(LhsVal.Type);
         const auto BoolTy = Session.typeTable().builtinBool();
 
         // Strings.
@@ -1743,11 +1733,11 @@ namespace ink::sema
             {
                 return failDiag<ComptimeValue>(*Err);
             }
-            if (auto Err = materializeStringBytes(*R, RStr, Src, Spn))
+            if (auto Err = materializeStringBytes(RhsVal, RStr, Src, Spn))
             {
                 return failDiag<ComptimeValue>(*Err);
             }
-            if (Bin.Op == hir::HirBinaryOpKind::Add)
+            if (Op == hir::HirBinaryOpKind::Add)
             {
                 const std::uint64_t MaxSigned = (std::uint64_t{1U} << (static_cast<unsigned>(Session.target().pointerWidth()) - 1U)) - 1U;
                 if (LStr.size() > MaxSigned || RStr.size() > MaxSigned - LStr.size())
@@ -1757,17 +1747,17 @@ namespace ink::sema
                 const std::string Combined = LStr + RStr;
                 if (Combined.empty())
                 {
-                    return ComptimeValue::makeString(Bin.type(), "");
+                    return ComptimeValue::makeString(ResultType, "");
                 }
                 auto Alloc = Ledger.allocateDynamicString(Combined, Src, Spn);
                 if (!Alloc)
                 {
                     return failDiag<ComptimeValue>(Alloc.error());
                 }
-                return ComptimeValue::makeDynamicString(Bin.type(), *Alloc);
+                return ComptimeValue::makeDynamicString(ResultType, *Alloc);
             }
             const auto Ord = LStr <=> RStr;
-            switch (Bin.Op)
+            switch (Op)
             {
             case hir::HirBinaryOpKind::Eq:
                 return ComptimeValue::makeBool(BoolTy, Ord == 0);
@@ -1789,14 +1779,14 @@ namespace ink::sema
         // MetaType and RuntimeTypeInfo handle == / !=.
         if (LTy.Kind == hir::SemTypeKind::MetaType || LhsVal.Kind == ComptimeValueKind::RuntimeTypeInfoVal)
         {
-            const bool Eq = LhsVal.metaTypeValue() == R->metaTypeValue();
-            return ComptimeValue::makeBool(BoolTy, Bin.Op == hir::HirBinaryOpKind::Eq ? Eq : !Eq);
+            const bool Eq = LhsVal.metaTypeValue() == RhsVal.metaTypeValue();
+            return ComptimeValue::makeBool(BoolTy, Op == hir::HirBinaryOpKind::Eq ? Eq : !Eq);
         }
 
         // Pointer / Function comparisons.
         if (LTy.Kind == hir::SemTypeKind::Pointer || LTy.Kind == hir::SemTypeKind::Function)
         {
-            auto Cmp = comparePointers(Bin.Op, toConstPtr(LhsVal), toConstPtr(*R), Src, Spn);
+            auto Cmp = comparePointers(Op, toConstPtr(LhsVal), toConstPtr(RhsVal), Src, Spn);
             if (!Cmp)
             {
                 return failDiag<ComptimeValue>(Cmp.error());
@@ -1805,22 +1795,22 @@ namespace ink::sema
         }
 
         // Integers & Enums.
-        const bool IsEnum = (LTy.Kind == hir::SemTypeKind::Nominal || LTy.Kind == hir::SemTypeKind::NominalInstance) && Session.layoutTable().findNominalInfo(Bin.Lhs->type()) && Session.layoutTable().findNominalInfo(Bin.Lhs->type())->EnumTagType.valid();
+        const bool IsEnum = (LTy.Kind == hir::SemTypeKind::Nominal || LTy.Kind == hir::SemTypeKind::NominalInstance) && Session.layoutTable().findNominalInfo(LhsVal.Type) && Session.layoutTable().findNominalInfo(LhsVal.Type)->EnumTagType.valid();
         if (hir::isIntegerType(LTy) || IsEnum)
         {
             const bool Signed = IsEnum ? (LhsVal.Kind == ComptimeValueKind::SignedInt) : hir::isSignedIntegerType(LTy);
             const auto& LBits = LhsVal.intValue();
-            const auto& RBits = R->intValue();
-            if (Bin.Op == hir::HirBinaryOpKind::Shl || Bin.Op == hir::HirBinaryOpKind::Shr)
+            const auto& RBits = RhsVal.intValue();
+            if (Op == hir::HirBinaryOpKind::Shl || Op == hir::HirBinaryOpKind::Shr)
             {
-                const bool RSigned = hir::isSignedIntegerType(Session.typeTable().get(Bin.Rhs->type()));
+                const bool RSigned = hir::isSignedIntegerType(Session.typeTable().get(RhsVal.Type));
                 if (RSigned && RBits.isNegative())
                 {
-                    return failDiag<ComptimeValue>(makeDiag<core::DiagnosticKind::SemaNegativeShift>(Src, Spn, RBits.toDecimalString(true), formatTypeName(Session, Bin.Lhs->type())));
+                    return failDiag<ComptimeValue>(makeDiag<core::DiagnosticKind::SemaNegativeShift>(Src, Spn, RBits.toDecimalString(true), formatTypeName(Session, LhsVal.Type)));
                 }
                 const auto Amt = RBits.tryGetUInt64().value_or(UINT64_MAX);
                 core::IntegerBits Res;
-                if (Bin.Op == hir::HirBinaryOpKind::Shl)
+                if (Op == hir::HirBinaryOpKind::Shl)
                 {
                     Res = Amt >= LBits.bitWidth() ? *core::IntegerBits::fromUnsigned(LBits.bitWidth(), 0U) : LBits.shiftLeftWrapping(Amt);
                 }
@@ -1828,16 +1818,16 @@ namespace ink::sema
                 {
                     Res = Signed ? LBits.shiftRightArithmetic(Amt) : LBits.shiftRightLogical(Amt);
                 }
-                return Signed ? ComptimeValue::makeSignedInt(Bin.type(), std::move(Res)) : ComptimeValue::makeUnsignedInt(Bin.type(), std::move(Res));
+                return Signed ? ComptimeValue::makeSignedInt(ResultType, std::move(Res)) : ComptimeValue::makeUnsignedInt(ResultType, std::move(Res));
             }
-            if (Bin.Op == hir::HirBinaryOpKind::Eq || Bin.Op == hir::HirBinaryOpKind::Ne || Bin.Op == hir::HirBinaryOpKind::Lt || Bin.Op == hir::HirBinaryOpKind::Le || Bin.Op == hir::HirBinaryOpKind::Gt || Bin.Op == hir::HirBinaryOpKind::Ge)
+            if (Op == hir::HirBinaryOpKind::Eq || Op == hir::HirBinaryOpKind::Ne || Op == hir::HirBinaryOpKind::Lt || Op == hir::HirBinaryOpKind::Le || Op == hir::HirBinaryOpKind::Gt || Op == hir::HirBinaryOpKind::Ge)
             {
                 const auto Ord = Signed ? LBits.compareSigned(RBits) : LBits.compareUnsigned(RBits);
                 if (!Ord)
                 {
                     return failDiag<ComptimeValue>(makeDiag<core::DiagnosticKind::SemaIceComptimeLedgerCorruption>(Src, Spn, "evalBinaryOp", "integer width mismatch"));
                 }
-                switch (Bin.Op)
+                switch (Op)
                 {
                 case hir::HirBinaryOpKind::Eq:
                     return ComptimeValue::makeBool(BoolTy, *Ord == 0);
@@ -1856,7 +1846,7 @@ namespace ink::sema
                 }
             }
             std::optional<core::IntegerBits> Res;
-            switch (Bin.Op)
+            switch (Op)
             {
             case hir::HirBinaryOpKind::Add:
                 Res = LBits.wrappingAdd(RBits);
@@ -1897,7 +1887,7 @@ namespace ink::sema
             {
                 return failDiag<ComptimeValue>(makeDiag<core::DiagnosticKind::SemaIceComptimeLedgerCorruption>(Src, Spn, "evalBinaryOp", "integer op failed"));
             }
-            return Signed ? ComptimeValue::makeSignedInt(Bin.type(), std::move(*Res)) : ComptimeValue::makeUnsignedInt(Bin.type(), std::move(*Res));
+            return Signed ? ComptimeValue::makeSignedInt(ResultType, std::move(*Res)) : ComptimeValue::makeUnsignedInt(ResultType, std::move(*Res));
         }
 
         // IEEE-754 Floating-point arithmetic via llvm::APFloat.
@@ -1905,21 +1895,21 @@ namespace ink::sema
         {
             const bool IsF32 = LTy.Kind == hir::SemTypeKind::Float32;
             llvm::APFloat LF = toApFloat(LhsVal);
-            const llvm::APFloat RF = toApFloat(*R);
-            switch (Bin.Op)
+            const llvm::APFloat RF = toApFloat(RhsVal);
+            switch (Op)
             {
             case hir::HirBinaryOpKind::Add:
                 LF.add(RF, llvm::APFloat::rmNearestTiesToEven);
-                return fromApFloat(Bin.type(), LF, IsF32);
+                return fromApFloat(ResultType, LF, IsF32);
             case hir::HirBinaryOpKind::Sub:
                 LF.subtract(RF, llvm::APFloat::rmNearestTiesToEven);
-                return fromApFloat(Bin.type(), LF, IsF32);
+                return fromApFloat(ResultType, LF, IsF32);
             case hir::HirBinaryOpKind::Mul:
                 LF.multiply(RF, llvm::APFloat::rmNearestTiesToEven);
-                return fromApFloat(Bin.type(), LF, IsF32);
+                return fromApFloat(ResultType, LF, IsF32);
             case hir::HirBinaryOpKind::Div:
                 LF.divide(RF, llvm::APFloat::rmNearestTiesToEven);
-                return fromApFloat(Bin.type(), LF, IsF32);
+                return fromApFloat(ResultType, LF, IsF32);
             case hir::HirBinaryOpKind::Eq:
                 return ComptimeValue::makeBool(BoolTy, LF.compare(RF) == llvm::APFloat::cmpEqual);
             case hir::HirBinaryOpKind::Ne:
@@ -1946,8 +1936,8 @@ namespace ink::sema
         // Bool / Char / Structural equality.
         if (LTy.Kind == hir::SemTypeKind::Char)
         {
-            const auto Ord = LhsVal.charValue() <=> R->charValue();
-            switch (Bin.Op)
+            const auto Ord = LhsVal.charValue() <=> RhsVal.charValue();
+            switch (Op)
             {
             case hir::HirBinaryOpKind::Eq:
                 return ComptimeValue::makeBool(BoolTy, Ord == 0);
@@ -1966,16 +1956,29 @@ namespace ink::sema
             }
         }
 
-        if (Bin.Op == hir::HirBinaryOpKind::Eq || Bin.Op == hir::HirBinaryOpKind::Ne)
+        if (Op == hir::HirBinaryOpKind::Eq || Op == hir::HirBinaryOpKind::Ne)
         {
-            auto Eq = compareValuesEqual(LhsVal, *R, Src, Spn);
+            auto Eq = compareValuesEqual(LhsVal, RhsVal, Src, Spn);
             if (!Eq)
             {
                 return failDiag<ComptimeValue>(Eq.error());
             }
-            return ComptimeValue::makeBool(BoolTy, Bin.Op == hir::HirBinaryOpKind::Eq ? *Eq : !*Eq);
+            return ComptimeValue::makeBool(BoolTy, Op == hir::HirBinaryOpKind::Eq ? *Eq : !*Eq);
         }
         return failDiag<ComptimeValue>(makeDiag<core::DiagnosticKind::SemaIceComptimeLedgerCorruption>(Src, Spn, "evalBinaryOp", "unsupported binary operation"));
+    }
+
+    std::expected<ComptimeValue, core::Diagnostic> ComptimeEvaluator::arraySliceView(const ConstPtrVal& Place, hir::TypeId ArrayType, hir::TypeId SliceType, core::SourceId Src, core::SourceRange Spn)
+    {
+        const auto Length = Session.typeTable().get(ArrayType).ArrayCount;
+        const bool Readonly = Session.typeTable().get(SliceType).IsConstQual;
+        if (Length == 0U)
+        {
+            return ComptimeValue::makeSliceView(SliceType, ConstPtrVal::makeNull(Readonly), 0U);
+        }
+        auto First = Ledger.projectIndex(Place, ArrayType, 0U, Length, false, Readonly, Src, Spn);
+        INK_RETURN_IF(!First, std::unexpected(First.error()));
+        return ComptimeValue::makeSliceView(SliceType, std::move(*First), Length);
     }
 
     ExpansionResult<EvalResult> ComptimeEvaluator::evalCastExpr(std::size_t FrameIdx, const hir::HirCastExpr& Cast, EvalDestination Destination)
@@ -2014,16 +2017,9 @@ namespace ink::sema
                 {
                     return failDiag<EvalResult>(Place.error());
                 }
-                if (SrcTy.ArrayCount == 0U)
-                {
-                    return Finish(ComptimeValue::makeSliceView(Cast.type(), ConstPtrVal::makeNull(DstTy.IsConstQual), 0U));
-                }
-                auto Elem0 = Ledger.projectIndex(*Place, Cast.Operand->type(), 0U, SrcTy.ArrayCount, false, DstTy.IsConstQual, Src, Spn);
-                if (!Elem0)
-                {
-                    return failDiag<EvalResult>(Elem0.error());
-                }
-                return Finish(ComptimeValue::makeSliceView(Cast.type(), std::move(*Elem0), SrcTy.ArrayCount));
+                auto View = arraySliceView(*Place, Cast.Operand->type(), Cast.type(), Src, Spn);
+                INK_RETURN_IF(!View, failDiag<EvalResult>(View.error()));
+                return Finish(std::move(*View));
             }
 
         case hir::HirCastKind::MakeInterfaceFatPtr:
@@ -2089,21 +2085,20 @@ namespace ink::sema
                 {
                     return failDiag<EvalResult>(Place.error());
                 }
-                const auto* BaseInfo = Session.layoutTable().findNominalInfo(Cast.type());
-                auto SrcSnap = Ledger.readAt(*Place, Cast.Operand->type(), Session.constValPool(), Src, Spn);
-                if (!SrcSnap || !BaseInfo)
+                ConstPtrVal To;
+                if (const auto* Dest = std::get_if<ConstPtrVal>(&Destination))
                 {
-                    return failDiag<EvalResult>(makeDiag<core::DiagnosticKind::SemaComptimeReadUninitializedSlot>(Src, Spn));
+                    To = *Dest;
                 }
-                std::vector<ComptimeValue> SlicedFields;
-                SlicedFields.reserve(BaseInfo->Fields.size());
-                for (std::size_t I = 0U; I < BaseInfo->Fields.size() && I < SrcSnap->Elements.size(); ++I)
+                else
                 {
-                    SlicedFields.push_back(SrcSnap->Elements[I]);
+                    To = Ledger.makeRootPtr(Ledger.allocateLocalSlot(Cast.type(), false, Src, Spn), false);
                 }
-                ComptimeValue Result = ComptimeValue::makeAggregate(Cast.type(), std::move(SlicedFields));
-                Result.DynamicClassType = Cast.type();
-                return Finish(std::move(Result));
+                if (auto Err = runCopyValue(FrameIdx, *Place, To, Cast.type(), false, ComptimeValue::InvalidIndex, Src, Spn))
+                {
+                    return failDiag<EvalResult>(*Err);
+                }
+                return EvalResult{InitializedDestination{To}};
             }
 
         case hir::HirCastKind::DynamicTypeTestIs:
@@ -2164,42 +2159,59 @@ namespace ink::sema
 
         case hir::HirCastKind::EraseClosureToFuncValue:
             {
-                auto Val = evalValueInFrame(FrameIdx, Cast.Operand);
-                if (!Val)
-                {
-                    return propagateError<EvalResult>(std::move(Val.error()));
-                }
+                const auto ClosureTy = Cast.Operand->type();
                 ConstPtrVal Entry;
                 Entry.Origin = PtrOriginKind::FunctionSym;
-                Entry.ClosureEntry = ComptimeClosureEntry{Cast.Operand->type(), Cast.type()};
-                if (SrcTy.ClosureCaptures.empty())
+                Entry.ClosureEntry = ComptimeClosureEntry{ClosureTy, Cast.type()};
+                const auto Storage = Session.layoutTable().closureStorageMode(ClosureTy);
+                if (Storage == hir::ClosureStorageMode::ZeroCapture)
                 {
+                    auto Source = evalValueInFrame(FrameIdx, Cast.Operand);
+                    INK_RETURN_IF(!Source, propagateError<EvalResult>(std::move(Source.error())));
                     return Finish(ComptimeValue::makeFuncValue(Cast.type(), Entry));
                 }
-                // Inline storage when closure fits in pointer size and has trivial move/drop; otherwise heap ClosureEnv.
-                const auto EnvSize = Ledger.byteSizeOfType(Cast.Operand->type()).value_or(0U);
-                const auto PtrSize = static_cast<std::uint64_t>(Session.target().pointerByteWidth());
-                const bool FitsInline = EnvSize <= PtrSize && hir::hasTypeFlag(SrcTy.Flags, hir::TypeFlags::HasTrivialDrop);
-                if (FitsInline)
+                const bool Inline = Storage == hir::ClosureStorageMode::Inline;
+                std::uint32_t Id;
+                if (Inline)
                 {
-                    return Finish(ComptimeValue::makeFuncValue(Cast.type(), Entry, ConstPtrVal::makeNull(true), std::make_shared<ComptimeValue>(std::move(*Val))));
+                    Id = Ledger.allocateLocalSlot(ClosureTy, false, Src, Spn);
                 }
-                auto Alloc = Ledger.allocateHeapBlock(ComptimeAllocKind::ClosureEnv, Cast.Operand->type(), 1U, Src, Spn);
-                if (!Alloc)
+                else
                 {
-                    return failDiag<EvalResult>(Alloc.error());
+                    auto Alloc = Ledger.allocateHeapBlock(ComptimeAllocKind::ClosureEnv, ClosureTy, 1U, Src, Spn);
+                    INK_RETURN_IF(!Alloc, failDiag<EvalResult>(Alloc.error()));
+                    Id = *Alloc;
                 }
-                ConstPtrVal EnvPtr = Ledger.makeRootPtr(*Alloc, false);
-                if (auto Err = Ledger.writeAt(EnvPtr, std::move(*Val), false, Src, Spn))
+                const auto EnvPtr = Ledger.makeRootPtr(Id, false);
+                auto Init = initializeValue(FrameIdx, Cast.Operand, EnvPtr, Src, Spn);
+                if (!Init)
                 {
-                    static_cast<void>(Ledger.freeHeapBlock(*Alloc, ComptimeAllocKind::ClosureEnv, Src, Spn));
-                    return failDiag<EvalResult>(*Err);
+                    if (Inline)
+                    {
+                        static_cast<void>(Ledger.releaseLocalSlot(Id, Src, Spn));
+                    }
+                    else
+                    {
+                        static_cast<void>(Ledger.freeHeapBlock(Id, ComptimeAllocKind::ClosureEnv, Src, Spn));
+                    }
+                    return Init;
                 }
-                return Finish(ComptimeValue::makeFuncValue(Cast.type(), Entry, std::move(EnvPtr)));
+                if (Inline)
+                {
+                    auto Env = Ledger.readAt(EnvPtr, ClosureTy, Session.constValPool(), Src, Spn);
+                    static_cast<void>(Ledger.releaseLocalSlot(Id, Src, Spn));
+                    INK_RETURN_IF(!Env, failDiag<EvalResult>(Env.error()));
+                    return Finish(ComptimeValue::makeFuncValue(Cast.type(), Entry, ConstPtrVal::makeNull(true), std::make_shared<ComptimeValue>(std::move(*Env))));
+                }
+                return Finish(ComptimeValue::makeFuncValue(Cast.type(), Entry, EnvPtr));
             }
 
         case hir::HirCastKind::ClosureToFuncPtr:
-            return Finish(ComptimeValue::makeClosureEntry(Cast.type(), Cast.Operand->type(), Cast.type()));
+            {
+                auto Closure = evalValueInFrame(FrameIdx, Cast.Operand);
+                INK_RETURN_IF(!Closure, propagateError<EvalResult>(std::move(Closure.error())));
+                return Finish(ComptimeValue::makeClosureEntry(Cast.type(), Cast.Operand->type(), Cast.type()));
+            }
 
         case hir::HirCastKind::FuncNameToFuncValue:
         case hir::HirCastKind::FuncPtrToFuncValue:
@@ -2351,6 +2363,30 @@ namespace ink::sema
         return failDiag<EvalResult>(makeDiag<core::DiagnosticKind::SemaIceComptimeLedgerCorruption>(Src, Spn, "evalCastExpr", "unsupported cast"));
     }
 
+    ExpansionResult<EvalResult> ComptimeEvaluator::initializeValue(std::size_t FrameIdx, const hir::HirExpr* Arg, const ConstPtrVal& To, core::SourceId Src, core::SourceRange Spn)
+    {
+        if (Arg->category() != hir::PlaceCategory::Rvalue)
+        {
+            auto From = evalPlace(FrameIdx, Arg, false);
+            INK_RETURN_IF(!From, failDiag<EvalResult>(From.error()));
+            if (auto Err = runCopyValue(FrameIdx, *From, To, Arg->type(), false, ComptimeValue::InvalidIndex, Src, Spn))
+            {
+                return failDiag<EvalResult>(*Err);
+            }
+            return EvalResult{InitializedDestination{To}};
+        }
+        auto Val = evalExprInFrame(FrameIdx, Arg, To);
+        INK_RETURN_IF(!Val, Val);
+        if (auto* Direct = std::get_if<ComptimeValue>(&*Val))
+        {
+            if (auto Err = Ledger.writeAt(To, std::move(*Direct), false, Src, Spn))
+            {
+                return failDiag<EvalResult>(*Err);
+            }
+        }
+        return EvalResult{InitializedDestination{To}};
+    }
+
     ExpansionResult<EvalResult> ComptimeEvaluator::evalConstructExpr(std::size_t FrameIdx, const hir::HirConstructExpr& Ctor, EvalDestination Destination)
     {
         const auto Src = Ctor.source();
@@ -2363,6 +2399,13 @@ namespace ink::sema
         if (const auto* ExplicitDest = std::get_if<ConstPtrVal>(&Destination))
         {
             DestPtr = *ExplicitDest;
+        }
+        else if (const auto* Pending = std::get_if<PendingAssignmentDestination>(&Destination))
+        {
+            if (Ctor.Plan.InitKind != hir::ConstructInitKind::UserConstructorCall && Ctor.Plan.InitKind != hir::ConstructInitKind::DirectValueInit)
+            {
+                DestPtr = selectAssignmentDestination(FrameIdx, *Pending);
+            }
         }
         else if (Ctor.Destination.isSlot())
         {
@@ -2453,7 +2496,11 @@ namespace ink::sema
 
                 if (Count == 1U && SourceExpr && SourceExpr->category() == hir::PlaceCategory::Rvalue)
                 {
-                    // N == 1 rvalue: construct in place directly into element 0 (zero extra copy!).
+                    // Charge the single element write, even when no copy is needed.
+                    if (auto Err = stepAndCheckBudget(Src, Spn))
+                    {
+                        return failDiag<EvalResult>(*Err);
+                    }
                     if (DestPtr)
                     {
                         auto Elem0 = Ledger.projectIndex(*DestPtr, TargetType, 0U, Count, false, false, Src, Spn);
@@ -2597,98 +2644,105 @@ namespace ink::sema
                 return EvalResult{ComptimeValue::makeAggregate(TargetType, std::move(BuiltElems))};
             }
 
-            // Elements mode (including optional spreads via ArrayProjections).
-            std::vector<ComptimeValue> BuiltElems;
+            // Default initialization, individual elements and spreads all construct in the final element slots.
             if (!DestPtr)
             {
-                BuiltElems.reserve(static_cast<std::size_t>(Count));
+                DestPtr = Ledger.makeRootPtr(Ledger.allocateLocalSlot(TargetType, false, Src, Spn), false);
             }
-            for (std::size_t I = 0U; I < Ctor.OrderedEvalArgs.size(); ++I)
+            const bool Defaults = Ctor.ArrayMode == hir::ConstructArrayMode::ElementDefault;
+            const std::uint64_t ItemCount = Defaults ? Count : Ctor.OrderedEvalArgs.size();
+            for (std::uint64_t I = 0U; I < ItemCount; ++I)
             {
-                const hir::HirExpr* Arg = Ctor.OrderedEvalArgs[I];
-                const bool HasProj = I < Ctor.ArrayProjections.size();
-                const bool IsSpread = HasProj && Ctor.ArrayProjections[I].IsSpread;
-                const std::uint64_t First = HasProj ? Ctor.ArrayProjections[I].FirstElement : static_cast<std::uint64_t>(I);
-                const std::uint64_t ProjLen = HasProj ? Ctor.ArrayProjections[I].Length : 1U;
-                if (!IsSpread)
+                const auto* Arg = Ctor.OrderedEvalArgs[Defaults ? 0U : I];
+                const auto Part = Ctor.ArrayProjections.empty() ? hir::HirArrayProjection{I, 1U, false, std::nullopt} : Ctor.ArrayProjections[I];
+                if (!Part.IsSpread)
                 {
-                    if (DestPtr)
-                    {
-                        auto DstElem = Ledger.projectIndex(*DestPtr, TargetType, First, Count, false, false, Src, Spn);
-                        if (!DstElem)
-                        {
-                            return failDiag<EvalResult>(DstElem.error());
-                        }
-                        auto Val = evalExprInFrame(FrameIdx, Arg, *DstElem);
-                        if (!Val)
-                        {
-                            return Val;
-                        }
-                        if (auto* Direct = std::get_if<ComptimeValue>(&*Val))
-                        {
-                            if (auto Err = Ledger.writeAt(*DstElem, std::move(*Direct), false, Src, Spn))
-                            {
-                                return failDiag<EvalResult>(*Err);
-                            }
-                        }
-                    }
-                    else
-                    {
-                        auto Val = evalValueInFrame(FrameIdx, Arg);
-                        if (!Val)
-                        {
-                            return propagateError<EvalResult>(std::move(Val.error()));
-                        }
-                        BuiltElems.push_back(std::move(*Val));
-                    }
+                    auto To = Ledger.projectIndex(*DestPtr, TargetType, Part.FirstElement, Count, false, false, Src, Spn);
+                    INK_RETURN_IF(!To, failDiag<EvalResult>(To.error()));
+                    auto Done = initializeValue(FrameIdx, Arg, *To, Src, Spn);
+                    INK_RETURN_IF(!Done, Done);
+                    continue;
                 }
-                else
+
+                auto From = evalPlace(FrameIdx, Arg, false);
+                INK_RETURN_IF(!From, failDiag<EvalResult>(From.error()));
+                const auto SourceElement = Session.typeTable().get(Arg->type()).ElementType;
+                for (std::uint64_t J = 0U; J < Part.Length; ++J)
                 {
-                    auto SpreadVal = evalValueInFrame(FrameIdx, Arg);
-                    if (!SpreadVal)
+                    auto Item = Ledger.projectIndex(*From, Arg->type(), J, Part.Length, false, false, Src, Spn);
+                    INK_RETURN_IF(!Item, failDiag<EvalResult>(Item.error()));
+                    auto To = Ledger.projectIndex(*DestPtr, TargetType, Part.FirstElement + J, Count, false, false, Src, Spn);
+                    INK_RETURN_IF(!To, failDiag<EvalResult>(To.error()));
+                    if (Arg->category() != hir::PlaceCategory::Rvalue && !Part.ElementCast)
                     {
-                        return propagateError<EvalResult>(std::move(SpreadVal.error()));
-                    }
-                    for (std::uint64_t J = 0U; J < ProjLen; ++J)
-                    {
-                        if (auto Err = stepAndCheckBudget(Src, Spn))
+                        if (auto Err = runCopyValue(FrameIdx, *Item, *To, ElemType, false, ComptimeValue::InvalidIndex, Src, Spn))
                         {
                             return failDiag<EvalResult>(*Err);
                         }
-                        const auto* ElemVal = SpreadVal->projectedElement(J);
-                        if (!ElemVal)
-                        {
-                            return failDiag<EvalResult>(makeDiag<core::DiagnosticKind::SemaComptimeIndexOutOfBounds>(Src, Spn, std::to_string(J), ProjLen));
-                        }
-                        if (DestPtr)
-                        {
-                            auto DstElem = Ledger.projectIndex(*DestPtr, TargetType, First + J, Count, false, false, Src, Spn);
-                            if (!DstElem)
-                            {
-                                return failDiag<EvalResult>(DstElem.error());
-                            }
-                            if (auto Err = Ledger.writeAt(*DstElem, *ElemVal, false, Src, Spn))
-                            {
-                                return failDiag<EvalResult>(*Err);
-                            }
-                        }
-                        else
-                        {
-                            BuiltElems.push_back(*ElemVal);
-                        }
+                        continue;
+                    }
+                    if (auto Err = stepAndCheckBudget(Src, Spn))
+                    {
+                        return failDiag<EvalResult>(*Err);
+                    }
+                    auto Value = Part.ElementCast == hir::HirCastKind::ArrayToSliceView ? arraySliceView(*Item, SourceElement, ElemType, Src, Spn) : Ledger.readAt(*Item, SourceElement, Session.constValPool(), Src, Spn);
+                    INK_RETURN_IF(!Value, failDiag<EvalResult>(Value.error()));
+                    Value->Type = ElemType;
+                    if (auto Err = Ledger.writeAt(*To, std::move(*Value), false, Src, Spn))
+                    {
+                        return failDiag<EvalResult>(*Err);
                     }
                 }
             }
-            if (DestPtr)
+            if (Count == 0U)
             {
-                if (Count == 0U)
+                if (auto Err = Ledger.writeAt(*DestPtr, ComptimeValue::makeAggregate(TargetType, {}), false, Src, Spn))
                 {
-                    static_cast<void>(Ledger.writeAt(*DestPtr, ComptimeValue::makeAggregate(TargetType, {}), false, Src, Spn));
+                    return failDiag<EvalResult>(*Err);
                 }
-                return EvalResult{InitializedDestination{*DestPtr}};
             }
-            return EvalResult{ComptimeValue::makeAggregate(TargetType, std::move(BuiltElems))};
+            return EvalResult{InitializedDestination{*DestPtr}};
         }
+
+        std::vector<std::uint32_t> EvalToParam(Ctor.OrderedEvalArgs.size());
+        if (!hir::invertArgumentMapping(Ctor.ParamToEvalOrderMap, EvalToParam))
+        {
+            return failDiag<EvalResult>(makeDiag<core::DiagnosticKind::SemaIceComptimeLedgerCorruption>(Src, Spn, "evalConstructExpr", "invalid argument mapping"));
+        }
+
+        const auto CompleteConstruction = [&]() -> ExpansionResult<EvalResult>
+        {
+            if (Ctor.Plan.InstallTargetVptr || hir::hasTypeFlag(TypeInfo.Flags, hir::TypeFlags::IsClass))
+            {
+                static_cast<void>(Ledger.installClassVptr(*DestPtr, TargetType, Src, Spn));
+            }
+            for (const auto& Hook : Ctor.Plan.InitHooksToRun)
+            {
+                std::optional<core::Diagnostic> HookErr;
+                const auto* HookBody = resolveAndCheckBody(Hook.MethodDef, Hook.InstanceKey, Src, Spn, HookErr);
+                if (!HookBody)
+                {
+                    return failDiag<EvalResult>(HookErr.value_or(makeDiag<core::DiagnosticKind::SemaComptimeForbiddenOperation>(Src, Spn, "__init__")));
+                }
+                std::vector<PreparedArgument> HookArgs;
+                for (const auto& Slot : HookBody->LocalSlots)
+                {
+                    if (Slot.Kind == hir::LocalSlotKind::ReceiverSelf)
+                    {
+                        ConstPtrVal SelfRef = *DestPtr;
+                        SelfRef.IsReadonly = false;
+                        HookArgs.push_back(PreparedArgument{Slot.Id, SelfRef, false, ComptimeValue::InvalidIndex});
+                        break;
+                    }
+                }
+                auto HookRes = invokeFunction(HookBody, std::move(HookArgs), Src, Spn, std::nullopt);
+                if (!HookRes)
+                {
+                    return HookRes;
+                }
+            }
+            return EvalResult{InitializedDestination{*DestPtr}};
+        };
 
         // User constructor call.
         if (Ctor.Plan.InitKind == hir::ConstructInitKind::UserConstructorCall)
@@ -2698,11 +2752,6 @@ namespace ink::sema
             if (!Body)
             {
                 return failDiag<EvalResult>(BodyErr.value_or(makeDiag<core::DiagnosticKind::SemaComptimeForbiddenOperation>(Src, Spn, "__construct__")));
-            }
-            if (!DestPtr)
-            {
-                const auto AllocId = Ledger.allocateLocalSlot(TargetType, false, Src, Spn);
-                DestPtr = Ledger.makeRootPtr(AllocId, false);
             }
             std::vector<PreparedArgument> CtorArgs;
             std::vector<hir::LocalSlotId> ParamSlots;
@@ -2718,15 +2767,9 @@ namespace ink::sema
                     ParamSlots.push_back(Slot.Id);
                 }
             }
-            if (RecvSlot.valid())
-            {
-                ConstPtrVal SelfRef = *DestPtr;
-                SelfRef.IsReadonly = false;
-                CtorArgs.push_back(PreparedArgument{RecvSlot, SelfRef, false, ComptimeValue::InvalidIndex});
-            }
             for (std::size_t I = 0U; I < Ctor.OrderedEvalArgs.size(); ++I)
             {
-                const std::uint32_t ParamIdx = I < Ctor.ParamToEvalOrderMap.size() ? Ctor.ParamToEvalOrderMap[I] : static_cast<std::uint32_t>(I);
+                const std::uint32_t ParamIdx = EvalToParam[I];
                 if (ParamIdx >= ParamSlots.size())
                 {
                     continue;
@@ -2761,6 +2804,20 @@ namespace ink::sema
                 }
             }
 
+            if (const auto* Pending = std::get_if<PendingAssignmentDestination>(&Destination))
+            {
+                DestPtr = selectAssignmentDestination(FrameIdx, *Pending);
+            }
+            if (!DestPtr)
+            {
+                DestPtr = Ledger.makeRootPtr(Ledger.allocateLocalSlot(TargetType, false, Src, Spn), false);
+            }
+            if (RecvSlot.valid())
+            {
+                ConstPtrVal SelfRef = *DestPtr;
+                SelfRef.IsReadonly = false;
+                CtorArgs.insert(CtorArgs.begin(), PreparedArgument{RecvSlot, SelfRef, false, ComptimeValue::InvalidIndex});
+            }
             static_cast<void>(Ledger.setUnderStage1Construction(*DestPtr, true, Src, Spn));
             auto Res = invokeFunction(Body, std::move(CtorArgs), Src, Spn, std::nullopt);
             if (!Res)
@@ -2768,36 +2825,7 @@ namespace ink::sema
                 return Res;
             }
             static_cast<void>(Ledger.setUnderStage1Construction(*DestPtr, false, Src, Spn));
-            if (Ctor.Plan.InstallTargetVptr || hir::hasTypeFlag(TypeInfo.Flags, hir::TypeFlags::IsClass))
-            {
-                static_cast<void>(Ledger.installClassVptr(*DestPtr, TargetType, Src, Spn));
-            }
-            for (const auto& Hook : Ctor.Plan.InitHooksToRun)
-            {
-                std::optional<core::Diagnostic> HookErr;
-                const auto* HookBody = resolveAndCheckBody(Hook.MethodDef, Hook.InstanceKey, Src, Spn, HookErr);
-                if (!HookBody)
-                {
-                    return failDiag<EvalResult>(HookErr.value_or(makeDiag<core::DiagnosticKind::SemaComptimeForbiddenOperation>(Src, Spn, "__init__")));
-                }
-                std::vector<PreparedArgument> HookArgs;
-                for (const auto& Slot : HookBody->LocalSlots)
-                {
-                    if (Slot.Kind == hir::LocalSlotKind::ReceiverSelf)
-                    {
-                        ConstPtrVal SelfRef = *DestPtr;
-                        SelfRef.IsReadonly = false;
-                        HookArgs.push_back(PreparedArgument{Slot.Id, SelfRef, false, ComptimeValue::InvalidIndex});
-                        break;
-                    }
-                }
-                auto HookRes = invokeFunction(HookBody, std::move(HookArgs), Src, Spn, std::nullopt);
-                if (!HookRes)
-                {
-                    return HookRes;
-                }
-            }
-            return EvalResult{InitializedDestination{*DestPtr}};
+            return CompleteConstruction();
         }
 
         // User copy constructor call or synthesized memberwise copy.
@@ -2862,10 +2890,14 @@ namespace ink::sema
         // DirectValueInit.
         if (Ctor.Plan.InitKind == hir::ConstructInitKind::DirectValueInit && !Ctor.OrderedEvalArgs.empty())
         {
-            return evalExprInFrame(FrameIdx, Ctor.OrderedEvalArgs.front(), DestPtr ? EvalDestination{*DestPtr} : EvalDestination{std::monostate{}});
+            return evalExprInFrame(FrameIdx, Ctor.OrderedEvalArgs.front(), DestPtr ? EvalDestination{*DestPtr} : std::move(Destination));
         }
 
         // AggregateFieldList (structs, tuples, classes without user ctor).
+        if (!DestPtr && (!Ctor.Plan.InitHooksToRun.empty() || Ctor.Plan.InstallTargetVptr))
+        {
+            DestPtr = Ledger.makeRootPtr(Ledger.allocateLocalSlot(TargetType, false, Src, Spn), false);
+        }
         const auto* Info = Session.layoutTable().findNominalInfo(TargetType);
         const std::size_t FieldCount = TypeInfo.Kind == hir::SemTypeKind::Tuple ? TypeInfo.TupleElements.size() : (Info ? Info->Fields.size() : Ctor.OrderedEvalArgs.size());
         if (DestPtr)
@@ -2889,7 +2921,7 @@ namespace ink::sema
             }
             for (std::size_t I = 0U; I < Ctor.OrderedEvalArgs.size(); ++I)
             {
-                const std::uint32_t FieldIdx = I < Ctor.ParamToEvalOrderMap.size() ? Ctor.ParamToEvalOrderMap[I] : static_cast<std::uint32_t>(I);
+                const std::uint32_t FieldIdx = EvalToParam[I];
                 const hir::TypeId FT = TypeInfo.Kind == hir::SemTypeKind::Tuple ? TypeInfo.TupleElements[FieldIdx] : (Info && FieldIdx < Info->Fields.size() ? Info->Fields[FieldIdx].FieldType : Ctor.OrderedEvalArgs[I]->type());
                 auto FieldPtr = Ledger.projectField(*DestPtr, TargetType, FieldIdx, FT, false, false, Src, Spn);
                 if (!FieldPtr)
@@ -2915,13 +2947,13 @@ namespace ink::sema
                 }
             }
             Ledger.clearPendingOuterReady(DestPtr->AllocOrBlobId);
-            return EvalResult{InitializedDestination{*DestPtr}};
+            return CompleteConstruction();
         }
 
         std::vector<ComptimeValue> Fields(FieldCount);
         for (std::size_t I = 0U; I < Ctor.OrderedEvalArgs.size(); ++I)
         {
-            const std::uint32_t FieldIdx = I < Ctor.ParamToEvalOrderMap.size() ? Ctor.ParamToEvalOrderMap[I] : static_cast<std::uint32_t>(I);
+            const std::uint32_t FieldIdx = EvalToParam[I];
             auto Val = evalValueInFrame(FrameIdx, Ctor.OrderedEvalArgs[I]);
             if (!Val)
             {
@@ -2955,7 +2987,7 @@ namespace ink::sema
         {
             DestPtr = *ExplicitDest;
         }
-        else if (Call.SretDestination.isSlot())
+        else if (!std::holds_alternative<PendingAssignmentDestination>(Destination) && Call.SretDestination.isSlot())
         {
             const auto SlotId = Call.SretDestination.slotId();
             auto AllocId = CallStack[FrameIdx].LocalSlotAllocIds[SlotId.Index];
@@ -3335,6 +3367,26 @@ namespace ink::sema
             const auto& RecvMeta = Body->LocalSlots[RecvSlot.Index];
             if (RecvMeta.IsReferenceBinding)
             {
+                if (SavedReceiver->TargetInterfaceType.valid())
+                {
+                    // The caller validated the dynamic view before dispatch. A concrete
+                    // implementation receives the underlying object, not that interface
+                    // view on every field it projects from self.
+                    const auto& ReceiverType = Session.typeTable().get(RecvMeta.Type);
+                    const auto ObjectType = ReceiverType.Kind == hir::SemTypeKind::Reference ? ReceiverType.ElementType : RecvMeta.Type;
+                    const auto& Object = Session.typeTable().get(ObjectType);
+                    if (hir::hasTypeFlag(Object.Flags, hir::TypeFlags::IsInterface))
+                    {
+                        SavedReceiver->TargetInterfaceType = ObjectType;
+                    }
+                    else
+                    {
+                        SavedReceiver->TargetInterfaceType = {};
+                        SavedReceiver->ExpectedInterfaceViewGeneration = 0U;
+                        SavedReceiver->InterfaceImplType = {};
+                        SavedReceiver->StaticClassViewType = hir::hasTypeFlag(Object.Flags, hir::TypeFlags::IsClass) ? ObjectType : hir::TypeId{};
+                    }
+                }
                 FinalArgs.push_back(PreparedArgument{RecvSlot, *SavedReceiver, false, ComptimeValue::InvalidIndex});
             }
             else
@@ -3346,7 +3398,7 @@ namespace ink::sema
         {
             if (SavedClosureEnvPtr)
             {
-                FinalArgs.push_back(PreparedArgument{EnvSlot, *SavedClosureEnvPtr, false, ComptimeValue::InvalidIndex});
+                FinalArgs.push_back(PreparedArgument{EnvSlot, InitializedDestination{*SavedClosureEnvPtr}, false, ComptimeValue::InvalidIndex});
             }
             else if (SavedClosureEnv)
             {
@@ -3357,16 +3409,17 @@ namespace ink::sema
                 FinalArgs.push_back(PreparedArgument{EnvSlot, InitializedDestination{*SavedReceiver}, SavedReceiverOwned, SavedReceiverOwned ? SavedReceiver->AllocOrBlobId : ComptimeValue::InvalidIndex});
             }
         }
-        for (std::size_t I = 0U; I < RawArgs.size(); ++I)
+        for (std::size_t Param = 0; Param < Call.ParamToEvalOrderMap.size() && Param < ParamSlots.size(); ++Param)
         {
-            const std::uint32_t ParamIdx = I < Call.ParamToEvalOrderMap.size() ? Call.ParamToEvalOrderMap[I] : static_cast<std::uint32_t>(I);
-            if (ParamIdx < ParamSlots.size())
-            {
-                RawArgs[I].Parameter = ParamSlots[ParamIdx];
-                FinalArgs.push_back(std::move(RawArgs[I]));
-            }
+            auto& Argument = RawArgs[Call.ParamToEvalOrderMap[Param]];
+            Argument.Parameter = ParamSlots[Param];
+            FinalArgs.push_back(std::move(Argument));
         }
 
+        if (const auto* Pending = std::get_if<PendingAssignmentDestination>(&Destination))
+        {
+            DestPtr = selectAssignmentDestination(FrameIdx, *Pending);
+        }
         return invokeFunction(Body, std::move(FinalArgs), Src, Spn, DestPtr);
     }
 
@@ -3416,7 +3469,7 @@ namespace ink::sema
                 {
                     return failDiag<EvalResult>(makeDiag<core::DiagnosticKind::SemaComptimePtrOutOfBounds>(Src, Spn));
                 }
-                auto Stepped = Ledger.stepPointer(toConstPtr(*BaseVal), Intrinsic.TargetType, *Delta, Src, Spn);
+                auto Stepped = Ledger.stepPointer(toConstPtr(*BaseVal), Intrinsic.TargetType, *Delta, Src, Spn, &Session.constValPool());
                 if (!Stepped)
                 {
                     return failDiag<EvalResult>(Stepped.error());
@@ -3472,22 +3525,17 @@ namespace ink::sema
                 {
                     return failDiag<EvalResult>(makeDiag<core::DiagnosticKind::SemaComptimeFromRawPartsInvalid>(Src, Spn, "cannot form mut_slice from read-only pointer"));
                 }
+                const hir::TypeId ElemTy = Session.typeTable().get(Call.type()).ElementType;
+                if (auto Err = Ledger.validateBorrowChain(Base, Src, Spn))
+                {
+                    return failDiag<EvalResult>(*Err);
+                }
+                if (!Ledger.containsSliceRange(Base, ElemTy, Len, Src, Spn, Session.constValPool()))
+                {
+                    return failDiag<EvalResult>(makeDiag<core::DiagnosticKind::SemaComptimeFromRawPartsInvalid>(Src, Spn, "slice exceeds its addressing range or is misaligned"));
+                }
                 if (Base.Origin == PtrOriginKind::ComptimeLocal || Base.Origin == PtrOriginKind::ComptimeHeap)
                 {
-                    if (auto Err = Ledger.validateBorrowChain(Base, Src, Spn))
-                    {
-                        return failDiag<EvalResult>(*Err);
-                    }
-                    const auto* Blk = Ledger.findBlock(Base.AllocOrBlobId);
-                    if (!Blk || Base.Position.IsRawOffset || Base.Position.SlotIndex > Blk->Capacity || Len > Blk->Capacity - Base.Position.SlotIndex)
-                    {
-                        return failDiag<EvalResult>(makeDiag<core::DiagnosticKind::SemaComptimeFromRawPartsInvalid>(Src, Spn, "slice length exceeds backing allocation capacity"));
-                    }
-                    const hir::TypeId ElemTy = Session.typeTable().get(Call.type()).ElementType;
-                    if (Blk->ElementType != ElemTy)
-                    {
-                        return failDiag<EvalResult>(makeDiag<core::DiagnosticKind::SemaComptimeFromRawPartsInvalid>(Src, Spn, "slice element type does not match backing allocation element type"));
-                    }
                     for (std::uint64_t I = 0U; I < Len; ++I)
                     {
                         auto ElemPtr = Ledger.projectIndex(Base, Call.type(), I, Len, true, IsConst, Src, Spn);
@@ -3495,14 +3543,6 @@ namespace ink::sema
                         {
                             return failDiag<EvalResult>(makeDiag<core::DiagnosticKind::SemaComptimeReadUninitializedSlot>(Src, Spn));
                         }
-                    }
-                }
-                else if (Base.Origin == PtrOriginKind::StaticReadonlyBytes)
-                {
-                    const auto Bytes = Session.constValPool().getReadonlyBytes(Base.AllocOrBlobId);
-                    if (Base.Position.ByteOffset > Bytes.size() || Len > Bytes.size() - Base.Position.ByteOffset)
-                    {
-                        return failDiag<EvalResult>(makeDiag<core::DiagnosticKind::SemaComptimeFromRawPartsInvalid>(Src, Spn, "slice length exceeds readonly bytes capacity"));
                     }
                 }
                 Base.IsReadonly = IsConst || Base.IsReadonly;
@@ -3559,21 +3599,6 @@ namespace ink::sema
                     return failDiag<EvalResult>(makeDiag<core::DiagnosticKind::SemaComptimeInvalidHeapFree>(Src, Spn));
                 }
                 const auto ExpectedKind = Intrinsic.Kind == hir::HirIntrinsicKind::RawFree ? ComptimeAllocKind::RawBuffer : ComptimeAllocKind::DynamicArray;
-                if (ExpectedKind == ComptimeAllocKind::DynamicArray)
-                {
-                    // Drop all initialized elements in reverse order before freeing the DynamicArray buffer.
-                    for (std::uint64_t I = Blk->Capacity; I-- > 0U;)
-                    {
-                        auto ElemPtr = Ledger.projectIndex(Base, Call.OrderedEvalArgs[0]->type(), I, Blk->Capacity, true, false, Src, Spn);
-                        if (ElemPtr && Ledger.isSlotInitialized(*ElemPtr))
-                        {
-                            if (auto Err = runDropInPlace(FrameIdx, *ElemPtr, Blk->ElementType, true, Src, Spn))
-                            {
-                                return failDiag<EvalResult>(*Err);
-                            }
-                        }
-                    }
-                }
                 if (auto Err = Ledger.freeHeapBlock(Base.AllocOrBlobId, ExpectedKind, Src, Spn))
                 {
                     return failDiag<EvalResult>(*Err);
@@ -3685,15 +3710,7 @@ namespace ink::sema
                 }
                 const auto Raw = static_cast<char32_t>(CodeVal->intValue().tryGetUInt64().value_or(0x110000U));
                 const bool Valid = core::isUnicodeScalarValue(Raw);
-                // Return optional[char] layout { storage: union{ empty: u8, item: char }, engaged: bool }.
-                const auto* OptInfo = Session.layoutTable().findNominalInfo(Call.type());
-                if (OptInfo && OptInfo->Fields.size() == 2U)
-                {
-                    const hir::TypeId UnionTy = OptInfo->Fields[0].FieldType;
-                    ComptimeValue Storage = Valid ? ComptimeValue::makeUnion(UnionTy, 1U, ComptimeValue::makeChar(Session.typeTable().builtinChar(), Raw)) : ComptimeValue::makeUnion(UnionTy, 0U, ComptimeValue::makeUnsignedInt(Session.typeTable().builtinInt(8U, hir::Signedness::Unsigned), *core::IntegerBits::fromUnsigned(8U, 0U)));
-                    return Finish(ComptimeValue::makeAggregate(Call.type(), {std::move(Storage), ComptimeValue::makeBool(Session.typeTable().builtinBool(), Valid)}));
-                }
-                return Finish(ComptimeValue::makeChar(Session.typeTable().builtinChar(), Valid ? Raw : U'\0'));
+                return Finish(ComptimeValue::makeOptional(Session, Call.type(), Valid ? std::optional{ComptimeValue::makeChar(Session.typeTable().builtinChar(), Raw)} : std::nullopt));
             }
 
         case hir::HirIntrinsicKind::FloatToString:
@@ -3706,87 +3723,11 @@ namespace ink::sema
                 std::string Text;
                 if (FVal->Kind == ComptimeValueKind::Char)
                 {
-                    const char32_t Cp = FVal->charValue();
-                    if (Cp <= 0x7FU)
-                    {
-                        Text.push_back(static_cast<char>(Cp));
-                    }
-                    else if (Cp <= 0x7FFU)
-                    {
-                        Text.push_back(static_cast<char>(0xC0U | ((Cp >> 6U) & 0x1FU)));
-                        Text.push_back(static_cast<char>(0x80U | (Cp & 0x3FU)));
-                    }
-                    else if (Cp <= 0xFFFFU)
-                    {
-                        Text.push_back(static_cast<char>(0xE0U | ((Cp >> 12U) & 0x0FU)));
-                        Text.push_back(static_cast<char>(0x80U | ((Cp >> 6U) & 0x3FU)));
-                        Text.push_back(static_cast<char>(0x80U | (Cp & 0x3FU)));
-                    }
-                    else
-                    {
-                        Text.push_back(static_cast<char>(0xF0U | ((Cp >> 18U) & 0x07U)));
-                        Text.push_back(static_cast<char>(0x80U | ((Cp >> 12U) & 0x3FU)));
-                        Text.push_back(static_cast<char>(0x80U | ((Cp >> 6U) & 0x3FU)));
-                        Text.push_back(static_cast<char>(0x80U | (Cp & 0x3FU)));
-                    }
+                    core::appendUtf8(Text, FVal->charValue());
                 }
                 else
                 {
-                    const auto FormatFloat = [](auto V) -> std::string
-                    {
-                        if (std::isnan(V))
-                        {
-                            return "NaN";
-                        }
-                        if (std::isinf(V))
-                        {
-                            return std::signbit(V) ? "-inf" : "inf";
-                        }
-                        if (V == 0)
-                        {
-                            return std::signbit(V) ? "-0.0" : "0.0";
-                        }
-                        char Buf[64];
-                        const double AbsV = std::fabs(static_cast<double>(V));
-                        const bool UseFixed = AbsV >= 1e-4 && AbsV < 1e16;
-                        const auto Res = std::to_chars(std::begin(Buf), std::end(Buf), V, UseFixed ? std::chars_format::fixed : std::chars_format::scientific);
-                        std::string Out(Buf, Res.ptr);
-                        if (UseFixed)
-                        {
-                            if (Out.find('.') == std::string::npos)
-                            {
-                                Out.append(".0");
-                            }
-                        }
-                        else
-                        {
-                            const std::size_t EPos = Out.find('e');
-                            if (EPos != std::string::npos)
-                            {
-                                std::string Mantissa = Out.substr(0U, EPos);
-                                std::string Exp = Out.substr(EPos + 1U);
-                                // Normalize exponent: strip '+' and leading zeros.
-                                bool NegExp = false;
-                                std::size_t Pos = 0U;
-                                if (Pos < Exp.size() && Exp[Pos] == '-')
-                                {
-                                    NegExp = true;
-                                    ++Pos;
-                                }
-                                else if (Pos < Exp.size() && Exp[Pos] == '+')
-                                {
-                                    ++Pos;
-                                }
-                                while (Pos + 1U < Exp.size() && Exp[Pos] == '0')
-                                {
-                                    ++Pos;
-                                }
-                                Out = Mantissa + "e" + (NegExp ? "-" : "") + Exp.substr(Pos);
-                            }
-                        }
-                        return Out;
-                    };
-                    Text = FVal->Kind == ComptimeValueKind::Float32 ? FormatFloat(FVal->float32Value()) : FormatFloat(FVal->float64Value());
+                    Text = FVal->Kind == ComptimeValueKind::Float32 ? core::formatFloat(FVal->float32Value()) : core::formatFloat(FVal->float64Value());
                 }
                 auto Alloc = Ledger.allocateDynamicString(Text, Src, Spn);
                 if (!Alloc)
@@ -3815,14 +3756,7 @@ namespace ink::sema
 
                 const auto BuildOptional = [&](std::optional<ComptimeValue> Payload) -> ExpansionResult<EvalResult>
                 {
-                    const auto* OptInfo = Session.layoutTable().findNominalInfo(Call.type());
-                    if (OptInfo && OptInfo->Fields.size() == 2U)
-                    {
-                        const hir::TypeId UnionTy = OptInfo->Fields[0].FieldType;
-                        ComptimeValue Storage = Payload ? ComptimeValue::makeUnion(UnionTy, 1U, std::move(*Payload)) : ComptimeValue::makeUnion(UnionTy, 0U, ComptimeValue::makeUnsignedInt(Session.typeTable().builtinInt(8U, hir::Signedness::Unsigned), *core::IntegerBits::fromUnsigned(8U, 0U)));
-                        return Finish(ComptimeValue::makeAggregate(Call.type(), {std::move(Storage), ComptimeValue::makeBool(Session.typeTable().builtinBool(), Payload.has_value())}));
-                    }
-                    return Payload ? Finish(std::move(*Payload)) : Finish(ComptimeValue::makeVoid(Call.type()));
+                    return Finish(ComptimeValue::makeOptional(Session, Call.type(), std::move(Payload)));
                 };
 
                 if (Intrinsic.Kind == hir::HirIntrinsicKind::ReadFile)
@@ -3837,6 +3771,10 @@ namespace ink::sema
                         return BuildOptional(std::nullopt);
                     }
                     const auto StrTy = Session.typeTable().builtinString();
+                    if (auto Err = stepAndCheckBudget(Src, Spn, (*Read)->size()))
+                    {
+                        return failDiag<EvalResult>(*Err);
+                    }
                     if ((*Read)->empty())
                     {
                         return BuildOptional(ComptimeValue::makeString(StrTy, ""));
@@ -3859,6 +3797,10 @@ namespace ink::sema
                 }
                 const auto SliceU8 = Session.typeTable().internSlice(Session.typeTable().builtinInt(8U, hir::Signedness::Unsigned), hir::Qualifier::Const);
                 const auto Len = Session.constValPool().getReadonlyBytes(**Blob).size();
+                if (auto Err = stepAndCheckBudget(Src, Spn, Len))
+                {
+                    return failDiag<EvalResult>(*Err);
+                }
                 ConstPtrVal Ptr;
                 if (Len == 0U)
                 {

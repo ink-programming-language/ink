@@ -9,36 +9,7 @@
 
 namespace ink::sema::test
 {
-    namespace
-    {
-        std::optional<std::int64_t> evalIntFunction(SemaTestHarness& Harness, ModuleId Mod, std::string_view FuncName)
-        {
-            const auto Def = Harness.findDecl(Mod, FuncName);
-            if (!Def)
-            {
-                return std::nullopt;
-            }
-            const auto* Body = Harness.Session->findLoweredBody(BodyLookupKey{*Def});
-            if (!Body)
-            {
-                return std::nullopt;
-            }
-            TestSemaServices Services(*Harness.Session);
-            const auto Res = Services.Evaluator.invokeFunction(Body, {}, Body->Source, Body->Span);
-            if (!Res.has_value())
-            {
-                return std::nullopt;
-            }
-            const auto* Val = std::get_if<ComptimeValue>(&*Res);
-            if (Val == nullptr || (Val->Kind != ComptimeValueKind::SignedInt && Val->Kind != ComptimeValueKind::UnsignedInt))
-            {
-                return std::nullopt;
-            }
-            return Val->intValue().tryGetInt64();
-        }
-    } // namespace
-
-    // gen-inst-sfinae-boundary. Signature/where errors are SFINAE-eliminated, whereas selected function bodies and post-where nominal bodies produce hard errors.
+    // gen-member-instantiation. Signature/where errors are SFINAE-eliminated, whereas selected function bodies and post-where nominal bodies produce hard errors.
     TEST(Stage4InstantiationTest, DistinguishesSfinaeFromSelectedBodyAndPostWhereNominalHardErrors)
     {
         // Signature substitution failure (T.Missing) eliminates the generic candidate so the fallback wins.
@@ -133,7 +104,7 @@ public func run() -> i32
         EXPECT_EQ(AddOneCount, 1U);
     }
 
-    // gen-inst-recursion. Mutually recursive generic types succeed, repeated requests hit cache/dedup, and infinite recursion hits INK-S0640.
+    // gen-member-instantiation. Mutually recursive generic types succeed, repeated requests hit cache/dedup, and infinite recursion hits INK-S0640.
     TEST(Stage4InstantiationTest, RecursiveTypesCacheDedupAndDepthLimit)
     {
         // Mutually recursive generic pointer graph + repeated calls sharing one LinkOnceOdr specialization.
@@ -205,7 +176,7 @@ public func run() -> i32 { return recurse(cast[i32](1)); }
         }
     }
 
-    // arch-sema-reachability. Separates different instances, enforces static-init-only generic static fields (INK-S0968), and separates runtime vs comptime-only reachability.
+    // gen-member-instantiation / arch-sema-reachability. Separates different instances, enforces static-init-only generic static fields (INK-S0968), and separates runtime vs comptime-only reachability.
     TEST(Stage4InstantiationTest, InstanceIsolationGenericStaticFieldsAndComptimeReachability)
     {
         {
@@ -291,7 +262,7 @@ public func run() -> i32
                                core::DiagnosticKind::SemaGenericStaticFieldNotStaticInit);
     }
 
-    // arch-sema-candidate-effects. Reproduces Probe[T].Ready: clean shareable compileWarning survives losing candidate once, hits cache on formal request, preserves independent evaluations, and discards candidate-private warnings.
+    // gen-member-instantiation / arch-sema-candidate-effects. Reproduces Probe[T].Ready: clean shareable compileWarning survives losing candidate once, hits cache on formal request, preserves independent evaluations, and discards candidate-private warnings.
     TEST(Stage4InstantiationTest, ProbeReadyShareableWarningAndCandidatePrivateIsolation)
     {
         // 1. Losing candidate evaluates Probe[i32].Ready -> INK-S9015 delivered ONCE; formal request hits cache (still ONCE).

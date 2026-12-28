@@ -1,4 +1,5 @@
 #include "ink/sema/check/type_checker.h"
+#include <unordered_set>
 #include "ink/sema/resolve/operator_protocol.h"
 
 #include "ink/core/diagnostic/diagnostic.h"
@@ -147,7 +148,7 @@ namespace ink::sema
 
     const hir::HirFuncBody* TypeChecker::checkAndLowerFunctionBody(hir::DefId FuncDef, const hir::MonomorphKey* InstanceKey, core::SourceId TriggerSource, core::SourceRange TriggerSpan)
     {
-        const BodyLookupKey LookupKey{FuncDef, InstanceKey, 0U, hir::SynthLifecycleTag::None};
+        const BodyLookupKey LookupKey = Session.functionBodyKey(FuncDef, InstanceKey);
 
         const SemDeclHeader* Header = Session.findLoadedDeclHeader(FuncDef);
         const bool IsFuncDecl = Header != nullptr && Header->AstDecl != nullptr && Header->AstDecl->getKind() == frontend::ast::DeclKind::Func;
@@ -264,7 +265,7 @@ namespace ink::sema
                         ParamParentScope = Instantiator->createSubstitutionScope(*Skel, *InstanceKey);
                     }
                 }
-                else if (Header->OwnerDef.valid())
+                else if (Header->OwnerDef.valid() && Session.nameResolver().scope(Header->LexicalScope).Kind != ScopeKind::InstanceAuxiliary)
                 {
                     if (const auto* OwnerCont = Session.findExpandedContainer(Header->OwnerDef, InstanceKey))
                     {
@@ -425,22 +426,37 @@ namespace ink::sema
                     {
                         const auto& SwapTy = Session.typeTable().get(Target.TargetType);
                         const bool ForbiddenSwap = hir::hasTypeFlag(SwapTy.Flags, hir::TypeFlags::IsNonMovable | hir::TypeFlags::IsInterface | hir::TypeFlags::IsOpaqueFfi);
-                        const auto* SwapInfo = Session.layoutTable().findNominalInfo(Target.TargetType);
                         const auto* SwapAttrs = SwapTy.NominalDef.valid() ? Session.findDecodedHeaderAttrs(SwapTy.NominalDef) : nullptr;
                         const bool NonFinalClass = hir::hasTypeFlag(SwapTy.Flags, hir::TypeFlags::IsClass) && !(SwapAttrs && SwapAttrs->IsFinal);
-                        bool HasConstOrRefField = false;
-                        if (SwapInfo != nullptr)
+                        std::unordered_set<std::uint32_t> Visited;
+                        const auto ContainsRestrictedField = [&](this auto&& Self, hir::TypeId Type) -> bool
                         {
-                            for (const auto& F : SwapInfo->Fields)
+                            INK_RETURN_IF(!Visited.insert(Type.Index).second, false);
+                            const auto& Info = Session.typeTable().get(Type);
+                            switch (Info.Kind)
                             {
-                                if (F.IsRef || F.IsConst)
+                            case hir::SemTypeKind::Reference:
+                                return true;
+                            case hir::SemTypeKind::Array:
+                                return Self(Info.ElementType);
+                            case hir::SemTypeKind::Tuple:
+                                return std::ranges::any_of(Info.TupleElements, Self);
+                            case hir::SemTypeKind::Nominal:
+                            case hir::SemTypeKind::NominalInstance:
+                                if (const auto* Nominal = Session.layoutTable().findNominalInfo(Type))
                                 {
-                                    HasConstOrRefField = true;
-                                    break;
+                                    INK_RETURN_IF(Nominal->DirectBaseType.valid() && Self(Nominal->DirectBaseType), true);
+                                    for (const auto& Field : Nominal->Fields)
+                                    {
+                                        INK_RETURN_IF(Field.IsRef || Field.IsConst || Self(Field.FieldType), true);
+                                    }
                                 }
+                                return false;
+                            default:
+                                return false;
                             }
-                        }
-                        if (ForbiddenSwap || NonFinalClass || HasConstOrRefField)
+                        };
+                        if (ForbiddenSwap || NonFinalClass || ContainsRestrictedField(Target.TargetType))
                         {
                             Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidPlaceWriteOrMutBorrow>(State.Source, Header->Origin.Span, "type does not satisfy swap preconditions");
                             return nullptr;
@@ -481,6 +497,7 @@ namespace ink::sema
                                 Session.diagEmitter().reportError<core::DiagnosticKind::SemaTypeMismatch>(State.Source, Header->Origin.Span, "default-constructible type", formatTypeName(Session, ElemTy));
                                 return nullptr;
                             case hir::SemTypeKind::Nominal:
+                            case hir::SemTypeKind::NominalInstance:
                                 {
                                     const auto* NomHdr = TInfo.NominalDef.valid() ? Session.findLoadedDeclHeader(TInfo.NominalDef) : nullptr;
                                     const bool IsEnum = NomHdr != nullptr && NomHdr->Kind == SemDeclKind::Enum;
@@ -494,17 +511,12 @@ namespace ink::sema
                                 }
                             case hir::SemTypeKind::Array:
                                 {
-                                    std::vector<const hir::HirExpr*> Elems;
-                                    Elems.reserve(static_cast<std::size_t>(TInfo.ArrayCount));
-                                    for (std::uint64_t I = 0U; I < TInfo.ArrayCount; ++I)
-                                    {
-                                        const hir::HirExpr* E = Self(Self, TInfo.ElementType);
-                                        INK_RETURN_IF(E == nullptr, nullptr);
-                                        Elems.push_back(E);
-                                    }
+                                    const hir::HirExpr* Element = Self(Self, TInfo.ElementType);
+                                    INK_RETURN_IF(Element == nullptr, nullptr);
                                     hir::ConstructPlan Plan;
+                                    Plan.InitKind = hir::ConstructInitKind::ArrayElementsOrRepeat;
                                     Plan.ConstructedType = ElemTy;
-                                    return Builder.buildConstruct(Plan, hir::HirDestination::none(), Elems, {}, Header->Origin.Span, hir::ConstructArrayMode::Elements);
+                                    return Builder.buildConstruct(Plan, hir::HirDestination::none(), {&Element, 1U}, {}, Header->Origin.Span, hir::ConstructArrayMode::ElementDefault);
                                 }
                             case hir::SemTypeKind::Tuple:
                                 {
@@ -763,18 +775,45 @@ namespace ink::sema
         return Type.Kind == hir::SemTypeKind::Pointer && !Type.IsConstQual;
     }
 
+    hir::TypeId TypeChecker::checkDefinitionExpression(const frontend::ast::Expr* Expr, ScopeId Scope, core::SourceId Source, hir::TypeId Expected)
+    {
+        hir::HirArena Arena;
+        hir::HirBuilder Builder(Arena, Session.typeTable(), originRegistrar(Session));
+        auto State = ActiveFuncState::beginFunction(Builder, {.Signature = {.ReturnType = Session.typeTable().builtinVoid()}, .IsComptimeOnly = true, .Source = Source, .Span = Expr->getSourceRange()});
+        State.OwnerModule = Session.nameResolver().scope(Scope).OwnerModule;
+        State.IsComptimeOnly = true;
+        State.IsSpeculative = true;
+        ConstProgress Progress;
+        Progress.TypeOnly = true;
+        State.Progress = &Progress;
+        const ScopedValue Guard(Active, &State);
+        const auto Context = Expected.valid() ? std::optional{Expected} : std::nullopt;
+        auto Result = checkExpr(Expr, Scope, Context);
+        if (!Result.isError() && (Context || Result.untyped()))
+        {
+            Result = finalizeUntypedOrConvert(std::move(Result), Context, Expr->getSourceRange());
+        }
+        return Result.isError() ? Session.typeTable().builtinError() : Result.Type;
+    }
+
     std::optional<hir::ConstValId> TypeChecker::evalConstantExpr(const frontend::ast::Expr* Expr, std::optional<hir::TypeId> ExpectedType, ScopeId Scope, core::SourceId Source, bool EmitDiag, ConstantExprMode Mode, bool* Overflow)
     {
         INK_RETURN_IF(Expr == nullptr, std::nullopt);
         hir::HirArena ScratchArena;
-        hir::HirBuilder ScratchBuilder(ScratchArena, Session.typeTable());
-        const auto ParamScope = ScratchBuilder.beginFunction(hir::HirFunctionHeader{.Signature = hir::SemFuncSig{.ReturnType = Session.typeTable().builtinVoid()}, .Source = Source, .Span = Expr->getSourceRange()});
+        // A template default may be checked in a scratch frame with no callee
+        // body. Preserve both the defining scope and the consuming body.
+        const auto& Lexical = Session.nameResolver().scope(Scope);
+        const auto Owner = Active && Active->OwnerDef.valid() ? Active->OwnerDef : Lexical.OwnerDecl;
+        hir::HirBuilder ScratchBuilder(ScratchArena, Session.typeTable(), originRegistrar(Session));
+        const auto Origin = Session.registerHirOrigin(HirSourceOrigin{.Source = Source, .Span = Expr->getSourceRange(), .OriginModule = Lexical.OwnerModule});
+        const auto ParamScope = ScratchBuilder.beginFunction(hir::HirFunctionHeader{.OwnerDef = Owner, .Signature = hir::SemFuncSig{.ReturnType = Session.typeTable().builtinVoid()}, .Source = Source, .Span = Expr->getSourceRange(), .Origin = Origin});
         const auto ScratchScope = ScratchBuilder.pushCleanupScope(ParamScope);
 
         ActiveFuncState State{.OwnerModule = Session.nameResolver().scope(Scope).OwnerModule, .Source = Source, .CurrentHygiene = Active != nullptr ? Active->CurrentHygiene : HygieneId{}, .CurrentCallSiteHygiene = Active != nullptr ? Active->CurrentCallSiteHygiene : HygieneId{}, .IsComptimeOnly = true, .IsScratchComptimeBuilder = true, .ConstantMode = Mode, .CurrentCleanup = ScratchScope, .Builder = &ScratchBuilder};
         if (Mode == ConstantExprMode::General && Active != nullptr)
         {
             State.ComptimeLocals = Active->ComptimeLocals;
+            State.ControlDepth = Active->ControlDepth;
             if (ExpectedType == Session.typeTable().builtinMetaType())
             {
                 // A parenthesized type expression can ask for a local's
@@ -811,9 +850,11 @@ namespace ink::sema
         INK_RETURN_IF(!Flow.analyzeFunction(MutableBody), std::nullopt);
         const hir::HirFuncBody* Body = Active->Builder->finalizeAfterFlow(std::move(MutableBody));
         bool AlreadyDiagnosed = false;
+        const auto PreviousBoundary = Evaluator->replaceExpansionBoundary(Active->ControlDepth);
         ExpansionResult<hir::ConstValId> EvalRes = MaterializeForRuntime
                                                        ? Evaluator->evaluateAndMaterialize(Body, Checked.expression(), Checked.Type, TargetKind, Active->Source, Span, Temps, &AlreadyDiagnosed)
                                                        : Evaluator->evaluateExprToConstVal(Body, Checked.expression(), Checked.Type, Active->Source, Span, Temps);
+        Evaluator->replaceExpansionBoundary(PreviousBoundary);
         if (!EvalRes)
         {
             if (EmitDiag && !AlreadyDiagnosed)

@@ -254,10 +254,10 @@ namespace ink::codegen
         const core::SourceId ErrSource = Header != nullptr ? Header->Origin.Source : core::SourceId{};
         const core::SourceRange ErrSpan = Header != nullptr ? Header->Origin.Span : core::SourceRange{};
         llvm::GlobalVariable* AllocStorage = Globals.findDeclaredGlobal(Allocator.DeclDef, Allocator.InstanceKey);
-        const auto* AllocDetail = Session.findFunctionDetail(Allocator.AllocMethodDef, Allocator.InstanceKey);
-        const auto* FreeDetail = Session.findFunctionDetail(Allocator.FreeMethodDef, Allocator.InstanceKey);
-        llvm::Function* AllocMethod = Globals.findDeclaredFunction({Allocator.AllocMethodDef, Allocator.InstanceKey, 0U, hir::SynthLifecycleTag::None});
-        llvm::Function* FreeMethod = Globals.findDeclaredFunction({Allocator.FreeMethodDef, Allocator.InstanceKey, 0U, hir::SynthLifecycleTag::None});
+        const auto* AllocDetail = Session.findFunctionDetail(Allocator.AllocMethod.MethodDef, Allocator.AllocMethod.InstanceKey);
+        const auto* FreeDetail = Session.findFunctionDetail(Allocator.FreeMethod.MethodDef, Allocator.FreeMethod.InstanceKey);
+        llvm::Function* AllocMethod = Globals.findDeclaredFunction({Allocator.AllocMethod.MethodDef, Allocator.AllocMethod.InstanceKey, 0U, hir::SynthLifecycleTag::None});
+        llvm::Function* FreeMethod = Globals.findDeclaredFunction({Allocator.FreeMethod.MethodDef, Allocator.FreeMethod.InstanceKey, 0U, hir::SynthLifecycleTag::None});
         if (!AllocStorage || !AllocDetail || !FreeDetail || !AllocMethod || !FreeMethod)
         {
             fail(ErrSource, ErrSpan, "missing declared global allocator storage or methods");

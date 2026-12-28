@@ -131,6 +131,7 @@ public func entry(a: i32, b: i32) -> i32
             BackendOutputPaths Paths{.ObjectFilePath = ObjPath};
             INK_ASSERT_OK_AND_ASSIGN(const auto EmitRes, Fixture.compileModulesAndEmitPackage(Modules, Opt, Paths));
             EXPECT_TRUE(EmitRes.Succeeded);
+            expectEmittedObject(ObjPath);
 #if INK_TEST_CAN_RUN_HOST
             ASSERT_TRUE(linkHostExecutable(ObjPath, INK_TEST_HOST_STAGE3_DRIVER_OBJ, ExePath));
             // host_stage3_driver calls ink_sub(9, 4) -> a - b = 5 -> expected = 407 + 5 = 412!

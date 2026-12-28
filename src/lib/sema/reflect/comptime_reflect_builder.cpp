@@ -20,6 +20,7 @@
 #include "ink/sema/session/sema_session.h"
 #include "ink/sema/session/type_display.h"
 #include "ink/sema/session/well_known_items.h"
+#include "ink/sema/types/type_resolver.h"
 
 #include <algorithm>
 #include <array>
@@ -173,7 +174,6 @@ namespace ink::sema
             case WellKnownItemKind::SliceType:
             case WellKnownItemKind::MutSliceType:
             case WellKnownItemKind::StringType:
-            case WellKnownItemKind::OptionalType:
                 return true;
             default:
                 return false;
@@ -1099,12 +1099,6 @@ namespace ink::sema
                 std::unordered_map<ValueNameKey, std::uint64_t, ValueNameKeyHash> ValLenMemo;
         };
 
-        bool isValidPointerTargetType(const SemaSession& Session, hir::TypeId Target) noexcept
-        {
-            INK_RETURN_IF(!Target.valid() || !Session.typeTable().contains(Target), false);
-            const auto& Info = Session.typeTable().get(Target);
-            return Info.Kind != hir::SemTypeKind::Error && Info.Kind != hir::SemTypeKind::Void && Info.Kind != hir::SemTypeKind::Reference && Info.Kind != hir::SemTypeKind::ComptimeInt && Info.Kind != hir::SemTypeKind::ComptimeFloat && Info.Kind != hir::SemTypeKind::UntypedNullptr;
-        }
     } // namespace
 
     ReflectTypeKind classifyReflectTypeKind(const SemaSession& Session, hir::TypeId Type) noexcept
@@ -1447,14 +1441,9 @@ namespace ink::sema
                         }
                         continue;
                     }
-                    if (AllVirtualMethodDefs.contains(MemberDef.packed()) || (FnDet != nullptr && FnDet->IsOverride))
+                    if (AllVirtualMethodDefs.contains(MemberDef.packed()))
                     {
-                        // Check if this is a class virtual override (as opposed to an interface default override).
-                        bool IsClassVirtualOverride = AllVirtualMethodDefs.contains(MemberDef.packed());
-                        if (IsClassVirtualOverride)
-                        {
-                            continue;
-                        }
+                        continue;
                     }
                 }
 
@@ -1483,11 +1472,7 @@ namespace ink::sema
 
         if (IsInterface)
         {
-            std::unordered_set<std::uint64_t> SeenIfaceMethods;
-            for (const auto& E : Result)
-            {
-                SeenIfaceMethods.insert(E.SelectedMethod.MethodDef.packed());
-            }
+            // AllIfaces is unique by concrete interface. Distinct instances can share the method DefId.
             for (const hir::TypeId ParentIface : AllIfaces)
             {
                 const auto& PT = Session.typeTable().get(ParentIface);
@@ -1500,10 +1485,6 @@ namespace ink::sema
                 {
                     const SemDeclHeader* MHdr = Session.findLoadedDeclHeader(MDef);
                     if (!MHdr || MHdr->IsSynthesized || MHdr->Kind != SemDeclKind::Method)
-                    {
-                        continue;
-                    }
-                    if (!SeenIfaceMethods.insert(MDef.packed()).second)
                     {
                         continue;
                     }
@@ -1551,6 +1532,10 @@ namespace ink::sema
             }
         }
 
+        for (auto& Entry : Result)
+        {
+            Entry.IsPublic = VisibilityChecker::isPublicMethod(Session, Entry.SelectedMethod.MethodDef, {.AccessHostType = Entry.DeclaringOwnerType, .IsAdoptedInterfaceDefault = Entry.IsAdoptedDefault});
+        }
         return Result;
     }
 
@@ -1573,8 +1558,9 @@ namespace ink::sema
         return {};
     }
 
-    ComptimeReflectBuilder::ComptimeReflectBuilder(SemaSession& Session) noexcept
-        : Session(Session)
+    ComptimeReflectBuilder::ComptimeReflectBuilder(SemaSession& Session, TypeResolver& Resolver) noexcept
+        : Session(Session),
+          Resolver(Resolver)
     {
     }
 
@@ -1644,16 +1630,7 @@ namespace ink::sema
 
     ComptimeValue ComptimeReflectBuilder::buildOptionalValue(hir::TypeId InnerType, std::optional<ComptimeValue> Payload) const
     {
-        const hir::TypeId OptTy = resolveOptionalInstanceType(InnerType);
-        hir::TypeId StorageTy = Session.typeTable().builtinVoid();
-        if (const auto* OptInfo = Session.layoutTable().findNominalInfo(OptTy); OptInfo != nullptr && !OptInfo->Fields.empty())
-        {
-            StorageTy = OptInfo->Fields[0].FieldType;
-        }
-        ComptimeValue UnionVal = Payload.has_value()
-                                     ? ComptimeValue::makeUnion(StorageTy, 1U, std::move(*Payload))
-                                     : ComptimeValue::makeUnion(StorageTy, 0U, ComptimeValue::makeUnsignedInt(Session.typeTable().builtinInt(8U, hir::Signedness::Unsigned), *core::IntegerBits::fromUnsigned(8U, 0U)));
-        return ComptimeValue::makeAggregate(OptTy, {std::move(UnionVal), buildBoolValue(Payload.has_value())});
+        return ComptimeValue::makeOptional(Session, resolveOptionalInstanceType(InnerType), std::move(Payload));
     }
 
     std::vector<std::string> ComptimeReflectBuilder::formatBuiltinAttrRawArgs(const AppliedAttribute& Attr) const
@@ -1758,30 +1735,6 @@ namespace ink::sema
         return Val;
     }
 
-    std::expected<ConstPtrVal, core::Diagnostic> ComptimeReflectBuilder::evalAttrAsRecord(const ComptimeValue& AttrInfoVal, hir::TypeId ExpectedRecordType, core::SourceId CallSource, core::SourceRange CallSpan) const
-    {
-        if (!isValidPointerTargetType(Session, ExpectedRecordType))
-        {
-            return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaAttrAsRecordInvalidType>(CallSpan, formatTypeName(Session, ExpectedRecordType)).source(CallSource).build());
-        }
-        const std::uint32_t SlotId = AttrInfoVal.HiddenAttrRecordSlotId;
-        if (SlotId == ComptimeValue::InvalidIndex || SlotId >= Session.constValPool().attrRecordSlotCount())
-        {
-            return ConstPtrVal::makeNull(true);
-        }
-        const ComptimeValue& Record = Session.constValPool().getAttrRecordSlot(SlotId);
-        if (Record.Type != ExpectedRecordType)
-        {
-            return ConstPtrVal::makeNull(true);
-        }
-        ConstPtrVal Ptr;
-        Ptr.Origin = PtrOriginKind::AttrRecordSlot;
-        Ptr.AllocOrBlobId = SlotId;
-        Ptr.IsReadonly = true;
-        Ptr.IsNull = false;
-        return Ptr;
-    }
-
     ComptimeValue ComptimeReflectBuilder::buildTemplateParamInfo(const TemplateParamDesc& Param) const
     {
         const auto Def = Session.wellKnownItems().require(WellKnownItemKind::TemplateParamInfoStruct);
@@ -1817,7 +1770,7 @@ namespace ink::sema
             ParamTyOpt = ComptimeValue::makeMetaType(MetaTy, Reported);
         }
         return ComptimeValue::makeAggregate(Ty, {
-                                                    buildStringValue((!Param.IsAnonymous && Param.Name != core::NAME_None) ? std::string(core::NamePool::instance().text(Param.Name)) : std::string{}),
+                                                    buildStringValue(((Param.IsPack || !Param.IsAnonymous) && Param.Name != core::NAME_None) ? std::string(core::NamePool::instance().text(Param.Name)) : std::string{}),
                                                     buildOptionalValue(MetaTy, std::move(ParamTyOpt)),
                                                     buildBoolValue(Param.IsPack),
                                                     buildBoolValue(Param.IsForward),
@@ -1916,6 +1869,12 @@ namespace ink::sema
 
         const hir::DefId MethodDef = Entry.SelectedMethod.MethodDef;
         const hir::MonomorphKey* InstKey = Entry.SelectedMethod.InstanceKey;
+        const auto& Owner = Session.typeTable().get(Entry.DeclaringOwnerType);
+        if (!InstKey && Owner.Kind == hir::SemTypeKind::Slice && Owner.NominalDef.valid())
+        {
+            const auto Element = hir::GenericArg::makeType(Owner.ElementType);
+            InstKey = Session.internMonomorphKey({.TemplateDef = Owner.NominalDef, .CanonicalArgs = {&Element, 1U}});
+        }
         const SemDeclHeader* Hdr = Session.findLoadedDeclHeader(MethodDef);
         const SemFunctionDetail* FnDet = Session.findFunctionDetail(MethodDef, InstKey);
         if (!FnDet && InstKey != nullptr)
@@ -1959,38 +1918,26 @@ namespace ink::sema
             SelfParamOpt = buildParamInfo(SelfP);
         }
 
-        std::vector<ComptimeValue> ParamVals;
-        if (FnDet != nullptr)
+        SemSignatureDetail Partial;
+        if (!FnDet && FnAst)
         {
-            for (const SemParamDetail& P : FnDet->Signature.Params)
-            {
-                ParamVals.push_back(buildParamInfo(P));
-            }
+            Partial = Resolver.resolvePartialSignature(*Hdr, *FnAst, InstKey);
         }
-        else if (FnAst != nullptr)
+        const auto& Signature = FnDet ? FnDet->Signature : Partial;
+        std::vector<ComptimeValue> ParamVals;
+        for (const auto& Param : Signature.Params)
         {
-            for (const frontend::ast::Param& PNode : FnAst->Params.Params)
-            {
-                if (const auto* Normal = PNode.normal())
-                {
-                    SemParamDetail P;
-                    P.IsAnonymous = Normal->Name.isDiscard();
-                    P.Name = Normal->Name.isIdentifier() ? Normal->Name.identifier() : core::NAME_None;
-                    P.IsPack = Normal->IsPack;
-                    P.IsForward = Normal->IsForward;
-                    P.DefaultAst = Normal->DefaultValue;
-                    ParamVals.push_back(buildParamInfo(P));
-                }
-            }
+            ParamVals.push_back(buildParamInfo(Param));
         }
 
         std::optional<ComptimeValue> RetTypeOpt;
-        if (FnDet != nullptr && FnDet->Signature.CanonicalSig.ReturnType.valid() && FnDet->Signature.CanonicalSig.ReturnType != Session.typeTable().builtinError())
+        const auto ReturnType = Signature.CanonicalSig.ReturnType;
+        if (ReturnType.valid() && ReturnType != Session.typeTable().builtinError())
         {
-            RetTypeOpt = ComptimeValue::makeMetaType(MetaTy, FnDet->Signature.CanonicalSig.ReturnType);
+            RetTypeOpt = ComptimeValue::makeMetaType(MetaTy, ReturnType);
         }
 
-        const bool IsPublic = Hdr != nullptr && (Hdr->Visibility == frontend::ast::VisibilityKind::Public || Entry.IsAdoptedDefault || hir::hasTypeFlag(Session.typeTable().get(Entry.DeclaringOwnerType).Flags, hir::TypeFlags::IsInterface));
+        const bool IsPublic = Entry.IsPublic;
         const bool IsStatic = Hdr != nullptr && Hdr->IsStatic;
         const bool IsComptime = Hdr != nullptr && Hdr->IsComptime;
         const bool IsGeneric = Hdr != nullptr && Hdr->IsTemplate;
@@ -2480,7 +2427,7 @@ namespace ink::sema
         }
     } // namespace
 
-    CodeFragmentId ComptimeReflectBuilder::makeSyntaxFragment(frontend::ast::CodeSlotKind Kind, std::string_view SourceText, HygieneId Hyg, ModuleId OriginMod, core::SourceId Src, core::SourceRange Span) const
+    CodeFragmentId ComptimeReflectBuilder::makeSyntaxFragment(frontend::ast::CodeSlotKind Kind, std::string_view SourceText, HygieneId Hyg, ModuleId OriginMod, core::SourceId Src, core::SourceRange Span, std::optional<frontend::ast::TokenOrigin> Pack) const
     {
         const CodeFragmentId FragId = Session.reserveCodeFragment(std::nullopt);
         CodeFragmentRecord Rec;
@@ -2491,6 +2438,13 @@ namespace ink::sema
         Rec.OriginModule = OriginMod;
         Rec.Source = Src;
         Rec.Span = Span;
+        if (Pack)
+        {
+            Rec.IsWherePackExpansion = true;
+            Rec.WherePackSource = Pack->Source;
+            Rec.WherePackSpan = Pack->Span;
+            Rec.WherePackTokenOrdinal = Pack->PrePruneOrdinal;
+        }
         Rec.DefinitionHygiene = Hyg.valid() ? Hyg : Session.hygieneTable().rootHygieneForModule(OriginMod);
         if (!SourceText.empty())
         {
@@ -2752,7 +2706,8 @@ namespace ink::sema
         if (FnAst != nullptr)
         {
             std::size_t NormalIdx = 0U;
-            for (const auto& PItem : FnAst->Params.Params)
+            const auto* Syntax = FnDet && FnDet->Signature.Syntax ? FnDet->Signature.Syntax : Hdr->SignatureSyntax;
+            for (const auto& PItem : Syntax ? Syntax->FlattenedParams : FnAst->Params.Params)
             {
                 const auto* NP = PItem.normal();
                 if (NP == nullptr)
@@ -2848,8 +2803,8 @@ namespace ink::sema
         {
             for (const auto& WItem : FnAst->modifiers().Template->Where->Items)
             {
-                const std::string WText = sliceSourceText(Session, Src, WItem.Span);
-                const CodeFragmentId WFrag = makeSyntaxFragment(frontend::ast::CodeSlotKind::Expr, WText, Hyg, Mod, Src, WItem.Span);
+                const auto Span = WItem.Predicate->getSourceRange();
+                const auto WFrag = makeSyntaxFragment(frontend::ast::CodeSlotKind::Expr, sliceSourceText(Session, Src, Span), Hyg, Mod, Src, Span, WItem.PackExpansion);
                 WhereFrags.push_back(ComptimeValue::makeCodeFragment(ExprCodeTy, WFrag.Index));
             }
         }
@@ -3203,7 +3158,8 @@ namespace ink::sema
         {
             for (const auto& WItem : WhereAst->Items)
             {
-                const CodeFragmentId WFrag = makeSyntaxFragment(frontend::ast::CodeSlotKind::Expr, sliceSourceText(Session, Src, WItem.Span), Hyg, Mod, Src, WItem.Span);
+                const auto Span = WItem.Predicate->getSourceRange();
+                const auto WFrag = makeSyntaxFragment(frontend::ast::CodeSlotKind::Expr, sliceSourceText(Session, Src, Span), Hyg, Mod, Src, Span, WItem.PackExpansion);
                 WhereFrags.push_back(ComptimeValue::makeCodeFragment(ExprCodeTy, WFrag.Index));
             }
         }
@@ -3494,7 +3450,9 @@ namespace ink::sema
 
         std::vector<ComptimeValue> ArgExprFrags;
         std::uint32_t ParamIdx = 0U;
-        for (const auto& PItem : WrapperAst.Params.Params)
+        const auto* Detail = Session.findFunctionDetail(WrapperDef, InstKey);
+        const auto* Syntax = Detail && Detail->Signature.Syntax ? Detail->Signature.Syntax : (Hdr ? Hdr->SignatureSyntax : nullptr);
+        for (const auto& PItem : Syntax ? Syntax->FlattenedParams : WrapperAst.Params.Params)
         {
             const auto* NP = PItem.normal();
             if (NP == nullptr)

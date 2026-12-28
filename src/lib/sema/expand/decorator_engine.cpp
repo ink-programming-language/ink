@@ -1,12 +1,16 @@
+#include "ink/sema/expand/attribute_resolver.h"
 #include "ink/sema/expand/decorator_engine.h"
 
 #include "ink/core/name/name_pool.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/frontend/ast/ast_expr.h"
+#include "ink/sema/session/sema_services.h"
 #include "ink/sema/comptime/comptime_value.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
 #include "ink/sema/expand/quote_splice_engine.h"
+#include "ink/sema/resolve/qualified_path_util.h"
 #include "ink/sema/query/query_engine.h"
+#include "ink/sema/resolve/arg_binder.h"
 #include "ink/sema/resolve/hygiene_table.h"
 #include "ink/sema/resolve/name_resolver.h"
 #include "ink/sema/session/sem_decl.h"
@@ -18,8 +22,9 @@
 #include <array>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <utility>
+
+#include <unordered_set>
 
 namespace ink::sema
 {
@@ -44,53 +49,6 @@ namespace ink::sema
                     Session.popActiveStageView(TargetDecl, InstanceKey);
                 }
         };
-
-        std::uint64_t targetBitForDeclHeader(const SemDeclHeader& Hdr, DeclContainerKind OwnerKind) noexcept
-        {
-            const bool IsLocal = OwnerKind == DeclContainerKind::LocalBlock;
-            const bool IsIface = OwnerKind == DeclContainerKind::InterfaceBody;
-            const bool IsMember = OwnerKind == DeclContainerKind::StructBody || OwnerKind == DeclContainerKind::ClassBody || OwnerKind == DeclContainerKind::UnionBody || OwnerKind == DeclContainerKind::EnumBody || OwnerKind == DeclContainerKind::ExtendBody;
-            switch (Hdr.Kind)
-            {
-            case SemDeclKind::Struct:
-                return IsLocal ? MetaTargetBit::LocalType : (IsMember ? MetaTargetBit::MemberType : MetaTargetBit::Struct);
-            case SemDeclKind::Class:
-                return IsLocal ? MetaTargetBit::LocalType : (IsMember ? MetaTargetBit::MemberType : MetaTargetBit::Class);
-            case SemDeclKind::Union:
-                return IsLocal ? MetaTargetBit::LocalType : (IsMember ? MetaTargetBit::MemberType : MetaTargetBit::Union);
-            case SemDeclKind::Enum:
-                return IsLocal ? MetaTargetBit::LocalType : (IsMember ? MetaTargetBit::MemberType : MetaTargetBit::Enum);
-            case SemDeclKind::Interface:
-                return IsLocal ? MetaTargetBit::LocalType : (IsMember ? MetaTargetBit::MemberType : MetaTargetBit::Interface);
-            case SemDeclKind::TypeAlias:
-                return IsLocal ? MetaTargetBit::LocalTypeAlias : (IsMember ? MetaTargetBit::MemberTypeAlias : MetaTargetBit::TypeAlias);
-            case SemDeclKind::Extend:
-                return MetaTargetBit::Extend;
-            case SemDeclKind::Attribute:
-                return MetaTargetBit::Attribute;
-            case SemDeclKind::Decorator:
-                return MetaTargetBit::Decorator;
-            case SemDeclKind::GlobalVar:
-                return MetaTargetBit::TopLevelVar;
-            case SemDeclKind::LocalVar:
-                return MetaTargetBit::LocalVar;
-            case SemDeclKind::Function:
-                return IsLocal ? MetaTargetBit::LocalFunc : MetaTargetBit::TopLevelFunc;
-            case SemDeclKind::Field:
-            case SemDeclKind::StaticField:
-                return MetaTargetBit::Field;
-            case SemDeclKind::Method:
-            case SemDeclKind::Constructor:
-            case SemDeclKind::InitHookMethod:
-            case SemDeclKind::DeinitMethod:
-            case SemDeclKind::ExplicitInterfaceImplMethod:
-                return IsIface ? MetaTargetBit::InterfaceFunc : MetaTargetBit::MemberFunc;
-            case SemDeclKind::EnumVariant:
-                return MetaTargetBit::EnumCase;
-            default:
-                return 0U;
-            }
-        }
 
         AttributeScope scopeKindForContainer(DeclContainerKind Kind) noexcept
         {
@@ -129,18 +87,14 @@ namespace ink::sema
             return Text == "__construct__" || Text == "__init__" || Text == "__deinit__";
         }
 
-        bool isOuterOnlyBuiltinAttrName(std::string_view Name) noexcept
+        std::optional<hir::DefId> resolveDecoratorMetaPath(SemaSession& Session, const frontend::ast::MetaPath& Path, ScopeId Scope, core::SourceId Source, const AttributeEvalCallback& Evaluate)
         {
-            return Name == "test" || Name == "init" || Name == "linkExport" || Name == "linkImport" || Name == "virtual" || Name == "override" || Name == "final" || Name == "deprecated";
-        }
-
-        std::optional<hir::DefId> resolveDecoratorMetaPath(SemaSession& Session, const frontend::ast::MetaPath& Path, ScopeId Scope, core::SourceId Source)
-        {
-            INK_RETURN_IF(Path.Segments.empty(), std::nullopt);
+            std::vector<core::Name> Segs;
+            INK_RETURN_IF(!resolveMetaPathNames(Session, Path, Scope, Source, Evaluate, Segs), std::nullopt);
             const std::uint32_t UseOrder = Session.nameResolver().scope(Scope).CurrentOrder;
             if (Path.Segments.size() == 1U)
             {
-                const core::Name Name = Path.Segments.front().isIdentifier() ? Path.Segments.front().identifier() : core::NAME_None;
+                const core::Name Name = Segs.front();
                 const auto Lookup = Session.unwrapModuleLoad(Session.nameResolver().lookupUnqualified(Scope, Name, {}, UseOrder));
                 INK_RETURN_IF(!Lookup, std::nullopt);
                 if (Lookup->Kind == LookupOutcomeKind::DependsOnPendingExpansion)
@@ -168,12 +122,6 @@ namespace ink::sema
                     return std::nullopt;
                 }
                 return Def;
-            }
-            std::vector<core::Name> Segs;
-            Segs.reserve(Path.Segments.size());
-            for (const auto& S : Path.Segments)
-            {
-                Segs.push_back(S.isIdentifier() ? S.identifier() : core::NAME_None);
             }
             const auto Qual = Session.unwrapModuleLoad(Session.nameResolver().resolveQualifiedPath(Scope, Segs, {}, UseOrder, Source, Path.Span));
             INK_RETURN_IF(!Qual, std::nullopt);
@@ -205,219 +153,11 @@ namespace ink::sema
             return Def;
         }
 
-        void applyMetaTargetOrdinal(std::uint64_t Ord, DecoratorRoleKind Role, AttributeTargetMasks& Masks, bool& OutHadForbidden, bool& OutHadCompositeSide, bool& OutHadInterfaceSide) noexcept
-        {
-            using namespace MetaTargetBit;
-            switch (Ord)
-            {
-            case 0U:
-                Masks[0] |= Struct;
-                Masks[1] |= MemberType;
-                Masks[2] |= LocalType;
-                OutHadCompositeSide = true;
-                break;
-            case 1U:
-                Masks[0] |= Class;
-                Masks[1] |= MemberType;
-                Masks[2] |= LocalType;
-                OutHadCompositeSide = true;
-                break;
-            case 2U:
-                Masks[0] |= Union;
-                Masks[1] |= MemberType;
-                Masks[2] |= LocalType;
-                OutHadCompositeSide = true;
-                break;
-            case 3U:
-                Masks[0] |= Enum;
-                Masks[1] |= MemberType;
-                Masks[2] |= LocalType;
-                OutHadCompositeSide = true;
-                break;
-            case 4U:
-                Masks[0] |= Interface;
-                Masks[1] |= MemberType;
-                Masks[2] |= LocalType;
-                OutHadInterfaceSide = true;
-                break;
-            case 5U:
-                Masks[0] |= TypeAlias;
-                Masks[1] |= MemberTypeAlias;
-                Masks[2] |= LocalTypeAlias;
-                break;
-            case 6U:
-                Masks[0] |= Extend;
-                OutHadCompositeSide = true;
-                break;
-            case 7U:
-                Masks[0] |= Attribute;
-                break;
-            case 8U:  // Decorator
-            case 21U: // FuncType
-                OutHadForbidden = true;
-                break;
-            case 9U:
-                Masks[0] |= TopLevelVar;
-                break;
-            case 10U:
-                Masks[0] |= TopLevelFunc;
-                break;
-            case 11U:
-                Masks[1] |= Field;
-                OutHadCompositeSide = true;
-                break;
-            case 12U:
-                Masks[1] |= MemberFunc;
-                OutHadCompositeSide = true;
-                break;
-            case 13U:
-                Masks[1] |= InterfaceFunc;
-                OutHadInterfaceSide = true;
-                break;
-            case 14U:
-                Masks[2] |= LocalFunc;
-                break;
-            case 15U:
-                Masks[1] |= EnumCase;
-                OutHadCompositeSide = true;
-                break;
-            case 16U:
-                Masks[1] |= MemberType;
-                OutHadCompositeSide = true;
-                break;
-            case 17U:
-                Masks[1] |= MemberTypeAlias;
-                OutHadCompositeSide = true;
-                break;
-            case 18U:
-                Masks[2] |= LocalType;
-                OutHadCompositeSide = true;
-                break;
-            case 19U:
-                Masks[2] |= LocalTypeAlias;
-                break;
-            case 20U:
-                Masks[0] |= Import;
-                break;
-            case 22U:
-                Masks[2] |= Lambda;
-                break;
-            case 23U: // FuncBody
-                if (Role != DecoratorRoleKind::Wrap)
-                {
-                    OutHadForbidden = true;
-                }
-                else
-                {
-                    Masks[0] |= TopLevelFunc;
-                    Masks[1] |= MemberFunc | InterfaceFunc;
-                    Masks[2] |= LocalFunc;
-                }
-                break;
-            case 24U: // TopLevelDecl
-                Masks[0] |= TopLevelDecl;
-                break;
-            case 25U: // TypeMember
-                Masks[1] |= TypeMember;
-                OutHadCompositeSide = true;
-                break;
-            case 26U: // InterfaceMember
-                Masks[1] |= InterfaceMember;
-                OutHadInterfaceSide = true;
-                break;
-            case 27U: // AnyFunc
-                Masks[0] |= TopLevelFunc;
-                Masks[1] |= MemberFunc | InterfaceFunc;
-                Masks[2] |= LocalFunc;
-                break;
-            case 28U: // LocalDecl
-                Masks[2] |= LocalDecl;
-                break;
-            default:
-                OutHadForbidden = true;
-                break;
-            }
-        }
-
-        bool exprReferencesTemplateParam(const frontend::ast::Expr* Expr, const std::unordered_map<core::Name, bool>& TParamNames)
-        {
-            INK_RETURN_IF(Expr == nullptr || TParamNames.empty(), false);
-            switch (Expr->getKind())
-            {
-            case frontend::ast::ExprKind::Identifier:
-                return TParamNames.contains(frontend::ast::cast<frontend::ast::IdentifierExpr>(Expr)->Name);
-            case frontend::ast::ExprKind::Paren:
-                return exprReferencesTemplateParam(frontend::ast::cast<frontend::ast::ParenExpr>(Expr)->Inner, TParamNames);
-            case frontend::ast::ExprKind::Unary:
-                return exprReferencesTemplateParam(frontend::ast::cast<frontend::ast::UnaryExpr>(Expr)->Operand, TParamNames);
-            case frontend::ast::ExprKind::Binary:
-                {
-                    const auto* B = frontend::ast::cast<frontend::ast::BinaryExpr>(Expr);
-                    return exprReferencesTemplateParam(B->Left, TParamNames) || exprReferencesTemplateParam(B->Right, TParamNames);
-                }
-            case frontend::ast::ExprKind::Call:
-                {
-                    const auto* C = frontend::ast::cast<frontend::ast::CallExpr>(Expr);
-                    if (exprReferencesTemplateParam(C->Callee, TParamNames))
-                    {
-                        return true;
-                    }
-                    for (const auto& A : C->Args)
-                    {
-                        if (exprReferencesTemplateParam(A.Value, TParamNames))
-                        {
-                            return true;
-                        }
-                    }
-                    return false;
-                }
-            case frontend::ast::ExprKind::MemberAccess:
-                return exprReferencesTemplateParam(frontend::ast::cast<frontend::ast::MemberAccessExpr>(Expr)->Base, TParamNames);
-            case frontend::ast::ExprKind::SubscriptOrGeneric:
-                {
-                    const auto* S = frontend::ast::cast<frontend::ast::SubscriptOrGenericExpr>(Expr);
-                    if (exprReferencesTemplateParam(S->Target, TParamNames))
-                    {
-                        return true;
-                    }
-                    for (const auto& A : S->Args)
-                    {
-                        if (exprReferencesTemplateParam(A.Value, TParamNames))
-                        {
-                            return true;
-                        }
-                    }
-                    return false;
-                }
-            case frontend::ast::ExprKind::ArrayLiteral:
-                for (const auto& It : frontend::ast::cast<frontend::ast::ArrayLiteralExpr>(Expr)->Elements)
-                {
-                    if (exprReferencesTemplateParam(It.Value, TParamNames))
-                    {
-                        return true;
-                    }
-                }
-                return false;
-            case frontend::ast::ExprKind::Tuple:
-                for (const auto& It : frontend::ast::cast<frontend::ast::TupleExpr>(Expr)->Elements)
-                {
-                    if (exprReferencesTemplateParam(It.Value, TParamNames))
-                    {
-                        return true;
-                    }
-                }
-                return false;
-            case frontend::ast::ExprKind::Quote:
-                // Quote bodies are unevaluated code fragments; only immediate interpolations depend on outer scope.
-                return false;
-            default:
-                return false;
-            }
-        }
     } // namespace
 
-    DecoratorEngine::DecoratorEngine(SemaSession& Session) noexcept
-        : Session(Session)
+    DecoratorEngine::DecoratorEngine(SemaSession& Session, ExpansionBudget& Evaluator) noexcept
+        : Session(Session),
+          Evaluator(Evaluator)
     {
     }
 
@@ -630,24 +370,43 @@ namespace ink::sema
         }
 
         AttributeTargetMasks RawMasks{};
+        using namespace MetaTargetBit;
+        constexpr auto Composite = Struct | Class | Union | Enum;
+        constexpr auto AllTypes = Composite | Interface | MemberType | LocalType;
         bool HadForbidden = false;
-        bool HadCompositeSide = false;
-        bool HadInterfaceSide = false;
         for (const std::uint64_t Ord : RawTargetOrdinals)
         {
-            applyMetaTargetOrdinal(Ord, Def.Role, RawMasks, HadForbidden, HadCompositeSide, HadInterfaceSide);
+            constexpr auto AttributesOnly = Attribute | Import | EnumCase | Lambda;
+            AttributeTargetMasks Bits{};
+            HadForbidden |= !addMetaTargetMask(Ord, Bits, Def.Role == DecoratorRoleKind::Wrap);
+            for (std::size_t ScopeIndex = 0; ScopeIndex < Bits.size(); ++ScopeIndex)
+            {
+                HadForbidden |= Bits[ScopeIndex] != 0 && (Bits[ScopeIndex] & ~AttributesOnly) == 0;
+                RawMasks[ScopeIndex] |= Bits[ScopeIndex] & ~AttributesOnly;
+            }
+        }
+        const auto Targets = RawMasks[0] | RawMasks[1] | RawMasks[2];
+        const auto Only = [Targets](std::uint64_t Allowed)
+        {
+            return (Targets & ~Allowed) == 0;
+        };
+        if (Def.Role == DecoratorRoleKind::Member || Def.Role == DecoratorRoleKind::Augment)
+        {
+            const bool Member = Def.Role == DecoratorRoleKind::Member;
+            const auto AllowedComposite = Composite | (Member ? Extend | TypeMember : 0U);
+            const auto AllowedInterface = Interface | (Member ? InterfaceMember : 0U);
+            Def.IsInterfaceSideMember = Only(AllowedInterface);
+            HadForbidden |= !Only(AllowedComposite) && !Def.IsInterfaceSideMember;
+        }
+        else if (Def.Role == DecoratorRoleKind::Wrap)
+        {
+            HadForbidden |= !Only(AnyFunc);
         }
         if (HadForbidden)
         {
             Session.diagEmitter().reportError<core::DiagnosticKind::SemaDecoratorSignatureInvalid>(Source, Span, DecoName, roleName(Def.Role), "forbidden MetaTarget for this decorator role");
             Ok = false;
         }
-        if ((Def.Role == DecoratorRoleKind::Member || Def.Role == DecoratorRoleKind::Augment) && HadCompositeSide && HadInterfaceSide)
-        {
-            Session.diagEmitter().reportError<core::DiagnosticKind::SemaDecoratorSignatureInvalid>(Source, Span, DecoName, roleName(Def.Role), "cannot mix composite-type and interface targets");
-            Ok = false;
-        }
-        Def.IsInterfaceSideMember = HadInterfaceSide && !HadCompositeSide;
 
         for (std::size_t S = 0U; S < 3U; ++S)
         {
@@ -705,8 +464,9 @@ namespace ink::sema
                     Session.diagEmitter().reportError<core::DiagnosticKind::SemaDecoratorSignatureInvalid>(Source, PItem.Span, DecoName, roleName(Def.Role), "decorator first parameter cannot be a pack, forward, or have a default value");
                     Ok = false;
                 }
-                hir::TypeId PTy = Hooks.ResolveType ? Hooks.ResolveType(NP->Type, SigScope, true) : hir::TypeId{};
-                if (!PTy.valid() || PTy == Types.builtinError())
+                const bool Dependent = Def.IsTemplate && I != 0U;
+                hir::TypeId PTy = !Dependent && Hooks.ResolveType ? Hooks.ResolveType(NP->Type, SigScope, true) : hir::TypeId{};
+                if (!Dependent && (!PTy.valid() || PTy == Types.builtinError()))
                 {
                     Ok = false;
                     PTy = Types.builtinError();
@@ -773,9 +533,9 @@ namespace ink::sema
                 }
                 if (Def.Role == DecoratorRoleKind::StaticValidate)
                 {
-                    return Def.FirstParamType == TypeInfoTy || Def.FirstParamType == FuncInfoTy || Def.FirstParamType == FieldInfoTy;
+                    return (Only(AllTypes) && Def.FirstParamType == TypeInfoTy) || (Only(AnyFunc) && Def.FirstParamType == FuncInfoTy) || (Only(Field) && Def.FirstParamType == FieldInfoTy);
                 }
-                return Def.FirstParamType == TypeDeclTy || Def.FirstParamType == FuncDeclTy || Def.FirstParamType == FieldDeclTy || Def.FirstParamType == VarDeclTy;
+                return (Only(AllTypes | Extend) && Def.FirstParamType == TypeDeclTy) || (Only(AnyFunc) && Def.FirstParamType == FuncDeclTy) || (Only(Field) && Def.FirstParamType == FieldDeclTy) || (Only(TopLevelVar) && Def.FirstParamType == VarDeclTy);
             }();
             if (!FirstOk)
             {
@@ -824,15 +584,36 @@ namespace ink::sema
         INK_CHECK(WrapHdr != nullptr);
         const ModuleId Mod{WrapperDef.ModuleIndex};
 
-        // Strip outer-only attributes (linkExport, virtual, override, final, init, test, deprecated) and explicit interface qualifier.
+        // Use the resolved attribute identities for both syntax and semantic
+        // records, including renamed imports and dynamically computed paths.
+        std::vector<AppliedAttribute> KeptApplied;
+        std::unordered_set<const frontend::ast::AttrItem*> OuterOnly;
+        for (const auto& Attr : WrapHdr->AppliedAttrs)
+        {
+            switch (Attr.BuiltinKind)
+            {
+            case BuiltinAttrKind::Test:
+            case BuiltinAttrKind::Init:
+            case BuiltinAttrKind::LinkExport:
+            case BuiltinAttrKind::LinkImport:
+            case BuiltinAttrKind::Virtual:
+            case BuiltinAttrKind::Override:
+            case BuiltinAttrKind::Final:
+            case BuiltinAttrKind::Deprecated:
+                OuterOnly.insert(Attr.RawAstItem);
+                break;
+            default:
+                KeptApplied.push_back(Attr);
+                break;
+            }
+        }
         std::vector<frontend::ast::Attribute> KeptAttrs;
         for (const auto& A : CurrentAst.modifiers().Attributes)
         {
             std::vector<frontend::ast::AttrItem> KeptItems;
             for (const auto& Item : A.Items)
             {
-                const std::string_view ShortName = !Item.Path.Segments.empty() && Item.Path.Segments.back().isIdentifier() ? core::NamePool::instance().text(Item.Path.Segments.back().identifier()) : std::string_view{};
-                if (!isOuterOnlyBuiltinAttrName(ShortName))
+                if (!OuterOnly.contains(&Item))
                 {
                     KeptItems.push_back(Item);
                 }
@@ -871,15 +652,6 @@ namespace ink::sema
         OrigHdr.BodyHygiene = WrapHdr->BodyHygiene;
         OrigHdr.Origin = WrapHdr->Origin;
         OrigHdr.AstDecl = SynthAst;
-        // Propagate non-outer-only applied attrs (e.g. #[noreturn]).
-        std::vector<AppliedAttribute> KeptApplied;
-        for (const AppliedAttribute& AA : WrapHdr->AppliedAttrs)
-        {
-            if (AA.BuiltinKind != BuiltinAttrKind::Test && AA.BuiltinKind != BuiltinAttrKind::Init && AA.BuiltinKind != BuiltinAttrKind::LinkExport && AA.BuiltinKind != BuiltinAttrKind::LinkImport && AA.BuiltinKind != BuiltinAttrKind::Virtual && AA.BuiltinKind != BuiltinAttrKind::Override && AA.BuiltinKind != BuiltinAttrKind::Final && AA.BuiltinKind != BuiltinAttrKind::Deprecated)
-            {
-                KeptApplied.push_back(AA);
-            }
-        }
         OrigHdr.AppliedAttrs = Session.hirArena().copySlice(std::span<const AppliedAttribute>(KeptApplied));
         if (WrapHdr->DecodedAttrs != nullptr)
         {
@@ -955,103 +727,59 @@ namespace ink::sema
 
     bool DecoratorEngine::evalDecoratorCallArgs(const DecoratorDef& Def, const SemFunctionDetail& FnDetail, const frontend::ast::Decorator& Deco, ScopeId LookupScope, core::SourceId Source, bool TargetIsTemplateDef, const hir::MonomorphKey* ActiveHostInstance, std::vector<ComptimeValue>& OutExtraArgs)
     {
-        const std::size_t ExtraParamCount = FnDetail.Signature.Params.size() > 1U ? FnDetail.Signature.Params.size() - 1U : 0U;
-        OutExtraArgs.clear();
-        OutExtraArgs.resize(ExtraParamCount);
-        std::vector<bool> Bound(ExtraParamCount, false);
-
-        std::unordered_map<core::Name, bool> TargetTParamNames;
-        if (TargetIsTemplateDef && ActiveHostInstance == nullptr)
-        {
-            for (ScopeId Cur = LookupScope; Cur.valid(); Cur = Session.nameResolver().scope(Cur).Parent)
-            {
-                const auto& Node = Session.nameResolver().scope(Cur);
-                if (Node.Kind == ScopeKind::TemplateParams)
-                {
-                    for (const auto& [N, _] : Node.Symbols)
-                    {
-                        TargetTParamNames[N] = true;
-                    }
-                    for (const auto& [N, _] : Node.BoundTemplateArgs)
-                    {
-                        TargetTParamNames[N] = true;
-                    }
-                }
-            }
-        }
-
+        INK_RETURN_IF(FnDetail.Signature.Params.empty() || !Hooks.EvalConstant, false);
+        const auto Params = std::span(FnDetail.Signature.Params).subspan(1U);
+        const std::span<const frontend::ast::Argument> Args = Deco.Args ? *Deco.Args : std::span<const frontend::ast::Argument>{};
         const SemDeclHeader* DecoHdr = Session.findLoadedDeclHeader(Def.DecoratorDefId);
         const std::string DecoName = DecoHdr && DecoHdr->Name != core::NAME_None ? std::string(core::NamePool::instance().text(DecoHdr->Name)) : std::string("<decorator>");
-
-        if (Deco.Args.has_value())
+        std::vector<ParamBindSpec> Specs;
+        Specs.reserve(Params.size());
+        for (const auto& Param : Params)
         {
-            std::size_t NextPos = 0U;
-            bool SeenNamed = false;
-            for (const frontend::ast::Argument& Arg : *Deco.Args)
-            {
-                if (TargetIsTemplateDef && ActiveHostInstance == nullptr && exprReferencesTemplateParam(Arg.Value, TargetTParamNames))
-                {
-                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaTemplateDefDecoratorDependentArg>(Source, Arg.Span, DecoName);
-                    return false;
-                }
-                std::size_t TargetIdx = ExtraParamCount;
-                if (Arg.Label.has_value() && Arg.Label->isIdentifier())
-                {
-                    SeenNamed = true;
-                    const core::Name LabelName = Arg.Label->identifier();
-                    for (std::size_t P = 0U; P < ExtraParamCount; ++P)
-                    {
-                        if (FnDetail.Signature.Params[P + 1U].Name == LabelName)
-                        {
-                            TargetIdx = P;
-                            break;
-                        }
-                    }
-                    if (TargetIdx >= ExtraParamCount)
-                    {
-                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaNoMatchingOverload>(Source, Arg.Span, DecoName, "unknown named decorator argument");
-                        return false;
-                    }
-                }
-                else
-                {
-                    if (SeenNamed || NextPos >= ExtraParamCount)
-                    {
-                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaNoMatchingOverload>(Source, Arg.Span, DecoName, "too many or misplaced positional decorator arguments");
-                        return false;
-                    }
-                    TargetIdx = NextPos++;
-                }
-                if (Bound[TargetIdx])
-                {
-                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaNoMatchingOverload>(Source, Arg.Span, DecoName, "duplicate decorator argument");
-                    return false;
-                }
-                const hir::TypeId ExpectedTy = FnDetail.Signature.Params[TargetIdx + 1U].Type;
-                const auto ValId = Hooks.EvalConstant ? Hooks.EvalConstant(Arg.Value, ExpectedTy, LookupScope, Source) : std::nullopt;
-                INK_RETURN_IF(!ValId, false);
-                OutExtraArgs[TargetIdx] = Session.constValPool().get(*ValId);
-                Bound[TargetIdx] = true;
-            }
+            Specs.push_back({Param.Name, Param.IsAnonymous, Param.DefaultAst != nullptr});
+        }
+        const auto Bound = bindArgumentsToParams(Specs, Args);
+        if (!Bound.ok())
+        {
+            const auto Error = formatArgBindError(Bound, Specs, Args, Deco.Span);
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaNoMatchingOverload>(Source, Error.Span, DecoName, Error.Message);
+            return false;
         }
 
-        for (std::size_t P = 0U; P < ExtraParamCount; ++P)
+        // Binding determines the destination slots. Explicit evaluations
+        // stay in source order, followed by defaults in declaration order.
+        OutExtraArgs.resize(Params.size());
+        std::vector<std::size_t> Destination(Args.size());
+        for (std::size_t P = 0; P < Params.size(); ++P)
         {
-            if (Bound[P])
+            if (Bound.ParamToArgIndex[P] != ArgBindResult::Unbound)
+            {
+                Destination[Bound.ParamToArgIndex[P]] = P;
+            }
+        }
+        for (std::size_t I = 0; I < Args.size(); ++I)
+        {
+            const auto& Arg = Args[I];
+            if (TargetIsTemplateDef && !ActiveHostInstance && referencesTemplateParameter(Session, Arg.Value, LookupScope))
+            {
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaTemplateDefDecoratorDependentArg>(Source, Arg.Span, DecoName);
+                return false;
+            }
+            const auto P = Destination[I];
+            const auto Val = Hooks.EvalConstant(Arg.Value, Params[P].Type, LookupScope, Source);
+            INK_RETURN_IF(!Val, false);
+            OutExtraArgs[P] = Session.constValPool().get(*Val);
+        }
+        for (std::size_t P = 0; P < Params.size(); ++P)
+        {
+            if (Bound.ParamToArgIndex[P] != ArgBindResult::Unbound)
             {
                 continue;
             }
-            const SemParamDetail& Param = FnDetail.Signature.Params[P + 1U];
-            if (Param.DefaultAst == nullptr)
-            {
-                Session.diagEmitter().reportError<core::DiagnosticKind::SemaNoMatchingOverload>(Source, Deco.Span, DecoName, "missing required decorator argument");
-                return false;
-            }
-            const core::SourceId DefSrc = DecoHdr ? DecoHdr->Origin.Source : Source;
-            const auto ValId = Hooks.EvalConstant ? Hooks.EvalConstant(Param.DefaultAst, Param.Type, Param.DefinitionScope.valid() ? Param.DefinitionScope : LookupScope, DefSrc) : std::nullopt;
-            INK_RETURN_IF(!ValId, false);
-            OutExtraArgs[P] = Session.constValPool().get(*ValId);
-            Bound[P] = true;
+            const auto& Param = Params[P];
+            const auto Val = Hooks.EvalConstant(Param.DefaultAst, Param.Type, Param.DefinitionScope.valid() ? Param.DefinitionScope : LookupScope, DecoHdr ? DecoHdr->Origin.Source : Source);
+            INK_RETURN_IF(!Val, false);
+            OutExtraArgs[P] = Session.constValPool().get(*Val);
         }
         return true;
     }
@@ -1064,7 +792,7 @@ namespace ink::sema
 
         const core::SourceId Source = TargetHdr->Origin.Source;
         const ModuleId OwnerMod{TargetDecl.ModuleIndex};
-        const std::uint64_t TargetBit = targetBitForDeclHeader(*TargetHdr, OwnerContainerKind);
+        const std::uint64_t TargetBit = targetBitForDecl(*TargetHdr, Session.nameResolver().scope(TargetHdr->LexicalScope).Kind);
         const AttributeScope AttrScope = scopeKindForContainer(OwnerContainerKind);
         const std::size_t ScopeIdx = static_cast<std::size_t>(AttrScope);
         const bool IsTargetLocalOrNestedLocal = TargetIsInsideLocalType || AttrScope == AttributeScope::Local;
@@ -1081,7 +809,7 @@ namespace ink::sema
         {
             const std::size_t Idx = Rev - 1U;
             const frontend::ast::Decorator& Deco = Decorators[Idx];
-            const auto DecoDefId = resolveDecoratorMetaPath(Session, Deco.Path, LookupScope, Source);
+            const auto DecoDefId = resolveDecoratorMetaPath(Session, Deco.Path, LookupScope, Source, Hooks.EvalConstant);
             if (!DecoDefId)
             {
                 if (Session.queryEngine().hasPendingExpansionWait())
@@ -1115,6 +843,7 @@ namespace ink::sema
             {
                 StaticValidationItem ValItem;
                 ValItem.DecoratorAst = &Deco;
+                ValItem.Source = TargetHdr->Origin.Source;
                 ValItem.TargetDeclDef = TargetDecl;
                 ValItem.DecoratorOrdinal = static_cast<std::uint32_t>(Idx);
                 ValItem.LexicalScope = LookupScope;
@@ -1171,22 +900,10 @@ namespace ink::sema
             {
                 if (TargetIsTemplateDef && ActiveHostInstance == nullptr && Deco.Path.GenericArgs.has_value())
                 {
-                    std::unordered_map<core::Name, bool> TargetTParamNames;
-                    for (ScopeId Cur = LookupScope; Cur.valid(); Cur = Session.nameResolver().scope(Cur).Parent)
-                    {
-                        const auto& Node = Session.nameResolver().scope(Cur);
-                        if (Node.Kind == ScopeKind::TemplateParams)
-                        {
-                            for (const auto& [N, _] : Node.Symbols)
-                            {
-                                TargetTParamNames[N] = true;
-                            }
-                        }
-                    }
                     bool Dep = false;
                     for (const auto& GA : *Deco.Path.GenericArgs)
                     {
-                        if (exprReferencesTemplateParam(GA.Value, TargetTParamNames))
+                        if (referencesTemplateParameter(Session, GA.Value, LookupScope))
                         {
                             Dep = true;
                             break;
@@ -1208,10 +925,6 @@ namespace ink::sema
             }
 
             const SemFunctionDetail* DecoFnDetail = Session.findFunctionDetail(Def.DecoratorDefId, DecoInstKey);
-            if (DecoFnDetail == nullptr)
-            {
-                DecoFnDetail = Session.findFunctionDetail(Def.DecoratorDefId, nullptr);
-            }
             if (DecoFnDetail == nullptr)
             {
                 AllOk = false;
@@ -1253,6 +966,10 @@ namespace ink::sema
                 continue;
             }
 
+            if (WrapOrigDef.valid())
+            {
+                Session.getMutableDeclHeader(WrapOrigDef)->SignatureSyntax = TargetHdr->SignatureSyntax;
+            }
             std::vector<ComptimeValue> CallArgs;
             CallArgs.reserve(1U + ExtraArgs.size());
             CallArgs.push_back(std::move(FirstArg));
@@ -1269,7 +986,7 @@ namespace ink::sema
             }
             const ComptimeValue* RetVal = &RetValStorage;
 
-            QuoteSpliceEngine SpliceEngine(Session);
+            QuoteSpliceEngine SpliceEngine(Session, &Evaluator);
             const HygieneId SiteHyg = TargetHdr->Hygiene.valid() ? TargetHdr->Hygiene : Session.hygieneTable().rootHygieneForModule(OwnerMod);
             const ExpansionPoint OriginPt{ExpansionPointKind::DecoratorGen, OwnerMod, Deco.AtTokenOrdinal, static_cast<std::uint32_t>(Idx)};
             std::vector<ExpansionPoint> ChildChain(TargetHdr->Origin.ExpansionChain.begin(), TargetHdr->Origin.ExpansionChain.end());
@@ -1470,9 +1187,16 @@ namespace ink::sema
         }
 
         // Enqueue deferred static validation decorators in inner-to-outer order (already ordered by loop).
-        for (const StaticValidationItem& Item : DeferredValidations)
+        const auto FirstValidation = OwnerContainer.ValidationItems.size();
+        for (auto& Item : DeferredValidations)
         {
+            Item.Position = &TargetHdr->Position;
             OwnerContainer.ValidationItems.push_back(Session.allocateValidationItem(Item));
+        }
+        if (TargetHdr->IsTemplate && !DeferredValidations.empty())
+        {
+            const auto Items = std::span(OwnerContainer.ValidationItems).subspan(FirstValidation);
+            Session.getMutableDeclHeader(TargetDecl)->TemplateValidations = Session.hirArena().copySlice<const StaticValidationItem*>(Items);
         }
 
         // Record wrap layer chain & depths (1..N from outermost original to innermost original).
@@ -1504,7 +1228,7 @@ namespace ink::sema
         const frontend::ast::Decorator& Deco = *Item.DecoratorAst;
         const LintSnapshotGuard LintGuard(Session.lintScopes(), Item.InheritedAllowLintMask);
 
-        const auto DecoDefId = resolveDecoratorMetaPath(Session, Deco.Path, Item.LexicalScope, Source);
+        const auto DecoDefId = resolveDecoratorMetaPath(Session, Deco.Path, Item.LexicalScope, Source, Hooks.EvalConstant);
         INK_RETURN_IF(!DecoDefId, false);
         const auto LoadedDef = Session.unwrapModuleLoad(getDecoratorDef(*DecoDefId));
         INK_RETURN_IF(!LoadedDef || *LoadedDef == nullptr, false);
@@ -1517,10 +1241,6 @@ namespace ink::sema
             INK_RETURN_IF(DecoInstKey == nullptr, false);
         }
         const SemFunctionDetail* DecoFnDetail = Session.findFunctionDetail(Def.DecoratorDefId, DecoInstKey);
-        if (DecoFnDetail == nullptr)
-        {
-            DecoFnDetail = Session.findFunctionDetail(Def.DecoratorDefId, nullptr);
-        }
         INK_RETURN_IF(DecoFnDetail == nullptr, false);
 
         std::vector<ComptimeValue> ExtraArgs;

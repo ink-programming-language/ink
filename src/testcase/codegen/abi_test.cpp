@@ -288,9 +288,11 @@ public func wordValue(x: i32) -> i32 { var y: i32 = x; return move(y); }
                           const std::array Temps = {hir::StmtTemporaryCleanup{Body.Param, {}, {}}};
                           return Body.block(std::array{Body.returnValue(Body.paramRef(), Temps)});
                       });
-        CheckRejected("labeled block", [](const ManualBody& Body)
+        CheckRejected("duplicate active block target", [](const ManualBody& Body)
                       {
-                          return Body.block(std::array{Body.returnValue(Body.paramRef())}, 42U);
+                          const auto Nested = Body.Builder.pushCleanupScope(Body.Scope);
+                          const hir::HirStmt* Inner = Body.Builder.buildBlock(Nested, {}, Body.Span, 42U);
+                          return Body.block(std::array{Inner, Body.returnValue(Body.paramRef())}, 42U);
                       });
         CheckRejected("unconditional slot cleanup", [](const ManualBody& Body)
                       {

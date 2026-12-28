@@ -130,25 +130,48 @@ namespace ink::sema
     CheckedExprResult TypeChecker::checkExpr(const frontend::ast::Expr* Expr, ScopeId CurrentScope, std::optional<hir::TypeId> ExpectedType, ExprUse Use)
     {
         auto* Progress = Active->Progress;
+        std::optional<ScopedValue<std::optional<std::uint64_t>>> Evaluation;
         if (!Progress && !Active->SpreadSteps)
         {
-            const ScopedValue Evaluation(Active->SpreadSteps, std::optional<std::uint64_t>{0U});
-            return checkExprImpl(Expr, CurrentScope, ExpectedType, Use);
+            Evaluation.emplace(Active->SpreadSteps, std::optional<std::uint64_t>{0U});
         }
-        INK_RETURN_IF(Progress == nullptr, checkExprImpl(Expr, CurrentScope, ExpectedType, Use));
         // A pending child stops subsequent siblings. On resumption only the
         // path to that reference needs work, not the completed subtrees.
-        INK_RETURN_IF(Progress->Waiting != nullptr, CheckedExprResult::error(Session.typeTable().builtinError()));
-        if (const auto Found = Progress->Completed.find(Expr); Found != Progress->Completed.end())
+        if (Progress)
         {
-            return Found->second;
+            INK_RETURN_IF(Progress->Waiting, CheckedExprResult::error(Session.typeTable().builtinError()));
+            if (const auto Found = Progress->Completed.find(Expr); Found != Progress->Completed.end())
+            {
+                return Found->second;
+            }
         }
         auto Result = checkExprImpl(Expr, CurrentScope, ExpectedType, Use);
-        if (Progress->Waiting == nullptr)
+        INK_RETURN_IF(Progress && Progress->Waiting, Result);
+        // Folded constants bypass the interpreter. Count the actually evaluated
+        // operands here, leaving bulk writes to the array constructor.
+        if (Active->IsScratchComptimeBuilder && !Active->SkipSpreadExpansion && !(Progress && Progress->TypeOnly) && Use != ExprUse::TypeOperand && Use != ExprUse::Callee && (Result.ConstValue || Result.untyped() || Result.isNullPtr()))
+        {
+            const auto Limit = Session.context().limits().ComptimeMaxSteps;
+            const auto Steps = Active->SpreadSteps.value_or(0U);
+            if (Steps >= Limit)
+            {
+                Result = errorExpr<core::DiagnosticKind::SemaComptimeStepLimitExceeded>(Expr->getSourceRange(), Limit);
+            }
+            else
+            {
+                Active->SpreadSteps = Steps + 1U;
+            }
+        }
+        if (Progress)
         {
             Progress->Completed.emplace(Expr, Result);
         }
         return Result;
+    }
+
+    ModuleId TypeChecker::expressionModule() const
+    {
+        return Active->CurrentHygiene.valid() ? Session.hygieneTable().get(Active->CurrentHygiene).OriginModule : Active->OwnerModule;
     }
 
     CheckedExprResult TypeChecker::checkExprImpl(const frontend::ast::Expr* Expr, ScopeId CurrentScope, std::optional<hir::TypeId> ExpectedType, ExprUse Use)
@@ -156,9 +179,13 @@ namespace ink::sema
         const auto Err = CheckedExprResult::error(Session.typeTable().builtinError());
         INK_RETURN_IF(Expr == nullptr, Err);
         std::optional<ScopedValue<HygieneId>> OverrideHyg;
-        if (const auto It = Active->ExprHygieneOverrides.find(Expr); It != Active->ExprHygieneOverrides.end())
+        std::optional<ScopedValue<HygieneId>> OverrideSite;
+        std::optional<ScopedExpressionExpansion> OverrideExpansion;
+        if (const auto It = Active->SplicedExpressions.find(Expr); It != Active->SplicedExpressions.end())
         {
-            OverrideHyg.emplace(Active->CurrentHygiene, It->second);
+            OverrideHyg.emplace(Active->CurrentHygiene, It->second.Hygiene);
+            OverrideSite.emplace(Active->CurrentCallSiteHygiene, It->second.CallSite);
+            OverrideExpansion.emplace(*Active, It->second.Point);
         }
         if (auto Nullable = checkNullableExpr(Expr, CurrentScope, ExpectedType))
         {
@@ -260,8 +287,7 @@ namespace ink::sema
                 INK_RETURN_IF(Active->InDelegationArgs, errorExpr<core::DiagnosticKind::SemaCtorDelegationUsesSelf>(Expr->getSourceRange()));
                 if (Active->ClosureSelfCaptureIndex.has_value())
                 {
-                    const auto& EnvTy = Session.typeTable().get(Active->ClosureEnvType);
-                    const auto& SelfField = EnvTy.ClosureCaptures[*Active->ClosureSelfCaptureIndex];
+                    const auto& SelfField = Active->ClosureFields[*Active->ClosureSelfCaptureIndex];
                     const auto* EnvRef = Active->Builder->buildSlotRef(Active->ClosureEnvSlot, Active->ClosureEnvType, hir::PlaceCategory::ConstPlace, Expr->getSourceRange());
                     const auto* FieldExpr = Active->Builder->buildFieldAccess(EnvRef, *Active->ClosureSelfCaptureIndex, SelfField.FieldType, hir::PlaceCategory::ConstPlace, hir::PackedAccess::Aligned, Expr->getSourceRange());
                     CheckedExprResult Out;
@@ -428,6 +454,7 @@ namespace ink::sema
                         Session.diagEmitter().emitErrorDiagnostic(std::move(Spliced.error()));
                         return Err;
                     }
+                    const ScopedExpressionExpansion Expansion(*Active, {ExpansionPointKind::Splice, expressionModule(), Splice.DollarTokenOrdinal, 0U});
                     const ScopedValue HygGuard(Active->CurrentHygiene, Spliced->AppliedHygiene);
                     const ScopedValue CallSiteGuard(Active->CurrentCallSiteHygiene, Spliced->CallSiteHygiene);
                     return checkExpr(Spliced->Slot.Expression, CurrentScope, ExpectedType, Use);
@@ -481,6 +508,7 @@ namespace ink::sema
                 const auto ScratchParamScope = ScratchBuilder.beginFunction(hir::HirFunctionHeader{.OwnerDef = Active->OwnerDef, .Signature = hir::SemFuncSig{.ReturnType = Session.typeTable().builtinVoid()}, .IsComptimeOnly = true, .Source = OuterSource, .Span = Inner->getSourceRange()});
                 const auto ScratchScope = ScratchBuilder.pushCleanupScope(ScratchParamScope);
                 ActiveFuncState ScratchState{.OwnerDef = Active->OwnerDef, .OwnerModule = OuterOwnerMod, .Source = OuterSource, .CurrentHygiene = Active->CurrentHygiene, .CurrentCallSiteHygiene = Active->CurrentCallSiteHygiene, .IsComptimeOnly = true, .IsScratchComptimeBuilder = true, .ComptimeLocals = OuterComptimeLocals, .CurrentCleanup = ScratchScope, .Builder = &ScratchBuilder, .Progress = OuterProgress, .SpreadSteps = OuterSpreadSteps, .RequiredSources = OuterRequiredSources};
+                ScratchState.ControlDepth = Active->ControlDepth;
                 CheckedExprResult Result;
                 std::optional<hir::ConstValId> EvaluatedConst;
                 bool NeedsDeferredMaterialization = false;
@@ -635,6 +663,18 @@ namespace ink::sema
         INK_RETURN_IF(Lookup->Kind == LookupOutcomeKind::BlockedOuterLocalCapture, errorExpr<core::DiagnosticKind::SemaBlockedOuterLocalCapture>(Expr.getSourceRange(), "local function or closure", NameStr, "outer runtime variable cannot be captured implicitly"));
         INK_RETURN_IF(Lookup->Kind != LookupOutcomeKind::Decls || Lookup->Decls.empty(), errorExpr<core::DiagnosticKind::SemaUndefinedSymbol>(Expr.getSourceRange(), NameStr));
 
+        if (Active->Progress && Active->Progress->TypeOnly && Lookup->Local.Type.valid())
+        {
+            // A Phase 1 expression has a scratch builder but no instance body.
+            // Give known locals a typed place without publishing a semantic declaration.
+            CheckedExprResult Result;
+            Result.Type = Lookup->Local.Type;
+            Result.Category = Lookup->Local.IsConst ? hir::PlaceCategory::ConstPlace : hir::PlaceCategory::MutablePlace;
+            const auto Slot = Active->Builder->allocateSlot({.Name = Expr.Name, .Type = Result.Type, .Mutability = Lookup->Local.IsConst ? hir::Qualifier::Const : hir::Qualifier::Mut, .Span = Expr.getSourceRange(), .DeclarationScope = Active->CurrentCleanup});
+            Result.Payload = Active->Builder->buildSlotRef(Slot, Result.Type, Result.Category, Expr.getSourceRange());
+            return Result;
+        }
+
         // Check if this refers to a function or overload set.
         const SemDeclHeader* FirstHdr = Session.findLoadedDeclHeader(Lookup->Decls.front());
         INK_RETURN_IF(FirstHdr == nullptr, Err);
@@ -664,24 +704,17 @@ namespace ink::sema
         }
         if (FirstHdr->Kind == SemDeclKind::Function || FirstHdr->Kind == SemDeclKind::GlobalVar || FirstHdr->Kind == SemDeclKind::StaticField || (Use == ExprUse::Callee && FirstHdr->Kind == SemDeclKind::BuiltinIntrinsic))
         {
-            const hir::MonomorphKey* RefInst = (FirstHdr->Kind == SemDeclKind::StaticField && FirstHdr->OwnerDef.valid() && Active->InstanceKey != nullptr) ? Active->InstanceKey : nullptr;
+            const hir::MonomorphKey* RefInst = FirstHdr->Origin.HostInstanceKey;
+            if (!RefInst && FirstHdr->Kind == SemDeclKind::StaticField && FirstHdr->OwnerDef.valid())
+            {
+                RefInst = Active->InstanceKey;
+            }
             return checkResolvedReference(*FirstHdr, Lookup->Decls, Expr, Use, RefInst);
         }
 
-        if (const auto Local = Active->ComptimeLocals.find(FirstHdr->Def); Local != Active->ComptimeLocals.end())
+        if (Active->ComptimeLocals.contains(FirstHdr->Def))
         {
-            INK_RETURN_IF(!Local->second.Value, errorExpr<core::DiagnosticKind::SemaUseOfUninitializedVar>(Expr.getSourceRange(), NameStr));
-            auto Value = readComptimeValue(*Local->second.Value, Expr.getSourceRange(), MaterializeTargetKind::ReadonlyShared);
-            INK_RETURN_IF(Value.isError() || Active->IsComptimeOnly, Value);
-            const auto* Var = Session.findVarDetail(FirstHdr->Def);
-            INK_RETURN_IF(!Var || Var->Mutability != frontend::ast::MutabilityKind::Const, Value);
-            // The snapshot has static lifetime, independent of the lexical
-            // binding. Keep its place category even before overload selection
-            // so a borrow or an array view never binds to a temporary copy.
-            INK_RETURN_IF(Session.typeTable().requiresTargetLayout(Value.Type) && !Layouts.computeLayout(Value.Type, Active->Source, Expr.getSourceRange()), Err);
-            Value.Category = hir::PlaceCategory::ConstPlace;
-            Value.Payload = Active->Builder->buildConstVal(*Value.ConstValue, Value.Type, Value.Category, Expr.getSourceRange());
-            return Value;
+            return readComptimeLocal(FirstHdr->Def, Expr.getSourceRange());
         }
         if (FirstHdr->IsComptime && FirstHdr->Kind == SemDeclKind::LocalVar)
         {
@@ -691,26 +724,36 @@ namespace ink::sema
             }
         }
 
-        // Check closure capture binding in lambda body.
-        if (const auto CapIt = Active->ClosureCaptureFieldByDef.find(FirstHdr->Def); CapIt != Active->ClosureCaptureFieldByDef.end())
+        // Default arguments and the body read the same captured field. Only the
+        // source of the environment changes between declaration, replay and body.
+        const hir::HirExpr* Capture = nullptr;
+        if (FirstHdr->Kind == SemDeclKind::LocalVar && Active->DefaultCaptures.Scope.valid() && FirstHdr->LexicalScope == Active->DefaultCaptures.Scope)
         {
-            const auto& EnvTy = Session.typeTable().get(Active->ClosureEnvType);
-            const auto& CapField = EnvTy.ClosureCaptures[CapIt->second];
-            const auto* EnvRef = Active->Builder->buildSlotRef(Active->ClosureEnvSlot, Active->ClosureEnvType, hir::PlaceCategory::ConstPlace, Expr.getSourceRange());
-            const auto* FieldExpr = Active->Builder->buildFieldAccess(EnvRef, CapIt->second, CapField.FieldType, hir::PlaceCategory::ConstPlace, hir::PackedAccess::Aligned, Expr.getSourceRange());
+            const auto* Var = Session.findVarDetail(FirstHdr->Def);
+            INK_RETURN_IF(!Var || Var->DirectFieldOrdinal >= Active->DefaultCaptures.Fields.size(), Err);
+            Capture = Active->DefaultCaptures.Fields[Var->DirectFieldOrdinal];
+        }
+        else if (const auto CapIt = Active->ClosureCaptureFieldByDef.find(FirstHdr->Def); CapIt != Active->ClosureCaptureFieldByDef.end())
+        {
+            const auto& Field = Active->ClosureFields[CapIt->second];
+            const auto* Env = Active->Builder->buildSlotRef(Active->ClosureEnvSlot, Active->ClosureEnvType, hir::PlaceCategory::ConstPlace, Expr.getSourceRange());
+            Capture = Active->Builder->buildFieldAccess(Env, CapIt->second, Field.FieldType, hir::PlaceCategory::ConstPlace, hir::PackedAccess::Aligned, Expr.getSourceRange());
+        }
+        if (Capture)
+        {
+            const auto& Ty = Session.typeTable().get(Capture->type());
             CheckedExprResult Out;
-            if (CapField.IsRef)
+            if (Ty.Kind == hir::SemTypeKind::Reference)
             {
-                const auto& RefInfo = Session.typeTable().get(CapField.FieldType);
-                Out.Type = RefInfo.ElementType;
-                Out.Category = RefInfo.IsConstQual ? hir::PlaceCategory::ConstPlace : hir::PlaceCategory::MutablePlace;
-                Out.Payload = Active->Builder->buildDeref(FieldExpr, Out.Type, Out.Category, Expr.getSourceRange());
+                Out.Type = Ty.ElementType;
+                Out.Category = Ty.IsConstQual ? hir::PlaceCategory::ConstPlace : hir::PlaceCategory::MutablePlace;
+                Out.Payload = Active->Builder->buildDeref(Capture, Out.Type, Out.Category, Expr.getSourceRange());
             }
             else
             {
-                Out.Type = CapField.FieldType;
-                Out.Category = hir::PlaceCategory::ConstPlace;
-                Out.Payload = FieldExpr;
+                Out.Type = Capture->type();
+                Out.Category = Capture->category();
+                Out.Payload = Capture;
             }
             return Out;
         }
@@ -718,6 +761,10 @@ namespace ink::sema
         // Check local variable / param slot.
         if (const auto SlotIt = Active->LocalSlotsByDef.find(FirstHdr->Def); SlotIt != Active->LocalSlotsByDef.end())
         {
+            if (Active->RuntimeIterationDependency && !(Active->Progress && Active->Progress->TypeOnly))
+            {
+                *Active->RuntimeIterationDependency = true;
+            }
             if (Active->IsExpansionConstant && !(Active->Progress && Active->Progress->TypeOnly))
             {
                 const std::string Ctx = Active->ExpansionConstantContext.empty() ? std::string("expansion-time constant") : std::string(Active->ExpansionConstantContext);
@@ -963,15 +1010,11 @@ namespace ink::sema
             }
 
             VisibilityAccessContext Access{.FromModule = Active->OwnerModule};
-            if (const auto* Ctx = Session.findLoadedDeclHeader(Active->OwnerDef))
-            {
-                Access.AccessHostType = Session.typeTable().findNominal(Ctx->OwnerDef).value_or(hir::TypeId{});
-            }
             VisibilityChecker Visibility(Session);
 
             // Walk Owner and any direct base classes for static fields, enum variants, nested types, and qualified methods.
             std::vector<hir::DefId> StaticMethods;
-            std::unordered_map<hir::DefId, const hir::MonomorphKey*, hir::DefIdHash> StaticHostInstances;
+            CandidateHosts StaticHostInstances;
             hir::DefId FirstPrivate;
             if (Session.typeTable().get(Owner).NominalDef.valid())
             {
@@ -1016,7 +1059,7 @@ namespace ink::sema
                                         if (Visibility.canAccess(Entry.Def, Access))
                                         {
                                             StaticMethods.push_back(Entry.Def);
-                                            StaticHostInstances[Entry.Def] = CurInst;
+                                            StaticHostInstances.add(Entry.Def, CurInst);
                                         }
                                         else if (!FirstPrivate.valid())
                                         {
@@ -1046,11 +1089,13 @@ namespace ink::sema
                 }
             }
 
-            // Check visible extensions for static comptime const or type alias when not found in primary chain.
-            if (StaticMethods.empty())
+            // Probe each extension once. Qualified lookup includes both method kinds and,
+            // absent a primary method, static fields and type aliases from the same layers.
+            const auto Kind = Use == ExprUse::Callee ? ExtendLookupKind::QualifiedMethod : ExtendLookupKind::StaticMethod;
+            CheckedExprResult::OverloadSet ExtNonMethod;
+            auto ExtLayers = lookupExtendLayers(Owner, hir::PlaceCategory::MutablePlace, Name, Expr.Member.Span, Kind, &FirstPrivate, &StaticHostInstances, StaticMethods.empty() ? &ExtNonMethod : nullptr);
+            if (!ExtNonMethod.empty())
             {
-                std::unordered_map<hir::DefId, const hir::MonomorphKey*, hir::DefIdHash> ExtNonMethodHosts;
-                const auto ExtNonMethod = lookupExtendNonMethod(Owner, Name, Expr.Member.Span, &FirstPrivate, &ExtNonMethodHosts);
                 if (ExtNonMethod.size() > 1U)
                 {
                     std::vector<core::DiagnosticRelatedInformation> Notes;
@@ -1070,7 +1115,7 @@ namespace ink::sema
                 {
                     const auto* ExtMember = Session.findLoadedDeclHeader(ExtNonMethod.front());
                     INK_RETURN_IF(!ExtMember, Err);
-                    const hir::MonomorphKey* ExtInst = ExtNonMethodHosts.contains(ExtMember->Def) ? ExtNonMethodHosts[ExtMember->Def] : nullptr;
+                    const hir::MonomorphKey* ExtInst = StaticHostInstances.first(ExtMember->Def);
                     if (ExtMember->Kind == SemDeclKind::StaticField)
                     {
                         return checkResolvedReference(*ExtMember, std::span(&ExtMember->Def, 1U), Expr, Use, ExtInst);
@@ -1090,12 +1135,16 @@ namespace ink::sema
                 }
             }
 
-            // Gather extension static method layers (derived-to-base).
-            auto ExtStaticLayers = lookupExtendMethodLayers(Owner, hir::PlaceCategory::MutablePlace, Name, Expr.Member.Span, true, &FirstPrivate, &StaticHostInstances);
+            const bool HasInstanceExtension = std::ranges::any_of(ExtLayers, [&](const auto& Layer)
+                                                                  {
+                                                                      return std::ranges::any_of(Layer, [&](const auto Def)
+                                                                                                 {
+                                                                                                     return !Session.findLoadedDeclHeader(Def)->IsStatic;
+                                                                                                 });
+                                                                  });
 
             // For Type.method(...) in callee position, also gather eligible instance methods on Owner.
             std::vector<hir::DefId> InstanceMethods;
-            std::vector<CheckedExprResult::OverloadSet> ExtInstanceLayers;
             if (Use == ExprUse::Callee)
             {
                 const bool IsForbiddenLifecycle = NameText == protocolName(ProtocolMethod::Construct) || NameText == protocolName(ProtocolMethod::Init) || NameText == protocolName(ProtocolMethod::Deinit);
@@ -1111,7 +1160,7 @@ namespace ink::sema
                     auto Found = lookupInstanceMethods(SyntheticBase, Name, Expr.Member.Span, &FirstPrivate, nullptr, &StaticHostInstances);
                     for (const auto Def : Found)
                     {
-                        const hir::MonomorphKey* Inst = StaticHostInstances.contains(Def) ? StaticHostInstances[Def] : Session.typeTable().get(Owner).InstanceKey;
+                        const hir::MonomorphKey* Inst = StaticHostInstances.first(Def, Session.typeTable().get(Owner).InstanceKey);
                         const auto* Detail = Session.findFunctionDetail(Def, Inst);
                         if (hir::hasTypeFlag(Session.typeTable().get(Owner).Flags, hir::TypeFlags::IsInterface) && (!Detail || !Detail->HasBody))
                         {
@@ -1120,71 +1169,52 @@ namespace ink::sema
                         InstanceMethods.push_back(Def);
                     }
                 }
-                ExtInstanceLayers = lookupExtendMethodLayers(Owner, hir::PlaceCategory::MutablePlace, Name, Expr.Member.Span, false, &FirstPrivate, &StaticHostInstances);
             }
 
-            if (InstanceMethods.empty() && ExtInstanceLayers.empty())
+            if (InstanceMethods.empty() && !HasInstanceExtension)
             {
                 if (!StaticMethods.empty())
                 {
-                    if (ExtStaticLayers.empty())
+                    if (ExtLayers.empty())
                     {
-                        auto Res = checkResolvedReference(*Session.findLoadedDeclHeader(StaticMethods.front()), StaticMethods, Expr, Use, StaticHostInstances[StaticMethods.front()]);
+                        auto Res = checkResolvedReference(*Session.findLoadedDeclHeader(StaticMethods.front()), StaticMethods, Expr, Use, StaticHostInstances.first(StaticMethods.front()));
                         Res.CandidateHostInstances = std::move(StaticHostInstances);
                         return Res;
                     }
                     CheckedExprResult Combined;
                     Combined.Payload = std::move(StaticMethods);
-                    Combined.FallbackLayers = std::move(ExtStaticLayers);
+                    Combined.FallbackLayers = std::move(ExtLayers);
                     Combined.CandidateHostInstances = std::move(StaticHostInstances);
                     return Combined;
                 }
-                if (!ExtStaticLayers.empty())
+                if (!ExtLayers.empty())
                 {
-                    if (ExtStaticLayers.size() == 1U)
+                    if (ExtLayers.size() == 1U)
                     {
-                        auto Res = checkResolvedReference(*Session.findLoadedDeclHeader(ExtStaticLayers.front().front()), ExtStaticLayers.front(), Expr, Use, StaticHostInstances[ExtStaticLayers.front().front()]);
+                        auto Res = checkResolvedReference(*Session.findLoadedDeclHeader(ExtLayers.front().front()), ExtLayers.front(), Expr, Use, StaticHostInstances.first(ExtLayers.front().front()));
                         Res.CandidateHostInstances = std::move(StaticHostInstances);
                         return Res;
                     }
                     CheckedExprResult Combined;
-                    Combined.Payload = std::move(ExtStaticLayers.front());
-                    ExtStaticLayers.erase(ExtStaticLayers.begin());
-                    Combined.FallbackLayers = std::move(ExtStaticLayers);
+                    Combined.Payload = std::move(ExtLayers.front());
+                    ExtLayers.erase(ExtLayers.begin());
+                    Combined.FallbackLayers = std::move(ExtLayers);
                     Combined.CandidateHostInstances = std::move(StaticHostInstances);
                     return Combined;
                 }
             }
-            if (!InstanceMethods.empty() || !ExtInstanceLayers.empty())
+            if (!InstanceMethods.empty() || HasInstanceExtension)
             {
                 CheckedExprResult Combined;
                 CheckedExprResult::OverloadSet PrimaryLayer = std::move(StaticMethods);
                 PrimaryLayer.insert(PrimaryLayer.end(), InstanceMethods.begin(), InstanceMethods.end());
-                std::vector<CheckedExprResult::OverloadSet> ExtMerged;
-                const std::size_t MaxExt = std::max(ExtStaticLayers.size(), ExtInstanceLayers.size());
-                for (std::size_t L = 0U; L < MaxExt; ++L)
+                if (PrimaryLayer.empty() && !ExtLayers.empty())
                 {
-                    CheckedExprResult::OverloadSet Layer;
-                    if (L < ExtStaticLayers.size())
-                    {
-                        Layer.insert(Layer.end(), ExtStaticLayers[L].begin(), ExtStaticLayers[L].end());
-                    }
-                    if (L < ExtInstanceLayers.size())
-                    {
-                        Layer.insert(Layer.end(), ExtInstanceLayers[L].begin(), ExtInstanceLayers[L].end());
-                    }
-                    if (!Layer.empty())
-                    {
-                        ExtMerged.push_back(std::move(Layer));
-                    }
-                }
-                if (PrimaryLayer.empty() && !ExtMerged.empty())
-                {
-                    PrimaryLayer = std::move(ExtMerged.front());
-                    ExtMerged.erase(ExtMerged.begin());
+                    PrimaryLayer = std::move(ExtLayers.front());
+                    ExtLayers.erase(ExtLayers.begin());
                 }
                 Combined.Payload = std::move(PrimaryLayer);
-                Combined.FallbackLayers = std::move(ExtMerged);
+                Combined.FallbackLayers = std::move(ExtLayers);
                 Combined.CandidateHostInstances = std::move(StaticHostInstances);
                 Combined.QualifiedReceiverType = Owner;
                 Combined.BypassVirtualDispatch = true;
@@ -1324,6 +1354,40 @@ namespace ink::sema
         return checkFieldOrMethod(std::move(Base), Expr, CurrentScope, Use);
     }
 
+    void TypeChecker::bindPackElement(hir::DefId Def, const ValuePackElement& Element)
+    {
+        if (Element.CaptureField)
+        {
+            Active->ClosureCaptureFieldByDef[Def] = *Element.CaptureField;
+        }
+        else
+        {
+            Active->LocalSlotsByDef[Def] = Element.RootSlot;
+            if (Element.Mode)
+            {
+                Active->ForwardParamModes[Def] = *Element.Mode;
+            }
+        }
+    }
+
+    CheckedExprResult TypeChecker::readPackElement(const ValuePackElement& Element, core::SourceRange Span)
+    {
+        const auto& Info = Session.typeTable().get(Element.SlotType);
+        const bool Ref = Info.Kind == hir::SemTypeKind::Reference;
+        const auto Category = Ref || Element.CaptureField || Element.Mode == hir::ForwardMode::OwnedRvalue ? hir::PlaceCategory::ConstPlace : hir::PlaceCategory::MutablePlace;
+        const auto Root = Element.CaptureField ? Active->ClosureEnvType : Element.SlotType;
+        const hir::HirExpr* Place = Active->Builder->buildSlotRef(Element.RootSlot, Root, Category, Span);
+        if (Element.CaptureField)
+        {
+            Place = Active->Builder->buildFieldAccess(Place, *Element.CaptureField, Element.SlotType, Category, hir::PackedAccess::Aligned, Span);
+        }
+        CheckedExprResult Result;
+        Result.Type = Ref ? Info.ElementType : Element.SlotType;
+        Result.Category = Ref && !Info.IsConstQual ? hir::PlaceCategory::MutablePlace : Category;
+        Result.Payload = Ref ? Active->Builder->buildDeref(Place, Result.Type, Result.Category, Span) : Place;
+        return Result;
+    }
+
     CheckedExprResult TypeChecker::checkPackIndexExpr(const frontend::ast::PackIndexExpr& Expr, ScopeId CurrentScope)
     {
         const auto Err = CheckedExprResult::error(Session.typeTable().builtinError());
@@ -1361,25 +1425,7 @@ namespace ink::sema
         {
             const auto CheckedIdx = Session.diagEmitter().unwrapOrEmitError(PackExpander(Session).checkPackIndex(VIt->second.Elements.size(), *RawIdx, Active->Source, Span));
             INK_RETURN_IF(!CheckedIdx, Err);
-            const auto& Elem = VIt->second.Elements[*CheckedIdx];
-            const hir::TypeId SlotTy = Elem.SlotType;
-            const auto& SlotTypeInfo = Session.typeTable().get(SlotTy);
-            if (SlotTypeInfo.Kind == hir::SemTypeKind::Reference)
-            {
-                const auto* SlotRef = Active->Builder->buildSlotRef(Elem.RootSlot, SlotTy, hir::PlaceCategory::ConstPlace, Span);
-                const auto DerefCat = SlotTypeInfo.IsConstQual ? hir::PlaceCategory::ConstPlace : hir::PlaceCategory::MutablePlace;
-                CheckedExprResult Out;
-                Out.Type = SlotTypeInfo.ElementType;
-                Out.Category = DerefCat;
-                Out.Payload = Active->Builder->buildDeref(SlotRef, Out.Type, DerefCat, Span);
-                return Out;
-            }
-            const bool BareConst = Elem.Mode.has_value() && *Elem.Mode == hir::ForwardMode::OwnedRvalue;
-            CheckedExprResult Out;
-            Out.Type = SlotTy;
-            Out.Category = BareConst ? hir::PlaceCategory::ConstPlace : hir::PlaceCategory::MutablePlace;
-            Out.Payload = Active->Builder->buildSlotRef(Elem.RootSlot, SlotTy, Out.Category, Span);
-            return Out;
+            return readPackElement(VIt->second.Elements[*CheckedIdx], Span);
         }
 
         return errorExpr<core::DiagnosticKind::SemaPackExpansionWithoutPack>(Span);
@@ -1477,7 +1523,7 @@ namespace ink::sema
         return Out;
     }
 
-    CheckedExprResult TypeChecker::instantiateExplicitFuncValue(std::span<const hir::DefId> Candidates, std::span<const frontend::ast::GenericArg> ExplicitArgs, ScopeId CurrentScope, const hir::MonomorphKey* DefaultHostInstance, const std::unordered_map<hir::DefId, const hir::MonomorphKey*, hir::DefIdHash>* HostInstances, core::SourceRange Span)
+    CheckedExprResult TypeChecker::instantiateExplicitFuncValue(std::span<const hir::DefId> Candidates, std::span<const frontend::ast::GenericArg> ExplicitArgs, ScopeId CurrentScope, const hir::MonomorphKey* DefaultHostInstance, const CandidateHosts* HostInstances, core::SourceRange Span)
     {
         const auto Err = CheckedExprResult::error(Session.typeTable().builtinError());
         INK_RETURN_IF(Instantiator == nullptr, Err);
@@ -1500,14 +1546,7 @@ namespace ink::sema
             {
                 continue;
             }
-            const hir::MonomorphKey* HostInst = DefaultHostInstance;
-            if (HostInstances != nullptr)
-            {
-                if (const auto It = HostInstances->find(CandDef); It != HostInstances->end())
-                {
-                    HostInst = It->second;
-                }
-            }
+            const auto* HostInst = HostInstances ? HostInstances->first(CandDef, DefaultHostInstance) : DefaultHostInstance;
             CandidateDiagnostics TrialDiags;
             CandidateEffectScope Effect(Session.diagEmitter(), TrialDiags);
             SfinaeDiagTrap Trap(Session.diagEmitter());
@@ -1970,7 +2009,8 @@ namespace ink::sema
             Out.Payload = Expr.Op == frontend::ast::BinaryOpKind::NotEqual ? Active->Builder->buildUnaryArith(hir::HirUnaryOpKind::LogicalNot, EqExpr, BoolTy, Expr.getSourceRange()) : EqExpr;
             return Out;
         }
-        const bool Operator = Lhs.expression() && !EnumEquality && Session.typeTable().get(Lhs.Type).Kind != hir::SemTypeKind::String && Session.layoutTable().findNominalInfo(Lhs.Type);
+        const auto LhsKind = Lhs.expression() ? Session.typeTable().get(Lhs.Type).Kind : hir::SemTypeKind::Error;
+        const bool Operator = !EnumEquality && (LhsKind == hir::SemTypeKind::Nominal || LhsKind == hir::SemTypeKind::NominalInstance) && Session.layoutTable().findNominalInfo(Lhs.Type);
         if (Operator)
         {
             CheckedExprResult Argument;
@@ -2748,139 +2788,49 @@ namespace ink::sema
             return errorExpr<core::DiagnosticKind::SemaInvalidSuperOrNewDeleteUse>(Span, "super", "method", "enclosing type has no direct base class");
         }
         const hir::TypeId BaseType = SelfInfo->DirectBaseType;
-        core::Name Name = Expr.Member.isIdentifier() ? Expr.Member.identifier() : core::NAME_None;
-        std::optional<ResolvedDynamicIdent> DynMember;
-        if (Expr.Member.isDynamicIdent() && Expr.Member.dynamicIdent() != nullptr)
+        for (auto Owner = Active->OwnerDef; Owner.valid();)
         {
-            DynMember = resolveDynamicIdent(*Expr.Member.dynamicIdent(), true, CurrentScope);
-            INK_RETURN_IF(!DynMember, Err);
-            Name = DynMember->Name;
-        }
-        const auto Text = core::NamePool::instance().text(Name);
-        if (Text == protocolName(ProtocolMethod::Construct) || Text == protocolName(ProtocolMethod::Init) || Text == protocolName(ProtocolMethod::Deinit))
-        {
-            return errorExpr<core::DiagnosticKind::SemaInvalidSuperOrNewDeleteUse>(Expr.Member.Span, Text, "super", "lifecycle method cannot be called via 'super'");
+            const auto* Header = Session.findLoadedDeclHeader(Owner);
+            if (!Header || Header->Kind == SemDeclKind::Class)
+            {
+                break;
+            }
+            INK_RETURN_IF(Header->Kind == SemDeclKind::Extend, errorExpr<core::DiagnosticKind::SemaInvalidSuperOrNewDeleteUse>(Span, "super", "extension", "'super' requires an instance method in the primary class definition"));
+            Owner = Header->OwnerDef;
         }
 
         // Build base receiver expression (static view of BaseType without virtual dispatch).
-        const bool IsConstSelf = RecvTypeInfo.Kind == hir::SemTypeKind::Reference ? RecvTypeInfo.IsConstQual : true;
+        const bool IsConstSelf = RecvTypeInfo.Kind == hir::SemTypeKind::Reference ? RecvTypeInfo.IsConstQual : Active->ClosureSelfCaptureIndex.has_value();
         const auto BaseRefType = Session.typeTable().internReference(BaseType, IsConstSelf ? hir::Qualifier::Const : hir::Qualifier::Mut);
         const hir::HirExpr* SelfRefExpr = nullptr;
         if (Active->ClosureSelfCaptureIndex.has_value())
         {
-            const auto& EnvTy = Session.typeTable().get(Active->ClosureEnvType);
-            const auto& SelfField = EnvTy.ClosureCaptures[*Active->ClosureSelfCaptureIndex];
+            const auto& SelfField = Active->ClosureFields[*Active->ClosureSelfCaptureIndex];
             const auto* EnvRef = Active->Builder->buildSlotRef(Active->ClosureEnvSlot, Active->ClosureEnvType, hir::PlaceCategory::ConstPlace, Span);
             const auto* FieldExpr = Active->Builder->buildFieldAccess(EnvRef, *Active->ClosureSelfCaptureIndex, SelfField.FieldType, hir::PlaceCategory::ConstPlace, hir::PackedAccess::Aligned, Span);
             SelfRefExpr = SelfField.IsRef ? FieldExpr : Active->Builder->buildBindRef(FieldExpr, hir::Qualifier::Const, Session.typeTable().internReference(SelfElem, hir::Qualifier::Const), Span);
         }
         else
         {
-            SelfRefExpr = Active->Builder->buildSlotRef(Active->ReceiverSlot, Active->ReceiverType, hir::PlaceCategory::ConstPlace, Span);
+            const bool ByValue = RecvTypeInfo.Kind != hir::SemTypeKind::Reference;
+            SelfRefExpr = Active->Builder->buildSlotRef(Active->ReceiverSlot, Active->ReceiverType, ByValue ? hir::PlaceCategory::MutablePlace : hir::PlaceCategory::ConstPlace, Span);
+            if (ByValue)
+            {
+                SelfRefExpr = Active->Builder->buildBindRef(SelfRefExpr, hir::Qualifier::Mut, Session.typeTable().internReference(SelfElem, hir::Qualifier::Mut), Span);
+            }
         }
         const auto* BaseRef = Active->Builder->buildCast(hir::HirCastKind::ClassPtrOrRefUpcast, SelfRefExpr, BaseRefType, Span);
         const auto BaseCat = IsConstSelf ? hir::PlaceCategory::ConstPlace : hir::PlaceCategory::MutablePlace;
         const auto* BasePlace = Active->Builder->buildDeref(BaseRef, BaseType, BaseCat, Span);
 
-        // Check for inherited field on BaseType first.
-        const auto* BaseInfo = Session.layoutTable().findNominalInfo(BaseType);
-        INK_RETURN_IF(!BaseInfo, Err);
-        VisibilityAccessContext Access{.FromModule = Active->OwnerModule};
-        if (const auto* Ctx = Session.findLoadedDeclHeader(Active->OwnerDef))
-        {
-            Access.AccessHostType = Session.typeTable().findNominal(Ctx->OwnerDef).value_or(hir::TypeId{});
-        }
-        VisibilityChecker Visibility(Session);
-        if (DynMember && DynMember->IsIdentityMemberRef)
-        {
-            const bool OwnerMatches = DynMember->BoundOwnerType.valid() && (BaseType == DynMember->BoundOwnerType || ConversionChecker::isDerivedClassOf(Session, BaseType, DynMember->BoundOwnerType));
-            const SemDeclHeader* BoundHdr = DynMember->BoundMemberDef.valid() ? Session.findLoadedDeclHeader(DynMember->BoundMemberDef) : nullptr;
-            if (!OwnerMatches || BoundHdr == nullptr || (BoundHdr->Kind != SemDeclKind::Field && BoundHdr->Kind != SemDeclKind::Method && BoundHdr->Kind != SemDeclKind::ExplicitInterfaceImplMethod))
-            {
-                return errorExpr<core::DiagnosticKind::SemaDynamicMemberIdentityMismatch>(Expr.Member.Span, Text, formatTypeName(Session, BaseType));
-            }
-            if (BoundHdr->Kind == SemDeclKind::ExplicitInterfaceImplMethod)
-            {
-                return errorExpr<core::DiagnosticKind::SemaExplicitIfaceImplDirectCall>(Expr.Member.Span, Text, formatTypeName(Session, BaseType));
-            }
-            INK_RETURN_IF(!Visibility.checkAccessOrDiagnose(BoundHdr->Def, Access, Active->Source, Expr.Member.Span), Err);
-            if (BoundHdr->Kind == SemDeclKind::Field)
-            {
-                const auto FieldIt = std::ranges::find(BaseInfo->Fields, BoundHdr->Def, &hir::FieldMeta::FieldDef);
-                if (FieldIt == BaseInfo->Fields.end())
-                {
-                    return errorExpr<core::DiagnosticKind::SemaDynamicMemberIdentityMismatch>(Expr.Member.Span, Text, formatTypeName(Session, BaseType));
-                }
-                const auto Index = static_cast<std::uint32_t>(FieldIt - BaseInfo->Fields.begin());
-                CheckedExprResult Out;
-                Out.Type = FieldIt->FieldType;
-                Out.Category = (FieldIt->IsConst || (BaseCat == hir::PlaceCategory::ConstPlace && !FieldIt->IsMutableAttr)) ? hir::PlaceCategory::ConstPlace : hir::PlaceCategory::MutablePlace;
-                Out.Payload = Active->Builder->buildFieldAccess(BasePlace, Index, Out.Type, Out.Category, hir::PackedAccess::Aligned, Span);
-                return Out;
-            }
-            CheckedExprResult Method;
-            Method.Payload = CheckedExprResult::OverloadSet{BoundHdr->Def};
-            Method.Receiver = BasePlace;
-            Method.HostInstanceKey = DynMember->BoundOwnerInstance;
-            Method.BypassVirtualDispatch = true;
-            return Method;
-        }
-        if (const auto Field = std::ranges::find(BaseInfo->Fields, Name, &hir::FieldMeta::Name); Field != BaseInfo->Fields.end())
-        {
-            INK_RETURN_IF(!Visibility.checkAccessOrDiagnose(Field->FieldDef, Access, Active->Source, Expr.Member.Span), Err);
-            const auto Index = static_cast<std::uint32_t>(Field - BaseInfo->Fields.begin());
-            CheckedExprResult Out;
-            Out.Type = Field->FieldType;
-            Out.Category = (Field->IsConst || (BaseCat == hir::PlaceCategory::ConstPlace && !Field->IsMutableAttr)) ? hir::PlaceCategory::ConstPlace : hir::PlaceCategory::MutablePlace;
-            Out.Payload = Active->Builder->buildFieldAccess(BasePlace, Index, Out.Type, Out.Category, hir::PackedAccess::Aligned, Span);
-            if (Field->IsRef)
-            {
-                const auto& Ref = Session.typeTable().get(Out.Type);
-                Out.Type = Ref.ElementType;
-                Out.Category = Ref.IsConstQual ? hir::PlaceCategory::ConstPlace : hir::PlaceCategory::MutablePlace;
-                Out.Payload = Active->Builder->buildDeref(Out.expression(), Out.Type, Out.Category, Span);
-            }
-            return Out;
-        }
-
-        // Reject static members accessed via super.member.
-        for (hir::TypeId Cur = BaseType; Cur.valid();)
-        {
-            const auto Def = Session.typeTable().get(Cur).NominalDef;
-            const auto* Members = Def.valid() ? Session.findExpandedContainer(Def, nullptr) : nullptr;
-            if (Members)
-            {
-                const auto& Syms = Session.nameResolver().scope(Members->ContainerScope).Symbols;
-                if (const auto It = Syms.find(Name); It != Syms.end() && !It->second.empty())
-                {
-                    const auto* Hdr = Session.findLoadedDeclHeader(It->second.front().Def);
-                    if (Hdr && (Hdr->IsStatic || Hdr->Kind == SemDeclKind::StaticField))
-                    {
-                        return errorExpr<core::DiagnosticKind::SemaInvalidSuperOrNewDeleteUse>(Expr.Member.Span, Text, "super", "cannot access static member via 'super'");
-                    }
-                }
-            }
-            const auto* CurInfo = Session.layoutTable().findNominalInfo(Cur);
-            Cur = CurInfo ? CurInfo->DirectBaseType : hir::TypeId{};
-        }
-
-        INK_RETURN_IF(Use != ExprUse::Callee, errorExpr<core::DiagnosticKind::SemaMemberNotFound>(Expr.Member.Span, formatTypeName(Session, BaseType), Text));
-        CheckedExprResult BaseObj;
-        BaseObj.Type = BaseType;
-        BaseObj.Category = BaseCat;
-        BaseObj.Payload = BasePlace;
-        hir::DefId HiddenPrivate;
-        auto Candidates = lookupInstanceMethods(BaseObj, Name, Span, &HiddenPrivate);
-        if (Candidates.empty() && HiddenPrivate.valid())
-        {
-            INK_RETURN_IF(!Visibility.checkAccessOrDiagnose(HiddenPrivate, Access, Active->Source, Expr.Member.Span), Err);
-        }
-        INK_RETURN_IF(Candidates.empty(), errorExpr<core::DiagnosticKind::SemaMemberNotFound>(Expr.Member.Span, formatTypeName(Session, BaseType), Text));
-        CheckedExprResult Method;
-        Method.Payload = std::move(Candidates);
-        Method.Receiver = BasePlace;
-        Method.BypassVirtualDispatch = true;
-        return Method;
+        CheckedExprResult Base;
+        Base.Type = BaseType;
+        Base.Category = BaseCat;
+        Base.Payload = BasePlace;
+        const frontend::ast::MemberAccessExpr Access(&Expr, Expr.Member, frontend::ast::MemberAccessKind::Dot, {}, Span);
+        auto Result = checkFieldOrMethod(std::move(Base), Access, CurrentScope, Use, true);
+        Result.BypassVirtualDispatch = true;
+        return Result;
     }
 
     std::optional<hir::TypeId> TypeChecker::expectedRangeTypeForElement(const frontend::ast::Expr* Expr, hir::TypeId ElementType, ScopeId CurrentScope)

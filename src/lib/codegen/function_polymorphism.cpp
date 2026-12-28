@@ -391,14 +391,57 @@ namespace ink::codegen
         return Result;
     }
 
-    llvm::Value* FunctionEmitter::emitDynamicCastOrTest(const hir::HirCastExpr& Expr, bool IsTestOnly, llvm::IRBuilder<>& Builder)
+    // Called only on the non-null edge. A class viewed through an interface
+    // may have changed its active vptr during construction or destruction.
+    std::pair<llvm::Value*, llvm::Value*> FunctionEmitter::emitLiveTypeMatch(llvm::Value* DataPtr, llvm::Value* StaticITable, hir::TypeId Source, hir::TypeId Target, llvm::IRBuilder<>& Builder)
     {
+        if (!StaticITable && !hir::hasTypeFlag(Session.typeTable().get(Source).Flags, hir::TypeFlags::IsClass))
+        {
+            auto* Desc = Globals.getOrEmitTypeDescriptor(Source);
+            auto* Index = Globals.getOrEmitInterfaceIndex(Source);
+            INK_RETURN_IF(!Desc || !Index, {});
+            return emitDynamicTypeMatch(Desc, Index, Target, Builder);
+        }
+
         auto& Ctx = Abi.llvmContext();
         auto* PtrTy = llvm::PointerType::getUnqual(Ctx);
         auto* HeaderTy = Globals.vtableHeaderType();
-        auto* DescTy = Globals.typeDescStructType();
         const auto PtrAlign = llvm::Align(Session.target().pointerAlignment());
+        const auto ReadHeader = [&](llvm::Value* Table, unsigned Field)
+        {
+            return Builder.CreateAlignedLoad(PtrTy, Builder.CreateStructGEP(HeaderTy, Table, Field), PtrAlign);
+        };
+        llvm::Value* LiveTable = nullptr;
+        if (StaticITable)
+        {
+            auto* StaticDesc = ReadHeader(StaticITable, VTableTypeDescField);
+            auto* Kind = Builder.CreateAlignedLoad(Builder.getInt32Ty(), Builder.CreateStructGEP(Globals.typeDescStructType(), StaticDesc, TypeDescKindField), llvm::Align(4U));
+            auto* IsClass = Builder.CreateICmpEQ(Kind, Builder.getInt32(static_cast<std::uint32_t>(sema::ReflectTypeKind::Class)));
+            auto* Entry = Builder.GetInsertBlock();
+            auto* Class = llvm::BasicBlock::Create(Ctx, "dyn.class", ActiveFunction);
+            auto* Ready = llvm::BasicBlock::Create(Ctx, "dyn.ready", ActiveFunction);
+            Builder.CreateCondBr(IsClass, Class, Ready);
+            Builder.SetInsertPoint(Class);
+            auto* VPtr = Builder.CreateAlignedLoad(PtrTy, DataPtr, PtrAlign, "dyn.vptr");
+            Builder.CreateBr(Ready);
+            Builder.SetInsertPoint(Ready);
+            auto* Table = Builder.CreatePHI(PtrTy, 2U, "dyn.table");
+            Table->addIncoming(StaticITable, Entry);
+            Table->addIncoming(VPtr, Class);
+            LiveTable = Table;
+        }
+        else
+        {
+            LiveTable = Builder.CreateAlignedLoad(PtrTy, DataPtr, PtrAlign, "dyn.vptr");
+        }
+        auto* Desc = ReadHeader(LiveTable, VTableTypeDescField);
+        auto* Index = ReadHeader(LiveTable, VTableIfaceIndexField);
+        return emitDynamicTypeMatch(Desc, Index, Target, Builder);
+    }
 
+    llvm::Value* FunctionEmitter::emitDynamicCastOrTest(const hir::HirCastExpr& Expr, bool IsTestOnly, llvm::IRBuilder<>& Builder)
+    {
+        auto& Ctx = Abi.llvmContext();
         const hir::TypeId SrcType = Expr.Operand->type();
         const auto& SrcInfo = Session.typeTable().get(SrcType);
         const bool SrcIsPtr = SrcInfo.Kind == hir::SemTypeKind::Pointer;
@@ -448,52 +491,7 @@ namespace ink::codegen
 
         const auto EvalNonNull = [&]() -> llvm::Value*
         {
-            llvm::Value* LiveDesc = nullptr;
-            llvm::Value* LiveIndex = nullptr;
-            if (SrcElemIsIface)
-            {
-                auto* StaticDesc = Builder.CreateAlignedLoad(PtrTy, Builder.CreateStructGEP(HeaderTy, StaticITable, VTableTypeDescField), PtrAlign);
-                auto* Kind = Builder.CreateAlignedLoad(Builder.getInt32Ty(), Builder.CreateStructGEP(DescTy, StaticDesc, TypeDescKindField), llvm::Align(4U));
-                auto* IsClass = Builder.CreateICmpEQ(Kind, Builder.getInt32(static_cast<std::uint32_t>(sema::ReflectTypeKind::Class)));
-                auto* NonClassBB = llvm::BasicBlock::Create(Ctx, "dyn.nonclass", ActiveFunction);
-                auto* ClassBB = llvm::BasicBlock::Create(Ctx, "dyn.class", ActiveFunction);
-                auto* ReadyBB = llvm::BasicBlock::Create(Ctx, "dyn.ready", ActiveFunction);
-                Builder.CreateCondBr(IsClass, ClassBB, NonClassBB);
-
-                Builder.SetInsertPoint(NonClassBB);
-                auto* StaticIndex = Builder.CreateAlignedLoad(PtrTy, Builder.CreateStructGEP(HeaderTy, StaticITable, VTableIfaceIndexField), PtrAlign);
-                Builder.CreateBr(ReadyBB);
-
-                Builder.SetInsertPoint(ClassBB);
-                auto* LiveVPtr = Builder.CreateAlignedLoad(PtrTy, DataPtr, PtrAlign);
-                auto* ClassDesc = Builder.CreateAlignedLoad(PtrTy, Builder.CreateStructGEP(HeaderTy, LiveVPtr, VTableTypeDescField), PtrAlign);
-                auto* ClassIndex = Builder.CreateAlignedLoad(PtrTy, Builder.CreateStructGEP(HeaderTy, LiveVPtr, VTableIfaceIndexField), PtrAlign);
-                Builder.CreateBr(ReadyBB);
-
-                Builder.SetInsertPoint(ReadyBB);
-                auto* DescPhi = Builder.CreatePHI(PtrTy, 2U, "dyn.desc");
-                DescPhi->addIncoming(StaticDesc, NonClassBB);
-                DescPhi->addIncoming(ClassDesc, ClassBB);
-                auto* IndexPhi = Builder.CreatePHI(PtrTy, 2U, "dyn.idx");
-                IndexPhi->addIncoming(StaticIndex, NonClassBB);
-                IndexPhi->addIncoming(ClassIndex, ClassBB);
-                LiveDesc = DescPhi;
-                LiveIndex = IndexPhi;
-            }
-            else if (SrcElemIsClass)
-            {
-                auto* LiveVPtr = Builder.CreateAlignedLoad(PtrTy, DataPtr, PtrAlign, "dyn.vptr");
-                LiveDesc = Builder.CreateAlignedLoad(PtrTy, Builder.CreateStructGEP(HeaderTy, LiveVPtr, VTableTypeDescField), PtrAlign);
-                LiveIndex = Builder.CreateAlignedLoad(PtrTy, Builder.CreateStructGEP(HeaderTy, LiveVPtr, VTableIfaceIndexField), PtrAlign);
-            }
-            else
-            {
-                LiveDesc = Globals.getOrEmitTypeDescriptor(SrcElem);
-                LiveIndex = Globals.getOrEmitInterfaceIndex(SrcElem);
-                INK_RETURN_IF(!LiveDesc || !LiveIndex, nullptr);
-            }
-
-            const auto [Matched, FoundITable] = emitDynamicTypeMatch(LiveDesc, LiveIndex, TargetElem, Builder);
+            const auto [Matched, FoundITable] = emitLiveTypeMatch(DataPtr, StaticITable, SrcElem, TargetElem, Builder);
             INK_RETURN_IF(!Matched, nullptr);
             if (IsTestOnly)
             {
@@ -535,20 +533,11 @@ namespace ink::codegen
     {
         const auto& DstInfo = Session.typeTable().get(Expr.type());
         INK_RETURN_IF(DstInfo.Kind != hir::SemTypeKind::Pointer, nullptr);
-        // Reuse emitDynamicCastOrTest logic by constructing a synthetic cast view on stack.
         const auto& SrcInfo = Session.typeTable().get(Expr.Operand->type());
         INK_RETURN_IF(SrcInfo.Kind != hir::SemTypeKind::Pointer, nullptr);
 
-        // Emit dynamic cast into a temporary HirCastExpr via HirBuilder? We don't need a new HIR node;
-        // emit null-checked match directly.
-        auto& Ctx = Abi.llvmContext();
-        auto* PtrTy = llvm::PointerType::getUnqual(Ctx);
-        auto* HeaderTy = Globals.vtableHeaderType();
-        auto* DescTy = Globals.typeDescStructType();
-        const auto PtrAlign = llvm::Align(Session.target().pointerAlignment());
         const hir::TypeId SrcElem = SrcInfo.ElementType;
         const hir::TypeId TargetElem = DstInfo.ElementType;
-        const bool SrcElemIsClass = hir::hasTypeFlag(Session.typeTable().get(SrcElem).Flags, hir::TypeFlags::IsClass);
         const bool SrcElemIsIface = hir::hasTypeFlag(Session.typeTable().get(SrcElem).Flags, hir::TypeFlags::IsInterface);
         const bool TargetElemIsIface = hir::hasTypeFlag(Session.typeTable().get(TargetElem).Flags, hir::TypeFlags::IsInterface);
         auto* DstTy = Abi.lowerStorageType(Expr.type());
@@ -561,52 +550,7 @@ namespace ink::codegen
 
         emitTrapIf(Builder.CreateIsNull(DataPtr), hir::HirTrapKind::CheckCastFailed, "chkcast.null", "chkcast.nonnull", Builder);
 
-        llvm::Value* LiveDesc = nullptr;
-        llvm::Value* LiveIndex = nullptr;
-        if (SrcElemIsIface)
-        {
-            auto* StaticDesc = Builder.CreateAlignedLoad(PtrTy, Builder.CreateStructGEP(HeaderTy, StaticITable, VTableTypeDescField), PtrAlign);
-            auto* Kind = Builder.CreateAlignedLoad(Builder.getInt32Ty(), Builder.CreateStructGEP(DescTy, StaticDesc, TypeDescKindField), llvm::Align(4U));
-            auto* IsClass = Builder.CreateICmpEQ(Kind, Builder.getInt32(static_cast<std::uint32_t>(sema::ReflectTypeKind::Class)));
-            auto* NonClassBB = llvm::BasicBlock::Create(Ctx, "chkcast.nonclass", ActiveFunction);
-            auto* ClassBB = llvm::BasicBlock::Create(Ctx, "chkcast.class", ActiveFunction);
-            auto* ReadyBB = llvm::BasicBlock::Create(Ctx, "chkcast.ready", ActiveFunction);
-            Builder.CreateCondBr(IsClass, ClassBB, NonClassBB);
-
-            Builder.SetInsertPoint(NonClassBB);
-            auto* StaticIndex = Builder.CreateAlignedLoad(PtrTy, Builder.CreateStructGEP(HeaderTy, StaticITable, VTableIfaceIndexField), PtrAlign);
-            Builder.CreateBr(ReadyBB);
-
-            Builder.SetInsertPoint(ClassBB);
-            auto* LiveVPtr = Builder.CreateAlignedLoad(PtrTy, DataPtr, PtrAlign);
-            auto* ClassDesc = Builder.CreateAlignedLoad(PtrTy, Builder.CreateStructGEP(HeaderTy, LiveVPtr, VTableTypeDescField), PtrAlign);
-            auto* ClassIndex = Builder.CreateAlignedLoad(PtrTy, Builder.CreateStructGEP(HeaderTy, LiveVPtr, VTableIfaceIndexField), PtrAlign);
-            Builder.CreateBr(ReadyBB);
-
-            Builder.SetInsertPoint(ReadyBB);
-            auto* DescPhi = Builder.CreatePHI(PtrTy, 2U);
-            DescPhi->addIncoming(StaticDesc, NonClassBB);
-            DescPhi->addIncoming(ClassDesc, ClassBB);
-            auto* IndexPhi = Builder.CreatePHI(PtrTy, 2U);
-            IndexPhi->addIncoming(StaticIndex, NonClassBB);
-            IndexPhi->addIncoming(ClassIndex, ClassBB);
-            LiveDesc = DescPhi;
-            LiveIndex = IndexPhi;
-        }
-        else if (SrcElemIsClass)
-        {
-            auto* LiveVPtr = Builder.CreateAlignedLoad(PtrTy, DataPtr, PtrAlign);
-            LiveDesc = Builder.CreateAlignedLoad(PtrTy, Builder.CreateStructGEP(HeaderTy, LiveVPtr, VTableTypeDescField), PtrAlign);
-            LiveIndex = Builder.CreateAlignedLoad(PtrTy, Builder.CreateStructGEP(HeaderTy, LiveVPtr, VTableIfaceIndexField), PtrAlign);
-        }
-        else
-        {
-            LiveDesc = Globals.getOrEmitTypeDescriptor(SrcElem);
-            LiveIndex = Globals.getOrEmitInterfaceIndex(SrcElem);
-            INK_RETURN_IF(!LiveDesc || !LiveIndex, nullptr);
-        }
-
-        const auto [Matched, FoundITable] = emitDynamicTypeMatch(LiveDesc, LiveIndex, TargetElem, Builder);
+        const auto [Matched, FoundITable] = emitLiveTypeMatch(DataPtr, StaticITable, SrcElem, TargetElem, Builder);
         INK_RETURN_IF(!Matched, nullptr);
         emitTrapIf(Builder.CreateNot(Matched), hir::HirTrapKind::CheckCastFailed, "chkcast.mismatch", "chkcast.ok", Builder);
         if (TargetElemIsIface)
@@ -730,12 +674,12 @@ namespace ink::codegen
                 {
                     continue;
                 }
-                const auto* DefaultDetail = Session.findFunctionDetail(Item.MethodDef);
+                const auto* DefaultDetail = Session.findFunctionDetail(Item.Method.MethodDef, Item.Method.InstanceKey);
                 INK_RETURN_IF(!DefaultDetail, false);
-                llvm::Function* DefaultFn = Globals.findDeclaredFunction({Item.MethodDef, nullptr, 0U, hir::SynthLifecycleTag::None});
+                llvm::Function* DefaultFn = Globals.findDeclaredFunction({Item.Method.MethodDef, Item.Method.InstanceKey, 0U, hir::SynthLifecycleTag::None});
                 if (!DefaultFn)
                 {
-                    const auto Mangled = Mangler.mangleFunctionSymbol(Item.MethodDef, nullptr);
+                    const auto Mangled = Mangler.mangleFunctionSymbol(Item.Method.MethodDef, Item.Method.InstanceKey);
                     DefaultFn = !Mangled.empty() ? LlvmMod.getFunction(formatAotLlvmGlobalName(Mangled.Name, Mangled.IsExplicitFfi)) : nullptr;
                 }
                 INK_RETURN_IF(!DefaultFn, false);

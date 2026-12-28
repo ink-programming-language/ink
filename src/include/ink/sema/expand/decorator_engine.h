@@ -22,6 +22,7 @@
 namespace ink::sema
 {
     class SemaSession;
+    class ExpansionBudget;
     struct ComptimeValue;
     struct SemaServices;
 
@@ -41,7 +42,7 @@ namespace ink::sema
     class DecoratorEngine final
     {
         public:
-            explicit DecoratorEngine(SemaSession& Session) noexcept;
+            explicit DecoratorEngine(SemaSession& Session, ExpansionBudget& Evaluator) noexcept;
 
             void setHooks(DecoratorEngineHooks Hooks) noexcept;
 
@@ -58,6 +59,7 @@ namespace ink::sema
             StageViewRecord captureStageView(hir::DefId TargetDecl, const hir::MonomorphKey* InstanceKey, const ExpandedContainer* Container) const;
 
             SemaSession& Session;
+            ExpansionBudget& Evaluator;
             DecoratorEngineHooks Hooks;
     };
 } // namespace ink::sema

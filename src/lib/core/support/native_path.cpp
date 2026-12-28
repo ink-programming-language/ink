@@ -7,10 +7,67 @@
 #if defined(_WIN32)
 #include <climits>
 #include <windows.h>
+#else
+#include <sys/stat.h>
 #endif
+#include <optional>
 
 namespace ink::core
 {
+    namespace
+    {
+        // Canonical paths do not identify hard links. Each successful OS query contributes
+        // one physical identity; fallback comparisons are restricted to unidentifiable files.
+        using FileIdentity = std::pair<std::uintmax_t, std::uintmax_t>;
+
+        std::optional<FileIdentity> fileIdentity(const std::filesystem::path& Path)
+        {
+#ifdef _WIN32
+            const auto Handle = CreateFileW(Path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+            INK_RETURN_IF(Handle == INVALID_HANDLE_VALUE, std::nullopt);
+            BY_HANDLE_FILE_INFORMATION Info{};
+            const auto Ok = GetFileInformationByHandle(Handle, &Info);
+            CloseHandle(Handle);
+            INK_RETURN_IF(!Ok || (Info.nFileIndexHigh == 0 && Info.nFileIndexLow == 0), std::nullopt);
+            return FileIdentity{Info.dwVolumeSerialNumber, (std::uintmax_t(Info.nFileIndexHigh) << 32U) | Info.nFileIndexLow};
+#else
+            struct stat Info{};
+            INK_RETURN_IF(stat(Path.c_str(), &Info) != 0 || Info.st_ino == 0, std::nullopt);
+            return FileIdentity{Info.st_dev, Info.st_ino};
+#endif
+        }
+    } // namespace
+
+    std::expected<bool, std::error_code> PhysicalFileSet::insert(const std::filesystem::path& Path)
+    {
+        const auto Identity = fileIdentity(Path);
+        if (Identity && Identities.contains(*Identity))
+        {
+            return false;
+        }
+        const auto Count = Identity ? Unidentified.size() : Paths.size();
+        for (std::size_t I = 0; I < Count; ++I)
+        {
+            const auto& Previous = Paths[Identity ? Unidentified[I] : I];
+            std::error_code Error;
+            if (Previous == Path || std::filesystem::equivalent(Previous, Path, Error))
+            {
+                return false;
+            }
+            INK_RETURN_UNEXPECTED_IF(Error, Error);
+        }
+        if (Identity)
+        {
+            Identities.insert(*Identity);
+        }
+        else
+        {
+            Unidentified.push_back(Paths.size());
+        }
+        Paths.push_back(Path);
+        return true;
+    }
+
 #if defined(_WIN32)
     std::expected<std::wstring, std::errc> wideFromUtf8(std::string_view Text)
     {

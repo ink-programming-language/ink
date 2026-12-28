@@ -79,17 +79,19 @@ namespace ink::sema
 
     std::uint32_t ComptimeAllocTable::markEvaluationEpoch() const noexcept
     {
-        return static_cast<std::uint32_t>(Blocks.size());
+        return NextAllocId;
     }
 
     const ComptimeAllocBlock* ComptimeAllocTable::findBlock(std::uint32_t AllocId) const noexcept
     {
-        return AllocId < Blocks.size() ? &Blocks[AllocId] : nullptr;
+        const auto It = Blocks.find(AllocId);
+        return It == Blocks.end() ? nullptr : &It->second;
     }
 
     ComptimeAllocBlock* ComptimeAllocTable::findMutableBlock(std::uint32_t AllocId) noexcept
     {
-        return AllocId < Blocks.size() ? &Blocks[AllocId] : nullptr;
+        const auto It = Blocks.find(AllocId);
+        return It == Blocks.end() ? nullptr : &It->second;
     }
 
     std::optional<std::uint64_t> ComptimeAllocTable::byteSizeOfType(hir::TypeId Type) const noexcept
@@ -291,14 +293,15 @@ namespace ink::sema
             Linear += Step * Stride;
             Cur = Arr.ElementType;
         }
-        INK_RETURN_IF(Stride != 1U, false);
+        // A singleton array has stride one too, but still requires aggregate encoding.
+        INK_RETURN_IF(Stride != 1U || Cur != Block.ScalarLeafType, false);
         OutLeafIndex = Linear;
         return true;
     }
 
     std::uint32_t ComptimeAllocTable::allocateLocalSlot(hir::TypeId Type, bool IsReadonly, core::SourceId Source, core::SourceRange Span)
     {
-        const auto Id = static_cast<std::uint32_t>(Blocks.size());
+        const auto Id = NextAllocId;
         ComptimeAllocBlock Block;
         Block.AllocId = Id;
         Block.OwnerEpoch = Id;
@@ -336,26 +339,19 @@ namespace ink::sema
         {
             Block.InitBitmap.assign(1U, false);
         }
-        Blocks.push_back(std::move(Block));
+        Blocks.emplace(Id, std::move(Block));
+        ++NextAllocId;
         return Id;
     }
 
     std::optional<core::Diagnostic> ComptimeAllocTable::releaseLocalSlot(std::uint32_t AllocId, core::SourceId Source, core::SourceRange Span)
     {
         auto* Block = findMutableBlock(AllocId);
-        if (!Block || Block->AllocKind != ComptimeAllocKind::LocalSlot || Block->IsFreed)
+        if (!Block || Block->AllocKind != ComptimeAllocKind::LocalSlot)
         {
             return makeError<core::DiagnosticKind::SemaIceComptimeLedgerCorruption>(Source, Span, "ComptimeAllocTable::releaseLocalSlot", "invalid or already released local slot");
         }
-        Block->IsFreed = true;
-        Block->RootGeneration = allocateGeneration();
-        Block->ScalarBytes.clear();
-        Block->ScalarBytes.shrink_to_fit();
-        Block->InitBitmap.clear();
-        Block->InitBitmap.shrink_to_fit();
-        Block->ObjectSlots.clear();
-        Block->BorrowedGenerations.clear();
-        Block->EndedSlots.clear();
+        Blocks.erase(AllocId);
         return std::nullopt;
     }
 
@@ -400,7 +396,7 @@ namespace ink::sema
             }
         }
 
-        const auto Id = static_cast<std::uint32_t>(Blocks.size());
+        const auto Id = NextAllocId;
         ComptimeAllocBlock Block;
         Block.AllocId = Id;
         Block.OwnerEpoch = Id;
@@ -444,7 +440,9 @@ namespace ink::sema
             }
         }
 
-        Blocks.push_back(std::move(Block));
+        UnsealedHeapBlocks.insert(Id);
+        Blocks.emplace(Id, std::move(Block));
+        ++NextAllocId;
         return Id;
     }
 
@@ -469,7 +467,7 @@ namespace ink::sema
     std::optional<core::Diagnostic> ComptimeAllocTable::freeHeapBlock(std::uint32_t AllocId, ComptimeAllocKind ExpectedKind, core::SourceId Source, core::SourceRange Span)
     {
         auto* Block = findMutableBlock(AllocId);
-        if (!Block || Block->Origin != PtrOriginKind::ComptimeHeap || Block->IsFreed || Block->AllocKind != ExpectedKind)
+        if (!Block || Block->Origin != PtrOriginKind::ComptimeHeap || Block->AllocKind != ExpectedKind)
         {
             return makeError<core::DiagnosticKind::SemaComptimeInvalidHeapFree>(Source, Span);
         }
@@ -484,8 +482,6 @@ namespace ink::sema
                 }
             }
         }
-        Block->IsFreed = true;
-        Block->RootGeneration = allocateGeneration();
         if (!Block->IsSealedString)
         {
             if (Block->IsLogicalSlotStorage)
@@ -497,13 +493,8 @@ namespace ink::sema
                 LiveHeapBytes = LiveHeapBytes >= Block->ChargedBytes ? LiveHeapBytes - Block->ChargedBytes : 0U;
             }
         }
-        Block->ScalarBytes.clear();
-        Block->ScalarBytes.shrink_to_fit();
-        Block->InitBitmap.clear();
-        Block->InitBitmap.shrink_to_fit();
-        Block->ObjectSlots.clear();
-        Block->BorrowedGenerations.clear();
-        Block->EndedSlots.clear();
+        UnsealedHeapBlocks.erase(AllocId);
+        Blocks.erase(AllocId);
         return std::nullopt;
     }
 
@@ -551,6 +542,40 @@ namespace ink::sema
         return Ptr;
     }
 
+    void ComptimeAllocTable::projectAddress(PtrPosition& Position, hir::TypeId ChildType, std::uint64_t Index, std::uint64_t ByteDelta, std::optional<std::uint64_t> ArrayLength) const
+    {
+        Position.SubobjectPath.push_back(Index);
+        if (!Position.UsesLogicalSlot)
+        {
+            Position.ByteOffset += ByteDelta;
+            return;
+        }
+        Position.LogicalArrayLength = ArrayLength;
+        if (Types.requiresTargetLayout(ChildType) && !hir::hasTypeFlag(Types.get(ChildType).Flags, hir::TypeFlags::IsComptimeOnly))
+        {
+            Position.UsesLogicalSlot = false;
+            Position.ByteDomainType = ChildType;
+            Position.ByteDomainDepth = Position.SubobjectPath.size();
+            Position.LogicalArrayLength.reset();
+            Position.ByteOffset = 0U;
+        }
+    }
+
+    void ComptimeAllocTable::trackProjectedOwner(ConstPtrVal& Ptr, ComptimeAllocBlock& Block, ComptimeValue& Node)
+    {
+        // Raw pointers only track the allocation. A projection must include the
+        // element lifetime before recording the generation of its subobject.
+        if (Node.ObjectGeneration == 0U)
+        {
+            const auto It = Block.BorrowedGenerations.find(fullPathKey(Ptr.Position.SlotIndex, Ptr.Position.SubobjectPath));
+            Node.ObjectGeneration = It == Block.BorrowedGenerations.end() ? allocateGeneration() : It->second;
+        }
+        if (Ptr.BorrowChain.size() == 1U && Ptr.Position.SubobjectPath.empty())
+        {
+            Ptr.BorrowChain.push_back(BorrowGenerationHop{Ptr.AllocOrBlobId, Ptr.Position.SlotIndex, Node.ObjectGeneration});
+        }
+    }
+
     std::expected<ConstPtrVal, core::Diagnostic> ComptimeAllocTable::projectField(const ConstPtrVal& Base, hir::TypeId OwnerType, std::uint32_t FieldIndex, hir::TypeId FieldType, bool ReadonlyAccess, bool AllowUninitUnionLeaf, core::SourceId Source, core::SourceRange Span)
     {
         if (Base.isNull())
@@ -571,7 +596,7 @@ namespace ink::sema
             {
                 Out.Position.ByteOffset += Layout->Fields[FieldIndex].ByteOffset;
             }
-            Out.Position.SubobjectPath.push_back(FieldIndex);
+            projectAddress(Out.Position, FieldType, FieldIndex, 0U);
             const bool FieldIsConst = Layout ? Layout->Fields[FieldIndex].IsConst : (Info && Info->Fields[FieldIndex].IsConst);
             Out.IsReadonly = Base.IsReadonly || ReadonlyAccess || FieldIsConst;
             return Out;
@@ -579,7 +604,7 @@ namespace ink::sema
         if (Base.Origin == PtrOriginKind::ReadonlySequence || Base.Origin == PtrOriginKind::AttrRecordSlot)
         {
             ConstPtrVal Out = Base;
-            Out.Position.SubobjectPath.push_back(FieldIndex);
+            projectAddress(Out.Position, FieldType, FieldIndex, 0U);
             Out.IsReadonly = true;
             return Out;
         }
@@ -616,52 +641,26 @@ namespace ink::sema
                 return std::unexpected(makeError<core::DiagnosticKind::SemaComptimeInactiveUnionField>(Source, Span, FieldName));
             }
         }
+        ConstPtrVal Out = Base;
+        trackProjectedOwner(Out, *Block, *OwnerNode);
+
+        ComptimeValue* Child = nullptr;
         if (OwnerNode->Kind == ComptimeValueKind::Aggregate && FieldIndex < OwnerNode->Elements.size())
         {
-            auto& Child = OwnerNode->Elements[FieldIndex];
-            if (Child.ObjectGeneration == 0U)
-            {
-                Child.ObjectGeneration = allocateGeneration();
-            }
-            ConstPtrVal Out = Base;
-            Out.Position.SubobjectPath.push_back(FieldIndex);
-            if (!Base.Position.UsesLogicalSlot && Layout && FieldIndex < Layout->Fields.size())
-            {
-                Out.Position.ByteOffset += Layout->Fields[FieldIndex].ByteOffset;
-            }
-            Out.BorrowChain.push_back(BorrowGenerationHop{Base.AllocOrBlobId, FieldIndex, Child.ObjectGeneration});
-            Out.IsReadonly = (Base.IsReadonly && !FieldIsMutable) || ReadonlyAccess || FieldIsConst || Child.IsReadonly;
-            return Out;
+            Child = &OwnerNode->Elements[FieldIndex];
         }
-        if (IsUnion && OwnerNode->Kind == ComptimeValueKind::Union && OwnerNode->ActiveUnionFieldIndex == FieldIndex && !OwnerNode->Elements.empty())
+        else if (IsUnion && OwnerNode->Kind == ComptimeValueKind::Union && OwnerNode->ActiveUnionFieldIndex == FieldIndex && !OwnerNode->Elements.empty())
         {
-            auto& Child = OwnerNode->Elements.front();
-            if (Child.ObjectGeneration == 0U)
-            {
-                Child.ObjectGeneration = allocateGeneration();
-            }
-            ConstPtrVal Out = Base;
-            Out.Position.SubobjectPath.push_back(FieldIndex);
-            Out.BorrowChain.push_back(BorrowGenerationHop{Base.AllocOrBlobId, FieldIndex, Child.ObjectGeneration});
-            Out.IsReadonly = Base.IsReadonly || ReadonlyAccess || FieldIsConst || Child.IsReadonly;
-            return Out;
+            Child = &OwnerNode->Elements.front();
         }
-        // Uninitialized aggregate or direct union field address for placement new.
-        ConstPtrVal Out = Base;
-        Out.Position.SubobjectPath.push_back(FieldIndex);
-        if (!Base.Position.UsesLogicalSlot && Layout && FieldIndex < Layout->Fields.size())
+        projectAddress(Out.Position, FieldType, FieldIndex, !IsUnion && Layout && FieldIndex < Layout->Fields.size() ? Layout->Fields[FieldIndex].ByteOffset : 0U);
+        std::uint64_t& Generation = Child ? Child->ObjectGeneration : Block->BorrowedGenerations[fullPathKey(Out.Position.SlotIndex, Out.Position.SubobjectPath)];
+        if (Generation == 0U)
         {
-            Out.Position.ByteOffset += Layout->Fields[FieldIndex].ByteOffset;
+            Generation = allocateGeneration();
         }
-        const auto Key = fullPathKey(Out.Position.SlotIndex, Out.Position.SubobjectPath);
-        auto [It, Inserted] = Block->BorrowedGenerations.try_emplace(Key, 0U);
-        if (Inserted)
-        {
-            It->second = allocateGeneration();
-        }
-        Out.BorrowChain.push_back(BorrowGenerationHop{Base.AllocOrBlobId, FieldIndex, It->second});
-        Out.IsReadonly = (Base.IsReadonly && !FieldIsMutable) || ReadonlyAccess || FieldIsConst;
-        static_cast<void>(FieldType);
+        Out.BorrowChain.push_back(BorrowGenerationHop{Base.AllocOrBlobId, FieldIndex, Generation});
+        Out.IsReadonly = (Base.IsReadonly && (IsUnion || !FieldIsMutable)) || ReadonlyAccess || FieldIsConst || (Child && Child->IsReadonly);
         return Out;
     }
 
@@ -754,19 +753,21 @@ namespace ink::sema
             return Out;
         }
 
-        // Indexing an array subobject (or slice pointing into an array subobject).
-        if (IsSliceBase && !Base.Position.SubobjectPath.empty())
+        if (IsSliceBase)
         {
-            Out.Position.SubobjectPath.back() += Index;
+            if (Index > targetIsizeMax(Types.target()))
+            {
+                return std::unexpected(makeError<core::DiagnosticKind::SemaComptimePtrOutOfBounds>(Source, Span));
+            }
+            return stepPointer(Out, ElemType, static_cast<std::int64_t>(Index), Source, Span);
         }
-        else
+        if (!Block->IsScalarRegion && Out.BorrowChain.size() == 1U && Out.Position.SubobjectPath.empty())
         {
-            Out.Position.SubobjectPath.push_back(Index);
+            auto* Owner = locateNodeMutable(*Block, Out.Position.SlotIndex, {}, true, false, nullptr, Source, Span);
+            INK_CHECK(Owner);
+            trackProjectedOwner(Out, *Block, *Owner);
         }
-        if (!Out.Position.UsesLogicalSlot)
-        {
-            Out.Position.ByteOffset += Index * ElemStride;
-        }
+        projectAddress(Out.Position, ElemType, Index, Index * ElemStride, BoundLength);
         if (Block->IsScalarRegion)
         {
             const auto Key = fullPathKey(Out.Position.SlotIndex, Out.Position.SubobjectPath);
@@ -847,16 +848,35 @@ namespace ink::sema
         static_cast<void>(Block);
     }
 
-    std::expected<ConstPtrVal, core::Diagnostic> ComptimeAllocTable::stepPointer(const ConstPtrVal& Ptr, hir::TypeId ElemType, std::int64_t Delta, core::SourceId Source, core::SourceRange Span)
+    bool ComptimeAllocTable::containsSliceRange(const ConstPtrVal& Base, hir::TypeId ElementType, std::uint64_t Count, core::SourceId Source, core::SourceRange Span, const ConstValPool& Pool)
+    {
+        const auto Stride = byteSizeOfType(ElementType).value_or(1U);
+        if (Base.Position.IsRawOffset || !Stride || Count > targetIsizeMax(Types.target()) / Stride)
+        {
+            return false;
+        }
+        if (!Base.Position.UsesLogicalSlot && Base.Position.ByteOffset % std::max<std::uint64_t>(1U, byteAlignOfType(ElementType).value_or(1U)) != 0U)
+        {
+            return false;
+        }
+        return stepPointer(Base, ElementType, static_cast<std::int64_t>(Count), Source, Span, &Pool).has_value();
+    }
+
+    std::expected<ConstPtrVal, core::Diagnostic> ComptimeAllocTable::stepPointer(const ConstPtrVal& Ptr, hir::TypeId ElemType, std::int64_t Delta, core::SourceId Source, core::SourceRange Span, const ConstValPool* Pool)
     {
         if (Ptr.isNull())
         {
-            if (Delta == 0)
-            {
-                return Ptr;
-            }
             return std::unexpected(makeError<core::DiagnosticKind::SemaComptimePtrOutOfBounds>(Source, Span));
         }
+        const auto AbsDelta = Delta < 0 ? static_cast<std::uint64_t>(-(Delta + 1)) + 1ULL : static_cast<std::uint64_t>(Delta);
+        const auto Shift = [&](std::uint64_t Current, std::uint64_t Limit) -> std::optional<std::uint64_t>
+        {
+            if (Current > Limit || AbsDelta > (Delta < 0 ? Current : Limit - Current))
+            {
+                return std::nullopt;
+            }
+            return Delta < 0 ? Current - AbsDelta : Current + AbsDelta;
+        };
         if (Delta == 0)
         {
             if (Ptr.Origin == PtrOriginKind::ComptimeLocal || Ptr.Origin == PtrOriginKind::ComptimeHeap)
@@ -870,15 +890,17 @@ namespace ink::sema
         }
         if (Ptr.Origin == PtrOriginKind::StaticReadonlyBytes || Ptr.Origin == PtrOriginKind::ReadonlySequence || Ptr.Origin == PtrOriginKind::RetainedStringBytes)
         {
-            const std::int64_t NewSlot = static_cast<std::int64_t>(Ptr.Position.SlotIndex) + Delta;
-            if (NewSlot < 0)
+            const auto Stride = byteSizeOfType(ElemType).value_or(0U);
+            const auto Size = activeByteSizeOf(Ptr, Pool);
+            const auto Count = Stride && Size ? *Size / Stride : (Pool && Ptr.Origin == PtrOriginKind::ReadonlySequence ? Pool->getReadonlySlot(Ptr.AllocOrBlobId).Elements.size() : 0U);
+            const auto Next = Shift(Ptr.Position.SlotIndex, Count);
+            if (!Next)
             {
                 return std::unexpected(makeError<core::DiagnosticKind::SemaComptimePtrOutOfBounds>(Source, Span));
             }
             ConstPtrVal Out = Ptr;
-            const auto Stride = byteSizeOfType(ElemType).value_or(1U);
-            Out.Position.SlotIndex = static_cast<std::uint64_t>(NewSlot);
-            Out.Position.ByteOffset = static_cast<std::uint64_t>(NewSlot) * Stride;
+            Out.Position.SlotIndex = *Next;
+            Out.Position.ByteOffset = *Next * Stride;
             return Out;
         }
         if (Ptr.Origin != PtrOriginKind::ComptimeLocal && Ptr.Origin != PtrOriginKind::ComptimeHeap)
@@ -894,15 +916,38 @@ namespace ink::sema
         {
             return std::unexpected(makeError<core::DiagnosticKind::SemaComptimeDanglingBorrow>(Source, Span));
         }
-        if (Block->IsLogicalSlotStorage || Ptr.Position.UsesLogicalSlot)
+        if (Ptr.Position.UsesLogicalSlot)
         {
-            const std::int64_t Cur = static_cast<std::int64_t>(Ptr.Position.SlotIndex);
-            if ((Delta < 0 && static_cast<std::uint64_t>(-Delta) > Ptr.Position.SlotIndex) || (Delta > 0 && static_cast<std::uint64_t>(Delta) > Block->Capacity - Ptr.Position.SlotIndex))
+            const auto& Pos = Ptr.Position;
+            const auto Limit = Pos.SubobjectPath.empty() ? Block->Capacity : Pos.LogicalArrayLength.value_or(1U);
+            const auto Next = Shift(Pos.offsetInDomain(), Limit);
+            if (!Next)
             {
                 return std::unexpected(makeError<core::DiagnosticKind::SemaComptimePtrOutOfBounds>(Source, Span));
             }
             ConstPtrVal Out = Ptr;
-            Out.Position.SlotIndex = static_cast<std::uint64_t>(Cur + Delta);
+            Out.Position.IsRawOffset = *Next == Limit;
+            if (!Pos.SubobjectPath.empty())
+            {
+                if (Pos.LogicalArrayLength)
+                {
+                    Out.Position.SubobjectPath.back() = *Next;
+                    if (!Out.Position.IsRawOffset)
+                    {
+                        std::optional<core::Diagnostic> Ignored;
+                        if (auto* Node = locateNodeMutable(*Block, Pos.SlotIndex, Out.Position.SubobjectPath, false, false, &Ignored, Source, Span))
+                        {
+                            if (!Node->ObjectGeneration)
+                            {
+                                Node->ObjectGeneration = allocateGeneration();
+                            }
+                            Out.BorrowChain.back() = BorrowGenerationHop{Block->AllocId, *Next, Node->ObjectGeneration};
+                        }
+                    }
+                }
+                return Out;
+            }
+            Out.Position.SlotIndex = *Next;
             Out.BorrowChain.resize(1U);
             if (Out.Position.SlotIndex < Block->Capacity)
             {
@@ -919,9 +964,10 @@ namespace ink::sema
         {
             return std::unexpected(makeError<core::DiagnosticKind::SemaComptimePtrOutOfBounds>(Source, Span));
         }
-        const std::uint64_t TotalBytes = Block->Capacity * Block->ElementByteSize;
-        const std::uint64_t AbsDelta = Delta < 0 ? static_cast<std::uint64_t>(-(Delta + 1)) + 1ULL : static_cast<std::uint64_t>(Delta);
-        if (AbsDelta > TotalBytes / *StepElemSize)
+        const bool Subdomain = Ptr.Position.ByteDomainType.valid();
+        const auto DomainType = Subdomain ? Ptr.Position.ByteDomainType : Block->ElementType;
+        const std::uint64_t TotalBytes = activeByteSizeOf(Ptr).value_or(0U);
+        if (Ptr.Position.ByteOffset > TotalBytes || AbsDelta > TotalBytes / *StepElemSize)
         {
             return std::unexpected(makeError<core::DiagnosticKind::SemaComptimePtrOutOfBounds>(Source, Span));
         }
@@ -946,26 +992,24 @@ namespace ink::sema
 
         ConstPtrVal Out = Ptr;
         Out.Position.ByteOffset = NewByteOffset;
-        Out.Position.SubobjectPath.clear();
+        Out.Position.SubobjectPath.resize(Ptr.Position.ByteDomainDepth);
         Out.BorrowChain.resize(1U);
         if (NewByteOffset == TotalBytes)
         {
-            Out.Position.SlotIndex = Block->Capacity;
+            if (!Subdomain)
+            {
+                Out.Position.SlotIndex = Block->Capacity;
+            }
             Out.Position.IsRawOffset = true;
             return Out;
         }
-        if (Block->ElementByteSize == 0U)
-        {
-            return std::unexpected(makeError<core::DiagnosticKind::SemaComptimePtrOutOfBounds>(Source, Span));
-        }
-        const std::uint64_t SlotIdx = NewByteOffset / Block->ElementByteSize;
-        const std::uint64_t OffsetInElem = NewByteOffset % Block->ElementByteSize;
+        const std::uint64_t SlotIdx = Subdomain ? Ptr.Position.SlotIndex : NewByteOffset / Block->ElementByteSize;
+        const std::uint64_t OffsetInElem = Subdomain ? NewByteOffset : NewByteOffset % Block->ElementByteSize;
         Out.Position.SlotIndex = SlotIdx;
-
         std::vector<std::uint64_t> ResolvedPath;
-        if (resolveRawByteOffsetToPath(*Block, Block->ElementType, OffsetInElem, ElemType, ResolvedPath))
+        if (resolveRawByteOffsetToPath(*Block, DomainType, OffsetInElem, ElemType, ResolvedPath))
         {
-            Out.Position.SubobjectPath = std::move(ResolvedPath);
+            Out.Position.SubobjectPath.insert(Out.Position.SubobjectPath.end(), ResolvedPath.begin(), ResolvedPath.end());
             Out.Position.IsRawOffset = false;
             if (Block->IsScalarRegion)
             {
@@ -1066,7 +1110,7 @@ namespace ink::sema
         if (Ptr.Origin == PtrOriginKind::ComptimeLocal || Ptr.Origin == PtrOriginKind::ComptimeHeap)
         {
             const auto* Block = findBlock(Ptr.AllocOrBlobId);
-            if (!Block || Block->IsFreed)
+            if (!Block)
             {
                 return makeError<core::DiagnosticKind::SemaComptimeDanglingBorrow>(Source, Span);
             }
@@ -1367,7 +1411,7 @@ namespace ink::sema
             return std::nullopt;
         }
         const auto* Block = findBlock(Ptr.AllocOrBlobId);
-        if (!Block || Block->IsFreed)
+        if (!Block)
         {
             return makeError<core::DiagnosticKind::SemaComptimeDanglingBorrow>(Source, Span);
         }
@@ -2322,7 +2366,7 @@ namespace ink::sema
         INK_RETURN_IF(Ptr.isNull() || Ptr.Position.IsRawOffset, false);
         INK_RETURN_IF(Ptr.Origin != PtrOriginKind::ComptimeLocal && Ptr.Origin != PtrOriginKind::ComptimeHeap, true);
         const auto* Block = findBlock(Ptr.AllocOrBlobId);
-        INK_RETURN_IF(!Block || Block->IsFreed || Ptr.Position.SlotIndex >= Block->Capacity, false);
+        INK_RETURN_IF(!Block || Ptr.Position.SlotIndex >= Block->Capacity, false);
         if (Block->IsScalarRegion)
         {
             std::uint64_t LeafIdx = 0U;
@@ -2355,7 +2399,7 @@ namespace ink::sema
     {
         INK_RETURN_IF(Ptr.Origin != PtrOriginKind::ComptimeLocal && Ptr.Origin != PtrOriginKind::ComptimeHeap, std::nullopt);
         const auto* Block = findBlock(Ptr.AllocOrBlobId);
-        INK_RETURN_IF(!Block || Block->IsFreed || Block->IsScalarRegion, std::nullopt);
+        INK_RETURN_IF(!Block || Block->IsScalarRegion, std::nullopt);
         const auto* Node = locateNodeConst(*Block, Ptr.Position.SlotIndex, Ptr.Position.SubobjectPath, false, nullptr, {}, {});
         return (Node && Node->DynamicClassType.valid()) ? std::optional(Node->DynamicClassType) : std::nullopt;
     }
@@ -2364,7 +2408,7 @@ namespace ink::sema
     {
         INK_RETURN_IF(Ptr.Origin != PtrOriginKind::ComptimeLocal && Ptr.Origin != PtrOriginKind::ComptimeHeap, std::nullopt);
         const auto* Block = findBlock(Ptr.AllocOrBlobId);
-        INK_RETURN_IF(!Block || Block->IsFreed || Block->IsScalarRegion, std::nullopt);
+        INK_RETURN_IF(!Block || Block->IsScalarRegion, std::nullopt);
         const auto* Node = locateNodeConst(*Block, Ptr.Position.SlotIndex, Ptr.Position.SubobjectPath, false, nullptr, {}, {});
         if (Node && Node->Kind == ComptimeValueKind::Union && Node->ActiveUnionFieldIndex != ComptimeValue::InvalidIndex)
         {
@@ -2376,7 +2420,7 @@ namespace ink::sema
     std::optional<core::Diagnostic> ComptimeAllocTable::setUnderStage1Construction(const ConstPtrVal& Ptr, bool UnderStage1, core::SourceId Source, core::SourceRange Span)
     {
         auto* Block = findMutableBlock(Ptr.AllocOrBlobId);
-        if (!Block || Block->IsFreed || Block->IsScalarRegion)
+        if (!Block || Block->IsScalarRegion)
         {
             return std::nullopt;
         }
@@ -2390,7 +2434,7 @@ namespace ink::sema
     std::optional<core::Diagnostic> ComptimeAllocTable::setNodeReadonly(const ConstPtrVal& Ptr, bool Readonly, core::SourceId Source, core::SourceRange Span)
     {
         auto* Block = findMutableBlock(Ptr.AllocOrBlobId);
-        if (!Block || Block->IsFreed)
+        if (!Block)
         {
             return std::nullopt;
         }
@@ -2408,10 +2452,30 @@ namespace ink::sema
         return std::nullopt;
     }
 
+    std::optional<core::Diagnostic> ComptimeAllocTable::completeBaseCopy(const ConstPtrVal& Ptr, hir::TypeId Derived, core::SourceId Source, core::SourceRange Span)
+    {
+        const auto* Info = Layouts.findNominalInfo(Derived);
+        auto* Block = findMutableBlock(Ptr.AllocOrBlobId);
+        auto* Node = Block ? locateNodeMutable(*Block, Ptr.Position.SlotIndex, Ptr.Position.SubobjectPath, false, false, nullptr, Source, Span) : nullptr;
+        if (!Info || !Node || Node->Kind != ComptimeValueKind::Aggregate || Node->Elements.size() != Info->DirectFieldStartIndex)
+        {
+            return makeError<core::DiagnosticKind::SemaComptimeReadUninitializedSlot>(Source, Span);
+        }
+        Node->Type = Derived;
+        Node->DynamicClassType = Derived;
+        Node->PendingOuterReady = false;
+        Node->PendingOuterTargetAllocId = ComptimeValue::InvalidIndex;
+        for (const auto& Field : Info->Fields.subspan(Info->DirectFieldStartIndex))
+        {
+            Node->Elements.push_back(ComptimeValue::makeUninitialized(Field.FieldType));
+        }
+        return std::nullopt;
+    }
+
     std::optional<core::Diagnostic> ComptimeAllocTable::setPendingOuterReady(const ConstPtrVal& Ptr, std::uint32_t OuterTargetAllocId, core::SourceId Source, core::SourceRange Span)
     {
         auto* Block = findMutableBlock(Ptr.AllocOrBlobId);
-        if (!Block || Block->IsFreed || Block->IsScalarRegion)
+        if (!Block || Block->IsScalarRegion)
         {
             return std::nullopt;
         }
@@ -2450,7 +2514,7 @@ namespace ink::sema
     std::optional<core::Diagnostic> ComptimeAllocTable::rollbackClassVptr(const ConstPtrVal& Ptr, hir::TypeId TargetBaseClass, core::SourceId Source, core::SourceRange Span)
     {
         auto* Block = findMutableBlock(Ptr.AllocOrBlobId);
-        if (!Block || Block->IsFreed || Block->IsScalarRegion)
+        if (!Block || Block->IsScalarRegion)
         {
             return std::nullopt;
         }
@@ -2464,7 +2528,7 @@ namespace ink::sema
     std::optional<core::Diagnostic> ComptimeAllocTable::installClassVptr(const ConstPtrVal& Ptr, hir::TypeId DynamicClassType, core::SourceId Source, core::SourceRange Span)
     {
         auto* Block = findMutableBlock(Ptr.AllocOrBlobId);
-        if (!Block || Block->IsFreed || Block->IsScalarRegion)
+        if (!Block || Block->IsScalarRegion)
         {
             return std::nullopt;
         }
@@ -2478,17 +2542,18 @@ namespace ink::sema
     std::optional<std::string> ComptimeAllocTable::readDynamicStringBytes(std::uint32_t AllocId) const
     {
         const auto* Block = findBlock(AllocId);
-        INK_RETURN_IF(!Block || Block->IsFreed || Block->AllocKind != ComptimeAllocKind::DynamicString, std::nullopt);
+        INK_RETURN_IF(!Block || Block->AllocKind != ComptimeAllocKind::DynamicString, std::nullopt);
         return std::string(reinterpret_cast<const char*>(Block->ScalarBytes.data()), Block->ScalarBytes.size());
     }
 
     void ComptimeAllocTable::releaseSealedStringAlloc(std::uint32_t AllocId) noexcept
     {
         auto* Block = findMutableBlock(AllocId);
-        if (!Block || Block->IsFreed || Block->IsSealedString || Block->AllocKind != ComptimeAllocKind::DynamicString)
+        if (!Block || Block->IsSealedString || Block->AllocKind != ComptimeAllocKind::DynamicString)
         {
             return;
         }
+        UnsealedHeapBlocks.erase(AllocId);
         Block->IsSealedString = true;
         LiveHeapBytes = LiveHeapBytes >= Block->ChargedBytes ? LiveHeapBytes - Block->ChargedBytes : 0U;
     }
@@ -2499,8 +2564,12 @@ namespace ink::sema
         {
         case PtrOriginKind::ComptimeLocal:
         case PtrOriginKind::ComptimeHeap:
-            if (const auto* Block = findBlock(Ptr.AllocOrBlobId); Block && !Block->IsFreed)
+            if (const auto* Block = findBlock(Ptr.AllocOrBlobId); Block)
             {
+                if (Ptr.Position.ByteDomainType.valid())
+                {
+                    return byteSizeOfType(Ptr.Position.ByteDomainType);
+                }
                 return Block->Capacity * Block->ElementByteSize;
             }
             return std::nullopt;
@@ -2527,13 +2596,17 @@ namespace ink::sema
 
     std::optional<core::Diagnostic> ComptimeAllocTable::verifyNoUnfreedHeapBlocks(std::uint32_t EpochMark, std::span<const std::uint32_t> PersistentRootAllocIds)
     {
+        if (UnsealedHeapBlocks.lower_bound(EpochMark) == UnsealedHeapBlocks.end())
+        {
+            return std::nullopt;
+        }
         std::unordered_set<std::uint32_t> Reachable;
         std::vector<std::pair<std::uint32_t, std::uint32_t>> Worklist;
 
         const auto Enqueue = [&](std::uint32_t AllocId, std::uint32_t RootEpoch)
         {
             const auto* Block = findBlock(AllocId);
-            if (!Block || Block->IsFreed)
+            if (!Block)
             {
                 return;
             }
@@ -2545,7 +2618,7 @@ namespace ink::sema
 
         for (const std::uint32_t RootId : PersistentRootAllocIds)
         {
-            if (const auto* Block = findBlock(RootId); Block && !Block->IsFreed)
+            if (const auto* Block = findBlock(RootId); Block)
             {
                 Enqueue(RootId, Block->OwnerEpoch);
             }
@@ -2583,7 +2656,7 @@ namespace ink::sema
             const auto [CurId, RootEpoch] = Worklist.back();
             Worklist.pop_back();
             auto* Block = findMutableBlock(CurId);
-            if (!Block || Block->IsFreed)
+            if (!Block)
             {
                 continue;
             }
@@ -2601,13 +2674,9 @@ namespace ink::sema
             }
         }
 
-        for (std::size_t I = 0U; I < Blocks.size(); ++I)
+        for (auto It = UnsealedHeapBlocks.lower_bound(EpochMark); It != UnsealedHeapBlocks.end(); ++It)
         {
-            const auto& Block = Blocks[I];
-            if (Block.Origin != PtrOriginKind::ComptimeHeap || Block.IsFreed || Block.IsSealedString)
-            {
-                continue;
-            }
+            const auto& Block = Blocks.find(*It)->second;
             if (Block.OwnerEpoch >= EpochMark && !Reachable.contains(Block.AllocId))
             {
                 return makeError<core::DiagnosticKind::SemaComptimeHeapLeak>(Block.AllocSource, Block.AllocSpan);

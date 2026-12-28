@@ -2,6 +2,7 @@
 
 #include "ink/core/support/core_define.h"
 #include "ink/core/support/hash.h"
+#include "ink/sema/session/sema_session.h"
 #include "ink/core/support/macro_utils.h"
 
 #include <algorithm>
@@ -185,6 +186,20 @@ namespace ink::sema
         Result.IsArrayRepeat = true;
         Result.Elements.push_back(std::move(Element));
         return Result;
+    }
+
+    ComptimeValue ComptimeValue::makeOptional(const SemaSession& Session, hir::TypeId Type, std::optional<ComptimeValue> Payload)
+    {
+        using Rep = OptionalRepresentation;
+        const auto& Types = Session.typeTable();
+        const auto* Info = Session.layoutTable().findNominalInfo(Type);
+        // Reflection can synthesize a purely compile-time optional before instance
+        // expansion. Preserve the union and its active arm even without a layout.
+        const auto StorageType = Info && Info->Fields.size() == Rep::FieldCount ? Info->Fields[Rep::Storage].FieldType : hir::TypeId{};
+        std::vector<ComptimeValue> Fields(Rep::FieldCount);
+        Fields[Rep::Engaged] = makeBool(Types.builtinBool(), Payload.has_value());
+        Fields[Rep::Storage] = Payload ? makeUnion(StorageType, Rep::Item, std::move(*Payload)) : makeUnion(StorageType, Rep::Empty, makeUnsignedInt(Types.builtinInt(8U, hir::Signedness::Unsigned), *core::IntegerBits::fromUnsigned(8U, 0U)));
+        return makeAggregate(Type, std::move(Fields));
     }
 
     ComptimeValue ComptimeValue::makeUnion(hir::TypeId Type, std::uint32_t FieldIndex, ComptimeValue FieldValue)

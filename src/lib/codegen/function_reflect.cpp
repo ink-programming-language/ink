@@ -11,55 +11,39 @@
 
 namespace ink::codegen
 {
-    namespace
+    FunctionEmitter::ExpressionResult FunctionEmitter::emitOptionalResult(const hir::HirExpr& Expr, llvm::Value* Payload, llvm::Value* Engaged, ResultAddress Dest, llvm::IRBuilder<>& Builder)
     {
-        llvm::Value* buildOptionalHandleResult(AbiLowering& Abi, hir::TypeId OptType, llvm::Value* HandlePtr, llvm::IRBuilder<>& Builder, const sema::SemaSession& Session)
+        using Rep = sema::OptionalRepresentation;
+        const auto* Layout = Session.layoutTable().findLayout(Expr.type());
+        INK_RETURN_IF(!Layout || Layout->Fields.size() != Rep::FieldCount, failExpression(Expr, "missing optional result layout"));
+        auto* StorageType = Abi.lowerStorageType(Expr.type());
+        INK_RETURN_IF(!StorageType, failExpression(Expr, "cannot lower optional result storage"));
+        const llvm::Align Align(Layout->ByteAlign);
+        auto* Storage = Builder.CreateAlloca(StorageType, nullptr, "optional");
+        Storage->setAlignment(Align);
+        Builder.CreateAlignedStore(llvm::Constant::getNullValue(StorageType), Storage, Align);
+        auto* Byte = llvm::Type::getInt8Ty(Abi.llvmContext());
+        const auto StoreField = [&](std::size_t Index, llvm::Value* Value)
         {
-            auto& Ctx = Abi.llvmContext();
-            auto* PtrTy = llvm::PointerType::getUnqual(Ctx);
-            auto* OptStorageTy = Abi.lowerStorageType(OptType);
-            auto* OptAlloca = Builder.CreateAlloca(OptStorageTy, nullptr, "rtti.opt");
-            const auto* OptLayout = Session.layoutTable().findLayout(OptType);
-            const llvm::Align OptAlign(OptLayout && OptLayout->ByteAlign > 0U ? OptLayout->ByteAlign : Session.target().pointerAlignment());
-            OptAlloca->setAlignment(OptAlign);
-            Builder.CreateAlignedStore(llvm::Constant::getNullValue(OptStorageTy), OptAlloca, OptAlign);
-
-            llvm::Value* IsNonNull = Builder.CreateICmpNE(HandlePtr, llvm::ConstantPointerNull::get(PtrTy), "rtti.has");
-            // Field 0 is OptionalStorage[T] union (offset 0, pointer payload); Field 1 is engaged: bool (offset OptLayout->Fields[1].ByteOffset).
-            const std::uint64_t EngagedOff = (OptLayout && OptLayout->Fields.size() >= 2U) ? OptLayout->Fields[1].ByteOffset : Session.target().pointerByteWidth();
-            auto* PtrSlot = OptAlloca;
-            Builder.CreateAlignedStore(HandlePtr, PtrSlot, llvm::Align(Session.target().pointerAlignment()));
-            auto* EngagedPtr = Builder.CreateConstInBoundsGEP1_64(llvm::Type::getInt8Ty(Ctx), OptAlloca, EngagedOff, "rtti.engaged.ptr");
-            Builder.CreateAlignedStore(Builder.CreateZExt(IsNonNull, llvm::Type::getInt8Ty(Ctx)), EngagedPtr, llvm::Align(1U));
-            return Builder.CreateAlignedLoad(OptStorageTy, OptAlloca, OptAlign, "rtti.opt.val");
-        }
-
-        llvm::Value* buildOptionalBoolResult(AbiLowering& Abi, hir::TypeId OptType, llvm::Value* TagStateByte, llvm::IRBuilder<>& Builder, const sema::SemaSession& Session)
+            const auto& Field = Layout->Fields[Index];
+            auto* Slot = Builder.CreateConstInBoundsGEP1_64(Byte, Storage, Field.ByteOffset);
+            Builder.CreateAlignedStore(Value, Slot, llvm::Align(Field.EffectiveAlign));
+        };
+        StoreField(Rep::Storage, Builder.CreateSelect(Engaged, Payload, llvm::Constant::getNullValue(Payload->getType())));
+        StoreField(Rep::Engaged, Builder.CreateZExt(Engaged, Byte));
+        auto* Result = Builder.CreateAlignedLoad(StorageType, Storage, Align);
+        if (Dest.Address)
         {
-            auto& Ctx = Abi.llvmContext();
-            auto* I8Ty = llvm::Type::getInt8Ty(Ctx);
-            auto* OptStorageTy = Abi.lowerStorageType(OptType);
-            auto* OptAlloca = Builder.CreateAlloca(OptStorageTy, nullptr, "rtti.optbool");
-            const auto* OptLayout = Session.layoutTable().findLayout(OptType);
-            const llvm::Align OptAlign(OptLayout && OptLayout->ByteAlign > 0U ? OptLayout->ByteAlign : 1U);
-            OptAlloca->setAlignment(OptAlign);
-            Builder.CreateAlignedStore(llvm::Constant::getNullValue(OptStorageTy), OptAlloca, OptAlign);
-
-            // TagStateByte: 0 = none, 1 = false, 2 = true.
-            llvm::Value* HasVal = Builder.CreateICmpNE(TagStateByte, llvm::ConstantInt::get(I8Ty, 0U), "rtti.has_tag");
-            llvm::Value* IsSigned = Builder.CreateICmpEQ(TagStateByte, llvm::ConstantInt::get(I8Ty, 2U), "rtti.is_signed");
-            Builder.CreateAlignedStore(Builder.CreateZExt(IsSigned, I8Ty), OptAlloca, llvm::Align(1U));
-            const std::uint64_t EngagedOff = (OptLayout && OptLayout->Fields.size() >= 2U) ? OptLayout->Fields[1].ByteOffset : 1U;
-            auto* EngagedPtr = Builder.CreateConstInBoundsGEP1_64(I8Ty, OptAlloca, EngagedOff, "rtti.engaged.ptr");
-            Builder.CreateAlignedStore(Builder.CreateZExt(HasVal, I8Ty), EngagedPtr, llvm::Align(1U));
-            return Builder.CreateAlignedLoad(OptStorageTy, OptAlloca, OptAlign, "rtti.optbool.val");
+            Dest = selectResultAddress(Dest, Builder);
+            Builder.CreateAlignedStore(Result, Dest.Address, Dest.GuaranteedAlign);
         }
-    } // namespace
+        return Result;
+    }
 
     llvm::Function* FunctionEmitter::getOrEmitRttiKeyEqHelper()
     {
-        constexpr llvm::StringRef HelperName = "__ink_rtti_key_eq";
-        if (auto* Existing = LlvmMod.getFunction(HelperName))
+        constexpr std::string_view HelperName = "__ink_rtti_key_eq";
+        if (auto* Existing = Globals.findReflectHelper(HelperName))
         {
             return Existing;
         }
@@ -71,7 +55,7 @@ namespace ink::codegen
         auto* KeyTy = Globals.rttiKeySliceType();
 
         auto* FnTy = llvm::FunctionType::get(I1Ty, {PtrTy, PtrTy}, false);
-        auto* Fn = llvm::Function::Create(FnTy, llvm::GlobalValue::InternalLinkage, HelperName, &LlvmMod);
+        auto* Fn = Globals.createReflectHelper(HelperName, FnTy);
         Fn->addFnAttr(llvm::Attribute::NoUnwind);
 
         auto* EntryBB = llvm::BasicBlock::Create(Ctx, "entry", Fn);
@@ -120,8 +104,8 @@ namespace ink::codegen
 
     llvm::Function* FunctionEmitter::getOrEmitRttiStrEqHelper()
     {
-        constexpr llvm::StringRef HelperName = "__ink_rtti_str_eq";
-        if (auto* Existing = LlvmMod.getFunction(HelperName))
+        constexpr std::string_view HelperName = "__ink_rtti_str_eq";
+        if (auto* Existing = Globals.findReflectHelper(HelperName))
         {
             return Existing;
         }
@@ -133,7 +117,7 @@ namespace ink::codegen
         auto* StrTy = Abi.lowerStorageType(Session.typeTable().builtinString());
 
         auto* FnTy = llvm::FunctionType::get(I1Ty, {PtrTy, PtrTy}, false);
-        auto* Fn = llvm::Function::Create(FnTy, llvm::GlobalValue::InternalLinkage, HelperName, &LlvmMod);
+        auto* Fn = Globals.createReflectHelper(HelperName, FnTy);
         Fn->addFnAttr(llvm::Attribute::NoUnwind);
 
         auto* EntryBB = llvm::BasicBlock::Create(Ctx, "entry", Fn);
@@ -176,8 +160,8 @@ namespace ink::codegen
 
     llvm::Function* FunctionEmitter::getOrEmitRttiFindFieldHelper()
     {
-        constexpr llvm::StringRef HelperName = "__ink_rtti_find_field";
-        if (auto* Existing = LlvmMod.getFunction(HelperName))
+        constexpr std::string_view HelperName = "__ink_rtti_find_field";
+        if (auto* Existing = Globals.findReflectHelper(HelperName))
         {
             return Existing;
         }
@@ -190,7 +174,7 @@ namespace ink::codegen
 
         // Returns ptr to matching RuntimeFieldMetadata (reverse scan len-1..0), or null.
         auto* FnTy = llvm::FunctionType::get(PtrTy, {PtrTy, PtrTy}, false);
-        auto* Fn = llvm::Function::Create(FnTy, llvm::GlobalValue::InternalLinkage, HelperName, &LlvmMod);
+        auto* Fn = Globals.createReflectHelper(HelperName, FnTy);
         Fn->addFnAttr(llvm::Attribute::NoUnwind);
 
         auto* EntryBB = llvm::BasicBlock::Create(Ctx, "entry", Fn);
@@ -229,8 +213,8 @@ namespace ink::codegen
 
     llvm::Function* FunctionEmitter::getOrEmitRttiFindMethodHelper()
     {
-        constexpr llvm::StringRef HelperName = "__ink_rtti_find_method";
-        if (auto* Existing = LlvmMod.getFunction(HelperName))
+        constexpr std::string_view HelperName = "__ink_rtti_find_method";
+        if (auto* Existing = Globals.findReflectHelper(HelperName))
         {
             return Existing;
         }
@@ -244,7 +228,7 @@ namespace ink::codegen
 
         // Args: (rttiPtr, nameStrPtr, optIfaceKeySlicePtr [null for unqualified]) -> matching RuntimeMethodMetadata* or null.
         auto* FnTy = llvm::FunctionType::get(PtrTy, {PtrTy, PtrTy, PtrTy}, false);
-        auto* Fn = llvm::Function::Create(FnTy, llvm::GlobalValue::InternalLinkage, HelperName, &LlvmMod);
+        auto* Fn = Globals.createReflectHelper(HelperName, FnTy);
         Fn->addFnAttr(llvm::Attribute::NoUnwind);
 
         auto* EntryBB = llvm::BasicBlock::Create(Ctx, "entry", Fn);
@@ -299,8 +283,8 @@ namespace ink::codegen
 
     llvm::Function* FunctionEmitter::getOrEmitRttiFindTagHelper()
     {
-        constexpr llvm::StringRef HelperName = "__ink_rtti_find_tag";
-        if (auto* Existing = LlvmMod.getFunction(HelperName))
+        constexpr std::string_view HelperName = "__ink_rtti_find_tag";
+        if (auto* Existing = Globals.findReflectHelper(HelperName))
         {
             return Existing;
         }
@@ -312,7 +296,7 @@ namespace ink::codegen
 
         // Args: (tagsHandleArrayPtr, tagsLen, expectedRecordKeySlicePtr) -> rawDataPtr or null.
         auto* FnTy = llvm::FunctionType::get(PtrTy, {PtrTy, USizeTy, PtrTy}, false);
-        auto* Fn = llvm::Function::Create(FnTy, llvm::GlobalValue::InternalLinkage, HelperName, &LlvmMod);
+        auto* Fn = Globals.createReflectHelper(HelperName, FnTy);
         Fn->addFnAttr(llvm::Attribute::NoUnwind);
 
         auto* EntryBB = llvm::BasicBlock::Create(Ctx, "entry", Fn);
@@ -351,8 +335,8 @@ namespace ink::codegen
 
     llvm::Function* FunctionEmitter::getOrEmitRttiHandleEqHelper()
     {
-        constexpr llvm::StringRef HelperName = "__ink_rtti_handle_eq";
-        if (auto* Existing = LlvmMod.getFunction(HelperName))
+        constexpr std::string_view HelperName = "__ink_rtti_handle_eq";
+        if (auto* Existing = Globals.findReflectHelper(HelperName))
         {
             return Existing;
         }
@@ -365,7 +349,7 @@ namespace ink::codegen
 
         // Kind: 0=Type, 1=Field, 2=Method, 3=Variant, 4=Tag.
         auto* FnTy = llvm::FunctionType::get(I1Ty, {I8Ty, PtrTy, PtrTy}, false);
-        auto* Fn = llvm::Function::Create(FnTy, llvm::GlobalValue::InternalLinkage, HelperName, &LlvmMod);
+        auto* Fn = Globals.createReflectHelper(HelperName, FnTy);
         Fn->addFnAttr(llvm::Attribute::NoUnwind);
 
         auto* EntryBB = llvm::BasicBlock::Create(Ctx, "entry", Fn);
@@ -521,7 +505,7 @@ namespace ink::codegen
         }
         // DynamicReflectQueryKind::TypeOf -> optional[RuntimeTypeInfo]
         llvm::Value* RttiPtr = Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(HeaderTy, VTableHeaderPtr, 1U), "dyn.rtti");
-        return buildOptionalHandleResult(Abi, Expr.type(), RttiPtr, Builder, Session);
+        return emitOptionalResult(Expr, RttiPtr, Builder.CreateIsNotNull(RttiPtr), {}, Builder);
     }
 
     FunctionEmitter::ExpressionResult FunctionEmitter::emitRuntimeReflectOp(const hir::HirCallExpr& Expr, const hir::HirIntrinsicCallTarget& Target, ResultAddress Dest, llvm::IRBuilder<>& Builder)
@@ -533,6 +517,10 @@ namespace ink::codegen
         auto* StrTy = Abi.lowerStorageType(Session.typeTable().builtinString());
         const auto Op = static_cast<hir::HirRuntimeReflectOpKind>(Target.SubOp);
 
+        const auto OptionalHandle = [&](llvm::Value* Handle)
+        {
+            return emitOptionalResult(Expr, Handle, Builder.CreateIsNotNull(Handle), Dest, Builder);
+        };
         const auto StoreIfDest = [&](llvm::Value* Result) -> ExpressionResult
         {
             INK_RETURN_IF(!Result, ExpressionStatus::Failed);
@@ -630,7 +618,7 @@ namespace ink::codegen
         case TypeInfoAlign:
             return StoreIfDest(Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(TypeMetaTy, SelfMeta, 3U)));
         case TypeInfoBaseType:
-            return StoreIfDest(buildOptionalHandleResult(Abi, Expr.type(), Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(TypeMetaTy, SelfMeta, 4U)), Builder, Session));
+            return OptionalHandle(Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(TypeMetaTy, SelfMeta, 4U)));
         case TypeInfoDirectInterfaces:
             return StoreIfDest(MakeSlice(Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(TypeMetaTy, SelfMeta, 5U)), Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(TypeMetaTy, SelfMeta, 6U))));
         case TypeInfoAllInterfaces:
@@ -640,7 +628,11 @@ namespace ink::codegen
         case TypeInfoMethods:
             return StoreIfDest(MakeSlice(Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(TypeMetaTy, SelfMeta, 11U)), Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(TypeMetaTy, SelfMeta, 12U))));
         case TypeInfoTagStorageIsSigned:
-            return StoreIfDest(buildOptionalBoolResult(Abi, Expr.type(), Builder.CreateLoad(I8Ty, Builder.CreateStructGEP(TypeMetaTy, SelfMeta, 13U)), Builder, Session));
+            {
+                auto* State = Builder.CreateLoad(I8Ty, Builder.CreateStructGEP(TypeMetaTy, SelfMeta, 13U));
+                auto* IsSigned = Builder.CreateICmpEQ(State, llvm::ConstantInt::get(I8Ty, 2U));
+                return emitOptionalResult(Expr, Builder.CreateZExt(IsSigned, I8Ty), Builder.CreateIsNotNull(State), Dest, Builder);
+            }
         case TypeInfoVariants:
             return StoreIfDest(MakeSlice(Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(TypeMetaTy, SelfMeta, 14U)), Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(TypeMetaTy, SelfMeta, 15U))));
         case TypeInfoTags:
@@ -651,7 +643,7 @@ namespace ink::codegen
                 llvm::Value* NamePtr = emitRvalue(Expr.OrderedEvalArgs[1], Builder);
                 INK_RETURN_IF(!NamePtr, ExpressionStatus::Failed);
                 llvm::Value* Found = Builder.CreateCall(getOrEmitRttiFindFieldHelper(), {SelfMeta, NamePtr});
-                return StoreIfDest(buildOptionalHandleResult(Abi, Expr.type(), Found, Builder, Session));
+                return OptionalHandle(Found);
             }
         case TypeInfoFindMethod:
         case TypeInfoFindMethodInInterface:
@@ -661,7 +653,7 @@ namespace ink::codegen
                 INK_RETURN_IF(!NamePtr, ExpressionStatus::Failed);
                 llvm::Value* FilterKey = Op == TypeInfoFindMethodInInterface ? static_cast<llvm::Value*>(EmitTargetKeyGlobal(Target.TargetType)) : llvm::ConstantPointerNull::get(PtrTy);
                 llvm::Value* Found = Builder.CreateCall(getOrEmitRttiFindMethodHelper(), {SelfMeta, NamePtr, FilterKey});
-                return StoreIfDest(buildOptionalHandleResult(Abi, Expr.type(), Found, Builder, Session));
+                return OptionalHandle(Found);
             }
         case TypeInfoFindTag:
             {
@@ -679,7 +671,7 @@ namespace ink::codegen
         case FieldAlign:
             return StoreIfDest(Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(FieldMetaTy, SelfMeta, 3U)));
         case FieldType:
-            return StoreIfDest(buildOptionalHandleResult(Abi, Expr.type(), Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(FieldMetaTy, SelfMeta, 4U)), Builder, Session));
+            return OptionalHandle(Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(FieldMetaTy, SelfMeta, 4U)));
         case FieldIsPublic:
         case FieldIsConst:
         case FieldIsMutable:
@@ -762,7 +754,7 @@ namespace ink::codegen
             }
 
         case MethodSourceInterface:
-            return StoreIfDest(buildOptionalHandleResult(Abi, Expr.type(), Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(MethodMetaTy, SelfMeta, 0U)), Builder, Session));
+            return OptionalHandle(Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(MethodMetaTy, SelfMeta, 0U)));
         case MethodName:
             return StoreIfDest(Builder.CreateLoad(StrTy, Builder.CreateStructGEP(MethodMetaTy, SelfMeta, 1U)));
         case MethodIsPublic:
@@ -809,7 +801,7 @@ namespace ink::codegen
         case TagName:
             return StoreIfDest(Builder.CreateLoad(StrTy, Builder.CreateStructGEP(TagMetaTy, SelfMeta, 0U)));
         case TagType:
-            return StoreIfDest(buildOptionalHandleResult(Abi, Expr.type(), Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(TagMetaTy, SelfMeta, 1U)), Builder, Session));
+            return OptionalHandle(Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(TagMetaTy, SelfMeta, 1U)));
         case TagRawData:
             return StoreIfDest(Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(TagMetaTy, SelfMeta, 2U)));
         case TagAsPtr:

@@ -41,6 +41,13 @@ namespace ink::sema
         InstanceAuxiliary,
     };
 
+    // A definition-time local has no concrete instance or slot yet.
+    struct DefinitionLocal
+    {
+            hir::TypeId Type;
+            bool IsConst = false;
+    };
+
     struct ScopeBindingEntry
     {
             hir::DefId Def;
@@ -53,6 +60,7 @@ namespace ink::sema
             bool IsComptimeVar = false;
             bool IsTemplateParam = false;
             std::uint32_t TemplateParamIndex = 0;
+            DefinitionLocal Local;
             core::SourceId ImportSource;
             core::SourceRange ImportSpan;
     };
@@ -121,6 +129,7 @@ namespace ink::sema
             std::vector<hir::DefId> Decls;
             const NamespaceTreeNode* ModuleNode = nullptr;
             hir::TypeId SelfType;
+            DefinitionLocal Local;
             hir::DefId BlockedOrHintDecl;
             bool WaitForInstantiation = false;
             std::vector<std::uint32_t> PendingProducers;
@@ -152,6 +161,8 @@ namespace ink::sema
             std::optional<ModuleId> QualifiedModule;
             LookupOutcomeKind Kind = LookupOutcomeKind::NotFound;
             std::vector<hir::DefId> Decls;
+            hir::DefId Selected;
+            const hir::MonomorphKey* Instance = nullptr;
     };
 
     struct QualifiedPathResult
@@ -194,6 +205,7 @@ namespace ink::sema
             const std::deque<LexicalScopeNode>& scopes() const noexcept;
             const NamespaceTreeNode* moduleNamespaceTree(ModuleId Module) const noexcept;
 
+            void recordSelectedOverload(hir::DefId Selected, const hir::MonomorphKey* Instance);
             std::expected<UnqualifiedLookupResult, ModuleLoadError> lookupUnqualified(ScopeId UseScope, core::Name Name, HygieneId RefHygiene, std::uint32_t UseOrder);
             std::expected<QualifiedModuleLookupResult, ModuleLoadError> lookupQualifiedInModule(ModuleId TargetModule, core::Name MemberName, const VisibilityAccessContext& Access, core::SourceId UseSource, core::SourceRange UseSpan);
             std::expected<QualifiedPathResult, ModuleLoadError> resolveQualifiedPath(ScopeId UseScope, std::span<const core::Name> Segments, HygieneId RefHygiene, std::uint32_t UseOrder, core::SourceId UseSource, core::SourceRange UseSpan);

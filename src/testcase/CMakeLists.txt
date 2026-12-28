@@ -64,7 +64,9 @@ file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/standalone_codegen_aot_program
 target_sources(ink_codegen_tests PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/standalone_codegen_aot_program_init_synthesizer.cpp")
 target_compile_features(ink_codegen_tests PRIVATE c_std_11)
 # Keep the allocator in its own archive member so a host can provide strong definitions.
-add_library(ink_test_runtime_stub STATIC codegen/runtime_stub.c codegen/runtime_heap.c codegen/runtime_values.c codegen/coroutine_driver.c)
+add_library(ink_test_runtime_stub STATIC codegen/runtime_stub.c codegen/runtime_heap.c codegen/runtime_values.c codegen/runtime_float.cpp codegen/coroutine_driver.c)
+ink_configure_cxx_target(ink_test_runtime_stub)
+target_include_directories(ink_test_runtime_stub PRIVATE "${PROJECT_SOURCE_DIR}/src/include")
 target_compile_features(ink_test_runtime_stub PRIVATE c_std_11)
 if(MSVC)
     set_target_properties(ink_test_runtime_stub PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreadedDLL")
@@ -129,7 +131,7 @@ elseif(MSVC)
     endforeach()
     target_compile_definitions(ink_codegen_tests PRIVATE "INK_TEST_HOST_LINKER=\"${INK_HOST_LINKER_CMAKE}\"" "INK_TEST_MSVC_LIB_DIR=\"${INK_MSVC_LIB_DIR}\"" "INK_TEST_UCRT_LIB_DIR=\"${INK_UCRT_LIB_DIR}\"" "INK_TEST_UM_LIB_DIR=\"${INK_UM_LIB_DIR}\"")
 else()
-    target_compile_definitions(ink_codegen_tests PRIVATE "INK_TEST_HOST_C_COMPILER=\"${CMAKE_C_COMPILER}\"")
+    target_compile_definitions(ink_codegen_tests PRIVATE "INK_TEST_HOST_CXX_COMPILER=\"${CMAKE_CXX_COMPILER}\"")
 endif()
 
 # Attach the remaining toolchain sources after each independent client has claimed its test file.

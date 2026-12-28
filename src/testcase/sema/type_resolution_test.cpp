@@ -69,7 +69,7 @@ namespace ink::sema::test
                                                   Cancel.cancel();
                                               }
                                           });
-        TestSemaServices Services(Session);
+        auto Services = Harness.Driver->passes();
         const LintSnapshotGuard Outer(Session.lintScopes(), 7U);
         EXPECT_EQ(Services.Types.resolveTypeAlias(*First, nullptr, {}, {}), Session.typeTable().builtinError());
         Engine.setInstantiatorInvalidator({});
@@ -94,7 +94,7 @@ namespace ink::sema::test
         ASSERT_TRUE(Harness.compile().Succeeded);
         const auto First = Harness.findDecl(*Mod, "A0");
         ASSERT_TRUE(First);
-        TestSemaServices Services(*Harness.Session);
+        auto Services = Harness.Driver->passes();
         EXPECT_EQ(Services.Types.resolveTypeAlias(*First, nullptr, {}, {}), Harness.Session->typeTable().builtinInt(32U, hir::Signedness::Signed));
         EXPECT_TRUE(Harness.Collector.diagnostics().empty());
     }
@@ -142,7 +142,7 @@ using Number = i32;
         const auto Expected = Types.internFunc(hir::SemFuncSig{.Params = Params, .ReturnType = Pointer});
         const auto Handler = Harness.findDecl(*Mod, "Handler");
         ASSERT_TRUE(Handler);
-        TestSemaServices Services(*Harness.Session);
+        auto Services = Harness.Driver->passes();
         EXPECT_EQ(Services.Types.resolveTypeAlias(*Handler, nullptr, {}, {}), Expected);
         const auto Edges = Harness.Session->queryEngine().dependenciesOf(QueryKey::makeDecl(QueryKind::TypeAliasExpand, *Handler));
         EXPECT_EQ(std::ranges::count_if(Edges, [](const QueryEdge& Edge)

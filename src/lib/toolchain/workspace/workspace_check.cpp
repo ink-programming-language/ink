@@ -3,9 +3,11 @@
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/diagnostic/diagnostic_consumer.h"
 #include "ink/core/diagnostic/diagnostic_engine.h"
+#include "ink/core/name/module_names.h"
 #include "ink/core/name/name_pool.h"
 #include "ink/core/support/core_define.h"
 #include "ink/core/support/macro_utils.h"
+#include "ink/core/support/native_path.h"
 #include "ink/frontend/parser/parser.h"
 #include "ink/frontend/preprocessor/preprocessor.h"
 #include "ink/frontend/tokenizer/tokenizer.h"
@@ -232,7 +234,6 @@ namespace ink::toolchain::workspace
             sema::BootstrapMode Mode = sema::BootstrapMode::Normal;
             // Pin transitive dependencies first so their ASTs and sessions outlive this session.
             std::vector<std::shared_ptr<const CheckedPackage>> PinnedDependencies;
-            std::unordered_map<std::uint64_t, std::shared_ptr<const CheckedPackage>> ClosureById;
             std::shared_ptr<core::SourceManager> Sources;
             std::unique_ptr<core::CollectingDiagnosticConsumer> Collector;
             std::unique_ptr<core::DiagnosticEngine> Diagnostics;
@@ -291,11 +292,6 @@ namespace ink::toolchain::workspace
         return *Impl->Session;
     }
 
-    std::span<const std::unique_ptr<hir::HirModule>> CheckedPackage::hirModules() const noexcept
-    {
-        return Impl->SealedOutput.HirModules;
-    }
-
     std::span<const std::string> CheckedPackage::modulePaths() const noexcept
     {
         return Impl->ModulePaths;
@@ -318,9 +314,7 @@ namespace ink::toolchain::workspace
 
     std::shared_ptr<const CheckedPackage> CheckedPackage::findSnapshotInClosure(std::uint64_t SnapshotId) const noexcept
     {
-        const auto It = Impl->ClosureById.find(SnapshotId);
-        INK_RETURN_IF(It == Impl->ClosureById.end(), nullptr);
-        return It->second;
+        return Impl->IdentityMap->findMountedSnapshot(SnapshotId);
     }
 
     const hir::HirModule* CheckedPackage::findHirModule(std::string_view CanonicalPath) const noexcept
@@ -352,6 +346,7 @@ namespace ink::toolchain::workspace
             std::unordered_map<std::pair<std::uint64_t, std::uint64_t>, sema::HygieneId, PairU64U64Hash> HygieneForward;
             std::unordered_map<std::pair<std::uint64_t, std::uint64_t>, std::uint32_t, PairU64U64Hash> QuoteTemplateForward;
 
+            std::unordered_map<std::pair<std::uint64_t, std::uint64_t>, hir::HirOriginId, PairU64U64Hash> HirOriginForward;
             std::unordered_map<SnapshotOriginRef, hir::DefId, SnapshotOriginRefHash> DeclForward;
             std::unordered_map<hir::DefId, SnapshotOriginRef, hir::DefIdHash> DeclReverse;
             std::unordered_set<hir::DefId, hir::DefIdHash> HydratedDecls;
@@ -391,6 +386,206 @@ namespace ink::toolchain::workspace
                 const core::SourceId Imported = Added.value_or(core::SourceId{});
                 SourceMap.emplace(Key, Imported);
                 return Imported;
+            }
+
+            std::expected<sema::CodeFragmentId, sema::ModuleLoadError> importBoundFragment(CrossSessionIdentityMap& Self, const CheckedPackage& Snap, const frontend::ast::QuoteSubstitution& Binding, bool IsDynamicIdent)
+            {
+                const CheckedPackage* Owner = &Snap;
+                if (Binding.OwnerContext && Binding.OwnerContext != &Snap.session().syntheticAstContext())
+                {
+                    // A fragment returned by a borrowed generic may retain a binding
+                    // from an earlier dependency in the same pinned closure.
+                    const auto Found = std::ranges::find_if(MountedSnapshots, [&](const auto& Entry)
+                                                            {
+                                                                return &Entry.second->session().syntheticAstContext() == Binding.OwnerContext;
+                                                            });
+                    if (Found == MountedSnapshots.end())
+                    {
+                        return std::unexpected(sema::ModuleLoadError{sema::ModuleLoadErrorKind::InvalidRecordPayload, "unknown quote owner context"});
+                    }
+                    Owner = Found->second.get();
+                }
+                const auto Id = Owner->session().findFragmentByOwner(Binding.Owner);
+                const auto* Record = Owner->session().findCodeFragment(Id);
+                if (!Binding.isBound() || !Record || Binding.Index >= Record->Substitutions.size() || Record->Substitutions[Binding.Index].IsDynamicIdent != IsDynamicIdent)
+                {
+                    return std::unexpected(sema::ModuleLoadError{sema::ModuleLoadErrorKind::InvalidRecordPayload, "invalid quote substitution"});
+                }
+                return Self.importCodeFragment(*Owner, Id);
+            }
+
+            std::expected<std::vector<frontend::ast::QuoteToken>, sema::ModuleLoadError> importQuoteTokens(CrossSessionIdentityMap& Self, const CheckedPackage& Snap, std::span<const frontend::ast::QuoteToken> SrcTokens)
+            {
+                std::vector<frontend::ast::QuoteToken> Out;
+                Out.reserve(SrcTokens.size());
+                for (const auto& Tok : SrcTokens)
+                {
+                    if (const auto* Ph = Tok.placeholder())
+                    {
+                        auto Info = *Ph;
+                        if (Tok.kind() == frontend::ast::QuoteTokenKind::Substitution)
+                        {
+                            INK_TRY_ASSIGN(const auto MappedRefFrag, importBoundFragment(Self, Snap, Info.Substitution, Info.IsDynamicIdent));
+                            Info.Substitution.Owner = Consumer.substitutionOwner(MappedRefFrag);
+                            Info.Substitution.OwnerContext = &Consumer.syntheticAstContext();
+                        }
+                        Out.push_back(frontend::ast::QuoteToken::makePlaceholder(Tok.kind(), Tok.span(), Info));
+                    }
+                    else if (const auto* Grp = Tok.group())
+                    {
+                        auto Info = *Grp;
+                        INK_TRY_ASSIGN(auto MappedChildren, importQuoteTokens(Self, Snap, Grp->Children));
+                        Info.Children = Consumer.hirArena().copySlice<frontend::ast::QuoteToken>(MappedChildren);
+                        Out.push_back(frontend::ast::QuoteToken::makeGroup(Tok.kind(), Tok.span(), Info));
+                    }
+                    else
+                    {
+                        Out.push_back(Tok);
+                    }
+                }
+                return Out;
+            }
+
+            std::expected<std::vector<sema::AppliedAttribute>, sema::ModuleLoadError> importAppliedAttributes(CrossSessionIdentityMap& Self, const CheckedPackage& OriginSnap, std::span<const sema::AppliedAttribute> SrcAttrs, sema::InstantiatedDeclKey Target)
+            {
+                std::vector<sema::AppliedAttribute> MappedAttrs;
+                MappedAttrs.reserve(SrcAttrs.size());
+                for (const auto& Attr : SrcAttrs)
+                {
+                    sema::AppliedAttribute Copy = Attr;
+                    Copy.Target = Target;
+                    if (Attr.AttrDefId.valid())
+                    {
+                        INK_TRY_ASSIGN(Copy.AttrDefId, Self.importDecl(OriginSnap, Attr.AttrDefId));
+                    }
+                    if (Attr.AttrInstanceKey != nullptr)
+                    {
+                        INK_TRY_ASSIGN(Copy.AttrInstanceKey, Self.importMonomorphKey(OriginSnap, Attr.AttrInstanceKey));
+                    }
+                    std::vector<hir::ConstValId> EvalArgs;
+                    EvalArgs.reserve(Attr.EvaluatedArgs.size());
+                    for (const hir::ConstValId Cid : Attr.EvaluatedArgs)
+                    {
+                        INK_TRY_ASSIGN(const auto MappedCid, Self.importConstVal(OriginSnap, Cid));
+                        EvalArgs.push_back(MappedCid);
+                    }
+                    Copy.EvaluatedArgs = Consumer.hirArena().copySlice<hir::ConstValId>(EvalArgs);
+                    if (Attr.ReadonlyRecordSlotId != sema::ComptimeValue::InvalidIndex)
+                    {
+                        INK_TRY_ASSIGN(Copy.ReadonlyRecordSlotId, Self.importAttrRecordSlot(OriginSnap, Attr.ReadonlyRecordSlotId));
+                    }
+                    if (Attr.MaterializedRuntimeTagVal.valid())
+                    {
+                        INK_TRY_ASSIGN(Copy.MaterializedRuntimeTagVal, Self.importConstVal(OriginSnap, Attr.MaterializedRuntimeTagVal));
+                    }
+                    Copy.Source = importSource(OriginSnap, Attr.Source);
+                    MappedAttrs.push_back(Copy);
+                }
+                return MappedAttrs;
+            }
+
+            std::expected<void, sema::ModuleLoadError> hydrateAttributes(CrossSessionIdentityMap& Self, const CheckedPackage& OriginSnap, sema::InstantiatedDeclKey Origin, sema::InstantiatedDeclKey Target)
+            {
+                const auto& UpSess = OriginSnap.session();
+                const auto* Attrs = UpSess.findInstantiatedAttrs(Origin.Def, Origin.Instance);
+                if (Origin.Instance && !Attrs)
+                {
+                    return {};
+                }
+                const auto* Summary = Attrs ? Attrs->DecodedAttrs : UpSess.findDecodedHeaderAttrs(Origin.Def);
+                const auto Applied = Attrs ? Attrs->AppliedAttrs : UpSess.findLoadedDeclHeader(Origin.Def)->AppliedAttrs;
+                const sema::DeclAttrSummary* Stored = nullptr;
+                if (Summary)
+                {
+                    auto Copy = *Summary;
+                    if (Summary->ExplicitEnumTagType.valid())
+                    {
+                        INK_TRY_ASSIGN(Copy.ExplicitEnumTagType, Self.importType(OriginSnap, Summary->ExplicitEnumTagType));
+                    }
+                    Stored = Consumer.storeDeclAttrSummary(std::move(Copy));
+                }
+                INK_TRY_ASSIGN(auto Mapped, importAppliedAttributes(Self, OriginSnap, Applied, Target));
+                const auto StoredAttrs = Consumer.hirArena().copySlice<sema::AppliedAttribute>(Mapped);
+                if (!Target.Instance)
+                {
+                    auto* Header = Consumer.getMutableDeclHeader(Target.Def);
+                    Header->AppliedAttrs = StoredAttrs;
+                    Header->DecodedAttrs = Stored;
+                    if (Stored)
+                    {
+                        Consumer.storeDecodedHeaderAttrs(Target.Def, Stored);
+                    }
+                }
+                if (Attrs || !Applied.empty())
+                {
+                    Consumer.storeInstantiatedAttrs(Target.Def, Target.Instance, StoredAttrs, Stored);
+                }
+                return {};
+            }
+
+            std::expected<hir::HirOriginId, sema::ModuleLoadError> importHirOrigin(CrossSessionIdentityMap& Self, const CheckedPackage& Snap, hir::HirOriginId Id)
+            {
+                INK_RETURN_IF(!Id.Index, hir::HirOriginId{});
+                const std::pair<std::uint64_t, std::uint64_t> Key{Snap.identity().SnapshotId, Id.Index};
+                if (const auto It = HirOriginForward.find(Key); It != HirOriginForward.end())
+                {
+                    return It->second;
+                }
+                const auto* Original = Snap.session().findHirOrigin(Id);
+                if (!Original || (Original->Parent && Original->Parent->Index >= Id.Index))
+                {
+                    return std::unexpected(sema::ModuleLoadError{sema::ModuleLoadErrorKind::InvalidRecordPayload, "invalid HIR origin chain"});
+                }
+                auto Copy = *Original;
+                Copy.Source = importSource(Snap, Original->Source);
+                if (Original->OriginModule.valid())
+                {
+                    INK_TRY_ASSIGN(Copy.OriginModule, resolveConsumerModuleForOrigin(Snap, Original->OriginModule));
+                }
+                if (Original->KeywordOriginModule.valid())
+                {
+                    INK_TRY_ASSIGN(Copy.KeywordOriginModule, resolveConsumerModuleForOrigin(Snap, Original->KeywordOriginModule));
+                }
+                INK_TRY_ASSIGN(Copy.Hygiene, Self.importHygiene(Snap, Original->Hygiene));
+                if (Original->Parent)
+                {
+                    INK_TRY_ASSIGN(Copy.Parent, importHirOrigin(Self, Snap, *Original->Parent));
+                }
+                const auto Imported = Consumer.registerHirOrigin(Copy);
+                HirOriginForward.emplace(Key, Imported);
+                return Imported;
+            }
+
+            std::expected<const sema::StaticValidationItem*, sema::ModuleLoadError> importValidation(CrossSessionIdentityMap& Self, const CheckedPackage& Snap, const sema::StaticValidationItem& Up, sema::ScopeId Scope, const sema::ExpandedDeclPosition* Position)
+            {
+                auto Copy = Up;
+                Copy.Source = importSource(Snap, Up.Source);
+                if (Up.TargetDeclDef.valid())
+                {
+                    INK_TRY_ASSIGN(Copy.TargetDeclDef, Self.importDecl(Snap, Up.TargetDeclDef));
+                }
+                Copy.LexicalScope = Scope;
+                INK_TRY_ASSIGN(Copy.Hygiene, Self.importHygiene(Snap, Up.Hygiene));
+                INK_TRY_ASSIGN(Copy.ExpansionChain, remapExpansionChain(Snap, Up.ExpansionChain));
+                Copy.Position = Position;
+                return Consumer.allocateValidationItem(std::move(Copy));
+            }
+
+            std::expected<void, sema::ModuleLoadError> importPositions(CrossSessionIdentityMap& Self, const CheckedPackage& Snap, const sema::ExpandedContainer& Up, sema::ExpandedContainer& Copy)
+            {
+                const auto* Host = Consumer.findLoadedDeclHeader(Copy.ContainerDef);
+                const auto* Parent = Host && Host->Kind != sema::SemDeclKind::Module ? &Host->Position : nullptr;
+                for (const auto& Pos : Up.DeclarationPositions)
+                {
+                    Copy.DeclarationPositions.push_back({Parent, Pos.ExpandedOrder});
+                }
+                for (const auto* Item : Up.ValidationItems)
+                {
+                    const auto* Position = Item->Position ? Consumer.allocateDeclPosition({Parent, Item->Position->ExpandedOrder}) : nullptr;
+                    INK_TRY_ASSIGN(const auto* Mapped, importValidation(Self, Snap, *Item, Copy.ContainerScope, Position));
+                    Copy.ValidationItems.push_back(Mapped);
+                }
+                return {};
             }
 
             sema::ScopeId moduleFallbackScope(std::uint64_t SnapshotId, sema::ModuleId UpstreamMod, sema::ModuleId ConsumerMod, hir::DefId ConsumerOwnerDef)
@@ -474,24 +669,11 @@ namespace ink::toolchain::workspace
 
     CrossSessionIdentityMap::~CrossSessionIdentityMap() = default;
 
-    void CrossSessionIdentityMap::registerMountedSnapshot(const std::shared_ptr<const CheckedPackage>& Snapshot)
-    {
-        if (Snapshot != nullptr)
-        {
-            State->MountedSnapshots.emplace(Snapshot->identity().SnapshotId, Snapshot);
-        }
-    }
-
     std::shared_ptr<const CheckedPackage> CrossSessionIdentityMap::findMountedSnapshot(std::uint64_t SnapshotId) const noexcept
     {
         const auto It = State->MountedSnapshots.find(SnapshotId);
         INK_RETURN_IF(It == State->MountedSnapshots.end(), nullptr);
         return It->second;
-    }
-
-    void CrossSessionIdentityMap::bindModuleId(std::uint64_t SnapshotId, sema::ModuleId UpstreamMod, sema::ModuleId ConsumerMod)
-    {
-        State->ModuleMap[{SnapshotId, UpstreamMod.Index}] = ConsumerMod;
     }
 
     std::optional<sema::ModuleId> CrossSessionIdentityMap::findConsumerModule(std::uint64_t SnapshotId, sema::ModuleId UpstreamMod) const noexcept
@@ -501,77 +683,61 @@ namespace ink::toolchain::workspace
         return It->second;
     }
 
-    void CrossSessionIdentityMap::syncMountedBindings()
+    void CrossSessionIdentityMap::syncMountedBindings(const CheckedPackage& Snapshot)
     {
         auto& ConsumerSession = State->Consumer;
-        // Sort by SnapshotId for deterministic binding order independent of mount sequence.
-        std::vector<std::pair<std::uint64_t, std::shared_ptr<const CheckedPackage>>> Ordered(State->MountedSnapshots.begin(), State->MountedSnapshots.end());
-        std::sort(Ordered.begin(), Ordered.end(), [](const auto& A, const auto& B)
-                  {
-                      return A.first < B.first;
-                  });
-        for (const auto& [SnapId, Snapshot] : Ordered)
+        const auto& UpSess = Snapshot.session();
+        const auto SnapId = Snapshot.identity().SnapshotId;
+        const auto CloneNsTree = [&](const auto& SelfFn, sema::ModuleId ConsMod, const sema::NamespaceTreeNode& Node, std::vector<core::Name>& Prefix) -> void
         {
-            if (Snapshot == nullptr)
+            if (Node.BoundModule.has_value() && !Prefix.empty())
+            {
+                if (const auto* UpTarget = UpSess.getModule(*Node.BoundModule))
+                {
+                    if (const auto ConsTarget = ConsumerSession.findModuleByPath(UpTarget->canonicalPath()))
+                    {
+                        if (Node.IsAlias && Prefix.size() == 1U)
+                        {
+                            static_cast<void>(ConsumerSession.nameResolver().bindModuleAlias(ConsMod, Prefix.front(), *ConsTarget, {}, {}));
+                        }
+                        else
+                        {
+                            static_cast<void>(ConsumerSession.nameResolver().bindNamespacePath(ConsMod, Prefix, *ConsTarget, {}, {}));
+                        }
+                    }
+                }
+            }
+            for (const auto& [Seg, Child] : Node.Children)
+            {
+                if (Child == nullptr)
+                {
+                    continue;
+                }
+                Prefix.push_back(Seg);
+                SelfFn(SelfFn, ConsMod, *Child, Prefix);
+                Prefix.pop_back();
+            }
+        };
+        for (const auto& Path : Snapshot.modulePaths())
+        {
+            const auto UpModId = *UpSess.findModuleByPath(Path);
+            const auto ConsMod = findConsumerModule(SnapId, UpModId);
+            if (!ConsMod.has_value())
             {
                 continue;
             }
-            const auto& UpSess = Snapshot->session();
-            const auto CloneNsTree = [&](const auto& SelfFn, sema::ModuleId ConsMod, const sema::NamespaceTreeNode& Node, std::vector<core::Name>& Prefix) -> void
+            if (const auto* Tree = UpSess.nameResolver().moduleNamespaceTree(UpModId))
             {
-                if (Node.BoundModule.has_value() && !Prefix.empty())
-                {
-                    if (const auto* UpTarget = UpSess.getModule(*Node.BoundModule))
-                    {
-                        if (const auto ConsTarget = ConsumerSession.findModuleByPath(UpTarget->canonicalPath()))
-                        {
-                            if (Node.IsAlias && Prefix.size() == 1U)
-                            {
-                                static_cast<void>(ConsumerSession.nameResolver().bindModuleAlias(ConsMod, Prefix.front(), *ConsTarget, {}, {}));
-                            }
-                            else
-                            {
-                                static_cast<void>(ConsumerSession.nameResolver().bindNamespacePath(ConsMod, Prefix, *ConsTarget, {}, {}));
-                            }
-                        }
-                    }
-                }
-                for (const auto& [Seg, Child] : Node.Children)
-                {
-                    if (Child == nullptr)
-                    {
-                        continue;
-                    }
-                    Prefix.push_back(Seg);
-                    SelfFn(SelfFn, ConsMod, *Child, Prefix);
-                    Prefix.pop_back();
-                }
-            };
-            for (std::size_t ModIdx = 0U; ModIdx < UpSess.moduleCount(); ++ModIdx)
+                std::vector<core::Name> Prefix;
+                CloneNsTree(CloneNsTree, *ConsMod, *Tree, Prefix);
+            }
+            for (const sema::ModuleId UpAct : UpSess.extendRegistry().activatedSourcesOf(UpModId))
             {
-                const sema::ModuleId UpModId{static_cast<std::uint32_t>(ModIdx)};
-                if (UpSess.getSourceModule(UpModId) == nullptr)
+                if (const auto* UpActMod = UpSess.getModule(UpAct))
                 {
-                    continue;
-                }
-                const auto ConsMod = findConsumerModule(SnapId, UpModId);
-                if (!ConsMod.has_value())
-                {
-                    continue;
-                }
-                if (const auto* Tree = UpSess.nameResolver().moduleNamespaceTree(UpModId))
-                {
-                    std::vector<core::Name> Prefix;
-                    CloneNsTree(CloneNsTree, *ConsMod, *Tree, Prefix);
-                }
-                for (const sema::ModuleId UpAct : UpSess.extendRegistry().activatedSourcesOf(UpModId))
-                {
-                    if (const auto* UpActMod = UpSess.getModule(UpAct))
+                    if (const auto ConsAct = ConsumerSession.findModuleByPath(UpActMod->canonicalPath()))
                     {
-                        if (const auto ConsAct = ConsumerSession.findModuleByPath(UpActMod->canonicalPath()))
-                        {
-                            ConsumerSession.extendRegistry().activateModuleExtensions(*ConsMod, *ConsAct);
-                        }
+                        ConsumerSession.extendRegistry().activateModuleExtensions(*ConsMod, *ConsAct);
                     }
                 }
             }
@@ -583,6 +749,14 @@ namespace ink::toolchain::workspace
         if (!UpstreamHygiene.valid())
         {
             return sema::HygieneId{};
+        }
+        const auto& Origins = SourceSnapshot.frozenOrigins().HygieneOrigins;
+        if (const auto It = Origins.find(UpstreamHygiene); It != Origins.end())
+        {
+            const auto& Origin = It->second;
+            const auto Owner = findMountedSnapshot(Origin.OriginSnapshotId);
+            INK_RETURN_UNEXPECTED_IF(Owner == nullptr, makeMissingOriginError(Origin.OriginSnapshotId, "hygiene"));
+            return importHygiene(*Owner, sema::HygieneId{Origin.PrimaryIndex});
         }
         const std::uint64_t SnapId = SourceSnapshot.identity().SnapshotId;
         const std::pair<std::uint64_t, std::uint64_t> CacheKey{SnapId, UpstreamHygiene.Index};
@@ -609,8 +783,8 @@ namespace ink::toolchain::workspace
         std::optional<std::uint32_t> UpRootScopeMark;
         if (Entry.OriginModule.valid())
         {
-            const sema::HygieneId UpRoot = const_cast<sema::HygieneTable&>(UpTable).rootHygieneForModule(Entry.OriginModule);
-            const auto UpRootMarks = UpTable.marksOf(UpRoot);
+            const sema::HygieneId UpRoot = UpTable.findRootHygieneForModule(Entry.OriginModule);
+            const auto UpRootMarks = UpRoot.valid() ? UpTable.marksOf(UpRoot) : std::vector<sema::HygieneMark>{};
             if (!UpRootMarks.empty() && !UpRootMarks.front().IsExpansionMark)
             {
                 UpRootScopeMark = UpRootMarks.front().MarkValue;
@@ -790,10 +964,7 @@ namespace ink::toolchain::workspace
         Copy.PrimarySubstitutionOwner = NewPrimaryOwner;
         if (UpFrag->OriginModule.valid())
         {
-            if (const auto MappedMod = State->resolveConsumerModuleForOrigin(*OriginSnap, UpFrag->OriginModule))
-            {
-                Copy.OriginModule = *MappedMod;
-            }
+            INK_TRY_ASSIGN(Copy.OriginModule, State->resolveConsumerModuleForOrigin(*OriginSnap, UpFrag->OriginModule));
         }
         Copy.Source = State->importSource(*OriginSnap, UpFrag->Source);
         Copy.Span = UpFrag->Span;
@@ -812,49 +983,11 @@ namespace ink::toolchain::workspace
             }
             Copy.Substitutions.push_back(std::move(SC));
         }
-        const auto RemapTokens = [&](const auto& SelfFn, std::span<const frontend::ast::QuoteToken> SrcTokens) -> std::expected<std::vector<frontend::ast::QuoteToken>, sema::ModuleLoadError>
+        INK_TRY_ASSIGN(Copy.Tokens, State->importQuoteTokens(*this, *OriginSnap, UpFrag->Tokens));
+        if (!State->Consumer.finishCodeFragment(NewId, std::move(Copy)))
         {
-            std::vector<frontend::ast::QuoteToken> Out;
-            Out.reserve(SrcTokens.size());
-            for (const auto& Tok : SrcTokens)
-            {
-                if (const auto* Ph = Tok.placeholder())
-                {
-                    auto Info = *Ph;
-                    if (Info.Substitution.Owner != frontend::ast::QuoteSubstitution::InvalidOwner)
-                    {
-                        const sema::CodeFragmentId RefFrag = OriginSnap->session().findFragmentByOwner(Info.Substitution.Owner);
-                        if (RefFrag.valid())
-                        {
-                            if (RefFrag == OriginFragId)
-                            {
-                                Info.Substitution.Owner = NewPrimaryOwner;
-                            }
-                            else
-                            {
-                                INK_TRY_ASSIGN(const auto MappedRefFrag, importCodeFragment(*OriginSnap, RefFrag));
-                                Info.Substitution.Owner = State->Consumer.substitutionOwner(MappedRefFrag);
-                            }
-                        }
-                    }
-                    Out.push_back(frontend::ast::QuoteToken::makePlaceholder(Tok.kind(), Tok.span(), Info));
-                }
-                else if (const auto* Grp = Tok.group())
-                {
-                    auto Info = *Grp;
-                    INK_TRY_ASSIGN(auto MappedChildren, SelfFn(SelfFn, Grp->Children));
-                    Info.Children = State->Consumer.hirArena().copySlice<frontend::ast::QuoteToken>(MappedChildren);
-                    Out.push_back(frontend::ast::QuoteToken::makeGroup(Tok.kind(), Tok.span(), Info));
-                }
-                else
-                {
-                    Out.push_back(Tok);
-                }
-            }
-            return Out;
-        };
-        INK_TRY_ASSIGN(Copy.Tokens, RemapTokens(RemapTokens, UpFrag->Tokens));
-        static_cast<void>(State->Consumer.finishCodeFragment(NewId, std::move(Copy)));
+            return std::unexpected(sema::ModuleLoadError{sema::ModuleLoadErrorKind::InvalidRecordPayload, "cannot finalize quote fragment"});
+        }
         return NewId;
     }
 
@@ -916,38 +1049,7 @@ namespace ink::toolchain::workspace
             INK_TRY_ASSIGN(BC.ExpansionChain, State->remapExpansionChain(*OriginSnap, Base.ExpansionChain));
             Copy.SnapshotBases.push_back(BC);
         }
-        Copy.SnapshotAttrs.reserve(UpView->SnapshotAttrs.size());
-        for (const auto& Attr : UpView->SnapshotAttrs)
-        {
-            sema::AppliedAttribute AC = Attr;
-            AC.Target = sema::InstantiatedDeclKey{Copy.TargetDecl, Copy.InstanceKey};
-            if (Attr.AttrDefId.valid())
-            {
-                INK_TRY_ASSIGN(AC.AttrDefId, importDecl(*OriginSnap, Attr.AttrDefId));
-            }
-            if (Attr.AttrInstanceKey != nullptr)
-            {
-                INK_TRY_ASSIGN(AC.AttrInstanceKey, importMonomorphKey(*OriginSnap, Attr.AttrInstanceKey));
-            }
-            std::vector<hir::ConstValId> EvalArgs;
-            EvalArgs.reserve(Attr.EvaluatedArgs.size());
-            for (const hir::ConstValId Cid : Attr.EvaluatedArgs)
-            {
-                INK_TRY_ASSIGN(const auto MappedCid, importConstVal(*OriginSnap, Cid));
-                EvalArgs.push_back(MappedCid);
-            }
-            AC.EvaluatedArgs = State->Consumer.hirArena().copySlice<hir::ConstValId>(EvalArgs);
-            if (Attr.ReadonlyRecordSlotId != sema::ComptimeValue::InvalidIndex)
-            {
-                INK_TRY_ASSIGN(AC.ReadonlyRecordSlotId, importAttrRecordSlot(*OriginSnap, Attr.ReadonlyRecordSlotId));
-            }
-            if (Attr.MaterializedRuntimeTagVal.valid())
-            {
-                INK_TRY_ASSIGN(AC.MaterializedRuntimeTagVal, importConstVal(*OriginSnap, Attr.MaterializedRuntimeTagVal));
-            }
-            AC.Source = State->importSource(*OriginSnap, Attr.Source);
-            Copy.SnapshotAttrs.push_back(AC);
-        }
+        INK_TRY_ASSIGN(Copy.SnapshotAttrs, State->importAppliedAttributes(*this, *OriginSnap, UpView->SnapshotAttrs, {Copy.TargetDecl, Copy.InstanceKey}));
         const sema::StageViewId NewId = State->Consumer.registerStageView(std::move(Copy));
         State->StageViewForward.emplace(OrigRef, NewId);
         State->StageViewReverse.emplace(NewId, OrigRef);
@@ -1241,6 +1343,7 @@ namespace ink::toolchain::workspace
         if (UpSemType.Kind == hir::SemTypeKind::NominalInstance && UpSemType.NominalDef.valid() && UpSemType.InstanceKey != nullptr && ConsSemType.NominalDef.valid() && ConsSemType.InstanceKey != nullptr)
         {
             const auto& UpSess = OriginSnap.session();
+            INK_TRY(hydrateAttributes(Self, OriginSnap, {UpSemType.NominalDef, UpSemType.InstanceKey}, {ConsSemType.NominalDef, ConsSemType.InstanceKey}));
             if (const sema::ExpandedContainer* UpInstCont = UpSess.findExpandedContainer(UpSemType.NominalDef, UpSemType.InstanceKey))
             {
                 if (Consumer.findExpandedContainer(ConsSemType.NominalDef, ConsSemType.InstanceKey) == nullptr)
@@ -1289,8 +1392,8 @@ namespace ink::toolchain::workspace
                     for (const hir::DefId UpMemberDef : UpInstCont->OrderedDecls)
                     {
                         INK_TRY_ASSIGN(const auto MappedMember, Self.importDecl(OriginSnap, UpMemberDef));
+                        INK_TRY(hydrateAttributes(Self, OriginSnap, {UpMemberDef, UpSemType.InstanceKey}, {MappedMember, ConsSemType.InstanceKey}));
                         InstCopy.OrderedDecls.push_back(MappedMember);
-                        InstCopy.DeclarationPositions.emplace_back();
                         if (const auto* MHdr = Consumer.findLoadedDeclHeader(MappedMember); MHdr && MHdr->Name != core::NAME_None)
                         {
                             sema::ScopeBindingEntry Entry;
@@ -1355,11 +1458,14 @@ namespace ink::toolchain::workspace
                             INK_TRY_ASSIGN(const auto MappedCid, Self.importConstVal(OriginSnap, *UpInit));
                             Consumer.registerMaterializedGlobalInit(MappedMember, ConsSemType.InstanceKey, MappedCid);
                         }
-                        const sema::BodyLookupKey UpBodyKey{UpMemberDef, UpSemType.InstanceKey, 0U, hir::SynthLifecycleTag::None};
+                        const auto UpBodyKey = UpSess.functionBodyKey(UpMemberDef, UpSemType.InstanceKey);
                         if (const hir::HirFuncBody* UpBody = UpSess.findLoweredBody(UpBodyKey))
                         {
                             INK_TRY_ASSIGN(const auto* MappedBody, Self.importFuncBody(OriginSnap, UpBody));
-                            Consumer.registerLoweredBody(sema::BodyLookupKey{MappedMember, ConsSemType.InstanceKey, 0U, hir::SynthLifecycleTag::None}, MappedBody);
+                            if (MappedBody != nullptr)
+                            {
+                                Consumer.registerLoweredBody(Consumer.functionBodyKey(MappedMember, ConsSemType.InstanceKey), MappedBody);
+                            }
                         }
                     }
                     for (const auto& Base : UpInstCont->ExpandedBases)
@@ -1369,6 +1475,7 @@ namespace ink::toolchain::workspace
                         INK_TRY_ASSIGN(BC.ExpansionChain, remapExpansionChain(OriginSnap, Base.ExpansionChain));
                         InstCopy.ExpandedBases.push_back(BC);
                     }
+                    INK_TRY(importPositions(Self, OriginSnap, *UpInstCont, InstCopy));
                     Consumer.storeExpandedContainer(ConsSemType.NominalDef, ConsSemType.InstanceKey, std::move(InstCopy));
                 }
             }
@@ -1809,11 +1916,11 @@ namespace ink::toolchain::workspace
         INK_RETURN_UNEXPECTED_IF(OriginSnap == nullptr, makeMissingOriginError(OrigRef.OriginSnapshotId, "declaration"));
 
         const hir::DefId OriginDef{OrigRef.PrimaryIndex, OrigRef.SecondaryIndex};
-        constexpr std::uint32_t ModuleDefIndex = hir::DefId::InvalidIndex - 1U;
-        if (OriginDef.LocalDefIndex == ModuleDefIndex)
+        const auto* OriginModule = OriginSnap->session().getModule(sema::ModuleId{OriginDef.ModuleIndex});
+        if (OriginModule && OriginDef == OriginModule->moduleDef())
         {
             INK_TRY_ASSIGN(const sema::ModuleId ConsumerMod, State->resolveConsumerModuleForOrigin(*OriginSnap, sema::ModuleId{OriginDef.ModuleIndex}));
-            return hir::DefId{ConsumerMod.Index, ModuleDefIndex};
+            return State->Consumer.getModule(ConsumerMod)->moduleDef();
         }
         const sema::SemDeclHeader* UpHdr = OriginSnap->session().findLoadedDeclHeader(OriginDef);
         if (UpHdr == nullptr)
@@ -1840,6 +1947,9 @@ namespace ink::toolchain::workspace
         Initial.IsWrapOriginalImpl = UpHdr->IsWrapOriginalImpl;
         Initial.ReplacedWrapBody = UpHdr->ReplacedWrapBody;
         Initial.ExpandedOrder = UpHdr->ExpandedOrder;
+        Initial.StableDeclOrdinal = UpHdr->StableDeclOrdinal;
+        Initial.InheritedAllowLintMask = UpHdr->InheritedAllowLintMask;
+        Initial.AttributeEvaluationFailed = UpHdr->AttributeEvaluationFailed;
         Initial.AstDecl = UpHdr->AstDecl;
         Initial.Origin.Source = State->importSource(*OriginSnap, UpHdr->Origin.Source);
         Initial.Origin.Span = UpHdr->Origin.Span;
@@ -1873,92 +1983,70 @@ namespace ink::toolchain::workspace
             {
                 INK_TRY_ASSIGN(MutHdr->OwnerDef, Self.importDecl(OriginSnap, UpHdr->OwnerDef));
             }
+            if (const auto* Original = UpHdr->SignatureSyntax)
+            {
+                auto* Syntax = Consumer.hirArena().create<sema::ExpandedSignatureSyntax>(*Original);
+                Syntax->Owner.Def = ConsumerDef;
+                INK_TRY_ASSIGN(Syntax->Owner.Instance, Self.importMonomorphKey(OriginSnap, Original->Owner.Instance));
+                using Item = sema::SignatureItem<frontend::ast::Param>;
+                using Segment = sema::SignatureSegment<frontend::ast::Param>;
+                const auto Remap = [&](Item& Entry) -> std::expected<void, sema::ModuleLoadError>
+                {
+                    INK_TRY_ASSIGN(Entry.Hygiene, Self.importHygiene(OriginSnap, Entry.Hygiene));
+                    INK_TRY_ASSIGN(Entry.ExpansionChain, remapExpansionChain(OriginSnap, Entry.ExpansionChain));
+                    return {};
+                };
+                std::vector<Segment> Segments(Original->Params.begin(), Original->Params.end());
+                for (auto& Part : Segments)
+                {
+                    INK_TRY(Remap(Part.Source));
+                    std::vector<Item> Items(Part.Items.begin(), Part.Items.end());
+                    for (auto& Entry : Items)
+                    {
+                        INK_TRY(Remap(Entry));
+                    }
+                    Part.Items = Consumer.hirArena().copySlice<Item>(Items);
+                }
+                Syntax->Params = Consumer.hirArena().copySlice<Segment>(Segments);
+                MutHdr->SignatureSyntax = Syntax;
+            }
+            MutHdr->Position.ExpandedOrder = UpHdr->Position.ExpandedOrder;
+            if (const auto* Owner = Consumer.findLoadedDeclHeader(MutHdr->OwnerDef); Owner && Owner->Kind != sema::SemDeclKind::Module)
+            {
+                MutHdr->Position.Parent = &Owner->Position;
+            }
+            if (!UpHdr->TemplateValidations.empty())
+            {
+                std::vector<const sema::StaticValidationItem*> Items;
+                for (const auto* Item : UpHdr->TemplateValidations)
+                {
+                    INK_TRY_ASSIGN(const auto* Mapped, importValidation(Self, OriginSnap, *Item, MutHdr->LexicalScope, &MutHdr->Position));
+                    Items.push_back(Mapped);
+                }
+                MutHdr->TemplateValidations = Consumer.hirArena().copySlice<const sema::StaticValidationItem*>(Items);
+            }
             INK_TRY_ASSIGN(MutHdr->Hygiene, Self.importHygiene(OriginSnap, UpHdr->Hygiene));
             INK_TRY_ASSIGN(MutHdr->BodyHygiene, Self.importHygiene(OriginSnap, UpHdr->BodyHygiene));
             INK_TRY_ASSIGN(MutHdr->Origin.ExpansionChain, remapExpansionChain(OriginSnap, UpHdr->Origin.ExpansionChain));
             if (UpHdr->Origin.KeywordOriginModule.valid())
             {
-                if (const auto KwMod = resolveConsumerModuleForOrigin(OriginSnap, UpHdr->Origin.KeywordOriginModule))
-                {
-                    MutHdr->Origin.KeywordOriginModule = *KwMod;
-                }
+                INK_TRY_ASSIGN(MutHdr->Origin.KeywordOriginModule, resolveConsumerModuleForOrigin(OriginSnap, UpHdr->Origin.KeywordOriginModule));
+            }
+            if (UpHdr->Origin.HostDefModule.valid())
+            {
+                INK_TRY_ASSIGN(MutHdr->Origin.HostDefModule, resolveConsumerModuleForOrigin(OriginSnap, UpHdr->Origin.HostDefModule));
+            }
+            if (UpHdr->Origin.HostDeclDef.valid())
+            {
+                INK_TRY_ASSIGN(MutHdr->Origin.HostDeclDef, Self.importDecl(OriginSnap, UpHdr->Origin.HostDeclDef));
+            }
+            if (UpHdr->Origin.HostInstanceKey)
+            {
+                INK_TRY_ASSIGN(MutHdr->Origin.HostInstanceKey, Self.importMonomorphKey(OriginSnap, UpHdr->Origin.HostInstanceKey));
             }
         }
 
-        // Decoded header attributes.
-        if (const sema::DeclAttrSummary* UpSummary = UpSess.findDecodedHeaderAttrs(OriginDef))
-        {
-            sema::DeclAttrSummary Copy = *UpSummary;
-            if (UpSummary->ExplicitEnumTagType.valid())
-            {
-                INK_TRY_ASSIGN(Copy.ExplicitEnumTagType, Self.importType(OriginSnap, UpSummary->ExplicitEnumTagType));
-            }
-            const sema::DeclAttrSummary* Stored = Consumer.storeDeclAttrSummary(std::move(Copy));
-            if (sema::SemDeclHeader* MutHdr = Consumer.getMutableDeclHeader(ConsumerDef))
-            {
-                MutHdr->DecodedAttrs = Stored;
-            }
-            Consumer.storeDecodedHeaderAttrs(ConsumerDef, Stored);
-        }
-
-        // Instantiated / applied attributes (preserving ReadonlyRecordSlotId identity on both InstantiatedDeclAttrs and SemDeclHeader::AppliedAttrs!).
-        const auto RemapAppliedList = [&](std::span<const sema::AppliedAttribute> SrcAttrs) -> std::expected<std::vector<sema::AppliedAttribute>, sema::ModuleLoadError>
-        {
-            std::vector<sema::AppliedAttribute> MappedAttrs;
-            MappedAttrs.reserve(SrcAttrs.size());
-            for (const auto& Attr : SrcAttrs)
-            {
-                sema::AppliedAttribute Copy = Attr;
-                Copy.Target = sema::InstantiatedDeclKey{ConsumerDef, nullptr};
-                if (Attr.AttrDefId.valid())
-                {
-                    INK_TRY_ASSIGN(Copy.AttrDefId, Self.importDecl(OriginSnap, Attr.AttrDefId));
-                }
-                if (Attr.AttrInstanceKey != nullptr)
-                {
-                    INK_TRY_ASSIGN(Copy.AttrInstanceKey, Self.importMonomorphKey(OriginSnap, Attr.AttrInstanceKey));
-                }
-                std::vector<hir::ConstValId> EvalArgs;
-                EvalArgs.reserve(Attr.EvaluatedArgs.size());
-                for (const hir::ConstValId Cid : Attr.EvaluatedArgs)
-                {
-                    INK_TRY_ASSIGN(const auto MappedCid, Self.importConstVal(OriginSnap, Cid));
-                    EvalArgs.push_back(MappedCid);
-                }
-                Copy.EvaluatedArgs = Consumer.hirArena().copySlice<hir::ConstValId>(EvalArgs);
-                if (Attr.ReadonlyRecordSlotId != sema::ComptimeValue::InvalidIndex)
-                {
-                    INK_TRY_ASSIGN(Copy.ReadonlyRecordSlotId, Self.importAttrRecordSlot(OriginSnap, Attr.ReadonlyRecordSlotId));
-                }
-                if (Attr.MaterializedRuntimeTagVal.valid())
-                {
-                    INK_TRY_ASSIGN(Copy.MaterializedRuntimeTagVal, Self.importConstVal(OriginSnap, Attr.MaterializedRuntimeTagVal));
-                }
-                Copy.Source = importSource(OriginSnap, Attr.Source);
-                MappedAttrs.push_back(Copy);
-            }
-            return MappedAttrs;
-        };
-        if (const sema::InstantiatedDeclAttrs* UpInstAttrs = UpSess.findInstantiatedAttrs(OriginDef, nullptr))
-        {
-            INK_TRY_ASSIGN(auto MappedAttrs, RemapAppliedList(UpInstAttrs->AppliedAttrs));
-            const auto StoredAttrs = Consumer.hirArena().copySlice<sema::AppliedAttribute>(MappedAttrs);
-            if (sema::SemDeclHeader* MutHdr = Consumer.getMutableDeclHeader(ConsumerDef))
-            {
-                MutHdr->AppliedAttrs = StoredAttrs;
-            }
-            Consumer.storeInstantiatedAttrs(ConsumerDef, nullptr, StoredAttrs, Consumer.findDecodedHeaderAttrs(ConsumerDef));
-        }
-        else if (!UpHdr->AppliedAttrs.empty())
-        {
-            INK_TRY_ASSIGN(auto MappedAttrs, RemapAppliedList(UpHdr->AppliedAttrs));
-            const auto StoredAttrs = Consumer.hirArena().copySlice<sema::AppliedAttribute>(MappedAttrs);
-            if (sema::SemDeclHeader* MutHdr = Consumer.getMutableDeclHeader(ConsumerDef))
-            {
-                MutHdr->AppliedAttrs = StoredAttrs;
-            }
-            Consumer.storeInstantiatedAttrs(ConsumerDef, nullptr, StoredAttrs, Consumer.findDecodedHeaderAttrs(ConsumerDef));
-        }
+        INK_TRY(hydrateAttributes(Self, OriginSnap, {OriginDef, nullptr}, {ConsumerDef, nullptr}));
 
         // Preserve @wrap original implementation chain & layer depth across sessions.
         if (const auto UpOrigChain = UpSess.findLoweredOriginalImplChain(OriginDef); !UpOrigChain.empty())
@@ -2104,7 +2192,6 @@ namespace ink::toolchain::workspace
             {
                 INK_TRY_ASSIGN(const auto MappedMember, Self.importDecl(OriginSnap, MemberDef));
                 Copy.OrderedDecls.push_back(MappedMember);
-                Copy.DeclarationPositions.emplace_back();
                 if (const auto* MHdr = Consumer.findLoadedDeclHeader(MappedMember); MHdr && MHdr->Name != core::NAME_None)
                 {
                     sema::ScopeBindingEntry Entry;
@@ -2121,24 +2208,7 @@ namespace ink::toolchain::workspace
                 Copy.ExpandedBases.push_back(BC);
             }
             Copy.DeferredPendingDecls = UpCont->DeferredPendingDecls;
-            Copy.ValidationItems.reserve(UpCont->ValidationItems.size());
-            for (const sema::StaticValidationItem* UpVal : UpCont->ValidationItems)
-            {
-                if (UpVal == nullptr)
-                {
-                    continue;
-                }
-                auto* Cloned = Consumer.hirArena().create<sema::StaticValidationItem>(*UpVal);
-                if (UpVal->TargetDeclDef.valid())
-                {
-                    INK_TRY_ASSIGN(Cloned->TargetDeclDef, Self.importDecl(OriginSnap, UpVal->TargetDeclDef));
-                }
-                Cloned->LexicalScope = Copy.ContainerScope;
-                INK_TRY_ASSIGN(Cloned->Hygiene, Self.importHygiene(OriginSnap, UpVal->Hygiene));
-                INK_TRY_ASSIGN(Cloned->ExpansionChain, remapExpansionChain(OriginSnap, UpVal->ExpansionChain));
-                Cloned->Position = nullptr;
-                Copy.ValidationItems.push_back(Cloned);
-            }
+            INK_TRY(importPositions(Self, OriginSnap, *UpCont, Copy));
             Consumer.storeExpandedContainer(ConsumerDef, nullptr, std::move(Copy));
         }
 
@@ -2152,15 +2222,7 @@ namespace ink::toolchain::workspace
             Copy.TemplateParamScope = Consumer.nameResolver().createScope(Copy.DefinitionScope, Copy.OriginModule, sema::ScopeKind::TemplateParams, ConsumerDef);
             Copy.WhereAst = UpSkel->WhereAst;
             Copy.AstDecl = UpSkel->AstDecl;
-            Copy.DefSiteAddedMembers = UpSkel->DefSiteAddedMembers;
-            Copy.DefSiteAddedBases.reserve(UpSkel->DefSiteAddedBases.size());
-            for (const auto& Base : UpSkel->DefSiteAddedBases)
-            {
-                sema::ExpandedBaseItem BC = Base;
-                INK_TRY_ASSIGN(BC.Hygiene, Self.importHygiene(OriginSnap, Base.Hygiene));
-                INK_TRY_ASSIGN(BC.ExpansionChain, remapExpansionChain(OriginSnap, Base.ExpansionChain));
-                Copy.DefSiteAddedBases.push_back(BC);
-            }
+            Copy.SignatureSyntax = Consumer.findLoadedDeclHeader(ConsumerDef)->SignatureSyntax;
             for (const auto& P : UpSkel->Params)
             {
                 sema::TemplateParamDesc PC = P;
@@ -2245,11 +2307,14 @@ namespace ink::toolchain::workspace
         // Evaluatable HIR body (for concrete functions/methods/constructors/deinits).
         if (!UpHdr->IsTemplate)
         {
-            const sema::BodyLookupKey UpBodyKey{OriginDef, nullptr, 0U, hir::SynthLifecycleTag::None};
+            const auto UpBodyKey = UpSess.functionBodyKey(OriginDef);
             if (const hir::HirFuncBody* UpBody = UpSess.findLoweredBody(UpBodyKey))
             {
                 INK_TRY_ASSIGN(const auto* MappedBody, Self.importFuncBody(OriginSnap, UpBody));
-                Consumer.registerLoweredBody(sema::BodyLookupKey{ConsumerDef, nullptr, 0U, hir::SynthLifecycleTag::None}, MappedBody);
+                if (MappedBody != nullptr)
+                {
+                    Consumer.registerLoweredBody(Consumer.functionBodyKey(ConsumerDef), MappedBody);
+                }
             }
         }
 
@@ -2304,29 +2369,7 @@ namespace ink::toolchain::workspace
         INK_TRY_ASSIGN(const hir::TypeId Ty, Self.importType(Snap, Expr->type()));
         const core::SourceId Src = importSource(Snap, Expr->source());
         const core::SourceRange Spn = Expr->span();
-        hir::HirOriginId Orig;
-        if (const sema::HirSourceOrigin* UpOrig = Snap.session().findHirOrigin(Expr->origin()))
-        {
-            sema::HirSourceOrigin Copy = *UpOrig;
-            Copy.Source = importSource(Snap, UpOrig->Source);
-            if (UpOrig->OriginModule.valid())
-            {
-                if (const auto MappedM = resolveConsumerModuleForOrigin(Snap, UpOrig->OriginModule))
-                {
-                    Copy.OriginModule = *MappedM;
-                }
-            }
-            if (UpOrig->KeywordOriginModule.valid())
-            {
-                if (const auto MappedK = resolveConsumerModuleForOrigin(Snap, UpOrig->KeywordOriginModule))
-                {
-                    Copy.KeywordOriginModule = *MappedK;
-                }
-            }
-            INK_TRY_ASSIGN(Copy.Hygiene, Self.importHygiene(Snap, UpOrig->Hygiene));
-            Copy.Parent = std::nullopt;
-            Orig = Consumer.registerHirOrigin(Copy);
-        }
+        INK_TRY_ASSIGN(const auto Orig, importHirOrigin(Self, Snap, Expr->origin()));
         auto& Arena = Consumer.hirArena();
 
         const auto CloneDest = [&](const hir::HirDestination& D) -> std::expected<hir::HirDestination, sema::ModuleLoadError>
@@ -2663,14 +2706,16 @@ namespace ink::toolchain::workspace
                     INK_TRY_ASSIGN(Copy.DefinitionHygiene, Self.importHygiene(Snap, UpTpl->DefinitionHygiene));
                     if (UpTpl->OriginModule.valid())
                     {
-                        if (const auto MappedM = resolveConsumerModuleForOrigin(Snap, UpTpl->OriginModule))
-                        {
-                            Copy.OriginModule = *MappedM;
-                        }
+                        INK_TRY_ASSIGN(Copy.OriginModule, resolveConsumerModuleForOrigin(Snap, UpTpl->OriginModule));
                     }
+                    INK_TRY_ASSIGN(Copy.Tokens, importQuoteTokens(Self, Snap, UpTpl->Tokens));
                     const std::uint32_t NewTplId = Consumer.registerQuoteTemplate(std::move(Copy));
                     QuoteTemplateForward.emplace(TplKey, NewTplId);
                     N->QuoteTemplateId = NewTplId;
+                }
+                else
+                {
+                    return std::unexpected(sema::ModuleLoadError{sema::ModuleLoadErrorKind::InvalidRecordPayload, "missing quote template"});
                 }
                 std::vector<hir::HirQuoteArg> Args;
                 for (const auto& A : E.OrderedArgs)
@@ -2802,29 +2847,7 @@ namespace ink::toolchain::workspace
         }
         const core::SourceId Src = importSource(Snap, Stmt->source());
         const core::SourceRange Spn = Stmt->span();
-        hir::HirOriginId Orig;
-        if (const sema::HirSourceOrigin* UpOrig = Snap.session().findHirOrigin(Stmt->origin()))
-        {
-            sema::HirSourceOrigin Copy = *UpOrig;
-            Copy.Source = importSource(Snap, UpOrig->Source);
-            if (UpOrig->OriginModule.valid())
-            {
-                if (const auto MappedM = resolveConsumerModuleForOrigin(Snap, UpOrig->OriginModule))
-                {
-                    Copy.OriginModule = *MappedM;
-                }
-            }
-            if (UpOrig->KeywordOriginModule.valid())
-            {
-                if (const auto MappedK = resolveConsumerModuleForOrigin(Snap, UpOrig->KeywordOriginModule))
-                {
-                    Copy.KeywordOriginModule = *MappedK;
-                }
-            }
-            INK_TRY_ASSIGN(Copy.Hygiene, Self.importHygiene(Snap, UpOrig->Hygiene));
-            Copy.Parent = std::nullopt;
-            Orig = Consumer.registerHirOrigin(Copy);
-        }
+        INK_TRY_ASSIGN(const auto Orig, importHirOrigin(Self, Snap, Stmt->origin()));
         auto& Arena = Consumer.hirArena();
 
         const auto CloneStmtList = [&](std::span<const hir::HirStmt* const> List) -> std::expected<std::span<const hir::HirStmt* const>, sema::ModuleLoadError>
@@ -3039,10 +3062,20 @@ namespace ink::toolchain::workspace
 
     std::expected<const hir::HirFuncBody*, sema::ModuleLoadError> CrossSessionIdentityMap::importFuncBody(const CheckedPackage& SourceSnapshot, const hir::HirFuncBody* UpstreamBody)
     {
-        if (UpstreamBody == nullptr)
+        // The adapter imports interpretable bodies only. Coroutine plans own frame-local
+        // edges which cannot be installed in the consumer as an ordinary finalized body.
+        if (UpstreamBody == nullptr || UpstreamBody->CoroutinePlan != nullptr)
         {
             return nullptr;
         }
+        // Importing the owner can itself request this body. Resolve that edge
+        // first, so hydration can never register our unfinished placeholder.
+        hir::DefId Owner;
+        if (UpstreamBody->OwnerDef.valid())
+        {
+            INK_TRY_ASSIGN(Owner, importDecl(SourceSnapshot, UpstreamBody->OwnerDef));
+        }
+        INK_TRY_ASSIGN(const auto* Instance, importMonomorphKey(SourceSnapshot, UpstreamBody->InstanceKey));
         const BodyCacheKey Key{SourceSnapshot.identity().SnapshotId, UpstreamBody};
         if (const auto It = State->FuncBodyForward.find(Key); It != State->FuncBodyForward.end())
         {
@@ -3050,13 +3083,8 @@ namespace ink::toolchain::workspace
         }
         auto& Arena = State->Consumer.hirArena();
         auto* Body = Arena.create<hir::HirFuncBody>();
-        State->FuncBodyForward.emplace(Key, Body);
-
-        if (UpstreamBody->OwnerDef.valid())
-        {
-            INK_TRY_ASSIGN(Body->OwnerDef, importDecl(SourceSnapshot, UpstreamBody->OwnerDef));
-        }
-        INK_TRY_ASSIGN(Body->InstanceKey, importMonomorphKey(SourceSnapshot, UpstreamBody->InstanceKey));
+        Body->OwnerDef = Owner;
+        Body->InstanceKey = Instance;
         Body->WrapLayerDepth = UpstreamBody->WrapLayerDepth;
         Body->SynthTag = UpstreamBody->SynthTag;
         Body->Signature = UpstreamBody->Signature;
@@ -3082,39 +3110,10 @@ namespace ink::toolchain::workspace
         Body->HasClosureEnvParam = UpstreamBody->HasClosureEnvParam;
         Body->IsCold = UpstreamBody->IsCold;
         Body->IsNoReturn = UpstreamBody->IsNoReturn;
-        Body->IsFinalized = UpstreamBody->IsFinalized;
         Body->InheritedAllowLintMask = UpstreamBody->InheritedAllowLintMask;
         Body->Source = State->importSource(SourceSnapshot, UpstreamBody->Source);
         Body->Span = UpstreamBody->Span;
-        const auto RemapOrigin = [&](const auto& SelfOrig, hir::HirOriginId UpId) -> std::expected<hir::HirOriginId, sema::ModuleLoadError>
-        {
-            const sema::HirSourceOrigin* UpOrig = SourceSnapshot.session().findHirOrigin(UpId);
-            INK_RETURN_IF(UpOrig == nullptr, hir::HirOriginId{});
-            sema::HirSourceOrigin Copy = *UpOrig;
-            Copy.Source = State->importSource(SourceSnapshot, UpOrig->Source);
-            if (UpOrig->OriginModule.valid())
-            {
-                if (const auto MappedM = State->resolveConsumerModuleForOrigin(SourceSnapshot, UpOrig->OriginModule))
-                {
-                    Copy.OriginModule = *MappedM;
-                }
-            }
-            if (UpOrig->KeywordOriginModule.valid())
-            {
-                if (const auto MappedK = State->resolveConsumerModuleForOrigin(SourceSnapshot, UpOrig->KeywordOriginModule))
-                {
-                    Copy.KeywordOriginModule = *MappedK;
-                }
-            }
-            INK_TRY_ASSIGN(Copy.Hygiene, importHygiene(SourceSnapshot, UpOrig->Hygiene));
-            if (UpOrig->Parent.has_value())
-            {
-                INK_TRY_ASSIGN(const auto MappedParent, SelfOrig(SelfOrig, *UpOrig->Parent));
-                Copy.Parent = MappedParent;
-            }
-            return State->Consumer.registerHirOrigin(Copy);
-        };
-        INK_TRY_ASSIGN(Body->Origin, RemapOrigin(RemapOrigin, UpstreamBody->Origin));
+        INK_TRY_ASSIGN(Body->Origin, State->importHirOrigin(*this, SourceSnapshot, UpstreamBody->Origin));
         Body->ParamCleanupScope = UpstreamBody->ParamCleanupScope;
         Body->DropFlagCount = UpstreamBody->DropFlagCount;
 
@@ -3128,7 +3127,7 @@ namespace ink::toolchain::workspace
                 INK_TRY_ASSIGN(Copy.Type, importType(SourceSnapshot, Slot.Type));
             }
             Copy.Source = State->importSource(SourceSnapshot, Slot.Source);
-            INK_TRY_ASSIGN(Copy.Origin, RemapOrigin(RemapOrigin, Slot.Origin));
+            INK_TRY_ASSIGN(Copy.Origin, State->importHirOrigin(*this, SourceSnapshot, Slot.Origin));
             Slots.push_back(Copy);
         }
         Body->LocalSlots = Arena.copySlice<hir::HirLocalSlot>(Slots);
@@ -3143,6 +3142,8 @@ namespace ink::toolchain::workspace
             for (const auto& Act : Sc.Actions)
             {
                 hir::HirCleanupAction AC = Act;
+                AC.Source = State->importSource(SourceSnapshot, Act.Source);
+                INK_TRY_ASSIGN(AC.Origin, State->importHirOrigin(*this, SourceSnapshot, Act.Origin));
                 if (Act.DeferBody != nullptr)
                 {
                     INK_TRY_ASSIGN(const auto* DB, State->cloneStmt(*this, SourceSnapshot, Act.DeferBody, ExprMap));
@@ -3166,6 +3167,8 @@ namespace ink::toolchain::workspace
             INK_TRY_ASSIGN(const auto* RB, State->cloneStmt(*this, SourceSnapshot, UpstreamBody->RootBlock, ExprMap));
             Body->RootBlock = hir::cast<hir::HirBlockStmt>(RB);
         }
+        Body->IsFinalized = UpstreamBody->IsFinalized;
+        State->FuncBodyForward.emplace(Key, Body);
         return Body;
     }
 
@@ -3233,164 +3236,113 @@ namespace ink::toolchain::workspace
 
             std::expected<std::vector<hir::DefId>, sema::ModuleLoadError> lookupExportedDecls(core::Name SymbolName) override
             {
-                std::vector<hir::DefId> Out;
-                INK_RETURN_IF(!IsConcrete || !UpstreamModId.has_value(), Out);
-                const auto* UpMod = Snapshot->session().getSourceModule(*UpstreamModId);
-                INK_RETURN_IF(UpMod == nullptr || !UpMod->rootScope().valid(), Out);
-                const auto& Syms = Snapshot->session().nameResolver().scope(UpMod->rootScope()).Symbols;
-                const auto It = Syms.find(SymbolName);
-                INK_RETURN_IF(It == Syms.end(), Out);
-                for (const auto& Entry : It->second)
-                {
-                    if (Entry.IsImported)
-                    {
-                        continue;
-                    }
-                    const auto* Hdr = Snapshot->session().findLoadedDeclHeader(Entry.Def);
-                    if (Hdr == nullptr || Hdr->Visibility != frontend::ast::VisibilityKind::Public)
-                    {
-                        continue;
-                    }
-                    const auto* Attrs = Snapshot->session().findDecodedHeaderAttrs(Entry.Def);
-                    if (Attrs != nullptr && Attrs->IsInitHook)
-                    {
-                        continue;
-                    }
-                    INK_TRY_ASSIGN(const auto Mapped, SharedMap->importDecl(*Snapshot, Entry.Def));
-                    Out.push_back(Mapped);
-                }
-                return Out;
+                auto* Source = sourceModule();
+                INK_RETURN_IF(!Source, std::vector<hir::DefId>{});
+                INK_TRY_ASSIGN(auto Decls, Source->lookupExportedDecls(SymbolName));
+                INK_TRY(importDecls(Decls));
+                return Decls;
             }
 
-            std::expected<sema::ModuleRootLookupResult, sema::ModuleLoadError> lookupInModuleRootScope(core::Name SymbolName) override
+            std::expected<sema::ModuleRootLookupResult, sema::ModuleLoadError> lookupInModuleRootScope(core::Name SymbolName, sema::ModuleRootLookupMode Mode) override
             {
-                sema::ModuleRootLookupResult Res;
-                INK_RETURN_IF(!IsConcrete || !UpstreamModId.has_value(), Res);
-                const auto* UpMod = Snapshot->session().getSourceModule(*UpstreamModId);
-                INK_RETURN_IF(UpMod == nullptr || !UpMod->rootScope().valid(), Res);
-                const auto& Syms = Snapshot->session().nameResolver().scope(UpMod->rootScope()).Symbols;
-                if (const auto It = Syms.find(SymbolName); It != Syms.end())
+                auto* Source = sourceModule();
+                INK_RETURN_IF(!Source, sema::ModuleRootLookupResult{});
+                INK_TRY_ASSIGN(auto Root, Source->lookupInModuleRootScope(SymbolName, Mode));
+                INK_TRY(importDecls(Root.Decls));
+                if (Root.AliasTargetModule)
                 {
-                    for (const auto& Entry : It->second)
+                    INK_TRY_ASSIGN(Root.AliasTargetModule, SharedMap->State->resolveConsumerModuleForOrigin(*Snapshot, *Root.AliasTargetModule));
+                }
+                // syncMountedBindings already rebuilt this tree with consumer identities.
+                Root.NamespaceNode = nullptr;
+                if (const auto* Tree = Consumer.nameResolver().moduleNamespaceTree(ConsumerModId))
+                {
+                    if (const auto It = Tree->Children.find(SymbolName); It != Tree->Children.end())
                     {
-                        INK_TRY_ASSIGN(const auto Mapped, SharedMap->importDecl(*Snapshot, Entry.Def));
-                        Res.Decls.push_back(Mapped);
+                        Root.NamespaceNode = It->second.get();
                     }
                 }
-                return Res;
+                return Root;
             }
 
             std::expected<std::vector<hir::DefId>, sema::ModuleLoadError> allExportedDecls() override
             {
-                std::vector<hir::DefId> Out;
-                INK_RETURN_IF(!IsConcrete || !UpstreamModId.has_value(), Out);
-                const auto* UpMod = Snapshot->session().getSourceModule(*UpstreamModId);
-                INK_RETURN_IF(UpMod == nullptr, Out);
-                if (const auto* Cont = Snapshot->session().findExpandedContainer(UpMod->moduleDef(), nullptr))
-                {
-                    for (const hir::DefId Def : Cont->OrderedDecls)
-                    {
-                        const auto* Hdr = Snapshot->session().findLoadedDeclHeader(Def);
-                        if (Hdr == nullptr || Hdr->Visibility != frontend::ast::VisibilityKind::Public)
-                        {
-                            continue;
-                        }
-                        const auto* Attrs = Snapshot->session().findDecodedHeaderAttrs(Def);
-                        if (Attrs != nullptr && Attrs->IsInitHook)
-                        {
-                            continue;
-                        }
-                        INK_TRY_ASSIGN(const auto Mapped, SharedMap->importDecl(*Snapshot, Def));
-                        Out.push_back(Mapped);
-                    }
-                }
-                return Out;
+                auto* Source = sourceModule();
+                INK_RETURN_IF(!Source, std::vector<hir::DefId>{});
+                INK_TRY_ASSIGN(auto Decls, Source->allExportedDecls());
+                INK_TRY(importDecls(Decls));
+                return Decls;
             }
 
             std::expected<sema::HiddenDeclPresence, sema::ModuleLoadError> probeHiddenDeclPresence(core::Name SymbolName) override
             {
-                auto Flags = sema::HiddenDeclPresence::None;
-                INK_RETURN_IF(!IsConcrete || !UpstreamModId.has_value(), Flags);
-                const auto* UpMod = Snapshot->session().getSourceModule(*UpstreamModId);
-                INK_RETURN_IF(UpMod == nullptr || !UpMod->rootScope().valid(), Flags);
-                const auto& Syms = Snapshot->session().nameResolver().scope(UpMod->rootScope()).Symbols;
-                const auto It = Syms.find(SymbolName);
-                INK_RETURN_IF(It == Syms.end(), Flags);
-                for (const auto& Entry : It->second)
-                {
-                    if (Entry.IsImported)
-                    {
-                        continue;
-                    }
-                    const auto* Attrs = Snapshot->session().findDecodedHeaderAttrs(Entry.Def);
-                    if (Attrs != nullptr && Attrs->IsInitHook)
-                    {
-                        Flags = Flags | sema::HiddenDeclPresence::HasInitHook;
-                    }
-                    const auto* Hdr = Snapshot->session().findLoadedDeclHeader(Entry.Def);
-                    if (Hdr != nullptr && Hdr->Visibility != frontend::ast::VisibilityKind::Public)
-                    {
-                        Flags = Flags | sema::HiddenDeclPresence::HasPrivateDecl;
-                    }
-                }
-                return Flags;
+                auto* Source = sourceModule();
+                INK_RETURN_IF(!Source, sema::HiddenDeclPresence::None);
+                return Source->probeHiddenDeclPresence(SymbolName);
             }
 
             std::expected<std::optional<sema::ModuleId>, sema::ModuleLoadError> probeChildModule(core::Name Segment) override
             {
-                const std::string ChildPath = CanonicalPath + "." + std::string(core::NamePool::instance().text(Segment));
-                return Consumer.findModuleByPath(ChildPath);
+                if (auto* Source = sourceModule())
+                {
+                    INK_TRY_ASSIGN(const auto Child, Source->probeChildModule(Segment));
+                    INK_RETURN_IF(!Child, std::nullopt);
+                    INK_TRY_ASSIGN(const auto Mapped, SharedMap->State->resolveConsumerModuleForOrigin(*Snapshot, *Child));
+                    return Mapped;
+                }
+                const auto Name = core::NamePool::instance().text(Segment);
+                INK_RETURN_IF(Name.empty() || Name == core::DirectoryModuleName || !IsDirectory, std::nullopt);
+                return Consumer.findModuleByPath(CanonicalPath + "." + std::string(Name));
             }
 
             std::expected<std::vector<hir::DefId>, sema::ModuleLoadError> ownedPublicExtensions() override
             {
-                std::vector<hir::DefId> Out;
-                INK_RETURN_IF(!IsConcrete || !UpstreamModId.has_value(), Out);
-                for (const hir::DefId ExtDef : Snapshot->session().extendRegistry().ownedExtensionsOf(*UpstreamModId))
-                {
-                    const auto* Cont = Snapshot->session().findExpandedContainer(ExtDef, nullptr);
-                    bool HasPublicMember = false;
-                    if (Cont != nullptr)
-                    {
-                        for (const hir::DefId MDef : Cont->OrderedDecls)
-                        {
-                            const auto* MHdr = Snapshot->session().findLoadedDeclHeader(MDef);
-                            if (MHdr != nullptr && MHdr->Visibility == frontend::ast::VisibilityKind::Public)
-                            {
-                                HasPublicMember = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (!HasPublicMember)
-                    {
-                        continue;
-                    }
-                    INK_TRY_ASSIGN(const auto MappedExt, SharedMap->importDecl(*Snapshot, ExtDef));
-                    Out.push_back(MappedExt);
-                }
-                return Out;
+                auto* Source = sourceModule();
+                INK_RETURN_IF(!Source, std::vector<hir::DefId>{});
+                INK_TRY_ASSIGN(auto Decls, Source->ownedPublicExtensions());
+                INK_TRY(importDecls(Decls));
+                return Decls;
             }
 
             std::expected<std::vector<sema::ModuleImportEdgeSummary>, sema::ModuleLoadError> moduleImportEdges() override
             {
-                std::vector<sema::ModuleImportEdgeSummary> Out;
-                INK_RETURN_IF(!IsConcrete || !UpstreamModId.has_value(), Out);
-                for (const auto& Edge : Snapshot->session().moduleGraph().dependenciesOf(*UpstreamModId))
+                auto* Source = sourceModule();
+                INK_RETURN_IF(!Source, std::vector<sema::ModuleImportEdgeSummary>{});
+                INK_TRY_ASSIGN(auto Edges, Source->moduleImportEdges());
+                for (auto& Edge : Edges)
                 {
-                    if (Edge.Kind != sema::ModuleDepKind::ExplicitImport && Edge.Kind != sema::ModuleDepKind::DisambiguationProbe)
+                    INK_TRY_ASSIGN(Edge.TargetModule, SharedMap->State->resolveConsumerModuleForOrigin(*Snapshot, Edge.TargetModule));
+                }
+                return Edges;
+            }
+
+            std::expected<std::optional<sema::GlobalAllocatorRef>, sema::ModuleLoadError> globalAllocator() override
+            {
+                auto* Source = sourceModule();
+                INK_RETURN_IF(!Source, std::nullopt);
+                INK_TRY_ASSIGN(auto Alloc, Source->globalAllocator());
+                if (Alloc)
+                {
+                    INK_TRY_ASSIGN(Alloc->DeclDef, SharedMap->importDecl(*Snapshot, Alloc->DeclDef));
+                    if (Alloc->InstanceKey)
                     {
-                        continue;
-                    }
-                    if (const auto* TargetMod = Snapshot->session().getModule(Edge.Target))
-                    {
-                        if (const auto ConsTarget = Consumer.findModuleByPath(TargetMod->canonicalPath()))
-                        {
-                            Out.push_back(sema::ModuleImportEdgeSummary{*ConsTarget, Edge.Kind == sema::ModuleDepKind::DisambiguationProbe});
-                        }
+                        INK_TRY_ASSIGN(Alloc->InstanceKey, SharedMap->importMonomorphKey(*Snapshot, Alloc->InstanceKey));
                     }
                 }
-                return Out;
+                return Alloc;
+            }
+
+            std::expected<std::vector<hir::HirInitHookEntry>, sema::ModuleLoadError> startupInitHooks() override
+            {
+                auto* Source = sourceModule();
+                INK_RETURN_IF(!Source, std::vector<hir::HirInitHookEntry>{});
+                INK_TRY_ASSIGN(auto Hooks, Source->startupInitHooks());
+                for (auto& Hook : Hooks)
+                {
+                    INK_TRY_ASSIGN(Hook.HookFuncDef, SharedMap->importDecl(*Snapshot, Hook.HookFuncDef));
+                    Hook.OwnerModuleIndex = ConsumerModId.Index;
+                }
+                return Hooks;
             }
 
             std::expected<const sema::SemDeclHeader*, sema::ModuleLoadError> loadDeclHeader(hir::DefId Def) override
@@ -3528,6 +3480,20 @@ namespace ink::toolchain::workspace
             }
 
         private:
+            sema::SourceModuleProvider* sourceModule() const
+            {
+                return UpstreamModId ? Snapshot->session().getSourceModule(*UpstreamModId) : nullptr;
+            }
+
+            std::expected<void, sema::ModuleLoadError> importDecls(std::span<hir::DefId> Decls)
+            {
+                for (auto& Def : Decls)
+                {
+                    INK_TRY_ASSIGN(Def, SharedMap->importDecl(*Snapshot, Def));
+                }
+                return {};
+            }
+
             sema::SemaSession& Consumer;
             sema::ModuleId ConsumerModId;
             std::shared_ptr<const CheckedPackage> Snapshot;
@@ -3541,49 +3507,98 @@ namespace ink::toolchain::workspace
 
     std::expected<void, core::Diagnostic> WorkspaceChecker::mountCheckedPackage(sema::SemaSession& ConsumerSession, const std::shared_ptr<const CheckedPackage>& Snapshot, const std::shared_ptr<CrossSessionIdentityMap>& SharedMap)
     {
-        INK_RETURN_UNEXPECTED_IF(Snapshot == nullptr || SharedMap == nullptr, core::makeDiagnostic<core::DiagnosticKind::InkMetaIncompatibleDependency>(core::SourceRange{}, "", "cannot mount null CheckedPackage snapshot"));
+        return mountDependencies(ConsumerSession, {&Snapshot, 1U}, SharedMap);
+    }
 
-        SharedMap->registerMountedSnapshot(Snapshot);
-
-        // 1) Mount intermediate empty directories first (skipping already-mounted shared roots such as "std").
-        for (const std::string& DirPath : Snapshot->intermediateDirectories())
+    std::expected<void, core::Diagnostic> WorkspaceChecker::mountDependencies(sema::SemaSession& ConsumerSession, std::span<const std::shared_ptr<const CheckedPackage>> Dependencies, const std::shared_ptr<CrossSessionIdentityMap>& SharedMap)
+    {
+        const auto Incompatible = [](std::string_view Package, std::string_view Reason)
         {
-            if (ConsumerSession.findModuleByPath(DirPath).has_value())
+            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::InkMetaIncompatibleDependency>(core::SourceRange{}, Package, Reason));
+        };
+        if (!SharedMap || &SharedMap->State->Consumer != &ConsumerSession)
+        {
+            return Incompatible("", "invalid consumer identity map");
+        }
+        auto& State = *SharedMap->State;
+        std::vector<std::shared_ptr<const CheckedPackage>> Pending;
+        std::unordered_set<std::uint64_t> Seen;
+        std::unordered_set<std::string_view> Packages;
+        std::unordered_set<std::string_view> Modules;
+        for (const auto& [Id, Mounted] : State.MountedSnapshots)
+        {
+            Packages.insert(Mounted->packageName());
+        }
+        std::vector<std::shared_ptr<const CheckedPackage>> Work(Dependencies.begin(), Dependencies.end());
+        while (!Work.empty())
+        {
+            const auto Snapshot = std::move(Work.back());
+            Work.pop_back();
+            if (!Snapshot)
+            {
+                return Incompatible("", "dependency snapshot is unavailable");
+            }
+            const auto Id = Snapshot->identity().SnapshotId;
+            if (State.MountedSnapshots.contains(Id) || !Seen.insert(Id).second)
             {
                 continue;
             }
-            const sema::ModuleId NextId{static_cast<std::uint32_t>(ConsumerSession.moduleCount())};
-            auto Adapter = std::make_unique<CheckedPackageModuleAdapter>(ConsumerSession, NextId, Snapshot, std::nullopt, std::string(Snapshot->packageName()), DirPath, false, true, SharedMap);
-            INK_TRY_ASSIGN(const auto Attached, ConsumerSession.attachMetadataModule(std::move(Adapter)));
-            static_cast<void>(Attached);
+            if (Snapshot->target() != ConsumerSession.target())
+            {
+                return Incompatible(Snapshot->packageName(), "dependency target differs from consumer target");
+            }
+            if (!Packages.insert(Snapshot->packageName()).second)
+            {
+                return Incompatible(Snapshot->packageName(), "conflicting package snapshots");
+            }
+            for (const auto& Path : Snapshot->modulePaths())
+            {
+                if (!Modules.insert(Path).second || ConsumerSession.findModuleByPath(Path))
+                {
+                    return Incompatible(Snapshot->packageName(), "conflicting module ownership");
+                }
+            }
+            const auto Deps = Snapshot->pinnedDependencies();
+            Work.insert(Work.end(), Deps.begin(), Deps.end());
+            Pending.push_back(Snapshot);
         }
 
-        // 2) Mount every concrete source module owned by Snapshot.
-        const auto& UpSess = Snapshot->session();
-        for (std::size_t ModIdx = 0U; ModIdx < UpSess.moduleCount(); ++ModIdx)
+        // Allocate the validated closure before binding any imports. Directory-only
+        // prefixes may be shared, concrete modules always have exactly one owner.
+        std::reverse(Pending.begin(), Pending.end());
+        for (const auto& Snapshot : Pending)
         {
-            const sema::ModuleId UpModId{static_cast<std::uint32_t>(ModIdx)};
-            const auto* SrcMod = UpSess.getSourceModule(UpModId);
-            if (SrcMod == nullptr)
+            State.MountedSnapshots.emplace(Snapshot->identity().SnapshotId, Snapshot);
+            for (const auto& Path : Snapshot->intermediateDirectories())
             {
-                continue;
+                if (Modules.contains(Path) || ConsumerSession.findModuleByPath(Path))
+                {
+                    continue;
+                }
+                const sema::ModuleId NextId{static_cast<std::uint32_t>(ConsumerSession.moduleCount())};
+                auto Adapter = std::make_unique<CheckedPackageModuleAdapter>(ConsumerSession, NextId, Snapshot, std::nullopt, std::string(Snapshot->packageName()), Path, false, true, SharedMap);
+                INK_TRY_ASSIGN(const auto Attached, ConsumerSession.attachMetadataModule(std::move(Adapter)));
+                static_cast<void>(Attached);
             }
-            const std::string Path(SrcMod->canonicalPath());
-            if (const auto Existing = ConsumerSession.findModuleByPath(Path))
+            const auto& UpSess = Snapshot->session();
+            for (const auto& Path : Snapshot->modulePaths())
             {
-                SharedMap->bindModuleId(Snapshot->identity().SnapshotId, UpModId, *Existing);
-                continue;
+                const auto UpModId = *UpSess.findModuleByPath(Path);
+                const auto* SrcMod = UpSess.getSourceModule(UpModId);
+                const sema::ModuleId NextId{static_cast<std::uint32_t>(ConsumerSession.moduleCount())};
+                auto Adapter = std::make_unique<CheckedPackageModuleAdapter>(ConsumerSession, NextId, Snapshot, UpModId, std::string(SrcMod->packageName()), Path, true, SrcMod->isDirectoryModule(), SharedMap);
+                INK_TRY_ASSIGN(const auto Attached, ConsumerSession.attachMetadataModule(std::move(Adapter)));
+                State.ModuleMap.emplace(std::make_pair(Snapshot->identity().SnapshotId, UpModId.Index), Attached);
             }
-            const sema::ModuleId NextId{static_cast<std::uint32_t>(ConsumerSession.moduleCount())};
-            auto Adapter = std::make_unique<CheckedPackageModuleAdapter>(ConsumerSession, NextId, Snapshot, UpModId, std::string(SrcMod->packageName()), Path, true, SrcMod->isDirectoryModule(), SharedMap);
-            INK_TRY_ASSIGN(const auto Attached, ConsumerSession.attachMetadataModule(std::move(Adapter)));
-            SharedMap->bindModuleId(Snapshot->identity().SnapshotId, UpModId, Attached);
         }
-
-        // 3) Synchronize module namespace trees & extension activations across all mounted snapshots
-        // (order-independent so mounting B before A still binds B's imports of A once A is mounted).
-        SharedMap->syncMountedBindings();
-
+        for (const auto& Snapshot : Pending)
+        {
+            ConsumerSession.bindBorrowedQuoteContext(Snapshot->session().syntheticAstContext(), [SharedMap, Snapshot](const frontend::ast::QuoteSubstitution& Binding, bool IsDynamicIdent)
+                                                     {
+                                                         return SharedMap->State->importBoundFragment(*SharedMap, *Snapshot, Binding, IsDynamicIdent);
+                                                     });
+            SharedMap->syncMountedBindings(*Snapshot);
+        }
         return {};
     }
 
@@ -3619,22 +3634,7 @@ namespace ink::toolchain::workspace
         }
         Store->Target.emplace(*Request.Target);
 
-        // Pin direct dependencies (and index transitive snapshots without changing mount list).
-        for (const auto& Dep : Request.PinnedDependencies)
-        {
-            if (Dep == nullptr)
-            {
-                Store->Diagnostics->report(core::makeDiagnostic<core::DiagnosticKind::InkMetaIncompatibleDependency>(core::SourceRange{}, Request.Node.PackageName, "dependency snapshot is unavailable"));
-                Outcome.Diagnostics = Store->Collector->takeDiagnostics();
-                return Outcome;
-            }
-            Store->PinnedDependencies.push_back(Dep);
-            Store->ClosureById.emplace(Dep->identity().SnapshotId, Dep);
-            for (const auto& [Cid, CSnap] : Dep->Impl->ClosureById)
-            {
-                Store->ClosureById.emplace(Cid, CSnap);
-            }
-        }
+        Store->PinnedDependencies.assign(Request.PinnedDependencies.begin(), Request.PinnedDependencies.end());
 
         // Load, tokenize, preprocess, and parse all source files of this package.
         struct LoadedModuleFile
@@ -3649,9 +3649,14 @@ namespace ink::toolchain::workspace
         std::vector<LoadedModuleFile> LoadedFiles;
         LoadedFiles.reserve(Request.Node.SourceFiles.size());
 
-        frontend::preprocessor::PreprocessorStandardOptions PreprocOpts;
-        PreprocOpts.Target = *Store->Target;
-        const auto PreprocEnvRes = frontend::preprocessor::PreprocessorEnvironment::createStandard(PreprocOpts);
+        if (Request.Preprocessor && Request.Preprocessor->Target != *Store->Target)
+        {
+            Store->Diagnostics->report(core::makeDiagnostic<core::DiagnosticKind::DriverInvalidTargetSpec>({}, Request.NormalizedTriple, "preprocessor and package targets differ"));
+            Outcome.Diagnostics = Store->Collector->takeDiagnostics();
+            return Outcome;
+        }
+        const frontend::preprocessor::PreprocessorStandardOptions Defaults{.Target = *Store->Target};
+        const auto PreprocEnvRes = frontend::preprocessor::PreprocessorEnvironment::createStandard(Request.Preprocessor ? *Request.Preprocessor : Defaults);
         if (!PreprocEnvRes)
         {
             Store->Diagnostics->report(core::makeDiagnostic<core::DiagnosticKind::DriverInvalidConfigOverride>(core::SourceRange{}, "target", PreprocEnvRes.error().Message));
@@ -3660,6 +3665,7 @@ namespace ink::toolchain::workspace
         }
         const auto& PreprocEnv = *PreprocEnvRes;
 
+        core::PhysicalFileSet PhysicalFiles;
         bool FrontendOk = true;
         for (const auto& File : Request.Node.SourceFiles)
         {
@@ -3679,6 +3685,14 @@ namespace ink::toolchain::workspace
                 if (!ReadRes)
                 {
                     Store->Diagnostics->report(std::move(ReadRes.error()));
+                    FrontendOk = false;
+                    continue;
+                }
+                const auto Inserted = PhysicalFiles.insert(File.PhysicalPath);
+                if (!Inserted || !*Inserted)
+                {
+                    const auto Name = pathToUtf8(File.PhysicalPath);
+                    Store->Diagnostics->report(Inserted ? core::makeDiagnostic<core::DiagnosticKind::SemaModulePhysicalFileAlias>({}, File.CanonicalModulePath, Name) : core::makeDiagnostic<core::DiagnosticKind::DriverSourceReadFailed>({}, Name, "unable to compare source file identities"));
                     FrontendOk = false;
                     continue;
                 }
@@ -3779,15 +3793,11 @@ namespace ink::toolchain::workspace
         Store->Session = std::make_unique<sema::SemaSession>(*Store->Context, *Store->Target, std::move(SemaOpts));
         Store->IdentityMap = std::make_shared<CrossSessionIdentityMap>(*Store->Session);
 
-        // Mount all pinned dependency snapshots via shared bidirectional identity map.
-        for (const auto& Dep : Store->PinnedDependencies)
+        if (auto Mount = mountDependencies(*Store->Session, Store->PinnedDependencies, Store->IdentityMap); !Mount)
         {
-            if (auto MountErr = mountCheckedPackage(*Store->Session, Dep, Store->IdentityMap); !MountErr)
-            {
-                Store->Diagnostics->report(std::move(MountErr.error()));
-                Outcome.Diagnostics = Store->Collector->takeDiagnostics();
-                return Outcome;
-            }
+            Store->Diagnostics->report(std::move(Mount.error()));
+            Outcome.Diagnostics = Store->Collector->takeDiagnostics();
+            return Outcome;
         }
 
         // Register this package's source modules.
@@ -3834,8 +3844,15 @@ namespace ink::toolchain::workspace
             return Outcome;
         }
 
+        if (Store->SealedOutput.TargetFailure)
+        {
+            const auto& Target = *Store->Target;
+            const auto Triple = Request.NormalizedTriple.empty() ? std::string(target::targetArchName(Target.arch())) + "-" + std::string(target::targetOSName(Target.os())) + "-" + std::string(Target.abiEnvironment()) : Request.NormalizedTriple;
+            const auto& Failure = *Store->SealedOutput.TargetFailure;
+            Store->Diagnostics->report(driver::targetCapabilityDiagnostic(Failure.Source, Failure.Span, Triple, Failure.Description));
+        }
         Outcome.Diagnostics = Store->Collector->takeDiagnostics();
-        if (!Store->SealedOutput.Succeeded)
+        if (!Store->SealedOutput.Succeeded || Store->SealedOutput.TargetFailure)
         {
             // Failure never delivers a snapshot.
             return Outcome;
@@ -3866,12 +3883,12 @@ namespace ink::toolchain::workspace
             }
 
             // Never fall back to any historical snapshot if an upstream dependency failed.
-            const auto Closure = Graph.transitiveClosure(NodeIdx);
+            // Each edge pins its direct provider. mountDependencies walks the shared DAG once per consumer.
             bool UpstreamFailed = false;
             std::string FailedDepName;
             std::vector<std::shared_ptr<const CheckedPackage>> PinnedDeps;
-            PinnedDeps.reserve(Closure.size());
-            for (const std::uint32_t DepIdx : Closure)
+            PinnedDeps.reserve(Node.DirectDepIndices.size());
+            for (const std::uint32_t DepIdx : Node.DirectDepIndices)
             {
                 if (NodeFailed[DepIdx] || Snapshots[DepIdx] == nullptr)
                 {
@@ -3900,6 +3917,11 @@ namespace ink::toolchain::workspace
             }
             Req.EnforceDirectDependencies = true;
             Req.Target = Options.Target;
+            Req.NormalizedTriple = Options.NormalizedTriple;
+            if (const auto It = Options.PackagePreprocessors.find(Node.PackageName); It != Options.PackagePreprocessors.end())
+            {
+                Req.Preprocessor = It->second;
+            }
             Req.FrontendLimits = Options.FrontendLimits;
             Req.SemaLimits = Options.SemaLimits;
             Req.Cancel = Options.Cancel;

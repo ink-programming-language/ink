@@ -68,8 +68,8 @@ namespace ink::sema
             hir::DefId DeclDef;
             const hir::MonomorphKey* InstanceKey = nullptr;
             bool DefinedInCurrentPackage = false;
-            hir::DefId AllocMethodDef;
-            hir::DefId FreeMethodDef;
+            hir::ResolvedMethodRef AllocMethod;
+            hir::ResolvedMethodRef FreeMethod;
     };
 
     class GlobalAllocatorValidator final

@@ -41,12 +41,12 @@ namespace ink::sema
         Active->Builder->registerCleanupAction(Scope, {.Kind = hir::CleanupActionKind::DropSlotIfFlagged, .TargetSlot = Slot, .ConditionFlag = Flag, .Source = Active->Source, .Span = Span, .Origin = Active->Builder->currentOrigin()});
     }
 
-    CheckedExprResult::OverloadSet TypeChecker::lookupInstanceMethods(const CheckedExprResult& Base, core::Name Name, core::SourceRange Span, hir::DefId* HiddenPrivateOut, bool* ExplicitImplHitOut, std::unordered_map<hir::DefId, const hir::MonomorphKey*, hir::DefIdHash>* HostInstancesOut)
+    CheckedExprResult::OverloadSet TypeChecker::lookupInstanceMethods(const CheckedExprResult& Base, core::Name Name, core::SourceRange Span, hir::DefId* HiddenPrivateOut, bool* ExplicitImplHitOut, CandidateHosts* HostInstancesOut)
     {
         return lookupMethods(Base, Name, Span, false, HiddenPrivateOut, ExplicitImplHitOut, HostInstancesOut);
     }
 
-    CheckedExprResult::OverloadSet TypeChecker::lookupMethods(const CheckedExprResult& Base, core::Name Name, core::SourceRange Span, bool Static, hir::DefId* HiddenPrivateOut, bool* ExplicitImplHitOut, std::unordered_map<hir::DefId, const hir::MonomorphKey*, hir::DefIdHash>* HostInstancesOut)
+    CheckedExprResult::OverloadSet TypeChecker::lookupMethods(const CheckedExprResult& Base, core::Name Name, core::SourceRange Span, bool Static, hir::DefId* HiddenPrivateOut, bool* ExplicitImplHitOut, CandidateHosts* HostInstancesOut)
     {
         const auto& Table = Session.typeTable();
         const auto Host = Table.get(Base.Type).NominalDef;
@@ -113,10 +113,6 @@ namespace ink::sema
                 {
                     continue;
                 }
-                if (HostInstancesOut != nullptr)
-                {
-                    (*HostInstancesOut)[Slot.Requirement.MethodDef] = Table.get(Slot.Requirement.DeclaringInterface).InstanceKey;
-                }
                 Matching.push_back({Slot.Requirement.DeclaringInterface, Slot.Requirement.MethodDef, Detail});
             }
             CheckedExprResult::OverloadSet Candidates;
@@ -137,17 +133,20 @@ namespace ink::sema
                 }
                 if (!Dominated && (!Matching[I].Detail->Signature.ReceiverIsMutRef || Base.Category == hir::PlaceCategory::MutablePlace))
                 {
-                    Candidates.push_back(Matching[I].MethodDef);
+                    if (HostInstancesOut)
+                    {
+                        HostInstancesOut->add(Matching[I].MethodDef, Table.get(Matching[I].DeclIface).InstanceKey);
+                    }
+                    if (!std::ranges::contains(Candidates, Matching[I].MethodDef))
+                    {
+                        Candidates.push_back(Matching[I].MethodDef);
+                    }
                 }
             }
             return Candidates;
         }
 
         VisibilityAccessContext Access{.FromModule = Active->OwnerModule};
-        if (const auto* Owner = Session.findLoadedDeclHeader(Active->OwnerDef))
-        {
-            Access.AccessHostType = Table.findNominal(Owner->OwnerDef).value_or(hir::TypeId{});
-        }
         VisibilityChecker Visibility(Session);
         CheckedExprResult::OverloadSet Candidates;
         std::vector<const SemFunctionDetail*> SeenVirtualOrConcrete;
@@ -172,7 +171,7 @@ namespace ink::sema
                         Candidates.push_back(SlotMethod.MethodDef);
                         if (HostInstancesOut != nullptr)
                         {
-                            (*HostInstancesOut)[SlotMethod.MethodDef] = SlotMethod.InstanceKey;
+                            HostInstancesOut->add(SlotMethod.MethodDef, SlotMethod.InstanceKey);
                         }
                         SeenVirtualOrConcrete.push_back(Detail);
                     }
@@ -186,7 +185,8 @@ namespace ink::sema
         }
 
         hir::TypeId CurType = Base.Type;
-        for (std::size_t Depth = 0U; CurType.valid() && Depth < 256U; ++Depth)
+        std::unordered_set<hir::TypeId> VisitedTypes;
+        while (CurType.valid() && VisitedTypes.insert(CurType).second)
         {
             const auto& CurTypeInfo = Table.get(CurType);
             const auto CurDef = CurTypeInfo.NominalDef;
@@ -239,7 +239,7 @@ namespace ink::sema
                                     Candidates.push_back(Entry.Def);
                                     if (HostInstancesOut != nullptr)
                                     {
-                                        (*HostInstancesOut)[Entry.Def] = CurInstance;
+                                        HostInstancesOut->add(Entry.Def, CurInstance);
                                     }
                                 }
                                 else if (HiddenPrivateOut != nullptr && !HiddenPrivateOut->valid())
@@ -278,10 +278,10 @@ namespace ink::sema
                                 }
                             }
                             // Skip base member shadowed by derived member with identical signature.
-                            if (Depth > 0U && std::ranges::any_of(SeenVirtualOrConcrete, [&](const SemFunctionDetail* Existing)
-                                                                  {
-                                                                      return SameMethodParams(*Existing, *Detail);
-                                                                  }))
+                            if (CurType != Base.Type && std::ranges::any_of(SeenVirtualOrConcrete, [&](const SemFunctionDetail* Existing)
+                                                                            {
+                                                                                return SameMethodParams(*Existing, *Detail);
+                                                                            }))
                             {
                                 continue;
                             }
@@ -292,7 +292,7 @@ namespace ink::sema
                                     Candidates.push_back(Entry.Def);
                                     if (HostInstancesOut != nullptr)
                                     {
-                                        (*HostInstancesOut)[Entry.Def] = CurInstance;
+                                        HostInstancesOut->add(Entry.Def, CurInstance);
                                     }
                                     SeenVirtualOrConcrete.push_back(Detail);
                                 }
@@ -325,7 +325,7 @@ namespace ink::sema
         // Also include adopted interface default methods (public non-virtual members) not shadowed by concrete methods.
         if (!Static && BaseHier)
         {
-            std::unordered_set<hir::DefId, hir::DefIdHash> SeenAdopted;
+            std::unordered_set<InstantiatedDeclKey, InstantiatedDeclKeyHash> SeenAdopted;
             for (const hir::TypeId IfaceType : BaseHier->AllInterfaces)
             {
                 const auto BindIt = BaseHier->InterfaceBindings.find(IfaceType);
@@ -335,7 +335,7 @@ namespace ink::sema
                 }
                 for (const auto& Slot : BindIt->second)
                 {
-                    if (!Slot.IsAdoptedDefault || !Slot.BoundImpl.valid() || !SeenAdopted.insert(Slot.BoundImpl.MethodDef).second)
+                    if (!Slot.IsAdoptedDefault || !Slot.BoundImpl.valid() || !SeenAdopted.insert({Slot.BoundImpl.MethodDef, Slot.BoundImpl.InstanceKey}).second)
                     {
                         continue;
                     }
@@ -344,7 +344,7 @@ namespace ink::sema
                     {
                         continue;
                     }
-                    const auto* Detail = Session.readFunctionSignature(Slot.BoundImpl.MethodDef, Active->Source, Span);
+                    const auto* Detail = Session.readFunctionSignature(Slot.BoundImpl.MethodDef, Active->Source, Span, Slot.BoundImpl.InstanceKey);
                     if (!Detail)
                     {
                         continue;
@@ -355,7 +355,14 @@ namespace ink::sema
                                                               });
                     if (!Shadowed && (!Detail->Signature.ReceiverIsMutRef || Base.Category == hir::PlaceCategory::MutablePlace))
                     {
-                        Candidates.push_back(Slot.BoundImpl.MethodDef);
+                        if (HostInstancesOut)
+                        {
+                            HostInstancesOut->add(Slot.BoundImpl.MethodDef, Slot.BoundImpl.InstanceKey);
+                        }
+                        if (!std::ranges::contains(Candidates, Slot.BoundImpl.MethodDef))
+                        {
+                            Candidates.push_back(Slot.BoundImpl.MethodDef);
+                        }
                         SeenVirtualOrConcrete.push_back(Detail);
                     }
                 }
@@ -364,11 +371,18 @@ namespace ink::sema
         return Candidates;
     }
 
-    std::vector<CheckedExprResult::OverloadSet> TypeChecker::lookupExtendMethodLayers(hir::TypeId StaticType, hir::PlaceCategory RecvCategory, core::Name Name, core::SourceRange Span, bool Static, hir::DefId* HiddenPrivateOut, std::unordered_map<hir::DefId, const hir::MonomorphKey*, hir::DefIdHash>* HostInstancesOut)
+    std::vector<CheckedExprResult::OverloadSet> TypeChecker::lookupExtendMethodLayers(hir::TypeId StaticType, hir::PlaceCategory RecvCategory, core::Name Name, core::SourceRange Span, bool Static, hir::DefId* HiddenPrivateOut, CandidateHosts* HostInstancesOut)
     {
+        return lookupExtendLayers(StaticType, RecvCategory, Name, Span, Static ? ExtendLookupKind::StaticMethod : ExtendLookupKind::InstanceMethod, HiddenPrivateOut, HostInstancesOut);
+    }
+
+    std::vector<CheckedExprResult::OverloadSet> TypeChecker::lookupExtendLayers(hir::TypeId StaticType, hir::PlaceCategory RecvCategory, core::Name Name, core::SourceRange Span, ExtendLookupKind Kind, hir::DefId* HiddenPrivateOut, CandidateHosts* HostInstancesOut, CheckedExprResult::OverloadSet* NonMethodsOut)
+    {
+        const bool Static = Kind == ExtendLookupKind::StaticMethod;
         std::vector<CheckedExprResult::OverloadSet> Layers;
         INK_RETURN_IF(!StaticType.valid(), Layers);
-        auto VisibleExt = Session.unwrapModuleLoad(Session.extendRegistry().visibleExtensionsFor(Active->OwnerModule, std::nullopt));
+        const auto LookupModule = Active->ExtensionDefinitionModule.value_or(Active->OwnerModule);
+        auto VisibleExt = Session.unwrapModuleLoad(Session.extendRegistry().visibleExtensionsFor(Active->OwnerModule, Active->ExtensionDefinitionModule));
         INK_RETURN_IF(!VisibleExt, Layers);
         if (Active->InstanceKey != nullptr)
         {
@@ -388,11 +402,11 @@ namespace ink::sema
         }
 
         auto& Engine = Session.queryEngine();
-        if (const auto* OwnerMod = Session.getSourceModule(Active->OwnerModule))
+        if (const auto* OwnerMod = Session.getSourceModule(LookupModule))
         {
             Engine.recordDependency(QueryKey::makeDecl(QueryKind::ExpandDeclScope, OwnerMod->moduleDef()), Active->Source, Span);
         }
-        for (const ModuleId ActMod : Session.extendRegistry().activatedSourcesOf(Active->OwnerModule))
+        for (const ModuleId ActMod : Session.extendRegistry().activatedSourcesOf(LookupModule))
         {
             if (const auto* SrcAct = Session.getSourceModule(ActMod))
             {
@@ -400,61 +414,24 @@ namespace ink::sema
             }
         }
 
-        VisibilityAccessContext Access{.FromModule = Active->OwnerModule};
-        if (const auto* Owner = Session.findLoadedDeclHeader(Active->OwnerDef))
-        {
-            Access.AccessHostType = Session.typeTable().findNominal(Owner->OwnerDef).value_or(hir::TypeId{});
-        }
+        VisibilityAccessContext Access{.FromModule = LookupModule};
         VisibilityChecker Visibility(Session);
 
         // Walk StaticType -> DirectBaseType (classes only; non-classes visit 1 layer).
         // Exact static target match only (no array->slice / mut_slice->slice conversion to activate extend).
         hir::TypeId CurType = StaticType;
-        for (std::size_t Depth = 0U; CurType.valid() && Depth < 256U; ++Depth)
+        std::unordered_set<hir::TypeId> VisitedTypes;
+        while (CurType.valid() && VisitedTypes.insert(CurType).second)
         {
             CheckedExprResult::OverloadSet Layer;
             for (const hir::DefId ExtDef : *VisibleExt)
             {
-                Engine.recordDependency(QueryKey::makeDecl(QueryKind::ExtendValidate, ExtDef), Active->Source, Span);
-                const ValidatedExtend* Valid = Session.findValidatedExtend(ExtDef);
-                if (Valid == nullptr)
+                const auto* Members = Types.matchExtension(ExtDef, CurType, LookupModule, Active->Source, Span);
+                if (!Members)
                 {
                     continue;
                 }
-                const ExpandedContainer* Members = nullptr;
-                const hir::MonomorphKey* ExtInstanceKey = nullptr;
-                if (!Valid->IsGenericExtend)
-                {
-                    if (Valid->ConcreteTargetType != CurType)
-                    {
-                        continue;
-                    }
-                    Members = Session.findExpandedContainer(ExtDef, nullptr);
-                }
-                else if (Instantiator != nullptr && Valid->Template != nullptr && Valid->TargetPattern != nullptr)
-                {
-                    CandidateDiagnostics TrialDiags;
-                    CandidateEffectScope Effect(Session.diagEmitter(), TrialDiags);
-                    SfinaeDiagTrap Trap(Session.diagEmitter());
-                    auto Matched = Instantiator->deducer().matchTypePattern(*Valid->Template, Valid->TargetPattern, CurType, Valid->Template->DefinitionScope, true, Active->Source, Span);
-                    if (Trap.encounteredHardError() || !Matched.succeeded())
-                    {
-                        continue;
-                    }
-                    ExtInstanceKey = Instantiator->internMonomorphKey(nullptr, ExtDef, Matched.CanonicalArgs);
-                    auto InstExt = Instantiator->instantiateExtend(ExtDef, *ExtInstanceKey, CurType, Active->OwnerModule, Active->Source, Span, true);
-                    if (Trap.encounteredHardError() || !InstExt.has_value() || *InstExt == nullptr)
-                    {
-                        continue;
-                    }
-                    Members = *InstExt;
-                    Session.nameResolver().scope(Members->ContainerScope).BoundSelfType = CurType;
-                }
-                if (Members == nullptr)
-                {
-                    continue;
-                }
-                Engine.recordDependency(QueryKey::makeDecl(QueryKind::ExpandDeclScope, ExtDef, ExtInstanceKey), Active->Source, Span);
+                const auto* ExtInstanceKey = Members->InstanceKey;
                 const auto& Syms = Session.nameResolver().scope(Members->ContainerScope).Symbols;
                 const auto It = Syms.find(Name);
                 const ModuleId ExtMod{ExtDef.ModuleIndex};
@@ -473,7 +450,7 @@ namespace ink::sema
                             auto& Observed = Probe.PendingDeclarations.emplace_back();
                             Observed.Def = Entry.Def;
                             const auto* Method = Session.findLoadedDeclHeader(Entry.Def);
-                            if (!Method || Method->Kind != SemDeclKind::Method || Method->IsStatic != Static)
+                            if (!Method)
                             {
                                 continue;
                             }
@@ -486,29 +463,26 @@ namespace ink::sema
                                     Observed.ContentVersion = TypeKeyEncoder::computeFnv1a64({reinterpret_cast<const std::uint8_t*>(Text.data()), Text.size()});
                                 }
                             }
+                            const bool IsNonMethod = NonMethodsOut && (Method->Kind == SemDeclKind::TypeAlias || Method->Kind == SemDeclKind::StaticField);
+                            const bool MatchesKind = IsNonMethod || (Method->Kind == SemDeclKind::Method && (Kind == ExtendLookupKind::QualifiedMethod || Method->IsStatic == Static));
+                            if (!MatchesKind)
+                            {
+                                continue;
+                            }
                             if (Visibility.canAccess(Entry.Def, Access))
                             {
-                                if (Method->IsTemplate)
+                                if (!IsNonMethod && !Method->IsTemplate)
                                 {
-                                    Layer.push_back(Entry.Def);
-                                    if (HostInstancesOut != nullptr)
+                                    const auto* Detail = Session.readFunctionSignature(Entry.Def, Active->Source, Span, ExtInstanceKey);
+                                    if (!Detail || (!Method->IsStatic && Detail->Signature.ReceiverIsMutRef && RecvCategory != hir::PlaceCategory::MutablePlace))
                                     {
-                                        (*HostInstancesOut)[Entry.Def] = ExtInstanceKey;
+                                        continue;
                                     }
-                                    continue;
                                 }
-                                if (ExtInstanceKey != nullptr && Session.findFunctionDetail(Entry.Def, ExtInstanceKey) == nullptr)
+                                (IsNonMethod ? *NonMethodsOut : Layer).push_back(Entry.Def);
+                                if (HostInstancesOut != nullptr)
                                 {
-                                    static_cast<void>(Types.resolveFuncSignature(Entry.Def, ExtInstanceKey, Members->ContainerScope));
-                                }
-                                const auto* Detail = Session.readFunctionSignature(Entry.Def, Active->Source, Span, ExtInstanceKey);
-                                if (Detail && (Static || !Detail->Signature.ReceiverIsMutRef || RecvCategory == hir::PlaceCategory::MutablePlace))
-                                {
-                                    Layer.push_back(Entry.Def);
-                                    if (HostInstancesOut != nullptr)
-                                    {
-                                        (*HostInstancesOut)[Entry.Def] = ExtInstanceKey;
-                                    }
+                                    HostInstancesOut->add(Entry.Def, ExtInstanceKey);
                                 }
                             }
                             else if (HiddenPrivateOut != nullptr && !HiddenPrivateOut->valid())
@@ -520,6 +494,10 @@ namespace ink::sema
                     }
                 }
             }
+            if (NonMethodsOut && !NonMethodsOut->empty())
+            {
+                break;
+            }
             if (!Layer.empty())
             {
                 Layers.push_back(std::move(Layer));
@@ -530,127 +508,7 @@ namespace ink::sema
         return Layers;
     }
 
-    std::vector<hir::DefId> TypeChecker::lookupExtendNonMethod(hir::TypeId StaticType, core::Name Name, core::SourceRange Span, hir::DefId* HiddenPrivateOut, std::unordered_map<hir::DefId, const hir::MonomorphKey*, hir::DefIdHash>* HostInstancesOut)
-    {
-        std::vector<hir::DefId> Matches;
-        INK_RETURN_IF(!StaticType.valid(), Matches);
-        const auto VisibleExt = Session.unwrapModuleLoad(Session.extendRegistry().visibleExtensionsFor(Active->OwnerModule, std::nullopt));
-        INK_RETURN_IF(!VisibleExt, Matches);
-
-        auto& Engine = Session.queryEngine();
-        if (const auto* OwnerMod = Session.getSourceModule(Active->OwnerModule))
-        {
-            Engine.recordDependency(QueryKey::makeDecl(QueryKind::ExpandDeclScope, OwnerMod->moduleDef()), Active->Source, Span);
-        }
-        for (const ModuleId ActMod : Session.extendRegistry().activatedSourcesOf(Active->OwnerModule))
-        {
-            if (const auto* SrcAct = Session.getSourceModule(ActMod))
-            {
-                Engine.recordDependency(QueryKey::makeDecl(QueryKind::ExpandDeclScope, SrcAct->moduleDef()), Active->Source, Span);
-            }
-        }
-
-        VisibilityAccessContext Access{.FromModule = Active->OwnerModule};
-        if (const auto* Owner = Session.findLoadedDeclHeader(Active->OwnerDef))
-        {
-            Access.AccessHostType = Session.typeTable().findNominal(Owner->OwnerDef).value_or(hir::TypeId{});
-        }
-        VisibilityChecker Visibility(Session);
-
-        hir::TypeId CurType = StaticType;
-        for (std::size_t Depth = 0U; CurType.valid() && Depth < 256U; ++Depth)
-        {
-            for (const hir::DefId ExtDef : *VisibleExt)
-            {
-                Engine.recordDependency(QueryKey::makeDecl(QueryKind::ExtendValidate, ExtDef), Active->Source, Span);
-                const ValidatedExtend* Valid = Session.findValidatedExtend(ExtDef);
-                if (Valid == nullptr)
-                {
-                    continue;
-                }
-                const ExpandedContainer* Members = nullptr;
-                const hir::MonomorphKey* ExtInstanceKey = nullptr;
-                if (!Valid->IsGenericExtend)
-                {
-                    if (Valid->ConcreteTargetType != CurType)
-                    {
-                        continue;
-                    }
-                    Members = Session.findExpandedContainer(ExtDef, nullptr);
-                }
-                else if (Instantiator != nullptr && Valid->Template != nullptr && Valid->TargetPattern != nullptr)
-                {
-                    CandidateDiagnostics TrialDiags;
-                    CandidateEffectScope Effect(Session.diagEmitter(), TrialDiags);
-                    SfinaeDiagTrap Trap(Session.diagEmitter());
-                    auto Matched = Instantiator->deducer().matchTypePattern(*Valid->Template, Valid->TargetPattern, CurType, Valid->Template->DefinitionScope, true, Active->Source, Span);
-                    if (Trap.encounteredHardError() || !Matched.succeeded())
-                    {
-                        continue;
-                    }
-                    ExtInstanceKey = Instantiator->internMonomorphKey(nullptr, ExtDef, Matched.CanonicalArgs);
-                    auto InstExt = Instantiator->instantiateExtend(ExtDef, *ExtInstanceKey, CurType, Active->OwnerModule, Active->Source, Span, true);
-                    if (Trap.encounteredHardError() || !InstExt.has_value() || *InstExt == nullptr)
-                    {
-                        continue;
-                    }
-                    Members = *InstExt;
-                    Session.nameResolver().scope(Members->ContainerScope).BoundSelfType = CurType;
-                }
-                if (Members == nullptr)
-                {
-                    continue;
-                }
-                Engine.recordDependency(QueryKey::makeDecl(QueryKind::ExpandDeclScope, ExtDef, ExtInstanceKey), Active->Source, Span);
-                const auto& Syms = Session.nameResolver().scope(Members->ContainerScope).Symbols;
-                if (const auto It = Syms.find(Name); It != Syms.end())
-                {
-                    for (const auto& Entry : It->second)
-                    {
-                        const auto* Hdr = Session.findLoadedDeclHeader(Entry.Def);
-                        if (!Hdr || (Hdr->Kind != SemDeclKind::StaticField && Hdr->Kind != SemDeclKind::TypeAlias))
-                        {
-                            continue;
-                        }
-                        if (Visibility.canAccess(Entry.Def, Access))
-                        {
-                            if (Hdr->Kind == SemDeclKind::TypeAlias && ExtInstanceKey != nullptr && Session.findTypeAliasDetail(Entry.Def, ExtInstanceKey) == nullptr && Hdr->AstDecl != nullptr)
-                            {
-                                const auto* AliasAst = frontend::ast::cast<frontend::ast::TypeAliasDecl>(Hdr->AstDecl);
-                                const hir::TypeId Resolved = Types.resolveTypeExpr(AliasAst->AliasedExpr, Members->ContainerScope, Hdr->Hygiene, TypePositionKind::GeneralTypeExpr, ExtInstanceKey, Hdr->IsComptime);
-                                if (Resolved != Session.typeTable().builtinError())
-                                {
-                                    SemTypeAliasDetail Detail;
-                                    Detail.TargetExprSyntax = AliasAst->AliasedExpr;
-                                    Detail.DefinitionScope = Members->ContainerScope;
-                                    Detail.ResolvedTargetType = Resolved;
-                                    Session.storeTypeAliasDetail(Entry.Def, std::move(Detail), ExtInstanceKey);
-                                }
-                            }
-                            Matches.push_back(Entry.Def);
-                            if (HostInstancesOut != nullptr)
-                            {
-                                (*HostInstancesOut)[Entry.Def] = ExtInstanceKey;
-                            }
-                        }
-                        else if (HiddenPrivateOut != nullptr && !HiddenPrivateOut->valid())
-                        {
-                            *HiddenPrivateOut = Entry.Def;
-                        }
-                    }
-                }
-            }
-            if (!Matches.empty())
-            {
-                break;
-            }
-            const auto* CurInfo = Session.layoutTable().findNominalInfo(CurType);
-            CurType = CurInfo ? CurInfo->DirectBaseType : hir::TypeId{};
-        }
-        return Matches;
-    }
-
-    CheckedExprResult TypeChecker::checkFieldOrMethod(CheckedExprResult Base, const frontend::ast::MemberAccessExpr& Expr, ScopeId CurrentScope, ExprUse Use)
+    CheckedExprResult TypeChecker::checkFieldOrMethod(CheckedExprResult Base, const frontend::ast::MemberAccessExpr& Expr, ScopeId CurrentScope, ExprUse Use, bool IsSuper)
     {
         const auto Err = CheckedExprResult::error(Session.typeTable().builtinError());
         INK_RETURN_IF(Base.isError(), Err);
@@ -688,13 +546,17 @@ namespace ink::sema
         }
         INK_RETURN_IF(Expr.AccessKind == frontend::ast::MemberAccessKind::QuestionDot, Missing());
 
+        if (IsSuper && (Text == protocolName(ProtocolMethod::Construct) || Text == protocolName(ProtocolMethod::Init) || Text == protocolName(ProtocolMethod::Deinit)))
+        {
+            return errorExpr<core::DiagnosticKind::SemaInvalidSuperOrNewDeleteUse>(Expr.Member.Span, Text, "super", "lifecycle method cannot be called via 'super'");
+        }
         if (DynMember && DynMember->IsIdentityMemberRef)
         {
             const hir::TypeId RecvObjTy = Base.Type;
             const bool OwnerMatches = DynMember->BoundOwnerType.valid() && (RecvObjTy == DynMember->BoundOwnerType || ConversionChecker::isDerivedClassOf(Session, RecvObjTy, DynMember->BoundOwnerType));
             const SemDeclHeader* BoundHdr = DynMember->BoundMemberDef.valid() ? Session.findLoadedDeclHeader(DynMember->BoundMemberDef) : nullptr;
             const bool IsValidMemberKind = BoundHdr != nullptr && (BoundHdr->Kind == SemDeclKind::Field || BoundHdr->Kind == SemDeclKind::StaticField || BoundHdr->Kind == SemDeclKind::Method || BoundHdr->Kind == SemDeclKind::ExplicitInterfaceImplMethod || BoundHdr->Kind == SemDeclKind::Constructor || BoundHdr->Kind == SemDeclKind::InitHookMethod || BoundHdr->Kind == SemDeclKind::DeinitMethod);
-            if (!OwnerMatches || !IsValidMemberKind)
+            if (!OwnerMatches || !IsValidMemberKind || (IsSuper && (BoundHdr->IsStatic || BoundHdr->Kind == SemDeclKind::StaticField)))
             {
                 return errorExpr<core::DiagnosticKind::SemaDynamicMemberIdentityMismatch>(Expr.Member.Span, Text, formatTypeName(Session, RecvObjTy));
             }
@@ -707,10 +569,6 @@ namespace ink::sema
                 return errorExpr<core::DiagnosticKind::SemaDynamicMemberIdentityMismatch>(Expr.Member.Span, Text, formatTypeName(Session, RecvObjTy));
             }
             VisibilityAccessContext Access{.FromModule = Active->OwnerModule};
-            if (const auto* Owner = Session.findLoadedDeclHeader(Active->OwnerDef))
-            {
-                Access.AccessHostType = Table.findNominal(Owner->OwnerDef).value_or(hir::TypeId{});
-            }
             VisibilityChecker Visibility(Session);
             INK_RETURN_IF(!Visibility.checkAccessOrDiagnose(BoundHdr->Def, Access, Active->Source, Expr.Member.Span), Err);
             if (BoundHdr->Kind == SemDeclKind::Field)
@@ -781,10 +639,6 @@ namespace ink::sema
             return Result;
         }
         VisibilityAccessContext Access{.FromModule = Active->OwnerModule};
-        if (const auto* Owner = Session.findLoadedDeclHeader(Active->OwnerDef))
-        {
-            Access.AccessHostType = Table.findNominal(Owner->OwnerDef).value_or(hir::TypeId{});
-        }
         VisibilityChecker Visibility(Session);
         // Handle built-in slice[T] / mut_slice[T] methods defined in std.builtin source (len, asPtr, asMutPtr)
         // before NominalTypeInfo dispatch so repeated calls never lose SliceInstKey and never trigger slice field lookup.
@@ -824,7 +678,7 @@ namespace ink::sema
                 if (const auto It = Syms.find(Name); It != Syms.end())
                 {
                     CheckedExprResult::OverloadSet SliceCands;
-                    std::unordered_map<hir::DefId, const hir::MonomorphKey*, hir::DefIdHash> SliceHosts;
+                    CandidateHosts SliceHosts;
                     for (const auto& Entry : It->second)
                     {
                         const auto* MHdr = Session.findLoadedDeclHeader(Entry.Def);
@@ -835,13 +689,14 @@ namespace ink::sema
                                 static_cast<void>(Types.resolveFuncSignature(Entry.Def, SliceInstKey));
                             }
                             SliceCands.push_back(Entry.Def);
-                            SliceHosts[Entry.Def] = SliceInstKey;
+                            SliceHosts.add(Entry.Def, SliceInstKey);
                         }
                     }
                     if (!SliceCands.empty())
                     {
                         CheckedExprResult Method;
                         Method.Payload = std::move(SliceCands);
+                        Method.FallbackLayers = lookupExtendMethodLayers(Base.Type, Base.Category, Name, Span, false, nullptr, &SliceHosts);
                         Method.CandidateHostInstances = std::move(SliceHosts);
                         Method.HostInstanceKey = SliceInstKey;
                         Method.Receiver = Base.expression();
@@ -855,7 +710,7 @@ namespace ink::sema
         {
             INK_RETURN_IF(Use != ExprUse::Callee, Missing());
             hir::DefId HiddenPrivate;
-            std::unordered_map<hir::DefId, const hir::MonomorphKey*, hir::DefIdHash> Hosts;
+            CandidateHosts Hosts;
             auto ExtLayers = lookupExtendMethodLayers(Base.Type, Base.Category, Name, Span, false, &HiddenPrivate, &Hosts);
             if (ExtLayers.empty())
             {
@@ -874,7 +729,46 @@ namespace ink::sema
             return Method;
         }
         Session.queryEngine().recordDependency(QueryKey::makeType(QueryKind::NominalInfoBuild, Base.Type), Active->Source, Span);
-        const auto Field = std::ranges::find(Info->Fields, Name, &hir::FieldMeta::Name);
+        // Physical layout puts the base first. Lookup instead starts at the most derived
+        // declaration, even when a private base field is visible in the calling module.
+        auto Field = Info->Fields.end();
+        bool StaticMember = false;
+        for (auto Cur = Base.Type; Cur.valid();)
+        {
+            const auto& Type = Table.get(Cur);
+            const auto* Members = Type.NominalDef.valid() ? Session.findExpandedContainer(Type.NominalDef, Type.InstanceKey) : nullptr;
+            const auto* CurInfo = Session.layoutTable().findNominalInfo(Cur);
+            if (Members)
+            {
+                const auto& Symbols = Session.nameResolver().scope(Members->ContainerScope).Symbols;
+                if (const auto It = Symbols.find(Name); It != Symbols.end() && !It->second.empty())
+                {
+                    for (const auto& Entry : It->second)
+                    {
+                        if (const auto* Decl = Session.findLoadedDeclHeader(Entry.Def))
+                        {
+                            StaticMember |= Decl->IsStatic || Decl->Kind == SemDeclKind::StaticField;
+                            if (Decl->Kind == SemDeclKind::Field)
+                            {
+                                Field = std::ranges::find(Info->Fields, Entry.Def, &hir::FieldMeta::FieldDef);
+                                break;
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+            else if (CurInfo)
+            {
+                const auto Direct = CurInfo->Fields.subspan(CurInfo->DirectFieldStartIndex);
+                if (const auto Match = std::ranges::find(Direct, Name, &hir::FieldMeta::Name); Match != Direct.end())
+                {
+                    Field = Info->Fields.begin() + CurInfo->DirectFieldStartIndex + (Match - Direct.begin());
+                    break;
+                }
+            }
+            Cur = CurInfo ? CurInfo->DirectBaseType : hir::TypeId{};
+        }
         if (Field == Info->Fields.end())
         {
             if (Info->MoveAssign.valid())
@@ -890,9 +784,13 @@ namespace ink::sema
             INK_RETURN_IF(Use != ExprUse::Callee, Missing());
             hir::DefId HiddenPrivate;
             bool ExplicitImplHit = false;
-            std::unordered_map<hir::DefId, const hir::MonomorphKey*, hir::DefIdHash> Hosts;
+            CandidateHosts Hosts;
             auto Candidates = lookupInstanceMethods(Base, Name, Span, &HiddenPrivate, &ExplicitImplHit, &Hosts);
             auto ExtLayers = lookupExtendMethodLayers(Base.Type, Base.Category, Name, Span, false, &HiddenPrivate, &Hosts);
+            if (IsSuper && StaticMember && Candidates.empty() && ExtLayers.empty())
+            {
+                return errorExpr<core::DiagnosticKind::SemaInvalidSuperOrNewDeleteUse>(Expr.Member.Span, Text, "super", "cannot access static member via 'super'");
+            }
             if (Candidates.empty() && ExtLayers.empty() && ExplicitImplHit)
             {
                 return errorExpr<core::DiagnosticKind::SemaExplicitIfaceImplDirectCall>(Expr.Member.Span, Text, formatTypeName(Session, Base.Type));
@@ -1171,10 +1069,6 @@ namespace ink::sema
         std::vector<std::uint32_t> Map;
         std::vector<std::optional<hir::ConstValId>> Constants;
         VisibilityAccessContext Access{.FromModule = Active->OwnerModule};
-        if (const auto* Context = Session.findLoadedDeclHeader(Active->OwnerDef))
-        {
-            Access.AccessHostType = Session.typeTable().findNominal(Context->OwnerDef).value_or(hir::TypeId{});
-        }
         VisibilityChecker Visibility(Session);
         std::vector<frontend::ast::Argument> ExpandedArgsStorage;
         std::vector<CheckedExprResult> PrecheckedPackArgs;

@@ -9,6 +9,7 @@
 #include "ink/sema/comptime/comptime_value.h"
 #include "ink/sema/diagnostics/lint_registry.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
+#include "ink/sema/diagnostics/sfinae_trap.h"
 #include "ink/sema/expand/attribute_resolver.h"
 #include "ink/sema/expand/quote_splice_engine.h"
 #include "ink/sema/flow/flow_analyzer.h"
@@ -33,6 +34,14 @@ namespace ink::sema
 {
     namespace
     {
+        bool analyzeExpansionStatements(FlowAnalyzer& Flow, hir::MutableHirFuncBody& Body, const ComptimeEvaluator* Evaluator)
+        {
+            return Flow.analyzeFunction(Body, [Evaluator](std::uint64_t Key)
+                                        {
+                                            return Evaluator && Evaluator->persistentBinding(Key).State == PersistentComptimeVarState::Initialized;
+                                        });
+        }
+
         std::optional<hir::GenericArg> lookupBoundPackInScopeChain(const SemaSession& Session, ScopeId Scope, core::Name Name) noexcept
         {
             for (ScopeId Cur = Scope; Cur.valid(); Cur = Session.nameResolver().scope(Cur).Parent)
@@ -47,6 +56,148 @@ namespace ink::sema
         }
     } // namespace
 
+    bool TypeChecker::closeComptimeScope(ScopeId Scope, std::uint32_t Epoch)
+    {
+        if (Scope.valid())
+        {
+            std::erase_if(Active->ComptimeLocals, [&](const auto& Entry)
+                          {
+                              const auto* Var = Session.findVarDetail(Entry.first);
+                              return Var && Var->DefinitionScope == Scope;
+                          });
+        }
+        if (auto Error = Evaluator->endLexicalBlockHeapScopeAndVerify(Epoch))
+        {
+            Session.diagEmitter().emitErrorDiagnostic(std::move(*Error));
+            return false;
+        }
+        return true;
+    }
+
+    bool TypeChecker::bindComptimeLocal(hir::DefId Def, hir::TypeId Type, bool Mutable, std::optional<hir::ConstValId> Value, core::SourceRange Span)
+    {
+        // Each mutable binding has exactly one backing allocation. A scratch body
+        // borrows that allocation. A runtime use only sees its current snapshot.
+        const bool Persistent = Evaluator && (Mutable || !Value || !hir::hasTypeFlag(Session.typeTable().get(Type).Flags, hir::TypeFlags::HasTrivialDrop));
+        if (Persistent)
+        {
+            Evaluator->registerPersistentComptimeVar(Def.packed(), Active->ControlDepth, Type, !Mutable, Active->Source, Span);
+            if (Value)
+            {
+                if (auto Error = Evaluator->initializePersistent(Def.packed(), Session.constValPool().get(*Value), Active->Source, Span))
+                {
+                    Session.diagEmitter().emitErrorDiagnostic(std::move(*Error));
+                    return false;
+                }
+            }
+            Value.reset();
+        }
+        Active->ComptimeLocals.insert_or_assign(Def, ComptimeLocal{Value, Active->ControlDepth, Persistent});
+        return true;
+    }
+
+    CheckedExprResult TypeChecker::readComptimeLocal(hir::DefId Def, core::SourceRange Span, bool BorrowOriginal)
+    {
+        const auto Local = Active->ComptimeLocals.find(Def)->second;
+        const auto* Var = Session.findVarDetail(Def);
+        const auto* Header = Session.findLoadedDeclHeader(Def);
+        const auto Name = Header->Name;
+        const bool IsConst = Var->Mutability == frontend::ast::MutabilityKind::Const;
+        auto Snapshot = Local.Value;
+        if (Local.BorrowedAddress)
+        {
+            const auto& Address = Session.constValPool().get(*Local.BorrowedAddress);
+            if (Active->IsScratchComptimeBuilder || BorrowOriginal)
+            {
+                const auto Ptr = buildConstantRvalue(*Local.BorrowedAddress, Span);
+                CheckedExprResult Result;
+                Result.Type = Var->Type;
+                Result.Category = hir::PlaceCategory::ConstPlace;
+                Result.Payload = Active->Builder->buildDeref(Ptr.expression(), Result.Type, Result.Category, Span);
+                return Result;
+            }
+            auto Value = Evaluator->mutableAllocTable().readAt(Address.PtrPayload, Var->Type, Session.constValPool(), Active->Source, Span);
+            if (!Value)
+            {
+                Session.diagEmitter().emitErrorDiagnostic(std::move(Value.error()));
+                return CheckedExprResult::error(Session.typeTable().builtinError());
+            }
+            Snapshot = Session.constValPool().intern(std::move(*Value));
+        }
+        else if (Local.Persistent)
+        {
+            const auto Binding = Evaluator->persistentBinding(Def.packed());
+            if (Active->IsScratchComptimeBuilder || BorrowOriginal)
+            {
+                const bool Writable = Local.ControlDepth == Active->ControlDepth && (!IsConst || Binding.State == PersistentComptimeVarState::Uninitialized);
+                const auto [It, Inserted] = Active->OriginalSlots.try_emplace(Def);
+                if (Inserted)
+                {
+                    It->second = Active->Builder->allocateSlot(hir::HirSlotDesc{.Kind = hir::LocalSlotKind::OuterComptimeVar, .Name = Name, .Type = Var->Type, .Mutability = Writable ? hir::Qualifier::Mut : hir::Qualifier::Const, .BindingKind = hir::SlotBindingKind::Value, .Span = Span, .DeclarationScope = Active->CurrentCleanup, .OuterComptimeVarKey = Def.packed()});
+                }
+                CheckedExprResult Result;
+                Result.Type = Var->Type;
+                Result.Category = Writable ? hir::PlaceCategory::MutablePlace : hir::PlaceCategory::ConstPlace;
+                Result.Payload = Active->Builder->buildSlotRef(It->second, Result.Type, Result.Category, Span);
+                return Result;
+            }
+            if (Binding.State == PersistentComptimeVarState::Initialized)
+            {
+                auto Read = Evaluator->readPersistentComptimeVarSnapshot(Def.packed(), Active->Source, Span);
+                if (!Read)
+                {
+                    Session.diagEmitter().emitErrorDiagnostic(std::move(Read.error()));
+                    return {};
+                }
+                Snapshot = Session.constValPool().intern(std::move(*Read));
+            }
+        }
+        if (!Snapshot)
+        {
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaUseOfUninitializedVar>(Active->Source, Span, core::NamePool::instance().text(Name));
+            return CheckedExprResult::error(Session.typeTable().builtinError());
+        }
+        auto Value = readComptimeValue(*Snapshot, Span, MaterializeTargetKind::ReadonlyShared);
+        INK_RETURN_IF(Value.isError() || Active->IsComptimeOnly || !IsConst, Value);
+        INK_RETURN_IF(Session.typeTable().requiresTargetLayout(Value.Type) && !Layouts.computeLayout(Value.Type, Active->Source, Span), CheckedExprResult{});
+        Value.Category = hir::PlaceCategory::ConstPlace;
+        Value.Payload = Active->Builder->buildConstVal(*Value.ConstValue, Value.Type, Value.Category, Span);
+        return Value;
+    }
+
+    bool TypeChecker::executeComptimeSimple(const frontend::ast::Stmt* Stmt, ScopeId Scope)
+    {
+        INK_RETURN_IF(!Stmt || !Evaluator, false);
+        hir::HirArena Arena;
+        hir::HirBuilder Builder(Arena, Session.typeTable(), originRegistrar(Session));
+        const hir::HirFunctionHeader Header{.OwnerDef = Active->OwnerDef, .InstanceKey = Active->InstanceKey, .Signature = hir::SemFuncSig{.ReturnType = Session.typeTable().builtinVoid()}, .IsComptimeOnly = true, .Source = Active->Source, .Span = Stmt->getSourceRange()};
+        auto State = ActiveFuncState::beginFunction(Builder, Header);
+        State.OwnerModule = Active->OwnerModule;
+        State.CurrentHygiene = Active->CurrentHygiene;
+        State.CurrentCallSiteHygiene = Active->CurrentCallSiteHygiene;
+        State.IsScratchComptimeBuilder = true;
+        State.IsExpansionConstant = Active->IsExpansionConstant;
+        State.ExpansionConstantContext = Active->ExpansionConstantContext;
+        State.ComptimeLocals = Active->ComptimeLocals;
+        State.ControlDepth = Active->ControlDepth;
+        const ScopedValue Guard(Active, &State);
+        const auto Cleanup = Builder.pushCleanupScope(State.CurrentCleanup);
+        std::vector<const hir::HirStmt*> Statements;
+        INK_RETURN_IF(appendStmt(Stmt, Scope, Cleanup, Statements) == StmtOutcome::Failed || State.StatementFailed, false);
+        const auto* Root = Builder.buildBlock(Cleanup, Statements, Stmt->getSourceRange());
+        auto Body = Builder.sealBeforeFlow(Root);
+        FlowAnalyzer Flow(Session, [this](ProtocolOpKind Op, hir::TypeId Type, core::SourceId Site, core::SourceRange Range)
+                          {
+                              return queryProtocol(Op, Type, Active->OwnerModule, {}, Site, Range);
+                          });
+        INK_RETURN_IF(!analyzeExpansionStatements(Flow, Body, Evaluator), false);
+        const auto* Checked = Builder.finalizeAfterFlow(std::move(Body));
+        const auto Previous = Evaluator->replaceExpansionBoundary(State.ControlDepth);
+        const bool Ok = Evaluator->executeExpansionComptimeBlock(Checked, Root, Active->Source, Stmt->getSourceRange());
+        Evaluator->replaceExpansionBoundary(Previous);
+        return Ok;
+    }
+
     std::optional<hir::ConstValId> TypeChecker::evalExpansionConstant(const frontend::ast::Expr* Expr, std::optional<hir::TypeId> ExpectedType, ScopeId Scope, std::string_view ContextDesc)
     {
         INK_RETURN_IF(Expr == nullptr, std::nullopt);
@@ -56,6 +207,7 @@ namespace ink::sema
         const auto ScratchScope = ScratchBuilder.pushCleanupScope(ParamScope);
 
         ActiveFuncState State{.OwnerDef = Active->OwnerDef, .InstanceKey = Active->InstanceKey, .OwnerModule = Active->OwnerModule, .Source = Active->Source, .CurrentHygiene = Active->CurrentHygiene, .CurrentCallSiteHygiene = Active->CurrentCallSiteHygiene, .IsComptimeOnly = true, .IsExpansionConstant = true, .ExpansionConstantContext = ContextDesc, .IsScratchComptimeBuilder = true, .ComptimeLocals = Active->ComptimeLocals, .CurrentCleanup = ScratchScope, .Builder = &ScratchBuilder};
+        State.ControlDepth = Active->ControlDepth;
         State.ValuePacks = Active->ValuePacks;
         State.ForwardParamModes = Active->ForwardParamModes;
         State.ReceiverSlot = Active->ReceiverSlot;
@@ -70,7 +222,7 @@ namespace ink::sema
     {
         if (Splice.Substitution.isBound())
         {
-            if (const CodeSubstitutionSlot* Slot = QuoteSpliceEngine(Session).lookupSubstitution(Splice.Substitution.Owner, Splice.Substitution.Index))
+            if (const CodeSubstitutionSlot* Slot = Session.findCodeSubstitution(Splice.Substitution, false))
             {
                 if (Slot->CapturedPayload.valid())
                 {
@@ -90,7 +242,7 @@ namespace ink::sema
         std::optional<ComptimeValue> Val;
         if (Dyn.Substitution.isBound())
         {
-            if (const CodeSubstitutionSlot* Slot = QuoteSpliceEngine(Session).lookupSubstitution(Dyn.Substitution.Owner, Dyn.Substitution.Index))
+            if (const CodeSubstitutionSlot* Slot = Session.findCodeSubstitution(Dyn.Substitution, true))
             {
                 if (Slot->CapturedPayload.valid())
                 {
@@ -122,7 +274,7 @@ namespace ink::sema
         const auto Val = resolveSpliceConstant(Splice, CurrentScope);
         INK_RETURN_IF(!Val, StmtOutcome::Failed);
         const HygieneId CallSiteHyg = Active->CurrentHygiene.valid() ? Active->CurrentHygiene : Session.hygieneTable().rootHygieneForModule(Active->OwnerModule);
-        QuoteSpliceEngine Engine(Session);
+        QuoteSpliceEngine Engine(Session, Evaluator);
 
         if (IsPackExpansion)
         {
@@ -135,12 +287,15 @@ namespace ink::sema
             }
             const std::size_t Before = Output.size();
             bool Failed = false;
+            const auto Module = expressionModule();
+            std::uint32_t Index = 0U;
             for (const SplicedCodeSlot& Item : *SplicedList)
             {
                 const ScopedValue CallSiteGuard(Active->CurrentCallSiteHygiene, CallSiteHyg);
                 const ScopedValue HygGuard(Active->CurrentHygiene, Item.AppliedHygiene);
                 for (const frontend::ast::Stmt* Child : Item.Slot.Statements)
                 {
+                    const ScopedExpressionExpansion Expansion(*Active, {ExpansionPointKind::Splice, Module, Splice.DollarTokenOrdinal, Index++});
                     if (Active->PendingComptimeJump.has_value())
                     {
                         break;
@@ -186,9 +341,12 @@ namespace ink::sema
                 const std::size_t Before = Output.size();
                 bool Failed = false;
                 const ScopedValue CallSiteGuard(Active->CurrentCallSiteHygiene, CallSiteHyg);
+                const auto Module = expressionModule();
+                std::uint32_t Index = 0U;
                 const ScopedValue HygGuard(Active->CurrentHygiene, Spliced->AppliedHygiene);
                 for (const frontend::ast::Stmt* Child : Spliced->Slot.Statements)
                 {
+                    const ScopedExpressionExpansion Expansion(*Active, {ExpansionPointKind::Splice, Module, Splice.DollarTokenOrdinal, Index++});
                     if (Active->PendingComptimeJump.has_value())
                     {
                         break;
@@ -216,6 +374,7 @@ namespace ink::sema
                     return StmtOutcome::Failed;
                 }
                 const ScopedValue CallSiteGuard(Active->CurrentCallSiteHygiene, CallSiteHyg);
+                const ScopedExpressionExpansion Expansion(*Active, {ExpansionPointKind::Splice, expressionModule(), Splice.DollarTokenOrdinal, 0U});
                 const ScopedValue HygGuard(Active->CurrentHygiene, Spliced->AppliedHygiene);
                 const auto* SynthExprStmt = Session.syntheticAstContext().make<frontend::ast::ExprStmt>(Spliced->Slot.Expression, Span);
                 return appendStmt(SynthExprStmt, CurrentScope, CurrentCleanup, Output);
@@ -464,18 +623,6 @@ namespace ink::sema
         }
         INK_RETURN_IF(State.StatementFailed || State.Unsupported || Session.diagEmitter().hardErrorCount() > ErrorsBefore, StmtOutcome::Failed);
 
-        // Sync outer comptime var mutations performed at the same control depth directly through tryAssignComptimeLocal.
-        for (auto& [Def, Local] : Active->ComptimeLocals)
-        {
-            if (Local.ControlDepth == Active->ControlDepth)
-            {
-                if (const auto It = State.ComptimeLocals.find(Def); It != State.ComptimeLocals.end())
-                {
-                    Local.Value = It->second.Value;
-                }
-            }
-        }
-
         const auto Lookup = [this, Owner = Active->OwnerModule](ProtocolOpKind Op, hir::TypeId Type, core::SourceId Site, core::SourceRange Range)
         {
             return queryProtocol(Op, Type, Owner, {}, Site, Range);
@@ -492,10 +639,430 @@ namespace ink::sema
         };
         FlowAnalyzer Flow(Session, Lookup, ReadBody);
         hir::MutableHirFuncBody MutableBody = ScratchBuilder.sealBeforeFlow(RootBlock);
-        INK_RETURN_IF(!Flow.analyzeFunction(MutableBody) || Session.diagEmitter().hardErrorCount() > ErrorsBefore, StmtOutcome::Failed);
+        INK_RETURN_IF(!analyzeExpansionStatements(Flow, MutableBody, Evaluator) || Session.diagEmitter().hardErrorCount() > ErrorsBefore, StmtOutcome::Failed);
         const hir::HirFuncBody* FinalBody = ScratchBuilder.finalizeAfterFlow(std::move(MutableBody));
         INK_RETURN_IF(Evaluator == nullptr, StmtOutcome::Failed);
-        return Evaluator->executeExpansionComptimeBlock(FinalBody, FinalBody->RootBlock, Active->Source, Stmt.getSourceRange()) ? StmtOutcome::NoRuntimeEffect : StmtOutcome::Failed;
+        const auto Previous = Evaluator->replaceExpansionBoundary(State.ControlDepth);
+        const bool Ok = Evaluator->executeExpansionComptimeBlock(FinalBody, FinalBody->RootBlock, Active->Source, Stmt.getSourceRange());
+        Evaluator->replaceExpansionBoundary(Previous);
+        return Ok ? StmtOutcome::NoRuntimeEffect : StmtOutcome::Failed;
+    }
+
+    bool TypeChecker::expandDeclarationFor(const frontend::ast::ForHeader& Header, ScopeId Parent, HygieneId Hygiene, core::SourceId Source, const std::function<bool(ScopeId)>& Visit)
+    {
+        hir::HirArena Scratch;
+        hir::HirBuilder Builder(Scratch, Session.typeTable(), originRegistrar(Session));
+        const auto& Scope = Session.nameResolver().scope(Parent);
+        auto State = ActiveFuncState::beginFunction(Builder, {.OwnerDef = Scope.OwnerDecl, .Signature = {.ReturnType = Session.typeTable().builtinVoid()}, .IsComptimeOnly = true, .Source = Source, .Span = Header.Span});
+        State.OwnerModule = Scope.OwnerModule;
+        State.CurrentHygiene = Hygiene;
+        State.IsScratchComptimeBuilder = true;
+        if (Active)
+        {
+            State.ComptimeLocals = Active->ComptimeLocals;
+            State.ControlDepth = Active->ControlDepth;
+        }
+        const ScopedValue Guard(Active, &State);
+        return expandComptimeHeader(Header, Parent, Visit, nullptr);
+    }
+
+    bool TypeChecker::expandComptimeHeader(const frontend::ast::ForHeader& Header, ScopeId Parent, const std::function<bool(ScopeId)>& Visit, CheckedExprResult* RuntimeSource)
+    {
+        namespace ast = frontend::ast;
+        INK_RETURN_IF(!Evaluator, false);
+        auto& Names = Session.nameResolver();
+        auto& Table = Session.typeTable();
+        const bool Decl = RuntimeSource == nullptr;
+        const auto Source = Active->Source;
+        const auto ScopeKindForRound = Decl ? ScopeKind::ComptimeDeclForIter : ScopeKind::LexicalBlock;
+        const auto Invalid = [&](std::string_view Why)
+        {
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaComptimeForInvalidHeaderOrSource>(Source, Header.Span, Why);
+            return false;
+        };
+        const auto Step = [&]()
+        {
+            if (auto Error = Evaluator->consumeExpansionStep(Source, Header.Span))
+            {
+                Session.diagEmitter().emitErrorDiagnostic(std::move(*Error));
+                return false;
+            }
+            return !Session.options().Cancel.isCancelled();
+        };
+        const auto Define = [&](ScopeId Scope, core::Name Name, const ComptimeValue& Value, bool Mutable, core::SourceRange Span, bool Borrow = false, const ConstPtrVal* Address = nullptr) -> hir::DefId
+        {
+            SemDeclHeader H;
+            H.OwnerDef = Active->OwnerDef;
+            H.LexicalScope = Scope;
+            H.Kind = SemDeclKind::LocalVar;
+            H.Name = Name;
+            H.IsComptime = true;
+            H.Hygiene = Active->CurrentHygiene;
+            H.Origin.Source = Source;
+            H.Origin.Span = Span;
+            const auto Def = Session.allocateDefId(Active->OwnerModule, std::move(H));
+            SemVarDetail Var;
+            Var.Type = Value.Type;
+            Var.Mutability = Mutable ? ast::MutabilityKind::Var : ast::MutabilityKind::Const;
+            Var.HasInitializer = true;
+            Var.DefinitionScope = Scope;
+            Session.storeVarDetail(Def, std::move(Var));
+            ScopeBindingEntry Entry;
+            Entry.Def = Def;
+            Entry.Hygiene = Active->CurrentHygiene;
+            Entry.IsValueBinding = true;
+            Entry.IsComptimeConst = !Mutable;
+            Entry.IsComptimeVar = Mutable;
+            INK_RETURN_IF(!Names.declareSymbol(Scope, Name, Entry, Source, Span), hir::DefId{});
+            if (Value.Kind == ComptimeValueKind::MetaType)
+            {
+                Names.scope(Scope).BoundTemplateArgs[Name] = hir::GenericArg::makeType(Value.metaTypeValue());
+            }
+            const auto ValueId = Session.constValPool().intern(Value);
+            if (Borrow)
+            {
+                ComptimeLocal Local{ValueId, Active->ControlDepth};
+                if (Address)
+                {
+                    Local.BorrowedAddress = Session.constValPool().intern(ComptimeValue::makePointer(Table.internPointer(Value.Type, hir::Qualifier::Const), *Address));
+                    Local.Value.reset();
+                }
+                Active->ComptimeLocals.insert_or_assign(Def, Local);
+            }
+            else
+            {
+                INK_RETURN_IF(!bindComptimeLocal(Def, Value.Type, Mutable, ValueId, Span), hir::DefId{});
+            }
+            if (Decl && Names.scope(Scope).Kind == ScopeKindForRound)
+            {
+                Session.registerComptimeConstVal(Def, nullptr, ValueId);
+            }
+            return Def;
+        };
+        ScopeId InitScope;
+        bool Ok = true;
+        const auto RunRound = [&](const auto& Bind)
+        {
+            const auto Round = Names.createScope(Parent, Active->OwnerModule, ScopeKindForRound, Active->OwnerDef);
+            const auto Epoch = Evaluator->beginLexicalBlockHeapScope();
+            Ok = Bind(Round);
+            const bool Continue = Ok && Visit(Round);
+            Ok = closeComptimeScope(Round, Epoch) && Ok;
+            return Continue && Ok;
+        };
+        const auto Expand = [&]() -> bool
+        {
+            if (const auto* Classic = Header.classic())
+            {
+                InitScope = Names.createScope(Parent, Active->OwnerModule, ScopeKind::HeaderInit, Active->OwnerDef);
+                std::vector<std::pair<core::Name, hir::DefId>> Counters;
+                if (const auto* Init = Classic->Init.decl())
+                {
+                    const auto* Var = ast::dynCast<ast::VarDecl>(Init);
+                    INK_RETURN_IF(!Var, Invalid("classic loop requires a variable declaration"));
+                    for (const auto& Binding : Var->Bindings)
+                    {
+                        const auto* Name = Binding.Target ? Binding.Target->name() : nullptr;
+                        INK_RETURN_IF(!Name || !Name->isIdentifier() || !Binding.Init, Invalid("expected initialized loop counter"));
+                        std::optional<hir::TypeId> Type;
+                        if (Binding.Type)
+                        {
+                            Type = Types.resolveTypeNode(Binding.Type, InitScope, {}, TypePositionKind::LocalVar, Active->InstanceKey, true);
+                            INK_RETURN_IF(*Type == Table.builtinError(), false);
+                            INK_RETURN_IF(Table.get(*Type).Kind == hir::SemTypeKind::Reference, Invalid("a loop counter cannot be a reference"));
+                        }
+                        const auto Value = evalExpansionConstant(Binding.Init, Type, InitScope, "loop initializer");
+                        INK_RETURN_IF(!Value, false);
+                        const auto Def = Define(InitScope, Name->identifier(), Session.constValPool().get(*Value), Var->Mutability == ast::MutabilityKind::Var, Binding.Span);
+                        INK_RETURN_IF(!Def.valid(), false);
+                        Counters.emplace_back(Name->identifier(), Def);
+                    }
+                }
+                for (const auto* Init : Classic->Init.stmts())
+                {
+                    INK_RETURN_IF(!executeComptimeSimple(Init, InitScope), false);
+                }
+                for (;;)
+                {
+                    if (Classic->Condition)
+                    {
+                        const auto Condition = evalExpansionConstant(Classic->Condition, Table.builtinBool(), InitScope, "loop condition");
+                        INK_RETURN_IF(!Condition, false);
+                        INK_RETURN_IF(!Session.constValPool().get(*Condition).boolValue(), true);
+                    }
+                    INK_RETURN_IF(!Step(), false);
+                    const auto BindCounters = [&](ScopeId Round)
+                    {
+                        for (const auto& [Name, Def] : Counters)
+                        {
+                            const auto& Local = Active->ComptimeLocals.find(Def)->second;
+                            if (Local.Value)
+                            {
+                                INK_RETURN_IF(!Define(Round, Name, Session.constValPool().get(*Local.Value), false, Header.Span).valid(), false);
+                            }
+                            else
+                            {
+                                auto Value = Evaluator->readPersistentComptimeVarSnapshot(Def.packed(), Source, Header.Span);
+                                if (!Value)
+                                {
+                                    Session.diagEmitter().emitErrorDiagnostic(std::move(Value.error()));
+                                    return false;
+                                }
+                                INK_RETURN_IF(!Define(Round, Name, *Value, false, Header.Span).valid(), false);
+                            }
+                        }
+                        return true;
+                    };
+                    INK_RETURN_IF(!RunRound(BindCounters), Ok);
+                    for (const auto* Statement : Classic->StepStmts)
+                    {
+                        INK_RETURN_IF(!executeComptimeSimple(Statement, InitScope), false);
+                    }
+                }
+            }
+            const auto* For = Header.forIn();
+            INK_RETURN_IF(!For || !For->Iterable || !For->Target, Invalid("expected an iteration source"));
+            const auto Span = For->Iterable->getSourceRange();
+            const auto Mode = For->BindingMode;
+            const bool Borrow = Mode == ast::ForInBindingMode::ConstRef;
+            std::optional<hir::TypeId> Expected;
+            if (For->Type)
+            {
+                Expected = Types.resolveTypeNode(For->Type, Parent, {}, TypePositionKind::ForInBinding, Active->InstanceKey, true);
+                INK_RETURN_IF(*Expected == Table.builtinError(), false);
+            }
+            const auto Emit = [&](const ComptimeValue& Element, const ConstPtrVal* Address = nullptr)
+            {
+                if (!Step())
+                {
+                    Ok = false;
+                    return false;
+                }
+                return RunRound([&](ScopeId Round)
+                                {
+                                    const auto Bind = [&](this auto&& Self, const ast::BindingTarget* Target, const ComptimeValue& Value) -> bool
+                                    {
+                                        if (Target->isTuple())
+                                        {
+                                            const auto Items = Target->elements();
+                                            INK_RETURN_IF(Table.get(Value.Type).Kind != hir::SemTypeKind::Tuple || Items.size() != Value.Elements.size(), Invalid("tuple binding arity mismatch"));
+                                            for (std::size_t I = 0U; I < Items.size(); ++I)
+                                            {
+                                                const auto* Child = Items[I].subTarget();
+                                                INK_RETURN_IF(!Child || !Self(Child, Value.Elements[I]), false);
+                                            }
+                                            return true;
+                                        }
+                                        const auto* Name = Target->name();
+                                        INK_RETURN_IF(!Name || Name->isDiscard(), true);
+                                        return Name->isIdentifier() && Define(Round, Name->identifier(), Value, Mode == ast::ForInBindingMode::Var, Name->Span, Borrow, Address).valid();
+                                    };
+                                    if (Expected && Element.Type != *Expected)
+                                    {
+                                        auto Item = buildConstantRvalue(Session.constValPool().intern(Element), For->Span);
+                                        if (Borrow)
+                                        {
+                                            Session.diagEmitter().reportError<core::DiagnosticKind::SemaTypeMismatch>(Source, For->Span, formatTypeName(Session, *Expected), formatTypeName(Session, Element.Type));
+                                            Ok = false;
+                                            return false;
+                                        }
+                                        Item = finalizeUntypedOrConvert(std::move(Item), Expected, For->Span);
+                                        if (Item.isError() || !Item.ConstValue)
+                                        {
+                                            Ok = false;
+                                            return false;
+                                        }
+                                        return Bind(For->Target, Session.constValPool().get(*Item.ConstValue));
+                                    }
+                                    return Bind(For->Target, Element);
+                                });
+            };
+            if (const auto* Id = ast::dynCast<ast::IdentifierExpr>(For->Iterable))
+            {
+                if (const auto Pack = lookupBoundPackInScopeChain(Session, Parent, Id->Name); Pack && Pack->isPack())
+                {
+                    INK_RETURN_IF(Mode == ast::ForInBindingMode::Ref, Invalid("cannot bind a mutable reference to a template pack"));
+                    for (const auto& Item : Pack->packElements())
+                    {
+                        const auto Value = Item.isType() ? ComptimeValue::makeMetaType(Table.builtinMetaType(), Item.typeArg()) : Session.constValPool().get(Item.valueArg());
+                        INK_RETURN_IF(!Emit(Value), Ok);
+                    }
+                    return Ok;
+                }
+            }
+            const auto ExpectedSource = Expected && !Borrow && Mode != ast::ForInBindingMode::Ref ? expectedRangeTypeForElement(For->Iterable, *Expected, Parent) : std::nullopt;
+            hir::HirArena Scratch;
+            hir::HirBuilder Builder(Scratch, Table, originRegistrar(Session));
+            auto State = ActiveFuncState::beginFunction(Builder, {.OwnerDef = Active->OwnerDef, .InstanceKey = Active->InstanceKey, .Signature = {.ReturnType = Table.builtinVoid()}, .IsComptimeOnly = true, .Source = Source, .Span = Span});
+            State.OwnerModule = Active->OwnerModule;
+            State.CurrentHygiene = Active->CurrentHygiene;
+            State.CurrentCallSiteHygiene = Active->CurrentCallSiteHygiene;
+            State.IsScratchComptimeBuilder = true;
+            State.IsComptimeOnly = true;
+            State.ComptimeLocals = Active->ComptimeLocals;
+            State.LocalSlotsByDef = Active->LocalSlotsByDef;
+            State.ControlDepth = Active->ControlDepth;
+            State.ValuePacks = Active->ValuePacks;
+            State.ForwardParamModes = Active->ForwardParamModes;
+            bool Runtime = false;
+            State.CurrentCleanup = Builder.pushCleanupScope(State.CurrentCleanup);
+            State.RuntimeIterationDependency = &Runtime;
+            CheckedExprResult Checked;
+            {
+                const ScopedValue Guard(Active, &State);
+                AttemptDiagnostics Attempt;
+                AttemptScopeGuard DiagnosticGuard(Session.diagEmitter(), Attempt);
+                CandidateDiagnostics Effects;
+                {
+                    CandidateEffectScope Probe(Session.diagEmitter(), Effects);
+                    Checked = checkExpr(For->Iterable, Parent, ExpectedSource);
+                    Checked = landUntypedToDefault(std::move(Checked), Span);
+                }
+                const bool Committed = Session.queryEngine().finishCandidateEffects(Effects, !Runtime && !Checked.isError());
+                DiagnosticGuard.finish(Runtime ? AttemptDisposition::Discard : AttemptDisposition::Commit);
+                INK_RETURN_IF(!Runtime && !Committed, false);
+            }
+            if (Runtime)
+            {
+                INK_RETURN_IF(!RuntimeSource, Invalid("declaration loops require an expansion-time constant"));
+                *RuntimeSource = checkExpr(For->Iterable, Parent, ExpectedSource);
+                *RuntimeSource = landUntypedToDefault(std::move(*RuntimeSource), Span);
+                return !RuntimeSource->isError() && RuntimeSource->expression();
+            }
+            INK_RETURN_IF(Mode == ast::ForInBindingMode::Ref, Invalid("cannot bind a mutable reference to a compile-time element"));
+            INK_RETURN_IF(Checked.isError() || !Checked.expression(), false);
+            const auto& Ty = Table.get(Checked.Type);
+            if (Ty.Kind == hir::SemTypeKind::Array || Ty.Kind == hir::SemTypeKind::Tuple || Ty.Kind == hir::SemTypeKind::Slice)
+            {
+                // Read each element from the same storage the source expression
+                // selected. A previous iteration can have mutated a later element.
+                auto& Ledger = Evaluator->mutableAllocTable();
+                const auto EmitStorage = [&](const ConstPtrVal& Base, std::uint64_t Count)
+                {
+                    const bool Tuple = Ty.Kind == hir::SemTypeKind::Tuple;
+                    for (std::uint64_t Index = 0U; Index < Count; ++Index)
+                    {
+                        const auto Type = Tuple ? Ty.TupleElements[Index] : Ty.ElementType;
+                        auto Ptr = Tuple ? Ledger.projectField(Base, Checked.Type, static_cast<std::uint32_t>(Index), Type, true, false, Source, Span) : Ledger.projectIndex(Base, Checked.Type, Index, Count, Ty.Kind == hir::SemTypeKind::Slice, true, Source, Span);
+                        if (!Ptr)
+                        {
+                            Session.diagEmitter().emitErrorDiagnostic(std::move(Ptr.error()));
+                            return false;
+                        }
+                        auto Element = Ledger.readAt(*Ptr, Type, Session.constValPool(), Source, Span);
+                        if (!Element)
+                        {
+                            Session.diagEmitter().emitErrorDiagnostic(std::move(Element.error()));
+                            return false;
+                        }
+                        INK_RETURN_IF(!Emit(*Element, &*Ptr), Ok);
+                    }
+                    return true;
+                };
+                if (!Checked.ConstValue && Checked.Category != hir::PlaceCategory::Rvalue && Ty.Kind != hir::SemTypeKind::Slice)
+                {
+                    CheckedExprResult Address;
+                    Address.Type = Table.internPointer(Checked.Type, hir::Qualifier::Const);
+                    Address.Payload = Builder.buildAddressOf(Checked.expression(), Address.Type, Span);
+                    std::optional<hir::ConstValId> Pointer;
+                    {
+                        const ScopedValue Guard(Active, &State);
+                        Pointer = evaluateHirWithComptime(Address, Span, true, false, MaterializeTargetKind::OwnedTargetSlot);
+                    }
+                    INK_RETURN_IF(!Pointer, false);
+                    const auto& Value = Session.constValPool().get(*Pointer);
+                    INK_RETURN_IF(Value.Kind != ComptimeValueKind::Pointer, Invalid("iteration requires addressable element storage"));
+                    return EmitStorage(Value.PtrPayload, Ty.Kind == hir::SemTypeKind::Tuple ? Ty.TupleElements.size() : Ty.ArrayCount);
+                }
+                auto Id = Checked.ConstValue;
+                if (!Id)
+                {
+                    const ScopedValue Guard(Active, &State);
+                    Id = evaluateHirWithComptime(Checked, Span, true, false, MaterializeTargetKind::OwnedTargetSlot);
+                }
+                INK_RETURN_IF(!Id, false);
+                const auto& Value = Session.constValPool().get(*Id);
+                if (Value.Kind == ComptimeValueKind::Aggregate)
+                {
+                    const auto Count = Ty.Kind == hir::SemTypeKind::Array ? Ty.ArrayCount : Value.Elements.size();
+                    for (std::uint64_t Index = 0U; Index < Count; ++Index)
+                    {
+                        const auto* Element = Value.projectedElement(Index);
+                        INK_RETURN_IF(!Element, Invalid("array element is missing"));
+                        INK_RETURN_IF(!Emit(*Element), Ok);
+                    }
+                    return Ok;
+                }
+                if (Value.Kind == ComptimeValueKind::StaticGlobalSlice)
+                {
+                    const auto Slice = Value.globalSliceValue();
+                    INK_RETURN_IF(!Slice.Length, true);
+                    const auto Initializer = Session.findMaterializedGlobalInit(Slice.GlobalDef, Slice.HostInstance);
+                    INK_RETURN_IF(!Initializer, Invalid("slice storage unavailable"));
+                    const auto& Base = Session.constValPool().get(*Initializer);
+                    for (std::uint64_t Index = 0U; Index < Slice.Length; ++Index)
+                    {
+                        const auto* Element = Base.projectedElement(Index);
+                        INK_RETURN_IF(!Element, Invalid("slice element is missing"));
+                        INK_RETURN_IF(!Emit(*Element), Ok);
+                    }
+                    return Ok;
+                }
+                INK_RETURN_IF(Value.Kind != ComptimeValueKind::SliceView, Invalid("expected compile-time sequence"));
+                return EmitStorage(Value.PtrPayload, Value.SliceLen);
+            }
+            const auto Resolve = [&](std::string_view Name, hir::TypeId Type, hir::PlaceCategory Category) -> std::optional<DirectCallPlan>
+            {
+                CheckedExprResult Receiver;
+                Receiver.Type = Type;
+                Receiver.Category = Category;
+                Receiver.Payload = Builder.buildTrap(hir::HirTrapKind::Unreachable, Type, Span);
+                const auto Method = core::NamePool::instance().intern(Name);
+                CandidateHosts Hosts;
+                auto Direct = lookupInstanceMethods(Receiver, Method, Span, nullptr, nullptr, &Hosts);
+                auto Layers = lookupExtendMethodLayers(Type, Category, Method, Span, false, nullptr, &Hosts);
+                if (!Direct.empty())
+                {
+                    Layers.insert(Layers.begin(), std::move(Direct));
+                }
+                INK_RETURN_IF(Layers.empty(), std::nullopt);
+                const GenericCallContext Context{.CallScope = Parent, .DefaultHostInstance = Table.get(Type).InstanceKey, .HostInstances = &Hosts};
+                return Overloads.resolveLayeredCall(Name, Layers, {}, {}, true, Source, Span, true, Receiver.expression(), {}, {}, &Context);
+            };
+            const auto Iter = Resolve("__iter__", Checked.Type, hir::PlaceCategory::ConstPlace);
+            INK_RETURN_IF(!Iter, Invalid("expected an iterable compile-time source"));
+            const auto IterType = Iter->Detail->Signature.CanonicalSig.ReturnType;
+            const auto Next = Resolve("__next__", IterType, hir::PlaceCategory::MutablePlace);
+            INK_RETURN_IF(!Next, Invalid("iterator has no applicable __next__"));
+            const auto OptType = Next->Detail->Signature.CanonicalSig.ReturnType;
+            const auto Methods = findIterationMethods(Session, OptType, Source, Span);
+            const auto Read = Borrow ? Methods.Borrow : Methods.Take;
+            INK_RETURN_IF(!Methods.HasValue.valid() || !Read.valid(), Invalid("__next__ must return optional[T]"));
+            const auto ElementType = Table.get(OptType).InstanceKey->CanonicalArgs.front().typeArg();
+            const auto* Root = Builder.buildBlock(State.CurrentCleanup, {}, Span);
+            const auto* Body = Builder.finalizeAfterFlow(Builder.sealBeforeFlow(Root));
+            const auto Result = Evaluator->evaluateIterableElements(Body, Checked.expression(), {Iter->Header->Def, Iter->InstanceKey}, IterType, {Next->Header->Def, Next->InstanceKey}, OptType, Methods.HasValue, Read, ElementType, Source, Span, Borrow, Emit);
+            if (!Result)
+            {
+                if (const auto* Diag = std::get_if<core::Diagnostic>(&Result.error()))
+                {
+                    Session.diagEmitter().emitErrorDiagnostic(*Diag);
+                }
+                return false;
+            }
+            return Ok;
+        };
+        const auto Epoch = Evaluator->beginLexicalBlockHeapScope();
+        Evaluator->beginExpansionBudgetScope();
+        const auto Saved = Evaluator->saveBudget();
+        const bool Success = Expand();
+        const bool Clean = closeComptimeScope(InitScope, Epoch);
+        if (Session.queryEngine().hasPendingExpansionWait())
+        {
+            Evaluator->restoreBudget(Saved);
+        }
+        Evaluator->endExpansionBudgetScope();
+        return Success && Clean;
     }
 
     TypeChecker::StmtOutcome TypeChecker::appendComptimeForStmt(const frontend::ast::ComptimeForStmt& Stmt, ScopeId CurrentScope, hir::CleanupScopeId CurrentCleanup, std::vector<const hir::HirStmt*>& Output, const frontend::ast::DeclName* Label)
@@ -515,52 +1082,86 @@ namespace ink::sema
         std::vector<const hir::HirStmt*>& TargetList = IsBlockBody ? OuterStmts : Output;
         const std::size_t OutputBefore = Output.size();
         const auto Span = Stmt.getSourceRange();
-        const auto MaxSteps = Session.context().limits().ComptimeMaxSteps;
-        std::uint64_t LocalSteps = 0U;
-
-        const auto ConsumeStep = [&]() -> bool
+        namespace ast = frontend::ast;
+        const auto* For = Stmt.Header.forIn();
+        const auto Mode = For ? For->BindingMode : ast::ForInBindingMode::Const;
+        const bool Ref = Mode == ast::ForInBindingMode::Ref || Mode == ast::ForInBindingMode::ConstRef;
+        bool Failed = false;
+        std::optional<hir::TypeId> Expected;
+        const auto BindRuntime = [&](CheckedExprResult Item, ScopeId Scope, hir::CleanupScopeId Cleanup, std::vector<const hir::HirStmt*>& Statements)
         {
-            if (Evaluator != nullptr)
+            if (For->Type && !Expected)
             {
-                if (auto Err = Evaluator->consumeExpansionStep(Active->Source, Span))
+                Expected = Types.resolveTypeNode(For->Type, CurrentScope, {}, TypePositionKind::ForInBinding, Active->InstanceKey, true);
+                INK_RETURN_IF(*Expected == Session.typeTable().builtinError(), false);
+            }
+            const auto BindingSpan = For->Span;
+            const auto* Target = For->Target;
+            const auto Mut = Mode == ast::ForInBindingMode::Var ? ast::MutabilityKind::Var : ast::MutabilityKind::Const;
+            const ast::VarBinding Binding{.Target = Target, .Type = For->Type, .Span = BindingSpan};
+            const ast::VarDecl Decl(ast::DeclSlotKind::Local, nullptr, Mut, {&Binding, 1U}, ast::TokenOrigin{}, BindingSpan);
+            const auto Order = ++Session.nameResolver().scope(Scope).CurrentOrder;
+            if (Target->isTuple())
+            {
+                return checkTupleBinding(Decl, Binding, Scope, Cleanup, Order, Statements, &Item);
+            }
+            const auto* Name = Target->name();
+            INK_RETURN_IF(!Name, false);
+            const hir::HirExpr* Init = nullptr;
+            if (Ref)
+            {
+                if (Expected && Item.Type != *Expected)
                 {
-                    Session.diagEmitter().emitErrorDiagnostic(std::move(*Err));
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaTypeMismatch>(Active->Source, BindingSpan, formatTypeName(Session, *Expected), formatTypeName(Session, Item.Type));
                     return false;
                 }
-                return true;
+                const auto Reference = Session.typeTable().internReference(Item.Type, Mode == ast::ForInBindingMode::Ref ? hir::Qualifier::Mut : hir::Qualifier::Const);
+                Init = bindReference(Item, Reference, ReferenceUse::Local, BindingSpan);
+                Item.Type = Reference;
             }
-            if (++LocalSteps > MaxSteps)
+            else
             {
-                Session.diagEmitter().reportError<core::DiagnosticKind::SemaComptimeStepLimitExceeded>(Active->Source, Span, MaxSteps);
-                return false;
+                if (Expected)
+                {
+                    Item = finalizeUntypedOrConvert(std::move(Item), Expected, BindingSpan);
+                    INK_RETURN_IF(Item.isError(), false);
+                }
+                Init = initializeOwnedValue(Item, BindingSpan);
             }
-            return true;
+            INK_RETURN_IF(!Init, false);
+            const auto Id = Name->isDiscard() ? core::NAME_None : Name->identifier();
+            return publishLocal(Decl, Scope, Cleanup, Order, Id, BindingSpan, Name->Span, Item.Type, Init, true, std::nullopt, Statements);
         };
 
-        auto RunIteration = [&](ScopeId IterScope, bool& OutBreakLoop, bool& OutFailed) -> void
+        std::uint32_t IterationIndex = 0;
+        const auto RunIteration = [&](ScopeId IterScope, const CheckedExprResult* Item) -> bool
         {
-            OutBreakLoop = false;
-            if (!ConsumeStep())
-            {
-                OutFailed = true;
-                return;
-            }
+            const ScopedExpressionExpansion Expansion(*Active, {ExpansionPointKind::ComptimeForIter, expressionModule(), Stmt.ForTokenOrdinal, IterationIndex++});
+            const ScopedValue HygieneGuard(Active->CurrentHygiene, Active->CurrentHygiene);
             const std::uint32_t IterContinueId = IsBlockBody ? Active->NextTargetId++ : 0U;
             const hir::CleanupScopeId IterCleanup = IsBlockBody ? Active->Builder->pushCleanupScope(OuterCleanup) : OuterCleanup;
             const LabelTargetKind TargetKind = IsBlockBody ? LabelTargetKind::ComptimeForBlock : LabelTargetKind::ComptimeForSplice;
-            if (!pushLabelTarget(TargetKind, OuterBreakId, OuterCleanup, IterContinueId, IterCleanup, Label, Span))
+            // Both exits lower to block breaks. Cleanup ranges exclude their target,
+            // so the retained scope is the parent of the block being exited.
+            if (!pushLabelTarget(TargetKind, OuterBreakId, CurrentCleanup, IterContinueId, OuterCleanup, Label, Span))
             {
-                OutFailed = true;
-                return;
+                Failed = true;
+                return false;
             }
             const ScopedLabelFrame LabelGuard(Active->Labels);
             std::vector<const hir::HirStmt*> IterStmts;
             std::vector<const hir::HirStmt*>& DestStmts = IsBlockBody ? IterStmts : TargetList;
+            const ScopedValue IterCleanupGuard(Active->CurrentCleanup, IterCleanup);
+            if (Item && !BindRuntime(*Item, IterScope, IterCleanup, DestStmts))
+            {
+                Failed = true;
+                return false;
+            }
             if (SpliceDeclBody != nullptr && SpliceDeclBody->Splice != nullptr)
             {
                 if (appendSpliceStmtItem(*SpliceDeclBody->Splice, SpliceDeclBody->IsPackExpansion, IterScope, IterCleanup, DestStmts, SpliceDeclBody->getSourceRange()) == StmtOutcome::Failed)
                 {
-                    OutFailed = true;
+                    Failed = true;
                 }
             }
             for (const frontend::ast::Stmt* Child : BodyStmts)
@@ -571,7 +1172,7 @@ namespace ink::sema
                 }
                 if (appendStmt(Child, IterScope, IterCleanup, DestStmts) == StmtOutcome::Failed)
                 {
-                    OutFailed = true;
+                    Failed = true;
                 }
             }
             if (IsBlockBody)
@@ -586,776 +1187,144 @@ namespace ink::sema
                     Active->PendingComptimeJump.reset();
                     if (!Jump.IsContinue)
                     {
-                        OutBreakLoop = true;
+                        return false;
                     }
                 }
                 else
                 {
-                    OutBreakLoop = true;
-                }
-            }
-        };
-
-        const auto BindComptimeValue = [&](ScopeId IterScope, const frontend::ast::BindingTarget* Target, const ComptimeValue& Val, frontend::ast::ForInBindingMode Mode, core::SourceRange BindSpan) -> bool
-        {
-            if (Target == nullptr)
-            {
-                return false;
-            }
-            if (Target->isTuple())
-            {
-                const auto& ValTy = Session.typeTable().get(Val.Type);
-                if (ValTy.Kind != hir::SemTypeKind::Tuple || Val.Kind != ComptimeValueKind::Aggregate)
-                {
-                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaComptimeForInvalidHeaderOrSource>(Active->Source, BindSpan, "tuple binding requires a tuple element");
                     return false;
                 }
-                const auto Items = Target->elements();
-                if (Items.size() != Val.Elements.size())
-                {
-                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaComptimeForInvalidHeaderOrSource>(Active->Source, BindSpan, "tuple binding arity mismatch");
-                    return false;
-                }
-                for (std::size_t I = 0U; I < Items.size(); ++I)
-                {
-                    if (Items[I].isRest() || Items[I].subTarget() == nullptr)
-                    {
-                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaComptimeForInvalidHeaderOrSource>(Active->Source, Items[I].Span, "unsupported rest binding in comptime for");
-                        return false;
-                    }
-                    const auto* SubName = Items[I].subTarget()->name();
-                    if (!SubName || SubName->isDiscard())
-                    {
-                        continue;
-                    }
-                    if (!SubName->isIdentifier())
-                    {
-                        return false;
-                    }
-                    const core::Name Name = SubName->identifier();
-                    const hir::ConstValId ConstId = Session.constValPool().intern(Val.Elements[I]);
-                    SemDeclHeader VH;
-                    VH.OwnerDef = Active->OwnerDef;
-                    VH.LexicalScope = IterScope;
-                    VH.Kind = SemDeclKind::LocalVar;
-                    VH.Name = Name;
-                    VH.IsComptime = true;
-                    VH.Origin.Source = Active->Source;
-                    VH.Origin.Span = Items[I].Span;
-                    const hir::DefId VDef = Session.allocateDefId(Active->OwnerModule, std::move(VH));
-                    SemVarDetail VD;
-                    VD.Type = Val.Elements[I].Type;
-                    VD.Mutability = Mode == frontend::ast::ForInBindingMode::Var ? frontend::ast::MutabilityKind::Var : frontend::ast::MutabilityKind::Const;
-                    VD.HasInitializer = true;
-                    Session.storeVarDetail(VDef, std::move(VD));
-                    ScopeBindingEntry Entry;
-                    Entry.Def = VDef;
-                    Entry.IsValueBinding = true;
-                    Entry.IsComptimeConst = Mode != frontend::ast::ForInBindingMode::Var;
-                    Entry.IsComptimeVar = Mode == frontend::ast::ForInBindingMode::Var;
-                    if (!Session.nameResolver().declareSymbol(IterScope, Name, Entry, Active->Source, SubName->Span))
-                    {
-                        return false;
-                    }
-                    Active->ComptimeLocals.emplace(VDef, ComptimeLocal{ConstId, Active->ControlDepth});
-                    if (Val.Elements[I].Kind == ComptimeValueKind::MetaType)
-                    {
-                        Session.nameResolver().scope(IterScope).BoundTemplateArgs[Name] = hir::GenericArg::makeType(Val.Elements[I].metaTypeValue());
-                    }
-                }
-                return true;
             }
-            const auto* BName = Target->name();
-            if (!BName || BName->isDiscard())
-            {
-                return true;
-            }
-            if (!BName->isIdentifier())
-            {
-                return false;
-            }
-            const core::Name Name = BName->identifier();
-            if (Val.Kind == ComptimeValueKind::MetaType)
-            {
-                Session.nameResolver().scope(IterScope).BoundTemplateArgs[Name] = hir::GenericArg::makeType(Val.metaTypeValue());
-            }
-            const hir::ConstValId ConstId = Session.constValPool().intern(Val);
-            SemDeclHeader VH;
-            VH.OwnerDef = Active->OwnerDef;
-            VH.LexicalScope = IterScope;
-            VH.Kind = SemDeclKind::LocalVar;
-            VH.Name = Name;
-            VH.IsComptime = true;
-            VH.Origin.Source = Active->Source;
-            VH.Origin.Span = BindSpan;
-            const hir::DefId VDef = Session.allocateDefId(Active->OwnerModule, std::move(VH));
-            SemVarDetail VD;
-            VD.Type = Val.Type;
-            VD.Mutability = Mode == frontend::ast::ForInBindingMode::Var ? frontend::ast::MutabilityKind::Var : frontend::ast::MutabilityKind::Const;
-            VD.HasInitializer = true;
-            Session.storeVarDetail(VDef, std::move(VD));
-            ScopeBindingEntry Entry;
-            Entry.Def = VDef;
-            Entry.IsValueBinding = true;
-            Entry.IsComptimeConst = Mode != frontend::ast::ForInBindingMode::Var;
-            Entry.IsComptimeVar = Mode == frontend::ast::ForInBindingMode::Var;
-            if (!Session.nameResolver().declareSymbol(IterScope, Name, Entry, Active->Source, BName->Span))
-            {
-                return false;
-            }
-            Active->ComptimeLocals.emplace(VDef, ComptimeLocal{ConstId, Active->ControlDepth});
-            return true;
+            return !Failed;
         };
-
-        bool Failed = false;
-        if (const auto* Classic = Stmt.Header.classic())
+        const auto RuntimeRound = [&](const hir::HirExpr* Place, hir::TypeId Type, hir::PlaceCategory Category)
         {
-            const ScopeId HeaderScope = Session.nameResolver().createScope(CurrentScope, Active->OwnerModule, ScopeKind::HeaderInit, Active->OwnerDef);
-            std::vector<hir::DefId> HeaderVarDefs;
-            if (const auto* InitDecl = Classic->Init.decl())
+            if (auto Error = Evaluator->consumeExpansionStep(Active->Source, Span))
             {
-                if (InitDecl->getKind() != frontend::ast::DeclKind::Var)
-                {
-                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaComptimeForInvalidHeaderOrSource>(Active->Source, InitDecl->getSourceRange(), "classic comptime for init must be a variable declaration");
-                    return StmtOutcome::Failed;
-                }
-                const auto* Var = frontend::ast::cast<frontend::ast::VarDecl>(InitDecl);
-                for (const auto& B : Var->Bindings)
-                {
-                    const auto* BN = B.Target ? B.Target->name() : nullptr;
-                    if (!BN || !BN->isIdentifier() || !B.Init)
-                    {
-                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaComptimeForInvalidHeaderOrSource>(Active->Source, B.Span, "classic comptime for init requires an initialized identifier");
-                        return StmtOutcome::Failed;
-                    }
-                    std::optional<hir::TypeId> ExplicitTy;
-                    if (B.Type != nullptr)
-                    {
-                        ExplicitTy = Types.resolveTypeNode(B.Type, HeaderScope, {}, TypePositionKind::LocalVar, Active->InstanceKey, true);
-                        INK_RETURN_IF(*ExplicitTy == Session.typeTable().builtinError(), StmtOutcome::Failed);
-                    }
-                    const auto ValId = evalExpansionConstant(B.Init, ExplicitTy, HeaderScope, "'comptime for' initializer");
-                    INK_RETURN_IF(!ValId, StmtOutcome::Failed);
-                    const core::Name VarName = BN->identifier();
-                    SemDeclHeader VH;
-                    VH.OwnerDef = Active->OwnerDef;
-                    VH.LexicalScope = HeaderScope;
-                    VH.Kind = SemDeclKind::LocalVar;
-                    VH.Name = VarName;
-                    VH.IsComptime = true;
-                    VH.Origin.Source = Active->Source;
-                    VH.Origin.Span = B.Span;
-                    const hir::DefId VDef = Session.allocateDefId(Active->OwnerModule, std::move(VH));
-                    SemVarDetail VD;
-                    VD.Type = ExplicitTy.value_or(Session.constValPool().get(*ValId).Type);
-                    VD.Mutability = Var->Mutability;
-                    VD.HasInitializer = true;
-                    Session.storeVarDetail(VDef, std::move(VD));
-                    ScopeBindingEntry Entry;
-                    Entry.Def = VDef;
-                    Entry.IsValueBinding = true;
-                    Entry.IsComptimeConst = Var->Mutability == frontend::ast::MutabilityKind::Const;
-                    Entry.IsComptimeVar = Var->Mutability == frontend::ast::MutabilityKind::Var;
-                    if (!Session.nameResolver().declareSymbol(HeaderScope, VarName, Entry, Active->Source, BN->Span))
-                    {
-                        return StmtOutcome::Failed;
-                    }
-                    Active->ComptimeLocals.emplace(VDef, ComptimeLocal{*ValId, Active->ControlDepth});
-                    HeaderVarDefs.push_back(VDef);
-                }
+                Session.diagEmitter().emitErrorDiagnostic(std::move(*Error));
+                Failed = true;
+                return false;
             }
-            else if (!Classic->Init.stmts().empty())
+            CheckedExprResult Item;
+            Item.Type = Type;
+            Item.Category = Category;
+            Item.Payload = Place;
+            const auto Scope = Session.nameResolver().createScope(CurrentScope, Active->OwnerModule, ScopeKind::LexicalBlock, Active->OwnerDef);
+            const auto Epoch = Evaluator->beginLexicalBlockHeapScope();
+            const bool Continue = RunIteration(Scope, &Item);
+            Failed |= !closeComptimeScope(Scope, Epoch);
+            return Continue && !Failed;
+        };
+        const auto Expand = [&]() -> bool
+        {
+            if (For)
             {
-                for (const auto* InitS : Classic->Init.stmts())
+                if (const auto* Id = ast::dynCast<ast::IdentifierExpr>(For->Iterable))
                 {
-                    if (const auto* Assign = frontend::ast::dynCast<frontend::ast::AssignStmt>(InitS))
+                    if (const auto VIt = Active->ValuePacks.find(Id->Name); VIt != Active->ValuePacks.end())
                     {
-                        const auto Res = tryAssignComptimeLocal(*Assign, HeaderScope);
-                        if (!Res || *Res == StmtOutcome::Failed)
+                        const auto Elements = VIt->second.Elements;
+                        for (const auto& Elem : Elements)
                         {
-                            Session.diagEmitter().reportError<core::DiagnosticKind::SemaComptimeForInvalidHeaderOrSource>(Active->Source, InitS->getSourceRange(), "invalid init statement in classic comptime for");
-                            return StmtOutcome::Failed;
+                            const auto Value = readPackElement(Elem, For->Span);
+                            if (!RuntimeRound(Value.expression(), Value.Type, Value.Category))
+                            {
+                                break;
+                            }
                         }
-                    }
-                    else
-                    {
-                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaComptimeForInvalidHeaderOrSource>(Active->Source, InitS->getSourceRange(), "invalid init statement in classic comptime for");
-                        return StmtOutcome::Failed;
+                        return !Failed;
                     }
                 }
             }
-
-            while (!Failed)
+            const ScopedValue OuterGuard(Active->CurrentCleanup, OuterCleanup);
+            CheckedExprResult SourceExpr;
+            if (!expandComptimeHeader(Stmt.Header, CurrentScope, [&](ScopeId Round)
+                                      {
+                                          return RunIteration(Round, nullptr);
+                                      },
+                                      &SourceExpr))
             {
-                if (Classic->Condition != nullptr)
+                return false;
+            }
+            INK_RETURN_IF(!SourceExpr.expression(), !Failed);
+            const auto& SrcTyInfo = Session.typeTable().get(SourceExpr.Type);
+            const bool IsTuple = SrcTyInfo.Kind == hir::SemTypeKind::Tuple;
+            if (!For || (!IsTuple && SrcTyInfo.Kind != hir::SemTypeKind::Array))
+            {
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaComptimeForInvalidHeaderOrSource>(Active->Source, Span, "runtime iteration requires a tuple or a fixed array");
+                return false;
+            }
+            const auto Count = IsTuple ? SrcTyInfo.TupleElements.size() : SrcTyInfo.ArrayCount;
+            if (Mode == ast::ForInBindingMode::Ref && SourceExpr.Category != hir::PlaceCategory::MutablePlace)
+            {
+                const bool MutableRefs = IsTuple && std::ranges::all_of(SrcTyInfo.TupleElements, [&](hir::TypeId Type)
+                                                                        {
+                                                                            const auto& T = Session.typeTable().get(Type);
+                                                                            return T.Kind == hir::SemTypeKind::Reference && !T.IsConstQual;
+                                                                        });
+                if (!MutableRefs)
                 {
-                    const auto CondVal = evalExpansionConstant(Classic->Condition, Session.typeTable().builtinBool(), HeaderScope, "'comptime for' condition");
-                    if (!CondVal)
-                    {
-                        Failed = true;
-                        break;
-                    }
-                    if (!Session.constValPool().get(*CondVal).boolValue())
-                    {
-                        break;
-                    }
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidPlaceWriteOrMutBorrow>(Active->Source, For->Span, "mutable iteration requires a mutable source place");
+                    return false;
                 }
-                const ScopeId IterScope = Session.nameResolver().createScope(HeaderScope, Active->OwnerModule, ScopeKind::LexicalBlock, Active->OwnerDef);
-                bool BreakLoop = false;
-                RunIteration(IterScope, BreakLoop, Failed);
-                if (Failed || BreakLoop)
+            }
+            const bool IsRvalueSrc = SourceExpr.Category == hir::PlaceCategory::Rvalue;
+            const hir::PlaceCategory BaseCat = IsRvalueSrc ? hir::PlaceCategory::MutablePlace : SourceExpr.Category;
+            const hir::TypeId HolderTy = IsRvalueSrc ? SourceExpr.Type : Session.typeTable().internReference(SourceExpr.Type, BaseCat == hir::PlaceCategory::MutablePlace ? hir::Qualifier::Mut : hir::Qualifier::Const);
+            const hir::LocalSlotId SrcSlot = Active->Builder->allocateSlot(hir::HirSlotDesc{.Kind = hir::LocalSlotKind::ScopeTemporary, .Type = HolderTy, .Mutability = BaseCat == hir::PlaceCategory::MutablePlace ? hir::Qualifier::Mut : hir::Qualifier::Const, .BindingKind = IsRvalueSrc ? hir::SlotBindingKind::Value : hir::SlotBindingKind::Reference, .Span = For->Iterable->getSourceRange(), .DeclarationScope = OuterCleanup});
+            if (IsRvalueSrc)
+            {
+                registerSlotDrop(SrcSlot, SourceExpr.Type, OuterCleanup, For->Iterable->getSourceRange());
+                const auto* OwnedSrc = initializeOwnedValue(SourceExpr, For->Iterable->getSourceRange());
+                INK_RETURN_IF(!OwnedSrc, false);
+                TargetList.push_back(Active->Builder->buildSlotInit(SrcSlot, OwnedSrc, statementTemporaries(OwnedSrc), For->Iterable->getSourceRange()));
+            }
+            else
+            {
+                const auto* RefSrc = bindReference(SourceExpr, HolderTy, ReferenceUse::Local, For->Iterable->getSourceRange());
+                INK_RETURN_IF(!RefSrc, false);
+                TargetList.push_back(Active->Builder->buildSlotInit(SrcSlot, RefSrc, statementTemporaries(RefSrc), For->Iterable->getSourceRange()));
+            }
+
+            const auto USizeTy = Session.typeTable().builtinSizeInt(hir::Signedness::Unsigned);
+            const auto USizeBits = static_cast<std::uint32_t>(Session.target().pointerWidth());
+
+            for (std::size_t Idx = 0U; Idx < Count; ++Idx)
+            {
+                const hir::TypeId ElemTy = IsTuple ? SrcTyInfo.TupleElements[Idx] : SrcTyInfo.ElementType;
+                const hir::HirExpr* SlotRef = Active->Builder->buildSlotRef(SrcSlot, HolderTy, IsRvalueSrc ? BaseCat : hir::PlaceCategory::ConstPlace, For->Span);
+                const hir::HirExpr* BasePlace = IsRvalueSrc ? SlotRef : Active->Builder->buildDeref(SlotRef, SourceExpr.Type, BaseCat, For->Span);
+                const hir::HirExpr* ElemPlace = nullptr;
+                if (IsTuple)
+                {
+                    ElemPlace = Active->Builder->buildTupleElement(BasePlace, static_cast<std::uint32_t>(Idx), ElemTy, BaseCat, hir::PackedAccess::Aligned, For->Span);
+                }
+                else
+                {
+                    const auto IdxBits = core::IntegerBits::fromUnsigned(USizeBits, Idx);
+                    const hir::ConstValId IdxVal = Session.constValPool().intern(ComptimeValue::makeUnsignedInt(USizeTy, *IdxBits));
+                    const hir::HirExpr* IdxExpr = Active->Builder->buildConstVal(IdxVal, USizeTy, hir::PlaceCategory::Rvalue, For->Span);
+                    ElemPlace = Active->Builder->buildArrayOrSliceIndex(BasePlace, IdxExpr, ElemTy, BaseCat, hir::BoundsCheckMode::Unchecked, hir::PackedAccess::Aligned, For->Span);
+                }
+
+                const auto& Type = Session.typeTable().get(ElemTy);
+                if (Type.Kind == hir::SemTypeKind::Reference)
+                {
+                    const auto Category = Type.IsConstQual ? hir::PlaceCategory::ConstPlace : hir::PlaceCategory::MutablePlace;
+                    INK_RETURN_IF(!RuntimeRound(Active->Builder->buildDeref(ElemPlace, Type.ElementType, Category, For->Span), Type.ElementType, Category), !Failed);
+                }
+                else if (!RuntimeRound(ElemPlace, ElemTy, BaseCat))
                 {
                     break;
                 }
-                for (const auto* StepS : Classic->StepStmts)
-                {
-                    const auto* Assign = frontend::ast::dynCast<frontend::ast::AssignStmt>(StepS);
-                    if (!Assign)
-                    {
-                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaComptimeForInvalidHeaderOrSource>(Active->Source, StepS ? StepS->getSourceRange() : Classic->Span, "invalid step statement in classic comptime for");
-                        Failed = true;
-                        break;
-                    }
-                    const auto Res = tryAssignComptimeLocal(*Assign, HeaderScope);
-                    if (!Res || *Res == StmtOutcome::Failed)
-                    {
-                        Failed = true;
-                        break;
-                    }
-                }
             }
-            for (const hir::DefId HDef : HeaderVarDefs)
-            {
-                Active->ComptimeLocals.erase(HDef);
-            }
-        }
-        else if (const auto* ForIn = Stmt.Header.forIn())
-        {
-            const auto Mode = ForIn->BindingMode;
-            std::optional<hir::TypeId> ExplicitElemType;
-            if (ForIn->Type != nullptr)
-            {
-                ExplicitElemType = Types.resolveTypeNode(ForIn->Type, CurrentScope, {}, TypePositionKind::ForInBinding, Active->InstanceKey, true);
-                INK_RETURN_IF(*ExplicitElemType == Session.typeTable().builtinError(), StmtOutcome::Failed);
-            }
-
-            // 1. Check Path A: Template pack identifier (Ts / Ns).
-            bool Handled = false;
-            if (const auto* IterId = frontend::ast::dynCast<frontend::ast::IdentifierExpr>(ForIn->Iterable))
-            {
-                if (const auto BoundPack = lookupBoundPackInScopeChain(Session, CurrentScope, IterId->Name); BoundPack && BoundPack->isPack())
-                {
-                    Handled = true;
-                    if (Mode == frontend::ast::ForInBindingMode::Ref)
-                    {
-                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaComptimeForInvalidHeaderOrSource>(Active->Source, ForIn->Span, "cannot bind mutable reference to template pack element");
-                        return StmtOutcome::Failed;
-                    }
-                    for (const auto& Elem : BoundPack->packElements())
-                    {
-                        const ComptimeValue Val = Elem.isType() ? ComptimeValue::makeMetaType(Session.typeTable().builtinMetaType(), Elem.typeArg()) : Session.constValPool().get(Elem.valueArg());
-                        if (ExplicitElemType && Val.Type != *ExplicitElemType)
-                        {
-                            Session.diagEmitter().reportError<core::DiagnosticKind::SemaTypeMismatch>(Active->Source, ForIn->Span, formatTypeName(Session, *ExplicitElemType), formatTypeName(Session, Val.Type));
-                            Failed = true;
-                            break;
-                        }
-                        const ScopeId IterScope = Session.nameResolver().createScope(CurrentScope, Active->OwnerModule, ScopeKind::LexicalBlock, Active->OwnerDef);
-                        if (!BindComptimeValue(IterScope, ForIn->Target, Val, Mode, ForIn->Span))
-                        {
-                            Failed = true;
-                            break;
-                        }
-                        bool BreakLoop = false;
-                        RunIteration(IterScope, BreakLoop, Failed);
-                        if (Failed || BreakLoop)
-                        {
-                            break;
-                        }
-                    }
-                }
-                else if (const auto VIt = Active->ValuePacks.find(IterId->Name); VIt != Active->ValuePacks.end())
-                {
-                    // Path B1: Runtime value parameter pack (`args`).
-                    Handled = true;
-                    const auto Elements = VIt->second.Elements;
-                    for (const auto& Elem : Elements)
-                    {
-                        const ScopeId IterScope = Session.nameResolver().createScope(CurrentScope, Active->OwnerModule, ScopeKind::LexicalBlock, Active->OwnerDef);
-                        const hir::CleanupScopeId BindCleanup = IsBlockBody ? OuterCleanup : CurrentCleanup;
-                        const auto& SlotTyInfo = Session.typeTable().get(Elem.SlotType);
-                        const bool IsRefSlot = SlotTyInfo.Kind == hir::SemTypeKind::Reference;
-                        const hir::TypeId ElemValTy = IsRefSlot ? SlotTyInfo.ElementType : Elem.SlotType;
-                        const hir::PlaceCategory ElemCat = IsRefSlot ? (SlotTyInfo.IsConstQual ? hir::PlaceCategory::ConstPlace : hir::PlaceCategory::MutablePlace) : (Elem.Mode == hir::ForwardMode::OwnedRvalue ? hir::PlaceCategory::ConstPlace : hir::PlaceCategory::MutablePlace);
-                        if (Mode == frontend::ast::ForInBindingMode::Ref && ElemCat != hir::PlaceCategory::MutablePlace)
-                        {
-                            Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidPlaceWriteOrMutBorrow>(Active->Source, ForIn->Span, "cannot bind mutable reference to immutable pack element");
-                            Failed = true;
-                            break;
-                        }
-                        if (ExplicitElemType && ElemValTy != *ExplicitElemType)
-                        {
-                            Session.diagEmitter().reportError<core::DiagnosticKind::SemaTypeMismatch>(Active->Source, ForIn->Span, formatTypeName(Session, *ExplicitElemType), formatTypeName(Session, ElemValTy));
-                            Failed = true;
-                            break;
-                        }
-                        const auto* BName = ForIn->Target ? ForIn->Target->name() : nullptr;
-                        if (BName && BName->isIdentifier())
-                        {
-                            const core::Name Name = BName->identifier();
-                            const auto* SlotRef = Active->Builder->buildSlotRef(Elem.RootSlot, Elem.SlotType, IsRefSlot ? hir::PlaceCategory::ConstPlace : ElemCat, ForIn->Span);
-                            const hir::HirExpr* ElemPlace = IsRefSlot ? Active->Builder->buildDeref(SlotRef, ElemValTy, ElemCat, ForIn->Span) : SlotRef;
-                            CheckedExprResult ElemRes;
-                            ElemRes.Type = ElemValTy;
-                            ElemRes.Category = ElemCat;
-                            ElemRes.Payload = ElemPlace;
-
-                            const bool BindAsRef = Mode == frontend::ast::ForInBindingMode::Ref || Mode == frontend::ast::ForInBindingMode::ConstRef;
-                            const hir::TypeId LocalTy = BindAsRef ? Session.typeTable().internReference(ElemValTy, Mode == frontend::ast::ForInBindingMode::ConstRef ? hir::Qualifier::Const : hir::Qualifier::Mut) : ElemValTy;
-                            const hir::HirExpr* InitHir = BindAsRef ? bindReference(ElemRes, LocalTy, ReferenceUse::Local, ForIn->Span) : initializeOwnedValue(ElemRes, ForIn->Span);
-                            if (InitHir == nullptr)
-                            {
-                                Failed = true;
-                                break;
-                            }
-                            SemDeclHeader LH;
-                            LH.OwnerDef = Active->OwnerDef;
-                            LH.LexicalScope = IterScope;
-                            LH.Kind = SemDeclKind::LocalVar;
-                            LH.Name = Name;
-                            LH.Origin.Source = Active->Source;
-                            LH.Origin.Span = ForIn->Span;
-                            const hir::DefId LDef = Session.allocateDefId(Active->OwnerModule, std::move(LH));
-                            SemVarDetail LD;
-                            LD.Type = LocalTy;
-                            LD.Mutability = Mode == frontend::ast::ForInBindingMode::Var ? frontend::ast::MutabilityKind::Var : frontend::ast::MutabilityKind::Const;
-                            LD.HasInitializer = true;
-                            Session.storeVarDetail(LDef, std::move(LD));
-                            ScopeBindingEntry Entry;
-                            Entry.Def = LDef;
-                            Entry.IsValueBinding = true;
-                            if (!Session.nameResolver().declareSymbol(IterScope, Name, Entry, Active->Source, BName->Span))
-                            {
-                                Failed = true;
-                                break;
-                            }
-                            const hir::LocalSlotId LocalSlot = Active->Builder->allocateSlot(hir::HirSlotDesc{.Kind = hir::LocalSlotKind::LocalVar, .Name = Name, .Type = LocalTy, .Mutability = LD.Mutability == frontend::ast::MutabilityKind::Var ? hir::Qualifier::Mut : hir::Qualifier::Const, .BindingKind = BindAsRef ? hir::SlotBindingKind::Reference : hir::SlotBindingKind::Value, .Span = ForIn->Span, .DeclarationScope = BindCleanup});
-                            if (!BindAsRef)
-                            {
-                                registerSlotDrop(LocalSlot, LocalTy, BindCleanup, ForIn->Span);
-                                Active->LocalBorrowOrigins.emplace(LocalSlot, ForIn->Span);
-                            }
-                            Active->LocalSlotsByDef[LDef] = LocalSlot;
-                            TargetList.push_back(Active->Builder->buildSlotInit(LocalSlot, InitHir, statementTemporaries(InitHir), ForIn->Span));
-                        }
-                        bool BreakLoop = false;
-                        RunIteration(IterScope, BreakLoop, Failed);
-                        if (Failed || BreakLoop)
-                        {
-                            break;
-                        }
-                    }
-                }
-            }
-
-            if (!Handled)
-            {
-                const auto IterateSliceValue = [&](const ComptimeValue& CV) -> bool
-                {
-                    std::vector<ComptimeValue> SliceElems;
-                    bool ReadOk = false;
-                    if (CV.Kind == ComptimeValueKind::StaticGlobalSlice)
-                    {
-                        const auto GSlice = CV.globalSliceValue();
-                        ReadOk = GSlice.Length == 0U;
-                        if (GSlice.Length > 0U && GSlice.GlobalDef.valid())
-                        {
-                            if (const auto Mat = Session.findMaterializedGlobalInit(GSlice.GlobalDef, GSlice.HostInstance))
-                            {
-                                const auto& MatVal = Session.constValPool().get(*Mat);
-                                if (MatVal.Kind == ComptimeValueKind::Aggregate && MatVal.Elements.size() >= GSlice.Length)
-                                {
-                                    SliceElems.assign(MatVal.Elements.begin(), MatVal.Elements.begin() + static_cast<std::ptrdiff_t>(GSlice.Length));
-                                    ReadOk = true;
-                                }
-                            }
-                        }
-                    }
-                    else if (CV.Kind == ComptimeValueKind::SliceView)
-                    {
-                        if (CV.SliceLen == 0U)
-                        {
-                            ReadOk = true;
-                        }
-                        else if (CV.PtrPayload.Origin == PtrOriginKind::ReadonlySequence || CV.PtrPayload.Origin == PtrOriginKind::ComptimeReadonlyCopy)
-                        {
-                            const auto& Slot = Session.constValPool().getReadonlySlot(CV.PtrPayload.AllocOrBlobId);
-                            const std::size_t Start = static_cast<std::size_t>(CV.PtrPayload.Position.SlotIndex);
-                            const std::size_t Count = static_cast<std::size_t>(CV.SliceLen);
-                            if (Start + Count <= Slot.Elements.size())
-                            {
-                                SliceElems.assign(Slot.Elements.begin() + static_cast<std::ptrdiff_t>(Start), Slot.Elements.begin() + static_cast<std::ptrdiff_t>(Start + Count));
-                                ReadOk = true;
-                            }
-                        }
-                    }
-                    else if (CV.Kind == ComptimeValueKind::Aggregate)
-                    {
-                        SliceElems = CV.Elements;
-                        ReadOk = true;
-                    }
-                    INK_RETURN_IF(!ReadOk, false);
-                    for (const auto& Elem : SliceElems)
-                    {
-                        if (ExplicitElemType && Elem.Type != *ExplicitElemType)
-                        {
-                            Session.diagEmitter().reportError<core::DiagnosticKind::SemaTypeMismatch>(Active->Source, ForIn->Span, formatTypeName(Session, *ExplicitElemType), formatTypeName(Session, Elem.Type));
-                            Failed = true;
-                            break;
-                        }
-                        const ScopeId IterScope = Session.nameResolver().createScope(CurrentScope, Active->OwnerModule, ScopeKind::LexicalBlock, Active->OwnerDef);
-                        if (!BindComptimeValue(IterScope, ForIn->Target, Elem, Mode, ForIn->Span))
-                        {
-                            Failed = true;
-                            break;
-                        }
-                        bool BreakLoop = false;
-                        RunIteration(IterScope, BreakLoop, Failed);
-                        if (Failed || BreakLoop)
-                        {
-                            break;
-                        }
-                    }
-                    return true;
-                };
-
-                // Probe iterable expression: Path A if constant tuple/array/slice or comptime iterable (__iter__/__next__), Path B if runtime tuple/array!
-                const ScopedValue CleanupGuard(Active->CurrentCleanup, OuterCleanup);
-                std::optional<hir::TypeId> ExpectedIter;
-                if (ExplicitElemType.has_value() && Mode != frontend::ast::ForInBindingMode::Ref && Mode != frontend::ast::ForInBindingMode::ConstRef)
-                {
-                    ExpectedIter = expectedRangeTypeForElement(ForIn->Iterable, *ExplicitElemType, CurrentScope);
-                }
-
-                // In runtime functions, a comptime-for iterable may legally invoke comptime-only reflection/helpers
-                // (e.g. `comptime for (f in typeInfo(Self).fields)`). Probe comptime evaluation first; if it evaluates
-                // cleanly to a compile-time slice/tuple/array, iterate directly without rejecting comptime calls!
-                if (!Active->IsComptimeOnly && Mode != frontend::ast::ForInBindingMode::Ref && Evaluator != nullptr)
-                {
-                    AttemptDiagnostics ProbeAttempt;
-                    AttemptScopeGuard ProbeGuard(Session.diagEmitter(), ProbeAttempt);
-                    std::optional<hir::ConstValId> ProbedConst = evalConstantExpr(ForIn->Iterable, ExpectedIter, CurrentScope, Active->Source, false);
-                    if (ProbedConst.has_value() && ProbeAttempt.HardErrors == 0U && ProbeAttempt.DeniedWarnings == 0U)
-                    {
-                        const auto& ProbedVal = Session.constValPool().get(*ProbedConst);
-                        const auto& ProbedTy = Session.typeTable().get(ProbedVal.Type);
-                        if (ProbedTy.Kind == hir::SemTypeKind::Slice || ProbedTy.Kind == hir::SemTypeKind::Tuple || ProbedTy.Kind == hir::SemTypeKind::Array)
-                        {
-                            ProbeGuard.finish(AttemptDisposition::Commit);
-                            Handled = IterateSliceValue(ProbedVal);
-                        }
-                        else
-                        {
-                            ProbeGuard.finish(AttemptDisposition::Discard);
-                        }
-                    }
-                    else
-                    {
-                        ProbeGuard.finish(AttemptDisposition::Discard);
-                    }
-                }
-
-                if (!Handled)
-                {
-                    CheckedExprResult SourceExpr = checkExpr(ForIn->Iterable, CurrentScope, ExpectedIter);
-                    SourceExpr = landUntypedToDefault(std::move(SourceExpr), ForIn->Iterable ? ForIn->Iterable->getSourceRange() : ForIn->Span);
-                    INK_RETURN_IF(SourceExpr.isError() || SourceExpr.expression() == nullptr, StmtOutcome::Failed);
-
-                    const auto& SrcTyInfo = Session.typeTable().get(SourceExpr.Type);
-                    const bool IsTuple = SrcTyInfo.Kind == hir::SemTypeKind::Tuple;
-                    const bool IsArray = SrcTyInfo.Kind == hir::SemTypeKind::Array;
-                    const bool IsSlice = SrcTyInfo.Kind == hir::SemTypeKind::Slice;
-
-                    // Path A2: Constant aggregate (tuple/array) or constant slice when comptime-only or comptime constant value available!
-                    if (SourceExpr.ConstValue.has_value() && (IsTuple || IsArray) && Mode != frontend::ast::ForInBindingMode::Ref)
-                    {
-                        const auto& CV = Session.constValPool().get(*SourceExpr.ConstValue);
-                        if (CV.Kind == ComptimeValueKind::Aggregate)
-                        {
-                            Handled = IterateSliceValue(CV);
-                        }
-                    }
-
-                    // Path A3: Constant slice evaluated via ComptimeEvaluator (for comptime slice arrays/globals/reflection slices).
-                    if (!Handled && IsSlice && Evaluator != nullptr)
-                    {
-                        const auto EvalSlice = evalExpansionConstant(ForIn->Iterable, SourceExpr.Type, CurrentScope, "'comptime for' slice source");
-                        if (EvalSlice.has_value())
-                        {
-                            Handled = IterateSliceValue(Session.constValPool().get(*EvalSlice));
-                        }
-                    }
-
-                    // Path A4: Comptime iterable protocol (__iter__ + __next__ returning optional[Elem], e.g. Range[i32], RangeInclusive, slice[T], array[T, N], user iterables).
-                    if (!Handled && Evaluator != nullptr && Mode != frontend::ast::ForInBindingMode::Ref)
-                    {
-                        const auto SourceSpan = ForIn->Iterable ? ForIn->Iterable->getSourceRange() : ForIn->Span;
-                        const core::Name IterName = core::NamePool::instance().intern("__iter__");
-                        std::unordered_map<hir::DefId, const hir::MonomorphKey*, hir::DefIdHash> IterHosts;
-                        CheckedExprResult ProbeObj;
-                        ProbeObj.Type = SourceExpr.Type;
-                        ProbeObj.Category = hir::PlaceCategory::ConstPlace;
-                        ProbeObj.Payload = SourceExpr.expression();
-                        auto IterCands = lookupInstanceMethods(ProbeObj, IterName, SourceSpan, nullptr, nullptr, &IterHosts);
-                        auto IterExtLayers = lookupExtendMethodLayers(SourceExpr.Type, hir::PlaceCategory::ConstPlace, IterName, SourceSpan, false, nullptr, &IterHosts);
-                        if (IterCands.empty() && !IterExtLayers.empty())
-                        {
-                            IterCands = std::move(IterExtLayers.front());
-                            IterExtLayers.erase(IterExtLayers.begin());
-                        }
-                        if (!IterCands.empty() || !IterExtLayers.empty())
-                        {
-                            std::vector<std::vector<hir::DefId>> IterLayers;
-                            if (!IterCands.empty())
-                            {
-                                IterLayers.push_back(std::move(IterCands));
-                            }
-                            for (auto& L : IterExtLayers)
-                            {
-                                IterLayers.push_back(std::move(L));
-                            }
-                            const GenericCallContext IterCtx{.CallScope = CurrentScope, .DefaultHostInstance = Session.typeTable().get(SourceExpr.Type).InstanceKey, .HostInstances = &IterHosts};
-                            CandidateDiagnostics IterTrial;
-                            std::optional<DirectCallPlan> IterPlan;
-                            {
-                                CandidateEffectScope Effect(Session.diagEmitter(), IterTrial);
-                                SfinaeDiagTrap Trap(Session.diagEmitter());
-                                IterPlan = Overloads.resolveLayeredCall("__iter__", IterLayers, {}, {}, true, Active->Source, SourceSpan, true, SourceExpr.expression(), {}, {}, &IterCtx);
-                            }
-                            if (IterPlan.has_value())
-                            {
-                                const hir::TypeId IterType = IterPlan->Detail->Signature.CanonicalSig.ReturnType;
-                                const core::Name NextName = core::NamePool::instance().intern("__next__");
-                                std::unordered_map<hir::DefId, const hir::MonomorphKey*, hir::DefIdHash> NextHosts;
-                                CheckedExprResult IterProbe;
-                                IterProbe.Type = IterType;
-                                IterProbe.Category = hir::PlaceCategory::MutablePlace;
-                                IterProbe.Payload = SourceExpr.expression();
-                                auto NextCands = lookupInstanceMethods(IterProbe, NextName, SourceSpan, nullptr, nullptr, &NextHosts);
-                                auto NextExtLayers = lookupExtendMethodLayers(IterType, hir::PlaceCategory::MutablePlace, NextName, SourceSpan, false, nullptr, &NextHosts);
-                                if (!NextCands.empty() || !NextExtLayers.empty())
-                                {
-                                    std::vector<std::vector<hir::DefId>> NextLayers;
-                                    if (!NextCands.empty())
-                                    {
-                                        NextLayers.push_back(std::move(NextCands));
-                                    }
-                                    for (auto& L : NextExtLayers)
-                                    {
-                                        NextLayers.push_back(std::move(L));
-                                    }
-                                    const GenericCallContext NextCtx{.CallScope = CurrentScope, .DefaultHostInstance = Session.typeTable().get(IterType).InstanceKey, .HostInstances = &NextHosts};
-                                    CandidateDiagnostics NextTrial;
-                                    std::optional<DirectCallPlan> NextPlan;
-                                    {
-                                        CandidateEffectScope Effect(Session.diagEmitter(), NextTrial);
-                                        SfinaeDiagTrap Trap(Session.diagEmitter());
-                                        NextPlan = Overloads.resolveLayeredCall("__next__", NextLayers, {}, {}, true, Active->Source, SourceSpan, true, SourceExpr.expression(), {}, {}, &NextCtx);
-                                    }
-                                    if (NextPlan.has_value())
-                                    {
-                                        const hir::TypeId OptType = NextPlan->Detail->Signature.CanonicalSig.ReturnType;
-                                        const auto OptMethods = findIterationMethods(Session, OptType, Active->Source, SourceSpan);
-                                        if (OptMethods.HasValue.valid() && OptMethods.Take.valid())
-                                        {
-                                            const hir::TypeId ElemTy = Session.typeTable().get(OptType).InstanceKey->CanonicalArgs.front().typeArg();
-                                            hir::HirArena ScratchArena;
-                                            hir::HirBuilder ScratchBuilder(ScratchArena, Session.typeTable(), originRegistrar(Session));
-                                            const hir::HirFunctionHeader ScratchHeader{.OwnerDef = Active->OwnerDef, .InstanceKey = Active->InstanceKey, .Signature = hir::SemFuncSig{.ReturnType = Session.typeTable().builtinVoid()}, .IsComptimeOnly = true, .Source = Active->Source, .Span = SourceSpan};
-                                            auto ScratchState = ActiveFuncState::beginFunction(ScratchBuilder, ScratchHeader);
-                                            ScratchState.OwnerModule = Active->OwnerModule;
-                                            ScratchState.CurrentHygiene = Active->CurrentHygiene;
-                                            ScratchState.CurrentCallSiteHygiene = Active->CurrentCallSiteHygiene;
-                                            ScratchState.IsComptimeOnly = true;
-                                            ScratchState.IsScratchComptimeBuilder = true;
-                                            ScratchState.ComptimeLocals = Active->ComptimeLocals;
-                                            ScratchState.ControlDepth = Active->ControlDepth;
-                                            CheckedExprResult EvalSrc;
-                                            {
-                                                const ScopedValue Guard(Active, &ScratchState);
-                                                EvalSrc = checkExpr(ForIn->Iterable, CurrentScope, ExpectedIter);
-                                                EvalSrc = landUntypedToDefault(std::move(EvalSrc), SourceSpan);
-                                            }
-                                            if (!EvalSrc.isError() && EvalSrc.expression() != nullptr)
-                                            {
-                                                const hir::CleanupScopeId RootCleanup = ScratchBuilder.pushCleanupScope(ScratchState.CurrentCleanup);
-                                                const hir::HirBlockStmt* EmptyRoot = ScratchBuilder.buildBlock(RootCleanup, {}, SourceSpan);
-                                                auto MutableScratch = ScratchBuilder.sealBeforeFlow(EmptyRoot);
-                                                const hir::HirFuncBody* FinalScratch = ScratchBuilder.finalizeAfterFlow(std::move(MutableScratch));
-                                                const hir::ResolvedMethodRef IterRef{IterPlan->Header->Def, IterPlan->InstanceKey};
-                                                const hir::ResolvedMethodRef NextRef{NextPlan->Header->Def, NextPlan->InstanceKey};
-                                                auto Collected = Evaluator->evaluateIterableElements(FinalScratch, EvalSrc.expression(), IterRef, IterType, NextRef, OptType, OptMethods.HasValue, OptMethods.Take, ElemTy, Active->Source, SourceSpan);
-                                                if (Collected.has_value())
-                                                {
-                                                    Handled = true;
-                                                    for (const auto& Elem : *Collected)
-                                                    {
-                                                        if (ExplicitElemType && Elem.Type != *ExplicitElemType)
-                                                        {
-                                                            Session.diagEmitter().reportError<core::DiagnosticKind::SemaTypeMismatch>(Active->Source, ForIn->Span, formatTypeName(Session, *ExplicitElemType), formatTypeName(Session, Elem.Type));
-                                                            Failed = true;
-                                                            break;
-                                                        }
-                                                        const ScopeId IterScope = Session.nameResolver().createScope(CurrentScope, Active->OwnerModule, ScopeKind::LexicalBlock, Active->OwnerDef);
-                                                        if (!BindComptimeValue(IterScope, ForIn->Target, Elem, Mode, ForIn->Span))
-                                                        {
-                                                            Failed = true;
-                                                            break;
-                                                        }
-                                                        bool BreakLoop = false;
-                                                        RunIteration(IterScope, BreakLoop, Failed);
-                                                        if (Failed || BreakLoop)
-                                                        {
-                                                            break;
-                                                        }
-                                                    }
-                                                }
-                                                else if (!IsTuple && !IsArray)
-                                                {
-                                                    if (auto* Diag = std::get_if<core::Diagnostic>(&Collected.error()))
-                                                    {
-                                                        static_cast<void>(Session.diagEmitter().emitErrorDiagnostic(std::move(*Diag)));
-                                                    }
-                                                    return StmtOutcome::Failed;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Path B2: Runtime tuple or runtime fixed array!
-                    if (!Handled && (IsTuple || IsArray))
-                    {
-                        Handled = true;
-                        const std::size_t Count = IsTuple ? SrcTyInfo.TupleElements.size() : static_cast<std::size_t>(SrcTyInfo.ArrayCount);
-                        if (Mode == frontend::ast::ForInBindingMode::Ref && SourceExpr.Category == hir::PlaceCategory::ConstPlace)
-                        {
-                            Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidPlaceWriteOrMutBorrow>(Active->Source, ForIn->Span, "cannot bind mutable reference to immutable source");
-                            return StmtOutcome::Failed;
-                        }
-                        // Evaluate runtime source ONCE into a ScopeTemporary (for rvalue) or borrow reference (for place) in OuterCleanup!
-                        const bool IsRvalueSrc = SourceExpr.Category == hir::PlaceCategory::Rvalue;
-                        const hir::PlaceCategory BaseCat = IsRvalueSrc ? hir::PlaceCategory::MutablePlace : SourceExpr.Category;
-                        const hir::TypeId HolderTy = IsRvalueSrc ? SourceExpr.Type : Session.typeTable().internReference(SourceExpr.Type, BaseCat == hir::PlaceCategory::MutablePlace ? hir::Qualifier::Mut : hir::Qualifier::Const);
-                        const hir::LocalSlotId SrcSlot = Active->Builder->allocateSlot(hir::HirSlotDesc{.Kind = hir::LocalSlotKind::ScopeTemporary, .Type = HolderTy, .Mutability = BaseCat == hir::PlaceCategory::MutablePlace ? hir::Qualifier::Mut : hir::Qualifier::Const, .BindingKind = IsRvalueSrc ? hir::SlotBindingKind::Value : hir::SlotBindingKind::Reference, .Span = ForIn->Iterable->getSourceRange(), .DeclarationScope = OuterCleanup});
-                        if (IsRvalueSrc)
-                        {
-                            registerSlotDrop(SrcSlot, SourceExpr.Type, OuterCleanup, ForIn->Iterable->getSourceRange());
-                            const auto* OwnedSrc = initializeOwnedValue(SourceExpr, ForIn->Iterable->getSourceRange());
-                            INK_RETURN_IF(!OwnedSrc, StmtOutcome::Failed);
-                            TargetList.push_back(Active->Builder->buildSlotInit(SrcSlot, OwnedSrc, statementTemporaries(OwnedSrc), ForIn->Iterable->getSourceRange()));
-                        }
-                        else
-                        {
-                            const auto* RefSrc = bindReference(SourceExpr, HolderTy, ReferenceUse::Local, ForIn->Iterable->getSourceRange());
-                            INK_RETURN_IF(!RefSrc, StmtOutcome::Failed);
-                            TargetList.push_back(Active->Builder->buildSlotInit(SrcSlot, RefSrc, statementTemporaries(RefSrc), ForIn->Iterable->getSourceRange()));
-                        }
-
-                        const auto USizeTy = Session.typeTable().builtinSizeInt(hir::Signedness::Unsigned);
-                        const auto USizeBits = static_cast<std::uint32_t>(Session.target().pointerWidth());
-                        for (std::size_t Idx = 0U; Idx < Count; ++Idx)
-                        {
-                            const hir::TypeId ElemTy = IsTuple ? SrcTyInfo.TupleElements[Idx] : SrcTyInfo.ElementType;
-                            if (ExplicitElemType && ElemTy != *ExplicitElemType)
-                            {
-                                Session.diagEmitter().reportError<core::DiagnosticKind::SemaTypeMismatch>(Active->Source, ForIn->Span, formatTypeName(Session, *ExplicitElemType), formatTypeName(Session, ElemTy));
-                                Failed = true;
-                                break;
-                            }
-                            const ScopeId IterScope = Session.nameResolver().createScope(CurrentScope, Active->OwnerModule, ScopeKind::LexicalBlock, Active->OwnerDef);
-                            const hir::HirExpr* SlotRef = Active->Builder->buildSlotRef(SrcSlot, HolderTy, IsRvalueSrc ? BaseCat : hir::PlaceCategory::ConstPlace, ForIn->Span);
-                            const hir::HirExpr* BasePlace = IsRvalueSrc ? SlotRef : Active->Builder->buildDeref(SlotRef, SourceExpr.Type, BaseCat, ForIn->Span);
-                            const hir::HirExpr* ElemPlace = nullptr;
-                            if (IsTuple)
-                            {
-                                ElemPlace = Active->Builder->buildTupleElement(BasePlace, static_cast<std::uint32_t>(Idx), ElemTy, BaseCat, hir::PackedAccess::Aligned, ForIn->Span);
-                            }
-                            else
-                            {
-                                const auto IdxBits = core::IntegerBits::fromUnsigned(USizeBits, Idx);
-                                const hir::ConstValId IdxVal = Session.constValPool().intern(ComptimeValue::makeUnsignedInt(USizeTy, *IdxBits));
-                                const hir::HirExpr* IdxExpr = Active->Builder->buildConstVal(IdxVal, USizeTy, hir::PlaceCategory::Rvalue, ForIn->Span);
-                                ElemPlace = Active->Builder->buildArrayOrSliceIndex(BasePlace, IdxExpr, ElemTy, BaseCat, hir::BoundsCheckMode::Unchecked, hir::PackedAccess::Aligned, ForIn->Span);
-                            }
-                            const auto* BName = ForIn->Target ? ForIn->Target->name() : nullptr;
-                            if (BName && BName->isIdentifier())
-                            {
-                                const core::Name Name = BName->identifier();
-                                CheckedExprResult ElemRes;
-                                ElemRes.Type = ElemTy;
-                                ElemRes.Category = BaseCat;
-                                ElemRes.Payload = ElemPlace;
-                                const bool BindAsRef = Mode == frontend::ast::ForInBindingMode::Ref || Mode == frontend::ast::ForInBindingMode::ConstRef;
-                                const hir::TypeId LocalTy = BindAsRef ? Session.typeTable().internReference(ElemTy, Mode == frontend::ast::ForInBindingMode::ConstRef ? hir::Qualifier::Const : hir::Qualifier::Mut) : ElemTy;
-                                const hir::HirExpr* InitHir = BindAsRef ? bindReference(ElemRes, LocalTy, ReferenceUse::Local, ForIn->Span) : initializeOwnedValue(ElemRes, ForIn->Span);
-                                if (InitHir == nullptr)
-                                {
-                                    Failed = true;
-                                    break;
-                                }
-                                SemDeclHeader LH;
-                                LH.OwnerDef = Active->OwnerDef;
-                                LH.LexicalScope = IterScope;
-                                LH.Kind = SemDeclKind::LocalVar;
-                                LH.Name = Name;
-                                LH.Origin.Source = Active->Source;
-                                LH.Origin.Span = ForIn->Span;
-                                const hir::DefId LDef = Session.allocateDefId(Active->OwnerModule, std::move(LH));
-                                SemVarDetail LD;
-                                LD.Type = LocalTy;
-                                LD.Mutability = Mode == frontend::ast::ForInBindingMode::Var ? frontend::ast::MutabilityKind::Var : frontend::ast::MutabilityKind::Const;
-                                LD.HasInitializer = true;
-                                Session.storeVarDetail(LDef, std::move(LD));
-                                ScopeBindingEntry Entry;
-                                Entry.Def = LDef;
-                                Entry.IsValueBinding = true;
-                                if (!Session.nameResolver().declareSymbol(IterScope, Name, Entry, Active->Source, BName->Span))
-                                {
-                                    Failed = true;
-                                    break;
-                                }
-                                const hir::CleanupScopeId ElemCleanup = IsBlockBody ? OuterCleanup : CurrentCleanup;
-                                const hir::LocalSlotId LocalSlot = Active->Builder->allocateSlot(hir::HirSlotDesc{.Kind = hir::LocalSlotKind::LocalVar, .Name = Name, .Type = LocalTy, .Mutability = LD.Mutability == frontend::ast::MutabilityKind::Var ? hir::Qualifier::Mut : hir::Qualifier::Const, .BindingKind = BindAsRef ? hir::SlotBindingKind::Reference : hir::SlotBindingKind::Value, .Span = ForIn->Span, .DeclarationScope = ElemCleanup});
-                                if (!BindAsRef)
-                                {
-                                    registerSlotDrop(LocalSlot, LocalTy, ElemCleanup, ForIn->Span);
-                                    Active->LocalBorrowOrigins.emplace(LocalSlot, ForIn->Span);
-                                }
-                                Active->LocalSlotsByDef[LDef] = LocalSlot;
-                                TargetList.push_back(Active->Builder->buildSlotInit(LocalSlot, InitHir, statementTemporaries(InitHir), ForIn->Span));
-                            }
-                            bool BreakLoop = false;
-                            RunIteration(IterScope, BreakLoop, Failed);
-                            if (Failed || BreakLoop)
-                            {
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                if (!Handled)
-                {
-                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaComptimeForInvalidHeaderOrSource>(Active->Source, ForIn->Iterable ? ForIn->Iterable->getSourceRange() : ForIn->Span, "iteration source is not a pack, tuple, array, slice, or iterable");
-                    return StmtOutcome::Failed;
-                }
-            }
-        }
-
+            return !Failed;
+        };
+        INK_RETURN_IF(!Evaluator, StmtOutcome::Failed);
+        Evaluator->beginExpansionBudgetScope();
+        const bool Ok = Expand();
+        Evaluator->endExpansionBudgetScope();
+        INK_RETURN_IF(!Ok, StmtOutcome::Failed);
         if (Failed)
         {
             return StmtOutcome::Failed;
@@ -1372,11 +1341,7 @@ namespace ink::sema
     {
         INK_RETURN_IF(Item.BlockAst == nullptr || Item.BlockAst->Body == nullptr, true);
         const ModuleId OwnerMod = Session.nameResolver().scope(Item.LexicalScope).OwnerModule;
-        core::SourceId Source;
-        if (const SourceModuleProvider* SrcMod = Session.getSourceModule(OwnerMod))
-        {
-            Source = SrcMod->sourceId();
-        }
+        const auto Source = Item.Source;
         const LintSnapshotGuard LintGuard(Session.lintScopes(), Item.InheritedAllowLintMask);
         hir::HirArena ScratchArena;
         hir::HirBuilder ScratchBuilder(ScratchArena, Session.typeTable(), originRegistrar(Session));
@@ -1410,7 +1375,7 @@ namespace ink::sema
         };
         FlowAnalyzer Flow(Session, Lookup, ReadBody);
         hir::MutableHirFuncBody MutableBody = ScratchBuilder.sealBeforeFlow(RootBlock);
-        INK_RETURN_IF(!Flow.analyzeFunction(MutableBody) || Session.diagEmitter().hardErrorCount() > ErrorsBefore, false);
+        INK_RETURN_IF(!analyzeExpansionStatements(Flow, MutableBody, Evaluator) || Session.diagEmitter().hardErrorCount() > ErrorsBefore, false);
         const hir::HirFuncBody* FinalBody = ScratchBuilder.finalizeAfterFlow(std::move(MutableBody));
         INK_RETURN_IF(Evaluator == nullptr, false);
         return Evaluator->executeExpansionComptimeBlock(FinalBody, FinalBody->RootBlock, Source, Item.BlockAst->getSourceRange());

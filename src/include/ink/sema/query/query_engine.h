@@ -166,6 +166,7 @@ namespace ink::sema
             std::span<const QueryEdge> dependenciesOf(const QueryKey& Key) const noexcept;
             const std::unordered_map<QueryKey, std::vector<QueryEdge>, QueryKeyHash>& allDependencies() const noexcept;
             void setInstantiatorInvalidator(std::function<void(const QueryKey&)> Callback);
+            std::size_t invalidateQueriesReadingFile(FileReadRef Changed);
             void invalidateSubgraph(const QueryKey& ChangedRoot);
             void invalidateQueriesForAddedName(ModuleId TargetModule, core::Name AddedName, std::span<const hir::DefId> ExistingOverloads);
 
@@ -177,6 +178,7 @@ namespace ink::sema
             void finishCandidateReads(const CandidateDiagnostics& Candidate, bool Selected);
             void finishCandidateResults(const CandidateDiagnostics& Candidate, bool Selected);
             friend class QueryGuard;
+            friend class ExpansionQuery;
             friend class ExpansionDeferTrap;
             friend class SpeculativeTrialGuard;
             friend struct QueryEngineTestAccess;
@@ -206,12 +208,14 @@ namespace ink::sema
             void removeEdgesFrom(const QueryKey& Owner);
             void publishFrameEdges(const QueryKey& Owner, const CandidateReadSet& Inputs);
             bool localInputsComplete(const QueryKey& Key) const noexcept;
+            bool fileReadUnchanged(FileReadRef Read);
             void invalidateSessionCacheForKey(const QueryKey& Key);
-            void invalidatePendingCandidates(const QueryKey& ChangedRoot, const std::unordered_set<QueryKey, QueryKeyHash>& Invalidated);
+            std::size_t invalidateQueriesReadingFiles(std::span<const FileReadRef> Changed);
+            void invalidateSubgraphs(std::span<const QueryKey> ChangedRoots);
+            void invalidatePendingCandidates(std::span<const QueryKey> ChangedRoots, const std::unordered_set<QueryKey, QueryKeyHash>& Invalidated);
 
             SemaSession& Session;
             SemaDiagEmitter& DiagEmitter;
-            std::function<void(const QueryKey&)> InstantiatorInvalidator;
             std::deque<ActiveFrame> ActiveStack;
             std::unordered_map<QueryKey, std::size_t, QueryKeyHash> ActiveIndices;
             std::unordered_map<QueryKey, QueryStatus, QueryKeyHash> States;
@@ -293,6 +297,57 @@ namespace ink::sema
             QueryKey Key;
             QueryEnterResult Result = QueryEnterResult::Entered;
             bool Finished = false;
+    };
+
+    // An SCC interleaves work on sibling module queries. Park each producer
+    // between its turns so the query stack contains only the real call chain.
+    class ExpansionQuery final
+    {
+        public:
+            ExpansionQuery(QueryEngine& Engine, const QueryKey& Key, core::SourceId Source);
+            ~ExpansionQuery();
+
+            QueryEnterResult enterResult() const noexcept
+            {
+                return Guard.enterResult();
+            }
+
+            void pause();
+            void resume();
+            QueryStatus finish(bool Success);
+
+        private:
+            QueryEngine& Engine;
+            QueryGuard Guard;
+            std::optional<QueryEngine::ActiveFrame> Parked;
+            bool Failed = false;
+    };
+
+    class ExpansionQueryScope final
+    {
+        public:
+            explicit ExpansionQueryScope(ExpansionQuery* Query)
+                : Query(Query)
+            {
+                if (Query)
+                {
+                    Query->resume();
+                }
+            }
+
+            ~ExpansionQueryScope()
+            {
+                if (Query)
+                {
+                    Query->pause();
+                }
+            }
+
+            ExpansionQueryScope(const ExpansionQueryScope&) = delete;
+            ExpansionQueryScope& operator=(const ExpansionQueryScope&) = delete;
+
+        private:
+            ExpansionQuery* Query;
     };
 
     // Execute a query transaction whose versioned session writes always occur before Guard.finish().

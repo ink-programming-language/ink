@@ -7,7 +7,7 @@ Requires Python 3.10 or newer.
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
@@ -455,6 +455,7 @@ class TestRun:
     failed: set[str]
     skipped: set[str]
     checks: dict[str, set[str]]
+    layers: dict[str, set[str]] = field(default_factory=dict)
 
 
 def parse_ctest_junit(junit_path: Path) -> TestRun:
@@ -478,6 +479,9 @@ def parse_ctest_junit(junit_path: Path) -> TestRun:
                 match = re.fullmatch(r"INK_CHECKED_DIAGNOSTIC (INK-[A-Z]+\d{4})", line)
                 if match:
                     run.checks.setdefault(match[1], set()).add(name)
+                    run.layers.setdefault(name, set()).add("diagnostic")
+                if layer := re.fullmatch(r"INK_CHECKED_LAYER (source|hir|classifier|ir|object|native)", line):
+                    run.layers.setdefault(name, set()).add(layer[1])
     return run
 
 
@@ -545,16 +549,18 @@ def semantic_rules(repository: Path) -> set[str]:
     return rules
 
 
-def stage_evidence(entry: dict, passed: bool, can_run_host: bool) -> str | None:
-    """The layer reached by this invocation, independently of the expected layer."""
-    if not passed:
-        return None
+def expected_layer(entry: dict, can_run_host: bool) -> str | None:
     if entry["layer"] == "native" and not can_run_host:
         return entry.get("without_host")
     return entry["layer"]
 
 
-stage2_evidence = stage_evidence
+def stage_evidence(entry: dict, passed: bool, can_run_host: bool, observed: set[str]) -> str | None:
+    """A passing component test is direct evidence. Higher layers require a runtime observation."""
+    expected = expected_layer(entry, can_run_host)
+    if passed and (expected == "component" or expected in observed):
+        return expected
+    return None
 
 
 def check_stage_manifest_assertions(
@@ -573,6 +579,9 @@ def check_stage_manifest_assertions(
             continue
         if not isinstance(entry.get("rule"), str) or entry["rule"] not in rules:
             errors.append(f"INVALID_STAGE{stage}_RULE: {owner} {entry.get('rule')}")
+        marker = (rule_markers or {}).get(owner)
+        if stage >= 3 and marker is not None and marker != entry.get("rule"):
+            errors.append(f"STAGE{stage}_RULE_MISMATCH: {owner} {marker} != {entry.get('rule')}")
         if entry.get("task") not in allowed_tasks:
             errors.append(f"INVALID_STAGE{stage}_TASK: {owner}")
         if entry.get("layer") not in ("component", "source", "diagnostic", "hir", "classifier", "ir", "object", "native"):
@@ -588,7 +597,10 @@ def check_stage_manifest_assertions(
         # the sole evidence for a diagnostic or excuse a missing registration.
         if owner in excluded and owner not in declared and not codes:
             continue
-        if codes and owner in run.passed and stage_evidence(entry, True, can_run_host) is None:
+        if stage >= 3 and owner in run.passed and expected_layer(entry, can_run_host) is not None:
+            if stage_evidence(entry, True, can_run_host, run.layers.get(owner, set())) is None:
+                errors.append(f"MISSING_STAGE{stage}_LAYER_EVIDENCE: {owner} {expected_layer(entry, can_run_host)}")
+        if codes and owner in run.passed and expected_layer(entry, can_run_host) is None:
             errors.append(f"UNVERIFIED_STAGE{stage}_DIAGNOSTIC_OWNER: {owner}")
         checks[owner] = codes
     errors.extend(check_stage_assertions(stage, checks, declared, registered, run, defined))
@@ -643,7 +655,7 @@ def report_stage_manifest(stage: int, manifest: dict[str, dict], run: TestRun, c
     verified = 0
     lower_layer = 0
     for owner, entry in manifest.items():
-        actual = stage_evidence(entry, owner in run.passed, can_run_host)
+        actual = stage_evidence(entry, owner in run.passed, can_run_host, run.layers.get(owner, set()))
         expected = entry["layer"]
         if owner not in run.passed:
             state = f"{expected} unverified (excluded by configuration)"
@@ -651,7 +663,7 @@ def report_stage_manifest(stage: int, manifest: dict[str, dict], run: TestRun, c
             verified += 1
             state = "passed"
         elif actual is None:
-            state = "native unverified (no native execution)"
+            state = f"{expected} unverified (no runtime evidence)"
         else:
             lower_layer += 1
             state = "passed (native unverified, no native execution)"

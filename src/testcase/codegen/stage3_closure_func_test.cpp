@@ -23,6 +23,7 @@ namespace ink::codegen::test
                 BackendOutputPaths Paths{.ObjectFilePath = ObjPath};
                 INK_ASSERT_OK_AND_ASSIGN(const auto EmitRes, Fixture.compileSourceAndEmitPackage(Source, Opt, Paths));
                 EXPECT_TRUE(EmitRes.Succeeded);
+                expectEmittedObject(ObjPath);
 #if INK_TEST_CAN_RUN_HOST
                 ASSERT_TRUE(linkHostExecutable(ObjPath, INK_TEST_HOST_STAGE3_DRIVER_OBJ, ExePath));
                 expectHostStatus(ExePath, {"value", std::to_string(ExpectedValue)}, InkHostSuccess);
@@ -113,6 +114,16 @@ class Derived : Base
     }
 }
 
+template[Ts: type...] func firstCaptured(args: Ts...) -> i32 {
+    const g = lambda[args...]() -> i32 => args...[0];
+    return g();
+}
+func mark(trace: &i32, value: i32) -> i32 {
+    trace = trace * 10 + value;
+    return value;
+}
+func digits(a: i32, b: i32, c: i32) -> i32 { return a * 100 + b * 10 + c; }
+
 #[abi("C")]
 #[linkExport("ink_sub")]
 public func entry(a: i32, b: i32) -> i32
@@ -173,6 +184,16 @@ public func entry(a: i32, b: i32) -> i32
     const d = Derived();
     sum += d.superViaLambda(); // 30
 
+    // A08 and A09 use a captured pack element and the current value of an alias.
+    var captured: i32 = a;
+    const h = lambda[&const captured](x: i32 = captured) -> i32 => x;
+    captured = b;
+    if (firstCaptured(a, true) != a || h() != b) { return -8; }
+
+    // A13 permutes value slots while evaluation still follows source order.
+    var trace: i32 = 0;
+    const n = digits(c = mark(trace, 3), a = mark(trace, 1), b = mark(trace, 2));
+    if (n != 123 || trace != 312) { return -9; }
     // 10 + 9 + 10 + 20 + 10 + 10 + 30 = 99
     return sum;
 }
@@ -293,6 +314,7 @@ public func entry(a: i32, b: i32) -> i32
                 const auto Obj = Temp.path() / ("conv_null_" + Stem + HostSpec.ObjectFileExtension);
                 const auto Exe = Temp.path() / ("conv_null_" + Stem + HostSpec.ExecutableExtension);
                 ASSERT_TRUE(Fix.compileSourceAndEmitPackage(ConvertNullSource, Opt, {.ObjectFilePath = Obj}).has_value());
+                expectEmittedObject(Obj);
 #if INK_TEST_CAN_RUN_HOST
                 ASSERT_TRUE(linkHostExecutable(Obj, INK_TEST_HOST_STAGE3_DRIVER_OBJ, Exe));
                 expectHostStatus(Exe, {"trap"}, InkHostTrapBase + static_cast<int>(hir::HirTrapKind::NullFuncPtrToFunc));
@@ -304,6 +326,7 @@ public func entry(a: i32, b: i32) -> i32
                 const auto Obj = Temp.path() / ("call_null_" + Stem + HostSpec.ObjectFileExtension);
                 const auto Exe = Temp.path() / ("call_null_" + Stem + HostSpec.ExecutableExtension);
                 ASSERT_TRUE(Fix.compileSourceAndEmitPackage(CallNullSource, Opt, {.ObjectFilePath = Obj}).has_value());
+                expectEmittedObject(Obj);
 #if INK_TEST_CAN_RUN_HOST
                 ASSERT_TRUE(linkHostExecutable(Obj, INK_TEST_HOST_STAGE3_DRIVER_OBJ, Exe));
                 expectHostStatus(Exe, {"trap"}, InkHostTrapBase + static_cast<int>(hir::HirTrapKind::NullFuncCall));

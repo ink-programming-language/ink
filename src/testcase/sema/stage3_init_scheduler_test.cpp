@@ -11,7 +11,7 @@
 
 namespace ink::sema::test
 {
-    // arch-sema-init-order: verifies a->z (hookless) + b => a before b, adding z->b => b before a, legal import cycle vs same-priority hook cycle (INK-S0965), duplicate dedup vs conflict rejection, input order independence, static exit ordering, and large single-module priority groups.
+    // basic-init-order / arch-sema-init-order: verifies a->z (hookless) + b => a before b, adding z->b => b before a, legal import cycle vs same-priority hook cycle (INK-S0965), duplicate dedup vs conflict rejection, input order independence, static exit ordering, and large single-module priority groups.
     TEST(Stage3InitSchedulerTest, DependencyOrderingCyclesDedupConflictsAndLargeGroups)
     {
         // 1. a depends on hookless z; b is independent -> draining hookless z unlocks a before b in canonical order.
@@ -167,7 +167,7 @@ namespace ink::sema::test
         }
     }
 
-    // arch-sema-init-order: verifies real Ink source compilation of legal import cycle vs same-group hook cycle (INK-S0965) and roadmap demo/mod.ink + demo/watch.ink startup schedule.
+    // basic-init-order / arch-sema-init-order: verifies real Ink source compilation of legal import cycle vs same-group hook cycle (INK-S0965) and roadmap demo/mod.ink + demo/watch.ink startup schedule.
     TEST(Stage3InitSchedulerTest, RealInkSourceHookCyclesAndRoadmapDemoSchedule)
     {
         // Legal import cycle with hooks in DIFFERENT priority groups succeeds.

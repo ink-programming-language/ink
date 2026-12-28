@@ -1,3 +1,4 @@
+#include "../diagnostic_coverage.h"
 #include "../process.h"
 #include "ink/target/target_context.h"
 #include "ink/toolchain/inspect/hir_snapshot.h"
@@ -91,6 +92,10 @@ namespace ink::toolchain::test
         const auto SameDiff = inspect::HirSnapshotComparer::compare(Snap1, Snap2);
         EXPECT_TRUE(SameDiff.Equal) << SameDiff.FunctionKey << " @ " << SameDiff.NodePath << ": " << SameDiff.LeftDetail << " vs " << SameDiff.RightDetail;
 
+        const inspect::HirSnapshotOptions Structural{.IncludeOrigins = false};
+        const auto Baseline = inspect::HirSnapshotComparer::captureModule(Run1.Snapshot->session(), *Mod1, Structural);
+        ASSERT_TRUE(Baseline.CaptureError.empty()) << Baseline.CaptureError;
+
         // Mutation 1: swap __setitem__ overload from (i32, i32) to (i64, i32).
         std::string MutOverload = ConsumerSource;
         const auto Pos1 = MutOverload.find("b[0] =");
@@ -98,8 +103,9 @@ namespace ink::toolchain::test
         MutOverload.replace(Pos1, 6U, "const idx64: i64 = 0; b[idx64] =");
         const auto RunMut1 = CheckConsumer("dir_alpha", MutOverload, false);
         ASSERT_TRUE(RunMut1.Succeeded) << (RunMut1.Diagnostics.empty() ? "RunMut1 failed" : std::string(core::diagnosticMetadata(RunMut1.Diagnostics.front().Kind).Code) + ": " + core::diagnosticMetadata(RunMut1.Diagnostics.front().Kind).DefaultMessage);
-        const auto SnapMut1 = inspect::HirSnapshotComparer::captureModule(RunMut1.Snapshot->session(), *RunMut1.Snapshot->findHirModule("consumer"));
-        const auto Diff1 = inspect::HirSnapshotComparer::compare(Snap1, SnapMut1);
+        const auto SnapMut1 = inspect::HirSnapshotComparer::captureModule(RunMut1.Snapshot->session(), *RunMut1.Snapshot->findHirModule("consumer"), Structural);
+        ASSERT_TRUE(SnapMut1.CaptureError.empty()) << SnapMut1.CaptureError;
+        const auto Diff1 = inspect::HirSnapshotComparer::compare(Baseline, SnapMut1);
         EXPECT_FALSE(Diff1.Equal);
         EXPECT_NE(Diff1.FunctionKey.find("entry"), std::string::npos);
 
@@ -110,8 +116,9 @@ namespace ink::toolchain::test
         MutEvalOrder.replace(Pos2, 25U, "combine(side(2), side(1))");
         const auto RunMut2 = CheckConsumer("dir_alpha", MutEvalOrder, false);
         ASSERT_TRUE(RunMut2.Succeeded);
-        const auto SnapMut2 = inspect::HirSnapshotComparer::captureModule(RunMut2.Snapshot->session(), *RunMut2.Snapshot->findHirModule("consumer"));
-        const auto Diff2 = inspect::HirSnapshotComparer::compare(Snap1, SnapMut2);
+        const auto SnapMut2 = inspect::HirSnapshotComparer::captureModule(RunMut2.Snapshot->session(), *RunMut2.Snapshot->findHirModule("consumer"), Structural);
+        ASSERT_TRUE(SnapMut2.CaptureError.empty()) << SnapMut2.CaptureError;
+        const auto Diff2 = inspect::HirSnapshotComparer::compare(Baseline, SnapMut2);
         EXPECT_FALSE(Diff2.Equal);
         EXPECT_NE(Diff2.FunctionKey.find("entry"), std::string::npos);
 
@@ -122,9 +129,11 @@ namespace ink::toolchain::test
         MutCleanup.erase(Pos3, 25U);
         const auto RunMut3 = CheckConsumer("dir_alpha", MutCleanup, false);
         ASSERT_TRUE(RunMut3.Succeeded);
-        const auto SnapMut3 = inspect::HirSnapshotComparer::captureModule(RunMut3.Snapshot->session(), *RunMut3.Snapshot->findHirModule("consumer"));
-        const auto Diff3 = inspect::HirSnapshotComparer::compare(Snap1, SnapMut3);
+        const auto SnapMut3 = inspect::HirSnapshotComparer::captureModule(RunMut3.Snapshot->session(), *RunMut3.Snapshot->findHirModule("consumer"), Structural);
+        ASSERT_TRUE(SnapMut3.CaptureError.empty()) << SnapMut3.CaptureError;
+        const auto Diff3 = inspect::HirSnapshotComparer::compare(Baseline, SnapMut3);
         EXPECT_FALSE(Diff3.Equal);
         EXPECT_NE(Diff3.FunctionKey.find("entry"), std::string::npos);
+        ink::test::detail::recordLayer("hir");
     }
 } // namespace ink::toolchain::test

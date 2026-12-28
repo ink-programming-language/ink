@@ -1120,7 +1120,7 @@ namespace ink::toolchain::test
         const auto Root = Temp.path() / "pkg";
         const auto Main = Root / "mod.ink";
         const auto Nested = Root / "nested" / "mod.ink";
-        const auto Leaf = Root / "nested" / std::filesystem::path(u8"cafe\u0301.ink");
+        const auto Leaf = Root / "nested" / std::filesystem::path(u8"caf\u00e9.ink");
         const auto Outside = Temp.path() / "outside.ink";
         for (const auto& Path : {Main, Nested, Leaf, Outside})
         {

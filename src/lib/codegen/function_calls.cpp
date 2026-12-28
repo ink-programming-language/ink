@@ -35,7 +35,8 @@ namespace ink::codegen
                 {
                     if (const auto It = Hier->InterfaceBindings.find(*Virtual->InterfaceType); It != Hier->InterfaceBindings.end() && Virtual->SlotIndex < It->second.size())
                     {
-                        if (const auto* Detail = Session.findFunctionDetail(It->second[Virtual->SlotIndex].Requirement.MethodDef))
+                        const auto Method = It->second[Virtual->SlotIndex].Requirement.method(Session.typeTable());
+                        if (const auto* Detail = Session.findFunctionDetail(Method.MethodDef, Method.InstanceKey))
                         {
                             Sig = &Detail->Signature.CanonicalSig;
                         }
@@ -146,8 +147,8 @@ namespace ink::codegen
                 auto* Addr = Builder.CreatePtrToInt(Base, USizeTy, "ptr.addr");
                 auto* One = llvm::ConstantInt::get(USizeTy, 1U);
                 auto* Mask = Builder.CreateSub(Align, One, "align.mask");
-                auto* Aligned = Builder.CreateAnd(Builder.CreateAdd(Addr, Mask), Builder.CreateNot(Mask), "ptr.aligned");
-                auto* Res = Builder.CreateIntToPtr(Aligned, Base->getType(), "ptr.alignup");
+                auto* Delta = Builder.CreateAnd(Builder.CreateNeg(Addr), Mask, "align.delta");
+                auto* Res = Builder.CreateGEP(Builder.getInt8Ty(), Base, Delta, "ptr.alignup");
                 if (Dest.Address)
                 {
                     Builder.CreateAlignedStore(Res, Dest.Address, Dest.GuaranteedAlign);
@@ -204,27 +205,10 @@ namespace ink::codegen
                 INK_RETURN_IF(!Code, ExpressionStatus::Failed);
                 auto& Ctx = Abi.llvmContext();
                 auto* I32Ty = llvm::Type::getInt32Ty(Ctx);
-                auto* I8Ty = llvm::Type::getInt8Ty(Ctx);
                 auto* InRange = Builder.CreateICmpULE(Code, llvm::ConstantInt::get(I32Ty, 0x10FFFFU));
                 auto* NotSurr = Builder.CreateOr(Builder.CreateICmpULT(Code, llvm::ConstantInt::get(I32Ty, 0xD800U)), Builder.CreateICmpUGT(Code, llvm::ConstantInt::get(I32Ty, 0xDFFFU)));
                 auto* Valid = Builder.CreateAnd(InRange, NotSurr, "char.valid");
-                auto* OptTy = Abi.lowerStorageType(Expr.type());
-                const auto OptAlign = alignmentOfType(Expr.type());
-                auto* Alloca = Builder.CreateAlloca(OptTy, nullptr, "char.opt");
-                Alloca->setAlignment(OptAlign);
-                Builder.CreateAlignedStore(llvm::Constant::getNullValue(OptTy), Alloca, OptAlign);
-                Builder.CreateAlignedStore(Code, Alloca, llvm::Align(4U));
-                const auto* OptLayout = Session.layoutTable().findLayout(Expr.type());
-                const std::uint64_t EngagedOff = (OptLayout && OptLayout->Fields.size() >= 2U) ? OptLayout->Fields[1].ByteOffset : 4U;
-                auto* EngPtr = Builder.CreateConstInBoundsGEP1_64(I8Ty, Alloca, EngagedOff);
-                Builder.CreateAlignedStore(Builder.CreateZExt(Valid, I8Ty), EngPtr, llvm::Align(1U));
-                auto* Val = Builder.CreateAlignedLoad(OptTy, Alloca, OptAlign);
-                if (Dest.Address)
-                {
-                    Dest = selectResultAddress(Dest, Builder);
-                    Builder.CreateAlignedStore(Val, Dest.Address, Dest.GuaranteedAlign);
-                }
-                return Val;
+                return emitOptionalResult(Expr, Code, Valid, Dest, Builder);
             }
             if (Target->Kind == DefaultInitElement)
             {
@@ -372,7 +356,7 @@ namespace ink::codegen
             IsDirectClosureCall = CalleeHdr && CalleeHdr->Kind == sema::SemDeclKind::Closure;
             CallSig = FnDetail->Signature.CanonicalSig;
             IsNoReturn |= FnDetail->IsNoReturn;
-            auto* Target = getOrDeclareFunction(Direct->Callee, Direct->Instance, CallSig, sema::MachineLinkageKind::ExternalDecl, 0U, hir::SynthLifecycleTag::None, IsDirectClosureCall);
+            auto* Target = getOrDeclareFunction(Direct->Callee, Direct->Instance, CallSig, sema::MachineLinkageKind::ExternalDecl, FnDetail->WrapLayerDepth, FnDetail->SynthTag, IsDirectClosureCall);
             INK_RETURN_IF(!Target, Invalid("cannot resolve direct call target declaration"));
             IsNoReturn |= Target->doesNotReturn();
             CalleeVal = Target;
@@ -397,7 +381,8 @@ namespace ink::codegen
             const auto* Hier = Session.findNominalHierarchy(IfaceType);
             const auto BindIt = Hier ? Hier->InterfaceBindings.find(IfaceType) : decltype(Hier->InterfaceBindings.end()){};
             INK_RETURN_IF(!Hier || BindIt == Hier->InterfaceBindings.end() || Virtual->SlotIndex >= BindIt->second.size(), Invalid("invalid interface virtual slot index"));
-            const auto* FnDetail = Session.findFunctionDetail(BindIt->second[Virtual->SlotIndex].Requirement.MethodDef);
+            const auto Method = BindIt->second[Virtual->SlotIndex].Requirement.method(Session.typeTable());
+            const auto* FnDetail = Session.findFunctionDetail(Method.MethodDef, Method.InstanceKey);
             INK_RETURN_IF(!FnDetail, Invalid("missing function detail for interface virtual slot"));
             CallSig = FnDetail->Signature.CanonicalSig;
             IsNoReturn |= FnDetail->IsNoReturn;

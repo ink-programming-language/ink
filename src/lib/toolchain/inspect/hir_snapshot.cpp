@@ -14,6 +14,7 @@
 #include <iomanip>
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace ink::toolchain::inspect
 {
@@ -40,6 +41,16 @@ namespace ink::toolchain::inspect
                       Options(Options),
                       Encoder(const_cast<sema::SemaSession&>(Session))
                 {
+                    if (Options.IncludeOrigins && !Options.NormalizeSource)
+                    {
+                        for (std::uint32_t I = 0; I < Session.moduleCount(); ++I)
+                        {
+                            if (const auto* Mod = Session.getSourceModule(sema::ModuleId{I}))
+                            {
+                                SourceOrigins.emplace(Mod->sourceId(), moduleSource(*Mod));
+                            }
+                        }
+                    }
                 }
 
                 std::string stableDeclKey(hir::DefId Def, const hir::MonomorphKey* Instance)
@@ -50,96 +61,52 @@ namespace ink::toolchain::inspect
                     }
                     if (Options.ResolveDeclKey)
                     {
-                        if (std::string Custom = Options.ResolveDeclKey(Def, Instance); !Custom.empty())
+                        auto Key = Options.ResolveDeclKey(Def, Instance);
+                        if (Key.empty())
                         {
-                            return Custom;
+                            fail("missing resolved declaration key");
                         }
+                        return Key;
                     }
-                    // Build canonical chain from module package + canonical path + owner chain + name + stable disambiguator + instance args.
-                    std::ostringstream Out;
-                    if (const auto* Mod = Session.getModule(sema::ModuleId{Def.ModuleIndex}))
+                    const auto Bytes = Encoder.encodeStableDeclKey(Def);
+                    if (Bytes.empty())
                     {
-                        Out << Mod->packageName() << "::" << Mod->canonicalPath() << "::";
+                        const auto* Header = Session.findLoadedDeclHeader(Def);
+                        fail(Header ? "missing stable declaration key for " + std::string(core::NamePool::instance().text(Header->Name)) + " (kind " + std::to_string(static_cast<int>(Header->Kind)) + ")" : "missing declaration header");
+                        return {};
                     }
-                    std::vector<hir::DefId> Chain;
-                    hir::DefId Cur = Def;
-                    for (std::size_t Depth = 0U; Depth < 32U && Cur.valid(); ++Depth)
+                    std::string Key = bytesToHex(Bytes);
+                    if (Instance)
                     {
-                        const auto* Hdr = Session.findLoadedDeclHeader(Cur);
-                        if (Hdr == nullptr || Hdr->Kind == sema::SemDeclKind::Module)
+                        const auto Arguments = Encoder.encodeInstanceKey(Instance);
+                        if (Arguments.empty())
                         {
-                            break;
+                            fail("missing instance key");
                         }
-                        Chain.push_back(Cur);
-                        if (!Hdr->OwnerDef.valid() || Hdr->OwnerDef == Cur)
-                        {
-                            break;
-                        }
-                        Cur = Hdr->OwnerDef;
+                        Key += "/" + bytesToHex(Arguments);
                     }
-                    std::reverse(Chain.begin(), Chain.end());
-                    for (std::size_t I = 0U; I < Chain.size(); ++I)
-                    {
-                        if (I > 0U)
-                        {
-                            Out << ".";
-                        }
-                        const auto* Hdr = Session.findLoadedDeclHeader(Chain[I]);
-                        if (Hdr != nullptr && Hdr->Name != core::NAME_None)
-                        {
-                            Out << core::NamePool::instance().text(Hdr->Name);
-                        }
-                        else
-                        {
-                            Out << "<anon>";
-                        }
-                        if (Hdr != nullptr && (Hdr->Kind == sema::SemDeclKind::Function || Hdr->Kind == sema::SemDeclKind::Method || Hdr->Kind == sema::SemDeclKind::Constructor || Hdr->Kind == sema::SemDeclKind::ExplicitInterfaceImplMethod))
-                        {
-                            if (const auto* Fn = Session.findFunctionDetail(Chain[I], Chain[I] == Def ? Instance : nullptr))
-                            {
-                                Out << "(";
-                                for (std::size_t P = 0U; P < Fn->Signature.CanonicalSig.Params.size(); ++P)
-                                {
-                                    if (P > 0U)
-                                    {
-                                        Out << ",";
-                                    }
-                                    Out << stableTypeKey(Fn->Signature.CanonicalSig.Params[P].Type);
-                                }
-                                Out << ")->" << stableTypeKey(Fn->Signature.CanonicalSig.ReturnType);
-                            }
-                        }
-                    }
-                    if (Instance != nullptr)
-                    {
-                        Out << "[" << stableInstanceKey(Instance) << "]";
-                    }
-                    return Out.str();
+                    return Key;
                 }
 
-                std::string stableInstanceKey(const hir::MonomorphKey* Key)
+                std::string Error;
+
+                void fail(std::string_view Message)
                 {
-                    if (Key == nullptr)
+                    if (Error.empty())
                     {
-                        return "";
+                        Error = Message;
                     }
+                }
+
+                std::string stableSignature(const hir::SemFuncSig& Sig)
+                {
                     std::ostringstream Out;
-                    for (std::size_t I = 0U; I < Key->CanonicalArgs.size(); ++I)
+                    Out << "abi=" << hir::describeAbi(Sig.Abi).DisplayName << " spelling=" << static_cast<int>(Sig.Spelling) << " vararg=" << Sig.IsCVariadic << " recv=" << stableTypeKey(Sig.ReceiverType) << "(";
+                    for (const auto& Param : Sig.Params)
                     {
-                        if (I > 0U)
-                        {
-                            Out << ",";
-                        }
-                        const auto& Arg = Key->CanonicalArgs[I];
-                        if (Arg.isType())
-                        {
-                            Out << stableTypeKey(Arg.typeArg());
-                        }
-                        else if (Arg.isValue())
-                        {
-                            Out << stableConstVal(Arg.valueArg());
-                        }
+                        Out << stableTypeKey(Param.Type) << ",";
                     }
+                    Out << ")->" << stableTypeKey(Sig.ReturnType);
                     return Out.str();
                 }
 
@@ -149,106 +116,104 @@ namespace ink::toolchain::inspect
                     {
                         return "<invalid>";
                     }
-                    const auto& Info = Session.typeTable().get(Type);
-                    switch (Info.Kind)
+                    const auto Encoded = Encoder.encodeType(Type);
+                    if (Encoded.Bytes.empty())
                     {
-                    case hir::SemTypeKind::Nominal:
-                        return "nom(" + stableDeclKey(Info.NominalDef, nullptr) + ")";
-                    case hir::SemTypeKind::NominalInstance:
-                        return "inst(" + stableDeclKey(Info.NominalDef, Info.InstanceKey) + ")";
-                    case hir::SemTypeKind::Pointer:
-                        return std::string(Info.IsConstQual ? "*const " : "*") + stableTypeKey(Info.ElementType);
-                    case hir::SemTypeKind::Reference:
-                        return std::string(Info.IsConstQual ? "&const " : "&") + stableTypeKey(Info.ElementType);
-                    case hir::SemTypeKind::Slice:
-                        return std::string(Info.IsConstQual ? "slice[" : "mut_slice[") + stableTypeKey(Info.ElementType) + "]";
-                    case hir::SemTypeKind::Array:
-                        return "[" + std::to_string(Info.ArrayCount) + "]" + stableTypeKey(Info.ElementType);
-                    case hir::SemTypeKind::Tuple:
+                        if (Session.typeTable().contains(Type))
                         {
-                            std::ostringstream Out;
-                            Out << "tuple[";
-                            for (std::size_t I = 0U; I < Info.TupleElements.size(); ++I)
-                            {
-                                if (I > 0U)
-                                {
-                                    Out << ",";
-                                }
-                                Out << stableTypeKey(Info.TupleElements[I]);
-                            }
-                            Out << "]";
-                            return Out.str();
+                            const auto& Info = Session.typeTable().get(Type);
+                            const auto* Header = Info.NominalDef.valid() ? Session.findLoadedDeclHeader(Info.NominalDef) : nullptr;
+                            fail("missing type key for kind " + std::to_string(static_cast<int>(Info.Kind)) + (Header ? " " + std::string(core::NamePool::instance().text(Header->Name)) : ""));
                         }
-                    case hir::SemTypeKind::Function:
+                        else
                         {
-                            if (Info.FuncSig == nullptr)
-                            {
-                                return "func()";
-                            }
-                            std::ostringstream Out;
-                            Out << (hir::isSingleSlotFunction(*Info.FuncSig) ? "func_ptr(" : "func(");
-                            for (std::size_t I = 0U; I < Info.FuncSig->Params.size(); ++I)
-                            {
-                                if (I > 0U)
-                                {
-                                    Out << ",";
-                                }
-                                Out << stableTypeKey(Info.FuncSig->Params[I].Type);
-                            }
-                            Out << ")->" << stableTypeKey(Info.FuncSig->ReturnType);
-                            return Out.str();
+                            fail("missing semantic type");
                         }
-                    default:
-                        return bytesToHex(Encoder.encodeType(Type).Bytes);
                     }
+                    return bytesToHex(Encoded.Bytes);
+                }
+
+                static std::string moduleSource(const sema::ModuleInterface& Module)
+                {
+                    std::string_view Path = Module.canonicalPath();
+                    const auto Package = Module.packageName();
+                    if (Path.starts_with(Package))
+                    {
+                        Path.remove_prefix(Package.size());
+                        if (Path.starts_with('.'))
+                        {
+                            Path.remove_prefix(1);
+                        }
+                    }
+                    std::string Relative(Path);
+                    std::ranges::replace(Relative, '.', '/');
+                    if (Relative.empty() || Module.isDirectoryModule())
+                    {
+                        Relative += Relative.empty() ? "mod.ink" : "/mod.ink";
+                    }
+                    else
+                    {
+                        Relative += ".ink";
+                    }
+                    return std::string(Package) + "/" + Relative;
                 }
 
                 std::string stableOrigin(core::SourceId Source, core::SourceRange Span, hir::HirOriginId OrigId)
                 {
-                    if (!Options.IncludeOrigins)
-                    {
-                        return "";
-                    }
+                    INK_RETURN_IF(!Options.IncludeOrigins, {});
                     std::ostringstream Out;
-                    Out << " @";
-                    if (Options.NormalizeSource && Source.valid())
+                    const auto Location = [&](core::SourceId Id, core::SourceRange Range, sema::ModuleId Owner)
                     {
-                        Out << Options.NormalizeSource(Source);
-                    }
-                    else if (Source.valid())
-                    {
-                        if (const auto Buf = const_cast<sema::SemaSession&>(Session).context().sourceManager().findSource(Source))
+                        std::string Path;
+                        if (Id.valid())
                         {
-                            // Use basename segment when no normalizer is supplied.
-                            const std::string_view Full = Buf->name();
-                            const auto Slash = Full.find_last_of("/\\");
-                            Out << (Slash == std::string_view::npos ? Full : Full.substr(Slash + 1U));
-                        }
-                    }
-                    Out << "[" << (Span.getBegin().isValid() ? Span.getBegin().getByteOffset() : 0U) << ".." << (Span.getEnd().isValid() ? Span.getEnd().getByteOffset() : 0U) << "]";
-                    hir::HirOriginId CurOrig = OrigId;
-                    std::size_t Depth = 0U;
-                    while (const auto* Orig = Session.findHirOrigin(CurOrig))
-                    {
-                        if (Orig->ExpansionKind.has_value())
-                        {
-                            Out << (Depth == 0U ? "#exp(" : "->");
-                            if (const auto* Mod = Session.getModule(Orig->OriginModule))
+                            if (Options.NormalizeSource)
                             {
-                                Out << Mod->canonicalPath();
+                                Path = Options.NormalizeSource(Id);
                             }
-                            Out << ":" << Orig->PrePruneTokenOrdinal << ":" << Orig->OutputOrdinal;
-                            ++Depth;
+                            else if (const auto It = SourceOrigins.find(Id); It != SourceOrigins.end())
+                            {
+                                Path = It->second;
+                            }
+                            else if (const auto* Module = Session.getModule(Owner))
+                            {
+                                Path = moduleSource(*Module);
+                            }
+                            if (Path.empty())
+                            {
+                                fail("missing source origin");
+                            }
                         }
-                        if (!Orig->Parent.has_value() || Depth >= 16U)
+                        Out << " @" << std::quoted(Path) << "[" << (Range.getBegin().isValid() ? Range.getBegin().getByteOffset() : 0U) << ".." << (Range.getEnd().isValid() ? Range.getEnd().getByteOffset() : 0U) << "]";
+                    };
+                    const auto* Orig = Session.findHirOrigin(OrigId);
+                    Location(Source, Span, Orig ? Orig->OriginModule : sema::ModuleId{});
+                    std::unordered_set<const sema::HirSourceOrigin*> Visited;
+                    while (OrigId.Index != 0U)
+                    {
+                        if (!Orig || !Visited.insert(Orig).second)
+                        {
+                            fail("missing or cyclic HIR origin");
+                            break;
+                        }
+                        if (Orig->ExpansionKind)
+                        {
+                            const auto* Mod = Session.getModule(Orig->OriginModule);
+                            if (!Mod)
+                            {
+                                fail("missing expansion module");
+                                break;
+                            }
+                            Out << "#exp(" << Mod->packageName() << "/" << Mod->canonicalPath() << ":" << static_cast<int>(*Orig->ExpansionKind) << ":" << Orig->PrePruneTokenOrdinal << ":" << Orig->OutputOrdinal;
+                            Location(Orig->Source, Orig->Span, Orig->OriginModule);
+                            Out << ")";
+                        }
+                        if (!Orig->Parent)
                         {
                             break;
                         }
-                        CurOrig = *Orig->Parent;
-                    }
-                    if (Depth > 0U)
-                    {
-                        Out << ")";
+                        OrigId = *Orig->Parent;
+                        Orig = Session.findHirOrigin(OrigId);
                     }
                     return Out.str();
                 }
@@ -291,7 +256,7 @@ namespace ink::toolchain::inspect
                         Out << "f64bits(0x" << std::hex << Val.float64Bits() << std::dec << ")";
                         break;
                     case sema::ComptimeValueKind::String:
-                        Out << "\"" << Val.stringValue() << "\"";
+                        Out << std::quoted(Val.stringValue());
                         break;
                     case sema::ComptimeValueKind::NullPtr:
                         Out << "nullptr";
@@ -308,6 +273,57 @@ namespace ink::toolchain::inspect
                             Out << "fn(" << stableDeclKey(Sym.FuncDef, Sym.InstanceKey) << ")";
                             break;
                         }
+                    case sema::ComptimeValueKind::StaticGlobalSlice:
+                        {
+                            const auto G = Val.globalSliceValue();
+                            Out << "global_slice(" << stableDeclKey(G.GlobalDef, G.HostInstance) << "," << G.Offset << "," << G.Length << ")";
+                            break;
+                        }
+                    case sema::ComptimeValueKind::ClosureEntry:
+                        Out << "closure_entry(" << stableTypeKey(Val.closureEntryValue().ClosureType) << "," << stableTypeKey(Val.closureEntryValue().TargetFuncType) << ")";
+                        break;
+                    case sema::ComptimeValueKind::UntypedFloatLiteral:
+                        Out << "float_literal(" << Val.stringValue() << ")";
+                        break;
+                    case sema::ComptimeValueKind::CodeFragment:
+                        if (const auto* Frag = Session.findCodeFragment(sema::CodeFragmentId{Val.BlobOrFragmentId}))
+                        {
+                            const auto [Slot, First] = FragmentRemap.emplace(Val.BlobOrFragmentId, FragmentRemap.size());
+                            Out << "fragment#" << Slot->second;
+                            if (!First)
+                            {
+                                break;
+                            }
+                            Out << "code(" << static_cast<int>(Frag->SlotKind) << "," << static_cast<int>(Frag->SpecialKind) << "," << stableDeclKey(Frag->BoundWrapTargetDef, nullptr) << "," << Frag->WrapParamIndex << "," << std::quoted(quoteText(Frag->Source, Frag->Span)) << ")";
+                            Out << " forward=" << Frag->WrapParamIsForward << " where=" << Frag->IsWherePackExpansion << "/" << Frag->WherePackTokenOrdinal;
+                            if (Frag->DefinitionHygiene.valid())
+                            {
+                                const auto Entry = Session.hygieneIdentity(Frag->DefinitionHygiene);
+                                if (const auto* Mod = Session.getModule(Entry.OriginModule))
+                                {
+                                    Out << " origin=" << Mod->packageName() << "/" << Mod->canonicalPath();
+                                }
+                                Out << " callsite=" << Entry.IsCallSite;
+                                for (const auto Mark : Entry.Marks)
+                                {
+                                    auto& Marks = Mark.IsExpansionMark ? ExpansionRemap : LexicalRemap;
+                                    Out << (Mark.IsExpansionMark ? " exp#" : " scope#") << Marks.emplace(Mark.MarkValue, Marks.size()).first->second;
+                                }
+                                if (Entry.LastExpansionMark)
+                                {
+                                    Out << " last#" << ExpansionRemap.emplace(Entry.LastExpansionMark, ExpansionRemap.size()).first->second;
+                                }
+                            }
+                            for (const auto& Sub : Frag->Substitutions)
+                            {
+                                Out << " sub=" << Sub.SlotIndex << "/" << Sub.IsDynamicIdent << "/" << Sub.IsPackSequence << "/" << stableTypeKey(Sub.PayloadType) << "=" << stableConstVal(Sub.CapturedPayload);
+                            }
+                        }
+                        else
+                        {
+                            fail("missing code fragment");
+                        }
+                        break;
                     case sema::ComptimeValueKind::StaticGlobalAddr:
                         {
                             const auto G = Val.globalAddrValue();
@@ -339,34 +355,126 @@ namespace ink::toolchain::inspect
                             break;
                         }
                     case sema::ComptimeValueKind::Pointer:
+                    case sema::ComptimeValueKind::SliceView:
+                    case sema::ComptimeValueKind::FuncValue:
+                        Out << static_cast<int>(Val.Kind) << ":" << stablePointer(Val.PtrPayload) << " len=" << Val.SliceLen;
+                        if (Val.Kind == sema::ComptimeValueKind::FuncValue)
                         {
-                            const auto& P = Val.ptrValue();
-                            if (P.Origin == sema::PtrOriginKind::AttrRecordSlot)
-                            {
-                                const auto SharedId = AttrSlotRemap.emplace(P.AllocOrBlobId, AttrSlotRemap.size()).first->second;
-                                Out << "attr_slot#" << SharedId;
-                            }
-                            else if (P.Origin == sema::PtrOriginKind::ReadonlySequence || P.Origin == sema::PtrOriginKind::ComptimeReadonlyCopy)
-                            {
-                                const auto SharedId = ReadonlySlotRemap.emplace(P.AllocOrBlobId, ReadonlySlotRemap.size()).first->second;
-                                Out << "ro_slot#" << SharedId;
-                            }
-                            else
-                            {
-                                Out << "ptr(" << static_cast<int>(P.Origin) << "," << stableDeclKey(P.TargetSymbolDef, P.TargetInstance) << ")";
-                            }
-                            break;
+                            Out << " env=" << stablePointer(Val.ClosureEnvPtr);
                         }
+                        break;
                     default:
                         Out << "kind#" << static_cast<int>(Val.Kind);
                         break;
                     }
+                    if (Val.PackedElements)
+                    {
+                        Out << "packed=" << bytesToHex(*Val.PackedElements);
+                    }
                     if (Val.HiddenAttrRecordSlotId != sema::ComptimeValue::InvalidIndex)
                     {
-                        const auto SharedId = AttrSlotRemap.emplace(Val.HiddenAttrRecordSlotId, AttrSlotRemap.size()).first->second;
-                        Out << "[attr_slot#" << SharedId << "]";
+                        Out << "[" << stableAttr(Val.HiddenAttrRecordSlotId) << "]";
+                    }
+                    if (Val.HiddenStageViewIndex)
+                    {
+                        const auto Id = *Val.HiddenStageViewIndex;
+                        const auto [It, First] = ViewRemap.emplace(Id, ViewRemap.size());
+                        Out << " view#" << It->second;
+                        if (const auto* View = Session.findStageView(sema::StageViewId{Id}); !View)
+                        {
+                            fail("missing stage view");
+                        }
+                        else if (First)
+                        {
+                            Out << " target=" << stableDeclKey(View->TargetDecl, View->InstanceKey) << " frozen=" << View->IsFrozen;
+                            for (const auto* Decls : {&View->SnapshotFields, &View->SnapshotMethods, &View->SnapshotVariants})
+                            {
+                                Out << " [";
+                                for (const auto Def : *Decls)
+                                {
+                                    Out << stableDeclKey(Def, nullptr) << ",";
+                                }
+                                Out << "]";
+                            }
+                            for (const auto& Attr : View->SnapshotAttrs)
+                            {
+                                Out << " attr=" << stableDeclKey(Attr.AttrDefId, Attr.AttrInstanceKey) << "/" << Attr.MountOrdinal << "/" << Attr.IsEvaluated;
+                                for (const auto Arg : Attr.EvaluatedArgs)
+                                {
+                                    Out << ":" << stableConstVal(Arg);
+                                }
+                            }
+                        }
+                    }
+                    if (Val.HiddenBoundMemberDef.valid())
+                    {
+                        Out << " member=" << stableDeclKey(Val.HiddenBoundMemberDef, Val.HiddenBoundMemberInstance) << " owner=" << stableTypeKey(Val.HiddenBoundOwnerType);
                     }
                     return Out.str();
+                }
+
+                std::string quoteText(core::SourceId Source, core::SourceRange Span) const
+                {
+                    if (const auto Buf = Session.context().sourceManager().findSource(Source))
+                    {
+                        return std::string(core::sourceTextInRange(Buf->text(), Span));
+                    }
+                    return {};
+                }
+
+                std::string stableAttr(std::uint32_t Id)
+                {
+                    const auto [It, First] = AttrSlotRemap.emplace(Id, AttrSlotRemap.size());
+                    std::string Key = "attr_slot#" + std::to_string(It->second);
+                    if (First)
+                    {
+                        Key += "=" + stableComptimeValue(Session.constValPool().getAttrRecordSlot(Id));
+                    }
+                    return Key;
+                }
+
+                std::string stablePointer(const sema::ConstPtrVal& P)
+                {
+                    std::ostringstream Out;
+                    Out << "ptr(" << static_cast<int>(P.Origin) << "," << P.IsNull << "," << P.IsReadonly << "," << stableDeclKey(P.TargetSymbolDef, P.TargetInstance);
+                    if (P.ClosureEntry)
+                    {
+                        Out << " closure=" << stableTypeKey(P.ClosureEntry->ClosureType) << "/" << stableTypeKey(P.ClosureEntry->TargetFuncType);
+                    }
+                    const auto& Pos = P.Position;
+                    Out << " offset=" << Pos.ByteOffset << "/" << Pos.UsesLogicalSlot << "/" << Pos.SlotIndex << "/" << Pos.InnerByteOffset << "/" << Pos.IsRawOffset;
+                    for (const auto Part : Pos.SubobjectPath)
+                    {
+                        Out << "." << Part;
+                    }
+                    Out << " view=" << stableTypeKey(P.TargetInterfaceType) << "," << stableTypeKey(P.InterfaceImplType) << "," << stableTypeKey(P.StaticClassViewType);
+                    if (P.Origin == sema::PtrOriginKind::AttrRecordSlot)
+                    {
+                        Out << stableAttr(P.AllocOrBlobId);
+                    }
+                    else if (P.Origin == sema::PtrOriginKind::ReadonlySequence || P.Origin == sema::PtrOriginKind::ComptimeReadonlyCopy)
+                    {
+                        const auto [It, First] = ReadonlySlotRemap.emplace(P.AllocOrBlobId, ReadonlySlotRemap.size());
+                        Out << "ro_slot#" << It->second;
+                        if (First)
+                        {
+                            const auto& Slot = Session.constValPool().getReadonlySlot(P.AllocOrBlobId);
+                            Out << " type=" << stableTypeKey(Slot.ElementType) << " len=" << Slot.LogicalLength;
+                            if (Slot.PackedElements)
+                            {
+                                Out << bytesToHex(*Slot.PackedElements);
+                            }
+                            for (const auto& Item : Slot.Elements)
+                            {
+                                Out << "," << stableComptimeValue(Item);
+                            }
+                        }
+                    }
+                    else if (P.Origin == sema::PtrOriginKind::StaticReadonlyBytes)
+                    {
+                        Out << " bytes=" << bytesToHex(Session.constValPool().getReadonlyBytes(P.AllocOrBlobId));
+                    }
+                    return Out.str() + ")";
                 }
 
                 HirFunctionSnapshot captureFunctionBody(const hir::HirFuncBody& Body)
@@ -380,11 +488,16 @@ namespace ink::toolchain::inspect
 
                     HirFunctionSnapshot Snap;
                     Snap.CanonicalKey = stableDeclKey(Body.OwnerDef, Body.InstanceKey);
+                    if (const auto* Header = Session.findLoadedDeclHeader(Body.OwnerDef); Header && Header->Name != core::NAME_None)
+                    {
+                        Snap.CanonicalKey += "/" + std::string(core::NamePool::instance().text(Header->Name));
+                    }
                     Snap.WrapLayerDepth = Body.WrapLayerDepth;
                     Snap.SynthTag = Body.SynthTag;
 
                     std::ostringstream Header;
                     Header << "func " << Snap.CanonicalKey << " wrap=" << Body.WrapLayerDepth << " synth=" << hir::synthLifecycleTagName(Body.SynthTag) << " abi=" << hir::describeAbi(Body.Signature.Abi).DisplayName << " noreturn=" << (Body.IsNoReturn ? "1" : "0") << " ret=" << stableTypeKey(Body.Signature.ReturnType);
+                    Header << " signature=" << stableSignature(Body.Signature) << " env=" << Body.HasClosureEnvParam << " comptime=" << Body.IsComptimeOnly << " delegating=" << Body.IsDelegatingConstructor << " flags=" << Body.DropFlagCount << " finalized=" << Body.IsFinalized;
                     if (Body.Signature.ReceiverType.valid())
                     {
                         Header << " recv=" << stableTypeKey(Body.Signature.ReceiverType);
@@ -393,16 +506,19 @@ namespace ink::toolchain::inspect
                     {
                         Header << " param_scope=" << remapScope(Body.ParamCleanupScope);
                     }
+                    Header << stableOrigin(Body.Source, Body.Span, Body.Origin);
                     Snap.Lines.push_back(Header.str());
 
                     for (const auto& Slot : Body.LocalSlots)
                     {
                         std::ostringstream L;
                         L << "slot " << remapSlot(Slot.Id) << " kind=" << hir::slotKindName(Slot.Kind) << " mut=" << (Slot.IsMutable ? "1" : "0") << " type=" << stableTypeKey(Slot.Type);
+                        L << " ref=" << Slot.IsReferenceBinding << " scope=" << remapScope(Slot.DeclarationScope);
                         if (Slot.DropFlag.valid())
                         {
                             L << " flag=" << remapFlag(Slot.DropFlag);
                         }
+                        L << stableOrigin(Slot.Source, Slot.Span, Slot.Origin);
                         Snap.Lines.push_back(L.str());
                     }
 
@@ -430,7 +546,7 @@ namespace ink::toolchain::inspect
                                 A << "drop_if " << remapFlag(Act.ConditionFlag) << " " << remapSlot(Act.TargetSlot);
                                 break;
                             case hir::CleanupActionKind::DropSlotWithPartialExclusion:
-                                A << "drop_partial " << remapSlot(Act.TargetSlot) << " excl=" << Act.PartialMoveExclusions.size();
+                                A << "drop_partial " << remapSlot(Act.TargetSlot) << " excl=" << exclusions(Act.PartialMoveExclusions);
                                 break;
                             case hir::CleanupActionKind::DeferStmtBlock:
                                 A << "defer";
@@ -439,6 +555,7 @@ namespace ink::toolchain::inspect
                                 A << "inactive";
                                 break;
                             }
+                            A << stableOrigin(Act.Source, Act.Span, Act.Origin);
                             Snap.Lines.push_back(A.str());
                             if (Act.Kind == hir::CleanupActionKind::DeferStmtBlock && Act.DeferBody != nullptr)
                             {
@@ -453,11 +570,34 @@ namespace ink::toolchain::inspect
                         std::ostringstream C;
                         C << "coro kind=" << static_cast<int>(Coro.Kind) << " result=" << stableTypeKey(Coro.BodyResultType) << " elem=" << stableTypeKey(Coro.ElementType) << " handle_ctor=" << stableDeclKey(Coro.HandleCtor.MethodDef, Coro.HandleCtor.InstanceKey) << " suspends=" << Coro.SuspendPoints.size();
                         Snap.Lines.push_back(C.str());
+                        for (const auto& Reservation : Coro.Reservations)
+                        {
+                            std::ostringstream R;
+                            R << "  reserve " << static_cast<int>(Reservation.Kind) << ":" << (Reservation.EvalIndex ? std::to_string(*Reservation.EvalIndex) : "-") << "=" << remapSlot(Reservation.Slot) << " owner=" << formatExpr(Reservation.Owner);
+                            Snap.Lines.push_back(R.str());
+                        }
                         for (std::size_t SpIdx = 0U; SpIdx < Coro.SuspendPoints.size(); ++SpIdx)
                         {
                             const auto& Sp = Coro.SuspendPoints[SpIdx];
                             std::ostringstream S;
                             S << "  suspend " << remapSuspend(static_cast<std::uint32_t>(SpIdx)) << " reachable=" << (Sp.IsReachable ? "1" : "0") << " live=" << Sp.LiveSlots.size() << " cleanups=" << Sp.Cleanup.size();
+                            for (const auto Slot : Sp.LiveSlots)
+                            {
+                                S << " live=" << remapSlot(Slot);
+                            }
+                            for (const auto Flag : Sp.LiveFlags)
+                            {
+                                S << " flag=" << remapFlag(Flag);
+                            }
+                            for (const auto Slot : Sp.PendingArgs)
+                            {
+                                S << " pending=" << remapSlot(Slot);
+                            }
+                            S << " saved=" << exprList(Sp.SavedPlaces);
+                            for (const auto& Action : Sp.Cleanup)
+                            {
+                                S << " cleanup=" << static_cast<int>(Action.Kind) << ":" << remapScope(Action.Scope) << ":" << Action.DeferEnd << ":" << temporaries({&Action.Value, 1U}) << partialPath(Action.Part.Steps);
+                            }
                             Snap.Lines.push_back(S.str());
                         }
                     }
@@ -516,6 +656,91 @@ namespace ink::toolchain::inspect
                     return "t" + std::to_string(N);
                 }
 
+                std::string method(const hir::ResolvedMethodRef& Ref)
+                {
+                    return stableDeclKey(Ref.MethodDef, Ref.InstanceKey);
+                }
+
+                std::string partialPath(std::span<const hir::PartialMoveStep> Steps)
+                {
+                    std::ostringstream Out;
+                    Out << "[";
+                    for (const auto& Step : Steps)
+                    {
+                        Out << static_cast<int>(Step.Kind) << ":" << Step.FieldOrTupleOrdinal << ":" << Step.ConstArrayIndex << ":" << remapSlot(Step.DynamicIndexSlot) << ",";
+                    }
+                    return Out.str() + "]";
+                }
+
+                std::string exclusions(std::span<const hir::PartialMovePath> Paths)
+                {
+                    std::string Text;
+                    for (const auto& Path : Paths)
+                    {
+                        Text += partialPath(Path.Steps);
+                    }
+                    return Text;
+                }
+
+                std::string temporaries(std::span<const hir::StmtTemporaryCleanup> Temps)
+                {
+                    std::string Text = "[";
+                    for (const auto& Temp : Temps)
+                    {
+                        Text += remapSlot(Temp.Slot) + "?" + remapFlag(Temp.ConditionFlag) + exclusions(Temp.PartialMoveExclusions) + ",";
+                    }
+                    return Text + "]";
+                }
+
+                std::string updatePlan(const hir::AssignmentUpdate& Update)
+                {
+                    std::string Text = std::to_string(static_cast<int>(Update.Kind)) + "(" + method(Update.Method);
+                    for (const auto& Element : Update.Elements)
+                    {
+                        Text += "," + updatePlan(Element);
+                    }
+                    return Text + ")";
+                }
+
+                std::string destination(const hir::HirDestination& Dest)
+                {
+                    return Dest.isSlot() ? remapSlot(Dest.slotId()) : formatExpr(Dest.placeExpr());
+                }
+
+                std::string exprList(std::span<const hir::HirExpr* const> Args)
+                {
+                    std::string Text = "[";
+                    for (const auto* Arg : Args)
+                    {
+                        Text += formatExpr(Arg) + ",";
+                    }
+                    return Text + "]";
+                }
+
+                std::string indexList(std::span<const std::uint32_t> Indices)
+                {
+                    std::string Text = "[";
+                    for (const auto Index : Indices)
+                    {
+                        Text += std::to_string(Index) + ",";
+                    }
+                    return Text + "]";
+                }
+
+                template <typename T>
+                std::string construction(const T& Expr)
+                {
+                    const auto& Plan = Expr.Plan;
+                    std::ostringstream Out;
+                    Out << "ty=" << stableTypeKey(Plan.ConstructedType) << " target=" << static_cast<int>(Plan.TargetKind) << " init=" << static_cast<int>(Plan.InitKind) << " ctor=" << method(Plan.SelectedCtorOrCopy) << " union=" << Plan.ActiveUnionFieldIndex << " vptr=" << Plan.InstallTargetVptr;
+                    for (const auto& Hook : Plan.InitHooksToRun)
+                    {
+                        Out << " init_hook=" << method(Hook);
+                    }
+                    Out << " args=" << exprList(Expr.OrderedEvalArgs) << " map=" << indexList(Expr.ParamToEvalOrderMap);
+                    return Out.str();
+                }
+
                 std::string formatExpr(const hir::HirExpr* Expr)
                 {
                     if (Expr == nullptr)
@@ -523,6 +748,13 @@ namespace ink::toolchain::inspect
                         return "<null>";
                     }
                     std::ostringstream Out;
+                    const auto [It, First] = ExprLinkRemap.emplace(Expr, ExprLinkRemap.size());
+                    Out << "e" << It->second;
+                    if (!First)
+                    {
+                        return Out.str();
+                    }
+                    Out << "=";
                     switch (Expr->kind())
                     {
                     case hir::HirExprKind::ConstVal:
@@ -583,7 +815,7 @@ namespace ink::toolchain::inspect
                             break;
                         }
                     case hir::HirExprKind::MoveSlot:
-                        Out << "move_slot(" << remapSlot(hir::cast<hir::HirMoveSlotExpr>(Expr)->Slot) << ")";
+                        Out << "move_slot(" << remapSlot(hir::cast<hir::HirMoveSlotExpr>(Expr)->Slot) << partialPath(hir::cast<hir::HirMoveSlotExpr>(Expr)->PartialMovePath) << ")";
                         break;
                     case hir::HirExprKind::MovePlace:
                         Out << "move_place(" << formatExpr(hir::cast<hir::HirMovePlaceExpr>(Expr)->PlaceExpr) << ")";
@@ -612,7 +844,7 @@ namespace ink::toolchain::inspect
                     case hir::HirExprKind::Cast:
                         {
                             const auto& C = *hir::cast<hir::HirCastExpr>(Expr);
-                            Out << "cast(" << hir::castKindName(C.CastKind) << ", " << formatExpr(C.Operand) << " -> " << stableTypeKey(C.type()) << ")";
+                            Out << "cast(" << hir::castKindName(C.CastKind) << ", " << formatExpr(C.Operand) << " -> " << stableTypeKey(C.type()) << " tested=" << stableTypeKey(C.TestedTargetType) << ")";
                             break;
                         }
                     case hir::HirExprKind::CheckCast:
@@ -645,63 +877,33 @@ namespace ink::toolchain::inspect
                             }
                             else if (const auto* Intr = C.intrinsicTarget())
                             {
-                                Out << "intrinsic:" << hir::intrinsicKindName(Intr->Kind) << "#" << Intr->SubOp << " ty=" << stableTypeKey(Intr->TargetType);
+                                Out << "intrinsic:" << hir::intrinsicKindName(Intr->Kind) << "#" << Intr->SubOp << " ty=" << stableTypeKey(Intr->TargetType) << " element_init=" << formatExpr(Intr->ElementInit);
                                 if (Intr->DirectCallee.valid())
                                 {
                                     Out << " callee=" << stableDeclKey(Intr->DirectCallee, Intr->CalleeInstance);
                                 }
                             }
-                            Out << " args=[";
-                            for (std::size_t I = 0U; I < C.OrderedEvalArgs.size(); ++I)
-                            {
-                                if (I > 0U)
-                                {
-                                    Out << ", ";
-                                }
-                                Out << formatExpr(C.OrderedEvalArgs[I]);
-                            }
-                            Out << "] map=[";
-                            for (std::size_t I = 0U; I < C.ParamToEvalOrderMap.size(); ++I)
-                            {
-                                if (I > 0U)
-                                {
-                                    Out << ",";
-                                }
-                                Out << C.ParamToEvalOrderMap[I];
-                            }
-                            Out << "]";
-                            if (C.SretDestination.isSlot())
-                            {
-                                Out << " sret=" << remapSlot(C.SretDestination.slotId());
-                            }
-                            Out << ")";
+                            Out << " args=" << exprList(C.OrderedEvalArgs) << " map=" << indexList(C.ParamToEvalOrderMap) << " variadic=" << indexList(C.VariadicEvalIndices) << " sret=" << destination(C.SretDestination) << " target=" << static_cast<int>(C.SretTargetKind) << " noreturn=" << C.IsNoReturn << ")";
                             break;
                         }
                     case hir::HirExprKind::Construct:
                         {
                             const auto& C = *hir::cast<hir::HirConstructExpr>(Expr);
-                            Out << "construct(ty=" << stableTypeKey(C.Plan.ConstructedType) << " init=" << static_cast<int>(C.Plan.InitKind) << " ctor=" << stableDeclKey(C.Plan.SelectedCtorOrCopy.MethodDef, C.Plan.SelectedCtorOrCopy.InstanceKey) << " args=[";
-                            for (std::size_t I = 0U; I < C.OrderedEvalArgs.size(); ++I)
+                            Out << "construct(" << construction(C) << " dest=" << destination(C.Destination) << " array=" << static_cast<int>(C.ArrayMode);
+                            for (const auto& Proj : C.ArrayProjections)
                             {
-                                if (I > 0U)
-                                {
-                                    Out << ", ";
-                                }
-                                Out << formatExpr(C.OrderedEvalArgs[I]);
+                                Out << " projection=" << Proj.FirstElement << ":" << Proj.Length << ":" << Proj.IsSpread << ":" << (Proj.ElementCast ? static_cast<int>(*Proj.ElementCast) : -1);
                             }
-                            Out << "])";
+                            Out << ")";
                             break;
                         }
                     case hir::HirExprKind::HeapNew:
-                        {
-                            const auto& N = *hir::cast<hir::HirHeapNewExpr>(Expr);
-                            Out << "new(ty=" << stableTypeKey(N.Plan.ConstructedType) << " args=" << N.OrderedEvalArgs.size() << ")";
-                            break;
-                        }
+                        Out << "new(" << construction(*hir::cast<hir::HirHeapNewExpr>(Expr)) << ")";
+                        break;
                     case hir::HirExprKind::PlacementNew:
                         {
                             const auto& N = *hir::cast<hir::HirPlacementNewExpr>(Expr);
-                            Out << "placement_new(addr=" << formatExpr(N.PlacementAddress) << " ty=" << stableTypeKey(N.Plan.ConstructedType) << ")";
+                            Out << "placement_new(addr=" << formatExpr(N.PlacementAddress) << " union=" << N.IsDirectUnionFieldAddr << " " << construction(N) << ")";
                             break;
                         }
                     case hir::HirExprKind::HeapDelete:
@@ -722,16 +924,90 @@ namespace ink::toolchain::inspect
                     case hir::HirExprKind::GeneratorNext:
                         {
                             const auto& G = *hir::cast<hir::HirGeneratorNextExpr>(Expr);
-                            Out << "gen_next(" << remapSlot(G.SelfSlot) << ", " << stableDeclKey(G.TaskCtor.MethodDef, G.TaskCtor.InstanceKey) << ")";
+                            Out << "gen_next(" << remapSlot(G.SelfSlot) << ", " << method(G.TaskCtor) << "," << method(G.EmptyCtor) << "," << method(G.ValueCtor) << ")";
                             break;
                         }
                     case hir::HirExprKind::Trap:
                         Out << "trap(" << hir::trapKindName(hir::cast<hir::HirTrapExpr>(Expr)->TrapKind) << ")";
                         break;
-                    default:
-                        Out << "expr#" << static_cast<int>(Expr->kind()) << ":" << stableTypeKey(Expr->type());
-                        break;
+                    case hir::HirExprKind::MakeClosure:
+                        {
+                            const auto& C = *hir::cast<hir::HirMakeClosureExpr>(Expr);
+                            Out << "closure(" << destination(C.Destination) << "," << exprList(C.CaptureInits) << ")";
+                            break;
+                        }
+                    case hir::HirExprKind::DynamicReflectQuery:
+                        {
+                            const auto& Q = *hir::cast<hir::HirDynamicReflectQueryExpr>(Expr);
+                            Out << "dynamic(" << static_cast<int>(Q.QueryKind) << "," << formatExpr(Q.Operand) << ")";
+                            break;
+                        }
+                    case hir::HirExprKind::EvalQuote:
+                        {
+                            const auto& Q = *hir::cast<hir::HirEvalQuoteExpr>(Expr);
+                            Out << "quote(" << static_cast<int>(Q.SlotKind);
+                            if (const auto* Template = Session.findQuoteTemplate(Q.QuoteTemplateId))
+                            {
+                                Out << "," << std::quoted(quoteText(Template->Source, Template->Span));
+                            }
+                            for (const auto& Arg : Q.OrderedArgs)
+                            {
+                                Out << "," << Arg.IsDynamicIdent << ":" << formatExpr(Arg.Expr);
+                            }
+                            Out << ")";
+                            break;
+                        }
+                    case hir::HirExprKind::ConstructMetaType:
+                        {
+                            const auto& M = *hir::cast<hir::HirConstructMetaTypeExpr>(Expr);
+                            Out << "meta(" << static_cast<int>(M.ConstructKind) << "," << static_cast<int>(M.Qual) << "," << M.IsCVariadic << "," << stableDeclKey(M.TemplateDef, nullptr) << "," << formatExpr(M.ParentMetaTypeExpr) << "," << static_cast<int>(M.FuncAbi) << "," << static_cast<int>(M.FuncSpelling) << "," << exprList(M.TypeOrValueOperands) << "," << indexList(M.ParamIndexMap) << ")";
+                            break;
+                        }
+                    case hir::HirExprKind::MetaTypeIs:
+                        {
+                            const auto& M = *hir::cast<hir::HirMetaTypeIsExpr>(Expr);
+                            Out << "is(" << formatExpr(M.LhsTypeExpr) << "," << formatExpr(M.RhsTypeExpr) << ")";
+                            break;
+                        }
+                    case hir::HirExprKind::ComptimeTypeQuery:
+                        {
+                            const auto& Q = *hir::cast<hir::HirComptimeTypeQueryExpr>(Expr);
+                            Out << "query(" << static_cast<int>(Q.QueryKind) << "," << formatExpr(Q.TypeExpr);
+                            if (const auto* Mod = Session.getModule(sema::ModuleId{Q.QueryingModuleIndex}))
+                            {
+                                Out << "," << Mod->canonicalPath();
+                            }
+                            if (Q.TemplateDefModuleIndex)
+                            {
+                                if (const auto* Mod = Session.getModule(sema::ModuleId{*Q.TemplateDefModuleIndex}))
+                                {
+                                    Out << "," << Mod->canonicalPath();
+                                }
+                            }
+                            Out << ")";
+                            break;
+                        }
+                    case hir::HirExprKind::CompileDiag:
+                        {
+                            const auto& D = *hir::cast<hir::HirCompileDiagExpr>(Expr);
+                            Out << "diag(" << D.IsWarning << "," << formatExpr(D.MessageExpr) << ")";
+                            break;
+                        }
+                    case hir::HirExprKind::StmtExpr:
+                        {
+                            const auto& E = *hir::cast<hir::HirStmtExpr>(Expr);
+                            std::vector<std::string> Lines;
+                            emitStmt(E.Block, "", Lines);
+                            Out << "stmt(";
+                            for (const auto& Line : Lines)
+                            {
+                                Out << std::quoted(Line);
+                            }
+                            Out << "," << formatExpr(E.ResultExpr) << ")";
+                            break;
+                        }
                     }
+                    Out << ":" << stableTypeKey(Expr->type()) << "/" << static_cast<int>(Expr->category()) << "/" << Expr->isUnalignedPacked();
                     Out << stableOrigin(Expr->source(), Expr->span(), Expr->origin());
                     return Out.str();
                 }
@@ -758,30 +1034,26 @@ namespace ink::toolchain::inspect
                     case hir::HirStmtKind::SlotInit:
                         {
                             const auto& S = *hir::cast<hir::HirSlotInitStmt>(Stmt);
-                            Out.push_back(Indent + "slot_init " + remapSlot(S.Slot) + " = " + formatExpr(S.InitValue) + " temps=" + std::to_string(S.StmtTemporaries.size()) + Orig);
+                            Out.push_back(Indent + "slot_init " + remapSlot(S.Slot) + " = " + formatExpr(S.InitValue) + " retain=" + std::to_string(S.RetainDirectBorrow) + " temps=" + temporaries(S.StmtTemporaries) + Orig);
                             break;
                         }
                     case hir::HirStmtKind::Assign:
                         {
                             const auto& S = *hir::cast<hir::HirAssignStmt>(Stmt);
                             std::ostringstream Line;
-                            Line << Indent << "assign mode=" << hir::assignmentModeName(S.Mode) << " target=" << formatExpr(S.Target) << " value=" << formatExpr(S.Value) << " update_kind=" << static_cast<int>(S.Plan.Update.Kind);
-                            if (S.Plan.Update.Method.MethodDef.valid())
-                            {
-                                Line << " method=" << stableDeclKey(S.Plan.Update.Method.MethodDef, S.Plan.Update.Method.InstanceKey);
-                            }
+                            Line << Indent << "assign mode=" << hir::assignmentModeName(S.Mode) << " target=" << formatExpr(S.Target) << " value=" << formatExpr(S.Value) << " init=" << static_cast<int>(S.Plan.Init) << " copy=" << method(S.Plan.CopyCtorMethod) << " update=" << updatePlan(S.Plan.Update) << " owned=" << remapSlot(S.Plan.OwnedSourceSlot) << " flag=" << remapFlag(S.Plan.TargetDropFlag) << " src=" << stableTypeKey(S.OriginalSourceType) << "/" << static_cast<int>(S.OriginalSourceCategory) << " borrow=" << S.BorrowsOwnedSubobject;
                             if (S.CompoundOp.has_value())
                             {
                                 Line << " compound=" << hir::binaryOpName(*S.CompoundOp);
                             }
-                            Line << " temps=" << S.StmtTemporaries.size() << Orig;
+                            Line << " temps=" << temporaries(S.StmtTemporaries) << Orig;
                             Out.push_back(Line.str());
                             break;
                         }
                     case hir::HirStmtKind::Expr:
                         {
                             const auto& S = *hir::cast<hir::HirExprStmt>(Stmt);
-                            Out.push_back(Indent + "expr " + formatExpr(S.Expr) + " temps=" + std::to_string(S.StmtTemporaries.size()) + Orig);
+                            Out.push_back(Indent + "expr " + formatExpr(S.Expr) + " temps=" + temporaries(S.StmtTemporaries) + Orig);
                             break;
                         }
                     case hir::HirStmtKind::SetDropFlag:
@@ -793,7 +1065,7 @@ namespace ink::toolchain::inspect
                     case hir::HirStmtKind::If:
                         {
                             const auto& S = *hir::cast<hir::HirIfStmt>(Stmt);
-                            Out.push_back(Indent + "if " + formatExpr(S.Cond) + Orig);
+                            Out.push_back(Indent + "if " + formatExpr(S.Cond) + " temps=" + temporaries(S.CondTemporaries) + Orig);
                             emitStmt(S.ThenBlock, Indent + "  ", Out);
                             if (S.ElseBlock != nullptr)
                             {
@@ -805,21 +1077,21 @@ namespace ink::toolchain::inspect
                     case hir::HirStmtKind::While:
                         {
                             const auto& S = *hir::cast<hir::HirWhileStmt>(Stmt);
-                            Out.push_back(Indent + "while " + remapTarget(S.LoopTargetId) + " " + formatExpr(S.Cond) + Orig);
+                            Out.push_back(Indent + "while " + remapTarget(S.LoopTargetId) + " outer=" + remapScope(S.OuterScope) + " true=" + std::to_string(S.CondIsLiteralTrue) + " cond=" + formatExpr(S.Cond) + " temps=" + temporaries(S.CondTemporaries) + Orig);
                             emitStmt(S.BodyBlock, Indent + "  ", Out);
                             break;
                         }
                     case hir::HirStmtKind::DoWhile:
                         {
                             const auto& S = *hir::cast<hir::HirDoWhileStmt>(Stmt);
-                            Out.push_back(Indent + "do_while " + remapTarget(S.LoopTargetId) + " " + formatExpr(S.Cond) + Orig);
+                            Out.push_back(Indent + "do_while " + remapTarget(S.LoopTargetId) + " outer=" + remapScope(S.OuterScope) + " true=" + std::to_string(S.CondIsLiteralTrue) + " cond=" + formatExpr(S.Cond) + " temps=" + temporaries(S.CondTemporaries) + Orig);
                             emitStmt(S.BodyBlock, Indent + "  ", Out);
                             break;
                         }
                     case hir::HirStmtKind::ForClassic:
                         {
                             const auto& S = *hir::cast<hir::HirForClassicStmt>(Stmt);
-                            Out.push_back(Indent + "for " + remapTarget(S.LoopTargetId) + " scope=" + remapScope(S.InitScope) + " cond=" + formatExpr(S.Cond) + Orig);
+                            Out.push_back(Indent + "for " + remapTarget(S.LoopTargetId) + " scope=" + remapScope(S.InitScope) + " true=" + std::to_string(S.CondIsLiteralTrue) + " cond=" + formatExpr(S.Cond) + " temps=" + temporaries(S.CondTemporaries) + Orig);
                             for (const auto* Init : S.InitStmts)
                             {
                                 emitStmt(Init, Indent + "  init ", Out);
@@ -834,10 +1106,18 @@ namespace ink::toolchain::inspect
                     case hir::HirStmtKind::Switch:
                         {
                             const auto& S = *hir::cast<hir::HirSwitchStmt>(Stmt);
-                            Out.push_back(Indent + "switch " + remapTarget(S.SwitchTargetId) + " " + formatExpr(S.Scrutinee) + Orig);
+                            Out.push_back(Indent + "switch " + remapTarget(S.SwitchTargetId) + " " + formatExpr(S.Scrutinee) + " init=" + remapScope(S.InitScope) + " scope=" + remapScope(S.ScrutineeScope) + " string=" + std::to_string(S.IsStringSwitch) + " full=" + std::to_string(S.CasesCoverFullDomain) + Orig);
+                            for (const auto* Init : S.InitStmts)
+                            {
+                                emitStmt(Init, Indent + "  init ", Out);
+                            }
                             for (const auto& Arm : S.Arms)
                             {
                                 Out.push_back(Indent + "  arm pats=" + std::to_string(Arm.Patterns.size()));
+                                for (const auto& Pattern : Arm.Patterns)
+                                {
+                                    Out.push_back(Indent + "    pattern=" + std::to_string(static_cast<int>(Pattern.Kind)) + ":" + stableConstVal(Pattern.LowOrSingle) + ".." + stableConstVal(Pattern.HighBound));
+                                }
                                 emitStmt(Arm.Body, Indent + "    ", Out);
                             }
                             if (S.DefaultBlock != nullptr)
@@ -850,7 +1130,7 @@ namespace ink::toolchain::inspect
                     case hir::HirStmtKind::Return:
                         {
                             const auto& S = *hir::cast<hir::HirReturnStmt>(Stmt);
-                            Out.push_back(Indent + "return from=" + remapScope(S.FromScope) + " " + formatExpr(S.Value) + Orig);
+                            Out.push_back(Indent + "return from=" + remapScope(S.FromScope) + " " + formatExpr(S.Value) + " transfer=" + std::to_string(static_cast<int>(S.TransferKind)) + " ctor=" + method(S.CopyCtorMethod) + " temps=" + temporaries(S.StmtTemporaries) + Orig);
                             break;
                         }
                     case hir::HirStmtKind::Break:
@@ -869,7 +1149,7 @@ namespace ink::toolchain::inspect
                     case hir::HirStmtKind::Yield:
                         {
                             const auto& S = *hir::cast<hir::HirYieldStmt>(Stmt);
-                            Out.push_back(Indent + "yield " + remapSuspend(S.SuspendId) + " " + formatExpr(S.Value) + Orig);
+                            Out.push_back(Indent + "yield " + remapSuspend(S.SuspendId) + " " + formatExpr(S.Value) + " temps=" + temporaries(S.StmtTemporaries) + Orig);
                             break;
                         }
                     case hir::HirStmtKind::RollbackClassVptr:
@@ -886,7 +1166,12 @@ namespace ink::toolchain::inspect
 
                 const sema::SemaSession& Session;
                 const HirSnapshotOptions& Options;
-                sema::TypeKeyEncoder Encoder;
+                const sema::TypeKeyEncoder Encoder;
+                std::unordered_map<core::SourceId, std::string> SourceOrigins;
+                std::unordered_map<std::uint32_t, std::size_t> ExpansionRemap;
+                std::unordered_map<std::uint32_t, std::size_t> LexicalRemap;
+                std::unordered_map<std::uint32_t, std::size_t> FragmentRemap;
+                std::unordered_map<std::uint32_t, std::size_t> ViewRemap;
                 std::unordered_map<std::uint32_t, std::size_t> SlotRemap;
                 std::unordered_map<std::uint32_t, std::size_t> ScopeRemap;
                 std::unordered_map<std::uint32_t, std::size_t> FlagRemap;
@@ -930,6 +1215,15 @@ namespace ink::toolchain::inspect
         {
             std::ostringstream Line;
             Line << "global " << Builder.stableDeclKey(G.GlobalDef, G.HostInstanceKey) << " kind=" << static_cast<int>(G.InitKind);
+            Line << " type=" << Builder.stableTypeKey(G.Type) << " align=" << G.ExplicitAlign << " const=" << G.IsConst << " mutable=" << G.HasInteriorMutability << " link=" << G.IsLinkImport << G.IsLinkExport << "/" << static_cast<int>(G.LinkAbi) << " exit=" << G.NeedsExitDestructor;
+            if (G.DynamicInitBody != nullptr)
+            {
+                const auto Init = Builder.captureFunctionBody(*G.DynamicInitBody);
+                for (const auto& Step : Init.Lines)
+                {
+                    Line << " init=" << std::quoted(Step);
+                }
+            }
             if (G.MaterializedInit.valid())
             {
                 Line << " val=" << Builder.stableConstVal(G.MaterializedInit);
@@ -938,12 +1232,17 @@ namespace ink::toolchain::inspect
         }
         std::sort(Snap.GlobalInitLines.begin(), Snap.GlobalInitLines.end());
 
+        for (const auto& Entry : Module.dynamicInitEntries())
+        {
+            Snap.GlobalInitLines.push_back("dynamic " + Builder.stableDeclKey(Entry.TargetDecl, Entry.InstanceKey) + " order=" + std::to_string(Entry.ExpandedOrder));
+        }
         for (const auto& Hook : Module.initHooks())
         {
             std::ostringstream Line;
-            Line << "init_hook " << Builder.stableDeclKey(Hook.HookFuncDef, nullptr) << " prio=" << Hook.Priority;
+            Line << "init_hook " << Builder.stableDeclKey(Hook.HookFuncDef, nullptr) << " prio=" << Hook.Priority << " order=" << Hook.ExpandedOrder;
             Snap.InitHookLines.push_back(Line.str());
         }
+        Snap.CaptureError = std::move(Builder.Error);
         return Snap;
     }
 
@@ -953,11 +1252,26 @@ namespace ink::toolchain::inspect
         HirCanonicalSnapshot Snap;
         Snap.PackageName = Session.options().CurrentPackageName;
         Snap.Functions.push_back(Builder.captureFunctionBody(Body));
+        Snap.CaptureError = std::move(Builder.Error);
         return Snap;
     }
 
     HirSnapshotDiff HirSnapshotComparer::compare(const HirCanonicalSnapshot& Left, const HirCanonicalSnapshot& Right)
     {
+        if (!Left.CaptureError.empty() || !Right.CaptureError.empty())
+        {
+            return HirSnapshotDiff{false, "<module>", "capture", Left.CaptureError, Right.CaptureError};
+        }
+        const auto CompareLines = [](std::string_view Function, std::string_view Node, const std::vector<std::string>& A, const std::vector<std::string>& B)
+        {
+            const auto Mismatch = std::ranges::mismatch(A, B);
+            if (Mismatch.in1 == A.end() && Mismatch.in2 == B.end())
+            {
+                return HirSnapshotDiff{};
+            }
+            const auto Index = static_cast<std::size_t>(Mismatch.in1 - A.begin());
+            return HirSnapshotDiff{false, std::string(Function), std::string(Node) + "[" + std::to_string(Index) + "]", Mismatch.in1 == A.end() ? "<eof>" : *Mismatch.in1, Mismatch.in2 == B.end() ? "<eof>" : *Mismatch.in2};
+        };
         if (Left.PackageName != Right.PackageName || Left.ModulePath != Right.ModulePath)
         {
             return HirSnapshotDiff{false, "<module>", "module.identity", Left.PackageName + "::" + Left.ModulePath, Right.PackageName + "::" + Right.ModulePath};
@@ -969,33 +1283,25 @@ namespace ink::toolchain::inspect
             const auto& RF = Right.Functions[I];
             if (LF.CanonicalKey != RF.CanonicalKey || LF.WrapLayerDepth != RF.WrapLayerDepth || LF.SynthTag != RF.SynthTag)
             {
-                return HirSnapshotDiff{false, LF.CanonicalKey, "function[" + std::to_string(I) + "].header", LF.CanonicalKey, RF.CanonicalKey};
-            }
-            const std::size_t LineCount = std::min(LF.Lines.size(), RF.Lines.size());
-            for (std::size_t J = 0U; J < LineCount; ++J)
-            {
-                if (LF.Lines[J] != RF.Lines[J])
+                const auto Describe = [](const HirFunctionSnapshot& F)
                 {
-                    return HirSnapshotDiff{false, LF.CanonicalKey, "line[" + std::to_string(J) + "]", LF.Lines[J], RF.Lines[J]};
-                }
+                    return F.CanonicalKey + " wrap=" + std::to_string(F.WrapLayerDepth) + " synth=" + std::string(hir::synthLifecycleTagName(F.SynthTag));
+                };
+                return HirSnapshotDiff{false, LF.CanonicalKey, "function[" + std::to_string(I) + "].header", Describe(LF), Describe(RF)};
             }
-            if (LF.Lines.size() != RF.Lines.size())
+            if (auto Diff = CompareLines(LF.CanonicalKey, "line", LF.Lines, RF.Lines); !Diff.Equal)
             {
-                return HirSnapshotDiff{false, LF.CanonicalKey, "line[" + std::to_string(LineCount) + "]", LineCount < LF.Lines.size() ? LF.Lines[LineCount] : "<eof>", LineCount < RF.Lines.size() ? RF.Lines[LineCount] : "<eof>"};
+                return Diff;
             }
         }
         if (Left.Functions.size() != Right.Functions.size())
         {
             return HirSnapshotDiff{false, "<module>", "functions.size", std::to_string(Left.Functions.size()), std::to_string(Right.Functions.size())};
         }
-        if (Left.GlobalInitLines != Right.GlobalInitLines)
+        if (auto Diff = CompareLines("<module>", "globals", Left.GlobalInitLines, Right.GlobalInitLines); !Diff.Equal)
         {
-            return HirSnapshotDiff{false, "<module>", "globals", std::to_string(Left.GlobalInitLines.size()), std::to_string(Right.GlobalInitLines.size())};
+            return Diff;
         }
-        if (Left.InitHookLines != Right.InitHookLines)
-        {
-            return HirSnapshotDiff{false, "<module>", "init_hooks", std::to_string(Left.InitHookLines.size()), std::to_string(Right.InitHookLines.size())};
-        }
-        return HirSnapshotDiff{true, {}, {}, {}, {}};
+        return CompareLines("<module>", "init_hooks", Left.InitHookLines, Right.InitHookLines);
     }
 } // namespace ink::toolchain::inspect

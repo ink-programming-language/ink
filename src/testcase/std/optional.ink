@@ -77,8 +77,8 @@ comptime {
             compileError("engaged optional pointers must be non-null");
         }
         _ = owner.emplace(&drops);
-        var movedTarget = optional[Resource]();
-        movedTarget = owner;
+        var movedTarget: optional[Resource];
+        movedTarget = move(owner);
         const resource = movedTarget.take();
         movedTarget.reset();
         if (drops != 1 || movedTarget.hasValue()) { compileError("take must transfer ownership"); }

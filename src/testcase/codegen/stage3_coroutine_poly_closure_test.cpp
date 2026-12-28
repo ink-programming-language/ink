@@ -8,7 +8,7 @@ namespace ink::codegen::test
 {
     namespace
     {
-        bool bindIntCoroutines(sema::SemaSession& Session, sema::ModuleId Module)
+        bool bindIntCoroutines(sema::SemaSession& Session, sema::SemaDriver&, sema::ModuleId Module)
         {
             return sema::test::bindCoroutineIteration(Session, Module, Session.typeTable().builtinInt(32U, hir::Signedness::Signed));
         }
@@ -23,7 +23,7 @@ namespace ink::codegen::test
                 const std::string Stem(codeGenOptLevelName(Level));
                 SCOPED_TRACE(Stem);
                 SourceCodegenFixture Fix(Spec);
-                Fix.BindSourceModule = NeedIteration ? &bindIntCoroutines : [](sema::SemaSession& Session, sema::ModuleId Module)
+                Fix.BindSourceModule = NeedIteration ? &bindIntCoroutines : [](sema::SemaSession& Session, sema::SemaDriver&, sema::ModuleId Module)
                 {
                     return sema::test::bindCoroutineTemplates(Session, Module);
                 };
@@ -33,6 +33,7 @@ namespace ink::codegen::test
                 {
                     EXPECT_THAT(Result.PreOptIr, ::testing::HasSubstr(Marker));
                 }
+                expectEmittedObject(Obj);
 #if INK_TEST_CAN_RUN_HOST
                 const auto Exe = Temp.path() / (Stem + Spec.ExecutableExtension);
                 ASSERT_TRUE(linkHostExecutable(Obj, INK_TEST_HOST_SUB_DRIVER_OBJ, Exe));
@@ -41,6 +42,7 @@ namespace ink::codegen::test
                 EXPECT_FALSE(Run.TimedOut);
                 EXPECT_EQ(Run.ExitCode, InkHostSuccess) << "PreOptIr:\n"
                                                         << Result.PreOptIr;
+                ink::test::detail::recordLayer("native");
 #endif
             }
         }

@@ -106,7 +106,7 @@ namespace ink::frontend::parser
         }
     }
 
-    void TokenCursor::appendQuoteTokens(std::span<const ast::QuoteToken> QuoteTokens, std::vector<ReplayEntry>& Out, std::vector<ast::QuotePlaceholderPayload>& Placeholders, std::uint32_t SubstitutionOwner)
+    void TokenCursor::appendQuoteTokens(std::span<const ast::QuoteToken> QuoteTokens, std::vector<ReplayEntry>& Out, std::vector<ast::QuotePlaceholderPayload>& Placeholders, std::uint32_t SubstitutionOwner, const ast::ASTContext* OwnerContext)
     {
         std::uint32_t NextSubstitutionIndex = 0;
         ast::QuoteTraversal Tree(QuoteTokens);
@@ -141,7 +141,7 @@ namespace ink::frontend::parser
                     // Splices and dynamic identifiers share a sequence. Outer substitutions keep their original owner and index.
                     if (Item.kind() != ast::QuoteTokenKind::Substitution)
                     {
-                        Payload.Substitution = {SubstitutionOwner, NextSubstitutionIndex++};
+                        Payload.Substitution = {SubstitutionOwner, NextSubstitutionIndex++, OwnerContext};
                     }
                     if (!Payload.DollarSpan.isValid())
                     {
@@ -217,13 +217,13 @@ namespace ink::frontend::parser
         }
     }
 
-    TokenCursor TokenCursor::fromQuoteTokens(std::span<const ast::QuoteToken> QuoteTokens, core::SourceRange ContainerSpan, std::uint32_t SubstitutionOwner)
+    TokenCursor TokenCursor::fromQuoteTokens(std::span<const ast::QuoteToken> QuoteTokens, core::SourceRange ContainerSpan, std::uint32_t SubstitutionOwner, const ast::ASTContext* OwnerContext)
     {
         INK_CHECK(SubstitutionOwner != ast::QuoteSubstitution::InvalidOwner);
         std::vector<ReplayEntry> Entries;
         std::vector<ast::QuotePlaceholderPayload> Placeholders;
         Entries.reserve(QuoteTokens.size() + 1);
-        appendQuoteTokens(QuoteTokens, Entries, Placeholders, SubstitutionOwner);
+        appendQuoteTokens(QuoteTokens, Entries, Placeholders, SubstitutionOwner, OwnerContext);
         const core::SourceLocation EofLoc = ContainerSpan.isValid() ? ContainerSpan.getEnd() : (Entries.empty() ? core::SourceLocation{} : Entries.back().TokenValue.Span.getEnd());
         Entries.push_back(ReplayEntry{makeSyntheticToken(TokenKind::EndOfFile, core::SourceRange(EofLoc), Token::InvalidPrePruneOrdinal), nullptr, InvalidPlaceholderIndex});
         return TokenCursor(std::move(Entries), std::move(Placeholders));

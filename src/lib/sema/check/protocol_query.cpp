@@ -9,7 +9,6 @@
 #include "ink/sema/session/sema_session.h"
 #include "ink/sema/types/type_resolver.h"
 
-#include <array>
 #include <string_view>
 #include <unordered_set>
 #include <vector>
@@ -169,6 +168,7 @@ namespace ink::sema
             return hir::isNumericScalarType(T) || T.Kind == SemTypeKind::Char || T.Kind == SemTypeKind::String || T.Kind == SemTypeKind::ComptimeInt || T.Kind == SemTypeKind::ComptimeFloat;
         }
 
+        INK_RETURN_IF(Op == HasEq && Table.isRuntimeReflectHandle(Key.TargetType), true);
         INK_RETURN_IF(Table.isTaskInstance(Key.TargetType) || Table.isGeneratorInstance(Key.TargetType, hir::GeneratorKind::Sync) || Table.isGeneratorInstance(Key.TargetType, hir::GeneratorKind::Async), Move);
         const auto* Info = Session.layoutTable().findNominalInfo(Key.TargetType);
         const auto* Header = Session.findLoadedDeclHeader(T.NominalDef);
@@ -238,41 +238,22 @@ namespace ink::sema
     {
         const auto& Table = Session.typeTable();
         const auto& T = Table.get(Key.TargetType);
-        const auto* Members = Session.findExpandedContainer(T.NominalDef, T.InstanceKey);
-        Session.queryEngine().recordDependency(QueryKey::makeDecl(QueryKind::ExpandDeclScope, T.NominalDef, T.InstanceKey), Source, Span, Members != nullptr);
-        INK_RETURN_IF(!Members, std::nullopt);
-        const auto& Symbols = Session.nameResolver().scope(Members->ContainerScope).Symbols;
-        const auto It = Symbols.find(core::NamePool::instance().intern(Name));
-        INK_RETURN_IF(It == Symbols.end(), false);
-        const VisibilityAccessContext Access{.FromModule = Key.QueryingModule};
-        VisibilityChecker Visibility(Session);
-        std::vector<hir::DefId> Candidates;
-        for (const auto& Entry : It->second)
+        // Resolve the signature for two typed const places. No executable operand or method body is built.
+        const auto Owner = Key.QueryingModule;
+        ActiveFuncState Context{.OwnerModule = Owner, .Source = Source, .IsComptimeOnly = hir::hasTypeFlag(T.Flags, TypeFlags::IsComptimeOnly)};
+        if (Key.TemplateDefModule.valid())
         {
-            const auto* Member = Session.findLoadedDeclHeader(Entry.Def);
-            if (!Member || Member->Kind != SemDeclKind::Method || Member->IsStatic || Member->IsTemplate || !Visibility.canAccess(Entry.Def, Access))
-            {
-                continue;
-            }
-            INK_RETURN_IF(!Types.resolveFuncSignature(Entry.Def), std::nullopt);
-            const auto* Detail = Session.readFunctionSignature(Entry.Def, Source, Span);
-            INK_RETURN_IF(!Detail, std::nullopt);
-            if (Detail->Signature.ReceiverIsConstRef && Detail->Signature.CanonicalSig.ReturnType == Table.builtinBool())
-            {
-                Candidates.push_back(Entry.Def);
-            }
+            Context.ExtensionDefinitionModule = Key.TemplateDefModule;
         }
-        INK_RETURN_IF(Candidates.empty(), false);
-        // Probe the same conversions as an ordinary call, without manufacturing
-        // a HIR expression, an operand slot or any executable method body.
-        std::array<frontend::ast::Argument, 1U> Args{};
-        Args.front().Span = Span;
-        std::array<CheckedExprResult, 1U> Values{};
-        Values.front().Type = Key.TargetType;
-        Values.front().Category = hir::PlaceCategory::ConstPlace;
-        Values.front().Payload = static_cast<const hir::HirExpr*>(nullptr);
-        const auto Plan = Overloads.resolveDirectCall(Name, Candidates, Args, Values, hir::hasTypeFlag(T.Flags, TypeFlags::IsComptimeOnly), Source, Span, false);
-        INK_RETURN_IF(!Plan, false);
+        if (Active && Active->OwnerModule == Owner)
+        {
+            Context.InstanceKey = Active->InstanceKey;
+        }
+        const ScopedValue Guard(Active, &Context);
+        const auto* Module = Session.getSourceModule(Owner);
+        const CheckedExprResult Operand{.Type = Key.TargetType, .Category = hir::PlaceCategory::ConstPlace, .Payload = static_cast<const hir::HirExpr*>(nullptr)};
+        const auto Plan = resolveBinaryProtocol(Name, Operand, Operand, {.Span = Span}, Module ? Module->rootScope() : ScopeId{}, Span, false);
+        INK_RETURN_IF(!Plan || Plan->Arguments.size() != 1U || !Plan->ProbedConstReceiver || Plan->ProbedReturnType != Table.builtinBool(), false);
         const auto Param = Plan->Arguments.front().ParameterType;
         INK_RETURN_IF(Table.get(Param).Kind == SemTypeKind::Reference, true);
         return queryProtocol(CopyConstructible, Param, Key.QueryingModule, Key.TemplateDefModule, Source, Span);

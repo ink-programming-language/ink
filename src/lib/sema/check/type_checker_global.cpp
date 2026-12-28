@@ -8,6 +8,7 @@
 #include "ink/sema/flow/flow_analyzer.h"
 #include "ink/sema/query/qualification.h"
 #include "ink/sema/query/query_engine.h"
+#include "ink/sema/resolve/name_resolver.h"
 #include "ink/sema/session/sem_decl.h"
 #include "ink/sema/session/sema_session.h"
 #include "ink/sema/session/type_display.h"
@@ -78,13 +79,13 @@ namespace ink::sema
         {
             INK_RETURN_IF(!Global.Type.valid(), false);
             SetStorageFlags();
-            if (const auto Value = Session.findMaterializedGlobalInit(Def, nullptr))
+            if (const auto Value = Session.findMaterializedGlobalInit(Def, InstKey))
             {
                 Global.MaterializedInit = *Value;
                 return true;
             }
             Global.InitKind = hir::GlobalInitKind::DynamicRuntime;
-            Global.DynamicInitBody = Session.findLoweredBody(BodyLookupKey{Def, nullptr, 0U, hir::SynthLifecycleTag::DynamicGlobalInit});
+            Global.DynamicInitBody = Session.findLoweredBody(BodyLookupKey{Def, InstKey, 0U, hir::SynthLifecycleTag::DynamicGlobalInit});
             return Global.DynamicInitBody != nullptr;
         }
 
@@ -95,7 +96,7 @@ namespace ink::sema
         auto& Builder = Candidate.Builder.emplace(Session.hirArena(), Session.typeTable(), originRegistrar(Session));
         hir::SemFuncSig InitSig;
         InitSig.ReturnType = Session.typeTable().builtinVoid();
-        auto State = ActiveFuncState::beginFunction(Builder, hir::HirFunctionHeader{.OwnerDef = Def, .Signature = InitSig, .InheritedAllowLintMask = Header.InheritedAllowLintMask, .Source = Source, .Span = Span, .Origin = registerDeclOrigin(Header), .SynthTag = hir::SynthLifecycleTag::DynamicGlobalInit});
+        auto State = ActiveFuncState::beginFunction(Builder, hir::HirFunctionHeader{.OwnerDef = Def, .InstanceKey = InstKey, .Signature = InitSig, .InheritedAllowLintMask = Header.InheritedAllowLintMask, .Source = Source, .Span = Span, .Origin = registerDeclOrigin(Header), .SynthTag = hir::SynthLifecycleTag::DynamicGlobalInit});
         const ScopedValue ActiveGuard(Active, &State);
         const auto Scope = Builder.pushCleanupScope(State.CurrentCleanup);
         State.CurrentCleanup = Scope;
@@ -110,7 +111,7 @@ namespace ink::sema
             Global.Type = Result.Type;
             SemVarDetail Updated = *Detail;
             Updated.Type = Result.Type;
-            Session.storeVarDetail(Def, std::move(Updated));
+            Session.storeVarDetail(Def, std::move(Updated), InstKey);
         }
         INK_RETURN_IF(!Layouts.computeLayout(Global.Type, Source, Span), false);
         SetStorageFlags();
@@ -118,7 +119,7 @@ namespace ink::sema
         // already own a value, just like the initializer of a local binding.
         const auto* Owned = initializeOwnedValue(Result, Init->getSourceRange());
         INK_RETURN_IF(!Owned, false);
-        const auto* Target = Builder.buildGlobalRef(Def, nullptr, Global.Type, hir::PlaceCategory::MutablePlace, Span);
+        const auto* Target = Builder.buildGlobalRef(Def, InstKey, Global.Type, hir::PlaceCategory::MutablePlace, Span);
         hir::AssignmentPlan Plan;
         Plan.Init = hir::AssignmentInitKind::Direct;
         // Borrowed argument temporaries belong to the full initializer. Only
@@ -149,9 +150,9 @@ namespace ink::sema
         INK_RETURN_IF(!Root || Root->IsComptime, false);
         auto& Engine = Session.queryEngine();
         std::deque<GlobalInitCandidate> Nodes;
-        std::unordered_map<hir::DefId, std::size_t, hir::DefIdHash> Indices;
+        std::unordered_map<InstantiatedDeclKey, std::size_t, InstantiatedDeclKeyHash> Indices;
         Nodes.emplace_back(GlobalDef, 0U, Root->Origin.Source, Root->Origin.Span, InstanceKey);
-        Indices.emplace(GlobalDef, 0U);
+        Indices.emplace(InstantiatedDeclKey{GlobalDef, InstanceKey}, 0U);
         std::vector<std::optional<std::size_t>> Failures;
         std::vector<std::vector<std::size_t>> Readers;
         const auto Expand = [&](std::size_t Index)
@@ -167,10 +168,10 @@ namespace ink::sema
             Failures.emplace_back();
             const auto AddSource = [&](hir::DefId Def, const hir::MonomorphKey* Host, core::SourceId Source, core::SourceRange Span)
             {
-                const auto [It, Added] = Indices.emplace(Def, Nodes.size());
+                const auto [It, Added] = Indices.emplace(InstantiatedDeclKey{Def, Host}, Nodes.size());
                 if (Added)
                 {
-                    Nodes.emplace_back(Def, Index, Source, Span);
+                    Nodes.emplace_back(Def, Index, Source, Span, Host);
                 }
                 else
                 {
@@ -254,7 +255,7 @@ namespace ink::sema
             {
                 for (const auto& Required : Node.RequiredSources)
                 {
-                    if (Failures[Indices.find(Required.Def)->second])
+                    if (Failures[Indices.find({Required.Def, nullptr})->second])
                     {
                         Session.diagEmitter().reportError<core::DiagnosticKind::SemaMaterializeNonStaticBorrow>(Required.Source, Required.Span);
                         Ok = false;
@@ -265,8 +266,8 @@ namespace ink::sema
 
         const auto IsStaticSource = [&](hir::DefId Def, const hir::MonomorphKey* Host)
         {
-            const auto It = Indices.find(Def);
-            return !Host && It != Indices.end() && !Failures[It->second];
+            const auto It = Indices.find({Def, Host});
+            return It != Indices.end() && !Failures[It->second];
         };
         ValueMaterializer Materializer(Session, IsStaticSource);
         // Guards are stack-owned transactions. Unwind in strict reverse order,
@@ -283,9 +284,19 @@ namespace ink::sema
             {
                 if (Failures[I])
                 {
-                    if (Global.HostInstanceKey != nullptr)
+                    const auto* Hdr = Session.findLoadedDeclHeader(Global.GlobalDef);
+                    const auto IsAuxiliary = [&]()
                     {
-                        const auto* Hdr = Session.findLoadedDeclHeader(Global.GlobalDef);
+                        const auto* Plan = Session.instanceOutputRegistry().findPlan(Global.HostInstanceKey);
+                        INK_RETURN_IF(!Plan || !Hdr, false);
+                        for (auto Scope = Hdr->LexicalScope; Scope.valid(); Scope = Session.nameResolver().scope(Scope).Parent)
+                        {
+                            INK_RETURN_IF(Scope == Plan->AuxiliaryScope, true);
+                        }
+                        return false;
+                    };
+                    if (Global.HostInstanceKey && !IsAuxiliary())
+                    {
                         const std::string_view FName = Hdr && Hdr->Name != core::NAME_None ? core::NamePool::instance().text(Hdr->Name) : "<static>";
                         const auto OwnerTy = Hdr && Hdr->OwnerDef.valid() ? Session.typeTable().findNominal(Hdr->OwnerDef, Global.HostInstanceKey) : std::nullopt;
                         Session.diagEmitter().reportError<core::DiagnosticKind::SemaGenericStaticFieldNotStaticInit>(Node.Source, Node.Span, FName, OwnerTy ? formatTypeName(Session, *OwnerTy) : std::string("<generic>"));
@@ -296,7 +307,7 @@ namespace ink::sema
                         Global.InitKind = hir::GlobalInitKind::DynamicRuntime;
                         Global.MaterializedInit = {};
                         Global.DynamicInitBody = Node.Builder->finalizeAfterFlow(std::move(*Node.Body));
-                        Session.registerLoweredBody(BodyLookupKey{Global.GlobalDef, nullptr, 0U, hir::SynthLifecycleTag::DynamicGlobalInit}, Global.DynamicInitBody);
+                        Session.registerLoweredBody(BodyLookupKey{Global.GlobalDef, Global.HostInstanceKey, 0U, hir::SynthLifecycleTag::DynamicGlobalInit}, Global.DynamicInitBody);
                     }
                 }
                 else

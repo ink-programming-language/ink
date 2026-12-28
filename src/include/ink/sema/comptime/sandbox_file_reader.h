@@ -28,6 +28,7 @@ namespace ink::sema
 
     struct ExternalFileDepEntry
     {
+            core::SourceId CallSource;
             ModuleId BaseModule;
             ModuleId ConsumingModule;
             std::string SourcePackage;
@@ -50,6 +51,7 @@ namespace ink::sema
 
             std::expected<std::optional<std::string>, core::Diagnostic> readUtf8File(std::string_view RawPath, ModuleId BaseModule, ModuleId ConsumingModule, core::SourceId CallSource, core::SourceRange CallSpan);
             std::expected<std::optional<std::uint32_t>, core::Diagnostic> readRawBytesBlob(std::string_view RawPath, ModuleId BaseModule, ModuleId ConsumingModule, core::SourceId CallSource, core::SourceRange CallSpan);
+            bool dependencyUnchanged(ModuleId ConsumingModule, std::size_t Index);
             std::span<const ExternalFileDepEntry> recordedDeps(ModuleId ConsumingModule) const noexcept;
 
         private:
@@ -60,7 +62,7 @@ namespace ink::sema
             };
 
             std::expected<ResolvedFileAccess, core::Diagnostic> resolveAndCheckAccess(std::string_view RawPath, FileReadKind Kind, ModuleId BaseModule, ModuleId ConsumingModule, core::SourceId CallSource, core::SourceRange CallSpan);
-            std::expected<std::optional<std::vector<std::uint8_t>>, core::Diagnostic> performRead(ResolvedFileAccess& Access);
+            std::expected<std::optional<std::vector<std::uint8_t>>, core::Diagnostic> performRead(ResolvedFileAccess& Access, bool Record = true);
             void recordDep(ExternalFileDepEntry Entry);
 
             SemaSession& Session;

@@ -73,6 +73,30 @@ namespace ink::sema
         return buildProtocolCall(*Method, Operand, {}, {}, Span, false);
     }
 
+    std::optional<DirectCallPlan> TypeChecker::resolveBinaryProtocol(std::string_view Name, const CheckedExprResult& Left, const CheckedExprResult& Right, const frontend::ast::Argument& Argument, ScopeId CurrentScope, core::SourceRange Span, bool Diagnose, const OverloadResolver::ArgumentProbe& Probe, bool Contains)
+    {
+        CandidateHosts HostInstances;
+        const auto MethodName = core::NamePool::instance().intern(Name);
+        auto Methods = lookupInstanceMethods(Left, MethodName, Span, nullptr, nullptr, &HostInstances);
+        auto ExtLayers = lookupExtendMethodLayers(Left.Type, Left.Category, MethodName, Span, false, nullptr, &HostInstances);
+        std::vector<std::vector<hir::DefId>> Layers;
+        if (!Methods.empty())
+        {
+            Layers.push_back(std::move(Methods));
+        }
+        for (auto& L : ExtLayers)
+        {
+            Layers.push_back(std::move(L));
+        }
+        if (Contains && Layers.empty())
+        {
+            errorExpr<core::DiagnosticKind::SemaInvalidUnaryOrBinaryOp>(Span, "in", "the right operand has no containment protocol");
+            return std::nullopt;
+        }
+        const GenericCallContext GenCtx{.CallScope = CurrentScope, .DefaultHostInstance = Session.typeTable().get(Left.Type).InstanceKey, .HostInstances = &HostInstances};
+        return Overloads.resolveLayeredCall(Name, Layers, {&Argument, 1}, {&Right, 1}, Active->IsComptimeOnly, Active->Source, Span, Diagnose, Left.expression(), Probe, {}, &GenCtx);
+    }
+
     CheckedExprResult TypeChecker::checkBinaryProtocol(const frontend::ast::BinaryExpr& Expr, CheckedExprResult Left, CheckedExprResult Right, std::optional<ScopeId> ArgumentScope)
     {
         using enum frontend::ast::BinaryOpKind;
@@ -87,23 +111,6 @@ namespace ink::sema
         }
         const auto* Protocol = binaryProtocol(Expr.Op);
         INK_CHECK(Protocol);
-        std::unordered_map<hir::DefId, const hir::MonomorphKey*, hir::DefIdHash> HostInstances;
-        const auto MethodName = core::NamePool::instance().intern(protocolName(Protocol->Method));
-        auto Methods = lookupInstanceMethods(Left, MethodName, Span, nullptr, nullptr, &HostInstances);
-        auto ExtLayers = lookupExtendMethodLayers(Left.Type, Left.Category, MethodName, Span, false, nullptr, &HostInstances);
-        std::vector<std::vector<hir::DefId>> Layers;
-        if (!Methods.empty())
-        {
-            Layers.push_back(std::move(Methods));
-        }
-        for (auto& L : ExtLayers)
-        {
-            Layers.push_back(std::move(L));
-        }
-        if (Contains && Layers.empty())
-        {
-            return errorExpr<core::DiagnosticKind::SemaInvalidUnaryOrBinaryOp>(Expr.OpSpan, "in", "the right operand has no containment protocol");
-        }
         const auto* Arg = Contains ? Expr.Left : Expr.Right;
         const frontend::ast::Argument Raw{.Value = Arg, .Span = Arg->getSourceRange()};
         // Synthesized element comparisons have typed projections, no literal to replay.
@@ -111,8 +118,7 @@ namespace ink::sema
         {
             return ArgumentScope ? matchLiteral(Raw, Right, *ArgumentScope, Parameter) : std::nullopt;
         };
-        const GenericCallContext GenCtx{.CallScope = ArgumentScope.value_or(ScopeId{}), .DefaultHostInstance = Table.get(Left.Type).InstanceKey, .HostInstances = &HostInstances};
-        auto Method = Overloads.resolveLayeredCall(protocolName(Protocol->Method), Layers, {&Raw, 1}, {&Right, 1}, Active->IsComptimeOnly, Active->Source, Span, true, Left.expression(), Match, {}, &GenCtx);
+        auto Method = resolveBinaryProtocol(protocolName(Protocol->Method), Left, Right, Raw, ArgumentScope.value_or(ScopeId{}), Span, true, Match, Contains);
         INK_RETURN_IF(!Method || (ArgumentScope && !replayLiteral(Raw, Right, *ArgumentScope, Method->Arguments.front())), Err);
         hir::CleanupScopeId Scope;
         std::vector<const hir::HirStmt*> Prefix;

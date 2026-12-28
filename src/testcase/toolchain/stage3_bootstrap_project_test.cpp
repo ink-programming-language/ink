@@ -150,6 +150,20 @@ namespace ink::toolchain::test
         EXPECT_TRUE(ForwardRun.Diagnostics.empty());
         EXPECT_TRUE(ReverseRun.Diagnostics.empty());
         EXPECT_EQ(ForwardRun.Result.EmittedHirText, ReverseRun.Result.EmittedHirText);
+        for (const auto* Result : {&ForwardRun.Result, &ReverseRun.Result})
+        {
+            bool HasObject = false;
+            for (const auto& Path : Result->EmittedFiles)
+            {
+                std::error_code Error;
+                if ((Path.extension() == ".obj" || Path.extension() == ".o") && std::filesystem::file_size(Path, Error) > 0U && !Error)
+                {
+                    HasObject = true;
+                }
+            }
+            ASSERT_TRUE(HasObject);
+        }
+        ink::test::detail::recordLayer("object");
     }
 
     // On-disk project error checks diagnose case mismatch (INK-S0103), leaf-dir conflict (INK-S0105), submodule under leaf (INK-S0106), relative escape (INK-S0107), and produce identical errors under reversed input order.
@@ -225,6 +239,41 @@ namespace ink::toolchain::test
             const auto Run = runDriver(Req);
             EXPECT_EQ(Run.Result.ExitCode, 1);
             EXPECT_TRUE(Run.hasDiagnostic(core::DiagnosticKind::SemaModulePathCaseOrNfcMismatch));
+        }
+
+        // A21: explicit registration may not turn an NFD file name into an NFC module.
+        {
+            const auto Root = Temp.path() / "normalization";
+            const auto File = Root / u8"e\u0301.ink";
+            writeText(File, "public func f() -> void {}\n");
+            driver::DriverCompileRequest Req;
+            Req.PackageName = "app";
+            Req.PackageRoot = Root;
+            Req.InputFiles = {File};
+            const auto Plan = driver::planSourceInputs(Req);
+            ASSERT_FALSE(Plan);
+            EXPECT_EQ(Plan.error().Kind, core::DiagnosticKind::SemaModulePathCaseOrNfcMismatch);
+        }
+        // A22: the physical identity index also catches aliases of a non-adjacent file.
+        {
+            const auto Root = Temp.path() / "identity";
+            driver::DriverCompileRequest Req;
+            Req.PackageName = "app";
+            Req.PackageRoot = Root;
+            for (int I = 0; I < 100; ++I)
+            {
+                const auto Path = Root / ("source" + std::to_string(I) + ".ink");
+                writeText(Path, "");
+                Req.InputFiles.push_back(Path);
+            }
+            ASSERT_TRUE(driver::planSourceInputs(Req));
+            const auto Alias = Root / "linked.ink";
+            std::error_code Error;
+            std::filesystem::create_hard_link(Req.InputFiles.front(), Alias, Error);
+            Req.InputFiles.push_back(Error ? Req.InputFiles.front() : Alias);
+            const auto Plan = driver::planSourceInputs(Req);
+            ASSERT_FALSE(Plan);
+            ink::test::expectDiagnostic(Plan.error(), core::DiagnosticKind::SemaModulePhysicalFileAlias);
         }
 
         // 4) Relative import escaping package root (INK-S0107) on disk.

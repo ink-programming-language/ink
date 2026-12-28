@@ -100,8 +100,8 @@ namespace ink::sema
                 {
                     break;
                 }
-                const auto* Source = Session.getSourceModule(ModuleId{Cursor->Def.ModuleIndex});
-                if (Source && Cursor->OwnerDef == Source->moduleDef())
+                const auto* Module = Session.getModule(ModuleId{Cursor->Def.ModuleIndex});
+                if (Module && Cursor->OwnerDef == Module->moduleDef())
                 {
                     break;
                 }
@@ -223,8 +223,14 @@ namespace ink::sema
         for (const ModuleId Module : PackageModules)
         {
             std::map<std::pair<std::vector<std::uint8_t>, const hir::MonomorphKey*>, std::vector<const SemDeclHeader*>> Groups;
+            const bool Imported = Session.getSourceModule(Module) == nullptr;
             for (const SemDeclHeader& Header : Session.declHeadersInModule(Module))
             {
+                // Never renumber a lazily loaded subset of a provider's declaration group.
+                if (Imported && (Header.StableDeclOrdinal != SemDeclHeader::InvalidStableDeclOrdinal || !Header.Origin.HostInstanceKey))
+                {
+                    continue;
+                }
                 if (Header.Kind == SemDeclKind::Module || Header.Kind == SemDeclKind::LocalVar || Header.Kind == SemDeclKind::Param || Header.Kind == SemDeclKind::TemplateParam || Header.Kind == SemDeclKind::BuiltinIntrinsic)
                 {
                     continue;
@@ -260,11 +266,11 @@ namespace ink::sema
         INK_RETURN_IF(!Header, {});
         KeyWriter Writer;
         Writer.Bytes.push_back(TypeKeyVersion);
-        appendDeclChain(DeclDef, nullptr, Writer, true);
+        appendDeclChain(DeclDef, Header->Kind == SemDeclKind::Closure ? Header->Origin.HostInstanceKey : nullptr, Writer, true);
         const auto* Encoding = declEncoding(Header->Kind);
         INK_PANIC_IF(!Encoding, "invalid declaration kind");
         appendFramedString(Writer.Bytes, Encoding->StableName);
-        appendFramedString(Writer.Bytes, Header->Name != core::NAME_None ? core::NamePool::instance().text(Header->Name) : std::string_view{});
+        appendFramedString(Writer.Bytes, Header->Kind != SemDeclKind::Closure && Header->Name != core::NAME_None ? core::NamePool::instance().text(Header->Name) : std::string_view{});
         INK_RETURN_IF(!Writer.Valid || !appendPositions(Writer.Bytes, Session, *Header, true), {});
         return std::move(Writer.Bytes);
     }
@@ -481,7 +487,7 @@ namespace ink::sema
                 return;
             }
             Writer.appendTag(*Encoding->PathTag);
-            const std::string_view NameText = Header->Name != core::NAME_None ? core::NamePool::instance().text(Header->Name) : std::string_view{};
+            const std::string_view NameText = Header->Kind != SemDeclKind::Closure && Header->Name != core::NAME_None ? core::NamePool::instance().text(Header->Name) : std::string_view{};
             appendFramedString(Writer.Bytes, NameText);
 
             RequireKeywordPosition |= !Encoding->IsTopLevelNominalOrAttr;

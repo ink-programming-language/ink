@@ -23,6 +23,13 @@ namespace ink::sema
     class RuntimeReflectPlan;
     class SemaSession;
     class SymbolMangler;
+    class BuiltinAttrDecoder;
+    class FfiValidator;
+    class DeclExpander;
+    class TypeResolver;
+    class ComptimeEvaluator;
+    class TypeChecker;
+    struct SemaServices;
     struct PhaseServices;
     struct CompactSymbol;
     struct ExplicitLinkSymbol;
@@ -81,6 +88,18 @@ namespace ink::sema
             const SemaSession* Owner = nullptr;
     };
 
+    // References to the configured passes are valid for the lifetime of this driver.
+    struct SemaPasses
+    {
+            BuiltinAttrDecoder& AttrDecoder;
+            FfiValidator& Ffi;
+            DeclExpander& Expander;
+            const SemaServices& Services;
+            TypeResolver& Types;
+            ComptimeEvaluator& Evaluator;
+            TypeChecker& Checker;
+    };
+
     class SemaDriver final
     {
         public:
@@ -93,6 +112,7 @@ namespace ink::sema
             SemaCompileOutput compilePackage(std::span<const ModuleId> PackageModules);
             const SymbolMangler& mangler() const noexcept;
             SemaPhase currentPhase() const noexcept;
+            SemaPasses passes() noexcept;
 
         private:
             using HirModuleMap = std::unordered_map<ModuleId, std::unique_ptr<hir::HirModule>>;
@@ -102,6 +122,8 @@ namespace ink::sema
             bool runPhase0InitializeSession(std::span<const ModuleId> PackageModules, std::vector<ModuleScc>& OutSccs);
             bool runPhase1ExpandDecls(const ModuleScc& Scc);
             bool runPhase2CheckSignatures(const ModuleScc& Scc);
+            bool drainFunctionWorklist(ModuleId FallbackModule, HirModuleMap& HirModulesById);
+            bool drainDeferredWork(ModuleId FallbackModule, HirModuleMap& HirModulesById);
             bool runPhase3LowerBodies(const ModuleScc& Scc, HirModuleMap& HirModulesById);
             bool runPhase4EvalAndValidate(const ModuleScc& Scc, HirModuleMap& HirModulesById);
             bool runPhase5SealPackage(std::span<const ModuleId> PackageModules, HirModuleMap& HirModulesById, SemaCompileOutput& Output);

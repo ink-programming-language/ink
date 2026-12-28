@@ -102,7 +102,7 @@ namespace ink::sema
         {
             const auto Target = buildProtocolCall(*Getter, Base, Index.Args, Keys, Index.getSourceRange(), false);
             INK_RETURN_IF(Target.isError(), nullptr);
-            INK_RETURN_IF(Session.layoutTable().findNominalInfo(T), checkCompoundOperator(Stmt, Scope, Target));
+            INK_RETURN_IF(usesCompoundProtocol(Stmt.Op, T), checkCompoundOperator(Stmt, Scope, Target));
             const auto Value = checkAssignmentValue(Stmt, Scope, T);
             INK_RETURN_IF(Value.isError() || !Value.expression(), nullptr);
             return Builder.buildAssign(hir::AssignmentMode::Undetermined, Target.expression(), Value.expression(), Value.Type, hir::AssignmentPlan{}, statementTemporaries(Target.expression(), Value.expression()), Span, Binary, Value.Category);
@@ -141,7 +141,7 @@ namespace ink::sema
                 return nullptr;
             }
         }
-        const bool UserOperator = Session.layoutTable().findNominalInfo(T) != nullptr;
+        const bool UserOperator = usesCompoundProtocol(Stmt.Op, T);
         CheckedExprResult Rhs;
         if (!UserOperator)
         {
@@ -255,7 +255,7 @@ namespace ink::sema
             {
                 CandidateEffectScope Trial(Diags, Effects);
                 SfinaeDiagTrap Trap(Diags);
-                std::unordered_map<hir::DefId, const hir::MonomorphKey*, hir::DefIdHash> HostInstances;
+                CandidateHosts HostInstances;
                 const auto Methods = lookupInstanceMethods(Base, core::NamePool::instance().intern(Name), Span, nullptr, nullptr, &HostInstances);
                 INK_RETURN_IF(Trap.encounteredHardError(), false);
                 auto& Plan = IsSetter ? Setter : Getter;

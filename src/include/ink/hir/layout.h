@@ -106,6 +106,13 @@ namespace ink::hir
         Overflow,
     };
 
+    enum class ClosureStorageMode : std::uint8_t
+    {
+        ZeroCapture,
+        Inline,
+        Heap,
+    };
+
     class LayoutTable final
     {
         public:
@@ -121,6 +128,7 @@ namespace ink::hir
 
             const NominalTypeInfo* findNominalInfo(TypeId Type) const noexcept;
             const TypeLayout* findLayout(TypeId Type) const noexcept;
+            ClosureStorageMode closureStorageMode(TypeId ClosureType) const noexcept;
             const VTableLayout* findClassVTable(TypeId ClassType) const noexcept;
             const InterfaceTableLayout* findInterfaceTable(TypeId ImplType, TypeId InterfaceType) const noexcept;
             // Report the entire affected set so owners can invalidate matching query keys.

@@ -115,7 +115,7 @@ namespace ink::sema
             // Reserve crossing call storage while the builder still accepts slots.
             // The fixed-point pass publishes only prefixes reached by control flow.
             void prepareCoroutine(hir::HirBuilder& Builder, const hir::HirBlockStmt& Root);
-            bool analyzeFunction(hir::MutableHirFuncBody& MutableBody);
+            bool analyzeFunction(hir::MutableHirFuncBody& MutableBody, const std::function<bool(std::uint64_t)>& OriginalInitialized = {});
             bool verifyNoDelegationCycle(std::span<const hir::DefId> Declarations);
 
         private:

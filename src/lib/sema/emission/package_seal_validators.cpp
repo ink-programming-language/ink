@@ -105,7 +105,7 @@ namespace ink::sema
         const hir::TypeId USize = hir::TypeTable::builtin(hir::BuiltinType::USize);
         const hir::TypeId Void = hir::TypeTable::builtin(hir::BuiltinType::Void);
         const auto& Symbols = Session.nameResolver().scope(PrimaryBody->ContainerScope).Symbols;
-        const auto FindMethod = [&](std::string_view MethodName, bool IsFree) -> std::expected<hir::DefId, core::Diagnostic>
+        const auto FindMethod = [&](std::string_view MethodName, bool IsFree) -> std::expected<hir::ResolvedMethodRef, core::Diagnostic>
         {
             const auto It = Symbols.find(core::NamePool::instance().intern(MethodName));
             INK_RETURN_UNEXPECTED_IF(It == Symbols.end() || It->second.empty(), InvalidAlloc("missing required public method '" + std::string(MethodName) + "' in primary definition"));
@@ -156,11 +156,11 @@ namespace ink::sema
             INK_RETURN_UNEXPECTED_IF(SawNoReturnFree, InvalidAlloc("global allocator 'free' method must not be marked '#[noreturn]'"));
             INK_RETURN_UNEXPECTED_IF(!Matched && SawPrivate, InvalidAlloc("global allocator method '" + std::string(MethodName) + "' must be 'public'"));
             INK_RETURN_UNEXPECTED_IF(!Matched, InvalidAlloc(IsFree ? "expected 'public func free(&const self, ptr: *u8, size: usize, align: usize) -> void' in primary definition" : "expected 'public func alloc(&const self, size: usize, align: usize) -> *u8' in primary definition"));
-            return *Matched;
+            return hir::ResolvedMethodRef{*Matched, AllocType.InstanceKey};
         };
 
-        INK_TRY_ASSIGN(Found->AllocMethodDef, FindMethod("alloc", false));
-        INK_TRY_ASSIGN(Found->FreeMethodDef, FindMethod("free", true));
+        INK_TRY_ASSIGN(Found->AllocMethod, FindMethod("alloc", false));
+        INK_TRY_ASSIGN(Found->FreeMethod, FindMethod("free", true));
         return Found;
     }
 

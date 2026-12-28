@@ -70,6 +70,33 @@ namespace ink::sema::test
         }
     } // namespace
 
+    // Raw, pooled and materialized evaluation share frame teardown and leave the next invocation independent of the previous result.
+    TEST(Stage4ComptimeEvalTest, SharesExpressionFrameLifecycle)
+    {
+        BuiltinSemaTestHarness Harness;
+        auto& Session = *Harness.Session;
+        hir::HirBuilder Builder(Session.hirArena(), Session.typeTable());
+        ComptimeEvaluator Evaluator(Session);
+        const auto Ty = Session.typeTable().builtinString();
+        Builder.beginFunction({.Signature = {.ReturnType = Ty}});
+        const auto Id = Session.constValPool().intern(ComptimeValue::makeString(Ty, "three"));
+        const auto* Expr = Builder.buildConstVal(Id, Ty, hir::PlaceCategory::Rvalue, {});
+        const auto Raw = Evaluator.evaluateExpr(nullptr, Expr);
+        ASSERT_TRUE(Raw);
+        ASSERT_TRUE(std::holds_alternative<ComptimeValue>(*Raw));
+        EXPECT_EQ(std::get<ComptimeValue>(*Raw).stringValue(), "three");
+        const auto Pooled = Evaluator.evaluateExprToConstVal(nullptr, Expr, Ty, {}, {});
+        ASSERT_TRUE(Pooled);
+        EXPECT_EQ(Session.constValPool().get(*Pooled).stringValue(), "three");
+        bool Diagnosed = true;
+        const auto Stored = Evaluator.evaluateAndMaterialize(nullptr, Expr, Ty, MaterializeTargetKind::ReadonlyShared, {}, {}, {}, &Diagnosed);
+        ASSERT_TRUE(Stored) << Harness.dumpDiagnostics();
+        EXPECT_FALSE(Diagnosed);
+        EXPECT_EQ(Session.constValPool().get(*Stored).stringValue(), "three");
+        EXPECT_TRUE(Evaluator.evaluateExprToConstVal(nullptr, Expr, Ty, {}, {}));
+        Builder.abandonDraft();
+    }
+
     // Stage 4.1: ComptimeEvaluator executes regular Ink functions, recursion, loops, switch, defer, structs, virtual dispatch, and closures consistently across comptime const, comptime(...), array lengths, and Stage 1 attribute arguments.
     TEST(Stage4ComptimeEvalTest, EvaluatesFunctionsControlFlowVirtualDispatchAndAttributeArgs)
     {
@@ -759,9 +786,37 @@ comptime const BAD_STEPS: i32 = spin();
             static_cast<void>(Guard.finish(QueryOutcome::Success));
         }
         EXPECT_FALSE(Reader.recordedDeps(*Mod).empty());
+        auto& Queries = Harness.Session->queryEngine();
+        ASSERT_EQ(Queries.fileReadsOf(TestKey).size(), 1U);
+        std::size_t Recomputations = 0;
+        std::optional<std::string> Cached;
+        const auto Request = [&]()
+        {
+            return runQuery(Queries, TestKey, *Added, {}, [&]()
+                            {
+                                return Cached;
+                            },
+                            [&]()
+                            {
+                                ++Recomputations;
+                                const auto Current = Reader.readUtf8File("../res/data.bin", *Mod, *Mod, *Added, {});
+                                INK_RETURN_IF(!Current, QueryOutcome::Failure);
+                                Cached = *Current;
+                                return QueryOutcome::Success;
+                            },
+                            []()
+                            {
+                                return std::optional<std::string>{};
+                            });
+        };
+        EXPECT_FALSE(Request());
+        EXPECT_EQ(Recomputations, 0U);
 
         // Empty file -> returns empty string and empty raw blob.
         Tmp.writeText("pkg/res/data.bin", "");
+        EXPECT_EQ(Request(), std::optional<std::string>(""));
+        EXPECT_EQ(Request(), std::optional<std::string>(""));
+        EXPECT_EQ(Recomputations, 1U);
         const auto EmptyUtf8 = Reader.readUtf8File("../res/data.bin", *Mod, *Mod, *Added, {});
         ASSERT_TRUE(EmptyUtf8.has_value());
         ASSERT_TRUE(EmptyUtf8->has_value());
@@ -774,6 +829,8 @@ comptime const BAD_STEPS: i32 = spin();
         // Single byte 0xFF -> invalid UTF-8 (readUtf8File returns nullopt), valid raw bytes ({0xFF}).
         const std::array<std::uint8_t, 1U> BadUtf8{0xFFU};
         Tmp.writeBytes("pkg/res/data.bin", BadUtf8);
+        EXPECT_FALSE(Request());
+        EXPECT_EQ(Recomputations, 2U);
         const auto InvalidUtf8 = Reader.readUtf8File("../res/data.bin", *Mod, *Mod, *Added, {});
         ASSERT_TRUE(InvalidUtf8.has_value());
         EXPECT_FALSE(InvalidUtf8->has_value());
@@ -786,10 +843,20 @@ comptime const BAD_STEPS: i32 = spin();
 
         // Modified to valid UTF-8 -> reads updated content.
         Tmp.writeText("pkg/res/data.bin", "hello-ink");
+        EXPECT_EQ(Request(), std::optional<std::string>("hello-ink"));
+        EXPECT_EQ(Recomputations, 3U);
+        Tmp.writeText("pkg/res/data.bin", "HELLO-INK");
+        EXPECT_EQ(Request(), std::optional<std::string>("HELLO-INK"));
+        EXPECT_EQ(Recomputations, 4U);
+        Tmp.writeText("pkg/res/data.bin", "hello-ink");
         const auto ValidUtf8 = Reader.readUtf8File("../res/data.bin", *Mod, *Mod, *Added, {});
         ASSERT_TRUE(ValidUtf8.has_value());
         ASSERT_TRUE(ValidUtf8->has_value());
         EXPECT_EQ(**ValidUtf8, "hello-ink");
+        std::error_code Ec;
+        ASSERT_TRUE(std::filesystem::remove(PkgRoot / "res/data.bin", Ec));
+        EXPECT_FALSE(Request());
+        EXPECT_EQ(Recomputations, 5U);
 
         // Outside-package access requires BOTH source and executing package permissions.
         {

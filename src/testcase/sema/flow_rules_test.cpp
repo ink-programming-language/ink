@@ -720,15 +720,19 @@ func bound(c: bool) -> void { var x: i32 = 1; var y: i32 = 2; defer _ = x; (if (
         EXPECT_NE(Harness.dumpDiagnostics().find("app.a -> app.c -> app.b -> app.a"), std::string::npos);
     }
 
-    // Local #[allow(unused_variable)] suppresses INK-S9001, unreachable locals do not trigger INK-S9001, and invalid local attributes are rejected.
+    // Function-level allow suppresses unused locals. Unreachable bindings stay silent and local variable attributes are rejected by the parser.
     TEST(SemaFlowRulesTest, LocalAllowUnreachableLocalsAndIllegalLocalAttributes)
     {
         BuiltinSemaTestHarness Allowed;
         ASSERT_TRUE(Allowed.addSourceModule("app", R"ink(
+#[allow(unused_variable)]
 func f() -> i32
 {
-    #[allow(unused_variable)]
     var silenced: i32 = 1;
+    return 0;
+}
+func g() -> i32
+{
     return 0;
     var unreachableLocal: i32 = 2;
 }
@@ -737,6 +741,8 @@ func f() -> i32
         EXPECT_FALSE(Allowed.hasDiagnostic(core::DiagnosticKind::SemaWarnUnusedVariable)) << Allowed.dumpDiagnostics();
         EXPECT_TRUE(Allowed.hasDiagnostic(core::DiagnosticKind::SemaWarnUnreachableCode)) << Allowed.dumpDiagnostics();
 
-        expectSourceDiagnostic("func f() -> void { #[noreturn] var bad: i32 = 1; _ = bad; }\n", core::DiagnosticKind::SemaAttributeTargetOrScopeMismatch);
+        BuiltinSemaTestHarness Invalid;
+        EXPECT_FALSE(Invalid.addSourceModule("app", "func f() -> void { #[noreturn] var bad: i32 = 1; _ = bad; }\n"));
+        EXPECT_TRUE(Invalid.hasDiagnostic(core::DiagnosticKind::ParserInvalidModifier)) << Invalid.dumpDiagnostics();
     }
 } // namespace ink::sema::test

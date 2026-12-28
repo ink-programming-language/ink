@@ -1,6 +1,16 @@
 # Stage 4 实施与验收记录
 
-本轮在 1077 项基线上新增 39 项 Stage 4 回归，Debug、Release 各注册并执行 **1116 项**，均为 **1116 通过、0 失败、0 跳过**。[`stage4_diagnostic_checks.json`](cmake/stage4_diagnostic_checks.json) 追踪 39 项 Stage 4 用例、76 个 Stage 4 诊断与对应规范锚点，跨阶段全部 **311 个**字面发射诊断码（Stage 1–4）均有运行期断言归属。同一语义会话下使用真实 [`src/std/builtin.ink`](src/std/builtin.ink) 与 [`src/std/core/{mod.ink,util.ink}`](src/std/core/mod.ink) 完成 `comptime for (i: i32 in 0..4)` 的泛型范围实例化、脱糖与解释执行，核对完整迭代（和 `6`、清理 `4` 次）与早退（和 `1`、清理 `3` 次）均与规范一致。
+## 审查后复验
+
+本次基于 `97a266e7` 的工作区，Windows x64 Debug 和 Release 分别运行 `run_all_tests`，均为 1197 项通过、0 项失败、0 项跳过。另有 2 项按平台条件排除。当前[阶段清单](cmake/stage4_diagnostic_checks.json)有 52 个用例、24 个主规则锚点和 79 个不同的诊断码。按主验证层统计，`component` 5 项、`diagnostic` 25 项、`ir` 1 项、`native` 3 项、`source` 18 项。验证层和诊断由本轮运行记录核对。
+
+循环展开、求值预算与查询依赖复用生产检查路径。块体展开循环的解释结果与原生结果都为累计 4、清理 4 次。数组逆序析构由 [std.core](src/std/core/mod.ink) 负责。格式化的两条执行路径共用最短有效数字逻辑。
+
+以下阶段初验时的总数和归档日志保留原有时间范围。复验可执行 `cmake --build build/r35-Debug --target run_all_tests` 和 `cmake --build build/r35-Release --target run_all_tests`。
+
+## 初验基线
+
+阶段初验时在 1077 项基线上新增 39 项 Stage 4 回归，Debug、Release 各注册并执行 **1116 项**，均为 **1116 通过、0 失败、0 跳过**。[`stage4_diagnostic_checks.json`](cmake/stage4_diagnostic_checks.json) 追踪 39 项 Stage 4 用例、76 个 Stage 4 诊断与对应规范锚点，跨阶段全部 **311 个**字面发射诊断码（Stage 1–4）均有运行期断言归属。同一语义会话下使用真实 [`src/std/builtin.ink`](src/std/builtin.ink) 与 [`src/std/core/{mod.ink,util.ink}`](src/std/core/mod.ink) 完成 `comptime for (i: i32 in 0..4)` 的泛型范围实例化、脱糖与解释执行，核对完整迭代（和 `6`、清理 `4` 次）与早退（和 `1`、清理 `3` 次）均与规范一致。
 
 起点为 `2323b3e9`。范围以[实施路线图](docs/architecture/implementation-roadmap.md#阶段-4-泛型与编译期求值)、[泛型范围的编译期迭代](docs/architecture/implementation-roadmap.md#泛型范围的编译期迭代)、[集合与范围的分阶段回归](docs/architecture/implementation-roadmap.md#集合与范围的分阶段回归)、[下标写入的三轮回归](docs/architecture/implementation-roadmap.md#下标写入的三轮回归)及[协程的分阶段验收](docs/architecture/implementation-roadmap.md#协程的分阶段验收)（4–5 泛型、反射与编译期部分）为准。本记录只列出实现、复用组件、实测证据与面向 Stage 5 的交接输入，规则正文以链接目标为准。
 
@@ -72,7 +82,7 @@
 | 覆盖检查自测与临时副本 4 项负例 | `test_stage0_coverage.py` **31/31 通过**；基于归档 `ctest-list-Release.json` 与 `stage0-Release.xml` 临时副本验证：错误预期诊断（`INK-S9999`）、漏注册、漏执行、标记跳过四项均返回非零退出码并报错，恢复后 clean 通过 | `build/stage4-audit/test_stage0_coverage.log`、`build/stage4-audit/coverage_negative_probes.log` |
 | 格式、文档与依赖边界 | `clang-format` 19.1.5 格式化与 `--check` 全部 494 个自有源文件通过；`check_docs.py`（192 文法非终结符、441 规则、9127 链接/锚点、360 架构诊断码）通过；`check_frontend_dependencies.py` 通过；`git diff --check` 通过 | `build/stage4-audit/format_sources_check.log`、`build/stage4-audit/check_docs.log`、`build/stage4-audit/check_frontend_dependencies.log` |
 
-- 39 项 Stage 4 追踪用例按步骤分布：4.1（9 项）、4.2（7 项）、4.3（8 项，含 Generic `Entry` 三轮、协程绑定、泛型原生 CodeGen）、4.4（4 项）、4.5（3 项）、4.6（3 项）、4.7（5 项）；按验证层分布：`component` 3 项、`source` 11 项、`diagnostic` 22 项、`native` 3 项（O0/O2 宿主执行，含 `without_host: "object"` 回退层）。
+- 39 项 Stage 4 追踪用例按步骤分布：4.1（9 项）、4.2（7 项）、4.3（8 项，含 Generic `Entry` 三轮、协程绑定、泛型原生 CodeGen）、4.4（4 项）、4.5（3 项）、4.6（3 项）、4.7（5 项）；按验证层分布：`component` 3 项、`source` 9 项、`diagnostic` 24 项、`native` 3 项（O0/O2 宿主执行，含 `without_host: "object"` 回退层）。
 
 ## 面向 Stage 5 的交接清单
 

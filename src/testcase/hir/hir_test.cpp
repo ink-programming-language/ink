@@ -1226,8 +1226,13 @@ namespace ink::hir
         EXPECT_EQ(hir::cast<HirReturnStmt>(Frozen->RootBlock->Statements[2])->TransferKind, ReturnTransferKind::ImplicitMove);
 
         HirModule Module(0U, "test.mod");
+        const auto OtherBody = *Frozen;
         Module.addConcreteFunction(Frozen);
-        EXPECT_EQ(Module.functions().size(), 1U);
+        Module.addConcreteFunction(&OtherBody);
+        Module.addConcreteFunction(Frozen);
+        ASSERT_EQ(Module.functions().size(), 2U);
+        EXPECT_EQ(Module.functions()[0], Frozen);
+        EXPECT_EQ(Module.functions()[1], &OtherBody);
         EXPECT_EQ(Module.canonicalPath(), "test.mod");
     }
 

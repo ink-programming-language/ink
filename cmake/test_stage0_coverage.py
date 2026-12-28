@@ -80,6 +80,10 @@ class Stage0CoverageTest(unittest.TestCase):
             active = set(manifest) - excluded
             cases = "".join(f'<testcase name="{name}"/>' for name in active)
             run = parse_ctest_junit(BytesIO(f"<testsuite>{cases}</testsuite>".encode()))
+            run.layers["Target.Object"] = {"object"}
+            run.layers["Mixed.Guard"] = {"native" if can_run_host else "object"}
+            if can_run_host:
+                run.layers["Host.Archive"] = {"native"}
             errors = check_stage2_assertions(manifest, active, excluded, active, run, set(), {"drop-order"}, can_run_host=can_run_host)
             self.assertFalse(errors)
             with redirect_stdout(StringIO()) as output:
@@ -96,7 +100,7 @@ class Stage0CoverageTest(unittest.TestCase):
                 self.assertIn("3 CTest passes, 2 expected layers verified, 2 unverified (1 lower-layer passes, 1 excluded)", report)
 
     def test_stage2_rejects_invented_cross_evidence_and_missing_registration(self):
-        from check_stage0_coverage import check_stage2_assertions, stage2_evidence
+        from check_stage0_coverage import check_stage2_assertions, stage_evidence
 
         owner = "Mixed.Guard"
         entry = {"task": "2.5", "rule": "drop-order", "layer": "native"}
@@ -105,14 +109,14 @@ class Stage0CoverageTest(unittest.TestCase):
         def check(registered):
             return check_stage2_assertions({owner: entry}, {owner}, set(), registered, run, set(), {"drop-order"}, can_run_host=False)
 
-        self.assertIsNone(stage2_evidence(entry, True, False))
+        self.assertIsNone(stage_evidence(entry, True, False, {"ir"}))
         self.assertIn(f"STAGE2_OWNER_NOT_PASSED: {owner}", check(set()))
         for layer, fallback in (("native", "native"), ("native", "other"), ("component", "object")):
             entry.update(layer=layer, without_host=fallback)
             self.assertIn(f"INVALID_STAGE2_WITHOUT_HOST: {owner}", check({owner}))
         entry.update(layer="native", without_host="ir")
-        self.assertIsNone(stage2_evidence(entry, False, False))
-        self.assertEqual(stage2_evidence(entry, True, False), "ir")
+        self.assertIsNone(stage_evidence(entry, False, False, {"ir"}))
+        self.assertEqual(stage_evidence(entry, True, False, {"ir"}), "ir")
         self.assertFalse(check({owner}))
         del entry["without_host"]
         entry["diagnostics"] = ["INK-S0211"]
@@ -154,6 +158,23 @@ TEST(Host, Only) {}
         self.assertEqual(check(), ["MISSING_STAGE2_OWNER: Mixed.Guard (drop-order)"])
         del manifest["Host.Only"]
         self.assertIn("MISSING_STAGE2_OWNER: Host.Only (arch-sema-query)", check())
+
+    def test_stage_evidence_requires_observation_in_passing_owner(self):
+        from check_stage0_coverage import check_stage3_assertions, stage_evidence
+
+        entry = {"task": "3.6", "rule": "basic-init-order", "layer": "native", "without_host": "object"}
+        owner = "Startup.Native"
+        run = parse_ctest_junit(BytesIO(b'<testsuite><testcase name="Startup.Native"><system-out>INK_CHECKED_LAYER object</system-out></testcase><testcase name="Other.Native"><system-out>INK_CHECKED_LAYER native</system-out></testcase></testsuite>'))
+        args = ({owner: entry}, {owner}, set(), {owner}, run, set(), {"basic-init-order", "drop-order"})
+        self.assertIn("MISSING_STAGE3_LAYER_EVIDENCE: Startup.Native native", check_stage3_assertions(*args))
+        self.assertFalse(check_stage3_assertions(*args, can_run_host=False))
+        self.assertIsNone(stage_evidence(entry, False, True, {"native"}))
+        self.assertIsNone(stage_evidence(entry, True, False, {"ir"}))
+        self.assertIsNone(stage_evidence(dict(entry, layer="hir"), True, True, {"source"}))
+        run.layers[owner].add("native")
+        self.assertFalse(check_stage3_assertions(*args))
+        errors = check_stage3_assertions(*args, rule_markers={owner: "drop-order"})
+        self.assertTrue(any("RULE_MISMATCH" in error for error in errors))
 
     def test_stage3_rejects_wrong_expected_unregistered_unexecuted_and_skipped(self):
         from check_stage0_coverage import check_stage3_assertions, report_stage3

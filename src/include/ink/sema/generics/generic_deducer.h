@@ -61,6 +61,7 @@ namespace ink::sema
             std::size_t Segment = 0;
             std::size_t Item = 0;
             std::size_t PackElement = 0;
+            std::size_t SpliceElement = 0;
     };
 
     struct DeductionContinuation
@@ -109,7 +110,7 @@ namespace ink::sema
         public:
             GenericDeducer(SemaSession& Session, TypeResolver& Types, const SemaServices& Services);
 
-            DeductionResult deduceForCall(const TemplateSkeleton& Skeleton, bool HasExplicitGenericArgs, std::span<const frontend::ast::GenericArg> ExplicitArgs, std::span<const CallArgCandidateView> CallArgs, ScopeId CallScope, bool IsSfinaeContext, bool DeferContextualLambdaBody, core::SourceId CallSource, core::SourceRange CallSpan, const hir::MonomorphKey* HostInstance = nullptr);
+            DeductionResult deduceForCall(const TemplateSkeleton& Skeleton, bool HasExplicitGenericArgs, std::span<const frontend::ast::GenericArg> ExplicitArgs, std::span<const CallArgCandidateView> CallArgs, ScopeId CallScope, bool IsSfinaeContext, bool DeferContextualLambdaBody, core::SourceId CallSource, core::SourceRange CallSpan, const hir::MonomorphKey* HostInstance = nullptr, std::size_t FirstExplicit = 0U);
             DeductionResult finishDeductionAfterLambdaBarrier(const TemplateSkeleton& Skeleton, DeductionResult&& PartialResult, std::span<const CallArgCandidateView> CheckedLambdas, ScopeId CallScope, bool IsSfinaeContext, core::SourceId CallSource, core::SourceRange CallSpan);
             DeductionResult deduceForExpectedFuncType(const TemplateSkeleton& Skeleton, bool HasExplicitGenericArgs, std::span<const frontend::ast::GenericArg> ExplicitArgs, const hir::SemFuncSig& ExpectedSig, ScopeId UseScope, bool IsSfinaeContext, core::SourceId UseSource, core::SourceRange UseSpan);
             DeductionResult deduceExplicitOnly(const TemplateSkeleton& Skeleton, std::span<const frontend::ast::GenericArg> ExplicitArgs, ScopeId UseScope, bool IsSfinaeContext, core::SourceId UseSource, core::SourceRange UseSpan);
@@ -136,7 +137,9 @@ namespace ink::sema
                     bool Conflict = false;
             };
 
-            bool bindExplicitArgs(const TemplateSkeleton& Skeleton, std::span<const frontend::ast::GenericArg> ExplicitArgs, ScopeId CallScope, std::vector<ParamSlot>& Slots, bool& PackLocked, bool IsSfinaeContext, core::SourceId Source, core::SourceRange Span, DeductionResult& OutFail);
+            bool bindExplicitArgs(const TemplateSkeleton& Skeleton, std::span<const frontend::ast::GenericArg> ExplicitArgs, ScopeId CallScope, std::vector<ParamSlot>& Slots, bool& PackLocked, bool IsSfinaeContext, core::SourceId Source, core::SourceRange Span, DeductionResult& OutFail, std::size_t FirstExplicit = 0U);
+            template <typename GetElement>
+            bool deduceParameterPack(const TemplateSkeleton& Skeleton, const frontend::ast::TypeNode* Pattern, std::size_t Count, GetElement Get, bool IsCall, std::vector<ParamSlot>& Slots, bool PackLocked, ScopeId Scope, core::SourceId Source);
             bool unifyPatternWithType(const TemplateSkeleton& Skeleton, const frontend::ast::TypeNode* Pattern, hir::TypeId Concrete, bool IsCallArgPosition, bool AllowConstPtrRelax, std::vector<ParamSlot>& Slots, bool PackLocked, ScopeId CallScope, core::SourceId Source, core::SourceRange Span);
             bool fillEmptyPackAndDefaults(const TemplateSkeleton& Skeleton, bool HasExplicitGenericArgs, std::vector<ParamSlot>& Slots, bool IsSfinaeContext, core::SourceId Source, core::SourceRange Span, DeductionResult& OutFail, const hir::MonomorphKey* HostInstance = nullptr);
             ScopeId buildSubstScope(const TemplateSkeleton& Skeleton, std::span<const ParamSlot> Slots, const hir::MonomorphKey* HostInstance = nullptr) const;

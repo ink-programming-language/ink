@@ -15,6 +15,7 @@ namespace ink::sema
             hir::ResolvedMethodRef Value;
             hir::ResolvedMethodRef HasValue;
             hir::ResolvedMethodRef Take;
+            hir::ResolvedMethodRef Borrow;
     };
 
     inline IterationMethods findIterationMethods(SemaSession& Session, hir::TypeId Optional, core::SourceId Source, core::SourceRange Span)
@@ -98,6 +99,10 @@ namespace ink::sema
             else if (Header.Kind == SemDeclKind::Method && Name == "take" && Sig.ReceiverType == Mut && Sig.ReturnType == Item && Sig.Params.empty())
             {
                 Selected = &Methods.Take;
+            }
+            else if (Header.Kind == SemDeclKind::Method && Name == "value" && Sig.ReceiverType == Const && Sig.ReturnType == Types.internReference(Item, hir::Qualifier::Const) && Sig.Params.empty())
+            {
+                Selected = &Methods.Borrow;
             }
             if (Selected)
             {

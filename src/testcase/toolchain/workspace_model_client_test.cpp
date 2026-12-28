@@ -1,3 +1,4 @@
+#include "ink/core/diagnostic/diagnostic_formatter.h"
 #include "../diagnostic_coverage.h"
 #include "ink/toolchain/workspace/workspace_graph.h"
 
@@ -33,6 +34,20 @@ namespace ink::toolchain::workspace::test
         ASSERT_EQ(Closure.size(), 2U);
         EXPECT_EQ(Closure[0], *IdA);
         EXPECT_EQ(Closure[1], *IdB);
+
+        PackageSpecInput NonSequential[] = {
+            PackageSpecInput{.PackageName = "a", .DirectDependencyNames = {"c"}},
+            PackageSpecInput{.PackageName = "b", .DirectDependencyNames = {"a"}},
+            PackageSpecInput{.PackageName = "c", .DirectDependencyNames = {"d"}},
+            PackageSpecInput{.PackageName = "d", .DirectDependencyNames = {"b"}},
+        };
+        for (int Round = 0; Round < 2; ++Round)
+        {
+            const auto Cycle = WorkspaceModelBuilder::buildGraph(NonSequential);
+            ASSERT_FALSE(Cycle.has_value());
+            EXPECT_NE(core::formatDiagnosticMessage(Cycle.error()).Message.find("a -> c -> d -> b -> a"), std::string::npos);
+            std::swap(NonSequential[1], NonSequential[2]);
+        }
 
         // Package dependency cycle -> INK-W0004.
         const PackageSpecInput CyclicSpecs[] = {

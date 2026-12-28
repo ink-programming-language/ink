@@ -4,9 +4,11 @@
 #include "ink/core/name/module_names.h"
 #include "ink/core/support/expected.h"
 #include "ink/core/support/macro_utils.h"
+#include "ink/core/support/native_path.h"
 #include "ink/frontend/preprocessor/preprocessor.h"
 
 #include <fstream>
+#include <map>
 #include <system_error>
 #include <type_traits>
 
@@ -104,25 +106,6 @@ namespace ink::toolchain::driver
             return std::optional<std::string>{};
         }
 
-        bool asciiCaseInsensitiveEquals(std::string_view Left, std::string_view Right) noexcept
-        {
-            INK_RETURN_IF(Left.size() != Right.size(), false);
-            for (std::size_t I = 0; I < Left.size(); ++I)
-            {
-                const unsigned char A = static_cast<unsigned char>(Left[I]);
-                const unsigned char B = static_cast<unsigned char>(Right[I]);
-                const unsigned char LowA = (A >= 'A' && A <= 'Z') ? static_cast<unsigned char>(A - 'A' + 'a') : A;
-                const unsigned char LowB = (B >= 'A' && B <= 'Z') ? static_cast<unsigned char>(B - 'A' + 'a') : B;
-                INK_RETURN_IF(LowA != LowB, false);
-            }
-            return true;
-        }
-
-        bool isStrictModulePrefix(std::string_view Path, std::string_view Prefix) noexcept
-        {
-            return Path.size() > Prefix.size() && Path.starts_with(Prefix) && Path[Prefix.size()] == '.';
-        }
-
         std::expected<std::string, core::Diagnostic> moduleName(const fs::path& Relative, std::string_view Package, bool IsDirectoryMod)
         {
             std::string Name(Package);
@@ -136,6 +119,7 @@ namespace ink::toolchain::driver
                 INK_TRY_ASSIGN(const auto Text, core::pathToUtf8(Component).transform_error(onReadFailure(Relative, "cannot encode module path")));
                 const auto Segment = frontend::preprocessor::normalizePreprocessorKey(Text, false);
                 INK_RETURN_IF(!Segment || *Segment == core::DirectoryModuleName, invalidRoot("invalid module path component in '" + pathToUtf8(Relative) + "'"));
+                INK_RETURN_UNEXPECTED_IF(*Segment != Text, core::makeDiagnostic<core::DiagnosticKind::SemaModulePathCaseOrNfcMismatch>({}, Package, pathToUtf8(Relative)));
                 Name += '.';
                 Name += *Segment;
             }
@@ -161,6 +145,8 @@ namespace ink::toolchain::driver
             Result.PackageName = std::move(*ResolvedPackage);
         }
         Result.Files.reserve(Request.InputFiles.size());
+        core::PhysicalFileSet PhysicalFiles;
+        std::map<std::string, bool, std::less<>> ModuleKinds;
         for (const auto& Path : Request.InputFiles)
         {
             SourceInput Input;
@@ -185,7 +171,7 @@ namespace ink::toolchain::driver
                 INK_RETURN_IF(Relative.empty() || *Relative.begin() == "..", invalidRoot("input '" + Input.PhysicalKey + "' is outside the package root"));
                 const auto FileName = pathToUtf8(Relative.filename());
                 Input.IsDirectoryMod = FileName == core::DirectoryModuleFile;
-                INK_RETURN_UNEXPECTED_IF(!Input.IsDirectoryMod && asciiCaseInsensitiveEquals(FileName, core::DirectoryModuleFile), core::makeDiagnostic<core::DiagnosticKind::SemaModulePathCaseOrNfcMismatch>({}, Result.PackageName, pathToUtf8(Relative)));
+                INK_RETURN_UNEXPECTED_IF(!Input.IsDirectoryMod && core::asciiCaseInsensitiveEquals(FileName, core::DirectoryModuleFile), core::makeDiagnostic<core::DiagnosticKind::SemaModulePathCaseOrNfcMismatch>({}, Result.PackageName, pathToUtf8(Relative)));
                 INK_TRY_ASSIGN(Input.ModuleName, moduleName(Relative, Result.PackageName, Input.IsDirectoryMod));
 
                 // Check exact segment spelling when the caller supplied a path directly under PackageRoot.
@@ -202,7 +188,7 @@ namespace ink::toolchain::driver
                         {
                             const auto SupText = pathToUtf8(*SupIt);
                             const auto CanText = pathToUtf8(*CanIt);
-                            INK_RETURN_UNEXPECTED_IF(SupText != CanText && asciiCaseInsensitiveEquals(SupText, CanText), core::makeDiagnostic<core::DiagnosticKind::SemaModulePathCaseOrNfcMismatch>({}, Input.ModuleName, pathToUtf8(Relative)));
+                            INK_RETURN_UNEXPECTED_IF(SupText != CanText && core::asciiCaseInsensitiveEquals(SupText, CanText), core::makeDiagnostic<core::DiagnosticKind::SemaModulePathCaseOrNfcMismatch>({}, Input.ModuleName, pathToUtf8(Relative)));
                             ++SupIt;
                             ++CanIt;
                         }
@@ -210,14 +196,21 @@ namespace ink::toolchain::driver
                 }
                 Error.clear();
             }
-            // LLVM's Windows UniqueID hashes the path. Filesystem equivalence also recognizes hard links.
-            for (const auto& Previous : Result.Files)
+            const auto Inserted = PhysicalFiles.insert(Input.PhysicalPath);
+            INK_RETURN_IF(!Inserted, readFailure(Path, "unable to compare source file identities"));
+            INK_RETURN_UNEXPECTED_IF(!*Inserted, core::makeDiagnostic<core::DiagnosticKind::SemaModulePhysicalFileAlias>({}, Input.ModuleName, Input.PhysicalKey));
+            INK_RETURN_UNEXPECTED_IF(!ModuleKinds.emplace(Input.ModuleName, Input.IsDirectoryMod).second, core::makeDiagnostic<core::DiagnosticKind::SemaModuleLeafDirConflict>({}, Input.ModuleName));
+            const std::string_view Name = Input.ModuleName;
+            for (auto Dot = Name.find('.'); Dot != Name.npos; Dot = Name.find('.', Dot + 1U))
             {
-                INK_RETURN_UNEXPECTED_IF(Previous.PhysicalPath == Input.PhysicalPath || fs::equivalent(Previous.PhysicalPath, Input.PhysicalPath, Error), core::makeDiagnostic<core::DiagnosticKind::SemaModulePhysicalFileAlias>({}, Input.ModuleName, Input.PhysicalKey));
-                INK_RETURN_IF(Error, readFailure(Path, "unable to compare source file identities"));
-                INK_RETURN_UNEXPECTED_IF(Previous.ModuleName == Input.ModuleName, core::makeDiagnostic<core::DiagnosticKind::SemaModuleLeafDirConflict>({}, Input.ModuleName));
-                INK_RETURN_UNEXPECTED_IF(!Previous.IsDirectoryMod && isStrictModulePrefix(Input.ModuleName, Previous.ModuleName), core::makeDiagnostic<core::DiagnosticKind::SemaSubmoduleUnderLeafModule>({}, Previous.ModuleName));
-                INK_RETURN_UNEXPECTED_IF(!Input.IsDirectoryMod && isStrictModulePrefix(Previous.ModuleName, Input.ModuleName), core::makeDiagnostic<core::DiagnosticKind::SemaSubmoduleUnderLeafModule>({}, Input.ModuleName));
+                const auto Ancestor = ModuleKinds.find(Name.substr(0, Dot));
+                INK_RETURN_UNEXPECTED_IF(Ancestor != ModuleKinds.end() && !Ancestor->second, core::makeDiagnostic<core::DiagnosticKind::SemaSubmoduleUnderLeafModule>({}, Ancestor->first));
+            }
+            if (!Input.IsDirectoryMod)
+            {
+                const auto Prefix = Input.ModuleName + ".";
+                const auto Child = ModuleKinds.lower_bound(Prefix);
+                INK_RETURN_UNEXPECTED_IF(Child != ModuleKinds.end() && Child->first.starts_with(Prefix), core::makeDiagnostic<core::DiagnosticKind::SemaSubmoduleUnderLeafModule>({}, Input.ModuleName));
             }
             Result.Files.push_back(std::move(Input));
         }

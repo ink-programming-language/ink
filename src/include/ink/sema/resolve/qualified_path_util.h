@@ -9,11 +9,19 @@
 
 #include <optional>
 #include <span>
+#include <unordered_set>
 #include <vector>
 
 namespace ink::sema
 {
     class SemaSession;
+
+    // Shared dependency walk over names used by type and expression paths.
+    void collectUnboundReferences(const frontend::ast::Expr* Expr, std::vector<core::Name>& References);
+    bool exprMentionsAnyName(const frontend::ast::Expr* Expr, const std::unordered_set<core::Name>& Names);
+    bool typeMentionsAnyName(const frontend::ast::TypeNode* Node, const std::unordered_set<core::Name>& Names);
+    std::vector<core::Name> typeParameterReferences(const SemaSession& Session, const frontend::ast::TypeNode* Node, ScopeId Scope);
+    bool referencesTemplateParameter(const SemaSession& Session, const frontend::ast::Expr* Expr, ScopeId Scope);
 
     // Flatten a dot-delimited MemberAccess chain ending at an Identifier into ordered segments (size >= 2).
     std::optional<std::vector<core::Name>> flattenQualifiedExprPath(const frontend::ast::Expr* Expr);

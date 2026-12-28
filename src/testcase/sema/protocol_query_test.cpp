@@ -202,7 +202,7 @@ comptime const pinned: bool = !isMovable(Pinned) && !isCopyConstructible(Pinned)
         ASSERT_TRUE(Module);
         ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
         auto& Session = *Harness.Session;
-        TestSemaServices Services(Session);
+        auto Services = Harness.Driver->passes();
         const auto Def = Harness.findDecl(*Module, "Pinned");
         ASSERT_TRUE(Def);
         const auto Pinned = Session.typeTable().findNominal(*Def);
@@ -251,6 +251,19 @@ struct Ordered {
 #[noncopyable] struct Owned {
     func __eq__(&const self, other: Self) -> bool { return true; }
 }
+struct ViaExtend { var n:i32; }
+extend ViaExtend {
+    public func __eq__(&const self, other:&const ViaExtend)->bool {return self.n == other.n;}
+}
+struct Generic {
+    template[T:type] public func __eq__(&const self, other:&const T)->bool {return true;}
+}
+template[T:type] struct Box {
+    public func __eq__(&const self, other:&const Self)->bool {return true;}
+}
+comptime const viaExtension: bool = hasEq(ViaExtend);
+comptime const viaGeneric: bool = hasEq(Generic);
+comptime const viaInstance: bool = hasEq(Box[i32]);
 comptime const scalar: bool = hasLt(i32) && hasGe(char) && hasEq(bool) && !hasGt(bool);
 comptime const absent: bool = !hasEq(Empty) && !hasLe(Ordered) && !hasGe(Ordered);
 comptime const borrowed: bool = hasEq(Ordered) && hasLt(Ordered);
@@ -258,7 +271,7 @@ comptime const blocked: bool = !hasEq(Owned);
 )ink");
         ASSERT_TRUE(Mod && Harness.ParsedUnits.back().Succeeded) << Harness.dumpDiagnostics();
         ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
-        for (const auto* Name : {"scalar", "absent", "borrowed", "blocked"})
+        for (const auto* Name : {"scalar", "absent", "borrowed", "blocked", "viaExtension", "viaGeneric", "viaInstance"})
         {
             const auto Def = Harness.findDecl(*Mod, Name);
             ASSERT_TRUE(Def) << Name;
@@ -279,7 +292,7 @@ comptime const ok: bool = isCopyConstructible(i8) && isCopyAssignable(i16) && ha
         ASSERT_TRUE(Module);
         ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
         auto& Session = *Harness.Session;
-        TestSemaServices Services(Session);
+        auto Services = Harness.Driver->passes();
         const auto& Types = Session.typeTable();
         using enum ProtocolOpKind;
         using enum hir::Signedness;
@@ -321,7 +334,7 @@ comptime const ok: bool = isCopyConstructible(i8) && isCopyAssignable(i16) && ha
         ASSERT_TRUE(Mod);
         ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
         auto& Session = *Harness.Session;
-        TestSemaServices Services(Session);
+        auto Services = Harness.Driver->passes();
         const auto Def = Harness.findDecl(*Mod, "Item");
         ASSERT_TRUE(Def);
         const auto Type = Session.typeTable().findNominal(*Def);
@@ -365,7 +378,7 @@ comptime const ok: bool = isCopyConstructible(i8) && isCopyAssignable(i16) && ha
     {
         SemaTestHarness Harness;
         auto& Session = *Harness.Session;
-        TestSemaServices Services(Session);
+        auto Services = Harness.Driver->passes();
         const auto Type = Session.typeTable().builtinBool();
         const auto Array = Session.typeTable().internArray(Type, 0U);
         const ModuleId From{0U};
@@ -396,7 +409,7 @@ comptime const ok: bool = isCopyConstructible(i8) && isCopyAssignable(i16) && ha
         auto& Session = *Harness.Session;
         auto& Engine = Session.queryEngine();
         auto& Emitter = Session.diagEmitter();
-        TestSemaServices Services(Session);
+        auto Services = Harness.Driver->passes();
         const auto Type = Session.typeTable().builtinBool();
         const auto Array = Session.typeTable().internArray(Type, 0U);
         const ModuleId From{0U};
@@ -482,7 +495,7 @@ comptime const ok: bool = isCopyConstructible(i8) && isCopyAssignable(i16) && ha
     {
         SemaTestHarness Harness;
         auto& Session = *Harness.Session;
-        TestSemaServices Services(Session);
+        auto Services = Harness.Driver->passes();
         const auto Type = Session.typeTable().builtinBool();
         const ModuleId From{0U};
         const auto Source = Harness.Sources.tryAddSource("cycle.ink", "hasEq(bool)");

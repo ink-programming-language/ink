@@ -6,6 +6,7 @@
 #include "ink/core/support/macro_utils.h"
 #include "ink/frontend/ast/ast_expr.h"
 #include "ink/frontend/ast/ast_stmt.h"
+#include "ink/sema/session/sema_services.h"
 #include "ink/sema/comptime/comptime_value.h"
 #include "ink/sema/diagnostics/lint_registry.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
@@ -19,6 +20,7 @@
 #include "ink/sema/resolve/label_scope_stack.h"
 #include "ink/sema/resolve/name_resolver.h"
 #include "ink/sema/resolve/operator_protocol.h"
+#include "ink/sema/resolve/qualified_path_util.h"
 #include "ink/sema/session/module_interface.h"
 #include "ink/sema/session/sem_decl.h"
 #include "ink/sema/session/sema_context.h"
@@ -39,25 +41,13 @@ namespace ink::sema
     struct ComptimeForResumeState
     {
             std::size_t NextIterationIndex = 0;
+            std::uint64_t RetainedPrefixSteps = 0;
             AttemptDiagnostics RetainedPrefixDiags;
             bool TrackPrefixSegments = false;
     };
 
     namespace
     {
-        std::optional<hir::GenericArg> lookupBoundPackInScope(const SemaSession& Session, ScopeId Scope, core::Name Name) noexcept
-        {
-            for (ScopeId Cur = Scope; Cur.valid(); Cur = Session.nameResolver().scope(Cur).Parent)
-            {
-                const auto& Bound = Session.nameResolver().scope(Cur).BoundTemplateArgs;
-                if (const auto It = Bound.find(Name); It != Bound.end())
-                {
-                    return It->second;
-                }
-            }
-            return std::nullopt;
-        }
-
         SemDeclKind methodDeclKind(const frontend::ast::FuncDecl& Fn)
         {
             INK_RETURN_IF(Fn.ExplicitInterfaceQualifier != nullptr, SemDeclKind::ExplicitInterfaceImplMethod);
@@ -311,32 +301,25 @@ namespace ink::sema
         bool AllOk = true;
         core::SourceId FallbackSource;
 
-        struct CoreBindingSpec
+        const bool RequireComplete = Session.options().Mode == BootstrapMode::BuildingCore && Items.isBound(WellKnownItemKind::OptionalType);
+        const auto Bind = [&](const SemDeclHeader& Header, const CorePreludeDescriptor& Spec, bool IsPrivate)
         {
-                std::string_view Name;
-                WellKnownItemKind Kind;
-                SemDeclKind DeclKind;
-                bool RequirePublic;
-        };
-        static constexpr CoreBindingSpec CoreSimpleSpecs[] = {
-            {"Range", WellKnownItemKind::RangeType, SemDeclKind::Struct, true},
-            {"RangeInclusive", WellKnownItemKind::RangeInclusiveType, SemDeclKind::Struct, true},
-            {"RangeFrom", WellKnownItemKind::RangeFromType, SemDeclKind::Struct, true},
-            {"RangeTo", WellKnownItemKind::RangeToType, SemDeclKind::Struct, true},
-            {"RangeToInclusive", WellKnownItemKind::RangeToInclusiveType, SemDeclKind::Struct, true},
-            {"RangeFull", WellKnownItemKind::RangeFullType, SemDeclKind::Struct, true},
-            {"swap", WellKnownItemKind::SwapFunc, SemDeclKind::Function, true},
-            {"freeArray", WellKnownItemKind::FreeArrayFunc, SemDeclKind::Function, true},
-            {"__ink_index_unchecked", WellKnownItemKind::IndexUncheckedIntrinsic, SemDeclKind::Function, false},
-            {"__ink_char_from_u32", WellKnownItemKind::CharFromU32Intrinsic, SemDeclKind::Function, false},
-            {"__ink_swap", WellKnownItemKind::SwapIntrinsic, SemDeclKind::Function, false},
-            {"__ink_default_init_element", WellKnownItemKind::DefaultInitElementIntrinsic, SemDeclKind::Function, false},
-            {"__ink_copy_init_element", WellKnownItemKind::CopyInitElementIntrinsic, SemDeclKind::Function, false},
-            {"__ink_float_to_string", WellKnownItemKind::FloatToStringIntrinsic, SemDeclKind::Function, false},
-            {"__ink_raw_alloc_array", WellKnownItemKind::RawAllocArrayIntrinsic, SemDeclKind::Function, false},
-            {"__ink_raw_free_array", WellKnownItemKind::RawFreeArrayIntrinsic, SemDeclKind::Function, false},
-            {"__ink_ptr_byte_offset", WellKnownItemKind::PtrByteOffsetIntrinsic, SemDeclKind::Function, false},
-            {"__ink_ptr_align_up", WellKnownItemKind::PtrAlignUpIntrinsic, SemDeclKind::Function, false},
+            if (Spec.Kind == WellKnownItemKind::AllocArrayCopyFunc || Spec.Kind == WellKnownItemKind::AllocArrayDefaultFunc)
+            {
+                const auto* Fn = frontend::ast::dynCast<frontend::ast::FuncDecl>(Header.AstDecl);
+                INK_RETURN_IF(!Fn || Fn->Params.Params.size() != Spec.Signature.arity(), );
+            }
+            if (Header.Kind != Spec.DeclKind || (Header.Visibility == frontend::ast::VisibilityKind::Public) == IsPrivate || ((RequireComplete || IsPrivate) && !WellKnownItems::matchesBootstrapSignature(Header, Spec.Signature, IsPrivate)))
+            {
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapLayoutMismatch>(Header.Origin.Source, Header.Origin.Span, Spec.Name, "core declaration, visibility, signature or placeholder mismatch");
+                AllOk = false;
+                return;
+            }
+            if (!Items.bind(Spec.Kind, Header.Def))
+            {
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapItemDuplicate>(Header.Origin.Source, Header.Origin.Span, Spec.Name, "std.core");
+                AllOk = false;
+            }
         };
 
         for (const ModuleId CoreModId : CoreModules)
@@ -358,59 +341,42 @@ namespace ink::sema
                     continue;
                 }
                 const std::string_view NameText = Pool.text(Header.Name);
-                if (NameText == "allocArray" && Header.Kind == SemDeclKind::Function && Header.Visibility == frontend::ast::VisibilityKind::Public && Header.AstDecl != nullptr && Header.AstDecl->getKind() == frontend::ast::DeclKind::Func)
+                for (const auto& Spec : CorePreludeExports)
                 {
-                    const auto* FnAst = frontend::ast::cast<frontend::ast::FuncDecl>(Header.AstDecl);
-                    const std::size_t Arity = FnAst->Params.Params.size();
-                    const std::optional<WellKnownItemKind> TargetKind = Arity == 1U ? std::optional{WellKnownItemKind::AllocArrayDefaultFunc} : (Arity == 2U ? std::optional{WellKnownItemKind::AllocArrayCopyFunc} : std::nullopt);
-                    if (TargetKind.has_value())
+                    if (NameText == Spec.Name)
                     {
-                        if (const auto Existing = Items.tryGet(*TargetKind); Existing.has_value() && *Existing != Header.Def)
-                        {
-                            Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapItemDuplicate>(Header.Origin.Source, Header.Origin.Span, "allocArray", "std.core");
-                            AllOk = false;
-                        }
-                        else
-                        {
-                            static_cast<void>(Items.bind(*TargetKind, Header.Def));
-                        }
+                        Bind(Header, Spec, false);
                     }
-                    continue;
                 }
-                for (const auto& Spec : CoreSimpleSpecs)
+                for (const auto& Spec : CoreIntrinsics)
                 {
-                    if (NameText != Spec.Name || Header.Kind != Spec.DeclKind)
+                    if (NameText == Spec.Name)
                     {
-                        continue;
+                        Bind(Header, Spec, true);
                     }
-                    if (Spec.RequirePublic && Header.Visibility != frontend::ast::VisibilityKind::Public)
-                    {
-                        continue;
-                    }
-                    if (const auto Existing = Items.tryGet(Spec.Kind); Existing.has_value() && *Existing != Header.Def)
-                    {
-                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapItemDuplicate>(Header.Origin.Source, Header.Origin.Span, Spec.Name, "std.core");
-                        AllOk = false;
-                    }
-                    else
-                    {
-                        static_cast<void>(Items.bind(Spec.Kind, Header.Def));
-                    }
-                    break;
                 }
             }
         }
 
-        if (Session.options().Mode == BootstrapMode::BuildingCore && Session.wellKnownItems().isBound(WellKnownItemKind::OptionalType))
+        if (RequireComplete)
         {
-            for (const auto& Export : CorePreludeExports)
+            const auto Require = [&](const CorePreludeDescriptor& Spec)
             {
-                if (!Items.isBound(Export.Kind))
+                if (!Items.isBound(Spec.Kind))
                 {
-                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapItemMissing>(FallbackSource, {}, "std.core prelude item", "std.core");
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapItemMissing>(FallbackSource, {}, Spec.Name, "std.core");
                     AllOk = false;
                 }
+            };
+            for (const auto& Spec : CorePreludeExports)
+            {
+                Require(Spec);
             }
+            for (const auto& Spec : CoreIntrinsics)
+            {
+                Require(Spec);
+            }
+            AllOk &= Items.verifyCoreModuleBindings(Session, CoreModules);
         }
         return AllOk;
     }
@@ -557,7 +523,7 @@ namespace ink::sema
         return GenOk && AsyncGenOk;
     }
 
-    bool expandSingleBaseType(SemaSession& Session, const SemaServices* Services, ExpandedContainer& Record, ScopeId EvalScope, const frontend::ast::BaseType& Base, HygieneId BaseHygiene, std::span<const ExpansionPoint> Chain, core::SourceId Source)
+    bool expandSingleBaseType(SemaSession& Session, ExpansionBudget& Evaluator, const SemaServices* Services, ExpandedContainer& Record, ScopeId EvalScope, const frontend::ast::BaseType& Base, HygieneId BaseHygiene, std::span<const ExpansionPoint> Chain, core::SourceId Source)
     {
         const auto* Named = Base.Type != nullptr ? frontend::ast::dynCast<frontend::ast::NamedType>(Base.Type) : nullptr;
         const frontend::ast::SpliceExpr* Splice = (Named != nullptr && Named->Segments.size() == 1U) ? Named->Segments[0].splice() : nullptr;
@@ -567,10 +533,10 @@ namespace ink::sema
             return true;
         }
         std::optional<ComptimeValue> Val;
-        QuoteSpliceEngine Engine(Session);
+        QuoteSpliceEngine Engine(Session, &Evaluator);
         if (Splice->Substitution.isBound())
         {
-            if (const CodeSubstitutionSlot* Slot = Engine.lookupSubstitution(Splice->Substitution.Owner, Splice->Substitution.Index); Slot != nullptr && Slot->CapturedPayload.valid())
+            if (const CodeSubstitutionSlot* Slot = Session.findCodeSubstitution(Splice->Substitution, false); Slot != nullptr && Slot->CapturedPayload.valid())
             {
                 Val = Session.constValPool().get(Slot->CapturedPayload);
             }
@@ -641,7 +607,7 @@ namespace ink::sema
                 SynthRec.DefinitionHygiene = BaseHygiene;
                 SynthRec.Substitutions.push_back(CodeSubstitutionSlot{0U, false, false, Elem.Type, Session.constValPool().intern(Elem)});
                 static_cast<void>(Session.finishCodeFragment(SynthFrag, std::move(SynthRec)));
-                const auto* BoundSplice = Session.syntheticAstContext().make<frontend::ast::SpliceExpr>(nullptr, Spn, Splice->DollarTokenOrdinal, frontend::ast::QuoteSubstitution{Session.substitutionOwner(SynthFrag), 0U});
+                const auto* BoundSplice = Session.syntheticAstContext().make<frontend::ast::SpliceExpr>(nullptr, Spn, Splice->DollarTokenOrdinal, frontend::ast::QuoteSubstitution{Session.substitutionOwner(SynthFrag), 0U, &Session.syntheticAstContext()});
                 const frontend::ast::TypeSegment Seg{BoundSplice, {}, Spn};
                 const auto* NamedTy = Session.syntheticAstContext().make<frontend::ast::NamedType>(Session.syntheticAstContext().copySpan(std::span(&Seg, 1U)), Spn);
                 const auto* Stored = Session.syntheticAstContext().make<frontend::ast::BaseType>(frontend::ast::BaseType{NamedTy, false, frontend::tokenizer::Token::InvalidPrePruneOrdinal, Spn});
@@ -683,7 +649,7 @@ namespace ink::sema
         {
             if (Item.base() != nullptr)
             {
-                Ok &= expandSingleBaseType(Session, Services, Record, EvalScope, *Item.base(), BaseHygiene, Chain, Source);
+                Ok &= expandSingleBaseType(Session, Evaluator, Services, Record, EvalScope, *Item.base(), BaseHygiene, Chain, Source);
                 continue;
             }
             const auto* CIf = Item.comptimeIf();
@@ -712,7 +678,7 @@ namespace ink::sema
                 }
                 if (const auto* Single = Branch.singleBase())
                 {
-                    return expandSingleBaseType(Session, Services, Record, EvalScope, *Single, BaseHygiene, Chain, Source);
+                    return expandSingleBaseType(Session, Evaluator, Services, Record, EvalScope, *Single, BaseHygiene, Chain, Source);
                 }
                 return true;
             };
@@ -752,7 +718,7 @@ namespace ink::sema
         return Ok;
     }
 
-    ExpandDeclControlResult DeclExpander::expandDeclList(ExpandedContainer& Record, ScopeId EvalScope, std::span<const frontend::ast::Decl* const> RawDecls, HygieneId BaseHygiene, std::span<const ExpansionPoint> Chain, bool InsideTemplateDef, LabelScopeStack& LocalLabels, std::uint64_t& StepCounter, HygieneId CallSiteHygiene, ComptimeForResumeState* ForResume)
+    ExpandDeclControlResult DeclExpander::expandDeclList(ExpandedContainer& Record, ScopeId EvalScope, std::span<const frontend::ast::Decl* const> RawDecls, HygieneId BaseHygiene, std::span<const ExpansionPoint> Chain, bool InsideTemplateDef, LabelScopeStack& LocalLabels, std::uint32_t& NextLoopId, HygieneId CallSiteHygiene, ComptimeForResumeState* ForResume)
     {
         const ModuleId OwnerMod = Session.nameResolver().scope(Record.ContainerScope).OwnerModule;
         core::SourceId Source;
@@ -766,7 +732,6 @@ namespace ink::sema
         }
         const bool SelectTests = Record.Kind == DeclContainerKind::ModuleTopLevel && !Session.options().IsUnitTestBuild;
         const auto Aliases = SelectTests ? Imports.builtinAliases(OwnerMod) : BuiltinImportAliases{};
-        const auto MaxSteps = Session.context().limits().ComptimeMaxSteps;
         auto& Names = Session.nameResolver();
 
         const auto RegisterGeneratedDecl = [&](SemDeclHeader Header, core::SourceRange NameSpan, ScopeBindingEntry Entry) -> bool
@@ -781,6 +746,12 @@ namespace ink::sema
             Header.Origin.Source = Source;
             Header.Origin.KeywordOriginModule = OwnerMod;
             Header.Origin.ExpansionChain = Chain;
+            if (Record.InstanceKey)
+            {
+                Header.Origin.HostDefModule = OwnerMod;
+                Header.Origin.HostDeclDef = Record.ContainerDef;
+                Header.Origin.HostInstanceKey = Record.InstanceKey;
+            }
             const core::Name DeclName = Header.Name;
             const hir::DefId Def = Session.allocateDefId(OwnerMod, std::move(Header));
             Entry.Def = Def;
@@ -795,114 +766,33 @@ namespace ink::sema
             return DeclOk;
         };
 
-        const auto BindConstBinding = [&](ScopeId TargetScope, const frontend::ast::BindingTarget* Target, const ComptimeValue& Val, core::SourceRange Span) -> bool
+        const auto ResolveDynamicDeclName = [&](const frontend::ast::DynamicIdentExpr* DynExpr) -> std::optional<core::Name>
         {
-            if (Target == nullptr)
+            INK_RETURN_IF(DynExpr == nullptr, std::nullopt);
+            QuoteSpliceEngine Engine(Session, &Evaluator);
+            std::optional<ComptimeValue> Val;
+            if (DynExpr->Substitution.isBound())
             {
-                return false;
-            }
-            if (Target->isTuple())
-            {
-                const auto& ValTy = Session.typeTable().get(Val.Type);
-                if (ValTy.Kind != hir::SemTypeKind::Tuple || Val.Kind != ComptimeValueKind::Aggregate)
+                if (const CodeSubstitutionSlot* Slot = Session.findCodeSubstitution(DynExpr->Substitution, true); Slot != nullptr && Slot->CapturedPayload.valid())
                 {
-                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaComptimeForInvalidHeaderOrSource>(Source, Span, "tuple binding requires a tuple element");
-                    return false;
+                    Val = Session.constValPool().get(Slot->CapturedPayload);
                 }
-                const auto Items = Target->elements();
-                if (Items.size() != Val.Elements.size())
+            }
+            else if (Services != nullptr && DynExpr->NameExpr != nullptr)
+            {
+                if (const auto ValId = Services->evaluateConstant(DynExpr->NameExpr, Session.typeTable().builtinString(), EvalScope, Source))
                 {
-                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaComptimeForInvalidHeaderOrSource>(Source, Span, "tuple binding arity mismatch");
-                    return false;
+                    Val = Session.constValPool().get(*ValId);
                 }
-                bool TupleOk = true;
-                for (std::size_t I = 0U; I < Items.size(); ++I)
-                {
-                    if (Items[I].isRest() || Items[I].subTarget() == nullptr)
-                    {
-                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaComptimeForInvalidHeaderOrSource>(Source, Items[I].Span, "unsupported rest binding in declaration comptime for");
-                        return false;
-                    }
-                    const auto* SubName = Items[I].subTarget()->name();
-                    if (SubName == nullptr || SubName->isDiscard())
-                    {
-                        continue;
-                    }
-                    if (!SubName->isIdentifier())
-                    {
-                        return false;
-                    }
-                    const core::Name Name = SubName->identifier();
-                    const hir::ConstValId ElemConst = Session.constValPool().intern(Val.Elements[I]);
-                    SemDeclHeader VarHdr;
-                    VarHdr.OwnerDef = Record.ContainerDef;
-                    VarHdr.LexicalScope = TargetScope;
-                    VarHdr.Kind = SemDeclKind::LocalVar;
-                    VarHdr.Name = Name;
-                    VarHdr.IsComptime = true;
-                    VarHdr.Hygiene = BaseHygiene;
-                    VarHdr.Origin.Source = Source;
-                    VarHdr.Origin.Span = Items[I].Span;
-                    const hir::DefId VarDef = Session.allocateDefId(OwnerMod, std::move(VarHdr));
-                    SemVarDetail Det;
-                    Det.Type = Val.Elements[I].Type;
-                    Det.Mutability = frontend::ast::MutabilityKind::Const;
-                    Det.HasInitializer = true;
-                    Det.DefinitionScope = TargetScope;
-                    Session.storeVarDetail(VarDef, std::move(Det));
-                    Session.registerComptimeConstVal(VarDef, nullptr, ElemConst);
-                    ScopeBindingEntry Entry;
-                    Entry.Def = VarDef;
-                    Entry.Hygiene = BaseHygiene;
-                    Entry.IsValueBinding = true;
-                    Entry.IsComptimeConst = true;
-                    TupleOk &= Names.declareSymbol(TargetScope, Name, Entry, Source, SubName->Span);
-                    if (Val.Elements[I].Kind == ComptimeValueKind::MetaType)
-                    {
-                        Names.scope(TargetScope).BoundTemplateArgs[Name] = hir::GenericArg::makeType(Val.Elements[I].metaTypeValue());
-                    }
-                }
-                return TupleOk;
             }
-            const auto* BName = Target->name();
-            if (BName == nullptr || BName->isDiscard())
+            INK_RETURN_IF(!Val.has_value(), std::nullopt);
+            auto Res = Engine.resolveDynamicIdentValue(*Val, false, CallSiteHygiene.valid() ? CallSiteHygiene : BaseHygiene, Source, DynExpr->getSourceRange());
+            if (!Res)
             {
-                return true;
+                Session.diagEmitter().emitErrorDiagnostic(std::move(Res.error()));
+                return std::nullopt;
             }
-            if (!BName->isIdentifier())
-            {
-                return false;
-            }
-            const core::Name Name = BName->identifier();
-            if (Val.Kind == ComptimeValueKind::MetaType)
-            {
-                Names.scope(TargetScope).BoundTemplateArgs[Name] = hir::GenericArg::makeType(Val.metaTypeValue());
-                return true;
-            }
-            const hir::ConstValId ConstId = Session.constValPool().intern(Val);
-            SemDeclHeader VarHdr;
-            VarHdr.OwnerDef = Record.ContainerDef;
-            VarHdr.LexicalScope = TargetScope;
-            VarHdr.Kind = SemDeclKind::LocalVar;
-            VarHdr.Name = Name;
-            VarHdr.IsComptime = true;
-            VarHdr.Hygiene = BaseHygiene;
-            VarHdr.Origin.Source = Source;
-            VarHdr.Origin.Span = Span;
-            const hir::DefId VarDef = Session.allocateDefId(OwnerMod, std::move(VarHdr));
-            SemVarDetail Det;
-            Det.Type = Val.Type;
-            Det.Mutability = frontend::ast::MutabilityKind::Const;
-            Det.HasInitializer = true;
-            Det.DefinitionScope = TargetScope;
-            Session.storeVarDetail(VarDef, std::move(Det));
-            Session.registerComptimeConstVal(VarDef, nullptr, ConstId);
-            ScopeBindingEntry Entry;
-            Entry.Def = VarDef;
-            Entry.Hygiene = BaseHygiene;
-            Entry.IsValueBinding = true;
-            Entry.IsComptimeConst = true;
-            return Names.declareSymbol(TargetScope, Name, Entry, Source, BName->Span);
+            return Res->Name;
         };
 
         bool AnyError = false;
@@ -918,7 +808,7 @@ namespace ink::sema
             {
                 if (DeclNode->getKind() == frontend::ast::DeclKind::ComptimeIf || DeclNode->getKind() == frontend::ast::DeclKind::ComptimeFor || DeclNode->getKind() == frontend::ast::DeclKind::ComptimeBlock || DeclNode->getKind() == frontend::ast::DeclKind::Splice)
                 {
-                    Record.DeferredPendingDecls.push_back(DeclNode);
+                    Record.DeferredPendingDecls.push_back({DeclNode, Record.OrderedDecls.size()});
                 }
                 continue;
             }
@@ -941,6 +831,11 @@ namespace ink::sema
                 }
                 const auto EvalCond = [&](const frontend::ast::Expr* CondExpr) -> std::optional<bool>
                 {
+                    if (auto Error = Evaluator.consumeExpansionStep(Source, CondExpr->getSourceRange()))
+                    {
+                        Session.diagEmitter().emitErrorDiagnostic(std::move(*Error));
+                        return std::nullopt;
+                    }
                     const auto Val = Services->evaluateConstant(CondExpr, Session.typeTable().builtinBool(), EvalScope, Source);
                     INK_RETURN_IF(!Val, std::nullopt);
                     const auto& CV = Session.constValPool().get(*Val);
@@ -952,9 +847,9 @@ namespace ink::sema
                     if (Branch.isSpliceDecl())
                     {
                         const frontend::ast::Decl* SplicePtr = Branch.spliceDecl();
-                        return expandDeclList(Record, EvalScope, std::span(&SplicePtr, 1U), BaseHygiene, Chain, false, LocalLabels, StepCounter, CallSiteHygiene);
+                        return expandDeclList(Record, EvalScope, std::span(&SplicePtr, 1U), BaseHygiene, Chain, false, LocalLabels, NextLoopId, CallSiteHygiene);
                     }
-                    return expandDeclList(Record, EvalScope, Branch.decls(), BaseHygiene, Chain, false, LocalLabels, StepCounter, CallSiteHygiene);
+                    return expandDeclList(Record, EvalScope, Branch.decls(), BaseHygiene, Chain, false, LocalLabels, NextLoopId, CallSiteHygiene);
                 };
                 const auto FirstCond = EvalCond(CIf->Condition);
                 if (Session.queryEngine().hasPendingExpansionWait())
@@ -1031,11 +926,11 @@ namespace ink::sema
                     continue;
                 }
                 const frontend::ast::CodeSlotKind ExpectedSlot = Record.Kind == DeclContainerKind::InterfaceBody ? frontend::ast::CodeSlotKind::InterfaceMember : ((Record.Kind == DeclContainerKind::ModuleTopLevel || Record.Kind == DeclContainerKind::LocalBlock) ? frontend::ast::CodeSlotKind::Decl : frontend::ast::CodeSlotKind::TypeMember);
-                QuoteSpliceEngine SpliceEngine(Session);
+                QuoteSpliceEngine SpliceEngine(Session, &Evaluator);
                 std::optional<ComptimeValue> SpliceVal;
                 if (Splice->Splice->Substitution.isBound())
                 {
-                    if (const CodeSubstitutionSlot* Slot = SpliceEngine.lookupSubstitution(Splice->Splice->Substitution.Owner, Splice->Splice->Substitution.Index); Slot != nullptr && Slot->CapturedPayload.valid())
+                    if (const CodeSubstitutionSlot* Slot = Session.findCodeSubstitution(Splice->Splice->Substitution, false); Slot != nullptr && Slot->CapturedPayload.valid())
                     {
                         SpliceVal = Session.constValPool().get(Slot->CapturedPayload);
                     }
@@ -1105,7 +1000,7 @@ namespace ink::sema
                     std::vector<ExpansionPoint> SpliceChainVec(Chain.begin(), Chain.end());
                     SpliceChainVec.push_back(ExpansionPoint{ExpansionPointKind::Splice, OwnerMod, SpliceTokOrdinal, static_cast<std::uint32_t>(FragIdx)});
                     const auto SpliceChain = Session.hirArena().copySlice<ExpansionPoint>(SpliceChainVec);
-                    const auto Ctrl = expandDeclList(Record, EvalScope, Spliced->Slot.Decls, Spliced->AppliedHygiene, SpliceChain, false, LocalLabels, StepCounter, Spliced->CallSiteHygiene);
+                    const auto Ctrl = expandDeclList(Record, EvalScope, Spliced->Slot.Decls, Spliced->AppliedHygiene, SpliceChain, false, LocalLabels, NextLoopId, Spliced->CallSiteHygiene);
                     if (Ctrl.Flow == ExpandControlFlow::Break || Ctrl.Flow == ExpandControlFlow::Continue || Ctrl.Flow == ExpandControlFlow::Deferred)
                     {
                         return Ctrl;
@@ -1136,19 +1031,27 @@ namespace ink::sema
                     if (CFor->Body.isSpliceDecl())
                     {
                         const frontend::ast::Decl* SplicePtr = CFor->Body.spliceDecl();
-                        return expandDeclList(Record, IterScope, std::span(&SplicePtr, 1U), BaseHygiene, IterChain, false, LocalLabels, StepCounter, CallSiteHygiene);
+                        return expandDeclList(Record, IterScope, std::span(&SplicePtr, 1U), BaseHygiene, IterChain, false, LocalLabels, NextLoopId, CallSiteHygiene);
                     }
-                    return expandDeclList(Record, IterScope, CFor->Body.decls(), BaseHygiene, IterChain, false, LocalLabels, StepCounter, CallSiteHygiene);
+                    return expandDeclList(Record, IterScope, CFor->Body.decls(), BaseHygiene, IterChain, false, LocalLabels, NextLoopId, CallSiteHygiene);
                 };
                 const auto RunLoopBodyWithPrefixTracking = [&](std::size_t IterIdxVal, ScopeId IterScope, std::span<const ExpansionPoint> IterChain) -> ExpandDeclControlResult
                 {
+                    if (ForResume && IterIdxVal < ForResume->NextIterationIndex)
+                    {
+                        // Replaying the iterator rebuilds its state, but the
+                        // skipped bodies and rebuilt header count exactly once.
+                        if (IterIdxVal + 1U == ForResume->NextIterationIndex)
+                        {
+                            auto Checkpoint = Evaluator.saveBudget();
+                            Checkpoint.ExpansionSteps = ForResume->RetainedPrefixSteps;
+                            Evaluator.restoreBudget(Checkpoint);
+                        }
+                        return {ExpandControlFlow::Normal};
+                    }
                     if (ForResume == nullptr || !ForResume->TrackPrefixSegments)
                     {
                         return RunLoopBody(IterScope, IterChain);
-                    }
-                    if (IterIdxVal < ForResume->NextIterationIndex)
-                    {
-                        return {ExpandControlFlow::Normal};
                     }
                     const std::size_t PrevDecls = Record.OrderedDecls.size();
                     const std::size_t PrevPositions = Record.DeclarationPositions.size();
@@ -1185,362 +1088,49 @@ namespace ink::sema
                     if (Ctrl.Flow != ExpandControlFlow::Error)
                     {
                         ForResume->NextIterationIndex = IterIdxVal + 1U;
+                        ForResume->RetainedPrefixSteps = Evaluator.saveBudget().ExpansionSteps;
                     }
                     return Ctrl;
                 };
 
-                const core::Name LoopLabel = CFor->Label.isIdentifier() ? CFor->Label.identifier() : core::NAME_None;
-                const auto PushLoopFrame = [&]() -> bool
+                ActiveLabelFrame Frame;
+                Frame.Kind = LabelTargetKind::ComptimeForSplice;
+                Frame.Label = CFor->Label.isIdentifier() ? CFor->Label.identifier() : core::NAME_None;
+                Frame.LabelHygiene = BaseHygiene;
+                if (CFor->Label.isDynamicIdent())
                 {
-                    ActiveLabelFrame Frame;
-                    Frame.Kind = LabelTargetKind::ComptimeForSplice;
-                    Frame.Label = LoopLabel;
-                    Frame.LabelHygiene = BaseHygiene;
-                    Frame.Source = Source;
-                    Frame.Span = CFor->Label.valid() ? CFor->Label.Span : CFor->getSourceRange();
-                    return LocalLabels.pushTarget(Frame, Session.diagEmitter(), Session.hygieneTable());
-                };
-
-                if (const auto* Classic = CFor->Header.classic())
+                    const auto Label = ResolveDynamicDeclName(CFor->Label.dynamicIdent());
+                    INK_RETURN_IF(!Label, ExpandDeclControlResult{ExpandControlFlow::Error});
+                    Frame.Label = *Label;
+                    Frame.LabelHygiene = CallSiteHygiene.valid() ? CallSiteHygiene : BaseHygiene;
+                }
+                Frame.LoopOrSwitchId = ++NextLoopId;
+                Frame.Source = Source;
+                Frame.Span = CFor->Label.valid() ? CFor->Label.Span : CFor->getSourceRange();
+                if (!LocalLabels.pushTarget(Frame, Session.diagEmitter(), Session.hygieneTable()))
                 {
-                    const ScopeId HeaderScope = Names.createScope(EvalScope, OwnerMod, ScopeKind::ComptimeDeclForIter, Record.ContainerDef);
-                    std::vector<std::pair<core::Name, hir::DefId>> LoopVars;
-                    if (const auto* InitDecl = Classic->Init.decl())
-                    {
-                        if (InitDecl->getKind() != frontend::ast::DeclKind::Var)
-                        {
-                            Session.diagEmitter().reportError<core::DiagnosticKind::SemaComptimeForInvalidHeaderOrSource>(Source, InitDecl->getSourceRange(), "classic comptime for init must be a variable declaration");
-                            AnyError = true;
-                            continue;
-                        }
-                        const auto* Var = frontend::ast::cast<frontend::ast::VarDecl>(InitDecl);
-                        bool InitOk = true;
-                        for (const auto& B : Var->Bindings)
-                        {
-                            const auto* BN = B.Target ? B.Target->name() : nullptr;
-                            if (!BN || !BN->isIdentifier() || !B.Init)
-                            {
-                                Session.diagEmitter().reportError<core::DiagnosticKind::SemaComptimeForInvalidHeaderOrSource>(Source, B.Span, "classic comptime for init requires initialized identifier");
-                                InitOk = false;
-                                break;
-                            }
-                            const auto ValId = Services->evaluateConstant(B.Init, hir::TypeId{}, HeaderScope, Source);
-                            if (!ValId)
-                            {
-                                InitOk = false;
-                                break;
-                            }
-                            const core::Name VarName = BN->identifier();
-                            SemDeclHeader VH;
-                            VH.OwnerDef = Record.ContainerDef;
-                            VH.LexicalScope = HeaderScope;
-                            VH.Kind = SemDeclKind::LocalVar;
-                            VH.Name = VarName;
-                            VH.IsComptime = true;
-                            VH.Hygiene = BaseHygiene;
-                            VH.Origin.Source = Source;
-                            VH.Origin.Span = B.Span;
-                            const hir::DefId VDef = Session.allocateDefId(OwnerMod, std::move(VH));
-                            SemVarDetail VD;
-                            VD.Type = Session.constValPool().get(*ValId).Type;
-                            VD.Mutability = Var->Mutability;
-                            VD.HasInitializer = true;
-                            VD.DefinitionScope = HeaderScope;
-                            Session.storeVarDetail(VDef, std::move(VD));
-                            Session.registerComptimeConstVal(VDef, nullptr, *ValId);
-                            ScopeBindingEntry Entry;
-                            Entry.Def = VDef;
-                            Entry.Hygiene = BaseHygiene;
-                            Entry.IsValueBinding = true;
-                            Entry.IsComptimeConst = true;
-                            InitOk &= Names.declareSymbol(HeaderScope, VarName, Entry, Source, BN->Span);
-                            LoopVars.emplace_back(VarName, VDef);
-                        }
-                        if (!InitOk)
-                        {
-                            AnyError = true;
-                            continue;
-                        }
-                    }
-
-                    if (!PushLoopFrame())
-                    {
-                        AnyError = true;
-                        continue;
-                    }
-                    std::uint32_t IterIdx = 0U;
-                    while (true)
-                    {
-                        if (++StepCounter > MaxSteps)
-                        {
-                            Session.diagEmitter().reportError<core::DiagnosticKind::SemaComptimeStepLimitExceeded>(Source, CFor->getSourceRange(), MaxSteps);
-                            AnyError = true;
-                            break;
-                        }
-                        if (Classic->Condition != nullptr)
-                        {
-                            const auto CondVal = Services->evaluateConstant(Classic->Condition, Session.typeTable().builtinBool(), HeaderScope, Source);
-                            if (!CondVal)
-                            {
-                                AnyError = true;
-                                break;
-                            }
-                            if (!Session.constValPool().get(*CondVal).boolValue())
-                            {
-                                break;
-                            }
-                        }
-
-                        // Freeze an independent per-iteration snapshot scope for declarations emitted in this iteration.
-                        const ScopeId IterScope = Names.createScope(EvalScope, OwnerMod, ScopeKind::ComptimeDeclForIter, Record.ContainerDef);
-                        for (const auto& [VName, HeaderVarDef] : LoopVars)
-                        {
-                            const auto CurVal = Session.findComptimeConstVal(HeaderVarDef, nullptr);
-                            if (!CurVal)
-                            {
-                                continue;
-                            }
-                            SemDeclHeader SnapHdr;
-                            SnapHdr.OwnerDef = Record.ContainerDef;
-                            SnapHdr.LexicalScope = IterScope;
-                            SnapHdr.Kind = SemDeclKind::LocalVar;
-                            SnapHdr.Name = VName;
-                            SnapHdr.IsComptime = true;
-                            SnapHdr.Hygiene = BaseHygiene;
-                            SnapHdr.Origin.Source = Source;
-                            SnapHdr.Origin.Span = CFor->Header.Span;
-                            const hir::DefId SnapDef = Session.allocateDefId(OwnerMod, std::move(SnapHdr));
-                            SemVarDetail SnapDet;
-                            SnapDet.Type = Session.constValPool().get(*CurVal).Type;
-                            SnapDet.Mutability = frontend::ast::MutabilityKind::Const;
-                            SnapDet.HasInitializer = true;
-                            SnapDet.DefinitionScope = IterScope;
-                            Session.storeVarDetail(SnapDef, std::move(SnapDet));
-                            Session.registerComptimeConstVal(SnapDef, nullptr, *CurVal);
-                            ScopeBindingEntry Entry;
-                            Entry.Def = SnapDef;
-                            Entry.Hygiene = BaseHygiene;
-                            Entry.IsValueBinding = true;
-                            Entry.IsComptimeConst = true;
-                            static_cast<void>(Names.declareSymbol(IterScope, VName, Entry, Source, CFor->Header.Span));
-                        }
-
-                        std::vector<ExpansionPoint> IterChainVec(Chain.begin(), Chain.end());
-                        const std::uint32_t CurIterIdx = IterIdx++;
-                        IterChainVec.push_back(ExpansionPoint{ExpansionPointKind::ComptimeForIter, OwnerMod, CFor->ForTokenOrdinal, CurIterIdx});
-                        const auto IterChain = Session.hirArena().copySlice<ExpansionPoint>(IterChainVec);
-
-                        const auto Ctrl = RunLoopBodyWithPrefixTracking(CurIterIdx, IterScope, IterChain);
-                        if (Ctrl.Flow == ExpandControlFlow::Deferred)
-                        {
-                            LocalLabels.pop();
-                            return Ctrl;
-                        }
-                        if (Ctrl.Flow == ExpandControlFlow::Error)
-                        {
-                            AnyError = true;
-                            break;
-                        }
-                        if (Ctrl.Flow == ExpandControlFlow::Break)
-                        {
-                            if (Ctrl.TargetLabel == core::NAME_None || Ctrl.TargetLabel == LoopLabel)
-                            {
-                                break;
-                            }
-                            LocalLabels.pop();
-                            return Ctrl;
-                        }
-                        if (Ctrl.Flow == ExpandControlFlow::Continue && Ctrl.TargetLabel != core::NAME_None && Ctrl.TargetLabel != LoopLabel)
-                        {
-                            LocalLabels.pop();
-                            return Ctrl;
-                        }
-
-                        // Execute step statements in HeaderScope.
-                        bool StepOk = true;
-                        for (const frontend::ast::Stmt* StepStmt : Classic->StepStmts)
-                        {
-                            const auto* Assign = frontend::ast::dynCast<frontend::ast::AssignStmt>(StepStmt);
-                            const auto* TargetId = Assign ? frontend::ast::dynCast<frontend::ast::IdentifierExpr>(Assign->Target) : nullptr;
-                            if (!Assign || !TargetId)
-                            {
-                                Session.diagEmitter().reportError<core::DiagnosticKind::SemaComptimeForInvalidHeaderOrSource>(Source, StepStmt ? StepStmt->getSourceRange() : CFor->Header.Span, "unsupported step statement in declaration comptime for");
-                                StepOk = false;
-                                break;
-                            }
-                            hir::DefId TargetDef;
-                            for (const auto& [VName, VDef] : LoopVars)
-                            {
-                                if (VName == TargetId->Name)
-                                {
-                                    TargetDef = VDef;
-                                    break;
-                                }
-                            }
-                            const auto* TargetVar = TargetDef.valid() ? Session.findVarDetail(TargetDef) : nullptr;
-                            const auto CurVal = TargetDef.valid() ? Session.findComptimeConstVal(TargetDef, nullptr) : std::nullopt;
-                            if (!TargetVar || !CurVal || TargetVar->Mutability != frontend::ast::MutabilityKind::Var)
-                            {
-                                Session.diagEmitter().reportError<core::DiagnosticKind::SemaComptimeForInvalidHeaderOrSource>(Source, Assign->getSourceRange(), "step target must be a mutable loop variable");
-                                StepOk = false;
-                                break;
-                            }
-                            const auto RhsVal = Services->evaluateConstant(Assign->Value, TargetVar->Type, HeaderScope, Source);
-                            if (!RhsVal)
-                            {
-                                StepOk = false;
-                                break;
-                            }
-                            hir::ConstValId NextVal = *RhsVal;
-                            if (Assign->Op != frontend::ast::AssignOpKind::Assign)
-                            {
-                                const auto& L = Session.constValPool().get(*CurVal);
-                                const auto& R = Session.constValPool().get(*RhsVal);
-                                const bool Signed = L.Kind == ComptimeValueKind::SignedInt;
-                                std::optional<core::IntegerBits> Res;
-                                if (Assign->Op == frontend::ast::AssignOpKind::PlusAssign)
-                                {
-                                    Res = L.intValue().wrappingAdd(R.intValue());
-                                }
-                                else if (Assign->Op == frontend::ast::AssignOpKind::MinusAssign)
-                                {
-                                    Res = L.intValue().wrappingSub(R.intValue());
-                                }
-                                else if (Assign->Op == frontend::ast::AssignOpKind::StarAssign)
-                                {
-                                    Res = L.intValue().wrappingMul(R.intValue());
-                                }
-                                if (!Res)
-                                {
-                                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaComptimeForInvalidHeaderOrSource>(Source, Assign->getSourceRange(), "unsupported compound assignment in declaration comptime for step");
-                                    StepOk = false;
-                                    break;
-                                }
-                                NextVal = Session.constValPool().intern(Signed ? ComptimeValue::makeSignedInt(TargetVar->Type, std::move(*Res)) : ComptimeValue::makeUnsignedInt(TargetVar->Type, std::move(*Res)));
-                            }
-                            Session.registerComptimeConstVal(TargetDef, nullptr, NextVal);
-                        }
-                        if (!StepOk)
-                        {
-                            AnyError = true;
-                            break;
-                        }
-                    }
-                    LocalLabels.pop();
+                    AnyError = true;
                     continue;
                 }
-
-                if (const auto* ForIn = CFor->Header.forIn())
-                {
-                    if (ForIn->BindingMode == frontend::ast::ForInBindingMode::Ref)
-                    {
-                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaComptimeForInvalidHeaderOrSource>(Source, ForIn->Span, "mutable reference binding is not permitted on compile-time iteration source");
-                        AnyError = true;
-                        continue;
-                    }
-
-                    std::vector<ComptimeValue> Elements;
-                    bool SourceResolved = false;
-
-                    // Path A1: Template parameter pack identifier (`Ts` or `Ns`).
-                    if (const auto* IterId = frontend::ast::dynCast<frontend::ast::IdentifierExpr>(ForIn->Iterable))
-                    {
-                        if (const auto BoundPack = lookupBoundPackInScope(Session, EvalScope, IterId->Name); BoundPack && BoundPack->isPack())
-                        {
-                            SourceResolved = true;
-                            for (const auto& Elem : BoundPack->packElements())
-                            {
-                                if (Elem.isType())
-                                {
-                                    Elements.push_back(ComptimeValue::makeMetaType(Session.typeTable().builtinMetaType(), Elem.typeArg()));
-                                }
-                                else if (Elem.isValue())
-                                {
-                                    Elements.push_back(Session.constValPool().get(Elem.valueArg()));
-                                }
-                            }
-                        }
-                    }
-
-                    // Path A2: Constant tuple / array expression.
-                    if (!SourceResolved)
-                    {
-                        const auto IterConst = Services->evaluateConstant(ForIn->Iterable, hir::TypeId{}, EvalScope, Source);
-                        if (Session.queryEngine().hasPendingExpansionWait())
-                        {
-                            return {ExpandControlFlow::Deferred};
-                        }
-                        if (!IterConst)
-                        {
-                            AnyError = true;
-                            continue;
-                        }
-                        const auto& Val = Session.constValPool().get(*IterConst);
-                        const auto& ValTy = Session.typeTable().get(Val.Type);
-                        if (Val.Kind == ComptimeValueKind::Aggregate && (ValTy.Kind == hir::SemTypeKind::Tuple || ValTy.Kind == hir::SemTypeKind::Array))
-                        {
-                            Elements = Val.Elements;
-                            SourceResolved = true;
-                        }
-                        else
-                        {
-                            Session.diagEmitter().reportError<core::DiagnosticKind::SemaComptimeForInvalidHeaderOrSource>(Source, ForIn->Iterable ? ForIn->Iterable->getSourceRange() : ForIn->Span, "iteration source must be a parameter pack, tuple, or constant array");
-                            AnyError = true;
-                            continue;
-                        }
-                    }
-
-                    if (!PushLoopFrame())
-                    {
-                        AnyError = true;
-                        continue;
-                    }
-                    for (std::size_t Idx = 0U; Idx < Elements.size(); ++Idx)
-                    {
-                        if (++StepCounter > MaxSteps)
-                        {
-                            Session.diagEmitter().reportError<core::DiagnosticKind::SemaComptimeStepLimitExceeded>(Source, CFor->getSourceRange(), MaxSteps);
-                            AnyError = true;
-                            break;
-                        }
-                        const ScopeId IterScope = Names.createScope(EvalScope, OwnerMod, ScopeKind::ComptimeDeclForIter, Record.ContainerDef);
-                        if (!BindConstBinding(IterScope, ForIn->Target, Elements[Idx], ForIn->Span))
-                        {
-                            AnyError = true;
-                            break;
-                        }
-                        std::vector<ExpansionPoint> IterChainVec(Chain.begin(), Chain.end());
-                        IterChainVec.push_back(ExpansionPoint{ExpansionPointKind::ComptimeForIter, OwnerMod, CFor->ForTokenOrdinal, static_cast<std::uint32_t>(Idx)});
-                        const auto IterChain = Session.hirArena().copySlice<ExpansionPoint>(IterChainVec);
-
-                        const auto Ctrl = RunLoopBodyWithPrefixTracking(Idx, IterScope, IterChain);
-                        if (Ctrl.Flow == ExpandControlFlow::Deferred)
-                        {
-                            LocalLabels.pop();
-                            return Ctrl;
-                        }
-                        if (Ctrl.Flow == ExpandControlFlow::Error)
-                        {
-                            AnyError = true;
-                            break;
-                        }
-                        if (Ctrl.Flow == ExpandControlFlow::Break)
-                        {
-                            if (Ctrl.TargetLabel == core::NAME_None || Ctrl.TargetLabel == LoopLabel)
-                            {
-                                break;
-                            }
-                            LocalLabels.pop();
-                            return Ctrl;
-                        }
-                        if (Ctrl.Flow == ExpandControlFlow::Continue && Ctrl.TargetLabel != core::NAME_None && Ctrl.TargetLabel != LoopLabel)
-                        {
-                            LocalLabels.pop();
-                            return Ctrl;
-                        }
-                    }
-                    LocalLabels.pop();
-                }
+                ExpandDeclControlResult Exit;
+                std::uint32_t Index = 0U;
+                const bool Ok = Services->ExpandDeclarationFor(CFor->Header, EvalScope, BaseHygiene, Source, [&](ScopeId IterScope)
+                                                               {
+                                                                   std::vector<ExpansionPoint> Path(Chain.begin(), Chain.end());
+                                                                   const auto Iteration = Index++;
+                                                                   Path.push_back({ExpansionPointKind::ComptimeForIter, OwnerMod, CFor->ForTokenOrdinal, Iteration});
+                                                                   const auto Ctrl = RunLoopBodyWithPrefixTracking(Iteration, IterScope, Session.hirArena().copySlice<ExpansionPoint>(Path));
+                                                                   if ((Ctrl.Flow == ExpandControlFlow::Break || Ctrl.Flow == ExpandControlFlow::Continue) && Ctrl.LoopId == Frame.LoopOrSwitchId)
+                                                                   {
+                                                                       return Ctrl.Flow == ExpandControlFlow::Continue;
+                                                                   }
+                                                                   Exit = Ctrl;
+                                                                   return Ctrl.Flow == ExpandControlFlow::Normal;
+                                                               });
+                LocalLabels.pop();
+                INK_RETURN_IF(Session.queryEngine().hasPendingExpansionWait(), ExpandDeclControlResult{ExpandControlFlow::Deferred});
+                INK_RETURN_IF(Exit.Flow != ExpandControlFlow::Normal, Exit);
+                AnyError |= !Ok;
                 continue;
             }
 
@@ -1548,14 +1138,22 @@ namespace ink::sema
             {
                 const bool IsCont = DeclNode->getKind() == frontend::ast::DeclKind::ComptimeContinue;
                 const auto& Label = IsCont ? frontend::ast::cast<frontend::ast::ComptimeContinueDecl>(DeclNode)->Label : frontend::ast::cast<frontend::ast::ComptimeBreakDecl>(DeclNode)->Label;
-                const core::Name OptLabel = Label.isIdentifier() ? Label.identifier() : core::NAME_None;
-                const auto Resolved = LocalLabels.resolveBreakOrContinue(true, IsCont, OptLabel, BaseHygiene, Source, DeclNode->getSourceRange(), Session.hygieneTable());
+                core::Name OptLabel = Label.isIdentifier() ? Label.identifier() : core::NAME_None;
+                HygieneId UseHygiene = BaseHygiene;
+                if (Label.isDynamicIdent())
+                {
+                    const auto Name = ResolveDynamicDeclName(Label.dynamicIdent());
+                    INK_RETURN_IF(!Name, ExpandDeclControlResult{ExpandControlFlow::Error});
+                    OptLabel = *Name;
+                    UseHygiene = CallSiteHygiene.valid() ? CallSiteHygiene : BaseHygiene;
+                }
+                const auto Resolved = LocalLabels.resolveBreakOrContinue(true, IsCont, OptLabel, UseHygiene, Source, DeclNode->getSourceRange(), Session.hygieneTable());
                 if (!Resolved)
                 {
                     Session.diagEmitter().emitErrorDiagnostic(Resolved.error());
                     return {ExpandControlFlow::Error};
                 }
-                return {IsCont ? ExpandControlFlow::Continue : ExpandControlFlow::Break, OptLabel, BaseHygiene};
+                return {IsCont ? ExpandControlFlow::Continue : ExpandControlFlow::Break, (*Resolved)->LoopOrSwitchId};
             }
 
             if (DeclNode->getKind() == frontend::ast::DeclKind::ComptimeBlock)
@@ -1571,6 +1169,7 @@ namespace ink::sema
                 const auto* Pos = Session.allocateDeclPosition({nullptr, static_cast<std::uint32_t>(Record.OrderedDecls.size() + Record.ValidationItems.size())});
                 StaticValidationItem Item;
                 Item.BlockAst = BlockDecl;
+                Item.Source = Source;
                 Item.TargetDeclDef = Record.ContainerDef;
                 Item.Position = Pos;
                 Item.LexicalScope = EvalScope;
@@ -1580,35 +1179,6 @@ namespace ink::sema
                 Record.ValidationItems.push_back(Session.allocateValidationItem(std::move(Item)));
                 continue;
             }
-
-            const auto ResolveDynamicDeclName = [&](const frontend::ast::DynamicIdentExpr* DynExpr) -> std::optional<core::Name>
-            {
-                INK_RETURN_IF(DynExpr == nullptr, std::nullopt);
-                QuoteSpliceEngine Engine(Session);
-                std::optional<ComptimeValue> Val;
-                if (DynExpr->Substitution.isBound())
-                {
-                    if (const CodeSubstitutionSlot* Slot = Engine.lookupSubstitution(DynExpr->Substitution.Owner, DynExpr->Substitution.Index); Slot != nullptr && Slot->CapturedPayload.valid())
-                    {
-                        Val = Session.constValPool().get(Slot->CapturedPayload);
-                    }
-                }
-                else if (Services != nullptr && DynExpr->NameExpr != nullptr)
-                {
-                    if (const auto ValId = Services->evaluateConstant(DynExpr->NameExpr, Session.typeTable().builtinString(), EvalScope, Source))
-                    {
-                        Val = Session.constValPool().get(*ValId);
-                    }
-                }
-                INK_RETURN_IF(!Val.has_value(), std::nullopt);
-                auto Res = Engine.resolveDynamicIdentValue(*Val, false, CallSiteHygiene.valid() ? CallSiteHygiene : BaseHygiene, Source, DynExpr->getSourceRange());
-                if (!Res)
-                {
-                    Session.diagEmitter().emitErrorDiagnostic(std::move(Res.error()));
-                    return std::nullopt;
-                }
-                return Res->Name;
-            };
 
             const auto ApplyCallSiteIfDynamic = [&](bool IsDyn, core::Name Name, hir::DefId Def)
             {
@@ -1628,6 +1198,20 @@ namespace ink::sema
                 }
             };
 
+            const auto ResolveName = [&](const auto& Name) -> core::Name
+            {
+                INK_RETURN_IF(Name.isIdentifier(), Name.identifier());
+                if (Name.isDynamicIdent())
+                {
+                    if (const auto Resolved = ResolveDynamicDeclName(Name.dynamicIdent()))
+                    {
+                        return *Resolved;
+                    }
+                    AnyError = true;
+                }
+                return core::NAME_None;
+            };
+
             // Ordinary declaration produced by comptime if / comptime for / splice / dynamic-name expansion.
             if (DeclNode->getKind() == frontend::ast::DeclKind::Func)
             {
@@ -1636,28 +1220,9 @@ namespace ink::sema
                 {
                     continue;
                 }
-                core::Name ResolvedName = core::NAME_None;
-                bool IsDyn = false;
-                if (Fn->Name.isIdentifier())
-                {
-                    ResolvedName = Fn->Name.identifier();
-                }
-                else if (Fn->Name.isDynamicIdent())
-                {
-                    const auto Dyn = ResolveDynamicDeclName(Fn->Name.dynamicIdent());
-                    if (Session.queryEngine().hasPendingExpansionWait())
-                    {
-                        return {ExpandControlFlow::Deferred};
-                    }
-                    if (!Dyn)
-                    {
-                        AnyError = true;
-                        continue;
-                    }
-                    ResolvedName = *Dyn;
-                    IsDyn = true;
-                }
-                else
+                const auto ResolvedName = ResolveName(Fn->Name);
+                INK_RETURN_IF(Session.queryEngine().hasPendingExpansionWait(), ExpandDeclControlResult{ExpandControlFlow::Deferred});
+                if (ResolvedName == core::NAME_None)
                 {
                     continue;
                 }
@@ -1683,13 +1248,12 @@ namespace ink::sema
                 AnyError |= !RegisterGeneratedDecl(std::move(Header), Fn->Name.Span, ScopeBindingEntry{});
                 if (!Record.OrderedDecls.empty())
                 {
-                    ApplyCallSiteIfDynamic(IsDyn, ResolvedName, Record.OrderedDecls.back());
+                    ApplyCallSiteIfDynamic(Fn->Name.isDynamicIdent(), ResolvedName, Record.OrderedDecls.back());
                 }
             }
             else if (DeclNode->getKind() == frontend::ast::DeclKind::Var)
             {
                 const auto* Var = frontend::ast::cast<frontend::ast::VarDecl>(DeclNode);
-                std::uint32_t NextFieldOrd = static_cast<std::uint32_t>(Record.OrderedDecls.size());
                 for (const auto& Binding : Var->Bindings)
                 {
                     if (Binding.Target == nullptr || Binding.Target->isTuple())
@@ -1699,28 +1263,9 @@ namespace ink::sema
                         continue;
                     }
                     const auto* BName = Binding.Target->name();
-                    core::Name ResolvedVarName = core::NAME_None;
-                    bool IsDyn = false;
-                    if (BName != nullptr && BName->isIdentifier())
-                    {
-                        ResolvedVarName = BName->identifier();
-                    }
-                    else if (BName != nullptr && BName->isDynamicIdent())
-                    {
-                        const auto Dyn = ResolveDynamicDeclName(BName->dynamicIdent());
-                        if (Session.queryEngine().hasPendingExpansionWait())
-                        {
-                            return {ExpandControlFlow::Deferred};
-                        }
-                        if (!Dyn)
-                        {
-                            AnyError = true;
-                            continue;
-                        }
-                        ResolvedVarName = *Dyn;
-                        IsDyn = true;
-                    }
-                    else
+                    const auto ResolvedVarName = BName ? ResolveName(*BName) : core::NAME_None;
+                    INK_RETURN_IF(Session.queryEngine().hasPendingExpansionWait(), ExpandDeclControlResult{ExpandControlFlow::Deferred});
+                    if (ResolvedVarName == core::NAME_None)
                     {
                         continue;
                     }
@@ -1741,42 +1286,43 @@ namespace ink::sema
                     const bool RegOk = RegisterGeneratedDecl(std::move(Header), BName->Span, Entry);
                     AnyError |= !RegOk;
                     const hir::DefId Def = Record.OrderedDecls.back();
-                    ApplyCallSiteIfDynamic(IsDyn, ResolvedVarName, Def);
+                    ApplyCallSiteIfDynamic(BName->isDynamicIdent(), ResolvedVarName, Def);
 
                     SemVarDetail Detail;
-                    if (Record.Kind != DeclContainerKind::ModuleTopLevel)
-                    {
-                        Detail.DirectFieldOrdinal = NextFieldOrd++;
-                    }
                     Detail.Mutability = Var->Mutability;
                     Detail.HasInitializer = Binding.Init != nullptr;
                     Detail.TypeSyntax = Binding.Type;
                     Detail.DefaultExprAst = Binding.Init;
                     Detail.DefinitionScope = EvalScope;
-                    Session.storeVarDetail(Def, std::move(Detail));
+                    Session.registerVarSyntax(Def, std::move(Detail));
                 }
             }
             else if (DeclNode->getKind() == frontend::ast::DeclKind::TypeAlias)
             {
                 const auto* Alias = frontend::ast::cast<frontend::ast::TypeAliasDecl>(DeclNode);
-                if (!Alias->Name.isIdentifier())
+                const auto ResolvedName = ResolveName(Alias->Name);
+                INK_RETURN_IF(Session.queryEngine().hasPendingExpansionWait(), ExpandDeclControlResult{ExpandControlFlow::Deferred});
+                if (ResolvedName == core::NAME_None)
                 {
                     continue;
                 }
                 SemDeclHeader Header;
                 Header.Kind = SemDeclKind::TypeAlias;
-                Header.Name = Alias->Name.identifier();
+                Header.Name = ResolvedName;
                 Header.Visibility = Alias->modifiers().Visibility;
                 Header.IsTemplate = Alias->modifiers().Template != nullptr;
                 Header.Origin.Span = Alias->getSourceRange();
                 Header.Origin.KeywordTokenOrdinal = Alias->Introducer.PrePruneOrdinal;
                 Header.AstDecl = Alias;
                 AnyError |= !RegisterGeneratedDecl(std::move(Header), Alias->Name.Span, ScopeBindingEntry{});
+                ApplyCallSiteIfDynamic(Alias->Name.isDynamicIdent(), ResolvedName, Record.OrderedDecls.back());
             }
             else if (DeclNode->getKind() == frontend::ast::DeclKind::CompositeType)
             {
                 const auto* Comp = frontend::ast::cast<frontend::ast::CompositeTypeDecl>(DeclNode);
-                if (!Comp->Name.isIdentifier())
+                const auto ResolvedName = ResolveName(Comp->Name);
+                INK_RETURN_IF(Session.queryEngine().hasPendingExpansionWait(), ExpandDeclControlResult{ExpandControlFlow::Deferred});
+                if (ResolvedName == core::NAME_None)
                 {
                     continue;
                 }
@@ -1796,7 +1342,7 @@ namespace ink::sema
                     Header.Kind = SemDeclKind::Enum;
                     break;
                 }
-                Header.Name = Comp->Name.identifier();
+                Header.Name = ResolvedName;
                 Header.Visibility = Comp->modifiers().Visibility;
                 Header.IsTemplate = Comp->modifiers().Template != nullptr;
                 Header.IsOpaqueFfi = !Comp->Members.has_value();
@@ -1804,23 +1350,27 @@ namespace ink::sema
                 Header.Origin.KeywordTokenOrdinal = Comp->Introducer.PrePruneOrdinal;
                 Header.AstDecl = Comp;
                 AnyError |= !RegisterGeneratedDecl(std::move(Header), Comp->Name.Span, ScopeBindingEntry{});
+                ApplyCallSiteIfDynamic(Comp->Name.isDynamicIdent(), ResolvedName, Record.OrderedDecls.back());
             }
             else if (DeclNode->getKind() == frontend::ast::DeclKind::Interface)
             {
                 const auto* Iface = frontend::ast::cast<frontend::ast::InterfaceDecl>(DeclNode);
-                if (!Iface->Name.isIdentifier())
+                const auto ResolvedName = ResolveName(Iface->Name);
+                INK_RETURN_IF(Session.queryEngine().hasPendingExpansionWait(), ExpandDeclControlResult{ExpandControlFlow::Deferred});
+                if (ResolvedName == core::NAME_None)
                 {
                     continue;
                 }
                 SemDeclHeader Header;
                 Header.Kind = SemDeclKind::Interface;
-                Header.Name = Iface->Name.identifier();
+                Header.Name = ResolvedName;
                 Header.Visibility = Iface->modifiers().Visibility;
                 Header.IsTemplate = Iface->modifiers().Template != nullptr;
                 Header.Origin.Span = Iface->getSourceRange();
                 Header.Origin.KeywordTokenOrdinal = Iface->Introducer.PrePruneOrdinal;
                 Header.AstDecl = Iface;
                 AnyError |= !RegisterGeneratedDecl(std::move(Header), Iface->Name.Span, ScopeBindingEntry{});
+                ApplyCallSiteIfDynamic(Iface->Name.isDynamicIdent(), ResolvedName, Record.OrderedDecls.back());
             }
             else if (DeclNode->getKind() == frontend::ast::DeclKind::EnumCase)
             {
@@ -1832,32 +1382,25 @@ namespace ink::sema
                     continue;
                 }
                 const auto* Owner = Session.findLoadedDeclHeader(Record.ContainerDef);
-                hir::DefId PrevVar;
-                for (auto It = Record.OrderedDecls.rbegin(); It != Record.OrderedDecls.rend(); ++It)
-                {
-                    if (const auto* H = Session.findLoadedDeclHeader(*It); H && H->Kind == SemDeclKind::EnumVariant)
-                    {
-                        PrevVar = *It;
-                        break;
-                    }
-                }
                 for (const auto& Variant : Case->Variants)
                 {
-                    if (!Variant.Name.isIdentifier())
+                    const auto ResolvedName = ResolveName(Variant.Name);
+                    INK_RETURN_IF(Session.queryEngine().hasPendingExpansionWait(), ExpandDeclControlResult{ExpandControlFlow::Deferred});
+                    if (ResolvedName == core::NAME_None)
                     {
                         continue;
                     }
                     SemDeclHeader Header;
                     Header.Kind = SemDeclKind::EnumVariant;
-                    Header.Name = Variant.Name.identifier();
+                    Header.Name = ResolvedName;
                     Header.Visibility = Owner ? Owner->Visibility : frontend::ast::VisibilityKind::Default;
                     Header.Origin.Span = Variant.Span;
                     Header.Origin.KeywordTokenOrdinal = Variant.Introducer.PrePruneOrdinal;
                     Header.AstDecl = Case;
                     AnyError |= !RegisterGeneratedDecl(std::move(Header), Variant.Name.Span, ScopeBindingEntry{});
+                    ApplyCallSiteIfDynamic(Variant.Name.isDynamicIdent(), ResolvedName, Record.OrderedDecls.back());
                     const hir::DefId Def = Record.OrderedDecls.back();
-                    Session.storeEnumVariantDetail(Def, SemEnumVariantDetail{.HasExplicitValue = Variant.Discriminant != nullptr, .DiscriminantExprAst = Variant.Discriminant, .PreviousVariant = PrevVar});
-                    PrevVar = Def;
+                    Session.storeEnumVariantDetail(Def, SemEnumVariantDetail{.HasExplicitValue = Variant.Discriminant != nullptr, .DiscriminantExprAst = Variant.Discriminant});
                 }
             }
             else if (DeclNode->getKind() == frontend::ast::DeclKind::Attribute)
@@ -1870,13 +1413,15 @@ namespace ink::sema
                     AnyError = true;
                     continue;
                 }
-                if (!AttrAst->Name.isIdentifier())
+                const auto ResolvedName = ResolveName(AttrAst->Name);
+                INK_RETURN_IF(Session.queryEngine().hasPendingExpansionWait(), ExpandDeclControlResult{ExpandControlFlow::Deferred});
+                if (ResolvedName == core::NAME_None)
                 {
                     continue;
                 }
                 SemDeclHeader Header;
                 Header.Kind = SemDeclKind::Attribute;
-                Header.Name = AttrAst->Name.identifier();
+                Header.Name = ResolvedName;
                 Header.Visibility = AttrAst->modifiers().Visibility;
                 Header.IsComptime = AttrAst->modifiers().IsComptime;
                 Header.IsTemplate = AttrAst->modifiers().Template != nullptr;
@@ -1884,6 +1429,7 @@ namespace ink::sema
                 Header.Origin.KeywordTokenOrdinal = AttrAst->Introducer.PrePruneOrdinal;
                 Header.AstDecl = AttrAst;
                 AnyError |= !RegisterGeneratedDecl(std::move(Header), AttrAst->Name.Span, ScopeBindingEntry{});
+                ApplyCallSiteIfDynamic(AttrAst->Name.isDynamicIdent(), ResolvedName, Record.OrderedDecls.back());
             }
             else if (DeclNode->getKind() == frontend::ast::DeclKind::Decorator)
             {
@@ -1895,13 +1441,15 @@ namespace ink::sema
                     AnyError = true;
                     continue;
                 }
-                if (!DecoAst->Name.isIdentifier())
+                const auto ResolvedName = ResolveName(DecoAst->Name);
+                INK_RETURN_IF(Session.queryEngine().hasPendingExpansionWait(), ExpandDeclControlResult{ExpandControlFlow::Deferred});
+                if (ResolvedName == core::NAME_None)
                 {
                     continue;
                 }
                 SemDeclHeader Header;
                 Header.Kind = SemDeclKind::Decorator;
-                Header.Name = DecoAst->Name.identifier();
+                Header.Name = ResolvedName;
                 Header.Visibility = DecoAst->modifiers().Visibility;
                 Header.IsComptime = true;
                 Header.IsTemplate = DecoAst->modifiers().Template != nullptr;
@@ -1909,6 +1457,7 @@ namespace ink::sema
                 Header.Origin.KeywordTokenOrdinal = DecoAst->Introducer.PrePruneOrdinal;
                 Header.AstDecl = DecoAst;
                 AnyError |= !RegisterGeneratedDecl(std::move(Header), DecoAst->Name.Span, ScopeBindingEntry{});
+                ApplyCallSiteIfDynamic(DecoAst->Name.isDynamicIdent(), ResolvedName, Record.OrderedDecls.back());
             }
             else if (DeclNode->getKind() == frontend::ast::DeclKind::Extend)
             {
@@ -2106,8 +1655,44 @@ namespace ink::sema
         }
     } // namespace
 
-    bool DeclExpander::expandWorkItemsToFixedPoint(std::span<PendingContainerEntry> Containers, std::span<const ModuleId> SccModules)
+    bool DeclExpander::expandWorkItemsToFixedPoint(std::span<PendingContainerEntry> Containers, std::span<const ModuleId> SccModules, ExpansionPass Pass)
     {
+        const auto Select = [&](const frontend::ast::Decl* Decl, ScopeId Scope)
+        {
+            using namespace frontend::ast;
+            INK_RETURN_IF(Pass == ExpansionPass::All, true);
+            INK_RETURN_IF(Pass == ExpansionPass::MetaDeclarations, Decl->getKind() == DeclKind::Attribute || Decl->getKind() == DeclKind::Decorator);
+            // Control declarations stay deferred by the two-phase rules. Each
+            // queued binding or variant below has a single dynamic name.
+            const Expr* ExprToEvaluate = nullptr;
+            switch (Decl->getKind())
+            {
+            case DeclKind::Splice:
+                ExprToEvaluate = cast<SpliceDecl>(Decl)->Splice->Inner;
+                break;
+            case DeclKind::Var:
+                ExprToEvaluate = cast<VarDecl>(Decl)->Bindings.front().Target->name()->dynamicIdent()->NameExpr;
+                break;
+            case DeclKind::EnumCase:
+                ExprToEvaluate = cast<EnumCaseDecl>(Decl)->Variants.front().Name.dynamicIdent()->NameExpr;
+                break;
+            case DeclKind::Func:
+                ExprToEvaluate = cast<FuncDecl>(Decl)->Name.dynamicIdent()->NameExpr;
+                break;
+            case DeclKind::CompositeType:
+                ExprToEvaluate = cast<CompositeTypeDecl>(Decl)->Name.dynamicIdent()->NameExpr;
+                break;
+            case DeclKind::TypeAlias:
+                ExprToEvaluate = cast<TypeAliasDecl>(Decl)->Name.dynamicIdent()->NameExpr;
+                break;
+            case DeclKind::Interface:
+                ExprToEvaluate = cast<InterfaceDecl>(Decl)->Name.dynamicIdent()->NameExpr;
+                break;
+            default:
+                return false;
+            }
+            return !referencesTemplateParameter(Session, ExprToEvaluate, Scope);
+        };
         struct WorkItem
         {
                 std::uint32_t ProducerIndex = 0;
@@ -2119,7 +1704,10 @@ namespace ink::sema
                 PendingExpansionMask Mask;
                 ComptimeForResumeState Resume;
                 ExpansionWaitRecord LastWait;
+                std::size_t BeforeStaticIndex = 0;
+                std::vector<std::variant<hir::DefId, const StaticValidationItem*>> Output;
                 bool Completed = false;
+                bool KeepDeferred = false;
                 bool Failed = false;
         };
 
@@ -2134,6 +1722,10 @@ namespace ink::sema
         };
 
         std::vector<WorkItem> Items;
+        // A mounted decorator may already have appended blocks to the queue's
+        // tail before the first pending item runs. Keep their original anchors
+        // apart from the blocks emitted by individual pending work items.
+        std::vector<std::vector<const StaticValidationItem*>> TailValidations(Containers.size());
         for (std::size_t CIdx = 0U; CIdx < Containers.size(); ++CIdx)
         {
             PendingContainerEntry& Cont = Containers[CIdx];
@@ -2142,9 +1734,11 @@ namespace ink::sema
                 continue;
             }
             const core::SourceId Src = Cont.SrcMod != nullptr ? Cont.SrcMod->sourceId() : core::SourceId{};
+            TailValidations[CIdx] = std::move(Cont.Record->ValidationItems);
+            Cont.Record->ValidationItems.clear();
             auto Deferred = std::move(Cont.Record->DeferredPendingDecls);
             Cont.Record->DeferredPendingDecls.clear();
-            for (const frontend::ast::Decl* D : Deferred)
+            for (const auto& [D, BeforeStaticIndex] : Deferred)
             {
                 if (D == nullptr)
                 {
@@ -2154,9 +1748,17 @@ namespace ink::sema
                 Item.ProducerIndex = static_cast<std::uint32_t>(Items.size());
                 Item.ContainerIdx = CIdx;
                 Item.AstDecl = D;
+                Item.BeforeStaticIndex = BeforeStaticIndex;
                 Item.ContainerScope = Cont.Record->ContainerScope;
                 Item.Source = Src;
                 Item.Span = D->getSourceRange();
+                if (!Select(D, Item.ContainerScope))
+                {
+                    Item.KeepDeferred = true;
+                    Item.Completed = true;
+                    Items.push_back(std::move(Item));
+                    continue;
+                }
                 Item.Mask.ProducerIndex = Item.ProducerIndex;
                 collectStaticNamesFromDecls(std::span(&D, 1U), Item.Mask);
                 if (!Item.Mask.KnownStaticNames.empty() || Item.Mask.HasWildcardSpliceOrDynamic)
@@ -2171,6 +1773,26 @@ namespace ink::sema
         const auto SnapshotOf = [&](const PendingContainerEntry& Cont) -> ContainerSnapshot
         {
             return ContainerSnapshot{Cont.Record->OrderedDecls.size(), Cont.Record->DeclarationPositions.size(), Cont.Record->ValidationItems.size(), Cont.Record->ExpandedBases.size(), Session.declHeaderCount(Cont.ModId), Session.extendRegistry().ownedExtensionsOf(Cont.ModId).size()};
+        };
+
+        // Retain only committed segments. A suspended loop can resume after a different producer has run.
+        const auto RetainOutput = [&](WorkItem& Item, const ContainerSnapshot& Before)
+        {
+            const auto& Record = *Containers[Item.ContainerIdx].Record;
+            std::size_t Decl = Before.OrderedDecls;
+            for (std::size_t V = Before.ValidationItems; V < Record.ValidationItems.size(); ++V)
+            {
+                const auto* Block = Record.ValidationItems[V];
+                while (Decl < Record.OrderedDecls.size() && Decl + V < *Block->Position->ExpandedOrder)
+                {
+                    Item.Output.emplace_back(Record.OrderedDecls[Decl++]);
+                }
+                Item.Output.emplace_back(Block);
+            }
+            for (; Decl < Record.OrderedDecls.size(); ++Decl)
+            {
+                Item.Output.emplace_back(Record.OrderedDecls[Decl]);
+            }
         };
 
         const auto RollbackTo = [&](PendingContainerEntry& Cont, const ContainerSnapshot& Snap)
@@ -2224,13 +1846,45 @@ namespace ink::sema
             return Ok;
         };
 
-        const auto RunItemOnce = [&](WorkItem& Item, bool TrackPrefixSegments) -> ExpandDeclControlResult
+        const auto RunItemOnce = [&](WorkItem& Item, bool TrackPrefixSegments, ExpandedContainer* Output = nullptr) -> ExpandDeclControlResult
         {
             PendingContainerEntry& Cont = Containers[Item.ContainerIdx];
             LabelScopeStack LocalLabels;
-            std::uint64_t StepCounter = 0U;
+            std::uint32_t NextLoopId = 0U;
             Item.Resume.TrackPrefixSegments = TrackPrefixSegments && Item.AstDecl->getKind() == frontend::ast::DeclKind::ComptimeFor;
-            return expandDeclList(*Cont.Record, Cont.Record->ContainerScope, std::span(&Item.AstDecl, 1U), Cont.BaseHygiene, Cont.Chain, false, LocalLabels, StepCounter, {}, &Item.Resume);
+            const auto Before = Evaluator.saveBudget();
+            const auto FirstOutput = Cont.Record->OrderedDecls.size();
+            Evaluator.beginExpansionBudgetScope();
+            const auto Control = expandDeclList(Output ? *Output : *Cont.Record, Cont.Record->ContainerScope, std::span(&Item.AstDecl, 1U), Cont.BaseHygiene, Cont.Chain, false, LocalLabels, NextLoopId, {}, &Item.Resume);
+            const auto Used = Evaluator.endExpansionBudgetScope();
+            if (!TrackPrefixSegments || Control.Flow == ExpandControlFlow::Deferred || Session.queryEngine().hasPendingExpansionWait())
+            {
+                Evaluator.restoreBudget(Before);
+            }
+            else
+            {
+                const auto RetainSteps = [&](hir::DefId Def)
+                {
+                    const auto* Header = Session.findLoadedDeclHeader(Def);
+                    if (Header && !Header->Origin.ExpansionChain.empty())
+                    {
+                        const auto& Root = Header->Origin.ExpansionChain.front();
+                        ChainSteps[{Root.OriginModule.Index, Root.PrePruneTokenOrdinal, Cont.Record->InstanceKey}] = Used;
+                    }
+                };
+                for (const auto& Prefix : Item.Output)
+                {
+                    if (const auto* Def = std::get_if<hir::DefId>(&Prefix))
+                    {
+                        RetainSteps(*Def);
+                    }
+                }
+                for (auto I = FirstOutput; I < Cont.Record->OrderedDecls.size(); ++I)
+                {
+                    RetainSteps(Cont.Record->OrderedDecls[I]);
+                }
+            }
+            return Control;
         };
 
         if (!SccModules.empty())
@@ -2263,6 +1917,7 @@ namespace ink::sema
                 WorkItem& Item = Items[Idx];
                 PendingContainerEntry& Cont = Containers[Item.ContainerIdx];
                 const ContainerSnapshot Snap = SnapshotOf(Cont);
+                const ExpansionQueryScope Active(Cont.Query);
                 const std::size_t PrevIterCount = Item.Resume.NextIterationIndex;
 
                 ExpansionDeferTrap DeferTrap(Session.queryEngine());
@@ -2277,6 +1932,10 @@ namespace ink::sema
                     {
                         RollbackTo(Cont, Snap);
                     }
+                    else
+                    {
+                        RetainOutput(Item, Snap);
+                    }
                     Item.LastWait = DeferTrap.takeWaitRecord();
                     continue;
                 }
@@ -2285,6 +1944,7 @@ namespace ink::sema
                 DiagGuard.finish(AttemptDisposition::Retain);
                 Session.diagEmitter().finishAttempt(Item.Resume.RetainedPrefixDiags, AttemptDisposition::Commit);
                 Session.diagEmitter().finishAttempt(AttemptDiags, AttemptDisposition::Commit);
+                RetainOutput(Item, Snap);
                 const bool AttrOk = NotifyAdded(Cont, Snap.OrderedDecls);
                 const bool Ok = Ctrl.Flow != ExpandControlFlow::Error && AttrOk;
                 Item.Completed = Ok;
@@ -2299,118 +1959,182 @@ namespace ink::sema
             }
 
             // Phase B: zero-progress round with remaining blocked items -> Speculative Recheck (arch-sema-expansion-recheck).
-            struct ProducedSymbol
-            {
-                    ModuleId OwnerMod;
-                    ScopeId ContainerScope;
-                    core::Name Name = core::NAME_None;
-                    bool IsPublic = false;
-                    bool IsExtend = false;
-            };
             struct TrialResult
             {
-                    bool Succeeded = false;
-                    std::vector<SpeculativeLookupObservation> ObservedLookups;
-                    std::vector<ProducedSymbol> Produced;
+                    ContainerSnapshot Before;
+                    std::vector<SpeculativeLookupObservation> Reads;
             };
 
-            std::unordered_map<std::size_t, TrialResult> Trials;
-            for (const std::size_t Idx : Remaining)
+            const auto Probe = [&](WorkItem& Work, ExpandedContainer* Output, std::vector<SpeculativeLookupObservation>& Reads)
             {
-                INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
-                WorkItem& Item = Items[Idx];
-                PendingContainerEntry& Cont = Containers[Item.ContainerIdx];
-                const ContainerSnapshot Snap = SnapshotOf(Cont);
-                const std::size_t PrevIter = Item.Resume.NextIterationIndex;
-                TrialResult Trial;
-                {
-                    SpeculativeTrialGuard TrialQueryGuard(Session.queryEngine());
-                    SuspendPendingExpansionsGuard SuspendGuard(Session.nameResolver());
-                    SpeculativeLookupObserverGuard ObsGuard(Session.nameResolver(), Trial.ObservedLookups);
-                    CandidateDiagnostics TrialCand;
-                    CandidateEffectScope CandGuard(Session.diagEmitter(), TrialCand);
-                    AttemptDiagnostics TrialAttempt;
-                    AttemptScopeGuard DiagGuard(Session.diagEmitter(), TrialAttempt);
-                    const ExpandDeclControlResult Ctrl = RunItemOnce(Item, false);
-                    Trial.Succeeded = Ctrl.Flow != ExpandControlFlow::Error && TrialAttempt.HardErrors == 0U;
-                    for (std::size_t D = Snap.OrderedDecls; D < Cont.Record->OrderedDecls.size(); ++D)
-                    {
-                        if (const auto* Hdr = Session.findLoadedDeclHeader(Cont.Record->OrderedDecls[D]))
-                        {
-                            Trial.Produced.push_back(ProducedSymbol{Cont.ModId, Cont.Record->ContainerScope, Hdr->Name, Hdr->Visibility == frontend::ast::VisibilityKind::Public, Hdr->Kind == SemDeclKind::Extend});
-                        }
-                    }
-                    DiagGuard.finish(AttemptDisposition::Discard);
-                    Session.queryEngine().discardCandidateEffects(TrialCand);
-                }
-                RollbackTo(Cont, Snap);
-                Item.Resume.NextIterationIndex = PrevIter;
-                Trials.emplace(Idx, std::move(Trial));
-            }
-
-            const auto DoesTrialAffectLookup = [&](const TrialResult& Prod, const SpeculativeLookupObservation& Obs) -> bool
-            {
-                for (const ProducedSymbol& Sym : Prod.Produced)
-                {
-                    if (Sym.IsExtend)
-                    {
-                        return true;
-                    }
-                    if (Sym.Name == core::NAME_None || Sym.Name != Obs.Name)
-                    {
-                        continue;
-                    }
-                    if (Obs.QualifiedModule.has_value())
-                    {
-                        if (*Obs.QualifiedModule == Sym.OwnerMod)
-                        {
-                            return true;
-                        }
-                        continue;
-                    }
-                    if (Obs.UseScope.valid())
-                    {
-                        const ModuleId ObsMod = Session.nameResolver().scope(Obs.UseScope).OwnerModule;
-                        if (Sym.ContainerScope == Obs.UseScope || ObsMod == Sym.OwnerMod || (Sym.IsPublic && !SccModules.empty()))
-                        {
-                            return true;
-                        }
-                    }
-                }
-                return false;
+                SpeculativeTrialGuard TrialGuard(Session.queryEngine());
+                SpeculativeLookupObserverGuard Observer(Session.nameResolver(), Reads);
+                CandidateDiagnostics Effects;
+                CandidateEffectScope Candidate(Session.diagEmitter(), Effects);
+                AttemptDiagnostics Attempt;
+                AttemptScopeGuard Guard(Session.diagEmitter(), Attempt);
+                const auto Ctrl = RunItemOnce(Work, false, Output);
+                const bool Ok = Ctrl.Flow != ExpandControlFlow::Error && !Attempt.HardErrors;
+                Guard.finish(AttemptDisposition::Discard);
+                Session.queryEngine().discardCandidateEffects(Effects);
+                return Ok;
             };
-
             std::unordered_map<std::size_t, std::vector<std::size_t>> AffectedBy;
             std::vector<std::size_t> StableItems;
             std::vector<std::size_t> SucceededItems;
-            for (const std::size_t Idx : Remaining)
             {
-                const TrialResult& Trial = Trials[Idx];
-                if (!Trial.Succeeded)
+                // Keep provisional symbols visible until *all* producers have
+                // reached a fixed point. A blocked producer may itself introduce
+                // a better overload once another producer has supplied its input.
+                SuspendPendingExpansionsGuard SuspendGuard(Session.nameResolver());
+                std::unordered_map<std::size_t, TrialResult> Trials;
+                std::unordered_map<hir::DefId, std::size_t, hir::DefIdHash> Producers;
+                std::unordered_map<core::Name, std::vector<std::size_t>> ByName;
+                std::vector<std::size_t> Extensions;
+                const auto Rebind = [&]()
                 {
-                    continue;
-                }
-                SucceededItems.push_back(Idx);
-                for (const std::size_t OtherIdx : Remaining)
-                {
-                    if (OtherIdx == Idx || !Trials[OtherIdx].Succeeded)
+                    if (!SccModules.empty())
                     {
-                        continue;
+                        static_cast<void>(Imports.rebindModuleSccImports(SccModules, false));
                     }
-                    const bool Affected = std::ranges::any_of(Trial.ObservedLookups, [&](const SpeculativeLookupObservation& Obs)
-                                                              {
-                                                                  return DoesTrialAffectLookup(Trials[OtherIdx], Obs);
-                                                              });
-                    if (Affected)
-                    {
-                        AffectedBy[Idx].push_back(OtherIdx);
-                    }
-                }
-                if (AffectedBy[Idx].empty())
+                };
+                while (Trials.size() < Remaining.size() && !Session.options().Cancel.isCancelled())
                 {
-                    StableItems.push_back(Idx);
+                    const auto Previous = Trials.size();
+                    for (const auto Idx : Remaining)
+                    {
+                        if (Trials.contains(Idx))
+                        {
+                            continue;
+                        }
+                        auto& Item = Items[Idx];
+                        auto& Cont = Containers[Item.ContainerIdx];
+                        TrialResult Trial;
+                        Trial.Before = SnapshotOf(Cont);
+                        if (!Probe(Item, nullptr, Trial.Reads))
+                        {
+                            RollbackTo(Cont, Trial.Before);
+                            continue;
+                        }
+                        for (std::size_t D = Trial.Before.OrderedDecls; D < Cont.Record->OrderedDecls.size(); ++D)
+                        {
+                            const auto Def = Cont.Record->OrderedDecls[D];
+                            Producers.emplace(Def, Idx);
+                            if (const auto* Header = Session.findLoadedDeclHeader(Def))
+                            {
+                                if (Header->Kind == SemDeclKind::Extend)
+                                {
+                                    Extensions.push_back(Idx);
+                                }
+                                else if (Header->Name != core::NAME_None)
+                                {
+                                    ByName[Header->Name].push_back(Idx);
+                                }
+                            }
+                        }
+                        Trials.emplace(Idx, std::move(Trial));
+                        SucceededItems.push_back(Idx);
+                    }
+                    if (Trials.size() == Previous)
+                    {
+                        break;
+                    }
+                    Rebind();
                 }
+
+                for (const auto Idx : SucceededItems)
+                {
+                    const auto& Reads = Trials.at(Idx).Reads;
+                    auto& Edges = AffectedBy[Idx];
+                    const auto AddDependency = [&](hir::DefId Def)
+                    {
+                        if (const auto It = Producers.find(Def); It != Producers.end() && It->second != Idx)
+                        {
+                            Edges.push_back(It->second);
+                        }
+                    };
+                    bool NeedsReplay = !Extensions.empty();
+                    for (const auto& Read : Reads)
+                    {
+                        NeedsReplay |= ByName.contains(Read.Name);
+                        if (Read.Selected.valid())
+                        {
+                            AddDependency(Read.Selected);
+                        }
+                        else
+                        {
+                            for (const auto Def : Read.Decls)
+                            {
+                                AddDependency(Def);
+                            }
+                        }
+                    }
+                    if (NeedsReplay)
+                    {
+                        // The child isolates the replay's own output while preserving
+                        // the original lexical use site and all provisional names.
+                        auto& Input = Items[Idx];
+                        auto& Cont = Containers[Input.ContainerIdx];
+                        ExpandedContainer Output;
+                        Output.Kind = Cont.Record->Kind;
+                        Output.InstanceKey = Cont.Record->InstanceKey;
+                        Output.ContainerDef = Cont.Record->ContainerDef;
+                        Output.ContainerScope = Session.nameResolver().createScope(Input.ContainerScope, Cont.ModId, Session.nameResolver().scope(Input.ContainerScope).Kind, Output.ContainerDef);
+                        PendingContainerEntry Temp = Cont;
+                        Temp.Record = &Output;
+                        const auto Before = SnapshotOf(Temp);
+                        std::vector<SpeculativeLookupObservation> Replayed;
+                        const bool Ok = Probe(Input, &Output, Replayed);
+                        RollbackTo(Temp, Before);
+
+                        // Match every occurrence in use order. An unchanged call
+                        // of the same name must not hide another call's new winner.
+                        auto Next = Replayed.begin();
+                        for (const auto& Read : Reads)
+                        {
+                            const auto Candidates = ByName.find(Read.Name);
+                            if (Candidates == ByName.end() && Extensions.empty())
+                            {
+                                continue;
+                            }
+                            Next = std::find_if(Next, Replayed.end(), [&](const SpeculativeLookupObservation& Result)
+                                                {
+                                                    return Result.Name == Read.Name && Result.QualifiedModule == Read.QualifiedModule;
+                                                });
+                            const bool Same = Next != Replayed.end() && (Read.Selected.valid() ? Read.Selected == Next->Selected && Read.Instance == Next->Instance : Next->Kind == Read.Kind && Next->Decls == Read.Decls);
+                            if (Same)
+                            {
+                                ++Next;
+                                continue;
+                            }
+                            if (Ok && Next != Replayed.end() && Next->Selected.valid() && Producers.contains(Next->Selected))
+                            {
+                                Edges.push_back(Producers.at(Next->Selected));
+                            }
+                            else
+                            {
+                                if (Candidates != ByName.end())
+                                {
+                                    Edges.insert(Edges.end(), Candidates->second.begin(), Candidates->second.end());
+                                }
+                                Edges.insert(Edges.end(), Extensions.begin(), Extensions.end());
+                            }
+                            break;
+                        }
+                    }
+                    if (Edges.empty())
+                    {
+                        StableItems.push_back(Idx);
+                    }
+                }
+                // Snapshots are nested across both containers and modules.
+                for (auto It = SucceededItems.rbegin(); It != SucceededItems.rend(); ++It)
+                {
+                    RollbackTo(Containers[Items[*It].ContainerIdx], Trials.at(*It).Before);
+                }
+                Rebind();
             }
+            INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
 
             // Case 1: Commit stable items (whose lookups are unaffected by any other pending item's products).
             if (!StableItems.empty())
@@ -2420,6 +2144,7 @@ namespace ink::sema
                     WorkItem& Item = Items[Idx];
                     PendingContainerEntry& Cont = Containers[Item.ContainerIdx];
                     const ContainerSnapshot Snap = SnapshotOf(Cont);
+                    const ExpansionQueryScope Active(Cont.Query);
                     AttemptDiagnostics FinalAttempt;
                     {
                         SuspendPendingExpansionsGuard SuspendGuard(Session.nameResolver());
@@ -2429,6 +2154,7 @@ namespace ink::sema
                         Session.nameResolver().removePendingExpansion(Item.ContainerScope, Item.ProducerIndex);
                         Session.diagEmitter().finishAttempt(Item.Resume.RetainedPrefixDiags, AttemptDisposition::Commit);
                         Session.diagEmitter().finishAttempt(FinalAttempt, AttemptDisposition::Commit);
+                        RetainOutput(Item, Snap);
                         const bool AttrOk = NotifyAdded(Cont, Snap.OrderedDecls);
                         const bool Ok = Ctrl.Flow != ExpandControlFlow::Error && AttrOk;
                         Item.Completed = Ok;
@@ -2562,6 +2288,7 @@ namespace ink::sema
             for (const std::size_t Idx : Remaining)
             {
                 WorkItem& Item = Items[Idx];
+                const ExpansionQueryScope Active(Containers[Item.ContainerIdx].Query);
                 AttemptDiagnostics FailAttempt;
                 AttemptScopeGuard DiagGuard(Session.diagEmitter(), FailAttempt);
                 static_cast<void>(RunItemOnce(Item, false));
@@ -2572,6 +2299,76 @@ namespace ink::sema
                 AllOk = false;
             }
             break;
+        }
+
+        // Items are grouped by container and retain source order. Do not let the fixed-point
+        // scheduler's order determine where a generated declaration appears.
+        for (const auto& Item : Items)
+        {
+            Containers[Item.ContainerIdx].Failed |= Item.Failed;
+        }
+        for (std::size_t First = 0; First < Items.size();)
+        {
+            const auto Index = Items[First].ContainerIdx;
+            if (Containers[Index].Failed)
+            {
+                ++First;
+                continue;
+            }
+            auto& Record = *Containers[Index].Record;
+            auto Decls = std::move(Record.OrderedDecls);
+            Record.OrderedDecls.clear();
+            Record.OrderedDecls.reserve(Decls.size());
+            Record.ValidationItems.clear();
+            std::size_t BlockCount = 0;
+            std::size_t Next = 0;
+            for (; First < Items.size() && Items[First].ContainerIdx == Index; ++First)
+            {
+                const WorkItem& Item = Items[First];
+                while (Next < Item.BeforeStaticIndex)
+                {
+                    Record.OrderedDecls.push_back(Decls[Next++]);
+                }
+                if (Item.KeepDeferred)
+                {
+                    Record.DeferredPendingDecls.push_back({Item.AstDecl, Record.OrderedDecls.size()});
+                    continue;
+                }
+                for (const auto& Product : Item.Output)
+                {
+                    if (const auto* Def = std::get_if<hir::DefId>(&Product))
+                    {
+                        Record.OrderedDecls.push_back(*Def);
+                    }
+                    else
+                    {
+                        StaticValidationItem Block = *std::get<const StaticValidationItem*>(Product);
+                        Block.Position = Session.allocateDeclPosition({nullptr, static_cast<std::uint32_t>(Record.OrderedDecls.size() + BlockCount++)});
+                        Record.ValidationItems.push_back(Session.allocateValidationItem(std::move(Block)));
+                    }
+                }
+            }
+            // In-place products precede the decorator tail. Its temporary
+            // insertion coordinates include mounted validators, which share
+            // their declaration's final position instead of consuming one.
+            const auto Added = Record.OrderedDecls.size() - Next + BlockCount;
+            std::size_t Mounted = 0;
+            for (const auto* Item : TailValidations[Index])
+            {
+                if (Item->BlockAst)
+                {
+                    auto Copy = *Item;
+                    Copy.Position = Session.allocateDeclPosition({nullptr, static_cast<std::uint32_t>(*Item->Position->ExpandedOrder + Added - Mounted)});
+                    Record.ValidationItems.push_back(Session.allocateValidationItem(std::move(Copy)));
+                }
+                else
+                {
+                    Record.ValidationItems.push_back(Item);
+                    ++Mounted;
+                }
+            }
+            const auto Remaining = Decls.size() - Record.OrderedDecls.size();
+            Record.OrderedDecls.insert(Record.OrderedDecls.end(), Decls.begin() + Next, Decls.begin() + Next + Remaining);
         }
 
         // Clean up any leftover masks (defensive).

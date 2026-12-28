@@ -34,7 +34,7 @@ namespace ink::sema
                         INK_RETURN_IF(Info->CopyAssign.valid(), (AssignmentUpdate{AssignmentUpdateKind::CopyAssign, Info->CopyAssign}));
                     }
                     const auto* Layout = Session.layoutTable().findLayout(Type);
-                    const bool Record = Info && !Info->EnumTagType.valid() && !Info->IsUnion && (!Layout || !Layout->IsUnion);
+                    const bool Record = (Value.Kind == SemTypeKind::Nominal || Value.Kind == SemTypeKind::NominalInstance) && Info && !Info->EnumTagType.valid() && !Info->IsUnion && (!Layout || !Layout->IsUnion);
                     if (Value.Kind == SemTypeKind::Array || Value.Kind == SemTypeKind::Tuple || Record)
                     {
                         auto& Items = Children.emplace_back();
@@ -51,7 +51,11 @@ namespace ink::sema
                         }
                         else
                         {
-                            for (const auto& Field : Info->Fields)
+                            if (Info->DirectBaseType.valid())
+                            {
+                                Items.push_back(build(Info->DirectBaseType, Move));
+                            }
+                            for (const auto& Field : Info->Fields.subspan(Info->DirectFieldStartIndex))
                             {
                                 Items.push_back(build(Field.FieldType, Move));
                             }

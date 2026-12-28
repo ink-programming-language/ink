@@ -32,10 +32,15 @@ public struct DummyAlloc
     // mem-new-delete / arch-sema-emission: #[globalAllocator] enforces mount target (INK-S0321), const non-import storage (INK-S0961), uniqueness across modules and dependencies (INK-S0960), static init (INK-S0966), and original primary-definition method signatures (INK-S0961).
     TEST(Stage3PackageSealTest, GlobalAllocatorChecksMountUniquenessInitAndMethods)
     {
+        // Local variable attributes are rejected before semantic checking.
+        {
+            BuiltinSemaTestHarness Invalid;
+            EXPECT_FALSE(Invalid.addSourceModule("app.mod", "func f() -> void { #[globalAllocator] const x: i32 = 1; }"));
+            EXPECT_TRUE(Invalid.hasDiagnostic(core::DiagnosticKind::ParserInvalidModifier)) << Invalid.dumpDiagnostics();
+        }
         // Wrong mount targets -> INK-S0321.
         for (const std::string& Source : {
                  std::string("#[globalAllocator]\nfunc f() -> void {}\n"),
-                 std::string("func f() -> void { #[globalAllocator] const x: i32 = 1; }\n"),
                  std::string("struct S { #[globalAllocator] static const x: i32 = 1; }\n"),
              })
         {
@@ -129,16 +134,16 @@ public struct DummyAlloc
             ASSERT_TRUE(Alloc.has_value());
             EXPECT_TRUE(Alloc->DefinedInCurrentPackage);
             EXPECT_TRUE(Alloc->DeclDef.valid());
-            EXPECT_TRUE(Alloc->AllocMethodDef.valid());
-            EXPECT_TRUE(Alloc->FreeMethodDef.valid());
+            EXPECT_TRUE(Alloc->AllocMethod.valid());
+            EXPECT_TRUE(Alloc->FreeMethod.valid());
             bool FoundDecl = false;
             bool FoundAlloc = false;
             bool FoundFree = false;
             for (const auto& Plan : Out.Reachability->symbolPlans())
             {
                 FoundDecl |= Plan.Def == Alloc->DeclDef && Plan.EmitRuntimeMachineCode;
-                FoundAlloc |= Plan.Def == Alloc->AllocMethodDef && Plan.EmitRuntimeMachineCode;
-                FoundFree |= Plan.Def == Alloc->FreeMethodDef && Plan.EmitRuntimeMachineCode;
+                FoundAlloc |= Plan.Def == Alloc->AllocMethod.MethodDef && Plan.EmitRuntimeMachineCode;
+                FoundFree |= Plan.Def == Alloc->FreeMethod.MethodDef && Plan.EmitRuntimeMachineCode;
             }
             EXPECT_TRUE(FoundDecl);
             EXPECT_TRUE(FoundAlloc);
@@ -190,7 +195,12 @@ public struct DummyAlloc
                         return std::vector<hir::DefId>{};
                     }
 
-                    std::expected<ModuleRootLookupResult, ModuleLoadError> lookupInModuleRootScope(core::Name) override
+                    std::expected<std::vector<hir::HirInitHookEntry>, ModuleLoadError> startupInitHooks() override
+                    {
+                        return std::vector<hir::HirInitHookEntry>{};
+                    }
+
+                    std::expected<ModuleRootLookupResult, ModuleLoadError> lookupInModuleRootScope(core::Name, ModuleRootLookupMode) override
                     {
                         return ModuleRootLookupResult{};
                     }
@@ -272,7 +282,7 @@ public struct DummyAlloc
         }
     }
 
-    // arch-sema-link-symbols: target-decorated Win32 stdcall symbols group by decorated bytes (so @4 and @8 stay distinct while matching decorations collide with INK-S0962/S0963/S0964), and reserved runtime entry violations report INK-S0969 in Sema.
+    // ffi-link-symbol / arch-sema-link-symbols: target-decorated Win32 stdcall symbols group by decorated bytes (so @4 and @8 stay distinct while matching decorations collide with INK-S0962/S0963/S0964), and reserved runtime entry violations report INK-S0969 in Sema.
     TEST(Stage3PackageSealTest, FfiDecoratedConflictsAndRuntimeEntryReservation)
     {
         const target::TargetContext Win32Target = makeTestTarget(target::TargetArch::X86, target::TargetOS::Windows);
@@ -338,7 +348,7 @@ public struct DummyAlloc
         }
     }
 
-    // arch-sema-target-failure: Win64 vectorcall Phase 5 target precheck catches parameter stack byte overflow on static methods as well as top-level functions before emission.
+    // ffi-abi / arch-sema-target-failure: Win64 vectorcall Phase 5 target precheck catches parameter stack byte overflow on static methods as well as top-level functions before emission.
     TEST(Stage3PackageSealTest, TargetPrecheckCatchesStaticMethodStackByteOverflow)
     {
         const target::TargetContext Win64Target = makeTestTarget(target::TargetArch::X86_64, target::TargetOS::Windows, "msvc");

@@ -49,12 +49,23 @@ namespace ink::codegen
     void FunctionEmitter::emitBlock(const hir::HirBlockStmt* Block, llvm::IRBuilder<>& Builder, llvm::function_ref<void()> BeforeCleanup)
     {
         INK_RETURN_IF(!Block || !canEmit(Builder));
-        if (Block->BreakTargetId != 0U)
+        if (Block->BreakTargetId == 0U)
         {
-            fail(*Block, "labeled block break lowering is not supported");
+            return emitScope(Block->Scope, Block->Statements, Builder, BeforeCleanup);
+        }
+
+        // An unrolled loop binds a separate block exit for the whole group and for each iteration.
+        if (JumpTargetsById.contains(Block->BreakTargetId))
+        {
+            fail(*Block, "duplicate active block break target");
             return;
         }
+        auto* Exit = llvm::BasicBlock::Create(Builder.getContext(), "block.end", ActiveFunction);
+        JumpTargetsById.emplace(Block->BreakTargetId, LoopJumpTargets{Exit, nullptr});
         emitScope(Block->Scope, Block->Statements, Builder, BeforeCleanup);
+        JumpTargetsById.erase(Block->BreakTargetId);
+        branchIfOpen(Exit, Builder);
+        enterBlockOrErase(Exit, Builder);
     }
 
     void FunctionEmitter::emitStmt(const hir::HirStmt* Stmt, llvm::IRBuilder<>& Builder)

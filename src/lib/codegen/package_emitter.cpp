@@ -9,8 +9,10 @@
 #include "ink/core/support/macro_utils.h"
 #include "ink/sema/driver/sema_driver.h"
 #include "ink/sema/emission/init_hook_scheduler.h"
+#include "ink/sema/reflect/runtime_reflect_plan.h"
 #include "ink/sema/session/module_interface.h"
 #include "ink/sema/session/sem_decl.h"
+#include "ink/sema/session/sema_records.h"
 #include "ink/sema/session/sema_session.h"
 #include "ink/sema/types/symbol_mangler.h"
 #include "ink/sema/types/type_key_encoder.h"
@@ -119,7 +121,7 @@ namespace ink::codegen
         AbiLowering Abi(LlvmMod.getContext(), Session.typeTable(), Session.layoutTable());
         GlobalDataEmitter Globals(LlvmMod, Session, Mangler, Abi, *Output.ReflectPlan);
         FunctionEmitter Functions(LlvmMod, Session, Mangler, Abi, Globals);
-        LocalNameAllocator LocalNames(LlvmMod, Session.target());
+        auto& LocalNames = Globals.localNames();
         LocalNames.reservePackageContext(Output, NativeImports);
         const auto FunctionFailure = [&](std::string_view Reason, core::SourceId Source = {}, core::SourceRange Span = {})
         {
@@ -163,6 +165,62 @@ namespace ink::codegen
             return checkSymbolCollision(MachineNames, Name, {Header, Literal && Linkage == sema::MachineLinkageKind::ExternalDecl});
         };
 
+        // Check known generated definitions against final, decorated names before creating shells.
+        const auto CheckGenerated = [&](const std::string& LlvmName, hir::DefId Owner) -> std::expected<void, core::Diagnostic>
+        {
+            const auto PhysicalName = LocalNames.machineNameForLlvmName(LlvmName);
+            if (const auto It = MachineNames.find(PhysicalName); It != MachineNames.end())
+            {
+                const auto& First = It->second.Header->Origin;
+                auto Diagnostic = core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenProgramLinkConflict>(First.Span, PhysicalName, "explicit symbol collides with a generated definition");
+                Diagnostic.source(First.Source);
+                if (const auto* Header = Owner.valid() ? Session.findLoadedDeclHeader(Owner) : nullptr)
+                {
+                    Diagnostic.related(core::DiagnosticRelatedKind::PreviousDeclaration, Header->Origin.Source, Header->Origin.Span);
+                }
+                return std::unexpected(std::move(Diagnostic).build());
+            }
+            LocalNames.reserveLlvmAndMachineName(LlvmName, PhysicalName);
+            return {};
+        };
+        for (const auto& Record : Output.ReflectPlan->typeDescs())
+        {
+            if (Record.Linkage == sema::ReflectMetadataLinkage::LocalInternal || Record.Linkage == sema::ReflectMetadataLinkage::ExternalDecl)
+            {
+                continue;
+            }
+            const auto Type = Record.TargetType;
+            const auto& Info = Session.typeTable().get(Type);
+            const auto Owner = Info.NominalDef;
+            INK_TRY(CheckGenerated(Mangler.mangleTypeDesc(Type), Owner));
+            if (Output.ReflectPlan->findTypeMetadata(Type))
+            {
+                INK_TRY(CheckGenerated(Mangler.mangleRuntimeTypeMetadata(Type), Owner));
+            }
+            const bool IsClass = hir::hasTypeFlag(Info.Flags, hir::TypeFlags::IsClass);
+            if (IsClass)
+            {
+                INK_TRY(CheckGenerated(Mangler.mangleClassVTable(Type), Owner));
+            }
+            if (IsClass || (!Record.InterfaceIndex.empty() && !hir::hasTypeFlag(Info.Flags, hir::TypeFlags::IsInterface)))
+            {
+                INK_TRY(CheckGenerated(Mangler.mangleDropInPlace(Type), Owner));
+                INK_TRY(CheckGenerated(Mangler.mangleDeleteThunk(Type), Owner));
+                INK_TRY(CheckGenerated(Mangler.mangleInterfaceIndex(Type), Owner));
+                for (const auto& Interface : Record.InterfaceIndex)
+                {
+                    INK_TRY(CheckGenerated(Mangler.mangleInterfaceTable(Type, Interface.InterfaceType), Owner));
+                }
+            }
+        }
+        for (const auto& Entry : Output.Reachability->closureEntryPlans())
+        {
+            if (Entry.Linkage != sema::MachineLinkageKind::LocalInternal)
+            {
+                INK_TRY(CheckGenerated(Mangler.mangleClosureEntry(Entry.Key), Entry.CallTarget));
+            }
+        }
+
         // Reserve module dynamic init names before allocating any local names.
         for (const auto& Module : Output.HirModules)
         {
@@ -171,7 +229,7 @@ namespace ink::codegen
                 const auto InitName = Mangler.mangleModuleDynamicGlobalInit(sema::ModuleId{Module->moduleId()});
                 if (!InitName.empty())
                 {
-                    LocalNames.reserveLlvmName(InitName);
+                    INK_TRY(CheckGenerated(InitName, {}));
                 }
             }
         }
@@ -189,7 +247,8 @@ namespace ink::codegen
                     const auto& First = It->second.Header->Origin;
                     return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenProgramLinkConflict>(AllocHeader->Origin.Span, MachineName, "global allocator bridge collides with another external definition").source(AllocHeader->Origin.Source).related(core::DiagnosticRelatedKind::PreviousDeclaration, First.Source, First.Span).build());
                 }
-                MachineNames[MachineName] = PlannedSymbol{AllocHeader, false};
+                // A compatible explicit import denotes this same fixed runtime entry.
+                MachineNames.try_emplace(MachineName, PlannedSymbol{AllocHeader, false});
             }
         }
 
@@ -375,6 +434,71 @@ namespace ink::codegen
         }
         INK_RETURN_UNEXPECTED_IF(!Functions.emitPendingRuntimeThunks(), FunctionFailure("cannot emit runtime drop/delete thunks and interface adapters"));
         INK_RETURN_UNEXPECTED_IF(!Functions.emitPendingClosureAndFuncThunks(), FunctionFailure("cannot emit closure forwarding stubs and function value dispatch thunks"));
+        const auto RegisterCleanup = [&](llvm::IRBuilder<>& Builder, hir::DefId Def, const hir::MonomorphKey* Key) -> std::expected<void, core::Diagnostic>
+        {
+            const auto* Global = Output.Reachability->findGlobal({Def, Key});
+            INK_RETURN_UNEXPECTED_IF(!Global || !Global->DynamicInitBody, moduleDiagnostic(LlvmMod, "missing dynamic global storage plan"));
+            if (!Global->NeedsExitDestructor)
+            {
+                return {};
+            }
+            llvm::GlobalVariable* Storage = Globals.findDeclaredGlobal(Def, Key);
+            if (!Storage)
+            {
+                const auto Symbol = Mangler.mangleGlobalVarSymbol(Def, Key, Global->DirectFieldOrdinal);
+                Storage = LlvmMod.getNamedGlobal(formatAotLlvmGlobalName(Symbol.Name, Symbol.IsExplicitFfi));
+            }
+            auto* Register = Functions.getOrDeclareRuntime(hir::runtime::RegisterGlobalDtor);
+            const auto DropName = Mangler.mangleDropInPlace(Global->Type);
+            INK_RETURN_UNEXPECTED_IF(!Storage || !Register || DropName.empty(), FunctionFailure("invalid global cleanup registration"));
+            auto* DropType = llvm::FunctionType::get(Builder.getVoidTy(), {Builder.getPtrTy()}, false);
+            auto* Drop = LlvmMod.getFunction(DropName);
+            INK_RETURN_UNEXPECTED_IF(Drop && Drop->getFunctionType() != DropType, moduleDiagnostic(LlvmMod, "incompatible global cleanup entry"));
+            if (!Drop)
+            {
+                // Use one adapter per actual type. The cleanup emitter follows
+                // the same field/element order as a local object's destructor.
+                Drop = llvm::Function::Create(DropType, llvm::GlobalValue::InternalLinkage, DropName, &LlvmMod);
+                llvm::IRBuilder<> DropBuilder(llvm::BasicBlock::Create(LlvmMod.getContext(), "entry", Drop));
+                Functions.ActiveBody = Global->DynamicInitBody;
+                Functions.ActiveFunction = Drop;
+                Functions.emitDrop(Global->Type, {Drop->getArg(0U), Functions.alignmentOfType(Global->Type)}, DropBuilder);
+                Functions.ActiveFunction = nullptr;
+                Functions.ActiveBody = nullptr;
+                INK_RETURN_UNEXPECTED_IF(Functions.Failed, FunctionFailure("cannot emit global cleanup entry"));
+                if (Functions.canEmit(DropBuilder))
+                {
+                    DropBuilder.CreateRetVoid();
+                }
+            }
+            Builder.CreateCall(Register, {Storage, Drop});
+            return {};
+        };
+
+        // The scheduler invokes instance bodies directly. Register cleanup only on normal completion.
+        for (const auto& Startup : Output.InstanceStartupPlans)
+        {
+            for (const auto& Action : Startup.Actions)
+            {
+                auto* Fn = LlvmMod.getFunction(Action.MangledActionSymbol);
+                INK_RETURN_UNEXPECTED_IF(!Fn || Fn->isDeclaration() || !Fn->arg_empty() || !Fn->getReturnType()->isVoidTy(), moduleDiagnostic(LlvmMod, "missing instance startup definition"));
+                if (Action.Priority)
+                {
+                    continue;
+                }
+                CompilerUsed.push_back(Fn);
+                const auto* Header = Session.findLoadedDeclHeader(Action.TargetDecl);
+                INK_RETURN_UNEXPECTED_IF(!Header, moduleDiagnostic(LlvmMod, "missing instance initializer declaration"));
+                for (auto& Block : *Fn)
+                {
+                    if (auto* Return = llvm::dyn_cast<llvm::ReturnInst>(Block.getTerminator()))
+                    {
+                        llvm::IRBuilder<> Builder(Return);
+                        INK_TRY(RegisterCleanup(Builder, Action.TargetDecl, Header->Origin.HostInstanceKey));
+                    }
+                }
+            }
+        }
         for (const auto& Module : Output.HirModules)
         {
             if (!Module || Module->dynamicInitEntries().empty())
@@ -404,44 +528,30 @@ namespace ink::codegen
                 }
                 INK_RETURN_UNEXPECTED_IF(!Body || Body->getFunctionType() != Signature || Body->isDeclaration(), moduleDiagnostic(LlvmMod, "missing dynamic global initializer body"));
                 Builder.CreateCall(Body);
-                const auto* Global = Output.Reachability->findGlobal({Entry.TargetDecl, Entry.InstanceKey});
-                INK_RETURN_UNEXPECTED_IF(!Global || !Global->DynamicInitBody, moduleDiagnostic(LlvmMod, "missing dynamic global storage plan"));
-                if (!Global->NeedsExitDestructor)
+                INK_TRY(RegisterCleanup(Builder, Entry.TargetDecl, Entry.InstanceKey));
+            }
+            Builder.CreateRetVoid();
+        }
+        // ABI-dependent adapters and thunks can be requested lazily while lowering bodies.
+        // Check their actual names too, including against imports that emitted no declaration.
+        if (!Output.ExplicitSymbols.empty())
+        {
+            for (const auto& Value : LlvmMod.global_values())
+            {
+                if (Value.hasLocalLinkage() || Value.isDeclaration() || isAotLlvmLiteralName(Value.getName()))
                 {
                     continue;
                 }
-                llvm::GlobalVariable* Storage = Globals.findDeclaredGlobal(Entry.TargetDecl, Entry.InstanceKey);
-                if (!Storage)
+                const auto Name = LocalNames.machineNameForGlobalValue(Value);
+                if (const auto It = MachineNames.find(Name); It != MachineNames.end())
                 {
-                    const auto Symbol = Mangler.mangleGlobalVarSymbol(Entry.TargetDecl, Entry.InstanceKey, Global->DirectFieldOrdinal);
-                    Storage = LlvmMod.getNamedGlobal(formatAotLlvmGlobalName(Symbol.Name, Symbol.IsExplicitFfi));
-                }
-                auto* Register = Functions.getOrDeclareRuntime(hir::runtime::RegisterGlobalDtor);
-                const auto DropName = Mangler.mangleDropInPlace(Global->Type);
-                INK_RETURN_UNEXPECTED_IF(!Storage || !Register || DropName.empty(), FunctionFailure("invalid global cleanup registration"));
-                auto* DropType = llvm::FunctionType::get(Builder.getVoidTy(), {Builder.getPtrTy()}, false);
-                auto* Drop = LlvmMod.getFunction(DropName);
-                INK_RETURN_UNEXPECTED_IF(Drop && Drop->getFunctionType() != DropType, moduleDiagnostic(LlvmMod, "incompatible global cleanup entry"));
-                if (!Drop)
-                {
-                    // Use one adapter per actual type. The cleanup emitter follows
-                    // the same field/element order as a local object's destructor.
-                    Drop = llvm::Function::Create(DropType, llvm::GlobalValue::InternalLinkage, DropName, &LlvmMod);
-                    llvm::IRBuilder<> DropBuilder(llvm::BasicBlock::Create(LlvmMod.getContext(), "entry", Drop));
-                    Functions.ActiveBody = Global->DynamicInitBody;
-                    Functions.ActiveFunction = Drop;
-                    Functions.emitDrop(Global->Type, {Drop->getArg(0U), Functions.alignmentOfType(Global->Type)}, DropBuilder);
-                    Functions.ActiveFunction = nullptr;
-                    Functions.ActiveBody = nullptr;
-                    INK_RETURN_UNEXPECTED_IF(Functions.Failed, FunctionFailure("cannot emit global cleanup entry"));
-                    if (Functions.canEmit(DropBuilder))
+                    const auto* Decl = It->second.Header;
+                    if (Decl->DecodedAttrs && (Decl->DecodedAttrs->IsLinkImport || Decl->DecodedAttrs->IsLinkExport))
                     {
-                        DropBuilder.CreateRetVoid();
+                        return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenProgramLinkConflict>(Decl->Origin.Span, Name, "explicit symbol collides with a generated definition").source(Decl->Origin.Source).build());
                     }
                 }
-                Builder.CreateCall(Register, {Storage, Drop});
             }
-            Builder.CreateRetVoid();
         }
         if (!CompilerUsed.empty())
         {

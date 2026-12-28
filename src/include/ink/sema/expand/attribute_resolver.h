@@ -28,6 +28,12 @@ namespace ink::sema
     using AttributeEvalCallback = std::function<std::optional<hir::ConstValId>(const frontend::ast::Expr*, hir::TypeId, ScopeId, core::SourceId)>;
     using AttributeTypeEvalCallback = std::function<hir::TypeId(const frontend::ast::Expr*, ScopeId)>;
 
+    struct SemDeclHeader;
+    enum class ScopeKind : std::uint8_t;
+    bool addMetaTargetMask(std::uint64_t Ordinal, AttributeTargetMasks& OutMasks, bool AllowFuncBody = false) noexcept;
+    std::uint64_t targetBitForDecl(const SemDeclHeader& Header, ScopeKind ContainerKind) noexcept;
+    bool resolveMetaPathNames(SemaSession& Session, const frontend::ast::MetaPath& Path, ScopeId Scope, core::SourceId Source, const AttributeEvalCallback& Evaluate, std::vector<core::Name>& Names, bool Probe = false);
+
     struct PostSignatureFfiChecker
     {
             std::function<bool(hir::DefId, const hir::SemFuncSig&, core::SourceId, core::SourceRange)> CheckExternalFunc;
@@ -36,8 +42,9 @@ namespace ink::sema
 
     struct CustomAttrHelperCallbacks
     {
+            AttributeEvalCallback EvaluateArgument;
             std::function<bool(hir::TypeId, core::SourceId, core::SourceRange)> EnsureNominalAndLayout;
-            std::function<bool(const frontend::ast::TypeNode*, ScopeId)> IsReferenceTypeSyntax;
+            std::function<hir::TypeId(const frontend::ast::TypeNode*, ScopeId)> ResolveParameterType;
             std::function<std::optional<std::pair<hir::TypeId, const hir::MonomorphKey*>>(hir::DefId, const frontend::ast::AttrItem&, ScopeId, core::SourceId, bool)> ResolveGenericAttrRecord;
             std::function<std::optional<hir::ConstValId>(const ComptimeValue&, hir::TypeId, core::SourceId, core::SourceRange)> MaterializeRuntimeTag;
     };

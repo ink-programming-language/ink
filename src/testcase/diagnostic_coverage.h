@@ -7,11 +7,13 @@
 #include <expected>
 #include <gtest/gtest.h>
 #include <string>
+#include <string_view>
 
 namespace ink::test
 {
     namespace detail
     {
+        void recordLayer(std::string_view Layer);
         void recordDiagnostic(core::DiagnosticKind Kind);
         ::testing::AssertionResult checkDiagnostic(const core::Diagnostic& Actual, core::DiagnosticKind Expected);
 

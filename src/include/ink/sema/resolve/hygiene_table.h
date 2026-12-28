@@ -14,14 +14,6 @@
 
 namespace ink::sema
 {
-    struct HygieneMark
-    {
-            bool IsExpansionMark = false;
-            std::uint32_t MarkValue = 0;
-
-            constexpr bool operator==(const HygieneMark& Other) const noexcept = default;
-    };
-
     struct MarkNode
     {
             std::size_t Parent = 0;
@@ -45,6 +37,7 @@ namespace ink::sema
             std::uint32_t allocateScopeMark() noexcept;
             std::uint32_t allocateExpansionMark() noexcept;
 
+            HygieneId findRootHygieneForModule(ModuleId Module) const noexcept;
             HygieneId rootHygieneForModule(ModuleId Module);
             HygieneId intern(ModuleId OriginModule, std::span<const HygieneMark> Marks, bool IsCallSite, std::uint32_t LastExpansionMark = 0);
             HygieneId appendScopeMark(HygieneId Base, std::uint32_t ScopeMark);

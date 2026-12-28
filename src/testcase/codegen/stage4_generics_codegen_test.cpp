@@ -83,6 +83,7 @@ public func entry(a: i32, b: i32) -> i32
             EXPECT_TRUE(Emitted.PreOptIr.contains("linkonce_odr")) << Emitted.PreOptIr;
             EXPECT_FALSE(Emitted.PreOptIr.contains("ctOnlyTriple")) << Emitted.PreOptIr;
             EXPECT_FALSE(Emitted.PostOptIr.contains("ctOnlyTriple")) << Emitted.PostOptIr;
+            expectEmittedObject(ObjPath);
 #if INK_TEST_CAN_RUN_HOST
             ASSERT_TRUE(linkHostExecutable(ObjPath, INK_TEST_HOST_STAGE3_DRIVER_OBJ, ExePath));
             // host_stage3_driver calls ink_sub(9, 4) -> expected = 87!

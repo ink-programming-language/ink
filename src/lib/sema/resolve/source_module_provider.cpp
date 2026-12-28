@@ -85,18 +85,18 @@ namespace ink::sema
         return Exported;
     }
 
-    std::expected<ModuleRootLookupResult, ModuleLoadError> SourceModuleProvider::lookupInModuleRootScope(core::Name SymbolName)
+    std::expected<ModuleRootLookupResult, ModuleLoadError> SourceModuleProvider::lookupInModuleRootScope(core::Name SymbolName, ModuleRootLookupMode Mode)
     {
         ModuleRootLookupResult Result;
         for (const auto& Entry : rootBindings(Session, RootScope, SymbolName))
         {
-            if (Entry.IsImported)
+            if (Mode == ModuleRootLookupMode::Qualified)
             {
-                continue;
-            }
-            if (const auto* Header = Session.findLoadedDeclHeader(Entry.Def); Header && Header->isInitHook())
-            {
-                continue;
+                const auto* Header = Session.findLoadedDeclHeader(Entry.Def);
+                if (Entry.IsImported || (Header && Header->isInitHook()))
+                {
+                    continue;
+                }
             }
             Result.Decls.push_back(Entry.Def);
         }

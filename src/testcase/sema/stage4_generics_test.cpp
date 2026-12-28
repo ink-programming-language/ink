@@ -4,35 +4,6 @@
 
 namespace ink::sema::test
 {
-    namespace
-    {
-        std::optional<std::int64_t> evalIntFunction(SemaTestHarness& Harness, ModuleId Mod, std::string_view FuncName)
-        {
-            const auto Def = Harness.findDecl(Mod, FuncName);
-            if (!Def)
-            {
-                return std::nullopt;
-            }
-            const auto* Body = Harness.Session->findLoweredBody(BodyLookupKey{*Def});
-            if (!Body)
-            {
-                return std::nullopt;
-            }
-            TestSemaServices Services(*Harness.Session);
-            const auto Res = Services.Evaluator.invokeFunction(Body, {}, Body->Source, Body->Span);
-            if (!Res.has_value())
-            {
-                return std::nullopt;
-            }
-            const auto* Val = std::get_if<ComptimeValue>(&*Res);
-            if (Val == nullptr || (Val->Kind != ComptimeValueKind::SignedInt && Val->Kind != ComptimeValueKind::UnsignedInt))
-            {
-                return std::nullopt;
-            }
-            return Val->intValue().tryGetInt64();
-        }
-    } // namespace
-
     // gen-two-phase. Non-dependent errors fail at definition time while dependent branches wait for instantiation; parameter shadowing and definition-site bindings are enforced.
     TEST(Stage4GenericsTest, TwoPhaseCheckingShadowingAndIndependentDefaultSyntaxRoots)
     {
@@ -231,7 +202,7 @@ func badDropParam() -> i32 { return 0; }
                                core::DiagnosticKind::SemaInvalidValueGenericType);
     }
 
-    // call-param-forward. Forward parameters preserve lvalue/const/rvalue modes, allow move via forward(x), catch double move, and keep typeof(forward(x)) non-consuming.
+    // gen-packs-and-value-params / call-param-forward. Forward parameters preserve lvalue/const/rvalue modes, allow move via forward(x), catch double move, and keep typeof(forward(x)) non-consuming.
     TEST(Stage4GenericsTest, ForwardParametersModesDoubleMoveAndTypeofNonConsuming)
     {
         {
@@ -356,7 +327,7 @@ public func run() -> i32
         EXPECT_EQ(*Val, 36);
     }
 
-    // gen-packs. Covers empty packs, single-element tuples, simultaneous multi-pack expansion, pack indexing, mismatch/missing/oob diagnostics, and double move of pack element.
+    // gen-packs-and-value-params. Covers empty packs, single-element tuples, simultaneous multi-pack expansion, pack indexing, mismatch/missing/oob diagnostics, and double move of pack element.
     TEST(Stage4GenericsTest, ParameterPacksExpansionIndexingAndDiagnostics)
     {
         {
@@ -379,7 +350,9 @@ func sum3(a: i32, b: i32, c: i32) -> i32 { return a + b * 10 + c * 100; }
 template[Ts: type...]
 func relayAll(xs: Ts...) -> i32
 {
-    return sum3(xs...);
+    const arr: array[i32, 3] = [xs...];
+    const (a, b, c) = (xs...);
+    return sum3(xs...) + (arr[0] - a) + (arr[1] - b) + (arr[2] - c);
 }
 
 template[Ts: type...]
@@ -457,7 +430,7 @@ public func run() -> i32 { return badPackForward(Res(5)); }
                                core::DiagnosticKind::SemaUseAfterMove);
     }
 
-    // arch-sema-extend. Generic extensions deduce the host type, respect where applicability, prioritize primary members, and report conflicting generic extensions.
+    // extend-template-params / arch-sema-extend. Generic extensions deduce the host type, respect where applicability, prioritize primary members, and report conflicting generic extensions.
     TEST(Stage4GenericsTest, GenericExtendHostDeductionPriorityAndConflict)
     {
         {
@@ -474,7 +447,7 @@ template[T: type]
 extend Wrap[T]
 {
     func get(&const self) -> T { return self.inner; }
-    func tag(&const self) -> i32 { return 999; }
+    func tag(&const self, extra: i32 = 1) -> i32 { return 999; }
 }
 
 template[T: type] where (isCopyConstructible(T))
@@ -524,7 +497,7 @@ public func run() -> i32
                                core::DiagnosticKind::SemaAmbiguousOverload);
     }
 
-    // gen-params. Template headers, parameter packs, forward expressions, generic extend heads, and where clauses report their exact Stage 4.2 diagnostics (INK-S0572, S0573, S0601-S0603, S0606-S0610, S0620-S0621).
+    // gen-two-phase. Template headers, parameter packs, forward expressions, generic extend heads, and where clauses report their exact Stage 4.2 diagnostics (INK-S0572, S0573, S0601-S0603, S0606-S0610, S0620-S0621).
     TEST(Stage4GenericsTest, TemplateHeaderExtendAndConstraintDiagnostics)
     {
         // INK-S0572: dependent computation in generic extend target head.
@@ -548,7 +521,7 @@ public func run() -> i32
             Hdr.Origin.Source = Harness.Session->getSourceModule(*Mod)->sourceId();
             Hdr.AstDecl = &SynthFn;
             const auto Def = Harness.Session->allocateDefId(*Mod, std::move(Hdr));
-            TestSemaServices Services(*Harness.Session);
+            auto Services = Harness.Driver->passes();
             TemplatePhase1Checker Phase1(*Harness.Session, Services.Types, Services.Services);
             static_cast<void>(Phase1.checkTemplateDefinition(Def, &SynthFn, Harness.Session->getSourceModule(*Mod)->rootScope()));
             EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaEmptyTemplateParams)) << Harness.dumpDiagnostics();

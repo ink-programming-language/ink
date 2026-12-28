@@ -150,6 +150,9 @@ public func allocArray(len: usize, initVal: T) -> mut_slice[T] {
 
 template[T: type]
 public func freeArray(s: mut_slice[T]) -> void {
+    for (var i: usize = s.len(); i > 0; i -= 1) {
+        s[i - 1].__deinit__();
+    }
     __ink_raw_free_array[T](s);
 }
 

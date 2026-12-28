@@ -25,7 +25,10 @@ namespace ink::hir
     void HirModule::addConcreteFunction(const HirFuncBody* Body)
     {
         INK_CHECK(Body != nullptr && Body->IsFinalized);
-        Functions.push_back(Body);
+        if (AddedFunctions.insert(Body).second)
+        {
+            Functions.push_back(Body);
+        }
     }
 
     void HirModule::addGlobalVar(const HirGlobalVar& Global)

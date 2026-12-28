@@ -93,7 +93,7 @@ public func b() -> i32 { return 2; }
             ASSERT_TRUE(Def);
             auto& Session = *Harness.Session;
             auto& Engine = Session.queryEngine();
-            TestSemaServices Services(Session);
+            auto Services = Harness.Driver->passes();
             const auto Decode = QueryKey::makeDecl(QueryKind::BuiltinAttrDecode, *Def);
             const auto Signature = QueryKey::makeDecl(QueryKind::DeclSignature, *Def);
             EXPECT_EQ(Engine.statusOf(Decode), QueryStatus::Failed);
@@ -121,7 +121,7 @@ public func b() -> i32 { return 2; }
         ASSERT_TRUE(Def);
         auto& Session = *Harness.Session;
         auto& Engine = Session.queryEngine();
-        TestSemaServices Services(Session);
+        auto Services = Harness.Driver->passes();
         const auto Decode = QueryKey::makeDecl(QueryKind::BuiltinAttrDecode, *Def);
         Engine.invalidateSubgraph(Decode);
         hir::HirGlobalVar Global;
@@ -1128,9 +1128,9 @@ public func f() -> i8 { return C; }
             const auto Mod = Harness.addSourceModule("app", R"ink(
 using ByteTag = u8;
 #[tag(ByteTag)]
-enum Color { Red }
+enum Color { case Red; }
 #[tag(std.builtin.u16)]
-enum Wide { First }
+enum Wide { case First; }
 public func main() -> i32 { return 0; }
 )ink");
             ASSERT_TRUE(Mod.has_value());
@@ -1205,7 +1205,7 @@ public func reachableUnused() -> i32
             ASSERT_TRUE(Harness.addSourceModule("app", R"ink(
 public func callIndirect(fp: func(i32) -> i32) -> i32
 {
-    return fp(x = 1, 2);
+    return fp(x = 1, y = 2);
 }
 )ink")
                             .has_value());

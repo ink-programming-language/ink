@@ -408,6 +408,33 @@ namespace ink::sema::test
             EXPECT_EQ(Invalidated, Expected);
             EXPECT_TRUE(Engine.allDependencies().empty());
         }
+        // Adding a name can reach the same query through its negative probe and several overloads.
+        Invalidated.clear();
+        const ModuleId Module{0U};
+        const auto Name = core::NamePool::instance().intern("generated");
+        const hir::DefId Overloads[] = {{0U, 10U}, {0U, 11U}};
+        const auto Left = QueryKey::makeDecl(QueryKind::DeclSignature, {0U, 12U});
+        const auto Right = QueryKey::makeDecl(QueryKind::DeclSignature, {0U, 13U});
+        const auto Join = QueryKey::makeDecl(QueryKind::DeclSignature, {0U, 14U});
+        for (const auto& Reader : {Left, Right})
+        {
+            QueryGuard Guard(Engine, Reader, Source, {});
+            ASSERT_EQ(Guard.enterResult(), QueryEnterResult::Entered);
+            Engine.recordNegativeNameProbe(Module, Name, Source, {});
+            for (const auto Overload : Overloads)
+            {
+                Engine.recordDependency(QueryKey::makeDecl(QueryKind::DeclSignature, Overload), Source, {});
+            }
+            ASSERT_EQ(Guard.finish(QueryOutcome::Success), QueryStatus::Completed);
+        }
+        QueryGuard Both(Engine, Join, Source, {});
+        ASSERT_EQ(Both.enterResult(), QueryEnterResult::Entered);
+        Engine.recordDependency(Left, Source, {});
+        Engine.recordDependency(Right, Source, {});
+        ASSERT_EQ(Both.finish(QueryOutcome::Success), QueryStatus::Completed);
+        Engine.invalidateQueriesForAddedName(Module, Name, Overloads);
+        EXPECT_EQ(Invalidated, (std::vector<QueryKey>{Left, Right, Join}));
+        EXPECT_TRUE(Engine.allDependencies().empty());
         Engine.setInstantiatorInvalidator({});
     }
 
@@ -909,7 +936,7 @@ func independent() -> i32 { return 4; }
         EXPECT_EQ(Engine.statusOf(PlainSignature), QueryStatus::Completed);
         EXPECT_EQ(Session.findFunctionDetail(*Annotated), nullptr);
         EXPECT_EQ(Session.findLoweredBody(Body.Body), nullptr);
-        TestSemaServices Services(Session);
+        auto Services = Harness.Driver->passes();
         ASSERT_TRUE(Services.Types.resolveFuncSignature(*Annotated));
         EXPECT_EQ(Engine.statusOf(Decode), QueryStatus::Completed);
         ASSERT_NE(Session.findFunctionDetail(*Annotated), nullptr);
@@ -946,7 +973,7 @@ const other: i32 = source();
         ASSERT_TRUE(Dynamic && Fixed && Address && Other);
         auto& Session = *Harness.Session;
         auto& Engine = Session.queryEngine();
-        TestSemaServices Services(Session);
+        auto Services = Harness.Driver->passes();
         const auto Init = [](hir::DefId Def)
         {
             return QueryKey::makeDecl(QueryKind::GlobalInitValue, Def);
@@ -1241,7 +1268,17 @@ const other: i32 = source();
                     return std::vector<hir::DefId>{};
                 }
 
-                std::expected<ModuleRootLookupResult, ModuleLoadError> lookupInModuleRootScope(core::Name) override
+                std::expected<std::optional<GlobalAllocatorRef>, ModuleLoadError> globalAllocator() override
+                {
+                    return std::nullopt;
+                }
+
+                std::expected<std::vector<hir::HirInitHookEntry>, ModuleLoadError> startupInitHooks() override
+                {
+                    return std::vector<hir::HirInitHookEntry>{};
+                }
+
+                std::expected<ModuleRootLookupResult, ModuleLoadError> lookupInModuleRootScope(core::Name, ModuleRootLookupMode) override
                 {
                     return ModuleRootLookupResult{};
                 }
@@ -1345,7 +1382,7 @@ const other: i32 = source();
         const auto SrcMod = Harness.addSourceModule("app", "const G: i32 = 7;\nfunc main() -> i32 { return G; }\n");
         ASSERT_TRUE(SrcMod.has_value());
         ASSERT_TRUE(Harness.compile().Succeeded);
-        const auto& Headers = Harness.Session->declHeadersInModule(*SrcMod);
+        auto Headers = Harness.Session->declHeadersInModule(*SrcMod);
         hir::DefId GlobalDef;
         for (const SemDeclHeader& H : Headers)
         {

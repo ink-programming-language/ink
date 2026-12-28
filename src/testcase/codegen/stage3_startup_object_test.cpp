@@ -38,7 +38,7 @@ namespace ink::codegen::test
         }
     } // namespace
 
-    // arch-codegen-driver / arch-sema-init-order: verifies roadmap demo/mod.ink + demo/watch.ink with standalone startup object (llvm.global_ctors, llvm.used, InternalLinkage entry) yielding exact isolated process logs [1, 2, 5, 3, 4] with startup object and [3] when only the startup object is removed, at both O0 and O2.
+    // basic-init-order / arch-codegen-driver / arch-sema-init-order: verifies roadmap demo/mod.ink + demo/watch.ink with standalone startup object (llvm.global_ctors, llvm.used, InternalLinkage entry) yielding exact isolated process logs [1, 2, 5, 3, 4] with startup object and [3] when only the startup object is removed, at both O0 and O2.
     TEST(Stage3StartupObjectTest, RoadmapDemoStartupObjectAndIsolatedProcessLogsAtO0AndO2)
     {
         const std::vector<std::pair<std::string, std::string>> Modules = {
@@ -162,6 +162,7 @@ func defaultHook() -> void
             EXPECT_LT(Call1, Call2);
             EXPECT_LT(Call2, Call3);
 
+            expectEmittedObject(PkgObjPath);
 #if INK_TEST_CAN_RUN_HOST
             const std::filesystem::path HostDriverObj(INK_TEST_HOST_STARTUP_DRIVER_OBJ);
             const std::filesystem::path RuntimeStubObj(INK_TEST_RUNTIME_STUB_OBJ);
@@ -186,14 +187,15 @@ func defaultHook() -> void
             ASSERT_TRUE(RunWithout.Launched);
             ASSERT_FALSE(RunWithout.TimedOut);
             ASSERT_TRUE(RunWithout.Exited);
-            EXPECT_EQ(RunWithout.ExitCode, 0);
+            ASSERT_EQ(RunWithout.ExitCode, 0);
+            ink::test::detail::recordLayer("native");
             EXPECT_EQ(parseEventLog(RunWithout.Stdout), (std::vector<int>{3})) << "Raw stdout:\n"
                                                                                << RunWithout.Stdout;
 #endif
         }
     }
 
-    // arch-codegen-driver: verifies static exit registration via ProgramStartupPlan::StaticExits and local startup entry name collision avoidance (.local.1) at O0 and O2.
+    // basic-global-init / arch-codegen-driver: verifies static exit registration via ProgramStartupPlan::StaticExits and local startup entry name collision avoidance (.local.1) at O0 and O2.
     TEST(Stage3StartupObjectTest, StaticExitRegistrationAndLocalEntryNameCollisionAvoidanceAtO0AndO2)
     {
         const char* Source = R"ink(
@@ -304,6 +306,7 @@ func preHook() -> void
             ASSERT_TRUE(StartupEmit.Succeeded);
             EXPECT_NE(StartupEmit.EmittedLlvmIr.find("__ink_register_global_dtor"), std::string::npos) << StartupEmit.EmittedLlvmIr;
 
+            expectEmittedObject(PkgObj);
 #if INK_TEST_CAN_RUN_HOST
             const std::filesystem::path HostDriverObj(INK_TEST_HOST_STARTUP_DRIVER_OBJ);
             const std::filesystem::path RuntimeStubObj(INK_TEST_RUNTIME_STUB_OBJ);
@@ -322,7 +325,8 @@ func preHook() -> void
             ASSERT_TRUE(linkHostExecutableObjects(WithoutObjs, ExeWithout));
             const auto RunWithout = runProcess(ExeWithout, {});
             ASSERT_TRUE(RunWithout.Launched && !RunWithout.TimedOut && RunWithout.Exited);
-            EXPECT_EQ(RunWithout.ExitCode, 0);
+            ASSERT_EQ(RunWithout.ExitCode, 0);
+            ink::test::detail::recordLayer("native");
             EXPECT_EQ(parseEventLog(RunWithout.Stdout), (std::vector<int>{3})) << "Raw stdout:\n"
                                                                                << RunWithout.Stdout;
 #endif

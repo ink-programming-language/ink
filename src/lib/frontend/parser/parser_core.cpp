@@ -883,7 +883,7 @@ namespace ink::frontend::parser
             return Result;
         }
         const std::uint32_t SubstitutionOwner = AstContext.allocateQuoteSubstitutionOwner();
-        TokenCursor Cursor = TokenCursor::fromQuoteTokens(Tokens, ContainerSpan, SubstitutionOwner);
+        TokenCursor Cursor = TokenCursor::fromQuoteTokens(Tokens, ContainerSpan, SubstitutionOwner, &AstContext);
         detail::ParserImpl Impl(Context, AstContext, std::move(Cursor), Source);
         ParsedCodeSlot Result = Impl.parseCodeSlot(Slot);
         Result.SubstitutionOwner = SubstitutionOwner;

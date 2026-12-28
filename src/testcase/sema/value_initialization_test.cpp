@@ -144,7 +144,7 @@ func local(a: i32) -> i32 { const b: (typeof(a)) = 8; return a + b; }
         EXPECT_EQ(Queries.statusOf(TypeA), QueryStatus::NotStarted);
         EXPECT_FALSE(Session.findVarDetail(*A)->Type.valid());
         EXPECT_FALSE(Session.findMaterializedGlobalInit(*C, nullptr));
-        TestSemaServices Services(Session);
+        auto Services = Harness.Driver->passes();
         hir::HirGlobalVar Global;
         const hir::HirFuncBody* Body = nullptr;
         ASSERT_TRUE(Services.Checker.checkGlobalVarInit(*C, Global, Body)) << Harness.dumpDiagnostics();
@@ -333,7 +333,7 @@ const B: array[Node, 1] = [Node(refs = comptime(A))];
         Queries.invalidateSubgraph(initKey(*A));
         EXPECT_FALSE(Session.findMaterializedGlobalInit(*A, nullptr));
         EXPECT_FALSE(Session.findMaterializedGlobalInit(*B, nullptr));
-        TestSemaServices Services(Session);
+        auto Services = Harness.Driver->passes();
         hir::HirGlobalVar Global;
         const hir::HirFuncBody* Body = nullptr;
         ASSERT_TRUE(Services.Checker.checkGlobalVarInit(*B, Global, Body)) << Harness.dumpDiagnostics();
@@ -528,7 +528,7 @@ const Dynamic: array[i32, 1] = load();
         Updated.DefaultExprAst = Session.findVarDetail(*Dynamic)->DefaultExprAst;
         Session.storeVarDetail(*Data, Updated);
 
-        TestSemaServices Services(Session);
+        auto Services = Harness.Driver->passes();
         hir::HirGlobalVar Global;
         const hir::HirFuncBody* Body = nullptr;
         ASSERT_TRUE(Services.Checker.checkGlobalVarInit(*View, Global, Body)) << Harness.dumpDiagnostics();
@@ -691,7 +691,7 @@ public func repeat(x: i32) -> void {
     // op-collection-literal. A spread projects logical elements even when only one constant is stored.
     TEST(ValueInitializationTest, SpreadsCompactConstantsWithoutLosingStaticInitialization)
     {
-        BuiltinSemaTestHarness Harness;
+        BuiltinSemaTestHarness Harness({.ComptimeMaxSteps = 2000002U});
         const auto Mod = Harness.addSourceModule("app", R"ink(
 comptime const R: array[i32, 2] = [3; 2];
 comptime const E: array[i32, 0] = [4; 0];
@@ -746,7 +746,9 @@ const Direct: array[i32, 3] = [3, 3, 5];
     // ct-limits-io. Sibling spreads share one step count. Check storage limits before copying repeated subtrees.
     TEST(ValueInitializationTest, RejectsOverBudgetSpreadsBeforeCopying)
     {
-        BuiltinSemaTestHarness Selected({.ComptimeMaxSteps = 3U});
+        // Condition, selected arm and outer expression only. In the tuple
+        // below each array costs five steps, plus one for the tuple itself.
+        BuiltinSemaTestHarness Selected({.ComptimeMaxSteps = 7U});
         ASSERT_TRUE(Selected.addSourceModule("app", R"ink(
 comptime const R: array[i32,2]=[3;2];
 comptime const X: array[i32,3] = if (true) [R...,0] else [R...,1];
@@ -754,19 +756,19 @@ const Y: bool = false && ([R...,R...][0] == 0);
 const T: (typeof((1,true)[[cast[usize](0)][0]])) = 2;
 )ink"));
         EXPECT_TRUE(Selected.compile().Succeeded) << Selected.dumpDiagnostics();
-        for (const auto Limit : {5U, 6U})
+        for (const auto Limit : {10U, 11U})
         {
             BuiltinSemaTestHarness Harness({.ComptimeMaxSteps = Limit});
             ASSERT_TRUE(Harness.addSourceModule("app", "comptime const R: array[i32,2]=[3;2]; comptime const T: tuple[array[i32,3],array[i32,3]] = ([R..., 0], [R..., 1]);"));
             const auto Out = Harness.compile();
-            EXPECT_EQ(Out.Succeeded, Limit == 6U) << Harness.dumpDiagnostics();
-            if (Limit == 5U)
+            EXPECT_EQ(Out.Succeeded, Limit == 11U) << Harness.dumpDiagnostics();
+            if (Limit == 10U)
             {
                 EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaComptimeStepLimitExceeded)) << Harness.dumpDiagnostics();
                 EXPECT_TRUE(Out.HirModules.empty());
             }
         }
-        expectSourceDiagnostic("comptime const R:array[i32,2000000]=[1;2000000]; const X:array[i32,2000001]=[R...,0];", core::DiagnosticKind::SemaComptimeStepLimitExceeded);
+        expectSourceDiagnostic("comptime const R:array[i32,500000]=[1;500000]; const X:array[i32,1000000]=[R...,R...];", core::DiagnosticKind::SemaComptimeStepLimitExceeded);
         expectSourceDiagnostic("comptime const R:array[tuple[i32,i32],900000]=[(1,2);900000]; const X:array[tuple[i32,i32],900001]=[R...,(0,0)];", core::DiagnosticKind::SemaUnsupportedSyntax);
     }
 
@@ -800,7 +802,7 @@ const Empty: array[*const i32, 0] = [E...];
         EXPECT_EQ(Session.findComptimeConstVal(*Harness.findDecl(*Mod, "Mixed"), nullptr), Direct);
         EXPECT_TRUE(Session.findMaterializedGlobalInit(*Harness.findDecl(*Mod, "Empty"), nullptr));
         Session.queryEngine().invalidateSubgraph(initKey(Expanded));
-        TestSemaServices Services(Session);
+        auto Services = Harness.Driver->passes();
         hir::HirGlobalVar Global;
         const hir::HirFuncBody* Body = nullptr;
         ASSERT_TRUE(Services.Checker.checkGlobalVarInit(Expanded, Global, Body));
