@@ -11,6 +11,7 @@
 #include "ink/sema/session/sem_decl.h"
 #include "ink/sema/session/sema_ids.h"
 #include "ink/sema/session/sema_records.h"
+#include "ink/sema/session/sema_session.h"
 
 #include <array>
 #include <cstdint>
@@ -33,6 +34,7 @@ namespace ink::sema
     bool addMetaTargetMask(std::uint64_t Ordinal, AttributeTargetMasks& OutMasks, bool AllowFuncBody = false) noexcept;
     std::uint64_t targetBitForDecl(const SemDeclHeader& Header, ScopeKind ContainerKind) noexcept;
     bool resolveMetaPathNames(SemaSession& Session, const frontend::ast::MetaPath& Path, ScopeId Scope, core::SourceId Source, const AttributeEvalCallback& Evaluate, std::vector<core::Name>& Names, bool Probe = false);
+    std::optional<hir::DefId> resolveMetaDeclPath(SemaSession& Session, const frontend::ast::MetaPath& Path, ScopeId Scope, core::SourceId Source, const AttributeEvalCallback& Evaluate, SemDeclKind ExpectedKind, const BuiltinImportAliases* ProbeAliases = nullptr);
 
     struct PostSignatureFfiChecker
     {
@@ -65,6 +67,8 @@ namespace ink::sema
 
             // Compute effective allow lint mask from evaluated #[allow(...)] items while diagnosing unknown lints under outer mask.
             std::uint64_t collectAllowLintMask(std::span<const AppliedAttribute> Attrs) const;
+            // Record extension lint suppression rules (e.g. #[allow(all)] or #[allow(ext_rule)]) for a given site.
+            void recordAllowScopes(ExtensionLintSite Site, std::span<const AppliedAttribute> Attrs) const;
 
         private:
             const AttributeDef* resolveAttribute(ScopeId LookupScope, const frontend::ast::AttrItem& Item, core::SourceId Source, const BuiltinImportAliases* ProbeAliases) const;

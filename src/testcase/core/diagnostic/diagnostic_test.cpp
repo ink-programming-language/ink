@@ -149,12 +149,12 @@ namespace ink::core::test
     TEST(DiagnosticTest, DefinitionTablesHaveDistinctClassesAndIdentities)
     {
         constexpr DiagnosticKind UserKinds[] = {
-#define INK_DIAGNOSTIC(Name, Number, Domain, Code, Class, DefaultSeverity, DefaultMessage, FormatPattern, Schema) DiagnosticKind::Name,
+#define INK_DIAGNOSTIC(Name, Number, Domain, Code, Class, DefaultSeverity, ExitClass, DefaultMessage, FormatPattern, Schema) DiagnosticKind::Name,
 #include "ink/core/diagnostic/diagnostic_user.def"
 #undef INK_DIAGNOSTIC
         };
         constexpr DiagnosticKind ICEKinds[] = {
-#define INK_DIAGNOSTIC(Name, Number, Domain, Code, Class, DefaultSeverity, DefaultMessage, FormatPattern, Schema) DiagnosticKind::Name,
+#define INK_DIAGNOSTIC(Name, Number, Domain, Code, Class, DefaultSeverity, ExitClass, DefaultMessage, FormatPattern, Schema) DiagnosticKind::Name,
 #include "ink/core/diagnostic/diagnostic_ice.def"
 #undef INK_DIAGNOSTIC
         };
@@ -428,7 +428,7 @@ namespace ink::core::test
             VerifySchema(Kind, typename DiagnosticTraits<Kind>::Arguments{});
         };
 
-#define INK_DIAGNOSTIC(Name, Number, Domain, Code, Class, DefaultSeverity, DefaultMessage, FormatPattern, Schema) VerifyEntry.template operator()<DiagnosticKind::Name>();
+#define INK_DIAGNOSTIC(Name, Number, Domain, Code, Class, DefaultSeverity, ExitClass, DefaultMessage, FormatPattern, Schema) VerifyEntry.template operator()<DiagnosticKind::Name>();
 #include "ink/core/diagnostic/diagnostic_user.def"
 #include "ink/core/diagnostic/diagnostic_ice.def"
 #undef INK_DIAGNOSTIC

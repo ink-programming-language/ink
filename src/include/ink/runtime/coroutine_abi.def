@@ -1,0 +1,21 @@
+// Single source of truth for coroutine/generator status codes and poll context layout.
+// Define any subset of INK_POLL_STATUS, INK_GEN_STATUS, INK_RUN_STATE before including.
+
+#ifdef INK_POLL_STATUS
+INK_POLL_STATUS(PENDING, Pending, 0)
+INK_POLL_STATUS(READY, Ready, 1)
+INK_POLL_STATUS(CANCELLED, Cancelled, 2)
+#endif
+
+#ifdef INK_GEN_STATUS
+INK_GEN_STATUS(PENDING, Pending, 0)
+INK_GEN_STATUS(YIELDED, Yielded, 1)
+INK_GEN_STATUS(CANCELLED, Cancelled, 2)
+INK_GEN_STATUS(EXHAUSTED, Exhausted, 3)
+#endif
+
+#ifdef INK_RUN_STATE
+INK_RUN_STATE(PENDING, Pending, 0)
+INK_RUN_STATE(COMPLETED, Completed, 1)
+INK_RUN_STATE(CANCELLED, Cancelled, 2)
+#endif

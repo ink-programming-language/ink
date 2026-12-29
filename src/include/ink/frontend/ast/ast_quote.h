@@ -183,6 +183,44 @@ namespace ink::frontend::ast
     static_assert(std::is_trivially_destructible_v<QuoteToken>);
     static_assert(sizeof(QuoteToken) <= 72);
 
+    struct QuoteDelimiterSpec
+    {
+            QuoteDelimiterKind Kind;
+            std::string_view Name;
+            tokenizer::TokenKind OpenToken;
+            tokenizer::TokenKind CloseToken;
+    };
+
+    inline constexpr QuoteDelimiterSpec QuoteDelimiterSpecs[] = {
+        {QuoteDelimiterKind::Brace, "{}", tokenizer::TokenKind::LBrace, tokenizer::TokenKind::RBrace},
+        {QuoteDelimiterKind::Paren, "()", tokenizer::TokenKind::LParen, tokenizer::TokenKind::RParen},
+        {QuoteDelimiterKind::Bracket, "[]", tokenizer::TokenKind::LBracket, tokenizer::TokenKind::RBracket},
+    };
+
+    constexpr std::optional<QuoteDelimiterSpec> describeQuoteDelimiter(QuoteDelimiterKind Kind) noexcept
+    {
+        for (const QuoteDelimiterSpec& Spec : QuoteDelimiterSpecs)
+        {
+            if (Spec.Kind == Kind)
+            {
+                return Spec;
+            }
+        }
+        return std::nullopt;
+    }
+
+    constexpr std::optional<QuoteDelimiterSpec> describeQuoteOpenToken(tokenizer::TokenKind OpenToken) noexcept
+    {
+        for (const QuoteDelimiterSpec& Spec : QuoteDelimiterSpecs)
+        {
+            if (Spec.OpenToken == OpenToken)
+            {
+                return Spec;
+            }
+        }
+        return std::nullopt;
+    }
+
     std::string_view quoteDelimiterKindName(QuoteDelimiterKind Kind) noexcept;
 
     // Iterative pre-order/post-order walker for QuoteToken trees.

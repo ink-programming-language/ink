@@ -143,14 +143,12 @@ namespace ink::toolchain::workspace
             {
                 return std::unexpected("expected 32 lowercase hex digits for UUID");
             }
-            const auto Bytes = core::fromLowerHex(Hex);
-            if (!Bytes || Bytes->size() != 16U)
+            const auto Parsed = core::parseFixedHex<16U>(Hex, false);
+            if (!Parsed)
             {
                 return std::unexpected("invalid lowercase hex UUID");
             }
-            std::array<std::uint8_t, 16> Out{};
-            std::memcpy(Out.data(), Bytes->data(), 16U);
-            return Out;
+            return *Parsed;
         }
 
         std::expected<std::array<std::uint8_t, 32>, std::string> parseShaHex32(std::string_view Hex)
@@ -159,14 +157,12 @@ namespace ink::toolchain::workspace
             {
                 return std::unexpected("expected 64 lowercase hex digits for SHA-256");
             }
-            const auto Bytes = core::fromLowerHex(Hex);
-            if (!Bytes || Bytes->size() != 32U)
+            const auto Parsed = core::parseFixedHex<32U>(Hex, false);
+            if (!Parsed)
             {
                 return std::unexpected("invalid lowercase hex SHA-256");
             }
-            std::array<std::uint8_t, 32> Out{};
-            std::memcpy(Out.data(), Bytes->data(), 32U);
-            return Out;
+            return *Parsed;
         }
 
         bool supportsLanguageVersion(std::optional<core::Version> Required, std::span<const core::Version> Supported) noexcept
@@ -1164,8 +1160,6 @@ namespace ink::toolchain::workspace
             };
 
             // Backtracking solver function.
-            std::optional<core::Diagnostic> HardFailure;
-
             const auto Solve = [&](const auto& Self, SolverState State) -> std::expected<SolverState, core::Diagnostic>
             {
                 // Find next undecided dependency in canonical UTF-8 package name order.
@@ -2211,37 +2205,22 @@ namespace ink::toolchain::workspace
             {
                 if (Comp.size() > 1U)
                 {
-                    const auto Less = [&](std::size_t A, std::size_t B)
+                    const auto Cycle = core::findShortestCycleInComponent(NodeCount, Comp, [&](std::size_t Node) -> const auto&
+                                                                          {
+                                                                              return Graph.Nodes[Node].DirectDepIndices;
+                                                                          },
+                                                                          [&](std::size_t A, std::size_t B)
+                                                                          {
+                                                                              return Graph.Nodes[A].Manifest.Name < Graph.Nodes[B].Manifest.Name;
+                                                                          });
+                    std::string CycleDesc;
+                    for (std::size_t I = 0U; I < Cycle.size(); ++I)
                     {
-                        return Graph.Nodes[A].Manifest.Name < Graph.Nodes[B].Manifest.Name;
-                    };
-                    const auto Start = *std::min_element(Comp.begin(), Comp.end(), Less);
-                    const std::unordered_set<std::size_t> Members(Comp.begin(), Comp.end());
-                    std::vector<std::size_t> Parent(NodeCount, NodeCount);
-                    std::vector<std::size_t> Queue{Start};
-                    for (std::size_t Head = 0U; Head < Queue.size() && Parent[Start] == NodeCount; ++Head)
-                    {
-                        const auto Cur = Queue[Head];
-                        auto Next = Graph.Nodes[Cur].DirectDepIndices;
-                        std::ranges::sort(Next, Less);
-                        for (const auto Dep : Next)
+                        if (I > 0U)
                         {
-                            if (Members.contains(Dep) && Parent[Dep] == NodeCount)
-                            {
-                                Parent[Dep] = Cur;
-                                Queue.push_back(Dep);
-                            }
+                            CycleDesc.append(" -> ");
                         }
-                    }
-                    std::vector<std::size_t> Path{Start};
-                    for (auto Cur = Parent[Start]; Cur != Start; Cur = Parent[Cur])
-                    {
-                        Path.push_back(Cur);
-                    }
-                    std::string CycleDesc = Graph.Nodes[Start].Manifest.Name;
-                    for (auto It = Path.rbegin(); It != Path.rend(); ++It)
-                    {
-                        CycleDesc.append(" -> ").append(Graph.Nodes[*It].Manifest.Name);
+                        CycleDesc.append(Graph.Nodes[Cycle[I]].Manifest.Name);
                     }
                     return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspacePackageCycle>({}, CycleDesc));
                 }

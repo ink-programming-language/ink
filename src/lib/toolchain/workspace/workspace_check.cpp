@@ -7,6 +7,7 @@
 #include "ink/core/name/module_names.h"
 #include "ink/core/name/name_pool.h"
 #include "ink/core/support/core_define.h"
+#include "ink/core/support/file_io.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/core/support/native_path.h"
 #include "ink/frontend/parser/parser.h"
@@ -127,15 +128,9 @@ namespace ink::toolchain::workspace
             const auto Size = std::filesystem::file_size(Path, Ec);
             INK_RETURN_UNEXPECTED_IF(Ec, core::makeDiagnostic<core::DiagnosticKind::DriverSourceReadFailed>(core::SourceRange{}, pathToUtf8(Path), Ec.message()));
             INK_RETURN_UNEXPECTED_IF(!core::SourceManager::checkSourceLength(static_cast<std::size_t>(Size)), core::makeDiagnostic<core::DiagnosticKind::DriverSourceReadFailed>(core::SourceRange{}, pathToUtf8(Path), "source file exceeds maximum length"));
-            std::ifstream In(Path, std::ios::binary);
-            INK_RETURN_UNEXPECTED_IF(!In.is_open(), core::makeDiagnostic<core::DiagnosticKind::DriverSourceReadFailed>(core::SourceRange{}, pathToUtf8(Path), "unable to open source file"));
-            std::string Content(static_cast<std::size_t>(Size), '\0');
-            if (Size > 0U)
-            {
-                In.read(Content.data(), static_cast<std::streamsize>(Size));
-                INK_RETURN_UNEXPECTED_IF(!In.good() || static_cast<std::uintmax_t>(In.gcount()) != Size, core::makeDiagnostic<core::DiagnosticKind::DriverSourceReadFailed>(core::SourceRange{}, pathToUtf8(Path), "incomplete source file read"));
-            }
-            return Content;
+            auto Content = core::readFileText(Path);
+            INK_RETURN_UNEXPECTED_IF(!Content, core::makeDiagnostic<core::DiagnosticKind::DriverSourceReadFailed>(core::SourceRange{}, pathToUtf8(Path), Content.error().message()));
+            return std::move(*Content);
         }
 
         std::string canonicalPhysicalKey(const std::filesystem::path& Path, std::string_view FallbackPath)
@@ -807,7 +802,7 @@ namespace ink::toolchain::workspace
         if (Store->SealedOutput.TargetFailure)
         {
             const auto& Target = *Store->Target;
-            const auto Triple = Request.NormalizedTriple.empty() ? std::string(target::targetArchName(Target.arch())) + "-" + std::string(target::targetOSName(Target.os())) + "-" + std::string(Target.abiEnvironment()) : Request.NormalizedTriple;
+            const auto Triple = Request.NormalizedTriple.empty() ? Target.formatTriple() : Request.NormalizedTriple;
             const auto& Failure = *Store->SealedOutput.TargetFailure;
             Store->Diagnostics->report(driver::targetCapabilityDiagnostic(Failure.Source, Failure.Span, Triple, Failure.Description));
         }

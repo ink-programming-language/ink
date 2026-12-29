@@ -28,20 +28,6 @@ namespace
     namespace ws = ink::toolchain::workspace;
     namespace ide = ink::toolchain::ide;
     namespace lsp = ink::toolchain::lsp;
-
-    std::string buildHelpText()
-    {
-        return "Usage: ink-lsp [OPTIONS]\n"
-               "Options:\n"
-               "  --stdio                  Communicate using LSP JSON-RPC over stdin/stdout (default)\n"
-               "  --log-file <PATH>        Write server diagnostic logs to file instead of stderr\n"
-               "  --manifest-path <PATH>   Explicit workspace/package ink.toml path\n"
-               "  --target <TRIPLE>        Target triple\n"
-               "  --sysroot <DIR>          Explicit Ink sysroot directory\n"
-               "  --allow-comptime-io      Allow comptime file I/O permitted by package manifest\n"
-               "  -h, --help               Show help\n"
-               "  -V, --version            Show version";
-    }
 } // namespace
 
 int main(int Argc, char** Argv)
@@ -64,19 +50,17 @@ int main(int Argc, char** Argv)
     lsp::LspServerOptions ServerOpts;
     ServerOpts.EnvOptions.ExecutablePath = ExePath;
     ink::toolchain::cli::CommonOptions Common;
+    const auto CliArgs = std::span<const std::string>(Args).subspan(1U);
+    ink::toolchain::cli::prescanDiagnosticFormat(CliArgs, Common.ErrorStyle, Common.Color);
     auto Fail = [&](const ink::core::Diagnostic& Entry)
     {
         ink::core::SourceManager Sources;
         ink::core::StructuredDiagnosticFormatter Formatter(Sources, Common.ErrorStyle, ink::toolchain::cli::useColor(Common.ErrorStyle, Common.Color));
-        if (Common.ErrorStyle == ink::core::DiagnosticOutputStyle::Sarif210)
+        for (const auto& Line : Formatter.formatBatch(std::span(&Entry, 1U), "ink-lsp", ink::core::DefaultInkVersion.toString()))
         {
-            Log.error("{}", Formatter.formatSarifLog(std::span(&Entry, 1U), "ink-lsp", ink::core::DefaultInkVersion.toString(), false));
+            Log.error("{}", Line);
         }
-        else
-        {
-            Log.error("{}", Formatter.formatDiagnostic(Entry));
-        }
-        return ink::core::ToolExitCode::InvocationFailed;
+        return ink::core::classifyDiagnosticExitCode(Entry);
     };
 
     ws::WorkspacePlanParseState PlanState;
@@ -100,7 +84,7 @@ int main(int Argc, char** Argv)
     Parser.flag("--stdio", StdioMode, "Communicate using LSP JSON-RPC over stdin/stdout (default)");
     Parser.flag("--allow-comptime-io", ServerOpts.AllowComptimeIo, "Allow comptime file I/O permitted by package manifest");
 
-    auto ParseRes = Parser.parse(std::span<const std::string>(Args).subspan(1U), ink::toolchain::cli::OptionParseOptions{.CaptureDoubleDashTail = false});
+    auto ParseRes = Parser.parse(CliArgs, ink::toolchain::cli::OptionParseOptions{.CaptureDoubleDashTail = false});
     if (!ParseRes)
     {
         return Fail(ParseRes.error());
@@ -129,7 +113,7 @@ int main(int Argc, char** Argv)
         auto StdoutSink = std::make_shared<spdlog::sinks::stdout_sink_mt>();
         spdlog::logger OutLog("ink_lsp_help", StdoutSink);
         OutLog.set_pattern("%v");
-        OutLog.info("{}", buildHelpText());
+        OutLog.info("{}", Parser.helpText());
         return ink::core::ToolExitCode::Success;
     }
 

@@ -546,7 +546,7 @@ namespace ink::sema
             const auto& Ptr = Table.get(Base.Type);
             if (Session.layoutTable().findNominalInfo(Base.Type))
             {
-                Base = checkUnaryProtocol(frontend::ast::UnaryOpKind::Deref, Base, Expr.Base->getSourceRange());
+                Base = checkUnaryProtocol(frontend::ast::UnaryOpKind::Deref, Base, CurrentScope, Expr.Base->getSourceRange());
                 INK_RETURN_IF(Base.isError(), Err);
             }
             else

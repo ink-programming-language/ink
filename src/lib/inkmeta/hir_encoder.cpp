@@ -1,8 +1,6 @@
 #include "wire_codec.h"
 
 #include "ink/core/name/name_pool.h"
-
-#include "ink/core/name/name_pool.h"
 #include "ink/core/support/macro_utils.h"
 
 #include <algorithm>
@@ -1798,177 +1796,6 @@ namespace ink::inkmeta::wire
                 Out.writeULEB32(Slot.DropFlag.Index);
             }
         }
-        // Encode coroutine plan (logical result, element type, handle ctor, sorted reservations, suspend points) when present.
-        Out.writeBool(Body.CoroutinePlan != nullptr);
-        if (Body.CoroutinePlan != nullptr)
-        {
-            const auto& Plan = *Body.CoroutinePlan;
-            Out.writeU8(static_cast<std::uint8_t>(Plan.Kind));
-            Out.writeFramedBytes(Plan.BodyResultType.valid() ? KeyEncoder.encodeType(Plan.BodyResultType).Bytes : std::vector<std::uint8_t>{});
-            Out.writeFramedBytes(Plan.ElementType.valid() ? KeyEncoder.encodeType(Plan.ElementType).Bytes : std::vector<std::uint8_t>{});
-            if (Plan.HandleCtor.valid())
-            {
-                Out.writeBool(true);
-                Out.writeFramedBytes(KeyEncoder.encodeDeclPath(Plan.HandleCtor.MethodDef, Plan.HandleCtor.InstanceKey));
-            }
-            else
-            {
-                Out.writeBool(false);
-            }
-            // Assign canonical expression indices via deterministic post-order traversal using dummy callbacks.
-            std::unordered_map<const void*, std::uint32_t> ExprOrder;
-            HirEncodeCallbacks DummyCb;
-            DummyCb.InternString = [](std::string_view)
-            {
-                return LocalRef{MetaSectionKind::Names, 0U};
-            };
-            DummyCb.InternBlob = [](std::span<const std::uint8_t>)
-            {
-                return LocalRef{MetaSectionKind::Names, 0U};
-            };
-            DummyCb.InternHirOrigin = [](core::SourceId, core::SourceRange, hir::HirOriginId)
-            {
-                return LocalRef{MetaSectionKind::Origins, 0U};
-            };
-            DummyCb.EncodeEntity = [&](hir::DefId Def)
-            {
-                WireEntityRef E;
-                E.DepPackageOrdinal = 1U;
-                E.StableDeclKey = KeyEncoder.encodeStableDeclKey(Def);
-                return E;
-            };
-            DummyCb.EncodeType = [](hir::TypeId T)
-            {
-                return LocalRef{MetaSectionKind::Types, T.Index};
-            };
-            DummyCb.EncodeInstance = [](const hir::MonomorphKey*)
-            {
-                return LocalRef{MetaSectionKind::Types, 0U};
-            };
-            DummyCb.EncodeConstVal = [](hir::ConstValId C)
-            {
-                return LocalRef{MetaSectionKind::Values, C.Index};
-            };
-            DummyCb.EncodeQuoteTemplate = [](std::uint32_t Q)
-            {
-                return LocalRef{MetaSectionKind::Fragments, Q};
-            };
-            DummyCb.ModulePathOf = [&](std::uint32_t ModIdx)
-            {
-                const auto* Mod = Session.getModule(sema::ModuleId{ModIdx});
-                return Mod ? std::string(Mod->canonicalPath()) : std::string{};
-            };
-            HirBodyEncoder CanonEnc(DummyCb, true);
-            if (Body.RootBlock != nullptr)
-            {
-                (void)CanonEnc.encodeStmt(Body.RootBlock);
-            }
-            ExprOrder = CanonEnc.PtrToOrdinal;
-
-            // Sort Reservations canonically by (OwnerOrdinal, KindTag, EvalIndex).
-            struct CanonRes
-            {
-                    std::uint32_t OwnerOrd = 0U;
-                    std::uint8_t KindTag = 0U;
-                    std::optional<std::uint32_t> EvalIndex;
-                    std::uint32_t SlotIdx = 0U;
-            };
-            std::vector<CanonRes> SortedRes;
-            SortedRes.reserve(Plan.Reservations.size());
-            for (const auto& Res : Plan.Reservations)
-            {
-                const auto It = ExprOrder.find(Res.Owner);
-                SortedRes.push_back({It != ExprOrder.end() ? It->second : 0xFFFF'FFFFU, static_cast<std::uint8_t>(Res.Kind), Res.EvalIndex, Res.Slot.Index});
-            }
-            std::sort(SortedRes.begin(), SortedRes.end(), [](const CanonRes& A, const CanonRes& B)
-                      {
-                          if (A.OwnerOrd != B.OwnerOrd)
-                          {
-                              return A.OwnerOrd < B.OwnerOrd;
-                          }
-                          if (A.KindTag != B.KindTag)
-                          {
-                              return A.KindTag < B.KindTag;
-                          }
-                          if (A.EvalIndex.has_value() != B.EvalIndex.has_value())
-                          {
-                              return !A.EvalIndex.has_value();
-                          }
-                          if (A.EvalIndex && B.EvalIndex && *A.EvalIndex != *B.EvalIndex)
-                          {
-                              return *A.EvalIndex < *B.EvalIndex;
-                          }
-                          return A.SlotIdx < B.SlotIdx;
-                      });
-            Out.writeULEB32(static_cast<std::uint32_t>(SortedRes.size()));
-            for (const auto& R : SortedRes)
-            {
-                Out.writeULEB32(R.OwnerOrd);
-                Out.writeU8(R.KindTag);
-                Out.writeBool(R.EvalIndex.has_value());
-                if (R.EvalIndex)
-                {
-                    Out.writeULEB32(*R.EvalIndex);
-                }
-                Out.writeULEB32(R.SlotIdx);
-            }
-
-            Out.writeULEB32(static_cast<std::uint32_t>(Plan.SuspendPoints.size()));
-            for (const auto& SP : Plan.SuspendPoints)
-            {
-                Out.writeBool(SP.IsReachable);
-                std::vector<std::uint32_t> LiveSlots;
-                for (const auto S : SP.LiveSlots)
-                {
-                    LiveSlots.push_back(S.Index);
-                }
-                std::sort(LiveSlots.begin(), LiveSlots.end());
-                Out.writeULEB32(static_cast<std::uint32_t>(LiveSlots.size()));
-                for (const auto S : LiveSlots)
-                {
-                    Out.writeULEB32(S);
-                }
-
-                std::vector<std::uint32_t> LiveFlags;
-                for (const auto Fl : SP.LiveFlags)
-                {
-                    LiveFlags.push_back(Fl.Index);
-                }
-                std::sort(LiveFlags.begin(), LiveFlags.end());
-                Out.writeULEB32(static_cast<std::uint32_t>(LiveFlags.size()));
-                for (const auto Fl : LiveFlags)
-                {
-                    Out.writeULEB32(Fl);
-                }
-
-                std::vector<std::uint32_t> SavedPlaces;
-                for (const auto* Place : SP.SavedPlaces)
-                {
-                    const auto It = ExprOrder.find(Place);
-                    SavedPlaces.push_back(It != ExprOrder.end() ? It->second : 0xFFFF'FFFFU);
-                }
-                std::sort(SavedPlaces.begin(), SavedPlaces.end());
-                Out.writeULEB32(static_cast<std::uint32_t>(SavedPlaces.size()));
-                for (const auto P : SavedPlaces)
-                {
-                    Out.writeULEB32(P);
-                }
-
-                Out.writeULEB32(static_cast<std::uint32_t>(SP.PendingArgs.size()));
-                for (const auto S : SP.PendingArgs)
-                {
-                    Out.writeULEB32(S.Index);
-                }
-                Out.writeULEB32(static_cast<std::uint32_t>(SP.Cleanup.size()));
-                for (const auto& C : SP.Cleanup)
-                {
-                    Out.writeU8(static_cast<std::uint8_t>(C.Kind));
-                    Out.writeULEB32(C.Scope.Index);
-                    Out.writeULEB32(C.DeferEnd);
-                    Out.writeULEB32(C.Value.Slot.Index);
-                }
-            }
-        }
         // Encode canonical structural skeleton of statements/expressions (location-stripped).
         std::unordered_map<std::string, LocalRef> StrMap;
         std::vector<std::string> StrList;
@@ -2302,6 +2129,129 @@ namespace ink::inkmeta::wire
         if (Body.RootBlock != nullptr)
         {
             (void)BodyEnc.encodeStmt(Body.RootBlock);
+        }
+        // Encode coroutine plan (logical result, element type, handle ctor, sorted reservations, suspend points) when present.
+        Out.writeBool(Body.CoroutinePlan != nullptr);
+        if (Body.CoroutinePlan != nullptr)
+        {
+            const auto& Plan = *Body.CoroutinePlan;
+            Out.writeU8(static_cast<std::uint8_t>(Plan.Kind));
+            Out.writeFramedBytes(Plan.BodyResultType.valid() ? KeyEncoder.encodeType(Plan.BodyResultType).Bytes : std::vector<std::uint8_t>{});
+            Out.writeFramedBytes(Plan.ElementType.valid() ? KeyEncoder.encodeType(Plan.ElementType).Bytes : std::vector<std::uint8_t>{});
+            if (Plan.HandleCtor.valid())
+            {
+                Out.writeBool(true);
+                Out.writeFramedBytes(KeyEncoder.encodeDeclPath(Plan.HandleCtor.MethodDef, Plan.HandleCtor.InstanceKey));
+            }
+            else
+            {
+                Out.writeBool(false);
+            }
+            const auto& ExprOrder = BodyEnc.PtrToOrdinal;
+
+            // Sort Reservations canonically by (OwnerOrdinal, KindTag, EvalIndex).
+            struct CanonRes
+            {
+                    std::uint32_t OwnerOrd = 0U;
+                    std::uint8_t KindTag = 0U;
+                    std::optional<std::uint32_t> EvalIndex;
+                    std::uint32_t SlotIdx = 0U;
+            };
+            std::vector<CanonRes> SortedRes;
+            SortedRes.reserve(Plan.Reservations.size());
+            for (const auto& Res : Plan.Reservations)
+            {
+                const auto It = ExprOrder.find(Res.Owner);
+                SortedRes.push_back({It != ExprOrder.end() ? It->second : 0xFFFF'FFFFU, static_cast<std::uint8_t>(Res.Kind), Res.EvalIndex, Res.Slot.Index});
+            }
+            std::sort(SortedRes.begin(), SortedRes.end(), [](const CanonRes& A, const CanonRes& B)
+                      {
+                          if (A.OwnerOrd != B.OwnerOrd)
+                          {
+                              return A.OwnerOrd < B.OwnerOrd;
+                          }
+                          if (A.KindTag != B.KindTag)
+                          {
+                              return A.KindTag < B.KindTag;
+                          }
+                          if (A.EvalIndex.has_value() != B.EvalIndex.has_value())
+                          {
+                              return !A.EvalIndex.has_value();
+                          }
+                          if (A.EvalIndex && B.EvalIndex && *A.EvalIndex != *B.EvalIndex)
+                          {
+                              return *A.EvalIndex < *B.EvalIndex;
+                          }
+                          return A.SlotIdx < B.SlotIdx;
+                      });
+            Out.writeULEB32(static_cast<std::uint32_t>(SortedRes.size()));
+            for (const auto& R : SortedRes)
+            {
+                Out.writeULEB32(R.OwnerOrd);
+                Out.writeU8(R.KindTag);
+                Out.writeBool(R.EvalIndex.has_value());
+                if (R.EvalIndex)
+                {
+                    Out.writeULEB32(*R.EvalIndex);
+                }
+                Out.writeULEB32(R.SlotIdx);
+            }
+
+            Out.writeULEB32(static_cast<std::uint32_t>(Plan.SuspendPoints.size()));
+            for (const auto& SP : Plan.SuspendPoints)
+            {
+                Out.writeBool(SP.IsReachable);
+                std::vector<std::uint32_t> LiveSlots;
+                for (const auto S : SP.LiveSlots)
+                {
+                    LiveSlots.push_back(S.Index);
+                }
+                std::sort(LiveSlots.begin(), LiveSlots.end());
+                Out.writeULEB32(static_cast<std::uint32_t>(LiveSlots.size()));
+                for (const auto S : LiveSlots)
+                {
+                    Out.writeULEB32(S);
+                }
+
+                std::vector<std::uint32_t> LiveFlags;
+                for (const auto Fl : SP.LiveFlags)
+                {
+                    LiveFlags.push_back(Fl.Index);
+                }
+                std::sort(LiveFlags.begin(), LiveFlags.end());
+                Out.writeULEB32(static_cast<std::uint32_t>(LiveFlags.size()));
+                for (const auto Fl : LiveFlags)
+                {
+                    Out.writeULEB32(Fl);
+                }
+
+                std::vector<std::uint32_t> SavedPlaces;
+                for (const auto* Place : SP.SavedPlaces)
+                {
+                    const auto It = ExprOrder.find(Place);
+                    SavedPlaces.push_back(It != ExprOrder.end() ? It->second : 0xFFFF'FFFFU);
+                }
+                std::sort(SavedPlaces.begin(), SavedPlaces.end());
+                Out.writeULEB32(static_cast<std::uint32_t>(SavedPlaces.size()));
+                for (const auto P : SavedPlaces)
+                {
+                    Out.writeULEB32(P);
+                }
+
+                Out.writeULEB32(static_cast<std::uint32_t>(SP.PendingArgs.size()));
+                for (const auto S : SP.PendingArgs)
+                {
+                    Out.writeULEB32(S.Index);
+                }
+                Out.writeULEB32(static_cast<std::uint32_t>(SP.Cleanup.size()));
+                for (const auto& C : SP.Cleanup)
+                {
+                    Out.writeU8(static_cast<std::uint8_t>(C.Kind));
+                    Out.writeULEB32(C.Scope.Index);
+                    Out.writeULEB32(C.DeferEnd);
+                    Out.writeULEB32(C.Value.Slot.Index);
+                }
+            }
         }
         Out.writeULEB32(static_cast<std::uint32_t>(StrList.size()));
         for (const auto& S : StrList)

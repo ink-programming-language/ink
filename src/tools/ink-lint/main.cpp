@@ -48,21 +48,12 @@ namespace
     using ink::core::DiagnosticOutputStyle;
     using ink::core::ToolExitCode;
 
-    void emitDiagnostics(spdlog::logger& ErrLog, const ink::core::SourceManager& Sources, std::span<const Diagnostic> Diags, DiagnosticOutputStyle Style, ColorPolicy Color)
+    void emitDiagnostics(spdlog::logger& ErrLog, const ink::core::SourceManager& Sources, std::span<const Diagnostic> Diags, DiagnosticOutputStyle Style, ColorPolicy Color, bool SuppressSarif = false)
     {
-        if (Diags.empty())
+        const ink::core::StructuredDiagnosticFormatter Formatter(Sources, Style, cli::useColor(Style, Color));
+        for (const auto& Line : Formatter.formatBatch(Diags, "ink-lint", ink::core::DefaultInkVersion.toString(), false, SuppressSarif))
         {
-            return;
-        }
-        ink::core::StructuredDiagnosticFormatter Formatter(Sources, Style, cli::useColor(Style, Color));
-        if (Style == DiagnosticOutputStyle::Sarif210)
-        {
-            ErrLog.info("{}", Formatter.formatSarifLog(Diags, "ink-lint", ink::core::DefaultInkVersion.toString(), false));
-            return;
-        }
-        for (const auto& D : Diags)
-        {
-            ErrLog.info("{}", Formatter.formatDiagnostic(D));
+            ErrLog.info("{}", Line);
         }
     }
 } // namespace
@@ -94,12 +85,15 @@ int main(int Argc, char** Argv)
     bool ListRules = false;
     std::optional<std::string> MigrateSnapshotPath;
     cli::CommonOptions Common;
+    const auto CliArgs = std::span<const std::string>(Args).subspan(1U);
+    cli::prescanDiagnosticFormat(CliArgs, Common.ErrorStyle, Common.Color);
 
-    ink::core::SourceManager FallbackSources;
+    ink::core::SourceManager AllSources;
     auto Fail = [&](Diagnostic Entry)
     {
-        emitDiagnostics(ErrLog, FallbackSources, std::span(&Entry, 1U), Common.ErrorStyle, Common.Color);
-        return ToolExitCode::InvocationFailed;
+        const int ExitCode = ink::core::classifyDiagnosticExitCode(Entry);
+        emitDiagnostics(ErrLog, AllSources, std::span(&Entry, 1U), Common.ErrorStyle, Common.Color);
+        return ExitCode;
     };
 
     ws::WorkspacePlanRegisterOptions WsOpts;
@@ -142,7 +136,7 @@ int main(int Argc, char** Argv)
     Parser.optionalString("--migrate-member-access,--migrate-pointer-member", "<JSON>", MigrateSnapshotPath, "Plan pointer member migration from snapshot JSON");
     Parser.flag("--list-rules", ListRules, "List all registered extension lint rules");
 
-    auto ParseRes = Parser.parse(std::span<const std::string>(Args).subspan(1U), cli::OptionParseOptions{.CaptureDoubleDashTail = false});
+    auto ParseRes = Parser.parse(CliArgs, cli::OptionParseOptions{.CaptureDoubleDashTail = false});
     if (!ParseRes)
     {
         return Fail(std::move(ParseRes.error()));
@@ -213,8 +207,8 @@ int main(int Argc, char** Argv)
         {
             AllDiags.push_back(F.Diag);
         }
-        emitDiagnostics(ErrLog, FallbackSources, AllDiags, Common.ErrorStyle, Common.Color);
-        return ToolExitCode::Success;
+        emitDiagnostics(ErrLog, AllSources, AllDiags, Common.ErrorStyle, Common.Color);
+        return ink::core::mergeBatchExitCode(AllDiags, false);
     }
 
     auto WorkingDirectory = cli::currentDirectory();
@@ -231,6 +225,7 @@ int main(int Argc, char** Argv)
 
     std::unordered_map<std::uint32_t, std::shared_ptr<const ws::CheckedPackage>> CheckedByNode;
     std::unordered_set<std::uint32_t> SelectedSet(Graph.SelectedRootIndices.begin(), Graph.SelectedRootIndices.end());
+    std::vector<Diagnostic> AllDiags;
     bool HasError = false;
     lnt::FixBatch PendingFixes;
     const bool CaptureInputs = ApplyFix || FixDryRun;
@@ -312,12 +307,20 @@ int main(int Argc, char** Argv)
         auto CheckOut = ws::WorkspaceChecker::checkPackage(*Request);
         if (!CheckOut.Succeeded || CheckOut.Snapshot == nullptr)
         {
-            emitDiagnostics(ErrLog, CheckOut.DiagnosticSources != nullptr ? *CheckOut.DiagnosticSources : FallbackSources, CheckOut.Diagnostics, Common.ErrorStyle, Common.Color);
-            if (CaptureInputs)
+            if (CheckOut.DiagnosticSources != nullptr)
             {
-                return ToolExitCode::CheckFailed;
+                ink::core::importDiagnosticsFromSourceManager(AllSources, *CheckOut.DiagnosticSources, CheckOut.Diagnostics, AllDiags);
+            }
+            else
+            {
+                AllDiags.insert(AllDiags.end(), CheckOut.Diagnostics.begin(), CheckOut.Diagnostics.end());
             }
             HasError = true;
+            if (CaptureInputs)
+            {
+                emitDiagnostics(ErrLog, AllSources, AllDiags, Common.ErrorStyle, Common.Color);
+                return ink::core::mergeBatchExitCode(AllDiags, false, true);
+            }
             continue;
         }
         CheckedByNode[NodeIdx] = CheckOut.Snapshot;
@@ -369,7 +372,7 @@ int main(int Argc, char** Argv)
                 }
             }
         }
-        emitDiagnostics(ErrLog, Snap.sourceManager(), LintDiags, Common.ErrorStyle, Common.Color);
+        ink::core::importDiagnosticsFromSourceManager(AllSources, Snap.sourceManager(), LintDiags, AllDiags);
     }
 
     if ((ApplyFix || FixDryRun) && !PendingFixes.Suggestions.empty())
@@ -377,12 +380,13 @@ int main(int Argc, char** Argv)
         auto FixRes = lnt::FixItEngine::applyFixes(PendingFixes, FixDryRun, AllowDirty);
         if (!FixRes)
         {
-            std::vector<Diagnostic> Diags{std::move(FixRes.error())};
-            emitDiagnostics(ErrLog, FallbackSources, Diags, Common.ErrorStyle, Common.Color);
-            return ToolExitCode::CheckFailed;
+            AllDiags.push_back(std::move(FixRes.error()));
+            emitDiagnostics(ErrLog, AllSources, AllDiags, Common.ErrorStyle, Common.Color);
+            return ink::core::mergeBatchExitCode(AllDiags, false, true);
         }
         OutLog.info("ink-lint: {} {} edit(s)", FixDryRun ? "validated (dry-run)" : "applied", *FixRes);
     }
 
-    return HasError ? ToolExitCode::CheckFailed : ToolExitCode::Success;
+    emitDiagnostics(ErrLog, AllSources, AllDiags, Common.ErrorStyle, Common.Color);
+    return ink::core::mergeBatchExitCode(AllDiags, false, HasError);
 }

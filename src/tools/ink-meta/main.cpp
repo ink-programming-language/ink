@@ -9,7 +9,6 @@
 #include "ink/inkmeta/container_reader.h"
 #include "ink/inkmeta/package_metadata_store.h"
 #include "ink/inkmeta/program_link_verifier.h"
-#include "ink/sema/emission/init_hook_scheduler.h"
 #include "ink/toolchain/cli/arguments.h"
 #include "ink/toolchain/cli/option_parser.h"
 #include "ink/toolchain/driver/driver_options.h"
@@ -55,17 +54,6 @@ namespace
         Diagnostics.report(std::move(Diag));
         return Code;
     }
-
-    std::string helpText()
-    {
-        return "Usage: ink-meta <info|verify|dump|diff|verify-link> [OPTIONS] <ARGS...>\n"
-               "Subcommands:\n"
-               "  info <FILE.inkmeta>              Show container header, sections, manifest, and artifacts\n"
-               "  verify <FILE.inkmeta>            Validate container indices (or all records with --strict)\n"
-               "  dump <FILE.inkmeta>              Dump declarations, layouts, vtables, startup, HIR, symbols\n"
-               "  diff <OLD.inkmeta> <NEW.inkmeta> Compare source API and ABI surface between two packages\n"
-               "  verify-link --meta PKG=PATH...   Verify cross-package link compatibility and startup order\n";
-    }
 } // namespace
 
 int main(int Argc, char** Argv)
@@ -97,17 +85,31 @@ int main(int Argc, char** Argv)
     else
     {
         const auto Args = std::span<const std::string>(*FullArgs).subspan(1U);
+        cli::prescanDiagnosticFormat(Args, Common.ErrorStyle, Common.Color);
+
         cli::OptionParser TopParser("Usage: ink-meta <info|verify|dump|diff|verify-link> [OPTIONS] <ARGS...>");
+        TopParser.helpSection("Subcommands:")
+            .subcommand("info <FILE.inkmeta>", "Show container header, sections, manifest, and artifacts")
+            .subcommand("verify <FILE.inkmeta>", "Validate container indices (or all records with --strict)")
+            .subcommand("dump <FILE.inkmeta>", "Dump declarations, layouts, vtables, startup, HIR, symbols")
+            .subcommand("diff <OLD.inkmeta> <NEW.inkmeta>", "Compare source API and ABI surface between two packages")
+            .subcommand("verify-link --meta PKG=PATH...", "Verify cross-package link compatibility and startup order");
         cli::registerCommonOptions(TopParser, Common);
+
         auto TopRes = TopParser.parse(Args, cli::OptionParseOptions{.StopAtFirstPositional = true, .CaptureDoubleDashTail = false});
         if (!TopRes)
         {
             Diagnostics.report(std::move(TopRes.error()));
             ExitCode = ToolExitCode::InvocationFailed;
         }
+        else if (auto Valid = Common.validate(); !Valid)
+        {
+            Diagnostics.report(std::move(Valid.error()));
+            ExitCode = ToolExitCode::InvocationFailed;
+        }
         else if (Common.ShowHelp)
         {
-            StdoutText = helpText();
+            StdoutText = TopParser.helpText();
         }
         else if (Common.ShowVersion)
         {
@@ -120,107 +122,59 @@ int main(int Argc, char** Argv)
         }
         else
         {
-            const std::size_t SubIdx = TopRes->NextIndex;
-            const auto& Sub = Args[SubIdx];
-            OutputFormat Format = OutputFormat::Text;
-            bool Strict = false;
-            bool AbiOnly = false;
-            bool FailOnBreaking = false;
-            bool RequirePic = false;
-            MetaDumpOptions DumpOpts;
-            TargetSpecInput TargetInput;
-            std::vector<std::pair<std::string, std::string>> WithDeps;
-            std::vector<std::pair<std::string, std::string>> OldDeps;
-            std::vector<std::pair<std::string, std::string>> NewDeps;
-            std::vector<std::pair<std::string, std::string>> MetaClosure;
-            PackageResourceRootMap ResourceRoots;
-
             static constexpr cli::Choice<OutputFormat> Formats[] = {
                 {"text", OutputFormat::Text},
                 {"json", OutputFormat::Json},
             };
 
-            cli::OptionParser SubParser("Usage: ink-meta " + Sub + " [OPTIONS] <ARGS...>");
-            cli::registerCommonOptions(SubParser, Common);
-            registerTargetSpecOptions(SubParser, TargetInput, true);
-            SubParser.flag("--strict", Strict, "Validate all records");
-            SubParser.flag("--abi-only", AbiOnly, "Restrict diff to ABI-impacting changes");
-            SubParser.flag("--fail-on-breaking", FailOnBreaking, "Exit non-zero on breaking changes");
-            SubParser.flag("--require-pic", RequirePic, "Require PIC relocation compatibility");
-            SubParser.flag("--layouts", DumpOpts.IncludeLayouts, "Include layout records");
-            SubParser.flag("--vtables", DumpOpts.IncludeVTables, "Include vtable records");
-            SubParser.flag("--itables", DumpOpts.IncludeInterfaceTables, "Include interface tables");
-            SubParser.flag("--startup", DumpOpts.IncludeStartupManifest, "Include startup manifest");
-            SubParser.flag("--hir", DumpOpts.IncludeHirBodies, "Include HIR bodies");
-            SubParser.flag("--deps", DumpOpts.IncludeDependencies, "Include dependency records");
-            SubParser.flag("--demangle", DumpOpts.DemangleSymbols, "Demangle symbol names");
-            SubParser.flag("--no-demangle", [&DumpOpts]() -> std::expected<void, Diagnostic>
-                           {
-                               DumpOpts.DemangleSymbols = false;
-                               return {};
-                           },
-                           "Do not demangle symbol names");
-            SubParser.choice("--format", "<text|json>", Formats, Format, "Output format");
-            SubParser.value("--section", "<SECTION|all>", [&DumpOpts](std::string_view Val) -> std::expected<void, Diagnostic>
-                            {
-                                if (Val != "all")
-                                {
-                                    auto Sec = InkMetaInspector::parseSectionName(Val);
-                                    if (!Sec)
-                                    {
-                                        return std::unexpected(cli::invalidOption("--section", "unknown section '" + std::string(Val) + "'"));
-                                    }
-                                    DumpOpts.OnlySection = *Sec;
-                                }
-                                return {};
-                            },
-                            "Filter dump to a specific section");
-            SubParser.optionalString("--module", "<MODULE>", DumpOpts.FilterModulePath, "Filter dump by module path");
-            SubParser.optionalString("--symbol", "<PATTERN>", DumpOpts.FilterSymbolPattern, "Filter dump by symbol pattern");
-            SubParser.keyValue("--with-dep", "<PKG=PATH>", WithDeps, "Dependency metadata");
-            SubParser.keyValue("--old-dep", "<PKG=PATH>", OldDeps, "Old-side dependency metadata");
-            SubParser.keyValue("--new-dep", "<PKG=PATH>", NewDeps, "New-side dependency metadata");
-            SubParser.keyValue("--meta", "<PKG=PATH>", MetaClosure, "Package metadata in link closure");
-            SubParser.keyValueMap("--resource-root", "<PKG=DIR>", ResourceRoots.PackageNameToDirectory, "Package resource root directory");
+            const std::size_t SubIdx = TopRes->NextIndex;
+            const std::string_view Sub = Args[SubIdx];
+            const auto SubArgs = Args.subspan(SubIdx + 1U);
 
-            auto SubRes = SubParser.parse(Args.subspan(SubIdx + 1U), cli::OptionParseOptions{.CaptureDoubleDashTail = false});
-            bool ArgOk = SubRes.has_value();
-            if (!SubRes)
+            auto FinishSubParse = [&](cli::OptionParser& Parser) -> std::optional<cli::OptionParseResult>
             {
-                Diagnostics.report(std::move(SubRes.error()));
-            }
-            if (auto Valid = Common.validate(); ArgOk && !Valid)
-            {
-                Diagnostics.report(std::move(Valid.error()));
-                ArgOk = false;
-            }
-
-            if (!ArgOk)
-            {
-                ExitCode = ToolExitCode::InvocationFailed;
-            }
-            else if (Common.ShowHelp)
-            {
-                StdoutText = helpText();
-            }
-            else if (Common.ShowVersion)
-            {
-                StdoutText = std::string(ToolName) + " " + DefaultInkVersion.toString() + "\n";
-            }
-            else
-            {
-                const auto& Positionals = SubRes->Positionals;
-                DumpOpts.Format = Format;
-                if (Sub == "info")
+                auto Parsed = Parser.parse(SubArgs, cli::OptionParseOptions{.CaptureDoubleDashTail = false});
+                if (!Parsed)
                 {
-                    if (Positionals.size() != 1U)
+                    Diagnostics.report(std::move(Parsed.error()));
+                    ExitCode = ToolExitCode::InvocationFailed;
+                    return std::nullopt;
+                }
+                if (auto Valid = Common.validate(); !Valid)
+                {
+                    Diagnostics.report(std::move(Valid.error()));
+                    ExitCode = ToolExitCode::InvocationFailed;
+                    return std::nullopt;
+                }
+                if (Common.ShowHelp)
+                {
+                    StdoutText = Parser.helpText();
+                    return std::nullopt;
+                }
+                if (Common.ShowVersion)
+                {
+                    StdoutText = std::string(ToolName) + " " + DefaultInkVersion.toString() + "\n";
+                    return std::nullopt;
+                }
+                return std::move(*Parsed);
+            };
+
+            if (Sub == "info")
+            {
+                OutputFormat Format = OutputFormat::Text;
+                cli::OptionParser Parser("Usage: ink-meta info [OPTIONS] <FILE.inkmeta>");
+                cli::registerCommonOptions(Parser, Common);
+                Parser.choice("--format", "<text|json>", Formats, Format, "Output format");
+                if (auto Parsed = FinishSubParse(Parser))
+                {
+                    if (Parsed->Positionals.size() != 1U)
                     {
                         Diagnostics.report<DiagnosticKind::DriverMissingInput>({}, ToolName, "info requires exactly one <FILE.inkmeta>");
                         ExitCode = ToolExitCode::InvocationFailed;
                     }
                     else
                     {
-                        auto Reader = InkMetaContainerReader::openFile(Positionals[0U]);
+                        auto Reader = InkMetaContainerReader::openFile(Parsed->Positionals[0U]);
                         if (!Reader)
                         {
                             ExitCode = reportMetaError(Diagnostics, Reader.error());
@@ -235,16 +189,30 @@ int main(int Argc, char** Argv)
                         }
                     }
                 }
-                else if (Sub == "verify")
+            }
+            else if (Sub == "verify")
+            {
+                OutputFormat Format = OutputFormat::Text;
+                bool Strict = false;
+                std::vector<std::pair<std::string, std::string>> WithDeps;
+                PackageResourceRootMap ResourceRoots;
+
+                cli::OptionParser Parser("Usage: ink-meta verify [OPTIONS] <FILE.inkmeta>");
+                cli::registerCommonOptions(Parser, Common);
+                Parser.choice("--format", "<text|json>", Formats, Format, "Output format");
+                Parser.flag("--strict", Strict, "Validate all records");
+                Parser.keyValue("--with-dep", "<PKG=PATH>", WithDeps, "Dependency metadata");
+                Parser.keyValueMap("--resource-root", "<PKG=DIR>", ResourceRoots.PackageNameToDirectory, "Package resource root directory");
+                if (auto Parsed = FinishSubParse(Parser))
                 {
-                    if (Positionals.size() != 1U)
+                    if (Parsed->Positionals.size() != 1U)
                     {
                         Diagnostics.report<DiagnosticKind::DriverMissingInput>({}, ToolName, "verify requires exactly one <FILE.inkmeta>");
                         ExitCode = ToolExitCode::InvocationFailed;
                     }
                     else if (!Strict)
                     {
-                        auto Reader = InkMetaContainerReader::openFile(Positionals[0U]);
+                        auto Reader = InkMetaContainerReader::openFile(Parsed->Positionals[0U]);
                         if (!Reader)
                         {
                             ExitCode = reportMetaError(Diagnostics, Reader.error());
@@ -261,7 +229,7 @@ int main(int Argc, char** Argv)
                     else
                     {
                         PackageStoreRegistry Reg(ResourceRoots);
-                        auto Root = Reg.loadInspectionRoot(Positionals[0U]);
+                        auto Root = Reg.loadInspectionRoot(Parsed->Positionals[0U]);
                         if (!Root)
                         {
                             ExitCode = reportMetaError(Diagnostics, Root.error());
@@ -292,9 +260,53 @@ int main(int Argc, char** Argv)
                         }
                     }
                 }
-                else if (Sub == "dump")
+            }
+            else if (Sub == "dump")
+            {
+                OutputFormat Format = OutputFormat::Text;
+                MetaDumpOptions DumpOpts;
+                std::vector<std::pair<std::string, std::string>> WithDeps;
+                PackageResourceRootMap ResourceRoots;
+
+                cli::OptionParser Parser("Usage: ink-meta dump [OPTIONS] <FILE.inkmeta>");
+                cli::registerCommonOptions(Parser, Common);
+                Parser.choice("--format", "<text|json>", Formats, Format, "Output format");
+                Parser.flag("--layouts", DumpOpts.IncludeLayouts, "Include layout records");
+                Parser.flag("--vtables", DumpOpts.IncludeVTables, "Include vtable records");
+                Parser.flag("--itables", DumpOpts.IncludeInterfaceTables, "Include interface tables");
+                Parser.flag("--startup", DumpOpts.IncludeStartupManifest, "Include startup manifest");
+                Parser.flag("--hir", DumpOpts.IncludeHirBodies, "Include HIR bodies");
+                Parser.flag("--deps", DumpOpts.IncludeDependencies, "Include dependency records");
+                Parser.flag("--demangle", DumpOpts.DemangleSymbols, "Demangle symbol names");
+                Parser.flag("--no-demangle", [&DumpOpts]() -> std::expected<void, Diagnostic>
+                            {
+                                DumpOpts.DemangleSymbols = false;
+                                return {};
+                            },
+                            "Do not demangle symbol names");
+                Parser.value("--section", "<SECTION|all>", [&DumpOpts](std::string_view Val) -> std::expected<void, Diagnostic>
+                             {
+                                 if (Val != "all")
+                                 {
+                                     auto Sec = InkMetaInspector::parseSectionName(Val);
+                                     if (!Sec)
+                                     {
+                                         return std::unexpected(cli::invalidOption("--section", "unknown section '" + std::string(Val) + "'"));
+                                     }
+                                     DumpOpts.OnlySection = *Sec;
+                                 }
+                                 return {};
+                             },
+                             "Filter dump to a specific section");
+                Parser.optionalString("--module", "<MODULE>", DumpOpts.FilterModulePath, "Filter dump by module path");
+                Parser.optionalString("--symbol", "<PATTERN>", DumpOpts.FilterSymbolPattern, "Filter dump by symbol pattern");
+                Parser.keyValue("--with-dep", "<PKG=PATH>", WithDeps, "Dependency metadata");
+                Parser.keyValueMap("--resource-root", "<PKG=DIR>", ResourceRoots.PackageNameToDirectory, "Package resource root directory");
+
+                if (auto Parsed = FinishSubParse(Parser))
                 {
-                    if (Positionals.size() != 1U)
+                    DumpOpts.Format = Format;
+                    if (Parsed->Positionals.size() != 1U)
                     {
                         Diagnostics.report<DiagnosticKind::DriverMissingInput>({}, ToolName, "dump requires exactly one <FILE.inkmeta>");
                         ExitCode = ToolExitCode::InvocationFailed;
@@ -302,7 +314,7 @@ int main(int Argc, char** Argv)
                     else
                     {
                         PackageStoreRegistry Reg(ResourceRoots);
-                        auto Root = Reg.loadInspectionRoot(Positionals[0U]);
+                        auto Root = Reg.loadInspectionRoot(Parsed->Positionals[0U]);
                         if (!Root)
                         {
                             ExitCode = reportMetaError(Diagnostics, Root.error());
@@ -333,9 +345,28 @@ int main(int Argc, char** Argv)
                         }
                     }
                 }
-                else if (Sub == "diff")
+            }
+            else if (Sub == "diff")
+            {
+                OutputFormat Format = OutputFormat::Text;
+                bool AbiOnly = false;
+                bool FailOnBreaking = false;
+                std::vector<std::pair<std::string, std::string>> OldDeps;
+                std::vector<std::pair<std::string, std::string>> NewDeps;
+                PackageResourceRootMap ResourceRoots;
+
+                cli::OptionParser Parser("Usage: ink-meta diff [OPTIONS] <OLD.inkmeta> <NEW.inkmeta>");
+                cli::registerCommonOptions(Parser, Common);
+                Parser.choice("--format", "<text|json>", Formats, Format, "Output format");
+                Parser.flag("--abi-only", AbiOnly, "Restrict diff to ABI-impacting changes");
+                Parser.flag("--fail-on-breaking", FailOnBreaking, "Exit non-zero on breaking changes");
+                Parser.keyValue("--old-dep", "<PKG=PATH>", OldDeps, "Old-side dependency metadata");
+                Parser.keyValue("--new-dep", "<PKG=PATH>", NewDeps, "New-side dependency metadata");
+                Parser.keyValueMap("--resource-root", "<PKG=DIR>", ResourceRoots.PackageNameToDirectory, "Package resource root directory");
+
+                if (auto Parsed = FinishSubParse(Parser))
                 {
-                    if (Positionals.size() != 2U)
+                    if (Parsed->Positionals.size() != 2U)
                     {
                         Diagnostics.report<DiagnosticKind::DriverMissingInput>({}, ToolName, "diff requires <OLD.inkmeta> and <NEW.inkmeta>");
                         ExitCode = ToolExitCode::InvocationFailed;
@@ -344,8 +375,8 @@ int main(int Argc, char** Argv)
                     {
                         PackageStoreRegistry OldReg(ResourceRoots);
                         PackageStoreRegistry NewReg(ResourceRoots);
-                        auto OldRoot = OldReg.loadInspectionRoot(Positionals[0U]);
-                        auto NewRoot = OldRoot ? NewReg.loadInspectionRoot(Positionals[1U]) : std::expected<PackageMetadataStore*, MetaError>{std::unexpected(OldRoot.error())};
+                        auto OldRoot = OldReg.loadInspectionRoot(Parsed->Positionals[0U]);
+                        auto NewRoot = OldRoot ? NewReg.loadInspectionRoot(Parsed->Positionals[1U]) : std::expected<PackageMetadataStore*, MetaError>{std::unexpected(OldRoot.error())};
                         if (!OldRoot)
                         {
                             ExitCode = reportMetaError(Diagnostics, OldRoot.error());
@@ -406,9 +437,31 @@ int main(int Argc, char** Argv)
                         }
                     }
                 }
-                else if (Sub == "verify-link")
+            }
+            else if (Sub == "verify-link")
+            {
+                OutputFormat Format = OutputFormat::Text;
+                bool RequirePic = false;
+                TargetSpecInput TargetInput;
+                std::vector<std::pair<std::string, std::string>> MetaClosure;
+                PackageResourceRootMap ResourceRoots;
+
+                cli::OptionParser Parser("Usage: ink-meta verify-link [OPTIONS] --meta PKG=PATH...");
+                cli::registerCommonOptions(Parser, Common);
+                registerTargetSpecOptions(Parser, TargetInput, true);
+                Parser.choice("--format", "<text|json>", Formats, Format, "Output format");
+                Parser.flag("--require-pic", RequirePic, "Require PIC relocation compatibility");
+                Parser.keyValue("--meta", "<PKG=PATH>", MetaClosure, "Package metadata in link closure");
+                Parser.keyValueMap("--resource-root", "<PKG=DIR>", ResourceRoots.PackageNameToDirectory, "Package resource root directory");
+
+                if (auto Parsed = FinishSubParse(Parser))
                 {
-                    if (MetaClosure.empty())
+                    if (!Parsed->Positionals.empty())
+                    {
+                        Diagnostics.report(cli::invalidOption(Parsed->Positionals.front(), "unexpected positional argument"));
+                        ExitCode = ToolExitCode::InvocationFailed;
+                    }
+                    else if (MetaClosure.empty())
                     {
                         Diagnostics.report<DiagnosticKind::DriverMissingInput>({}, ToolName, "verify-link requires at least one --meta PKG=PATH");
                         ExitCode = ToolExitCode::InvocationFailed;
@@ -418,8 +471,8 @@ int main(int Argc, char** Argv)
                         auto TargetSpec = TargetSpecResolver::resolve(TargetInput);
                         if (!TargetSpec)
                         {
+                            ExitCode = classifyDiagnosticExitCode(TargetSpec.error());
                             Diagnostics.report(std::move(TargetSpec.error()));
-                            ExitCode = ToolExitCode::InvocationFailed;
                         }
                         else
                         {
@@ -454,55 +507,40 @@ int main(int Argc, char** Argv)
                                 }
                                 else
                                 {
-                                    std::vector<PackageStartupManifest> Manifests;
-                                    bool StartupOk = true;
+                                    std::vector<PackageMetadataStore*> Stores;
+                                    Stores.reserve(Reg.stores().size());
                                     for (const auto& Store : Reg.stores())
                                     {
-                                        auto SM = Store->readStartupManifest();
-                                        if (!SM)
-                                        {
-                                            ExitCode = reportMetaError(Diagnostics, SM.error());
-                                            StartupOk = false;
-                                            break;
-                                        }
-                                        Manifests.push_back(std::move(*SM));
+                                        Stores.push_back(Store.get());
                                     }
-                                    if (StartupOk)
+                                    auto Plan = ProgramLinkVerifier::scheduleProgramStartup(Stores);
+                                    if (!Plan)
                                     {
-                                        std::vector<ProgramInitHookDesc> AllHooks;
-                                        std::vector<ProgramModuleDynamicInitDesc> AllDynamicInits;
-                                        std::vector<ProgramModuleDepDesc> AllModuleEdges;
-                                        std::vector<ProgramInstanceStartupDesc> AllInstanceStartups;
-                                        std::vector<ProgramStaticExitDesc> AllStaticExits;
-                                        for (const auto& SM : Manifests)
+                                        if (const auto* ME = std::get_if<MetaError>(&Plan.error()))
                                         {
-                                            AllHooks.insert(AllHooks.end(), SM.InitHooks.begin(), SM.InitHooks.end());
-                                            AllDynamicInits.insert(AllDynamicInits.end(), SM.ModuleDynamicInits.begin(), SM.ModuleDynamicInits.end());
-                                            AllModuleEdges.insert(AllModuleEdges.end(), SM.ModuleDependencies.begin(), SM.ModuleDependencies.end());
-                                            AllInstanceStartups.insert(AllInstanceStartups.end(), SM.InstanceStartups.begin(), SM.InstanceStartups.end());
-                                            AllStaticExits.insert(AllStaticExits.end(), SM.StaticExits.begin(), SM.StaticExits.end());
-                                        }
-                                        auto Plan = ink::sema::InitHookScheduler::scheduleProgramStartup(AllHooks, AllDynamicInits, AllModuleEdges, AllInstanceStartups, AllStaticExits);
-                                        if (!Plan)
-                                        {
-                                            Diagnostics.report(std::move(Plan.error()));
-                                            ExitCode = ToolExitCode::CheckFailed;
+                                            ExitCode = reportMetaError(Diagnostics, *ME);
                                         }
                                         else
                                         {
-                                            StdoutText = Format == OutputFormat::Json ? "{\"status\":\"ok\",\"packages\":" + std::to_string(Reg.stores().size()) + "}\n" : "OK (" + std::to_string(Reg.stores().size()) + " packages verified)\n";
+                                            const auto& Diag = std::get<Diagnostic>(Plan.error());
+                                            ExitCode = classifyDiagnosticExitCode(Diag);
+                                            Diagnostics.report(Diag);
                                         }
+                                    }
+                                    else
+                                    {
+                                        StdoutText = Format == OutputFormat::Json ? "{\"status\":\"ok\",\"packages\":" + std::to_string(Reg.stores().size()) + "}\n" : "OK (" + std::to_string(Reg.stores().size()) + " packages verified)\n";
                                     }
                                 }
                             }
                         }
                     }
                 }
-                else
-                {
-                    Diagnostics.report<DiagnosticKind::DriverInvalidArgument>({}, Sub, "unknown subcommand");
-                    ExitCode = ToolExitCode::InvocationFailed;
-                }
+            }
+            else
+            {
+                Diagnostics.report<DiagnosticKind::DriverInvalidArgument>({}, std::string(Sub), "unknown subcommand");
+                ExitCode = ToolExitCode::InvocationFailed;
             }
         }
     }
@@ -512,16 +550,9 @@ int main(int Argc, char** Argv)
         writeRecord(*StdoutLog, spdlog::level::info, std::move(StdoutText));
     }
     StructuredDiagnosticFormatter Formatter(Sources, Common.ErrorStyle, cli::useColor(Common.ErrorStyle, Common.Color));
-    if (Common.ErrorStyle == DiagnosticOutputStyle::Sarif210 && (!Collector.diagnostics().empty() || (!Common.ShowHelp && !Common.ShowVersion)))
+    for (const auto& Line : Formatter.formatBatch(Collector.diagnostics(), ToolName, DefaultInkVersion.toString(), false, Common.ShowHelp || Common.ShowVersion))
     {
-        writeRecord(*StderrLog, spdlog::level::err, Formatter.formatSarifLog(Collector.diagnostics(), ToolName, DefaultInkVersion.toString(), false));
-    }
-    else
-    {
-        for (const auto& Entry : Collector.diagnostics())
-        {
-            writeRecord(*StderrLog, spdlog::level::err, Formatter.formatDiagnostic(Entry));
-        }
+        StderrLog->error("{}", Line);
     }
     return ExitCode;
 }

@@ -2,7 +2,9 @@
 #include "ink/toolchain/ffigen/clang_header_importer.h"
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
+#include "ink/core/support/ascii.h"
 #include "ink/core/support/native_path.h"
+#include "ink/hir/types.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -191,17 +193,9 @@ namespace ink::toolchain::ffigen
             Out.reserve(Raw.size() + 4U);
             for (const char Ch : Raw)
             {
-                const unsigned char U = static_cast<unsigned char>(Ch);
-                if ((U >= 'a' && U <= 'z') || (U >= 'A' && U <= 'Z') || (U >= '0' && U <= '9') || U == '_')
-                {
-                    Out.push_back(Ch);
-                }
-                else
-                {
-                    Out.push_back('_');
-                }
+                Out.push_back(core::isAsciiWordChar(Ch) ? Ch : '_');
             }
-            if (Out.empty() || (Out[0] >= '0' && Out[0] <= '9'))
+            if (Out.empty() || core::isAsciiDigit(Out[0]))
             {
                 Out.insert(Out.begin(), '_');
             }
@@ -233,12 +227,46 @@ namespace ink::toolchain::ffigen
             return Usr.empty() ? takeCxString(clang_getTypeSpelling(Canon)) : Usr;
         }
 
+        bool isUnsignedIntegerType(CXType Ty) noexcept
+        {
+            switch (clang_getCanonicalType(Ty).kind)
+            {
+            case CXType_Char_U:
+            case CXType_UChar:
+            case CXType_UShort:
+            case CXType_UInt:
+            case CXType_ULong:
+            case CXType_ULongLong:
+            case CXType_UInt128:
+                return true;
+            default:
+                return false;
+            }
+        }
+
+        std::string mapEnumBaseType(CXType IntegerType, std::int64_t SizeBytes)
+        {
+            const bool Unsigned = isUnsignedIntegerType(IntegerType);
+            if (SizeBytes == 8)
+            {
+                return Unsigned ? "u64" : "i64";
+            }
+            if (SizeBytes == 2)
+            {
+                return Unsigned ? "u16" : "i16";
+            }
+            if (SizeBytes == 1)
+            {
+                return Unsigned ? "u8" : "i8";
+            }
+            return Unsigned ? "u32" : "i32";
+        }
+
         struct ImportedField
         {
                 std::string Name;
                 CXType Type;
                 bool IsBitField = false;
-                std::int64_t OffsetBits = -1;
         };
 
         struct ImportedRecord
@@ -250,9 +278,14 @@ namespace ink::toolchain::ffigen
                 bool ForcedOpaque = false;
                 bool HasBitField = false;
                 bool IsPacked = false;
-                std::int64_t SizeBytes = -1;
-                std::int64_t AlignBytes = -1;
                 std::vector<ImportedField> Fields;
+        };
+
+        struct ImportedEnumVariant
+        {
+                std::string Name;
+                std::int64_t SignedValue = 0;
+                std::uint64_t UnsignedValue = 0U;
         };
 
         struct ImportedEnum
@@ -261,7 +294,7 @@ namespace ink::toolchain::ffigen
                 std::string InkName;
                 CXType IntegerType;
                 std::int64_t SizeBytes = -1;
-                std::vector<std::pair<std::string, std::int64_t>> Variants;
+                std::vector<ImportedEnumVariant> Variants;
         };
 
         struct ImportedFunc
@@ -296,7 +329,6 @@ namespace ink::toolchain::ffigen
                 std::unordered_set<std::string> SeenVarNames;
                 std::set<std::string> SelectedRecords;
                 std::set<std::string> SelectedEnums;
-                std::unordered_map<std::string, std::string> OpaqueReasons;
 
                 std::string mapBuiltinOrSimpleType(CXType Ty, bool AllowOpaqueByValue, std::string_view PathTrace, std::optional<core::Diagnostic>& ErrorOut)
                 {
@@ -436,8 +468,9 @@ namespace ink::toolchain::ffigen
                                 SelectedEnums.insert(Key);
                                 return It->second.InkName;
                             }
-                            const long long Sz = clang_Type_getSizeOf(Canon);
-                            return (Sz == 8) ? "i64" : ((Sz == 2) ? "i16" : ((Sz == 1) ? "i8" : "i32"));
+                            const CXCursor Decl = clang_getTypeDeclaration(Canon);
+                            const CXType IntTy = clang_Cursor_isNull(Decl) ? Canon : clang_getEnumDeclIntegerType(Decl);
+                            return mapEnumBaseType(IntTy, clang_Type_getSizeOf(Canon));
                         }
                     default:
                         ErrorOut = core::makeDiagnostic<core::DiagnosticKind::ToolFfiImportUnsupported>({}, std::string(PathTrace), "unsupported C type '" + takeCxString(clang_getTypeSpelling(Ty)) + "'");
@@ -454,7 +487,7 @@ namespace ink::toolchain::ffigen
                         return {};
                     }
                     const int NumArgs = clang_getNumArgTypes(FnTy);
-                    std::string Out = "funcptr(";
+                    std::string Out = "func_ptr(";
                     for (int I = 0; I < NumArgs; ++I)
                     {
                         if (I > 0)
@@ -485,17 +518,23 @@ namespace ink::toolchain::ffigen
 
         std::string inkAbiName(CXCallingConv Cc)
         {
+            hir::AbiKind Kind = hir::AbiKind::C;
             switch (Cc)
             {
             case CXCallingConv_X86StdCall:
-                return "stdcall";
+                Kind = hir::AbiKind::StdCall;
+                break;
             case CXCallingConv_X86FastCall:
-                return "fastcall";
+                Kind = hir::AbiKind::FastCall;
+                break;
             case CXCallingConv_X86VectorCall:
-                return "vectorcall";
+                Kind = hir::AbiKind::VectorCall;
+                break;
             default:
-                return "C";
+                Kind = hir::AbiKind::C;
+                break;
             }
+            return std::string(hir::describeAbi(Kind).DisplayName);
         }
 #endif
     } // namespace
@@ -641,39 +680,29 @@ namespace ink::toolchain::ffigen
 
         auto CollectRecordFields = [&](CXCursor RecCursor, ImportedRecord& Rec)
         {
-            struct FieldCtx
-            {
-                    ImportedRecord* Rec;
-                    CXType ParentType;
-            };
-            FieldCtx FC{&Rec, clang_getCursorType(RecCursor)};
             clang_visitChildren(RecCursor, [](CXCursor Child, CXCursor, CXClientData Client) -> CXChildVisitResult
                                 {
-                                    auto* C = static_cast<FieldCtx*>(Client);
+                                    auto* RecPtr = static_cast<ImportedRecord*>(Client);
                                     if (clang_getCursorKind(Child) == CXCursor_PackedAttr)
                                     {
-                                        C->Rec->IsPacked = true;
+                                        RecPtr->IsPacked = true;
                                     }
                                     if (clang_getCursorKind(Child) == CXCursor_FieldDecl)
                                     {
                                         ImportedField F;
                                         const std::string RawName = takeCxString(clang_getCursorSpelling(Child));
-                                        F.Name = safeInkIdent(RawName.empty() ? ("_field_" + std::to_string(C->Rec->Fields.size())) : RawName);
+                                        F.Name = safeInkIdent(RawName.empty() ? ("_field_" + std::to_string(RecPtr->Fields.size())) : RawName);
                                         F.Type = clang_getCursorType(Child);
                                         F.IsBitField = (clang_Cursor_isBitField(Child) != 0);
                                         if (F.IsBitField)
                                         {
-                                            C->Rec->HasBitField = true;
+                                            RecPtr->HasBitField = true;
                                         }
-                                        else if (!RawName.empty())
-                                        {
-                                            F.OffsetBits = clang_Type_getOffsetOf(C->ParentType, RawName.c_str());
-                                        }
-                                        C->Rec->Fields.push_back(std::move(F));
+                                        RecPtr->Fields.push_back(std::move(F));
                                     }
                                     return CXChildVisit_Continue;
                                 },
-                                &FC);
+                                &Rec);
         };
 
         // Pass 1: collect all top-level records, enums, typedef aliases to anon structs/enums, functions, and globals.
@@ -710,8 +739,6 @@ namespace ink::toolchain::ffigen
                                     if (clang_isCursorDefinition(Cur) != 0 && !Rec.HasDefinition)
                                     {
                                         Rec.HasDefinition = true;
-                                        Rec.SizeBytes = clang_Type_getSizeOf(Ty);
-                                        Rec.AlignBytes = clang_Type_getAlignOf(Ty);
                                         (*VC->CollectFields)(Cur, Rec);
                                     }
                                     if (!Spelling.empty() && !matchesAny(S.Options.BlocklistItems, Spelling))
@@ -746,7 +773,7 @@ namespace ink::toolchain::ffigen
                                                                 if (clang_getCursorKind(Child) == CXCursor_EnumConstantDecl)
                                                                 {
                                                                     auto* OutEn = static_cast<ImportedEnum*>(EClient);
-                                                                    OutEn->Variants.emplace_back(safeInkIdent(takeCxString(clang_getCursorSpelling(Child))), clang_getEnumConstantDeclValue(Child));
+                                                                    OutEn->Variants.push_back(ImportedEnumVariant{safeInkIdent(takeCxString(clang_getCursorSpelling(Child))), clang_getEnumConstantDeclValue(Child), clang_getEnumConstantDeclUnsignedValue(Child)});
                                                                 }
                                                                 return CXChildVisit_Continue;
                                                             },
@@ -971,12 +998,22 @@ namespace ink::toolchain::ffigen
                 continue;
             }
             const auto& En = State.Enums[Key];
-            const std::string BaseTy = (En.SizeBytes == 8) ? "i64" : ((En.SizeBytes == 2) ? "i16" : ((En.SizeBytes == 1) ? "i8" : "i32"));
+            const bool Unsigned = isUnsignedIntegerType(En.IntegerType);
+            const std::string BaseTy = mapEnumBaseType(En.IntegerType, En.SizeBytes);
             Out << "#[repr(\"C\")]\n";
             Out << "public enum " << En.InkName << " : " << BaseTy << "\n{\n";
-            for (const auto& [VName, Val] : En.Variants)
+            for (const auto& Variant : En.Variants)
             {
-                Out << "    case " << VName << " = " << Val << ";\n";
+                Out << "    case " << Variant.Name << " = ";
+                if (Unsigned)
+                {
+                    Out << Variant.UnsignedValue;
+                }
+                else
+                {
+                    Out << Variant.SignedValue;
+                }
+                Out << ";\n";
             }
             Out << "}\n\n";
         }

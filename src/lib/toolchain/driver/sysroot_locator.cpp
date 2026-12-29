@@ -2,30 +2,16 @@
 #include "ink/toolchain/driver/driver_options.h"
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
+#include "ink/core/support/env.h"
 #include "ink/core/support/macro_utils.h"
 
-#include <cstdlib>
 #include <system_error>
 
 namespace ink::toolchain::driver
 {
     std::optional<std::string> readSysrootEnvironment()
     {
-#if defined(_WIN32)
-        wchar_t* Value = nullptr;
-        std::size_t Len = 0U;
-        INK_RETURN_IF(_wdupenv_s(&Value, &Len, L"INK_SYSROOT") != 0 || Value == nullptr, std::nullopt);
-        auto Out = core::wideToUtf8(Value);
-        std::free(Value);
-        INK_RETURN_IF(!Out || Out->empty(), std::nullopt);
-        return std::move(*Out);
-#else
-        if (const char* Value = std::getenv("INK_SYSROOT"); Value != nullptr && *Value != '\0')
-        {
-            return std::string(Value);
-        }
-        return std::nullopt;
-#endif
+        return core::readEnvUtf8("INK_SYSROOT");
     }
 
     std::expected<ResolvedSysroot, core::Diagnostic> SysrootLocator::locate(const SysrootLocateOptions& Options)

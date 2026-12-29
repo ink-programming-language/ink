@@ -187,7 +187,7 @@ namespace ink::sema
             RecordFlagInputs();
             return hir::hasTypeFlag(T.Flags, TypeFlags::IsPlainUnion);
         }
-        const auto* Attrs = Session.readDecodedHeaderAttrs(T.NominalDef, Source, Span);
+        const auto* Attrs = Session.readEffectiveDecodedAttrs(T.NominalDef, T.InstanceKey, Source, Span);
         INK_RETURN_IF(!Attrs && Header->requiresAttributeDecode(), std::nullopt);
         INK_RETURN_IF(!Move && Attrs && Attrs->IsNonCopyable, false);
         const auto& Explicit = Construct ? Info->CopyCtor : Move ? Info->MoveAssign

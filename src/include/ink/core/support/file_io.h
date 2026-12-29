@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -13,6 +14,7 @@
 namespace ink::core
 {
     unsigned long currentProcessId() noexcept;
+    std::optional<std::filesystem::path> resolveExecutablePath(std::string_view FallbackArgv0 = {});
     std::string normalizeForwardSlashes(std::string Text);
 
     std::expected<std::string, std::error_code> readFileText(const std::filesystem::path& Path);

@@ -162,7 +162,7 @@ void inkWakeCloseAndRelease(InkWakeRecord* W)
     W->TargetDriver = NULL;
     // A queued record has a separate reference until its inbox is drained.
     wakeReleaseLocked(W);
-    osLockRelease(&Queue->Lock);
+    wakeQueueUnlockAndCollect(Queue);
 }
 
 void inkEnqueueMemberNextRound(InkLocalExecutor* Exec, InkGroupMember* Member)
@@ -458,6 +458,9 @@ void* __ink_executor_create(void)
 
 static void mergeReadyBatch(InkLocalExecutor* Exec, uint64_t NowNs)
 {
+    _Static_assert(offsetof(InkPollContext, wake_token) == 0U, "InkPollContext.wake_token offset mismatch");
+    _Static_assert(offsetof(InkPollContext, owner) == sizeof(void*), "InkPollContext.owner offset mismatch");
+    _Static_assert(offsetof(InkPollContext, cancel) == sizeof(void*) * 2U, "InkPollContext.cancel offset mismatch");
     // 1. Fire expired timers from the min-heap in O(k log n).
     while (Exec->TimerHeapCount > 0U && Exec->TimerHeap[0]->DeadlineNs <= NowNs)
     {

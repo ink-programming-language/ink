@@ -112,6 +112,8 @@ namespace ink::sema
                 Types = NewTypes;
             }
 
+            static void observeSignatureCandidates(const SemaSession& Session, std::span<const hir::DefId> Candidates, std::span<const frontend::ast::Argument> RawArgs, std::span<const CheckedExprResult> ProbedArgs, CallBindingObserver& Observer);
+
             std::optional<DirectCallPlan> resolveDirectCall(std::string_view CalleeName, std::span<const hir::DefId> Candidates, std::span<const frontend::ast::Argument> RawArgs, std::span<const CheckedExprResult> ProbedArgs, bool InComptimeContext, core::SourceId Source, core::SourceRange CallSpan, bool DiagnoseUnavailable = true, const hir::HirExpr* Receiver = nullptr, const ArgumentProbe& Probe = {}, const std::function<void()>& NoViable = {}, const GenericCallContext* GenericCtx = nullptr, CallBindingObserver* Observer = nullptr);
             std::optional<DirectCallPlan> resolveLayeredCall(std::string_view CalleeName, std::span<const std::vector<hir::DefId>> CandidateLayers, std::span<const frontend::ast::Argument> RawArgs, std::span<const CheckedExprResult> ProbedArgs, bool InComptimeContext, core::SourceId Source, core::SourceRange CallSpan, bool DiagnoseUnavailable = true, const hir::HirExpr* Receiver = nullptr, const ArgumentProbe& Probe = {}, const std::function<void()>& NoViable = {}, const GenericCallContext* GenericCtx = nullptr, std::span<const hir::DefId> PrimaryLayer = {}, CallBindingObserver* Observer = nullptr);
             std::optional<DirectCallPlan> bindContextualCandidate(hir::ResolvedMethodRef Method, std::span<const frontend::ast::Argument> Args, std::span<const CheckedExprResult> Probed, const GenericCallContext* Context, bool InComptime, core::SourceId Source, core::SourceRange Span) const;

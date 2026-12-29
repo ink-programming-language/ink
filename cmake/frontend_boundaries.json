@@ -22,11 +22,13 @@
     "module_extra_forbidden": {
         "core": [
             "frontend",
-            "target"
+            "target",
+            "lexical"
         ],
         "target": [
             "frontend",
-            "core"
+            "core",
+            "lexical"
         ],
         "frontend": []
     },
@@ -52,10 +54,7 @@
         "toolchain/driver/arguments.cpp",
         "toolchain/driver/driver_options.cpp",
         "toolchain/driver/target_spec.cpp",
-        "toolchain/driver/sysroot_locator.cpp",
-        "toolchain/driver/response_file.h",
-        "toolchain/driver/response_file.cpp",
-        "toolchain/driver/options.td"
+        "toolchain/driver/sysroot_locator.cpp"
     ],
     "inkmeta_container_files": [
         "inkmeta/build_types.cpp",

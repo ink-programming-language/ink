@@ -315,6 +315,16 @@ namespace ink::inkmeta
 
             PackageMetadataStore(PackageStoreRegistry& Owner, std::string Path, std::unique_ptr<GenerationLease> Lease, std::shared_ptr<InkMetaContainerReader> Container);
             PackageMetadataStore(PackageStoreRegistry& Owner, const PackageMetadataStore& Fixed);
+            struct DecodedTokenOrigin
+            {
+                    LocalRef ModStrRef;
+                    LocalRef KwModStrRef;
+                    LocalRef SrcFileRef;
+                    core::SourceRange Span;
+                    std::uint32_t PrePruneOrdinal = frontend::tokenizer::Token::InvalidPrePruneOrdinal;
+            };
+            std::expected<DecodedTokenOrigin, MetaError> readTokenOriginRecord(LocalRef OriginRef, std::string_view ContextLabel) const;
+            std::expected<void, MetaError> buildNominalTypeRefIndex() const;
             std::expected<void, MetaError> initFromManifestLite(const struct PackageManifestLite& Lite);
             std::expected<void, MetaError> loadManifestSummary(std::optional<std::string_view> ExpectedPackageName);
             std::expected<void, MetaError> buildDeclKeyIndex() const;
@@ -334,6 +344,8 @@ namespace ink::inkmeta
             mutable std::unordered_map<std::uint32_t, std::vector<LocalRef>> DeclChildrenByOwner;
             mutable std::unordered_map<std::uint32_t, LocalRef> DeclDetailRefs;
             mutable std::unordered_map<std::uint32_t, LocalRef> DeclTemplateRefs;
+            mutable bool NominalTypeRefIndexBuilt = false;
+            mutable std::unordered_map<std::uint32_t, std::vector<LocalRef>> NominalDeclIndexToTypeRefs;
             std::unordered_map<std::uint32_t, sema::ModuleId> LocalModuleToSessionModule;
             std::unordered_map<std::uint32_t, sema::ScopeId> ModuleRootScopes;
             std::unordered_map<std::uint32_t, hir::DefId> LocalDeclToSessionDef;
@@ -452,6 +464,30 @@ namespace ink::inkmeta
 
         private:
             PackageStoreRegistry& Registry;
+    };
+
+    // Isolated temporary SemaSession hydrated from a PackageStoreRegistry or standalone PackageMetadataStore with RAII cleanup of store session bindings.
+    class MetadataInspectionSession final
+    {
+        public:
+            ~MetadataInspectionSession();
+            MetadataInspectionSession(const MetadataInspectionSession&) = delete;
+            MetadataInspectionSession& operator=(const MetadataInspectionSession&) = delete;
+            MetadataInspectionSession(MetadataInspectionSession&&) noexcept;
+            MetadataInspectionSession& operator=(MetadataInspectionSession&&) noexcept;
+
+            static std::expected<MetadataInspectionSession, MetaError> open(PackageStoreRegistry& Registry, PackageMetadataStore& TargetStore, const target::TargetContext& Target);
+            static std::expected<MetadataInspectionSession, MetaError> open(PackageStoreRegistry& Registry, PackageMetadataStore& TargetStore);
+            static std::expected<MetadataInspectionSession, MetaError> openForStore(PackageMetadataStore& Store, std::vector<sema::ModuleId>* OutAttachedModules = nullptr);
+
+            sema::SemaSession& session() noexcept;
+            const sema::SemaSession& session() const noexcept;
+            const target::TargetContext& target() const noexcept;
+
+        private:
+            struct Impl;
+            std::unique_ptr<Impl> State;
+            explicit MetadataInspectionSession(std::unique_ptr<Impl> State) noexcept;
     };
 } // namespace ink::inkmeta
 

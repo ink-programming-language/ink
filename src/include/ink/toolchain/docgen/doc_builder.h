@@ -44,7 +44,7 @@ namespace ink::toolchain::docgen
         public:
             explicit DocModelBuilder(const DocCommentExtractor* Extractor = nullptr);
 
-            std::expected<DocPackageModel, core::Diagnostic> buildFromSession(sema::SemaSession& Session, std::span<const sema::ModuleId> Modules, const DocBuildOptions& Options);
+            std::expected<DocPackageModel, core::Diagnostic> buildFromSession(const sema::SemaSession& Session, std::span<const sema::ModuleId> Modules, const DocBuildOptions& Options);
             std::expected<DocPackageModel, core::Diagnostic> buildFromMetadata(inkmeta::PackageMetadataStore& Store, const DocBuildOptions& Options, const DocPackageModel* PublishedDocs = nullptr);
 
         private:

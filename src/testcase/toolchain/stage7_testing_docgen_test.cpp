@@ -4,6 +4,8 @@
 #include "ink/core/diagnostic/diagnostic_consumer.h"
 #include "ink/core/diagnostic/diagnostic_engine.h"
 #include "ink/core/source/source_manager.h"
+#include "ink/core/support/file_lock.h"
+#include "ink/toolchain/driver/driver_options.h"
 #include "ink/toolchain/testing/test_reporter.h"
 #include "ink/toolchain/testing/test_runner.h"
 
@@ -45,13 +47,16 @@ namespace
     {
         static fs::path Cached = []() -> fs::path
         {
+            const std::string HostTriple = ink::toolchain::driver::TargetSpecResolver::hostDefaultTriple();
             const fs::path Root = fs::temp_directory_path() / "ink_stage7_shared_sysroot";
-            if (fs::is_regular_file(Root / "std_sysroot_manifest.json"))
+            const fs::path Marker = Root / HostTriple / "delivery_manifest.json";
+            std::error_code Ec;
+            fs::create_directories(Root, Ec);
+            auto Lock = ink::core::ScopedFileLock::acquireExclusive(Root / ".build.lock");
+            if (fs::is_regular_file(Marker, Ec) && !Ec)
             {
                 return Root;
             }
-            std::error_code Ec;
-            fs::create_directories(Root, Ec);
             const auto Res = ink::test::runProcess(
                 fs::path(INK_TEST_INK_STD_BUILD_EXE),
                 {

@@ -1,12 +1,14 @@
 #include "ink/toolchain/workspace/workspace_commands.h"
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
+#include "ink/core/name/module_names.h"
 #include "ink/core/support/env.h"
 #include "ink/core/support/expected.h"
 #include "ink/core/support/file_io.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/core/support/native_path.h"
 #include "ink/toolchain/formats/json_mini.h"
+#include "ink/toolchain/formats/toml_codec.h"
 #include "ink/toolchain/workspace/manifest.h"
 #include "ink/toolchain/workspace/source_discovery.h"
 
@@ -36,7 +38,13 @@ namespace ink::toolchain::workspace
 
     std::expected<NewPackageResult, core::Diagnostic> createPackageScaffold(const NewPackageOptions& Options)
     {
-        const fs::path Dir = Options.TargetDirArg.has_value() ? core::validatedPath(*Options.TargetDirArg) : core::validatedPath(Options.WorkingDirectory);
+        const std::string_view DirText = Options.TargetDirArg.has_value() ? std::string_view(*Options.TargetDirArg) : std::string_view(Options.WorkingDirectory);
+        const auto DirOpt = core::pathFromUtf8(DirText);
+        if (!DirOpt || DirOpt->empty())
+        {
+            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceCacheIoFailed>({}, std::string(DirText), "invalid UTF-8 package directory path"));
+        }
+        const fs::path& Dir = *DirOpt;
         std::error_code Ec;
         if (!Options.IsInit && fs::exists(Dir, Ec) && !Ec)
         {
@@ -46,7 +54,7 @@ namespace ink::toolchain::workspace
         const auto NormName = normalizeWorkspaceKey(PkgName, false);
         if (!NormName || *NormName != PkgName || isReservedStdPackageName(PkgName))
         {
-            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceManifestParseFailed>({}, utf8ForwardPath(Dir / "ink.toml"), "invalid package name '" + PkgName + "'"));
+            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceManifestParseFailed>({}, utf8ForwardPath(Dir / core::ManifestFileName), "invalid package name '" + PkgName + "'"));
         }
 
         fs::create_directories(Dir / "src", Ec);
@@ -55,7 +63,7 @@ namespace ink::toolchain::workspace
             return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceCacheIoFailed>({}, utf8ForwardPath(Dir), "failed to create package directory: " + Ec.message()));
         }
 
-        const fs::path ManifestPath = Dir / "ink.toml";
+        const fs::path ManifestPath = Dir / core::ManifestFileName;
         if (fs::exists(ManifestPath, Ec) && !Ec)
         {
             return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceCacheIoFailed>({}, utf8ForwardPath(ManifestPath), "ink.toml already exists"));
@@ -79,12 +87,12 @@ namespace ink::toolchain::workspace
 
         const std::string Mod = Options.IsBin ? "func main() -> i32 {\n    return 0;\n}\n" : "public func answer() -> i32 {\n    return 42;\n}\n";
         std::ostringstream Manifest;
-        Manifest << "[package]\nname = \"" << PkgName << "\"\nversion = \"0.1.0\"\nkind = \"" << (Options.IsBin ? "bin" : "lib") << "\"\n";
+        Manifest << "[package]\nname = " << formats::formatCanonicalTomlString(PkgName) << "\nversion = " << formats::formatCanonicalTomlString(core::DefaultPackageSemVer) << "\nkind = \"" << (Options.IsBin ? "bin" : "lib") << "\"\n";
         if (Options.NoCore)
         {
             Manifest << "no-core = true\n";
         }
-        INK_TRY(WriteNew(Dir / "src" / "mod.ink", Mod, true));
+        INK_TRY(WriteNew(Dir / "src" / core::DirectoryModuleFile, Mod, true));
         if (Options.Vcs == "git")
         {
             INK_TRY(WriteNew(Dir / ".gitignore", "/target/\n", true));
@@ -223,129 +231,123 @@ namespace ink::toolchain::workspace
         else
         {
             INK_TRY_ASSIGN(const auto RootDir, ManifestLoader::discoverWorkspaceRoot(Options.WorkingDirectory));
-            ManifestPath = utf8ForwardPath(core::validatedPath(RootDir) / "ink.toml");
+            const auto RootPath = core::pathFromUtf8(RootDir);
+            if (!RootPath || RootPath->empty())
+            {
+                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceManifestParseFailed>({}, RootDir, "invalid UTF-8 workspace directory path"));
+            }
+            ManifestPath = utf8ForwardPath(*RootPath / core::ManifestFileName);
         }
 
-        const fs::path NativeManifest = core::validatedPath(ManifestPath);
+        const auto NativeManifestOpt = core::pathFromUtf8(ManifestPath);
+        if (!NativeManifestOpt || NativeManifestOpt->empty())
+        {
+            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceManifestParseFailed>({}, ManifestPath, "invalid UTF-8 manifest path"));
+        }
+        const fs::path& NativeManifest = *NativeManifestOpt;
         auto OriginalRes = core::readFileText(NativeManifest);
         if (!OriginalRes)
         {
             return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceManifestParseFailed>({}, ManifestPath, "unable to open manifest"));
         }
         const std::string& Original = *OriginalRes;
-        const std::string SectionHeader = Options.IsDev ? "[dev-dependencies]" : "[dependencies]";
-        const std::string KeyPrefix = (Options.PackageName.find('.') != std::string::npos) ? ("\"" + Options.PackageName + "\"") : Options.PackageName;
-        std::string Updated = Original;
+        auto ParsedDoc = formats::parseToml(Original);
+        if (!ParsedDoc)
+        {
+            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceManifestParseFailed>({}, ManifestPath, ParsedDoc.error().Message));
+        }
+        formats::TomlTable& Root = *ParsedDoc;
+        const std::string SectionKey = Options.IsDev ? "dev-dependencies" : "dependencies";
+        const std::string SectionHeader = "[" + SectionKey + "]";
 
         if (!Options.IsRemove)
         {
-            std::ostringstream Entry;
-            Entry << KeyPrefix << " = { ";
-            bool First = true;
-            auto AddField = [&](std::string_view K, std::string_view V)
+            formats::TomlTable SpecTable;
+            auto PutString = [&](std::string_view Key, std::string_view Val)
             {
-                if (!First)
-                {
-                    Entry << ", ";
-                }
-                First = false;
-                Entry << K << " = " << V;
+                formats::TomlValue V;
+                V.Storage = std::string(Val);
+                SpecTable.insert_or_assign(std::string(Key), std::move(V));
+            };
+            auto PutBool = [&](std::string_view Key, bool Val)
+            {
+                formats::TomlValue V;
+                V.Storage = Val;
+                SpecTable.insert_or_assign(std::string(Key), std::move(V));
             };
             if (Options.LocalPath.has_value())
             {
-                AddField("path", "\"" + *Options.LocalPath + "\"");
+                PutString("path", *Options.LocalPath);
             }
             else if (Options.GitUrl.has_value())
             {
-                AddField("git", "\"" + *Options.GitUrl + "\"");
+                PutString("git", *Options.GitUrl);
                 if (Options.GitRev.has_value())
                 {
-                    AddField("rev", "\"" + *Options.GitRev + "\"");
+                    PutString("rev", *Options.GitRev);
                 }
             }
             else if (Options.MetaPath.has_value())
             {
-                AddField("meta", "\"" + *Options.MetaPath + "\"");
+                PutString("meta", *Options.MetaPath);
             }
             else if (Options.IndexPath.has_value())
             {
-                AddField("index", "\"" + *Options.IndexPath + "\"");
+                PutString("index", *Options.IndexPath);
             }
             else if (Options.Sysroot)
             {
-                AddField("sysroot", "true");
+                PutBool("sysroot", true);
             }
             if (Options.VersionReq.has_value())
             {
-                AddField("version", "\"" + *Options.VersionReq + "\"");
+                PutString("version", *Options.VersionReq);
             }
             if (Options.NoDefaultFeatures)
             {
-                AddField("default-features", "false");
+                PutBool("default-features", false);
             }
             if (!Options.Features.empty())
             {
-                std::string FList = "[";
-                for (std::size_t J = 0U; J < Options.Features.size(); ++J)
+                formats::TomlArray Arr;
+                Arr.reserve(Options.Features.size());
+                for (const std::string& Feat : Options.Features)
                 {
-                    if (J > 0U)
-                    {
-                        FList.append(", ");
-                    }
-                    FList.append("\"" + Options.Features[J] + "\"");
+                    formats::TomlValue FVal;
+                    FVal.Storage = Feat;
+                    Arr.push_back(std::move(FVal));
                 }
-                FList.push_back(']');
-                AddField("features", FList);
+                formats::TomlValue V;
+                V.Storage = std::move(Arr);
+                SpecTable.insert_or_assign("features", std::move(V));
             }
-            Entry << " }\n";
 
-            const std::size_t SecPos = Updated.find(SectionHeader);
-            if (SecPos == std::string::npos)
+            auto SecIt = Root.find(SectionKey);
+            if (SecIt == Root.end())
             {
-                if (!Updated.empty() && Updated.back() != '\n')
-                {
-                    Updated.push_back('\n');
-                }
-                Updated.append("\n").append(SectionHeader).append("\n").append(Entry.str());
+                formats::TomlValue SecVal;
+                SecVal.Storage = formats::TomlTable{};
+                SecIt = Root.emplace(SectionKey, std::move(SecVal)).first;
             }
-            else
+            if (!SecIt->second.isTable())
             {
-                std::size_t InsertPos = Updated.find('\n', SecPos);
-                InsertPos = (InsertPos == std::string::npos) ? Updated.size() : (InsertPos + 1U);
-                Updated.insert(InsertPos, Entry.str());
+                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceManifestParseFailed>({}, ManifestPath, SectionHeader + " must be a TOML table"));
             }
+            formats::TomlValue EntryVal;
+            EntryVal.Storage = std::move(SpecTable);
+            EntryVal.IsInlineTable = true;
+            SecIt->second.asTableMut()->insert_or_assign(Options.PackageName, std::move(EntryVal));
         }
         else
         {
-            std::istringstream Lines(Original);
-            std::ostringstream Out;
-            std::string Line;
-            bool InTargetSection = false;
-            bool Removed = false;
-            while (std::getline(Lines, Line))
-            {
-                std::string Trimmed = Line;
-                if (!Trimmed.empty() && Trimmed.back() == '\r')
-                {
-                    Trimmed.pop_back();
-                }
-                if (Trimmed.starts_with('['))
-                {
-                    InTargetSection = (Trimmed == SectionHeader);
-                }
-                else if (InTargetSection && (Trimmed.starts_with(KeyPrefix + " ") || Trimmed.starts_with(KeyPrefix + "=")))
-                {
-                    Removed = true;
-                    continue;
-                }
-                Out << Trimmed << "\n";
-            }
-            if (!Removed)
+            auto SecIt = Root.find(SectionKey);
+            if (SecIt == Root.end() || !SecIt->second.isTable() || SecIt->second.asTableMut()->erase(Options.PackageName) == 0U)
             {
                 return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>({}, Options.PackageName, "dependency not found in " + SectionHeader));
             }
-            Updated = std::move(Out).str();
         }
+
+        const std::string Updated = formats::serializeToml(Root);
 
         if (Options.DryRun)
         {

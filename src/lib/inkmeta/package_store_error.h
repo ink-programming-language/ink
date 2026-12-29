@@ -18,6 +18,28 @@ namespace ink::inkmeta
         Err.ByteOffset = ByteOffset;
         return Err;
     }
+    template <typename SetT, typename KeyT>
+    class ScopedSetGuard final
+    {
+        public:
+            ScopedSetGuard(SetT& Target, KeyT Key) noexcept
+                : Target(Target),
+                  Key(Key)
+            {
+            }
+
+            ~ScopedSetGuard() noexcept
+            {
+                Target.erase(Key);
+            }
+
+            ScopedSetGuard(const ScopedSetGuard&) = delete;
+            ScopedSetGuard& operator=(const ScopedSetGuard&) = delete;
+
+        private:
+            SetT& Target;
+            KeyT Key;
+    };
 } // namespace ink::inkmeta
 
 #endif

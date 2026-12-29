@@ -63,54 +63,13 @@ namespace
         return Result.ExitCode;
     }
 
-    void emitDiagnostics(spdlog::logger& ErrLog, const ink::core::SourceManager& Sources, std::span<const Diagnostic> Entries, ink::core::DiagnosticOutputStyle Style, ink::core::ColorPolicy Color, bool Cancelled)
+    void emitDiagnostics(spdlog::logger& ErrLog, const ink::core::SourceManager& Sources, std::span<const Diagnostic> Entries, ink::core::DiagnosticOutputStyle Style, ink::core::ColorPolicy Color, bool Cancelled, bool SuppressSarif = false)
     {
         const ink::core::StructuredDiagnosticFormatter Formatter(Sources, Style, cli::useColor(Style, Color));
-        if (Style == ink::core::DiagnosticOutputStyle::Sarif210)
+        for (const auto& Line : Formatter.formatBatch(Entries, ToolName, ink::core::DefaultInkVersion.toString(), Cancelled, SuppressSarif))
         {
-            ErrLog.info("{}", Formatter.formatSarifLog(Entries, ToolName, ink::core::DefaultInkVersion.toString(), Cancelled));
-            return;
+            ErrLog.info("{}", Line);
         }
-        for (const auto& Entry : Entries)
-        {
-            ErrLog.info("{}", Formatter.formatDiagnostic(Entry));
-        }
-        if (Cancelled && Style == ink::core::DiagnosticOutputStyle::JsonLines)
-        {
-            ErrLog.info("{}", ink::core::StructuredDiagnosticFormatter::formatJsonCancellationSummary());
-        }
-    }
-
-    std::string buildInkHelpText()
-    {
-        return "Usage: ink [OPTIONS] <COMMAND> [ARGS...]\n"
-               "\n"
-               "Built-in workspace commands:\n"
-               "  new <DIR>        Create a new Ink package in a new directory\n"
-               "  init [DIR]       Initialize a new Ink package in an existing directory\n"
-               "  build            Compile workspace packages and link executable/library targets\n"
-               "  check            Analyze workspace packages without code generation or linking\n"
-               "  run              Build and execute a binary package (-- <APP_ARGS...>)\n"
-               "  pkg <SUBCMD>     Manage dependencies (add, remove, update, tree, vendor, publish)\n"
-               "  clean            Remove build artifacts or reclaim obsolete generations\n"
-               "\n"
-               "Dispatched toolchain subcommands:\n"
-               "  test             Run unit, integration, doc, and UI tests (ink-test)\n"
-               "  fmt              Format Ink source files (ink-fmt)\n"
-               "  lint             Run extended lints and FixIt rewrites (ink-lint)\n"
-               "  doc              Generate API documentation (ink-doc)\n"
-               "  meta             Inspect .inkmeta packages and ABI diffs (ink-meta)\n"
-               "  ffi              Export/import C FFI headers (ink-ffi)\n"
-               "  demangle         Demangle Ink symbol names (ink-demangle)\n"
-               "  lsp              Start Ink Language Server (ink-lsp)\n"
-               "\n"
-               "Common options:\n"
-               "  -h, --help                   Show this help message\n"
-               "  -V, --version                Show Ink version\n"
-               "  -v, --verbose                Enable verbose logging\n"
-               "  --error-format <FMT>         human | short | json | sarif\n"
-               "  --color <POLICY>             auto | always | never\n"
-               "  --log-file <PATH>            Write logs/timings to file\n";
     }
 
     struct CommonCliOptions : cli::CommonOptions
@@ -124,6 +83,25 @@ namespace
         std::vector<Diagnostic> Diags{std::move(Diag)};
         emitDiagnostics(ErrLog, Sources, Diags, Common.ErrorStyle, Common.Color, false);
         return mergeBatchExitCode(Diags, false, true);
+    }
+
+    std::optional<int> finishCommonSubcommand(const cli::OptionParser& Parser, const CommonCliOptions& Common, spdlog::logger& OutLog, spdlog::logger& ErrLog, bool Timings = false)
+    {
+        if (auto Valid = Common.validate(Timings); !Valid)
+        {
+            return reportSingleError(ErrLog, Common, std::move(Valid.error()));
+        }
+        if (Common.ShowHelp)
+        {
+            OutLog.info("{}", Parser.helpText());
+            return ToolExitCode::Success;
+        }
+        if (Common.ShowVersion)
+        {
+            OutLog.info("ink {}", ink::core::DefaultInkVersion.toString());
+            return ToolExitCode::Success;
+        }
+        return std::nullopt;
     }
 
     int runNewOrInit(bool IsInit, std::span<const std::string> Args, spdlog::logger& OutLog, spdlog::logger& ErrLog, CommonCliOptions& Common)
@@ -147,10 +125,9 @@ namespace
         {
             return reportSingleError(ErrLog, Common, std::move(Parsed.error()));
         }
-        if (Common.ShowHelp)
+        if (auto Exit = finishCommonSubcommand(Parser, Common, OutLog, ErrLog))
         {
-            OutLog.info("Usage: ink {} [OPTIONS] {} [--lib|--bin] [--name <PKG>] [--no-core] [--vcs <git|none>]", IsInit ? "init" : "new", IsInit ? "[DIR]" : "<DIR>");
-            return ToolExitCode::Success;
+            return *Exit;
         }
         if (Parsed->Positionals.size() > 1U)
         {
@@ -185,13 +162,31 @@ namespace
 
     int runPkgCommand(std::span<const std::string> Args, const std::optional<fs::path>& ExePath, spdlog::logger& OutLog, spdlog::logger& ErrLog, CommonCliOptions& Common)
     {
-        if (Args.empty() || Args[0] == "-h" || Args[0] == "--help")
+        cli::OptionParser PkgHead("Usage: ink pkg <add|remove|update|tree|vendor|publish> [OPTIONS]");
+        PkgHead.helpSection("Subcommands:")
+            .subcommand("add <PKG[@VER]>", "Add a dependency to ink.toml")
+            .subcommand("remove <PKG>", "Remove a dependency from ink.toml")
+            .subcommand("update [PKGS...]", "Update lockfile entries")
+            .subcommand("tree", "Display resolved dependency graph")
+            .subcommand("vendor [DIR]", "Vendor external dependencies locally")
+            .subcommand("publish", "Publish package metadata and prebuilt artifacts");
+        cli::registerCommonOptions(PkgHead, Common);
+        auto HeadParsed = PkgHead.parse(Args, cli::OptionParseOptions{.StopAtFirstPositional = true, .CaptureDoubleDashTail = false});
+        if (!HeadParsed)
         {
-            OutLog.info("Usage: ink pkg <add|remove|update|tree|vendor|publish> [OPTIONS]");
+            return reportSingleError(ErrLog, Common, std::move(HeadParsed.error()));
+        }
+        if (auto Exit = finishCommonSubcommand(PkgHead, Common, OutLog, ErrLog))
+        {
+            return *Exit;
+        }
+        if (HeadParsed->NextIndex >= Args.size())
+        {
+            OutLog.info("{}", PkgHead.helpText());
             return ToolExitCode::Success;
         }
-        const std::string_view Sub = Args[0];
-        const std::span<const std::string> SubArgs = Args.subspan(1U);
+        const std::string_view Sub = Args[HeadParsed->NextIndex];
+        const std::span<const std::string> SubArgs = Args.subspan(HeadParsed->NextIndex + 1U);
 
         if (Sub == "tree")
         {
@@ -219,10 +214,9 @@ namespace
             {
                 return reportSingleError(ErrLog, Common, std::move(Parsed.error()));
             }
-            if (Common.ShowHelp)
+            if (auto Exit = finishCommonSubcommand(Parser, Common, OutLog, ErrLog))
             {
-                OutLog.info("{}", Parser.helpText());
-                return ToolExitCode::Success;
+                return *Exit;
             }
             if (!Parsed->Positionals.empty())
             {
@@ -270,10 +264,9 @@ namespace
             {
                 return reportSingleError(ErrLog, Common, std::move(Parsed.error()));
             }
-            if (Common.ShowHelp)
+            if (auto Exit = finishCommonSubcommand(Parser, Common, OutLog, ErrLog))
             {
-                OutLog.info("{}", Parser.helpText());
-                return ToolExitCode::Success;
+                return *Exit;
             }
             if (Parsed->Positionals.empty())
             {
@@ -334,10 +327,9 @@ namespace
             {
                 return reportSingleError(ErrLog, Common, std::move(Parsed.error()));
             }
-            if (Common.ShowHelp)
+            if (auto Exit = finishCommonSubcommand(Parser, Common, OutLog, ErrLog))
             {
-                OutLog.info("{}", Parser.helpText());
-                return ToolExitCode::Success;
+                return *Exit;
             }
             Plan.ForceUpdatePackages = std::move(Parsed->Positionals);
             if (Plan.ForceUpdatePackages.empty())
@@ -371,10 +363,9 @@ namespace
             {
                 return reportSingleError(ErrLog, Common, std::move(Parsed.error()));
             }
-            if (Common.ShowHelp)
+            if (auto Exit = finishCommonSubcommand(Parser, Common, OutLog, ErrLog))
             {
-                OutLog.info("{}", Parser.helpText());
-                return ToolExitCode::Success;
+                return *Exit;
             }
             if (Parsed->Positionals.size() > 1U)
             {
@@ -426,10 +417,9 @@ namespace
             {
                 return reportSingleError(ErrLog, Common, std::move(Parsed.error()));
             }
-            if (Common.ShowHelp)
+            if (auto Exit = finishCommonSubcommand(Parser, Common, OutLog, ErrLog))
             {
-                OutLog.info("{}", Parser.helpText());
-                return ToolExitCode::Success;
+                return *Exit;
             }
             if (!Parsed->Positionals.empty())
             {
@@ -493,10 +483,9 @@ namespace
         {
             return reportSingleError(ErrLog, Common, std::move(Parsed.error()));
         }
-        if (Common.ShowHelp)
+        if (auto Exit = finishCommonSubcommand(Parser, Common, OutLog, ErrLog))
         {
-            OutLog.info("Usage: ink clean [-p <PKG>] [--target <TRIPLE>] [--doc] [--gc-only] [--target-dir <DIR>]");
-            return ToolExitCode::Success;
+            return *Exit;
         }
         if (!Parsed->Positionals.empty())
         {
@@ -564,18 +553,13 @@ namespace
         {
             return reportSingleError(ErrLog, Common, std::move(Parsed.error()));
         }
-        if (Common.ShowHelp)
+        if (auto Exit = finishCommonSubcommand(Parser, Common, OutLog, ErrLog, Plan.Timings))
         {
-            OutLog.info("Usage: ink {} [OPTIONS]{}", Cmd, Cmd == "run" ? " [-- <APP_ARGS...>]" : "");
-            return ToolExitCode::Success;
+            return *Exit;
         }
         if (!Parsed->Positionals.empty())
         {
             return reportSingleError(ErrLog, Common, cli::invalidOption(Parsed->Positionals.front(), "unexpected positional argument"));
-        }
-        if (auto Valid = Common.validate(Plan.Timings); !Valid)
-        {
-            return reportSingleError(ErrLog, Common, std::move(Valid.error()));
         }
 
         if (RunBinPkg.has_value() && Plan.SelectedPackages.empty() && !Plan.AllWorkspaceMembers)
@@ -722,51 +706,65 @@ namespace
 
     int dispatchFmtSubtool(std::span<const std::string> SubArgs, const std::optional<fs::path>& ExePath, spdlog::logger& ErrLog, const CommonCliOptions& Common)
     {
-        bool HasExplicitPath = false;
         bool PassThrough = false;
         std::vector<std::string> SelectedPackages;
         std::vector<std::string> ForwardArgs;
         ForwardArgs.reserve(SubArgs.size());
 
-        auto TakesValue = [](std::string_view Flag) -> bool
+        auto ForwardFlag = [&ForwardArgs](std::string_view Name, bool* MarkPassThrough = nullptr)
         {
-            return Flag == "--config" || Flag == "--range" || Flag == "--indent-width" || Flag == "--max-width" || Flag == "--brace-style" || cli::commonOptionTakesValue(Flag);
+            return [&ForwardArgs, Flag = std::string(Name), MarkPassThrough]() -> std::expected<void, Diagnostic>
+            {
+                if (MarkPassThrough != nullptr)
+                {
+                    *MarkPassThrough = true;
+                }
+                ForwardArgs.push_back(Flag);
+                return {};
+            };
+        };
+        auto ForwardValue = [&ForwardArgs](std::string_view Name)
+        {
+            return [&ForwardArgs, Flag = std::string(Name)](std::string_view Val) -> std::expected<void, Diagnostic>
+            {
+                ForwardArgs.push_back(Flag);
+                ForwardArgs.emplace_back(Val);
+                return {};
+            };
         };
 
-        for (std::size_t I = 0U; I < SubArgs.size(); ++I)
+        bool IgnoredWorkspace = false;
+        cli::OptionParser FmtDispatch("Usage: ink fmt [OPTIONS] [FILES_OR_DIRS...]");
+        FmtDispatch.repeatableString("-p,--package", "<PKG>", SelectedPackages, "Format selected workspace package");
+        FmtDispatch.flag("--workspace,--all", IgnoredWorkspace, "Format all workspace members");
+        FmtDispatch.flag("--stdin", ForwardFlag("--stdin", &PassThrough));
+        FmtDispatch.flag("-h,--help", ForwardFlag("--help", &PassThrough));
+        FmtDispatch.flag("-V,--version", ForwardFlag("--version", &PassThrough));
+        FmtDispatch.flag("-v,--verbose", ForwardFlag("--verbose"));
+        FmtDispatch.flag("--check", ForwardFlag("--check"));
+        FmtDispatch.flag("--diff", ForwardFlag("--diff"));
+        FmtDispatch.value("--error-format", "<FMT>", ForwardValue("--error-format"));
+        FmtDispatch.value("--color", "<POLICY>", ForwardValue("--color"));
+        FmtDispatch.value("--log-file", "<PATH>", ForwardValue("--log-file"));
+        FmtDispatch.value("--config", "<PATH>", ForwardValue("--config"));
+        FmtDispatch.value("--range", "<RANGE>", ForwardValue("--range"));
+        FmtDispatch.value("--indent-width", "<N>", ForwardValue("--indent-width"));
+        FmtDispatch.value("--max-width", "<N>", ForwardValue("--max-width"));
+        FmtDispatch.value("--brace-style", "<STYLE>", ForwardValue("--brace-style"));
+
+        auto Parsed = FmtDispatch.parse(SubArgs, cli::OptionParseOptions{.CaptureDoubleDashTail = true, .AllowUnknownOptions = true});
+        if (!Parsed)
         {
-            const std::string& Arg = SubArgs[I];
-            if (Arg == "--stdin" || Arg == "-h" || Arg == "--help" || Arg == "-V" || Arg == "--version")
-            {
-                PassThrough = true;
-                ForwardArgs.push_back(Arg);
-                continue;
-            }
-            if ((Arg == "-p" || Arg == "--package") && I + 1U < SubArgs.size())
-            {
-                SelectedPackages.push_back(SubArgs[++I]);
-                continue;
-            }
-            if (Arg.starts_with("--package="))
-            {
-                SelectedPackages.push_back(Arg.substr(10U));
-                continue;
-            }
-            if (Arg == "--workspace" || Arg == "--all")
-            {
-                continue;
-            }
-            if (Arg.starts_with('-'))
-            {
-                ForwardArgs.push_back(Arg);
-                if (TakesValue(Arg) && I + 1U < SubArgs.size())
-                {
-                    ForwardArgs.push_back(SubArgs[++I]);
-                }
-                continue;
-            }
-            HasExplicitPath = true;
-            ForwardArgs.push_back(Arg);
+            // Forward original arguments verbatim so ink-fmt reports the exact diagnostic with its active options.
+            return dispatchSiblingSubtool("fmt", SubArgs, ExePath, ErrLog, Common);
+        }
+        ForwardArgs.insert(ForwardArgs.end(), Parsed->UnknownArgs.begin(), Parsed->UnknownArgs.end());
+        const bool HasExplicitPath = !Parsed->Positionals.empty() || !Parsed->PassthroughArgs.empty();
+        ForwardArgs.insert(ForwardArgs.end(), Parsed->Positionals.begin(), Parsed->Positionals.end());
+        if (Parsed->SawDoubleDash)
+        {
+            ForwardArgs.emplace_back("--");
+            ForwardArgs.insert(ForwardArgs.end(), Parsed->PassthroughArgs.begin(), Parsed->PassthroughArgs.end());
         }
 
         if (!PassThrough && !HasExplicitPath)
@@ -803,7 +801,8 @@ int main(int Argc, char** Argv)
     const auto RawArgs = std::span<const std::string>(*Collected).subspan(1U);
 
     CommonCliOptions Common;
-    cli::prescanDiagnosticFormat(RawArgs, Common.ErrorStyle, Common.Color);
+    static constexpr std::string_view SkipFlags[] = {"--link-arg"};
+    cli::prescanDiagnosticFormat(RawArgs, Common.ErrorStyle, Common.Color, SkipFlags);
 
     const auto IsPassthrough = [](std::string_view Arg) -> bool
     {
@@ -816,6 +815,24 @@ int main(int Argc, char** Argv)
     }
 
     cli::OptionParser TopParser("Usage: ink [OPTIONS] <COMMAND> [ARGS...]");
+    TopParser.helpSection("Built-in workspace commands:")
+        .subcommand("new <DIR>", "Create a new Ink package in a new directory")
+        .subcommand("init [DIR]", "Initialize a new Ink package in an existing directory")
+        .subcommand("build", "Compile workspace packages and link executable/library targets")
+        .subcommand("check", "Analyze workspace packages without code generation or linking")
+        .subcommand("run", "Build and execute a binary package (-- <APP_ARGS...>)")
+        .subcommand("pkg <SUBCMD>", "Manage dependencies (add, remove, update, tree, vendor, publish)")
+        .subcommand("clean", "Remove build artifacts or reclaim obsolete generations")
+        .helpSection("Dispatched toolchain subcommands:")
+        .subcommand("test", "Run unit, integration, doc, and UI tests (ink-test)")
+        .subcommand("fmt", "Format Ink source files (ink-fmt)")
+        .subcommand("lint", "Run extended lints and FixIt rewrites (ink-lint)")
+        .subcommand("doc", "Generate API documentation (ink-doc)")
+        .subcommand("meta", "Inspect .inkmeta packages and ABI diffs (ink-meta)")
+        .subcommand("ffi", "Export/import C FFI headers (ink-ffi)")
+        .subcommand("demangle", "Demangle Ink symbol names (ink-demangle)")
+        .subcommand("lsp", "Start Ink Language Server (ink-lsp)")
+        .subcommand("link", "Link compiled Ink packages (ink-link)");
     cli::registerCommonOptions(TopParser, Common);
     auto TopRes = TopParser.parse(*Expanded, cli::OptionParseOptions{.StopAtFirstPositional = true, .CaptureDoubleDashTail = false});
     if (!TopRes)
@@ -830,7 +847,7 @@ int main(int Argc, char** Argv)
     }
     if (Common.ShowHelp || SubIdx >= Expanded->size())
     {
-        OutLog.info("{}", buildInkHelpText());
+        OutLog.info("{}", TopParser.helpText());
         return ToolExitCode::Success;
     }
 

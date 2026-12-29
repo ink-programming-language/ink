@@ -66,6 +66,43 @@ namespace ink::sema
         return Result;
     }
 
+    std::vector<hir::DefId> ExtendRegistry::loadedVisibleExtensionsFor(ModuleId QueryingModule, std::optional<ModuleId> TemplateDefModule) const
+    {
+        const ModuleId EffectiveModule = TemplateDefModule.value_or(QueryingModule);
+        std::vector<hir::DefId> Result;
+        if (const auto OwnedIt = OwnedByModule.find(EffectiveModule.Index); OwnedIt != OwnedByModule.end())
+        {
+            Result.insert(Result.end(), OwnedIt->second.begin(), OwnedIt->second.end());
+        }
+        if (const auto ActIt = ActivatedSourcesByModule.find(EffectiveModule.Index); ActIt != ActivatedSourcesByModule.end())
+        {
+            for (ModuleId SourceModId : ActIt->second)
+            {
+                const auto Owned = ownedExtensionsOf(SourceModId);
+                if (!Owned.empty())
+                {
+                    for (const hir::DefId ExtDef : Owned)
+                    {
+                        const auto* Hdr = Session.findLoadedDeclHeader(ExtDef);
+                        if (Hdr == nullptr || Hdr->Visibility == frontend::ast::VisibilityKind::Public)
+                        {
+                            Result.push_back(ExtDef);
+                        }
+                    }
+                    continue;
+                }
+                for (const auto& Hdr : Session.declHeadersInModule(SourceModId))
+                {
+                    if (Hdr.Kind == SemDeclKind::Extend && Hdr.Visibility == frontend::ast::VisibilityKind::Public)
+                    {
+                        Result.push_back(Hdr.Def);
+                    }
+                }
+            }
+        }
+        return Result;
+    }
+
     std::span<const hir::DefId> ExtendRegistry::ownedExtensionsOf(ModuleId OwnerModule) const noexcept
     {
         const auto Found = OwnedByModule.find(OwnerModule.Index);

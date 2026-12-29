@@ -128,37 +128,22 @@ namespace ink::toolchain::workspace
         {
             if (Comp.size() > 1U)
             {
-                const auto Less = [&](std::size_t A, std::size_t B)
+                const auto Cycle = core::findShortestCycleInComponent(Count, Comp, [&](std::size_t Node) -> const auto&
+                                                                      {
+                                                                          return Graph.Nodes[Node].DirectDepIndices;
+                                                                      },
+                                                                      [&](std::size_t A, std::size_t B)
+                                                                      {
+                                                                          return Graph.Nodes[A].PackageName < Graph.Nodes[B].PackageName;
+                                                                      });
+                std::string CycleDesc;
+                for (std::size_t I = 0U; I < Cycle.size(); ++I)
                 {
-                    return Graph.Nodes[A].PackageName < Graph.Nodes[B].PackageName;
-                };
-                const auto Start = *std::min_element(Comp.begin(), Comp.end(), Less);
-                const std::unordered_set<std::size_t> Members(Comp.begin(), Comp.end());
-                std::vector<std::size_t> Parent(Count, Count);
-                std::vector<std::size_t> Queue{Start};
-                for (std::size_t Head = 0; Head < Queue.size() && Parent[Start] == Count; ++Head)
-                {
-                    const auto Node = Queue[Head];
-                    auto Next = Graph.Nodes[Node].DirectDepIndices;
-                    std::sort(Next.begin(), Next.end(), Less);
-                    for (const auto Dep : Next)
+                    if (I > 0U)
                     {
-                        if (Members.contains(Dep) && Parent[Dep] == Count)
-                        {
-                            Parent[Dep] = Node;
-                            Queue.push_back(Dep);
-                        }
+                        CycleDesc.append(" -> ");
                     }
-                }
-                std::vector<std::size_t> Path{Start};
-                for (auto Node = Parent[Start]; Node != Start; Node = Parent[Node])
-                {
-                    Path.push_back(Node);
-                }
-                std::string CycleDesc = Graph.Nodes[Start].PackageName;
-                for (auto It = Path.rbegin(); It != Path.rend(); ++It)
-                {
-                    CycleDesc.append(" -> ").append(Graph.Nodes[*It].PackageName);
+                    CycleDesc.append(Graph.Nodes[Cycle[I]].PackageName);
                 }
                 return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspacePackageCycle>(core::SourceRange{}, CycleDesc));
             }

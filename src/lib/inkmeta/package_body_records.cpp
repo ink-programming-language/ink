@@ -45,7 +45,7 @@ namespace ink::inkmeta
         std::string RootKindStr;
         std::uint32_t RootOrd = 0U;
         std::uint32_t NodeCount = 0U;
-        if (!Rec->readLocalRef(ModStrRef) || !Rec->readU64LE(LintMask) || !Rec->readFramedString(RootKindStr) || !Rec->readULEB32(RootOrd) || !Rec->readULEB32(NodeCount))
+        if (!Rec->readLocalRef(ModStrRef) || !Rec->readU64LE(LintMask) || !Rec->readFramedString(RootKindStr) || !Rec->readULEB32(RootOrd) || !Rec->readBoundedCount(NodeCount))
         {
             return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed StandaloneSyntaxExpr header", ExprRecordRef.SectionKind, ExprRecordRef.RecordIndex));
         }
@@ -80,39 +80,23 @@ namespace ink::inkmeta
         };
         AstCb.DecodeTokenOrigin = [this, &Session](LocalRef R) -> std::expected<frontend::ast::TokenOrigin, MetaError>
         {
-            auto ORec = Reader->readRecord(R, MetaRecordKind::TokenOrigin);
-            if (!ORec)
+            auto DecodedOrig = readTokenOriginRecord(R, "StandaloneSyntaxExpr");
+            if (!DecodedOrig)
             {
-                return std::unexpected(std::move(ORec.error()));
-            }
-            std::uint16_t PkgOrd = 0U;
-            LocalRef ModStrR;
-            LocalRef KwModStrR;
-            LocalRef SrcFileR;
-            std::uint64_t StartOff = 0ULL;
-            std::uint64_t EndOff = 0ULL;
-            bool HasOrd = false;
-            std::uint32_t PrePrune = frontend::tokenizer::Token::InvalidPrePruneOrdinal;
-            if (!ORec->readU16LE(PkgOrd) || !ORec->readLocalRef(ModStrR) || !ORec->readLocalRef(KwModStrR) || !ORec->readLocalRef(SrcFileR) || !ORec->readULEB128(StartOff) || !ORec->readULEB128(EndOff) || !ORec->readBool(HasOrd))
-            {
-                return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed TokenOrigin in StandaloneSyntaxExpr", R.SectionKind, R.RecordIndex));
-            }
-            if (HasOrd && !ORec->readULEB32(PrePrune))
-            {
-                return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "truncated PrePruneOrdinal in StandaloneSyntaxExpr", R.SectionKind, R.RecordIndex));
+                return std::unexpected(std::move(DecodedOrig.error()));
             }
             frontend::ast::TokenOrigin Orig;
-            if (!SrcFileR.isNull())
+            if (!DecodedOrig->SrcFileRef.isNull())
             {
-                auto SrcId = decodeOrGetSourceFile(Session, SrcFileR);
+                auto SrcId = decodeOrGetSourceFile(Session, DecodedOrig->SrcFileRef);
                 if (!SrcId)
                 {
                     return std::unexpected(std::move(SrcId.error()));
                 }
                 Orig.Source = *SrcId;
             }
-            Orig.Span = core::SourceRange::fromByteOffsets(static_cast<std::size_t>(StartOff), static_cast<std::size_t>(EndOff));
-            Orig.PrePruneOrdinal = PrePrune;
+            Orig.Span = DecodedOrig->Span;
+            Orig.PrePruneOrdinal = DecodedOrig->PrePruneOrdinal;
             return Orig;
         };
         auto Decoded = wire::decodeAstNodeTable(Nodes, Session.syntheticAstContext(), AstCb);
@@ -142,12 +126,19 @@ namespace ink::inkmeta
         {
             return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed ExtendDetail", ExtendDetailRef.SectionKind, ExtendDetailRef.RecordIndex));
         }
-        // Skip pattern nodes cleanly if present; read ConcreteTargetTypeRef & StructuralTargetKeyBytes.
+        for (std::uint32_t I = 0U; I < PatCount; ++I)
+        {
+            LocalRef IgnoredPatRef;
+            if (!Rec->readLocalRef(IgnoredPatRef))
+            {
+                return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "truncated ExtendDetail pattern ref", ExtendDetailRef.SectionKind, ExtendDetailRef.RecordIndex));
+            }
+        }
         LocalRef TargetSynRef;
         LocalRef ConcreteTargetRef;
         std::span<const std::uint8_t> StructKey;
         LocalRef TplHeaderRef;
-        if (!Rec->readLocalRef(TargetSynRef) || !Rec->readLocalRef(ConcreteTargetRef) || !Rec->readFramedBytes(StructKey) || !Rec->readLocalRef(TplHeaderRef))
+        if (!Rec->readLocalRef(TargetSynRef) || !Rec->readLocalRef(ConcreteTargetRef) || !Rec->readFramedBytes(StructKey) || !Rec->readLocalRef(TplHeaderRef) || !Rec->atEnd())
         {
             return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed ExtendDetail body", ExtendDetailRef.SectionKind, ExtendDetailRef.RecordIndex));
         }
@@ -754,7 +745,7 @@ namespace ink::inkmeta
                 }
             }
             std::uint32_t NodeCount = 0U;
-            if (!BodyRec->readULEB32(NodeCount))
+            if (!BodyRec->readBoundedCount(NodeCount))
             {
                 return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed TemplateAstBody Nodes count", AstBodyRef.SectionKind, AstBodyRef.RecordIndex));
             }
@@ -790,39 +781,23 @@ namespace ink::inkmeta
             };
             AstCb.DecodeTokenOrigin = [this, &Session](LocalRef R) -> std::expected<frontend::ast::TokenOrigin, MetaError>
             {
-                auto ORec = Reader->readRecord(R, MetaRecordKind::TokenOrigin);
-                if (!ORec)
+                auto DecodedOrig = readTokenOriginRecord(R, "AST");
+                if (!DecodedOrig)
                 {
-                    return std::unexpected(std::move(ORec.error()));
-                }
-                std::uint16_t PkgOrd = 0U;
-                LocalRef ModStrRef;
-                LocalRef KwModStrRef;
-                LocalRef SrcFileRef;
-                std::uint64_t StartOff = 0ULL;
-                std::uint64_t EndOff = 0ULL;
-                bool HasOrd = false;
-                std::uint32_t PrePrune = frontend::tokenizer::Token::InvalidPrePruneOrdinal;
-                if (!ORec->readU16LE(PkgOrd) || !ORec->readLocalRef(ModStrRef) || !ORec->readLocalRef(KwModStrRef) || !ORec->readLocalRef(SrcFileRef) || !ORec->readULEB128(StartOff) || !ORec->readULEB128(EndOff) || !ORec->readBool(HasOrd))
-                {
-                    return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed TokenOrigin in AST", R.SectionKind, R.RecordIndex));
-                }
-                if (HasOrd && !ORec->readULEB32(PrePrune))
-                {
-                    return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "truncated PrePruneOrdinal in AST", R.SectionKind, R.RecordIndex));
+                    return std::unexpected(std::move(DecodedOrig.error()));
                 }
                 frontend::ast::TokenOrigin Orig;
-                if (!SrcFileRef.isNull())
+                if (!DecodedOrig->SrcFileRef.isNull())
                 {
-                    auto SrcId = decodeOrGetSourceFile(Session, SrcFileRef);
+                    auto SrcId = decodeOrGetSourceFile(Session, DecodedOrig->SrcFileRef);
                     if (!SrcId)
                     {
                         return std::unexpected(std::move(SrcId.error()));
                     }
                     Orig.Source = *SrcId;
                 }
-                Orig.Span = core::SourceRange::fromByteOffsets(static_cast<std::size_t>(StartOff), static_cast<std::size_t>(EndOff));
-                Orig.PrePruneOrdinal = PrePrune;
+                Orig.Span = DecodedOrig->Span;
+                Orig.PrePruneOrdinal = DecodedOrig->PrePruneOrdinal;
                 return Orig;
             };
             auto Decoded = wire::decodeAstNodeTable(Nodes, Session.syntheticAstContext(), AstCb);
@@ -923,44 +898,27 @@ namespace ink::inkmeta
         };
         Cb.DecodeHirOrigin = [this, &Session](LocalRef R) -> std::expected<std::tuple<core::SourceId, core::SourceRange, hir::HirOriginId>, MetaError>
         {
-            auto ORec = Reader->readRecord(R, MetaRecordKind::TokenOrigin);
-            if (!ORec)
+            auto DecodedOrig = readTokenOriginRecord(R, "HIR");
+            if (!DecodedOrig)
             {
-                return std::unexpected(std::move(ORec.error()));
-            }
-            std::uint16_t PkgOrd = 0U;
-            LocalRef ModStrRef;
-            LocalRef KwModStrRef;
-            LocalRef SrcFileRef;
-            std::uint64_t StartOff = 0ULL;
-            std::uint64_t EndOff = 0ULL;
-            bool HasOrd = false;
-            std::uint32_t PrePrune = frontend::tokenizer::Token::InvalidPrePruneOrdinal;
-            if (!ORec->readU16LE(PkgOrd) || !ORec->readLocalRef(ModStrRef) || !ORec->readLocalRef(KwModStrRef) || !ORec->readLocalRef(SrcFileRef) || !ORec->readULEB128(StartOff) || !ORec->readULEB128(EndOff) || !ORec->readBool(HasOrd))
-            {
-                return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed TokenOrigin in HIR", R.SectionKind, R.RecordIndex));
-            }
-            if (HasOrd && !ORec->readULEB32(PrePrune))
-            {
-                return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "truncated PrePruneOrdinal in HIR", R.SectionKind, R.RecordIndex));
+                return std::unexpected(std::move(DecodedOrig.error()));
             }
             core::SourceId SrcId;
-            if (!SrcFileRef.isNull())
+            if (!DecodedOrig->SrcFileRef.isNull())
             {
-                auto S = decodeOrGetSourceFile(Session, SrcFileRef);
+                auto S = decodeOrGetSourceFile(Session, DecodedOrig->SrcFileRef);
                 if (!S)
                 {
                     return std::unexpected(std::move(S.error()));
                 }
                 SrcId = *S;
             }
-            const core::SourceRange Span = core::SourceRange::fromByteOffsets(static_cast<std::size_t>(StartOff), static_cast<std::size_t>(EndOff));
             sema::HirSourceOrigin HOrig;
             HOrig.Source = SrcId;
-            HOrig.Span = Span;
-            HOrig.PrePruneTokenOrdinal = PrePrune;
+            HOrig.Span = DecodedOrig->Span;
+            HOrig.PrePruneTokenOrdinal = DecodedOrig->PrePruneOrdinal;
             const hir::HirOriginId HId = Session.registerHirOrigin(HOrig);
-            return std::make_tuple(SrcId, Span, HId);
+            return std::make_tuple(SrcId, DecodedOrig->Span, HId);
         };
         Cb.DecodeEntity = [this, &Session](const WireEntityRef& E)
         {
@@ -1042,7 +1000,12 @@ namespace ink::inkmeta
         }
         if (HasKind)
         {
-            Record.SlotKind = wire::parseCodeSlotKindWire(KindStr).value_or(frontend::ast::CodeSlotKind::Expr);
+            const auto SlotKind = wire::parseCodeSlotKindWire(KindStr);
+            if (!SlotKind)
+            {
+                return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "unknown CodeSlotKind '" + KindStr + "' in QuoteTemplate", QuoteTemplateRef.SectionKind, QuoteTemplateRef.RecordIndex));
+            }
+            Record.SlotKind = *SlotKind;
         }
         if (!HygRef.isNull())
         {
@@ -1162,7 +1125,12 @@ namespace ink::inkmeta
         {
             return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed AttributeDefRecord body", AttrDefRef.SectionKind, AttrDefRef.RecordIndex));
         }
-        Def.Retention = wire::parseAttrRetentionKind(RetentionStr).value_or(sema::AttrRetentionKind::Comptime);
+        const auto Retention = wire::parseAttrRetentionKind(RetentionStr);
+        if (!Retention)
+        {
+            return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "unknown AttrRetentionKind '" + RetentionStr + "' in AttributeDefRecord", AttrDefRef.SectionKind, AttrDefRef.RecordIndex));
+        }
+        Def.Retention = *Retention;
         if (HasCompanion)
         {
             auto CompEnt = wire::readWireEntityRef(*Rec, *Reader, ArtifactPath, AttrDefRef.SectionKind, AttrDefRef.RecordIndex);

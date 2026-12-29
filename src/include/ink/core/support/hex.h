@@ -61,7 +61,6 @@ namespace ink::core
     }
 
     std::optional<std::vector<std::uint8_t>> fromLowerHex(std::string_view Text);
-    std::optional<std::vector<std::uint8_t>> fromHex(std::string_view Text);
 
     template <std::size_t N>
     constexpr std::optional<std::array<std::uint8_t, N>> parseFixedHex(std::string_view Text, bool AllowUpper = true) noexcept

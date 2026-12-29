@@ -148,7 +148,7 @@ namespace ink::inkmeta
             }
             const auto EncKey = KeyEncoder.encodeType(*SymType);
             const auto* Layout = Session.findComputedLayout(*SymType);
-            return ProgramLinkVerifier::encodeDataPhysicalContract(EncKey.Bytes, Layout, TargetSym.IsReadonly.value_or(TargetSym.IsReadonlySection));
+            return ProgramLinkVerifier::encodeDataPhysicalContract(EncKey.Bytes, Layout, TargetSym.IsReadonly.value_or(TargetSym.IsReadonlySection), &KeyEncoder);
         }
     } // namespace
 
@@ -157,9 +157,9 @@ namespace ink::inkmeta
         return wire::encodeFunctionPhysicalContractBytes(Abi, Types, Layouts, KeyEncoder);
     }
 
-    std::vector<std::uint8_t> ProgramLinkVerifier::encodeDataPhysicalContract(std::span<const std::uint8_t> TypeKey, const hir::TypeLayout* Layout, bool IsReadonly)
+    std::vector<std::uint8_t> ProgramLinkVerifier::encodeDataPhysicalContract(std::span<const std::uint8_t> TypeKey, const hir::TypeLayout* Layout, bool IsReadonly, const sema::TypeKeyEncoder* KeyEncoder)
     {
-        return wire::encodeDataPhysicalContractBytes(TypeKey, Layout, IsReadonly);
+        return wire::encodeDataPhysicalContractBytes(TypeKey, Layout, IsReadonly, KeyEncoder);
     }
 
     std::expected<std::vector<std::uint8_t>, MetaError> ProgramLinkVerifier::recoverPhysicalContract(PackageMetadataStore& Store, LocalRef RuntimeSymbolRef, const target::TargetContext& Target)
@@ -431,16 +431,39 @@ namespace ink::inkmeta
                 continue;
             }
             const auto& First = Claims[0];
+            const LinkSymbolClaim* FirstHelper = nullptr;
+            const LinkSymbolClaim* FirstRegular = nullptr;
             std::optional<std::size_t> ExportIndex;
             std::optional<std::size_t> GeneratedIndex;
             std::optional<std::size_t> AllocBridgeIndex;
             for (std::size_t I = 0U; I < Claims.size(); ++I)
             {
                 const auto& C = Claims[I];
-                const bool MixedHelperImport = (First.OriginKind == "CompilerSupport" && C.OriginKind == "Import") || (First.OriginKind == "Import" && C.OriginKind == "CompilerSupport");
-                if (C.IsFunction != First.IsFunction || (!MixedHelperImport && C.PhysicalContract != First.PhysicalContract))
+                if (C.IsFunction != First.IsFunction)
                 {
                     return std::unexpected(ProgramLinkConflict{SymName, "incompatible physical ABI contract for link symbol '" + SymName + "' between packages '" + First.PackageName + "' and '" + C.PackageName + "'"});
+                }
+                if (C.OriginKind == "CompilerSupport")
+                {
+                    if (FirstHelper == nullptr)
+                    {
+                        FirstHelper = &C;
+                    }
+                    else if (C.PhysicalContract != FirstHelper->PhysicalContract)
+                    {
+                        return std::unexpected(ProgramLinkConflict{SymName, "incompatible physical ABI contract for link symbol '" + SymName + "' between packages '" + FirstHelper->PackageName + "' and '" + C.PackageName + "'"});
+                    }
+                }
+                else
+                {
+                    if (FirstRegular == nullptr)
+                    {
+                        FirstRegular = &C;
+                    }
+                    else if (C.PhysicalContract != FirstRegular->PhysicalContract)
+                    {
+                        return std::unexpected(ProgramLinkConflict{SymName, "incompatible physical ABI contract for link symbol '" + SymName + "' between packages '" + FirstRegular->PackageName + "' and '" + C.PackageName + "'"});
+                    }
                 }
                 if (C.OriginKind == "Export")
                 {
@@ -467,6 +490,14 @@ namespace ink::inkmeta
                     AllocBridgeIndex = I;
                 }
             }
+            if (FirstHelper != nullptr && FirstRegular != nullptr)
+            {
+                const auto Helper = hir::TargetHelperTable::findHelper(Target, SymName);
+                if (!Helper || !wire::helperMatchesFunctionPhysicalContract(Target, *Helper, FirstRegular->PhysicalContract))
+                {
+                    return std::unexpected(ProgramLinkConflict{SymName, "incompatible physical ABI contract between compiler support helper and link symbol '" + SymName + "' in package '" + FirstRegular->PackageName + "'"});
+                }
+            }
             if (ExportIndex.has_value() && (GeneratedIndex.has_value() || AllocBridgeIndex.has_value()))
             {
                 return std::unexpected(ProgramLinkConflict{SymName, "explicitly exported symbol '" + SymName + "' collides with compiler-generated link symbol"});
@@ -478,5 +509,37 @@ namespace ink::inkmeta
         }
 
         return {};
+    }
+
+    std::expected<sema::ProgramStartupPlan, std::variant<MetaError, core::Diagnostic>> ProgramLinkVerifier::scheduleProgramStartup(std::span<PackageMetadataStore* const> Stores)
+    {
+        std::vector<core::ProgramInitHookDesc> AllHooks;
+        std::vector<core::ProgramModuleDynamicInitDesc> AllDynInits;
+        std::vector<core::ProgramModuleDepDesc> AllEdges;
+        std::vector<core::ProgramInstanceStartupDesc> AllInstances;
+        std::vector<core::ProgramStaticExitDesc> AllStaticExits;
+        for (PackageMetadataStore* Store : Stores)
+        {
+            if (Store == nullptr)
+            {
+                continue;
+            }
+            auto Manifest = Store->readStartupManifest();
+            if (!Manifest)
+            {
+                return std::unexpected(std::variant<MetaError, core::Diagnostic>(std::move(Manifest.error())));
+            }
+            AllHooks.insert(AllHooks.end(), Manifest->InitHooks.begin(), Manifest->InitHooks.end());
+            AllDynInits.insert(AllDynInits.end(), Manifest->ModuleDynamicInits.begin(), Manifest->ModuleDynamicInits.end());
+            AllEdges.insert(AllEdges.end(), Manifest->ModuleDependencies.begin(), Manifest->ModuleDependencies.end());
+            AllInstances.insert(AllInstances.end(), Manifest->InstanceStartups.begin(), Manifest->InstanceStartups.end());
+            AllStaticExits.insert(AllStaticExits.end(), Manifest->StaticExits.begin(), Manifest->StaticExits.end());
+        }
+        auto Scheduled = sema::InitHookScheduler::scheduleProgramStartup(AllHooks, AllDynInits, AllEdges, AllInstances, AllStaticExits);
+        if (!Scheduled)
+        {
+            return std::unexpected(std::variant<MetaError, core::Diagnostic>(std::move(Scheduled.error())));
+        }
+        return std::move(*Scheduled);
     }
 } // namespace ink::inkmeta

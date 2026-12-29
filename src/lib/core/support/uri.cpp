@@ -3,20 +3,13 @@
 #include "ink/core/support/ascii.h"
 #include "ink/core/support/hex.h"
 
-#include <cctype>
-
 namespace ink::core
 {
     namespace
     {
-        constexpr bool isAsciiLetter(char Ch) noexcept
-        {
-            return (Ch >= 'a' && Ch <= 'z') || (Ch >= 'A' && Ch <= 'Z');
-        }
-
         constexpr bool isDrivePath(std::string_view Text) noexcept
         {
-            return Text.size() >= 3U && isAsciiLetter(Text[0]) && Text[1] == ':' && (Text[2] == '/' || Text[2] == '\\');
+            return Text.size() >= 3U && isAsciiAlpha(Text[0]) && Text[1] == ':' && (Text[2] == '/' || Text[2] == '\\');
         }
     } // namespace
 
@@ -81,7 +74,7 @@ namespace ink::core
 
         for (const char Ch : Path)
         {
-            if (isAsciiLetter(Ch) || (Ch >= '0' && Ch <= '9') || Ch == '-' || Ch == '.' || Ch == '_' || Ch == '~' || Ch == '/')
+            if (isAsciiAlpha(Ch) || isAsciiDigit(Ch) || Ch == '-' || Ch == '.' || Ch == '_' || Ch == '~' || Ch == '/')
             {
                 Uri.push_back(Ch);
             }
@@ -110,10 +103,10 @@ namespace ink::core
             Rest.remove_prefix(9U);
         }
         std::string Decoded = percentDecode(Rest);
-        if (Decoded.size() >= 3U && Decoded[0] == '/' && isAsciiLetter(Decoded[1]) && Decoded[2] == ':')
+        if (Decoded.size() >= 3U && Decoded[0] == '/' && isAsciiAlpha(Decoded[1]) && Decoded[2] == ':')
         {
             Decoded.erase(0U, 1U);
-            Decoded[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(Decoded[0])));
+            Decoded[0] = asciiToUpper(Decoded[0]);
         }
         else if (!Rest.starts_with('/'))
         {

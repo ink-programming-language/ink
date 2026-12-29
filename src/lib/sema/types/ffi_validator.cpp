@@ -153,7 +153,7 @@ namespace ink::sema
                             INK_RETURN_IF(!Info || !Layout || hir::hasTypeFlag(Value.Flags, hir::TypeFlags::IsClass | hir::TypeFlags::IsInterface), reject(FfiUnsafeReason::NotCAbiCompatible));
                             if (Info->EnumTagType.valid())
                             {
-                                const auto* Attrs = Session.findDecodedHeaderAttrs(Value.NominalDef);
+                                const auto* Attrs = Session.effectiveDecodedAttrs(Value.NominalDef, Value.InstanceKey);
                                 INK_RETURN_IF(Info->EnumVariants.empty() || (!Layout->IsReprC && (!Attrs || !Attrs->ExplicitEnumTagType.valid())), reject(FfiUnsafeReason::NotCAbiCompatible));
                                 Edges.push_back(Info->EnumTagType);
                                 break;

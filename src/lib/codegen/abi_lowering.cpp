@@ -223,7 +223,7 @@ namespace ink::codegen
             break;
         case hir::SemTypeKind::Pointer:
         case hir::SemTypeKind::Reference:
-            if (Info.ElementType.valid() && Types.contains(Info.ElementType) && hir::hasTypeFlag(Types.get(Info.ElementType).Flags, hir::TypeFlags::IsInterface))
+            if (hir::isInterfaceHandle(Types, Info))
             {
                 auto* Ptr = llvm::PointerType::getUnqual(LlvmCtx);
                 Lowered = llvm::StructType::get(LlvmCtx, {Ptr, Ptr}, false);

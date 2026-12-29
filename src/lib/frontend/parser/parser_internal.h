@@ -541,6 +541,8 @@ namespace ink::frontend::parser::detail
             ast::Stmt* parseYieldStmt();
             std::span<const ast::Stmt* const> parseSimpleStmtList();
     };
+
+    bool validateQuoteTokens(FrontendContext& Context, std::span<const ast::QuoteToken> Tokens, core::SourceId Source);
 } // namespace ink::frontend::parser::detail
 
 #endif

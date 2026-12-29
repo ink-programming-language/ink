@@ -130,23 +130,15 @@ namespace ink::core
             return Block;
         }
 
-        void drainWindowsPipeToString(HANDLE Pipe, std::string& Out)
+        template <typename Container>
+        void drainWindowsPipe(HANDLE Pipe, Container& Out)
         {
-            char Buf[4096];
+            using ValueType = typename Container::value_type;
+            ValueType Buf[4096];
             DWORD ReadBytes = 0U;
             while (ReadFile(Pipe, Buf, sizeof(Buf), &ReadBytes, nullptr) && ReadBytes > 0U)
             {
-                Out.append(Buf, static_cast<std::size_t>(ReadBytes));
-            }
-        }
-
-        void drainWindowsPipeToBytes(HANDLE Pipe, std::vector<std::uint8_t>& Out)
-        {
-            std::uint8_t Buf[4096];
-            DWORD ReadBytes = 0U;
-            while (ReadFile(Pipe, Buf, sizeof(Buf), &ReadBytes, nullptr) && ReadBytes > 0U)
-            {
-                Out.insert(Out.end(), Buf, Buf + ReadBytes);
+                Out.insert(Out.end(), Buf, Buf + static_cast<std::size_t>(ReadBytes));
             }
         }
 
@@ -200,42 +192,19 @@ namespace ink::core
             return true;
         }
 
-        void drainPosixFdToString(int Fd, std::string& Out)
+        template <typename Container>
+        void drainPosixFd(int Fd, Container& Out)
         {
-            char Buf[4096];
+            using ValueType = typename Container::value_type;
+            ValueType Buf[4096];
             for (;;)
             {
                 const ssize_t N = ::read(Fd, Buf, sizeof(Buf));
                 if (N > 0)
                 {
-                    Out.append(Buf, static_cast<std::size_t>(N));
+                    Out.insert(Out.end(), Buf, Buf + static_cast<std::size_t>(N));
                 }
-                else if (N == 0)
-                {
-                    break;
-                }
-                else if (errno != EINTR)
-                {
-                    break;
-                }
-            }
-        }
-
-        void drainPosixFdToBytes(int Fd, std::vector<std::uint8_t>& Out)
-        {
-            std::uint8_t Buf[4096];
-            for (;;)
-            {
-                const ssize_t N = ::read(Fd, Buf, sizeof(Buf));
-                if (N > 0)
-                {
-                    Out.insert(Out.end(), Buf, Buf + N);
-                }
-                else if (N == 0)
-                {
-                    break;
-                }
-                else if (errno != EINTR)
+                else if (N == 0 || errno != EINTR)
                 {
                     break;
                 }
@@ -467,15 +436,15 @@ namespace ink::core
         std::thread ExtraThread;
         if (StdoutRead != nullptr)
         {
-            OutThread = std::thread(drainWindowsPipeToString, StdoutRead, std::ref(Result.Stdout));
+            OutThread = std::thread(drainWindowsPipe<std::string>, StdoutRead, std::ref(Result.Stdout));
         }
         if (StderrRead != nullptr)
         {
-            ErrThread = std::thread(drainWindowsPipeToString, StderrRead, std::ref(Result.Stderr));
+            ErrThread = std::thread(drainWindowsPipe<std::string>, StderrRead, std::ref(Result.Stderr));
         }
         if (ExtraRead != nullptr)
         {
-            ExtraThread = std::thread(drainWindowsPipeToBytes, ExtraRead, std::ref(Result.ExtraPipeBytes));
+            ExtraThread = std::thread(drainWindowsPipe<std::vector<std::uint8_t>>, ExtraRead, std::ref(Result.ExtraPipeBytes));
         }
 
         const auto Start = std::chrono::steady_clock::now();
@@ -673,7 +642,7 @@ namespace ink::core
             }
             if (CustomEnv)
             {
-                if (Options.SearchPath)
+                if (Options.ResolveInPath)
                 {
                     environ = ExecEnvp.data();
                     ::execvp(ExecArgv[0], ExecArgv.data());
@@ -683,7 +652,7 @@ namespace ink::core
                     ::execve(ExecArgv[0], ExecArgv.data(), ExecEnvp.data());
                 }
             }
-            else if (Options.SearchPath)
+            else if (Options.ResolveInPath)
             {
                 ::execvp(ExecArgv[0], ExecArgv.data());
             }
@@ -715,15 +684,15 @@ namespace ink::core
         std::thread ExtraThread;
         if (StdoutPipe[0] >= 0)
         {
-            OutThread = std::thread(drainPosixFdToString, StdoutPipe[0], std::ref(Result.Stdout));
+            OutThread = std::thread(drainPosixFd<std::string>, StdoutPipe[0], std::ref(Result.Stdout));
         }
         if (StderrPipe[0] >= 0)
         {
-            ErrThread = std::thread(drainPosixFdToString, StderrPipe[0], std::ref(Result.Stderr));
+            ErrThread = std::thread(drainPosixFd<std::string>, StderrPipe[0], std::ref(Result.Stderr));
         }
         if (ExtraPipe[0] >= 0)
         {
-            ExtraThread = std::thread(drainPosixFdToBytes, ExtraPipe[0], std::ref(Result.ExtraPipeBytes));
+            ExtraThread = std::thread(drainPosixFd<std::vector<std::uint8_t>>, ExtraPipe[0], std::ref(Result.ExtraPipeBytes));
         }
 
         int Status = 0;

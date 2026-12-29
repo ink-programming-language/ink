@@ -2,7 +2,7 @@
 
 #include <string.h>
 
-#define INK_STRING_STATIC_TAG ((size_t)1U << (sizeof(size_t) * 8U - 1U))
+static const uint8_t EmptySentinel[] = {0U};
 
 static uint8_t* allocateHeapStringBuffer(size_t Length)
 {
@@ -25,7 +25,6 @@ void __ink_string_copy(InkString* Out, const InkString* Source)
     const size_t Length = Source->tagged_len;
     if (Length == 0U)
     {
-        static const uint8_t EmptySentinel[] = {0U};
         Out->ptr = EmptySentinel;
         Out->tagged_len = INK_STRING_STATIC_TAG;
         return;
@@ -47,7 +46,6 @@ void __ink_string_concat(InkString* Out, const InkString* Left, const InkString*
     const size_t TotalLen = LeftLen + RightLen;
     if (TotalLen == 0U)
     {
-        static const uint8_t EmptySentinel[] = {0U};
         Out->ptr = EmptySentinel;
         Out->tagged_len = INK_STRING_STATIC_TAG;
         return;

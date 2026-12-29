@@ -1099,7 +1099,7 @@ namespace ink::sema
             }
             const auto* Detail = Session.findVarDetail(Key.Def, Key.Instance);
             INK_RETURN_IF(!Detail || !Detail->Type.valid(), false);
-            const auto* Attrs = Session.findDecodedHeaderAttrs(Key.Def);
+            const auto* Attrs = Session.effectiveDecodedAttrs(Key.Def, Key.Instance);
             FrozenCopies.emplace_back(Services->TypeKeys.encodeDeclPath(Key.Def, Key.Instance), hir::HirGlobalVar{.GlobalDef = Key.Def, .HostInstanceKey = Key.Instance, .DirectFieldOrdinal = Detail->DirectFieldOrdinal, .Type = Detail->Type, .ExplicitAlign = Attrs ? Attrs->ExplicitAlign : 0U, .IsConst = true, .MaterializedInit = Value});
         }
         std::ranges::sort(FrozenCopies, {}, &decltype(FrozenCopies)::value_type::first);

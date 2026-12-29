@@ -352,42 +352,187 @@ def read_clang_import_flag(build_dir: Path) -> bool:
     return False
 
 
-def evaluate_preproc_condition(expr: str, is_windows: bool, enable_assertions: bool, has_llvm_x86: bool = True, can_run_host: bool = True, has_clang_import: bool = True) -> bool | None:
-    cleaned = re.sub(r"\s+", " ", expr.strip())
-    if cleaned in {"1", "true"}:
-        return True
-    if cleaned in {"0", "false"}:
-        return False
-    if cleaned in {"INK_ENABLE_ASSERTIONS", "INK_ENABLE_ASSERTIONS != 0"}:
-        return enable_assertions
-    if cleaned in {"!INK_ENABLE_ASSERTIONS", "INK_ENABLE_ASSERTIONS == 0"}:
-        return not enable_assertions
-    if cleaned in {"INK_LLVM_HAS_X86", "INK_LLVM_HAS_X86 != 0"}:
-        return has_llvm_x86
-    if cleaned in {"!INK_LLVM_HAS_X86", "INK_LLVM_HAS_X86 == 0"}:
-        return not has_llvm_x86
-    if cleaned in {"INK_TEST_CAN_RUN_HOST", "INK_TEST_CAN_RUN_HOST != 0"}:
-        return can_run_host
-    if cleaned in {"!INK_TEST_CAN_RUN_HOST", "INK_TEST_CAN_RUN_HOST == 0"}:
-        return not can_run_host
-    if cleaned in {"INK_TEST_CLANG_IMPORT_ENABLED", "INK_TEST_CLANG_IMPORT_ENABLED != 0"}:
-        return has_clang_import
-    if cleaned in {"!INK_TEST_CLANG_IMPORT_ENABLED", "INK_TEST_CLANG_IMPORT_ENABLED == 0"}:
-        return not has_clang_import
-    if cleaned in {"defined(_WIN32)", "defined(_WIN32) != 0"}:
-        return is_windows
-    if cleaned in {"!defined(_WIN32)", "defined(_WIN32) == 0"}:
-        return not is_windows
-    return None
+def read_lld_flag(build_dir: Path) -> bool:
+    info = read_build_info_json(build_dir)
+    if info is not None and isinstance(info.get("enable_lld"), bool):
+        return bool(info["enable_lld"])
+    cache_file = build_dir / "CMakeCache.txt"
+    if cache_file.is_file():
+        cache_text = cache_file.read_text(encoding="utf-8-sig", errors="replace")
+        match = re.search(r"^INK_ENABLE_LLD:[^=]*=(.*)$", cache_text, re.M)
+        if match:
+            return match.group(1).strip().upper() in {"ON", "TRUE", "1"}
+    return False
 
 
-def collect_declared_tests_from_text(source_text: str, rel_label: str, is_windows: bool, enable_assertions: bool, has_llvm_x86: bool = True, can_run_host: bool = True, *, rule_markers: dict[str, str] | None = None, has_clang_import: bool = True) -> tuple[set[str], set[str], list[str]]:
+def read_llvm_aarch64_flag(build_dir: Path) -> bool:
+    info = read_build_info_json(build_dir)
+    if info is not None and isinstance(info.get("llvm_targets"), list):
+        target_set = {str(item) for item in info["llvm_targets"]}
+        return "AArch64" in target_set or "all" in target_set
+    cache_file = build_dir / "CMakeCache.txt"
+    if cache_file.is_file():
+        cache_text = cache_file.read_text(encoding="utf-8-sig", errors="replace")
+        match = re.search(r"^LLVM_TARGETS_TO_BUILD:[^=]*=(.*)$", cache_text, re.M)
+        if match:
+            targets = {item.strip() for item in match.group(1).split(";") if item.strip()}
+            return "AArch64" in targets or "all" in targets
+    return False
+
+
+_PREPROC_TOKEN_RE = re.compile(r"\s*(?:(&&|\|\||==|!=|[!()])|([A-Za-z_][A-Za-z0-9_]*)|([0-9]+))")
+
+
+def _build_preproc_env(
+    is_windows: bool,
+    enable_assertions: bool,
+    has_llvm_x86: bool,
+    can_run_host: bool,
+    has_clang_import: bool,
+    has_lld: bool,
+    has_llvm_aarch64: bool,
+) -> dict[str, bool]:
+    return {
+        "_WIN32": is_windows,
+        "INK_ENABLE_ASSERTIONS": enable_assertions,
+        "INK_LLVM_HAS_X86": has_llvm_x86,
+        "INK_LLVM_HAS_AARCH64": has_llvm_aarch64,
+        "INK_TEST_CAN_RUN_HOST": can_run_host,
+        "INK_TEST_CLANG_IMPORT_ENABLED": has_clang_import,
+        "INK_TEST_LLD_ENABLED": has_lld,
+    }
+
+
+def evaluate_preproc_condition(
+    expr: str,
+    is_windows: bool,
+    enable_assertions: bool,
+    has_llvm_x86: bool = True,
+    can_run_host: bool = True,
+    has_clang_import: bool = True,
+    has_lld: bool = False,
+    has_llvm_aarch64: bool = False,
+) -> bool | None:
+    env = _build_preproc_env(is_windows, enable_assertions, has_llvm_x86, can_run_host, has_clang_import, has_lld, has_llvm_aarch64)
+    tokens: list[str] = []
+    pos = 0
+    length = len(expr)
+    while pos < length:
+        if expr[pos].isspace():
+            pos += 1
+            continue
+        match = _PREPROC_TOKEN_RE.match(expr, pos)
+        if match is None:
+            return None
+        tokens.append(match.group(1) or match.group(2) or match.group(3))
+        pos = match.end()
+    if not tokens:
+        return None
+    cursor = 0
+
+    def peek() -> str | None:
+        return tokens[cursor] if cursor < len(tokens) else None
+
+    def take() -> str:
+        nonlocal cursor
+        tok = tokens[cursor]
+        cursor += 1
+        return tok
+
+    def parse_or() -> bool | None:
+        left = parse_and()
+        while peek() == "||":
+            take()
+            right = parse_and()
+            if left is True or right is True:
+                left = True
+            elif left is False and right is False:
+                left = False
+            else:
+                left = None
+        return left
+
+    def parse_and() -> bool | None:
+        left = parse_eq()
+        while peek() == "&&":
+            take()
+            right = parse_eq()
+            if left is False or right is False:
+                left = False
+            elif left is True and right is True:
+                left = True
+            else:
+                left = None
+        return left
+
+    def parse_eq() -> bool | None:
+        left = parse_unary()
+        while peek() in {"==", "!="}:
+            op = take()
+            right = parse_unary()
+            if left is None or right is None:
+                left = None
+            elif op == "==":
+                left = left == right
+            else:
+                left = left != right
+        return left
+
+    def parse_unary() -> bool | None:
+        tok = peek()
+        if tok == "!":
+            take()
+            inner = parse_unary()
+            return None if inner is None else (not inner)
+        if tok == "(":
+            take()
+            inner = parse_or()
+            if peek() != ")":
+                return None
+            take()
+            return inner
+        if tok == "defined":
+            take()
+            if peek() == "(":
+                take()
+                name = peek()
+                if name is None or not (name[0].isalpha() or name[0] == "_"):
+                    return None
+                take()
+                if peek() != ")":
+                    return None
+                take()
+                return env.get(name)
+            name = peek()
+            if name is None or not (name[0].isalpha() or name[0] == "_"):
+                return None
+            take()
+            return env.get(name)
+        if tok is None:
+            return None
+        take()
+        if tok in {"1", "true"}:
+            return True
+        if tok in {"0", "false"}:
+            return False
+        if tok.isdigit():
+            return int(tok) != 0
+        return env.get(tok)
+
+    result = parse_or()
+    if cursor != len(tokens):
+        return None
+    return result
+
+
+def collect_declared_tests_from_text(source_text: str, rel_label: str, is_windows: bool, enable_assertions: bool, has_llvm_x86: bool = True, can_run_host: bool = True, *, rule_markers: dict[str, str] | None = None, has_clang_import: bool = True, has_lld: bool = False, has_llvm_aarch64: bool = False) -> tuple[set[str], set[str], list[str]]:
     declared: set[str] = set()
     conditionally_excluded: set[str] = set()
     errors: list[str] = []
     raw_lines = source_text.splitlines()
     stripped_lines = strip_cpp_comments_and_strings(source_text).splitlines()
     test_macro_re = re.compile(r"^\s*TEST(?:_F)?\(\s*([A-Za-z0-9_]+)\s*,\s*([A-Za-z0-9_]+)\s*\)")
+    env = _build_preproc_env(is_windows, enable_assertions, has_llvm_x86, can_run_host, has_clang_import, has_lld, has_llvm_aarch64)
 
     frames: list[PreprocFrame] = []
     for idx, line in enumerate(stripped_lines):
@@ -398,15 +543,16 @@ def collect_declared_tests_from_text(source_text: str, rel_label: str, is_window
                 directive = directive_match.group(1)
                 arg = (directive_match.group(2) or "").strip()
                 if directive == "ifdef":
-                    val: bool | None = is_windows if arg == "_WIN32" else None
+                    val: bool | None = env.get(arg)
                     frames.append(PreprocFrame(active=val, branch_taken=(val is True)))
                     continue
                 if directive == "ifndef":
-                    val = (not is_windows) if arg == "_WIN32" else None
+                    known = env.get(arg)
+                    val = None if known is None else (not known)
                     frames.append(PreprocFrame(active=val, branch_taken=(val is True)))
                     continue
                 if directive == "if":
-                    val = evaluate_preproc_condition(arg, is_windows, enable_assertions, has_llvm_x86, can_run_host, has_clang_import)
+                    val = evaluate_preproc_condition(arg, is_windows, enable_assertions, has_llvm_x86, can_run_host, has_clang_import, has_lld, has_llvm_aarch64)
                     frames.append(PreprocFrame(active=val, branch_taken=(val is True)))
                     continue
                 if directive == "elif":
@@ -415,7 +561,7 @@ def collect_declared_tests_from_text(source_text: str, rel_label: str, is_window
                         if top.branch_taken:
                             top.active = False
                         else:
-                            val = evaluate_preproc_condition(arg, is_windows, enable_assertions, has_llvm_x86, can_run_host, has_clang_import)
+                            val = evaluate_preproc_condition(arg, is_windows, enable_assertions, has_llvm_x86, can_run_host, has_clang_import, has_lld, has_llvm_aarch64)
                             top.active = val
                             if val is True:
                                 top.branch_taken = True
@@ -470,7 +616,7 @@ def collect_declared_tests_from_text(source_text: str, rel_label: str, is_window
     return declared, conditionally_excluded, errors
 
 
-def collect_declared_tests(repository: Path, test_files: list[Path], is_windows: bool, enable_assertions: bool, has_llvm_x86: bool = True, can_run_host: bool = True, *, rule_markers: dict[str, str] | None = None, has_clang_import: bool = True) -> tuple[set[str], set[str], list[str]]:
+def collect_declared_tests(repository: Path, test_files: list[Path], is_windows: bool, enable_assertions: bool, has_llvm_x86: bool = True, can_run_host: bool = True, *, rule_markers: dict[str, str] | None = None, has_clang_import: bool = True, has_lld: bool = False, has_llvm_aarch64: bool = False) -> tuple[set[str], set[str], list[str]]:
     declared = set(REQUIRED_STAGE0_CHECKS)
     conditionally_excluded: set[str] = set()
     comment_errors: list[str] = []
@@ -478,7 +624,7 @@ def collect_declared_tests(repository: Path, test_files: list[Path], is_windows:
     for path in test_files:
         text = path.read_text(encoding="utf-8-sig")
         rel = path.relative_to(repository).as_posix()
-        file_declared, file_excluded, file_errors = collect_declared_tests_from_text(text, rel, is_windows, enable_assertions, has_llvm_x86, can_run_host, rule_markers=rule_markers, has_clang_import=has_clang_import)
+        file_declared, file_excluded, file_errors = collect_declared_tests_from_text(text, rel, is_windows, enable_assertions, has_llvm_x86, can_run_host, rule_markers=rule_markers, has_clang_import=has_clang_import, has_lld=has_lld, has_llvm_aarch64=has_llvm_aarch64)
         comment_errors.extend(file_errors)
         conditionally_excluded.update(file_excluded)
         for name in file_declared:
@@ -806,10 +952,12 @@ def main() -> int:
     all_defined = set(def_by_code)
     is_windows, enable_assertions, has_llvm_x86 = read_build_target_flags(build_dir)
     has_clang_import = read_clang_import_flag(build_dir)
+    has_lld = read_lld_flag(build_dir)
+    has_llvm_aarch64 = read_llvm_aarch64_flag(build_dir)
     try:
         can_run_host = read_host_execution_flag(build_dir)
         rule_markers = {}
-        declared, excluded, comment_errors = collect_declared_tests(repository, test_files, is_windows, enable_assertions, has_llvm_x86, can_run_host, rule_markers=rule_markers, has_clang_import=has_clang_import)
+        declared, excluded, comment_errors = collect_declared_tests(repository, test_files, is_windows, enable_assertions, has_llvm_x86, can_run_host, rule_markers=rule_markers, has_clang_import=has_clang_import, has_lld=has_lld, has_llvm_aarch64=has_llvm_aarch64)
         errors.extend(comment_errors)
         manifests = {
             stage: parse_coverage_manifest((repository / f"cmake/stage{stage}_diagnostic_checks.json").read_text(encoding="utf-8"))

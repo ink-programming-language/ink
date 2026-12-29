@@ -27,7 +27,7 @@ namespace ink::toolchain::inspect
                 SnapshotBuilder(const sema::SemaSession& Session, const HirSnapshotOptions& Options)
                     : Session(Session),
                       Options(Options),
-                      Encoder(const_cast<sema::SemaSession&>(Session))
+                      Encoder(Session)
                 {
                     if (Options.IncludeOrigins && !Options.NormalizeSource)
                     {

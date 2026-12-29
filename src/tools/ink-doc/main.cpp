@@ -55,21 +55,12 @@ namespace
     using ink::core::DiagnosticOutputStyle;
     using ink::core::ToolExitCode;
 
-    void emitDiagnostics(spdlog::logger& ErrLog, const ink::core::SourceManager& Sources, std::span<const Diagnostic> Diags, DiagnosticOutputStyle Style, ColorPolicy Color)
+    void emitDiagnostics(spdlog::logger& ErrLog, const ink::core::SourceManager& Sources, std::span<const Diagnostic> Diags, DiagnosticOutputStyle Style, ColorPolicy Color, bool SuppressSarif = false)
     {
-        if (Diags.empty())
+        const ink::core::StructuredDiagnosticFormatter Formatter(Sources, Style, ink::toolchain::cli::useColor(Style, Color));
+        for (const auto& Line : Formatter.formatBatch(Diags, "ink-doc", ink::core::DefaultInkVersion.toString(), false, SuppressSarif))
         {
-            return;
-        }
-        ink::core::StructuredDiagnosticFormatter Formatter(Sources, Style, ink::toolchain::cli::useColor(Style, Color));
-        if (Style == DiagnosticOutputStyle::Sarif210)
-        {
-            ErrLog.info("{}", Formatter.formatSarifLog(Diags, "ink-doc", ink::core::DefaultInkVersion.toString(), false));
-            return;
-        }
-        for (const auto& D : Diags)
-        {
-            ErrLog.info("{}", Formatter.formatDiagnostic(D));
+            ErrLog.info("{}", Line);
         }
     }
 
@@ -84,36 +75,12 @@ namespace
             std::unordered_map<std::string, std::string> ExternHtmlRootUrls;
             bool CheckLinks = false;
             bool OpenBrowser = false;
+            std::string HelpText;
     };
-
-    std::string buildHelpText()
-    {
-        return "Usage: ink-doc [OPTIONS]\n"
-               "Options:\n"
-               "  -o, --out-dir <DIR>                   Output directory (default <target-dir>/doc)\n"
-               "  --format <html|markdown|json>         Documentation output format (default html)\n"
-               "  --no-deps                             Generate docs for selected workspace members only\n"
-               "  --document-private-items              Include private declarations in documentation\n"
-               "  --base-url <URL>                      Base URL prefix for generated HTML links\n"
-               "  --extern-html-root-url <PKG=URL>      External documentation base URL for a dependency package\n"
-               "  --check-links                         Verify ink: cross-links (INK-L0006) and coverage (INK-L0012)\n"
-               "  --open                                Open generated index page in system browser\n"
-               "  -p, --package <PKG>                   Select workspace package\n"
-               "  --workspace                           Select all workspace members\n"
-               "  --manifest-path <PATH>                Explicit path to ink.toml\n"
-               "  --target <TRIPLE>                     Target triple\n"
-               "  --sysroot <DIR>                       Explicit Ink sysroot directory\n"
-               "  --features <LIST>                     Comma-separated features to enable\n"
-               "  --all-features                        Enable all features\n"
-               "  --no-default-features                 Disable default features\n"
-               "  --error-format <human|short|json|sarif> Diagnostic output format\n"
-               "  --color <auto|always|never>           Color policy\n"
-               "  -h, --help                            Show help\n"
-               "  -V, --version                         Show version";
-    }
 
     std::expected<DocCliOptions, Diagnostic> parseArgs(std::span<const std::string> Args, const std::optional<fs::path>& ExePath, ink::toolchain::cli::CommonOptions& Common)
     {
+        ink::toolchain::cli::prescanDiagnosticFormat(Args, Common.ErrorStyle, Common.Color);
         DocCliOptions Opts;
         Opts.Plan.ExecutablePath = ExePath;
         Opts.Plan.CheckOnly = true;
@@ -140,15 +107,16 @@ namespace
         ink::toolchain::cli::OptionParser Parser("Usage: ink-doc [OPTIONS]");
         ink::toolchain::cli::registerCommonOptions(Parser, Common);
         ws::registerWorkspacePlanOptions(Parser, Opts.Plan, PlanState, WsOpts);
-        Parser.optionalString("-o,--out-dir", "<DIR>", Opts.OutDir, "Output directory");
-        Parser.choice("--format", "<html|markdown|json>", Formats, Opts.Format, "Documentation output format");
+        Parser.optionalString("-o,--out-dir", "<DIR>", Opts.OutDir, "Output directory (default <target-dir>/doc)");
+        Parser.choice("--format", "<html|markdown|json>", Formats, Opts.Format, "Documentation output format (default html)");
         Parser.flag("--no-deps", Opts.NoDeps, "Generate docs for selected workspace members only");
         Parser.flag("--document-private-items", Opts.DocumentPrivateItems, "Include private declarations in documentation");
         Parser.string("--base-url", "<URL>", Opts.BaseUrl, "Base URL prefix for generated HTML links");
         Parser.keyValueMap("--extern-html-root-url", "<PKG=URL>", Opts.ExternHtmlRootUrls, "External documentation base URL for dependency package");
-        Parser.flag("--check-links", Opts.CheckLinks, "Verify ink: cross-links and coverage");
+        Parser.flag("--check-links", Opts.CheckLinks, "Verify ink: cross-links (INK-L0006) and coverage (INK-L0012)");
         Parser.flag("--open", Opts.OpenBrowser, "Open generated index page in system browser");
 
+        Opts.HelpText = Parser.helpText();
         auto Parsed = Parser.parse(Args, ink::toolchain::cli::OptionParseOptions{.CaptureDoubleDashTail = false});
         if (!Parsed)
         {
@@ -269,7 +237,7 @@ int main(int Argc, char** Argv)
     }
     if (Common.ShowHelp)
     {
-        OutLog.info("{}", buildHelpText());
+        OutLog.info("{}", Opts.HelpText);
         return ToolExitCode::Success;
     }
 
@@ -286,7 +254,7 @@ int main(int Argc, char** Argv)
     {
         std::vector<Diagnostic> Diags{std::move(GraphRes.error())};
         emitDiagnostics(ErrLog, DiagSources, Diags, Common.ErrorStyle, Common.Color);
-        return ToolExitCode::InvocationFailed;
+        return ink::core::mergeBatchExitCode(Diags, false, true);
     }
     const auto& Graph = *GraphRes;
 
@@ -332,11 +300,11 @@ int main(int Argc, char** Argv)
             AnyCheckFailed = true;
             if (Outcome.DiagnosticSources != nullptr)
             {
-                emitDiagnostics(ErrLog, *Outcome.DiagnosticSources, Outcome.Diagnostics, Common.ErrorStyle, Common.Color);
+                ink::core::importDiagnosticsFromSourceManager(DiagSources, *Outcome.DiagnosticSources, Outcome.Diagnostics, AllDiags);
             }
             else
             {
-                emitDiagnostics(ErrLog, DiagSources, Outcome.Diagnostics, Common.ErrorStyle, Common.Color);
+                AllDiags.insert(AllDiags.end(), Outcome.Diagnostics.begin(), Outcome.Diagnostics.end());
             }
             continue;
         }
@@ -346,7 +314,8 @@ int main(int Argc, char** Argv)
 
     if (AnyCheckFailed)
     {
-        return ToolExitCode::CheckFailed;
+        emitDiagnostics(ErrLog, DiagSources, AllDiags, Common.ErrorStyle, Common.Color);
+        return ink::core::mergeBatchExitCode(AllDiags, false, true);
     }
 
     // Pass 1: Build index models for ALL packages in closure so cross-package ink: links can resolve even under --no-deps.
@@ -372,8 +341,7 @@ int main(int Argc, char** Argv)
                     ModIds.push_back(*M);
                 }
             }
-            // Note: SemaSession inside CheckedPackage is const; we cast away const only for read-only lazy cache lookups inside buildFromSession.
-            auto ModelRes = Builder.buildFromSession(const_cast<ink::sema::SemaSession&>(Snap.session()), ModIds, IndexOpts);
+            auto ModelRes = Builder.buildFromSession(Snap.session(), ModIds, IndexOpts);
             if (ModelRes)
             {
                 AllIndexModels.push_back(std::move(*ModelRes));
@@ -425,7 +393,7 @@ int main(int Argc, char** Argv)
                     ModIds.push_back(*M);
                 }
             }
-            auto ModelRes = Builder.buildFromSession(const_cast<ink::sema::SemaSession&>(Snap.session()), ModIds, FinalOpts);
+            auto ModelRes = Builder.buildFromSession(Snap.session(), ModIds, FinalOpts);
             if (!ModelRes)
             {
                 AllDiags.push_back(std::move(ModelRes.error()));
@@ -490,10 +458,11 @@ int main(int Argc, char** Argv)
         AllDiags.push_back(std::move(RenderRes.error()));
     }
 
-    if (!AllDiags.empty())
+    emitDiagnostics(ErrLog, DiagSources, AllDiags, Common.ErrorStyle, Common.Color);
+    const int ExitCode = ink::core::mergeBatchExitCode(AllDiags, false);
+    if (ExitCode != ToolExitCode::Success)
     {
-        emitDiagnostics(ErrLog, DiagSources, AllDiags, Common.ErrorStyle, Common.Color);
-        return ToolExitCode::CheckFailed;
+        return ExitCode;
     }
 
     OutLog.info("Generated documentation for {} package(s) in {}", RenderPackages.size(), OutDir);

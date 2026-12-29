@@ -917,7 +917,7 @@ namespace ink::sema
         }
         if (Active->IsComptimeOnly && Use != ExprUse::AddressOf && !(Active->Progress && Active->Progress->TypeOnly))
         {
-            const auto* Attrs = Session.findDecodedHeaderAttrs(Header.Def);
+            const auto* Attrs = Session.effectiveDecodedAttrs(Header.Def, InstanceKey);
             const auto Name = core::NamePool::instance().text(Header.Name);
             INK_RETURN_IF(Attrs && Attrs->IsLinkImport, errorExpr<core::DiagnosticKind::SemaComptimeLinkImportAccess>(Span, Name));
             return errorExpr<core::DiagnosticKind::SemaComptimeDisallowedGlobalOrRuntimeVarRead>(Span, Name);
@@ -1773,7 +1773,7 @@ namespace ink::sema
                 INK_RETURN_IF(Ptr.isError(), Err);
             }
             const hir::SemType& Info = Session.typeTable().get(Ptr.Type);
-            INK_RETURN_IF(Ptr.expression() && Session.layoutTable().findNominalInfo(Ptr.Type), checkUnaryProtocol(Expr.Op, Ptr, Expr.getSourceRange()));
+            INK_RETURN_IF(Ptr.expression() && Session.layoutTable().findNominalInfo(Ptr.Type), checkUnaryProtocol(Expr.Op, Ptr, CurrentScope, Expr.getSourceRange()));
             INK_RETURN_IF(Ptr.expression() == nullptr || Info.Kind != hir::SemTypeKind::Pointer, errorExpr<core::DiagnosticKind::SemaExprNotCallableIndexableOrDeref>(Expr.getSourceRange(), sema::formatTypeName(Session, Ptr.Type), "dereferenced"));
             INK_RETURN_IF(hir::hasTypeFlag(Table.get(Info.ElementType).Flags, hir::TypeFlags::IsOpaqueFfi), errorExpr<core::DiagnosticKind::SemaOpaqueTypeByValue>(Expr.OpSpan, formatTypeName(Session, Info.ElementType), "dereference"));
             const hir::PlaceCategory DerefCat = Info.IsConstQual ? hir::PlaceCategory::ConstPlace : hir::PlaceCategory::MutablePlace;
@@ -1787,7 +1787,7 @@ namespace ink::sema
         // Unary +, -, ~, ! do NOT forward ExpectedType downward when operand is runtime, but untyped propagates cleanly!
         CheckedExprResult Operand = checkExpr(Expr.Operand, CurrentScope, std::nullopt);
         INK_RETURN_IF(Operand.isError(), Err);
-        INK_RETURN_IF(!unaryProtocol(Expr.Op).empty() && Operand.expression() && Session.layoutTable().findNominalInfo(Operand.Type), checkUnaryProtocol(Expr.Op, Operand, Expr.getSourceRange()));
+        INK_RETURN_IF(!unaryProtocol(Expr.Op).empty() && Operand.expression() && Session.layoutTable().findNominalInfo(Operand.Type), checkUnaryProtocol(Expr.Op, Operand, CurrentScope, Expr.getSourceRange()));
 
         INK_RETURN_IF(Expr.Op == frontend::ast::UnaryOpKind::LogicalNot && Operand.Type != Session.typeTable().builtinBool(), errorExpr<core::DiagnosticKind::SemaInvalidUnaryOrBinaryOp>(Expr.OpSpan, "!", "operand must be 'bool'"));
 

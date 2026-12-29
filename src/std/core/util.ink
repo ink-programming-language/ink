@@ -58,32 +58,6 @@ public func formatSignedDecimal(value: i64) -> string {
     return "-" + prefix + digitToString(lastDigit);
 }
 
-public func encodeUtf8ScalarLen(code: u32) -> usize {
-    if (code <= 0x7F) {
-        return 1;
-    }
-    if (code <= 0x7FF) {
-        return 2;
-    }
-    if (code <= 0xFFFF) {
-        return 3;
-    }
-    return 4;
-}
-
-public func decodeUtf8LeadLen(lead: u8) -> usize {
-    if (lead < 0x80) {
-        return 1;
-    }
-    if ((lead & 0xE0) == 0xC0) {
-        return 2;
-    }
-    if ((lead & 0xF0) == 0xE0) {
-        return 3;
-    }
-    return 4;
-}
-
 public func decodeUtf8Scalar(bytes: slice[u8], offset: usize) -> tuple[u32, usize] {
     const b0: u8 = bytes[offset];
     if (b0 < 0x80) {

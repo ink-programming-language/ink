@@ -1027,7 +1027,8 @@ namespace ink::sema
                     const auto& Base = Session.constValPool().get(*Initializer);
                     for (std::uint64_t Index = 0U; Index < Slice.Length; ++Index)
                     {
-                        const auto* Element = Base.projectedElement(Index);
+                        INK_RETURN_IF(Index > UINT64_MAX - Slice.Offset, Invalid("slice offset overflow"));
+                        const auto* Element = Base.projectedElement(Slice.Offset + Index);
                         INK_RETURN_IF(!Element, Invalid("slice element is missing"));
                         INK_RETURN_IF(!Emit(*Element), Ok);
                     }

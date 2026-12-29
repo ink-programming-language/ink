@@ -3,17 +3,18 @@
 Load inside LLDB with:
     command script import <ink-sysroot>/share/ink/debug/ink_lldb.py
 
-Strictly follows the Ink ABI layout contract (docs/semantic/09-layout-and-ffi.md):
-- string:        { data: *const u8, tagged_len: usize } (MSB=1 heap, MSB=0 static)
-- slice[T]:      { data: *const T, count: usize }
-- mut_slice[T]:  { data: *T, count: usize }
-- optional[T]:   { storage: T, engaged: u8/bool }
-- *Interface:    { data: *void, itable: *const InkInterfaceTable }
-- func:          { storage: [N x u8], vtable_ptr: *const InkClosureVTable }
-- std collections (List, Map, Set), Task, Generator, Mutex.
+Strictly follows the Ink ABI layout contract (docs/semantic/09-layout-and-ffi.md,
+src/lib/runtime/string.c, src/lib/codegen/debug_info_emitter.cpp, src/std/*):
+- string:            { data: *const u8, tagged_len: usize } (MSB=1 static, MSB=0 heap)
+- slice / mut_slice: { data: *T, count: usize }
+- std.builtin.optional: { storage: OptionalStorage { empty: u8, item: T }, engaged: bool }
+- ink_interface_ref: { data: *u8, itable: *const void }
+- ink_func_value:    { storage: [N x u8], vtable_ptr: *const void }
+- std.collections.{List, Set}: { storage: BufferPrefix { buf: { data, count }, count } }
+- std.collections.Map: { keys: BufferPrefix, vals: BufferPrefix }
+- std.task.Task / std.iter.{Generator, AsyncGenerator}: { frame, dispatch }
 """
 
-import re
 import lldb
 
 MAX_PREVIEW_BYTES = 256
@@ -51,10 +52,10 @@ def ink_string_summary(valobj, _internal_dict):
     addr = data_child.GetValueAsUnsigned(0)
     tagged = len_child.GetValueAsUnsigned(0)
     ptr_bits = _pointer_bit_width(valobj)
-    heap_mask = 1 << (ptr_bits - 1)
-    is_heap = (tagged & heap_mask) != 0
-    byte_len = tagged & (heap_mask - 1)
-    tag = "[heap]" if is_heap else "[static]"
+    static_mask = 1 << (ptr_bits - 1)
+    is_static = (tagged & static_mask) != 0
+    byte_len = tagged & (static_mask - 1)
+    tag = "[static]" if is_static else "[heap]"
 
     if byte_len == 0:
         return f'{tag} "" (len=0)'
@@ -121,7 +122,7 @@ def ink_slice_summary(valobj, _internal_dict):
 
 
 def ink_optional_summary(valobj, _internal_dict):
-    """Summary provider for Ink `optional[T]` ({storage, engaged})."""
+    """Summary provider for Ink `std.builtin.optional[T]` ({storage: OptionalStorage, engaged})."""
     storage = valobj.GetChildMemberWithName("storage")
     engaged = valobj.GetChildMemberWithName("engaged")
     if not engaged.IsValid():
@@ -131,18 +132,19 @@ def ink_optional_summary(valobj, _internal_dict):
         return "<invalid ink optional>"
     if engaged.GetValueAsUnsigned(0) == 0:
         return "none"
-    summary = storage.GetSummary()
-    val = storage.GetValue()
+    item = storage.GetChildMemberWithName("item")
+    target = item if item and item.IsValid() else storage
+    summary = target.GetSummary()
+    val = target.GetValue()
     return f"some({summary if summary else val})"
 
 
 def ink_interface_summary(valobj, _internal_dict):
-    """Summary provider for Ink `*Interface` / `&Interface` fat pointers.
+    """Summary provider for Ink `*Interface` / `&Interface` fat pointers (`ink_interface_ref`).
 
-    Checks null pointer first without reading the table. For polymorphic class
-    instances, validates against the object's active vtable/type descriptor so
-    invalidated views during base destruction are reported as unavailable rather
-    than showing a stale derived type.
+    Checks null pointer first without reading the table, then verifies both
+    interface table slot 0 (implementing TypeDesc pointer) and object memory
+    readability before resolving the table symbol name.
     """
     data_child = valobj.GetChildAtIndex(0)
     table_child = valobj.GetChildAtIndex(1)
@@ -160,18 +162,14 @@ def ink_interface_summary(valobj, _internal_dict):
     target = valobj.GetTarget()
     ptr_size = target.GetAddressByteSize() if target and target.IsValid() else 8
     err = lldb.SBError()
-    # Slot 0 of Ink interface table holds pointer to implementing TypeDesc (or null if unavailable).
     type_desc_addr = process.ReadPointerFromMemory(table_addr, err)
     if err.Fail() or type_desc_addr == 0:
         return f"data=0x{data_addr:x} <interface view unavailable>"
 
-    # If the object is a class instance whose active vptr differs from the cached table's TypeDesc,
-    # inspect the symbol name of the active table rather than reporting a stale type.
     sym_addr = target.ResolveLoadAddress(table_addr)
     sym = sym_addr.GetSymbol() if sym_addr.IsValid() else None
     impl_label = sym.GetDisplayName() if sym and sym.IsValid() and sym.GetDisplayName() else f"table@0x{table_addr:x}"
 
-    # Verify memory at data_addr is readable before presenting the view as valid.
     probe_err = lldb.SBError()
     process.ReadMemory(data_addr, min(ptr_size, 1), probe_err)
     if probe_err.Fail():
@@ -181,7 +179,7 @@ def ink_interface_summary(valobj, _internal_dict):
 
 
 def ink_func_summary(valobj, _internal_dict):
-    """Summary provider for Ink two-slot ABI `func` ({storage, vtable_ptr})."""
+    """Summary provider for Ink two-slot ABI `func` (`ink_func_value`: {storage, vtable_ptr})."""
     num = valobj.GetNumChildren()
     if num < 2:
         return "<invalid ink func>"
@@ -203,18 +201,23 @@ def ink_func_summary(valobj, _internal_dict):
 
 def ink_collection_summary(valobj, _internal_dict):
     """Summary provider for std.collections List / Map / Set."""
-    len_child = valobj.GetChildMemberWithName("len") or valobj.GetChildMemberWithName("count")
-    cap_child = valobj.GetChildMemberWithName("cap") or valobj.GetChildMemberWithName("capacity")
-    if len_child and len_child.IsValid():
-        length = len_child.GetValueAsUnsigned(0)
-        if cap_child and cap_child.IsValid():
-            return f"len={length}, cap={cap_child.GetValueAsUnsigned(0)}"
-        return f"len={length}"
+    prefix = valobj.GetChildMemberWithName("storage")
+    if not prefix or not prefix.IsValid():
+        prefix = valobj.GetChildMemberWithName("keys")
+    if prefix and prefix.IsValid():
+        count_child = prefix.GetChildMemberWithName("count")
+        buf_child = prefix.GetChildMemberWithName("buf")
+        cap_child = buf_child.GetChildMemberWithName("count") if buf_child and buf_child.IsValid() else None
+        if count_child and count_child.IsValid():
+            length = count_child.GetValueAsUnsigned(0)
+            if cap_child and cap_child.IsValid():
+                return f"len={length}, cap={cap_child.GetValueAsUnsigned(0)}"
+            return f"len={length}"
     return f"children={valobj.GetNumChildren()}"
 
 
 def ink_coroutine_summary(valobj, _internal_dict):
-    """Summary provider for std.task.Task[T] and std.iter.Generator[T]."""
+    """Summary provider for std.task.Task / std.iter.Generator / std.iter.AsyncGenerator."""
     frame = valobj.GetChildMemberWithName("frame") or valobj.GetChildAtIndex(0)
     dispatch = valobj.GetChildMemberWithName("dispatch") or valobj.GetChildAtIndex(1)
     frame_addr = frame.GetValueAsUnsigned(0) if frame and frame.IsValid() else 0
@@ -227,11 +230,11 @@ def ink_coroutine_summary(valobj, _internal_dict):
 def __lldb_init_module(debugger, _internal_dict):
     category = "ink"
     debugger.HandleCommand(f"type summary add -w {category} -F ink_lldb.ink_string_summary -x '^(std::builtin::)?string$'")
-    debugger.HandleCommand(f"type summary add -w {category} -F ink_lldb.ink_slice_summary -x '^(mut_)?slice\\[.*\\]$'")
-    debugger.HandleCommand(f"type synthetic add -w {category} -l ink_lldb.InkSliceSyntheticProvider -x '^(mut_)?slice\\[.*\\]$'")
-    debugger.HandleCommand(f"type summary add -w {category} -F ink_lldb.ink_optional_summary -x '^(std::core::)?optional\\[.*\\]$'")
-    debugger.HandleCommand(f"type summary add -w {category} -F ink_lldb.ink_interface_summary -x '^(\\*|&)(const )?dyn .*'")
-    debugger.HandleCommand(f"type summary add -w {category} -F ink_lldb.ink_func_summary -x '^func\\(.*\\)'")
-    debugger.HandleCommand(f"type summary add -w {category} -F ink_lldb.ink_collection_summary -x '^(std::collections::)?(List|Map|Set)\\[.*\\]$'")
-    debugger.HandleCommand(f"type summary add -w {category} -F ink_lldb.ink_coroutine_summary -x '^(std::(task|iter)::)?(Task|Generator|AsyncGenerator)\\[.*\\]$'")
+    debugger.HandleCommand(f"type summary add -w {category} -F ink_lldb.ink_slice_summary -x '^(mut_)?slice(\\[.*\\]|<.*>)?$'")
+    debugger.HandleCommand(f"type synthetic add -w {category} -l ink_lldb.InkSliceSyntheticProvider -x '^(mut_)?slice(\\[.*\\]|<.*>)?$'")
+    debugger.HandleCommand(f"type summary add -w {category} -F ink_lldb.ink_optional_summary -x '^(std::builtin::)?optional(\\[.*\\]|<.*>)?$'")
+    debugger.HandleCommand(f"type summary add -w {category} -F ink_lldb.ink_interface_summary -x '^ink_interface_ref$'")
+    debugger.HandleCommand(f"type summary add -w {category} -F ink_lldb.ink_func_summary -x '^ink_func_value$'")
+    debugger.HandleCommand(f"type summary add -w {category} -F ink_lldb.ink_collection_summary -x '^(std::collections::)?(List|Map|Set)(\\[.*\\]|<.*>)?$'")
+    debugger.HandleCommand(f"type summary add -w {category} -F ink_lldb.ink_coroutine_summary -x '^(std::(task|iter)::)?(Task|Generator|AsyncGenerator)(\\[.*\\]|<.*>)?$'")
     debugger.HandleCommand(f"type category enable {category}")

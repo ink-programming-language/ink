@@ -25,10 +25,9 @@ namespace ink::inkmeta
             // Returns false on cache miss; returns MetaError on corruption or incompatible published dependency.
             std::expected<bool, MetaError> verifyTargetAndPreprocCompatibility(const PackageMetadataStore& Store, bool IsSamePackageIncrementalReuse) const;
             std::expected<bool, MetaError> verifyBuildInputs(const PackageMetadataStore& Store, const BuildInputSummary& CurrentInputs, const std::unordered_map<std::string, bool>& CurrentEffectiveFeatures) const;
-            std::expected<bool, MetaError> verifyCachedQueryDependencies(const PackageMetadataStore& Store, LocalRef QueryDepRecordRef) const;
             std::expected<bool, MetaError> verifyExternalFileDependencies(const PackageMetadataStore& Store, std::span<const LocalRef> FileDepRefs) const;
             std::expected<bool, MetaError> canReuseCodeArtifact(const PackageMetadataStore& Store, const BackendBuildKey& Backend, CompanionArtifactKind ArtifactKind) const;
-            std::expected<std::optional<std::vector<core::Diagnostic>>, MetaError> restoreSemanticWarnings(const PackageMetadataStore& Store) const;
+            std::expected<std::optional<std::vector<core::Diagnostic>>, MetaError> restoreSemanticWarnings(PackageMetadataStore& Store) const;
 
         private:
             std::expected<const DecodedBuildInputs*, MetaError> inputsFor(const PackageMetadataStore& Store) const;

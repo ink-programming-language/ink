@@ -78,51 +78,7 @@ namespace ink::core
 #endif
     }
 
-    std::expected<ScopedFileLock, std::error_code> ScopedFileLock::acquireExclusive(const fs::path& LockPath)
-    {
-        std::error_code Ec;
-        if (LockPath.has_parent_path())
-        {
-            fs::create_directories(LockPath.parent_path(), Ec);
-            INK_RETURN_UNEXPECTED_IF(Ec, Ec);
-        }
-        ScopedFileLock Lock;
-#if INK_PLATFORM_WINDOWS
-        HANDLE RawHandle = CreateFileW(LockPath.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (RawHandle == INVALID_HANDLE_VALUE)
-        {
-            return std::unexpected(std::error_code(static_cast<int>(GetLastError()), std::system_category()));
-        }
-        OVERLAPPED Ov{};
-        if (!LockFileEx(RawHandle, LOCKFILE_EXCLUSIVE_LOCK, 0U, 1U, 0U, &Ov))
-        {
-            const DWORD Err = GetLastError();
-            CloseHandle(RawHandle);
-            return std::unexpected(std::error_code(static_cast<int>(Err), std::system_category()));
-        }
-        Lock.Handle = RawHandle;
-#else
-        const int RawFd = ::open(LockPath.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0666);
-        if (RawFd < 0)
-        {
-            return std::unexpected(std::error_code(errno, std::generic_category()));
-        }
-        while (::flock(RawFd, LOCK_EX) != 0)
-        {
-            if (errno == EINTR)
-            {
-                continue;
-            }
-            const int Saved = errno;
-            ::close(RawFd);
-            return std::unexpected(std::error_code(Saved, std::generic_category()));
-        }
-        Lock.Fd = RawFd;
-#endif
-        return Lock;
-    }
-
-    std::expected<std::optional<ScopedFileLock>, std::error_code> ScopedFileLock::tryAcquireExclusive(const fs::path& LockPath, bool CreateIfMissing)
+    std::expected<std::optional<ScopedFileLock>, std::error_code> ScopedFileLock::acquireImpl(const fs::path& LockPath, bool Blocking, bool CreateIfMissing)
     {
         if (CreateIfMissing && LockPath.has_parent_path())
         {
@@ -144,11 +100,12 @@ namespace ink::core
             return std::unexpected(std::error_code(static_cast<int>(Err), std::system_category()));
         }
         OVERLAPPED Ov{};
-        if (!LockFileEx(RawHandle, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0U, 1U, 0U, &Ov))
+        const DWORD LockFlags = Blocking ? LOCKFILE_EXCLUSIVE_LOCK : (LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY);
+        if (!LockFileEx(RawHandle, LockFlags, 0U, 1U, 0U, &Ov))
         {
             const DWORD Err = GetLastError();
             CloseHandle(RawHandle);
-            if (Err == ERROR_LOCK_VIOLATION || Err == ERROR_IO_PENDING)
+            if (!Blocking && (Err == ERROR_LOCK_VIOLATION || Err == ERROR_IO_PENDING))
             {
                 return std::optional<ScopedFileLock>{};
             }
@@ -162,7 +119,8 @@ namespace ink::core
         {
             return std::unexpected(std::error_code(errno, std::generic_category()));
         }
-        while (::flock(RawFd, LOCK_EX | LOCK_NB) != 0)
+        const int Operation = Blocking ? LOCK_EX : (LOCK_EX | LOCK_NB);
+        while (::flock(RawFd, Operation) != 0)
         {
             if (errno == EINTR)
             {
@@ -170,7 +128,7 @@ namespace ink::core
             }
             const int Saved = errno;
             ::close(RawFd);
-            if (Saved == EWOULDBLOCK || Saved == EAGAIN)
+            if (!Blocking && (Saved == EWOULDBLOCK || Saved == EAGAIN))
             {
                 return std::optional<ScopedFileLock>{};
             }
@@ -179,5 +137,20 @@ namespace ink::core
         Lock.Fd = RawFd;
 #endif
         return std::optional<ScopedFileLock>(std::move(Lock));
+    }
+
+    std::expected<ScopedFileLock, std::error_code> ScopedFileLock::acquireExclusive(const fs::path& LockPath)
+    {
+        auto Acquired = acquireImpl(LockPath, true, true);
+        if (!Acquired)
+        {
+            return std::unexpected(Acquired.error());
+        }
+        return std::move(**Acquired);
+    }
+
+    std::expected<std::optional<ScopedFileLock>, std::error_code> ScopedFileLock::tryAcquireExclusive(const fs::path& LockPath, bool CreateIfMissing)
+    {
+        return acquireImpl(LockPath, false, CreateIfMissing);
     }
 } // namespace ink::core

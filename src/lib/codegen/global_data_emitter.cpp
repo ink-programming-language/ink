@@ -425,15 +425,6 @@ namespace ink::codegen
         }
     }
 
-    namespace
-    {
-        std::uint64_t packRuntimeInterfaceKey(hir::TypeId ImplType, hir::TypeId InterfaceType) noexcept
-        {
-            return (static_cast<std::uint64_t>(ImplType.Index) << std::numeric_limits<decltype(InterfaceType.Index)>::digits) | InterfaceType.Index;
-        }
-
-    } // namespace
-
     sema::MachineLinkageKind GlobalDataEmitter::linkageForRuntimeType(hir::TypeId Type) const noexcept
     {
         if (const auto* Record = ReflectPlan.findTypeDesc(Type))
@@ -469,33 +460,44 @@ namespace ink::codegen
         return frontend::ast::VisibilityKind::Default;
     }
 
+    namespace
+    {
+        RuntimeStructTypes makeRuntimeStructTypes(AbiLowering& Abi, const sema::SemaSession& Session, llvm::Type* KeySliceTy = nullptr)
+        {
+            auto& Ctx = Abi.llvmContext();
+            auto* Ptr = llvm::PointerType::getUnqual(Ctx);
+            auto* USize = Abi.pointerSizedIntType();
+            RuntimeStructTypes Out;
+            Out.Ptr = Ptr;
+            Out.USize = USize;
+            Out.I8 = llvm::Type::getInt8Ty(Ctx);
+            Out.I32 = llvm::Type::getInt32Ty(Ctx);
+            Out.I64 = llvm::Type::getInt64Ty(Ctx);
+            Out.Str = Abi.lowerStorageType(Session.typeTable().builtinString());
+            Out.KeySlice = KeySliceTy;
+            Out.ByteSlice = llvm::StructType::get(Ctx, {Ptr, USize}, false);
+            return Out;
+        }
+    } // namespace
+
     llvm::StructType* GlobalDataEmitter::typeDescStructType()
     {
-        auto& Ctx = Abi.llvmContext();
-        auto* Ptr = llvm::PointerType::getUnqual(Ctx);
-        auto* USize = Abi.pointerSizedIntType();
-        auto* SliceTy = llvm::StructType::get(Ctx, {Ptr, USize}, false);
-        return llvm::StructType::get(Ctx, {llvm::Type::getInt32Ty(Ctx), Ptr, llvm::Type::getInt64Ty(Ctx), SliceTy}, false);
+        return buildRuntimeStructType(Abi.llvmContext(), makeRuntimeStructTypes(Abi, Session), TypeDescField::SlotTypes);
     }
 
     llvm::StructType* GlobalDataEmitter::interfaceIndexEntryType()
     {
-        auto* Ptr = llvm::PointerType::getUnqual(Abi.llvmContext());
-        return llvm::StructType::get(Abi.llvmContext(), {Ptr, Ptr}, false);
+        return buildRuntimeStructType(Abi.llvmContext(), makeRuntimeStructTypes(Abi, Session), IfaceIndexEntryField::SlotTypes);
     }
 
     llvm::StructType* GlobalDataEmitter::interfaceIndexHeaderType()
     {
-        auto* Ptr = llvm::PointerType::getUnqual(Abi.llvmContext());
-        return llvm::StructType::get(Abi.llvmContext(), {Abi.pointerSizedIntType(), Ptr}, false);
+        return buildRuntimeStructType(Abi.llvmContext(), makeRuntimeStructTypes(Abi, Session), IfaceIndexHeaderField::SlotTypes);
     }
 
     llvm::StructType* GlobalDataEmitter::vtableHeaderType()
     {
-        auto* Ptr = llvm::PointerType::getUnqual(Abi.llvmContext());
-        auto* USize = Abi.pointerSizedIntType();
-        // { type_desc_ptr, rtti_ptr, iface_table_ptr, size, align, drop_in_place, delete_thunk }
-        return llvm::StructType::get(Abi.llvmContext(), {Ptr, Ptr, Ptr, USize, USize, Ptr, Ptr}, false);
+        return buildRuntimeStructType(Abi.llvmContext(), makeRuntimeStructTypes(Abi, Session), VTableHeaderField::SlotTypes);
     }
 
     const sema::TypeDescRecord& GlobalDataEmitter::typeDescriptor(hir::TypeId Type)
@@ -714,7 +716,7 @@ namespace ink::codegen
     llvm::GlobalVariable* GlobalDataEmitter::getOrEmitInterfaceTable(hir::TypeId ImplType, hir::TypeId InterfaceType)
     {
         INK_RETURN_IF(!ImplType.valid() || !InterfaceType.valid(), nullptr);
-        const std::uint64_t CacheKey = packRuntimeInterfaceKey(ImplType, InterfaceType);
+        const std::uint64_t CacheKey = hir::packInterfaceTableKey(ImplType, InterfaceType);
         if (const auto It = EmittedInterfaceTables.find(CacheKey); It != EmittedInterfaceTables.end())
         {
             return It->second;
@@ -970,64 +972,32 @@ namespace ink::codegen
 
     llvm::StructType* GlobalDataEmitter::rttiKeySliceType()
     {
-        auto& Ctx = Abi.llvmContext();
-        return llvm::StructType::get(Ctx, {llvm::PointerType::getUnqual(Ctx), Abi.pointerSizedIntType(), llvm::Type::getInt64Ty(Ctx)}, false);
+        return buildRuntimeStructType(Abi.llvmContext(), makeRuntimeStructTypes(Abi, Session), RttiKeySliceField::SlotTypes);
     }
 
     llvm::StructType* GlobalDataEmitter::rttiTagMetadataType()
     {
-        auto& Ctx = Abi.llvmContext();
-        auto* PtrTy = llvm::PointerType::getUnqual(Ctx);
-        auto* StrTy = Abi.lowerStorageType(Session.typeTable().builtinString());
-        auto* KeyTy = rttiKeySliceType();
-        // { name, tagTypeRtti, rawDataPtr, targetKey, targetKind(i8), recordTypeKey, typeOccurrence(i32) }
-        return llvm::StructType::get(Ctx, {StrTy, PtrTy, PtrTy, KeyTy, llvm::Type::getInt8Ty(Ctx), KeyTy, llvm::Type::getInt32Ty(Ctx)}, false);
+        return buildRuntimeStructType(Abi.llvmContext(), makeRuntimeStructTypes(Abi, Session, rttiKeySliceType()), RttiTagMetaField::SlotTypes);
     }
 
     llvm::StructType* GlobalDataEmitter::rttiFieldMetadataType()
     {
-        auto& Ctx = Abi.llvmContext();
-        auto* PtrTy = llvm::PointerType::getUnqual(Ctx);
-        auto* USizeTy = Abi.pointerSizedIntType();
-        auto* StrTy = Abi.lowerStorageType(Session.typeTable().builtinString());
-        auto* KeyTy = rttiKeySliceType();
-        // { name, offset, size, effectiveAlign, fieldTypeRtti, flags(i8), tagsPtr, tagsLen, queryHostKey, ownerKey, fieldTypeKey }
-        return llvm::StructType::get(Ctx, {StrTy, USizeTy, USizeTy, USizeTy, PtrTy, llvm::Type::getInt8Ty(Ctx), PtrTy, USizeTy, KeyTy, KeyTy, KeyTy}, false);
+        return buildRuntimeStructType(Abi.llvmContext(), makeRuntimeStructTypes(Abi, Session, rttiKeySliceType()), RttiFieldMetaField::SlotTypes);
     }
 
     llvm::StructType* GlobalDataEmitter::rttiMethodMetadataType()
     {
-        auto& Ctx = Abi.llvmContext();
-        auto* PtrTy = llvm::PointerType::getUnqual(Ctx);
-        auto* USizeTy = Abi.pointerSizedIntType();
-        auto* StrTy = Abi.lowerStorageType(Session.typeTable().builtinString());
-        auto* KeyTy = rttiKeySliceType();
-        // { sourceIfaceRtti, name, flags(i8), paramCount(usize), tagsPtr, tagsLen, queryHostKey, declIdentityKey, sourceIfaceKey }
-        return llvm::StructType::get(Ctx, {PtrTy, StrTy, llvm::Type::getInt8Ty(Ctx), USizeTy, PtrTy, USizeTy, KeyTy, KeyTy, KeyTy}, false);
+        return buildRuntimeStructType(Abi.llvmContext(), makeRuntimeStructTypes(Abi, Session, rttiKeySliceType()), RttiMethodMetaField::SlotTypes);
     }
 
     llvm::StructType* GlobalDataEmitter::rttiVariantMetadataType()
     {
-        auto& Ctx = Abi.llvmContext();
-        auto* PtrTy = llvm::PointerType::getUnqual(Ctx);
-        auto* USizeTy = Abi.pointerSizedIntType();
-        auto* StrTy = Abi.lowerStorageType(Session.typeTable().builtinString());
-        auto* KeyTy = rttiKeySliceType();
-        // { name, isSigned(i8), signedVal(i64), unsignedVal(i64), tagsPtr, tagsLen, enumKey }
-        return llvm::StructType::get(Ctx, {StrTy, llvm::Type::getInt8Ty(Ctx), llvm::Type::getInt64Ty(Ctx), llvm::Type::getInt64Ty(Ctx), PtrTy, USizeTy, KeyTy}, false);
+        return buildRuntimeStructType(Abi.llvmContext(), makeRuntimeStructTypes(Abi, Session, rttiKeySliceType()), RttiVariantMetaField::SlotTypes);
     }
 
     llvm::StructType* GlobalDataEmitter::rttiTypeMetadataType()
     {
-        auto& Ctx = Abi.llvmContext();
-        auto* PtrTy = llvm::PointerType::getUnqual(Ctx);
-        auto* USizeTy = Abi.pointerSizedIntType();
-        auto* StrTy = Abi.lowerStorageType(Session.typeTable().builtinString());
-        auto* KeyTy = rttiKeySliceType();
-        // 0:name, 1:typeKind(i32), 2:size, 3:align, 4:baseTypeRtti, 5:directIfacesPtr, 6:directIfacesLen,
-        // 7:allIfacesPtr, 8:allIfacesLen, 9:fieldsPtr, 10:fieldsLen, 11:methodsPtr, 12:methodsLen,
-        // 13:tagStorageSignedState(i8: 0=none,1=false,2=true), 14:variantsPtr, 15:variantsLen, 16:tagsPtr, 17:tagsLen, 18:selfTypeKey
-        return llvm::StructType::get(Ctx, {StrTy, llvm::Type::getInt32Ty(Ctx), USizeTy, USizeTy, PtrTy, PtrTy, USizeTy, PtrTy, USizeTy, PtrTy, USizeTy, PtrTy, USizeTy, llvm::Type::getInt8Ty(Ctx), PtrTy, USizeTy, PtrTy, USizeTy, KeyTy}, false);
+        return buildRuntimeStructType(Abi.llvmContext(), makeRuntimeStructTypes(Abi, Session, rttiKeySliceType()), RttiTypeMetaField::SlotTypes);
     }
 
     llvm::Constant* GlobalDataEmitter::emitKeySliceConstant(std::uint64_t Hash64, std::span<const std::uint8_t> Bytes)
@@ -1321,7 +1291,7 @@ namespace ink::codegen
         }
 
         const auto [TypeTagsPtr, TypeTagsLen] = emitRuntimeTagsHandleSlice(Rec->Tags);
-        const std::uint8_t TagSignedState = !Rec->TagStorageIsSigned.has_value() ? 0U : (*Rec->TagStorageIsSigned ? 2U : 1U);
+        const auto TagSignedState = !Rec->TagStorageIsSigned.has_value() ? TagStorageSignedState::None : (*Rec->TagStorageIsSigned ? TagStorageSignedState::Signed : TagStorageSignedState::Unsigned);
 
         auto* Init = llvm::ConstantStruct::get(MetaTy, {
                                                            emitStaticStringConstant(Rec->CanonicalName),
@@ -1337,7 +1307,7 @@ namespace ink::codegen
                                                            FieldsLen,
                                                            MethodsPtr,
                                                            MethodsLen,
-                                                           llvm::ConstantInt::get(llvm::Type::getInt8Ty(Ctx), TagSignedState),
+                                                           llvm::ConstantInt::get(llvm::Type::getInt8Ty(Ctx), static_cast<std::uint8_t>(TagSignedState)),
                                                            VariantsPtr,
                                                            VariantsLen,
                                                            TypeTagsPtr,

@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <expected>
 #include <map>
+#include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <variant>
@@ -109,6 +111,15 @@ namespace ink::toolchain::formats
 
     // Canonical TOML basic-string encoder (escapes '"' -> '\"', '\' -> '\\', control chars -> '\uXXXX' lowercase hex).
     std::string formatCanonicalTomlString(std::string_view Text);
+
+    // Canonical TOML key encoder (bare key when valid ASCII [A-Za-z0-9_-]+, otherwise canonical basic string).
+    std::string formatCanonicalTomlKey(std::string_view Key);
+
+    // Serializes a parsed TomlTable back to canonical UTF-8 TOML text.
+    std::string serializeToml(const TomlTable& Root);
+
+    // Returns the first key in Table not listed in Allowed, or std::nullopt if all keys are allowed.
+    std::optional<std::string_view> findUnexpectedTomlKey(const TomlTable& Table, std::span<const std::string_view> Allowed) noexcept;
 
     // Validates strict UTF-8 without BOM.
     std::expected<void, std::string> validateStrictUtf8NoBom(std::string_view Text);

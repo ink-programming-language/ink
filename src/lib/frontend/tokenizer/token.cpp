@@ -1,5 +1,6 @@
 #include "ink/lexical/identifier.h"
 #include "ink/frontend/tokenizer/token.h"
+#include "ink/core/support/ascii.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/core/support/unicode.h"
 #include "ink/frontend/tokenizer/unicode.h"
@@ -161,11 +162,6 @@ namespace ink::frontend::tokenizer
             }
         }
 
-        constexpr bool isAsciiWordChar(char Character) noexcept
-        {
-            return (Character >= 'a' && Character <= 'z') || (Character >= 'A' && Character <= 'Z') || (Character >= '0' && Character <= '9') || Character == '_';
-        }
-
         consteval std::optional<TokenKind> longestSymbolPrefixFromDef(std::string_view Text) noexcept
         {
             std::optional<TokenKind> Best;
@@ -175,7 +171,7 @@ namespace ink::frontend::tokenizer
                 if (Entry.Spelling.size() > BestLength && Text.starts_with(Entry.Spelling))
                 {
                     const bool NeedsBoundary = Entry.Kind == TokenKind::Underscore || Entry.Kind == TokenKind::BangIn || Entry.Kind == TokenKind::BangIs;
-                    if (NeedsBoundary && Entry.Spelling.size() < Text.size() && isAsciiWordChar(Text[Entry.Spelling.size()]))
+                    if (NeedsBoundary && Entry.Spelling.size() < Text.size() && core::isAsciiWordChar(Text[Entry.Spelling.size()]))
                     {
                         continue;
                     }
@@ -190,7 +186,7 @@ namespace ink::frontend::tokenizer
         {
             const auto AsciiXid = [](std::string_view Text, std::size_t Offset) constexpr noexcept
             {
-                return Offset < Text.size() && isAsciiWordChar(Text[Offset]);
+                return Offset < Text.size() && core::isAsciiWordChar(Text[Offset]);
             };
             for (const SpellingEntry& Entry : Symbols)
             {
@@ -286,12 +282,9 @@ namespace ink::frontend::tokenizer
 
     std::optional<TokenKind> lookupKeyword(std::string_view Spelling) noexcept
     {
-        const auto Found = std::lower_bound(std::begin(Keywords), std::end(Keywords), Spelling, [](const SpellingEntry& Entry, std::string_view Query) noexcept
-                                            {
-                                                return Entry.Spelling < Query;
-                                            });
-        INK_RETURN_IF(Found != std::end(Keywords) && Found->Spelling == Spelling, Found->Kind);
-        return std::nullopt;
+        const auto Index = lexical::lookupKeywordIndex(Spelling);
+        INK_RETURN_IF(!Index, std::nullopt);
+        return Keywords[*Index].Kind;
     }
 
     std::optional<TokenKind> lookupSymbol(std::string_view Spelling) noexcept

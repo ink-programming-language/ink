@@ -31,6 +31,7 @@ namespace ink::toolchain::lsp
             inline constexpr std::int64_t InvalidRequest = -32600;
             inline constexpr std::int64_t MethodNotFound = -32601;
             inline constexpr std::int64_t InvalidParams = -32602;
+            inline constexpr std::int64_t ServerNotInitialized = -32002;
             inline constexpr std::int64_t RequestCancelled = -32800;
         } // namespace JsonRpcErrorCode
 
@@ -293,7 +294,7 @@ namespace ink::toolchain::lsp
 
                 if (Current.InvalidJson)
                 {
-                    sendError("null", -32700, "parse error");
+                    sendError("null", JsonRpcErrorCode::ParseError, "parse error");
                     continue;
                 }
                 const auto& Object = *Current.Root.asObject();
@@ -307,7 +308,7 @@ namespace ink::toolchain::lsp
                 ActiveRequest = Current.Cancel;
                 if (ActiveRequest.isCancelled())
                 {
-                    sendError(Current.Id, -32800, "request cancelled");
+                    sendError(Current.Id, JsonRpcErrorCode::RequestCancelled, "request cancelled");
                 }
                 else
                 {
@@ -401,7 +402,7 @@ namespace ink::toolchain::lsp
     {
         if (ActiveRequest.isCancelled())
         {
-            sendError(RequestIdJson, -32800, "request cancelled");
+            sendError(RequestIdJson, JsonRpcErrorCode::RequestCancelled, "request cancelled");
             return;
         }
         std::string Msg = "{\"jsonrpc\":\"2.0\",\"id\":";
@@ -668,7 +669,12 @@ namespace ink::toolchain::lsp
         }
         if (ShutdownRequested)
         {
-            sendError(RequestIdJson, -32600, "server is shutting down");
+            sendError(RequestIdJson, JsonRpcErrorCode::InvalidRequest, "server is shutting down");
+            return;
+        }
+        if (!Initialized && Method != "initialize")
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ServerNotInitialized, "server not initialized");
             return;
         }
 
@@ -810,7 +816,7 @@ namespace ink::toolchain::lsp
             auto Res = Snap.hover({DocPos->first, DocPos->second}, Cancel);
             if (!Res)
             {
-                sendError(RequestIdJson, -32800, "request cancelled");
+                sendError(RequestIdJson, JsonRpcErrorCode::RequestCancelled, "request cancelled");
                 return;
             }
             if (!Res->has_value())
@@ -868,7 +874,7 @@ namespace ink::toolchain::lsp
             auto Res = Snap.gotoDefinition({DocPos->first, DocPos->second}, Cancel);
             if (!Res)
             {
-                sendError(RequestIdJson, -32800, "request cancelled");
+                sendError(RequestIdJson, JsonRpcErrorCode::RequestCancelled, "request cancelled");
                 return;
             }
             JsonArray Arr;
@@ -913,7 +919,7 @@ namespace ink::toolchain::lsp
             auto Res = Snap.findReferences({DocPos->first, DocPos->second}, IncludeDecl, Cancel);
             if (!Res)
             {
-                sendError(RequestIdJson, -32800, "request cancelled");
+                sendError(RequestIdJson, JsonRpcErrorCode::RequestCancelled, "request cancelled");
                 return;
             }
             JsonArray Arr;
@@ -967,7 +973,7 @@ namespace ink::toolchain::lsp
             auto Res = Snap.prepareAndComputeRename({DocPos->first, DocPos->second}, *NewNameVal->asString(), Cancel);
             if (!Res)
             {
-                sendError(RequestIdJson, -32800, "request cancelled");
+                sendError(RequestIdJson, JsonRpcErrorCode::RequestCancelled, "request cancelled");
                 return;
             }
             if (!Res->has_value())
@@ -990,7 +996,7 @@ namespace ink::toolchain::lsp
             auto Res = Snap.completions({DocPos->first, DocPos->second}, Cancel);
             if (!Res)
             {
-                sendError(RequestIdJson, -32800, "request cancelled");
+                sendError(RequestIdJson, JsonRpcErrorCode::RequestCancelled, "request cancelled");
                 return;
             }
             JsonArray Items;
@@ -1022,7 +1028,7 @@ namespace ink::toolchain::lsp
             auto Res = Snap.signatureHelp({DocPos->first, DocPos->second}, Cancel);
             if (!Res)
             {
-                sendError(RequestIdJson, -32800, "request cancelled");
+                sendError(RequestIdJson, JsonRpcErrorCode::RequestCancelled, "request cancelled");
                 return;
             }
             if (!Res->has_value())

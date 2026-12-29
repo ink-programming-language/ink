@@ -163,11 +163,6 @@ namespace ink::toolchain::workspace
                         {
                             return std::unexpected(discoveryError(utf8Path(EntryPath), "symbolic link cycle detected while enumerating sources"));
                         }
-                        if (IsSymlink)
-                        {
-                            // Reject symlink directory escaping package root if it creates a cycle or leaves package root unexpectedly?
-                            // Per spec: "拒绝穿越包根的符号链接环". ActiveCanonicalDirs already catches any cycle even through parent dirs.
-                        }
                         ActiveCanonicalDirs.insert(TargetKey);
                         auto SubStatus = Self(Self, EntryPath);
                         ActiveCanonicalDirs.erase(TargetKey);

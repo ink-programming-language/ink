@@ -2,6 +2,9 @@
 
 #include "ink/core/name/name_pool.h"
 #include "ink/core/source/source_manager.h"
+#include "ink/core/support/ascii.h"
+#include "ink/core/support/hex.h"
+#include "ink/core/support/native_path.h"
 #include "ink/core/support/sha256.h"
 #include "ink/frontend/context.h"
 #include "ink/frontend/tokenizer/tokenizer.h"
@@ -18,35 +21,14 @@ namespace ink::toolchain::testing
 {
     namespace
     {
-        std::string toLowerHex(std::span<const std::uint8_t> Bytes)
-        {
-            static constexpr char Hex[] = "0123456789abcdef";
-            std::string Out;
-            Out.reserve(Bytes.size() * 2U);
-            for (const std::uint8_t B : Bytes)
-            {
-                Out.push_back(Hex[(B >> 4U) & 0xFU]);
-                Out.push_back(Hex[B & 0xFU]);
-            }
-            return Out;
-        }
-
         std::string toLowerHexStr(std::string_view Bytes)
         {
-            return toLowerHex(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(Bytes.data()), Bytes.size()));
+            return core::toLowerHex(Bytes);
         }
 
         std::string trimAscii(std::string_view S)
         {
-            while (!S.empty() && (S.front() == ' ' || S.front() == '\t' || S.front() == '\r'))
-            {
-                S.remove_prefix(1U);
-            }
-            while (!S.empty() && (S.back() == ' ' || S.back() == '\t' || S.back() == '\r'))
-            {
-                S.remove_suffix(1U);
-            }
-            return std::string(S);
+            return std::string(core::trimAscii(S));
         }
 
         // Lexically scan a snippet to find standalone `// ink-body` line comments outside strings and block comments.
@@ -115,7 +97,7 @@ namespace ink::toolchain::testing
         }
 
         // Prepare stable declaration keys on a const-casted session reference only if not yet prepared.
-        sema::TypeKeyEncoder KeyEncoder(const_cast<sema::SemaSession&>(Session));
+        sema::TypeKeyEncoder KeyEncoder(Session);
         static_cast<void>(KeyEncoder.prepareStableDeclKeys(Modules));
 
         // First collect all matching unit test entries in deterministic module + expansion order.
@@ -402,8 +384,9 @@ namespace ink::toolchain::testing
             if (P.has_value() && !P->empty())
             {
                 std::error_code Ec;
-                const auto Abs = std::filesystem::weakly_canonical(std::filesystem::path(*P), Ec);
-                Paths.emplace_back(Label, Ec ? *P : Abs.string());
+                const auto FsPath = core::validatedPath(*P);
+                const auto Abs = std::filesystem::weakly_canonical(FsPath, Ec);
+                Paths.emplace_back(Label, Ec ? *P : core::pathToUtf8(Abs).value_or(*P));
             }
         };
         AddNorm("--output-report", Request.ReportOutputPath);

@@ -1,11 +1,11 @@
 #include "ink/toolchain/formats/toml_codec.h"
 
+#include "ink/core/support/hex.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/core/support/unicode.h"
 
+#include <algorithm>
 #include <charconv>
-#include <cstdio>
-#include <limits>
 #include <span>
 #include <unordered_set>
 
@@ -13,26 +13,187 @@ namespace ink::toolchain::formats
 {
     namespace
     {
+        constexpr std::size_t MaxTomlNestingDepth = 128U;
+
         bool isBareKeyChar(unsigned char Ch) noexcept
         {
             return (Ch >= 'A' && Ch <= 'Z') || (Ch >= 'a' && Ch <= 'z') || (Ch >= '0' && Ch <= '9') || Ch == '_' || Ch == '-';
         }
 
-        int hexDigitValue(char Ch) noexcept
+        bool isValidBareKey(std::string_view Key) noexcept
         {
-            if (Ch >= '0' && Ch <= '9')
+            if (Key.empty())
             {
-                return Ch - '0';
+                return false;
             }
-            if (Ch >= 'a' && Ch <= 'f')
+            for (const char Ch : Key)
             {
-                return 10 + (Ch - 'a');
+                if (!isBareKeyChar(static_cast<unsigned char>(Ch)))
+                {
+                    return false;
+                }
             }
-            if (Ch >= 'A' && Ch <= 'F')
+            return true;
+        }
+
+        void serializeTomlValueInline(const TomlValue& Value, std::string& Out);
+
+        void serializeTomlInlineTable(const TomlTable& Table, std::string& Out)
+        {
+            Out.push_back('{');
+            bool First = true;
+            for (const auto& [Key, Val] : Table)
             {
-                return 10 + (Ch - 'A');
+                if (!First)
+                {
+                    Out.append(", ");
+                }
+                else
+                {
+                    Out.push_back(' ');
+                    First = false;
+                }
+                Out.append(formatCanonicalTomlKey(Key));
+                Out.append(" = ");
+                serializeTomlValueInline(Val, Out);
             }
-            return -1;
+            if (!First)
+            {
+                Out.push_back(' ');
+            }
+            Out.push_back('}');
+        }
+
+        void serializeTomlValueInline(const TomlValue& Value, std::string& Out)
+        {
+            switch (Value.kind())
+            {
+            case TomlValue::Kind::String:
+                Out.append(formatCanonicalTomlString(*Value.asString()));
+                break;
+            case TomlValue::Kind::Integer:
+                Out.append(std::to_string(*Value.asInteger()));
+                break;
+            case TomlValue::Kind::Bool:
+                Out.append(*Value.asBool() ? "true" : "false");
+                break;
+            case TomlValue::Kind::Array:
+                {
+                    Out.push_back('[');
+                    const auto& Arr = *Value.asArray();
+                    for (std::size_t I = 0U; I < Arr.size(); ++I)
+                    {
+                        if (I > 0U)
+                        {
+                            Out.append(", ");
+                        }
+                        serializeTomlValueInline(Arr[I], Out);
+                    }
+                    Out.push_back(']');
+                    break;
+                }
+            case TomlValue::Kind::Table:
+                serializeTomlInlineTable(*Value.asTable(), Out);
+                break;
+            }
+        }
+
+        void appendTablePath(std::span<const std::string> Path, std::string& Out)
+        {
+            for (std::size_t I = 0U; I < Path.size(); ++I)
+            {
+                if (I > 0U)
+                {
+                    Out.push_back('.');
+                }
+                Out.append(formatCanonicalTomlKey(Path[I]));
+            }
+        }
+
+        void serializeTomlTableSection(const TomlTable& Table, std::vector<std::string>& Path, std::string& Out)
+        {
+            if (!Path.empty())
+            {
+                bool HasDirectEntries = false;
+                for (const auto& [Key, Val] : Table)
+                {
+                    static_cast<void>(Key);
+                    if ((!Val.isTable() || Val.IsInlineTable) && !(Val.isArray() && Val.IsArrayOfTables))
+                    {
+                        HasDirectEntries = true;
+                        break;
+                    }
+                }
+                if (HasDirectEntries || Table.empty())
+                {
+                    if (!Out.empty())
+                    {
+                        Out.push_back('\n');
+                    }
+                    Out.push_back('[');
+                    appendTablePath(Path, Out);
+                    Out.append("]\n");
+                }
+            }
+            for (const auto& [Key, Val] : Table)
+            {
+                if ((Val.isTable() && !Val.IsInlineTable) || (Val.isArray() && Val.IsArrayOfTables))
+                {
+                    continue;
+                }
+                Out.append(formatCanonicalTomlKey(Key));
+                Out.append(" = ");
+                serializeTomlValueInline(Val, Out);
+                Out.push_back('\n');
+            }
+            for (const auto& [Key, Val] : Table)
+            {
+                if (Val.isTable() && !Val.IsInlineTable)
+                {
+                    Path.push_back(Key);
+                    serializeTomlTableSection(*Val.asTable(), Path, Out);
+                    Path.pop_back();
+                }
+                else if (Val.isArray() && Val.IsArrayOfTables)
+                {
+                    Path.push_back(Key);
+                    for (const auto& Elem : *Val.asArray())
+                    {
+                        if (!Elem.isTable())
+                        {
+                            continue;
+                        }
+                        if (!Out.empty())
+                        {
+                            Out.push_back('\n');
+                        }
+                        Out.append("[[");
+                        appendTablePath(Path, Out);
+                        Out.append("]]\n");
+                        for (const auto& [SubKey, SubVal] : *Elem.asTable())
+                        {
+                            if ((SubVal.isTable() && !SubVal.IsInlineTable) || (SubVal.isArray() && SubVal.IsArrayOfTables))
+                            {
+                                continue;
+                            }
+                            Out.append(formatCanonicalTomlKey(SubKey));
+                            Out.append(" = ");
+                            serializeTomlValueInline(SubVal, Out);
+                            Out.push_back('\n');
+                        }
+                        for (const auto& [SubKey, SubVal] : *Elem.asTable())
+                        {
+                            if (SubVal.isTable() && !SubVal.IsInlineTable)
+                            {
+                                Path.push_back(SubKey);
+                                serializeTomlTableSection(*SubVal.asTable(), Path, Out);
+                                Path.pop_back();
+                            }
+                        }
+                    }
+                    Path.pop_back();
+                }
+            }
         }
 
         bool isTomlControlChar(char32_t Cp) noexcept
@@ -57,7 +218,6 @@ namespace ink::toolchain::formats
                     TomlTable Root;
                     TomlTable* CurrentTable = &Root;
                     std::unordered_set<std::string> DefinedTables;
-                    std::unordered_set<std::string> ExplicitArrayTables;
 
                     while (true)
                     {
@@ -104,7 +264,7 @@ namespace ink::toolchain::formats
                                 return std::unexpected(std::move(End.error()));
                             }
 
-                            auto Target = navigateHeader(Root, *Path, IsArrayTable, DefinedTables, ExplicitArrayTables);
+                            auto Target = navigateHeader(Root, *Path, IsArrayTable, DefinedTables);
                             if (!Target)
                             {
                                 return std::unexpected(std::move(Target.error()));
@@ -125,7 +285,7 @@ namespace ink::toolchain::formats
                             }
                             advance();
                             skipHorizontalWhitespace();
-                            auto Value = parseValue();
+                            auto Value = parseValue(0U);
                             if (!Value)
                             {
                                 return std::unexpected(std::move(Value.error()));
@@ -322,7 +482,7 @@ namespace ink::toolchain::formats
                                         {
                                             return fail("truncated unicode escape in string");
                                         }
-                                        const int V = hexDigitValue(advance());
+                                        const int V = core::hexDigitValue(advance());
                                         if (V < 0)
                                         {
                                             return fail("invalid hex digit in unicode escape");
@@ -510,8 +670,12 @@ namespace ink::toolchain::formats
                     return Parts;
                 }
 
-                std::expected<TomlValue, TomlParseError> parseValue()
+                std::expected<TomlValue, TomlParseError> parseValue(std::size_t Depth)
                 {
+                    if (Depth > MaxTomlNestingDepth)
+                    {
+                        return fail("TOML nesting depth limit exceeded");
+                    }
                     const std::size_t ValLine = Line;
                     if (eof())
                     {
@@ -572,7 +736,7 @@ namespace ink::toolchain::formats
                                 advance();
                                 break;
                             }
-                            auto Elem = parseValue();
+                            auto Elem = parseValue(Depth + 1U);
                             if (!Elem)
                             {
                                 return std::unexpected(std::move(Elem.error()));
@@ -629,7 +793,7 @@ namespace ink::toolchain::formats
                             }
                             advance();
                             skipHorizontalWhitespace();
-                            auto Val = parseValue();
+                            auto Val = parseValue(Depth + 1U);
                             if (!Val)
                             {
                                 return std::unexpected(std::move(Val.error()));
@@ -791,18 +955,12 @@ namespace ink::toolchain::formats
                     return {};
                 }
 
-                std::expected<TomlTable*, TomlParseError> navigateHeader(TomlTable& Root, std::span<const std::string> Path, bool IsArrayTable, std::unordered_set<std::string>& DefinedTables, std::unordered_set<std::string>& ExplicitArrayTables)
+                std::expected<TomlTable*, TomlParseError> navigateHeader(TomlTable& Root, std::span<const std::string> Path, bool IsArrayTable, std::unordered_set<std::string>& DefinedTables)
                 {
                     TomlTable* Cur = &Root;
-                    std::string RunningPath;
                     for (std::size_t I = 0U; I + 1U < Path.size(); ++I)
                     {
                         const std::string& Seg = Path[I];
-                        if (!RunningPath.empty())
-                        {
-                            RunningPath.push_back('\0');
-                        }
-                        RunningPath.append(Seg);
                         auto It = Cur->find(Seg);
                         if (It == Cur->end())
                         {
@@ -851,7 +1009,6 @@ namespace ink::toolchain::formats
                         {
                             return fail("cannot redefine '" + Leaf + "' as array of tables");
                         }
-                        ExplicitArrayTables.insert(FullKey);
                         auto* Arr = It->second.asArrayMut();
                         TomlValue Elem;
                         Elem.Storage = TomlTable{};
@@ -910,7 +1067,6 @@ namespace ink::toolchain::formats
 
     std::string formatCanonicalTomlString(std::string_view Text)
     {
-        static constexpr char Hex[] = "0123456789abcdef";
         std::string Out;
         Out.reserve(Text.size() + 2U);
         Out.push_back('"');
@@ -922,8 +1078,8 @@ namespace ink::toolchain::formats
             {
                 const unsigned char Byte = static_cast<unsigned char>(Text[Offset]);
                 Out.append("\\u00");
-                Out.push_back(Hex[(Byte >> 4U) & 0x0FU]);
-                Out.push_back(Hex[Byte & 0x0FU]);
+                Out.push_back(core::LowerHexDigits[(Byte >> 4U) & 0x0FU]);
+                Out.push_back(core::LowerHexDigits[Byte & 0x0FU]);
                 ++Offset;
                 continue;
             }
@@ -939,10 +1095,10 @@ namespace ink::toolchain::formats
             {
                 const std::uint32_t Cp = static_cast<std::uint32_t>(Dec.Value);
                 Out.append("\\u");
-                Out.push_back(Hex[(Cp >> 12U) & 0x0FU]);
-                Out.push_back(Hex[(Cp >> 8U) & 0x0FU]);
-                Out.push_back(Hex[(Cp >> 4U) & 0x0FU]);
-                Out.push_back(Hex[Cp & 0x0FU]);
+                Out.push_back(core::LowerHexDigits[(Cp >> 12U) & 0x0FU]);
+                Out.push_back(core::LowerHexDigits[(Cp >> 8U) & 0x0FU]);
+                Out.push_back(core::LowerHexDigits[(Cp >> 4U) & 0x0FU]);
+                Out.push_back(core::LowerHexDigits[Cp & 0x0FU]);
             }
             else
             {
@@ -952,5 +1108,35 @@ namespace ink::toolchain::formats
         }
         Out.push_back('"');
         return Out;
+    }
+
+    std::string formatCanonicalTomlKey(std::string_view Key)
+    {
+        if (isValidBareKey(Key))
+        {
+            return std::string(Key);
+        }
+        return formatCanonicalTomlString(Key);
+    }
+
+    std::string serializeToml(const TomlTable& Root)
+    {
+        std::string Out;
+        std::vector<std::string> Path;
+        serializeTomlTableSection(Root, Path, Out);
+        return Out;
+    }
+
+    std::optional<std::string_view> findUnexpectedTomlKey(const TomlTable& Table, std::span<const std::string_view> Allowed) noexcept
+    {
+        for (const auto& [Key, Val] : Table)
+        {
+            static_cast<void>(Val);
+            if (!std::ranges::contains(Allowed, std::string_view(Key)))
+            {
+                return std::string_view(Key);
+            }
+        }
+        return std::nullopt;
     }
 } // namespace ink::toolchain::formats

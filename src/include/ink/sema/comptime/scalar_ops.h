@@ -20,7 +20,22 @@ namespace ink::sema
 
     std::optional<bool> evalHirOrdering(hir::HirBinaryOpKind Op, std::partial_ordering Ordering) noexcept;
 
+    enum class IntegerBinaryOpError : std::uint8_t
+    {
+        None,
+        DivideByZero,
+        NegativeShift,
+        Invalid,
+    };
+
+    struct IntegerBinaryOpResult
+    {
+            std::optional<ComptimeValue> Value;
+            IntegerBinaryOpError Error = IntegerBinaryOpError::None;
+    };
+
     std::optional<ComptimeValue> applyUnaryScalarOp(const hir::TypeTable& Types, hir::HirUnaryOpKind Op, hir::TypeId ResultType, const ComptimeValue& Operand);
+    IntegerBinaryOpResult applyIntegerBinaryOp(hir::HirBinaryOpKind Op, hir::TypeId ResultType, hir::TypeId BoolType, bool Signed, const ComptimeValue& Lhs, const ComptimeValue& Rhs, bool RhsSigned);
     std::optional<ComptimeValue> applyFloatBinaryOp(hir::HirBinaryOpKind Op, hir::TypeId ResultType, hir::TypeId BoolType, const ComptimeValue& Lhs, const ComptimeValue& Rhs);
     std::optional<ComptimeValue> applyScalarCast(const hir::TypeTable& Types, hir::HirCastKind Cast, hir::TypeId SrcType, hir::TypeId DstType, const ComptimeValue& Value);
 } // namespace ink::sema

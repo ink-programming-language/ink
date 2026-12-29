@@ -14,11 +14,6 @@ namespace ink::target
         }
     } // namespace
 
-    bool isKnownRiscVAbiFlagName(std::string_view Flag) noexcept
-    {
-        return isKnownRiscVAbiFlag(Flag);
-    }
-
     bool isSupportedRiscVAbiForArch(TargetArch Arch, std::string_view Flag) noexcept
     {
         if (Arch == TargetArch::RiscV64)
@@ -119,7 +114,7 @@ namespace ink::target
         {
             return Check.ExplicitAbi;
         }
-        const bool HasDoubleFloat = std::ranges::contains(EnabledFeatures, "d");
+        const bool HasDoubleFloat = std::binary_search(EnabledFeatures.begin(), EnabledFeatures.end(), std::string_view("d"));
         if (Arch == TargetArch::RiscV64)
         {
             return HasDoubleFloat ? "lp64d" : "lp64";
@@ -261,6 +256,42 @@ namespace ink::target
             return Result;
         }
         return std::string(RawName);
+    }
+
+    std::string TargetContext::formatTriple() const
+    {
+        std::string ArchStr = "unknown";
+        switch (Arch)
+        {
+        case TargetArch::X86_64:
+            ArchStr = "x86_64";
+            break;
+        case TargetArch::X86:
+            ArchStr = "i686";
+            break;
+        case TargetArch::AArch64:
+            ArchStr = "aarch64";
+            break;
+        case TargetArch::RiscV64:
+            ArchStr = "riscv64";
+            break;
+        case TargetArch::RiscV32:
+            ArchStr = "riscv32";
+            break;
+        default:
+            break;
+        }
+        switch (OS)
+        {
+        case TargetOS::Windows:
+            return ArchStr + "-pc-windows-" + (AbiEnvironment.empty() ? std::string(MsvcAbiEnvironment) : AbiEnvironment);
+        case TargetOS::MacOS:
+            return ArchStr + "-apple-darwin";
+        case TargetOS::Linux:
+            return ArchStr + "-unknown-linux-" + (AbiEnvironment.empty() ? std::string(GnuAbiEnvironment) : AbiEnvironment);
+        default:
+            return ArchStr + "-unknown-none";
+        }
     }
 
     std::vector<std::string> TargetContext::normalizeSortedUnique(std::vector<std::string> Items)

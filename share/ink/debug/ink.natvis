@@ -1,20 +1,22 @@
 <?xml version="1.0" encoding="utf-8"?>
 <AutoVisualizer xmlns="http://schemas.microsoft.com/vstudio/debugger/natvis/2010">
-  <!-- Ink string: { data: *const u8, tagged_len: usize }, MSB=1 => heap, MSB=0 => static -->
+  <!-- Ink string: { data: *const u8, tagged_len: usize }, MSB=1 => static, MSB=0 => heap (matches runtime/string.c & codegen/runtime_layouts.h) -->
   <Type Name="string">
     <AlternativeType Name="std::builtin::string" />
-    <DisplayString Condition="(tagged_len &amp; 0x8000000000000000ULL) != 0">[heap] {data,[tagged_len &amp; 0x7FFFFFFFFFFFFFFFULL]s8} (len={tagged_len &amp; 0x7FFFFFFFFFFFFFFFULL})</DisplayString>
-    <DisplayString>[static] {data,[tagged_len]s8} (len={tagged_len})</DisplayString>
-    <StringView>data,[tagged_len &amp; 0x7FFFFFFFFFFFFFFFULL]s8</StringView>
+    <DisplayString Condition="(tagged_len &gt;&gt; (sizeof(tagged_len) * 8 - 1)) != 0">[static] {data,[tagged_len &amp; ((1ULL &lt;&lt; (sizeof(tagged_len) * 8 - 1)) - 1)]s8} (len={tagged_len &amp; ((1ULL &lt;&lt; (sizeof(tagged_len) * 8 - 1)) - 1)})</DisplayString>
+    <DisplayString>[heap] {data,[tagged_len]s8} (len={tagged_len})</DisplayString>
+    <StringView>data,[tagged_len &amp; ((1ULL &lt;&lt; (sizeof(tagged_len) * 8 - 1)) - 1)]s8</StringView>
     <Expand>
-      <Item Name="[storage]">(tagged_len &amp; 0x8000000000000000ULL) != 0 ? "heap" : "static"</Item>
-      <Item Name="[len]">tagged_len &amp; 0x7FFFFFFFFFFFFFFFULL</Item>
+      <Item Name="[storage]">(tagged_len &gt;&gt; (sizeof(tagged_len) * 8 - 1)) != 0 ? "static" : "heap"</Item>
+      <Item Name="[len]">tagged_len &amp; ((1ULL &lt;&lt; (sizeof(tagged_len) * 8 - 1)) - 1)</Item>
       <Item Name="[data]">data</Item>
     </Expand>
   </Type>
 
   <!-- Ink slice[T] / mut_slice[T]: { data: *T, count: usize } -->
-  <Type Name="slice&lt;*&gt;">
+  <Type Name="slice">
+    <AlternativeType Name="mut_slice" />
+    <AlternativeType Name="slice&lt;*&gt;" />
     <AlternativeType Name="mut_slice&lt;*&gt;" />
     <DisplayString>{{ len={count} }}</DisplayString>
     <Expand>
@@ -26,14 +28,16 @@
     </Expand>
   </Type>
 
-  <!-- Ink optional[T]: { storage: T, engaged: u8 } -->
-  <Type Name="optional&lt;*&gt;">
-    <AlternativeType Name="std::core::optional&lt;*&gt;" />
+  <!-- Ink std.builtin.optional[T]: { storage: OptionalStorage[T] { empty: u8, item: T }, engaged: bool } -->
+  <Type Name="std::builtin::optional">
+    <AlternativeType Name="std::builtin::optional&lt;*&gt;" />
+    <AlternativeType Name="optional" />
+    <AlternativeType Name="optional&lt;*&gt;" />
     <DisplayString Condition="engaged == 0">none</DisplayString>
-    <DisplayString>some({storage})</DisplayString>
+    <DisplayString>some({storage.item})</DisplayString>
     <Expand>
       <Item Name="[engaged]">engaged != 0</Item>
-      <Item Name="[value]" Condition="engaged != 0">storage</Item>
+      <Item Name="[value]" Condition="engaged != 0">storage.item</Item>
     </Expand>
   </Type>
 
@@ -48,7 +52,7 @@
     </Expand>
   </Type>
 
-  <!-- Ink two-slot func: { storage, vtable_ptr } -->
+  <!-- Ink two-slot func: { storage: [N x u8], vtable_ptr: *const void } -->
   <Type Name="ink_func_value">
     <DisplayString Condition="vtable_ptr == 0">null func</DisplayString>
     <DisplayString>func(vtable={vtable_ptr})</DisplayString>
@@ -58,32 +62,40 @@
     </Expand>
   </Type>
 
-  <!-- std.collections.List[T] -->
-  <Type Name="std::collections::List&lt;*&gt;">
-    <DisplayString>{{ len={len}, cap={cap} }}</DisplayString>
+  <!-- std.collections.List[T] / Set[T]: { storage: BufferPrefix[T] { buf: mut_slice[T] { data, count }, count } } -->
+  <Type Name="std::collections::List">
+    <AlternativeType Name="std::collections::List&lt;*&gt;" />
+    <AlternativeType Name="std::collections::Set" />
+    <AlternativeType Name="std::collections::Set&lt;*&gt;" />
+    <DisplayString>{{ len={storage.count}, cap={storage.buf.count} }}</DisplayString>
     <Expand>
-      <Item Name="[len]">len</Item>
-      <Item Name="[cap]">cap</Item>
-      <ArrayItems Condition="data != 0">
-        <Size>len &lt; 256 ? len : 256</Size>
-        <ValuePointer>data</ValuePointer>
+      <Item Name="[len]">storage.count</Item>
+      <Item Name="[cap]">storage.buf.count</Item>
+      <ArrayItems Condition="storage.buf.data != 0">
+        <Size>storage.count &lt; 256 ? storage.count : 256</Size>
+        <ValuePointer>storage.buf.data</ValuePointer>
       </ArrayItems>
     </Expand>
   </Type>
 
-  <!-- std.collections.Map[K, V] / Set[T] -->
-  <Type Name="std::collections::Map&lt;*,*&gt;">
-    <AlternativeType Name="std::collections::Set&lt;*&gt;" />
-    <DisplayString>{{ len={len}, cap={cap} }}</DisplayString>
+  <!-- std.collections.Map[K, V]: { keys: BufferPrefix[K], vals: BufferPrefix[V] } -->
+  <Type Name="std::collections::Map">
+    <AlternativeType Name="std::collections::Map&lt;*,*&gt;" />
+    <DisplayString>{{ len={keys.count}, cap={keys.buf.count} }}</DisplayString>
     <Expand>
-      <Item Name="[len]">len</Item>
-      <Item Name="[cap]">cap</Item>
+      <Item Name="[len]">keys.count</Item>
+      <Item Name="[cap]">keys.buf.count</Item>
+      <Item Name="[keys]">keys.buf</Item>
+      <Item Name="[vals]">vals.buf</Item>
     </Expand>
   </Type>
 
-  <!-- std.task.Task[T] / std.iter.Generator[T] -->
-  <Type Name="std::task::Task&lt;*&gt;">
+  <!-- std.task.Task[T] / std.iter.Generator[T] / std.iter.AsyncGenerator[T] -->
+  <Type Name="std::task::Task">
+    <AlternativeType Name="std::task::Task&lt;*&gt;" />
+    <AlternativeType Name="std::iter::Generator" />
     <AlternativeType Name="std::iter::Generator&lt;*&gt;" />
+    <AlternativeType Name="std::iter::AsyncGenerator" />
     <AlternativeType Name="std::iter::AsyncGenerator&lt;*&gt;" />
     <DisplayString Condition="frame == 0">empty/consumed</DisplayString>
     <DisplayString>frame={frame}, dispatch={dispatch}</DisplayString>

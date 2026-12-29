@@ -8,6 +8,7 @@
 #include "ink/core/diagnostic/tool_exit_code.h"
 #include "ink/core/source/source_manager.h"
 #include "ink/core/support/cancellation.h"
+#include "ink/core/support/file_lock.h"
 #include "ink/core/support/hex.h"
 #include "ink/core/support/native_path.h"
 #include "ink/inkmeta/package_metadata_store.h"
@@ -91,13 +92,13 @@ namespace ink::toolchain::test
                 return CachedSysroot;
             }
             const std::string HostTriple = drv::TargetSpecResolver::hostDefaultTriple();
-            const fs::path RepoRoot = INK_REPO_SOURCE_DIR;
             const fs::path SysrootDir = fs::temp_directory_path() / "ink_stage7_shared_sysroot";
-            const fs::path Marker = SysrootDir / HostTriple / "meta" / "std.core.inkmeta";
+            const fs::path Marker = SysrootDir / HostTriple / "delivery_manifest.json";
             std::error_code Ec;
+            fs::create_directories(SysrootDir, Ec);
+            auto Lock = core::ScopedFileLock::acquireExclusive(SysrootDir / ".build.lock");
             if (!fs::is_regular_file(Marker, Ec) || Ec)
             {
-                fs::create_directories(SysrootDir, Ec);
                 const std::vector<std::string> Args = {
                     "--manifest",
                     pathString(stdManifestPath()),

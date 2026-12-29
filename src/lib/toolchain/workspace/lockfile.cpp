@@ -72,14 +72,12 @@ namespace ink::toolchain::workspace
             {
                 return std::unexpected(lockError(LockfilePath, "field '" + std::string(FieldName) + "' must be " + std::to_string(N * 2U) + " lowercase hex digits"));
             }
-            const auto Bytes = core::fromLowerHex(Hex);
-            if (!Bytes || Bytes->size() != N)
+            const auto Parsed = core::parseFixedHex<N>(Hex, false);
+            if (!Parsed)
             {
                 return std::unexpected(lockError(LockfilePath, "field '" + std::string(FieldName) + "' contains invalid lowercase hex"));
             }
-            std::array<std::uint8_t, N> Out{};
-            std::memcpy(Out.data(), Bytes->data(), N);
-            return Out;
+            return *Parsed;
         }
 
         bool scopeLess(const std::optional<TestScope>& Left, const std::optional<TestScope>& Right) noexcept
@@ -534,10 +532,13 @@ namespace ink::toolchain::workspace
 
     std::expected<std::array<std::uint8_t, 32>, core::Diagnostic> LockfileManager::computeFileSha256(std::string_view FilePath)
     {
-        INK_TRY_ASSIGN(const std::string Content, readWholeFile(FilePath, FilePath));
-        core::Sha256Hasher Hasher;
-        Hasher.update(Content);
-        return Hasher.finalize();
+        INK_TRY_ASSIGN(const auto Native, workspacePath<core::DiagnosticKind::WorkspaceLockfileMismatch>(FilePath));
+        auto Digest = core::sha256File(Native);
+        if (!Digest)
+        {
+            return std::unexpected(lockError(FilePath, "unable to hash file: " + Digest.error().message()));
+        }
+        return *Digest;
     }
 
     std::expected<LockfileCommit, core::Diagnostic> LockfileManager::commit(std::string_view LockfilePath, const LockfileBaseline& Base, const LockfileDocument& Proposed, std::span<const std::optional<TestScope>> ReadScopes, const std::unordered_map<std::string, std::string>& ManifestUpdates)

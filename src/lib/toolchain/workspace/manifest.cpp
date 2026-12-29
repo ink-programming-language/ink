@@ -3,6 +3,7 @@
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/name/module_names.h"
+#include "ink/core/support/file_io.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/core/support/native_path.h"
 #include "ink/core/support/unicode.h"
@@ -27,18 +28,9 @@ namespace ink::toolchain::workspace
         std::expected<std::string, core::Diagnostic> readManifestBytes(std::string_view PathText)
         {
             INK_TRY_ASSIGN(const auto Native, workspacePath<core::DiagnosticKind::WorkspaceManifestParseFailed>(PathText));
-            std::error_code Ec;
-            const auto Size = fs::file_size(Native, Ec);
-            INK_RETURN_UNEXPECTED_IF(Ec, core::makeDiagnostic<core::DiagnosticKind::WorkspaceManifestParseFailed>({}, std::string(PathText), "unable to inspect manifest file: " + Ec.message()));
-            std::ifstream In(Native, std::ios::binary);
-            INK_RETURN_UNEXPECTED_IF(!In.is_open(), core::makeDiagnostic<core::DiagnosticKind::WorkspaceManifestParseFailed>({}, std::string(PathText), "unable to open manifest file"));
-            std::string Content(static_cast<std::size_t>(Size), '\0');
-            if (Size > 0U)
-            {
-                In.read(Content.data(), static_cast<std::streamsize>(Size));
-                INK_RETURN_UNEXPECTED_IF(!In.good() || static_cast<std::uintmax_t>(In.gcount()) != Size, core::makeDiagnostic<core::DiagnosticKind::WorkspaceManifestParseFailed>({}, std::string(PathText), "incomplete manifest read"));
-            }
-            return Content;
+            auto Content = core::readFileText(Native);
+            INK_RETURN_UNEXPECTED_IF(!Content, core::makeDiagnostic<core::DiagnosticKind::WorkspaceManifestParseFailed>({}, std::string(PathText), "unable to read manifest file: " + Content.error().message()));
+            return std::move(*Content);
         }
 
         core::Diagnostic manifestError(std::string_view ManifestPath, std::string Reason)
@@ -94,7 +86,7 @@ namespace ink::toolchain::workspace
             return Ec ? utf8Path(Joined.lexically_normal()) : utf8Path(Norm);
         }
 
-        std::expected<void, core::Diagnostic> checkAllowedKeys(const formats::TomlTable& Table, std::initializer_list<std::string_view> Allowed, std::string_view ManifestPath, std::string_view SectionName)
+        std::expected<void, core::Diagnostic> checkAllowedKeys(const formats::TomlTable& Table, std::span<const std::string_view> Allowed, std::string_view ManifestPath, std::string_view SectionName)
         {
             for (const auto& [Key, Val] : Table)
             {
@@ -109,6 +101,11 @@ namespace ink::toolchain::workspace
                 }
             }
             return {};
+        }
+
+        std::expected<void, core::Diagnostic> checkAllowedKeys(const formats::TomlTable& Table, std::initializer_list<std::string_view> Allowed, std::string_view ManifestPath, std::string_view SectionName)
+        {
+            return checkAllowedKeys(Table, std::span<const std::string_view>(Allowed.begin(), Allowed.size()), ManifestPath, SectionName);
         }
 
         struct RawProfileDecl
@@ -739,7 +736,24 @@ namespace ink::toolchain::workspace
             {
                 const auto* Tab = It->second.asTable();
                 INK_RETURN_UNEXPECTED_IF(Tab == nullptr, manifestError(ManifestPath, "[comptime] must be a table"));
-                INK_TRY(checkAllowedKeys(*Tab, {"allow-abs-io", "allow-outside-io", "max-steps", "max-call-depth", "max-heap-bytes", "max-heap-slots", "max-template-depth"}, ManifestPath, "comptime"));
+                const struct LimitKeyMap
+                {
+                        std::string_view TomlKey;
+                        core::ConfigKind Kind;
+                } LimitMaps[] = {
+#define INK_CONFIG_SEMA_LIMIT(Kind, EnvironmentName, SnakeKey, CliFlag, TomlKey, Type, DefaultValue, Minimum) {TomlKey, core::ConfigKind::Kind},
+#include "ink/core/config/config.def"
+#undef INK_CONFIG_SEMA_LIMIT
+                };
+                std::vector<std::string_view> AllowedComptimeKeys = {"allow-abs-io", "allow-outside-io"};
+                for (const auto& Entry : LimitMaps)
+                {
+                    if (!Entry.TomlKey.empty())
+                    {
+                        AllowedComptimeKeys.push_back(Entry.TomlKey);
+                    }
+                }
+                INK_TRY(checkAllowedKeys(*Tab, AllowedComptimeKeys, ManifestPath, "comptime"));
                 if (const auto F = Tab->find("allow-abs-io"); F != Tab->end())
                 {
                     const auto* B = F->second.asBool();
@@ -752,15 +766,6 @@ namespace ink::toolchain::workspace
                     INK_RETURN_UNEXPECTED_IF(B == nullptr, manifestError(ManifestPath, "[comptime].allow-outside-io must be a boolean"));
                     Spec.ComptimeFileRequest.AllowComptimeOutsideIo = *B;
                 }
-                const struct LimitKeyMap
-                {
-                        std::string_view TomlKey;
-                        core::ConfigKind Kind;
-                } LimitMaps[] = {
-#define INK_CONFIG_SEMA_LIMIT(Kind, EnvironmentName, SnakeKey, CliFlag, TomlKey, Type, DefaultValue, Minimum) {TomlKey, core::ConfigKind::Kind},
-#include "ink/core/config/config.def"
-#undef INK_CONFIG_SEMA_LIMIT
-                };
                 for (const auto& Entry : LimitMaps)
                 {
                     if (Entry.TomlKey.empty())

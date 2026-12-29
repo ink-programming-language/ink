@@ -61,12 +61,12 @@ namespace ink::toolchain::demangle
                     INK_RETURN_IF(!Reader.atEnd(), std::nullopt);
                     if (!Path.empty())
                     {
-                        Path.push_back('.');
+                        INK_RETURN_IF(!appendBounded(Path, "."), std::nullopt);
                     }
                     INK_RETURN_IF(!appendBounded(Path, Name.empty() ? AnonymousName : Name), std::nullopt);
                     if (Options.IncludeDeclDisambiguators)
                     {
-                        Path.append("#" + std::to_string(Position) + "." + std::to_string(Ordinal));
+                        INK_RETURN_IF(!appendBounded(Path, "#" + std::to_string(Position) + "." + std::to_string(Ordinal)), std::nullopt);
                     }
                     return Path;
                 }
@@ -86,17 +86,17 @@ namespace ink::toolchain::demangle
                         INK_TRY_OPTIONAL_ASSIGN(const auto ArgCount, readListCount());
                         if (ArgCount > 0U)
                         {
-                            Out.push_back('[');
+                            INK_RETURN_IF(!appendBounded(Out, "["), std::nullopt);
                             for (std::uint64_t A = 0; A < ArgCount; ++A)
                             {
                                 if (A > 0U)
                                 {
-                                    Out.append(", ");
+                                    INK_RETURN_IF(!appendBounded(Out, ", "), std::nullopt);
                                 }
                                 INK_TRY_OPTIONAL_ASSIGN(const auto& ArgText, decodeGenericArg(0U));
                                 INK_RETURN_IF(!appendBounded(Out, ArgText), std::nullopt);
                             }
-                            Out.push_back(']');
+                            INK_RETURN_IF(!appendBounded(Out, "]"), std::nullopt);
                         }
                         INK_RETURN_IF(!decodeForwardModes(), std::nullopt);
                     }
@@ -241,18 +241,18 @@ namespace ink::toolchain::demangle
                             {
                                 if (I > 0U)
                                 {
-                                    Result.append(", ");
+                                    INK_RETURN_IF(!appendBounded(Result, ", "), std::nullopt);
                                 }
                                 INK_TRY_OPTIONAL_ASSIGN(const auto& Elem, decodeTypeNode(Depth + 1U));
                                 INK_RETURN_IF(!appendBounded(Result, Elem), std::nullopt);
                             }
-                            Result.push_back(']');
+                            INK_RETURN_IF(!appendBounded(Result, "]"), std::nullopt);
                             break;
                         }
                     case TypeTag::CodeFragment:
                         {
                             INK_TRY_OPTIONAL_ASSIGN(const auto& KindName, Reader.readFramedString());
-                            Result = "Code[" + KindName + "]";
+                            INK_RETURN_IF(!appendBounded(Result, "Code[") || !appendBounded(Result, KindName) || !appendBounded(Result, "]"), std::nullopt);
                             break;
                         }
                     case TypeTag::Func:
@@ -262,14 +262,14 @@ namespace ink::toolchain::demangle
                             INK_TRY_OPTIONAL_ASSIGN(const auto ParamCount, readListCount());
                             if (!Abi.empty())
                             {
-                                Result = "#[abi(\"" + Abi + "\")] ";
+                                INK_RETURN_IF(!appendBounded(Result, "#[abi(\"") || !appendBounded(Result, Abi) || !appendBounded(Result, "\")] "), std::nullopt);
                             }
-                            Result.append(Tag == TypeTag::FuncPtr ? "func_ptr(" : "func(");
+                            INK_RETURN_IF(!appendBounded(Result, Tag == TypeTag::FuncPtr ? "func_ptr(" : "func("), std::nullopt);
                             for (std::uint64_t I = 0; I < ParamCount; ++I)
                             {
                                 if (I > 0U)
                                 {
-                                    Result.append(", ");
+                                    INK_RETURN_IF(!appendBounded(Result, ", "), std::nullopt);
                                 }
                                 INK_TRY_OPTIONAL_ASSIGN(const auto& Param, decodeTypeNode(Depth + 1U));
                                 INK_RETURN_IF(!appendBounded(Result, Param), std::nullopt);
@@ -280,11 +280,11 @@ namespace ink::toolchain::demangle
                             {
                                 if (ParamCount > 0U)
                                 {
-                                    Result.append(", ");
+                                    INK_RETURN_IF(!appendBounded(Result, ", "), std::nullopt);
                                 }
-                                Result.append("...");
+                                INK_RETURN_IF(!appendBounded(Result, "..."), std::nullopt);
                             }
-                            Result.append(") -> ");
+                            INK_RETURN_IF(!appendBounded(Result, ") -> "), std::nullopt);
                             INK_TRY_OPTIONAL_ASSIGN(const auto& Ret, decodeTypeNode(Depth + 1U));
                             INK_RETURN_IF(!appendBounded(Result, Ret), std::nullopt);
                             break;
@@ -324,7 +324,7 @@ namespace ink::toolchain::demangle
                     std::string Out;
                     if (Options.IncludeModulePath && !ModPath.empty())
                     {
-                        Out = ModPath;
+                        INK_RETURN_IF(!appendBounded(Out, ModPath), std::nullopt);
                     }
 
                     for (std::uint64_t I = 0; I < LayerCount; ++I)
@@ -338,17 +338,17 @@ namespace ink::toolchain::demangle
                         std::string ArgsText;
                         if (ArgCount > 0U)
                         {
-                            ArgsText.push_back('[');
+                            INK_RETURN_IF(!appendBounded(ArgsText, "["), std::nullopt);
                             for (std::uint64_t A = 0; A < ArgCount; ++A)
                             {
                                 if (A > 0U)
                                 {
-                                    ArgsText.append(", ");
+                                    INK_RETURN_IF(!appendBounded(ArgsText, ", "), std::nullopt);
                                 }
                                 INK_TRY_OPTIONAL_ASSIGN(const auto& Arg, decodeGenericArg(Depth + 1U));
                                 INK_RETURN_IF(!appendBounded(ArgsText, Arg), std::nullopt);
                             }
-                            ArgsText.push_back(']');
+                            INK_RETURN_IF(!appendBounded(ArgsText, "]"), std::nullopt);
                         }
                         std::uint64_t ForwardModeCount = 0U;
                         INK_RETURN_IF(!decodeForwardModes(&ForwardModeCount), std::nullopt);
@@ -360,13 +360,12 @@ namespace ink::toolchain::demangle
                         }
                         if (!Out.empty())
                         {
-                            Out.append(".");
+                            INK_RETURN_IF(!appendBounded(Out, "."), std::nullopt);
                         }
                         INK_RETURN_IF(!appendBounded(Out, Name.empty() ? AnonymousName : Name), std::nullopt);
                         if (Options.IncludeDeclDisambiguators && LastTokenOrd > 0U)
                         {
-                            Out.append("#");
-                            Out.append(std::to_string(LastTokenOrd));
+                            INK_RETURN_IF(!appendBounded(Out, "#" + std::to_string(LastTokenOrd)), std::nullopt);
                         }
                         INK_RETURN_IF(!ArgsText.empty() && !appendBounded(Out, ArgsText), std::nullopt);
                     }

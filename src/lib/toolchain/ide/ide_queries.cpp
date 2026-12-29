@@ -20,6 +20,7 @@
 #include "ink/hir/hir_stmt.h"
 #include "ink/hir/hir_visitor.h"
 #include "ink/hir/layout.h"
+#include "ink/lexical/identifier.h"
 #include "ink/sema/check/overload_resolver.h"
 #include "ink/sema/resolve/extend_registry.h"
 #include "ink/sema/resolve/name_resolver.h"
@@ -518,35 +519,7 @@ namespace ink::toolchain::ide
 
         bool isValidRenameIdentifier(std::string_view Name)
         {
-            if (Name.empty())
-            {
-                return false;
-            }
-            // Reject keywords via Tokenizer!
-            core::SourceManager Srcs;
-            core::CollectingDiagnosticConsumer Sink;
-            core::DiagnosticEngine Diag(Srcs);
-            core::ScopedDiagnosticConsumer Sub(Diag, Sink);
-            frontend::FrontendContext Fe(Srcs, Diag);
-            auto Id = Srcs.tryAddSource("<rename-check>", std::string(Name));
-            if (!Id)
-            {
-                return false;
-            }
-            auto Toks = frontend::tokenizer::tokenizeSource(Fe, *Id);
-            if (!Toks.succeeded())
-            {
-                return false;
-            }
-            std::vector<frontend::tokenizer::Token> NonEof;
-            for (const auto& T : Toks.tokens())
-            {
-                if (T.Kind != frontend::tokenizer::TokenKind::EndOfFile)
-                {
-                    NonEof.push_back(T);
-                }
-            }
-            return NonEof.size() == 1U && NonEof[0].Kind == frontend::tokenizer::TokenKind::Identifier && NonEof[0].Span.getEnd().getByteOffset() == Name.size();
+            return lexical::normalizeIdentifierSegment(Name).has_value();
         }
 
         std::string applyTextEditsInMemory(std::string_view Original, std::vector<core::TextEdit> Edits)
@@ -1485,22 +1458,18 @@ namespace ink::toolchain::ide
                 // Visible `extend` blocks for ReceiverType!
                 if (CurModId.valid())
                 {
-                    auto VisExt = const_cast<sema::ExtendRegistry&>(Session.extendRegistry()).visibleExtensionsFor(CurModId, std::nullopt);
-                    if (VisExt.has_value())
+                    for (const hir::DefId ExtDef : Session.extendRegistry().loadedVisibleExtensionsFor(CurModId, std::nullopt))
                     {
-                        for (const hir::DefId ExtDef : *VisExt)
+                        const auto* ValExt = Session.findValidatedExtend(ExtDef);
+                        if (ValExt == nullptr || ValExt->ConcreteTargetType != ReceiverType)
                         {
-                            const auto* ValExt = Session.findValidatedExtend(ExtDef);
-                            if (ValExt == nullptr || ValExt->ConcreteTargetType != ReceiverType)
+                            continue;
+                        }
+                        for (const auto& Hdr : Session.declHeadersInModule(sema::ModuleId{ExtDef.ModuleIndex}))
+                        {
+                            if (Hdr.OwnerDef == ExtDef)
                             {
-                                continue;
-                            }
-                            for (const auto& Hdr : Session.declHeadersInModule(sema::ModuleId{ExtDef.ModuleIndex}))
-                            {
-                                if (Hdr.OwnerDef == ExtDef)
-                                {
-                                    AddDecl(Hdr, true);
-                                }
+                                AddDecl(Hdr, true);
                             }
                         }
                     }
@@ -1536,29 +1505,12 @@ namespace ink::toolchain::ide
             }
         }
 
-        static constexpr std::string_view CommonKeywords[] = {
-            "func",
-            "struct",
-            "class",
-            "enum",
-            "interface",
-            "extend",
-            "import",
-            "public",
-            "private",
-            "const",
-            "var",
-            "return",
-            "if",
-            "else",
-            "while",
-            "for",
-            "switch",
-            "comptime",
-            "async",
-            "await",
+        static constexpr std::string_view AllKeywords[] = {
+#define INK_KEYWORD(Name, DisplayName, Spelling) Spelling,
+#include "ink/lexical/keywords.def"
+#undef INK_KEYWORD
         };
-        for (const std::string_view Kw : CommonKeywords)
+        for (const std::string_view Kw : AllKeywords)
         {
             if (SeenLabels.insert(std::string(Kw)).second)
             {
@@ -1691,7 +1643,7 @@ namespace ink::toolchain::ide
                     }
                     else if (K == frontend::tokenizer::TokenKind::StringLiteral)
                     {
-                        Probe.Type = const_cast<sema::SemaSession&>(Session).typeTable().builtinString();
+                        Probe.Type = hir::TypeTable::builtinString();
                     }
                     else if (K == frontend::tokenizer::TokenKind::KwTrue || K == frontend::tokenizer::TokenKind::KwFalse)
                     {
@@ -1813,10 +1765,7 @@ namespace ink::toolchain::ide
         };
 
         SigHelpObserver Observer(Session, ActiveArgIdx);
-        auto& MutSession = const_cast<sema::SemaSession&>(Session);
-        sema::FfiValidator Ffi(MutSession);
-        sema::OverloadResolver Resolver(MutSession, Ffi);
-        static_cast<void>(Resolver.resolveDirectCall(CalleeName, Candidates, SyntheticArgs, SyntheticProbed, true, core::SourceId{}, CalleeTok.Span, false, nullptr, {}, {}, nullptr, &Observer));
+        sema::OverloadResolver::observeSignatureCandidates(Session, Candidates, SyntheticArgs, SyntheticProbed, Observer);
 
         if (Observer.Result.Signatures.empty())
         {
@@ -1964,7 +1913,7 @@ namespace ink::toolchain::ide
             }
             for (auto& Src : TrialReq.Node.SourceFiles)
             {
-                const std::string CanP = VirtualFileSystem::normalizePath(Src.PhysicalPath.string());
+                const std::string CanP = VirtualFileSystem::normalizePath(core::pathToUtf8(Src.PhysicalPath).value_or(""));
                 if (const auto EIt = EditedTexts.find(CanP); EIt != EditedTexts.end())
                 {
                     Src.InMemoryContent = EIt->second;

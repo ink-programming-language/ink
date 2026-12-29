@@ -138,20 +138,9 @@ int main(int Argc, char** Argv)
     }
 
     ink::core::StructuredDiagnosticFormatter Formatter(Sources, Style, ink::toolchain::cli::useColor(Style, Color));
-    if (Style == ink::core::DiagnosticOutputStyle::Sarif210 && !SuppressSarif)
+    for (auto& Line : Formatter.formatBatch(Collector.diagnostics(), CompilerName, ink::core::DefaultInkVersion.toString(), Result.Cancelled, SuppressSarif))
     {
-        writeRecord(*StderrLog, spdlog::level::err, Formatter.formatSarifLog(Collector.diagnostics(), CompilerName, ink::core::DefaultInkVersion.toString(), Result.Cancelled));
-    }
-    else
-    {
-        for (const auto& Entry : Collector.diagnostics())
-        {
-            writeRecord(*StderrLog, spdlog::level::err, Formatter.formatDiagnostic(Entry));
-        }
-        if (Result.Cancelled && Style == ink::core::DiagnosticOutputStyle::JsonLines)
-        {
-            writeRecord(*StderrLog, spdlog::level::err, Formatter.formatJsonCancellationSummary());
-        }
+        StderrLog->error("{}", Line);
     }
     return Result.ExitCode;
 }

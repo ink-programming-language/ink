@@ -160,16 +160,8 @@ namespace ink::frontend::ast
 
     std::string_view quoteDelimiterKindName(QuoteDelimiterKind Kind) noexcept
     {
-        switch (Kind)
-        {
-        case QuoteDelimiterKind::Brace:
-            return "{}";
-        case QuoteDelimiterKind::Paren:
-            return "()";
-        case QuoteDelimiterKind::Bracket:
-            return "[]";
-        }
-        return "unknown";
+        const auto Spec = describeQuoteDelimiter(Kind);
+        return Spec ? Spec->Name : "unknown";
     }
 
     std::string_view typeKindName(TypeKind Kind) noexcept

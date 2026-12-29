@@ -19,6 +19,7 @@ namespace ink::sema
     {
         // Cap eager dense host backing so synthetic target-sized locals fall back to sparse object slots.
         constexpr std::uint64_t MaxDenseScalarBackingBytes = 128ULL * 1024ULL * 1024ULL;
+        constexpr std::uint64_t MaxDenseObjectElements = 1ULL * 1024ULL * 1024ULL;
 
         template <core::DiagnosticKind Kind, typename... Args>
         core::Diagnostic makeError(core::SourceId Source, core::SourceRange Span, Args&&... Arguments)
@@ -85,9 +86,9 @@ namespace ink::sema
             return Layout->ByteSize;
         }
         const auto& Info = Types.get(Type);
-        if (const auto Prim = hir::primitiveByteSize(Info, Types.target()))
+        if (const auto Prim = hir::primitiveLayout(Types, Info, Types.target()))
         {
-            return Prim;
+            return Prim->first;
         }
         if (Info.Kind == hir::SemTypeKind::Slice || Info.Kind == hir::SemTypeKind::String)
         {
@@ -115,21 +116,24 @@ namespace ink::sema
         {
             return Layout->ByteAlign;
         }
-        const auto Size = byteSizeOfType(Type);
-        if (!Size)
-        {
-            return std::nullopt;
-        }
         const auto& Info = Types.get(Type);
+        if (const auto Prim = hir::primitiveLayout(Types, Info, Types.target()))
+        {
+            return Prim->second;
+        }
         if (Info.Kind == hir::SemTypeKind::Slice || Info.Kind == hir::SemTypeKind::String)
         {
-            return static_cast<std::uint64_t>(Types.target().pointerByteWidth());
+            return Types.target().pointerAlignment();
         }
         if (Info.Kind == hir::SemTypeKind::Array)
         {
             return byteAlignOfType(Info.ElementType);
         }
-        return std::max<std::uint64_t>(1U, *Size);
+        if (Info.Kind == hir::SemTypeKind::Void)
+        {
+            return 1ULL;
+        }
+        return std::nullopt;
     }
 
     bool ComptimeAllocTable::isScalarType(hir::TypeId Type) const noexcept
@@ -409,7 +413,7 @@ namespace ink::sema
                 Block.ScalarBytes.assign(static_cast<std::size_t>(Count * LeafCount * LeafBytes), 0U);
                 Block.InitBitmap.assign(static_cast<std::size_t>(Count * LeafCount), false);
             }
-            else if (Count <= MaxDenseScalarBackingBytes)
+            else if (Count <= MaxDenseObjectElements)
             {
                 Block.InitBitmap.assign(static_cast<std::size_t>(Count), false);
             }
@@ -417,7 +421,7 @@ namespace ink::sema
         else
         {
             LiveHeapSlots += Count;
-            if (Count <= MaxDenseScalarBackingBytes)
+            if (Count <= MaxDenseObjectElements)
             {
                 Block.InitBitmap.assign(static_cast<std::size_t>(Count), false);
             }
@@ -1244,7 +1248,7 @@ namespace ink::sema
                 }
                 if (CurType.Kind == hir::SemTypeKind::Array)
                 {
-                    if (CurType.ArrayCount > MaxDenseScalarBackingBytes)
+                    if (CurType.ArrayCount > MaxDenseObjectElements)
                     {
                         hir::TypeId LeafTy = Cur->Type;
                         for (std::size_t K = Depth; K < Path.size(); ++K)
@@ -1319,7 +1323,7 @@ namespace ink::sema
                         return &Cur->Elements.front();
                     }
                     const auto Count = CurType.ArrayCount;
-                    if (Count > MaxDenseScalarBackingBytes)
+                    if (Count > MaxDenseObjectElements)
                     {
                         return nullptr;
                     }

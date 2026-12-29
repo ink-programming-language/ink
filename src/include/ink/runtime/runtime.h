@@ -25,24 +25,23 @@ extern "C"
 
     enum InkPollStatus
     {
-        INK_POLL_PENDING = 0,
-        INK_POLL_READY = 1,
-        INK_POLL_CANCELLED = 2,
+#define INK_POLL_STATUS(CName, CppName, Code) INK_POLL_##CName = Code,
+#include "coroutine_abi.def"
+#undef INK_POLL_STATUS
     };
 
     enum InkGeneratorStatus
     {
-        INK_GEN_PENDING = 0,
-        INK_GEN_YIELDED = 1,
-        INK_GEN_CANCELLED = 2,
-        INK_GEN_EXHAUSTED = 3,
+#define INK_GEN_STATUS(CName, CppName, Code) INK_GEN_##CName = Code,
+#include "coroutine_abi.def"
+#undef INK_GEN_STATUS
     };
 
     enum InkRunState
     {
-        INK_RUN_STATE_PENDING = 0,
-        INK_RUN_STATE_COMPLETED = 1,
-        INK_RUN_STATE_CANCELLED = 2,
+#define INK_RUN_STATE(CName, CppName, Code) INK_RUN_STATE_##CName = Code,
+#include "coroutine_abi.def"
+#undef INK_RUN_STATE
     };
 
     enum
@@ -50,6 +49,8 @@ extern "C"
         INK_MUTEX_STORAGE_BYTES = 160,
         INK_MUTEX_STORAGE_ALIGN = 8,
     };
+
+#define INK_STRING_STATIC_TAG ((size_t)1U << (sizeof(size_t) * 8U - 1U))
 
     typedef struct InkString
     {
@@ -87,11 +88,8 @@ extern "C"
     bool __ink_decode_argv_utf8(const uint8_t* raw, InkString* out);
     bool __ink_decode_argv_utf16(const uint16_t* raw, InkString* out);
 
-    // Coordinated process exit service (shared by AOT programs and Stage 8 ProcessLoader).
+    // Compiler-emitted global destructor registration.
     void __ink_register_global_dtor(void* obj, void (*drop_fn)(void*));
-    void __ink_exit_service_drain(void);
-    bool __ink_exit_service_is_draining(void);
-    void __ink_exit_service_set_host_hooks(void (*pre_drain_fn)(void*), void (*post_drain_fn)(void*), void* user_data);
 
     // String and shortest round-trip floating-point formatting.
     void __ink_string_concat(InkString* out, const InkString* lhs, const InkString* rhs);
@@ -114,22 +112,13 @@ extern "C"
     uint8_t __ink_groups_drained(void* owner);
     void __ink_groups_check_exit(void* owner);
 
-    // Wait-source adapter primitives for std.task and runtime testing.
-    void* __ink_wait_token_retain(void* wake_token);
-    void __ink_wait_token_notify(void* wake_ref);
-    void __ink_wait_token_release(void* wake_ref);
-    uint64_t __ink_clock_now_ns(void);
-    void* __ink_timer_register(void* wake_token, uint64_t start_ns, uint64_t delay_ms);
-    void __ink_timer_unregister(void* timer_handle);
-    void* __ink_current_driver(void);
+#define INK_RUNTIME_API(ReturnType, Name, Params) ReturnType Name Params;
+#include "runtime_api.def"
+#undef INK_RUNTIME_API
 
 #define INK_TASK_API(ReturnType, Name, Params) ReturnType Name Params;
 #include "task_api.def"
 #undef INK_TASK_API
-
-    // Synchronous Generator runtime support for std.iter.
-    uint8_t __ink_generator_sync_next(void* frame, const void* dispatch, void* out);
-    void __ink_generator_destroy(void* frame, const void* dispatch);
 
 #ifdef __cplusplus
 }

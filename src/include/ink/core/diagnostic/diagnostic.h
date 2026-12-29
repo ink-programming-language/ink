@@ -56,6 +56,12 @@ namespace ink::core
         Note,
     };
 
+    enum class DiagnosticExitClass : std::uint8_t
+    {
+        CheckFailed,
+        InvocationFailed,
+    };
+
     enum class DiagnosticArgumentName : std::uint8_t
     {
 #define INK_DIAGNOSTIC_ARGUMENT_NAME(Name) Name,
@@ -81,7 +87,7 @@ namespace ink::core
 
     enum class DiagnosticKind : std::uint32_t
     {
-#define INK_DIAGNOSTIC(Name, Number, Domain, Code, Class, DefaultSeverity, DefaultMessage, FormatPattern, ArgumentSchema) Name = Number,
+#define INK_DIAGNOSTIC(Name, Number, Domain, Code, Class, DefaultSeverity, ExitClass, DefaultMessage, FormatPattern, ArgumentSchema) Name = Number,
 #include "ink/core/diagnostic/diagnostic.def"
 #undef INK_DIAGNOSTIC
     };
@@ -101,6 +107,7 @@ namespace ink::core
             const char* KindName = "Unknown";
             DiagnosticClass Classification = DiagnosticClass::Unknown;
             DiagnosticSeverity DefaultSeverity = DiagnosticSeverity::Unknown;
+            DiagnosticExitClass ExitClass = DiagnosticExitClass::CheckFailed;
             const char* DefaultMessage = "unknown diagnostic";
             const char* FormatPattern = "unknown diagnostic";
             std::span<const DiagnosticArgumentSpec> Arguments;
@@ -108,6 +115,7 @@ namespace ink::core
 
     const DiagnosticMetadata& diagnosticMetadata(DiagnosticKind Kind) noexcept;
     std::optional<DiagnosticKind> findDiagnosticKindByCode(std::string_view Code) noexcept;
+    std::optional<DiagnosticKind> findDiagnosticKindByName(std::string_view Name) noexcept;
     std::uint32_t diagnosticNumber(DiagnosticKind Kind) noexcept;
     const char* diagnosticCode(DiagnosticKind Kind) noexcept;
     const char* diagnosticKindName(DiagnosticKind Kind) noexcept;

@@ -1,3 +1,4 @@
+#include "ink/core/support/hex.h"
 #include "ink/core/support/json_string.h"
 #include "ink/toolchain/formats/json_mini.h"
 
@@ -11,23 +12,6 @@ namespace ink::toolchain::formats
 {
     namespace
     {
-        int hexVal(char Ch) noexcept
-        {
-            if (Ch >= '0' && Ch <= '9')
-            {
-                return Ch - '0';
-            }
-            if (Ch >= 'a' && Ch <= 'f')
-            {
-                return 10 + (Ch - 'a');
-            }
-            if (Ch >= 'A' && Ch <= 'F')
-            {
-                return 10 + (Ch - 'A');
-            }
-            return -1;
-        }
-
         class JsonParser final
         {
             public:
@@ -131,7 +115,7 @@ namespace ink::toolchain::formats
                                     char32_t Code = 0U;
                                     for (int I = 0; I < 4; ++I)
                                     {
-                                        const int V = hexVal(Text[Pos++]);
+                                        const int V = core::hexDigitValue(Text[Pos++]);
                                         if (V < 0)
                                         {
                                             return std::unexpected("invalid hex digit in JSON \\u escape");
@@ -148,7 +132,7 @@ namespace ink::toolchain::formats
                                         char32_t Low = 0U;
                                         for (int I = 0; I < 4; ++I)
                                         {
-                                            const int V = hexVal(Text[Pos++]);
+                                            const int V = core::hexDigitValue(Text[Pos++]);
                                             if (V < 0)
                                             {
                                                 return std::unexpected("invalid low surrogate hex digit");

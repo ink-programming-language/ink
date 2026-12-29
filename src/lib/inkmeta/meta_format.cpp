@@ -2,6 +2,7 @@
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/support/byte_io.h"
+#include "ink/core/support/file_io.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/core/support/native_path.h"
 #include "ink/core/support/unicode.h"
@@ -433,12 +434,8 @@ namespace ink::inkmeta
         }
 
         const std::uint64_t Seq = TempCounter.fetch_add(1U, std::memory_order_relaxed);
-#if defined(_WIN32)
-        const std::uint64_t Pid = static_cast<std::uint64_t>(GetCurrentProcessId());
-#else
-        const std::uint64_t Pid = static_cast<std::uint64_t>(::getpid());
-#endif
-        const std::filesystem::path TempPath = ParentDir / (DestPath.filename().string() + ".tmp." + std::to_string(Pid) + "." + std::to_string(Seq));
+        const std::uint64_t Pid = static_cast<std::uint64_t>(core::currentProcessId());
+        const std::filesystem::path TempPath = ParentDir / utf8ToPath(pathToUtf8(DestPath.filename()) + ".tmp." + std::to_string(Pid) + "." + std::to_string(Seq));
         const std::string TempUtf8 = pathToUtf8(TempPath);
 
         const auto CleanupTemp = [&]() noexcept
@@ -491,34 +488,11 @@ namespace ink::inkmeta
         }
         CloseHandle(Handle);
 
-        bool Replaced = false;
-        // Prefer NTFS POSIX-semantics atomic rename so open FILE_SHARE_DELETE readers of the previous generation
-        // never block publishing a new generation on Windows.
+        std::error_code ReplaceEc;
+        if (!core::atomicReplaceFile(TempPath, DestPath, ReplaceEc))
         {
-            const std::wstring& DestWide = DestPath.native();
-            HANDLE RenameHandle = CreateFileW(TempPath.native().c_str(), DELETE | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (RenameHandle != INVALID_HANDLE_VALUE)
-            {
-                const std::size_t NameBytes = DestWide.size() * sizeof(wchar_t);
-                const std::size_t InfoBytes = sizeof(FILE_RENAME_INFO) + NameBytes;
-                std::vector<std::uint8_t> Buf(InfoBytes, 0U);
-                auto* Info = reinterpret_cast<FILE_RENAME_INFO*>(Buf.data());
-                Info->Flags = FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
-                Info->RootDirectory = nullptr;
-                Info->FileNameLength = static_cast<DWORD>(NameBytes);
-                std::memcpy(Info->FileName, DestWide.data(), NameBytes);
-                if (SetFileInformationByHandle(RenameHandle, FileRenameInfoEx, Info, static_cast<DWORD>(InfoBytes)))
-                {
-                    Replaced = true;
-                }
-                CloseHandle(RenameHandle);
-            }
-        }
-        if (!Replaced && !MoveFileExW(TempPath.native().c_str(), DestPath.native().c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-        {
-            const DWORD LastErr = GetLastError();
             CleanupTemp();
-            return std::unexpected(makeIoError(MetaIoStage::Replace, FinalPath, "failed to atomically replace output file", std::error_code(static_cast<int>(LastErr), std::system_category())));
+            return std::unexpected(makeIoError(MetaIoStage::Replace, FinalPath, "failed to atomically replace output file", ReplaceEc));
         }
         return {};
 #else
@@ -813,6 +787,16 @@ namespace ink::inkmeta
         std::uint64_t Value = 0ULL;
         INK_RETURN_IF(!readULEB128(Value) || Value > std::numeric_limits<std::uint32_t>::max(), false);
         OutValue = static_cast<std::uint32_t>(Value);
+        return true;
+    }
+
+    bool RecordPayloadReader::readBoundedCount(std::uint32_t& OutCount, std::size_t MinBytesPerElement) noexcept
+    {
+        std::uint32_t Count = 0U;
+        INK_RETURN_IF(!readULEB32(Count), false);
+        const std::size_t MinElem = MinBytesPerElement == 0U ? 1U : MinBytesPerElement;
+        INK_RETURN_IF(static_cast<std::size_t>(Count) > remaining() / MinElem, false);
+        OutCount = Count;
         return true;
     }
 

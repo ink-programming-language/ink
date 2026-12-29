@@ -5,7 +5,9 @@
 #include "ink/sema/session/sema_ids.h"
 
 #include <cstdint>
+#include <optional>
 #include <span>
+#include <unordered_map>
 #include <vector>
 
 namespace ink::sema
@@ -23,6 +25,7 @@ namespace ink::sema
     {
         public:
             explicit TypeKeyEncoder(SemaSession& Session);
+            explicit TypeKeyEncoder(const SemaSession& Session);
 
             [[nodiscard]] bool belongsTo(const SemaSession& Owner) const noexcept
             {
@@ -38,6 +41,7 @@ namespace ink::sema
             [[nodiscard]] bool prepareStableDeclKeys(std::span<const ModuleId> PackageModules);
             // Empty on malformed or missing declaration provenance.
             std::vector<std::uint8_t> encodeStableDeclKey(hir::DefId DeclDef) const;
+            static std::optional<std::uint32_t> decodeStableDeclOrdinal(std::span<const std::uint8_t> StableDeclKeyBytes) noexcept;
             std::vector<std::uint8_t> encodeInstanceKey(const hir::MonomorphKey* Key) const;
             static std::uint64_t computeFnv1a64(std::span<const std::uint8_t> Bytes) noexcept;
 
@@ -52,7 +56,9 @@ namespace ink::sema
             void appendGenericArg(const hir::GenericArg& Arg, KeyWriter& Writer) const;
             void appendConstValuePayload(const ComptimeValue& Value, hir::TypeId ValType, KeyWriter& Writer) const;
 
-            SemaSession& Session;
+            const SemaSession& Session;
+            SemaSession* MutableSession = nullptr;
+            std::unordered_map<std::uint64_t, std::uint32_t> LocalStableOrdinals;
     };
 } // namespace ink::sema
 

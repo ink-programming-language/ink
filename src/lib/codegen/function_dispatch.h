@@ -11,10 +11,11 @@
 
 namespace ink::codegen
 {
-    inline constexpr std::uint8_t Pending = 0;
-    inline constexpr std::uint8_t Ready = 1;
-    inline constexpr std::uint8_t Cancelled = 2;
+#define INK_POLL_STATUS(CName, CppName, Code) inline constexpr std::uint8_t CppName = Code;
+#include "ink/runtime/coroutine_abi.def"
+#undef INK_POLL_STATUS
     inline constexpr std::uint8_t Exhausted = 3;
+    static_assert(Pending == 0 && Ready == 1 && Cancelled == 2);
 
     // Dispatch entries and executor helpers cross a C boundary. The raw
     // LLVM i8 type does not encode a target's unsigned extension rules.

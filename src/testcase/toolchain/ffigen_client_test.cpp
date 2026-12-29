@@ -339,8 +339,10 @@ namespace
                   "struct Point { int32_t x; int32_t y; };\n"
                   "struct Bits { unsigned a : 1; unsigned b : 3; };\n"
                   "enum Color { COLOR_RED = 1, COLOR_GREEN = 2 };\n"
+                  "enum UnsignedFlags { FLAG_NONE = 0U, FLAG_HIGH = 0x80000000U };\n"
                   "extern const int32_t g_limit;\n"
                   "int32_t add_points(struct Point a, struct Point b);\n"
+                  "void register_cb(int32_t (*cb)(int32_t));\n"
                   "void touch_bits(struct Bits* p);\n"
                   "void bad_bits_by_val(struct Bits b);\n");
 
@@ -358,7 +360,20 @@ namespace
             EXPECT_NE(InkOut.find("public enum Color"), std::string::npos);
             EXPECT_NE(InkOut.find("public const g_limit: i32;"), std::string::npos);
             EXPECT_NE(InkOut.find("public func add_points("), std::string::npos);
+            EXPECT_NE(InkOut.find("public func register_cb(cb: func_ptr(i32) -> i32) -> void;"), std::string::npos) << InkOut;
             EXPECT_NE(InkOut.find("public func touch_bits(p: *Bits) -> void;"), std::string::npos);
+        }
+
+        // 1b. Under System V ABI, an enum with 0x80000000U selects unsigned int -> u32 with unsigned constant spelling.
+        {
+            const fs::path UnsignedHeaderPath = Tmp.Root / "unsigned_enum.h";
+            writeText(UnsignedHeaderPath, "enum UnsignedFlags { FLAG_NONE = 0U, FLAG_HIGH = 0x80000000U };\n");
+            ffi::HeaderImportOptions Opts;
+            Opts.TargetSpec.Triple = "x86_64-unknown-linux-gnu";
+            auto Res = ffi::ClangHeaderImporter::importHeader(utf8Path(UnsignedHeaderPath), Opts);
+            ASSERT_TRUE(Res.has_value()) << "libclang System V import failed";
+            EXPECT_NE(Res->find("public enum UnsignedFlags : u32"), std::string::npos) << *Res;
+            EXPECT_NE(Res->find("case FLAG_HIGH = 2147483648;"), std::string::npos) << *Res;
         }
 
         // 2. Selecting bad_bits_by_val (bitfield struct by value) fails with INK-L0011!

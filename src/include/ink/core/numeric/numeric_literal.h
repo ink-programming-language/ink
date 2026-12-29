@@ -2,6 +2,7 @@
 #define INK_CORE_NUMERIC_NUMERIC_LITERAL_H
 
 #include "ink/core/support/expected.h"
+#include "ink/core/support/hex.h"
 #include "ink/core/support/macro_utils.h"
 
 #include <charconv>
@@ -29,10 +30,7 @@ namespace ink::core
 
     constexpr int digitValue(char Ch) noexcept
     {
-        INK_RETURN_IF(Ch >= '0' && Ch <= '9', Ch - '0');
-        INK_RETURN_IF(Ch >= 'a' && Ch <= 'f', Ch - 'a' + 10);
-        INK_RETURN_IF(Ch >= 'A' && Ch <= 'F', Ch - 'A' + 10);
-        return -1;
+        return hexDigitValue(Ch);
     }
 
     constexpr NumericBase numericBase(std::string_view Text) noexcept

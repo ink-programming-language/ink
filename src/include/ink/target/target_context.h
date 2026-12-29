@@ -262,7 +262,6 @@ namespace ink::target
             bool Unsupported = false;
     };
 
-    bool isKnownRiscVAbiFlagName(std::string_view Flag) noexcept;
     bool isSupportedRiscVAbiForArch(TargetArch Arch, std::string_view Flag) noexcept;
     RiscVAbiValidation validateRiscVAbiFlags(TargetArch Arch, std::span<const std::string> AbiFlags) noexcept;
 
@@ -426,6 +425,7 @@ namespace ink::target
 
             // Precondition: callers should verify supportsCallingConvention(Conv) before decorating.
             std::string decorateExternalSymbol(std::string_view RawName, CallingConvention Conv, bool IsFunction, std::uint64_t Win32ParamStackBytes = 0U) const;
+            std::string formatTriple() const;
 
             bool operator==(const TargetContext& Other) const noexcept = default;
 

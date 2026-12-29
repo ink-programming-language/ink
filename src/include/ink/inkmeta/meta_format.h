@@ -227,6 +227,7 @@ namespace ink::inkmeta
             bool readU64LE(std::uint64_t& OutValue) noexcept;
             bool readULEB128(std::uint64_t& OutValue) noexcept;
             bool readULEB32(std::uint32_t& OutValue) noexcept;
+            bool readBoundedCount(std::uint32_t& OutCount, std::size_t MinBytesPerElement = 1U) noexcept;
             bool readSLEB128(std::int64_t& OutValue) noexcept;
             bool readLocalRef(LocalRef& OutRef) noexcept;
             bool readUuid(std::array<std::uint8_t, 16>& OutUuid) noexcept;

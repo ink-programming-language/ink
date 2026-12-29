@@ -1,6 +1,7 @@
 #include "ink/toolchain/docgen/doc_builder.h"
 
 #include "ink/frontend/ast/ast_decl.h"
+#include "ink/lexical/identifier.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -338,7 +339,7 @@ namespace ink::toolchain::docgen
             {
                 return false;
             }
-            return SourceText.substr(B, E - B).starts_with("///");
+            return lexical::isLineDocComment(SourceText.substr(B, E - B));
         };
 
         const core::SourceRange LastComment = SortedComments[*LastIdx];

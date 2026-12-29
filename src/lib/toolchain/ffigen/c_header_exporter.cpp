@@ -591,44 +591,12 @@ namespace ink::toolchain::ffigen
         }
 
         // Hydrate target and dependency stores into an isolated temporary SemaSession.
-        core::SourceManager Sources;
-        core::CollectingDiagnosticConsumer Collector;
-        core::DiagnosticEngine DiagEngine(Sources);
-        core::ScopedDiagnosticConsumer Sub(DiagEngine, Collector);
-        frontend::FrontendContext Frontend(Sources, DiagEngine);
-        sema::SemaContext SemaCtx(Frontend, core::SemaConfigLimits{});
-        sema::SemaSessionOptions SemaOpts;
-        SemaOpts.CurrentPackageName = std::string(TargetStore.packageName());
-        SemaOpts.Mode = TargetStore.manifest().Mode;
-        sema::SemaSession Session(SemaCtx, Target, std::move(SemaOpts));
-
-        inkmeta::ScopedMetadataSession SessionGuard(Registry);
-        for (const auto& Store : Registry.stores())
+        auto InspRes = inkmeta::MetadataInspectionSession::open(Registry, TargetStore, Target);
+        if (!InspRes)
         {
-            if (auto Att = Store->attachModulesToSession(Session); !Att)
-            {
-                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolFfiExportUnsupported>({}, std::string(Store->packageName()), "failed to attach metadata store: " + Att.error().Message));
-            }
+            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolFfiExportUnsupported>({}, std::string(TargetStore.packageName()), "failed to attach metadata store: " + InspRes.error().Message));
         }
-        struct ScopedTargetBinding
-        {
-                inkmeta::PackageMetadataStore* Store = nullptr;
-                ~ScopedTargetBinding()
-                {
-                    if (Store != nullptr)
-                    {
-                        Store->clearSessionBindings();
-                    }
-                }
-        } TargetGuard;
-        if (Registry.findPackage(TargetStore.packageName()) == nullptr)
-        {
-            TargetGuard.Store = &TargetStore;
-            if (auto Att = TargetStore.attachModulesToSession(Session); !Att)
-            {
-                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolFfiExportUnsupported>({}, std::string(TargetStore.packageName()), "failed to attach target metadata store: " + Att.error().Message));
-            }
-        }
+        sema::SemaSession& Session = InspRes->session();
 
         ExportContext Ctx{Session, TargetStore, Target, Options};
 

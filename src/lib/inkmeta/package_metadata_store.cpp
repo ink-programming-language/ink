@@ -1,15 +1,19 @@
 #include "ink/inkmeta/package_metadata_store.h"
 
+#include "ink/core/diagnostic/diagnostic_consumer.h"
+#include "ink/core/diagnostic/diagnostic_engine.h"
 #include "ink/core/name/name_pool.h"
 #include "ink/core/numeric/integer_bits.h"
 #include "ink/core/source/source_manager.h"
 #include "ink/core/support/core_define.h"
+#include "ink/core/support/file_io.h"
 #include "ink/core/support/file_lock.h"
 #include "ink/core/support/hash.h"
 #include "ink/core/support/hex.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/core/support/native_path.h"
 #include "ink/core/support/sha256.h"
+#include "ink/frontend/context.h"
 #include "ink/inkmeta/inkmeta_module_provider.h"
 #include "ink/inkmeta/manifest_lite.h"
 #include "ink/sema/comptime/comptime_value.h"
@@ -17,6 +21,7 @@
 #include "ink/sema/resolve/hygiene_table.h"
 #include "ink/sema/resolve/module_graph.h"
 #include "ink/sema/resolve/name_resolver.h"
+#include "ink/sema/session/sema_context.h"
 #include "wire_codec.h"
 #include "package_store_error.h"
 
@@ -121,7 +126,7 @@ namespace ink::inkmeta
                     {
                         return std::unexpected(makeIoStoreError(MetaIoStage::AcquirePublicationLock, ManifestPath, "failed to create manifest directory: " + Ec.message(), Ec));
                     }
-                    const std::filesystem::path LockPath = Parent / (Path.filename().string() + ".publock");
+                    const std::filesystem::path LockPath = Parent / toFsPath(pathToUtf8(Path.filename()) + ".publock");
                     auto Acquired = core::ScopedFileLock::acquireExclusive(LockPath);
                     if (!Acquired)
                     {
@@ -288,11 +293,7 @@ namespace ink::inkmeta
             return std::unexpected(makeIoStoreError(MetaIoStage::AcquireReadLease, ManifestPath, "failed to create lease directory: " + Ec.message(), Ec));
         }
         const std::uint64_t Seq = LeaseSeq.fetch_add(1U, std::memory_order_relaxed);
-#if defined(_WIN32)
-        const std::uint64_t Pid = static_cast<std::uint64_t>(GetCurrentProcessId());
-#else
-        const std::uint64_t Pid = static_cast<std::uint64_t>(::getpid());
-#endif
+        const std::uint64_t Pid = static_cast<std::uint64_t>(core::currentProcessId());
         const std::filesystem::path LeaseFile = LeaseDir / (uuidToHex(BuildUuid) + "." + std::to_string(Pid) + "." + std::to_string(Seq) + ".lease");
         const std::string LeaseUtf8 = pathToUtf8(LeaseFile);
 
@@ -405,9 +406,9 @@ namespace ink::inkmeta
             std::filesystem::path ReservedCode;
             if (!OutputCodeArtifactPath.empty())
             {
-                const std::string Stem = CodeBase.stem().string();
-                const std::string Ext = CodeBase.extension().string();
-                ReservedCode = (CodeBase.has_parent_path() ? CodeBase.parent_path() : std::filesystem::path(".")) / (Stem + "." + UuidHex + Ext);
+                const std::string Stem = pathToUtf8(CodeBase.stem());
+                const std::string Ext = pathToUtf8(CodeBase.extension());
+                ReservedCode = (CodeBase.has_parent_path() ? CodeBase.parent_path() : std::filesystem::path(".")) / toFsPath(Stem + "." + UuidHex + Ext);
                 if (std::filesystem::exists(ReservedCode, Ec))
                 {
                     continue;
@@ -1599,5 +1600,134 @@ namespace ink::inkmeta
             return core::makeDiagnostic<core::DiagnosticKind::InkMetaIncompatibleDependency>({}, Failure.ArtifactPath, Failure.Message);
         }
         return core::makeDiagnostic<core::DiagnosticKind::InkMetaContainerCorrupted>({}, Failure.ArtifactPath, Failure.Message);
+    }
+
+    struct MetadataInspectionSession::Impl final
+    {
+            target::TargetContext Target;
+            core::SourceManager Sources;
+            core::CollectingDiagnosticConsumer Collector;
+            core::DiagnosticEngine Diags;
+            core::ScopedDiagnosticConsumer Sub;
+            frontend::FrontendContext Frontend;
+            sema::SemaContext SemaCtx;
+            sema::SemaSession Session;
+            PackageStoreRegistry* Registry = nullptr;
+            std::vector<PackageMetadataStore*> ExtraStores;
+
+            Impl(target::TargetContext TargetValue, sema::SemaSessionOptions Opts, PackageStoreRegistry* RegistryPtr)
+                : Target(std::move(TargetValue)),
+                  Diags(Sources),
+                  Sub(Diags, Collector),
+                  Frontend(Sources, Diags),
+                  SemaCtx(Frontend, core::SemaConfigLimits{}),
+                  Session(SemaCtx, Target, std::move(Opts)),
+                  Registry(RegistryPtr)
+            {
+            }
+
+            ~Impl() noexcept
+            {
+                if (Registry != nullptr)
+                {
+                    Registry->clearAllSessionBindings();
+                }
+                for (PackageMetadataStore* Store : ExtraStores)
+                {
+                    if (Store != nullptr)
+                    {
+                        Store->clearSessionBindings();
+                    }
+                }
+            }
+    };
+
+    MetadataInspectionSession::MetadataInspectionSession(std::unique_ptr<Impl> State) noexcept
+        : State(std::move(State))
+    {
+    }
+
+    MetadataInspectionSession::~MetadataInspectionSession() = default;
+    MetadataInspectionSession::MetadataInspectionSession(MetadataInspectionSession&&) noexcept = default;
+    MetadataInspectionSession& MetadataInspectionSession::operator=(MetadataInspectionSession&&) noexcept = default;
+
+    std::expected<MetadataInspectionSession, MetaError> MetadataInspectionSession::open(PackageStoreRegistry& Registry, PackageMetadataStore& TargetStore, const target::TargetContext& Target)
+    {
+        Registry.clearAllSessionBindings();
+        sema::SemaSessionOptions Opts;
+        Opts.CurrentPackageName = std::string(TargetStore.packageName());
+        Opts.PackageSemVer = TargetStore.manifest().PackageSemVer;
+        Opts.Mode = TargetStore.manifest().Mode;
+        auto State = std::make_unique<Impl>(Target, std::move(Opts), &Registry);
+
+        for (const auto& Store : Registry.stores())
+        {
+            if (auto Attached = Store->attachModulesToSession(State->Session); !Attached)
+            {
+                return std::unexpected(std::move(Attached.error()));
+            }
+        }
+        if (Registry.findPackage(TargetStore.packageName()) == nullptr)
+        {
+            TargetStore.clearSessionBindings();
+            State->ExtraStores.push_back(&TargetStore);
+            if (auto Attached = TargetStore.attachModulesToSession(State->Session); !Attached)
+            {
+                return std::unexpected(std::move(Attached.error()));
+            }
+        }
+        return MetadataInspectionSession(std::move(State));
+    }
+
+    std::expected<MetadataInspectionSession, MetaError> MetadataInspectionSession::open(PackageStoreRegistry& Registry, PackageMetadataStore& TargetStore)
+    {
+        return open(Registry, TargetStore, targetFromManifest(TargetStore.manifest()));
+    }
+
+    std::expected<MetadataInspectionSession, MetaError> MetadataInspectionSession::openForStore(PackageMetadataStore& Store, std::vector<sema::ModuleId>* OutAttachedModules)
+    {
+        const auto& Manifest = Store.manifest();
+        sema::SemaSessionOptions Opts;
+        Opts.CurrentPackageName = Manifest.PackageName;
+        Opts.PackageSemVer = Manifest.PackageSemVer;
+        Opts.Mode = Manifest.Mode;
+        auto State = std::make_unique<Impl>(targetFromManifest(Manifest), std::move(Opts), nullptr);
+
+        Store.clearSessionBindings();
+        State->ExtraStores.push_back(&Store);
+        for (PackageMetadataStore* Dep : Store.resolvedDependencies())
+        {
+            if (Dep != nullptr)
+            {
+                Dep->clearSessionBindings();
+                State->ExtraStores.push_back(Dep);
+                static_cast<void>(Dep->attachModulesToSession(State->Session));
+            }
+        }
+        auto Attached = Store.attachModulesToSession(State->Session);
+        if (!Attached)
+        {
+            return std::unexpected(std::move(Attached.error()));
+        }
+        if (OutAttachedModules != nullptr)
+        {
+            *OutAttachedModules = std::move(*Attached);
+        }
+        return MetadataInspectionSession(std::move(State));
+    }
+
+    sema::SemaSession& MetadataInspectionSession::session() noexcept
+    {
+        return State->Session;
+    }
+
+    const sema::SemaSession& MetadataInspectionSession::session() const noexcept
+    {
+        return State->Session;
+    }
+
+    const target::TargetContext& MetadataInspectionSession::target() const noexcept
+    {
+        return State->Target;
     }
 } // namespace ink::inkmeta

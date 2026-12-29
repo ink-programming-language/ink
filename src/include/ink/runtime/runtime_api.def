@@ -1,0 +1,20 @@
+// Runtime C APIs outside compiler-emitted runtime_entries.def and std.task task_api.def.
+// Consumed by ink/runtime/runtime.h and the native ProcessLoader symbol table.
+
+// Coordinated process exit service.
+INK_RUNTIME_API(void, __ink_exit_service_drain, (void))
+INK_RUNTIME_API(bool, __ink_exit_service_is_draining, (void))
+INK_RUNTIME_API(void, __ink_exit_service_set_host_hooks, (void (*pre_drain_fn)(void*), void (*post_drain_fn)(void*), void* user_data))
+
+// Wait-source adapter primitives for std.task and runtime testing.
+INK_RUNTIME_API(void*, __ink_wait_token_retain, (void* wake_token))
+INK_RUNTIME_API(void, __ink_wait_token_notify, (void* wake_ref))
+INK_RUNTIME_API(void, __ink_wait_token_release, (void* wake_ref))
+INK_RUNTIME_API(uint64_t, __ink_clock_now_ns, (void))
+INK_RUNTIME_API(void*, __ink_timer_register, (void* wake_token, uint64_t start_ns, uint64_t delay_ms))
+INK_RUNTIME_API(void, __ink_timer_unregister, (void* timer_handle))
+INK_RUNTIME_API(void*, __ink_current_driver, (void))
+
+// Synchronous Generator runtime support for std.iter.
+INK_RUNTIME_API(uint8_t, __ink_generator_sync_next, (void* frame, const void* dispatch, void* out))
+INK_RUNTIME_API(void, __ink_generator_destroy, (void* frame, const void* dispatch))

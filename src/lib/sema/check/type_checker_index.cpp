@@ -68,14 +68,19 @@ namespace ink::sema
         return callResult(Desc);
     }
 
-    std::optional<DirectCallPlan> TypeChecker::resolveIndexGetter(const frontend::ast::SubscriptOrGenericExpr& Index, ScopeId Scope, const CheckedExprResult& Base, std::span<CheckedExprResult> Keys, std::span<const hir::DefId> Methods, core::SourceRange Span)
+    std::optional<DirectCallPlan> TypeChecker::resolveIndexGetter(const frontend::ast::SubscriptOrGenericExpr& Index, ScopeId Scope, const CheckedExprResult& Base, std::span<CheckedExprResult> Keys, core::SourceRange Span, bool* OutHasAnyCandidates)
     {
         const auto Probe = [&](std::size_t I, hir::TypeId Parameter)
         {
             return matchLiteral(Index.Args[I], Keys[I], Scope, Parameter);
         };
-        const GenericCallContext GenCtx{.CallScope = Scope, .DefaultHostInstance = Session.typeTable().get(Base.Type).InstanceKey};
-        auto Plan = Overloads.resolveDirectCall(protocolName(ProtocolMethod::GetItem), Methods, Index.Args, Keys, Active->IsComptimeOnly, Active->Source, Span, true, Base.expression(), Probe, {}, &GenCtx);
+        const bool DeferEmptyDiag = OutHasAnyCandidates != nullptr;
+        bool HasAny = false;
+        auto Plan = resolveInstanceMethodCall(protocolName(ProtocolMethod::GetItem), Base, Index.Args, Keys, Scope, Span, true, Probe, &HasAny, nullptr, !DeferEmptyDiag);
+        if (OutHasAnyCandidates != nullptr)
+        {
+            *OutHasAnyCandidates = HasAny;
+        }
         INK_RETURN_IF(!Plan, std::nullopt);
         for (std::size_t I = 0; I < Keys.size(); ++I)
         {
@@ -90,8 +95,7 @@ namespace ink::sema
         auto& Builder = *Active->Builder;
         const auto Span = Stmt.getSourceRange();
         const auto Keys = Values.subspan(1);
-        const auto Methods = lookupInstanceMethods(Base, core::NamePool::instance().intern(protocolName(ProtocolMethod::GetItem)), Span);
-        auto Getter = resolveIndexGetter(Index, Scope, Base, Keys, Methods, Span);
+        auto Getter = resolveIndexGetter(Index, Scope, Base, Keys, Span);
         INK_RETURN_IF(!Getter, nullptr);
         const auto ReturnType = Getter->Detail->Signature.CanonicalSig.ReturnType;
         const auto& Return = Table.get(ReturnType);
@@ -174,8 +178,7 @@ namespace ink::sema
                 Keys[I].Payload = Builder.buildMoveSlot(OwnedKeys[I], Keys[I].Type, Index.Args[I].Span);
             }
         }
-        const auto Writers = lookupInstanceMethods(Base, core::NamePool::instance().intern(protocolName(ProtocolMethod::SetItem)), Span);
-        const auto Setter = Overloads.resolveDirectCall(protocolName(ProtocolMethod::SetItem), Writers, Raw, Values, Active->IsComptimeOnly, Active->Source, Span, true, Base.expression());
+        const auto Setter = resolveInstanceMethodCall(protocolName(ProtocolMethod::SetItem), Base, Raw, Values, Scope, Span, true);
         INK_RETURN_IF(!Setter, nullptr);
         // A borrowed key stays in its first slot until the setter returns.
         for (std::size_t I = 0; I < Keys.size(); ++I)
@@ -255,21 +258,16 @@ namespace ink::sema
             {
                 CandidateEffectScope Trial(Diags, Effects);
                 SfinaeDiagTrap Trap(Diags);
-                CandidateHosts HostInstances;
-                const auto Methods = lookupInstanceMethods(Base, core::NamePool::instance().intern(Name), Span, nullptr, nullptr, &HostInstances);
-                INK_RETURN_IF(Trap.encounteredHardError(), false);
-                auto& Plan = IsSetter ? Setter : Getter;
-                if (!Methods.empty())
+                std::vector<hir::DefId> Methods;
+                bool HasCandidates = false;
+                const auto Offset = IsSetter ? 0U : 1U;
+                const auto Match = [&](std::size_t I, hir::TypeId Parameter)
                 {
-                    const auto Offset = IsSetter ? 0U : 1U;
-                    const auto Match = [&](std::size_t I, hir::TypeId Parameter)
-                    {
-                        return matchLiteral(Raw[I + Offset], Values[I + Offset], Scope, Parameter);
-                    };
-                    const GenericCallContext GenCtx{.CallScope = Scope, .DefaultHostInstance = Session.typeTable().get(Base.Type).InstanceKey, .HostInstances = &HostInstances};
-                    Plan = Overloads.resolveDirectCall(Name, Methods, Raw.subspan(Offset), Values.subspan(Offset), Active->IsComptimeOnly, Active->Source, Span, true, Base.expression(), Match, {}, &GenCtx);
-                    INK_RETURN_IF(Trap.encounteredHardError(), false);
-                }
+                    return matchLiteral(Raw[I + Offset], Values[I + Offset], Scope, Parameter);
+                };
+                auto& Plan = IsSetter ? Setter : Getter;
+                Plan = resolveInstanceMethodCall(Name, Base, Raw.subspan(Offset), Values.subspan(Offset), Scope, Span, true, Match, &HasCandidates, &Methods, false);
+                INK_RETURN_IF(Trap.encounteredHardError(), false);
                 if (Plan && !IsSetter)
                 {
                     const auto& Return = Session.typeTable().get(Plan->Detail->Signature.CanonicalSig.ReturnType);
@@ -378,15 +376,15 @@ namespace ink::sema
         INK_RETURN_IF(Base.isError() || !Base.expression(), Err);
         const auto Kind = Table.get(Base.Type).Kind;
         INK_RETURN_IF(Kind != hir::SemTypeKind::Nominal && Kind != hir::SemTypeKind::NominalInstance, checkBuiltinIndex(Expr, CurrentScope, std::move(Base)));
-        const auto Methods = lookupInstanceMethods(Base, core::NamePool::instance().intern(protocolName(ProtocolMethod::GetItem)), Span);
-        INK_RETURN_IF(Methods.empty(), errorExpr<core::DiagnosticKind::SemaExprNotCallableIndexableOrDeref>(Span, formatTypeName(Session, Base.Type), "indexed"));
         std::vector<CheckedExprResult> Keys;
         for (const auto& Arg : Expr.Args)
         {
             INK_RETURN_IF(Arg.Label, errorExpr<core::DiagnosticKind::SemaNoMatchingOverload>(Arg.Span, protocolName(ProtocolMethod::GetItem), "index arguments cannot be named"));
             INK_RETURN_IF(!probeArgument(Arg, CurrentScope, Keys.emplace_back()), Err);
         }
-        const auto Plan = resolveIndexGetter(Expr, CurrentScope, Base, Keys, Methods, Span);
+        bool HasCandidates = false;
+        const auto Plan = resolveIndexGetter(Expr, CurrentScope, Base, Keys, Span, &HasCandidates);
+        INK_RETURN_IF(!HasCandidates, errorExpr<core::DiagnosticKind::SemaExprNotCallableIndexableOrDeref>(Span, formatTypeName(Session, Base.Type), "indexed"));
         INK_RETURN_IF(!Plan, Err);
         return buildProtocolCall(*Plan, Base, Expr.Args, Keys, Span, false);
     }

@@ -110,8 +110,7 @@ namespace ink::llvm_target
 
     inline bool matchesTargetTriple(const target::TargetContext& Target, std::string_view TripleStr)
     {
-        const bool IsRiscV = Target.arch() == TargetArch::RiscV32 || Target.arch() == TargetArch::RiscV64;
-        const bool AllowedAbiFlags = Target.abiFlags().empty() || (IsRiscV && !Target.riscvAbiName().empty());
+        const bool AllowedAbiFlags = Target.abiFlags().empty() || (Target.isRiscV() && !Target.riscvAbiName().empty());
         if (TripleStr.empty() || Target.arch() == TargetArch::Unknown || Target.backend() != target::TargetBackend::AOT || !AllowedAbiFlags || Target.cpu().empty())
         {
             return false;
@@ -167,10 +166,10 @@ namespace ink::llvm_target
         switch (Target.os())
         {
         case TargetOS::Windows:
-            Raw = ArchPart + "-pc-windows-" + std::string(Env.empty() ? target::MsvcAbiEnvironment : Env);
+            Raw = ArchPart + "-pc-windows-" + std::string(Env);
             break;
         case TargetOS::Linux:
-            Raw = ArchPart + "-unknown-linux-" + std::string(Env.empty() ? target::GnuAbiEnvironment : Env);
+            Raw = ArchPart + "-unknown-linux-" + std::string(Env);
             break;
         case TargetOS::MacOS:
             Raw = ArchPart + "-apple-darwin";

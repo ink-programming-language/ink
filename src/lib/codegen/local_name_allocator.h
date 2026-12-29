@@ -256,8 +256,7 @@ namespace ink::codegen
 
                 for (const hir::TargetHelperEntry& Helper : hir::TargetHelperTable::entriesForTarget(Target))
                 {
-                    const auto Cc = Helper.LinkerDecoration == hir::HelperLinkerDecoration::CallingConvention ? hir::toCallingConvention(Helper.Signature.Abi) : target::CallingConvention::DefaultC;
-                    const std::string Decorated = Target.decorateExternalSymbol(Helper.SymbolName, Cc, !Helper.Signature.IsData);
+                    const std::string Decorated = hir::TargetHelperTable::decoratedSymbolName(Target, Helper);
                     reserveMachineSymbol(Decorated);
                     reserveLlvmName(Helper.SymbolName);
                 }

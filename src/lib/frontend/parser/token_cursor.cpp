@@ -35,45 +35,20 @@ namespace ink::frontend::parser
 
         TokenKind openingDelimiterKind(ast::QuoteDelimiterKind Kind) noexcept
         {
-            switch (Kind)
-            {
-            case ast::QuoteDelimiterKind::Brace:
-                return TokenKind::LBrace;
-            case ast::QuoteDelimiterKind::Paren:
-                return TokenKind::LParen;
-            case ast::QuoteDelimiterKind::Bracket:
-                return TokenKind::LBracket;
-            }
-            return TokenKind::LBrace;
+            const auto Spec = ast::describeQuoteDelimiter(Kind);
+            return Spec ? Spec->OpenToken : TokenKind::LBrace;
         }
 
         TokenKind closingDelimiterKind(ast::QuoteDelimiterKind Kind) noexcept
         {
-            switch (Kind)
-            {
-            case ast::QuoteDelimiterKind::Brace:
-                return TokenKind::RBrace;
-            case ast::QuoteDelimiterKind::Paren:
-                return TokenKind::RParen;
-            case ast::QuoteDelimiterKind::Bracket:
-                return TokenKind::RBracket;
-            }
-            return TokenKind::RBrace;
+            const auto Spec = ast::describeQuoteDelimiter(Kind);
+            return Spec ? Spec->CloseToken : TokenKind::RBrace;
         }
 
         TokenKind matchingCloseDelimiter(TokenKind OpenKind) noexcept
         {
-            switch (OpenKind)
-            {
-            case TokenKind::LParen:
-                return TokenKind::RParen;
-            case TokenKind::LBracket:
-                return TokenKind::RBracket;
-            case TokenKind::LBrace:
-                return TokenKind::RBrace;
-            default:
-                return TokenKind::EndOfFile;
-            }
+            const auto Spec = ast::describeQuoteOpenToken(OpenKind);
+            return Spec ? Spec->CloseToken : TokenKind::EndOfFile;
         }
     } // namespace
 

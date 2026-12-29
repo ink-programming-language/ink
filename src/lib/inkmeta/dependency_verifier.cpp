@@ -40,14 +40,7 @@ namespace ink::inkmeta
 
         std::optional<core::DiagnosticKind> findDiagnosticKindByName(std::string_view Name) noexcept
         {
-#define INK_DIAGNOSTIC(DiagName, Number, Domain, Code, Class, DefaultSeverity, DefaultMessage, FormatPattern, ArgumentSchema) \
-    if (Name == #DiagName)                                                                                                    \
-    {                                                                                                                         \
-        return core::DiagnosticKind::DiagName;                                                                                \
-    }
-#include "ink/core/diagnostic/diagnostic.def"
-#undef INK_DIAGNOSTIC
-            return std::nullopt;
+            return core::findDiagnosticKindByName(Name);
         }
 
         bool readDiagnosticArg(RecordPayloadReader& In, core::DiagnosticArgument& Out)
@@ -555,17 +548,6 @@ namespace ink::inkmeta
         return true;
     }
 
-    std::expected<bool, MetaError> InkMetaDependencyVerifier::verifyCachedQueryDependencies(const PackageMetadataStore& Store, LocalRef QueryDepRecordRef) const
-    {
-        auto Rec = Store.container().readRecord(QueryDepRecordRef, MetaRecordKind::QueryResultDepRecord);
-        if (!Rec)
-        {
-            return std::unexpected(std::move(Rec.error()));
-        }
-        // A readable payload does not prove the query dependencies and probes are complete.
-        return false;
-    }
-
     std::expected<bool, MetaError> InkMetaDependencyVerifier::verifyExternalFileDependencies(const PackageMetadataStore& Store, std::span<const LocalRef> FileDepRefs) const
     {
         std::unordered_map<const PackageMetadataStore*, std::unordered_set<std::string>> Modules;
@@ -674,7 +656,7 @@ namespace ink::inkmeta
         return false;
     }
 
-    std::expected<std::optional<std::vector<core::Diagnostic>>, MetaError> InkMetaDependencyVerifier::restoreSemanticWarnings(const PackageMetadataStore& Store) const
+    std::expected<std::optional<std::vector<core::Diagnostic>>, MetaError> InkMetaDependencyVerifier::restoreSemanticWarnings(PackageMetadataStore& Store) const
     {
         auto InputsOpt = inputsFor(Store);
         if (!InputsOpt)
@@ -686,7 +668,6 @@ namespace ink::inkmeta
             return std::nullopt;
         }
 
-        auto& MutableStore = const_cast<PackageMetadataStore&>(Store);
         std::vector<core::Diagnostic> Result;
         Result.reserve((*InputsOpt)->Warnings.size());
         for (const auto& W : (*InputsOpt)->Warnings)
@@ -699,7 +680,7 @@ namespace ink::inkmeta
             core::SourceId SrcId;
             if (!W.SourceRef.isNull())
             {
-                auto S = MutableStore.decodeOrGetSourceFile(Session, W.SourceRef);
+                auto S = Store.decodeOrGetSourceFile(Session, W.SourceRef);
                 if (!S)
                 {
                     return std::unexpected(std::move(S.error()));
@@ -722,7 +703,7 @@ namespace ink::inkmeta
                 core::SourceId RelSrc;
                 if (!Rel.SourceRef.isNull())
                 {
-                    auto RS = MutableStore.decodeOrGetSourceFile(Session, Rel.SourceRef);
+                    auto RS = Store.decodeOrGetSourceFile(Session, Rel.SourceRef);
                     if (!RS)
                     {
                         return std::unexpected(std::move(RS.error()));

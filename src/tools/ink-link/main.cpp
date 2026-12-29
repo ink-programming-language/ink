@@ -61,6 +61,7 @@ int main(int Argc, char** Argv)
     std::string StdoutText;
     auto Style = DiagnosticOutputStyle::Human;
     auto Color = ColorPolicy::Auto;
+    bool SuppressSarif = false;
 
     const auto FullArgs = ink::toolchain::cli::collectUtf8Arguments(Argc, Argv);
     if (!FullArgs || FullArgs->empty())
@@ -80,10 +81,12 @@ int main(int Argc, char** Argv)
         }
         else if (Parsed->ShowHelp)
         {
+            SuppressSarif = true;
             StdoutText = ProgramLinker::buildHelpText();
         }
         else if (Parsed->ShowVersion)
         {
+            SuppressSarif = true;
             StdoutText = std::string(ToolName) + " " + DefaultInkVersion.toString() + "\n";
         }
         else
@@ -107,16 +110,9 @@ int main(int Argc, char** Argv)
         writeRecord(*StdoutLog, spdlog::level::info, std::move(StdoutText));
     }
     StructuredDiagnosticFormatter Formatter(Sources, Style, ink::toolchain::cli::useColor(Style, Color));
-    if (Style == DiagnosticOutputStyle::Sarif210)
+    for (auto& Line : Formatter.formatBatch(Collector.diagnostics(), ToolName, DefaultInkVersion.toString(), ExitCode == ToolExitCode::Cancelled, SuppressSarif))
     {
-        writeRecord(*StderrLog, spdlog::level::err, Formatter.formatSarifLog(Collector.diagnostics(), ToolName, DefaultInkVersion.toString(), ExitCode == ToolExitCode::Cancelled));
-    }
-    else
-    {
-        for (const auto& Entry : Collector.diagnostics())
-        {
-            writeRecord(*StderrLog, spdlog::level::err, Formatter.formatDiagnostic(Entry));
-        }
+        StderrLog->error("{}", Line);
     }
     StdoutLog->flush();
     StderrLog->flush();

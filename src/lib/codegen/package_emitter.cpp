@@ -395,7 +395,7 @@ namespace ink::codegen
                 if (CrossTuLinkOnce)
                 {
                     Drop->setVisibility(llvm::GlobalValue::HiddenVisibility);
-                    if (LlvmMod.getTargetTriple().isOSBinFormatCOFF())
+                    if (!LlvmMod.getTargetTriple().isOSBinFormatMachO())
                     {
                         Drop->setComdat(LlvmMod.getOrInsertComdat(DropName));
                     }
@@ -417,7 +417,7 @@ namespace ink::codegen
             {
                 Drop->setLinkage(llvm::GlobalValue::LinkOnceODRLinkage);
                 Drop->setVisibility(llvm::GlobalValue::HiddenVisibility);
-                if (LlvmMod.getTargetTriple().isOSBinFormatCOFF())
+                if (!LlvmMod.getTargetTriple().isOSBinFormatMachO())
                 {
                     Drop->setComdat(LlvmMod.getOrInsertComdat(DropName));
                 }

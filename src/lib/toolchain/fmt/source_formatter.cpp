@@ -3,9 +3,11 @@
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/diagnostic/diagnostic_consumer.h"
+#include "ink/core/support/file_io.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/core/support/native_path.h"
 #include "ink/frontend/context.h"
+#include "ink/lexical/identifier.h"
 #include "ink/frontend/parser/parser.h"
 #include "ink/frontend/preprocessor/preprocessor.h"
 #include "ink/frontend/tokenizer/tokenizer.h"
@@ -38,19 +40,7 @@ namespace ink::toolchain::fmt
 
         bool isDocCommentText(std::string_view Raw) noexcept
         {
-            if (Raw.starts_with("///") && !Raw.starts_with("////"))
-            {
-                return true;
-            }
-            if (Raw.starts_with("//!") && !Raw.starts_with("//!"))
-            {
-                return false;
-            }
-            if (Raw.starts_with("/**") && !Raw.starts_with("/***") && Raw != "/**/")
-            {
-                return true;
-            }
-            return false;
+            return lexical::isDocCommentText(Raw);
         }
 
         bool isMultilineStringToken(const Token& Tok, std::string_view Raw) noexcept
@@ -1248,11 +1238,10 @@ namespace ink::toolchain::fmt
     {
         const auto Native = core::pathFromUtf8(ConfigPath);
         INK_RETURN_UNEXPECTED_IF(!Native, core::makeDiagnostic<core::DiagnosticKind::DriverSourceReadFailed>({}, std::string(ConfigPath), "invalid UTF-8 config path"));
-        std::ifstream In(*Native, std::ios::binary);
-        INK_RETURN_UNEXPECTED_IF(!In.is_open(), core::makeDiagnostic<core::DiagnosticKind::DriverSourceReadFailed>({}, std::string(ConfigPath), "unable to open format config file"));
+        const auto Text = core::readFileText(*Native);
+        INK_RETURN_UNEXPECTED_IF(!Text, core::makeDiagnostic<core::DiagnosticKind::DriverSourceReadFailed>({}, std::string(ConfigPath), Text.error().message()));
         FormatConfig Cfg;
-        const std::string Text((std::istreambuf_iterator<char>(In)), std::istreambuf_iterator<char>());
-        const auto ParsedConfig = formats::parseToml(Text);
+        const auto ParsedConfig = formats::parseToml(*Text);
         INK_RETURN_UNEXPECTED_IF(!ParsedConfig, core::makeDiagnostic<core::DiagnosticKind::DriverInvalidConfigOverride>({}, std::string(ConfigPath), ParsedConfig.error().Message));
         const auto& Fields = ParsedConfig->size() == 1U && ParsedConfig->begin()->second.isTable() ? *ParsedConfig->begin()->second.asTable() : *ParsedConfig;
         for (const auto& [Key, Value] : Fields)

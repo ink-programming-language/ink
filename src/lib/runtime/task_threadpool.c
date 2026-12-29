@@ -251,7 +251,7 @@ static uint8_t poolJobPoll(void* FrameRaw, const InkPollContext* Ctx, void* Out)
             Pool->QueueTail->NextJob = Job;
             Pool->QueueTail = Job;
         }
-        osCondSignalAll(&Pool->Cond);
+        osCondSignalOne(&Pool->Cond);
         osLockRelease(&Pool->Lock);
         return INK_POLL_PENDING;
     }

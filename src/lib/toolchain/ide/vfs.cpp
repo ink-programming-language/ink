@@ -1,5 +1,6 @@
 #include "ink/toolchain/ide/vfs.h"
 
+#include "ink/core/support/file_io.h"
 #include "ink/core/support/native_path.h"
 
 #include <algorithm>
@@ -118,27 +119,7 @@ namespace ink::toolchain::ide
         }
 
         const fs::path Path = core::validatedPath(Key);
-        std::error_code Ec;
-        const auto Size = fs::file_size(Path, Ec);
-        if (Ec)
-        {
-            return std::unexpected(Ec);
-        }
-        std::ifstream In(Path, std::ios::binary);
-        if (!In.is_open())
-        {
-            return std::unexpected(std::make_error_code(std::errc::no_such_file_or_directory));
-        }
-        std::string Buffer(static_cast<std::size_t>(Size), '\0');
-        if (Size > 0U)
-        {
-            In.read(Buffer.data(), static_cast<std::streamsize>(Size));
-            if (!In.good() || static_cast<std::uintmax_t>(In.gcount()) != Size)
-            {
-                return std::unexpected(std::make_error_code(std::errc::io_error));
-            }
-        }
-        return Buffer;
+        return core::readFileText(Path);
     }
 
     bool VirtualFileSystem::hasOverlay(std::string_view CanonicalPath) const noexcept

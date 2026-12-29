@@ -256,6 +256,11 @@ namespace ink::sema
                     continue;
                 }
                 const auto* Owner = Session.findLoadedDeclHeader(Record.ContainerDef);
+                if (Owner == nullptr)
+                {
+                    AllOk = false;
+                    continue;
+                }
                 for (const auto& Variant : Case->Variants)
                 {
                     if (!Variant.Name.isIdentifier())
@@ -539,31 +544,7 @@ namespace ink::sema
             {
                 Initial->AppliedAttrs = Attrs;
                 Initial->InheritedAllowLintMask |= AttrResolver.collectAllowLintMask(Attrs);
-                std::vector<core::Name> ExtNames;
-                bool AllowAll = false;
-                for (const AppliedAttribute& Attr : Attrs)
-                {
-                    if (Attr.BuiltinKind != BuiltinAttrKind::Allow)
-                    {
-                        continue;
-                    }
-                    for (const auto& LintIdent : Attr.RawLintIdentifiers)
-                    {
-                        const std::string_view NameText = core::NamePool::instance().text(LintIdent.Name);
-                        if (NameText == "all")
-                        {
-                            AllowAll = true;
-                        }
-                        else if (Session.context().lintRegistry().isExtension(NameText))
-                        {
-                            ExtNames.push_back(LintIdent.Name);
-                        }
-                    }
-                }
-                if (AllowAll || !ExtNames.empty())
-                {
-                    Session.recordExtensionLintScope(InstantiatedDeclKey{Header.Def, nullptr}, ExtNames, AllowAll);
-                }
+                AttrResolver.recordAllowScopes(InstantiatedDeclKey{Header.Def, nullptr}, Attrs);
                 Initial->AttributeEvaluationFailed = Session.diagEmitter().hardErrorCount() > Before;
             }
             return Attrs;
@@ -1518,6 +1499,7 @@ namespace ink::sema
             const auto Before = Session.diagEmitter().hardErrorCount();
             const auto Attributes = AttrResolver.evaluateDeferredAttributes(Header.Def, InstanceKey, Header.AppliedAttrs, Record.ContainerScope);
             const auto* Decoded = AttrDecoder.decodePreSignatureForDecl(Header.Def, InstanceKey, Attributes);
+            AttrResolver.recordAllowScopes(InstantiatedDeclKey{Header.Def, InstanceKey}, Attributes);
             Session.storeInstantiatedAttrs(Header.Def, InstanceKey, Attributes, Decoded);
             return Session.diagEmitter().hardErrorCount() == Before;
         };

@@ -19,9 +19,6 @@ namespace ink::toolchain::cli
     std::expected<std::string, core::Diagnostic> formatPath(const std::filesystem::path& Path, std::string_view Option = "path");
     std::expected<std::string, core::Diagnostic> currentDirectory();
     std::optional<std::filesystem::path> resolveExecutablePath(std::string_view Argv0);
-#if defined(_WIN32)
-    std::wstring quoteWindowsArg(std::wstring_view Arg);
-#endif
 
     template <typename T>
     struct Choice
@@ -44,7 +41,6 @@ namespace ink::toolchain::cli
     };
 
     core::Diagnostic invalidOption(std::string_view Flag, std::string Reason);
-    std::expected<std::string_view, core::Diagnostic> takeOptionValue(std::span<const std::string> Args, std::size_t& Index);
     bool useColor(core::DiagnosticOutputStyle Style, core::ColorPolicy Policy) noexcept;
     std::expected<void, core::Diagnostic> validateLogDestination(core::DiagnosticOutputStyle Style, bool LogsRequested, bool HasLogFile);
     std::pair<std::string_view, std::optional<std::string_view>> splitFlag(std::string_view Argument) noexcept;
@@ -58,16 +54,11 @@ namespace ink::toolchain::cli
             bool ShowHelp = false;
             bool ShowVersion = false;
 
-            // Consume at the command parser's current position, so an option value or a passthrough argument can never become a flag.
-            std::expected<bool, core::Diagnostic> parse(std::span<const std::string> Args, std::size_t& Index);
-            std::expected<std::size_t, core::Diagnostic> parsePrefix(std::span<const std::string> Args);
             std::expected<void, core::Diagnostic> validate(bool Timings = false) const;
     };
 
     // First argument reserved by ink's sibling-tool protocol. It never reaches an application, harness or Clang.
     inline constexpr std::string_view ExpandedArgumentsMarker = "--ink-internal-expanded-argv";
-
-    bool commonOptionTakesValue(std::string_view Flag) noexcept;
 } // namespace ink::toolchain::cli
 
 #endif

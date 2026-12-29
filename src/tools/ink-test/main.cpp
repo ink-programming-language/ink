@@ -41,61 +41,19 @@ namespace
     using ink::core::DiagnosticOutputStyle;
     using ink::core::ToolExitCode;
 
-    void emitDiagnostics(spdlog::logger& ErrLog, const ink::core::SourceManager& Sources, std::span<const Diagnostic> Diags, DiagnosticOutputStyle Style, ColorPolicy Color)
+    void emitDiagnostics(spdlog::logger& ErrLog, const ink::core::SourceManager& Sources, std::span<const Diagnostic> Diags, DiagnosticOutputStyle Style, ColorPolicy Color, bool Cancelled = false, bool SuppressSarif = false)
     {
-        if (Diags.empty())
+        const ink::core::StructuredDiagnosticFormatter Formatter(Sources, Style, ink::toolchain::cli::useColor(Style, Color));
+        for (const auto& Line : Formatter.formatBatch(Diags, "ink-test", ink::core::DefaultInkVersion.toString(), Cancelled, SuppressSarif))
         {
-            return;
-        }
-        ink::core::StructuredDiagnosticFormatter Formatter(Sources, Style, ink::toolchain::cli::useColor(Style, Color));
-        if (Style == DiagnosticOutputStyle::Sarif210)
-        {
-            ErrLog.info("{}", Formatter.formatSarifLog(Diags, "ink-test", ink::core::DefaultInkVersion.toString(), false));
-            return;
-        }
-        for (const auto& D : Diags)
-        {
-            ErrLog.info("{}", Formatter.formatDiagnostic(D));
+            ErrLog.info("{}", Line);
         }
     }
 
-    std::string buildHelpText()
-    {
-        return "Usage: ink-test [OPTIONS] [FILTER...] [-- HARNESS_ARGS...]\n"
-               "Options:\n"
-               "  --unit                         Run unit tests\n"
-               "  --integration                  Run integration tests\n"
-               "  --doc                          Run doc tests\n"
-               "  --ui                           Run compile-fail UI diagnostic tests\n"
-               "  --exact                        Match filters against exact canonical test names\n"
-               "  --list                         List matching tests without running them\n"
-               "  --no-run                       Compile tests (and verify UI tests) without running executables\n"
-               "  --test-threads <N>             Maximum concurrent test executions\n"
-               "  --timeout-ms <N>               Per-test timeout in milliseconds (default 60000)\n"
-               "  --fail-fast                    Cancel remaining tests after first failure\n"
-               "  --nocapture                    Stream test process output directly\n"
-               "  --capture-stdout <PATH>        Capture test stdout to file\n"
-               "  --capture-stderr <PATH>        Capture test stderr to file\n"
-               "  --include-ignored              Run ignored tests as well\n"
-               "  --ignored                      Run only ignored tests\n"
-               "  --runner <CMD>                 External runner command prefix for cross-target execution\n"
-               "  --format <pretty|terse|json|junit> Test summary output format\n"
-               "  --output-report <PATH>         Write formatted report to file\n"
-               "  -p, --package <PKG>            Select workspace package\n"
-               "  --workspace                    Select all workspace members\n"
-               "  --manifest-path <PATH>         Explicit ink.toml path\n"
-               "  --target <TRIPLE>              Target triple\n"
-               "  --sysroot <DIR>                Explicit Ink sysroot\n"
-               "  --linker <lld|system|PATH>     Linker selection\n"
-               "  --error-format <human|short|json|sarif> Diagnostic format\n"
-               "  --color <auto|always|never>    Color policy\n"
-               "  -h, --help                     Show help\n"
-               "  -V, --version                  Show version";
-    }
-
-    std::expected<tst::TestRunRequest, Diagnostic> parseArgs(std::span<const std::string> Args, const std::optional<fs::path>& ExePath, ink::toolchain::cli::CommonOptions& Common)
+    std::expected<tst::TestRunRequest, Diagnostic> parseArgs(std::span<const std::string> Args, const std::optional<fs::path>& ExePath, ink::toolchain::cli::CommonOptions& Common, std::string& OutHelpText)
     {
         namespace cli = ink::toolchain::cli;
+        cli::prescanDiagnosticFormat(Args, Common.ErrorStyle, Common.Color);
         tst::TestRunRequest Parsed;
         Parsed.BuildOptions.ExecutablePath = ExePath;
         ws::WorkspacePlanParseState PlanState;
@@ -166,6 +124,7 @@ namespace
         Parser.optionalString("--capture-stderr", "<PATH>", Parsed.StderrCapturePath, "Capture test stderr to file");
         Parser.choice("--format", "<pretty|terse|json|junit>", ReportFormats, Parsed.ReportFormat, "Test summary output format");
 
+        OutHelpText = Parser.helpText();
         auto Res = Parser.parse(Args, cli::OptionParseOptions{.CaptureDoubleDashTail = true});
         if (!Res)
         {
@@ -213,13 +172,14 @@ int main(int Argc, char** Argv)
     const auto ExePath = ink::toolchain::cli::resolveExecutablePath((*Collected)[0]);
 
     ink::toolchain::cli::CommonOptions Common;
-    auto ParsedRes = parseArgs(std::span<const std::string>(*Collected).subspan(1U), ExePath, Common);
+    std::string HelpText;
+    auto ParsedRes = parseArgs(std::span<const std::string>(*Collected).subspan(1U), ExePath, Common, HelpText);
     if (!ParsedRes)
     {
         ink::core::SourceManager Sources;
         std::vector<Diagnostic> Diags{std::move(ParsedRes.error())};
         emitDiagnostics(ErrLog, Sources, Diags, Common.ErrorStyle, Common.Color);
-        return ToolExitCode::InvocationFailed;
+        return ink::core::mergeBatchExitCode(Diags, false, true);
     }
     auto& Parsed = *ParsedRes;
     if (Common.ShowVersion)
@@ -229,7 +189,7 @@ int main(int Argc, char** Argv)
     }
     if (Common.ShowHelp)
     {
-        OutLog.info("{}", buildHelpText());
+        OutLog.info("{}", HelpText);
         return ToolExitCode::Success;
     }
 
@@ -253,7 +213,7 @@ int main(int Argc, char** Argv)
     {
         std::vector<Diagnostic> Diags{std::move(GraphRes.error())};
         emitDiagnostics(ErrLog, Sources, Diags, Parsed.ErrorStyle, Common.Color);
-        return ToolExitCode::InvocationFailed;
+        return ink::core::mergeBatchExitCode(Diags, false, true);
     }
     const auto& Graph = *GraphRes;
 
@@ -289,7 +249,7 @@ int main(int Argc, char** Argv)
     {
         Diags.push_back(std::move(RunRes.error()));
         emitDiagnostics(ErrLog, Sources, Diags, Parsed.ErrorStyle, Common.Color);
-        return ToolExitCode::InvocationFailed;
+        return ink::core::mergeBatchExitCode(Diags, false, true);
     }
 
     if (Parsed.ListOnly)
@@ -298,7 +258,8 @@ int main(int Argc, char** Argv)
         {
             OutLog.info("{}", O.Descriptor.CanonicalTestName);
         }
-        return ToolExitCode::Success;
+        emitDiagnostics(ErrLog, Sources, Diags, Parsed.ErrorStyle, Common.Color);
+        return ink::core::mergeBatchExitCode(Diags, false);
     }
 
     auto Reporter = tst::createTestReporter(Parsed.ReportFormat);
@@ -313,9 +274,9 @@ int main(int Argc, char** Argv)
         }
         if (auto Written = ink::core::writeFileText(RepPath, Report); !Written)
         {
-            const auto Error = ink::core::makeDiagnostic<DiagnosticKind::DriverArtifactWriteFailed>({}, *Parsed.ReportOutputPath, "could not write test report");
-            emitDiagnostics(ErrLog, Sources, std::span(&Error, 1U), Parsed.ErrorStyle, Common.Color);
-            return ToolExitCode::InvocationFailed;
+            Diags.push_back(ink::core::makeDiagnostic<DiagnosticKind::DriverArtifactWriteFailed>({}, *Parsed.ReportOutputPath, "could not write test report"));
+            emitDiagnostics(ErrLog, Sources, Diags, Parsed.ErrorStyle, Common.Color, RunRes->Cancelled);
+            return ink::core::mergeBatchExitCode(Diags, RunRes->Cancelled, true);
         }
     }
     else
@@ -335,14 +296,6 @@ int main(int Argc, char** Argv)
     {
         Diags.push_back(ink::core::makeDiagnostic<DiagnosticKind::ToolTestExecutionFailed>({}, static_cast<std::uint64_t>(FailedCount), static_cast<std::uint64_t>(RunRes->Outcomes.size())));
     }
-    if (!Diags.empty())
-    {
-        emitDiagnostics(ErrLog, Sources, Diags, Parsed.ErrorStyle, Common.Color);
-    }
-
-    if (RunRes->Cancelled)
-    {
-        return ToolExitCode::Cancelled;
-    }
-    return FailedCount > 0U ? ToolExitCode::CheckFailed : ToolExitCode::Success;
+    emitDiagnostics(ErrLog, Sources, Diags, Parsed.ErrorStyle, Common.Color, RunRes->Cancelled);
+    return ink::core::mergeBatchExitCode(Diags, RunRes->Cancelled, FailedCount > 0U);
 }

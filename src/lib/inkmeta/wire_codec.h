@@ -17,6 +17,7 @@
 #include "ink/hir/hir_stmt.h"
 #include "ink/hir/layout.h"
 #include "ink/hir/target_abi.h"
+#include "ink/hir/target_helpers.h"
 #include "ink/hir/types.h"
 #include "ink/inkmeta/build_types.h"
 #include "ink/inkmeta/container_reader.h"
@@ -250,8 +251,9 @@ namespace ink::inkmeta::wire
 
     // Physical contract [Field] encoding (function and data).
     std::vector<std::uint8_t> encodeFunctionPhysicalContractBytes(const hir::PhysicalFuncAbi& Abi, const hir::TypeTable& Types, const hir::LayoutTable& Layouts, const sema::TypeKeyEncoder* KeyEncoder);
-    std::vector<std::uint8_t> encodeDataPhysicalContractBytes(std::span<const std::uint8_t> TypeKey, const hir::TypeLayout* Layout, bool IsReadonly);
+    std::vector<std::uint8_t> encodeDataPhysicalContractBytes(std::span<const std::uint8_t> TypeKey, const hir::TypeLayout* Layout, bool IsReadonly, const sema::TypeKeyEncoder* KeyEncoder = nullptr);
     std::expected<void, MetaError> validatePhysicalContractBytes(std::span<const std::uint8_t> Bytes, bool IsFunction, std::string_view ArtifactPath);
+    bool helperMatchesFunctionPhysicalContract(const target::TargetContext& Target, const hir::TargetHelperEntry& Helper, std::span<const std::uint8_t> FunctionContractBytes);
 
     // AST flat node serialization/deserialization callbacks.
     struct AstEncodeCallbacks

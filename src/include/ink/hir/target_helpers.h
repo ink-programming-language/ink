@@ -138,6 +138,7 @@ namespace ink::hir
     {
         public:
             static std::span<const TargetHelperEntry> entriesForTarget(const target::TargetContext& Target) noexcept;
+            static std::string decoratedSymbolName(const target::TargetContext& Target, const TargetHelperEntry& Entry);
             static std::optional<TargetHelperEntry> findHelper(const target::TargetContext& Target, std::string_view LinkerName);
             static std::vector<std::uint8_t> encodeHelperPhysicalContract(const target::TargetContext& Target, const TargetHelperEntry& Entry);
             static bool validateHelperPhysicalContract(std::span<const std::uint8_t> Bytes) noexcept;

@@ -9,6 +9,7 @@
 #include <llvm/IR/Module.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 
 namespace ink::codegen
@@ -29,6 +30,94 @@ namespace ink::codegen
         return std::max<std::uint64_t>(Target.pointerByteWidth(), Target.functionPointerByteWidth());
     }
 
+    enum class TagStorageSignedState : std::uint8_t
+    {
+        None = 0U,
+        Unsigned = 1U,
+        Signed = 2U,
+    };
+
+    enum class RttiHandleKind : std::uint8_t
+    {
+        Type = 0U,
+        Field = 1U,
+        Method = 2U,
+        Variant = 3U,
+        Tag = 4U,
+    };
+
+    enum class RuntimeStructSlotType : std::uint8_t
+    {
+        Ptr,
+        USize,
+        I8,
+        I32,
+        I64,
+        Str,
+        KeySlice,
+        ByteSlice,
+    };
+
+    struct RuntimeStructTypes
+    {
+            llvm::Type* Ptr = nullptr;
+            llvm::Type* USize = nullptr;
+            llvm::Type* I8 = nullptr;
+            llvm::Type* I32 = nullptr;
+            llvm::Type* I64 = nullptr;
+            llvm::Type* Str = nullptr;
+            llvm::Type* KeySlice = nullptr;
+            llvm::Type* ByteSlice = nullptr;
+
+            llvm::Type* resolve(RuntimeStructSlotType Kind) const noexcept
+            {
+                switch (Kind)
+                {
+                case RuntimeStructSlotType::Ptr:
+                    return Ptr;
+                case RuntimeStructSlotType::USize:
+                    return USize;
+                case RuntimeStructSlotType::I8:
+                    return I8;
+                case RuntimeStructSlotType::I32:
+                    return I32;
+                case RuntimeStructSlotType::I64:
+                    return I64;
+                case RuntimeStructSlotType::Str:
+                    return Str;
+                case RuntimeStructSlotType::KeySlice:
+                    return KeySlice;
+                case RuntimeStructSlotType::ByteSlice:
+                    return ByteSlice;
+                }
+                return Ptr;
+            }
+    };
+
+    template <std::size_t N>
+    inline llvm::StructType* buildRuntimeStructType(llvm::LLVMContext& Ctx, const RuntimeStructTypes& Types, const std::array<RuntimeStructSlotType, N>& Slots)
+    {
+        std::array<llvm::Type*, N> Elements{};
+        for (std::size_t I = 0U; I < N; ++I)
+        {
+            Elements[I] = Types.resolve(Slots[I]);
+        }
+        return llvm::StructType::get(Ctx, Elements, false);
+    }
+
+#define INK_DEFINE_RUNTIME_LAYOUT(NamespaceName, FieldListMacro)                     \
+    namespace NamespaceName                                                          \
+    {                                                                                \
+        enum Index : unsigned                                                        \
+        {                                                                            \
+            FieldListMacro(INK_LAYOUT_ENUM_ITEM) FieldCount                          \
+        };                                                                           \
+        inline constexpr std::array<RuntimeStructSlotType, FieldCount> SlotTypes = { \
+            FieldListMacro(INK_LAYOUT_SLOT_ITEM)};                                   \
+    }
+#define INK_LAYOUT_ENUM_ITEM(Name, SlotType) Name,
+#define INK_LAYOUT_SLOT_ITEM(Name, SlotType) RuntimeStructSlotType::SlotType,
+
     namespace StringField
     {
         inline constexpr unsigned Data = 0U;
@@ -48,81 +137,74 @@ namespace ink::codegen
         inline constexpr unsigned TakeInvoke = 2U;
     } // namespace FuncDispatchTableField
 
-    namespace TypeDescField
-    {
-        inline constexpr unsigned Kind = 0U;
-        inline constexpr unsigned Base = 1U;
-        inline constexpr unsigned Hash = 2U;
-        inline constexpr unsigned Key = 3U;
-    } // namespace TypeDescField
+#define INK_TYPE_DESC_FIELDS(F) \
+    F(Kind, I32)                \
+    F(Base, Ptr)                \
+    F(Hash, I64)                \
+    F(Key, ByteSlice)
+    INK_DEFINE_RUNTIME_LAYOUT(TypeDescField, INK_TYPE_DESC_FIELDS)
 
-    namespace IfaceIndexHeaderField
-    {
-        inline constexpr unsigned Count = 0U;
-        inline constexpr unsigned Entries = 1U;
-    } // namespace IfaceIndexHeaderField
+#define INK_IFACE_INDEX_HEADER_FIELDS(F) \
+    F(Count, USize)                      \
+    F(Entries, Ptr)
+    INK_DEFINE_RUNTIME_LAYOUT(IfaceIndexHeaderField, INK_IFACE_INDEX_HEADER_FIELDS)
 
-    namespace IfaceIndexEntryField
-    {
-        inline constexpr unsigned IfaceDesc = 0U;
-        inline constexpr unsigned ITable = 1U;
-    } // namespace IfaceIndexEntryField
+#define INK_IFACE_INDEX_ENTRY_FIELDS(F) \
+    F(IfaceDesc, Ptr)                   \
+    F(ITable, Ptr)
+    INK_DEFINE_RUNTIME_LAYOUT(IfaceIndexEntryField, INK_IFACE_INDEX_ENTRY_FIELDS)
 
-    namespace VTableHeaderField
-    {
-        inline constexpr unsigned TypeDesc = 0U;
-        inline constexpr unsigned Rtti = 1U;
-        inline constexpr unsigned IfaceIndex = 2U;
-        inline constexpr unsigned Size = 3U;
-        inline constexpr unsigned Align = 4U;
-        inline constexpr unsigned DropInPlace = 5U;
-        inline constexpr unsigned DeleteThunk = 6U;
-    } // namespace VTableHeaderField
+#define INK_VTABLE_HEADER_FIELDS(F) \
+    F(TypeDesc, Ptr)                \
+    F(Rtti, Ptr)                    \
+    F(IfaceIndex, Ptr)              \
+    F(Size, USize)                  \
+    F(Align, USize)                 \
+    F(DropInPlace, Ptr)             \
+    F(DeleteThunk, Ptr)
+    INK_DEFINE_RUNTIME_LAYOUT(VTableHeaderField, INK_VTABLE_HEADER_FIELDS)
 
-    namespace RttiKeySliceField
-    {
-        inline constexpr unsigned Data = 0U;
-        inline constexpr unsigned Len = 1U;
-        inline constexpr unsigned Hash = 2U;
-    } // namespace RttiKeySliceField
+#define INK_RTTI_KEY_SLICE_FIELDS(F) \
+    F(Data, Ptr)                     \
+    F(Len, USize)                    \
+    F(Hash, I64)
+    INK_DEFINE_RUNTIME_LAYOUT(RttiKeySliceField, INK_RTTI_KEY_SLICE_FIELDS)
 
-    namespace RttiTypeMetaField
-    {
-        inline constexpr unsigned Name = 0U;
-        inline constexpr unsigned TypeKind = 1U;
-        inline constexpr unsigned Size = 2U;
-        inline constexpr unsigned Align = 3U;
-        inline constexpr unsigned BaseTypeRtti = 4U;
-        inline constexpr unsigned DirectIfacesPtr = 5U;
-        inline constexpr unsigned DirectIfacesLen = 6U;
-        inline constexpr unsigned AllIfacesPtr = 7U;
-        inline constexpr unsigned AllIfacesLen = 8U;
-        inline constexpr unsigned FieldsPtr = 9U;
-        inline constexpr unsigned FieldsLen = 10U;
-        inline constexpr unsigned MethodsPtr = 11U;
-        inline constexpr unsigned MethodsLen = 12U;
-        inline constexpr unsigned TagStorageSignedState = 13U;
-        inline constexpr unsigned VariantsPtr = 14U;
-        inline constexpr unsigned VariantsLen = 15U;
-        inline constexpr unsigned TagsPtr = 16U;
-        inline constexpr unsigned TagsLen = 17U;
-        inline constexpr unsigned SelfTypeKey = 18U;
-    } // namespace RttiTypeMetaField
+#define INK_RTTI_TYPE_META_FIELDS(F) \
+    F(Name, Str)                     \
+    F(TypeKind, I32)                 \
+    F(Size, USize)                   \
+    F(Align, USize)                  \
+    F(BaseTypeRtti, Ptr)             \
+    F(DirectIfacesPtr, Ptr)          \
+    F(DirectIfacesLen, USize)        \
+    F(AllIfacesPtr, Ptr)             \
+    F(AllIfacesLen, USize)           \
+    F(FieldsPtr, Ptr)                \
+    F(FieldsLen, USize)              \
+    F(MethodsPtr, Ptr)               \
+    F(MethodsLen, USize)             \
+    F(TagStorageSignedState, I8)     \
+    F(VariantsPtr, Ptr)              \
+    F(VariantsLen, USize)            \
+    F(TagsPtr, Ptr)                  \
+    F(TagsLen, USize)                \
+    F(SelfTypeKey, KeySlice)
+    INK_DEFINE_RUNTIME_LAYOUT(RttiTypeMetaField, INK_RTTI_TYPE_META_FIELDS)
 
-    namespace RttiFieldMetaField
-    {
-        inline constexpr unsigned Name = 0U;
-        inline constexpr unsigned Offset = 1U;
-        inline constexpr unsigned Size = 2U;
-        inline constexpr unsigned EffectiveAlign = 3U;
-        inline constexpr unsigned FieldTypeRtti = 4U;
-        inline constexpr unsigned Flags = 5U;
-        inline constexpr unsigned TagsPtr = 6U;
-        inline constexpr unsigned TagsLen = 7U;
-        inline constexpr unsigned QueryHostKey = 8U;
-        inline constexpr unsigned OwnerKey = 9U;
-        inline constexpr unsigned FieldTypeKey = 10U;
-    } // namespace RttiFieldMetaField
+#define INK_RTTI_FIELD_META_FIELDS(F) \
+    F(Name, Str)                      \
+    F(Offset, USize)                  \
+    F(Size, USize)                    \
+    F(EffectiveAlign, USize)          \
+    F(FieldTypeRtti, Ptr)             \
+    F(Flags, I8)                      \
+    F(TagsPtr, Ptr)                   \
+    F(TagsLen, USize)                 \
+    F(QueryHostKey, KeySlice)         \
+    F(OwnerKey, KeySlice)             \
+    F(FieldTypeKey, KeySlice)
+    INK_DEFINE_RUNTIME_LAYOUT(RttiFieldMetaField, INK_RTTI_FIELD_META_FIELDS)
 
     namespace RttiFieldFlagBit
     {
@@ -133,18 +215,17 @@ namespace ink::codegen
         inline constexpr unsigned IsRef = 4U;
     } // namespace RttiFieldFlagBit
 
-    namespace RttiMethodMetaField
-    {
-        inline constexpr unsigned SourceIfaceRtti = 0U;
-        inline constexpr unsigned Name = 1U;
-        inline constexpr unsigned Flags = 2U;
-        inline constexpr unsigned ParamCount = 3U;
-        inline constexpr unsigned TagsPtr = 4U;
-        inline constexpr unsigned TagsLen = 5U;
-        inline constexpr unsigned QueryHostKey = 6U;
-        inline constexpr unsigned DeclIdentityKey = 7U;
-        inline constexpr unsigned SourceIfaceKey = 8U;
-    } // namespace RttiMethodMetaField
+#define INK_RTTI_METHOD_META_FIELDS(F) \
+    F(SourceIfaceRtti, Ptr)            \
+    F(Name, Str)                       \
+    F(Flags, I8)                       \
+    F(ParamCount, USize)               \
+    F(TagsPtr, Ptr)                    \
+    F(TagsLen, USize)                  \
+    F(QueryHostKey, KeySlice)          \
+    F(DeclIdentityKey, KeySlice)       \
+    F(SourceIfaceKey, KeySlice)
+    INK_DEFINE_RUNTIME_LAYOUT(RttiMethodMetaField, INK_RTTI_METHOD_META_FIELDS)
 
     namespace RttiMethodFlagBit
     {
@@ -153,27 +234,29 @@ namespace ink::codegen
         inline constexpr unsigned IsVirtual = 2U;
     } // namespace RttiMethodFlagBit
 
-    namespace RttiVariantMetaField
-    {
-        inline constexpr unsigned Name = 0U;
-        inline constexpr unsigned IsSigned = 1U;
-        inline constexpr unsigned SignedVal = 2U;
-        inline constexpr unsigned UnsignedVal = 3U;
-        inline constexpr unsigned TagsPtr = 4U;
-        inline constexpr unsigned TagsLen = 5U;
-        inline constexpr unsigned EnumKey = 6U;
-    } // namespace RttiVariantMetaField
+#define INK_RTTI_VARIANT_META_FIELDS(F) \
+    F(Name, Str)                        \
+    F(IsSigned, I8)                     \
+    F(SignedVal, I64)                   \
+    F(UnsignedVal, I64)                 \
+    F(TagsPtr, Ptr)                     \
+    F(TagsLen, USize)                   \
+    F(EnumKey, KeySlice)
+    INK_DEFINE_RUNTIME_LAYOUT(RttiVariantMetaField, INK_RTTI_VARIANT_META_FIELDS)
 
-    namespace RttiTagMetaField
-    {
-        inline constexpr unsigned Name = 0U;
-        inline constexpr unsigned TagTypeRtti = 1U;
-        inline constexpr unsigned RawDataPtr = 2U;
-        inline constexpr unsigned TargetKey = 3U;
-        inline constexpr unsigned TargetKind = 4U;
-        inline constexpr unsigned RecordTypeKey = 5U;
-        inline constexpr unsigned TypeOccurrence = 6U;
-    } // namespace RttiTagMetaField
+#define INK_RTTI_TAG_META_FIELDS(F) \
+    F(Name, Str)                    \
+    F(TagTypeRtti, Ptr)             \
+    F(RawDataPtr, Ptr)              \
+    F(TargetKey, KeySlice)          \
+    F(TargetKind, I8)               \
+    F(RecordTypeKey, KeySlice)      \
+    F(TypeOccurrence, I32)
+    INK_DEFINE_RUNTIME_LAYOUT(RttiTagMetaField, INK_RTTI_TAG_META_FIELDS)
+
+#undef INK_LAYOUT_SLOT_ITEM
+#undef INK_LAYOUT_ENUM_ITEM
+#undef INK_DEFINE_RUNTIME_LAYOUT
 
     inline llvm::FunctionCallee getOrDeclareMemcmp(llvm::Module& Mod, llvm::Type* SizeTy)
     {

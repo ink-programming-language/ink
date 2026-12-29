@@ -55,7 +55,7 @@ namespace ink::toolchain::docgen
 
         std::string toLowerHexStr(std::string_view Bytes)
         {
-            return core::toLowerHex(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(Bytes.data()), Bytes.size()));
+            return core::toLowerHex(Bytes);
         }
 
         std::string_view docStatusName(DocBodyStatus Status) noexcept

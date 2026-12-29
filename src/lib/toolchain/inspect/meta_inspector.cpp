@@ -325,24 +325,12 @@ namespace ink::toolchain::inspect
         }
 
         // Hydrate all records in a temporary isolated session to catch broken cross-references or payload errors.
-        const target::TargetContext Target = inkmeta::targetFromManifest(TargetStore.manifest());
-        core::SourceManager TempSources;
-        core::DiagnosticEngine TempDiags(TempSources);
-        frontend::FrontendContext TempFrontend(TempSources, TempDiags);
-        sema::SemaContext Ctx(TempFrontend, core::SemaConfigLimits{});
-        sema::SemaSessionOptions Opts;
-        Opts.CurrentPackageName = std::string(TargetStore.packageName());
-        sema::SemaSession Session(Ctx, Target, Opts);
-        Registry.clearAllSessionBindings();
-        inkmeta::ScopedMetadataSession ScopedSession(Registry);
-
-        for (const auto& Store : Registry.stores())
+        auto InspRes = inkmeta::MetadataInspectionSession::open(Registry, TargetStore);
+        if (!InspRes)
         {
-            if (auto Attached = Store->attachModulesToSession(Session); !Attached)
-            {
-                return std::unexpected(std::move(Attached.error()));
-            }
+            return std::unexpected(std::move(InspRes.error()));
         }
+        sema::SemaSession& Session = InspRes->session();
         if (auto Startup = TargetStore.readStartupManifest(); !Startup)
         {
             return std::unexpected(std::move(Startup.error()));
@@ -388,24 +376,12 @@ namespace ink::toolchain::inspect
             return std::unexpected(std::move(Wired.error()));
         }
 
-        const target::TargetContext Target = inkmeta::targetFromManifest(TargetStore.manifest());
-        core::SourceManager TempSources;
-        core::DiagnosticEngine TempDiags(TempSources);
-        frontend::FrontendContext TempFrontend(TempSources, TempDiags);
-        sema::SemaContext Ctx(TempFrontend, core::SemaConfigLimits{});
-        sema::SemaSessionOptions Opts;
-        Opts.CurrentPackageName = std::string(TargetStore.packageName());
-        sema::SemaSession Session(Ctx, Target, Opts);
-        Registry.clearAllSessionBindings();
-        inkmeta::ScopedMetadataSession ScopedSession(Registry);
-
-        for (const auto& Store : Registry.stores())
+        auto InspRes = inkmeta::MetadataInspectionSession::open(Registry, TargetStore);
+        if (!InspRes)
         {
-            if (auto Attached = Store->attachModulesToSession(Session); !Attached)
-            {
-                return std::unexpected(std::move(Attached.error()));
-            }
+            return std::unexpected(std::move(InspRes.error()));
         }
+        sema::SemaSession& Session = InspRes->session();
 
         const bool WantAll = !Options.OnlySection.has_value() && !Options.IncludeLayouts && !Options.IncludeVTables && !Options.IncludeInterfaceTables && !Options.IncludeStartupManifest && !Options.IncludeHirBodies && !Options.IncludeDependencies;
 
@@ -714,17 +690,9 @@ namespace ink::toolchain::inspect
             {
                 return std::unexpected(std::move(RuntimeSyms.error()));
             }
-            const target::TargetContext Target = inkmeta::targetFromManifest((*Root)->manifest());
-            core::SourceManager TempSources;
-            core::DiagnosticEngine TempDiags(TempSources);
-            frontend::FrontendContext TempFrontend(TempSources, TempDiags);
-            sema::SemaContext Ctx(TempFrontend, core::SemaConfigLimits{});
-            sema::SemaSessionOptions Opts;
-            Opts.CurrentPackageName = std::string((*Root)->packageName());
-            sema::SemaSession Session(Ctx, Target, Opts);
-            inkmeta::ScopedMetadataSession ScopedSession(Reg);
-            if ((*Root)->attachModulesToSession(Session).has_value())
+            if (auto InspRes = inkmeta::MetadataInspectionSession::open(Reg, **Root); InspRes.has_value())
             {
+                sema::SemaSession& Session = InspRes->session();
                 for (const auto& Sym : *RuntimeSyms)
                 {
                     if (Sym.FfiDirection != "None" || !Sym.SymbolTypeRef.isValid() || !Sym.MangledSymbolName.starts_with(core::symbol::Prefix))

@@ -678,7 +678,10 @@ namespace ink::toolchain::driver
                         LinkReq.ResourceRoots = Plan->ResourceRoots;
                         for (const auto& Dir : Request.SearchDirs)
                         {
-                            LinkReq.NativeSearchDirs.push_back(pathToUtf8(Dir.Directory));
+                            if (Dir.Kind != "meta")
+                            {
+                                LinkReq.NativeSearchDirs.push_back(pathToUtf8(Dir.Directory));
+                            }
                         }
                         for (const auto& Lib : Request.NativeLibs)
                         {
@@ -695,10 +698,9 @@ namespace ink::toolchain::driver
                         recordPass("program_link", LinkStart);
                         if (!Linked)
                         {
-                            const auto Kind = Linked.error().Kind;
+                            const int LinkExit = core::classifyDiagnosticExitCode(Linked.error());
                             Diagnostics.report(std::move(Linked.error()));
-                            const bool CheckErr = (Kind == core::DiagnosticKind::CodeGenProgramLinkConflict || Kind == core::DiagnosticKind::DriverEntryPointUnavailable);
-                            return finish(CheckErr ? ToolExitCode::CheckFailed : ToolExitCode::InvocationFailed);
+                            return finish(LinkExit);
                         }
                         if (Linked->Status == LinkStatus::Cancelled)
                         {
@@ -872,7 +874,7 @@ namespace ink::toolchain::driver
 
                 DriverExecutionResult finish(int ExitCode, bool Cancelled = false)
                 {
-                    INK_RETURN_IF(ExitCode != ToolExitCode::Success, DriverExecutionResult{.ExitCode = ExitCode, .Cancelled = Cancelled, .Sysroot = std::move(Result.Sysroot)});
+                    INK_RETURN_IF(ExitCode != ToolExitCode::Success, DriverExecutionResult{.ExitCode = ExitCode, .Cancelled = Cancelled, .Sysroot = std::move(Result.Sysroot), .PassTimingsMicros = std::move(Result.PassTimingsMicros)});
                     Result.Succeeded = true;
                     return std::move(Result);
                 }
@@ -904,14 +906,7 @@ namespace ink::toolchain::driver
 
     int backendFailureExitCode(core::DiagnosticKind Kind) noexcept
     {
-        switch (Kind)
-        {
-        case core::DiagnosticKind::CodeGenArtifactWriteFailed:
-        case core::DiagnosticKind::CodeGenInitStubFailed:
-            return ToolExitCode::InvocationFailed;
-        default:
-            return ToolExitCode::CheckFailed;
-        }
+        return core::diagnosticMetadata(Kind).ExitClass == core::DiagnosticExitClass::InvocationFailed ? ToolExitCode::InvocationFailed : ToolExitCode::CheckFailed;
     }
 
     CompilerDriver::CompilerDriver(core::SourceManager& Sources, core::DiagnosticEngine& Diagnostics)

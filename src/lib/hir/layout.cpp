@@ -14,11 +14,6 @@ namespace ink::hir
 {
     namespace
     {
-        std::uint64_t packInterfaceTableKey(TypeId ImplType, TypeId InterfaceType) noexcept
-        {
-            return (static_cast<std::uint64_t>(ImplType.Index) << std::numeric_limits<decltype(InterfaceType.Index)>::digits) | InterfaceType.Index;
-        }
-
         bool hasByValueLayoutDependency(const TypeTable& Types, TypeId Dependent) noexcept
         {
             INK_RETURN_IF(!Types.contains(Dependent), true);
@@ -368,6 +363,42 @@ namespace ink::hir
     {
         std::unordered_set<TypeId> Visiting;
         return requiresInPlaceStorageImpl(Types, Layouts, Type, Visiting);
+    }
+
+    std::optional<std::pair<std::uint64_t, std::uint64_t>> primitiveLayout(const TypeTable& Types, const SemType& Value, const target::TargetContext& Target) noexcept
+    {
+        const auto PrimSize = primitiveByteSize(Value, Target);
+        INK_RETURN_IF(!PrimSize, std::nullopt);
+        std::uint64_t ByteSize = *PrimSize;
+        std::uint64_t ByteAlign = 1U;
+        switch (Value.Kind)
+        {
+        case SemTypeKind::Bool:
+            break;
+        case SemTypeKind::Char:
+        case SemTypeKind::Int:
+        case SemTypeKind::UInt:
+            ByteAlign = Target.integerAlignment(Value.BitWidth);
+            break;
+        case SemTypeKind::Float32:
+        case SemTypeKind::Float64:
+            ByteAlign = Target.floatAlignment(Value.BitWidth);
+            break;
+        case SemTypeKind::Function:
+            ByteAlign = Target.functionPointerAlignment();
+            break;
+        case SemTypeKind::Pointer:
+        case SemTypeKind::Reference:
+            if (isInterfaceHandle(Types, Value))
+            {
+                ByteSize = static_cast<std::uint64_t>(Target.pointerByteWidth()) * 2U;
+            }
+            [[fallthrough]];
+        default:
+            ByteAlign = Target.pointerAlignment();
+            break;
+        }
+        return std::pair<std::uint64_t, std::uint64_t>{ByteSize, ByteAlign};
     }
 
     std::expected<std::uint64_t, ParamStackBytesError> computeWin32ParamStackBytes(const TypeTable& Types, const LayoutTable& Layouts, const SemFuncSig& Sig) noexcept

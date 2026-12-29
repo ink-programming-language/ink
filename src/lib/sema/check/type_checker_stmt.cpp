@@ -468,10 +468,11 @@ namespace ink::sema
             }
         }
         std::uint64_t LocalAllowMask = 0U;
+        std::span<const AppliedAttribute> EvalAttrs;
         if (!Decl.modifiers().Attributes.empty())
         {
             const std::uint64_t ErrorsBefore = Session.diagEmitter().hardErrorCount();
-            const std::span<const AppliedAttribute> EvalAttrs = AttrResolver.evalDeclAttributes(InstantiatedDeclKey{}, CurrentScope, Decl.modifiers().Attributes, MetaTargetBit::LocalVar, AttributeScope::Local, false);
+            EvalAttrs = AttrResolver.evalDeclAttributes(InstantiatedDeclKey{}, CurrentScope, Decl.modifiers().Attributes, MetaTargetBit::LocalVar, AttributeScope::Local, false);
             if (Session.diagEmitter().hardErrorCount() > ErrorsBefore)
             {
                 Failed = true;
@@ -627,6 +628,16 @@ namespace ink::sema
         {
             OutStmts.resize(Start);
             return StmtOutcome::Failed;
+        }
+        if (!EvalAttrs.empty())
+        {
+            for (std::size_t I = Start; I < OutStmts.size(); ++I)
+            {
+                if (OutStmts[I] != nullptr)
+                {
+                    AttrResolver.recordAllowScopes(OutStmts[I], EvalAttrs);
+                }
+            }
         }
         return OutStmts.size() == Start ? StmtOutcome::NoRuntimeEffect : StmtOutcome::Emitted;
     }

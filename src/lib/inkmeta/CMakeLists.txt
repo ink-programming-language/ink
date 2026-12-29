@@ -1,5 +1,3 @@
-find_package(Python3 3.10 REQUIRED COMPONENTS Interpreter)
-
 set(INKMETA_FORMAT_REGISTRY "${PROJECT_SOURCE_DIR}/cmake/inkmeta_format_registry.json")
 set(INKMETA_FORMAT_GENERATOR "${PROJECT_SOURCE_DIR}/cmake/generate_inkmeta_format.py")
 set(INKMETA_GENERATED_INCLUDE_DIR "${CMAKE_CURRENT_BINARY_DIR}/include")

@@ -1725,82 +1725,21 @@ namespace ink::sema
         if (hir::isIntegerType(LTy) || IsEnum)
         {
             const bool Signed = IsEnum ? (LhsVal.Kind == ComptimeValueKind::SignedInt) : hir::isSignedIntegerType(LTy);
-            const auto& LBits = LhsVal.intValue();
-            const auto& RBits = RhsVal.intValue();
-            if (Op == hir::HirBinaryOpKind::Shl || Op == hir::HirBinaryOpKind::Shr)
+            const bool RhsSigned = hir::isSignedIntegerType(Session.typeTable().get(RhsVal.Type));
+            auto Res = applyIntegerBinaryOp(Op, ResultType, BoolTy, Signed, LhsVal, RhsVal, RhsSigned);
+            if (Res.Error == IntegerBinaryOpError::NegativeShift)
             {
-                const bool RSigned = hir::isSignedIntegerType(Session.typeTable().get(RhsVal.Type));
-                if (RSigned && RBits.isNegative())
-                {
-                    return failDiag<ComptimeValue>(makeDiag<core::DiagnosticKind::SemaNegativeShift>(Src, Spn, RBits.toDecimalString(true), formatTypeName(Session, LhsVal.Type)));
-                }
-                const auto Amt = RBits.tryGetUInt64().value_or(UINT64_MAX);
-                core::IntegerBits Res;
-                if (Op == hir::HirBinaryOpKind::Shl)
-                {
-                    Res = Amt >= LBits.bitWidth() ? *core::IntegerBits::fromUnsigned(LBits.bitWidth(), 0U) : LBits.shiftLeftWrapping(Amt);
-                }
-                else
-                {
-                    Res = Signed ? LBits.shiftRightArithmetic(Amt) : LBits.shiftRightLogical(Amt);
-                }
-                return Signed ? ComptimeValue::makeSignedInt(ResultType, std::move(Res)) : ComptimeValue::makeUnsignedInt(ResultType, std::move(Res));
+                return failDiag<ComptimeValue>(makeDiag<core::DiagnosticKind::SemaNegativeShift>(Src, Spn, RhsVal.intValue().toDecimalString(true), formatTypeName(Session, LhsVal.Type)));
             }
-            if (Op == hir::HirBinaryOpKind::Eq || Op == hir::HirBinaryOpKind::Ne || Op == hir::HirBinaryOpKind::Lt || Op == hir::HirBinaryOpKind::Le || Op == hir::HirBinaryOpKind::Gt || Op == hir::HirBinaryOpKind::Ge)
+            if (Res.Error == IntegerBinaryOpError::DivideByZero)
             {
-                const auto Ord = Signed ? LBits.compareSigned(RBits) : LBits.compareUnsigned(RBits);
-                if (!Ord)
-                {
-                    return failDiag<ComptimeValue>(makeDiag<core::DiagnosticKind::SemaIceComptimeLedgerCorruption>(Src, Spn, "evalBinaryOp", "integer width mismatch"));
-                }
-                if (const auto Res = evalHirOrdering(Op, *Ord))
-                {
-                    return ComptimeValue::makeBool(BoolTy, *Res);
-                }
+                return failDiag<ComptimeValue>(makeDiag<core::DiagnosticKind::SemaComptimeIntDivByZero>(Src, Spn));
             }
-            std::optional<core::IntegerBits> Res;
-            switch (Op)
-            {
-            case hir::HirBinaryOpKind::Add:
-                Res = LBits.wrappingAdd(RBits);
-                break;
-            case hir::HirBinaryOpKind::Sub:
-                Res = LBits.wrappingSub(RBits);
-                break;
-            case hir::HirBinaryOpKind::Mul:
-                Res = LBits.wrappingMul(RBits);
-                break;
-            case hir::HirBinaryOpKind::Div:
-                if (RBits.isZero())
-                {
-                    return failDiag<ComptimeValue>(makeDiag<core::DiagnosticKind::SemaComptimeIntDivByZero>(Src, Spn));
-                }
-                Res = Signed ? LBits.wrappingDivSigned(RBits) : LBits.wrappingDivUnsigned(RBits);
-                break;
-            case hir::HirBinaryOpKind::Mod:
-                if (RBits.isZero())
-                {
-                    return failDiag<ComptimeValue>(makeDiag<core::DiagnosticKind::SemaComptimeIntDivByZero>(Src, Spn));
-                }
-                Res = Signed ? LBits.wrappingRemSigned(RBits) : LBits.wrappingRemUnsigned(RBits);
-                break;
-            case hir::HirBinaryOpKind::BitAnd:
-                Res = LBits.bitwiseAnd(RBits);
-                break;
-            case hir::HirBinaryOpKind::BitOr:
-                Res = LBits.bitwiseOr(RBits);
-                break;
-            case hir::HirBinaryOpKind::BitXor:
-                Res = LBits.bitwiseXor(RBits);
-                break;
-            default:
-                break;
-            }
-            if (!Res)
+            if (!Res.Value)
             {
                 return failDiag<ComptimeValue>(makeDiag<core::DiagnosticKind::SemaIceComptimeLedgerCorruption>(Src, Spn, "evalBinaryOp", "integer op failed"));
             }
-            return Signed ? ComptimeValue::makeSignedInt(ResultType, std::move(*Res)) : ComptimeValue::makeUnsignedInt(ResultType, std::move(*Res));
+            return std::move(*Res.Value);
         }
 
         // IEEE-754 Floating-point arithmetic via shared scalar_ops.

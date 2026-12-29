@@ -157,23 +157,12 @@ namespace ink::toolchain::inspect
             }
 
             // 2. Attach all packages ONCE into a clean SemaSession for surface & layout inspection.
-            core::SourceManager Sources;
-            core::DiagnosticEngine Diags(Sources);
-            frontend::FrontendContext Frontend(Sources, Diags);
-            sema::SemaContext Ctx(Frontend, core::SemaConfigLimits{});
-            sema::SemaSessionOptions Opts;
-            Opts.CurrentPackageName = std::string(Store.packageName());
-            sema::SemaSession Session(Ctx, Target, Opts);
-            Registry.clearAllSessionBindings();
-            inkmeta::ScopedMetadataSession ScopedSession(Registry);
-
-            for (const auto& S : Registry.stores())
+            auto InspRes = inkmeta::MetadataInspectionSession::open(Registry, Store, Target);
+            if (!InspRes)
             {
-                if (auto Attached = S->attachModulesToSession(Session); !Attached)
-                {
-                    return std::unexpected(std::move(Attached.error()));
-                }
+                return std::unexpected(std::move(InspRes.error()));
             }
+            sema::SemaSession& Session = InspRes->session();
 
             sema::TypeKeyEncoder KeyEnc(Session);
             const auto EncodeTypeHex = [&](hir::TypeId T) -> std::string

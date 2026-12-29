@@ -7,6 +7,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace ink::core
 {
@@ -27,6 +28,10 @@ namespace ink::core
         Never,
     };
 
+    // Remap diagnostics (and their related notes) from Src into Dest so diagnostics gathered across
+    // multiple package SourceManagers can be formatted together as a single batch/SARIF document.
+    void importDiagnosticsFromSourceManager(SourceManager& Dest, const SourceManager& Src, std::span<const Diagnostic> Entries, std::vector<Diagnostic>& Out);
+
     class StructuredDiagnosticFormatter final
     {
         public:
@@ -39,6 +44,10 @@ namespace ink::core
             std::string formatDiagnostic(const Diagnostic& Entry) const;
             // Wrap a batch of diagnostics into a complete SARIF 2.1.0 JSON UTF-8 document.
             std::string formatSarifLog(std::span<const Diagnostic> Entries, std::string_view ToolName, std::string_view ToolVersion, bool Cancelled) const;
+            // Format an entire diagnostic batch into log-ready UTF-8 records (trailing newline stripped) without touching any logger/sink.
+            // Emits a single SARIF 2.1.0 document (including 0-diagnostic runs unless SuppressSarif is true),
+            // or per-diagnostic lines plus a JSON Lines cancellation summary when Cancelled is true.
+            std::vector<std::string> formatBatch(std::span<const Diagnostic> Entries, std::string_view ToolName, std::string_view ToolVersion, bool Cancelled = false, bool SuppressSarif = false) const;
             static std::string formatJsonCancellationSummary();
             // Render an ICE without an attached SourceManager while sanitizing terminal controls and preserving notes.
             static std::string formatSourcelessICE(const Diagnostic& Entry);

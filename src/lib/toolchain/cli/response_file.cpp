@@ -1,18 +1,24 @@
-#include "ink/toolchain/cli/arguments.h"
-#include "response_file.h"
+#include "ink/toolchain/cli/response_file.h"
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/support/expected.h"
 #include "ink/core/support/macro_utils.h"
+#include "ink/core/support/native_path.h"
 #include "ink/core/support/unicode.h"
+#include "ink/toolchain/cli/arguments.h"
 
 #include <fstream>
 
-namespace ink::toolchain::driver
+namespace ink::toolchain::cli
 {
     namespace
     {
         using Status = std::expected<void, core::Diagnostic>;
+
+        std::string displayPath(const std::filesystem::path& Path)
+        {
+            return core::pathToUtf8(Path).value_or("<invalid path>");
+        }
 
         core::Diagnostic makeFailure(std::string File, std::string Reason)
         {
@@ -47,9 +53,9 @@ namespace ink::toolchain::driver
                 {
                     const bool ExpandAllowed = AllowExpand && (!CanExpand || CanExpand(Arg));
                     INK_RETURN_IF(!ExpandAllowed || Arg.size() < 2 || !Arg.starts_with('@'), Consume(Arg));
-                    const auto Reference = Active.empty() ? "argument " + std::to_string(Position) : pathToUtf8(Active.back()) + " at byte " + std::to_string(Position);
+                    const auto Reference = Active.empty() ? "argument " + std::to_string(Position) : displayPath(Active.back()) + " at byte " + std::to_string(Position);
                     const auto Name = Arg.substr(1);
-                    INK_TRY_ASSIGN(auto Path, pathFromUtf8(Name).transform_error(onFailure("<response file>", "invalid UTF-8 path referenced by ", Reference)));
+                    INK_TRY_ASSIGN(auto Path, core::pathFromUtf8(Name).transform_error(onFailure("<response file>", "invalid UTF-8 path referenced by ", Reference)));
                     if (!Active.empty())
                     {
                         Path = Active.back().parent_path() / Path;
@@ -58,7 +64,7 @@ namespace ink::toolchain::driver
                     {
                         Path = *WorkingDir / Path;
                     }
-                    const auto FileName = pathToUtf8(Path);
+                    const auto FileName = displayPath(Path);
                     INK_RETURN_IF(Active.size() >= MaxDepth, failure(FileName, "response file nesting depth limit exceeded at " + Reference));
                     std::error_code Error;
                     INK_RETURN_IF(!std::filesystem::is_regular_file(Path, Error) || Error, failure(FileName, "could not open response file referenced by " + Reference));
@@ -131,7 +137,7 @@ namespace ink::toolchain::driver
                                 Current.push_back(Ch);
                             }
                         }
-                        INK_RETURN_IF(Opening != Content.npos, failure(pathToUtf8(Active.back()), "unterminated double quote at byte " + std::to_string(Opening)));
+                        INK_RETURN_IF(Opening != Content.npos, failure(displayPath(Active.back()), "unterminated double quote at byte " + std::to_string(Opening)));
                         INK_TRY(expand(Current, Start, !StartsWithQuote));
                     }
                     return {};
@@ -139,7 +145,7 @@ namespace ink::toolchain::driver
         };
     } // namespace
 
-    std::expected<void, core::Diagnostic> forEachArgument(std::span<const std::string_view> RawArgs, const ArgumentConsumer& Consume, std::size_t MaxDepth, const ArgumentExpandPredicate& CanExpand, std::optional<std::filesystem::path> WorkingDir)
+    std::expected<void, core::Diagnostic> ResponseFileExpander::forEachArgument(std::span<const std::string_view> RawArgs, const ArgumentConsumer& Consume, std::size_t MaxDepth, const ArgumentExpandPredicate& CanExpand, std::optional<std::filesystem::path> WorkingDir)
     {
         ResponseReader Reader(Consume, MaxDepth, CanExpand, std::move(WorkingDir));
         for (std::size_t I = 0; I < RawArgs.size(); ++I)
@@ -149,13 +155,13 @@ namespace ink::toolchain::driver
         return {};
     }
 
-    std::expected<std::vector<std::string>, core::Diagnostic> ResponseFileExpander::expand(std::span<const std::string_view> RawArgs, const PassthroughBoundaryPredicate& IsPassthroughBoundary, std::size_t MaxDepth, std::optional<std::filesystem::path> WorkingDir)
+    std::expected<void, core::Diagnostic> ResponseFileExpander::expandInto(std::span<const std::string_view> RawArgs, std::vector<std::string>& Out, const PassthroughBoundaryPredicate& IsPassthroughBoundary, std::size_t MaxDepth, std::optional<std::filesystem::path> WorkingDir)
     {
-        if (!RawArgs.empty() && RawArgs.front() == cli::ExpandedArgumentsMarker)
+        if (!RawArgs.empty() && RawArgs.front() == ExpandedArgumentsMarker)
         {
-            return std::vector<std::string>(RawArgs.begin() + 1, RawArgs.end());
+            Out.assign(RawArgs.begin() + 1, RawArgs.end());
+            return {};
         }
-        std::vector<std::string> Expanded;
         bool PositionalOnly = false;
         bool SkipNextExpand = false;
         const auto CanExpand = [&](std::string_view) -> bool
@@ -179,10 +185,16 @@ namespace ink::toolchain::driver
                     SkipNextExpand = true;
                 }
             }
-            Expanded.emplace_back(Arg);
+            Out.emplace_back(Arg);
             return {};
         };
-        INK_TRY(forEachArgument(RawArgs, Append, MaxDepth, CanExpand, std::move(WorkingDir)));
+        return forEachArgument(RawArgs, Append, MaxDepth, CanExpand, std::move(WorkingDir));
+    }
+
+    std::expected<std::vector<std::string>, core::Diagnostic> ResponseFileExpander::expand(std::span<const std::string_view> RawArgs, const PassthroughBoundaryPredicate& IsPassthroughBoundary, std::size_t MaxDepth, std::optional<std::filesystem::path> WorkingDir)
+    {
+        std::vector<std::string> Expanded;
+        INK_TRY(expandInto(RawArgs, Expanded, IsPassthroughBoundary, MaxDepth, std::move(WorkingDir)));
         return Expanded;
     }
 
@@ -201,4 +213,4 @@ namespace ink::toolchain::driver
     {
         return expand(RawArgs, PassthroughBoundaryPredicate{}, MaxDepth, std::move(WorkingDir));
     }
-} // namespace ink::toolchain::driver
+} // namespace ink::toolchain::cli

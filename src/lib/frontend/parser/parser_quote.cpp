@@ -132,16 +132,14 @@ namespace ink::frontend::parser::detail
                 }
                 continue;
             }
-            if (Current.isOneOf(TokenKind::LBrace, TokenKind::LParen, TokenKind::LBracket))
+            if (const auto OpenSpec = ast::describeQuoteOpenToken(Current.Kind))
             {
                 const Token& OpenToken = advance();
-                const ast::QuoteDelimiterKind DelimKind = OpenToken.is(TokenKind::LBrace) ? ast::QuoteDelimiterKind::Brace : (OpenToken.is(TokenKind::LParen) ? ast::QuoteDelimiterKind::Paren : ast::QuoteDelimiterKind::Bracket);
-                const TokenKind MatchClose = OpenToken.is(TokenKind::LBrace) ? TokenKind::RBrace : (OpenToken.is(TokenKind::LParen) ? TokenKind::RParen : TokenKind::RBracket);
-                const std::span<const ast::QuoteToken> Children = parseQuoteTokenSequence(MatchClose, ChildEnclosingCloses);
-                const bool Closed = expectClosing(MatchClose, OpenToken.Span);
+                const std::span<const ast::QuoteToken> Children = parseQuoteTokenSequence(OpenSpec->CloseToken, ChildEnclosingCloses);
+                const bool Closed = expectClosing(OpenSpec->CloseToken, OpenToken.Span);
                 const SourceRange CloseSpan = Closed ? previous().Span : SourceRange{};
                 const std::uint32_t CloseOrdinal = Closed ? previous().PrePruneOrdinal : Token::InvalidPrePruneOrdinal;
-                Items.push_back(ast::QuoteToken::makeGroup(ast::QuoteTokenKind::DelimitedGroup, spanFrom(OpenToken.Span.getBegin()), ast::QuoteGroupPayload{Children, OpenToken.Span, CloseSpan, OpenToken.PrePruneOrdinal, CloseOrdinal, 0, DelimKind, false}));
+                Items.push_back(ast::QuoteToken::makeGroup(ast::QuoteTokenKind::DelimitedGroup, spanFrom(OpenToken.Span.getBegin()), ast::QuoteGroupPayload{Children, OpenToken.Span, CloseSpan, OpenToken.PrePruneOrdinal, CloseOrdinal, 0, OpenSpec->Kind, false}));
                 continue;
             }
             if (Current.isOneOf(TokenKind::RBrace, TokenKind::RParen, TokenKind::RBracket))
@@ -189,5 +187,120 @@ namespace ink::frontend::parser::detail
             Items.push_back(ast::QuoteToken::makeRaw(RawTokenValue.Span, Raw));
         }
         return Ast.copySpan(Items);
+    }
+
+    namespace
+    {
+        bool rawPayloadMatchesKind(const ast::QuoteRawToken& Raw) noexcept
+        {
+            switch (Raw.Kind)
+            {
+            case tokenizer::TokenKind::Identifier:
+                {
+                    const auto* Name = std::get_if<core::Name>(&Raw.Payload);
+                    return Name && Name->valid();
+                }
+            case tokenizer::TokenKind::IntegerLiteral:
+            case tokenizer::TokenKind::FloatLiteral:
+                return std::holds_alternative<ast::QuoteNumericPayload>(Raw.Payload);
+            case tokenizer::TokenKind::StringLiteral:
+                return std::holds_alternative<ast::QuoteStringPayload>(Raw.Payload);
+            case tokenizer::TokenKind::CharLiteral:
+                return std::holds_alternative<ast::QuoteCharPayload>(Raw.Payload);
+            default:
+                return (tokenizer::isKeyword(Raw.Kind) || tokenizer::isSymbol(Raw.Kind)) && std::holds_alternative<std::monostate>(Raw.Payload);
+            }
+        }
+
+        bool validPlaceholder(ast::QuoteTokenKind Kind, const ast::QuotePlaceholderPayload& Info) noexcept
+        {
+            INK_RETURN_IF(Info.Inner == nullptr, false);
+            INK_RETURN_IF(Kind == ast::QuoteTokenKind::Splice || Kind == ast::QuoteTokenKind::DynamicIdent, !Info.Substitution.isBound());
+            // Only an already bound outer expression can pass through another quote.
+            return Kind == ast::QuoteTokenKind::Substitution && Info.Substitution.isBound();
+        }
+    } // namespace
+
+    bool validateQuoteTokens(FrontendContext& Context, std::span<const ast::QuoteToken> Tokens, core::SourceId Source)
+    {
+        ast::QuoteTraversal Tree(Tokens);
+        // Keep the final EOF and placeholder sentinel representable before allocating
+        // any owner or expanding dollar runs.
+        std::uint64_t ReplaySize = 0;
+        while (const auto Step = Tree.next())
+        {
+            const ast::QuoteToken& Item = Step->Item;
+            if (Step->Depth > Context.limits().ParserMaxRecursionDepth)
+            {
+                const auto* Group = Item.group();
+                const core::SourceRange ReportSpan = Group != nullptr && Group->OpenSpan.isValid() ? Group->OpenSpan : Item.span();
+                Context.diagnosticEngine().report<core::DiagnosticKind::ParserNestingLimitExceeded>(Source, ReportSpan, "quote token tree");
+                return false;
+            }
+            if (Step->Closing)
+            {
+                continue;
+            }
+            if (const auto* Group = Item.group())
+            {
+                switch (Item.kind())
+                {
+                case ast::QuoteTokenKind::DelimitedGroup:
+                    if (!ast::describeQuoteDelimiter(Group->Delimiter).has_value())
+                    {
+                        Context.diagnosticEngine().report<core::DiagnosticKind::ParserInvalidSyntax>(Source, Item.span(), "quote token tree", "invalid group delimiter");
+                        return false;
+                    }
+                    ReplaySize += 2U;
+                    break;
+                case ast::QuoteTokenKind::SpliceBraceGroup:
+                    ReplaySize += 3U;
+                    break;
+                case ast::QuoteTokenKind::EscapedSpliceGroup:
+                    if (Group->DollarCount < 2U)
+                    {
+                        Context.diagnosticEngine().report<core::DiagnosticKind::ParserInvalidSyntax>(Source, Item.span(), "quote token tree", "escaped splice requires at least two dollar signs");
+                        return false;
+                    }
+                    // The stripped '$' and the closing ')' cancel in the size calculation.
+                    ReplaySize += static_cast<std::uint64_t>(Group->DollarCount) + (Group->IsDynamicIdent ? 2U : 1U);
+                    break;
+                default:
+                    Context.diagnosticEngine().report<core::DiagnosticKind::ParserInvalidSyntax>(Source, Item.span(), "quote token tree", "quote group payload does not match token kind");
+                    return false;
+                }
+            }
+            else if (const auto* Info = Item.placeholder())
+            {
+                if (!validPlaceholder(Item.kind(), *Info))
+                {
+                    Context.diagnosticEngine().report<core::DiagnosticKind::ParserInvalidSyntax>(Source, Item.span(), "quote token tree", "missing interpolation expression or invalid outer substitution");
+                    return false;
+                }
+                ++ReplaySize;
+            }
+            else if (const auto* Raw = Item.raw())
+            {
+                // Replay supplies the sole EOF after the complete input.
+                const bool IsEof = Raw->Kind == tokenizer::TokenKind::EndOfFile;
+                if (IsEof || tokenizer::isDirective(Raw->Kind))
+                {
+                    Context.diagnosticEngine().report<core::DiagnosticKind::ParserUnexpectedToken>(Source, Item.span(), tokenizer::describeTokenKind(Raw->Kind), IsEof ? "code slot (embedded end of file)" : "code slot (unpreprocessed directive)");
+                    return false;
+                }
+                if (!rawPayloadMatchesKind(*Raw))
+                {
+                    Context.diagnosticEngine().report<core::DiagnosticKind::ParserInvalidSyntax>(Source, Item.span(), "quote token tree", "quote raw token payload does not match token kind");
+                    return false;
+                }
+                ++ReplaySize;
+            }
+            if (ReplaySize > core::SourceLocation::MaxByteOffset)
+            {
+                Context.diagnosticEngine().report<core::DiagnosticKind::ParserInvalidSyntax>(Source, Item.span(), "quote token tree", "expanded token count exceeds representable range");
+                return false;
+            }
+        }
+        return true;
     }
 } // namespace ink::frontend::parser::detail

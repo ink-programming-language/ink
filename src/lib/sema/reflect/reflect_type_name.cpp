@@ -184,8 +184,8 @@ namespace ink::sema
                 {
                     break;
                 }
-                const auto* Src = Session.getSourceModule(ModuleId{Cur.ModuleIndex});
-                if (Src && H->OwnerDef == Src->moduleDef())
+                const auto* Mod = Session.getModule(ModuleId{Cur.ModuleIndex});
+                if (Mod && H->OwnerDef == Mod->moduleDef())
                 {
                     break;
                 }

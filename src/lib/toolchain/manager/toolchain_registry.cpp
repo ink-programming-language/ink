@@ -4,6 +4,8 @@
 #include "ink/toolchain/manager/toolchain_registry.h"
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
+#include "ink/core/support/env.h"
+#include "ink/core/support/file_io.h"
 #include "ink/core/support/hex.h"
 #include "ink/core/support/native_path.h"
 #include "ink/core/support/sha256.h"
@@ -53,44 +55,14 @@ namespace ink::toolchain::manager
             return Text;
         }
 
-        std::optional<std::string> readEnvVar(const char* Name)
-        {
-#if defined(_WIN32)
-            auto WideName = core::wideFromUtf8(Name);
-            if (!WideName)
-            {
-                return std::nullopt;
-            }
-            wchar_t* Val = nullptr;
-            std::size_t Len = 0U;
-            if (_wdupenv_s(&Val, &Len, WideName->c_str()) != 0 || Val == nullptr)
-            {
-                return std::nullopt;
-            }
-            auto Utf8 = core::wideToUtf8(Val);
-            std::free(Val);
-            if (!Utf8 || Utf8->empty())
-            {
-                return std::nullopt;
-            }
-            return std::move(*Utf8);
-#else
-            if (const char* Val = std::getenv(Name); Val != nullptr && *Val != '\0')
-            {
-                return std::string(Val);
-            }
-            return std::nullopt;
-#endif
-        }
-
         std::expected<std::string, core::Diagnostic> readFileText(const fs::path& Path, std::string_view Context)
         {
-            std::ifstream In(Path, std::ios::binary);
-            if (!In.is_open())
+            auto Text = core::readFileText(Path);
+            if (!Text)
             {
-                return std::unexpected(makeMgrErr(Context, "unable to open file '" + toUtf8Path(Path) + "'"));
+                return std::unexpected(makeMgrErr(Context, "unable to read file '" + toUtf8Path(Path) + "': " + Text.error().message()));
             }
-            return std::string((std::istreambuf_iterator<char>(In)), std::istreambuf_iterator<char>());
+            return std::move(*Text);
         }
 
         using RegistryEntries = std::map<std::string, std::string>;
@@ -222,10 +194,11 @@ namespace ink::toolchain::manager
                 return std::unexpected(makeMgrErr(Context, "unable to write registry entry"));
             }
         }
-        fs::rename(Tmp, Target, Ec);
+        std::error_code ReplaceEc;
+        const bool Replaced = core::atomicReplaceFile(Tmp, Target, ReplaceEc);
         std::error_code Ignored;
         fs::remove_all(*Stage, Ignored);
-        INK_RETURN_UNEXPECTED_IF(Ec, makeMgrErr(Context, Ec.message()));
+        INK_RETURN_UNEXPECTED_IF(!Replaced, makeMgrErr(Context, ReplaceEc ? ReplaceEc.message() : "unable to replace registry entry"));
         return {};
     }
 
@@ -236,12 +209,12 @@ namespace ink::toolchain::manager
 
     std::string ToolchainRegistry::defaultInkHomeDir()
     {
-        if (auto EnvHome = readEnvVar("INK_HOME"); EnvHome.has_value())
+        if (auto EnvHome = core::readEnvUtf8("INK_HOME"); EnvHome.has_value())
         {
             return *EnvHome;
         }
 #if defined(_WIN32)
-        if (auto Profile = readEnvVar("USERPROFILE"); Profile.has_value())
+        if (auto Profile = core::readEnvUtf8("USERPROFILE"); Profile.has_value())
         {
             if (const auto Dir = managerPath(*Profile))
             {
@@ -249,7 +222,7 @@ namespace ink::toolchain::manager
             }
         }
 #else
-        if (auto Home = readEnvVar("HOME"); Home.has_value())
+        if (auto Home = core::readEnvUtf8("HOME"); Home.has_value())
         {
             if (const auto Dir = managerPath(*Home))
             {
@@ -264,39 +237,7 @@ namespace ink::toolchain::manager
 
     std::string ToolchainRegistry::hostDefaultTriple()
     {
-        const auto Native = target::TargetContext::native();
-        std::string ArchStr = "unknown";
-        switch (Native.arch())
-        {
-        case target::TargetArch::X86_64:
-            ArchStr = "x86_64";
-            break;
-        case target::TargetArch::X86:
-            ArchStr = "i686";
-            break;
-        case target::TargetArch::AArch64:
-            ArchStr = "aarch64";
-            break;
-        case target::TargetArch::RiscV64:
-            ArchStr = "riscv64";
-            break;
-        case target::TargetArch::RiscV32:
-            ArchStr = "riscv32";
-            break;
-        default:
-            break;
-        }
-        switch (Native.os())
-        {
-        case target::TargetOS::Windows:
-            return ArchStr + "-pc-windows-" + (Native.abiEnvironment().empty() ? std::string("msvc") : std::string(Native.abiEnvironment()));
-        case target::TargetOS::MacOS:
-            return ArchStr + "-apple-darwin";
-        case target::TargetOS::Linux:
-            return ArchStr + "-unknown-linux-" + (Native.abiEnvironment().empty() ? std::string("gnu") : std::string(Native.abiEnvironment()));
-        default:
-            return ArchStr + "-unknown-none";
-        }
+        return target::TargetContext::native().formatTriple();
     }
 
     std::string_view ToolchainRegistry::inkHomeDir() const noexcept
@@ -348,7 +289,7 @@ namespace ink::toolchain::manager
                         continue;
                     }
                     const fs::path GenPtr = TEntry.path() / "current.generation";
-                    if (fs::is_regular_file(GenPtr, Ec) || fs::exists(TEntry.path() / "std.builtin.inkmeta", Ec))
+                    if (fs::is_regular_file(GenPtr, Ec) || fs::exists(TEntry.path() / "meta" / "std.builtin.inkmeta", Ec) || fs::exists(TEntry.path() / "std.builtin.inkmeta", Ec))
                     {
                         Tc.InstalledTargetTriples.push_back(toUtf8Path(TEntry.path().filename()));
                     }
@@ -389,7 +330,7 @@ namespace ink::toolchain::manager
         }
         else
         {
-            EnvVal = readEnvVar("INK_TOOLCHAIN");
+            EnvVal = core::readEnvUtf8("INK_TOOLCHAIN");
         }
         if (EnvVal.has_value() && !EnvVal->empty())
         {
@@ -677,7 +618,6 @@ namespace ink::toolchain::manager
         {
             return std::unexpected(makeMgrErr(ToolchainName, "toolchain '" + std::string(ToolchainName) + "' is not installed"));
         }
-        fs::remove(TcDir / "components" / std::string(ComponentName), Ec);
         fs::remove(TcDir / "bin" / executableFileName(ComponentName), Ec);
         INK_RETURN_UNEXPECTED_IF(Ec, makeMgrErr(ComponentName, Ec.message()));
         return {};

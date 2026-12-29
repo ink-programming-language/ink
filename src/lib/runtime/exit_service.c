@@ -43,10 +43,12 @@ void __ink_exit_service_set_host_hooks(void (*PreDrainFn)(void*), void (*PostDra
     HostUserData = UserData;
     if (!AtexitRegistered && (PreDrainFn != NULL || PostDrainFn != NULL))
     {
-        if (atexit(atexitDrainCallback) == 0)
+        if (atexit(atexitDrainCallback) != 0)
         {
-            AtexitRegistered = true;
+            osLockRelease(&ExitLock);
+            __ink_trap(INK_TRAP_OUT_OF_MEMORY);
         }
+        AtexitRegistered = true;
     }
     osLockRelease(&ExitLock);
 }

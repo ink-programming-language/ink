@@ -90,6 +90,11 @@ namespace ink::hir
             TypeId DefaultOriginInterface;
     };
 
+    constexpr std::uint64_t packInterfaceTableKey(TypeId ImplType, TypeId InterfaceType) noexcept
+    {
+        return (static_cast<std::uint64_t>(ImplType.Index) << 32U) | static_cast<std::uint64_t>(InterfaceType.Index);
+    }
+
     struct InterfaceTableLayout
     {
             TypeId ImplType;
@@ -154,6 +159,8 @@ namespace ink::hir
             std::unordered_map<TypeId, std::vector<TypeId>> NominalDependencies;
             std::unordered_map<TypeId, std::vector<TypeId>> NominalDependents;
     };
+
+    std::optional<std::pair<std::uint64_t, std::uint64_t>> primitiveLayout(const TypeTable& Types, const SemType& Value, const target::TargetContext& Target) noexcept;
 
     bool requiresInPlaceStorage(const TypeTable& Types, const LayoutTable& Layouts, TypeId Type) noexcept;
 

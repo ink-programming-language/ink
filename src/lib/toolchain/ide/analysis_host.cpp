@@ -28,10 +28,9 @@ namespace ink::toolchain::ide
     {
         namespace fs = std::filesystem;
 
-        std::string toUtf8Path(const fs::path& Path)
+        std::string toSlashUtf8(const fs::path& Path)
         {
-            const auto U8 = Path.u8string();
-            std::string Text(reinterpret_cast<const char*>(U8.data()), U8.size());
+            std::string Text = core::pathToUtf8(Path).value_or(std::string{});
             std::replace(Text.begin(), Text.end(), '\\', '/');
             return Text;
         }
@@ -156,7 +155,8 @@ namespace ink::toolchain::ide
 
     struct AnalysisHost::HostState
     {
-            mutable std::mutex Mutex;
+            mutable std::mutex BuildMutex;
+            mutable std::mutex SnapshotMutex;
             std::atomic<std::uint64_t> CurrentGeneration{0U};
             std::shared_ptr<core::CancellationSource> InFlightCancel = std::make_shared<core::CancellationSource>();
 
@@ -172,11 +172,25 @@ namespace ink::toolchain::ide
 
             std::shared_ptr<const AnalysisSnapshot::SnapshotData> LatestSnapshot;
 
+            void commitSnapshot(std::shared_ptr<const AnalysisSnapshot::SnapshotData> NextData)
+            {
+                std::lock_guard<std::mutex> Lock(SnapshotMutex);
+                LatestSnapshot = std::move(NextData);
+            }
+
             void rebuildSnapshotLocked(VirtualFileSystem& Vfs, const std::unordered_set<std::string>* DirtyPaths);
     };
 
     void AnalysisHost::HostState::rebuildSnapshotLocked(VirtualFileSystem& Vfs, const std::unordered_set<std::string>* DirtyPaths)
     {
+        std::shared_ptr<const AnalysisSnapshot::SnapshotData> PrevSnapshot;
+        core::CancellationToken ActiveCancel;
+        {
+            std::lock_guard<std::mutex> Lock(SnapshotMutex);
+            PrevSnapshot = LatestSnapshot;
+            ActiveCancel = InFlightCancel != nullptr ? InFlightCancel->token() : core::CancellationToken{};
+        }
+
         auto NextData = std::make_shared<AnalysisSnapshot::SnapshotData>();
         NextData->Generation = CurrentGeneration.fetch_add(1U, std::memory_order_acq_rel) + 1U;
         NextData->IsWorkspaceMode = IsWorkspaceMode;
@@ -186,8 +200,6 @@ namespace ink::toolchain::ide
         NextData->TestTarget = TestTarget;
         NextData->CodeActionExt = CodeActionExt;
 
-        const auto ActiveCancel = InFlightCancel != nullptr ? InFlightCancel->token() : core::CancellationToken{};
-
         if (!IsWorkspaceMode)
         {
             // Standalone single-file mode.
@@ -195,7 +207,7 @@ namespace ink::toolchain::ide
             const auto FailPath = [&](const std::string& Name, const std::string& Reason)
             {
                 NextData->DiagnosticsByPath[CanPath].push_back(core::makeDiagnostic<core::DiagnosticKind::WorkspaceCacheIoFailed>({}, Name, Reason));
-                LatestSnapshot = NextData;
+                commitSnapshot(NextData);
             };
             if (CanPath.empty())
             {
@@ -213,7 +225,7 @@ namespace ink::toolchain::ide
             NextData->Documents[CanPath] = Doc;
 
             const fs::path FileFs = core::validatedPath(CanPath);
-            const std::string PkgName = FileFs.stem().empty() ? std::string("main") : toUtf8Path(FileFs.stem());
+            const std::string PkgName = FileFs.stem().empty() ? std::string("main") : toSlashUtf8(FileFs.stem());
             std::error_code CwdError;
             const fs::path RootDir = FileFs.has_parent_path() ? FileFs.parent_path() : fs::current_path(CwdError);
             if (CwdError)
@@ -243,7 +255,7 @@ namespace ink::toolchain::ide
             Req.Node.PackageRootDir = RootDir;
             Req.Node.BootstrapMode = driver::DriverBootstrapMode::Normal;
             Req.Node.IsExecutableRoot = false;
-            Req.Node.PackageResourceRoots.emplace(PkgName, toUtf8Path(RootDir));
+            Req.Node.PackageResourceRoots.emplace(PkgName, toSlashUtf8(RootDir));
             workspace::PackageSourceFile SrcFile;
             SrcFile.PhysicalPath = FileFs;
             SrcFile.CanonicalModulePath = PkgName;
@@ -277,17 +289,17 @@ namespace ink::toolchain::ide
             {
                 if (Sys->BuiltinInkMetaPath.has_value())
                 {
-                    Req.ExternalMetadataDeps.push_back({std::string(core::BuiltinModulePath), toUtf8Path(*Sys->BuiltinInkMetaPath), true, std::nullopt});
+                    Req.ExternalMetadataDeps.push_back({std::string(core::BuiltinModulePath), toSlashUtf8(*Sys->BuiltinInkMetaPath), true, std::nullopt});
                 }
                 if (Sys->CoreInkMetaPath.has_value())
                 {
-                    Req.ExternalMetadataDeps.push_back({std::string(core::CoreModulePath), toUtf8Path(*Sys->CoreInkMetaPath), true, std::nullopt});
+                    Req.ExternalMetadataDeps.push_back({std::string(core::CoreModulePath), toSlashUtf8(*Sys->CoreInkMetaPath), true, std::nullopt});
                 }
                 for (const auto& [StdName, StdPath] : Sys->StdPackages)
                 {
                     if (StdName != core::BuiltinModulePath && StdName != core::CoreModulePath)
                     {
-                        Req.ExternalMetadataDeps.push_back({StdName, toUtf8Path(StdPath), false, std::nullopt});
+                        Req.ExternalMetadataDeps.push_back({StdName, toSlashUtf8(StdPath), false, std::nullopt});
                     }
                 }
             }
@@ -299,7 +311,7 @@ namespace ink::toolchain::ide
             AnalyzedPackageEntry Entry;
             Entry.NodeIndex = 0U;
             Entry.PackageName = PkgName;
-            Entry.PackageRootDir = toUtf8Path(RootDir);
+            Entry.PackageRootDir = toSlashUtf8(RootDir);
             Entry.OwnedTarget = Target;
             Entry.OwnedCanonicalPaths.push_back(CanPath);
             Entry.Outcome = workspace::WorkspaceChecker::checkPackage(Req);
@@ -312,7 +324,7 @@ namespace ink::toolchain::ide
             NextData->PathToPackage[CanPath] = PkgName;
             NextData->PackageOrder.push_back(PkgName);
             NextData->PackagesByName.emplace(PkgName, std::move(Entry));
-            LatestSnapshot = std::move(NextData);
+            commitSnapshot(std::move(NextData));
             return;
         }
 
@@ -328,9 +340,9 @@ namespace ink::toolchain::ide
             ForceUnitTestBuild = (TestTarget->Kind == workspace::TestGraphKind::Unit);
         }
 
-        // Compute affected package set for incremental invalidation when PreviousSnapshot exists and DirtyPaths is non-null.
+        // Compute affected package set for incremental invalidation when PrevSnapshot exists and DirtyPaths is non-null.
         std::unordered_set<std::string> AffectedPackages;
-        if (LatestSnapshot == nullptr || DirtyPaths == nullptr)
+        if (PrevSnapshot == nullptr || DirtyPaths == nullptr)
         {
             for (const auto& Node : ActiveGraph->Nodes)
             {
@@ -343,11 +355,11 @@ namespace ink::toolchain::ide
             for (const std::string& DirtyRaw : *DirtyPaths)
             {
                 const std::string Dirty = VirtualFileSystem::normalizePath(DirtyRaw);
-                if (const auto It = LatestSnapshot->PathToPackage.find(Dirty); It != LatestSnapshot->PathToPackage.end())
+                if (const auto It = PrevSnapshot->PathToPackage.find(Dirty); It != PrevSnapshot->PathToPackage.end())
                 {
                     AffectedPackages.insert(It->second);
                 }
-                for (const auto& [PkgName, PrevEntry] : LatestSnapshot->PackagesByName)
+                for (const auto& [PkgName, PrevEntry] : PrevSnapshot->PackagesByName)
                 {
                     for (const auto& Obs : PrevEntry.ResourceObservations)
                     {
@@ -403,18 +415,18 @@ namespace ink::toolchain::ide
             }
 
             // Reuse immutable CheckedPackage snapshot if unaffected by DirtyPaths!
-            if (LatestSnapshot != nullptr && !AffectedPackages.contains(Node.Manifest.Name))
+            if (PrevSnapshot != nullptr && !AffectedPackages.contains(Node.Manifest.Name))
             {
-                if (const auto PrevIt = LatestSnapshot->PackagesByName.find(Node.Manifest.Name); PrevIt != LatestSnapshot->PackagesByName.end())
+                if (const auto PrevIt = PrevSnapshot->PackagesByName.find(Node.Manifest.Name); PrevIt != PrevSnapshot->PackagesByName.end())
                 {
                     AnalyzedPackageEntry Reused = PrevIt->second;
                     for (const std::string& CanPath : Reused.OwnedCanonicalPaths)
                     {
-                        if (const auto DocIt = LatestSnapshot->Documents.find(CanPath); DocIt != LatestSnapshot->Documents.end())
+                        if (const auto DocIt = PrevSnapshot->Documents.find(CanPath); DocIt != PrevSnapshot->Documents.end())
                         {
                             NextData->Documents[CanPath] = DocIt->second;
                         }
-                        if (const auto InfoIt = LatestSnapshot->FileInfo.find(CanPath); InfoIt != LatestSnapshot->FileInfo.end())
+                        if (const auto InfoIt = PrevSnapshot->FileInfo.find(CanPath); InfoIt != PrevSnapshot->FileInfo.end())
                         {
                             NextData->FileInfo[CanPath] = InfoIt->second;
                         }
@@ -452,7 +464,7 @@ namespace ink::toolchain::ide
             Req.Cancel = ActiveCancel;
             for (auto& Src : Req.Node.SourceFiles)
             {
-                const auto CanPath = VirtualFileSystem::normalizePath(toUtf8Path(Src.PhysicalPath));
+                const auto CanPath = VirtualFileSystem::normalizePath(toSlashUtf8(Src.PhysicalPath));
                 Entry.OwnedCanonicalPaths.push_back(CanPath);
                 if (auto Cap = Vfs.capture(CanPath); Cap && Cap->Utf8Text)
                 {
@@ -486,7 +498,7 @@ namespace ink::toolchain::ide
             NextData->PackagesByName.emplace(Node.Manifest.Name, std::move(Entry));
         }
 
-        LatestSnapshot = std::move(NextData);
+        commitSnapshot(std::move(NextData));
     }
 
     AnalysisHost::AnalysisHost(VirtualFileSystem& Vfs)
@@ -499,9 +511,13 @@ namespace ink::toolchain::ide
 
     void AnalysisHost::configureWorkspace(workspace::WorkspaceGraph Graph, workspace::BuildPlanOptions EnvOptions, bool AllowComptimeIoInIde, std::optional<TestAnalysisTarget> TestTarget)
     {
-        std::lock_guard<std::mutex> Lock(State->Mutex);
-        State->InFlightCancel->cancel();
-        State->InFlightCancel = std::make_shared<core::CancellationSource>();
+        std::lock_guard<std::mutex> BuildLock(State->BuildMutex);
+        {
+            std::lock_guard<std::mutex> SnapLock(State->SnapshotMutex);
+            State->InFlightCancel->cancel();
+            State->InFlightCancel = std::make_shared<core::CancellationSource>();
+            State->LatestSnapshot.reset();
+        }
         State->IsConfigured = true;
         State->IsWorkspaceMode = true;
         State->AllowComptimeIoInIde = AllowComptimeIoInIde;
@@ -509,15 +525,18 @@ namespace ink::toolchain::ide
         State->StandaloneCanonicalPath.clear();
         State->EnvOptions = std::move(EnvOptions);
         State->TestTarget = std::move(TestTarget);
-        State->LatestSnapshot.reset();
         State->rebuildSnapshotLocked(Vfs, nullptr);
     }
 
     void AnalysisHost::configureStandalone(std::string CanonicalPath, workspace::BuildPlanOptions EnvOptions, bool AllowComptimeIoInIde)
     {
-        std::lock_guard<std::mutex> Lock(State->Mutex);
-        State->InFlightCancel->cancel();
-        State->InFlightCancel = std::make_shared<core::CancellationSource>();
+        std::lock_guard<std::mutex> BuildLock(State->BuildMutex);
+        {
+            std::lock_guard<std::mutex> SnapLock(State->SnapshotMutex);
+            State->InFlightCancel->cancel();
+            State->InFlightCancel = std::make_shared<core::CancellationSource>();
+            State->LatestSnapshot.reset();
+        }
         State->IsConfigured = true;
         State->IsWorkspaceMode = false;
         State->AllowComptimeIoInIde = AllowComptimeIoInIde;
@@ -525,13 +544,12 @@ namespace ink::toolchain::ide
         State->StandaloneCanonicalPath = VirtualFileSystem::normalizePath(CanonicalPath);
         State->EnvOptions = std::move(EnvOptions);
         State->TestTarget.reset();
-        State->LatestSnapshot.reset();
         State->rebuildSnapshotLocked(Vfs, nullptr);
     }
 
     void AnalysisHost::setExtraCodeActionProvider(ExtraCodeActionProvider Provider)
     {
-        std::lock_guard<std::mutex> Lock(State->Mutex);
+        std::lock_guard<std::mutex> BuildLock(State->BuildMutex);
         State->CodeActionExt = std::move(Provider);
         if (State->IsConfigured)
         {
@@ -541,7 +559,7 @@ namespace ink::toolchain::ide
 
     void AnalysisHost::setValidatedLints(std::shared_ptr<const sema::LintRegistry> Lints)
     {
-        std::lock_guard<std::mutex> Lock(State->Mutex);
+        std::lock_guard<std::mutex> BuildLock(State->BuildMutex);
         State->ValidatedLints = std::move(Lints);
         if (State->IsConfigured)
         {
@@ -551,9 +569,12 @@ namespace ink::toolchain::ide
 
     void AnalysisHost::applyFileChanges(std::span<const std::string> ChangedCanonicalPaths)
     {
-        std::lock_guard<std::mutex> Lock(State->Mutex);
-        State->InFlightCancel->cancel();
-        State->InFlightCancel = std::make_shared<core::CancellationSource>();
+        std::lock_guard<std::mutex> BuildLock(State->BuildMutex);
+        {
+            std::lock_guard<std::mutex> SnapLock(State->SnapshotMutex);
+            State->InFlightCancel->cancel();
+            State->InFlightCancel = std::make_shared<core::CancellationSource>();
+        }
         if (!State->IsConfigured)
         {
             return;
@@ -568,7 +589,7 @@ namespace ink::toolchain::ide
 
     void AnalysisHost::cancelInFlightQueries() noexcept
     {
-        std::lock_guard<std::mutex> Lock(State->Mutex);
+        std::lock_guard<std::mutex> SnapLock(State->SnapshotMutex);
         if (State->InFlightCancel != nullptr)
         {
             State->InFlightCancel->cancel();
@@ -578,7 +599,7 @@ namespace ink::toolchain::ide
 
     AnalysisSnapshot AnalysisHost::snapshot() const
     {
-        std::lock_guard<std::mutex> Lock(State->Mutex);
+        std::lock_guard<std::mutex> SnapLock(State->SnapshotMutex);
         AnalysisSnapshot Snap;
         Snap.Data = State->LatestSnapshot;
         return Snap;
@@ -586,7 +607,7 @@ namespace ink::toolchain::ide
 
     bool AnalysisHost::isCurrent(const AnalysisSnapshot& Snapshot) const
     {
-        std::lock_guard<std::mutex> Lock(State->Mutex);
+        std::lock_guard<std::mutex> SnapLock(State->SnapshotMutex);
         return Snapshot.Data != nullptr && State->LatestSnapshot != nullptr && Snapshot.Data->Generation == State->LatestSnapshot->Generation && Snapshot.Data->Generation == State->CurrentGeneration.load(std::memory_order_acquire);
     }
 } // namespace ink::toolchain::ide

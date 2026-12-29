@@ -141,21 +141,6 @@ namespace ink::core
             State[6] += G;
             State[7] += H;
         }
-
-        std::optional<std::vector<std::uint8_t>> decodeHexBytes(std::string_view Text, bool AllowUpper)
-        {
-            INK_RETURN_IF((Text.size() % HexDigitsPerByte) != 0U, std::nullopt);
-            std::vector<std::uint8_t> Out;
-            Out.reserve(Text.size() / HexDigitsPerByte);
-            for (std::size_t I = 0U; I < Text.size(); I += HexDigitsPerByte)
-            {
-                const int Hi = AllowUpper ? hexDigitValue(Text[I]) : lowerHexDigitValue(Text[I]);
-                const int Lo = AllowUpper ? hexDigitValue(Text[I + 1U]) : lowerHexDigitValue(Text[I + 1U]);
-                INK_RETURN_IF(Hi < 0 || Lo < 0, std::nullopt);
-                Out.push_back(static_cast<std::uint8_t>((Hi << HexDigitBits) | Lo));
-            }
-            return Out;
-        }
     } // namespace
 
     Sha256Hasher::Sha256Hasher() noexcept
@@ -254,10 +239,20 @@ namespace ink::core
 
     std::expected<Sha256Digest, std::error_code> sha256File(const std::filesystem::path& Path)
     {
+        std::error_code Ec;
+        const auto Status = std::filesystem::status(Path, Ec);
         std::ifstream In(Path, std::ios::binary);
         if (!In.is_open())
         {
-            return std::unexpected(std::make_error_code(std::errc::no_such_file_or_directory));
+            if (Ec)
+            {
+                return std::unexpected(Ec);
+            }
+            if (std::filesystem::is_directory(Status))
+            {
+                return std::unexpected(std::make_error_code(std::errc::is_a_directory));
+            }
+            return std::unexpected(std::make_error_code(std::errc::permission_denied));
         }
         Sha256Hasher Hasher;
         std::array<char, 8192> Chunk{};
@@ -275,26 +270,5 @@ namespace ink::core
             return std::unexpected(std::make_error_code(std::errc::io_error));
         }
         return Hasher.finalize();
-    }
-
-    std::string toLowerHex(std::span<const std::uint8_t> Data)
-    {
-        std::string Out;
-        Out.reserve(Data.size() * HexDigitsPerByte);
-        for (const std::uint8_t Byte : Data)
-        {
-            appendLowerHexByte(Out, Byte);
-        }
-        return Out;
-    }
-
-    std::optional<std::vector<std::uint8_t>> fromLowerHex(std::string_view Text)
-    {
-        return decodeHexBytes(Text, false);
-    }
-
-    std::optional<std::vector<std::uint8_t>> fromHex(std::string_view Text)
-    {
-        return decodeHexBytes(Text, true);
     }
 } // namespace ink::core

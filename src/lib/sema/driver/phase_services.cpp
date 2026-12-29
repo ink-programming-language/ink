@@ -107,6 +107,17 @@ namespace ink::sema
         Expander.setServices(&Services);
         Expander.setDecoratorEngine(&Decorators);
 
+        const auto DemandLoweredBody = [this](hir::DefId FuncDef, const hir::MonomorphKey* InstanceKey, core::SourceId Source, core::SourceRange Span) -> const hir::HirFuncBody*
+        {
+            CandidateSuspendGuard SuspendCandidate(this->Session.diagEmitter());
+            if (InstanceKey != nullptr)
+            {
+                auto Inst = Instantiator.instantiateFunction(FuncDef, *InstanceKey, ModuleId{FuncDef.ModuleIndex}, Instantiator.currentDepth(), Instantiator.currentTraceNode(), Source, Span);
+                return Inst.has_value() ? *Inst : nullptr;
+            }
+            return Checker.checkAndLowerFunctionBody(FuncDef, nullptr, Source, Span);
+        };
+
         DecoratorEngineHooks DecoHooks;
         DecoHooks.ResolveType = [this](const frontend::ast::TypeNode* TyNode, ScopeId LookupScope, bool Comptime)
         {
@@ -116,16 +127,7 @@ namespace ink::sema
         {
             return Checker.evalConstantExpr(Expr, Expected, Scope, Source, true, ConstantExprMode::General);
         };
-        DecoHooks.LowerDecoratorBody = [this](hir::DefId DecoDef, const hir::MonomorphKey* DecoInst, core::SourceId Src, core::SourceRange Spn) -> const hir::HirFuncBody*
-        {
-            CandidateSuspendGuard Suspend(this->Session.diagEmitter());
-            if (DecoInst != nullptr)
-            {
-                auto Inst = Instantiator.instantiateFunction(DecoDef, *DecoInst, ModuleId{DecoDef.ModuleIndex}, Instantiator.currentDepth(), Instantiator.currentTraceNode(), Src, Spn);
-                return Inst.has_value() ? *Inst : nullptr;
-            }
-            return Checker.checkAndLowerFunctionBody(DecoDef, nullptr, Src, Spn);
-        };
+        DecoHooks.LowerDecoratorBody = DemandLoweredBody;
         DecoHooks.InvokeDecoratorBody = [this](const hir::HirFuncBody* Body, std::span<const ComptimeValue> Args, core::SourceId Src, core::SourceRange Spn, ComptimeValue* OutResult) -> bool
         {
             Evaluator.beginExpansionBudgetScope();
@@ -584,16 +586,7 @@ namespace ink::sema
                                                                });
 
         ComptimeEvalHooks Hooks;
-        Hooks.DemandFunctionBody = [this](hir::DefId FuncDef, const hir::MonomorphKey* InstanceKey, core::SourceId Source, core::SourceRange Span) -> const hir::HirFuncBody*
-        {
-            CandidateSuspendGuard SuspendCandidate(this->Session.diagEmitter());
-            if (InstanceKey != nullptr)
-            {
-                auto Inst = Instantiator.instantiateFunction(FuncDef, *InstanceKey, ModuleId{FuncDef.ModuleIndex}, Instantiator.currentDepth(), Instantiator.currentTraceNode(), Source, Span);
-                return Inst.has_value() ? *Inst : nullptr;
-            }
-            return Checker.checkAndLowerFunctionBody(FuncDef, nullptr, Source, Span);
-        };
+        Hooks.DemandFunctionBody = DemandLoweredBody;
         Hooks.DemandComptimeConst = [this](hir::DefId ConstDef, const hir::MonomorphKey* InstanceKey, core::SourceId Source, core::SourceRange Span) -> std::optional<hir::ConstValId>
         {
             if (!this->Session.findComptimeConstVal(ConstDef, InstanceKey))

@@ -6,9 +6,29 @@
 
 namespace ink::core
 {
+    constexpr bool isAsciiAlpha(char Ch) noexcept
+    {
+        return (Ch >= 'a' && Ch <= 'z') || (Ch >= 'A' && Ch <= 'Z');
+    }
+
+    constexpr bool isAsciiDigit(char Ch) noexcept
+    {
+        return Ch >= '0' && Ch <= '9';
+    }
+
+    constexpr bool isAsciiWordChar(char Ch) noexcept
+    {
+        return isAsciiAlpha(Ch) || isAsciiDigit(Ch) || Ch == '_';
+    }
+
     constexpr char asciiToLower(char Ch) noexcept
     {
         return (Ch >= 'A' && Ch <= 'Z') ? static_cast<char>(Ch - 'A' + 'a') : Ch;
+    }
+
+    constexpr char asciiToUpper(char Ch) noexcept
+    {
+        return (Ch >= 'a' && Ch <= 'z') ? static_cast<char>(Ch - 'a' + 'A') : Ch;
     }
 
     inline std::string asciiToLower(std::string_view Text)

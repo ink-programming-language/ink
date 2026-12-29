@@ -122,13 +122,12 @@ namespace ink::toolchain::loader
 #define INK_RUNTIME_ENTRY(Id, Name, Abi, NoReturn, Result, ...) Reg(#Name, &Name);
 #include "ink/hir/runtime_entries.def"
 #undef INK_RUNTIME_ENTRY
-            Reg("__ink_exit_service_drain", &__ink_exit_service_drain);
-            Reg("__ink_exit_service_is_draining", &__ink_exit_service_is_draining);
+#define INK_RUNTIME_API(ReturnType, Name, Params) Reg(#Name, &Name);
+#include "ink/runtime/runtime_api.def"
+#undef INK_RUNTIME_API
 #define INK_TASK_API(ReturnType, Name, Params) Reg(#Name, &Name);
 #include "ink/runtime/task_api.def"
 #undef INK_TASK_API
-            Reg("__ink_generator_sync_next", &__ink_generator_sync_next);
-            Reg("__ink_generator_destroy", &__ink_generator_destroy);
             Reg("memcpy", &std::memcpy);
             Reg("memmove", &std::memmove);
             Reg("memset", &std::memset);

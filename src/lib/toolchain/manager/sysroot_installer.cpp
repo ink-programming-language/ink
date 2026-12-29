@@ -2,6 +2,7 @@
 #include "ink/toolchain/manager/sysroot_installer.h"
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
+#include "ink/core/support/file_io.h"
 #include "ink/core/support/file_lock.h"
 #include "ink/core/support/hex.h"
 #include "ink/core/support/native_path.h"
@@ -30,13 +31,12 @@ namespace ink::toolchain::manager
             std::error_code Ec;
             if (fs::is_regular_file(SourcePath, Ec))
             {
-                std::ifstream In(SourcePath, std::ios::binary);
-                if (!In.is_open())
+                auto Digest = core::sha256File(SourcePath);
+                if (!Digest)
                 {
-                    return std::unexpected(makeMgrErr(Context, "unable to open sysroot archive '" + toUtf8Path(SourcePath) + "'"));
+                    return std::unexpected(makeMgrErr(Context, "unable to read sysroot archive '" + toUtf8Path(SourcePath) + "': " + Digest.error().message()));
                 }
-                const std::string Bytes((std::istreambuf_iterator<char>(In)), std::istreambuf_iterator<char>());
-                return core::sha256(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(Bytes.data()), Bytes.size()));
+                return *Digest;
             }
             if (!fs::is_directory(SourcePath, Ec))
             {
@@ -64,9 +64,12 @@ namespace ink::toolchain::manager
                 Hasher.update(Rel);
                 Hasher.update(Sep);
                 INK_TRY_ASSIGN(const auto File, managerPath(Rel));
-                std::ifstream In(SourcePath / File, std::ios::binary);
-                const std::string Bytes((std::istreambuf_iterator<char>(In)), std::istreambuf_iterator<char>());
-                Hasher.update(Bytes);
+                auto Bytes = core::readFileBytes(SourcePath / File);
+                if (!Bytes)
+                {
+                    return std::unexpected(makeMgrErr(Context, "unable to read sysroot file '" + Rel + "': " + Bytes.error().message()));
+                }
+                Hasher.update(*Bytes);
                 Hasher.update(Sep);
             }
             return Hasher.finalize();
@@ -149,13 +152,16 @@ namespace ink::toolchain::manager
             return std::unexpected(makeMgrErr(TargetTriple, "failed acquiring sysroot lock"));
         }
         const fs::path CurPtr = TargetDir / "current.generation";
-        std::ifstream In(CurPtr, std::ios::binary);
-        if (!In.is_open())
+        auto CurText = core::readFileText(CurPtr);
+        if (!CurText)
         {
             return std::unexpected(makeMgrErr(TargetTriple, "no active target sysroot generation"));
         }
-        std::string GenId;
-        std::getline(In, GenId);
+        std::string GenId = *CurText;
+        if (const auto Nl = GenId.find('\n'); Nl != std::string::npos)
+        {
+            GenId.resize(Nl);
+        }
         while (!GenId.empty() && (GenId.back() == '\r' || GenId.back() == '\n' || GenId.back() == ' '))
         {
             GenId.pop_back();
@@ -173,7 +179,7 @@ namespace ink::toolchain::manager
         const fs::path LeasesDir = GenDir / ".leases";
         fs::create_directories(LeasesDir, Ec);
         const auto Stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-        const fs::path LeaseFile = LeasesDir / ("lease_" + std::to_string(Stamp) + "_" + std::to_string(GenNonce.fetch_add(1U)) + ".lock");
+        const fs::path LeaseFile = LeasesDir / ("lease_" + std::to_string(core::currentProcessId()) + "_" + std::to_string(Stamp) + "_" + std::to_string(GenNonce.fetch_add(1U)) + ".lock");
         auto LeaseLock = core::ScopedFileLock::acquireExclusive(LeaseFile);
         if (!LeaseLock)
         {

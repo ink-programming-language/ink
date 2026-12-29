@@ -2,8 +2,10 @@
 #include "ink/core/diagnostic/diagnostic_engine.h"
 #include "ink/core/diagnostic/structured_diagnostic_formatter.h"
 #include "ink/core/diagnostic/tool_exit_code.h"
+#include "ink/core/name/module_names.h"
 #include "ink/core/source/source_manager.h"
 #include "ink/core/support/file_io.h"
+#include "ink/core/support/graph_scc.h"
 #include "ink/core/support/hex.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/core/support/native_path.h"
@@ -62,22 +64,10 @@ namespace
         return ink::core::toLowerHex(ink::core::sha256(*Data));
     }
 
-    std::string jsonStringOr(const formats::JsonObject& Obj, std::string_view Key, std::string_view DefaultValue)
-    {
-        if (const auto* Val = formats::findKey(Obj, Key); Val != nullptr)
-        {
-            if (const auto* Str = Val->asString(); Str != nullptr)
-            {
-                return *Str;
-            }
-        }
-        return std::string(DefaultValue);
-    }
-
     struct StdPkgSpec
     {
             std::string Name;
-            std::string Version = "0.1.0";
+            std::string Version = std::string(ink::core::DefaultPackageSemVer);
             std::string BootstrapMode = "normal";
             std::string RootMode = "directory";
             std::string PackageRoot;
@@ -112,6 +102,8 @@ int main(int Argc, char** Argv)
     }
     else
     {
+        const auto CliArgs = std::span<const std::string>(*FullArgs).subspan(1U);
+        cli::prescanDiagnosticFormat(CliArgs, Common.ErrorStyle, Common.Color);
         std::optional<fs::path> ManifestPath;
         std::optional<fs::path> SysrootOut;
         std::optional<fs::path> RuntimeLibIn;
@@ -143,7 +135,7 @@ int main(int Argc, char** Argv)
         Parser.optionalPath("--sysroot-out", "<DIR>", SysrootOut, "Output sysroot root directory");
         Parser.optionalPath("--runtime-lib", "<PATH>", RuntimeLibIn, "Prebuilt target ink_runtime static library");
 
-        auto ParsedArgs = Parser.parse(std::span<const std::string>(*FullArgs).subspan(1U), cli::OptionParseOptions{.CaptureDoubleDashTail = false});
+        auto ParsedArgs = Parser.parse(CliArgs, cli::OptionParseOptions{.CaptureDoubleDashTail = false});
         bool ArgOk = ParsedArgs.has_value();
         if (!ParsedArgs)
         {
@@ -204,9 +196,16 @@ int main(int Argc, char** Argv)
                     else
                     {
                         const auto* RootObj = Parsed->asObject();
+                        const auto* SchemaVerVal = formats::findKey(*RootObj, "schemaVersion");
+                        const auto* SchemaVer = SchemaVerVal != nullptr ? SchemaVerVal->asInt() : nullptr;
                         const auto* PkgsVal = formats::findKey(*RootObj, "packages");
                         const auto* PkgsArr = PkgsVal != nullptr ? PkgsVal->asArray() : nullptr;
-                        if (PkgsArr == nullptr)
+                        if (SchemaVer == nullptr || *SchemaVer != 1)
+                        {
+                            Diagnostics.report<DiagnosticKind::DriverSourceReadFailed>({}, pathToUtf8(*ManifestPath), "unsupported or missing std build manifest 'schemaVersion' (expected 1)");
+                            ExitCode = ToolExitCode::InvocationFailed;
+                        }
+                        else if (PkgsArr == nullptr)
                         {
                             Diagnostics.report<DiagnosticKind::DriverSourceReadFailed>({}, pathToUtf8(*ManifestPath), "missing 'packages' array");
                             ExitCode = ToolExitCode::InvocationFailed;
@@ -222,11 +221,11 @@ int main(int Argc, char** Argv)
                                     continue;
                                 }
                                 StdPkgSpec Spec;
-                                Spec.Name = jsonStringOr(*Obj, "name", "");
-                                Spec.Version = jsonStringOr(*Obj, "version", "0.1.0");
-                                Spec.BootstrapMode = jsonStringOr(*Obj, "bootstrapMode", "normal");
-                                Spec.RootMode = jsonStringOr(*Obj, "rootMode", "directory");
-                                Spec.PackageRoot = jsonStringOr(*Obj, "packageRoot", "");
+                                Spec.Name = formats::getStringOr(*Obj, "name");
+                                Spec.Version = formats::getStringOr(*Obj, "version", ink::core::DefaultPackageSemVer);
+                                Spec.BootstrapMode = formats::getStringOr(*Obj, "bootstrapMode", "normal");
+                                Spec.RootMode = formats::getStringOr(*Obj, "rootMode", "directory");
+                                Spec.PackageRoot = formats::getStringOr(*Obj, "packageRoot");
                                 if (const auto* SrcsVal = formats::findKey(*Obj, "sources"); SrcsVal != nullptr && SrcsVal->isArray())
                                 {
                                     for (const auto& S : *SrcsVal->asArray())
@@ -252,6 +251,93 @@ int main(int Argc, char** Argv)
                                     continue;
                                 }
                                 Specs.push_back(std::move(Spec));
+                            }
+
+                            // Topologically order manifest packages by directDependencies so build order does not rely on JSON array ordering.
+                            std::map<std::string, std::size_t> NameToSpecIdx;
+                            bool GraphOk = true;
+                            for (std::size_t I = 0U; I < Specs.size(); ++I)
+                            {
+                                if (!NameToSpecIdx.emplace(Specs[I].Name, I).second)
+                                {
+                                    Diagnostics.report<DiagnosticKind::DriverSourceReadFailed>({}, pathToUtf8(*ManifestPath), "duplicate std package '" + Specs[I].Name + "' in manifest");
+                                    ExitCode = ToolExitCode::InvocationFailed;
+                                    GraphOk = false;
+                                    break;
+                                }
+                            }
+                            std::vector<std::vector<std::size_t>> DepToDependents(Specs.size());
+                            std::vector<std::vector<std::size_t>> DirectDepIndices(Specs.size());
+                            if (GraphOk)
+                            {
+                                for (std::size_t I = 0U; I < Specs.size() && GraphOk; ++I)
+                                {
+                                    for (const std::string& DepName : Specs[I].DirectDeps)
+                                    {
+                                        const auto DepIt = NameToSpecIdx.find(DepName);
+                                        if (DepIt == NameToSpecIdx.end())
+                                        {
+                                            Diagnostics.report<DiagnosticKind::DriverSourceReadFailed>({}, pathToUtf8(*ManifestPath), "std package '" + Specs[I].Name + "' depends on unknown package '" + DepName + "'");
+                                            ExitCode = ToolExitCode::InvocationFailed;
+                                            GraphOk = false;
+                                            break;
+                                        }
+                                        if (DepIt->second == I)
+                                        {
+                                            Diagnostics.report<DiagnosticKind::DriverSourceReadFailed>({}, pathToUtf8(*ManifestPath), "std package dependency cycle: " + Specs[I].Name + " -> " + Specs[I].Name);
+                                            ExitCode = ToolExitCode::InvocationFailed;
+                                            GraphOk = false;
+                                            break;
+                                        }
+                                        DirectDepIndices[I].push_back(DepIt->second);
+                                        DepToDependents[DepIt->second].push_back(I);
+                                    }
+                                }
+                            }
+                            if (GraphOk)
+                            {
+                                const auto Condensation = computeCondensationGraph(Specs.size(), DepToDependents);
+                                for (const auto& Comp : Condensation.Components)
+                                {
+                                    if (Comp.size() > 1U)
+                                    {
+                                        const auto Cycle = findShortestCycleInComponent(Specs.size(), Comp, [&](std::size_t Idx) -> const auto&
+                                                                                        {
+                                                                                            return DirectDepIndices[Idx];
+                                                                                        },
+                                                                                        [&](std::size_t A, std::size_t B)
+                                                                                        {
+                                                                                            return Specs[A].Name < Specs[B].Name;
+                                                                                        });
+                                        std::string CycleText;
+                                        for (std::size_t C = 0U; C < Cycle.size(); ++C)
+                                        {
+                                            if (C > 0U)
+                                            {
+                                                CycleText.append(" -> ");
+                                            }
+                                            CycleText.append(Specs[Cycle[C]].Name);
+                                        }
+                                        Diagnostics.report<DiagnosticKind::DriverSourceReadFailed>({}, pathToUtf8(*ManifestPath), "std package dependency cycle: " + CycleText);
+                                        ExitCode = ToolExitCode::InvocationFailed;
+                                        GraphOk = false;
+                                        break;
+                                    }
+                                }
+                                if (GraphOk)
+                                {
+                                    const auto Order = topologicalOrderCondensation(Condensation, [&](std::size_t Left, std::size_t Right)
+                                                                                    {
+                                                                                        return Specs[Condensation.Components[Left].front()].Name < Specs[Condensation.Components[Right].front()].Name;
+                                                                                    });
+                                    std::vector<StdPkgSpec> SortedSpecs;
+                                    SortedSpecs.reserve(Specs.size());
+                                    for (const std::size_t CompId : Order)
+                                    {
+                                        SortedSpecs.push_back(std::move(Specs[Condensation.Components[CompId].front()]));
+                                    }
+                                    Specs = std::move(SortedSpecs);
+                                }
                             }
 
                             const fs::path StdSourceDir = ManifestPath->parent_path();
@@ -280,9 +366,13 @@ int main(int Argc, char** Argv)
                             };
                             std::vector<DeliveredPkg> Delivered;
 
-                            bool AllOk = true;
+                            bool AllOk = GraphOk;
                             for (const StdPkgSpec& Spec : Specs)
                             {
+                                if (!AllOk)
+                                {
+                                    break;
+                                }
                                 SourceManager PkgSources;
                                 DiagnosticEngine PkgDiags(PkgSources);
                                 ScopedDiagnosticConsumer PkgSub(PkgDiags, Collector);
@@ -508,16 +598,9 @@ int main(int Argc, char** Argv)
         writeRecord(*StdoutLog, spdlog::level::info, std::move(StdoutText));
     }
     StructuredDiagnosticFormatter Formatter(Sources, Common.ErrorStyle, cli::useColor(Common.ErrorStyle, Common.Color));
-    if (Common.ErrorStyle == DiagnosticOutputStyle::Sarif210 && !Collector.diagnostics().empty())
+    for (const auto& Line : Formatter.formatBatch(Collector.diagnostics(), ToolName, DefaultInkVersion.toString(), false, Common.ShowHelp || Common.ShowVersion))
     {
-        writeRecord(*StderrLog, spdlog::level::err, Formatter.formatSarifLog(Collector.diagnostics(), ToolName, DefaultInkVersion.toString(), false));
-    }
-    else
-    {
-        for (const auto& Entry : Collector.diagnostics())
-        {
-            writeRecord(*StderrLog, spdlog::level::err, Formatter.formatDiagnostic(Entry));
-        }
+        StderrLog->error("{}", Line);
     }
     StdoutLog->flush();
     StderrLog->flush();

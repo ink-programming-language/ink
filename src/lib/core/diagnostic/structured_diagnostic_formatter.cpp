@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <memory>
 #include <optional>
+#include <unordered_map>
 #include <utility>
 
 namespace ink::core
@@ -378,6 +379,89 @@ namespace ink::core
 
         Output += "]}]}";
         return Output;
+    }
+
+    void importDiagnosticsFromSourceManager(SourceManager& Dest, const SourceManager& Src, std::span<const Diagnostic> Entries, std::vector<Diagnostic>& Out)
+    {
+        if (&Dest == &Src)
+        {
+            Out.insert(Out.end(), Entries.begin(), Entries.end());
+            return;
+        }
+        std::unordered_map<std::uint64_t, SourceId> Remap;
+        const auto MapSource = [&](SourceId Id) -> SourceId
+        {
+            if (!Id.valid())
+            {
+                return {};
+            }
+            if (const auto Found = Remap.find(Id.value()); Found != Remap.end())
+            {
+                return Found->second;
+            }
+            const auto Buf = Src.findSource(Id);
+            if (!Buf)
+            {
+                Remap.emplace(Id.value(), SourceId{});
+                return {};
+            }
+            SourceId Mapped{};
+            if (Buf->hasSourceText())
+            {
+                if (auto Added = Dest.tryAddSource(Buf->name(), Buf->text()); Added.has_value())
+                {
+                    Mapped = *Added;
+                }
+            }
+            else if (auto Added = Dest.addSourcelessLineTableBuffer(Buf->name(), Buf->byteLength(), Buf->lineStarts()); Added.has_value())
+            {
+                Mapped = *Added;
+            }
+            Remap.emplace(Id.value(), Mapped);
+            return Mapped;
+        };
+
+        Out.reserve(Out.size() + Entries.size());
+        for (Diagnostic Copy : Entries)
+        {
+            Copy.Source = MapSource(Copy.Source);
+            for (auto& Rel : Copy.Related)
+            {
+                Rel.Source = MapSource(Rel.Source);
+            }
+            Out.push_back(std::move(Copy));
+        }
+    }
+
+    std::vector<std::string> StructuredDiagnosticFormatter::formatBatch(std::span<const Diagnostic> Entries, std::string_view ToolName, std::string_view ToolVersion, bool Cancelled, bool SuppressSarif) const
+    {
+        std::vector<std::string> Records;
+        auto PushTrimmed = [&Records](std::string Text)
+        {
+            if (Text.ends_with('\n'))
+            {
+                Text.pop_back();
+            }
+            Records.push_back(std::move(Text));
+        };
+        if (Style == DiagnosticOutputStyle::Sarif210)
+        {
+            if (!SuppressSarif)
+            {
+                PushTrimmed(formatSarifLog(Entries, ToolName, ToolVersion, Cancelled));
+            }
+            return Records;
+        }
+        Records.reserve(Entries.size() + (Cancelled && Style == DiagnosticOutputStyle::JsonLines ? 1U : 0U));
+        for (const auto& Entry : Entries)
+        {
+            PushTrimmed(formatDiagnostic(Entry));
+        }
+        if (Cancelled && Style == DiagnosticOutputStyle::JsonLines)
+        {
+            PushTrimmed(formatJsonCancellationSummary());
+        }
+        return Records;
     }
 
     std::string StructuredDiagnosticFormatter::formatJsonCancellationSummary()

@@ -63,22 +63,12 @@ namespace ink::sema
         return true;
     }
 
-    CheckedExprResult TypeChecker::checkUnaryProtocol(frontend::ast::UnaryOpKind Op, const CheckedExprResult& Operand, core::SourceRange Span)
-    {
-        const auto Name = unaryProtocol(Op);
-        const auto Methods = lookupInstanceMethods(Operand, core::NamePool::instance().intern(Name), Span);
-        INK_RETURN_IF(Methods.empty() && Op == frontend::ast::UnaryOpKind::Deref, errorExpr<core::DiagnosticKind::SemaExprNotCallableIndexableOrDeref>(Span, formatTypeName(Session, Operand.Type), "dereferenced"));
-        const auto Method = Overloads.resolveDirectCall(Name, Methods, {}, {}, Active->IsComptimeOnly, Active->Source, Span, true, Operand.expression());
-        INK_RETURN_IF(!Method, CheckedExprResult::error(Session.typeTable().builtinError()));
-        return buildProtocolCall(*Method, Operand, {}, {}, Span, false);
-    }
-
-    std::optional<DirectCallPlan> TypeChecker::resolveBinaryProtocol(std::string_view Name, const CheckedExprResult& Left, const CheckedExprResult& Right, const frontend::ast::Argument& Argument, ScopeId CurrentScope, core::SourceRange Span, bool Diagnose, const OverloadResolver::ArgumentProbe& Probe, bool Contains)
+    std::optional<DirectCallPlan> TypeChecker::resolveInstanceMethodCall(std::string_view Name, const CheckedExprResult& Receiver, std::span<const frontend::ast::Argument> RawArgs, std::span<const CheckedExprResult> ProbedArgs, ScopeId CallScope, core::SourceRange Span, bool Diagnose, const OverloadResolver::ArgumentProbe& Probe, bool* OutHasAnyCandidates, std::vector<hir::DefId>* OutAllCandidates, bool DiagnoseWhenEmpty)
     {
         CandidateHosts HostInstances;
         const auto MethodName = core::NamePool::instance().intern(Name);
-        auto Methods = lookupInstanceMethods(Left, MethodName, Span, nullptr, nullptr, &HostInstances);
-        auto ExtLayers = lookupExtendMethodLayers(Left.Type, Left.Category, MethodName, Span, false, nullptr, &HostInstances);
+        auto Methods = lookupInstanceMethods(Receiver, MethodName, Span, nullptr, nullptr, &HostInstances);
+        auto ExtLayers = lookupExtendMethodLayers(Receiver.Type, Receiver.Category, MethodName, Span, false, nullptr, &HostInstances);
         std::vector<std::vector<hir::DefId>> Layers;
         if (!Methods.empty())
         {
@@ -86,15 +76,57 @@ namespace ink::sema
         }
         for (auto& L : ExtLayers)
         {
-            Layers.push_back(std::move(L));
+            if (!L.empty())
+            {
+                Layers.push_back(std::move(L));
+            }
         }
-        if (Contains && Layers.empty())
+        if (OutAllCandidates != nullptr)
+        {
+            OutAllCandidates->clear();
+            for (const auto& Layer : Layers)
+            {
+                OutAllCandidates->insert(OutAllCandidates->end(), Layer.begin(), Layer.end());
+            }
+        }
+        const bool HasAny = !Layers.empty();
+        if (OutHasAnyCandidates != nullptr)
+        {
+            *OutHasAnyCandidates = HasAny;
+        }
+        if (!HasAny)
+        {
+            if (Diagnose && DiagnoseWhenEmpty)
+            {
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaNoMatchingOverload>(Active->Source, Span, Name, "no candidate methods found");
+            }
+            return std::nullopt;
+        }
+        const GenericCallContext GenCtx{.CallScope = CallScope, .DefaultHostInstance = Session.typeTable().get(Receiver.Type).InstanceKey, .HostInstances = &HostInstances};
+        return Overloads.resolveLayeredCall(Name, Layers, RawArgs, ProbedArgs, Active->IsComptimeOnly, Active->Source, Span, Diagnose, Receiver.expression(), Probe, {}, &GenCtx);
+    }
+
+    CheckedExprResult TypeChecker::checkUnaryProtocol(frontend::ast::UnaryOpKind Op, const CheckedExprResult& Operand, ScopeId CurrentScope, core::SourceRange Span)
+    {
+        const auto Name = unaryProtocol(Op);
+        bool HasCandidates = false;
+        const bool DiagnoseEmpty = Op != frontend::ast::UnaryOpKind::Deref;
+        const auto Method = resolveInstanceMethodCall(Name, Operand, {}, {}, CurrentScope, Span, true, {}, &HasCandidates, nullptr, DiagnoseEmpty);
+        INK_RETURN_IF(!HasCandidates && Op == frontend::ast::UnaryOpKind::Deref, errorExpr<core::DiagnosticKind::SemaExprNotCallableIndexableOrDeref>(Span, formatTypeName(Session, Operand.Type), "dereferenced"));
+        INK_RETURN_IF(!Method, CheckedExprResult::error(Session.typeTable().builtinError()));
+        return buildProtocolCall(*Method, Operand, {}, {}, Span, false);
+    }
+
+    std::optional<DirectCallPlan> TypeChecker::resolveBinaryProtocol(std::string_view Name, const CheckedExprResult& Left, const CheckedExprResult& Right, const frontend::ast::Argument& Argument, ScopeId CurrentScope, core::SourceRange Span, bool Diagnose, const OverloadResolver::ArgumentProbe& Probe, bool Contains)
+    {
+        bool HasCandidates = false;
+        auto Plan = resolveInstanceMethodCall(Name, Left, {&Argument, 1}, {&Right, 1}, CurrentScope, Span, Diagnose, Probe, &HasCandidates, nullptr, !Contains);
+        if (Contains && !HasCandidates)
         {
             errorExpr<core::DiagnosticKind::SemaInvalidUnaryOrBinaryOp>(Span, "in", "the right operand has no containment protocol");
             return std::nullopt;
         }
-        const GenericCallContext GenCtx{.CallScope = CurrentScope, .DefaultHostInstance = Session.typeTable().get(Left.Type).InstanceKey, .HostInstances = &HostInstances};
-        return Overloads.resolveLayeredCall(Name, Layers, {&Argument, 1}, {&Right, 1}, Active->IsComptimeOnly, Active->Source, Span, Diagnose, Left.expression(), Probe, {}, &GenCtx);
+        return Plan;
     }
 
     CheckedExprResult TypeChecker::checkBinaryProtocol(const frontend::ast::BinaryExpr& Expr, CheckedExprResult Left, CheckedExprResult Right, std::optional<ScopeId> ArgumentScope)
@@ -159,8 +191,7 @@ namespace ink::sema
         };
         const auto Resolve = [&](std::string_view Name)
         {
-            const auto Methods = lookupInstanceMethods(Target, core::NamePool::instance().intern(Name), Span);
-            return Overloads.resolveDirectCall(Name, Methods, {&Raw, 1U}, {&Value, 1U}, Active->IsComptimeOnly, Active->Source, Span, true, Target.expression(), Match);
+            return resolveInstanceMethodCall(Name, Target, {&Raw, 1U}, {&Value, 1U}, Scope, Span, true, Match);
         };
         auto& Builder = *Active->Builder;
         std::optional<DirectCallPlan> InPlace;

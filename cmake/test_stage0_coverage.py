@@ -681,6 +681,21 @@ TEST(Suite, CustomB) {}
         self.assertEqual(exc_off, {"Suite.DebugOnly"})
         self.assertEqual(err_off, [])
 
+    def test_preproc_compound_conditions_and_lld_aarch64(self):
+        from check_stage0_coverage import evaluate_preproc_condition, read_lld_flag, read_llvm_aarch64_flag
+
+        self.assertTrue(evaluate_preproc_condition("defined(INK_TEST_LLD_ENABLED) && INK_TEST_LLD_ENABLED", True, True, has_lld=True))
+        self.assertFalse(evaluate_preproc_condition("defined(INK_TEST_LLD_ENABLED) && INK_TEST_LLD_ENABLED", True, True, has_lld=False))
+        self.assertTrue(evaluate_preproc_condition("INK_LLVM_HAS_AARCH64 || INK_LLVM_HAS_X86", True, True, has_llvm_x86=False, has_llvm_aarch64=True))
+        self.assertFalse(evaluate_preproc_condition("INK_LLVM_HAS_AARCH64 && !defined(_WIN32)", True, True, has_llvm_aarch64=True))
+        self.assertTrue(evaluate_preproc_condition("INK_LLVM_HAS_AARCH64 && !defined(_WIN32)", False, True, has_llvm_aarch64=True))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp)
+            (bdir / "ink_test_build_info.json").write_text('{"enable_lld": true, "llvm_targets": ["X86", "AArch64"]}\n', encoding="utf-8")
+            self.assertTrue(read_lld_flag(bdir))
+            self.assertTrue(read_llvm_aarch64_flag(bdir))
+
 
 if __name__ == "__main__":
     unittest.main()

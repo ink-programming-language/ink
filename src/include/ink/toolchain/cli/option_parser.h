@@ -27,6 +27,7 @@ namespace ink::toolchain::cli
             bool StopAtFirstPositional = false;
             bool CaptureDoubleDashTail = true;
             bool AllowUnknownOptions = false;
+            bool AllowBareDashPositional = true;
     };
 
     struct OptionParseResult
@@ -43,6 +44,10 @@ namespace ink::toolchain::cli
     {
         public:
             explicit OptionParser(std::string UsageLine = {}, std::string Description = {});
+
+            // Add a named help section (e.g. "Subcommands:") and entries rendered by helpText().
+            OptionParser& helpSection(std::string_view Heading);
+            OptionParser& subcommand(std::string_view Name, std::string_view Help);
 
             // Names accepts comma-separated spellings, e.g. "-p,--package" or "--target-cpu,--cpu".
             OptionParser& flag(std::string_view Names, bool& Out, std::string_view Help = {});
@@ -88,6 +93,8 @@ namespace ink::toolchain::cli
                              Help);
             }
 
+            bool takesSeparateValue(std::string_view Argument) const noexcept;
+
             std::expected<OptionParseResult, core::Diagnostic> parse(std::span<const std::string> Args, OptionParseOptions Options = {}) const;
             std::expected<OptionParseResult, core::Diagnostic> parse(std::span<const std::string_view> Args, OptionParseOptions Options = {}) const;
 
@@ -113,6 +120,21 @@ namespace ink::toolchain::cli
                     std::function<std::expected<void, core::Diagnostic>(std::optional<std::string_view>)> OptionalValueCallback;
             };
 
+            struct HelpEntry
+            {
+                    std::string Name;
+                    std::string Help;
+            };
+
+            struct HelpSection
+            {
+                    std::string Heading;
+                    std::vector<HelpEntry> Entries;
+            };
+
+            template <typename StringT>
+            std::expected<OptionParseResult, core::Diagnostic> parseRange(std::span<const StringT> Args, OptionParseOptions Options) const;
+
             static std::string primarySpelling(std::string_view Names);
             static std::vector<std::string> splitSpellings(std::string_view Names);
             const OptionSpec* findExact(std::string_view Spelling) const noexcept;
@@ -120,14 +142,16 @@ namespace ink::toolchain::cli
 
             std::string UsageLine;
             std::string Description;
+            std::vector<HelpSection> HelpSections;
             std::vector<OptionSpec> Specs;
     };
 
     void registerCommonOptions(OptionParser& Parser, CommonOptions& Common);
 
     // Pre-scan raw arguments (before response file expansion) for --error-format / --color so early errors honor them.
-    void prescanDiagnosticFormat(std::span<const std::string_view> Args, core::DiagnosticOutputStyle& OutStyle, core::ColorPolicy& OutColor) noexcept;
-    void prescanDiagnosticFormat(std::span<const std::string> Args, core::DiagnosticOutputStyle& OutStyle, core::ColorPolicy& OutColor) noexcept;
+    // SkipValueFlags lists exact flags (such as "--link-arg") whose separate next argument is an opaque passthrough value.
+    void prescanDiagnosticFormat(std::span<const std::string_view> Args, core::DiagnosticOutputStyle& OutStyle, core::ColorPolicy& OutColor, std::span<const std::string_view> SkipValueFlags = {}) noexcept;
+    void prescanDiagnosticFormat(std::span<const std::string> Args, core::DiagnosticOutputStyle& OutStyle, core::ColorPolicy& OutColor, std::span<const std::string_view> SkipValueFlags = {}) noexcept;
 } // namespace ink::toolchain::cli
 
 #endif

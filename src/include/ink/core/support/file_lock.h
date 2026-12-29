@@ -30,6 +30,7 @@ namespace ink::core
             void release() noexcept;
 
         private:
+            static std::expected<std::optional<ScopedFileLock>, std::error_code> acquireImpl(const std::filesystem::path& LockPath, bool Blocking, bool CreateIfMissing);
 #if INK_PLATFORM_WINDOWS
             void* Handle = nullptr;
 #else

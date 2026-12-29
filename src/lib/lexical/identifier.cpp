@@ -52,9 +52,19 @@ namespace ink::lexical
         return xidContinueEnd(Text, First.Length);
     }
 
+    std::optional<std::size_t> lookupKeywordIndex(std::string_view Normalized) noexcept
+    {
+        const auto Found = std::lower_bound(std::begin(KeywordSpellings), std::end(KeywordSpellings), Normalized);
+        if (Found != std::end(KeywordSpellings) && *Found == Normalized)
+        {
+            return static_cast<std::size_t>(Found - std::begin(KeywordSpellings));
+        }
+        return std::nullopt;
+    }
+
     bool isKeywordSpelling(std::string_view Normalized) noexcept
     {
-        return std::binary_search(std::begin(KeywordSpellings), std::end(KeywordSpellings), Normalized);
+        return lookupKeywordIndex(Normalized).has_value();
     }
 
     bool isReservedIdentifier(std::string_view Normalized) noexcept

@@ -74,7 +74,7 @@ namespace ink::sema
         INK_RETURN_IF(!Type.valid() || !Session.typeTable().contains(Type), false);
         const auto& T = Session.typeTable().get(Type);
         INK_RETURN_IF(!hir::hasTypeFlag(T.Flags, hir::TypeFlags::IsClass) || !T.NominalDef.valid(), false);
-        const auto* Attrs = Session.findDecodedHeaderAttrs(T.NominalDef);
+        const auto* Attrs = Session.effectiveDecodedAttrs(T.NominalDef, T.InstanceKey);
         return Attrs != nullptr && Attrs->IsFinal;
     }
 

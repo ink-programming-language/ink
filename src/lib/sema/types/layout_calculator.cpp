@@ -213,7 +213,7 @@ namespace ink::sema
                             Nominal = Session.layoutTable().findNominalInfo(Input.Type);
                             INK_RETURN_IF(!Nominal, unavailable(Session));
                             const auto* Header = Session.findLoadedDeclHeader(Value.NominalDef);
-                            const auto* Attrs = Session.readDecodedHeaderAttrs(Value.NominalDef, Input.Source, Input.Span);
+                            const auto* Attrs = Session.readEffectiveDecodedAttrs(Value.NominalDef, Value.InstanceKey, Input.Source, Input.Span);
                             INK_RETURN_IF(Header && Header->requiresAttributeDecode() && !Attrs, false);
                             Layout.IsUnion = Header && Header->Kind == SemDeclKind::Union;
                             Layout.IsPacked = Attrs && Attrs->IsPacked;
@@ -284,36 +284,10 @@ namespace ink::sema
                     INK_RETURN_IF(!Types.requiresTargetLayout(Input.Type), true);
 
                     std::vector<hir::FieldLayout> Fields;
-                    if (const auto PrimSize = hir::primitiveByteSize(Value, Target))
+                    if (const auto Prim = hir::primitiveLayout(Types, Value, Target))
                     {
-                        Layout.ByteSize = *PrimSize;
-                        switch (Value.Kind)
-                        {
-                        case SemTypeKind::Bool:
-                            break;
-                        case SemTypeKind::Char:
-                        case SemTypeKind::Int:
-                        case SemTypeKind::UInt:
-                            Layout.ByteAlign = Target.integerAlignment(Value.BitWidth);
-                            break;
-                        case SemTypeKind::Float32:
-                        case SemTypeKind::Float64:
-                            Layout.ByteAlign = Target.floatAlignment(Value.BitWidth);
-                            break;
-                        case SemTypeKind::Function:
-                            Layout.ByteAlign = Target.functionPointerAlignment();
-                            break;
-                        case SemTypeKind::Pointer:
-                        case SemTypeKind::Reference:
-                            if (hir::hasTypeFlag(Types.get(Value.ElementType).Flags, TypeFlags::IsInterface))
-                            {
-                                Layout.ByteSize = PtrSize * 2U;
-                            }
-                            [[fallthrough]];
-                        default:
-                            Layout.ByteAlign = PtrAlign;
-                            break;
-                        }
+                        Layout.ByteSize = Prim->first;
+                        Layout.ByteAlign = Prim->second;
                     }
                     else if (Value.Kind == SemTypeKind::Array)
                     {

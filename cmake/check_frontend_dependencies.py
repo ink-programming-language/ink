@@ -184,7 +184,7 @@ STAGE1_IMPLEMENTATION_IMPORTS = {
     "sema/session": {"sema/comptime/comptime_value.h", "sema/diagnostics"},
     "sema/types": {"sema/comptime/comptime_value.h", "sema/diagnostics", "sema/query", "sema/resolve"},
     "inkmeta": {"sema/comptime", "sema/comptime/comptime_value.h", "sema/emission", "sema/query", "sema/reflect", "sema/resolve"},
-    "codegen": {"llvm_target", "sema/comptime/comptime_value.h", "sema/driver"},
+    "codegen": {"llvm_target", "runtime", "sema/comptime/comptime_value.h", "sema/driver"},
     "toolchain/inspect": {"frontend", "sema/comptime/comptime_value.h", "sema/emission", "sema/types"},
     "toolchain/docgen": {"sema/diagnostics", "sema/resolve", "sema/types"},
     "toolchain/ide": {"sema/comptime/comptime_value.h", "sema/diagnostics", "sema/resolve", "sema/types"},
@@ -210,7 +210,7 @@ LLVM_HEADER_PREFIXES = {
 }
 LLVM_IMPLEMENTATION_PREFIXES = {
     "sema/comptime": ("llvm/ADT/",),
-    "toolchain/driver_options": ("llvm/ADT/", "llvm/Option/", "llvm/TargetParser/"),
+    "toolchain/driver_options": ("llvm/ADT/", "llvm/TargetParser/"),
     "toolchain/driver": ("llvm/ADT/", "llvm/Object/", "llvm/Support/", "llvm/TargetParser/"),
     "toolchain/ffigen": ("clang-c/",),
     "toolchain/loader": ("llvm/ExecutionEngine/JITLink/", "llvm/ExecutionEngine/Orc/", "llvm/Object/", "llvm/Support/", "llvm/TargetParser/"),
@@ -235,7 +235,7 @@ def stage1_imports(layer: str, public: bool) -> set[str]:
             allowed.add("toolchain/formats")
         if layer in {"toolchain/driver", "toolchain/driver_options", "toolchain/testing"}:
             allowed.add("toolchain/cli")
-        if layer in {"toolchain/workspace_model", "inkmeta_container", "toolchain/ffigen"}:
+        if layer in {"toolchain/workspace_model", "inkmeta_container", "toolchain/ffigen", "toolchain/docgen", "toolchain/fmt", "toolchain/ide"}:
             allowed.add("lexical")
         allowed.update(STAGE1_IMPLEMENTATION_IMPORTS.get(layer, ()))
     return allowed
@@ -380,8 +380,10 @@ def check_source_boundaries(source_dir: Path, config: dict[str, object] | None =
         forbidden_qualified = re.compile(rf"(?:^|[^A-Za-z0-9_])(?:{alt})\s*::|(?:^|[^A-Za-z0-9_])ink\s*::\s*(?:{alt})(?:[^A-Za-z0-9_]|$)")
         forbidden_namespace = re.compile(rf"\b(?:namespace|using\s+namespace)\s+(?:{alt})(?:[^A-Za-z0-9_]|$)")
 
+        module_edges: dict[str, set[str]] = {}
         for source_file in module_files:
             rel = source_file.relative_to(source_dir).as_posix()
+            module_edges[rel] = set()
             text = source_file.read_text(encoding="utf-8-sig")
             cleaned = strip_comments_keep_include_strings(text)
             if forbidden_qualified.search(cleaned) or forbidden_namespace.search(cleaned):
@@ -404,6 +406,7 @@ def check_source_boundaries(source_dir: Path, config: dict[str, object] | None =
                         violations.append(f"{rel}: forbidden LLVM/Clang header '{target}'")
                 if resolved_rel is None:
                     continue
+                module_edges[rel].add(resolved_rel)
                 if resolved_rel.startswith(CLANG_PRIVATE) and (rel != allowed_clang_file or resolved_rel != CLANG_UNICODE):
                     violations.append(f"{rel}: forbidden private Clang header '{target}'")
                 for root_prefix in ("src/include/ink/", "src/lib/"):
@@ -415,6 +418,23 @@ def check_source_boundaries(source_dir: Path, config: dict[str, object] | None =
                     target_sublayer = frontend_sublayer_of(resolved_rel)
                     if target_sublayer in forbidden_sublayers:
                         violations.append(f"{rel}: forbidden intra-frontend include '{target}' -> '{resolved_rel}'")
+
+        base_done: set[str] = set()
+        base_active: set[str] = set()
+
+        def visit_base(node: str) -> None:
+            if node in base_active:
+                violations.append(f"cyclic header dependency in '{module}' at {node}")
+            elif node not in base_done:
+                base_active.add(node)
+                for target_node in sorted(module_edges.get(node, set())):
+                    if target_node in module_edges:
+                        visit_base(target_node)
+                base_active.remove(node)
+                base_done.add(node)
+
+        for node in sorted(module_edges):
+            visit_base(node)
 
     violations.extend(check_stage1_headers(source_dir))
     return violations

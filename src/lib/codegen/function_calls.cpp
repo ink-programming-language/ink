@@ -104,6 +104,7 @@ namespace ink::codegen
                 auto* Length = Builder.CreateExtractValue(Slice, 1U, "slice.length");
                 if (Dest.Address)
                 {
+                    Dest = selectResultAddress(Dest, Builder);
                     Builder.CreateAlignedStore(Length, Dest.Address, Dest.GuaranteedAlign);
                 }
                 return Length;
@@ -135,6 +136,7 @@ namespace ink::codegen
                 auto* Res = Builder.CreateGEP(Builder.getInt8Ty(), Base, Offset, "ptr.boff");
                 if (Dest.Address)
                 {
+                    Dest = selectResultAddress(Dest, Builder);
                     Builder.CreateAlignedStore(Res, Dest.Address, Dest.GuaranteedAlign);
                 }
                 return Res;
@@ -153,6 +155,7 @@ namespace ink::codegen
                 auto* Res = Builder.CreateGEP(Builder.getInt8Ty(), Base, Delta, "ptr.alignup");
                 if (Dest.Address)
                 {
+                    Dest = selectResultAddress(Dest, Builder);
                     Builder.CreateAlignedStore(Res, Dest.Address, Dest.GuaranteedAlign);
                 }
                 return Res;
@@ -170,6 +173,7 @@ namespace ink::codegen
                 auto* ElemPtr = Builder.CreateInBoundsGEP(ElemTy, DataPtr, IdxVal, "unchecked.ptr");
                 if (Dest.Address)
                 {
+                    Dest = selectResultAddress(Dest, Builder);
                     Builder.CreateAlignedStore(ElemPtr, Dest.Address, Dest.GuaranteedAlign);
                 }
                 return ElemPtr;
@@ -377,6 +381,7 @@ namespace ink::codegen
                 }
                 if (Dest.Address)
                 {
+                    Dest = selectResultAddress(Dest, Builder);
                     Builder.CreateAlignedStore(Result, Dest.Address, Dest.GuaranteedAlign);
                 }
                 return Result;
@@ -447,6 +452,16 @@ namespace ink::codegen
                         return std::pair<llvm::Value*, llvm::Value*>{ZeroOk, ZeroElem};
                     case Op::Swap:
                         return std::pair<llvm::Value*, llvm::Value*>{ZeroOk, Builder.CreateAtomicRMW(llvm::AtomicRMWInst::Xchg, RawPtr, ValA, ElemAlign, Primary)};
+                    case Op::FetchAdd:
+                        return std::pair<llvm::Value*, llvm::Value*>{ZeroOk, Builder.CreateAtomicRMW(llvm::AtomicRMWInst::Add, RawPtr, ValA, ElemAlign, Primary)};
+                    case Op::FetchSub:
+                        return std::pair<llvm::Value*, llvm::Value*>{ZeroOk, Builder.CreateAtomicRMW(llvm::AtomicRMWInst::Sub, RawPtr, ValA, ElemAlign, Primary)};
+                    case Op::FetchAnd:
+                        return std::pair<llvm::Value*, llvm::Value*>{ZeroOk, Builder.CreateAtomicRMW(llvm::AtomicRMWInst::And, RawPtr, ValA, ElemAlign, Primary)};
+                    case Op::FetchOr:
+                        return std::pair<llvm::Value*, llvm::Value*>{ZeroOk, Builder.CreateAtomicRMW(llvm::AtomicRMWInst::Or, RawPtr, ValA, ElemAlign, Primary)};
+                    case Op::FetchXor:
+                        return std::pair<llvm::Value*, llvm::Value*>{ZeroOk, Builder.CreateAtomicRMW(llvm::AtomicRMWInst::Xor, RawPtr, ValA, ElemAlign, Primary)};
                     case Op::CompareExchange:
                         {
                             auto* Cas = Builder.CreateAtomicCmpXchg(RawPtr, ValA, ValB, ElemAlign, Primary, FailureOrd);

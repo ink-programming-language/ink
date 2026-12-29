@@ -496,7 +496,8 @@ namespace ink::sema
             };
             std::vector<CheckedExprResult::OverloadSet> lookupExtendLayers(hir::TypeId StaticType, hir::PlaceCategory RecvCategory, core::Name Name, core::SourceRange Span, ExtendLookupKind Kind, hir::DefId* HiddenPrivateOut, CandidateHosts* HostInstancesOut, CheckedExprResult::OverloadSet* NonMethodsOut = nullptr);
             std::vector<CheckedExprResult::OverloadSet> lookupExtendMethodLayers(hir::TypeId StaticType, hir::PlaceCategory RecvCategory, core::Name Name, core::SourceRange Span, bool Static, hir::DefId* HiddenPrivateOut = nullptr, CandidateHosts* HostInstancesOut = nullptr);
-            CheckedExprResult checkUnaryProtocol(frontend::ast::UnaryOpKind Op, const CheckedExprResult& Operand, core::SourceRange Span);
+            std::optional<DirectCallPlan> resolveInstanceMethodCall(std::string_view Name, const CheckedExprResult& Receiver, std::span<const frontend::ast::Argument> RawArgs, std::span<const CheckedExprResult> ProbedArgs, ScopeId CallScope, core::SourceRange Span, bool Diagnose, const OverloadResolver::ArgumentProbe& Probe = {}, bool* OutHasAnyCandidates = nullptr, std::vector<hir::DefId>* OutAllCandidates = nullptr, bool DiagnoseWhenEmpty = true);
+            CheckedExprResult checkUnaryProtocol(frontend::ast::UnaryOpKind Op, const CheckedExprResult& Operand, ScopeId CurrentScope, core::SourceRange Span);
             std::optional<DirectCallPlan> resolveBinaryProtocol(std::string_view Name, const CheckedExprResult& Left, const CheckedExprResult& Right, const frontend::ast::Argument& Argument, ScopeId CurrentScope, core::SourceRange Span, bool Diagnose, const OverloadResolver::ArgumentProbe& Probe = {}, bool Contains = false);
             CheckedExprResult checkBinaryProtocol(const frontend::ast::BinaryExpr& Expr, CheckedExprResult Left, CheckedExprResult Right, std::optional<ScopeId> ArgumentScope = std::nullopt);
             CheckedExprResult lowerSequenceOperation(const frontend::ast::BinaryExpr& Expr, CheckedExprResult Left, CheckedExprResult Right);
@@ -506,7 +507,7 @@ namespace ink::sema
             hir::LocalSlotId saveOperand(CheckedExprResult& Operand, hir::CleanupScopeId Scope, std::vector<const hir::HirStmt*>& Prefix, bool PreservePlace, bool Mutable = false, bool RetainDirectBorrow = false);
             CheckedExprResult buildProtocolCall(const DirectCallPlan& Plan, const CheckedExprResult& Base, std::span<const frontend::ast::Argument> Raw, std::span<const CheckedExprResult> Values, core::SourceRange Span, bool Setter);
             const hir::HirStmt* checkIndexWrite(const frontend::ast::AssignStmt& Stmt, const frontend::ast::SubscriptOrGenericExpr& Index, ScopeId Scope, CheckedExprResult Base);
-            std::optional<DirectCallPlan> resolveIndexGetter(const frontend::ast::SubscriptOrGenericExpr& Index, ScopeId Scope, const CheckedExprResult& Base, std::span<CheckedExprResult> Keys, std::span<const hir::DefId> Methods, core::SourceRange Span);
+            std::optional<DirectCallPlan> resolveIndexGetter(const frontend::ast::SubscriptOrGenericExpr& Index, ScopeId Scope, const CheckedExprResult& Base, std::span<CheckedExprResult> Keys, core::SourceRange Span, bool* OutHasAnyCandidates = nullptr);
             bool selectIndexWrite(core::SourceRange Span, ScopeId Scope, const CheckedExprResult& Base, std::span<const frontend::ast::Argument> Raw, std::span<const CheckedExprResult> Values, std::optional<DirectCallPlan>& Getter, std::optional<DirectCallPlan>& Setter, ConversionPlan& Update);
             bool checkSliceLifetime(const hir::HirExpr* Expr, bool Returning);
 

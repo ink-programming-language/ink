@@ -78,11 +78,12 @@ namespace ink::sema
 
         // Decode lambda attributes (e.g. #[abi("C")], #[noreturn], #[inline], #[cold], #[allow(...)]).
         std::uint64_t LambdaAllowMask = 0U;
+        std::span<const AppliedAttribute> EvalAttrs;
         DeclAttrSummary AttrSummary;
         if (!Expr.Attributes.empty())
         {
             const std::uint64_t ErrorsBefore = Session.diagEmitter().hardErrorCount();
-            const auto EvalAttrs = AttrResolver.evalDeclAttributes(InstantiatedDeclKey{}, CurrentScope, Expr.Attributes, MetaTargetBit::Lambda, AttributeScope::Local, false);
+            EvalAttrs = AttrResolver.evalDeclAttributes(InstantiatedDeclKey{}, CurrentScope, Expr.Attributes, MetaTargetBit::Lambda, AttributeScope::Local, false);
             INK_RETURN_IF(Session.diagEmitter().hardErrorCount() > ErrorsBefore, Err);
             LambdaAllowMask = AttrResolver.collectAllowLintMask(EvalAttrs);
             INK_RETURN_IF(!BuiltinAttrDecoder(Session).decodeForLambda(EvalAttrs, AttrSummary, Active->Source, Span), Err);
@@ -1111,6 +1112,10 @@ namespace ink::sema
             hir::MutableHirFuncBody MutableBody = BodyBuilder.sealBeforeFlow(RootBlock);
             INK_RETURN_IF(!Flow.analyzeFunction(MutableBody) || Session.diagEmitter().hardErrorCount() > ErrorsBeforeBody, Err);
             const hir::HirFuncBody* LoweredBody = BodyBuilder.finalizeAfterFlow(std::move(MutableBody));
+            if (!EvalAttrs.empty() && LoweredBody != nullptr)
+            {
+                AttrResolver.recordAllowScopes(LoweredBody, EvalAttrs);
+            }
             Session.registerLoweredBody({ClosureDef, Host, 0U, hir::SynthLifecycleTag::None}, LoweredBody);
             Session.recordClosureBody(Active->OwnerModule, LoweredBody);
         }
@@ -1119,7 +1124,12 @@ namespace ink::sema
         CheckedExprResult Out;
         Out.Type = ClosureType;
         Out.Category = hir::PlaceCategory::Rvalue;
-        Out.Payload = Active->Builder->buildMakeClosure(ClosureType, hir::HirDestination::none(), CaptureInits, Span);
+        const auto* ClosureExpr = Active->Builder->buildMakeClosure(ClosureType, hir::HirDestination::none(), CaptureInits, Span);
+        if (!EvalAttrs.empty() && ClosureExpr != nullptr)
+        {
+            AttrResolver.recordAllowScopes(ClosureExpr, EvalAttrs);
+        }
+        Out.Payload = ClosureExpr;
         if (Captures.empty() && !ComptimeOnly)
         {
             Out.ConstValue = Session.constValPool().intern(ComptimeValue::makeAggregate(ClosureType, {}));

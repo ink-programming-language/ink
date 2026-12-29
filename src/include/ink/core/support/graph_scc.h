@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <queue>
 #include <span>
@@ -135,6 +136,58 @@ namespace ink::core
             }
         }
         return Order;
+    }
+
+    template <typename GetNeighborsFn, typename VertexLess = std::less<std::size_t>>
+    std::vector<std::size_t> findShortestCycleInComponent(std::size_t VertexCount, std::span<const std::size_t> Component, GetNeighborsFn&& GetNeighbors, VertexLess Less = {})
+    {
+        if (Component.empty() || VertexCount == 0U)
+        {
+            return {};
+        }
+        const std::size_t Start = *std::min_element(Component.begin(), Component.end(), Less);
+        std::vector<std::uint8_t> InComponent(VertexCount, 0U);
+        for (const std::size_t Vertex : Component)
+        {
+            if (Vertex < VertexCount)
+            {
+                InComponent[Vertex] = 1U;
+            }
+        }
+        std::vector<std::size_t> Parent(VertexCount, VertexCount);
+        std::vector<std::size_t> Queue{Start};
+        for (std::size_t Head = 0U; Head < Queue.size() && Parent[Start] == VertexCount; ++Head)
+        {
+            const std::size_t Node = Queue[Head];
+            const auto& RawNeighbors = GetNeighbors(Node);
+            std::vector<std::size_t> Next;
+            Next.reserve(RawNeighbors.size());
+            for (const auto Dep : RawNeighbors)
+            {
+                Next.push_back(static_cast<std::size_t>(Dep));
+            }
+            std::sort(Next.begin(), Next.end(), Less);
+            for (const std::size_t Dep : Next)
+            {
+                if (Dep < VertexCount && InComponent[Dep] != 0U && Parent[Dep] == VertexCount)
+                {
+                    Parent[Dep] = Node;
+                    Queue.push_back(Dep);
+                }
+            }
+        }
+        if (Parent[Start] == VertexCount)
+        {
+            return {Start, Start};
+        }
+        std::vector<std::size_t> Cycle{Start};
+        for (std::size_t Node = Parent[Start]; Node != Start && Node < VertexCount; Node = Parent[Node])
+        {
+            Cycle.push_back(Node);
+        }
+        Cycle.push_back(Start);
+        std::reverse(Cycle.begin(), Cycle.end());
+        return Cycle;
     }
 } // namespace ink::core
 

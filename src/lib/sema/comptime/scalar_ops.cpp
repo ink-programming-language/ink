@@ -127,6 +127,94 @@ namespace ink::sema
         return std::nullopt;
     }
 
+    IntegerBinaryOpResult applyIntegerBinaryOp(hir::HirBinaryOpKind Op, hir::TypeId ResultType, hir::TypeId BoolType, bool Signed, const ComptimeValue& Lhs, const ComptimeValue& Rhs, bool RhsSigned)
+    {
+        const ComptimeValueKind ExpectedLhsKind = Signed ? ComptimeValueKind::SignedInt : ComptimeValueKind::UnsignedInt;
+        if (Lhs.Kind != ExpectedLhsKind)
+        {
+            return {std::nullopt, IntegerBinaryOpError::Invalid};
+        }
+        auto MakeInt = [&](core::IntegerBits Bits) -> IntegerBinaryOpResult
+        {
+            return {Signed ? ComptimeValue::makeSignedInt(ResultType, std::move(Bits)) : ComptimeValue::makeUnsignedInt(ResultType, std::move(Bits)), IntegerBinaryOpError::None};
+        };
+        const auto& LBits = Lhs.intValue();
+        if (Op == hir::HirBinaryOpKind::Shl || Op == hir::HirBinaryOpKind::Shr)
+        {
+            if (Rhs.Kind != ComptimeValueKind::SignedInt && Rhs.Kind != ComptimeValueKind::UnsignedInt)
+            {
+                return {std::nullopt, IntegerBinaryOpError::Invalid};
+            }
+            const auto& RBits = Rhs.intValue();
+            if ((RhsSigned || Rhs.Kind == ComptimeValueKind::SignedInt) && RBits.isNegative())
+            {
+                return {std::nullopt, IntegerBinaryOpError::NegativeShift};
+            }
+            const std::uint64_t Amt = RBits.tryGetUInt64().value_or(UINT64_MAX);
+            if (Op == hir::HirBinaryOpKind::Shl)
+            {
+                if (Amt >= LBits.bitWidth())
+                {
+                    auto Zero = core::IntegerBits::fromUnsigned(LBits.bitWidth(), 0U);
+                    return Zero ? MakeInt(std::move(*Zero)) : IntegerBinaryOpResult{std::nullopt, IntegerBinaryOpError::Invalid};
+                }
+                return MakeInt(LBits.shiftLeftWrapping(Amt));
+            }
+            return MakeInt(Signed ? LBits.shiftRightArithmetic(Amt) : LBits.shiftRightLogical(Amt));
+        }
+
+        if (Rhs.Kind != ExpectedLhsKind)
+        {
+            return {std::nullopt, IntegerBinaryOpError::Invalid};
+        }
+        const auto& RBits = Rhs.intValue();
+        if (Op == hir::HirBinaryOpKind::Eq || Op == hir::HirBinaryOpKind::Ne || Op == hir::HirBinaryOpKind::Lt || Op == hir::HirBinaryOpKind::Le || Op == hir::HirBinaryOpKind::Gt || Op == hir::HirBinaryOpKind::Ge)
+        {
+            const auto Ord = Signed ? LBits.compareSigned(RBits) : LBits.compareUnsigned(RBits);
+            if (!Ord)
+            {
+                return {std::nullopt, IntegerBinaryOpError::Invalid};
+            }
+            const auto Res = evalHirOrdering(Op, *Ord);
+            return Res ? IntegerBinaryOpResult{ComptimeValue::makeBool(BoolType, *Res), IntegerBinaryOpError::None} : IntegerBinaryOpResult{std::nullopt, IntegerBinaryOpError::Invalid};
+        }
+        if ((Op == hir::HirBinaryOpKind::Div || Op == hir::HirBinaryOpKind::Mod) && RBits.isZero())
+        {
+            return {std::nullopt, IntegerBinaryOpError::DivideByZero};
+        }
+        std::optional<core::IntegerBits> Res;
+        switch (Op)
+        {
+        case hir::HirBinaryOpKind::Add:
+            Res = LBits.wrappingAdd(RBits);
+            break;
+        case hir::HirBinaryOpKind::Sub:
+            Res = LBits.wrappingSub(RBits);
+            break;
+        case hir::HirBinaryOpKind::Mul:
+            Res = LBits.wrappingMul(RBits);
+            break;
+        case hir::HirBinaryOpKind::Div:
+            Res = Signed ? LBits.wrappingDivSigned(RBits) : LBits.wrappingDivUnsigned(RBits);
+            break;
+        case hir::HirBinaryOpKind::Mod:
+            Res = Signed ? LBits.wrappingRemSigned(RBits) : LBits.wrappingRemUnsigned(RBits);
+            break;
+        case hir::HirBinaryOpKind::BitAnd:
+            Res = LBits.bitwiseAnd(RBits);
+            break;
+        case hir::HirBinaryOpKind::BitOr:
+            Res = LBits.bitwiseOr(RBits);
+            break;
+        case hir::HirBinaryOpKind::BitXor:
+            Res = LBits.bitwiseXor(RBits);
+            break;
+        default:
+            return {std::nullopt, IntegerBinaryOpError::Invalid};
+        }
+        return Res ? MakeInt(std::move(*Res)) : IntegerBinaryOpResult{std::nullopt, IntegerBinaryOpError::Invalid};
+    }
+
     std::optional<ComptimeValue> applyFloatBinaryOp(hir::HirBinaryOpKind Op, hir::TypeId ResultType, hir::TypeId BoolType, const ComptimeValue& Lhs, const ComptimeValue& Rhs)
     {
         const bool IsF32 = Lhs.Kind == ComptimeValueKind::Float32 && Rhs.Kind == ComptimeValueKind::Float32;

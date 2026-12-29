@@ -29,7 +29,7 @@ namespace ink::core
         const auto Stamp = std::chrono::steady_clock::now().time_since_epoch().count();
         for (unsigned Attempt = 0; Attempt != MaxStageCreateAttempts; ++Attempt)
         {
-            auto Candidate = Destination.parent_path() / (std::string(StagePrefix) + std::to_string(Stamp) + "-" + std::to_string(Sequence.fetch_add(1U)));
+            auto Candidate = Destination.parent_path() / (std::string(StagePrefix) + std::to_string(currentProcessId()) + "-" + std::to_string(Stamp) + "-" + std::to_string(Sequence.fetch_add(1U)));
             std::error_code Ec;
             if (fs::create_directory(Candidate, Ec))
             {

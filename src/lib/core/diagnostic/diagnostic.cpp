@@ -11,7 +11,7 @@ namespace ink::core
     namespace
     {
         constexpr DiagnosticMetadata UnsortedDiagnosticTable[] = {
-#define INK_DIAGNOSTIC(Name, Number, Domain, Code, Class, DefaultSeverity, DefaultMessage, FormatPattern, ArgumentSchema) {DiagnosticKind::Name, Number, DiagnosticDomain::Domain, Code, #Name, DiagnosticClass::Class, DiagnosticSeverity::DefaultSeverity, DefaultMessage, FormatPattern, DiagnosticTraits<DiagnosticKind::Name>::Arguments::Specs},
+#define INK_DIAGNOSTIC(Name, Number, Domain, Code, Class, DefaultSeverity, ExitClass, DefaultMessage, FormatPattern, ArgumentSchema) {DiagnosticKind::Name, Number, DiagnosticDomain::Domain, Code, #Name, DiagnosticClass::Class, DiagnosticSeverity::DefaultSeverity, DiagnosticExitClass::ExitClass, DefaultMessage, FormatPattern, DiagnosticTraits<DiagnosticKind::Name>::Arguments::Specs},
 #include "ink/core/diagnostic/diagnostic.def"
 #undef INK_DIAGNOSTIC
         };
@@ -43,6 +43,24 @@ namespace ink::core
             }
             std::ranges::sort(Codes, {}, &CodeEntry::Code);
             return Codes;
+        }();
+
+        struct NameEntry
+        {
+                std::string_view Name;
+                DiagnosticKind Kind;
+        };
+
+        constexpr auto SortedNameTable = []()
+        {
+            std::array<NameEntry, std::size(UnsortedDiagnosticTable)> Names{};
+            std::size_t Out = 0U;
+            for (const auto& Entry : SortedDiagnosticTable)
+            {
+                Names[Out++] = {Entry.KindName, Entry.Kind};
+            }
+            std::ranges::sort(Names, {}, &NameEntry::Name);
+            return Names;
         }();
 
         constexpr bool validateDiagnosticDomains() noexcept
@@ -79,6 +97,13 @@ namespace ink::core
         INK_RETURN_IF(Code.empty(), std::nullopt);
         const auto Found = std::ranges::lower_bound(SortedCodeTable, Code, {}, &CodeEntry::Code);
         return Found != SortedCodeTable.end() && Found->Code == Code ? std::optional{Found->Kind} : std::nullopt;
+    }
+
+    std::optional<DiagnosticKind> findDiagnosticKindByName(std::string_view Name) noexcept
+    {
+        INK_RETURN_IF(Name.empty(), std::nullopt);
+        const auto Found = std::ranges::lower_bound(SortedNameTable, Name, {}, &NameEntry::Name);
+        return Found != SortedNameTable.end() && Found->Name == Name ? std::optional{Found->Kind} : std::nullopt;
     }
 
     std::uint32_t diagnosticNumber(DiagnosticKind Kind) noexcept
@@ -195,34 +220,7 @@ namespace ink::core
         {
             return ToolExitCode::Success;
         }
-        switch (Entry.Kind)
-        {
-        case DiagnosticKind::DriverInvalidArgument:
-        case DiagnosticKind::DriverMissingInput:
-        case DiagnosticKind::DriverResponseFileFailed:
-        case DiagnosticKind::DriverInvalidTargetSpec:
-        case DiagnosticKind::DriverSysrootNotFound:
-        case DiagnosticKind::DriverSourceReadFailed:
-        case DiagnosticKind::DriverArtifactWriteFailed:
-        case DiagnosticKind::DriverInvalidConfigOverride:
-        case DiagnosticKind::DriverLinkerNotFound:
-        case DiagnosticKind::DriverNativeToolchainUnavailable:
-        case DiagnosticKind::InkMetaCapacityExceeded:
-        case DiagnosticKind::CodeGenArtifactWriteFailed:
-        case DiagnosticKind::CodeGenInitStubFailed:
-        case DiagnosticKind::WorkspaceManifestNotFound:
-        case DiagnosticKind::WorkspaceManifestParseFailed:
-        case DiagnosticKind::WorkspaceLockfileMismatch:
-        case DiagnosticKind::WorkspaceUnknownFeatureOrProfile:
-        case DiagnosticKind::WorkspaceSourceDiscoveryFailed:
-        case DiagnosticKind::WorkspaceCacheIoFailed:
-        case DiagnosticKind::WorkspaceSubtoolNotFound:
-        case DiagnosticKind::ToolLintFixConflict:
-        case DiagnosticKind::ToolManagerOperationFailed:
-            return ToolExitCode::InvocationFailed;
-        default:
-            return ToolExitCode::CheckFailed;
-        }
+        return diagnosticMetadata(Entry.Kind).ExitClass == DiagnosticExitClass::InvocationFailed ? ToolExitCode::InvocationFailed : ToolExitCode::CheckFailed;
     }
 
     int mergeBatchExitCode(std::span<const Diagnostic> Diagnostics, bool Cancelled, bool HadFailure) noexcept

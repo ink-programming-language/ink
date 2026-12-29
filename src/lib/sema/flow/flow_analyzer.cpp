@@ -99,8 +99,7 @@ namespace ink::sema
             const auto* Header = Session.findLoadedDeclHeader(Meta.FieldDef);
             INK_RETURN_IF(!Header || Header->Visibility != frontend::ast::VisibilityKind::Private || !checksBuffers(Session, Meta.FieldDef), false);
             const auto& Type = Session.typeTable().get(Owner);
-            const auto* Instance = Type.InstanceKey ? Session.findInstantiatedAttrs(Type.NominalDef, Type.InstanceKey) : nullptr;
-            const auto* Attrs = Instance && Instance->DecodedAttrs ? Instance->DecodedAttrs : Session.findDecodedHeaderAttrs(Type.NominalDef);
+            const auto* Attrs = Session.effectiveDecodedAttrs(Type.NominalDef, Type.InstanceKey);
             return Attrs && Attrs->IsNonCopyable && !Meta.IsRef;
         }
 

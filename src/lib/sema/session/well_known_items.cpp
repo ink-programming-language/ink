@@ -761,6 +761,98 @@ namespace ink::sema
             }
         }
 
+        // Verify optional[T] template matches OptionalRepresentation (storage at 0, engaged at 1).
+        if (OptDef)
+        {
+            const auto* OptHdr = Session.findLoadedDeclHeader(*OptDef);
+            const auto* OptCont = Session.findExpandedContainer(*OptDef, nullptr);
+            std::vector<std::string_view> OptFields;
+            if (OptCont != nullptr)
+            {
+                for (const hir::DefId MDef : OptCont->OrderedDecls)
+                {
+                    const auto* MHdr = Session.findLoadedDeclHeader(MDef);
+                    if (MHdr != nullptr && MHdr->Kind == SemDeclKind::Field)
+                    {
+                        OptFields.push_back(core::NamePool::instance().text(MHdr->Name));
+                    }
+                }
+            }
+            if (OptFields.size() != 2U || OptFields[0U] != "storage" || OptFields[1U] != "engaged")
+            {
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapLayoutMismatch>(OptHdr ? OptHdr->Origin.Source : ModSource, OptHdr ? OptHdr->Origin.Span : core::SourceRange{}, "optional", "optional[T] must declare fields (storage, engaged) matching OptionalRepresentation");
+                AllOk = false;
+            }
+        }
+
+        // Verify CodeKind and TypeKind enum variant names and ordinal order match compiler contracts.
+        const auto VerifyEnumVariants = [&](WellKnownItemKind EnumKind, std::string_view EnumName, std::span<const std::string_view> ExpectedVariants)
+        {
+            const auto EnumDef = tryGet(EnumKind);
+            if (!EnumDef)
+            {
+                return;
+            }
+            const auto* EnumHdr = Session.findLoadedDeclHeader(*EnumDef);
+            const auto* EnumCont = Session.findExpandedContainer(*EnumDef, nullptr);
+            std::vector<std::string_view> ActualVariants;
+            if (EnumCont != nullptr)
+            {
+                for (const hir::DefId MDef : EnumCont->OrderedDecls)
+                {
+                    const auto* MHdr = Session.findLoadedDeclHeader(MDef);
+                    if (MHdr != nullptr && MHdr->Kind == SemDeclKind::EnumVariant)
+                    {
+                        ActualVariants.push_back(core::NamePool::instance().text(MHdr->Name));
+                    }
+                }
+            }
+            bool Matches = ActualVariants.size() == ExpectedVariants.size();
+            for (std::size_t I = 0U; Matches && I < ExpectedVariants.size(); ++I)
+            {
+                Matches = ActualVariants[I] == ExpectedVariants[I];
+            }
+            if (!Matches)
+            {
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapLayoutMismatch>(EnumHdr ? EnumHdr->Origin.Source : ModSource, EnumHdr ? EnumHdr->Origin.Span : core::SourceRange{}, EnumName, "builtin enum variants do not match compiler ordinal contract");
+                AllOk = false;
+            }
+        };
+        static constexpr std::string_view ExpectedCodeKindVariants[] = {
+#define INK_CODE_SLOT(Name) #Name,
+#include "ink/core/syntax/code_slot.def"
+#undef INK_CODE_SLOT
+        };
+        static constexpr std::string_view ExpectedTypeKindVariants[] = {
+            "Int",
+            "UInt",
+            "Float",
+            "Bool",
+            "Char",
+            "String",
+            "Struct",
+            "Class",
+            "Union",
+            "Enum",
+            "Interface",
+            "Array",
+            "Slice",
+            "MutSlice",
+            "Tuple",
+            "Ptr",
+            "ConstPtr",
+            "Ref",
+            "ConstRef",
+            "Func",
+            "Closure",
+            "Opaque",
+            "Void",
+            "MetaType",
+            "Code",
+        };
+        VerifyEnumVariants(WellKnownItemKind::CodeKindEnum, "CodeKind", ExpectedCodeKindVariants);
+        VerifyEnumVariants(WellKnownItemKind::TypeKindEnum, "TypeKind", ExpectedTypeKindVariants);
+
         return AllOk;
     }
 

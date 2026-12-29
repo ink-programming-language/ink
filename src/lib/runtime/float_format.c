@@ -81,8 +81,12 @@ static void bigAdd(InkBigInt* Out, const InkBigInt* Left, const InkBigInt* Right
         Carry = Sum >> 32U;
     }
     Out->Length = MaxLen;
-    if (Carry != 0U && Out->Length < INK_BIGINT_MAX_LIMBS)
+    if (Carry != 0U)
     {
+        if (Out->Length >= INK_BIGINT_MAX_LIMBS)
+        {
+            __ink_trap(INK_TRAP_CAPACITY_OVERFLOW);
+        }
         Out->Limbs[Out->Length++] = (uint32_t)Carry;
     }
     bigTrim(Out);
@@ -127,8 +131,12 @@ static void bigMulU32(InkBigInt* Value, uint32_t Factor)
         Value->Limbs[I] = (uint32_t)(Prod & 0xFFFFFFFFULL);
         Carry = Prod >> 32U;
     }
-    if (Carry != 0U && Value->Length < INK_BIGINT_MAX_LIMBS)
+    if (Carry != 0U)
     {
+        if (Value->Length >= INK_BIGINT_MAX_LIMBS)
+        {
+            __ink_trap(INK_TRAP_CAPACITY_OVERFLOW);
+        }
         Value->Limbs[Value->Length++] = (uint32_t)Carry;
     }
 }
@@ -384,6 +392,12 @@ static void dragon4Shortest(uint64_t Mantissa, int32_t BinaryExp, bool LowerBoun
     *OutDigitCount = Count;
 }
 
+static void storeStaticFormattedString(InkString* Out, const char* StaticLiteral, size_t Length)
+{
+    Out->ptr = (const uint8_t*)StaticLiteral;
+    Out->tagged_len = Length | INK_STRING_STATIC_TAG;
+}
+
 static void storeFormattedString(InkString* Out, const char* Text, size_t Length)
 {
     uint8_t* Bytes = (uint8_t*)__ink_heap_alloc(Length + 1U, 1U);
@@ -474,15 +488,15 @@ void __ink_f32_to_string(InkString* Out, float Value)
     {
         if (RawFrac != 0U)
         {
-            storeFormattedString(Out, "NaN", 3U);
+            storeStaticFormattedString(Out, "NaN", 3U);
         }
         else if (Negative)
         {
-            storeFormattedString(Out, "-inf", 4U);
+            storeStaticFormattedString(Out, "-inf", 4U);
         }
         else
         {
-            storeFormattedString(Out, "inf", 3U);
+            storeStaticFormattedString(Out, "inf", 3U);
         }
         return;
     }
@@ -490,11 +504,11 @@ void __ink_f32_to_string(InkString* Out, float Value)
     {
         if (Negative)
         {
-            storeFormattedString(Out, "-0.0", 4U);
+            storeStaticFormattedString(Out, "-0.0", 4U);
         }
         else
         {
-            storeFormattedString(Out, "0.0", 3U);
+            storeStaticFormattedString(Out, "0.0", 3U);
         }
         return;
     }
@@ -533,15 +547,15 @@ void __ink_f64_to_string(InkString* Out, double Value)
     {
         if (RawFrac != 0U)
         {
-            storeFormattedString(Out, "NaN", 3U);
+            storeStaticFormattedString(Out, "NaN", 3U);
         }
         else if (Negative)
         {
-            storeFormattedString(Out, "-inf", 4U);
+            storeStaticFormattedString(Out, "-inf", 4U);
         }
         else
         {
-            storeFormattedString(Out, "inf", 3U);
+            storeStaticFormattedString(Out, "inf", 3U);
         }
         return;
     }
@@ -549,11 +563,11 @@ void __ink_f64_to_string(InkString* Out, double Value)
     {
         if (Negative)
         {
-            storeFormattedString(Out, "-0.0", 4U);
+            storeStaticFormattedString(Out, "-0.0", 4U);
         }
         else
         {
-            storeFormattedString(Out, "0.0", 3U);
+            storeStaticFormattedString(Out, "0.0", 3U);
         }
         return;
     }

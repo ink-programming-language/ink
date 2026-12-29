@@ -298,25 +298,30 @@ namespace ink::frontend::parser::detail
         const ast::InitExprHeader Header = parseParenthesizedInitExprHeader();
         ast::BlockStmt* ThenBlock = parseBlock();
         std::vector<ast::IfStmtElifBranch> ElifBranches;
-        while (check(TokenKind::KwElif))
-        {
-            const SourceLocation ElifStart = advance().Span.getBegin();
-            const ast::InitExprHeader ElifHeader = parseParenthesizedInitExprHeader();
-            ast::BlockStmt* ElifBlock = parseBlock();
-            ElifBranches.push_back(ast::IfStmtElifBranch{ElifHeader, ElifBlock, spanFrom(ElifStart)});
-        }
         ast::BlockStmt* ElseBlock = nullptr;
-        if (match(TokenKind::KwElse))
+        for (;;)
         {
+            while (check(TokenKind::KwElif))
+            {
+                const SourceLocation ElifStart = advance().Span.getBegin();
+                const ast::InitExprHeader ElifHeader = parseParenthesizedInitExprHeader();
+                ast::BlockStmt* ElifBlock = parseBlock();
+                ElifBranches.push_back(ast::IfStmtElifBranch{ElifHeader, ElifBlock, spanFrom(ElifStart)});
+            }
+            if (!match(TokenKind::KwElse))
+            {
+                break;
+            }
             if (check(TokenKind::KwIf))
             {
                 reportInvalidSyntax(peek().Span, "if statement", "use 'elif' instead of 'else if'");
-                parseIfStmt();
+                advance();
+                (void)parseParenthesizedInitExprHeader();
+                (void)parseBlock();
+                continue;
             }
-            else
-            {
-                ElseBlock = parseBlock();
-            }
+            ElseBlock = parseBlock();
+            break;
         }
         return Ast.make<ast::IfStmt>(Header, ThenBlock, Ast.copySpan(ElifBranches), ElseBlock, spanFrom(StartLoc));
     }

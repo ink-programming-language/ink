@@ -38,54 +38,13 @@ namespace
     using ink::core::DiagnosticOutputStyle;
     using ink::core::ToolExitCode;
 
-    std::string buildHelpText()
+    void emitDiagnostics(spdlog::logger& ErrLog, std::span<const Diagnostic> Diags, DiagnosticOutputStyle Style, ColorPolicy Color, bool SuppressSarif = false)
     {
-        return "Usage:\n"
-               "  ink-ffi export-header --meta <PKG.inkmeta> -o <OUT.h> [OPTIONS]\n"
-               "  ink-ffi import-header <INPUT.h> -o <OUT.ink> [OPTIONS] [-- CLANG_ARGS...]\n"
-               "Options (export-header):\n"
-               "  --meta <PATH>                  Target package .inkmeta file\n"
-               "  --with-dep <PKG=PATH>          Dependency .inkmeta file (repeatable)\n"
-               "  -o <OUT.h>                     Output header path\n"
-               "  --lang <c11|cpp17>             Output language dialect (default: c11)\n"
-               "  --guard <MACRO>                Include guard macro name\n"
-               "  --namespace <NS>               C++ namespace wrapper (cpp17 only)\n"
-               "  --dll-import-macro <MACRO>     Optional DLL import/export macro prefix\n"
-               "  --emit-static-asserts          Emit sizeof/alignof/offsetof asserts (default)\n"
-               "  --no-static-asserts            Omit static layout assertions\n"
-               "  --target <TRIPLE>              Target triple\n"
-               "Options (import-header):\n"
-               "  -o <OUT.ink>                   Output Ink module path\n"
-               "  --target <TRIPLE>              Target triple\n"
-               "  --allowlist-func <PATTERN>     Function name allowlist pattern\n"
-               "  --allowlist-type <PATTERN>     Type name allowlist pattern\n"
-               "  --allowlist-var <PATTERN>      Global variable allowlist pattern\n"
-               "  --blocklist-item <PATTERN>     Item name blocklist pattern\n"
-               "  --opaque-type <PATTERN>        Force matching types to be opaque\n"
-               "  -- <CLANG_ARGS...>             Passthrough Clang arguments (-I, -D, etc.)\n"
-               "Common options:\n"
-               "  --error-format <human|short|json|sarif> Diagnostic format\n"
-               "  --color <auto|always|never>    Color policy\n"
-               "  -h, --help                     Show help\n"
-               "  -V, --version                  Show version";
-    }
-
-    void emitDiagnostics(spdlog::logger& ErrLog, std::span<const Diagnostic> Diags, DiagnosticOutputStyle Style, ColorPolicy Color)
-    {
-        if (Diags.empty())
-        {
-            return;
-        }
         ink::core::SourceManager EmptySources;
-        ink::core::StructuredDiagnosticFormatter Formatter(EmptySources, Style, cli::useColor(Style, Color));
-        if (Style == DiagnosticOutputStyle::Sarif210)
+        const ink::core::StructuredDiagnosticFormatter Formatter(EmptySources, Style, cli::useColor(Style, Color));
+        for (const auto& Line : Formatter.formatBatch(Diags, "ink-ffi", ink::core::DefaultInkVersion.toString(), false, SuppressSarif))
         {
-            ErrLog.info("{}", Formatter.formatSarifLog(Diags, "ink-ffi", ink::core::DefaultInkVersion.toString(), false));
-            return;
-        }
-        for (const auto& D : Diags)
-        {
-            ErrLog.info("{}", Formatter.formatDiagnostic(D));
+            ErrLog.info("{}", Line);
         }
     }
 } // namespace
@@ -125,6 +84,9 @@ int main(int Argc, char** Argv)
     const auto& Args = *Expanded;
 
     cli::OptionParser TopParser("Usage: ink-ffi <export-header|import-header> [OPTIONS]");
+    TopParser.helpSection("Subcommands:")
+        .subcommand("export-header --meta <PKG.inkmeta> -o <OUT.h>", "Export C11/C++17 header from .inkmeta")
+        .subcommand("import-header <INPUT.h> -o <OUT.ink> [-- CLANG_ARGS...]", "Import C header declarations to Ink");
     cli::registerCommonOptions(TopParser, Common);
     auto TopRes = TopParser.parse(Args, cli::OptionParseOptions{.StopAtFirstPositional = true, .CaptureDoubleDashTail = false});
     if (!TopRes)
@@ -132,7 +94,7 @@ int main(int Argc, char** Argv)
         return Fail(std::move(TopRes.error()), ToolExitCode::InvocationFailed);
     }
 
-    auto FinishOptions = [&]() -> std::optional<int>
+    auto FinishOptions = [&](const cli::OptionParser& ActiveParser) -> std::optional<int>
     {
         if (auto Valid = Common.validate(); !Valid)
         {
@@ -140,7 +102,7 @@ int main(int Argc, char** Argv)
         }
         if (Common.ShowHelp)
         {
-            OutLog.info("{}", buildHelpText());
+            OutLog.info("{}", ActiveParser.helpText());
             return ToolExitCode::Success;
         }
         if (Common.ShowVersion)
@@ -154,7 +116,7 @@ int main(int Argc, char** Argv)
     const std::size_t SubIdx = TopRes->NextIndex;
     if (SubIdx >= Args.size() || Common.ShowHelp || Common.ShowVersion)
     {
-        if (auto Exit = FinishOptions())
+        if (auto Exit = FinishOptions(TopParser))
         {
             return *Exit;
         }
@@ -200,7 +162,7 @@ int main(int Argc, char** Argv)
         {
             return Fail(std::move(Parsed.error()), ToolExitCode::InvocationFailed);
         }
-        if (auto Exit = FinishOptions())
+        if (auto Exit = FinishOptions(Parser))
         {
             return *Exit;
         }
@@ -216,7 +178,7 @@ int main(int Argc, char** Argv)
         auto ResolvedTarget = drv::TargetSpecResolver::resolve(TargetSpec);
         if (!ResolvedTarget)
         {
-            return Fail(std::move(ResolvedTarget.error()), ToolExitCode::InvocationFailed);
+            return Fail(std::move(ResolvedTarget.error()));
         }
 
         ink::inkmeta::PackageStoreRegistry Registry;
@@ -224,23 +186,23 @@ int main(int Argc, char** Argv)
         {
             if (auto Loaded = Registry.loadAndRegisterPackage(Pkg, Path, false); !Loaded)
             {
-                return Fail(ink::inkmeta::metaErrorToDiagnostic(Loaded.error()), ToolExitCode::CheckFailed);
+                return Fail(ink::inkmeta::metaErrorToDiagnostic(Loaded.error()));
             }
         }
         auto TargetStoreRes = Registry.loadInspectionRoot(MetaPath);
         if (!TargetStoreRes)
         {
-            return Fail(ink::inkmeta::metaErrorToDiagnostic(TargetStoreRes.error()), ToolExitCode::CheckFailed);
+            return Fail(ink::inkmeta::metaErrorToDiagnostic(TargetStoreRes.error()));
         }
         if (auto Wired = Registry.wireAndVerifyAllDependencies(); !Wired)
         {
-            return Fail(ink::inkmeta::metaErrorToDiagnostic(Wired.error()), ToolExitCode::CheckFailed);
+            return Fail(ink::inkmeta::metaErrorToDiagnostic(Wired.error()));
         }
 
         auto HeaderRes = ffi::CHeaderExporter::exportHeader(Registry, **TargetStoreRes, ResolvedTarget->Target, ExportOpts);
         if (!HeaderRes)
         {
-            return Fail(std::move(HeaderRes.error()), ToolExitCode::CheckFailed);
+            return Fail(std::move(HeaderRes.error()));
         }
 
         const fs::path OutPath = ink::core::validatedPath(OutputPath);
@@ -251,8 +213,9 @@ int main(int Argc, char** Argv)
         }
         if (auto Written = ink::core::writeFileText(OutPath, *HeaderRes); !Written)
         {
-            return Fail(ink::core::makeDiagnostic<DiagnosticKind::DriverArtifactWriteFailed>({}, OutputPath, Written.error().message()), ToolExitCode::InvocationFailed);
+            return Fail(ink::core::makeDiagnostic<DiagnosticKind::DriverArtifactWriteFailed>({}, OutputPath, Written.error().message()));
         }
+        emitDiagnostics(ErrLog, {}, Common.ErrorStyle, Common.Color);
         return ToolExitCode::Success;
     }
 
@@ -276,7 +239,7 @@ int main(int Argc, char** Argv)
         {
             return Fail(std::move(Parsed.error()), ToolExitCode::InvocationFailed);
         }
-        if (auto Exit = FinishOptions())
+        if (auto Exit = FinishOptions(Parser))
         {
             return *Exit;
         }
@@ -294,7 +257,7 @@ int main(int Argc, char** Argv)
         auto InkRes = ffi::ClangHeaderImporter::importHeader(InputHeader, ImportOpts);
         if (!InkRes)
         {
-            return Fail(std::move(InkRes.error()), ToolExitCode::CheckFailed);
+            return Fail(std::move(InkRes.error()));
         }
 
         const fs::path OutPath = ink::core::validatedPath(OutputPath);
@@ -305,8 +268,9 @@ int main(int Argc, char** Argv)
         }
         if (auto Written = ink::core::writeFileText(OutPath, *InkRes); !Written)
         {
-            return Fail(ink::core::makeDiagnostic<DiagnosticKind::DriverArtifactWriteFailed>({}, OutputPath, Written.error().message()), ToolExitCode::InvocationFailed);
+            return Fail(ink::core::makeDiagnostic<DiagnosticKind::DriverArtifactWriteFailed>({}, OutputPath, Written.error().message()));
         }
+        emitDiagnostics(ErrLog, {}, Common.ErrorStyle, Common.Color);
         return ToolExitCode::Success;
     }
 

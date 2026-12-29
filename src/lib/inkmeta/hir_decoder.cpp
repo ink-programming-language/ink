@@ -1730,6 +1730,11 @@ namespace ink::inkmeta::wire
                         return std::unexpected(makeWireError(Cb.ArtifactPath, "unknown HirCallExpr TargetKind", Cb.Section, Cb.RecordIndex));
                     }
                     Exprs[I] = Builder.buildCall(Desc);
+                    if (Exprs[I] == nullptr)
+                    {
+                        Builder.abandonDraft();
+                        return std::unexpected(makeWireError(Cb.ArtifactPath, "invalid HirCallExpr argument mapping", Cb.Section, Cb.RecordIndex));
+                    }
                 }
                 else if (Node.KindName == "HirConstructExpr")
                 {
@@ -1821,6 +1826,71 @@ namespace ink::inkmeta::wire
                             return std::unexpected(makeWireError(Cb.ArtifactPath, "invalid HirConstructExpr ParamToEvalOrderMap", Cb.Section, Cb.RecordIndex));
                         }
                         ParamMap.push_back(static_cast<std::uint32_t>(M.UnsignedVal));
+                    }
+                    if (Plan->InitKind == hir::ConstructInitKind::ArrayElementsOrRepeat)
+                    {
+                        if (!Types.contains(Plan->ConstructedType))
+                        {
+                            Builder.abandonDraft();
+                            return std::unexpected(makeWireError(Cb.ArtifactPath, "HirConstructExpr invalid array type", Cb.Section, Cb.RecordIndex));
+                        }
+                        const auto& ArrayInfo = Types.get(Plan->ConstructedType);
+                        if (ArrayInfo.Kind != hir::SemTypeKind::Array || !ParamMap.empty())
+                        {
+                            Builder.abandonDraft();
+                            return std::unexpected(makeWireError(Cb.ArtifactPath, "HirConstructExpr array construction requires an array and empty ParamToEvalOrderMap", Cb.Section, Cb.RecordIndex));
+                        }
+                        if (*ArrayMode != hir::ConstructArrayMode::Elements)
+                        {
+                            if (EvalArgs.size() != 1U || EvalArgs.front() == nullptr || !Projs.empty())
+                            {
+                                Builder.abandonDraft();
+                                return std::unexpected(makeWireError(Cb.ArtifactPath, "HirConstructExpr array repeat/default requires single arg and no projections", Cb.Section, Cb.RecordIndex));
+                            }
+                        }
+                        else
+                        {
+                            if (!Projs.empty() && Projs.size() != EvalArgs.size())
+                            {
+                                Builder.abandonDraft();
+                                return std::unexpected(makeWireError(Cb.ArtifactPath, "HirConstructExpr array projection count mismatch", Cb.Section, Cb.RecordIndex));
+                            }
+                            std::uint64_t Offset = 0U;
+                            for (std::size_t J = 0U; J < EvalArgs.size(); ++J)
+                            {
+                                const auto* Val = EvalArgs[J];
+                                const auto Part = Projs.empty() ? hir::HirArrayProjection{Offset} : Projs[J];
+                                if (Val == nullptr || Part.FirstElement != Offset || Part.Length > ArrayInfo.ArrayCount - Offset)
+                                {
+                                    Builder.abandonDraft();
+                                    return std::unexpected(makeWireError(Cb.ArtifactPath, "HirConstructExpr invalid array projection interval", Cb.Section, Cb.RecordIndex));
+                                }
+                                if (Part.IsSpread)
+                                {
+                                    if (!Types.contains(Val->type()) || Types.get(Val->type()).Kind != hir::SemTypeKind::Array || Types.get(Val->type()).ArrayCount != Part.Length)
+                                    {
+                                        Builder.abandonDraft();
+                                        return std::unexpected(makeWireError(Cb.ArtifactPath, "HirConstructExpr invalid array spread source", Cb.Section, Cb.RecordIndex));
+                                    }
+                                }
+                                else if (Part.Length != 1U || Part.ElementCast.has_value())
+                                {
+                                    Builder.abandonDraft();
+                                    return std::unexpected(makeWireError(Cb.ArtifactPath, "HirConstructExpr invalid array element projection", Cb.Section, Cb.RecordIndex));
+                                }
+                                Offset += Part.Length;
+                            }
+                            if (Offset != ArrayInfo.ArrayCount)
+                            {
+                                Builder.abandonDraft();
+                                return std::unexpected(makeWireError(Cb.ArtifactPath, "HirConstructExpr array construction does not cover all elements", Cb.Section, Cb.RecordIndex));
+                            }
+                        }
+                    }
+                    else if (*ArrayMode != hir::ConstructArrayMode::Elements || !Projs.empty())
+                    {
+                        Builder.abandonDraft();
+                        return std::unexpected(makeWireError(Cb.ArtifactPath, "HirConstructExpr non-array construction cannot use array mode or projections", Cb.Section, Cb.RecordIndex));
                     }
                     Exprs[I] = Builder.buildConstruct(*Plan, Dest, EvalArgs, ParamMap, NodeSpan, *ArrayMode, Projs);
                 }
@@ -2307,7 +2377,7 @@ namespace ink::inkmeta::wire
                 auto Target = GetExpr(TargetF->Value, I, false);
                 auto Val = GetExpr(ValF->Value, I, false);
                 auto Temps = decodeStmtTemporaries(TempsF->Value, Arena, SlotCount, DropFlagCount, Cb.ArtifactPath, Cb.Section, Cb.RecordIndex);
-                if (!Mode || !SrcCat || !Target || !Val || !Temps)
+                if (!Mode || *Mode == hir::AssignmentMode::Undetermined || !SrcCat || !Target || !Val || !Temps)
                 {
                     Builder.abandonDraft();
                     return std::unexpected(makeWireError(Cb.ArtifactPath, "invalid HirAssignStmt fields", Cb.Section, Cb.RecordIndex));
@@ -2380,6 +2450,11 @@ namespace ink::inkmeta::wire
                     Plan.TargetDropFlag = hir::DropFlagId{static_cast<std::uint32_t>(PFlagF->Value.UnsignedVal)};
                 }
                 Stmts[I] = Builder.buildAssign(*Mode, *Target, *Val, OrigSrcType, Plan, *Temps, NodeSpan, CompOp, *SrcCat, BorrowF->Value.BoolVal);
+                if (Stmts[I] == nullptr)
+                {
+                    Builder.abandonDraft();
+                    return std::unexpected(makeWireError(Cb.ArtifactPath, "invalid HirAssignStmt invariants", Cb.Section, Cb.RecordIndex));
+                }
             }
             else if (Node.KindName == "HirExprStmt")
             {
@@ -2779,10 +2854,20 @@ namespace ink::inkmeta::wire
             Builder.defineDeserializedCleanupScope(hir::CleanupScopeId{S}, ParentId, Flags, Actions);
         }
 
-        // Verify CleanupScope parent chain has no cycles (3-state DFS).
+        // Verify single root at ParamCleanupScope and acyclicity of every scope parent chain.
+        if (!ParamCleanupScope.valid() || ParamCleanupScope.Index >= ScopeCount || ScopeParents[ParamCleanupScope.Index].has_value())
+        {
+            Builder.abandonDraft();
+            return std::unexpected(makeWireError(Cb.ArtifactPath, "invalid or non-root ParamCleanupScope", Cb.Section, Cb.RecordIndex));
+        }
         std::vector<std::uint8_t> VisitState(ScopeCount, 0U);
         for (std::uint32_t S = 0U; S < ScopeCount; ++S)
         {
+            if (S != ParamCleanupScope.Index && !ScopeParents[S].has_value())
+            {
+                Builder.abandonDraft();
+                return std::unexpected(makeWireError(Cb.ArtifactPath, "extra root CleanupScope disconnected from ParamCleanupScope", Cb.Section, Cb.RecordIndex));
+            }
             if (VisitState[S] != 0U)
             {
                 continue;
@@ -2815,6 +2900,12 @@ namespace ink::inkmeta::wire
             Builder.abandonDraft();
             return std::unexpected(makeWireError(Cb.ArtifactPath, "RootBlock ordinal does not refer to HirBlockStmt", Cb.Section, Cb.RecordIndex));
         }
-        return Builder.finishDeserializedFunction(static_cast<const hir::HirBlockStmt*>(Stmts[RootBlockOrd]));
+        const auto* RootBlock = static_cast<const hir::HirBlockStmt*>(Stmts[RootBlockOrd]);
+        if (!RootBlock->Scope.valid() || RootBlock->Scope.Index >= ScopeCount || ScopeParents[RootBlock->Scope.Index] != ParamCleanupScope.Index)
+        {
+            Builder.abandonDraft();
+            return std::unexpected(makeWireError(Cb.ArtifactPath, "RootBlock scope must be a direct child of ParamCleanupScope", Cb.Section, Cb.RecordIndex));
+        }
+        return Builder.finishDeserializedFunction(RootBlock);
     }
 } // namespace ink::inkmeta::wire

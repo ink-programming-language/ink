@@ -914,7 +914,6 @@ namespace ink::toolchain::testing
 
         std::vector<PlannedExecution> Discovered;
         std::unordered_map<std::string, std::string> BuiltLibMetas;
-        std::unordered_map<std::string, std::string> BuiltUnitMetas;
 
         // Build normal dependency/owner library closure once if Integration, DocTest, or CompileFailUi needs it.
         const bool NeedsNormalLibs = Request.RunIntegration || Request.RunDocTests;
@@ -1370,7 +1369,7 @@ namespace ink::toolchain::testing
                 docgen::DocModelBuilder DocBuilder(ActiveExtractor);
                 docgen::DocBuildOptions DocOpts;
                 DocOpts.IncludePrivateItems = true;
-                auto DocModelRes = DocBuilder.buildFromSession(const_cast<sema::SemaSession&>(Snap.session()), ModIds, DocOpts);
+                auto DocModelRes = DocBuilder.buildFromSession(Snap.session(), ModIds, DocOpts);
                 if (!DocModelRes)
                 {
                     return std::unexpected(std::move(DocModelRes.error()));
@@ -1589,7 +1588,7 @@ namespace ink::toolchain::testing
 
         // 8. EXECUTE SELECTED CASES (CompileFailUi ALWAYS runs even under --no-run; process cases skip execution under --no-run)
         Result.Outcomes.resize(Selected.size());
-        std::vector<bool> Committed(Selected.size(), false);
+        std::vector<std::uint8_t> Committed(Selected.size(), 0U);
         std::atomic<std::size_t> NextIndex{0U};
         std::atomic<bool> CancelFlag{false};
         const bool InheritStdout = Request.NoCapture && !Request.StdoutCapturePath.has_value();
@@ -1662,7 +1661,7 @@ namespace ink::toolchain::testing
 
             const bool Failed = (Out.Status != TestStatus::Passed && Out.Status != TestStatus::Skipped);
             Result.Outcomes[Idx] = std::move(Out);
-            Committed[Idx] = true;
+            Committed[Idx] = 1U;
             if (Failed && Request.FailFast)
             {
                 CancelFlag.store(true, std::memory_order_release);
@@ -1722,7 +1721,7 @@ namespace ink::toolchain::testing
         FinalOutcomes.reserve(Selected.size());
         for (std::size_t I = 0U; I < Selected.size(); ++I)
         {
-            if (Committed[I])
+            if (Committed[I] != 0U)
             {
                 FinalOutcomes.push_back(std::move(Result.Outcomes[I]));
             }

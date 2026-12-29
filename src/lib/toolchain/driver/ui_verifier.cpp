@@ -6,6 +6,7 @@
 #include "ink/core/diagnostic/diagnostic_formatter.h"
 
 #include "ink/core/numeric/numeric_literal.h"
+#include "ink/core/support/ascii.h"
 #include "ink/core/support/macro_utils.h"
 
 #include <utility>
@@ -22,20 +23,12 @@ namespace ink::toolchain::driver
     {
         std::string_view trimLeftSpaces(std::string_view Text) noexcept
         {
-            while (!Text.empty() && (Text.front() == ' ' || Text.front() == '\t'))
-            {
-                Text.remove_prefix(1U);
-            }
-            return Text;
+            return core::trimLeftAsciiSpaces(Text);
         }
 
         std::string_view trimRightWhitespace(std::string_view Text) noexcept
         {
-            while (!Text.empty() && (Text.back() == ' ' || Text.back() == '\t' || Text.back() == '\r' || Text.back() == '\n'))
-            {
-                Text.remove_suffix(1U);
-            }
-            return Text;
+            return core::trimRightAsciiWhitespace(Text);
         }
 
         bool consumePrefix(std::string_view& Text, std::string_view Prefix) noexcept

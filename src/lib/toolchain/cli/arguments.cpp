@@ -1,7 +1,9 @@
 #include "ink/toolchain/cli/arguments.h"
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
+#include "ink/core/support/env.h"
 #include "ink/core/support/expected.h"
+#include "ink/core/support/file_io.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/core/support/native_path.h"
 #include "ink/core/support/subprocess.h"
@@ -90,54 +92,8 @@ namespace ink::toolchain::cli
 
     std::optional<std::filesystem::path> resolveExecutablePath(std::string_view FallbackArgv0)
     {
-#if defined(_WIN32)
-        constexpr std::size_t PathBufferGrowthLimit = 32768U;
-        std::wstring Buffer(MAX_PATH, L'\0');
-        for (;;)
-        {
-            const DWORD Written = GetModuleFileNameW(nullptr, Buffer.data(), static_cast<DWORD>(Buffer.size()));
-            if (Written == 0U)
-            {
-                break;
-            }
-            if (Written < Buffer.size())
-            {
-                Buffer.resize(Written);
-                return std::filesystem::path(std::move(Buffer));
-            }
-            if (Buffer.size() >= PathBufferGrowthLimit)
-            {
-                break;
-            }
-            Buffer.resize(Buffer.size() * 2U, L'\0');
-        }
-#elif defined(__APPLE__)
-        std::uint32_t Size = 0U;
-        _NSGetExecutablePath(nullptr, &Size);
-        if (Size > 0U)
-        {
-            std::string Buffer(Size, '\0');
-            INK_RETURN_IF(_NSGetExecutablePath(Buffer.data(), &Size) == 0, std::filesystem::path(Buffer.c_str()));
-        }
-#else
-        std::error_code Ec;
-        if (auto Exe = std::filesystem::read_symlink("/proc/self/exe", Ec); !Ec && !Exe.empty())
-        {
-            return Exe;
-        }
-#endif
-        if (auto Fallback = ink::core::pathFromUtf8(FallbackArgv0); Fallback)
-        {
-            return std::move(*Fallback);
-        }
-        return std::nullopt;
+        return core::resolveExecutablePath(FallbackArgv0);
     }
-#if defined(_WIN32)
-    std::wstring quoteWindowsArg(std::wstring_view Arg)
-    {
-        return core::quoteWindowsArg(Arg);
-    }
-#endif
 
     bool useColor(ink::core::DiagnosticOutputStyle Style, ink::core::ColorPolicy Policy) noexcept
     {
@@ -145,31 +101,23 @@ namespace ink::toolchain::cli
         INK_RETURN_IF(Style == DiagnosticOutputStyle::Sarif210 || Style == DiagnosticOutputStyle::JsonLines || Policy == ColorPolicy::Never, false);
         INK_RETURN_IF(Policy == ColorPolicy::Always, true);
 #if defined(_WIN32)
-        // GetEnvironmentVariableW returns 0 when unset and 1 for an empty "" value (NUL terminator only).
         constexpr int StandardErrorDescriptor = 2;
-        return _isatty(StandardErrorDescriptor) != 0 && GetEnvironmentVariableW(L"NO_COLOR", nullptr, 0) <= 1U;
+        const bool IsTty = _isatty(StandardErrorDescriptor) != 0;
 #else
-        const auto* NoColor = std::getenv("NO_COLOR");
-        return isatty(STDERR_FILENO) && (!NoColor || *NoColor == '\0');
+        const bool IsTty = isatty(STDERR_FILENO) != 0;
 #endif
+        if (!IsTty)
+        {
+            return false;
+        }
+        const auto NoColor = core::readEnvUtf8("NO_COLOR");
+        return !NoColor || NoColor->empty();
     }
 
     core::Diagnostic invalidOption(std::string_view Flag, std::string Reason)
     {
         return core::makeDiagnostic<core::DiagnosticKind::DriverInvalidArgument>({}, std::string(Flag), std::move(Reason));
     }
-
-    namespace
-    {
-        template <typename T, std::size_t N>
-        std::expected<bool, core::Diagnostic> parseChoice(T& Out, const Choice<T> (&Table)[N], std::string_view Flag, std::string_view Value)
-        {
-            const auto It = std::ranges::find(Table, Value, &Choice<T>::Name);
-            INK_RETURN_UNEXPECTED_IF(It == std::end(Table), invalidOption(Flag, "unsupported value '" + std::string(Value) + "'"));
-            Out = It->Value;
-            return true;
-        }
-    } // namespace
 
     std::expected<void, core::Diagnostic> validateLogDestination(core::DiagnosticOutputStyle Style, bool LogsRequested, bool HasLogFile)
     {
@@ -186,75 +134,6 @@ namespace ink::toolchain::cli
             return {Argument, std::nullopt};
         }
         return {Argument.substr(0U, Eq), Argument.substr(Eq + 1U)};
-    }
-
-    std::expected<std::string_view, core::Diagnostic> takeOptionValue(std::span<const std::string> Args, std::size_t& Index)
-    {
-        const auto [Flag, Inline] = splitFlag(Args[Index]);
-        if (Inline)
-        {
-            return *Inline;
-        }
-        INK_RETURN_UNEXPECTED_IF(Index + 1U >= Args.size(), invalidOption(Flag, "option requires a value"));
-        return std::string_view(Args[++Index]);
-    }
-
-    bool commonOptionTakesValue(std::string_view Flag) noexcept
-    {
-        return Flag == "--error-format" || Flag == "--color" || Flag == "--log-file";
-    }
-
-    std::expected<bool, core::Diagnostic> CommonOptions::parse(std::span<const std::string> Args, std::size_t& Index)
-    {
-        const auto [Flag, Inline] = splitFlag(Args[Index]);
-        if (!commonOptionTakesValue(Flag))
-        {
-            if (Flag == "-h" || Flag == "--help")
-            {
-                ShowHelp = true;
-            }
-            else if (Flag == "-V" || Flag == "--version")
-            {
-                ShowVersion = true;
-            }
-            else if (Flag == "-v" || Flag == "--verbose")
-            {
-                Verbose = true;
-            }
-            else
-            {
-                return false;
-            }
-            INK_RETURN_UNEXPECTED_IF(Inline.has_value(), invalidOption(Flag, "option takes no value"));
-            return true;
-        }
-        INK_TRY_ASSIGN(const auto Value, takeOptionValue(Args, Index));
-        if (Flag == "--error-format")
-        {
-            return parseChoice(ErrorStyle, ErrorFormats, Flag, Value);
-        }
-        if (Flag == "--color")
-        {
-            return parseChoice(Color, ColorPolicies, Flag, Value);
-        }
-        INK_RETURN_UNEXPECTED_IF(Value.empty() || !core::pathFromUtf8(Value), invalidOption(Flag, "expected a non-empty UTF-8 log file path"));
-        LogFile = Value;
-        return true;
-    }
-
-    std::expected<std::size_t, core::Diagnostic> CommonOptions::parsePrefix(std::span<const std::string> Args)
-    {
-        std::size_t Index = 0;
-        while (Index < Args.size())
-        {
-            INK_TRY_ASSIGN(const auto Consumed, parse(Args, Index));
-            if (!Consumed)
-            {
-                break;
-            }
-            ++Index;
-        }
-        return Index;
     }
 
     std::expected<void, core::Diagnostic> CommonOptions::validate(bool Timings) const

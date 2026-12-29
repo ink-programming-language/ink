@@ -221,7 +221,12 @@ namespace ink::core::symbol
 
     constexpr const Entity& describe(EntityKind Kind) noexcept
     {
-        return Entities[static_cast<std::size_t>(Kind)];
+        const auto Index = static_cast<std::size_t>(Kind);
+        if (Index >= std::size(Entities))
+        {
+            return Entities[0U];
+        }
+        return Entities[Index];
     }
 
     constexpr std::optional<EntityKind> parseKindTag(std::string_view Tag) noexcept

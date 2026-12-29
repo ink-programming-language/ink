@@ -3,6 +3,7 @@
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/support/expected.h"
+#include "ink/core/support/file_io.h"
 #include "ink/core/support/macro_utils.h"
 
 #include <algorithm>
@@ -24,22 +25,13 @@ namespace ink::toolchain::driver
     {
         unsigned long currentProcessId() noexcept
         {
-#ifdef _WIN32
-            return static_cast<unsigned long>(GetCurrentProcessId());
-#else
-            return static_cast<unsigned long>(getpid());
-#endif
+            return core::currentProcessId();
         }
 
         bool atomicReplaceFile(const fs::path& Source, const fs::path& Destination)
         {
-#ifdef _WIN32
-            return MoveFileExW(Source.c_str(), Destination.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
-#else
             std::error_code Ec;
-            fs::rename(Source, Destination, Ec);
-            return !Ec;
-#endif
+            return core::atomicReplaceFile(Source, Destination, Ec);
         }
 
         bool samePath(const fs::path& A, const fs::path& B)

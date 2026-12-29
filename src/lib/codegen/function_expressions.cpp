@@ -1,5 +1,7 @@
 #include "ink/codegen/function_emitter.h"
 
+#include "runtime_layouts.h"
+
 #include "ink/core/support/macro_utils.h"
 #include "ink/hir/hir_visitor.h"
 #include "ink/sema/session/sem_decl.h"
@@ -724,14 +726,13 @@ namespace ink::codegen
             // Compare bytes up to the shorter logical length. The static tag
             // and the trailing sentinel do not participate, embedded NULs do.
             auto* Size = Abi.pointerSizedIntType();
-            auto* Mask = llvm::ConstantInt::get(Size, llvm::APInt::getSignedMaxValue(Size->getIntegerBitWidth()));
-            auto* LeftSize = Builder.CreateAnd(Builder.CreateExtractValue(Lhs, 1U), Mask);
-            auto* RightSize = Builder.CreateAnd(Builder.CreateExtractValue(Rhs, 1U), Mask);
+            auto* Mask = llvm::ConstantInt::get(Size, stringLengthMask(Session.target()));
+            auto* LeftSize = Builder.CreateAnd(Builder.CreateExtractValue(Lhs, StringField::TaggedLen), Mask);
+            auto* RightSize = Builder.CreateAnd(Builder.CreateExtractValue(Rhs, StringField::TaggedLen), Mask);
             auto* Shorter = Builder.CreateICmpULT(LeftSize, RightSize);
             auto* Common = Builder.CreateSelect(Shorter, LeftSize, RightSize);
-            auto* Signature = AbiLowering::nativeFunctionType(LlvmMod.getContext(), hir::MemoryCompare.Signature, Size->getIntegerBitWidth());
-            auto Compare = LlvmMod.getOrInsertFunction(hir::MemoryCompare.SymbolName, Signature);
-            auto* Bytes = Builder.CreateCall(Compare, {Builder.CreateExtractValue(Lhs, 0U), Builder.CreateExtractValue(Rhs, 0U), Common});
+            auto Compare = getOrDeclareMemcmp(LlvmMod, Size);
+            auto* Bytes = Builder.CreateCall(Compare, {Builder.CreateExtractValue(Lhs, StringField::Data), Builder.CreateExtractValue(Rhs, StringField::Data), Common});
             auto* BySize = Builder.CreateSelect(Shorter, llvm::ConstantInt::getSigned(Builder.getInt32Ty(), -1), Builder.CreateZExt(Builder.CreateICmpUGT(LeftSize, RightSize), Builder.getInt32Ty()));
             auto* Order = Builder.CreateSelect(Builder.CreateIsNull(Bytes), BySize, Bytes);
             const auto I32 = Session.typeTable().builtinInt(32U, hir::Signedness::Signed);

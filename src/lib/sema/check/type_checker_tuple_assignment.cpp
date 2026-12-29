@@ -151,9 +151,7 @@ namespace ink::sema
                 return MatchKey(I - 1U, Parameter);
             };
             hir::TypeId WriteType;
-            const auto Readers = lookupInstanceMethods(Leaf.Base, core::NamePool::instance().intern(GetterName), Range);
-            INK_RETURN_IF(Interrupted(), std::nullopt);
-            if (const auto Reader = Overloads.resolveDirectCall(GetterName, Readers, Leaf.Index->Args, std::span(Leaf.Values).subspan(1U), Active->IsComptimeOnly, Active->Source, Range, false, Leaf.Base.expression(), MatchKey))
+            if (const auto Reader = resolveInstanceMethodCall(GetterName, Leaf.Base, Leaf.Index->Args, std::span(Leaf.Values).subspan(1U), CurrentScope, Range, false, MatchKey))
             {
                 const auto& Result = Table.get(Reader->ProbedReturnType);
                 if (Result.Kind == hir::SemTypeKind::Reference && !Result.IsConstQual)
@@ -162,12 +160,19 @@ namespace ink::sema
                 }
             }
             INK_RETURN_IF(Interrupted(), std::nullopt);
-            const auto Writers = lookupInstanceMethods(Leaf.Base, core::NamePool::instance().intern(SetterName), Range);
+            CandidateHosts WriterHosts;
+            const auto SetterSymbol = core::NamePool::instance().intern(SetterName);
+            auto Writers = lookupInstanceMethods(Leaf.Base, SetterSymbol, Range, nullptr, nullptr, &WriterHosts);
+            for (auto& ExtLayer : lookupExtendMethodLayers(Leaf.Base.Type, Leaf.Base.Category, SetterSymbol, Range, false, nullptr, &WriterHosts))
+            {
+                Writers.insert(Writers.end(), ExtLayer.begin(), ExtLayer.end());
+            }
             INK_RETURN_IF(Interrupted(), std::nullopt);
             INK_RETURN_IF(!WriteType.valid() && Writers.size() == 1U, false);
+            const GenericCallContext WriterGenCtx{.CallScope = CurrentScope, .DefaultHostInstance = Table.get(Leaf.Base.Type).InstanceKey, .HostInstances = &WriterHosts};
             for (const auto Writer : Writers)
             {
-                const auto Plan = Overloads.resolveDirectCall(SetterName, {&Writer, 1U}, Leaf.Raw, Leaf.Values, Active->IsComptimeOnly, Active->Source, Range, false, Leaf.Base.expression(), SkipValue);
+                const auto Plan = Overloads.resolveDirectCall(SetterName, {&Writer, 1U}, Leaf.Raw, Leaf.Values, Active->IsComptimeOnly, Active->Source, Range, false, Leaf.Base.expression(), SkipValue, {}, &WriterGenCtx);
                 INK_RETURN_IF(Interrupted(), std::nullopt);
                 if (Plan)
                 {

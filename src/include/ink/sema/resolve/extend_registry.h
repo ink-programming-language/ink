@@ -26,6 +26,7 @@ namespace ink::sema
             void activateModuleExtensions(ModuleId ImporterModule, ModuleId SourceModule);
             void replaceActivatedSources(ModuleId ImporterModule, std::vector<ModuleId> Sources);
             std::expected<std::vector<hir::DefId>, ModuleLoadError> visibleExtensionsFor(ModuleId QueryingModule, std::optional<ModuleId> TemplateDefModule);
+            std::vector<hir::DefId> loadedVisibleExtensionsFor(ModuleId QueryingModule, std::optional<ModuleId> TemplateDefModule = std::nullopt) const;
             std::span<const hir::DefId> ownedExtensionsOf(ModuleId OwnerModule) const noexcept;
             std::span<const ModuleId> activatedSourcesOf(ModuleId ImporterModule) const noexcept;
 

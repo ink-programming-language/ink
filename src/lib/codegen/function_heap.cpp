@@ -95,6 +95,7 @@ namespace ink::codegen
         Result->addIncoming(View, Ready);
         if (Dest.Address)
         {
+            Dest = selectResultAddress(Dest, Builder);
             Builder.CreateAlignedStore(Result, Dest.Address, Dest.GuaranteedAlign);
         }
         return Result;

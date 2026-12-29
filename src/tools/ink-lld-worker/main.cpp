@@ -1,7 +1,9 @@
-#include "ink/core/support/byte_io.h"
+#include "ink/core/diagnostic/diagnostic_formatter.h"
+#include "ink/core/diagnostic/tool_exit_code.h"
 #include "ink/core/support/file_io.h"
 #include "ink/core/support/native_path.h"
 #include "ink/toolchain/cli/arguments.h"
+#include "ink/toolchain/cli/lld_worker_protocol.h"
 #include "ink/toolchain/cli/option_parser.h"
 
 #include <lld/Common/Driver.h>
@@ -38,32 +40,26 @@ namespace
         Elf,
     };
 
-    bool writeResultFile(std::string_view ResultPath, std::uint32_t RetCode, bool CanRunAgain, std::string_view DiagText)
+    bool writeResultFile(std::string_view ResultPath, const ink::toolchain::cli::LldWorkerResult& Result)
     {
         auto Path = ink::core::pathFromUtf8(ResultPath);
         if (!Path)
         {
             return false;
         }
-        std::vector<std::uint8_t> Payload;
-        Payload.reserve(9U + DiagText.size());
-        if (!ink::core::appendLittleEndian(Payload, RetCode, 4U))
+        auto Payload = ink::toolchain::cli::encodeLldWorkerResult(Result);
+        if (!Payload)
         {
             return false;
         }
-        Payload.push_back(CanRunAgain ? 1U : 0U);
-        if (!ink::core::appendLittleEndian(Payload, static_cast<std::uint32_t>(DiagText.size()), 4U))
-        {
-            return false;
-        }
-        Payload.insert(Payload.end(), DiagText.begin(), DiagText.end());
-        return ink::core::writeFileBytes(*Path, Payload).has_value();
+        return ink::core::writeFileBytes(*Path, *Payload).has_value();
     }
 } // namespace
 
 int main(int Argc, char** Argv)
 {
     namespace cli = ink::toolchain::cli;
+    using ink::core::ToolExitCode;
 
     auto StderrSink = std::make_shared<spdlog::sinks::stderr_sink_mt>();
     auto StderrLog = std::make_shared<spdlog::logger>("ink_lld_worker_stderr", std::move(StderrSink));
@@ -73,7 +69,7 @@ int main(int Argc, char** Argv)
     if (!Collected || Collected->empty())
     {
         StderrLog->error("ink-lld-worker: unable to decode command line");
-        return 2;
+        return ToolExitCode::InvocationFailed;
     }
 
     WorkerFlavor Flavor = WorkerFlavor::None;
@@ -93,18 +89,18 @@ int main(int Argc, char** Argv)
     auto Parsed = Parser.parse(std::span<const std::string>(*Collected).subspan(1U), cli::OptionParseOptions{.CaptureDoubleDashTail = true});
     if (!Parsed)
     {
-        StderrLog->error("ink-lld-worker: {}", Parsed.error().Message);
-        return 2;
+        StderrLog->error("ink-lld-worker: {}", ink::core::formatDiagnosticMessage(Parsed.error()).Message);
+        return ToolExitCode::InvocationFailed;
     }
     if (!Parsed->Positionals.empty())
     {
         StderrLog->error("ink-lld-worker: unexpected positional argument '{}'", Parsed->Positionals.front());
-        return 2;
+        return ToolExitCode::InvocationFailed;
     }
     if (Flavor == WorkerFlavor::None || ResultFile.empty())
     {
         StderrLog->error("ink-lld-worker: missing --flavor or --result-file");
-        return 2;
+        return ToolExitCode::InvocationFailed;
     }
 
     std::vector<const char*> FullArgs;
@@ -150,11 +146,11 @@ int main(int Argc, char** Argv)
             }
             Combined += StdoutStr;
         }
-        static_cast<void>(writeResultFile(ResultFile, static_cast<std::uint32_t>(Res.retCode), Res.canRunAgain, Combined));
+        static_cast<void>(writeResultFile(ResultFile, cli::LldWorkerResult{static_cast<std::uint32_t>(Res.retCode), Res.canRunAgain, std::move(Combined)}));
         if (!Res.canRunAgain)
         {
             lld::exitLld(1);
         }
     }
-    return Res.retCode == 0 ? 0 : 1;
+    return Res.retCode == 0 ? ToolExitCode::Success : ToolExitCode::CheckFailed;
 }

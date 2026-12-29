@@ -268,7 +268,7 @@ private func addBranch(state: *u8, task: Task[T]) -> void {
     task.dispatch = nullptr;
 }
 
-#[noncopyable]
+#[noncopyable, repr("C")]
 private struct JoinSlots {
     public var state: *u8;
 
@@ -424,7 +424,7 @@ public func race(first: Task[T], rest: Task[Ts]...) -> Task[RaceResult[T]] {
 }
 
 template[T: type]
-#[noncopyable]
+#[noncopyable, repr("C")]
 public struct TimeoutResult {
     private var state: *u8;
 

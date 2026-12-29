@@ -449,7 +449,7 @@ namespace ink::sema
                     {
                         const auto& SwapTy = Session.typeTable().get(Target.TargetType);
                         const bool ForbiddenSwap = hir::hasTypeFlag(SwapTy.Flags, hir::TypeFlags::IsNonMovable | hir::TypeFlags::IsInterface | hir::TypeFlags::IsOpaqueFfi);
-                        const auto* SwapAttrs = SwapTy.NominalDef.valid() ? Session.findDecodedHeaderAttrs(SwapTy.NominalDef) : nullptr;
+                        const auto* SwapAttrs = SwapTy.NominalDef.valid() ? Session.effectiveDecodedAttrs(SwapTy.NominalDef, SwapTy.InstanceKey) : nullptr;
                         const bool NonFinalClass = hir::hasTypeFlag(SwapTy.Flags, hir::TypeFlags::IsClass) && !(SwapAttrs && SwapAttrs->IsFinal);
                         std::unordered_set<std::uint32_t> Visited;
                         const auto ContainsRestrictedField = [&](this auto&& Self, hir::TypeId Type) -> bool

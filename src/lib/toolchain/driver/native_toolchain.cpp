@@ -102,31 +102,11 @@ namespace ink::toolchain::driver
             {
                 return ExplicitExe->parent_path();
             }
-#if defined(_WIN32)
-            std::wstring Buf(MAX_PATH, L'\0');
-            for (;;)
+            if (auto Exe = core::resolveExecutablePath(); Exe.has_value() && !Exe->empty())
             {
-                const DWORD Len = GetModuleFileNameW(nullptr, Buf.data(), static_cast<DWORD>(Buf.size()));
-                if (Len == 0U)
-                {
-                    return std::nullopt;
-                }
-                if (Len < Buf.size())
-                {
-                    Buf.resize(Len);
-                    return fs::path(Buf).parent_path();
-                }
-                Buf.resize(Buf.size() * 2U);
-            }
-#else
-            std::error_code Ec;
-            auto Self = fs::read_symlink("/proc/self/exe", Ec);
-            if (!Ec && !Self.empty())
-            {
-                return Self.parent_path();
+                return Exe->parent_path();
             }
             return std::nullopt;
-#endif
         }
 
         bool targetMatchesHost(const ResolvedTargetSpec& Target)
@@ -303,12 +283,40 @@ namespace ink::toolchain::driver
             const std::string Pf = core::readEnvUtf8("ProgramFiles").value_or(R"(C:\Program Files)");
             if (const auto PfPath = core::pathFromUtf8(Pf))
             {
-                for (const char* Edition : {"Community", "Professional", "Enterprise", "BuildTools"})
+                const fs::path VsBase = *PfPath / "Microsoft Visual Studio";
+                std::error_code VsEc;
+                if (dirExists(VsBase))
                 {
-                    AddUnique(*PfPath / "Microsoft Visual Studio" / "2022" / Edition);
+                    std::vector<fs::path> YearDirs;
+                    for (const auto& YearEntry : fs::directory_iterator(VsBase, VsEc))
+                    {
+                        if (!VsEc && YearEntry.is_directory(VsEc))
+                        {
+                            YearDirs.push_back(YearEntry.path());
+                        }
+                    }
+                    std::ranges::sort(YearDirs, std::greater<>{});
+                    for (const fs::path& YearDir : YearDirs)
+                    {
+                        for (const char* Edition : {"Community", "Professional", "Enterprise", "BuildTools"})
+                        {
+                            AddUnique(YearDir / Edition);
+                        }
+                    }
                 }
             }
             return Roots;
+        }
+
+        constexpr std::string_view windowsHostBinDirName() noexcept
+        {
+#if defined(_M_ARM64) || defined(__aarch64__)
+            return "Hostarm64";
+#elif defined(_M_IX86) || defined(__i386__)
+            return "Hostx86";
+#else
+            return "Hostx64";
+#endif
         }
 #endif
 
@@ -546,12 +554,32 @@ namespace ink::toolchain::driver
             return parseToolchainFile(P, Target, Use, LinkerChoice, ExecutablePath);
         }
 
-        // 2. Registered config under $INK_HOME/native-toolchains/<triple>.toml.
+        // 2. Registered config under $INK_HOME/native-toolchains/<triple>.toml (falling back to $USERPROFILE/.ink or $HOME/.ink).
+        std::optional<fs::path> InkHomeDir;
         if (const auto InkHome = core::readEnvUtf8("INK_HOME"); InkHome.has_value())
         {
             const auto Home = core::pathFromUtf8(*InkHome);
             INK_RETURN_UNEXPECTED_IF(!Home, core::makeDiagnostic<core::DiagnosticKind::DriverNativeToolchainUnavailable>({}, Target.NormalizedTriple, "invalid INK_HOME"));
-            const fs::path RegFile = *Home / "native-toolchains" / (Target.NormalizedTriple + ".toml");
+            InkHomeDir = *Home;
+        }
+        else
+        {
+#if defined(_WIN32)
+            const auto UserHome = core::readEnvUtf8("USERPROFILE");
+#else
+            const auto UserHome = core::readEnvUtf8("HOME");
+#endif
+            if (UserHome.has_value())
+            {
+                if (const auto Home = core::pathFromUtf8(*UserHome); Home && !Home->empty())
+                {
+                    InkHomeDir = *Home / ".ink";
+                }
+            }
+        }
+        if (InkHomeDir.has_value())
+        {
+            const fs::path RegFile = *InkHomeDir / "native-toolchains" / (Target.NormalizedTriple + ".toml");
             if (fileExists(RegFile))
             {
                 return parseToolchainFile(RegFile, Target, Use, LinkerChoice, ExecutablePath);
@@ -631,7 +659,7 @@ namespace ink::toolchain::driver
                     {
                         Out.LibrarySearchDirs.push_back(pathToUtf8(LibArch));
                     }
-                    const fs::path BinArch = Vers.back() / "bin" / "Hostx64" / ArchDir;
+                    const fs::path BinArch = Vers.back() / "bin" / windowsHostBinDirName() / ArchDir;
                     if (dirExists(BinArch))
                     {
                         ExtraBins.insert(ExtraBins.begin(), BinArch);

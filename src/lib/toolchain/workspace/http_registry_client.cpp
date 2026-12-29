@@ -188,6 +188,7 @@ namespace ink::toolchain::workspace
                 return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>({}, std::string(Url), "failed to query HTTP status code"));
             }
 
+            constexpr std::size_t MaxHttpResponseBytes = 128U * 1024U * 1024U;
             HttpResponse Resp;
             Resp.StatusCode = static_cast<int>(StatusCode);
             while (true)
@@ -202,6 +203,10 @@ namespace ink::toolchain::workspace
                     break;
                 }
                 const std::size_t OldSize = Resp.Body.size();
+                if (static_cast<std::size_t>(Available) > MaxHttpResponseBytes - OldSize)
+                {
+                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>({}, std::string(Url), "HTTP response exceeds maximum allowed size"));
+                }
                 Resp.Body.resize(OldSize + static_cast<std::size_t>(Available));
                 DWORD ReadCount = 0U;
                 if (!WinHttpReadData(Req.Handle, Resp.Body.data() + OldSize, Available, &ReadCount))
@@ -291,6 +296,7 @@ namespace ink::toolchain::workspace
                 ::close(Sock);
                 return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>({}, std::string(Url), "failed sending HTTP request"));
             }
+            constexpr std::size_t MaxHttpResponseBytes = 128U * 1024U * 1024U;
             std::vector<std::uint8_t> Raw;
             std::uint8_t Buf[4096];
             while (true)
@@ -309,6 +315,11 @@ namespace ink::toolchain::workspace
                 {
                     break;
                 }
+                if (static_cast<std::size_t>(N) > MaxHttpResponseBytes - Raw.size())
+                {
+                    ::close(Sock);
+                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>({}, std::string(Url), "HTTP response exceeds maximum allowed size"));
+                }
                 Raw.insert(Raw.end(), Buf, Buf + N);
             }
             ::close(Sock);
@@ -324,7 +335,7 @@ namespace ink::toolchain::workspace
             {
                 std::from_chars(View.data() + Sp1 + 1U, View.data() + Sp1 + 4U, Code);
             }
-            const std::string LowerHeaders = core::asciiLower(View.substr(0U, HeaderEnd));
+            const std::string LowerHeaders = core::asciiToLower(View.substr(0U, HeaderEnd));
             const bool IsChunked = LowerHeaders.find("transfer-encoding:") != std::string::npos && LowerHeaders.find("chunked") != std::string::npos;
             HttpResponse Resp;
             Resp.StatusCode = Code;

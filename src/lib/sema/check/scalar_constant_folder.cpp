@@ -142,66 +142,15 @@ namespace ink::sema
         {
             // Enum constants carry the logical tag width and sign, independent of storage narrowing.
             const bool Signed = EnumEquality ? L.Kind == ComptimeValueKind::SignedInt : hir::isSignedIntegerType(Info);
-            const ComptimeValueKind ExpectedLhsKind = Signed ? ComptimeValueKind::SignedInt : ComptimeValueKind::UnsignedInt;
-            INK_RETURN_IF(L.Kind != ExpectedLhsKind, std::nullopt);
-            auto MakeInt = [&](core::IntegerBits Bits) -> hir::ConstValId
-            {
-                return Pool.intern(Signed ? ComptimeValue::makeSignedInt(ResultType, std::move(Bits)) : ComptimeValue::makeUnsignedInt(ResultType, std::move(Bits)));
-            };
-
-            if (Op == frontend::ast::BinaryOpKind::ShiftLeft || Op == frontend::ast::BinaryOpKind::ShiftRight)
-            {
-                INK_RETURN_IF(R.Kind != ComptimeValueKind::SignedInt && R.Kind != ComptimeValueKind::UnsignedInt, std::nullopt);
-                INK_RETURN_IF(R.Kind == ComptimeValueKind::SignedInt && R.intValue().isNegative(), std::nullopt);
-                INK_TRY_OPTIONAL_ASSIGN(const auto Amount, R.intValue().tryGetUInt64());
-                INK_RETURN_IF(Op == frontend::ast::BinaryOpKind::ShiftLeft, MakeInt(L.intValue().shiftLeftWrapping(Amount)));
-                return MakeInt(Signed ? L.intValue().shiftRightArithmetic(Amount) : L.intValue().shiftRightLogical(Amount));
-            }
-
-            INK_RETURN_IF(R.Kind != ExpectedLhsKind, std::nullopt);
-            if ((Op == frontend::ast::BinaryOpKind::Div || Op == frontend::ast::BinaryOpKind::Mod) && R.intValue().isZero())
+            const bool RhsSigned = hir::isSignedIntegerType(Session.typeTable().get(R.Type));
+            auto Res = applyIntegerBinaryOp(mapBinaryOp(Op), ResultType, ResultType, Signed, L, R, RhsSigned);
+            if (Res.Error == IntegerBinaryOpError::DivideByZero)
             {
                 Trap = ConstantTrap{hir::HirTrapKind::DivideByZero, OpSpan};
                 return std::nullopt;
             }
-            if (binaryOpDomain(Op) == BinaryOpDomain::Comparison)
-            {
-                INK_TRY_OPTIONAL_ASSIGN(const auto Ord, Signed ? L.intValue().compareSigned(R.intValue()) : L.intValue().compareUnsigned(R.intValue()));
-                return CompareOrd(Ord);
-            }
-
-            std::optional<core::IntegerBits> Res;
-            switch (Op)
-            {
-            case frontend::ast::BinaryOpKind::Add:
-                Res = L.intValue().wrappingAdd(R.intValue());
-                break;
-            case frontend::ast::BinaryOpKind::Sub:
-                Res = L.intValue().wrappingSub(R.intValue());
-                break;
-            case frontend::ast::BinaryOpKind::Mul:
-                Res = L.intValue().wrappingMul(R.intValue());
-                break;
-            case frontend::ast::BinaryOpKind::Div:
-                Res = Signed ? L.intValue().wrappingDivSigned(R.intValue()) : L.intValue().wrappingDivUnsigned(R.intValue());
-                break;
-            case frontend::ast::BinaryOpKind::Mod:
-                Res = Signed ? L.intValue().wrappingRemSigned(R.intValue()) : L.intValue().wrappingRemUnsigned(R.intValue());
-                break;
-            case frontend::ast::BinaryOpKind::BitAnd:
-                Res = L.intValue().bitwiseAnd(R.intValue());
-                break;
-            case frontend::ast::BinaryOpKind::BitOr:
-                Res = L.intValue().bitwiseOr(R.intValue());
-                break;
-            case frontend::ast::BinaryOpKind::BitXor:
-                Res = L.intValue().bitwiseXor(R.intValue());
-                break;
-            default:
-                return std::nullopt;
-            }
-            INK_RETURN_IF(!Res, std::nullopt);
-            return MakeInt(std::move(*Res));
+            INK_RETURN_IF(!Res.Value, std::nullopt);
+            return Pool.intern(std::move(*Res.Value));
         }
 
         if ((Info.Kind == hir::SemTypeKind::Float32 && L.Kind == ComptimeValueKind::Float32 && R.Kind == ComptimeValueKind::Float32) || (Info.Kind == hir::SemTypeKind::Float64 && L.Kind == ComptimeValueKind::Float64 && R.Kind == ComptimeValueKind::Float64))

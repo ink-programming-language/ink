@@ -157,6 +157,12 @@ namespace ink::sema
     };
 
     TypeKeyEncoder::TypeKeyEncoder(SemaSession& Session)
+        : Session(Session),
+          MutableSession(&Session)
+    {
+    }
+
+    TypeKeyEncoder::TypeKeyEncoder(const SemaSession& Session)
         : Session(Session)
     {
     }
@@ -203,9 +209,9 @@ namespace ink::sema
             return EncodedTypeKey{Cached->Bytes, Cached->Hash64};
         }
         EncodedTypeKey Result = encodeUncachedType(CanonicalType);
-        if (!Result.Bytes.empty())
+        if (!Result.Bytes.empty() && MutableSession != nullptr)
         {
-            Session.storeCachedTypeKey(CanonicalType, Result.Bytes, Result.Hash64);
+            MutableSession->storeCachedTypeKey(CanonicalType, Result.Bytes, Result.Hash64);
         }
         return Result;
     }
@@ -253,7 +259,15 @@ namespace ink::sema
                 {
                     // Ambiguous source order must never fall back to DefId or insertion order.
                     INK_RETURN_IF(Index != 0U && Group[Index - 1U]->ExpandedOrder == Group[Index]->ExpandedOrder, false);
-                    Session.getMutableDeclHeader(Group[Index]->Def)->StableDeclOrdinal = static_cast<std::uint32_t>(Index);
+                    const auto Ordinal = static_cast<std::uint32_t>(Index);
+                    if (MutableSession != nullptr)
+                    {
+                        MutableSession->getMutableDeclHeader(Group[Index]->Def)->StableDeclOrdinal = Ordinal;
+                    }
+                    else
+                    {
+                        LocalStableOrdinals[Group[Index]->Def.packed()] = Ordinal;
+                    }
                 }
             }
         }
@@ -278,13 +292,40 @@ namespace ink::sema
     std::vector<std::uint8_t> TypeKeyEncoder::encodeStableDeclKey(hir::DefId DeclDef) const
     {
         const SemDeclHeader* Header = Session.findLoadedDeclHeader(DeclDef);
-        INK_RETURN_IF(Header == nullptr || Header->StableDeclOrdinal == SemDeclHeader::InvalidStableDeclOrdinal, {});
+        INK_RETURN_IF(Header == nullptr, {});
+        std::uint32_t Ordinal = Header->StableDeclOrdinal;
+        if (Ordinal == SemDeclHeader::InvalidStableDeclOrdinal)
+        {
+            const auto Found = LocalStableOrdinals.find(DeclDef.packed());
+            INK_RETURN_IF(Found == LocalStableOrdinals.end(), {});
+            Ordinal = Found->second;
+        }
         auto Bytes = encodeDeclPrefix(DeclDef);
         if (!Bytes.empty())
         {
-            appendLeb128(Bytes, Header->StableDeclOrdinal);
+            appendLeb128(Bytes, Ordinal);
         }
         return Bytes;
+    }
+
+    std::optional<std::uint32_t> TypeKeyEncoder::decodeStableDeclOrdinal(std::span<const std::uint8_t> StableDeclKeyBytes) noexcept
+    {
+        if (StableDeclKeyBytes.empty() || (StableDeclKeyBytes.back() & 0x80U) != 0U)
+        {
+            return std::nullopt;
+        }
+        std::size_t Start = StableDeclKeyBytes.size() - 1U;
+        while (Start > 0U && (StableDeclKeyBytes[Start - 1U] & 0x80U) != 0U)
+        {
+            --Start;
+        }
+        core::ByteReader In(StableDeclKeyBytes.subspan(Start));
+        const auto Decoded = In.readLeb128();
+        if (!Decoded || !In.atEnd() || *Decoded > std::numeric_limits<std::uint32_t>::max())
+        {
+            return std::nullopt;
+        }
+        return static_cast<std::uint32_t>(*Decoded);
     }
 
     std::vector<std::uint8_t> TypeKeyEncoder::encodeInstanceKey(const hir::MonomorphKey* Key) const

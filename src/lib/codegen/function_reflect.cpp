@@ -364,11 +364,11 @@ namespace ink::codegen
 
         B.SetInsertPoint(DispatchBB);
         auto* Sw = B.CreateSwitch(Kind, RetFalseBB, 5U);
-        Sw->addCase(llvm::ConstantInt::get(I8Ty, 0U), TypeBB);
-        Sw->addCase(llvm::ConstantInt::get(I8Ty, 1U), FieldBB);
-        Sw->addCase(llvm::ConstantInt::get(I8Ty, 2U), MethodBB);
-        Sw->addCase(llvm::ConstantInt::get(I8Ty, 3U), VariantBB);
-        Sw->addCase(llvm::ConstantInt::get(I8Ty, 4U), TagBB);
+        Sw->addCase(llvm::ConstantInt::get(I8Ty, static_cast<std::uint8_t>(RttiHandleKind::Type)), TypeBB);
+        Sw->addCase(llvm::ConstantInt::get(I8Ty, static_cast<std::uint8_t>(RttiHandleKind::Field)), FieldBB);
+        Sw->addCase(llvm::ConstantInt::get(I8Ty, static_cast<std::uint8_t>(RttiHandleKind::Method)), MethodBB);
+        Sw->addCase(llvm::ConstantInt::get(I8Ty, static_cast<std::uint8_t>(RttiHandleKind::Variant)), VariantBB);
+        Sw->addCase(llvm::ConstantInt::get(I8Ty, static_cast<std::uint8_t>(RttiHandleKind::Tag)), TagBB);
 
         // 0: RuntimeTypeInfo -> selfTypeKey
         B.SetInsertPoint(TypeBB);
@@ -559,27 +559,27 @@ namespace ink::codegen
             llvm::Value* A = ExtractHandleMetaPtr(Expr.OrderedEvalArgs[0]);
             llvm::Value* BP = ExtractHandleMetaPtr(Expr.OrderedEvalArgs[1]);
             INK_RETURN_IF(!A || !BP, ExpressionStatus::Failed);
-            std::uint8_t KindIdx = 0U;
+            RttiHandleKind HandleKind = RttiHandleKind::Type;
             if (const auto WK = Session.wellKnownItems().identify(Session.typeTable().get(Target.TargetType).NominalDef))
             {
                 if (*WK == sema::WellKnownItemKind::RuntimeFieldInfoStruct)
                 {
-                    KindIdx = 1U;
+                    HandleKind = RttiHandleKind::Field;
                 }
                 else if (*WK == sema::WellKnownItemKind::RuntimeMethodInfoStruct)
                 {
-                    KindIdx = 2U;
+                    HandleKind = RttiHandleKind::Method;
                 }
                 else if (*WK == sema::WellKnownItemKind::RuntimeVariantInfoStruct)
                 {
-                    KindIdx = 3U;
+                    HandleKind = RttiHandleKind::Variant;
                 }
                 else if (*WK == sema::WellKnownItemKind::RuntimeTagInfoStruct)
                 {
-                    KindIdx = 4U;
+                    HandleKind = RttiHandleKind::Tag;
                 }
             }
-            llvm::Value* EqI1 = Builder.CreateCall(getOrEmitRttiHandleEqHelper(), {llvm::ConstantInt::get(I8Ty, KindIdx), A, BP});
+            llvm::Value* EqI1 = Builder.CreateCall(getOrEmitRttiHandleEqHelper(), {llvm::ConstantInt::get(I8Ty, static_cast<std::uint8_t>(HandleKind)), A, BP});
             return StoreIfDest(convertI1ToStorageBool(EqI1, Builder));
         }
 
@@ -621,7 +621,7 @@ namespace ink::codegen
         case TypeInfoTagStorageIsSigned:
             {
                 auto* State = Builder.CreateLoad(I8Ty, Builder.CreateStructGEP(TypeMetaTy, SelfMeta, RttiTypeMetaField::TagStorageSignedState));
-                auto* IsSigned = Builder.CreateICmpEQ(State, llvm::ConstantInt::get(I8Ty, 2U));
+                auto* IsSigned = Builder.CreateICmpEQ(State, llvm::ConstantInt::get(I8Ty, static_cast<std::uint8_t>(TagStorageSignedState::Signed)));
                 return emitOptionalResult(Expr, Builder.CreateZExt(IsSigned, I8Ty), Builder.CreateIsNotNull(State), Dest, Builder);
             }
         case TypeInfoVariants:

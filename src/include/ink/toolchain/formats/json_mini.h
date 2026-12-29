@@ -35,6 +35,11 @@ namespace ink::toolchain::formats
                 return std::holds_alternative<std::int64_t>(Storage);
             }
 
+            bool isDouble() const noexcept
+            {
+                return std::holds_alternative<double>(Storage);
+            }
+
             bool isString() const noexcept
             {
                 return std::holds_alternative<std::string>(Storage);
@@ -85,6 +90,18 @@ namespace ink::toolchain::formats
     {
         const auto It = Obj.find(Key);
         return It == Obj.end() ? nullptr : &It->second;
+    }
+
+    inline const std::string* findString(const JsonObject& Obj, std::string_view Key) noexcept
+    {
+        const JsonValue* Value = findKey(Obj, Key);
+        return Value != nullptr ? Value->asString() : nullptr;
+    }
+
+    inline std::string getStringOr(const JsonObject& Obj, std::string_view Key, std::string_view Default = {})
+    {
+        const std::string* Value = findString(Obj, Key);
+        return Value != nullptr ? *Value : std::string(Default);
     }
 
     std::expected<JsonValue, std::string> parseJson(std::string_view Text);

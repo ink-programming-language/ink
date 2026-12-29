@@ -65,13 +65,7 @@ namespace ink::sema
 
     const DeclAttrSummary* SymbolMangler::effectiveAttrs(hir::DefId Def, const hir::MonomorphKey* InstanceKey) const noexcept
     {
-        const SemDeclHeader* Header = Session.findLoadedDeclHeader(Def);
-        const DeclAttrSummary* Attrs = Header != nullptr ? Header->DecodedAttrs : nullptr;
-        if (const InstantiatedDeclAttrs* InstAttrs = Session.findInstantiatedAttrs(Def, InstanceKey); InstAttrs != nullptr && InstAttrs->DecodedAttrs != nullptr)
-        {
-            Attrs = InstAttrs->DecodedAttrs;
-        }
-        return Attrs;
+        return Session.effectiveDecodedAttrs(Def, InstanceKey);
     }
 
     hir::TypeId SymbolMangler::findNominalTypeForDrop(hir::DefId OwnerDef, const hir::MonomorphKey* InstanceKey) const noexcept

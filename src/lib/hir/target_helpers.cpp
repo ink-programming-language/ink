@@ -209,22 +209,22 @@ namespace ink::hir
         return Msvc;
     }
 
+    std::string TargetHelperTable::decoratedSymbolName(const target::TargetContext& Target, const TargetHelperEntry& Entry)
+    {
+        if (Entry.LinkerDecoration == HelperLinkerDecoration::CallingConvention)
+        {
+            const target::CallingConvention Conv = toCallingConvention(Entry.Signature.Abi);
+            const std::uint64_t StackBytes = Target.needsParamStackBytes(Conv) ? helperParamStackBytes(Target, Entry.Signature) : 0U;
+            return Target.decorateExternalSymbol(Entry.SymbolName, Conv, !Entry.Signature.IsData, StackBytes);
+        }
+        return Target.decorateExternalSymbol(Entry.SymbolName, target::CallingConvention::DefaultC, !Entry.Signature.IsData);
+    }
+
     std::optional<TargetHelperEntry> TargetHelperTable::findHelper(const target::TargetContext& Target, std::string_view LinkerName)
     {
         for (const TargetHelperEntry& Entry : entriesForTarget(Target))
         {
-            std::string Expected;
-            if (Entry.LinkerDecoration == HelperLinkerDecoration::CallingConvention)
-            {
-                const target::CallingConvention Conv = toCallingConvention(Entry.Signature.Abi);
-                const std::uint64_t StackBytes = Target.needsParamStackBytes(Conv) ? helperParamStackBytes(Target, Entry.Signature) : 0U;
-                Expected = Target.decorateExternalSymbol(Entry.SymbolName, Conv, !Entry.Signature.IsData, StackBytes);
-            }
-            else
-            {
-                Expected = Target.decorateExternalSymbol(Entry.SymbolName, target::CallingConvention::DefaultC, !Entry.Signature.IsData);
-            }
-            INK_RETURN_IF(Expected == LinkerName, Entry);
+            INK_RETURN_IF(decoratedSymbolName(Target, Entry) == LinkerName, Entry);
         }
         return std::nullopt;
     }

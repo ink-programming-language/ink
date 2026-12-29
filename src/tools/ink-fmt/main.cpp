@@ -34,17 +34,12 @@ namespace
 
     constexpr char ToolName[] = "ink-fmt";
 
-    void emitDiagnostics(spdlog::logger& ErrLog, const ink::core::SourceManager& Sources, std::span<const ink::core::Diagnostic> Entries, ink::core::DiagnosticOutputStyle Style, ink::core::ColorPolicy Color)
+    void emitDiagnostics(spdlog::logger& ErrLog, const ink::core::SourceManager& Sources, std::span<const ink::core::Diagnostic> Entries, ink::core::DiagnosticOutputStyle Style, ink::core::ColorPolicy Color, bool SuppressSarif = false)
     {
         const ink::core::StructuredDiagnosticFormatter Formatter(Sources, Style, cli::useColor(Style, Color));
-        if (Style == ink::core::DiagnosticOutputStyle::Sarif210)
+        for (const auto& Line : Formatter.formatBatch(Entries, ToolName, ink::core::DefaultInkVersion.toString(), false, SuppressSarif))
         {
-            ErrLog.info("{}", Formatter.formatSarifLog(Entries, ToolName, ink::core::DefaultInkVersion.toString(), false));
-            return;
-        }
-        for (const auto& Entry : Entries)
-        {
-            ErrLog.info("{}", Formatter.formatDiagnostic(Entry));
+            ErrLog.info("{}", Line);
         }
     }
 
@@ -142,6 +137,7 @@ int main(int Argc, char** Argv)
                  "Override brace placement style");
 
     const auto CliArgs = std::span<const std::string>(Args).subspan(1U);
+    cli::prescanDiagnosticFormat(CliArgs, Common.ErrorStyle, Common.Color);
     auto ParseRes = Parser.parse(CliArgs, cli::OptionParseOptions{.CaptureDoubleDashTail = false});
     if (!ParseRes)
     {
@@ -370,13 +366,5 @@ int main(int Argc, char** Argv)
 
     auto AllDiags = Collector.takeDiagnostics();
     emitDiagnostics(ErrLog, Sources, AllDiags, Common.ErrorStyle, Common.Color);
-    if (HadInvocationError)
-    {
-        return ToolExitCode::InvocationFailed;
-    }
-    if (HadCheckFailure)
-    {
-        return ToolExitCode::CheckFailed;
-    }
-    return ToolExitCode::Success;
+    return ink::core::mergeBatchExitCode(AllDiags, false, HadInvocationError || HadCheckFailure);
 }

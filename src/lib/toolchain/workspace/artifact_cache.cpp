@@ -32,18 +32,7 @@ namespace ink::toolchain::workspace
 
         bool is32LowerHex(std::string_view Text) noexcept
         {
-            if (Text.size() != 32U)
-            {
-                return false;
-            }
-            for (const char Ch : Text)
-            {
-                if (!((Ch >= '0' && Ch <= '9') || (Ch >= 'a' && Ch <= 'f')))
-                {
-                    return false;
-                }
-            }
-            return true;
+            return core::parseFixedHex<16U>(Text, false).has_value();
         }
 
         // Extracts 32-hex UUID token from a generational companion filename: "<stem>.<32hex><ext>".

@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.21)
+cmake_minimum_required(VERSION 3.24)
 
 project(ink LANGUAGES C CXX)
 
@@ -8,6 +8,7 @@ ink_check_cxx23_support()
 set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
 
 include(CTest)
+find_package(Python3 3.10 REQUIRED COMPONENTS Interpreter)
 
 include(cmake/InkBuildConfig.cmake)
 set(INK_CONFIG_INCLUDE_DIR "${PROJECT_BINARY_DIR}/include")
@@ -99,8 +100,9 @@ set(UTF8PROC_INSTALL OFF CACHE BOOL "Do not install the bundled utf8proc" FORCE)
 set(UTF8PROC_ENABLE_TESTING OFF CACHE BOOL "Do not generate utf8proc test targets" FORCE)
 set(LLVM_DIR "${CMAKE_BINARY_DIR}/third_party/llvm/lib/cmake/llvm" CACHE PATH "LLVM build-tree package directory" FORCE)
 
+set(INK_LLVM_REQUIRED_VERSION "22.1.8")
 add_subdirectory(src/third_party)
-find_package(LLVM 22.1.8 EXACT REQUIRED CONFIG)
+find_package(LLVM ${INK_LLVM_REQUIRED_VERSION} EXACT REQUIRED CONFIG)
 
 message(STATUS "Found LLVM ${LLVM_PACKAGE_VERSION}")
 message(STATUS "Using LLVMConfig.cmake in: ${LLVM_DIR}")
@@ -141,7 +143,6 @@ if(BUILD_TESTING)
     endif()
 
     add_subdirectory("${INK_GOOGLETEST_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/third_party/googletest" EXCLUDE_FROM_ALL)
-    find_package(Python3 3.10 REQUIRED COMPONENTS Interpreter)
     add_subdirectory(src/testcase)
 
     set(INK_TEST_BUILD_INFO_JSON "{}")

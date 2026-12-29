@@ -267,9 +267,11 @@ namespace ink::sema
             const DeclAttrSummary* storeDeclAttrSummary(DeclAttrSummary Summary);
             void storeDecodedHeaderAttrs(hir::DefId Def, const DeclAttrSummary* Summary);
             const DeclAttrSummary* readDecodedHeaderAttrs(hir::DefId Def, core::SourceId UseSource, core::SourceRange UseSpan) const;
+            const DeclAttrSummary* readEffectiveDecodedAttrs(hir::DefId Def, const hir::MonomorphKey* Instance, core::SourceId UseSource, core::SourceRange UseSpan) const;
             bool typeHasReflectMetadata(hir::TypeId Type) const noexcept;
             const DeclAttrSummary* findDecodedHeaderAttrs(hir::DefId Def) const noexcept;
             const DeclAttrSummary* effectiveDecodedAttrs(hir::DefId Def, const hir::MonomorphKey* Instance = nullptr) const noexcept;
+            std::span<const AppliedAttribute> effectiveAppliedAttrs(hir::DefId Def, const hir::MonomorphKey* Instance = nullptr) const noexcept;
             bool isDerivedOrSameClass(hir::TypeId Candidate, hir::TypeId Base) const noexcept;
             bool implementsInterface(hir::TypeId Type, hir::TypeId Iface) const noexcept;
             hir::TypeId wellKnownNominalType(WellKnownItemKind Kind);

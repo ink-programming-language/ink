@@ -206,7 +206,7 @@ void __ink_combine_add(void* Combination, void* Frame, const void* Dispatch, siz
     B->Frame = Frame;
     B->Dispatch = (const InkTaskDispatch*)Dispatch;
     B->Size = ResultSize;
-    B->Align = ResultAlign;
+    B->Align = ResultAlign == 0U ? 1U : ResultAlign;
     B->Drop = ResultDrop;
 }
 

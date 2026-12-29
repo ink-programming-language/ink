@@ -297,12 +297,164 @@ namespace ink::sema
                 OutNextParameter = static_cast<std::uint32_t>(Params.size());
             }
         }
+        ConversionRank matchConcreteArgumentReadOnly(const SemaSession& Session, const CheckedExprResult& Value, hir::TypeId ParameterType) noexcept
+        {
+            if (Value.IsDivergent)
+            {
+                return ConversionRank::Exact;
+            }
+            if (!ParameterType.valid() || !Value.Type.valid())
+            {
+                return ConversionRank::Inviable;
+            }
+            const auto& Types = Session.typeTable();
+            if (!Types.contains(ParameterType) || !Types.contains(Value.Type))
+            {
+                return ConversionRank::Inviable;
+            }
+            if (ParameterType == hir::TypeTable::builtinError() || Value.Type == hir::TypeTable::builtinError())
+            {
+                return ConversionRank::Exact;
+            }
+            const auto& DstInfo = Types.get(ParameterType);
+            const auto& SrcInfo = Types.get(Value.Type);
+            if (DstInfo.Kind == hir::SemTypeKind::Reference)
+            {
+                const hir::TypeId Target = DstInfo.ElementType;
+                if (!DstInfo.IsConstQual)
+                {
+                    if (Value.Category != hir::PlaceCategory::MutablePlace)
+                    {
+                        return ConversionRank::Inviable;
+                    }
+                    if (Value.Type == Target)
+                    {
+                        return ConversionRank::Exact;
+                    }
+                    return ConversionChecker::polymorphicUpcastKind(Session, Value.Type, Target) ? ConversionRank::CallableOrPolymorphic : ConversionRank::Inviable;
+                }
+                if (Value.Type == Target)
+                {
+                    return Value.Category == hir::PlaceCategory::MutablePlace ? ConversionRank::MutableToValue : ConversionRank::Exact;
+                }
+                if (ConversionChecker::polymorphicUpcastKind(Session, Value.Type, Target))
+                {
+                    return Value.Category == hir::PlaceCategory::MutablePlace ? ConversionRank::PolymorphicAddConst : ConversionRank::CallableOrPolymorphic;
+                }
+                return ConversionRank::Inviable;
+            }
+            if (Value.Type == ParameterType)
+            {
+                return Value.Category == hir::PlaceCategory::MutablePlace ? ConversionRank::MutableToValue : ConversionRank::Exact;
+            }
+            if (SrcInfo.Kind == hir::SemTypeKind::Pointer && DstInfo.Kind == hir::SemTypeKind::Pointer && (!SrcInfo.IsConstQual || DstInfo.IsConstQual))
+            {
+                if (SrcInfo.ElementType == DstInfo.ElementType && !SrcInfo.IsConstQual && DstInfo.IsConstQual)
+                {
+                    return ConversionRank::AddConst;
+                }
+                if (ConversionChecker::polymorphicUpcastKind(Session, SrcInfo.ElementType, DstInfo.ElementType))
+                {
+                    return (!SrcInfo.IsConstQual && DstInfo.IsConstQual) ? ConversionRank::PolymorphicAddConst : ConversionRank::CallableOrPolymorphic;
+                }
+            }
+            if (hir::hasTypeFlag(SrcInfo.Flags, hir::TypeFlags::IsClass) && hir::hasTypeFlag(DstInfo.Flags, hir::TypeFlags::IsClass) && ConversionChecker::isDerivedClassOf(Session, Value.Type, ParameterType))
+            {
+                return ConversionRank::CallableOrPolymorphic;
+            }
+            if (DstInfo.Kind == hir::SemTypeKind::Slice && SrcInfo.ElementType == DstInfo.ElementType)
+            {
+                if (SrcInfo.Kind == hir::SemTypeKind::Slice && !SrcInfo.IsConstQual && DstInfo.IsConstQual)
+                {
+                    return ConversionRank::AddConst;
+                }
+                if (SrcInfo.Kind == hir::SemTypeKind::Array && (DstInfo.IsConstQual || Value.Category == hir::PlaceCategory::MutablePlace))
+                {
+                    return (DstInfo.IsConstQual && Value.Category == hir::PlaceCategory::MutablePlace) ? ConversionRank::PolymorphicAddConst : ConversionRank::CallableOrPolymorphic;
+                }
+            }
+            return ConversionRank::Inviable;
+        }
     } // namespace
 
     OverloadResolver::OverloadResolver(SemaSession& Session, FfiValidator& Ffi)
         : Session(Session),
           Ffi(Ffi)
     {
+    }
+
+    void OverloadResolver::observeSignatureCandidates(const SemaSession& Session, std::span<const hir::DefId> Candidates, std::span<const frontend::ast::Argument> RawArgs, std::span<const CheckedExprResult> ProbedArgs, CallBindingObserver& Observer)
+    {
+        std::vector<CandidateMatch> Viable;
+        std::uint32_t NextObserverOrdinal = 0U;
+        for (const hir::DefId CandDef : Candidates)
+        {
+            const SemDeclHeader* Header = Session.findLoadedDeclHeader(CandDef);
+            if (Header == nullptr || Header->IsTemplate)
+            {
+                continue;
+            }
+            const SemFunctionDetail* Detail = Session.findFunctionDetail(CandDef);
+            if (Detail == nullptr)
+            {
+                continue;
+            }
+            const std::uint32_t CandOrdinal = NextObserverOrdinal++;
+            std::vector<CallArgumentBinding> ObservedBindings;
+            std::optional<std::uint32_t> NextParam;
+            computeObservedBindings(Detail->Signature, RawArgs, 0U, ObservedBindings, NextParam);
+            Observer.onCandidate(CandOrdinal, CandDef, Detail->Signature, ObservedBindings, NextParam);
+
+            CandidateMatch Match;
+            Match.ObserverOrdinal = CandOrdinal;
+            Match.Plan.Header = Header;
+            Match.Plan.Detail = Detail;
+            if (!bindArguments(Session, Match.Plan, RawArgs, {}, {}))
+            {
+                continue;
+            }
+            Match.DefaultsUsed = static_cast<std::size_t>(std::count(Match.Plan.ParamToEvalOrderMap.begin(), Match.Plan.ParamToEvalOrderMap.end(), DirectCallPlan::UseDefault));
+            bool AllViable = true;
+            for (std::size_t I = 0U; I < Match.Plan.Arguments.size(); ++I)
+            {
+                const auto& Arg = Match.Plan.Arguments[I];
+                if (Arg.Conversion.Rank == ConversionRank::CVariadic)
+                {
+                    if (I >= ProbedArgs.size() || invalidVariadicType(Session, ProbedArgs[I]).has_value())
+                    {
+                        AllViable = false;
+                        break;
+                    }
+                    Match.Ranks.push_back(ConversionRank::CVariadic);
+                }
+                else
+                {
+                    if (I >= ProbedArgs.size())
+                    {
+                        AllViable = false;
+                        break;
+                    }
+                    const ConversionRank Rank = matchConcreteArgumentReadOnly(Session, ProbedArgs[I], Arg.ParameterType);
+                    if (Rank == ConversionRank::Inviable)
+                    {
+                        AllViable = false;
+                        break;
+                    }
+                    Match.Ranks.push_back(Rank);
+                }
+            }
+            if (AllViable && Match.Ranks.size() == RawArgs.size())
+            {
+                Viable.push_back(std::move(Match));
+            }
+        }
+        if (!Viable.empty())
+        {
+            if (const auto Best = chooseBestCandidate(Viable))
+            {
+                Observer.onSelection(Viable[*Best].ObserverOrdinal);
+            }
+        }
     }
 
     std::expected<ConversionPlan, core::Diagnostic> OverloadResolver::matchVariadicArgument(const CheckedExprResult& Value, hir::AbiKind Abi, core::SourceId Source, core::SourceRange Span) const
@@ -674,14 +826,7 @@ namespace ink::sema
                             const bool MutableToValue = !Detail->Signature.ReceiverIsMutRef && Receiver->category() == hir::PlaceCategory::MutablePlace;
                             Match.Ranks.push_back(MutableToValue ? ConversionRank::MutableToValue : ConversionRank::Exact);
                         }
-                        const DeclAttrSummary* EffAttrs = Header->DecodedAttrs;
-                        if (Match.Plan.InstanceKey != nullptr)
-                        {
-                            if (const auto* InstAttrs = Session.findInstantiatedAttrs(Header->Def, Match.Plan.InstanceKey); InstAttrs != nullptr && InstAttrs->DecodedAttrs != nullptr)
-                            {
-                                EffAttrs = InstAttrs->DecodedAttrs;
-                            }
-                        }
+                        const DeclAttrSummary* EffAttrs = Session.effectiveDecodedAttrs(Header->Def, Match.Plan.InstanceKey);
                         if (EffAttrs != nullptr && EffAttrs->IsDeprecated)
                         {
                             Session.diagEmitter().reportWarning<core::DiagnosticKind::SemaWarnDeprecatedUse>(Source, CallSpan, CalleeName, EffAttrs->DeprecatedMessage);

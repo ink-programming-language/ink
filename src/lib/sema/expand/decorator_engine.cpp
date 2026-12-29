@@ -122,68 +122,7 @@ namespace ink::sema
 
         std::optional<hir::DefId> resolveDecoratorMetaPath(SemaSession& Session, const frontend::ast::MetaPath& Path, ScopeId Scope, core::SourceId Source, const AttributeEvalCallback& Evaluate)
         {
-            std::vector<core::Name> Segs;
-            INK_RETURN_IF(!resolveMetaPathNames(Session, Path, Scope, Source, Evaluate, Segs), std::nullopt);
-            const std::uint32_t UseOrder = Session.nameResolver().scope(Scope).CurrentOrder;
-            if (Path.Segments.size() == 1U)
-            {
-                const core::Name Name = Segs.front();
-                const auto Lookup = Session.unwrapModuleLoad(Session.nameResolver().lookupUnqualified(Scope, Name, {}, UseOrder));
-                INK_RETURN_IF(!Lookup, std::nullopt);
-                if (Lookup->Kind == LookupOutcomeKind::DependsOnPendingExpansion)
-                {
-                    Session.queryEngine().recordExpansionWait(Lookup->PendingProducers, Scope, Name, {}, Source, Path.Span);
-                    return std::nullopt;
-                }
-                if (Lookup->Kind != LookupOutcomeKind::Decls || Lookup->Decls.empty())
-                {
-                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaUndefinedSymbol>(Source, Path.Span, core::NamePool::instance().text(Name));
-                    return std::nullopt;
-                }
-                const hir::DefId Def = Lookup->Decls.front();
-                const SemDeclHeader* Hdr = Session.findLoadedDeclHeader(Def);
-                if (Hdr == nullptr || Hdr->Kind != SemDeclKind::Decorator)
-                {
-                    if (Hdr != nullptr && Hdr->Kind == SemDeclKind::TypeAlias)
-                    {
-                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaMetaPathNotCanonical>(Source, Path.Span, core::NamePool::instance().text(Name));
-                    }
-                    else
-                    {
-                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaUndefinedSymbol>(Source, Path.Span, core::NamePool::instance().text(Name));
-                    }
-                    return std::nullopt;
-                }
-                return Def;
-            }
-            const auto Qual = Session.unwrapModuleLoad(Session.nameResolver().resolveQualifiedPath(Scope, Segs, {}, UseOrder, Source, Path.Span));
-            INK_RETURN_IF(!Qual, std::nullopt);
-            if (Qual->Kind == LookupOutcomeKind::DependsOnPendingExpansion)
-            {
-                const core::Name Blocked = Qual->FailedSegmentIndex < Segs.size() ? Segs[Qual->FailedSegmentIndex] : Segs.back();
-                Session.queryEngine().recordExpansionWait(Qual->PendingProducers, Scope, Blocked, {}, Source, Path.Span, Qual->TargetModule);
-                return std::nullopt;
-            }
-            if (Qual->Kind != LookupOutcomeKind::Decls || Qual->Decls.empty() || Qual->ConsumedSegments != Segs.size())
-            {
-                Session.diagEmitter().reportError<core::DiagnosticKind::SemaUndefinedSymbol>(Source, Path.Span, core::NamePool::instance().text(Segs.back()));
-                return std::nullopt;
-            }
-            const hir::DefId Def = Qual->Decls.front();
-            const SemDeclHeader* Hdr = Session.findLoadedDeclHeader(Def);
-            if (Hdr == nullptr || Hdr->Kind != SemDeclKind::Decorator)
-            {
-                if (Hdr != nullptr && Hdr->Kind == SemDeclKind::TypeAlias)
-                {
-                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaMetaPathNotCanonical>(Source, Path.Span, core::NamePool::instance().text(Segs.back()));
-                }
-                else
-                {
-                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaUndefinedSymbol>(Source, Path.Span, core::NamePool::instance().text(Segs.back()));
-                }
-                return std::nullopt;
-            }
-            return Def;
+            return resolveMetaDeclPath(Session, Path, Scope, Source, Evaluate, SemDeclKind::Decorator);
         }
 
     } // namespace

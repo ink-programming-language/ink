@@ -33,45 +33,13 @@ namespace
     using ink::core::DiagnosticOutputStyle;
     using ink::core::ToolExitCode;
 
-    std::string buildHelpText()
-    {
-        return "Usage: inkup <toolchain|default|target|component|override|show|which> [OPTIONS]\n"
-               "Subcommands:\n"
-               "  toolchain install <VER> [--from <DIR>] [--sha256 <HEX>] [--profile <minimal|default|complete>] [--no-self-update]\n"
-               "  toolchain uninstall <VER>\n"
-               "  toolchain list\n"
-               "  default <VER>\n"
-               "  override set <VER> [--path <DIR>]\n"
-               "  override unset [--path <DIR>]\n"
-               "  override list\n"
-               "  target add <TRIPLE> [--toolchain <VER>] [--from <PATH>] [--sha256 <HEX>]\n"
-               "  target remove <TRIPLE> [--toolchain <VER>]\n"
-               "  target list [--toolchain <VER>] [--installed]\n"
-               "  component add <NAME> [--toolchain <VER>] [--from <BIN>]\n"
-               "  component remove <NAME> [--toolchain <VER>]\n"
-               "  component list [--toolchain <VER>]\n"
-               "  show\n"
-               "  which <TOOL>\n"
-               "Options:\n"
-               "  --ink-home <DIR>               Override INK_HOME directory\n"
-               "  --error-format <human|short|json|sarif> Diagnostic format\n"
-               "  --color <auto|always|never>    Color policy\n"
-               "  -h, --help                     Show help\n"
-               "  -V, --version                  Show version";
-    }
-
-    void emitDiag(spdlog::logger& ErrLog, const Diagnostic& Diag, DiagnosticOutputStyle Style, ColorPolicy Color)
+    void emitDiagnostics(spdlog::logger& ErrLog, std::span<const Diagnostic> Diags, DiagnosticOutputStyle Style, ColorPolicy Color, bool SuppressSarif = false)
     {
         ink::core::SourceManager EmptySources;
-        ink::core::StructuredDiagnosticFormatter Fmt(EmptySources, Style, cli::useColor(Style, Color));
-        const std::vector<Diagnostic> List{Diag};
-        if (Style == DiagnosticOutputStyle::Sarif210)
+        const ink::core::StructuredDiagnosticFormatter Fmt(EmptySources, Style, cli::useColor(Style, Color));
+        for (const auto& Line : Fmt.formatBatch(Diags, "inkup", ink::core::DefaultInkVersion.toString(), false, SuppressSarif))
         {
-            ErrLog.info("{}", Fmt.formatSarifLog(List, "inkup", ink::core::DefaultInkVersion.toString(), false));
-        }
-        else
-        {
-            ErrLog.info("{}", Fmt.formatDiagnostic(Diag));
+            ErrLog.info("{}", Line);
         }
     }
 } // namespace
@@ -94,11 +62,13 @@ int main(int Argc, char** Argv)
 
     std::string InkHome = mgr::ToolchainRegistry::defaultInkHomeDir();
     cli::CommonOptions Common;
+    const auto RawArgs = std::span<const std::string>(*Collected).subspan(1U);
+    cli::prescanDiagnosticFormat(RawArgs, Common.ErrorStyle, Common.Color);
 
-    auto Fail = [&](const Diagnostic& Diag, int Code = ToolExitCode::InvocationFailed)
+    auto Fail = [&](const Diagnostic& Diag)
     {
-        emitDiag(ErrLog, Diag, Common.ErrorStyle, Common.Color);
-        return Code;
+        emitDiagnostics(ErrLog, std::span(&Diag, 1U), Common.ErrorStyle, Common.Color);
+        return ink::core::classifyDiagnosticExitCode(Diag);
     };
 
     auto AddGlobalOpts = [&](cli::OptionParser& Parser)
@@ -107,7 +77,7 @@ int main(int Argc, char** Argv)
         Parser.string("--ink-home", "<DIR>", InkHome, "Override INK_HOME directory");
     };
 
-    auto FinishCommon = [&]() -> std::optional<int>
+    auto FinishCommon = [&](const cli::OptionParser& ActiveParser) -> std::optional<int>
     {
         if (auto Valid = Common.validate(); !Valid)
         {
@@ -115,7 +85,7 @@ int main(int Argc, char** Argv)
         }
         if (Common.ShowHelp)
         {
-            OutLog.info("{}", buildHelpText());
+            OutLog.info("{}", ActiveParser.helpText());
             return ToolExitCode::Success;
         }
         if (Common.ShowVersion)
@@ -126,21 +96,28 @@ int main(int Argc, char** Argv)
         return std::nullopt;
     };
 
-    const auto RawArgs = std::span<const std::string>(*Collected).subspan(1U);
-    cli::OptionParser TopParser("Usage: inkup <COMMAND> [OPTIONS]");
+    cli::OptionParser TopParser("Usage: inkup <toolchain|default|target|component|override|show|which> [OPTIONS]");
+    TopParser.helpSection("Subcommands:")
+        .subcommand("toolchain <install|uninstall|list>", "Manage installed toolchains")
+        .subcommand("default <VER>", "Set default toolchain")
+        .subcommand("override <set|unset|list>", "Manage directory toolchain overrides")
+        .subcommand("target <add|remove|list>", "Manage installed target sysroots")
+        .subcommand("component <add|remove|list>", "Manage optional toolchain components")
+        .subcommand("show", "Show active toolchain and installed targets")
+        .subcommand("which <TOOL>", "Show resolved binary path for a tool");
     AddGlobalOpts(TopParser);
     auto TopRes = TopParser.parse(RawArgs, cli::OptionParseOptions{.StopAtFirstPositional = true, .CaptureDoubleDashTail = false});
     if (!TopRes)
     {
         return Fail(TopRes.error());
     }
-    if (auto Exit = FinishCommon())
+    if (auto Exit = FinishCommon(TopParser))
     {
         return *Exit;
     }
     if (TopRes->NextIndex >= RawArgs.size())
     {
-        OutLog.info("{}", buildHelpText());
+        OutLog.info("{}", TopParser.helpText());
         return ToolExitCode::InvocationFailed;
     }
 
@@ -168,7 +145,7 @@ int main(int Argc, char** Argv)
         {
             return Fail(Parsed.error());
         }
-        if (auto Exit = FinishCommon())
+        if (auto Exit = FinishCommon(Parser))
         {
             return *Exit;
         }
@@ -181,7 +158,7 @@ int main(int Argc, char** Argv)
         auto Active = Registry.resolveActiveToolchain(Cwd);
         if (!Active)
         {
-            return Fail(Active.error(), ToolExitCode::CheckFailed);
+            return Fail(Active.error());
         }
         OutLog.info("Default host: {}", mgr::ToolchainRegistry::hostDefaultTriple());
         OutLog.info("INK_HOME: {}", Registry.inkHomeDir());
@@ -207,7 +184,7 @@ int main(int Argc, char** Argv)
         {
             return Fail(Parsed.error());
         }
-        if (auto Exit = FinishCommon())
+        if (auto Exit = FinishCommon(Parser))
         {
             return *Exit;
         }
@@ -219,7 +196,7 @@ int main(int Argc, char** Argv)
         auto Bin = Registry.resolveToolBinary(Cwd, Parsed->Positionals[0U]);
         if (!Bin)
         {
-            return Fail(Bin.error(), ToolExitCode::CheckFailed);
+            return Fail(Bin.error());
         }
         OutLog.info("{}", *Bin);
         return ToolExitCode::Success;
@@ -234,7 +211,7 @@ int main(int Argc, char** Argv)
         {
             return Fail(Parsed.error());
         }
-        if (auto Exit = FinishCommon())
+        if (auto Exit = FinishCommon(Parser))
         {
             return *Exit;
         }
@@ -245,7 +222,7 @@ int main(int Argc, char** Argv)
         mgr::ToolchainRegistry Registry = MakeRegistry();
         if (auto Res = Registry.setDefault(Parsed->Positionals[0U]); !Res)
         {
-            return Fail(Res.error(), ToolExitCode::CheckFailed);
+            return Fail(Res.error());
         }
         OutLog.info("default toolchain set to '{}'", Parsed->Positionals[0U]);
         return ToolExitCode::Success;
@@ -260,7 +237,7 @@ int main(int Argc, char** Argv)
         {
             return std::unexpected(Fail(HeadRes.error()));
         }
-        if (auto Exit = FinishCommon())
+        if (auto Exit = FinishCommon(SubHead))
         {
             return std::unexpected(*Exit);
         }
@@ -288,7 +265,7 @@ int main(int Argc, char** Argv)
             {
                 return Fail(Parsed.error());
             }
-            if (auto Exit = FinishCommon())
+            if (auto Exit = FinishCommon(Parser))
             {
                 return *Exit;
             }
@@ -300,7 +277,7 @@ int main(int Argc, char** Argv)
             auto List = Registry.listDirectoryOverrides();
             if (!List)
             {
-                return Fail(List.error(), ToolExitCode::CheckFailed);
+                return Fail(List.error());
             }
             for (const auto& [Dir, Tc] : *List)
             {
@@ -319,7 +296,7 @@ int main(int Argc, char** Argv)
             {
                 return Fail(Parsed.error());
             }
-            if (auto Exit = FinishCommon())
+            if (auto Exit = FinishCommon(Parser))
             {
                 return *Exit;
             }
@@ -330,7 +307,7 @@ int main(int Argc, char** Argv)
             mgr::ToolchainRegistry Registry = MakeRegistry();
             if (auto Res = Registry.setDirectoryOverride(TargetDir, Parsed->Positionals[0U]); !Res)
             {
-                return Fail(Res.error(), ToolExitCode::CheckFailed);
+                return Fail(Res.error());
             }
             OutLog.info("override set for '{}' -> '{}'", TargetDir, Parsed->Positionals[0U]);
             return ToolExitCode::Success;
@@ -346,7 +323,7 @@ int main(int Argc, char** Argv)
             {
                 return Fail(Parsed.error());
             }
-            if (auto Exit = FinishCommon())
+            if (auto Exit = FinishCommon(Parser))
             {
                 return *Exit;
             }
@@ -357,7 +334,7 @@ int main(int Argc, char** Argv)
             mgr::ToolchainRegistry Registry = MakeRegistry();
             if (auto Res = Registry.removeDirectoryOverride(TargetDir); !Res)
             {
-                return Fail(Res.error(), ToolExitCode::CheckFailed);
+                return Fail(Res.error());
             }
             OutLog.info("override removed for '{}'", TargetDir);
             return ToolExitCode::Success;
@@ -382,7 +359,7 @@ int main(int Argc, char** Argv)
             {
                 return Fail(Parsed.error());
             }
-            if (auto Exit = FinishCommon())
+            if (auto Exit = FinishCommon(Parser))
             {
                 return *Exit;
             }
@@ -394,7 +371,7 @@ int main(int Argc, char** Argv)
             auto List = Registry.listInstalled();
             if (!List)
             {
-                return Fail(List.error(), ToolExitCode::CheckFailed);
+                return Fail(List.error());
             }
             for (const auto& Tc : *List)
             {
@@ -431,7 +408,7 @@ int main(int Argc, char** Argv)
             {
                 return Fail(Parsed.error());
             }
-            if (auto Exit = FinishCommon())
+            if (auto Exit = FinishCommon(Parser))
             {
                 return *Exit;
             }
@@ -449,7 +426,7 @@ int main(int Argc, char** Argv)
             mgr::ToolchainRegistry Registry = MakeRegistry();
             if (auto Res = Registry.installToolchainFromDir(Parsed->Positionals[0U], FromDir, ShaSpan, Profile); !Res)
             {
-                return Fail(Res.error(), ToolExitCode::CheckFailed);
+                return Fail(Res.error());
             }
             OutLog.info("installed toolchain '{}'", Parsed->Positionals[0U]);
             return ToolExitCode::Success;
@@ -463,7 +440,7 @@ int main(int Argc, char** Argv)
             {
                 return Fail(Parsed.error());
             }
-            if (auto Exit = FinishCommon())
+            if (auto Exit = FinishCommon(Parser))
             {
                 return *Exit;
             }
@@ -474,7 +451,7 @@ int main(int Argc, char** Argv)
             mgr::ToolchainRegistry Registry = MakeRegistry();
             if (auto Res = Registry.uninstallToolchain(Parsed->Positionals[0U]); !Res)
             {
-                return Fail(Res.error(), ToolExitCode::CheckFailed);
+                return Fail(Res.error());
             }
             OutLog.info("uninstalled toolchain '{}'", Parsed->Positionals[0U]);
             return ToolExitCode::Success;
@@ -518,7 +495,7 @@ int main(int Argc, char** Argv)
             {
                 return Fail(Parsed.error());
             }
-            if (auto Exit = FinishCommon())
+            if (auto Exit = FinishCommon(Parser))
             {
                 return *Exit;
             }
@@ -532,12 +509,12 @@ int main(int Argc, char** Argv)
             auto Tc = ResolveToolchainArg(Registry, ExplicitTc);
             if (!Tc)
             {
-                return Fail(Tc.error(), ToolExitCode::CheckFailed);
+                return Fail(Tc.error());
             }
             auto Targets = Installer.listInstalledTargets(*Tc);
             if (!Targets)
             {
-                return Fail(Targets.error(), ToolExitCode::CheckFailed);
+                return Fail(Targets.error());
             }
             for (const std::string& T : *Targets)
             {
@@ -577,7 +554,7 @@ int main(int Argc, char** Argv)
             {
                 return Fail(Parsed.error());
             }
-            if (auto Exit = FinishCommon())
+            if (auto Exit = FinishCommon(Parser))
             {
                 return *Exit;
             }
@@ -595,11 +572,11 @@ int main(int Argc, char** Argv)
             auto Tc = ResolveToolchainArg(Registry, ExplicitTc);
             if (!Tc)
             {
-                return Fail(Tc.error(), ToolExitCode::CheckFailed);
+                return Fail(Tc.error());
             }
             if (auto Res = Installer.installTargetSysroot(*Tc, Parsed->Positionals[0U], FromPath, *Sha); !Res)
             {
-                return Fail(Res.error(), ToolExitCode::CheckFailed);
+                return Fail(Res.error());
             }
             OutLog.info("installed target '{}' for toolchain '{}'", Parsed->Positionals[0U], *Tc);
             return ToolExitCode::Success;
@@ -614,7 +591,7 @@ int main(int Argc, char** Argv)
             {
                 return Fail(Parsed.error());
             }
-            if (auto Exit = FinishCommon())
+            if (auto Exit = FinishCommon(Parser))
             {
                 return *Exit;
             }
@@ -628,11 +605,11 @@ int main(int Argc, char** Argv)
             auto Tc = ResolveToolchainArg(Registry, ExplicitTc);
             if (!Tc)
             {
-                return Fail(Tc.error(), ToolExitCode::CheckFailed);
+                return Fail(Tc.error());
             }
             if (auto Res = Installer.removeTargetSysroot(*Tc, Parsed->Positionals[0U]); !Res)
             {
-                return Fail(Res.error(), ToolExitCode::CheckFailed);
+                return Fail(Res.error());
             }
             OutLog.info("removed target '{}' from toolchain '{}'", Parsed->Positionals[0U], *Tc);
             return ToolExitCode::Success;
@@ -659,7 +636,7 @@ int main(int Argc, char** Argv)
             {
                 return Fail(Parsed.error());
             }
-            if (auto Exit = FinishCommon())
+            if (auto Exit = FinishCommon(Parser))
             {
                 return *Exit;
             }
@@ -672,12 +649,12 @@ int main(int Argc, char** Argv)
             auto Tc = ResolveToolchainArg(Registry, ExplicitTc);
             if (!Tc)
             {
-                return Fail(Tc.error(), ToolExitCode::CheckFailed);
+                return Fail(Tc.error());
             }
             auto List = Registry.listComponents(*Tc);
             if (!List)
             {
-                return Fail(List.error(), ToolExitCode::CheckFailed);
+                return Fail(List.error());
             }
             for (const std::string& C : *List)
             {
@@ -700,7 +677,7 @@ int main(int Argc, char** Argv)
             {
                 return Fail(Parsed.error());
             }
-            if (auto Exit = FinishCommon())
+            if (auto Exit = FinishCommon(Parser))
             {
                 return *Exit;
             }
@@ -713,12 +690,12 @@ int main(int Argc, char** Argv)
             auto Tc = ResolveToolchainArg(Registry, ExplicitTc);
             if (!Tc)
             {
-                return Fail(Tc.error(), ToolExitCode::CheckFailed);
+                return Fail(Tc.error());
             }
             auto Res = (Sub == "add") ? Registry.addComponent(*Tc, Parsed->Positionals[0U], FromBin.has_value() ? std::optional<std::string_view>(*FromBin) : std::nullopt) : Registry.removeComponent(*Tc, Parsed->Positionals[0U]);
             if (!Res)
             {
-                return Fail(Res.error(), ToolExitCode::CheckFailed);
+                return Fail(Res.error());
             }
             OutLog.info("{} component '{}' for toolchain '{}'", Sub == "add" ? "added" : "removed", Parsed->Positionals[0U], *Tc);
             return ToolExitCode::Success;

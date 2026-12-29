@@ -628,6 +628,18 @@ namespace ink::sema
         return Summary;
     }
 
+    const DeclAttrSummary* SemaSession::readEffectiveDecodedAttrs(hir::DefId Def, const hir::MonomorphKey* Instance, core::SourceId UseSource, core::SourceRange UseSpan) const
+    {
+        if (Instance != nullptr)
+        {
+            if (const auto* InstAttrs = findInstantiatedAttrs(Def, Instance); InstAttrs != nullptr && InstAttrs->DecodedAttrs != nullptr)
+            {
+                return InstAttrs->DecodedAttrs;
+            }
+        }
+        return readDecodedHeaderAttrs(Def, UseSource, UseSpan);
+    }
+
     bool SemaSession::typeHasReflectMetadata(hir::TypeId Type) const noexcept
     {
         INK_RETURN_IF(!Type.valid() || !typeTable().contains(Type), false);
@@ -664,6 +676,19 @@ namespace ink::sema
             }
         }
         return findDecodedHeaderAttrs(Def);
+    }
+
+    std::span<const AppliedAttribute> SemaSession::effectiveAppliedAttrs(hir::DefId Def, const hir::MonomorphKey* Instance) const noexcept
+    {
+        if (Instance != nullptr)
+        {
+            if (const auto* InstAttrs = findInstantiatedAttrs(Def, Instance); InstAttrs != nullptr && !InstAttrs->AppliedAttrs.empty())
+            {
+                return InstAttrs->AppliedAttrs;
+            }
+        }
+        const SemDeclHeader* Header = findLoadedDeclHeader(Def);
+        return Header != nullptr ? Header->AppliedAttrs : std::span<const AppliedAttribute>{};
     }
 
     bool SemaSession::isDerivedOrSameClass(hir::TypeId Candidate, hir::TypeId Base) const noexcept

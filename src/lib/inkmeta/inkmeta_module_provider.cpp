@@ -111,7 +111,7 @@ namespace ink::inkmeta
         auto ReadRefVec = [&](std::vector<LocalRef>& Dest) -> bool
         {
             std::uint32_t Count = 0U;
-            if (!Rec->readULEB32(Count))
+            if (!Rec->readBoundedCount(Count))
             {
                 return false;
             }
@@ -253,9 +253,9 @@ namespace ink::inkmeta
         {
             return Status;
         }
-        RootNamespaceDecoded = true;
         if (!RootScopeRef)
         {
+            RootNamespaceDecoded = true;
             return {};
         }
         auto Rec = Store.container().readRecord(*RootScopeRef, MetaRecordKind::LexicalScope);
@@ -328,7 +328,7 @@ namespace ink::inkmeta
             }
         }
         std::uint32_t NsCount = 0U;
-        if (!Rec->readULEB32(NsCount))
+        if (!Rec->readBoundedCount(NsCount))
         {
             return std::unexpected(toModuleLoadError({MetaErrorKind::InvalidRecordPayload, "malformed NamespaceTreeNodes", std::string(Store.artifactPath()), std::nullopt, {}, RootScopeRef->SectionKind, RootScopeRef->RecordIndex, Rec->cursor()}, Store.artifactPath()));
         }
@@ -514,7 +514,7 @@ namespace ink::inkmeta
         }
         LocalRef ModRef;
         std::uint32_t Count = 0U;
-        if (!Rec->readLocalRef(ModRef) || !Rec->readULEB32(Count))
+        if (!Rec->readLocalRef(ModRef) || !Rec->readBoundedCount(Count))
         {
             return std::unexpected(toModuleLoadError({MetaErrorKind::InvalidRecordPayload, "malformed ModuleExtensionIndex", std::string(Store.artifactPath()), std::nullopt, {}, ExtensionIndexRef->SectionKind, ExtensionIndexRef->RecordIndex, Rec->cursor()}, Store.artifactPath()));
         }
@@ -563,10 +563,14 @@ namespace ink::inkmeta
             {
                 return std::unexpected(toModuleLoadError(TargetPath.error(), Store.artifactPath()));
             }
+            const auto Kind = wire::parseModuleDepKind(KindStr);
+            if (!Kind)
+            {
+                return std::unexpected(toModuleLoadError({MetaErrorKind::InvalidRecordPayload, "unknown ModuleDepKind '" + KindStr + "' in ModuleImportEdge", std::string(Store.artifactPath()), std::nullopt, {}, EdgeRef.SectionKind, EdgeRef.RecordIndex, Rec->cursor()}, Store.artifactPath()));
+            }
             if (const auto TargetMod = Session.findModuleByPath(*TargetPath))
             {
-                const auto Kind = wire::parseModuleDepKind(KindStr).value_or(sema::ModuleDepKind::ExplicitImport);
-                Out.push_back({*TargetMod, Kind == sema::ModuleDepKind::DisambiguationProbe});
+                Out.push_back({*TargetMod, *Kind == sema::ModuleDepKind::DisambiguationProbe});
             }
         }
         return Out;

@@ -193,12 +193,12 @@ namespace ink::inkmeta::wire
         return Out.takeBytes();
     }
 
-    std::vector<std::uint8_t> encodeDataPhysicalContractBytes(std::span<const std::uint8_t> TypeKey, const hir::TypeLayout* Layout, bool IsReadonly)
+    std::vector<std::uint8_t> encodeDataPhysicalContractBytes(std::span<const std::uint8_t> TypeKey, const hir::TypeLayout* Layout, bool IsReadonly, const sema::TypeKeyEncoder* KeyEncoder)
     {
         std::vector<WireField> StorageFields;
         if (Layout != nullptr)
         {
-            StorageFields.push_back({"Layout", encodeLayoutForContract(*Layout, nullptr)});
+            StorageFields.push_back({"Layout", encodeLayoutForContract(*Layout, KeyEncoder)});
         }
         else
         {
@@ -257,5 +257,101 @@ namespace ink::inkmeta::wire
             }
         }
         return {};
+    }
+
+    bool helperMatchesFunctionPhysicalContract(const target::TargetContext& Target, const hir::TargetHelperEntry& Helper, std::span<const std::uint8_t> FunctionContractBytes)
+    {
+        if (Helper.Signature.IsData)
+        {
+            return false;
+        }
+        RecordPayloadReader Reader(FunctionContractBytes);
+        auto Fields = readSortedFields(Reader, nullptr, "<helper-contract>", MetaSectionKind::Symbols, 0U, true);
+        if (!Fields || !Reader.atEnd())
+        {
+            return false;
+        }
+        const auto* ConvF = findField(*Fields, "CallingConv");
+        const auto* VarF = findField(*Fields, "IsCVariadic");
+        const auto* RetRoleF = findField(*Fields, "ReturnRole");
+        const auto* RetTypeF = findField(*Fields, "ReturnType");
+        const auto* ParamsF = findField(*Fields, "Params");
+        if (!ConvF || !RetRoleF || !RetTypeF || !ParamsF || ConvF->Value.Tag != AtomTag::Enum || RetRoleF->Value.Tag != AtomTag::Enum || RetTypeF->Value.Tag != AtomTag::Record || ParamsF->Value.Tag != AtomTag::Sequence)
+        {
+            return false;
+        }
+        if (VarF && VarF->Value.Tag == AtomTag::Bool && VarF->Value.BoolVal)
+        {
+            return false;
+        }
+        const auto ParsedConv = parseAbiKindWire(ConvF->Value.EnumOrStringVal);
+        const auto ParsedRetRole = parseLoweredReturnRole(RetRoleF->Value.EnumOrStringVal);
+        if (!ParsedConv || !ParsedRetRole || *ParsedConv != Helper.Signature.Abi)
+        {
+            return false;
+        }
+        const auto PtrBits = static_cast<std::uint32_t>(Target.pointerWidth());
+        const auto MatchesScalarType = [&](const WireAtom& TypeAtom, hir::NativeScalar Expected) -> bool
+        {
+            if (TypeAtom.Tag != AtomTag::Record)
+            {
+                return false;
+            }
+            const auto* FormF = findField(TypeAtom.RecordVal, "Form");
+            const auto* WidthF = findField(TypeAtom.RecordVal, "BitWidth");
+            if (!FormF || !WidthF || FormF->Value.Tag != AtomTag::Enum || WidthF->Value.Tag != AtomTag::Unsigned)
+            {
+                return false;
+            }
+            const auto Form = parsePhysicalTypeKind(FormF->Value.EnumOrStringVal);
+            if (!Form)
+            {
+                return false;
+            }
+            const auto Info = hir::describeNativeScalar(Expected, PtrBits);
+            if (*Form != Info.Form)
+            {
+                return false;
+            }
+            return Info.Form == hir::PhysicalType::Kind::Void || Info.Form == hir::PhysicalType::Kind::Pointer || WidthF->Value.UnsignedVal == Info.BitWidth;
+        };
+
+        if (Helper.Signature.Result == hir::NativeScalar::Void)
+        {
+            if (*ParsedRetRole != hir::LoweredReturnRole::Void)
+            {
+                return false;
+            }
+        }
+        else if (*ParsedRetRole != hir::LoweredReturnRole::DirectScalarOrPtr || !MatchesScalarType(RetTypeF->Value, Helper.Signature.Result))
+        {
+            return false;
+        }
+
+        const std::size_t ExpectedParams = Helper.Signature.paramCount();
+        if (ParamsF->Value.SequenceVal.size() != ExpectedParams)
+        {
+            return false;
+        }
+        for (std::size_t I = 0U; I < ExpectedParams; ++I)
+        {
+            const auto& PAtom = ParamsF->Value.SequenceVal[I];
+            if (PAtom.Tag != AtomTag::Record)
+            {
+                return false;
+            }
+            const auto* RoleF = findField(PAtom.RecordVal, "Role");
+            const auto* TypeF = findField(PAtom.RecordVal, "Type");
+            if (!RoleF || !TypeF || RoleF->Value.Tag != AtomTag::Enum)
+            {
+                return false;
+            }
+            const auto Role = parseLoweredParamRole(RoleF->Value.EnumOrStringVal);
+            if (!Role || *Role != hir::LoweredParamRole::DirectScalarOrPtr || !MatchesScalarType(TypeF->Value, Helper.Signature.Params[I]))
+            {
+                return false;
+            }
+        }
+        return true;
     }
 } // namespace ink::inkmeta::wire

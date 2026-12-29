@@ -7,6 +7,7 @@ add_test(NAME FrontendDependencyBoundaryTest COMMAND "${CMAKE_COMMAND}" "-DINK_S
 
 add_test(NAME Stage0CoverageCheckerTest COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/cmake/test_stage0_coverage.py")
 add_test(NAME DocsAndGrammarAlignmentTest COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/cmake/check_docs.py")
+add_test(NAME TextMateGrammarAlignmentTest COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/cmake/generate_textmate_grammar.py" --check)
 
 # Keep tests with their own link dependencies out of the shared frontend executable.
 file(GLOB_RECURSE INK_TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/*_test.cpp")
@@ -149,7 +150,16 @@ ink_configure_cxx_target(ink_test_timeout_child)
 add_dependencies(ink_toolchain_tests ${INK_TOOL_TARGETS} ink_runtime ink_test_timeout_child)
 target_link_libraries(ink_toolchain_tests PRIVATE ink::driver ink::codegen ink::inspect ink::demangle ink::workspace_check ink::workspace ink::docgen ink::testing ink::llvm GTest::gtest_main)
 ink_configure_cxx_target(ink_toolchain_tests)
-target_compile_definitions(ink_toolchain_tests PRIVATE "INK_TEST_TIMEOUT_EXE=\"$<TARGET_FILE:ink_test_timeout_child>\"" "INK_TEST_INK_EXE=\"$<TARGET_FILE:ink_cli>\"" "INK_TEST_INKC_EXE=\"$<TARGET_FILE:inkc>\"" "INK_TEST_INK_META_EXE=\"$<TARGET_FILE:ink-meta>\"" "INK_TEST_INK_DEMANGLE_EXE=\"$<TARGET_FILE:ink-demangle>\"" "INK_TEST_INK_LINK_EXE=\"$<TARGET_FILE:ink-link>\"" "INK_TEST_INK_STD_BUILD_EXE=\"$<TARGET_FILE:ink-std-build>\"" "INK_TEST_INK_FMT_EXE=\"$<TARGET_FILE:ink-fmt>\"" "INK_TEST_INK_DOC_EXE=\"$<TARGET_FILE:ink-doc>\"" "INK_TEST_INK_TEST_EXE=\"$<TARGET_FILE:ink-test>\"" "INK_TEST_INK_LSP_EXE=\"$<TARGET_FILE:ink-lsp>\"" "INK_TEST_INK_LINT_EXE=\"$<TARGET_FILE:ink-lint>\"" "INK_TEST_INK_FFI_EXE=\"$<TARGET_FILE:ink-ffi>\"" "INK_TEST_INKUP_EXE=\"$<TARGET_FILE:inkup>\"" "INK_TEST_INK_RUNTIME_LIB=\"$<TARGET_FILE:ink_runtime>\"" "INK_TEST_STD_MANIFEST=\"${PROJECT_SOURCE_DIR}/src/std/std_build_manifest.json\"" "INK_TEST_LLD_ENABLED=$<BOOL:${INK_ENABLE_LLD}>" "INK_TEST_CLANG_IMPORT_ENABLED=$<BOOL:${INK_ENABLE_CLANG_IMPORT}>" "INK_REPO_SOURCE_DIR=\"${PROJECT_SOURCE_DIR}\"")
+foreach(ToolTarget IN LISTS INK_TOOL_TARGETS)
+    get_target_property(ToolOutputName "${ToolTarget}" OUTPUT_NAME)
+    if(NOT ToolOutputName)
+        set(ToolOutputName "${ToolTarget}")
+    endif()
+    string(TOUPPER "${ToolOutputName}" ToolMacroName)
+    string(REPLACE "-" "_" ToolMacroName "${ToolMacroName}")
+    target_compile_definitions(ink_toolchain_tests PRIVATE "INK_TEST_${ToolMacroName}_EXE=\"$<TARGET_FILE:${ToolTarget}>\"")
+endforeach()
+target_compile_definitions(ink_toolchain_tests PRIVATE "INK_TEST_TIMEOUT_EXE=\"$<TARGET_FILE:ink_test_timeout_child>\"" "INK_TEST_INK_RUNTIME_LIB=\"$<TARGET_FILE:ink_runtime>\"" "INK_TEST_STD_MANIFEST=\"${PROJECT_SOURCE_DIR}/src/std/std_build_manifest.json\"" "INK_TEST_LLD_ENABLED=$<BOOL:${INK_ENABLE_LLD}>" "INK_TEST_CLANG_IMPORT_ENABLED=$<BOOL:${INK_ENABLE_CLANG_IMPORT}>" "INK_REPO_SOURCE_DIR=\"${PROJECT_SOURCE_DIR}\"")
 
 ink_check_standalone_header(toolchain hir_printer ink::inspect)
 ink_check_standalone_header(toolchain hir_snapshot ink::inspect)

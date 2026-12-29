@@ -4,6 +4,7 @@
 #include "ink/core/diagnostic/diagnostic_engine.h"
 #include "ink/core/name/name_pool.h"
 #include "ink/core/source/source_manager.h"
+#include "ink/core/support/hex.h"
 #include "ink/frontend/context.h"
 #include "ink/sema/diagnostics/lint_registry.h"
 #include "ink/sema/resolve/extend_registry.h"
@@ -113,22 +114,6 @@ namespace ink::toolchain::docgen
         {
             std::string Out;
             Out.reserve(Input.size());
-            auto HexVal = [](char Ch) -> int
-            {
-                if (Ch >= '0' && Ch <= '9')
-                {
-                    return Ch - '0';
-                }
-                if (Ch >= 'a' && Ch <= 'f')
-                {
-                    return 10 + (Ch - 'a');
-                }
-                if (Ch >= 'A' && Ch <= 'F')
-                {
-                    return 10 + (Ch - 'A');
-                }
-                return -1;
-            };
             for (std::size_t I = 0U; I < Input.size(); ++I)
             {
                 if (Input[I] == '%')
@@ -137,8 +122,8 @@ namespace ink::toolchain::docgen
                     {
                         return std::nullopt;
                     }
-                    const int Hi = HexVal(Input[I + 1U]);
-                    const int Lo = HexVal(Input[I + 2U]);
+                    const int Hi = core::hexDigitValue(Input[I + 1U]);
+                    const int Lo = core::hexDigitValue(Input[I + 2U]);
                     if (Hi < 0 || Lo < 0)
                     {
                         return std::nullopt;
@@ -497,31 +482,6 @@ namespace ink::toolchain::docgen
             }
             return Out;
         }
-
-        struct ScopedStoreBindings final
-        {
-                inkmeta::PackageMetadataStore& RootStore;
-
-                explicit ScopedStoreBindings(inkmeta::PackageMetadataStore& Store) noexcept
-                    : RootStore(Store)
-                {
-                }
-
-                ~ScopedStoreBindings() noexcept
-                {
-                    RootStore.clearSessionBindings();
-                    for (inkmeta::PackageMetadataStore* Dep : RootStore.resolvedDependencies())
-                    {
-                        if (Dep != nullptr)
-                        {
-                            Dep->clearSessionBindings();
-                        }
-                    }
-                }
-
-                ScopedStoreBindings(const ScopedStoreBindings&) = delete;
-                ScopedStoreBindings& operator=(const ScopedStoreBindings&) = delete;
-        };
     } // namespace
 
     std::string renderDeclSignature(const sema::SemaSession& Session, const sema::SemDeclHeader& Header, DeclSignatureStyle Style)
@@ -725,7 +685,7 @@ namespace ink::toolchain::docgen
     {
     }
 
-    std::expected<DocPackageModel, core::Diagnostic> DocModelBuilder::buildFromSession(sema::SemaSession& Session, std::span<const sema::ModuleId> Modules, const DocBuildOptions& Options)
+    std::expected<DocPackageModel, core::Diagnostic> DocModelBuilder::buildFromSession(const sema::SemaSession& Session, std::span<const sema::ModuleId> Modules, const DocBuildOptions& Options)
     {
         if (Extractor == nullptr)
         {
@@ -811,23 +771,20 @@ namespace ink::toolchain::docgen
                             }
                             std::sort(Entry.ImplementedInterfaces.begin(), Entry.ImplementedInterfaces.end());
                         }
-                        if (auto VisibleExts = Session.extendRegistry().visibleExtensionsFor(ModId, std::nullopt); VisibleExts.has_value())
+                        for (const hir::DefId ExtDef : Session.extendRegistry().loadedVisibleExtensionsFor(ModId, std::nullopt))
                         {
-                            for (const hir::DefId ExtDef : *VisibleExts)
+                            const auto* ValExt = Session.findValidatedExtend(ExtDef);
+                            if (ValExt == nullptr || ValExt->ConcreteTargetType != *NomTy)
                             {
-                                const auto* ValExt = Session.findValidatedExtend(ExtDef);
-                                if (ValExt == nullptr || ValExt->ConcreteTargetType != *NomTy)
+                                continue;
+                            }
+                            if (const auto* ExtCont = Session.findExpandedContainer(ExtDef, nullptr); ExtCont != nullptr)
+                            {
+                                for (const hir::DefId MDef : ExtCont->OrderedDecls)
                                 {
-                                    continue;
-                                }
-                                if (const auto* ExtCont = Session.findExpandedContainer(ExtDef, nullptr); ExtCont != nullptr)
-                                {
-                                    for (const hir::DefId MDef : ExtCont->OrderedDecls)
+                                    if (const auto* MHdr = Session.findLoadedDeclHeader(MDef); MHdr != nullptr)
                                     {
-                                        if (const auto* MHdr = Session.findLoadedDeclHeader(MDef); MHdr != nullptr)
-                                        {
-                                            Entry.VisibleExtendMethods.push_back(renderItemSignature(Session, *MHdr));
-                                        }
+                                        Entry.VisibleExtendMethods.push_back(renderItemSignature(Session, *MHdr));
                                     }
                                 }
                             }
@@ -866,38 +823,22 @@ namespace ink::toolchain::docgen
         Model.SemVer = Manifest.PackageSemVer;
 
         // Build an isolated read-only session to hydrate metadata declarations, signatures, and layouts cleanly.
-        core::SourceManager LocalSources;
-        core::CollectingDiagnosticConsumer LocalCollector;
-        core::DiagnosticEngine LocalDiag(LocalSources);
-        core::ScopedDiagnosticConsumer Sub(LocalDiag, LocalCollector);
+        std::vector<sema::ModuleId> SortedModules;
+        auto InspRes = inkmeta::MetadataInspectionSession::openForStore(Store, &SortedModules);
+        if (!InspRes)
+        {
+            return std::unexpected(inkmeta::metaErrorToDiagnostic(InspRes.error()));
+        }
+        Model.TargetTriple = targetSummaryString(InspRes->target());
+        sema::SemaSession& Session = InspRes->session();
 
-        const target::TargetContext Target = inkmeta::targetFromManifest(Manifest);
-        Model.TargetTriple = targetSummaryString(Target);
-
-        frontend::FrontendContext LocalFrontend(LocalSources, LocalDiag);
-        sema::SemaContext SemaCtx(LocalFrontend, core::SemaConfigLimits{}, sema::LintRegistry::defaultInstance());
-        sema::SemaSessionOptions SessOpts;
-        SessOpts.CurrentPackageName = Manifest.PackageName;
-        SessOpts.PackageSemVer = Manifest.PackageSemVer;
-        SessOpts.Mode = Manifest.Mode;
-        sema::SemaSession Session(SemaCtx, Target, std::move(SessOpts));
-        ScopedStoreBindings CleanupBindings(Store);
-
-        // Mount transitive dependency stores first so WireEntityRef resolution works cleanly.
         std::unordered_map<std::string, std::string> KnownExtern;
         for (inkmeta::PackageMetadataStore* Dep : Store.resolvedDependencies())
         {
             if (Dep != nullptr)
             {
                 KnownExtern.emplace(std::string(Dep->packageName()), std::string(Dep->packageName()));
-                static_cast<void>(Dep->attachModulesToSession(Session));
             }
-        }
-
-        auto Attached = Store.attachModulesToSession(Session);
-        if (!Attached)
-        {
-            return std::unexpected(inkmeta::metaErrorToDiagnostic(Attached.error()));
         }
 
         // Index optional PublishedDocs strictly by matching BuildUuid + StableDeclKeyBytes.
@@ -910,7 +851,6 @@ namespace ink::toolchain::docgen
             }
         }
 
-        std::vector<sema::ModuleId> SortedModules = *Attached;
         std::sort(SortedModules.begin(), SortedModules.end(), [&](sema::ModuleId A, sema::ModuleId B)
                   {
                       const auto* MA = Session.getModule(A);

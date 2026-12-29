@@ -184,7 +184,9 @@ int main(int Argc, char** Argv)
         Parser.repeatableString("--with-meta", "<PATH.inkmeta>", MetaPaths, "Load metadata to expand compact names and signatures");
         Parser.choice("--format", "<text|json>", Formats, JsonOut, "Output format");
 
-        auto Parsed = Parser.parse(std::span<const std::string>(*FullArgs).subspan(1U), cli::OptionParseOptions{.CaptureDoubleDashTail = false});
+        const auto CliArgs = std::span<const std::string>(*FullArgs).subspan(1U);
+        cli::prescanDiagnosticFormat(CliArgs, Common.ErrorStyle, Common.Color);
+        auto Parsed = Parser.parse(CliArgs, cli::OptionParseOptions{.CaptureDoubleDashTail = false});
         bool ArgOk = Parsed.has_value();
         if (!Parsed)
         {
@@ -278,16 +280,9 @@ int main(int Argc, char** Argv)
     }
 
     StructuredDiagnosticFormatter Formatter(Sources, Common.ErrorStyle, cli::useColor(Common.ErrorStyle, Common.Color));
-    if (Common.ErrorStyle == DiagnosticOutputStyle::Sarif210 && !Collector.diagnostics().empty())
+    for (const auto& Line : Formatter.formatBatch(Collector.diagnostics(), ToolName, DefaultInkVersion.toString(), false, Common.ShowHelp || Common.ShowVersion))
     {
-        writeRecord(*StderrLog, spdlog::level::err, Formatter.formatSarifLog(Collector.diagnostics(), ToolName, DefaultInkVersion.toString(), false));
-    }
-    else
-    {
-        for (const auto& Entry : Collector.diagnostics())
-        {
-            writeRecord(*StderrLog, spdlog::level::err, Formatter.formatDiagnostic(Entry));
-        }
+        StderrLog->error("{}", Line);
     }
     return ExitCode;
 }

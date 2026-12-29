@@ -603,6 +603,11 @@ namespace ink::hir
     {
         return (Entry.Kind == SemTypeKind::Pointer || Entry.Kind == SemTypeKind::Reference) && Entry.ElementType.valid() && Types.contains(Entry.ElementType) && hasTypeFlag(Types.get(Entry.ElementType).Flags, TypeFlags::IsInterface);
     }
+
+    inline bool isMovableType(const SemType& Entry) noexcept
+    {
+        return Entry.Kind != SemTypeKind::Void && Entry.Kind != SemTypeKind::Reference && !hasTypeFlag(Entry.Flags, TypeFlags::IsInterface | TypeFlags::IsOpaqueFfi | TypeFlags::IsNonMovable);
+    }
 } // namespace ink::hir
 
 #endif

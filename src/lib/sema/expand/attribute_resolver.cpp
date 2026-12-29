@@ -677,11 +677,11 @@ namespace ink::sema
         return !Names.empty();
     }
 
-    const AttributeDef* AttributeResolver::resolveAttribute(ScopeId LookupScope, const frontend::ast::AttrItem& Item, core::SourceId Source, const BuiltinImportAliases* ProbeAliases) const
+    std::optional<hir::DefId> resolveMetaDeclPath(SemaSession& Session, const frontend::ast::MetaPath& PathNode, ScopeId LookupScope, core::SourceId Source, const AttributeEvalCallback& Evaluate, SemDeclKind ExpectedKind, const BuiltinImportAliases* ProbeAliases)
     {
-        INK_RETURN_IF(Item.Path.Segments.empty(), nullptr);
+        INK_RETURN_IF(PathNode.Segments.empty(), std::nullopt);
         std::vector<core::Name> Path;
-        INK_RETURN_IF(!resolveMetaPathNames(Session, Item.Path, LookupScope, Source, Evaluate, Path, ProbeAliases != nullptr), nullptr);
+        INK_RETURN_IF(!resolveMetaPathNames(Session, PathNode, LookupScope, Source, Evaluate, Path, ProbeAliases != nullptr), std::nullopt);
 
         if (ProbeAliases != nullptr)
         {
@@ -694,14 +694,14 @@ namespace ink::sema
         if (Path.size() == 1U)
         {
             const auto Lookup = Session.unwrapModuleLoad(Resolver.lookupUnqualified(LookupScope, Path.front(), {}, UseOrder));
-            INK_RETURN_IF(!Lookup, nullptr);
+            INK_RETURN_IF(!Lookup, std::nullopt);
             if (Lookup->Kind == LookupOutcomeKind::DependsOnPendingExpansion)
             {
                 if (ProbeAliases == nullptr)
                 {
-                    Session.queryEngine().recordExpansionWait(Lookup->PendingProducers, LookupScope, Path.front(), {}, Source, Item.Path.Span);
+                    Session.queryEngine().recordExpansionWait(Lookup->PendingProducers, LookupScope, Path.front(), {}, Source, PathNode.Span);
                 }
-                return nullptr;
+                return std::nullopt;
             }
             if (Lookup->Kind == LookupOutcomeKind::Decls && Lookup->Decls.size() == 1U)
             {
@@ -710,52 +710,59 @@ namespace ink::sema
         }
         else
         {
-            const auto Lookup = Session.unwrapModuleLoad(Resolver.resolveQualifiedPath(LookupScope, Path, {}, UseOrder, Source, Item.Path.Span));
-            INK_RETURN_IF(!Lookup, nullptr);
+            const auto Lookup = Session.unwrapModuleLoad(Resolver.resolveQualifiedPath(LookupScope, Path, {}, UseOrder, Source, PathNode.Span));
+            INK_RETURN_IF(!Lookup, std::nullopt);
             if (Lookup->Kind == LookupOutcomeKind::DependsOnPendingExpansion)
             {
                 if (ProbeAliases == nullptr)
                 {
                     const core::Name BlockedName = Lookup->FailedSegmentIndex < Path.size() ? Path[Lookup->FailedSegmentIndex] : Path.back();
-                    Session.queryEngine().recordExpansionWait(Lookup->PendingProducers, LookupScope, BlockedName, {}, Source, Item.Path.Span, Lookup->TargetModule);
+                    Session.queryEngine().recordExpansionWait(Lookup->PendingProducers, LookupScope, BlockedName, {}, Source, PathNode.Span, Lookup->TargetModule);
                 }
-                return nullptr;
+                return std::nullopt;
             }
             if (Lookup->Kind == LookupOutcomeKind::AmbiguousModuleAndSymbol || Lookup->WasPrivate || Lookup->WasInitHook)
             {
                 if (ProbeAliases == nullptr)
                 {
-                    static_cast<void>(diagnoseQualifiedLookupFailure(Session, *Lookup, Path, Source, Item.Path.Span));
+                    static_cast<void>(diagnoseQualifiedLookupFailure(Session, *Lookup, Path, Source, PathNode.Span));
                 }
-                return nullptr;
+                return std::nullopt;
             }
-            if (Lookup->Kind == LookupOutcomeKind::Decls && Lookup->Decls.size() == 1U)
+            if (Lookup->Kind == LookupOutcomeKind::Decls && Lookup->Decls.size() == 1U && Lookup->ConsumedSegments == Path.size())
             {
                 Candidate = Lookup->Decls.front();
             }
         }
 
         const auto* Header = Candidate.valid() ? Session.findLoadedDeclHeader(Candidate) : nullptr;
-        if (Header != nullptr && Header->Kind == SemDeclKind::Attribute)
+        if (Header != nullptr && Header->Kind == ExpectedKind)
         {
-            if (const auto Loaded = Session.unwrapModuleLoad(Session.getAttributeDef(Candidate)); Loaded && *Loaded != nullptr)
-            {
-                return *Loaded;
-            }
-            // If registration already failed (e.g. invalid attribute options or cycle), avoid spurious SemaUndefinedSymbol.
-            return nullptr;
+            return Candidate;
         }
         if (ProbeAliases == nullptr)
         {
             if (Header != nullptr && Header->Kind == SemDeclKind::TypeAlias)
             {
-                Session.diagEmitter().reportError<core::DiagnosticKind::SemaMetaPathNotCanonical>(Source, Item.Path.Span, Name);
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaMetaPathNotCanonical>(Source, PathNode.Span, Name);
             }
             else
             {
-                Session.diagEmitter().reportError<core::DiagnosticKind::SemaUndefinedSymbol>(Source, Item.Path.Span, Name);
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaUndefinedSymbol>(Source, PathNode.Span, Name);
             }
         }
+        return std::nullopt;
+    }
+
+    const AttributeDef* AttributeResolver::resolveAttribute(ScopeId LookupScope, const frontend::ast::AttrItem& Item, core::SourceId Source, const BuiltinImportAliases* ProbeAliases) const
+    {
+        const auto Candidate = resolveMetaDeclPath(Session, Item.Path, LookupScope, Source, Evaluate, SemDeclKind::Attribute, ProbeAliases);
+        INK_RETURN_IF(!Candidate, nullptr);
+        if (const auto Loaded = Session.unwrapModuleLoad(Session.getAttributeDef(*Candidate)); Loaded && *Loaded != nullptr)
+        {
+            return *Loaded;
+        }
+        // If registration already failed (e.g. invalid attribute options or cycle), avoid spurious SemaUndefinedSymbol.
         return nullptr;
     }
 
@@ -811,6 +818,36 @@ namespace ink::sema
             }
         }
         return Mask;
+    }
+
+    void AttributeResolver::recordAllowScopes(ExtensionLintSite Site, std::span<const AppliedAttribute> Attrs) const
+    {
+        std::vector<core::Name> ExtNames;
+        bool AllowAll = false;
+        const LintRegistry& Registry = Session.context().lintRegistry();
+        for (const AppliedAttribute& Attr : Attrs)
+        {
+            if (Attr.BuiltinKind != BuiltinAttrKind::Allow)
+            {
+                continue;
+            }
+            for (const auto& LintIdent : Attr.RawLintIdentifiers)
+            {
+                const std::string_view NameText = core::NamePool::instance().text(LintIdent.Name);
+                if (NameText == "all")
+                {
+                    AllowAll = true;
+                }
+                else if (Registry.isExtension(NameText))
+                {
+                    ExtNames.push_back(LintIdent.Name);
+                }
+            }
+        }
+        if (AllowAll || !ExtNames.empty())
+        {
+            Session.recordExtensionLintScope(Site, ExtNames, AllowAll);
+        }
     }
 
     bool AttributeResolver::evalBuiltinArgs(const AttributeDef& AttrDef, std::string_view AttrName, const frontend::ast::AttrItem& Item, ScopeId LookupScope, core::SourceId Source, std::vector<hir::ConstValId>& OutEvalArgs) const

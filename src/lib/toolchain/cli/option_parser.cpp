@@ -45,6 +45,22 @@ namespace ink::toolchain::cli
     {
     }
 
+    OptionParser& OptionParser::helpSection(std::string_view Heading)
+    {
+        HelpSections.push_back(HelpSection{std::string(Heading), {}});
+        return *this;
+    }
+
+    OptionParser& OptionParser::subcommand(std::string_view Name, std::string_view Help)
+    {
+        if (HelpSections.empty())
+        {
+            HelpSections.push_back(HelpSection{"Subcommands:", {}});
+        }
+        HelpSections.back().Entries.push_back(HelpEntry{std::string(Name), std::string(Help)});
+        return *this;
+    }
+
     std::vector<std::string> OptionParser::splitSpellings(std::string_view Names)
     {
         std::vector<std::string> Out;
@@ -324,24 +340,25 @@ namespace ink::toolchain::cli
         return nullptr;
     }
 
-    std::expected<OptionParseResult, core::Diagnostic> OptionParser::parse(std::span<const std::string> Args, OptionParseOptions Options) const
+    bool OptionParser::takesSeparateValue(std::string_view Argument) const noexcept
     {
-        std::vector<std::string_view> Views;
-        Views.reserve(Args.size());
-        for (const auto& Arg : Args)
+        const auto [Flag, InlineVal] = splitFlag(Argument);
+        if (InlineVal.has_value())
         {
-            Views.emplace_back(Arg);
+            return false;
         }
-        return parse(std::span<const std::string_view>(Views), Options);
+        const OptionSpec* Spec = findExact(Flag);
+        return Spec != nullptr && Spec->Kind == OptionKind::Value;
     }
 
-    std::expected<OptionParseResult, core::Diagnostic> OptionParser::parse(std::span<const std::string_view> Args, OptionParseOptions Options) const
+    template <typename StringT>
+    std::expected<OptionParseResult, core::Diagnostic> OptionParser::parseRange(std::span<const StringT> Args, OptionParseOptions Options) const
     {
         OptionParseResult Result;
         std::size_t I = 0U;
         for (; I < Args.size(); ++I)
         {
-            const std::string_view Arg = Args[I];
+            const std::string_view Arg(Args[I]);
             if (Arg.contains('\0'))
             {
                 return std::unexpected(invalidOption(Arg, "argument contains a null byte"));
@@ -366,7 +383,7 @@ namespace ink::toolchain::cli
                 }
                 break;
             }
-            if (!Arg.starts_with('-') || Arg == "-")
+            if (!Arg.starts_with('-') || (Options.AllowBareDashPositional && Arg == "-"))
             {
                 if (Options.StopAtFirstPositional)
                 {
@@ -430,6 +447,16 @@ namespace ink::toolchain::cli
         return Result;
     }
 
+    std::expected<OptionParseResult, core::Diagnostic> OptionParser::parse(std::span<const std::string> Args, OptionParseOptions Options) const
+    {
+        return parseRange(Args, Options);
+    }
+
+    std::expected<OptionParseResult, core::Diagnostic> OptionParser::parse(std::span<const std::string_view> Args, OptionParseOptions Options) const
+    {
+        return parseRange(Args, Options);
+    }
+
     std::string OptionParser::helpText() const
     {
         std::ostringstream Out;
@@ -441,8 +468,45 @@ namespace ink::toolchain::cli
         {
             Out << Description << "\n";
         }
+        for (const auto& Section : HelpSections)
+        {
+            if (Section.Entries.empty())
+            {
+                continue;
+            }
+            Out << "\n"
+                << Section.Heading << "\n";
+            std::size_t MaxName = 0U;
+            for (const auto& Entry : Section.Entries)
+            {
+                MaxName = std::max(MaxName, Entry.Name.size() + 2U);
+            }
+            const std::size_t PadWidth = std::min<std::size_t>(MaxName + 2U, 42U);
+            for (const auto& Entry : Section.Entries)
+            {
+                const std::string Left = "  " + Entry.Name;
+                Out << Left;
+                if (!Entry.Help.empty())
+                {
+                    if (Left.size() + 2U <= PadWidth)
+                    {
+                        Out << std::string(PadWidth - Left.size(), ' ');
+                    }
+                    else
+                    {
+                        Out << "  ";
+                    }
+                    Out << Entry.Help;
+                }
+                Out << "\n";
+            }
+        }
         if (!Specs.empty())
         {
+            if (!HelpSections.empty())
+            {
+                Out << "\n";
+            }
             Out << "Options:\n";
             std::vector<std::pair<std::string, std::string_view>> Rows;
             Rows.reserve(Specs.size());
@@ -507,71 +571,74 @@ namespace ink::toolchain::cli
         Parser.flag("-V,--version", Common.ShowVersion, "Show version");
     }
 
-    void prescanDiagnosticFormat(std::span<const std::string_view> Args, core::DiagnosticOutputStyle& OutStyle, core::ColorPolicy& OutColor) noexcept
+    namespace
     {
-        for (std::size_t I = 0U; I < Args.size(); ++I)
+        template <typename StringT>
+        void prescanDiagnosticFormatRange(std::span<const StringT> Args, core::DiagnosticOutputStyle& OutStyle, core::ColorPolicy& OutColor, std::span<const std::string_view> SkipValueFlags) noexcept
         {
-            const std::string_view Arg = Args[I];
-            if (Arg == "--")
+            for (std::size_t I = 0U; I < Args.size(); ++I)
             {
-                break;
-            }
-            if (Arg == "--link-arg")
-            {
-                ++I;
-                continue;
-            }
-            const auto [Flag, InlineVal] = splitFlag(Arg);
-            if (Flag != "--error-format" && Flag != "--color")
-            {
-                continue;
-            }
-            std::string_view Value;
-            if (InlineVal.has_value())
-            {
-                Value = *InlineVal;
-            }
-            else if (I + 1U < Args.size())
-            {
-                Value = Args[++I];
-            }
-            else
-            {
-                break;
-            }
-            if (Flag == "--error-format")
-            {
-                for (const auto& Entry : ErrorFormats)
+                const std::string_view Arg(Args[I]);
+                if (Arg == "--")
                 {
-                    if (Entry.Name == Value)
+                    break;
+                }
+                if (std::ranges::contains(SkipValueFlags, Arg))
+                {
+                    ++I;
+                    continue;
+                }
+                const auto [Flag, InlineVal] = splitFlag(Arg);
+                if (Flag != "--error-format" && Flag != "--color")
+                {
+                    continue;
+                }
+                std::string_view Value;
+                if (InlineVal.has_value())
+                {
+                    Value = *InlineVal;
+                }
+                else if (I + 1U < Args.size())
+                {
+                    Value = Args[++I];
+                }
+                else
+                {
+                    break;
+                }
+                if (Flag == "--error-format")
+                {
+                    for (const auto& Entry : ErrorFormats)
                     {
-                        OutStyle = Entry.Value;
-                        break;
+                        if (Entry.Name == Value)
+                        {
+                            OutStyle = Entry.Value;
+                            break;
+                        }
                     }
                 }
-            }
-            else
-            {
-                for (const auto& Entry : ColorPolicies)
+                else
                 {
-                    if (Entry.Name == Value)
+                    for (const auto& Entry : ColorPolicies)
                     {
-                        OutColor = Entry.Value;
-                        break;
+                        if (Entry.Name == Value)
+                        {
+                            OutColor = Entry.Value;
+                            break;
+                        }
                     }
                 }
             }
         }
+    } // namespace
+
+    void prescanDiagnosticFormat(std::span<const std::string_view> Args, core::DiagnosticOutputStyle& OutStyle, core::ColorPolicy& OutColor, std::span<const std::string_view> SkipValueFlags) noexcept
+    {
+        prescanDiagnosticFormatRange(Args, OutStyle, OutColor, SkipValueFlags);
     }
 
-    void prescanDiagnosticFormat(std::span<const std::string> Args, core::DiagnosticOutputStyle& OutStyle, core::ColorPolicy& OutColor) noexcept
+    void prescanDiagnosticFormat(std::span<const std::string> Args, core::DiagnosticOutputStyle& OutStyle, core::ColorPolicy& OutColor, std::span<const std::string_view> SkipValueFlags) noexcept
     {
-        std::vector<std::string_view> Views;
-        Views.reserve(Args.size());
-        for (const auto& Arg : Args)
-        {
-            Views.emplace_back(Arg);
-        }
-        prescanDiagnosticFormat(std::span<const std::string_view>(Views), OutStyle, OutColor);
+        prescanDiagnosticFormatRange(Args, OutStyle, OutColor, SkipValueFlags);
     }
 } // namespace ink::toolchain::cli

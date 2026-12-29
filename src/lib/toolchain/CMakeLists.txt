@@ -1,24 +1,12 @@
-# Use the bundled LLVM host tool, including the native tool chosen by a cross build.
-set(INK_DRIVER_OPTIONS_INC "${CMAKE_CURRENT_BINARY_DIR}/driver_options.inc")
-set(INK_OPTIONS_TD "${CMAKE_CURRENT_SOURCE_DIR}/driver/options.td")
-set(INK_LLVM_INCLUDE "${PROJECT_SOURCE_DIR}/src/third_party/llvm/llvm/include")
-get_directory_property(INK_TABLEGEN DIRECTORY "${PROJECT_SOURCE_DIR}/src/third_party/llvm/llvm" DEFINITION LLVM_TABLEGEN_EXE)
-get_directory_property(INK_TABLEGEN_TARGET DIRECTORY "${PROJECT_SOURCE_DIR}/src/third_party/llvm/llvm" DEFINITION LLVM_TABLEGEN_TARGET)
-add_custom_command(OUTPUT "${INK_DRIVER_OPTIONS_INC}" COMMAND "${INK_TABLEGEN}" -gen-opt-parser-defs -I "${INK_LLVM_INCLUDE}" "${INK_OPTIONS_TD}" -o "${INK_DRIVER_OPTIONS_INC}" DEPENDS ${INK_TABLEGEN_TARGET} "${INK_TABLEGEN}" "${INK_OPTIONS_TD}" "${INK_LLVM_INCLUDE}/llvm/Option/OptParser.td" VERBATIM)
-
 ink_boundary_cpp_sources(driver_options_files "toolchain" INK_DRIVER_OPTIONS_SOURCES)
 ink_boundary_cpp_sources(workspace_model_files "toolchain" INK_WORKSPACE_MODEL_SOURCES)
 ink_boundary_cpp_sources(workspace_check_files "toolchain" INK_WORKSPACE_CHECK_SOURCES)
 
-ink_add_library(cli_support cli/arguments.cpp cli/option_parser.cpp)
+ink_add_library(cli_support cli/arguments.cpp cli/option_parser.cpp cli/response_file.cpp)
 target_link_libraries(ink_cli_support PUBLIC ink::core)
 
-ink_add_library(driver_options "${INK_DRIVER_OPTIONS_INC}" ${INK_DRIVER_OPTIONS_SOURCES})
-target_include_directories(ink_driver_options BEFORE PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
-target_link_libraries(ink_driver_options PUBLIC ink::core ink::target ink::codegen_options ink::cli_support PRIVATE ink::toolchain_mgr ink::llvm_target LLVMOption)
-if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
-    target_compile_options(ink_driver_options PRIVATE /Zc:preprocessor)
-endif()
+ink_add_library(driver_options ${INK_DRIVER_OPTIONS_SOURCES})
+target_link_libraries(ink_driver_options PUBLIC ink::core ink::target ink::codegen_options ink::cli_support PRIVATE ink::toolchain_mgr ink::llvm_target)
 
 ink_add_library(demangle demangle/symbol_demangler.cpp)
 target_link_libraries(ink_demangle PUBLIC ink::core)
@@ -66,7 +54,7 @@ ink_add_library(ffigen ffigen/c_header_exporter.cpp ffigen/clang_header_importer
 target_link_libraries(ink_ffigen PUBLIC ink::core ink::target ink::hir ink::sema ink::inkmeta ink::driver_options PRIVATE ink::frontend ink::lexical)
 if(INK_ENABLE_CLANG_IMPORT)
     target_compile_definitions(ink_ffigen PRIVATE INK_ENABLE_CLANG_IMPORT=1)
-    target_include_directories(ink_ffigen PRIVATE "${PROJECT_SOURCE_DIR}/src/third_party/llvm/clang/include")
+    target_include_directories(ink_ffigen SYSTEM PRIVATE "${PROJECT_SOURCE_DIR}/src/third_party/llvm/clang/include")
     target_link_libraries(ink_ffigen PRIVATE libclang)
 else()
     target_compile_definitions(ink_ffigen PRIVATE INK_ENABLE_CLANG_IMPORT=0)

@@ -72,11 +72,7 @@ static inline void osCondWait(InkOsCond* Cond, InkOsLock* Lock)
     SleepConditionVariableSRW(Cond, Lock, INFINITE, 0);
 }
 
-static inline void osCondWaitMs(InkOsCond* Cond, InkOsLock* Lock, uint64_t Millis)
-{
-    const DWORD Timeout = Millis > 0xFFFFFFFEULL ? 0xFFFFFFFEU : (DWORD)Millis;
-    SleepConditionVariableSRW(Cond, Lock, Timeout, 0);
-}
+void osCondWaitMs(InkOsCond* Cond, InkOsLock* Lock, uint64_t Millis);
 
 static inline void osCondSignalOne(InkOsCond* Cond)
 {
@@ -88,25 +84,7 @@ static inline void osCondSignalAll(InkOsCond* Cond)
     WakeAllConditionVariable(Cond);
 }
 
-static BOOL CALLBACK osInitQpcFrequency(PINIT_ONCE InitOnce, PVOID Parameter, PVOID* Context)
-{
-    (void)InitOnce;
-    (void)Context;
-    QueryPerformanceFrequency((LARGE_INTEGER*)Parameter);
-    return TRUE;
-}
-
-static inline uint64_t osMonotonicNowNs(void)
-{
-    static INIT_ONCE FreqOnce = INIT_ONCE_STATIC_INIT;
-    static LARGE_INTEGER Freq = {0};
-    InitOnceExecuteOnce(&FreqOnce, osInitQpcFrequency, &Freq, NULL);
-    LARGE_INTEGER Counter = {0};
-    QueryPerformanceCounter(&Counter);
-    const uint64_t Sec = (uint64_t)Counter.QuadPart / (uint64_t)Freq.QuadPart;
-    const uint64_t Rem = (uint64_t)Counter.QuadPart % (uint64_t)Freq.QuadPart;
-    return Sec * 1000000000ULL + (Rem * 1000000000ULL) / (uint64_t)Freq.QuadPart;
-}
+uint64_t osMonotonicNowNs(void);
 
 static inline bool osThreadCreate(InkOsThread* OutThread, InkOsThreadFn Entry, void* Arg)
 {
@@ -148,13 +126,7 @@ static inline bool osThreadEq(InkOsThreadId Left, InkOsThreadId Right)
     return pthread_equal(Left, Right) != 0;
 }
 
-static inline void osLockInit(InkOsLock* Lock)
-{
-    if (pthread_mutex_init(Lock, NULL) != 0)
-    {
-        __ink_trap(INK_TRAP_OUT_OF_MEMORY);
-    }
-}
+void osLockInit(InkOsLock* Lock);
 
 static inline void osLockDestroy(InkOsLock* Lock)
 {
@@ -171,20 +143,7 @@ static inline void osLockRelease(InkOsLock* Lock)
     pthread_mutex_unlock(Lock);
 }
 
-static inline void osCondInit(InkOsCond* Cond)
-{
-    pthread_condattr_t Attr;
-    pthread_condattr_init(&Attr);
-#if defined(CLOCK_MONOTONIC) && !defined(__APPLE__)
-    pthread_condattr_setclock(&Attr, CLOCK_MONOTONIC);
-#endif
-    const int Rc = pthread_cond_init(Cond, &Attr);
-    pthread_condattr_destroy(&Attr);
-    if (Rc != 0)
-    {
-        __ink_trap(INK_TRAP_OUT_OF_MEMORY);
-    }
-}
+void osCondInit(InkOsCond* Cond);
 
 static inline void osCondDestroy(InkOsCond* Cond)
 {
@@ -196,25 +155,7 @@ static inline void osCondWait(InkOsCond* Cond, InkOsLock* Lock)
     pthread_cond_wait(Cond, Lock);
 }
 
-static inline void osCondWaitMs(InkOsCond* Cond, InkOsLock* Lock, uint64_t Millis)
-{
-    struct timespec Ts;
-#if defined(CLOCK_MONOTONIC) && !defined(__APPLE__)
-    clock_gettime(CLOCK_MONOTONIC, &Ts);
-#else
-    clock_gettime(CLOCK_REALTIME, &Ts);
-#endif
-    const uint64_t AddSec = Millis / 1000ULL;
-    const uint64_t AddNs = (Millis % 1000ULL) * 1000000ULL;
-    Ts.tv_sec += (time_t)AddSec;
-    Ts.tv_nsec += (long)AddNs;
-    if (Ts.tv_nsec >= 1000000000L)
-    {
-        Ts.tv_sec += 1;
-        Ts.tv_nsec -= 1000000000L;
-    }
-    pthread_cond_timedwait(Cond, Lock, &Ts);
-}
+void osCondWaitMs(InkOsCond* Cond, InkOsLock* Lock, uint64_t Millis);
 
 static inline void osCondSignalOne(InkOsCond* Cond)
 {
@@ -226,12 +167,7 @@ static inline void osCondSignalAll(InkOsCond* Cond)
     pthread_cond_broadcast(Cond);
 }
 
-static inline uint64_t osMonotonicNowNs(void)
-{
-    struct timespec Ts;
-    clock_gettime(CLOCK_MONOTONIC, &Ts);
-    return (uint64_t)Ts.tv_sec * 1000000000ULL + (uint64_t)Ts.tv_nsec;
-}
+uint64_t osMonotonicNowNs(void);
 
 static inline bool osThreadCreate(InkOsThread* OutThread, InkOsThreadFn Entry, void* Arg)
 {

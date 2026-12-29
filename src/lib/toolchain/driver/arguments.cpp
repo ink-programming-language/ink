@@ -1,354 +1,359 @@
-#include "ink/toolchain/cli/arguments.h"
 #include "ink/toolchain/driver/arguments.h"
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/support/expected.h"
 #include "ink/core/support/macro_utils.h"
-#include "response_file.h"
-
-#include <llvm/Option/Arg.h>
-#include <llvm/Option/ArgList.h>
-#include <llvm/Option/OptTable.h>
-#include <llvm/Option/Option.h>
+#include "ink/toolchain/cli/arguments.h"
+#include "ink/toolchain/cli/option_parser.h"
+#include "ink/toolchain/cli/response_file.h"
 
 #include <algorithm>
-#include <charconv>
-#include <iterator>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 namespace ink::toolchain::driver
 {
     namespace
     {
-        using llvm::opt::DefaultVis;
-        using llvm::opt::Option;
-
-        constexpr unsigned Repeatable = llvm::opt::RenderSeparate << 1;
-        enum OptionId : unsigned
-        {
-            OptINVALID = 0,
-#define OPTION(...) LLVM_MAKE_OPT_ID_WITH_ID_PREFIX(Opt, __VA_ARGS__),
-#include "driver_options.inc"
-#undef OPTION
-        };
-
-#define OPTTABLE_STR_TABLE_CODE
-#include "driver_options.inc"
-#undef OPTTABLE_STR_TABLE_CODE
-#define OPTTABLE_PREFIXES_TABLE_CODE
-#include "driver_options.inc"
-#undef OPTTABLE_PREFIXES_TABLE_CODE
-
-        constexpr llvm::opt::OptTable::Info DriverOptionInfos[] = {
-#define OPTION(...) LLVM_CONSTRUCT_OPT_INFO_WITH_ID_PREFIX(Opt, __VA_ARGS__),
-#include "driver_options.inc"
-#undef OPTION
-        };
-
-        class DriverOptTable final : public llvm::opt::GenericOptTable
-        {
-            public:
-                DriverOptTable()
-                    : GenericOptTable(OptionStrTable, OptionPrefixesTable, DriverOptionInfos)
-                {
-                }
-        };
-
-        const DriverOptTable& driverOptions()
-        {
-            static const DriverOptTable Table;
-            return Table;
-        }
-
-        using cli::Choice;
-        using cli::ColorPolicies;
-        using cli::ErrorFormats;
-
         using Status = std::expected<void, core::Diagnostic>;
-
-        core::Diagnostic makeInvalid(std::string_view Name, std::string Reason)
-        {
-            return core::makeDiagnostic<core::DiagnosticKind::DriverInvalidArgument>({}, std::string(Name), std::move(Reason));
-        }
 
         Status invalid(std::string_view Name, std::string Reason)
         {
-            return std::unexpected(makeInvalid(Name, std::move(Reason)));
+            return std::unexpected(cli::invalidOption(Name, std::move(Reason)));
         }
 
-        template <typename T, std::size_t N>
-        Status setChoice(T& Destination, const Choice<T> (&Table)[N], const Option& Info, std::string_view Value)
+        Status setRequiredPath(std::optional<std::filesystem::path>& Destination, std::string_view Flag, std::string_view Value)
         {
-            const auto* Entry = std::ranges::find(Table, Value, &Choice<T>::Name);
-            INK_RETURN_IF(Entry == std::end(Table), invalid(Info.getPrefixedName(), "unsupported " + Info.getMetaVar().str() + " '" + std::string(Value) + "'"));
-            Destination = Entry->Value;
+            INK_RETURN_IF(Value.empty(), invalid(Flag, "option requires a value"));
+            INK_TRY_ASSIGN(Destination, cli::parsePath(Value, Flag));
             return {};
         }
 
-        Status setPath(std::optional<std::filesystem::path>& Destination, const Option& Info, std::string_view Value)
+        std::string buildEmitHelp()
         {
-            INK_TRY_ASSIGN(Destination, cli::parsePath(Value, Info.getPrefixedName()));
-            return {};
-        }
-
-        Status parseConfigOverrideEntry(DriverCompileRequest& Request, std::string_view Raw)
-        {
-            INK_TRY_ASSIGN(auto Parsed, parseConfigOverride(Raw));
-            Request.ConfigEntries.push_back(DriverConfigEntry{std::move(Parsed.Key), std::move(Parsed.Value)});
-            return {};
-        }
-
-        Status appendList(DriverCompileRequest& Request, const Option& Info, std::string_view Value)
-        {
-            for (;;)
+            std::string Help = "Comma-separated outputs:";
+            for (const auto& Desc : emitDescriptors())
             {
-                const auto Comma = Value.find(',');
-                const auto Part = Value.substr(0, Comma);
-                INK_RETURN_IF(Part.empty(), invalid(Info.getPrefixedName(), "empty list element"));
-                if (Info.getID() == OptTargetFeature)
+                if (Desc.Stage != EmitStage::Unsupported)
                 {
-                    Request.TargetInput.MachineFeatures.emplace_back(Part);
+                    Help.push_back(' ');
+                    Help.append(Desc.Name);
                 }
-                else
-                {
-                    const auto Kind = parseEmitKind(Part);
-                    INK_RETURN_IF(!Kind || describeEmit(*Kind)->Stage == EmitStage::Unsupported, invalid(Info.getPrefixedName(), "unsupported output kind '" + std::string(Part) + "'"));
-                    if (!std::ranges::contains(Request.EmitKinds, *Kind))
-                    {
-                        Request.EmitKinds.push_back(*Kind);
-                    }
-                }
-                INK_RETURN_IF(Comma == Value.npos, {});
-                Value.remove_prefix(Comma + 1U);
             }
+            Help.append(" (repeatable)");
+            return Help;
         }
 
-        Status applyOption(DriverCompileRequest& Request, const Option& Info, std::string_view Value)
+        std::string buildCrateHelp()
         {
-            INK_RETURN_IF(Value.empty() && Info.getKind() != Option::FlagClass, invalid(Info.getPrefixedName(), "option requires a value"));
-            switch (Info.getID())
+            std::string Help = "Output kind:";
+            for (const auto& Desc : crateDescriptors())
             {
-            case OptHelp:
-                Request.ShowHelp = true;
-                break;
-            case OptVersion:
-                Request.ShowVersion = true;
-                break;
-            case OptVerify:
-                Request.VerifyDiagnostics = true;
-                break;
-            case OptNoIncremental:
-                Request.EnableIncremental = false;
-                break;
-            case OptAllowComptimeAbsIo:
-                Request.AllowComptimeAbsIo = true;
-                break;
-            case OptAllowComptimeOutsideIo:
-                Request.AllowComptimeOutsideIo = true;
-                break;
-            case OptVerbose:
-                Request.Verbose = true;
-                break;
-            case OptLogFile:
-                return setPath(Request.LogFile, Info, Value);
-            case OptTimePasses:
-                Request.TimePasses = true;
-                break;
-            case OptDebugShort:
-                Request.DebugInfo = codegen::DebugInfoLevel::Full;
-                break;
-            case OptDebugInfo:
+                if (Desc.Supported)
                 {
-                    const auto Level = codegen::parseDebugInfoLevel(Value);
-                    INK_RETURN_IF(!Level, invalid(Info.getPrefixedName(), "unsupported debug info level '" + std::string(Value) + "'"));
-                    Request.DebugInfo = *Level;
-                    break;
+                    Help.push_back(' ');
+                    Help.append(Desc.Name);
                 }
-            case OptRelocModel:
-                {
-                    const auto Model = codegen::parseRelocModelKind(Value);
-                    INK_RETURN_IF(!Model, invalid(Info.getPrefixedName(), "unsupported relocation model '" + std::string(Value) + "'"));
-                    Request.RelocModel = *Model;
-                    break;
-                }
-            case OptCodeModel:
-                {
-                    const auto Model = codegen::parseCodeModelKind(Value);
-                    INK_RETURN_IF(!Model, invalid(Info.getPrefixedName(), "unsupported code model '" + std::string(Value) + "'"));
-                    Request.CodeModel = *Model;
-                    break;
-                }
-            case OptOptimize:
-                {
-                    const std::string OptSpelling = "O" + std::string(Value);
-                    const auto Level = codegen::parseCodeGenOptLevel(OptSpelling);
-                    INK_RETURN_IF(!Level, invalid(Info.getPrefixedName(), "unsupported optimization level '" + std::string(Value) + "'"));
-                    Request.OptLevel = *Level;
-                    break;
-                }
-            case OptOutput:
-                return setPath(Request.OutputFile, Info, Value);
-            case OptOutputDir:
-                return setPath(Request.OutDir, Info, Value);
-            case OptOutputInkMeta:
-                return setPath(Request.OutputInkMetaFile, Info, Value);
-            case OptPackageRoot:
-                return setPath(Request.PackageRoot, Info, Value);
-            case OptSysroot:
-                return setPath(Request.ExplicitSysroot, Info, Value);
-            case OptNativeToolchain:
-                return setPath(Request.NativeToolchainPath, Info, Value);
-            case OptTargetFeature:
-            case OptEmit:
-                return appendList(Request, Info, Value);
-            case OptCrate:
-                {
-                    const auto Type = parseCrateType(Value);
-                    INK_RETURN_IF(!Type || !supportsCrateType(*Type), invalid(Info.getPrefixedName(), "unsupported crate type '" + std::string(Value) + "'"));
-                    Request.OutputCrateType = *Type;
-                    Request.HasExplicitCrateType = true;
-                    break;
-                }
-            case OptTarget:
-                Request.TargetInput.Triple = Value;
-                break;
-            case OptCpu:
-                Request.TargetInput.Cpu = Value;
-                break;
-            case OptBuildMode:
-                {
-                    const auto Mode = parseDriverBuildMode(Value);
-                    INK_RETURN_IF(!Mode, invalid(Info.getPrefixedName(), "unsupported build mode '" + std::string(Value) + "'"));
-                    Request.BuildMode = *Mode;
-                    break;
-                }
-            case OptInkVersion:
-                Request.ExplicitInkVersion = std::string(Value);
-                break;
-            case OptFeature:
-                {
-                    const auto Separator = Value.find('=');
-                    const auto Setting = Separator == Value.npos ? std::string_view("true") : Value.substr(Separator + 1);
-                    INK_RETURN_UNEXPECTED_IF(Separator == 0 || (Setting != "true" && Setting != "false"), core::makeDiagnostic<core::DiagnosticKind::DriverInvalidConfigOverride>({}, "--feature", "expected NAME[=true|false]"));
-                    Request.Features.emplace_back(Value.substr(0, Separator), Setting == "true");
-                    break;
-                }
-            case OptConfig:
-                return parseConfigOverrideEntry(Request, Value);
-            case OptAbiEnvironment:
-                Request.TargetInput.AbiEnvironment = Value;
-                break;
-            case OptAbiFlag:
-                Request.TargetInput.AbiFlags.emplace_back(Value);
-                break;
-            case OptPackage:
-                Request.PackageName = Value;
-                break;
-            case OptPackageVersion:
-                Request.PackageSemVer = std::string(Value);
-                break;
-            case OptExtern:
-            case OptExternTransitive:
-                {
-                    const auto Eq = Value.find('=');
-                    INK_RETURN_IF(Eq == Value.npos || Eq == 0U || Eq + 1U >= Value.size(), invalid(Info.getPrefixedName(), "expected PKG=PATH"));
-                    std::optional<std::filesystem::path> MetaPath;
-                    INK_TRY(setPath(MetaPath, Info, Value.substr(Eq + 1U)));
-                    Request.ExternDeps.push_back(DriverExternDep{std::string(Value.substr(0U, Eq)), std::move(*MetaPath), Info.getID() == OptExtern});
-                    break;
-                }
-            case OptResourceRoot:
-                {
-                    const auto Eq = Value.find('=');
-                    INK_RETURN_IF(Eq == Value.npos || Eq == 0U || Eq + 1U >= Value.size(), invalid(Info.getPrefixedName(), "expected PKG=DIR"));
-                    std::optional<std::filesystem::path> DirPath;
-                    INK_TRY(setPath(DirPath, Info, Value.substr(Eq + 1U)));
-                    Request.ResourceRoots.emplace_back(std::string(Value.substr(0U, Eq)), std::move(*DirPath));
-                    break;
-                }
-            case OptSearchDir:
-                {
-                    std::string Kind = "all";
-                    std::string_view DirText = Value;
-                    if (const auto Eq = Value.find('='); Eq != Value.npos && Eq > 0U)
-                    {
-                        const std::string_view Prefix = Value.substr(0U, Eq);
-                        if (Prefix == "meta" || Prefix == "native" || Prefix == "all")
+            }
+            return Help;
+        }
+
+        std::string buildBootstrapHelp()
+        {
+            std::string Help = "Bootstrap standard library build mode:";
+            for (const auto Mode : {DriverBootstrapMode::BuildingBuiltin, DriverBootstrapMode::BuildingCore, DriverBootstrapMode::BuildingStdConcurrency})
+            {
+                Help.push_back(' ');
+                Help.append(bootstrapModeName(Mode));
+            }
+            return Help;
+        }
+
+        cli::OptionParser buildDriverParser(DriverCompileRequest& Request, cli::CommonOptions& Common)
+        {
+            cli::OptionParser Parser("Usage: " + std::string(CompilerName) + " [options] <input.ink>...");
+            cli::registerCommonOptions(Parser, Common);
+            registerTargetSpecOptions(Parser, Request.TargetInput, true);
+
+            CodegenOptionBindings CodegenBindings;
+            CodegenBindings.SupportShortDebugFlag = true;
+            CodegenBindings.SetOptLevel = [&Request](codegen::CodeGenOptLevel Level)
+            {
+                Request.OptLevel = Level;
+            };
+            CodegenBindings.SetDebugInfo = [&Request](codegen::DebugInfoLevel Level)
+            {
+                Request.DebugInfo = Level;
+            };
+            CodegenBindings.SetRelocModel = [&Request](codegen::RelocModelKind Model)
+            {
+                Request.RelocModel = Model;
+            };
+            CodegenBindings.SetCodeModel = [&Request](codegen::CodeModelKind Model)
+            {
+                Request.CodeModel = Model;
+            };
+            registerCodegenOptions(Parser, std::move(CodegenBindings));
+
+            Parser.value("--emit", "<kinds>", [&Request](std::string_view Value) -> Status
+                         {
+                             INK_RETURN_IF(Value.empty(), invalid("--emit", "option requires a value"));
+                             for (;;)
+                             {
+                                 const auto Comma = Value.find(',');
+                                 const auto Part = Value.substr(0U, Comma);
+                                 INK_RETURN_IF(Part.empty(), invalid("--emit", "empty list element"));
+                                 const auto Kind = parseEmitKind(Part);
+                                 INK_RETURN_IF(!Kind || describeEmit(*Kind)->Stage == EmitStage::Unsupported, invalid("--emit", "unsupported output kind '" + std::string(Part) + "'"));
+                                 if (!std::ranges::contains(Request.EmitKinds, *Kind))
+                                 {
+                                     Request.EmitKinds.push_back(*Kind);
+                                 }
+                                 INK_RETURN_IF(Comma == Value.npos, {});
+                                 Value.remove_prefix(Comma + 1U);
+                             }
+                         },
+                         buildEmitHelp());
+            Parser.value("--crate-type", "<type>", [&Request](std::string_view Value) -> Status
+                         {
+                             INK_RETURN_IF(Value.empty(), invalid("--crate-type", "option requires a value"));
+                             const auto Type = parseCrateType(Value);
+                             INK_RETURN_IF(!Type || !supportsCrateType(*Type), invalid("--crate-type", "unsupported crate type '" + std::string(Value) + "'"));
+                             Request.OutputCrateType = *Type;
+                             Request.HasExplicitCrateType = true;
+                             return {};
+                         },
+                         buildCrateHelp());
+            Parser.value("--feature", "<name>", [&Request](std::string_view Value) -> Status
+                         {
+                             INK_RETURN_IF(Value.empty(), invalid("--feature", "option requires a value"));
+                             const auto Separator = Value.find('=');
+                             const auto Setting = Separator == Value.npos ? std::string_view("true") : Value.substr(Separator + 1U);
+                             INK_RETURN_UNEXPECTED_IF(Separator == 0U || (Setting != "true" && Setting != "false"), core::makeDiagnostic<core::DiagnosticKind::DriverInvalidConfigOverride>({}, "--feature", "expected NAME[=true|false]"));
+                             Request.Features.emplace_back(Value.substr(0U, Separator), Setting == "true");
+                             return {};
+                         },
+                         "User feature, optionally followed by =true or =false (repeatable)");
+            Parser.value("--config", "<K=V>", [&Request](std::string_view Value) -> Status
+                         {
+                             INK_RETURN_IF(Value.empty(), invalid("--config", "option requires a value"));
+                             INK_TRY_ASSIGN(auto Parsed, parseConfigOverride(Value));
+                             Request.ConfigEntries.push_back(DriverConfigEntry{std::move(Parsed.Key), std::move(Parsed.Value)});
+                             return {};
+                         },
+                         "Preprocessor config override (repeatable)");
+            Parser.value("--build-mode", "<mode>", [&Request](std::string_view Value) -> Status
+                         {
+                             INK_RETURN_IF(Value.empty(), invalid("--build-mode", "option requires a value"));
+                             const auto Mode = parseDriverBuildMode(Value);
+                             INK_RETURN_IF(!Mode, invalid("--build-mode", "unsupported build mode '" + std::string(Value) + "'"));
+                             Request.BuildMode = *Mode;
+                             return {};
+                         },
+                         "Build mode (debug or release)");
+            Parser.value("--ink-version", "<semver>", [&Request](std::string_view Value) -> Status
+                         {
+                             INK_RETURN_IF(Value.empty(), invalid("--ink-version", "option requires a value"));
+                             Request.ExplicitInkVersion = std::string(Value);
+                             return {};
+                         },
+                         "Override ink.version");
+            Parser.value("-o", "<path>", [&Request](std::string_view Value) -> Status
+                         {
+                             return setRequiredPath(Request.OutputFile, "-o", Value);
+                         },
+                         "Primary output path");
+            Parser.value("--out-dir", "<dir>", [&Request](std::string_view Value) -> Status
+                         {
+                             return setRequiredPath(Request.OutDir, "--out-dir", Value);
+                         },
+                         "Directory for other outputs");
+            Parser.value("--output-inkmeta", "<path>", [&Request](std::string_view Value) -> Status
+                         {
+                             return setRequiredPath(Request.OutputInkMetaFile, "--output-inkmeta", Value);
+                         },
+                         "Explicit .inkmeta output path");
+            Parser.flag("--no-incremental", [&Request]() -> Status
                         {
-                            Kind = std::string(Prefix);
-                            DirText = Value.substr(Eq + 1U);
-                        }
-                    }
-                    INK_RETURN_IF(DirText.empty(), invalid(Info.getPrefixedName(), "expected [KIND=]DIR"));
-                    std::optional<std::filesystem::path> DirPath;
-                    INK_TRY(setPath(DirPath, Info, DirText));
-                    Request.SearchDirs.push_back(DriverSearchPath{std::move(Kind), std::move(*DirPath)});
-                    break;
-                }
-            case OptLinkLib:
-                {
-                    std::string Kind;
-                    std::string_view NameText = Value;
-                    if (const auto Eq = Value.find('='); Eq != Value.npos && Eq > 0U)
-                    {
-                        const std::string_view Prefix = Value.substr(0U, Eq);
-                        INK_RETURN_IF(Prefix != "static" && Prefix != "dylib" && Prefix != "framework", invalid(Info.getPrefixedName(), "unsupported library kind '" + std::string(Prefix) + "'"));
-                        Kind = std::string(Prefix);
-                        NameText = Value.substr(Eq + 1U);
-                    }
-                    INK_RETURN_IF(NameText.empty(), invalid(Info.getPrefixedName(), "expected [KIND=]NAME"));
-                    Request.NativeLibs.push_back(DriverNativeLib{std::move(Kind), std::string(NameText)});
-                    break;
-                }
-            case OptLinker:
-                Request.LinkerChoice = std::string(Value);
-                break;
-            case OptLinkArg:
-                Request.LinkerArgs.emplace_back(Value);
-                break;
-            case OptNoCore:
-                INK_RETURN_IF(Request.BootstrapMode != DriverBootstrapMode::Normal && Request.BootstrapMode != DriverBootstrapMode::NoCore, invalid(Info.getPrefixedName(), "cannot be combined with --bootstrap-mode"));
-                Request.BootstrapMode = DriverBootstrapMode::NoCore;
-                break;
-            case OptBootstrapMode:
-                {
-                    INK_RETURN_IF(Request.BootstrapMode == DriverBootstrapMode::NoCore, invalid(Info.getPrefixedName(), "cannot be combined with --no-core"));
-                    const auto Mode = parseBootstrapMode(Value);
-                    INK_RETURN_IF(!Mode, invalid(Info.getPrefixedName(), "unsupported bootstrap mode '" + std::string(Value) + "'"));
-                    Request.BootstrapMode = *Mode;
-                    break;
-                }
-            case OptLimit:
-                return Request.LimitOverrides.parseAndAddOverride(Value);
-            case OptComptimeMaxSteps:
-                return Request.LimitOverrides.set(core::ConfigKind::ComptimeMaxSteps, std::string(Value));
-            case OptComptimeMaxCallDepth:
-                return Request.LimitOverrides.set(core::ConfigKind::ComptimeMaxCallDepth, std::string(Value));
-            case OptComptimeMaxHeapBytes:
-                return Request.LimitOverrides.set(core::ConfigKind::ComptimeMaxHeapBytes, std::string(Value));
-            case OptComptimeMaxHeapSlots:
-                return Request.LimitOverrides.set(core::ConfigKind::ComptimeMaxHeapSlots, std::string(Value));
-            case OptTemplateMaxDepth:
-                return Request.LimitOverrides.set(core::ConfigKind::TemplateMaxInstantiationDepth, std::string(Value));
-            case OptPreprocMaxDepth:
-                return Request.LimitOverrides.set(core::ConfigKind::PreprocessorMaxNestingDepth, std::string(Value));
-            case OptParserMaxDepth:
-                return Request.LimitOverrides.set(core::ConfigKind::ParserMaxRecursionDepth, std::string(Value));
-            case OptAllow:
-            case OptWarn:
-            case OptDeny:
-                {
-                    const auto Level = Info.getID() == OptAllow ? core::LintOverrideLevel::Allow : (Info.getID() == OptWarn ? core::LintOverrideLevel::Warn : core::LintOverrideLevel::Deny);
-                    Request.LintOverrides.push_back({std::string(Value), Level});
-                    break;
-                }
-            case OptErrorFormat:
-                return setChoice(Request.DiagStyle, ErrorFormats, Info, Value);
-            case OptColor:
-                return setChoice(Request.Color, ColorPolicies, Info, Value);
-            default:
-                return invalid(Info.getPrefixedName(), "unknown option");
-            }
-            return {};
+                            Request.EnableIncremental = false;
+                            return {};
+                        },
+                        "Disable same-package incremental reuse");
+            Parser.value("--package-name,--package", "<name>", [&Request](std::string_view Value) -> Status
+                         {
+                             INK_RETURN_IF(Value.empty(), invalid("--package-name", "option requires a value"));
+                             Request.PackageName = Value;
+                             return {};
+                         },
+                         "Package name");
+            Parser.value("--package-version", "<semver>", [&Request](std::string_view Value) -> Status
+                         {
+                             INK_RETURN_IF(Value.empty(), invalid("--package-version", "option requires a value"));
+                             Request.PackageSemVer = std::string(Value);
+                             return {};
+                         },
+                         "Package semantic version");
+            Parser.value("--package-root", "<dir>", [&Request](std::string_view Value) -> Status
+                         {
+                             return setRequiredPath(Request.PackageRoot, "--package-root", Value);
+                         },
+                         "Package source root (required for multiple inputs, requires --package-name)");
+            Parser.value("--extern", "<PKG=PATH>", [&Request](std::string_view Value) -> Status
+                         {
+                             INK_RETURN_IF(Value.empty(), invalid("--extern", "option requires a value"));
+                             const auto Eq = Value.find('=');
+                             INK_RETURN_IF(Eq == Value.npos || Eq == 0U || Eq + 1U >= Value.size(), invalid("--extern", "expected PKG=PATH"));
+                             std::optional<std::filesystem::path> MetaPath;
+                             INK_TRY(setRequiredPath(MetaPath, "--extern", Value.substr(Eq + 1U)));
+                             Request.ExternDeps.push_back(DriverExternDep{std::string(Value.substr(0U, Eq)), std::move(*MetaPath), true});
+                             return {};
+                         },
+                         "Direct dependency .inkmeta (repeatable)");
+            Parser.value("--extern-transitive", "<PKG=PATH>", [&Request](std::string_view Value) -> Status
+                         {
+                             INK_RETURN_IF(Value.empty(), invalid("--extern-transitive", "option requires a value"));
+                             const auto Eq = Value.find('=');
+                             INK_RETURN_IF(Eq == Value.npos || Eq == 0U || Eq + 1U >= Value.size(), invalid("--extern-transitive", "expected PKG=PATH"));
+                             std::optional<std::filesystem::path> MetaPath;
+                             INK_TRY(setRequiredPath(MetaPath, "--extern-transitive", Value.substr(Eq + 1U)));
+                             Request.ExternDeps.push_back(DriverExternDep{std::string(Value.substr(0U, Eq)), std::move(*MetaPath), false});
+                             return {};
+                         },
+                         "Transitive dependency .inkmeta (repeatable)");
+            Parser.value("--resource-root", "<PKG=DIR>", [&Request](std::string_view Value) -> Status
+                         {
+                             INK_RETURN_IF(Value.empty(), invalid("--resource-root", "option requires a value"));
+                             const auto Eq = Value.find('=');
+                             INK_RETURN_IF(Eq == Value.npos || Eq == 0U || Eq + 1U >= Value.size(), invalid("--resource-root", "expected PKG=DIR"));
+                             std::optional<std::filesystem::path> DirPath;
+                             INK_TRY(setRequiredPath(DirPath, "--resource-root", Value.substr(Eq + 1U)));
+                             Request.ResourceRoots.emplace_back(std::string(Value.substr(0U, Eq)), std::move(*DirPath));
+                             return {};
+                         },
+                         "Resource root for dependency compile-time readFile (repeatable)");
+            Parser.value("-L", "<dir>", [&Request](std::string_view Value) -> Status
+                         {
+                             INK_RETURN_IF(Value.empty(), invalid("-L", "option requires a value"));
+                             std::string Kind = "all";
+                             std::string_view DirText = Value;
+                             if (const auto Eq = Value.find('='); Eq != Value.npos && Eq > 0U)
+                             {
+                                 const std::string_view Prefix = Value.substr(0U, Eq);
+                                 if (Prefix == "meta" || Prefix == "native" || Prefix == "all")
+                                 {
+                                     Kind = std::string(Prefix);
+                                     DirText = Value.substr(Eq + 1U);
+                                 }
+                             }
+                             INK_RETURN_IF(DirText.empty(), invalid("-L", "expected [KIND=]DIR"));
+                             std::optional<std::filesystem::path> DirPath;
+                             INK_TRY(setRequiredPath(DirPath, "-L", DirText));
+                             Request.SearchDirs.push_back(DriverSearchPath{std::move(Kind), std::move(*DirPath)});
+                             return {};
+                         },
+                         "Additional search path ([KIND=]DIR) (repeatable)", true);
+            Parser.value("-l", "<lib>", [&Request](std::string_view Value) -> Status
+                         {
+                             INK_RETURN_IF(Value.empty(), invalid("-l", "option requires a value"));
+                             std::string Kind;
+                             std::string_view NameText = Value;
+                             if (const auto Eq = Value.find('='); Eq != Value.npos && Eq > 0U)
+                             {
+                                 const std::string_view Prefix = Value.substr(0U, Eq);
+                                 INK_RETURN_IF(Prefix != "static" && Prefix != "dylib" && Prefix != "framework", invalid("-l", "unsupported library kind '" + std::string(Prefix) + "'"));
+                                 Kind = std::string(Prefix);
+                                 NameText = Value.substr(Eq + 1U);
+                             }
+                             INK_RETURN_IF(NameText.empty(), invalid("-l", "expected [KIND=]NAME"));
+                             Request.NativeLibs.push_back(DriverNativeLib{std::move(Kind), std::string(NameText)});
+                             return {};
+                         },
+                         "Native link library ([KIND=]NAME) (repeatable)", true);
+            Parser.flag("--no-core", [&Request]() -> Status
+                        {
+                            INK_RETURN_IF(Request.BootstrapMode != DriverBootstrapMode::Normal && Request.BootstrapMode != DriverBootstrapMode::NoCore, invalid("--no-core", "cannot be combined with --bootstrap-mode"));
+                            Request.BootstrapMode = DriverBootstrapMode::NoCore;
+                            return {};
+                        },
+                        "Disable automatic loading of std.core");
+            Parser.value("--bootstrap-mode", "<mode>", [&Request](std::string_view Value) -> Status
+                         {
+                             INK_RETURN_IF(Value.empty(), invalid("--bootstrap-mode", "option requires a value"));
+                             INK_RETURN_IF(Request.BootstrapMode == DriverBootstrapMode::NoCore, invalid("--bootstrap-mode", "cannot be combined with --no-core"));
+                             const auto Mode = parseBootstrapMode(Value);
+                             INK_RETURN_IF(!Mode, invalid("--bootstrap-mode", "unsupported bootstrap mode '" + std::string(Value) + "'"));
+                             Request.BootstrapMode = *Mode;
+                             return {};
+                         },
+                         buildBootstrapHelp());
+            Parser.value("--sysroot", "<dir>", [&Request](std::string_view Value) -> Status
+                         {
+                             return setRequiredPath(Request.ExplicitSysroot, "--sysroot", Value);
+                         },
+                         "Explicit Ink sysroot directory");
+            Parser.value("--native-toolchain", "<path>", [&Request](std::string_view Value) -> Status
+                         {
+                             return setRequiredPath(Request.NativeToolchainPath, "--native-toolchain", Value);
+                         },
+                         "Native toolchain specification path");
+            Parser.value("--linker", "<choice>", [&Request](std::string_view Value) -> Status
+                         {
+                             INK_RETURN_IF(Value.empty(), invalid("--linker", "option requires a value"));
+                             Request.LinkerChoice = std::string(Value);
+                             return {};
+                         },
+                         "Linker choice (lld, system, or path)");
+            Parser.value("--link-arg", "<arg>", [&Request](std::string_view Value) -> Status
+                         {
+                             INK_RETURN_IF(Value.empty(), invalid("--link-arg", "option requires a value"));
+                             Request.LinkerArgs.emplace_back(Value);
+                             return {};
+                         },
+                         "Pass raw argument to native linker (repeatable)");
+            Parser.flag("--allow-comptime-abs-io", Request.AllowComptimeAbsIo, "Allow compile-time absolute path I/O");
+            Parser.flag("--allow-comptime-outside-io", Request.AllowComptimeOutsideIo, "Allow compile-time file I/O outside package root");
+            Parser.flag("--time-passes", Request.TimePasses, "Report elapsed time for compilation phases");
+            Parser.flag("--verify-diagnostics", Request.VerifyDiagnostics, "Verify inline // expected-* diagnostic markers");
+            Parser.value("--config-limit", "<K=V>", [&Request](std::string_view Value) -> Status
+                         {
+                             INK_RETURN_IF(Value.empty(), invalid("--config-limit", "option requires a value"));
+                             return Request.LimitOverrides.parseAndAddOverride(Value);
+                         },
+                         "Override a request config limit (repeatable)");
+
+#define INK_CONFIG_LIMIT(Group, Kind, EnvironmentName, SnakeKey, CliFlag, TomlKey, Type, DefaultValue, Minimum) \
+    Parser.value("--" CliFlag, "<N>", [&Request](std::string_view Value) -> Status {                            \
+        INK_RETURN_IF(Value.empty(), invalid("--" CliFlag, "option requires a value"));                         \
+        return Request.LimitOverrides.set(core::ConfigKind::Kind, std::string(Value));                          \
+    },                                                                                                          \
+                 "Override " CliFlag " resource limit");
+#include "ink/core/config/config.def"
+#undef INK_CONFIG_LIMIT
+
+            Parser.value("-A", "<lint>", [&Request](std::string_view Value) -> Status
+                         {
+                             INK_RETURN_IF(Value.empty(), invalid("-A", "option requires a value"));
+                             Request.LintOverrides.push_back({std::string(Value), core::LintOverrideLevel::Allow});
+                             return {};
+                         },
+                         "Allow lint (repeatable)");
+            Parser.value("-W", "<lint>", [&Request](std::string_view Value) -> Status
+                         {
+                             INK_RETURN_IF(Value.empty(), invalid("-W", "option requires a value"));
+                             Request.LintOverrides.push_back({std::string(Value), core::LintOverrideLevel::Warn});
+                             return {};
+                         },
+                         "Warn on lint (repeatable)");
+            Parser.value("-D", "<lint>", [&Request](std::string_view Value) -> Status
+                         {
+                             INK_RETURN_IF(Value.empty(), invalid("-D", "option requires a value"));
+                             Request.LintOverrides.push_back({std::string(Value), core::LintOverrideLevel::Deny});
+                             return {};
+                         },
+                         "Deny lint (repeatable)");
+            return Parser;
         }
     } // namespace
 
@@ -358,49 +363,53 @@ namespace ink::toolchain::driver
         Request.ExecutablePath = std::move(ExecutablePath);
         Request.EnvInkSysroot = readSysrootEnvironment();
         Request.Environment = core::ConfigEnvironmentSnapshot::captureCurrentEnvironment();
-        std::optional<std::string> Pending;
-        bool PositionalOnly = false;
-        const auto CanExpand = [&](std::string_view) -> bool
+
+        cli::CommonOptions Common;
+        cli::OptionParser Parser = buildDriverParser(Request, Common);
+
+        static constexpr std::string_view SkipFlags[] = {"--link-arg"};
+        cli::prescanDiagnosticFormat(RawArgs, Common.ErrorStyle, Common.Color, SkipFlags);
+        if (ParsedStyle)
         {
-            return !Pending && !PositionalOnly;
-        };
-        const auto Consume = [&](std::string_view Arg) -> Status
+            *ParsedStyle = Common.ErrorStyle;
+        }
+        if (ParsedColor)
         {
-            INK_RETURN_IF(Arg.contains('\0'), invalid(Arg, "argument contains a null byte"));
-            if (!Pending && !PositionalOnly && Arg == "--")
-            {
-                PositionalOnly = true;
-                return {};
-            }
-            if (!Pending && (PositionalOnly || !Arg.starts_with('-')))
-            {
-                auto Path = pathFromUtf8(Arg);
-                INK_RETURN_IF(!Path || Path->empty(), invalid(Arg, "invalid input file name"));
-                Request.InputFiles.push_back(std::move(*Path));
-                return {};
-            }
-            const std::string Token(Arg);
-            const char* Words[] = {Pending ? Pending->c_str() : nullptr, Token.c_str()};
-            const llvm::opt::InputArgList Args(Words + (Pending ? 0 : 1), std::end(Words));
-            unsigned Index = 0;
-            const auto Parsed = driverOptions().ParseOneArg(Args, Index);
-            if (!Parsed)
-            {
-                Pending = Token;
-                return {};
-            }
-            const auto& Info = Parsed->getOption();
-            if (Info.getID() == OptUNKNOWN || Info.getID() == OptINPUT)
-            {
-                const auto Eq = Arg.starts_with("--") ? Arg.find('=') : Arg.npos;
-                return invalid(Arg.substr(0, Eq), "unknown option");
-            }
-            INK_RETURN_IF(Info.getKind() == Option::FlagClass && Parsed->getNumValues() != 0U, invalid(Info.getPrefixedName(), "option takes no value"));
-            auto Result = applyOption(Request, Info, Parsed->getNumValues() == 0 ? std::string_view{} : Parsed->getValue());
-            Pending.reset();
-            return Result;
+            *ParsedColor = Common.Color;
+        }
+
+        const auto TakesSeparateValue = [&Parser](std::string_view Arg) -> bool
+        {
+            return Parser.takesSeparateValue(Arg);
         };
-        auto Result = forEachArgument(RawArgs, Consume, ResponseFileExpander::DefaultMaxDepth, CanExpand);
+        std::vector<std::string> Expanded;
+        if (auto ExpandRes = cli::ResponseFileExpander::expandInto(RawArgs, Expanded, TakesSeparateValue); !ExpandRes)
+        {
+            cli::prescanDiagnosticFormat(Expanded, Common.ErrorStyle, Common.Color, SkipFlags);
+            if (ParsedStyle)
+            {
+                *ParsedStyle = Common.ErrorStyle;
+            }
+            if (ParsedColor)
+            {
+                *ParsedColor = Common.Color;
+            }
+            return std::unexpected(std::move(ExpandRes.error()));
+        }
+
+        cli::OptionParseOptions ParseOpts;
+        ParseOpts.CaptureDoubleDashTail = false;
+        ParseOpts.AllowBareDashPositional = false;
+        auto Parsed = Parser.parse(Expanded, ParseOpts);
+        Request.DiagStyle = Common.ErrorStyle;
+        Request.Color = Common.Color;
+        Request.Verbose = Common.Verbose;
+        Request.ShowHelp = Common.ShowHelp;
+        Request.ShowVersion = Common.ShowVersion;
+        if (Common.LogFile.has_value())
+        {
+            Request.LogFile = core::validatedPath(*Common.LogFile);
+        }
         if (ParsedStyle)
         {
             *ParsedStyle = Request.DiagStyle;
@@ -409,98 +418,25 @@ namespace ink::toolchain::driver
         {
             *ParsedColor = Request.Color;
         }
-        INK_TRY(std::move(Result));
-        INK_RETURN_UNEXPECTED_IF(Pending, makeInvalid(*Pending, "option requires a value"));
-        INK_TRY(cli::validateLogDestination(Request.DiagStyle, Request.Verbose || Request.TimePasses, Request.LogFile.has_value()));
+        if (!Parsed)
+        {
+            return std::unexpected(std::move(Parsed.error()));
+        }
+
+        for (const std::string& Input : Parsed->Positionals)
+        {
+            auto Path = core::pathFromUtf8(Input);
+            INK_RETURN_UNEXPECTED_IF(!Path || Path->empty(), cli::invalidOption(Input, "invalid input file name"));
+            Request.InputFiles.push_back(std::move(*Path));
+        }
+        INK_TRY(Common.validate(Request.TimePasses));
         return Request;
     }
 
     std::string buildHelpText()
     {
-        constexpr std::size_t OptionNameWidth = 30;
-        std::string Text = "Usage: " + std::string(CompilerName) + " [options] <input.ink>...\nOptions:\n";
-        for (const auto& Row : DriverOptionInfos)
-        {
-            if (!Row.HelpText)
-            {
-                continue;
-            }
-            const auto Info = driverOptions().getOption(Row.ID);
-            std::string Name = Info.getPrefixedName().str();
-            for (const auto& Alias : DriverOptionInfos)
-            {
-                if (Alias.AliasID == Row.ID && Alias.Kind != Option::JoinedClass)
-                {
-                    Name += ", ";
-                    Name += Alias.getPrefixedName(OptionStrTable);
-                }
-            }
-            if (Row.MetaVar)
-            {
-                Name += Info.getKind() == Option::JoinedOrSeparateClass ? "<" : (Info.getPrefixedName().starts_with("--") ? "=<" : " <");
-                Name += Row.MetaVar;
-                Name += ">";
-            }
-            Text += "  " + Name + std::string(Name.size() < OptionNameWidth ? OptionNameWidth - Name.size() : 1, ' ');
-            Text += Row.HelpText;
-            const auto AppendChoice = [&](std::string_view ChoiceName)
-            {
-                Text += " ";
-                Text += ChoiceName;
-            };
-            if (Info.getID() == OptErrorFormat)
-            {
-                for (const auto& Entry : ErrorFormats)
-                {
-                    AppendChoice(Entry.Name);
-                }
-            }
-            if (Info.getID() == OptColor)
-            {
-                for (const auto& Entry : ColorPolicies)
-                {
-                    AppendChoice(Entry.Name);
-                }
-            }
-            if (Info.getID() == OptOptimize)
-            {
-#define INK_CODEGEN_OPT_LEVEL(Name, Id, Spelling, ...) AppendChoice(std::string_view(Spelling).starts_with('O') ? std::string_view(Spelling).substr(1U) : std::string_view(Spelling));
-#include "ink/codegen/codegen_options.def"
-#undef INK_CODEGEN_OPT_LEVEL
-            }
-            if (Info.getID() == OptEmit)
-            {
-                for (const auto& Desc : emitDescriptors())
-                {
-                    if (Desc.Stage != EmitStage::Unsupported)
-                    {
-                        AppendChoice(Desc.Name);
-                    }
-                }
-            }
-            if (Info.getID() == OptCrate)
-            {
-                for (const auto& Desc : crateDescriptors())
-                {
-                    if (Desc.Supported)
-                    {
-                        AppendChoice(Desc.Name);
-                    }
-                }
-            }
-            if (Info.getID() == OptBootstrapMode)
-            {
-                for (const auto Mode : {DriverBootstrapMode::BuildingBuiltin, DriverBootstrapMode::BuildingCore, DriverBootstrapMode::BuildingStdConcurrency})
-                {
-                    AppendChoice(bootstrapModeName(Mode));
-                }
-            }
-            if (Info.hasFlag(Repeatable))
-            {
-                Text += " (repeatable)";
-            }
-            Text += '\n';
-        }
-        return Text;
+        DriverCompileRequest Dummy;
+        cli::CommonOptions Common;
+        return buildDriverParser(Dummy, Common).helpText();
     }
 } // namespace ink::toolchain::driver
