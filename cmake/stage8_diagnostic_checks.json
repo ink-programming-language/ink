@@ -1,0 +1,9 @@
+{
+    "LintClientTest.AllCategoriesSuppressionProfilesAndFixSuggestion": {"task": "8.1", "rule": "arch-quality-lint", "layer": "diagnostic", "diagnostics": ["INK-L0003"]},
+    "LintClientTest.FixItEngineDryRunConflictRollbackAndExternalWriteSafety": {"task": "8.1", "rule": "arch-quality-lint", "layer": "diagnostic", "diagnostics": ["INK-L0004"]},
+    "FfiGenClientTest.CHeaderExporterC11AndCpp17WithLayoutsRecursiveStructsAndRejections": {"task": "8.3", "rule": "arch-ecosystem-ffigen", "layer": "diagnostic", "diagnostics": ["INK-L0007"]},
+    "FfiGenClientTest.ClangHeaderImporterBehaviorAndTargetConflictDetection": {"task": "8.3", "rule": "arch-ecosystem-ffigen", "layer": "diagnostic", "diagnostics": ["INK-L0008"]},
+    "FfiGenClientTest.ClangHeaderImporterRealHeaderAndUnsupportedBitfield": {"task": "8.3", "rule": "arch-ecosystem-ffigen", "layer": "diagnostic", "diagnostics": ["INK-L0011"]},
+    "ToolchainMgrClientTest.PrecedenceOverridesComponentsAndNoSilentFallback": {"task": "8.4", "rule": "arch-ecosystem-inkup", "layer": "diagnostic", "diagnostics": ["INK-L0010"]},
+    "ProcessLoaderTest.InitialLoadAppendSharedStateReentrancyAllocatorImmutabilityAndShutdown": {"task": "8.6", "rule": "arch-driver-managed-loader", "layer": "diagnostic", "diagnostics": ["INK-D0010"]}
+}

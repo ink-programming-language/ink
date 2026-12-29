@@ -632,10 +632,12 @@ public func divide(x: i32, y: i32) -> i32 { return x / y; }
         }
         EXPECT_FALSE(parseCodeGenOptLevel("O4"));
         EXPECT_FALSE(parseCodeGenOptLevel("-O2"));
-        for (const auto Debug : {DebugInfoLevel::LineTablesOnly, DebugInfoLevel::Full})
+        for (const auto Debug : {DebugInfoLevel::None, DebugInfoLevel::LineTablesOnly, DebugInfoLevel::Full})
         {
             Options.DebugInfo = Debug;
-            INK_ASSERT_ERROR_DIAGNOSTIC(BackendEmitter::create(Options), CodeGenTargetInitFailed);
+            const auto Backend = BackendEmitter::create(Options);
+            ASSERT_TRUE(Backend);
+            EXPECT_EQ((*Backend)->buildKey().DebugInfo, Debug);
         }
         Options.DebugInfo = DebugInfoLevel::None;
         Options.RelocModel = RelocModelKind::ROPI;

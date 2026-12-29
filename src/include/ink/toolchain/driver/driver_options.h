@@ -32,6 +32,15 @@ namespace ink::toolchain::driver
     std::optional<DriverBootstrapMode> parseBootstrapMode(std::string_view Text) noexcept;
     std::string_view bootstrapModeName(DriverBootstrapMode Mode) noexcept;
 
+    enum class DriverBuildMode : std::uint8_t
+    {
+        Debug = 0,
+        Release = 1,
+    };
+
+    std::optional<DriverBuildMode> parseDriverBuildMode(std::string_view Text) noexcept;
+    std::string_view driverBuildModeName(DriverBuildMode Mode) noexcept;
+
     enum class CrateType : std::uint8_t
     {
         Bin = 0,
@@ -46,13 +55,15 @@ namespace ink::toolchain::driver
         Tokens = 0,
         Preproc = 1,
         Ast = 2,
-        Hir = 3,
-        LlvmIr = 4,
-        LlvmBc = 5,
-        Asm = 6,
-        Obj = 7,
-        InkMeta = 8,
-        Link = 9,
+        ExpandedAst = 3,
+        Hir = 4,
+        DepInfo = 5,
+        LlvmIr = 6,
+        LlvmBc = 7,
+        Asm = 8,
+        Obj = 9,
+        InkMeta = 10,
+        Link = 11,
     };
 
     struct CrateDescriptor
@@ -76,6 +87,7 @@ namespace ink::toolchain::driver
         Parse,
         Sema,
         Backend,
+        Link,
         Unsupported,
     };
 
@@ -150,6 +162,8 @@ namespace ink::toolchain::driver
             std::optional<std::filesystem::path> ExecutablePath;
             std::string NormalizedTriple;
             bool RequireTargetLibDir = false;
+            std::optional<DriverBootstrapMode> BootstrapMode;
+            bool RequireRuntimeLib = false;
     };
 
     struct ResolvedSysroot
@@ -157,6 +171,10 @@ namespace ink::toolchain::driver
             std::filesystem::path RootDir;
             std::filesystem::path TargetLibDir;
             bool Exists = false;
+            std::optional<std::filesystem::path> BuiltinInkMetaPath;
+            std::optional<std::filesystem::path> CoreInkMetaPath;
+            std::optional<std::filesystem::path> RuntimeStaticLibPath;
+            std::vector<std::pair<std::string, std::filesystem::path>> StdPackages;
     };
 
     class SysrootLocator final

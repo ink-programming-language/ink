@@ -539,6 +539,31 @@ namespace ink::sema
             {
                 Initial->AppliedAttrs = Attrs;
                 Initial->InheritedAllowLintMask |= AttrResolver.collectAllowLintMask(Attrs);
+                std::vector<core::Name> ExtNames;
+                bool AllowAll = false;
+                for (const AppliedAttribute& Attr : Attrs)
+                {
+                    if (Attr.BuiltinKind != BuiltinAttrKind::Allow)
+                    {
+                        continue;
+                    }
+                    for (const auto& LintIdent : Attr.RawLintIdentifiers)
+                    {
+                        const std::string_view NameText = core::NamePool::instance().text(LintIdent.Name);
+                        if (NameText == "all")
+                        {
+                            AllowAll = true;
+                        }
+                        else if (Session.context().lintRegistry().isExtension(NameText))
+                        {
+                            ExtNames.push_back(LintIdent.Name);
+                        }
+                    }
+                }
+                if (AllowAll || !ExtNames.empty())
+                {
+                    Session.recordExtensionLintScope(InstantiatedDeclKey{Header.Def, nullptr}, ExtNames, AllowAll);
+                }
                 Initial->AttributeEvaluationFailed = Session.diagEmitter().hardErrorCount() > Before;
             }
             return Attrs;

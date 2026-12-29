@@ -72,6 +72,8 @@ namespace ink::sema
             static bool bindCoreModuleDeclarations(SemaSession& Session, std::span<const ModuleId> CoreModules);
             static bool bindTaskModuleDeclarations(SemaSession& Session, ModuleId TaskModule);
             static bool bindIterModuleDeclarations(SemaSession& Session, ModuleId IterModule);
+            static bool bindCollectionsModuleDeclarations(SemaSession& Session, ModuleId CollectionsModule);
+            static bool bindConcurrencyModuleDeclarations(SemaSession& Session, ModuleId ConcurrencyModule);
 
             bool preregisterStaticDecls(ExpandedContainer& Record, std::span<const frontend::ast::Decl* const> RawDecls, HygieneId BaseHygiene, std::span<const ExpansionPoint> Chain = {});
             bool expandInstantiatedContainer(hir::DefId ContainerDef, const hir::MonomorphKey* InstanceKey, ScopeId SubstScope, const TemplateSkeleton& Skeleton);

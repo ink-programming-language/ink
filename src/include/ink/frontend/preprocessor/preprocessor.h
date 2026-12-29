@@ -254,17 +254,57 @@ namespace ink::frontend::preprocessor
             bool HasOpaqueCustomFunction = false;
     };
 
+    class InactiveRangeReceiver
+    {
+        public:
+            virtual ~InactiveRangeReceiver() = default;
+            virtual void onInactiveRange(core::SourceId Source, core::SourceRange Span) = 0;
+    };
+
+    class CollectingInactiveRangeReceiver final : public InactiveRangeReceiver
+    {
+        public:
+            void onInactiveRange(core::SourceId Source, core::SourceRange Span) override
+            {
+                (void)Source;
+                Ranges.push_back(Span);
+            }
+
+            const std::vector<core::SourceRange>& ranges() const noexcept
+            {
+                return Ranges;
+            }
+
+            std::vector<core::SourceRange> takeRanges() noexcept
+            {
+                return std::move(Ranges);
+            }
+
+            void clear() noexcept
+            {
+                Ranges.clear();
+            }
+
+        private:
+            std::vector<core::SourceRange> Ranges;
+    };
+
+    struct PreprocessOptions
+    {
+            InactiveRangeReceiver* InactiveRanges = nullptr;
+    };
+
     // Token stream emitted by Layer 1 preprocessing. Inactive branch tokens are removed while
     // original SourceRanges and PrePruneOrdinals remain untouched.
     class PreprocessedBuffer final : public tokenizer::TokenBuffer
     {
         private:
             PreprocessedBuffer() = default;
-            friend PreprocessedBuffer preprocess(FrontendContext& Context, const tokenizer::TokenizedBuffer& Input, const PreprocessorEnvironment& Environment);
+            friend PreprocessedBuffer preprocess(FrontendContext& Context, const tokenizer::TokenizedBuffer& Input, const PreprocessorEnvironment& Environment, const PreprocessOptions& Options);
     };
 
     // The environment is borrowed for this call only.
-    PreprocessedBuffer preprocess(FrontendContext& Context, const tokenizer::TokenizedBuffer& Input, const PreprocessorEnvironment& Environment);
+    PreprocessedBuffer preprocess(FrontendContext& Context, const tokenizer::TokenizedBuffer& Input, const PreprocessorEnvironment& Environment, const PreprocessOptions& Options = {});
 } // namespace ink::frontend::preprocessor
 
 #endif

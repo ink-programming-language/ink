@@ -510,6 +510,87 @@ namespace ink::hir
                 return Direct(repeated(Form::Array, Element, Floats.Count));
             }
         }
+        if (Target.arch() == target::TargetArch::RiscV32 || Target.arch() == target::TargetArch::RiscV64)
+        {
+            const std::uint64_t XLenBytes = Target.pointerByteWidth();
+            // Step 1: Hard-float double ABI (ILP32D / LP64D) attempts FP struct flattening for return values and fixed parameters.
+            if (Target.isRiscVHardFloatDoubleAbi() && (IsReturn || !IsVariadicTail) && HasShape && !Layout.IsUnion && !Shape.HasUnion && !Shape.HasUnalignedField && !Shape.Slots.empty() && Shape.Slots.size() <= 2U)
+            {
+                std::uint32_t NeedFP = 0U;
+                std::uint32_t NeedGP = 0U;
+                bool Eligible = true;
+                for (const Slot& S : Shape.Slots)
+                {
+                    if (S.Kind == Form::Float)
+                    {
+                        if (S.Size > 8U)
+                        {
+                            Eligible = false;
+                            break;
+                        }
+                        ++NeedFP;
+                    }
+                    else
+                    {
+                        if (S.Size > XLenBytes)
+                        {
+                            Eligible = false;
+                            break;
+                        }
+                        ++NeedGP;
+                    }
+                }
+                const bool FitsQuota = Eligible && NeedFP > 0U && (IsReturn ? (NeedFP <= 2U && NeedGP <= 2U) : (NeedFP <= State->RemainingRiscVFP && NeedGP <= State->RemainingGP));
+                if (FitsQuota)
+                {
+                    if (!IsReturn)
+                    {
+                        State->RemainingRiscVFP -= NeedFP;
+                        State->RemainingGP -= NeedGP;
+                    }
+                    Result.ParamRole = LoweredParamRole::DirectAggregate;
+                    for (const Slot& S : Shape.Slots)
+                    {
+                        Result.Components.push_back(Shape.scalar(S));
+                    }
+                    return Result;
+                }
+            }
+
+            // Step 2: Integer classification fallback (soft-float, non-eligible structs, unions, exhausted FP quota, or variadic tail).
+            if (HasShape && Size <= XLenBytes)
+            {
+                if (!IsReturn && State->RemainingGP != 0U)
+                {
+                    --State->RemainingGP;
+                }
+                return Direct(integer(XLenBytes));
+            }
+            if (HasShape && Size <= 2U * XLenBytes)
+            {
+                const bool DoubleAligned = Layout.ByteAlign >= 2U * XLenBytes;
+                if (!IsReturn)
+                {
+                    if (IsVariadicTail && DoubleAligned && (State->RemainingGP % 2U) == 1U)
+                    {
+                        --State->RemainingGP;
+                    }
+                    State->RemainingGP -= std::min<std::uint32_t>(State->RemainingGP, 2U);
+                }
+                if (DoubleAligned)
+                {
+                    return Direct(integer(2U * XLenBytes));
+                }
+                return Direct(repeated(Form::Array, integer(XLenBytes), 2U));
+            }
+            // Larger than 2 * XLEN: indirect caller copy pointer for params (consuming 1 GP reg if available), sret for return.
+            if (!IsReturn && State->RemainingGP != 0U)
+            {
+                --State->RemainingGP;
+            }
+            Result.ParamRole = LoweredParamRole::IndirectCallerCopyPtr;
+            return Result;
+        }
         if (Target.arch() == target::TargetArch::AArch64)
         {
             INK_RETURN_IF(!HasShape || Size > 16U, Result);

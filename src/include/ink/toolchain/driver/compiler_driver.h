@@ -23,6 +23,7 @@ namespace ink::toolchain::driver
     {
             int ExitCode = core::ToolExitCode::Success;
             bool Succeeded = false;
+            bool ReusedIncrementalCache = false;
             std::vector<std::filesystem::path> EmittedFiles;
             std::string EmittedHirText;
             bool Cancelled = false;
@@ -31,6 +32,8 @@ namespace ink::toolchain::driver
             std::optional<inkmeta::BackendBuildKey> BuildKey;
             std::vector<inkmeta::CompilerSupportRef> RequiredCompilerSupport;
             std::vector<inkmeta::CompilerSupportRef> AssemblyCompilerSupport;
+            std::optional<std::filesystem::path> PublishedInkMetaPath;
+            std::vector<std::pair<std::string, std::uint64_t>> PassTimingsMicros;
             std::string StdoutText;
     };
 

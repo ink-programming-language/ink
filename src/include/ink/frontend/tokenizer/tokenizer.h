@@ -57,9 +57,61 @@ namespace ink::frontend::tokenizer
             std::vector<LineCommentRecord> Comments;
     };
 
+    enum class TriviaKind : std::uint8_t
+    {
+        Whitespace,
+        Newline,
+        LineComment,
+        BlockComment,
+    };
+
+    struct TriviaToken
+    {
+            TriviaKind Kind = TriviaKind::Whitespace;
+            core::SourceRange Span;
+
+            bool operator==(const TriviaToken& Other) const noexcept = default;
+    };
+
+    class TriviaReceiver
+    {
+        public:
+            virtual ~TriviaReceiver() = default;
+            virtual void onTrivia(core::SourceId Source, TriviaToken Piece) = 0;
+    };
+
+    class CollectingTriviaReceiver final : public TriviaReceiver
+    {
+        public:
+            void onTrivia(core::SourceId Source, TriviaToken Piece) override
+            {
+                (void)Source;
+                Pieces.push_back(Piece);
+            }
+
+            const std::vector<TriviaToken>& trivia() const noexcept
+            {
+                return Pieces;
+            }
+
+            std::vector<TriviaToken> takeTrivia() noexcept
+            {
+                return std::move(Pieces);
+            }
+
+            void clear() noexcept
+            {
+                Pieces.clear();
+            }
+
+        private:
+            std::vector<TriviaToken> Pieces;
+    };
+
     struct TokenizeOptions
     {
             LineCommentReceiver* LineComments = nullptr;
+            TriviaReceiver* Trivia = nullptr;
     };
 
     // Immutable side-table for decoded string literals and NFC-modified identifiers, shared across stages.

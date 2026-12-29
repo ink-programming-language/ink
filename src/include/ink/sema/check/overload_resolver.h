@@ -22,6 +22,11 @@
 #include <unordered_map>
 #include <vector>
 
+namespace ink::frontend::ast
+{
+    class MemberAccessExpr;
+} // namespace ink::frontend::ast
+
 namespace ink::sema
 {
     class SemaSession;
@@ -30,6 +35,32 @@ namespace ink::sema
     class TemplateInstantiator;
     struct SemDeclHeader;
     struct SemFunctionDetail;
+    struct SemSignatureDetail;
+
+    struct CallArgumentBinding
+    {
+            std::uint32_t SourceArgument = 0;
+            std::uint32_t Parameter = 0;
+
+            bool operator==(const CallArgumentBinding&) const noexcept = default;
+    };
+
+    class CallBindingObserver
+    {
+        public:
+            virtual ~CallBindingObserver() = default;
+            virtual void onCandidate(std::uint32_t Ordinal, hir::DefId Decl, const SemSignatureDetail& Signature, std::span<const CallArgumentBinding> Bindings, std::optional<std::uint32_t> NextParameter) = 0;
+            virtual void onSelection(std::uint32_t Ordinal) = 0;
+    };
+
+    struct DirectCallPlan;
+
+    class MemberBindingObserver
+    {
+        public:
+            virtual ~MemberBindingObserver() = default;
+            virtual void onCommittedAccess(const SemaSession& Session, core::SourceId Source, const frontend::ast::MemberAccessExpr& Access, core::Name ResolvedName, const hir::MonomorphKey* HostInstance, const CheckedExprResult& Base, const CheckedExprResult& Receiver, std::optional<hir::DefId> TargetDef, const DirectCallPlan* Call, std::optional<hir::HirIntrinsicKind> Intrinsic) = 0;
+    };
 
     struct ArgumentPlan
     {
@@ -81,8 +112,8 @@ namespace ink::sema
                 Types = NewTypes;
             }
 
-            std::optional<DirectCallPlan> resolveDirectCall(std::string_view CalleeName, std::span<const hir::DefId> Candidates, std::span<const frontend::ast::Argument> RawArgs, std::span<const CheckedExprResult> ProbedArgs, bool InComptimeContext, core::SourceId Source, core::SourceRange CallSpan, bool DiagnoseUnavailable = true, const hir::HirExpr* Receiver = nullptr, const ArgumentProbe& Probe = {}, const std::function<void()>& NoViable = {}, const GenericCallContext* GenericCtx = nullptr);
-            std::optional<DirectCallPlan> resolveLayeredCall(std::string_view CalleeName, std::span<const std::vector<hir::DefId>> CandidateLayers, std::span<const frontend::ast::Argument> RawArgs, std::span<const CheckedExprResult> ProbedArgs, bool InComptimeContext, core::SourceId Source, core::SourceRange CallSpan, bool DiagnoseUnavailable = true, const hir::HirExpr* Receiver = nullptr, const ArgumentProbe& Probe = {}, const std::function<void()>& NoViable = {}, const GenericCallContext* GenericCtx = nullptr, std::span<const hir::DefId> PrimaryLayer = {});
+            std::optional<DirectCallPlan> resolveDirectCall(std::string_view CalleeName, std::span<const hir::DefId> Candidates, std::span<const frontend::ast::Argument> RawArgs, std::span<const CheckedExprResult> ProbedArgs, bool InComptimeContext, core::SourceId Source, core::SourceRange CallSpan, bool DiagnoseUnavailable = true, const hir::HirExpr* Receiver = nullptr, const ArgumentProbe& Probe = {}, const std::function<void()>& NoViable = {}, const GenericCallContext* GenericCtx = nullptr, CallBindingObserver* Observer = nullptr);
+            std::optional<DirectCallPlan> resolveLayeredCall(std::string_view CalleeName, std::span<const std::vector<hir::DefId>> CandidateLayers, std::span<const frontend::ast::Argument> RawArgs, std::span<const CheckedExprResult> ProbedArgs, bool InComptimeContext, core::SourceId Source, core::SourceRange CallSpan, bool DiagnoseUnavailable = true, const hir::HirExpr* Receiver = nullptr, const ArgumentProbe& Probe = {}, const std::function<void()>& NoViable = {}, const GenericCallContext* GenericCtx = nullptr, std::span<const hir::DefId> PrimaryLayer = {}, CallBindingObserver* Observer = nullptr);
             std::optional<DirectCallPlan> bindContextualCandidate(hir::ResolvedMethodRef Method, std::span<const frontend::ast::Argument> Args, std::span<const CheckedExprResult> Probed, const GenericCallContext* Context, bool InComptime, core::SourceId Source, core::SourceRange Span) const;
             ConversionPlan matchArgument(const CheckedExprResult& Value, hir::TypeId ParameterType, core::SourceId Source, core::SourceRange Span, bool EmitDiag) const;
             std::expected<ConversionPlan, core::Diagnostic> matchVariadicArgument(const CheckedExprResult& Value, hir::AbiKind Abi, core::SourceId Source, core::SourceRange Span) const;

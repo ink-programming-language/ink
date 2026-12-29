@@ -1,0 +1,109 @@
+#include "ink/runtime/runtime.h"
+
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
+static bool parseUnsignedDecimal(const char* Text, uint64_t* OutValue)
+{
+    if (Text == NULL || Text[0] == '\0')
+    {
+        return false;
+    }
+    uint64_t Value = 0U;
+    for (const unsigned char* Cursor = (const unsigned char*)Text; *Cursor != '\0'; ++Cursor)
+    {
+        if (*Cursor < '0' || *Cursor > '9')
+        {
+            return false;
+        }
+        const uint64_t Digit = (uint64_t)(*Cursor - '0');
+        if (Value > (UINT64_MAX - Digit) / 10U)
+        {
+            return false;
+        }
+        Value = Value * 10U + Digit;
+    }
+    *OutValue = Value;
+    return true;
+}
+
+static void emitTrapTestEvent(uint32_t KindCode)
+{
+    uint8_t Packet[8];
+    Packet[0] = 'T';
+    Packet[1] = 'R';
+    Packet[2] = 'A';
+    Packet[3] = 'P';
+    Packet[4] = (uint8_t)(KindCode & 0xFFU);
+    Packet[5] = (uint8_t)((KindCode >> 8U) & 0xFFU);
+    Packet[6] = (uint8_t)((KindCode >> 16U) & 0xFFU);
+    Packet[7] = (uint8_t)((KindCode >> 24U) & 0xFFU);
+
+#if defined(_WIN32)
+    char EnvBuf[64];
+    const DWORD Len = GetEnvironmentVariableA("INK_TEST_EVENT_HANDLE", EnvBuf, (DWORD)sizeof(EnvBuf));
+    uint64_t RawHandle = 0U;
+    if (Len > 0U && Len < sizeof(EnvBuf) && parseUnsignedDecimal(EnvBuf, &RawHandle) && RawHandle != 0U)
+    {
+        HANDLE Pipe = (HANDLE)(uintptr_t)RawHandle;
+        size_t WrittenTotal = 0U;
+        while (WrittenTotal < sizeof(Packet))
+        {
+            DWORD Written = 0U;
+            if (!WriteFile(Pipe, Packet + WrittenTotal, (DWORD)(sizeof(Packet) - WrittenTotal), &Written, NULL) || Written == 0U)
+            {
+                break;
+            }
+            WrittenTotal += (size_t)Written;
+        }
+    }
+#else
+    const char* EnvFd = getenv("INK_TEST_EVENT_FD");
+    uint64_t RawFd = 0U;
+    if (EnvFd != NULL && parseUnsignedDecimal(EnvFd, &RawFd) && RawFd <= (uint64_t)INT32_MAX)
+    {
+        const int Fd = (int)RawFd;
+        size_t WrittenTotal = 0U;
+        while (WrittenTotal < sizeof(Packet))
+        {
+            const ssize_t Res = write(Fd, Packet + WrittenTotal, sizeof(Packet) - WrittenTotal);
+            if (Res < 0)
+            {
+                if (errno == EINTR)
+                {
+                    continue;
+                }
+                break;
+            }
+            if (Res == 0)
+            {
+                break;
+            }
+            WrittenTotal += (size_t)Res;
+        }
+    }
+#endif
+}
+
+INK_RUNTIME_NORETURN void __ink_trap(uint32_t KindCode)
+{
+    emitTrapTestEvent(KindCode);
+    // Use an unmistakable non-zero trap exit code (200 + code) via _Exit so normal atexit handlers do NOT run.
+    const int Code = KindCode < 55U ? (200 + (int)KindCode) : 255;
+    _Exit(Code);
+}
+
+void __ink_report_invalid_argv(size_t Index)
+{
+    fprintf(stderr, "ink: invalid command-line argument at index %zu\n", Index);
+    fflush(stderr);
+}

@@ -1,5 +1,6 @@
 #include "ink/codegen/function_emitter.h"
 
+#include "ink/codegen/debug_info_emitter.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/hir/hir_visitor.h"
 
@@ -71,6 +72,13 @@ namespace ink::codegen
     void FunctionEmitter::emitStmt(const hir::HirStmt* Stmt, llvm::IRBuilder<>& Builder)
     {
         INK_RETURN_IF(Stmt == nullptr);
+        if (DebugInfo != nullptr && DebugInfo->enabled() && CurrentSubprogram != nullptr)
+        {
+            if (auto* Loc = DebugInfo->locationFor(CurrentSubprogram, Stmt->source(), Stmt->span(), Stmt->origin()))
+            {
+                Builder.SetCurrentDebugLocation(Loc);
+            }
+        }
         switch (Stmt->kind())
         {
         case hir::HirStmtKind::Block:

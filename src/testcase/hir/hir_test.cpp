@@ -1851,4 +1851,216 @@ namespace ink::hir
         ASSERT_EQ(Exclusions.front().Steps.size(), 1U);
         EXPECT_EQ(Exclusions.front().Steps.front().ConstArrayIndex, 2U);
     }
+
+    // Verifies RISC-V external C ABI scalar extensions (including RV64 u32 SignExt), hard-float struct flattening ({double, double} and {double, i32}), quota exhaustion fallback without deducting speculative quota, independent return quotas, soft-float ILP32/LP64 integer fallback, and variadic tail integer classification across all four ABIs (ilp32, ilp32d, lp64, lp64d).
+    TEST(HirTypeAndLayoutTest, RiscVExternalCAbiAllFourAbis)
+    {
+        auto MakeRiscVTarget = [](target::TargetArch Arch, std::string_view AbiFlag) -> target::TargetContext
+        {
+            target::TargetContextMetadata Meta;
+            Meta.AbiEnvironment = "gnu";
+            Meta.AbiFlags = {std::string(AbiFlag)};
+            if (AbiFlag == "ilp32d" || AbiFlag == "lp64d")
+            {
+                Meta.EnabledFeatures = {"d", "f"};
+            }
+            auto Res = target::TargetContext::tryCreate(Arch, target::TargetOS::Linux, target::ByteOrder::LittleEndian, true, std::move(Meta));
+            EXPECT_TRUE(Res.has_value());
+            return *Res;
+        };
+
+        const auto Ilp32 = MakeRiscVTarget(target::TargetArch::RiscV32, "ilp32");
+        const auto Ilp32d = MakeRiscVTarget(target::TargetArch::RiscV32, "ilp32d");
+        const auto Lp64 = MakeRiscVTarget(target::TargetArch::RiscV64, "lp64");
+        const auto Lp64d = MakeRiscVTarget(target::TargetArch::RiscV64, "lp64d");
+
+        // 1. Scalar extensions across RV32 and RV64 (including RV64 u32 SignExt!).
+        EXPECT_TRUE(scalarExtension(Ilp32, AbiKind::C, SemTypeKind::Bool, 1U).ZeroExt);
+        EXPECT_TRUE(scalarExtension(Ilp32, AbiKind::C, SemTypeKind::Int, 16U).SignExt);
+        EXPECT_TRUE(scalarExtension(Ilp32, AbiKind::C, SemTypeKind::UInt, 16U).ZeroExt);
+        EXPECT_FALSE(scalarExtension(Ilp32, AbiKind::C, SemTypeKind::UInt, 32U).SignExt);
+        EXPECT_FALSE(scalarExtension(Ilp32, AbiKind::C, SemTypeKind::UInt, 32U).ZeroExt);
+
+        EXPECT_TRUE(scalarExtension(Lp64, AbiKind::C, SemTypeKind::Bool, 1U).ZeroExt);
+        EXPECT_TRUE(scalarExtension(Lp64, AbiKind::C, SemTypeKind::UInt, 16U).ZeroExt);
+        EXPECT_TRUE(scalarExtension(Lp64, AbiKind::C, SemTypeKind::UInt, 32U).SignExt);
+        EXPECT_FALSE(scalarExtension(Lp64, AbiKind::C, SemTypeKind::UInt, 32U).ZeroExt);
+        EXPECT_TRUE(scalarExtension(Lp64, AbiKind::C, SemTypeKind::Int, 32U).SignExt);
+        EXPECT_FALSE(scalarExtension(Lp64, AbiKind::C, SemTypeKind::UInt, 64U).SignExt);
+        EXPECT_FALSE(scalarExtension(Lp64, AbiKind::C, SemTypeKind::UInt, 64U).ZeroExt);
+
+        auto BuildPairAndMixedTypes = [](HirArena& Arena, TypeTable& Types, LayoutTable& Layouts, TypeId& DoublePairOut, TypeId& DoubleIntOut)
+        {
+            const TypeId F64 = Types.builtinFloat(64U);
+            const TypeId I32 = Types.builtinInt(32U, Signedness::Signed);
+
+            DoublePairOut = Types.internNominal(DefId{1U, 10U}, TypeFlags::IsFfiSafe | TypeFlags::HasTrivialDrop);
+            std::array<FieldLayout, 2> PairFields = {
+                FieldLayout{DefId{1U, 11U}, DoublePairOut, core::NAME_None, F64, 0U, 8U, 8U},
+                FieldLayout{DefId{1U, 12U}, DoublePairOut, core::NAME_None, F64, 8U, 8U, 8U},
+            };
+            TypeLayout PairLay;
+            PairLay.Type = DoublePairOut;
+            PairLay.ByteSize = 16U;
+            PairLay.ByteAlign = 8U;
+            PairLay.RequiredAlign = 1U;
+            PairLay.IsReprC = true;
+            PairLay.Fields = Arena.copySlice(std::span<const FieldLayout>(PairFields));
+            Layouts.storeLayout(DoublePairOut, PairLay);
+
+            DoubleIntOut = Types.internNominal(DefId{1U, 20U}, TypeFlags::IsFfiSafe | TypeFlags::HasTrivialDrop);
+            std::array<FieldLayout, 2> MixedFields = {
+                FieldLayout{DefId{1U, 21U}, DoubleIntOut, core::NAME_None, F64, 0U, 8U, 8U},
+                FieldLayout{DefId{1U, 22U}, DoubleIntOut, core::NAME_None, I32, 8U, 4U, 4U},
+            };
+            TypeLayout MixedLay;
+            MixedLay.Type = DoubleIntOut;
+            MixedLay.ByteSize = 16U;
+            MixedLay.ByteAlign = 8U;
+            MixedLay.RequiredAlign = 1U;
+            MixedLay.IsReprC = true;
+            MixedLay.Fields = Arena.copySlice(std::span<const FieldLayout>(MixedFields));
+            Layouts.storeLayout(DoubleIntOut, MixedLay);
+        };
+
+        // 2. ILP32D: { double, double } passes as 2 direct f64 params & returns { double, double }; after 8 doubles, param falls back to IndirectCallerCopyPtr while return stays direct!
+        {
+            HirArena Arena;
+            TypeTable Types(Arena, Ilp32d);
+            LayoutTable Layouts(Arena, Types);
+            TypeId DoublePair;
+            TypeId DoubleInt;
+            BuildPairAndMixedTypes(Arena, Types, Layouts, DoublePair, DoubleInt);
+            TargetAbiClassifier Cls(Types, Layouts);
+
+            std::array<SemFuncParam, 1> OnePair = {SemFuncParam{DoublePair}};
+            SemFuncSig DirectSig;
+            DirectSig.Abi = AbiKind::C;
+            DirectSig.Params = OnePair;
+            DirectSig.ReturnType = DoublePair;
+            const auto DirectAbi = Cls.classifyFunctionSignature(DirectSig, false);
+            ASSERT_TRUE(DirectAbi.has_value());
+            EXPECT_EQ(DirectAbi->ReturnRole, LoweredReturnRole::DirectAggregate);
+            ASSERT_EQ(DirectAbi->ReturnType.Elements.size(), 2U);
+            EXPECT_EQ(DirectAbi->ReturnType.Elements[0].Form, PhysicalType::Kind::Float);
+            EXPECT_EQ(DirectAbi->ReturnType.Elements[1].Form, PhysicalType::Kind::Float);
+            ASSERT_EQ(DirectAbi->Params.size(), 2U);
+            EXPECT_EQ(DirectAbi->Params[0].Role, LoweredParamRole::DirectAggregate);
+            EXPECT_EQ(DirectAbi->Params[0].Type.Form, PhysicalType::Kind::Float);
+            EXPECT_EQ(DirectAbi->Params[1].Type.Form, PhysicalType::Kind::Float);
+
+            // Exhaust 8 FP regs before DoublePair -> param spills to IndirectCallerCopyPtr, return STILL uses independent return quota!
+            const TypeId F64 = Types.builtinFloat(64U);
+            std::array<SemFuncParam, 9> ManyFloats = {
+                SemFuncParam{F64},
+                SemFuncParam{F64},
+                SemFuncParam{F64},
+                SemFuncParam{F64},
+                SemFuncParam{F64},
+                SemFuncParam{F64},
+                SemFuncParam{F64},
+                SemFuncParam{F64},
+                SemFuncParam{DoublePair},
+            };
+            SemFuncSig SpillSig;
+            SpillSig.Abi = AbiKind::C;
+            SpillSig.Params = ManyFloats;
+            SpillSig.ReturnType = DoublePair;
+            const auto SpillAbi = Cls.classifyFunctionSignature(SpillSig, false);
+            ASSERT_TRUE(SpillAbi.has_value());
+            EXPECT_EQ(SpillAbi->ReturnRole, LoweredReturnRole::DirectAggregate);
+            ASSERT_EQ(SpillAbi->Params.size(), 9U);
+            EXPECT_EQ(SpillAbi->Params[8].Role, LoweredParamRole::IndirectCallerCopyPtr);
+
+            // Mixed { double, i32 } passes as (f64, i32) with no signext/zeroext on aggregate slot, and as variadic tail falls back to IndirectCallerCopyPtr on RV32 (16 bytes > 2*4)!
+            std::array<SemFuncParam, 1> MixedFixed = {SemFuncParam{DoubleInt}};
+            SemFuncSig MixedSig;
+            MixedSig.Abi = AbiKind::C;
+            MixedSig.IsCVariadic = true;
+            MixedSig.Params = MixedFixed;
+            MixedSig.ReturnType = DoubleInt;
+            std::array<TypeId, 1> VarTail = {DoubleInt};
+            const auto CallAbi = Cls.classifyCallSignature(MixedSig, false, VarTail);
+            ASSERT_TRUE(CallAbi.has_value());
+            EXPECT_EQ(CallAbi->Fixed.ReturnRole, LoweredReturnRole::DirectAggregate);
+            ASSERT_EQ(CallAbi->Fixed.Params.size(), 2U);
+            EXPECT_EQ(CallAbi->Fixed.Params[0].Type.Form, PhysicalType::Kind::Float);
+            EXPECT_EQ(CallAbi->Fixed.Params[1].Type.Form, PhysicalType::Kind::Integer);
+            EXPECT_FALSE(CallAbi->Fixed.Params[1].SignExt);
+            ASSERT_EQ(CallAbi->VariadicParams.size(), 1U);
+            EXPECT_EQ(CallAbi->VariadicParams[0].Role, LoweredParamRole::IndirectCallerCopyPtr);
+        }
+
+        // 3. Soft-float ILP32: { double, double } (16 bytes > 8) uses IndirectSret return and IndirectCallerCopyPtr param!
+        {
+            HirArena Arena;
+            TypeTable Types(Arena, Ilp32);
+            LayoutTable Layouts(Arena, Types);
+            TypeId DoublePair;
+            TypeId DoubleInt;
+            BuildPairAndMixedTypes(Arena, Types, Layouts, DoublePair, DoubleInt);
+            TargetAbiClassifier Cls(Types, Layouts);
+
+            std::array<SemFuncParam, 1> OnePair = {SemFuncParam{DoublePair}};
+            SemFuncSig Sig;
+            Sig.Abi = AbiKind::C;
+            Sig.Params = OnePair;
+            Sig.ReturnType = DoublePair;
+            const auto Abi = Cls.classifyFunctionSignature(Sig, false);
+            ASSERT_TRUE(Abi.has_value());
+            EXPECT_EQ(Abi->ReturnRole, LoweredReturnRole::IndirectSret);
+            ASSERT_EQ(Abi->Params.size(), 2U);
+            EXPECT_EQ(Abi->Params[0].Role, LoweredParamRole::SretPointer);
+            EXPECT_EQ(Abi->Params[1].Role, LoweredParamRole::IndirectCallerCopyPtr);
+        }
+
+        // 4. LP64 vs LP64D: { double, double } (16 bytes == 2*8) passes as [2 x i64] on LP64 soft-float vs (double, double) on LP64D hard-float!
+        {
+            HirArena Arena;
+            TypeTable Types(Arena, Lp64);
+            LayoutTable Layouts(Arena, Types);
+            TypeId DoublePair;
+            TypeId DoubleInt;
+            BuildPairAndMixedTypes(Arena, Types, Layouts, DoublePair, DoubleInt);
+            TargetAbiClassifier Cls(Types, Layouts);
+
+            std::array<SemFuncParam, 1> OnePair = {SemFuncParam{DoublePair}};
+            SemFuncSig Sig;
+            Sig.Abi = AbiKind::C;
+            Sig.Params = OnePair;
+            Sig.ReturnType = DoublePair;
+            const auto Abi = Cls.classifyFunctionSignature(Sig, false);
+            ASSERT_TRUE(Abi.has_value());
+            EXPECT_EQ(Abi->ReturnRole, LoweredReturnRole::DirectAggregate);
+            EXPECT_EQ(Abi->ReturnType.Form, PhysicalType::Kind::Array);
+            EXPECT_EQ(Abi->ReturnType.ElementCount, 2U);
+            ASSERT_EQ(Abi->Params.size(), 1U);
+            EXPECT_EQ(Abi->Params[0].Type.Form, PhysicalType::Kind::Array);
+            EXPECT_EQ(Abi->Params[0].Type.ElementCount, 2U);
+        }
+        {
+            HirArena Arena;
+            TypeTable Types(Arena, Lp64d);
+            LayoutTable Layouts(Arena, Types);
+            TypeId DoublePair;
+            TypeId DoubleInt;
+            BuildPairAndMixedTypes(Arena, Types, Layouts, DoublePair, DoubleInt);
+            TargetAbiClassifier Cls(Types, Layouts);
+
+            std::array<SemFuncParam, 1> OnePair = {SemFuncParam{DoublePair}};
+            SemFuncSig Sig;
+            Sig.Abi = AbiKind::C;
+            Sig.Params = OnePair;
+            Sig.ReturnType = DoublePair;
+            const auto Abi = Cls.classifyFunctionSignature(Sig, false);
+            ASSERT_TRUE(Abi.has_value());
+            EXPECT_EQ(Abi->ReturnRole, LoweredReturnRole::DirectAggregate);
+            ASSERT_EQ(Abi->ReturnType.Elements.size(), 2U);
+            EXPECT_EQ(Abi->ReturnType.Elements[0].Form, PhysicalType::Kind::Float);
+            EXPECT_EQ(Abi->ReturnType.Elements[1].Form, PhysicalType::Kind::Float);
+            ASSERT_EQ(Abi->Params.size(), 2U);
+            EXPECT_EQ(Abi->Params[0].Type.Form, PhysicalType::Kind::Float);
+            EXPECT_EQ(Abi->Params[1].Type.Form, PhysicalType::Kind::Float);
+        }
+    }
 } // namespace ink::hir

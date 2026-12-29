@@ -611,7 +611,7 @@ public func tryCString(s: &const string) -> optional[CString] {
             return optional[CString]();
         }
     }
-    if (n == usize.MAX) {
+    if (n >= cast[usize](isize.MAX)) {
         return optional[CString]();
     }
     const buf = allocBuffer[u8](n + 1);

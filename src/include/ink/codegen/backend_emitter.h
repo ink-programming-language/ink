@@ -5,6 +5,7 @@
 #include "ink/core/diagnostic/diagnostic.h"
 #include "ink/core/diagnostic/diagnostic_engine.h"
 #include "ink/inkmeta/build_types.h"
+#include "ink/inkmeta/package_metadata_store.h"
 #include "ink/target/target_context.h"
 
 #include <llvm/IR/Module.h>
@@ -53,6 +54,7 @@ namespace ink::codegen
     {
             std::filesystem::path ObjectFilePath;
             std::optional<std::filesystem::path> LlvmIrPath;
+            std::optional<std::filesystem::path> BitcodePath;
             std::optional<std::filesystem::path> AsmPath;
             bool CaptureLlvmIr = false;
     };
@@ -64,6 +66,7 @@ namespace ink::codegen
             std::string EmittedLlvmIr;
             std::vector<inkmeta::CompilerSupportRef> RequiredCompilerSupport;
             std::vector<inkmeta::CompilerSupportRef> AssemblyCompilerSupport;
+            std::vector<inkmeta::GeneratedLinkSymbol> GeneratedSymbols;
     };
 
     // Cancellation before artifact emission returns an empty, unsuccessful result.

@@ -14,6 +14,7 @@
 #include "ink/hir/hir_expr.h"
 #include "ink/hir/hir_stmt.h"
 #include "ink/hir/hir_visitor.h"
+#include "ink/inkmeta/package_metadata_store.h"
 #include "ink/sema/comptime/comptime_value.h"
 #include "ink/sema/driver/sema_driver.h"
 #include "ink/sema/resolve/extend_registry.h"
@@ -234,6 +235,8 @@ namespace ink::toolchain::workspace
             sema::BootstrapMode Mode = sema::BootstrapMode::Normal;
             // Pin transitive dependencies first so their ASTs and sessions outlive this session.
             std::vector<std::shared_ptr<const CheckedPackage>> PinnedDependencies;
+            std::unique_ptr<inkmeta::PackageStoreRegistry> MountedMetadataRegistry;
+            std::vector<ExternalMetadataDep> PinnedMetadataDeps;
             std::shared_ptr<core::SourceManager> Sources;
             std::unique_ptr<core::CollectingDiagnosticConsumer> Collector;
             std::unique_ptr<core::DiagnosticEngine> Diagnostics;
@@ -305,6 +308,11 @@ namespace ink::toolchain::workspace
     std::span<const std::shared_ptr<const CheckedPackage>> CheckedPackage::pinnedDependencies() const noexcept
     {
         return Impl->PinnedDependencies;
+    }
+
+    std::span<const ExternalMetadataDep> CheckedPackage::pinnedMetadataDeps() const noexcept
+    {
+        return Impl->PinnedMetadataDeps;
     }
 
     const FrozenOriginTable& CheckedPackage::frozenOrigins() const noexcept
@@ -3763,7 +3771,7 @@ namespace ink::toolchain::workspace
         Store->IntermediateDirectories.assign(IntermediateDirs.begin(), IntermediateDirs.end());
 
         // Construct independent SemaContext and SemaSession for this package.
-        Store->Context = std::make_unique<sema::SemaContext>(*Store->Frontend, Request.SemaLimits);
+        Store->Context = Request.ValidatedLints != nullptr ? std::make_unique<sema::SemaContext>(*Store->Frontend, Request.SemaLimits, Request.ValidatedLints) : std::make_unique<sema::SemaContext>(*Store->Frontend, Request.SemaLimits);
         sema::SemaSessionOptions SemaOpts;
         SemaOpts.Cancel = Request.Cancel;
         SemaOpts.CurrentPackageName = Request.Node.PackageName;
@@ -3792,6 +3800,152 @@ namespace ink::toolchain::workspace
         }
         Store->Session = std::make_unique<sema::SemaSession>(*Store->Context, *Store->Target, std::move(SemaOpts));
         Store->IdentityMap = std::make_shared<CrossSessionIdentityMap>(*Store->Session);
+
+        // Mount external .inkmeta dependencies (both directly requested and inherited from pinned CheckedPackage dependencies).
+        {
+            std::unordered_map<std::string, ExternalMetadataDep> MergedMetaDeps;
+            auto MergeOne = [&](const ExternalMetadataDep& Dep) -> std::expected<void, core::Diagnostic>
+            {
+                auto It = MergedMetaDeps.find(Dep.PackageName);
+                if (It == MergedMetaDeps.end())
+                {
+                    MergedMetaDeps.emplace(Dep.PackageName, Dep);
+                    return {};
+                }
+                if (Dep.IsDirect)
+                {
+                    It->second.IsDirect = true;
+                }
+                if (Dep.ExpectedBuildUuid.has_value())
+                {
+                    if (It->second.ExpectedBuildUuid.has_value() && *It->second.ExpectedBuildUuid != *Dep.ExpectedBuildUuid)
+                    {
+                        return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::InkMetaIncompatibleDependency>(core::SourceRange{}, Dep.PackageName, "conflicting pinned build UUIDs for external metadata dependency '" + Dep.PackageName + "'"));
+                    }
+                    It->second.ExpectedBuildUuid = Dep.ExpectedBuildUuid;
+                }
+                return {};
+            };
+            bool MetaMergeOk = true;
+            for (const auto& Pinned : Store->PinnedDependencies)
+            {
+                if (Pinned == nullptr)
+                {
+                    continue;
+                }
+                for (const auto& Inherited : Pinned->pinnedMetadataDeps())
+                {
+                    ExternalMetadataDep Copy = Inherited;
+                    Copy.IsDirect = false;
+                    if (auto Res = MergeOne(Copy); !Res)
+                    {
+                        Store->Diagnostics->report(std::move(Res.error()));
+                        MetaMergeOk = false;
+                    }
+                }
+            }
+            for (const auto& DirectMeta : Request.ExternalMetadataDeps)
+            {
+                if (auto Res = MergeOne(DirectMeta); !Res)
+                {
+                    Store->Diagnostics->report(std::move(Res.error()));
+                    MetaMergeOk = false;
+                }
+            }
+            if (!MetaMergeOk)
+            {
+                Outcome.Diagnostics = Store->Collector->takeDiagnostics();
+                return Outcome;
+            }
+            if (!MergedMetaDeps.empty())
+            {
+                inkmeta::PackageResourceRootMap ResMap;
+                ResMap.PackageNameToDirectory = Request.DependencyResourceRoots;
+                for (const auto& [Pkg, Dir] : Request.Node.PackageResourceRoots)
+                {
+                    ResMap.PackageNameToDirectory.emplace(Pkg, Dir);
+                }
+                Store->MountedMetadataRegistry = std::make_unique<inkmeta::PackageStoreRegistry>(ResMap);
+                std::vector<ExternalMetadataDep> OrderedMetaDeps;
+                OrderedMetaDeps.reserve(MergedMetaDeps.size());
+                for (auto& [Name, Dep] : MergedMetaDeps)
+                {
+                    (void)Name;
+                    OrderedMetaDeps.push_back(std::move(Dep));
+                }
+                std::ranges::sort(OrderedMetaDeps, {}, &ExternalMetadataDep::PackageName);
+
+                auto ReportMetaErr = [&](const inkmeta::MetaError& Err, std::string_view Pkg)
+                {
+                    switch (Err.Kind)
+                    {
+                    case inkmeta::MetaErrorKind::Io:
+                        Store->Diagnostics->report(core::makeDiagnostic<core::DiagnosticKind::DriverSourceReadFailed>(core::SourceRange{}, Err.ArtifactPath, Err.Message));
+                        break;
+                    case inkmeta::MetaErrorKind::InvalidRecordPayload:
+                        Store->Diagnostics->report(core::makeDiagnostic<core::DiagnosticKind::InkMetaInvalidRecordPayload>(core::SourceRange{}, std::string(Pkg), Err.Message));
+                        break;
+                    case inkmeta::MetaErrorKind::IncompatibleDependency:
+                        Store->Diagnostics->report(core::makeDiagnostic<core::DiagnosticKind::InkMetaIncompatibleDependency>(core::SourceRange{}, std::string(Pkg), Err.Message));
+                        break;
+                    case inkmeta::MetaErrorKind::CapacityExceeded:
+                        Store->Diagnostics->report(core::makeDiagnostic<core::DiagnosticKind::InkMetaCapacityExceeded>(core::SourceRange{}, Err.ArtifactPath, Err.Message));
+                        break;
+                    case inkmeta::MetaErrorKind::ContainerCorrupted:
+                        Store->Diagnostics->report(core::makeDiagnostic<core::DiagnosticKind::InkMetaContainerCorrupted>(core::SourceRange{}, Err.ArtifactPath, Err.Message));
+                        break;
+                    }
+                };
+
+                for (const auto& Dep : OrderedMetaDeps)
+                {
+                    auto Loaded = Store->MountedMetadataRegistry->loadAndRegisterPackage(Dep.PackageName, Dep.InkMetaPath, Dep.IsDirect);
+                    if (!Loaded)
+                    {
+                        ReportMetaErr(Loaded.error(), Dep.PackageName);
+                        Outcome.Diagnostics = Store->Collector->takeDiagnostics();
+                        return Outcome;
+                    }
+                    if (Dep.ExpectedBuildUuid.has_value())
+                    {
+                        std::array<std::uint8_t, 16> ActualUuid{};
+                        const auto Span = (*Loaded)->buildUuid();
+                        std::copy(Span.begin(), Span.end(), ActualUuid.begin());
+                        if (ActualUuid != *Dep.ExpectedBuildUuid)
+                        {
+                            Store->Diagnostics->report(core::makeDiagnostic<core::DiagnosticKind::InkMetaIncompatibleDependency>(core::SourceRange{}, Dep.PackageName, "mounted prebuilt metadata build UUID does not match pinned generation"));
+                            Outcome.Diagnostics = Store->Collector->takeDiagnostics();
+                            return Outcome;
+                        }
+                    }
+                }
+                if (auto Wired = Store->MountedMetadataRegistry->wireAndVerifyAllDependencies(); !Wired)
+                {
+                    ReportMetaErr(Wired.error(), Request.Node.PackageName);
+                    Outcome.Diagnostics = Store->Collector->takeDiagnostics();
+                    return Outcome;
+                }
+                for (const auto& MetaStore : Store->MountedMetadataRegistry->stores())
+                {
+                    auto Attached = MetaStore->attachModulesToSession(*Store->Session);
+                    if (!Attached)
+                    {
+                        ReportMetaErr(Attached.error(), MetaStore->packageName());
+                        Outcome.Diagnostics = Store->Collector->takeDiagnostics();
+                        return Outcome;
+                    }
+                    ExternalMetadataDep PinnedRec;
+                    PinnedRec.PackageName = std::string(MetaStore->packageName());
+                    PinnedRec.InkMetaPath = std::string(MetaStore->artifactPath());
+                    PinnedRec.IsDirect = Store->MountedMetadataRegistry->isDirectDependency(MetaStore->packageName());
+                    std::array<std::uint8_t, 16> Uuid{};
+                    const auto Span = MetaStore->buildUuid();
+                    std::copy(Span.begin(), Span.end(), Uuid.begin());
+                    PinnedRec.ExpectedBuildUuid = Uuid;
+                    Store->PinnedMetadataDeps.push_back(std::move(PinnedRec));
+                }
+            }
+        }
 
         if (auto Mount = mountDependencies(*Store->Session, Store->PinnedDependencies, Store->IdentityMap); !Mount)
         {
@@ -3926,6 +4080,8 @@ namespace ink::toolchain::workspace
             Req.SemaLimits = Options.SemaLimits;
             Req.Cancel = Options.Cancel;
             Req.LintOverrides = Options.LintOverrides;
+            Req.ValidatedLints = Options.ValidatedLints;
+            Req.ExternalMetadataDeps = Options.ExternalMetadataDeps;
             Req.BuildFileAccess = Graph.BuildFileAccess;
 
             PackageCheckOutcome Res = checkPackage(Req);

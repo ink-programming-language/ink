@@ -1,0 +1,95 @@
+<?xml version="1.0" encoding="utf-8"?>
+<AutoVisualizer xmlns="http://schemas.microsoft.com/vstudio/debugger/natvis/2010">
+  <!-- Ink string: { data: *const u8, tagged_len: usize }, MSB=1 => heap, MSB=0 => static -->
+  <Type Name="string">
+    <AlternativeType Name="std::builtin::string" />
+    <DisplayString Condition="(tagged_len &amp; 0x8000000000000000ULL) != 0">[heap] {data,[tagged_len &amp; 0x7FFFFFFFFFFFFFFFULL]s8} (len={tagged_len &amp; 0x7FFFFFFFFFFFFFFFULL})</DisplayString>
+    <DisplayString>[static] {data,[tagged_len]s8} (len={tagged_len})</DisplayString>
+    <StringView>data,[tagged_len &amp; 0x7FFFFFFFFFFFFFFFULL]s8</StringView>
+    <Expand>
+      <Item Name="[storage]">(tagged_len &amp; 0x8000000000000000ULL) != 0 ? "heap" : "static"</Item>
+      <Item Name="[len]">tagged_len &amp; 0x7FFFFFFFFFFFFFFFULL</Item>
+      <Item Name="[data]">data</Item>
+    </Expand>
+  </Type>
+
+  <!-- Ink slice[T] / mut_slice[T]: { data: *T, count: usize } -->
+  <Type Name="slice&lt;*&gt;">
+    <AlternativeType Name="mut_slice&lt;*&gt;" />
+    <DisplayString>{{ len={count} }}</DisplayString>
+    <Expand>
+      <Item Name="[len]">count</Item>
+      <ArrayItems>
+        <Size>count &lt; 256 ? count : 256</Size>
+        <ValuePointer>data</ValuePointer>
+      </ArrayItems>
+    </Expand>
+  </Type>
+
+  <!-- Ink optional[T]: { storage: T, engaged: u8 } -->
+  <Type Name="optional&lt;*&gt;">
+    <AlternativeType Name="std::core::optional&lt;*&gt;" />
+    <DisplayString Condition="engaged == 0">none</DisplayString>
+    <DisplayString>some({storage})</DisplayString>
+    <Expand>
+      <Item Name="[engaged]">engaged != 0</Item>
+      <Item Name="[value]" Condition="engaged != 0">storage</Item>
+    </Expand>
+  </Type>
+
+  <!-- Ink interface fat pointer: { data: *void, itable: *const void } -->
+  <Type Name="ink_interface_ref">
+    <DisplayString Condition="data == 0">nullptr</DisplayString>
+    <DisplayString Condition="itable == 0">data={data} &lt;interface view unavailable&gt;</DisplayString>
+    <DisplayString>data={data}, itable={itable}</DisplayString>
+    <Expand>
+      <Item Name="[data]">data</Item>
+      <Item Name="[itable]">itable</Item>
+    </Expand>
+  </Type>
+
+  <!-- Ink two-slot func: { storage, vtable_ptr } -->
+  <Type Name="ink_func_value">
+    <DisplayString Condition="vtable_ptr == 0">null func</DisplayString>
+    <DisplayString>func(vtable={vtable_ptr})</DisplayString>
+    <Expand>
+      <Item Name="[vtable_ptr]">vtable_ptr</Item>
+      <Item Name="[storage]">storage</Item>
+    </Expand>
+  </Type>
+
+  <!-- std.collections.List[T] -->
+  <Type Name="std::collections::List&lt;*&gt;">
+    <DisplayString>{{ len={len}, cap={cap} }}</DisplayString>
+    <Expand>
+      <Item Name="[len]">len</Item>
+      <Item Name="[cap]">cap</Item>
+      <ArrayItems Condition="data != 0">
+        <Size>len &lt; 256 ? len : 256</Size>
+        <ValuePointer>data</ValuePointer>
+      </ArrayItems>
+    </Expand>
+  </Type>
+
+  <!-- std.collections.Map[K, V] / Set[T] -->
+  <Type Name="std::collections::Map&lt;*,*&gt;">
+    <AlternativeType Name="std::collections::Set&lt;*&gt;" />
+    <DisplayString>{{ len={len}, cap={cap} }}</DisplayString>
+    <Expand>
+      <Item Name="[len]">len</Item>
+      <Item Name="[cap]">cap</Item>
+    </Expand>
+  </Type>
+
+  <!-- std.task.Task[T] / std.iter.Generator[T] -->
+  <Type Name="std::task::Task&lt;*&gt;">
+    <AlternativeType Name="std::iter::Generator&lt;*&gt;" />
+    <AlternativeType Name="std::iter::AsyncGenerator&lt;*&gt;" />
+    <DisplayString Condition="frame == 0">empty/consumed</DisplayString>
+    <DisplayString>frame={frame}, dispatch={dispatch}</DisplayString>
+    <Expand>
+      <Item Name="[frame]">frame</Item>
+      <Item Name="[dispatch]">dispatch</Item>
+    </Expand>
+  </Type>
+</AutoVisualizer>

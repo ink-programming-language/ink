@@ -72,6 +72,13 @@ namespace ink::sema
             std::string DispatchSymbol;
     };
 
+    using ExtensionLintSite = std::variant<InstantiatedDeclKey, const hir::HirFuncBody*, const hir::HirStmt*, const hir::HirExpr*>;
+
+    struct ExtensionLintSiteHash
+    {
+            std::size_t operator()(const ExtensionLintSite& Site) const noexcept;
+    };
+
     struct PackageFilePermission
     {
             bool AllowComptimeAbsIo = false;
@@ -89,6 +96,7 @@ namespace ink::sema
             std::optional<std::string> SingleFileRootSource;
             std::unordered_map<std::string, std::string> PackageResourceRoots;
             BootstrapMode Mode = BootstrapMode::Normal;
+            std::optional<std::string> AuthorizedStdPackage;
             PackageFilePermission ComptimeFileRequest;
             std::unordered_map<std::string, PackageFilePermission> PackageFileAccess;
             std::vector<LintOverrideEntry> LintOverrides;
@@ -182,6 +190,8 @@ namespace ink::sema
 
             SemaDiagEmitter& diagEmitter() noexcept;
             LintScopeStack& lintScopes() noexcept;
+            void recordExtensionLintScope(ExtensionLintSite Site, std::span<const core::Name> Names, bool AllowAll);
+            std::optional<bool> isExtensionSuppressed(ExtensionLintSite Site, std::string_view RuleName) const;
 
             hir::HirArena& hirArena() noexcept;
             hir::HirOriginId registerHirOrigin(const HirSourceOrigin& Origin);
@@ -503,6 +513,12 @@ namespace ink::sema
             const std::deque<SemDeclHeader>& allDeclHeaders(ModuleId Module) const noexcept;
             std::vector<std::deque<SemDeclHeader>> DeclHeadersByModule;
             std::vector<UnitTestEntry> UnitTests;
+            struct ExtensionLintScopeRecord
+            {
+                    bool AllowAll = false;
+                    std::unordered_set<core::Name> Names;
+            };
+            std::unordered_map<ExtensionLintSite, ExtensionLintScopeRecord, ExtensionLintSiteHash> ExtensionLintScopes;
             std::deque<DeclAttrSummary> OwnedAttrSummaries;
             std::unordered_map<hir::DefId, std::unique_ptr<TemplateSkeleton>, hir::DefIdHash> TemplateSkeletons;
             InstanceOutputRegistry InstanceOutputs;

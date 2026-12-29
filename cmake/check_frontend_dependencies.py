@@ -105,27 +105,86 @@ STAGE1_IMPORTS = {
     "llvm_target": {"target"},
     "codegen/codegen_options.h": set(),
     "inkmeta/build_types.h": {"codegen/codegen_options.h", "core", "target"},
-    "inkmeta": {"codegen/codegen_options.h", "hir", "inkmeta/build_types.h"},
-    "codegen": {"hir", "inkmeta", "inkmeta/build_types.h", "sema/emission", "sema/session", "sema/reflect", "sema/types", "codegen/codegen_options.h"},
+    "inkmeta_container": {"codegen/codegen_options.h", "inkmeta/build_types.h"},
+    "inkmeta": {"codegen/codegen_options.h", "frontend", "hir", "inkmeta/build_types.h", "inkmeta_container", "sema/driver", "sema/emission", "sema/session", "sema/types"},
+    "codegen": {"frontend", "hir", "inkmeta", "inkmeta/build_types.h", "inkmeta_container", "sema/diagnostics", "sema/driver", "sema/emission", "sema/session", "sema/reflect", "sema/types", "codegen/codegen_options.h"},
     "toolchain/demangle": set(),
-    "toolchain/inspect": {"hir", "sema/session", "inkmeta", "inkmeta/build_types.h", "toolchain/demangle"},
+    "toolchain/fmt": {"frontend"},
+    "toolchain/docgen": {"frontend", "hir", "inkmeta", "inkmeta/build_types.h", "inkmeta_container", "sema/session"},
+    "toolchain/ide": {"codegen/codegen_options.h", "frontend", "hir", "inkmeta", "inkmeta/build_types.h", "inkmeta_container", "sema/check", "sema/comptime", "sema/session", "toolchain/docgen", "toolchain/driver_options", "toolchain/fmt", "toolchain/inspect", "toolchain/workspace_check", "toolchain/workspace_model"},
+    "toolchain/lsp": {"codegen/codegen_options.h", "toolchain/driver_options", "toolchain/ide", "toolchain/workspace_check", "toolchain/workspace_model"},
+    "toolchain/lint": {"hir", "sema/check", "sema/session"},
+    "toolchain/ffigen": {"codegen/codegen_options.h", "hir", "inkmeta", "inkmeta/build_types.h", "inkmeta_container", "sema/session", "toolchain/driver_options"},
+    "toolchain/manager": set(),
+    "toolchain/loader": {"codegen/codegen_options.h", "inkmeta", "inkmeta/build_types.h", "inkmeta_container"},
+    "toolchain/testing": {"codegen", "codegen/codegen_options.h", "frontend", "hir", "inkmeta", "inkmeta/build_types.h", "inkmeta_container", "sema/session", "toolchain/docgen", "toolchain/driver", "toolchain/driver_options", "toolchain/workspace", "toolchain/workspace_check", "toolchain/workspace_model"},
+    "toolchain/inspect": {"hir", "sema/session", "inkmeta", "inkmeta/build_types.h", "inkmeta_container", "toolchain/demangle"},
     "toolchain/driver_options": {"codegen/codegen_options.h"},
     "toolchain/workspace_model": {"codegen/codegen_options.h", "toolchain/driver_options"},
     "toolchain/workspace_check": {"hir", "sema/session", "codegen/codegen_options.h", "toolchain/driver_options", "toolchain/workspace_model"},
+    "toolchain/workspace": {"codegen", "codegen/codegen_options.h", "hir", "inkmeta", "inkmeta/build_types.h", "inkmeta_container", "sema/session", "toolchain/driver", "toolchain/driver_options", "toolchain/workspace_check", "toolchain/workspace_model"},
     "toolchain/driver": {"hir", "sema/session", "codegen/codegen_options.h", "inkmeta/build_types.h", "toolchain/driver_options"},
-    "tools/inkc": {"codegen/codegen_options.h", "inkmeta/build_types.h", "toolchain/driver_options", "toolchain/driver"},
+    "runtime": set(),
+    "tools/ink": {"codegen", "codegen/codegen_options.h", "toolchain/driver", "toolchain/driver_options", "toolchain/workspace", "toolchain/workspace_check", "toolchain/workspace_model"},
+    "tools/ink-fmt": {"toolchain/fmt"},
+    "tools/ink-doc": {"frontend", "inkmeta", "inkmeta/build_types.h", "inkmeta_container", "sema/session", "toolchain/docgen", "toolchain/driver_options", "toolchain/workspace_check", "toolchain/workspace_model"},
+    "tools/ink-test": {"toolchain/driver_options", "toolchain/testing", "toolchain/workspace", "toolchain/workspace_model"},
+    "tools/ink-lsp": {"sema/diagnostics", "toolchain/driver_options", "toolchain/ide", "toolchain/lint", "toolchain/lsp", "toolchain/workspace_check", "toolchain/workspace_model"},
+    "tools/ink-lint": {"hir", "sema/diagnostics", "sema/session", "toolchain/driver_options", "toolchain/lint", "toolchain/workspace_check", "toolchain/workspace_model"},
+    "tools/ink-ffi": {"codegen/codegen_options.h", "inkmeta", "inkmeta/build_types.h", "inkmeta_container", "toolchain/driver_options", "toolchain/ffigen"},
+    "tools/inkup": {"toolchain/manager"},
+    "tools/inkc": {"codegen/codegen_options.h", "inkmeta", "inkmeta/build_types.h", "inkmeta_container", "toolchain/driver_options", "toolchain/driver"},
+    "tools/ink-meta": {"codegen/codegen_options.h", "inkmeta", "inkmeta/build_types.h", "inkmeta_container", "sema/emission", "toolchain/demangle", "toolchain/driver_options", "toolchain/inspect"},
+    "tools/ink-demangle": {"inkmeta", "inkmeta/build_types.h", "inkmeta_container", "toolchain/demangle", "toolchain/inspect"},
+    "tools/ink-link": {"codegen/codegen_options.h", "inkmeta", "inkmeta/build_types.h", "inkmeta_container", "toolchain/driver_options", "toolchain/driver"},
+    "tools/ink-std-build": {"codegen/codegen_options.h", "inkmeta", "inkmeta/build_types.h", "inkmeta_container", "toolchain/driver_options", "toolchain/driver"},
+    "tools/ink-lld-worker": set(),
 }
 
 DRIVER_OPTIONS_FILES = frozenset(load_boundary_config()["driver_options_files"])  # type: ignore[arg-type]
 
 
+INKMETA_CONTAINER_FILES = frozenset({
+    "inkmeta/build_types.cpp",
+    "inkmeta/format_generated.h",
+    "inkmeta/meta_format.h",
+    "inkmeta/meta_format.cpp",
+    "inkmeta/container_writer.h",
+    "inkmeta/container_writer.cpp",
+    "inkmeta/container_reader.h",
+    "inkmeta/container_reader.cpp",
+    "inkmeta/manifest_lite.h",
+    "inkmeta/manifest_lite.cpp",
+})
+
+
 def header_layer(path: str) -> str:
     if path in DRIVER_OPTIONS_FILES:
         return "toolchain/driver_options"
-    if path in {"toolchain/workspace/workspace_graph.h", "toolchain/workspace/workspace_model.cpp"}:
+    if path in INKMETA_CONTAINER_FILES:
+        return "inkmeta_container"
+    if path in {
+        "toolchain/workspace/manifest.h",
+        "toolchain/workspace/manifest.cpp",
+        "toolchain/workspace/lockfile.h",
+        "toolchain/workspace/lockfile.cpp",
+        "toolchain/workspace/source_discovery.h",
+        "toolchain/workspace/source_discovery.cpp",
+        "toolchain/workspace/workspace_graph.h",
+        "toolchain/workspace/http_registry_client.h",
+        "toolchain/workspace/http_registry_client.cpp",
+        "toolchain/workspace/workspace_model.cpp",
+        "toolchain/workspace/workspace_resolver.cpp",
+        "toolchain/workspace/toml_codec.h",
+        "toolchain/workspace/toml_codec.cpp",
+        "toolchain/workspace/json_mini.h",
+        "toolchain/workspace/json_mini.cpp",
+    }:
         return "toolchain/workspace_model"
     if path in {"toolchain/workspace/workspace_check.h", "toolchain/workspace/workspace_check.cpp"}:
         return "toolchain/workspace_check"
+    if path.startswith("toolchain/workspace/"):
+        return "toolchain/workspace"
     # A standalone contract and its generated definition list share a policy.
     contract = path.removesuffix(".def") + ".h" if path.endswith(".def") else path
     if contract in STAGE1_IMPORTS:
@@ -147,12 +206,25 @@ STAGE1_IMPLEMENTATION_IMPORTS = {
     "sema/resolve": {"sema/diagnostics", "sema/query"},
     "sema/session": {"sema/comptime/comptime_value.h", "sema/diagnostics"},
     "sema/types": {"sema/comptime/comptime_value.h", "sema/diagnostics", "sema/query", "sema/resolve"},
+    "inkmeta": {"sema/comptime", "sema/comptime/comptime_value.h", "sema/emission", "sema/query", "sema/reflect", "sema/resolve"},
     "codegen": {"llvm_target", "sema/comptime/comptime_value.h", "sema/driver"},
-    "toolchain/inspect": {"sema/comptime/comptime_value.h", "sema/types"},
+    "toolchain/inspect": {"frontend", "sema/comptime/comptime_value.h", "sema/emission", "sema/types"},
+    "toolchain/docgen": {"sema/diagnostics", "sema/resolve", "sema/types"},
+    "toolchain/ide": {"sema/comptime/comptime_value.h", "sema/diagnostics", "sema/resolve", "sema/types"},
+    "toolchain/lsp": set(),
+    "toolchain/lint": set(),
+    "toolchain/ffigen": {"frontend"},
+    "toolchain/manager": set(),
+    "toolchain/loader": {"hir", "runtime", "sema/emission", "sema/session"},
+    "toolchain/testing": {"sema/comptime/comptime_value.h", "sema/diagnostics", "sema/driver", "sema/emission", "sema/reflect", "sema/resolve", "sema/types"},
     "toolchain/driver_options": {"llvm_target"},
-    "toolchain/workspace_model": set(),
-    "toolchain/workspace_check": {"sema/comptime/comptime_value.h", "sema/driver", "sema/resolve"},
-    "toolchain/driver": {"codegen", "llvm_target", "sema/driver", "toolchain/inspect"},
+    "toolchain/workspace_model": {"inkmeta/build_types.h", "inkmeta_container"},
+    "toolchain/workspace_check": {"inkmeta", "inkmeta/build_types.h", "inkmeta_container", "sema/comptime/comptime_value.h", "sema/driver", "sema/resolve"},
+    "toolchain/workspace": {"frontend", "inkmeta", "inkmeta/build_types.h", "inkmeta_container", "sema/diagnostics", "sema/session"},
+    "toolchain/driver": {"codegen", "inkmeta", "inkmeta_container", "llvm_target", "sema/comptime", "sema/driver", "sema/emission", "toolchain/demangle", "toolchain/inspect"},
+    "runtime": set(),
+    "tools/ink-lld-worker": set(),
+    "tools/ink-std-build": set(),
 }
 
 LLVM_HEADER_PREFIXES = {
@@ -162,7 +234,11 @@ LLVM_HEADER_PREFIXES = {
 LLVM_IMPLEMENTATION_PREFIXES = {
     "sema/comptime": ("llvm/ADT/",),
     "toolchain/driver_options": ("llvm/ADT/", "llvm/Option/", "llvm/TargetParser/"),
-    "toolchain/driver": ("llvm/ADT/", "llvm/TargetParser/"),
+    "toolchain/driver": ("llvm/ADT/", "llvm/Object/", "llvm/Support/", "llvm/TargetParser/"),
+    "toolchain/ffigen": ("clang-c/",),
+    "toolchain/loader": ("llvm/ExecutionEngine/JITLink/", "llvm/ExecutionEngine/Orc/", "llvm/Object/", "llvm/Support/", "llvm/TargetParser/"),
+    "tools/ink-lld-worker": ("lld/", "llvm/"),
+    "tools/ink-std-build": ("llvm/Support/",),
 }
 
 

@@ -225,13 +225,19 @@ namespace ink::sema
                 {
                     Info.LayerDeinit.InstanceKey = Types.get(Result).InstanceKey;
                 }
+                if (Info.MoveAssign.valid())
+                {
+                    Info.MoveAssign.InstanceKey = Types.get(Result).InstanceKey;
+                }
                 Session.storeNominalInfo(Result, Info);
             }
         }
         if (Session.findExpandedContainer(Template, Key) == nullptr)
         {
-            if (const auto* BaseCont = Session.findExpandedContainer(Template, nullptr))
+            const auto BaseContRes = Session.getExpandedContainer(Template, nullptr);
+            if (BaseContRes && *BaseContRes != nullptr)
             {
+                const auto* BaseCont = *BaseContRes;
                 ExpandedContainer Copy;
                 Copy.ContainerDef = Template;
                 Copy.InstanceKey = Key;
@@ -888,6 +894,14 @@ namespace ink::sema
                     else if (!Resolver.validateCoroutineItem(Check))
                     {
                         Result = Error;
+                        return;
+                    }
+                    const auto* HandleHdr = Session.findLoadedDeclHeader(Target.HandleTemplate);
+                    const bool HasRealTemplate = HandleHdr != nullptr && HandleHdr->IsTemplate && (HandleHdr->AstDecl != nullptr || Session.getSourceModule(ModuleId{Target.HandleTemplate.ModuleIndex}) == nullptr || Session.findTemplateSkeleton(Target.HandleTemplate) != nullptr);
+                    if (HasRealTemplate && Resolver.Services.InstantiateGenericType)
+                    {
+                        const hir::TypeId Inst = Resolver.Services.InstantiateGenericType(Target.HandleTemplate, Target.Arguments, Frame.Input.Scope, Frame.Source, Frame.Input.Node->getSourceRange(), Session.diagEmitter().inSfinaeTrap());
+                        Result = Inst.valid() ? Inst : Error;
                         return;
                     }
                     Result = instantiateCoroutineHandle(Session, Target.HandleTemplate, Result);

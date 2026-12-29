@@ -1,6 +1,7 @@
 #include "ink/codegen/function_emitter.h"
 
 #include "function_storage.h"
+#include "ink/codegen/debug_info_emitter.h"
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/name/name_pool.h"
 #include "ink/core/support/macro_utils.h"
@@ -108,12 +109,13 @@ namespace ink::codegen
         }
     }
 
-    FunctionEmitter::FunctionEmitter(llvm::Module& LlvmMod, sema::SemaSession& Session, const sema::SymbolMangler& Mangler, AbiLowering& Abi, GlobalDataEmitter& Globals)
+    FunctionEmitter::FunctionEmitter(llvm::Module& LlvmMod, sema::SemaSession& Session, const sema::SymbolMangler& Mangler, AbiLowering& Abi, GlobalDataEmitter& Globals, DebugInfoEmitter* DebugInfo)
         : LlvmMod(LlvmMod),
           Session(Session),
           Mangler(Mangler),
           Abi(Abi),
-          Globals(Globals)
+          Globals(Globals),
+          DebugInfo(DebugInfo)
     {
     }
 
@@ -449,6 +451,11 @@ namespace ink::codegen
             llvm::AllocaInst* Alloca = EntryBuilder.CreateAlloca(SlotTy, nullptr, SlotName);
             Alloca->setAlignment(SlotAlign);
             CurrentSlots[I] = {Alloca, SlotAlign};
+            if (DebugInfo != nullptr && DebugInfo->isFull() && CurrentSubprogram != nullptr && Slot.Name != core::NAME_None && (Slot.Kind == hir::LocalSlotKind::LocalVar || Slot.Kind == hir::LocalSlotKind::Param || Slot.Kind == hir::LocalSlotKind::ReceiverSelf))
+            {
+                const std::uint32_t ArgNo = Slot.Kind == hir::LocalSlotKind::ReceiverSelf ? 1U : (Slot.Kind == hir::LocalSlotKind::Param ? (LoweredAbi.ReceiverMapping ? ParamOrdinal + 1U : ParamOrdinal) : 0U);
+                DebugInfo->declareLocal(CurrentSubprogram, Alloca, SlotName, Slot.Type, Body.Source, Body.Span, ArgNo, EntryBuilder);
+            }
             if (!Map)
             {
                 continue;
@@ -595,6 +602,11 @@ namespace ink::codegen
         llvm::LLVMContext& Ctx = Abi.llvmContext();
         llvm::BasicBlock* EntryBB = llvm::BasicBlock::Create(Ctx, "entry", &Fn);
         llvm::IRBuilder<> Builder(EntryBB);
+        CurrentSubprogram = (DebugInfo != nullptr && DebugInfo->enabled()) ? DebugInfo->attachFunction(Fn, Body) : nullptr;
+        if (CurrentSubprogram != nullptr)
+        {
+            Builder.SetCurrentDebugLocation(DebugInfo->locationFor(CurrentSubprogram, Body.Source, Body.Span));
+        }
 
         // Strict IEEE 754 floating-point: disable FMA contraction and all fast-math flags.
         llvm::FastMathFlags StrictFmf;
@@ -633,6 +645,7 @@ namespace ink::codegen
             }
         }
 
+        CurrentSubprogram = nullptr;
         Cleanups.reset();
         ActiveBody = nullptr;
         ActiveFunction = nullptr;

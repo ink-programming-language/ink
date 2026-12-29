@@ -373,10 +373,59 @@ namespace ink::target
                 return Convention == CallingConvention::DefaultC || Convention == CallingConvention::CDecl;
             }
 
+            std::string_view riscvAbiName() const noexcept
+            {
+                if ((Arch != TargetArch::RiscV32 && Arch != TargetArch::RiscV64) || Order != ByteOrder::LittleEndian)
+                {
+                    return {};
+                }
+                const bool Is64 = (Arch == TargetArch::RiscV64);
+                std::string_view Explicit;
+                for (const std::string& Flag : AbiFlags)
+                {
+                    if (Flag == "ilp32" || Flag == "ilp32d" || Flag == "ilp32f" || Flag == "ilp32e" || Flag == "lp64" || Flag == "lp64d" || Flag == "lp64f" || Flag == "lp64q")
+                    {
+                        if (!Explicit.empty() && Explicit != Flag)
+                        {
+                            return {};
+                        }
+                        Explicit = Flag;
+                    }
+                }
+                if (!Explicit.empty())
+                {
+                    if (Is64)
+                    {
+                        return (Explicit == "lp64" || Explicit == "lp64d") ? Explicit : std::string_view{};
+                    }
+                    return (Explicit == "ilp32" || Explicit == "ilp32d") ? Explicit : std::string_view{};
+                }
+                const bool HasDoubleFloat = std::ranges::contains(EnabledFeatures, "d");
+                if (Is64)
+                {
+                    return HasDoubleFloat ? "lp64d" : "lp64";
+                }
+                return HasDoubleFloat ? "ilp32d" : "ilp32";
+            }
+
+            bool isRiscVHardFloatDoubleAbi() const noexcept
+            {
+                const std::string_view Abi = riscvAbiName();
+                return Abi == "ilp32d" || Abi == "lp64d";
+            }
+
             bool supportsCallingConvention(CallingConvention Convention) const noexcept
             {
-                if (Convention != CallingConvention::Ink && (Arch == TargetArch::RiscV32 || Arch == TargetArch::RiscV64))
+                if (Arch == TargetArch::RiscV32 || Arch == TargetArch::RiscV64)
                 {
+                    if (Convention == CallingConvention::Ink)
+                    {
+                        return true;
+                    }
+                    if (Convention == CallingConvention::DefaultC)
+                    {
+                        return !riscvAbiName().empty();
+                    }
                     return false;
                 }
                 switch (Convention)
@@ -552,13 +601,14 @@ namespace ink::target
                   Arch(Arch),
                   OS(OS),
                   Backend(Metadata.Backend),
-                  AllowsCVariadic(SupportsCVariadic && supportsCallingConvention(CallingConvention::DefaultC)),
+                  AllowsCVariadic(false),
                   AbiEnvironment(std::move(Metadata.AbiEnvironment)),
                   AbiFlags(normalizeSortedUnique(std::move(Metadata.AbiFlags))),
                   Cpu(std::move(Metadata.Cpu)),
                   MachineFeatures(std::move(Metadata.MachineFeatures)),
                   EnabledFeatures(normalizeSortedUnique(std::move(Metadata.EnabledFeatures)))
             {
+                AllowsCVariadic = SupportsCVariadic && supportsCallingConvention(CallingConvention::DefaultC);
             }
 
             static constexpr std::expected<void, TargetValidationError> validate(PointerWidth Width, ByteOrder Order, TargetArch Arch, TargetOS OS, TargetBackend Backend, std::string_view AbiEnvironment = {}) noexcept

@@ -101,14 +101,15 @@ namespace ink::frontend::preprocessor
         class Runner final
         {
             public:
-                Runner(FrontendContext& Context, const PreprocessorEnvironment& Environment, const tokenizer::TokenizedBuffer& Input, std::vector<Token>& Output)
+                Runner(FrontendContext& Context, const PreprocessorEnvironment& Environment, const tokenizer::TokenizedBuffer& Input, std::vector<Token>& Output, InactiveRangeReceiver* InactiveRanges)
                     : Context(Context),
                       Environment(Environment),
                       Input(Input),
                       Tokens(Input.tokens()),
                       Output(Output),
                       Source(Input.sourceId()),
-                      MaxNestingDepth(Context.limits().PreprocessorMaxNestingDepth)
+                      MaxNestingDepth(Context.limits().PreprocessorMaxNestingDepth),
+                      InactiveRanges(InactiveRanges)
                 {
                 }
 
@@ -317,7 +318,13 @@ namespace ink::frontend::preprocessor
                         }
                         BranchTaken |= Selected;
                         SawElse |= IsElse;
+                        const std::size_t BranchStartOffset = (Position > 0U && Position <= Tokens.size()) ? Tokens[Position - 1U].Span.getEnd().getByteOffset() : 0U;
                         parsePreprocessItems(Selected, true);
+                        const std::size_t BranchEndOffset = peek().Span.getBegin().getByteOffset();
+                        if (InactiveRanges != nullptr && ParentActive && !Selected && BranchStartOffset < BranchEndOffset)
+                        {
+                            InactiveRanges->onInactiveRange(Source, core::SourceRange::fromByteOffsets(BranchStartOffset, BranchEndOffset));
+                        }
                         if (atEnd())
                         {
                             reportUnterminated(OpeningIf);
@@ -717,17 +724,18 @@ namespace ink::frontend::preprocessor
                 std::size_t NestingDepth = 0;
                 std::size_t ErrorCount = 0;
                 bool ExpressionDepthExceeded = false;
+                InactiveRangeReceiver* InactiveRanges = nullptr;
         };
     } // namespace
 
-    PreprocessedBuffer preprocess(FrontendContext& Context, const tokenizer::TokenizedBuffer& Input, const PreprocessorEnvironment& Environment)
+    PreprocessedBuffer preprocess(FrontendContext& Context, const tokenizer::TokenizedBuffer& Input, const PreprocessorEnvironment& Environment, const PreprocessOptions& Options)
     {
         PreprocessedBuffer Result;
         INK_RETURN_IF(!Input.succeeded() || Input.tokens().empty(), Result);
         Result.Source = Input.registeredSource(Context.sourceManager());
         INK_RETURN_IF(Result.Source == nullptr, Result);
         Result.Payloads = Input.payloadArena();
-        Result.Succeeded = Runner(Context, Environment, Input, Result.Tokens).run();
+        Result.Succeeded = Runner(Context, Environment, Input, Result.Tokens, Options.InactiveRanges).run();
         return Result;
     }
 } // namespace ink::frontend::preprocessor

@@ -110,7 +110,9 @@ namespace ink::llvm_target
 
     inline bool matchesTargetTriple(const target::TargetContext& Target, std::string_view TripleStr)
     {
-        if (TripleStr.empty() || Target.arch() == TargetArch::Unknown || Target.backend() != target::TargetBackend::AOT || !Target.abiFlags().empty() || Target.cpu().empty())
+        const bool IsRiscV = Target.arch() == TargetArch::RiscV32 || Target.arch() == TargetArch::RiscV64;
+        const bool AllowedAbiFlags = Target.abiFlags().empty() || (IsRiscV && !Target.riscvAbiName().empty());
+        if (TripleStr.empty() || Target.arch() == TargetArch::Unknown || Target.backend() != target::TargetBackend::AOT || !AllowedAbiFlags || Target.cpu().empty())
         {
             return false;
         }

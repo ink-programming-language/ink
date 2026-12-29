@@ -84,10 +84,35 @@ namespace ink::toolchain::driver
                 Plan.Primary = Desc;
             }
         }
+        if (Plan.selects(EmitKind::Link) && Request.OutputCrateType != CrateType::Bin && Request.OutputCrateType != CrateType::Dylib && Request.OutputCrateType != CrateType::StaticLib)
+        {
+            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverInvalidArgument>({}, "--emit=link", "requires --crate-type=bin, dylib, or staticlib"));
+        }
         if (Plan.Outputs.empty() && !Request.VerifyDiagnostics)
         {
-            Plan.Primary = describeEmit(EmitKind::Obj);
-            Plan.Outputs.push_back(Plan.Primary);
+            if (Request.OutputCrateType == CrateType::Lib)
+            {
+                const auto* ObjDesc = describeEmit(EmitKind::Obj);
+                const auto* MetaDesc = describeEmit(EmitKind::InkMeta);
+                Plan.Outputs.push_back(ObjDesc);
+                Plan.Outputs.push_back(MetaDesc);
+                Plan.Primary = MetaDesc;
+            }
+            else
+            {
+                Plan.Primary = describeEmit(EmitKind::Obj);
+                Plan.Outputs.push_back(Plan.Primary);
+            }
+        }
+        if (Request.OutputInkMetaFile.has_value() && Request.OutputFile.has_value() && Plan.Primary != nullptr && Plan.Primary->Kind == EmitKind::InkMeta)
+        {
+            std::error_code Ec;
+            const auto NormA = normalizedPath(*Request.OutputInkMetaFile, Ec);
+            const auto NormB = normalizedPath(*Request.OutputFile, Ec);
+            if (!Ec && !samePath(NormA, NormB))
+            {
+                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverInvalidArgument>({}, "--output-inkmeta", "conflicts with -o when inkmeta is the primary output"));
+            }
         }
         INK_RETURN_UNEXPECTED_IF(Request.OutputFile.has_value() && Plan.Primary != nullptr && Plan.Primary->Scope == EmitScope::File && Request.InputFiles.size() > 1U, core::makeDiagnostic<core::DiagnosticKind::DriverInvalidArgument>({}, "-o", "cannot be used with multiple per-file outputs"));
         return Plan;
@@ -147,7 +172,7 @@ namespace ink::toolchain::driver
         return true;
     }
 
-    bool ArtifactWriter::prepare(const EmitPlan& Plan, const PackageInputs& Package, std::string_view ObjectExtension)
+    bool ArtifactWriter::prepare(const EmitPlan& Plan, const PackageInputs& Package, const ResolvedTargetSpec& Target)
     {
         const auto Directory = Request.OutDir.value_or(Request.PackageRoot.value_or(Request.InputFiles.front().parent_path()));
         for (const auto* Desc : Plan.Outputs)
@@ -163,8 +188,38 @@ namespace ink::toolchain::driver
                 {
                     *Stem = Request.InputFiles[I].stem();
                 }
-                *Stem += Desc->Kind == EmitKind::Obj ? ObjectExtension : Desc->Extension;
-                const auto Output = Desc == Plan.Primary && I == 0 && Request.OutputFile ? *Request.OutputFile : Directory / *Stem;
+                if (Desc->Kind == EmitKind::Obj)
+                {
+                    *Stem += Target.ObjectFileExtension;
+                }
+                else if (Desc->Kind == EmitKind::Link)
+                {
+                    if (Request.OutputCrateType == CrateType::Dylib)
+                    {
+                        *Stem += Target.DynamicLibExtension;
+                    }
+                    else if (Request.OutputCrateType == CrateType::StaticLib)
+                    {
+                        *Stem += Target.StaticLibExtension;
+                    }
+                    else
+                    {
+                        *Stem += Target.ExecutableExtension;
+                    }
+                }
+                else
+                {
+                    *Stem += Desc->Extension;
+                }
+                fs::path Output = Directory / *Stem;
+                if (Desc->Kind == EmitKind::InkMeta && Request.OutputInkMetaFile.has_value())
+                {
+                    Output = *Request.OutputInkMetaFile;
+                }
+                else if (Desc == Plan.Primary && I == 0 && Request.OutputFile)
+                {
+                    Output = *Request.OutputFile;
+                }
                 Entries.push_back(Entry{Desc->Kind, I, Output, {}});
             }
         }
@@ -212,6 +267,25 @@ namespace ink::toolchain::driver
     {
         const auto* Target = findEntry(Kind, Index);
         return Target ? Target->stagedPath() : fs::path{};
+    }
+
+    fs::path ArtifactWriter::outputPath(EmitKind Kind, std::size_t Index) const
+    {
+        const auto* Target = findEntry(Kind, Index);
+        return Target ? Target->Output : fs::path{};
+    }
+
+    std::vector<fs::path> ArtifactWriter::allNonDepInfoOutputs() const
+    {
+        std::vector<fs::path> Result;
+        for (const auto& E : Entries)
+        {
+            if (E.Kind != EmitKind::DepInfo)
+            {
+                Result.push_back(E.Output);
+            }
+        }
+        return Result;
     }
 
     std::optional<fs::path> ArtifactWriter::outputForStaged(const fs::path& StagedPath) const

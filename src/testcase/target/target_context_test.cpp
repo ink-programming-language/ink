@@ -153,18 +153,31 @@ namespace ink::target::test
         ASSERT_TRUE(RiscV32);
         const auto RiscV64 = TargetContext::tryCreate(TargetArch::RiscV64, TargetOS::Linux);
         ASSERT_TRUE(RiscV64);
+        EXPECT_EQ(RiscV32->riscvAbiName(), "ilp32");
+        EXPECT_EQ(RiscV64->riscvAbiName(), "lp64");
         for (const TargetContext& Target : {*RiscV32, *RiscV64})
         {
             EXPECT_EQ(Target.backend(), TargetBackend::AOT);
             EXPECT_TRUE(Target.supportsCallingConvention(CallingConvention::Ink));
-            EXPECT_FALSE(Target.supportsCallingConvention(CallingConvention::DefaultC));
+            EXPECT_TRUE(Target.supportsCallingConvention(CallingConvention::DefaultC));
             EXPECT_FALSE(Target.supportsCallingConvention(CallingConvention::CDecl));
-            EXPECT_FALSE(Target.supportsCVariadic());
+            EXPECT_TRUE(Target.supportsCVariadic());
+            EXPECT_TRUE(Target.supportsVariadicCallingConvention(CallingConvention::DefaultC));
             const auto Disabled = TargetContext::tryCreate(Target.arch(), Target.os(), Target.byteOrder(), false);
             ASSERT_TRUE(Disabled);
-            EXPECT_EQ(Target, *Disabled);
-            EXPECT_FALSE(Target.supportsVariadicCallingConvention(CallingConvention::DefaultC));
+            EXPECT_FALSE(Disabled->supportsCVariadic());
+            EXPECT_FALSE(Disabled->supportsVariadicCallingConvention(CallingConvention::DefaultC));
         }
+
+        // Unsupported RISC-V ABI flags (e.g. ilp32f / lp64q) reject DefaultC while preserving Ink ABI.
+        TargetContextMetadata BadRvMeta;
+        BadRvMeta.AbiFlags = {"lp64q"};
+        const auto BadRv64 = TargetContext::tryCreate(TargetArch::RiscV64, TargetOS::Linux, ByteOrder::LittleEndian, true, BadRvMeta);
+        ASSERT_TRUE(BadRv64);
+        EXPECT_TRUE(BadRv64->riscvAbiName().empty());
+        EXPECT_TRUE(BadRv64->supportsCallingConvention(CallingConvention::Ink));
+        EXPECT_FALSE(BadRv64->supportsCallingConvention(CallingConvention::DefaultC));
+        EXPECT_FALSE(BadRv64->supportsCVariadic());
     }
 
     // Target alignment queries enforce COFF/Mach-O/ELF maximum alignments and validate over-aligned by-value C ABI limits.
@@ -193,7 +206,7 @@ namespace ink::target::test
 
         const auto RiscV64 = TargetContext::tryCreate(TargetArch::RiscV64, TargetOS::Linux);
         ASSERT_TRUE(RiscV64);
-        EXPECT_FALSE(RiscV64->supportsOverAlignedByValCAbi(16U));
+        EXPECT_TRUE(RiscV64->supportsOverAlignedByValCAbi(16U));
 
         const auto Unknown64 = TargetContext::tryCreate(PointerWidth::Bits64, ByteOrder::LittleEndian);
         ASSERT_TRUE(Unknown64);

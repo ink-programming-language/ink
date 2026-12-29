@@ -92,7 +92,7 @@
 
 `RequiredFeatures` 按引入映射的发行代分组。`AssignedMask` 固定取截至 v1.12 的历史组，`ExtensionMask` 取本次具名扩展组。扩展项绑定位号后仍属于原组，保留名称。较新映射覆盖早期对应部分。每个具名项对应一组可独立验证的编码变化。
 
-**位绑定与发布**。扩展组位号栏中的 `—` 表示未绑定。发行次版本也尚未绑定。正式发行前在原行填入各自从未占用的位号，并在本节登记 `currentFormatMinor()` 返回的发行次版本。不得以表内顺序推断位号。生成前逐项检查位号在 `0` 到 `63` 内、无遗漏、无重复或复用，按上一代逐字段核对编码名、标签域、形状和逆映射。存在未归组的持久变化或尚未完成绑定时，只可验证具名集合和独立正文投影，不得生成可发布的读写器或把旧代包当作当前包使用。
+**位绑定与发布**。发行次版本已绑定为 `13`（`currentFormatMinor() == 13`），下列扩展组依次绑定至位号 `13`–`31`（唯一机器可读源见 [`inkmeta_format_registry.json`](../../../cmake/inkmeta_format_registry.json) 与 [`generate_inkmeta_format.py`](../../../cmake/generate_inkmeta_format.py)）。不得以表内顺序推断位号。生成前逐项检查位号在 `0` 到 `63` 内、无遗漏、无重复或复用，按上一代逐字段核对编码名、标签域、形状和逆映射。存在未归组的持久变化或尚未完成绑定时，只可验证具名集合和独立正文投影，不得生成可发布的读写器或把旧代包当作当前包使用。
 
 **生成与写出**。位号从最低位 `0` 起算，每组的掩码为组内各项 `std::uint64_t{1} << 位号` 的按位或。`currentRequiredMask()` 从登记表生成 `AssignedMask | ExtensionMask`，供[容器头](#容器读写核心类)、[语义包准入](schema.md#arch-inkmeta-reuse)与[跨代向量](#跨代向量)共用。发布路径统一调用 `seal(CurrentSemanticFeatures, 0)`，即使包中没有某类记录也不裁减必需位。发行时锁定各单比特掩码及整包字节向量。
 
@@ -114,25 +114,25 @@
 
 | 具名扩展组 | 位号 | 启用的映射 |
 | --- | --- | --- |
-| `AssignmentReachability` | — | [赋值计划](schema.md#arch-inkmeta-bodies)增加 `Unreachable` 枚举项及其操作空值约束 |
-| `TypeQueryContext` | — | [类型查询](schema.md#arch-inkmeta-bodies)按完整键保存定义模块路径 |
-| `CoroutineReservations` | — | [协程共享定义](schema.md#arch-inkmeta-async)比较挂起点的预留槽 |
-| `AsyncClosureTransfer` | — | [调用节点](schema.md#arch-inkmeta-bodies)的显式移动标记、[环境交接与接管桩](schema.md#arch-inkmeta-async)的比较投影和符号标签 |
-| `LanguageItems` | — | [语言项](schema.md#arch-inkmeta-container)增加[并发模块绑定](../sema/session.md#arch-sema-task-items)中的 `MemoryOrderEnum`、互斥锁和原子值类型及其已登记方法 |
-| `BindingOrigins` | — | [模块与作用域](schema.md#arch-inkmeta-container)的 `RootScopeMark` 和 `CurrentSegmentScopeMark` |
-| `PendingSyntax` | — | [待展开项](schema.md#arch-inkmeta-container)的语法正文、节点序号及可见顺序 |
-| `DefinitionCoverage` | — | [封口覆盖索引](schema.md#arch-inkmeta-link)中的共享键与启动宿主 |
-| `PhysicalContracts` | — | [物理契约](schema.md#arch-inkmeta-link)的数据与函数分支、递归聚合形状、字节映射及专用投影 |
-| `OrderedMembers` | — | [类型比较](schema.md#arch-inkmeta-link)的有序成员投影 |
-| `TagOccurrence` | — | [反射记录](schema.md#arch-inkmeta-reflection)按同型挂载序号恢复身份 |
-| `StableFields` | — | 本节的节点字段覆盖、枚举标签域与逆映射 |
-| `LintMask` | — | [定义点告警掩码](schema.md#arch-inkmeta-template)的[固定位解释](../sema/diagnostics.md#arch-sema-lint-allow)及新增告警位 |
-| `NegativeShiftTrap` | — | [HIR 陷阱](../hir/nodes.md#arch-hir-exprs)增加 `HirTrapKind::NegativeShift` 标签 |
-| `LogicalByteRange` | — | [逻辑位置](schema.md#arch-inkmeta-values)按首个有布局子对象解释字节偏移 |
-| `BufferElementTake` | — | [受限搬出](../hir/nodes.md#内建操作的实参)的 `TakeBufferElementIntrinsic` 语言项及 `TakeBufferElement` 内建标签 |
-| `RetainedBytes` | — | [常量指针](schema.md#arch-inkmeta-values)增加封存前的字符串字节来源 |
-| `ConcreteExtendKey` | — | [查询键](schema.md#arch-inkmeta-dep-mapping)增加 `ExtendValidate` 的具体宿主分支 |
-| `FileAuthority` | — | [包请求、会话权限和外部读取的双包身份](schema.md#arch-inkmeta-reuse) |
+| `AssignmentReachability` | 13 | [赋值计划](schema.md#arch-inkmeta-bodies)增加 `Unreachable` 枚举项及其操作空值约束 |
+| `TypeQueryContext` | 14 | [类型查询](schema.md#arch-inkmeta-bodies)按完整键保存定义模块路径 |
+| `CoroutineReservations` | 15 | [协程共享定义](schema.md#arch-inkmeta-async)比较挂起点的预留槽 |
+| `AsyncClosureTransfer` | 16 | [调用节点](schema.md#arch-inkmeta-bodies)的显式移动标记、[环境交接与接管桩](schema.md#arch-inkmeta-async)的比较投影和符号标签 |
+| `LanguageItems` | 17 | [语言项](schema.md#arch-inkmeta-container)增加[并发模块绑定](../sema/session.md#arch-sema-task-items)中的 `MemoryOrderEnum`、互斥锁和原子值类型及其已登记方法 |
+| `BindingOrigins` | 18 | [模块与作用域](schema.md#arch-inkmeta-container)的 `RootScopeMark` 和 `CurrentSegmentScopeMark` |
+| `PendingSyntax` | 19 | [待展开项](schema.md#arch-inkmeta-container)的语法正文、节点序号及可见顺序 |
+| `DefinitionCoverage` | 20 | [封口覆盖索引](schema.md#arch-inkmeta-link)中的共享键与启动宿主 |
+| `PhysicalContracts` | 21 | [物理契约](schema.md#arch-inkmeta-link)的数据与函数分支、递归聚合形状、字节映射及专用投影 |
+| `OrderedMembers` | 22 | [类型比较](schema.md#arch-inkmeta-link)的有序成员投影 |
+| `TagOccurrence` | 23 | [反射记录](schema.md#arch-inkmeta-reflection)按同型挂载序号恢复身份 |
+| `StableFields` | 24 | 本节的节点字段覆盖、枚举标签域与逆映射 |
+| `LintMask` | 25 | [定义点告警掩码](schema.md#arch-inkmeta-template)的[固定位解释](../sema/diagnostics.md#arch-sema-lint-allow)及新增告警位 |
+| `NegativeShiftTrap` | 26 | [HIR 陷阱](../hir/nodes.md#arch-hir-exprs)增加 `HirTrapKind::NegativeShift` 标签 |
+| `LogicalByteRange` | 27 | [逻辑位置](schema.md#arch-inkmeta-values)按首个有布局子对象解释字节偏移 |
+| `BufferElementTake` | 28 | [受限搬出](../hir/nodes.md#内建操作的实参)的 `TakeBufferElementIntrinsic` 语言项及 `TakeBufferElement` 内建标签 |
+| `RetainedBytes` | 29 | [常量指针](schema.md#arch-inkmeta-values)增加封存前的字符串字节来源 |
+| `ConcreteExtendKey` | 30 | [查询键](schema.md#arch-inkmeta-dep-mapping)增加 `ExtendValidate` 的具体宿主分支 |
+| `FileAuthority` | 31 | [包请求、会话权限和外部读取的双包身份](schema.md#arch-inkmeta-reuse) |
 
 ## 校验顺序
 

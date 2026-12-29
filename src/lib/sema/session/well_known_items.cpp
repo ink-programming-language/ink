@@ -355,6 +355,12 @@ namespace ink::sema
             return hir::HirIntrinsicKind::PtrByteOffset;
         case WellKnownItemKind::PtrAlignUpIntrinsic:
             return hir::HirIntrinsicKind::PtrAlignUp;
+        case WellKnownItemKind::TakeBufferElementIntrinsic:
+            return hir::HirIntrinsicKind::TakeBufferElement;
+        case WellKnownItemKind::AtomicOpIntrinsic:
+            return hir::HirIntrinsicKind::AtomicOp;
+        case WellKnownItemKind::MutexNativeIntrinsic:
+            return hir::HirIntrinsicKind::MutexOp;
         default:
             return std::nullopt;
         }

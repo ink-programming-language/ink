@@ -110,6 +110,7 @@ namespace ink::sema
             SemaDriver& operator=(const SemaDriver&) = delete;
 
             SemaCompileOutput compilePackage(std::span<const ModuleId> PackageModules);
+            static SemaCompileOutput sealSyntheticPackage(SemaSession& Session, std::span<const ModuleId> PackageModules, std::vector<std::unique_ptr<hir::HirModule>> HirModules);
             const SymbolMangler& mangler() const noexcept;
             SemaPhase currentPhase() const noexcept;
             SemaPasses passes() noexcept;

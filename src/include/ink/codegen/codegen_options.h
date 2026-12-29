@@ -102,6 +102,48 @@ namespace ink::codegen
 #undef INK_CODEGEN_OPT_LEVEL
         return std::nullopt;
     }
+
+    constexpr std::optional<DebugInfoLevel> parseDebugInfoLevel(std::string_view Text) noexcept
+    {
+        if (Text == "line-tables")
+        {
+            return DebugInfoLevel::LineTablesOnly;
+        }
+#define INK_DEBUG_INFO_LEVEL(Name, Id, Spelling, ...) \
+    if (Text == Spelling)                             \
+        return DebugInfoLevel::Name;
+#include "ink/codegen/codegen_options.def"
+#undef INK_DEBUG_INFO_LEVEL
+        return std::nullopt;
+    }
+
+    constexpr std::optional<RelocModelKind> parseRelocModelKind(std::string_view Text) noexcept
+    {
+        if (Text == "default")
+        {
+            return RelocModelKind::Default;
+        }
+#define INK_RELOC_MODEL(Name, Id, Spelling, ...) \
+    if (Text == Spelling)                        \
+        return RelocModelKind::Name;
+#include "ink/codegen/codegen_options.def"
+#undef INK_RELOC_MODEL
+        return std::nullopt;
+    }
+
+    constexpr std::optional<CodeModelKind> parseCodeModelKind(std::string_view Text) noexcept
+    {
+        if (Text == "default")
+        {
+            return CodeModelKind::Default;
+        }
+#define INK_CODE_MODEL(Name, Id, Spelling, ...) \
+    if (Text == Spelling)                       \
+        return CodeModelKind::Name;
+#include "ink/codegen/codegen_options.def"
+#undef INK_CODE_MODEL
+        return std::nullopt;
+    }
 } // namespace ink::codegen
 
 #endif

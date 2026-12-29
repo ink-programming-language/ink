@@ -3,6 +3,7 @@
 #include "ink/core/support/hex.h"
 #include "ink/core/support/macro_utils.h"
 
+#include <algorithm>
 #include <bit>
 #include <climits>
 #include <cstddef>
@@ -148,40 +149,69 @@ namespace ink::core
         }
     } // namespace
 
-    Sha256Digest sha256(std::span<const std::uint8_t> Data) noexcept
+    Sha256Hasher::Sha256Hasher() noexcept
+        : State({
+              0x6a09e667U,
+              0xbb67ae85U,
+              0x3c6ef372U,
+              0xa54ff53aU,
+              0x510e527fU,
+              0x9b05688cU,
+              0x1f83d9abU,
+              0x5be0cd19U,
+          })
     {
-        HashState State = {
-            0x6a09e667U,
-            0xbb67ae85U,
-            0x3c6ef372U,
-            0xa54ff53aU,
-            0x510e527fU,
-            0x9b05688cU,
-            0x1f83d9abU,
-            0x5be0cd19U,
-        };
+    }
 
+    void Sha256Hasher::update(std::span<const std::uint8_t> Data) noexcept
+    {
+        TotalBytes += static_cast<std::uint64_t>(Data.size());
         std::size_t Offset = 0;
+        if (BufferedBytes != 0U)
+        {
+            const std::size_t Copy = std::min(BlockBytes - BufferedBytes, Data.size());
+            for (std::size_t I = 0; I < Copy; ++I)
+            {
+                Buffer[BufferedBytes + I] = Data[I];
+            }
+            BufferedBytes += Copy;
+            Offset += Copy;
+            if (BufferedBytes == BlockBytes)
+            {
+                compressBlock(State, Buffer.data());
+                BufferedBytes = 0;
+            }
+        }
         while (Data.size() - Offset >= BlockBytes)
         {
             compressBlock(State, Data.data() + Offset);
             Offset += BlockBytes;
         }
-
-        std::array<std::uint8_t, BlockBytes> Tail{};
-        const std::size_t Rem = Data.size() - Offset;
-        for (std::size_t I = 0; I < Rem; ++I)
+        while (Offset < Data.size())
         {
-            Tail[I] = Data[Offset + I];
+            Buffer[BufferedBytes++] = Data[Offset++];
         }
-        Tail[Rem] = 0x80U;
-        if (Rem >= LengthOffset)
+    }
+
+    void Sha256Hasher::update(std::string_view Text) noexcept
+    {
+        update(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(Text.data()), Text.size()));
+    }
+
+    Sha256Digest Sha256Hasher::finalize() noexcept
+    {
+        std::array<std::uint8_t, BlockBytes> Tail{};
+        for (std::size_t I = 0; I < BufferedBytes; ++I)
+        {
+            Tail[I] = Buffer[I];
+        }
+        Tail[BufferedBytes] = 0x80U;
+        if (BufferedBytes >= LengthOffset)
         {
             compressBlock(State, Tail.data());
             Tail.fill(0U);
         }
-
-        const std::uint64_t BitLength = static_cast<std::uint64_t>(Data.size()) * CHAR_BIT;
+        const std::uint64_t BitLength = TotalBytes * CHAR_BIT;
         for (std::size_t I = 0; I < sizeof(BitLength); ++I)
         {
             Tail[LengthOffset + I] = static_cast<std::uint8_t>(BitLength >> ((sizeof(BitLength) - 1U - I) * CHAR_BIT));
@@ -197,6 +227,13 @@ namespace ink::core
             Out[I * 4U + 3U] = static_cast<std::uint8_t>(State[I] & 0xFFU);
         }
         return Out;
+    }
+
+    Sha256Digest sha256(std::span<const std::uint8_t> Data) noexcept
+    {
+        Sha256Hasher Hasher;
+        Hasher.update(Data);
+        return Hasher.finalize();
     }
 
     std::string toLowerHex(std::span<const std::uint8_t> Data)

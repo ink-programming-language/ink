@@ -11,6 +11,7 @@
 #include <llvm/Option/Option.h>
 
 #include <algorithm>
+#include <charconv>
 #include <iterator>
 
 namespace ink::toolchain::driver
@@ -108,6 +109,53 @@ namespace ink::toolchain::driver
             return {};
         }
 
+        Status parseConfigOverride(DriverCompileRequest& Request, std::string_view Raw)
+        {
+            const std::size_t Eq = Raw.find('=');
+            INK_RETURN_UNEXPECTED_IF(Eq == std::string_view::npos || Eq == 0U, core::makeDiagnostic<core::DiagnosticKind::DriverInvalidConfigOverride>({}, "--config", "expected PATH=[bool:|int:|str:]VALUE"));
+            const std::string_view Key = Raw.substr(0U, Eq);
+            const std::string_view ValText = Raw.substr(Eq + 1U);
+            DriverConfigEntry Entry;
+            Entry.Key = std::string(Key);
+            if (ValText.starts_with("bool:"))
+            {
+                const std::string_view BoolPart = ValText.substr(5U);
+                INK_RETURN_UNEXPECTED_IF(BoolPart != "true" && BoolPart != "false", core::makeDiagnostic<core::DiagnosticKind::DriverInvalidConfigOverride>({}, "--config", "invalid bool value '" + std::string(BoolPart) + "'"));
+                Entry.Value = (BoolPart == "true");
+            }
+            else if (ValText.starts_with("int:"))
+            {
+                const std::string_view IntPart = ValText.substr(4U);
+                std::int64_t Parsed = 0;
+                const auto [Ptr, Ec] = std::from_chars(IntPart.data(), IntPart.data() + IntPart.size(), Parsed);
+                INK_RETURN_UNEXPECTED_IF(Ec != std::errc{} || Ptr != IntPart.data() + IntPart.size(), core::makeDiagnostic<core::DiagnosticKind::DriverInvalidConfigOverride>({}, "--config", "invalid int value '" + std::string(IntPart) + "'"));
+                Entry.Value = Parsed;
+            }
+            else if (ValText.starts_with("str:"))
+            {
+                Entry.Value = std::string(ValText.substr(4U));
+            }
+            else if (ValText == "true" || ValText == "false")
+            {
+                Entry.Value = (ValText == "true");
+            }
+            else
+            {
+                std::int64_t Parsed = 0;
+                const auto [Ptr, Ec] = std::from_chars(ValText.data(), ValText.data() + ValText.size(), Parsed);
+                if (Ec == std::errc{} && Ptr == ValText.data() + ValText.size() && !ValText.empty())
+                {
+                    Entry.Value = Parsed;
+                }
+                else
+                {
+                    Entry.Value = std::string(ValText);
+                }
+            }
+            Request.ConfigEntries.push_back(std::move(Entry));
+            return {};
+        }
+
         Status appendList(DriverCompileRequest& Request, const Option& Info, std::string_view Value)
         {
             for (;;)
@@ -147,6 +195,42 @@ namespace ink::toolchain::driver
             case OptVerify:
                 Request.VerifyDiagnostics = true;
                 break;
+            case OptNoIncremental:
+                Request.EnableIncremental = false;
+                break;
+            case OptAllowComptimeAbsIo:
+                Request.AllowComptimeAbsIo = true;
+                break;
+            case OptAllowComptimeOutsideIo:
+                Request.AllowComptimeOutsideIo = true;
+                break;
+            case OptTimePasses:
+                Request.TimePasses = true;
+                break;
+            case OptDebugShort:
+                Request.DebugInfo = codegen::DebugInfoLevel::Full;
+                break;
+            case OptDebugInfo:
+                {
+                    const auto Level = codegen::parseDebugInfoLevel(Value);
+                    INK_RETURN_IF(!Level, invalid(Info.getPrefixedName(), "unsupported debug info level '" + std::string(Value) + "'"));
+                    Request.DebugInfo = *Level;
+                    break;
+                }
+            case OptRelocModel:
+                {
+                    const auto Model = codegen::parseRelocModelKind(Value);
+                    INK_RETURN_IF(!Model, invalid(Info.getPrefixedName(), "unsupported relocation model '" + std::string(Value) + "'"));
+                    Request.RelocModel = *Model;
+                    break;
+                }
+            case OptCodeModel:
+                {
+                    const auto Model = codegen::parseCodeModelKind(Value);
+                    INK_RETURN_IF(!Model, invalid(Info.getPrefixedName(), "unsupported code model '" + std::string(Value) + "'"));
+                    Request.CodeModel = *Model;
+                    break;
+                }
             case OptOptimize:
                 {
                     const std::string OptSpelling = "O" + std::string(Value);
@@ -159,10 +243,14 @@ namespace ink::toolchain::driver
                 return setPath(Request.OutputFile, Info, Value);
             case OptOutputDir:
                 return setPath(Request.OutDir, Info, Value);
+            case OptOutputInkMeta:
+                return setPath(Request.OutputInkMetaFile, Info, Value);
             case OptPackageRoot:
                 return setPath(Request.PackageRoot, Info, Value);
             case OptSysroot:
                 return setPath(Request.ExplicitSysroot, Info, Value);
+            case OptNativeToolchain:
+                return setPath(Request.NativeToolchainPath, Info, Value);
             case OptTargetFeature:
             case OptEmit:
                 return appendList(Request, Info, Value);
@@ -171,6 +259,7 @@ namespace ink::toolchain::driver
                     const auto Type = parseCrateType(Value);
                     INK_RETURN_IF(!Type || !supportsCrateType(*Type), invalid(Info.getPrefixedName(), "unsupported crate type '" + std::string(Value) + "'"));
                     Request.OutputCrateType = *Type;
+                    Request.HasExplicitCrateType = true;
                     break;
                 }
             case OptTarget:
@@ -178,6 +267,16 @@ namespace ink::toolchain::driver
                 break;
             case OptCpu:
                 Request.TargetInput.Cpu = Value;
+                break;
+            case OptBuildMode:
+                {
+                    const auto Mode = parseDriverBuildMode(Value);
+                    INK_RETURN_IF(!Mode, invalid(Info.getPrefixedName(), "unsupported build mode '" + std::string(Value) + "'"));
+                    Request.BuildMode = *Mode;
+                    break;
+                }
+            case OptInkVersion:
+                Request.ExplicitInkVersion = std::string(Value);
                 break;
             case OptFeature:
                 {
@@ -187,6 +286,8 @@ namespace ink::toolchain::driver
                     Request.Features.emplace_back(Value.substr(0, Separator), Setting == "true");
                     break;
                 }
+            case OptConfig:
+                return parseConfigOverride(Request, Value);
             case OptAbiEnvironment:
                 Request.TargetInput.AbiEnvironment = Value;
                 break;
@@ -195,6 +296,68 @@ namespace ink::toolchain::driver
                 break;
             case OptPackage:
                 Request.PackageName = Value;
+                break;
+            case OptPackageVersion:
+                Request.PackageSemVer = std::string(Value);
+                break;
+            case OptExtern:
+            case OptExternTransitive:
+                {
+                    const auto Eq = Value.find('=');
+                    INK_RETURN_IF(Eq == Value.npos || Eq == 0U || Eq + 1U >= Value.size(), invalid(Info.getPrefixedName(), "expected PKG=PATH"));
+                    std::optional<std::filesystem::path> MetaPath;
+                    INK_TRY(setPath(MetaPath, Info, Value.substr(Eq + 1U)));
+                    Request.ExternDeps.push_back(DriverExternDep{std::string(Value.substr(0U, Eq)), std::move(*MetaPath), Info.getID() == OptExtern});
+                    break;
+                }
+            case OptResourceRoot:
+                {
+                    const auto Eq = Value.find('=');
+                    INK_RETURN_IF(Eq == Value.npos || Eq == 0U || Eq + 1U >= Value.size(), invalid(Info.getPrefixedName(), "expected PKG=DIR"));
+                    std::optional<std::filesystem::path> DirPath;
+                    INK_TRY(setPath(DirPath, Info, Value.substr(Eq + 1U)));
+                    Request.ResourceRoots.emplace_back(std::string(Value.substr(0U, Eq)), std::move(*DirPath));
+                    break;
+                }
+            case OptSearchDir:
+                {
+                    std::string Kind = "all";
+                    std::string_view DirText = Value;
+                    if (const auto Eq = Value.find('='); Eq != Value.npos && Eq > 0U)
+                    {
+                        const std::string_view Prefix = Value.substr(0U, Eq);
+                        if (Prefix == "meta" || Prefix == "native" || Prefix == "all")
+                        {
+                            Kind = std::string(Prefix);
+                            DirText = Value.substr(Eq + 1U);
+                        }
+                    }
+                    INK_RETURN_IF(DirText.empty(), invalid(Info.getPrefixedName(), "expected [KIND=]DIR"));
+                    std::optional<std::filesystem::path> DirPath;
+                    INK_TRY(setPath(DirPath, Info, DirText));
+                    Request.SearchDirs.push_back(DriverSearchPath{std::move(Kind), std::move(*DirPath)});
+                    break;
+                }
+            case OptLinkLib:
+                {
+                    std::string Kind;
+                    std::string_view NameText = Value;
+                    if (const auto Eq = Value.find('='); Eq != Value.npos && Eq > 0U)
+                    {
+                        const std::string_view Prefix = Value.substr(0U, Eq);
+                        INK_RETURN_IF(Prefix != "static" && Prefix != "dylib" && Prefix != "framework", invalid(Info.getPrefixedName(), "unsupported library kind '" + std::string(Prefix) + "'"));
+                        Kind = std::string(Prefix);
+                        NameText = Value.substr(Eq + 1U);
+                    }
+                    INK_RETURN_IF(NameText.empty(), invalid(Info.getPrefixedName(), "expected [KIND=]NAME"));
+                    Request.NativeLibs.push_back(DriverNativeLib{std::move(Kind), std::string(NameText)});
+                    break;
+                }
+            case OptLinker:
+                Request.LinkerChoice = std::string(Value);
+                break;
+            case OptLinkArg:
+                Request.LinkerArgs.emplace_back(Value);
                 break;
             case OptNoCore:
                 INK_RETURN_IF(Request.BootstrapMode != DriverBootstrapMode::Normal && Request.BootstrapMode != DriverBootstrapMode::NoCore, invalid(Info.getPrefixedName(), "cannot be combined with --bootstrap-mode"));
@@ -210,6 +373,20 @@ namespace ink::toolchain::driver
                 }
             case OptLimit:
                 return Request.LimitOverrides.parseAndAddOverride(Value);
+            case OptComptimeMaxSteps:
+                return Request.LimitOverrides.parseAndAddOverride("comptime_max_steps=" + std::string(Value));
+            case OptComptimeMaxCallDepth:
+                return Request.LimitOverrides.parseAndAddOverride("comptime_max_call_depth=" + std::string(Value));
+            case OptComptimeMaxHeapBytes:
+                return Request.LimitOverrides.parseAndAddOverride("comptime_max_heap_bytes=" + std::string(Value));
+            case OptComptimeMaxHeapSlots:
+                return Request.LimitOverrides.parseAndAddOverride("comptime_max_heap_slots=" + std::string(Value));
+            case OptTemplateMaxDepth:
+                return Request.LimitOverrides.parseAndAddOverride("template_max_depth=" + std::string(Value));
+            case OptPreprocMaxDepth:
+                return Request.LimitOverrides.parseAndAddOverride("preproc_max_depth=" + std::string(Value));
+            case OptParserMaxDepth:
+                return Request.LimitOverrides.parseAndAddOverride("parser_max_depth=" + std::string(Value));
             case OptAllow:
             case OptWarn:
             case OptDeny:
@@ -256,8 +433,6 @@ namespace ink::toolchain::driver
                 Request.InputFiles.push_back(std::move(*Path));
                 return {};
             }
-            // Response files are expanded incrementally. Let LLVM tell us when the
-            // next token is an option value, so even a leading '@' stays literal.
             const std::string Token(Arg);
             const char* Words[] = {Pending ? Pending->c_str() : nullptr, Token.c_str()};
             const llvm::opt::InputArgList Args(Words + (Pending ? 0 : 1), std::end(Words));

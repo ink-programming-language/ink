@@ -418,6 +418,8 @@ namespace ink::sema
                 else if (const auto CoreOp = WellKnownItems::identifyCoreEmptyBodyIntrinsic(Session, FuncDef))
                 {
                     Target.Kind = *CoreOp;
+                    Target.DirectCallee = FuncDef;
+                    Target.CalleeInstance = InstanceKey;
                     if (InstanceKey != nullptr && !InstanceKey->CanonicalArgs.empty() && InstanceKey->CanonicalArgs[0].isType())
                     {
                         Target.TargetType = InstanceKey->CanonicalArgs[0].typeArg();

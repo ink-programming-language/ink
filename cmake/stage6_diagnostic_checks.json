@@ -1,0 +1,5 @@
+{
+    "InkMetaContainerTest.CapacityPrecheckAndChunkPlanningBoundaries": {"task": "6.1", "rule": "arch-inkmeta-capacity", "layer": "diagnostic", "diagnostics": ["INK-M0004"]},
+    "Stage6PublishInspectTest.InkMetaAndInkDemangleCliEndToEnd": {"task": "6.5", "rule": "arch-inspect-diff", "layer": "diagnostic", "diagnostics": ["INK-L0009"]},
+    "Stage6SysrootFixture.LinkerVerifyOnlyDylibLoadAndStaticLib": {"task": "6.6", "rule": "arch-driver-linker", "layer": "diagnostic", "diagnostics": ["INK-D0009", "INK-D0011", "INK-D0013"]}
+}

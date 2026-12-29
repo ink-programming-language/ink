@@ -319,6 +319,294 @@ namespace ink::codegen
             }
             INK_RETURN_IF(Target->Kind == RuntimeReflectOp, emitRuntimeReflectOp(Expr, *Target, Dest, Builder));
             INK_RETURN_IF(Target->Kind == RawAlloc || Target->Kind == RawFree || Target->Kind == RawAllocArray || Target->Kind == RawFreeArray, emitBuffer(Expr, *Target, Dest, Builder));
+            if (Target->Kind == TakeBufferElement)
+            {
+                INK_RETURN_IF(Expr.OrderedEvalArgs.size() != 2U, failExpression(Expr, "takeBufferElement requires buffer slice and index"));
+                const auto* ElemLayout = Session.layoutTable().findLayout(Target->TargetType);
+                auto* ElemTy = Abi.lowerStorageType(Target->TargetType);
+                INK_RETURN_IF(!ElemLayout || !ElemTy || !ElemTy->isSized(), failExpression(Expr, "invalid takeBufferElement target type"));
+                auto* SliceVal = emitRvalue(Expr.OrderedEvalArgs[0], Builder);
+                auto* IdxVal = emitRvalue(Expr.OrderedEvalArgs[1], Builder);
+                INK_RETURN_IF(!SliceVal || !IdxVal, ExpressionStatus::Failed);
+                auto* DataPtr = Builder.CreateExtractValue(SliceVal, 0U, "take.buf.data");
+                auto* LenVal = Builder.CreateExtractValue(SliceVal, 1U, "take.buf.len");
+                emitTrapIf(Builder.CreateICmpUGE(IdxVal, LenVal), hir::HirTrapKind::BoundsCheck, "take.oob", "take.inbounds", Builder);
+                auto* Width = Abi.pointerSizedIntType();
+                auto* ByteOff = Builder.CreateMul(IdxVal, llvm::ConstantInt::get(Width, ElemLayout->ByteSize), "take.off");
+                auto* SrcPtr = Builder.CreateGEP(Builder.getInt8Ty(), DataPtr, ByteOff, "take.src");
+                const auto ElemAlign = alignmentOfType(Target->TargetType);
+                if (Dest.Address)
+                {
+                    const ResultAddress DstAddr = selectResultAddress(Dest, Builder);
+                    if (ElemLayout->ByteSize > 0U)
+                    {
+                        Builder.CreateMemCpy(DstAddr.Address, DstAddr.GuaranteedAlign, SrcPtr, ElemAlign, ElemLayout->ByteSize);
+                    }
+                    return Builder.CreateAlignedLoad(ElemTy, DstAddr.Address, DstAddr.GuaranteedAlign, "take.val");
+                }
+                return Builder.CreateAlignedLoad(ElemTy, SrcPtr, ElemAlign, "take.val");
+            }
+            if (Target->Kind == MutexOp)
+            {
+                INK_RETURN_IF(Expr.OrderedEvalArgs.size() != 2U, failExpression(Expr, "mutexOp requires op and raw mutex pointer"));
+                auto* OpVal = emitRvalue(Expr.OrderedEvalArgs[0], Builder);
+                auto* RawPtr = emitRvalue(Expr.OrderedEvalArgs[1], Builder);
+                INK_RETURN_IF(!OpVal || !RawPtr, ExpressionStatus::Failed);
+                auto& Ctx = Abi.llvmContext();
+                auto* I8Ty = llvm::Type::getInt8Ty(Ctx);
+                auto* InitFn = getOrDeclareRuntime(hir::runtime::MutexInit);
+                auto* DestroyFn = getOrDeclareRuntime(hir::runtime::MutexDestroy);
+                auto* LockFn = getOrDeclareRuntime(hir::runtime::MutexLock);
+                auto* TryLockFn = getOrDeclareRuntime(hir::runtime::MutexTryLock);
+                auto* UnlockFn = getOrDeclareRuntime(hir::runtime::MutexUnlock);
+                INK_RETURN_IF(!InitFn || !DestroyFn || !LockFn || !TryLockFn || !UnlockFn, ExpressionStatus::Failed);
+
+                auto* DoneBB = llvm::BasicBlock::Create(Ctx, "mutex.done", ActiveFunction);
+                auto* BadBB = llvm::BasicBlock::Create(Ctx, "mutex.bad", ActiveFunction);
+                auto* InitBB = llvm::BasicBlock::Create(Ctx, "mutex.init", ActiveFunction);
+                auto* DestroyBB = llvm::BasicBlock::Create(Ctx, "mutex.destroy", ActiveFunction);
+                auto* LockBB = llvm::BasicBlock::Create(Ctx, "mutex.lock", ActiveFunction);
+                auto* TryLockBB = llvm::BasicBlock::Create(Ctx, "mutex.trylock", ActiveFunction);
+                auto* UnlockBB = llvm::BasicBlock::Create(Ctx, "mutex.unlock", ActiveFunction);
+                auto* Sw = Builder.CreateSwitch(OpVal, BadBB, 5U);
+                auto* OpTy = llvm::cast<llvm::IntegerType>(OpVal->getType());
+                Sw->addCase(llvm::ConstantInt::get(OpTy, 0U), InitBB);
+                Sw->addCase(llvm::ConstantInt::get(OpTy, 1U), DestroyBB);
+                Sw->addCase(llvm::ConstantInt::get(OpTy, 2U), LockBB);
+                Sw->addCase(llvm::ConstantInt::get(OpTy, 3U), TryLockBB);
+                Sw->addCase(llvm::ConstantInt::get(OpTy, 4U), UnlockBB);
+
+                Builder.SetInsertPoint(BadBB);
+                Builder.CreateUnreachable();
+
+                Builder.SetInsertPoint(InitBB);
+                Builder.CreateCall(InitFn, {RawPtr});
+                Builder.CreateBr(DoneBB);
+
+                Builder.SetInsertPoint(DestroyBB);
+                Builder.CreateCall(DestroyFn, {RawPtr});
+                Builder.CreateBr(DoneBB);
+
+                Builder.SetInsertPoint(LockBB);
+                Builder.CreateCall(LockFn, {RawPtr});
+                Builder.CreateBr(DoneBB);
+
+                Builder.SetInsertPoint(TryLockBB);
+                auto* GotLock = Builder.CreateCall(TryLockFn, {RawPtr}, "mutex.got");
+                llvm::Value* GotI8 = GotLock->getType()->isIntegerTy(1U) ? Builder.CreateZExt(GotLock, I8Ty) : Builder.CreateTruncOrBitCast(GotLock, I8Ty);
+                Builder.CreateBr(DoneBB);
+
+                Builder.SetInsertPoint(UnlockBB);
+                Builder.CreateCall(UnlockFn, {RawPtr});
+                Builder.CreateBr(DoneBB);
+
+                Builder.SetInsertPoint(DoneBB);
+                auto* Phi = Builder.CreatePHI(I8Ty, 5U, "mutex.res");
+                auto* FalseVal = llvm::ConstantInt::get(I8Ty, 0U);
+                Phi->addIncoming(FalseVal, InitBB);
+                Phi->addIncoming(FalseVal, DestroyBB);
+                Phi->addIncoming(FalseVal, LockBB);
+                Phi->addIncoming(GotI8, TryLockBB);
+                Phi->addIncoming(FalseVal, UnlockBB);
+                if (Dest.Address)
+                {
+                    Builder.CreateAlignedStore(Phi, Dest.Address, Dest.GuaranteedAlign);
+                }
+                return Phi;
+            }
+            if (Target->Kind == AtomicOp)
+            {
+                INK_RETURN_IF(Expr.OrderedEvalArgs.size() != 6U, failExpression(Expr, "atomicOp requires 6 arguments"));
+                auto* OpVal = emitRvalue(Expr.OrderedEvalArgs[0], Builder);
+                auto* RawPtr = emitRvalue(Expr.OrderedEvalArgs[1], Builder);
+                auto* ValA = emitRvalue(Expr.OrderedEvalArgs[2], Builder);
+                auto* ValB = emitRvalue(Expr.OrderedEvalArgs[3], Builder);
+                auto* Ord1Val = emitRvalue(Expr.OrderedEvalArgs[4], Builder);
+                auto* Ord2Val = emitRvalue(Expr.OrderedEvalArgs[5], Builder);
+                INK_RETURN_IF(!OpVal || !RawPtr || !ValA || !ValB || !Ord1Val || !Ord2Val, ExpressionStatus::Failed);
+                auto& Ctx = Abi.llvmContext();
+                auto* I8Ty = llvm::Type::getInt8Ty(Ctx);
+                auto* ElemTy = Abi.lowerStorageType(Target->TargetType);
+                auto* RetTy = Abi.lowerStorageType(Expr.type());
+                INK_RETURN_IF(!ElemTy || !ElemTy->isIntegerTy() || !RetTy, failExpression(Expr, "atomicOp requires integer or bool element type"));
+                const auto ElemAlign = alignmentOfType(Target->TargetType);
+                const auto ToOrdering = [](std::uint32_t Ord) -> llvm::AtomicOrdering
+                {
+                    switch (Ord)
+                    {
+                    case 0U:
+                        return llvm::AtomicOrdering::Monotonic;
+                    case 1U:
+                    case 2U:
+                        return llvm::AtomicOrdering::Acquire;
+                    case 3U:
+                        return llvm::AtomicOrdering::Release;
+                    case 4U:
+                        return llvm::AtomicOrdering::AcquireRelease;
+                    case 5U:
+                        return llvm::AtomicOrdering::SequentiallyConsistent;
+                    default:
+                        return llvm::AtomicOrdering::SequentiallyConsistent;
+                    }
+                };
+                const auto* RetLayout = Session.layoutTable().findLayout(Expr.type());
+                INK_RETURN_IF(!RetLayout || RetLayout->Fields.size() != 2U, failExpression(Expr, "atomicOp result must be tuple[bool, T]"));
+                const auto StorePair = [&](llvm::Value* OkI8, llvm::Value* ElemVal, const ResultAddress& OutSlot)
+                {
+                    const auto OkOff = RetLayout->Fields[0].ByteOffset;
+                    const auto ValOff = RetLayout->Fields[1].ByteOffset;
+                    auto* OkPtr = OkOff == 0U ? OutSlot.Address : Builder.CreateConstInBoundsGEP1_64(I8Ty, OutSlot.Address, OkOff);
+                    auto* ValPtr = ValOff == 0U ? OutSlot.Address : Builder.CreateConstInBoundsGEP1_64(I8Ty, OutSlot.Address, ValOff);
+                    Builder.CreateAlignedStore(OkI8, OkPtr, llvm::Align(1U));
+                    Builder.CreateAlignedStore(ElemVal, ValPtr, ElemAlign);
+                };
+                auto* ZeroOk = llvm::ConstantInt::get(I8Ty, 0U);
+                auto* ZeroElem = llvm::Constant::getNullValue(ElemTy);
+                auto* EntryBB = Builder.GetInsertBlock();
+                auto* DoneBB = llvm::BasicBlock::Create(Ctx, "atomic.done", ActiveFunction);
+                auto* BadBB = llvm::BasicBlock::Create(Ctx, "atomic.bad", ActiveFunction);
+                Builder.SetInsertPoint(BadBB);
+                Builder.CreateUnreachable();
+
+                // Build dispatch blocks for Load (0), Store (1), Swap (2), CompareExchange (3), Fence (9).
+                auto* LoadBB = llvm::BasicBlock::Create(Ctx, "atomic.load", ActiveFunction);
+                auto* StoreBB = llvm::BasicBlock::Create(Ctx, "atomic.store", ActiveFunction);
+                auto* SwapBB = llvm::BasicBlock::Create(Ctx, "atomic.swap", ActiveFunction);
+                auto* CasBB = llvm::BasicBlock::Create(Ctx, "atomic.cas", ActiveFunction);
+                auto* FenceBB = llvm::BasicBlock::Create(Ctx, "atomic.fence", ActiveFunction);
+                auto* DoneOkPhi = llvm::PHINode::Create(I8Ty, 5U, "atomic.ok", DoneBB);
+                auto* DoneValPhi = llvm::PHINode::Create(ElemTy, 5U, "atomic.val", DoneBB);
+
+                auto* OpTy = llvm::cast<llvm::IntegerType>(OpVal->getType());
+                auto* OrdTy = llvm::cast<llvm::IntegerType>(Ord1Val->getType());
+                Builder.SetInsertPoint(EntryBB);
+                auto* Sw = Builder.CreateSwitch(OpVal, BadBB, 5U);
+                Sw->addCase(llvm::ConstantInt::get(OpTy, 0U), LoadBB);
+                Sw->addCase(llvm::ConstantInt::get(OpTy, 1U), StoreBB);
+                Sw->addCase(llvm::ConstantInt::get(OpTy, 2U), SwapBB);
+                Sw->addCase(llvm::ConstantInt::get(OpTy, 3U), CasBB);
+                Sw->addCase(llvm::ConstantInt::get(OpTy, 9U), FenceBB);
+
+                // Load: legal orderings 0 (Relaxed), 1 (Consume->Acquire), 2 (Acquire), 5 (SeqCst).
+                {
+                    Builder.SetInsertPoint(LoadBB);
+                    auto* LDone = llvm::BasicBlock::Create(Ctx, "atomic.load.done", ActiveFunction);
+                    auto* LPhi = llvm::PHINode::Create(ElemTy, 4U, "atomic.load.v", LDone);
+                    auto* LSw = Builder.CreateSwitch(Ord1Val, BadBB, 4U);
+                    for (const std::uint32_t Code : {0U, 1U, 2U, 5U})
+                    {
+                        auto* CaseBB = llvm::BasicBlock::Create(Ctx, "atomic.load.o", ActiveFunction);
+                        LSw->addCase(llvm::ConstantInt::get(OrdTy, Code), CaseBB);
+                        Builder.SetInsertPoint(CaseBB);
+                        auto* Ld = Builder.CreateLoad(ElemTy, RawPtr, "atomic.ld");
+                        Ld->setAtomic(ToOrdering(Code));
+                        Ld->setAlignment(ElemAlign);
+                        LPhi->addIncoming(Ld, CaseBB);
+                        Builder.CreateBr(LDone);
+                    }
+                    Builder.SetInsertPoint(LDone);
+                    DoneOkPhi->addIncoming(ZeroOk, LDone);
+                    DoneValPhi->addIncoming(LPhi, LDone);
+                    Builder.CreateBr(DoneBB);
+                }
+                // Store: legal orderings 0 (Relaxed), 3 (Release), 5 (SeqCst).
+                {
+                    Builder.SetInsertPoint(StoreBB);
+                    auto* SDone = llvm::BasicBlock::Create(Ctx, "atomic.store.done", ActiveFunction);
+                    auto* SSw = Builder.CreateSwitch(Ord1Val, BadBB, 3U);
+                    for (const std::uint32_t Code : {0U, 3U, 5U})
+                    {
+                        auto* CaseBB = llvm::BasicBlock::Create(Ctx, "atomic.store.o", ActiveFunction);
+                        SSw->addCase(llvm::ConstantInt::get(OrdTy, Code), CaseBB);
+                        Builder.SetInsertPoint(CaseBB);
+                        auto* St = Builder.CreateStore(ValA, RawPtr);
+                        St->setAtomic(ToOrdering(Code));
+                        St->setAlignment(ElemAlign);
+                        Builder.CreateBr(SDone);
+                    }
+                    Builder.SetInsertPoint(SDone);
+                    DoneOkPhi->addIncoming(ZeroOk, SDone);
+                    DoneValPhi->addIncoming(ZeroElem, SDone);
+                    Builder.CreateBr(DoneBB);
+                }
+                // Swap (exchange): all orderings 0..5.
+                {
+                    Builder.SetInsertPoint(SwapBB);
+                    auto* XDone = llvm::BasicBlock::Create(Ctx, "atomic.xchg.done", ActiveFunction);
+                    auto* XPhi = llvm::PHINode::Create(ElemTy, 6U, "atomic.xchg.v", XDone);
+                    auto* XSw = Builder.CreateSwitch(Ord1Val, BadBB, 6U);
+                    for (std::uint32_t Code = 0U; Code <= 5U; ++Code)
+                    {
+                        auto* CaseBB = llvm::BasicBlock::Create(Ctx, "atomic.xchg.o", ActiveFunction);
+                        XSw->addCase(llvm::ConstantInt::get(OrdTy, Code), CaseBB);
+                        Builder.SetInsertPoint(CaseBB);
+                        auto* Rmw = Builder.CreateAtomicRMW(llvm::AtomicRMWInst::Xchg, RawPtr, ValA, ElemAlign, ToOrdering(Code));
+                        XPhi->addIncoming(Rmw, CaseBB);
+                        Builder.CreateBr(XDone);
+                    }
+                    Builder.SetInsertPoint(XDone);
+                    DoneOkPhi->addIncoming(ZeroOk, XDone);
+                    DoneValPhi->addIncoming(XPhi, XDone);
+                    Builder.CreateBr(DoneBB);
+                }
+                // CompareExchange: success in 0..5, failure in {0, 1, 2, 5}.
+                {
+                    Builder.SetInsertPoint(CasBB);
+                    auto* CDone = llvm::BasicBlock::Create(Ctx, "atomic.cas.done", ActiveFunction);
+                    auto* COkPhi = llvm::PHINode::Create(I8Ty, 24U, "atomic.cas.ok", CDone);
+                    auto* CValPhi = llvm::PHINode::Create(ElemTy, 24U, "atomic.cas.v", CDone);
+                    auto* KeyTy = llvm::Type::getInt32Ty(Ctx);
+                    auto* Ord1Ext = Builder.CreateZExt(Ord1Val, KeyTy);
+                    auto* Ord2Ext = Builder.CreateZExt(Ord2Val, KeyTy);
+                    auto* Combined = Builder.CreateOr(Builder.CreateShl(Ord1Ext, llvm::ConstantInt::get(KeyTy, 4U)), Ord2Ext, "atomic.cas.ord");
+                    auto* CSw = Builder.CreateSwitch(Combined, BadBB, 24U);
+                    for (std::uint32_t SCode = 0U; SCode <= 5U; ++SCode)
+                    {
+                        for (const std::uint32_t FCode : {0U, 1U, 2U, 5U})
+                        {
+                            auto* CaseBB = llvm::BasicBlock::Create(Ctx, "atomic.cas.o", ActiveFunction);
+                            CSw->addCase(llvm::ConstantInt::get(KeyTy, (SCode << 4U) | FCode), CaseBB);
+                            Builder.SetInsertPoint(CaseBB);
+                            auto* Cas = Builder.CreateAtomicCmpXchg(RawPtr, ValA, ValB, ElemAlign, ToOrdering(SCode), ToOrdering(FCode));
+                            auto* OldVal = Builder.CreateExtractValue(Cas, 0U);
+                            auto* OkBit = Builder.CreateExtractValue(Cas, 1U);
+                            COkPhi->addIncoming(Builder.CreateZExt(OkBit, I8Ty), CaseBB);
+                            CValPhi->addIncoming(OldVal, CaseBB);
+                            Builder.CreateBr(CDone);
+                        }
+                    }
+                    Builder.SetInsertPoint(CDone);
+                    DoneOkPhi->addIncoming(COkPhi, CDone);
+                    DoneValPhi->addIncoming(CValPhi, CDone);
+                    Builder.CreateBr(DoneBB);
+                }
+                // Fence: 0 (Relaxed -> no instruction), 1..5 -> fence.
+                {
+                    Builder.SetInsertPoint(FenceBB);
+                    auto* FDone = llvm::BasicBlock::Create(Ctx, "atomic.fence.done", ActiveFunction);
+                    auto* FSw = Builder.CreateSwitch(Ord1Val, BadBB, 6U);
+                    for (std::uint32_t Code = 0U; Code <= 5U; ++Code)
+                    {
+                        auto* CaseBB = llvm::BasicBlock::Create(Ctx, "atomic.fence.o", ActiveFunction);
+                        FSw->addCase(llvm::ConstantInt::get(OrdTy, Code), CaseBB);
+                        Builder.SetInsertPoint(CaseBB);
+                        if (Code != 0U)
+                        {
+                            Builder.CreateFence(ToOrdering(Code));
+                        }
+                        Builder.CreateBr(FDone);
+                    }
+                    Builder.SetInsertPoint(FDone);
+                    DoneOkPhi->addIncoming(ZeroOk, FDone);
+                    DoneValPhi->addIncoming(ZeroElem, FDone);
+                    Builder.CreateBr(DoneBB);
+                }
+
+                Builder.SetInsertPoint(DoneBB);
+                const ResultAddress OutSlot = Dest.Address ? selectResultAddress(Dest, Builder) : temporaryStorage(Expr.type(), "atomic.pair");
+                StorePair(DoneOkPhi, DoneValPhi, OutSlot);
+                return Builder.CreateAlignedLoad(RetTy, OutSlot.Address, OutSlot.GuaranteedAlign, "atomic.pair.val");
+            }
         }
         return emitCallPayload(Expr, &Expr, {}, Dest, Builder);
     }

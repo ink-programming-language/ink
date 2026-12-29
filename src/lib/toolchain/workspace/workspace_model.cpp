@@ -37,6 +37,46 @@ namespace ink::toolchain::workspace
         return Order;
     }
 
+    std::optional<std::uint32_t> WorkspaceGraph::findNode(std::string_view PackageName) const noexcept
+    {
+        const auto It = NameToNode.find(std::string(PackageName));
+        INK_RETURN_IF(It == NameToNode.end(), std::nullopt);
+        return It->second;
+    }
+
+    std::vector<std::uint32_t> WorkspaceGraph::transitiveClosure(std::uint32_t NodeIndex) const
+    {
+        std::vector<std::uint32_t> Order;
+        INK_RETURN_IF(NodeIndex >= Nodes.size(), Order);
+        std::vector<bool> Visited(Nodes.size(), false);
+        const auto Visit = [&](const auto& Self, std::uint32_t Cur) -> void
+        {
+            for (const std::uint32_t Dep : Nodes[Cur].DirectDepIndices)
+            {
+                if (Dep < Nodes.size() && !Visited[Dep])
+                {
+                    Visited[Dep] = true;
+                    Self(Self, Dep);
+                    Order.push_back(Dep);
+                }
+            }
+        };
+        Visit(Visit, NodeIndex);
+        return Order;
+    }
+
+    const TestGraphSpec* WorkspaceGraph::findTestGraph(std::string_view OwnerPackageName, TestGraphKind Kind) const noexcept
+    {
+        for (const auto& Spec : TestGraphs)
+        {
+            if (Spec.OwnerPackageName == OwnerPackageName && Spec.Kind == Kind)
+            {
+                return &Spec;
+            }
+        }
+        return nullptr;
+    }
+
     std::expected<WorkspaceCheckGraph, core::Diagnostic> WorkspaceModelBuilder::buildGraph(std::span<const PackageSpecInput> Specs, std::unordered_map<std::string, PackageFileGrant> BuildFileAccess)
     {
         WorkspaceCheckGraph Graph;
@@ -93,8 +133,6 @@ namespace ink::toolchain::workspace
         {
             if (Comp.size() > 1U)
             {
-                // Walk real dependency edges. SCC membership alone says nothing
-                // about adjacency, and node indices depend on the caller's order.
                 const auto Less = [&](std::size_t A, std::size_t B)
                 {
                     return Graph.Nodes[A].PackageName < Graph.Nodes[B].PackageName;

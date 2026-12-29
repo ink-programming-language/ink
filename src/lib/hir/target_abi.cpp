@@ -75,6 +75,16 @@ namespace ink::hir
     ScalarExtension scalarExtension(const target::TargetContext& Target, AbiKind Abi, SemTypeKind Kind, std::uint32_t Width) noexcept
     {
         INK_RETURN_IF(Abi == AbiKind::Ink, {});
+        if (Target.arch() == target::TargetArch::RiscV32 || Target.arch() == target::TargetArch::RiscV64)
+        {
+            const std::uint32_t XLen = static_cast<std::uint32_t>(Target.pointerWidth());
+            INK_RETURN_IF(Width >= XLen, {});
+            if (Target.arch() == target::TargetArch::RiscV64 && Width == 32U && (Kind == SemTypeKind::UInt || Kind == SemTypeKind::Char))
+            {
+                return {.SignExt = true};
+            }
+            return {.SignExt = Kind == SemTypeKind::Int, .ZeroExt = Kind == SemTypeKind::Bool || Kind == SemTypeKind::UInt || Kind == SemTypeKind::Char};
+        }
         if (Target.arch() == target::TargetArch::X86_64 && Target.os() == target::TargetOS::Windows)
         {
             return {.ZeroExt = Kind == SemTypeKind::Bool};
@@ -155,6 +165,25 @@ namespace ink::hir
         Param.SignExt = Ext.SignExt;
         Param.ZeroExt = Ext.ZeroExt;
 
+        if ((Target.arch() == target::TargetArch::RiscV32 || Target.arch() == target::TargetArch::RiscV64) && Abi != AbiKind::Ink)
+        {
+            const std::uint64_t XLenBytes = Target.pointerByteWidth();
+            if (!IsVariadicTail && Param.Type.Form == PhysicalType::Kind::Float && State.RemainingRiscVFP != 0U)
+            {
+                --State.RemainingRiscVFP;
+            }
+            else
+            {
+                const std::uint64_t Bytes = Param.Type.Form == PhysicalType::Kind::Pointer ? XLenBytes : target::bytesForBits(Param.Type.BitWidth);
+                const std::uint64_t Align = Param.Type.Form == PhysicalType::Kind::Pointer ? XLenBytes : (Param.Type.Form == PhysicalType::Kind::Float ? Target.floatAlignment(Param.Type.BitWidth) : Target.integerAlignment(Param.Type.BitWidth));
+                if (IsVariadicTail && Align >= 2U * XLenBytes && (State.RemainingGP % 2U) == 1U)
+                {
+                    --State.RemainingGP;
+                }
+                const std::uint32_t RegsNeeded = static_cast<std::uint32_t>(std::max<std::uint64_t>(1U, (Bytes + XLenBytes - 1U) / XLenBytes));
+                State.RemainingGP -= std::min(State.RemainingGP, RegsNeeded);
+            }
+        }
         if (Target.arch() == target::TargetArch::X86_64 && Target.os() != target::TargetOS::Windows && Abi != AbiKind::Ink)
         {
             auto& Remaining = Param.Type.Form == PhysicalType::Kind::Float ? State.RemainingSSE : State.RemainingGP;
@@ -239,6 +268,11 @@ namespace ink::hir
         {
             State.RemainingFastCallRegs = X86FastCallRegisterCount;
         }
+        if ((Target.arch() == target::TargetArch::RiscV32 || Target.arch() == target::TargetArch::RiscV64) && Sig.Abi != AbiKind::Ink)
+        {
+            State.RemainingGP = 8U;
+            State.RemainingRiscVFP = Target.isRiscVHardFloatDoubleAbi() ? 8U : 0U;
+        }
 
         PhysicalFuncAbi Out;
         Out.CallingConv = Sig.Abi;
@@ -261,6 +295,10 @@ namespace ink::hir
         if (Target.arch() == target::TargetArch::X86_64 && Target.os() != target::TargetOS::Windows && Sig.Abi != AbiKind::Ink)
         {
             State.RemainingGP -= static_cast<std::uint32_t>(Out.Params.size());
+        }
+        if ((Target.arch() == target::TargetArch::RiscV32 || Target.arch() == target::TargetArch::RiscV64) && Sig.Abi != AbiKind::Ink)
+        {
+            State.RemainingGP -= std::min<std::uint32_t>(State.RemainingGP, static_cast<std::uint32_t>(Out.Params.size()));
         }
         if (Sig.Abi == AbiKind::VectorCall)
         {

@@ -675,6 +675,60 @@ namespace ink::sema
         return UnitTests;
     }
 
+    std::size_t ExtensionLintSiteHash::operator()(const ExtensionLintSite& Site) const noexcept
+    {
+        const std::size_t Tag = Site.index();
+        std::size_t Inner = 0U;
+        if (const auto* Decl = std::get_if<InstantiatedDeclKey>(&Site))
+        {
+            Inner = InstantiatedDeclKeyHash{}(*Decl);
+        }
+        else if (const auto* Body = std::get_if<const hir::HirFuncBody*>(&Site))
+        {
+            Inner = std::hash<const hir::HirFuncBody*>{}(*Body);
+        }
+        else if (const auto* Stmt = std::get_if<const hir::HirStmt*>(&Site))
+        {
+            Inner = std::hash<const hir::HirStmt*>{}(*Stmt);
+        }
+        else if (const auto* Expr = std::get_if<const hir::HirExpr*>(&Site))
+        {
+            Inner = std::hash<const hir::HirExpr*>{}(*Expr);
+        }
+        return core::hashCombine(std::hash<std::size_t>{}(Tag), Inner);
+    }
+
+    void SemaSession::recordExtensionLintScope(ExtensionLintSite Site, std::span<const core::Name> Names, bool AllowAll)
+    {
+        auto& Rec = ExtensionLintScopes[Site];
+        if (AllowAll)
+        {
+            Rec.AllowAll = true;
+        }
+        for (const core::Name Name : Names)
+        {
+            if (Name != core::NAME_None)
+            {
+                Rec.Names.insert(Name);
+            }
+        }
+    }
+
+    std::optional<bool> SemaSession::isExtensionSuppressed(ExtensionLintSite Site, std::string_view RuleName) const
+    {
+        const auto It = ExtensionLintScopes.find(Site);
+        if (It == ExtensionLintScopes.end())
+        {
+            return std::nullopt;
+        }
+        if (It->second.AllowAll)
+        {
+            return true;
+        }
+        const core::Name Name = core::NamePool::instance().intern(RuleName);
+        return It->second.Names.contains(Name);
+    }
+
     void SemaSession::storeInstantiatedAttrs(hir::DefId Def, const hir::MonomorphKey* Instance, std::span<const AppliedAttribute> AppliedAttrs, const DeclAttrSummary* DecodedAttrs)
     {
         const InstantiatedDeclKey Key{Def, Instance};
@@ -997,21 +1051,25 @@ namespace ink::sema
     void SemaSession::storeNominalInfo(hir::TypeId Type, hir::NominalTypeInfo Info)
     {
         const bool IsFixedBuiltinSlice = Types.contains(Type) && Types.get(Type).Kind == hir::SemTypeKind::Slice;
-        if (Layouts.findNominalInfo(Type) != nullptr)
+        if (MetadataHydrationDepth == 0U)
         {
-            runtimeInvalidateSubgraph(QueryKey::makeType(QueryKind::NominalInfoBuild, Type));
-        }
-        else if (!IsFixedBuiltinSlice && !runtimeIsActiveOnStack(QueryKey::makeType(QueryKind::NominalInfoBuild, Type)))
-        {
-            // Pre-existing layout queries may have failed on an incomplete declaration.
-            // Preserve the logical fields of other declarations referring to this one.
-            runtimeInvalidateSubgraph(QueryKey::makeType(QueryKind::TypeLayoutCompute, Type));
+            if (Layouts.findNominalInfo(Type) != nullptr)
+            {
+                runtimeInvalidateSubgraph(QueryKey::makeType(QueryKind::NominalInfoBuild, Type));
+            }
+            else if (!IsFixedBuiltinSlice && !runtimeIsActiveOnStack(QueryKey::makeType(QueryKind::NominalInfoBuild, Type)))
+            {
+                // Pre-existing layout queries may have failed on an incomplete declaration.
+                // Preserve the logical fields of other declarations referring to this one.
+                runtimeInvalidateSubgraph(QueryKey::makeType(QueryKind::TypeLayoutCompute, Type));
+            }
         }
         if (!CachedTypeKeys.empty())
         {
             invalidateCachedTypeKey(Type);
         }
-        Layouts.storeNominalInfo(Type, Info);
+        const bool PreserveLayouts = (MetadataHydrationDepth > 0U) || (IsFixedBuiltinSlice && !Layouts.findNominalInfo(Type));
+        Layouts.storeNominalInfo(Type, Info, PreserveLayouts);
     }
 
     void SemaSession::storeClassVTable(hir::TypeId ClassType, hir::VTableLayout Layout)
@@ -1041,7 +1099,10 @@ namespace ink::sema
         {
             // External fixed layouts also supersede any earlier failed query.
             const auto Copy = Layout;
-            runtimeInvalidateSubgraph(QueryKey::makeType(QueryKind::TypeLayoutCompute, Copy.Type));
+            if (MetadataHydrationDepth == 0U)
+            {
+                runtimeInvalidateSubgraph(QueryKey::makeType(QueryKind::TypeLayoutCompute, Copy.Type));
+            }
             Layouts.storeLayout(Copy.Type, Copy);
             return;
         }
@@ -1425,7 +1486,8 @@ namespace ink::sema
         {
             const SemDeclHeader* Header = findLoadedDeclHeader(Method.MethodDef);
             const SemFunctionDetail* Detail = findFunctionDetail(Method.MethodDef, Method.InstanceKey);
-            const bool NoBodyDecl = (Header != nullptr && Header->Kind == SemDeclKind::BuiltinIntrinsic) || (Detail != nullptr && !Detail->HasBody);
+            const bool IsExternalConcrete = Method.InstanceKey == nullptr && getSourceModule(ModuleId{Method.MethodDef.ModuleIndex}) == nullptr;
+            const bool NoBodyDecl = IsExternalConcrete || (Header != nullptr && Header->Kind == SemDeclKind::BuiltinIntrinsic) || (Detail != nullptr && !Detail->HasBody);
             runtimeRecordDependency(Key, UseSource, UseSpan, Found != nullptr || NoBodyDecl);
         }
         return Found;

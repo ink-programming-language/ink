@@ -944,6 +944,15 @@ namespace ink::sema
             }
         }
 
+        std::unordered_set<hir::DefId, hir::DefIdHash> UnitTestDispatchDefs;
+        for (const UnitTestEntry& UT : Session.unitTests())
+        {
+            if (UT.ModuleDispatch.valid() && UnitTestDispatchDefs.insert(UT.ModuleDispatch).second)
+            {
+                enqueueReachableKey(Visited, Worklist, {UT.ModuleDispatch}, true, true);
+            }
+        }
+
         if (ProgramEntry.has_value())
         {
             const SemDeclHeader* EntryHdr = Session.findLoadedDeclHeader(*ProgramEntry);
@@ -1114,7 +1123,8 @@ namespace ink::sema
             const bool IsComptimeFunc = Header->IsComptime && Header->Kind != SemDeclKind::GlobalVar && Header->Kind != SemDeclKind::StaticField;
             Plan.EmitRuntimeMachineCode = (IsLocalPkg || Key.InstanceKey != nullptr) && !IsImport && !IsComptimeFunc;
             const bool InstanceDynamicInit = Key.SynthTag == hir::SynthLifecycleTag::DynamicGlobalInit && Header->Origin.HostInstanceKey != nullptr;
-            Plan.RetainForExternalUse = InstanceDynamicInit || (Key.SynthTag == hir::SynthLifecycleTag::None && (IsPublic || IsExport || Header->isInitHook() || IsGlobalAlloc || IsStaticExitGlobal || ProgramEntry == CurDef));
+            const bool IsUnitDispatch = UnitTestDispatchDefs.contains(CurDef);
+            Plan.RetainForExternalUse = InstanceDynamicInit || (Key.SynthTag == hir::SynthLifecycleTag::None && (IsPublic || IsExport || Header->isInitHook() || IsGlobalAlloc || IsStaticExitGlobal || ProgramEntry == CurDef || IsUnitDispatch));
 
             if ((!IsLocalPkg && Key.InstanceKey == nullptr) || IsImport)
             {

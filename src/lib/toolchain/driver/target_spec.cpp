@@ -299,11 +299,49 @@ namespace ink::toolchain::driver
                 Triple.setEnvironment(llvm::Triple::Musl);
             }
         }
-        INK_RETURN_UNEXPECTED_IF(!Input.AbiFlags.empty(), MakeInvalid("unsupported ABI override '" + Input.AbiFlags.front() + "'"));
+        std::vector<std::string> ValidatedAbiFlags;
+        if (!Input.AbiFlags.empty())
+        {
+            const bool IsRiscV32 = (Arch == target::TargetArch::RiscV32);
+            const bool IsRiscV64 = (Arch == target::TargetArch::RiscV64);
+            for (const std::string& RawFlag : Input.AbiFlags)
+            {
+                const std::string Flag = llvm::StringRef(RawFlag).lower();
+                if (IsRiscV32 && (Flag == "ilp32" || Flag == "ilp32d"))
+                {
+                    ValidatedAbiFlags.push_back(Flag);
+                }
+                else if (IsRiscV64 && (Flag == "lp64" || Flag == "lp64d"))
+                {
+                    ValidatedAbiFlags.push_back(Flag);
+                }
+                else
+                {
+                    return std::unexpected(MakeInvalid("unsupported ABI override '" + RawFlag + "'"));
+                }
+            }
+        }
 
         target::TargetContextMetadata Metadata;
         Metadata.AbiEnvironment = std::move(AbiEnv);
+        Metadata.AbiFlags = std::move(ValidatedAbiFlags);
         INK_RETURN_UNEXPECTED_IF(!resolveFeatures(Input, Arch, Metadata), MakeInvalid("unknown CPU or invalid target feature combination for '" + Metadata.Cpu + "'"));
+        if ((Arch == target::TargetArch::RiscV32 || Arch == target::TargetArch::RiscV64) && !Metadata.AbiFlags.empty())
+        {
+            std::string_view ChosenAbi;
+            for (const std::string& Flag : Metadata.AbiFlags)
+            {
+                if (!ChosenAbi.empty() && ChosenAbi != Flag)
+                {
+                    return std::unexpected(MakeInvalid("conflicting RISC-V ABI overrides"));
+                }
+                ChosenAbi = Flag;
+            }
+            if ((ChosenAbi == "ilp32d" || ChosenAbi == "lp64d") && !std::ranges::contains(Metadata.EnabledFeatures, "d"))
+            {
+                return std::unexpected(MakeInvalid("RISC-V hard-float ABI '" + std::string(ChosenAbi) + "' requires double-precision floating-point extension '+d'"));
+            }
+        }
 
         const auto InvalidTargetContext = [&](target::TargetValidationError)
         {

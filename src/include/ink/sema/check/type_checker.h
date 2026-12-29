@@ -65,6 +65,11 @@ namespace ink::sema
                 HandleLocalFunction = std::move(Handler);
             }
 
+            void setMemberBindingObserver(MemberBindingObserver* Observer) noexcept
+            {
+                MemberObserver = Observer;
+            }
+
             void setInstantiator(TemplateInstantiator* NewInstantiator, std::function<void(hir::DefId, const hir::MonomorphKey*, core::SourceId, core::SourceRange)> EnqueueFn = {}) noexcept
             {
                 Instantiator = NewInstantiator;
@@ -526,6 +531,7 @@ namespace ink::sema
             OverloadResolver Overloads;
             SwitchChecker Switches;
             std::vector<std::pair<hir::DefId, std::size_t>> CheckingDefaults;
+            MemberBindingObserver* MemberObserver = nullptr;
             ActiveFuncState* Active = nullptr;
     };
 } // namespace ink::sema

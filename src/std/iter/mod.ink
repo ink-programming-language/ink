@@ -2,6 +2,12 @@
 
 from std.task import Task;
 
+#[abi("C"), linkImport("__ink_generator_sync_next")]
+private func rtGeneratorSyncNext(frame: *u8, dispatch: *const u8, out: *u8) -> u8;
+
+#[abi("C"), linkImport("__ink_generator_destroy")]
+private func rtGeneratorDestroy(frame: *u8, dispatch: *const u8) -> void;
+
 template[T: type]
 #[noncopyable]
 public struct Generator {
@@ -14,7 +20,17 @@ public struct Generator {
     }
 
     public func next(&self) -> optional[T] {
-        _ = self;
+        if (self.frame == nullptr || self.dispatch == nullptr) {
+            return optional[T]();
+        }
+        const buf = allocBuffer[T](1);
+        const status = rtGeneratorSyncNext(self.frame, self.dispatch, ptrCast[*u8](buf.asMutPtr()));
+        if (status == 1) {
+            var val = move(*buf.asMutPtr());
+            freeBuffer[T](buf);
+            return optional[T](move(val));
+        }
+        freeBuffer[T](buf);
         return optional[T]();
     }
 
@@ -22,7 +38,13 @@ public struct Generator {
         return GeneratorItems[T](self);
     }
 
-    public func __deinit__(&self) -> void {}
+    public func __deinit__(&self) -> void {
+        if (self.frame != nullptr && self.dispatch != nullptr) {
+            rtGeneratorDestroy(self.frame, self.dispatch);
+            self.frame = nullptr;
+            self.dispatch = nullptr;
+        }
+    }
 }
 
 template[T: type]
@@ -72,5 +94,11 @@ public struct AsyncGenerator {
 
     public func next(&self) -> Task[optional[T]] {}
 
-    public func __deinit__(&self) -> void {}
+    public func __deinit__(&self) -> void {
+        if (self.frame != nullptr && self.dispatch != nullptr) {
+            rtGeneratorDestroy(self.frame, self.dispatch);
+            self.frame = nullptr;
+            self.dispatch = nullptr;
+        }
+    }
 }

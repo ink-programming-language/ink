@@ -82,6 +82,75 @@ namespace ink::toolchain::driver
         Result.RootDir = Candidate;
         Result.TargetLibDir = TargetLibDir;
         Result.Exists = RootExists;
+
+        // Discover precompiled stdlib .inkmeta files under <TargetDir>/meta/ and target runtime under <TargetDir>/lib/.
+        const std::filesystem::path MetaDir = TargetLibDir / "meta";
+        Ec.clear();
+        if (std::filesystem::exists(MetaDir, Ec) && !Ec && std::filesystem::is_directory(MetaDir, Ec) && !Ec)
+        {
+            for (const auto& Entry : std::filesystem::directory_iterator(MetaDir, Ec))
+            {
+                if (Ec)
+                {
+                    break;
+                }
+                if (!Entry.is_regular_file(Ec) || Ec)
+                {
+                    Ec.clear();
+                    continue;
+                }
+                const auto FilePath = Entry.path();
+                if (FilePath.extension() != ".inkmeta")
+                {
+                    continue;
+                }
+                const std::string Stem = pathToUtf8(FilePath.stem());
+                if (Stem == "std.builtin")
+                {
+                    Result.BuiltinInkMetaPath = FilePath;
+                }
+                else if (Stem == "std.core")
+                {
+                    Result.CoreInkMetaPath = FilePath;
+                }
+                if (Stem.starts_with("std."))
+                {
+                    Result.StdPackages.emplace_back(Stem, FilePath);
+                }
+            }
+            std::ranges::sort(Result.StdPackages, {}, &std::pair<std::string, std::filesystem::path>::first);
+        }
+
+        const std::filesystem::path LibDir = TargetLibDir / "lib";
+        for (const char* RuntimeName : {"ink_runtime.lib", "libink_runtime.a"})
+        {
+            const auto CandidateLib = LibDir / RuntimeName;
+            Ec.clear();
+            if (std::filesystem::exists(CandidateLib, Ec) && !Ec && std::filesystem::is_regular_file(CandidateLib, Ec) && !Ec)
+            {
+                Result.RuntimeStaticLibPath = CandidateLib;
+                break;
+            }
+        }
+
+        if (Options.BootstrapMode.has_value())
+        {
+            const DriverBootstrapMode Mode = *Options.BootstrapMode;
+            const bool NeedBuiltin = (Mode == DriverBootstrapMode::NoCore || Mode == DriverBootstrapMode::BuildingCore || Mode == DriverBootstrapMode::Normal || Mode == DriverBootstrapMode::BuildingStdConcurrency);
+            const bool NeedCore = (Mode == DriverBootstrapMode::Normal || Mode == DriverBootstrapMode::BuildingStdConcurrency);
+            if (NeedBuiltin && !Result.BuiltinInkMetaPath.has_value())
+            {
+                return NotFound(pathToUtf8(MetaDir / "std.builtin.inkmeta"), "required bootstrap package 'std.builtin.inkmeta' not found in sysroot");
+            }
+            if (NeedCore && !Result.CoreInkMetaPath.has_value())
+            {
+                return NotFound(pathToUtf8(MetaDir / "std.core.inkmeta"), "required bootstrap package 'std.core.inkmeta' not found in sysroot");
+            }
+        }
+        if (Options.RequireRuntimeLib && !Result.RuntimeStaticLibPath.has_value())
+        {
+            return NotFound(pathToUtf8(LibDir), "required target runtime library not found in sysroot");
+        }
         return Result;
     }
 } // namespace ink::toolchain::driver

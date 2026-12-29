@@ -177,18 +177,21 @@ namespace ink::hir
         return Result;
     }
 
-    void LayoutTable::storeNominalInfo(TypeId Type, NominalTypeInfo Info)
+    void LayoutTable::storeNominalInfo(TypeId Type, NominalTypeInfo Info, bool PreserveLayouts)
     {
         INK_CHECK(Type.valid());
-        // A forward reference is already part of its owner's logical field table.
-        // Completing its definition must not erase that table, even across a cycle.
-        if (NominalInfos.contains(Type))
+        if (!PreserveLayouts)
         {
-            invalidateTypeAndDependents(Type);
-        }
-        else if (!Layouts.empty())
-        {
-            invalidateLayout(Type);
+            // A forward reference is already part of its owner's logical field table.
+            // Completing its definition must not erase that table, even across a cycle.
+            if (NominalInfos.contains(Type))
+            {
+                invalidateTypeAndDependents(Type);
+            }
+            else if (!Layouts.empty())
+            {
+                invalidateLayout(Type);
+            }
         }
         Info.Type = Type;
         Info.DirectParentInterfaces = Arena.copySlice(Info.DirectParentInterfaces);

@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace ink::inkmeta
@@ -60,6 +61,7 @@ namespace ink::inkmeta
     {
         ObjectFile = 0,
         StaticArchive = 1,
+        StaticLibrary = StaticArchive,
         DynamicLibrary = 2,
         DebugInfo = 3,
         LlvmIr = 4,
@@ -81,9 +83,17 @@ namespace ink::inkmeta
             std::string RelativePath;
             core::Sha256Digest Sha256{};
             std::uint64_t ByteSize = 0;
+            std::vector<std::string> RequiredMachineFeatures;
+            std::string RelocModel;
             std::vector<CompilerSupportRef> RequiredCompilerSupport;
+            std::vector<NativeProviderBinding> NativeImports;
 
             bool operator==(const CompanionArtifactDesc& Other) const noexcept = default;
+    };
+
+    struct PackageResourceRootMap
+    {
+            std::unordered_map<std::string, std::string> PackageNameToDirectory;
     };
 
     struct PackageStartupManifest

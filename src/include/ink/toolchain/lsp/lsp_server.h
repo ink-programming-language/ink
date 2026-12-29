@@ -1,0 +1,63 @@
+#ifndef INK_TOOLCHAIN_LSP_LSP_SERVER_H
+#define INK_TOOLCHAIN_LSP_LSP_SERVER_H
+
+#include "ink/toolchain/ide/analysis_host.h"
+#include "ink/toolchain/ide/vfs.h"
+#include "ink/toolchain/lsp/coordinate_mapper.h"
+#include "ink/toolchain/lsp/transport.h"
+
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+
+namespace ink::toolchain::lsp
+{
+    struct LspServerOptions
+    {
+            std::optional<std::string> LogFilePath;
+            bool AllowComptimeIo = false;
+            PositionEncoding PreferredEncoding = PositionEncoding::Utf16;
+            workspace::BuildPlanOptions EnvOptions;
+    };
+
+    class LspServer final
+    {
+        public:
+            LspServer(std::unique_ptr<JsonRpcTransport> Transport, ide::AnalysisHost& Host, ide::VirtualFileSystem& Vfs, LspServerOptions Options = {});
+            ~LspServer();
+
+            LspServer(const LspServer&) = delete;
+            LspServer& operator=(const LspServer&) = delete;
+
+            int run();
+
+            static std::string filePathToUri(std::string_view CanonicalPath);
+            static std::optional<std::string> uriToFilePath(std::string_view Uri);
+
+        private:
+            void handleIncomingFrame(std::string_view JsonUtf8);
+            void handleRequest(std::string_view RequestIdJson, std::string_view Method, std::string_view ParamsJson);
+            void handleNotification(std::string_view Method, std::string_view ParamsJson);
+            void publishDiagnosticsFor(std::string_view CanonicalPath, const ide::AnalysisSnapshot& Snap);
+            void sendResponse(std::string_view RequestIdJson, std::string_view ResultJson);
+            void sendError(std::string_view RequestIdJson, std::int64_t Code, std::string_view Message);
+            void sendNotification(std::string_view Method, std::string_view ParamsJson);
+
+            std::unique_ptr<JsonRpcTransport> Transport;
+            ide::AnalysisHost& Host;
+            ide::VirtualFileSystem& Vfs;
+            LspServerOptions Options;
+            std::unordered_map<std::string, std::string> SignaturePreviews;
+            std::unordered_map<std::string, std::int64_t> OpenDocVersions;
+            PositionEncoding NegotiatedEncoding = PositionEncoding::Utf16;
+            bool Initialized = false;
+            bool ShutdownRequested = false;
+            bool ExitReceived = false;
+            int ExitCode = 0;
+    };
+} // namespace ink::toolchain::lsp
+
+#endif

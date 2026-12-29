@@ -121,7 +121,7 @@ namespace ink::hir
             LayoutTable(const LayoutTable&) = delete;
             LayoutTable& operator=(const LayoutTable&) = delete;
 
-            void storeNominalInfo(TypeId Type, NominalTypeInfo Info);
+            void storeNominalInfo(TypeId Type, NominalTypeInfo Info, bool PreserveLayouts = false);
             void storeLayout(TypeId Type, TypeLayout Layout);
             void storeClassVTable(TypeId ClassType, VTableLayout VTable);
             void storeInterfaceTable(TypeId ImplType, TypeId InterfaceType, InterfaceTableLayout ITable);

@@ -41,13 +41,14 @@ namespace ink::frontend::tokenizer
         class Scanner final
         {
             public:
-                Scanner(const core::SourceBuffer& Buffer, core::DiagnosticEngine& Diagnostics, std::vector<Token>& Tokens, TokenPayloadArena& Payloads, LineCommentReceiver* LineComments, NormalizeFn Normalize)
+                Scanner(const core::SourceBuffer& Buffer, core::DiagnosticEngine& Diagnostics, std::vector<Token>& Tokens, TokenPayloadArena& Payloads, LineCommentReceiver* LineComments, TriviaReceiver* Trivia, NormalizeFn Normalize)
                     : Source(Buffer.text()),
                       SourceIdValue(Buffer.id()),
                       Tokens(Tokens),
                       Payloads(Payloads),
                       Diagnostics(Diagnostics),
                       LineComments(LineComments),
+                      Trivia(Trivia),
                       Normalize(Normalize)
                 {
                 }
@@ -61,9 +62,38 @@ namespace ink::frontend::tokenizer
                     while (Position < Source.size())
                     {
                         const char Character = Source[Position];
-                        if (Character == ' ' || Character == '\t' || isNewline())
+                        if (Character == ' ' || Character == '\t')
                         {
-                            ++Position;
+                            if (Trivia != nullptr)
+                            {
+                                const std::size_t Start = Position;
+                                while (Position < Source.size() && (Source[Position] == ' ' || Source[Position] == '\t'))
+                                {
+                                    ++Position;
+                                }
+                                Trivia->onTrivia(SourceIdValue, TriviaToken{TriviaKind::Whitespace, core::SourceRange::fromByteOffsets(Start, Position)});
+                            }
+                            else
+                            {
+                                ++Position;
+                            }
+                            continue;
+                        }
+                        if (isNewline())
+                        {
+                            const std::size_t Start = Position;
+                            if (Source[Position] == '\r' && Position + 1U < Source.size() && Source[Position + 1U] == '\n')
+                            {
+                                Position += 2U;
+                            }
+                            else
+                            {
+                                ++Position;
+                            }
+                            if (Trivia != nullptr)
+                            {
+                                Trivia->onTrivia(SourceIdValue, TriviaToken{TriviaKind::Newline, core::SourceRange::fromByteOffsets(Start, Position)});
+                            }
                             continue;
                         }
                         if (startsWith(LineCommentStart))
@@ -74,9 +104,14 @@ namespace ink::frontend::tokenizer
                             {
                                 ++Position;
                             }
+                            const auto Span = core::SourceRange::fromByteOffsets(Start, Position);
                             if (LineComments != nullptr)
                             {
-                                LineComments->onLineComment(SourceIdValue, core::SourceRange::fromByteOffsets(Start, Position));
+                                LineComments->onLineComment(SourceIdValue, Span);
+                            }
+                            if (Trivia != nullptr)
+                            {
+                                Trivia->onTrivia(SourceIdValue, TriviaToken{TriviaKind::LineComment, Span});
                             }
                             continue;
                         }
@@ -86,6 +121,10 @@ namespace ink::frontend::tokenizer
                             const std::size_t End = Source.find(BlockCommentEnd, Position + BlockCommentStart.size());
                             INK_RETURN_IF(End == std::string_view::npos, fail<DiagnosticKind::UnterminatedBlockComment>(Start, Source.size()));
                             Position = End + BlockCommentEnd.size();
+                            if (Trivia != nullptr)
+                            {
+                                Trivia->onTrivia(SourceIdValue, TriviaToken{TriviaKind::BlockComment, core::SourceRange::fromByteOffsets(Start, Position)});
+                            }
                             continue;
                         }
                         const bool Raw = (Character == 'r' || Character == 'R') && Position + 1 < Source.size() && (Source[Position + 1] == '"' || Source[Position + 1] == '\'');
@@ -526,6 +565,7 @@ namespace ink::frontend::tokenizer
                 TokenPayloadArena& Payloads;
                 core::DiagnosticEngine& Diagnostics;
                 LineCommentReceiver* LineComments;
+                TriviaReceiver* Trivia;
                 NormalizeFn Normalize;
                 std::size_t Position = 0;
         };
@@ -610,7 +650,7 @@ namespace ink::frontend::tokenizer
         // A line table can locate diagnostics but cannot supply a token stream, even for a zero-byte source.
         INK_RETURN_IF(!Result.Source->hasSourceText(), Result);
         TokenPayloadArena Payloads;
-        Result.Succeeded = Scanner<DefaultNormalizer, false>(*Result.Source, Context.diagnosticEngine(), Result.Tokens, Payloads, Options.LineComments, DefaultNormalizer{}).run(Result.Source->byteLength());
+        Result.Succeeded = Scanner<DefaultNormalizer, false>(*Result.Source, Context.diagnosticEngine(), Result.Tokens, Payloads, Options.LineComments, Options.Trivia, DefaultNormalizer{}).run(Result.Source->byteLength());
         if (!Payloads.empty())
         {
             Result.Payloads = std::make_shared<const TokenPayloadArena>(std::move(Payloads));
@@ -622,6 +662,6 @@ namespace ink::frontend::tokenizer
     {
         std::vector<Token> Tokens;
         TokenPayloadArena Payloads;
-        Scanner<Normalizer&, true>(Source, Diagnostics, Tokens, Payloads, nullptr, Normalize).run(ByteLength);
+        Scanner<Normalizer&, true>(Source, Diagnostics, Tokens, Payloads, nullptr, nullptr, Normalize).run(ByteLength);
     }
 } // namespace ink::frontend::tokenizer

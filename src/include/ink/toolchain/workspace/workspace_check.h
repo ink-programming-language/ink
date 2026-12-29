@@ -17,6 +17,7 @@
 #include "ink/target/target_context.h"
 #include "ink/toolchain/workspace/workspace_graph.h"
 
+#include <array>
 #include <cstdint>
 #include <expected>
 #include <memory>
@@ -99,6 +100,14 @@ namespace ink::toolchain::workspace
             SnapshotOriginRef originOfStageView(sema::StageViewId Id) const noexcept;
     };
 
+    struct ExternalMetadataDep
+    {
+            std::string PackageName;
+            std::string InkMetaPath;
+            bool IsDirect = false;
+            std::optional<std::array<std::uint8_t, 16>> ExpectedBuildUuid;
+    };
+
     // Immutable, read-only semantic snapshot produced by a successful CheckOnly seal.
     // Alive until the last downstream consumer releases its shared_ptr.
     class CheckedPackage final
@@ -119,6 +128,7 @@ namespace ink::toolchain::workspace
             std::span<const std::string> modulePaths() const noexcept;
             std::span<const std::string> intermediateDirectories() const noexcept;
             std::span<const std::shared_ptr<const CheckedPackage>> pinnedDependencies() const noexcept;
+            std::span<const ExternalMetadataDep> pinnedMetadataDeps() const noexcept;
             const FrozenOriginTable& frozenOrigins() const noexcept;
             std::shared_ptr<const CheckedPackage> findSnapshotInClosure(std::uint64_t SnapshotId) const noexcept;
             const hir::HirModule* findHirModule(std::string_view CanonicalPath) const noexcept;
@@ -172,6 +182,8 @@ namespace ink::toolchain::workspace
     {
             PackageSourceNode Node;
             std::vector<std::shared_ptr<const CheckedPackage>> PinnedDependencies;
+            std::vector<ExternalMetadataDep> ExternalMetadataDeps;
+            std::unordered_map<std::string, std::string> DependencyResourceRoots;
             std::vector<std::string> DirectDependencyNames;
             bool EnforceDirectDependencies = false;
             const target::TargetContext* Target = nullptr;
@@ -180,6 +192,7 @@ namespace ink::toolchain::workspace
             core::SemaConfigLimits SemaLimits;
             core::CancellationToken Cancel;
             std::vector<core::LintOverrideEntry> LintOverrides;
+            std::shared_ptr<const sema::LintRegistry> ValidatedLints;
             std::unordered_map<std::string, PackageFileGrant> BuildFileAccess;
             std::optional<frontend::preprocessor::PreprocessorStandardOptions> Preprocessor;
     };
@@ -203,6 +216,8 @@ namespace ink::toolchain::workspace
             core::SemaConfigLimits SemaLimits;
             core::CancellationToken Cancel;
             std::vector<core::LintOverrideEntry> LintOverrides;
+            std::shared_ptr<const sema::LintRegistry> ValidatedLints;
+            std::vector<ExternalMetadataDep> ExternalMetadataDeps;
             std::unordered_map<std::string, frontend::preprocessor::PreprocessorStandardOptions> PackagePreprocessors;
     };
 

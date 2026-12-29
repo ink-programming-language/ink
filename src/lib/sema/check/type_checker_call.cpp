@@ -598,6 +598,19 @@ namespace ink::sema
             Out.Category = Result.IsConstQual ? hir::PlaceCategory::ConstPlace : hir::PlaceCategory::MutablePlace;
             Out.Payload = Active->Builder->buildDeref(Out.expression(), Out.Type, Out.Category, Desc.Span);
         }
+        if (Instantiator != nullptr && Out.Type.valid())
+        {
+            const auto& OutInfo = Session.typeTable().get(Out.Type);
+            if (OutInfo.Kind == hir::SemTypeKind::NominalInstance && OutInfo.NominalDef.valid() && OutInfo.InstanceKey != nullptr && (Session.layoutTable().findNominalInfo(Out.Type) == nullptr || Session.findExpandedContainer(OutInfo.NominalDef, OutInfo.InstanceKey) == nullptr))
+            {
+                const auto* NomHdr = Session.findLoadedDeclHeader(OutInfo.NominalDef);
+                const bool HasRealTemplate = NomHdr != nullptr && NomHdr->IsTemplate && (NomHdr->AstDecl != nullptr || Session.getSourceModule(ModuleId{NomHdr->Def.ModuleIndex}) == nullptr || Session.findTemplateSkeleton(NomHdr->Def) != nullptr);
+                if (HasRealTemplate)
+                {
+                    (void)Instantiator->instantiateNominalType(OutInfo.NominalDef, *OutInfo.InstanceKey, Active->OwnerModule, Active->Source, Desc.Span, Session.diagEmitter().inSfinaeTrap());
+                }
+            }
+        }
         return Out;
     }
 

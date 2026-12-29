@@ -1,0 +1,8 @@
+{
+    "WorkspaceModelClientTest.LockfileCanonical94ByteSourceSha256AndRoundTrip": {"task": "7.1", "rule": "arch-workspace-lockfile", "layer": "diagnostic", "diagnostics": ["INK-W0003"]},
+    "WorkspaceModelClientTest.ManifestProfilesMembersSharedDepsAndLanguageVersion": {"task": "7.1", "rule": "arch-workspace-manifest", "layer": "diagnostic", "diagnostics": ["INK-W0001", "INK-W0007", "INK-W0008"]},
+    "Stage7WorkspaceTest.PrebuiltPublishIndexVariantSelectionAndSourcelessLink": {"task": "7.2", "rule": "arch-workspace-prebuilt", "layer": "diagnostic", "diagnostics": ["INK-W0009", "INK-W0010", "INK-L0001"]},
+    "FmtClientTest.SourceFormatterSafetyGuardsTransformsAndIdempotence": {"task": "7.3", "rule": "arch-quality-fmt", "layer": "diagnostic", "diagnostics": ["INK-L0002"]},
+    "DocgenClientTest.ExtractsDocsValidatesLinksAndRendersFormats": {"task": "7.4", "rule": "arch-quality-docgen", "layer": "diagnostic", "diagnostics": ["INK-L0012"]},
+    "Stage7TestingAndDocTest.EndToEndUnitIntegrationDocUiAndDebuggerViews": {"task": "7.4", "rule": "arch-quality-testing", "layer": "diagnostic", "diagnostics": ["INK-L0005", "INK-L0006"]}
+}

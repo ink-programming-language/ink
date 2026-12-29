@@ -523,6 +523,103 @@ namespace ink::sema
         return GenOk && AsyncGenOk;
     }
 
+    bool DeclExpander::bindCollectionsModuleDeclarations(SemaSession& Session, ModuleId CollectionsModule)
+    {
+        const SourceModuleProvider* SrcMod = Session.getSourceModule(CollectionsModule);
+        INK_RETURN_IF(SrcMod == nullptr, false);
+        const hir::DefId ModDef = SrcMod->moduleDef();
+        auto& Items = Session.wellKnownItems();
+        auto& Pool = core::NamePool::instance();
+        for (const SemDeclHeader& Header : Session.declHeadersInModule(CollectionsModule))
+        {
+            if (Header.OwnerDef == ModDef && Header.Kind == SemDeclKind::Function && Header.IsTemplate && Header.Visibility == frontend::ast::VisibilityKind::Private && Header.Name != core::NAME_None && Pool.text(Header.Name) == "__ink_take_buffer_element")
+            {
+                return Items.bind(WellKnownItemKind::TakeBufferElementIntrinsic, Header.Def);
+            }
+        }
+        return true;
+    }
+
+    bool DeclExpander::bindConcurrencyModuleDeclarations(SemaSession& Session, ModuleId ConcurrencyModule)
+    {
+        const SourceModuleProvider* SrcMod = Session.getSourceModule(ConcurrencyModule);
+        INK_RETURN_IF(SrcMod == nullptr, false);
+        const hir::DefId ModDef = SrcMod->moduleDef();
+        auto& Items = Session.wellKnownItems();
+        auto& Pool = core::NamePool::instance();
+        for (const SemDeclHeader& Header : Session.declHeadersInModule(ConcurrencyModule))
+        {
+            if (Header.OwnerDef != ModDef || Header.Name == core::NAME_None)
+            {
+                continue;
+            }
+            const std::string_view Name = Pool.text(Header.Name);
+            if (Header.Kind == SemDeclKind::Enum && Name == "MemoryOrder")
+            {
+                (void)Items.bind(WellKnownItemKind::MemoryOrderEnum, Header.Def);
+            }
+            else if (Header.Kind == SemDeclKind::Struct && Name == "Mutex")
+            {
+                (void)Items.bind(WellKnownItemKind::MutexType, Header.Def);
+                if (const auto* Members = Session.findExpandedContainer(Header.Def, nullptr))
+                {
+                    for (const hir::DefId MDef : Members->OrderedDecls)
+                    {
+                        const auto* MHdr = Session.findLoadedDeclHeader(MDef);
+                        if (MHdr && MHdr->Kind == SemDeclKind::Method && MHdr->Name != core::NAME_None)
+                        {
+                            const std::string_view MName = Pool.text(MHdr->Name);
+                            if (MName == "lock")
+                            {
+                                (void)Items.bind(WellKnownItemKind::MutexLock, MDef);
+                            }
+                            else if (MName == "tryLock")
+                            {
+                                (void)Items.bind(WellKnownItemKind::MutexTryLock, MDef);
+                            }
+                        }
+                    }
+                }
+            }
+            else if (Header.Kind == SemDeclKind::Struct && Name == "MutexGuard")
+            {
+                (void)Items.bind(WellKnownItemKind::MutexGuardType, Header.Def);
+            }
+            else if (Header.Kind == SemDeclKind::Struct && Header.IsTemplate && Name == "Atomic")
+            {
+                (void)Items.bind(WellKnownItemKind::AtomicType, Header.Def);
+                if (const auto* Members = Session.findExpandedContainer(Header.Def, nullptr))
+                {
+                    for (const hir::DefId MDef : Members->OrderedDecls)
+                    {
+                        const auto* MHdr = Session.findLoadedDeclHeader(MDef);
+                        if (MHdr && MHdr->Kind == SemDeclKind::Method && MHdr->Name != core::NAME_None && Pool.text(MHdr->Name) == "compareExchange")
+                        {
+                            const auto* Fn = MHdr->AstDecl && MHdr->AstDecl->getKind() == frontend::ast::DeclKind::Func ? frontend::ast::cast<frontend::ast::FuncDecl>(MHdr->AstDecl) : nullptr;
+                            if (Fn != nullptr && Fn->Params.Params.size() == 3U)
+                            {
+                                (void)Items.bind(WellKnownItemKind::AtomicCompareExchangeOrder, MDef);
+                            }
+                            else if (Fn != nullptr && Fn->Params.Params.size() == 4U)
+                            {
+                                (void)Items.bind(WellKnownItemKind::AtomicCompareExchangeOrders, MDef);
+                            }
+                        }
+                    }
+                }
+            }
+            else if (Header.Kind == SemDeclKind::Function && Header.Visibility == frontend::ast::VisibilityKind::Private && Name == "__ink_atomic_op")
+            {
+                (void)Items.bind(WellKnownItemKind::AtomicOpIntrinsic, Header.Def);
+            }
+            else if (Header.Kind == SemDeclKind::Function && Header.Visibility == frontend::ast::VisibilityKind::Private && Name == "__ink_mutex_native")
+            {
+                (void)Items.bind(WellKnownItemKind::MutexNativeIntrinsic, Header.Def);
+            }
+        }
+        return true;
+    }
+
     bool expandSingleBaseType(SemaSession& Session, ExpansionBudget& Evaluator, const SemaServices* Services, ExpandedContainer& Record, ScopeId EvalScope, const frontend::ast::BaseType& Base, HygieneId BaseHygiene, std::span<const ExpansionPoint> Chain, core::SourceId Source)
     {
         const auto* Named = Base.Type != nullptr ? frontend::ast::dynCast<frontend::ast::NamedType>(Base.Type) : nullptr;

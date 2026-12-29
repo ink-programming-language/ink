@@ -22,3 +22,4 @@ INK_RUNTIME_ENTRY(GroupsPending, "__ink_groups_pending", C, false, Void, Pointer
 INK_RUNTIME_ENTRY(GroupsCancel, "__ink_groups_cancel", C, false, Void, Pointer)
 INK_RUNTIME_ENTRY(GroupsDrained, "__ink_groups_drained", C, false, U8, Pointer)
 INK_RUNTIME_ENTRY(GroupsCheckExit, "__ink_groups_check_exit", C, false, Void, Pointer)
+INK_RUNTIME_ENTRY(ReportInvalidArgv, "__ink_report_invalid_argv", C, false, Void, USize)

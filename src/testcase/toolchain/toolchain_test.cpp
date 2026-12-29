@@ -540,7 +540,7 @@ namespace ink::toolchain::test
             const auto Kind = static_cast<driver::EmitKind>(I);
             EXPECT_EQ(driver::parseEmitKind(driver::emitKindName(Kind)), Kind);
         }
-        for (auto Kind : {driver::EmitKind::InkMeta, driver::EmitKind::Link, driver::EmitKind::LlvmBc, static_cast<driver::EmitKind>(255)})
+        for (auto Kind : {static_cast<driver::EmitKind>(255)})
         {
             Collector.clear();
             Req.EmitKinds = {driver::EmitKind::Tokens, Kind};
@@ -710,10 +710,11 @@ namespace ink::toolchain::test
         writeFileText(Request.InputFiles.front(), "source");
         INK_ASSERT_OK_AND_ASSIGN(const auto Plan, driver::planEmits(Request));
         INK_ASSERT_OK_AND_ASSIGN(const auto Package, driver::planSourceInputs(Request));
+        INK_ASSERT_OK_AND_ASSIGN(const auto TargetSpec, driver::TargetSpecResolver::resolve(Request.TargetInput));
         core::SourceManager Sources;
         core::DiagnosticEngine Diagnostics(Sources);
         driver::ArtifactWriter Writer(Request, Diagnostics);
-        ASSERT_TRUE(Writer.prepare(Plan, Package, ".obj"));
+        ASSERT_TRUE(Writer.prepare(Plan, Package, TargetSpec));
         const auto Staged = driver::pathToUtf8(Writer.staged(driver::EmitKind::Obj));
         ASSERT_FALSE(Staged.empty());
         auto Error = core::makeDiagnostic<core::DiagnosticKind::CodeGenArtifactWriteFailed>({}, Staged, Staged);
@@ -754,11 +755,13 @@ namespace ink::toolchain::test
         std::vector<std::filesystem::path> Published;
         const auto Plan = driver::planEmits(Request);
         const auto Package = driver::planSourceInputs(Request);
+        const auto TargetSpec = driver::TargetSpecResolver::resolve(Request.TargetInput);
         ASSERT_TRUE(Plan);
         ASSERT_TRUE(Package);
+        ASSERT_TRUE(TargetSpec);
         {
             driver::ArtifactWriter Writer(Request, Diagnostics);
-            ASSERT_TRUE(Writer.prepare(*Plan, *Package, ".obj"));
+            ASSERT_TRUE(Writer.prepare(*Plan, *Package, *TargetSpec));
             ASSERT_TRUE(Writer.write(driver::EmitKind::Tokens, 0, "new tokens"));
             ASSERT_TRUE(Writer.write(driver::EmitKind::Preproc, 0, "new preproc"));
             // The missing final file must undo both a replacement and a newly created output.
@@ -774,7 +777,7 @@ namespace ink::toolchain::test
         ink::test::expectDiagnostic(Collector.diagnostics().front(), core::DiagnosticKind::DriverArtifactWriteFailed);
         {
             driver::ArtifactWriter Writer(Request, Diagnostics);
-            ASSERT_TRUE(Writer.prepare(*Plan, *Package, ".obj"));
+            ASSERT_TRUE(Writer.prepare(*Plan, *Package, *TargetSpec));
             ASSERT_TRUE(Writer.write(driver::EmitKind::Tokens, 0, "new tokens"));
             ASSERT_TRUE(Writer.write(driver::EmitKind::Preproc, 0, "new preproc"));
             ASSERT_TRUE(Writer.write(driver::EmitKind::Ast, 0, "new AST"));

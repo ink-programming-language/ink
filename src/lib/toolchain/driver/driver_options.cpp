@@ -22,10 +22,10 @@ namespace ink::toolchain::driver
         };
 
         constexpr CrateDescriptor Crates[] = {
-            {CrateType::Bin, "bin", false},
-            {CrateType::Lib, "lib", false},
-            {CrateType::StaticLib, "staticlib", false},
-            {CrateType::Dylib, "dylib", false},
+            {CrateType::Bin, "bin", true},
+            {CrateType::Lib, "lib", true},
+            {CrateType::StaticLib, "staticlib", true},
+            {CrateType::Dylib, "dylib", true},
             {CrateType::Obj, "obj", true},
         };
 
@@ -33,13 +33,15 @@ namespace ink::toolchain::driver
             {EmitKind::Tokens, "tokens", EmitStage::Tokenize, EmitScope::File, 0, ".tokens"},
             {EmitKind::Preproc, "preproc", EmitStage::Preprocess, EmitScope::File, 0, ".preproc"},
             {EmitKind::Ast, "ast", EmitStage::Parse, EmitScope::File, 0, ".ast"},
-            {EmitKind::Hir, "hir", EmitStage::Sema, EmitScope::Package, 0, ".hir"},
+            {EmitKind::ExpandedAst, "expanded-ast", EmitStage::Sema, EmitScope::Package, 0, ".expanded.ast"},
+            {EmitKind::Hir, "hir", EmitStage::Sema, EmitScope::Package, 1, ".hir"},
+            {EmitKind::DepInfo, "dep-info", EmitStage::Sema, EmitScope::Package, 2, ".d"},
             {EmitKind::LlvmIr, "llvm-ir", EmitStage::Backend, EmitScope::Package, 0, ".ll"},
-            {EmitKind::LlvmBc, "llvm-bc", EmitStage::Unsupported, EmitScope::Package, 1, {}},
+            {EmitKind::LlvmBc, "llvm-bc", EmitStage::Backend, EmitScope::Package, 1, ".bc"},
             {EmitKind::Asm, "asm", EmitStage::Backend, EmitScope::Package, 2, ".s"},
             {EmitKind::Obj, "obj", EmitStage::Backend, EmitScope::Package, 3, {}},
-            {EmitKind::InkMeta, "inkmeta", EmitStage::Unsupported, EmitScope::Package, 4, ".inkmeta"},
-            {EmitKind::Link, "link", EmitStage::Unsupported, EmitScope::Package, 5, {}},
+            {EmitKind::InkMeta, "inkmeta", EmitStage::Backend, EmitScope::Package, 4, ".inkmeta"},
+            {EmitKind::Link, "link", EmitStage::Link, EmitScope::Package, 5, {}},
         };
 
         template <typename Descriptor, std::size_t Size>
@@ -78,6 +80,24 @@ namespace ink::toolchain::driver
             return "std-concurrency";
         }
         return "unknown";
+    }
+
+    std::optional<DriverBuildMode> parseDriverBuildMode(std::string_view Text) noexcept
+    {
+        if (Text == "debug")
+        {
+            return DriverBuildMode::Debug;
+        }
+        if (Text == "release")
+        {
+            return DriverBuildMode::Release;
+        }
+        return std::nullopt;
+    }
+
+    std::string_view driverBuildModeName(DriverBuildMode Mode) noexcept
+    {
+        return Mode == DriverBuildMode::Release ? "release" : "debug";
     }
 
     std::span<const CrateDescriptor> crateDescriptors() noexcept

@@ -28,6 +28,7 @@
 
 namespace ink::codegen
 {
+    class DebugInfoEmitter;
     class FunctionEmitter;
 
     class LexicalCleanupStack final
@@ -58,7 +59,7 @@ namespace ink::codegen
     class FunctionEmitter final
     {
         public:
-            FunctionEmitter(llvm::Module& LlvmMod, sema::SemaSession& Session, const sema::SymbolMangler& Mangler, AbiLowering& Abi, GlobalDataEmitter& Globals);
+            FunctionEmitter(llvm::Module& LlvmMod, sema::SemaSession& Session, const sema::SymbolMangler& Mangler, AbiLowering& Abi, GlobalDataEmitter& Globals, DebugInfoEmitter* DebugInfo = nullptr);
 
             llvm::Function* getOrDeclareFunction(hir::DefId FuncDef, const hir::MonomorphKey* Instance, const hir::SemFuncSig& Sig, sema::MachineLinkageKind Linkage, std::uint32_t WrapLayerDepth = 0, hir::SynthLifecycleTag SynthTag = hir::SynthLifecycleTag::None, bool HasClosureEnvParam = false, frontend::ast::VisibilityKind SourceVisibility = frontend::ast::VisibilityKind::Public, std::string_view LlvmNameOverride = {});
             bool emitFunctionBody(const hir::HirFuncBody& Body, sema::MachineLinkageKind Linkage, frontend::ast::VisibilityKind SourceVisibility = frontend::ast::VisibilityKind::Public);
@@ -74,7 +75,7 @@ namespace ink::codegen
 
         private:
             friend class LexicalCleanupStack;
-            friend std::expected<void, core::Diagnostic> emitCheckedModules(llvm::Module&, sema::SemaSession&, const sema::SymbolMangler&, const sema::SemaCompileOutput&, std::span<const inkmeta::NativeProviderBinding>);
+            friend std::expected<void, core::Diagnostic> emitCheckedModules(llvm::Module&, sema::SemaSession&, const sema::SymbolMangler&, const sema::SemaCompileOutput&, std::span<const inkmeta::NativeProviderBinding>, DebugInfoEmitter*, std::vector<inkmeta::GeneratedLinkSymbol>*);
 
             bool checkFunctionBody(const hir::HirFuncBody& Body);
             bool emitDeclaredBody(llvm::Function& Fn, const hir::HirFuncBody& Body, sema::MachineLinkageKind Linkage);
@@ -217,6 +218,8 @@ namespace ink::codegen
             const sema::SymbolMangler& Mangler;
             AbiLowering& Abi;
             GlobalDataEmitter& Globals;
+            DebugInfoEmitter* DebugInfo = nullptr;
+            llvm::DISubprogram* CurrentSubprogram = nullptr;
             bool Failed = false;
             std::optional<core::Diagnostic> Error;
 

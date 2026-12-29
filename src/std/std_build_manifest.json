@@ -1,0 +1,76 @@
+{
+  "schemaVersion": 1,
+  "packages": [
+    {
+      "name": "std.builtin",
+      "version": "0.1.0",
+      "bootstrapMode": "builtin",
+      "rootMode": "single-file",
+      "sources": ["builtin.ink"],
+      "directDependencies": []
+    },
+    {
+      "name": "std.core",
+      "version": "0.1.0",
+      "bootstrapMode": "core",
+      "rootMode": "directory",
+      "packageRoot": "core",
+      "sources": ["core/mod.ink", "core/util.ink"],
+      "directDependencies": ["std.builtin"]
+    },
+    {
+      "name": "std.task",
+      "version": "0.1.0",
+      "bootstrapMode": "normal",
+      "rootMode": "directory",
+      "packageRoot": "task",
+      "sources": ["task/mod.ink"],
+      "directDependencies": ["std.builtin", "std.core"]
+    },
+    {
+      "name": "std.iter",
+      "version": "0.1.0",
+      "bootstrapMode": "normal",
+      "rootMode": "directory",
+      "packageRoot": "iter",
+      "sources": ["iter/mod.ink"],
+      "directDependencies": ["std.builtin", "std.core", "std.task"]
+    },
+    {
+      "name": "std.collections",
+      "version": "0.1.0",
+      "bootstrapMode": "normal",
+      "rootMode": "directory",
+      "packageRoot": "collections",
+      "sources": ["collections/mod.ink"],
+      "directDependencies": ["std.builtin", "std.core"]
+    },
+    {
+      "name": "std.memory",
+      "version": "0.1.0",
+      "bootstrapMode": "normal",
+      "rootMode": "directory",
+      "packageRoot": "memory",
+      "sources": ["memory/mod.ink"],
+      "directDependencies": ["std.builtin", "std.core"]
+    },
+    {
+      "name": "std.concurrency",
+      "version": "0.1.0",
+      "bootstrapMode": "std-concurrency",
+      "rootMode": "directory",
+      "packageRoot": "concurrency",
+      "sources": ["concurrency/mod.ink"],
+      "directDependencies": ["std.builtin", "std.core"]
+    },
+    {
+      "name": "std.math",
+      "version": "0.1.0",
+      "bootstrapMode": "normal",
+      "rootMode": "directory",
+      "packageRoot": "math",
+      "sources": ["math/mod.ink"],
+      "directDependencies": ["std.builtin", "std.core"]
+    }
+  ]
+}

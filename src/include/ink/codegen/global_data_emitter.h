@@ -166,7 +166,7 @@ namespace ink::codegen
 
         private:
             const sema::TypeDescRecord& typeDescriptor(hir::TypeId Type);
-            friend std::expected<void, core::Diagnostic> emitCheckedModules(llvm::Module&, sema::SemaSession&, const sema::SymbolMangler&, const sema::SemaCompileOutput&, std::span<const inkmeta::NativeProviderBinding>);
+            friend std::expected<void, core::Diagnostic> emitCheckedModules(llvm::Module&, sema::SemaSession&, const sema::SymbolMangler&, const sema::SemaCompileOutput&, std::span<const inkmeta::NativeProviderBinding>, class DebugInfoEmitter*, std::vector<inkmeta::GeneratedLinkSymbol>*);
             bool emitGlobalInitializer(llvm::GlobalVariable& Declaration, const hir::HirGlobalVar& Global, sema::MachineLinkageKind Linkage);
             llvm::Type* planInitializerType(const sema::ComptimeValue& Value, hir::TypeId ExpectedType);
             llvm::Constant* lowerMaterializedConst(const sema::ComptimeValue& Value, hir::TypeId ExpectedType, llvm::Type* PlannedType);

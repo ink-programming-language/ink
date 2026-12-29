@@ -5,6 +5,7 @@
 #include "ink/core/support/macro_utils.h"
 #include "ink/sema/comptime/comptime_value.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
+#include "ink/sema/generics/template_instantiator.h"
 #include "ink/sema/session/sem_decl.h"
 #include "ink/sema/session/type_display.h"
 #include "ink/sema/types/type_resolver.h"
@@ -17,11 +18,18 @@ namespace ink::sema
 {
     namespace
     {
+        struct ResolvedBuilderMethod
+        {
+                hir::DefId Def;
+                const hir::MonomorphKey* Instance = nullptr;
+                const SemFunctionDetail* Detail = nullptr;
+        };
+
         struct BuilderProtocol
         {
-                hir::DefId Factory;
-                hir::DefId Insert;
-                hir::DefId Finish;
+                ResolvedBuilderMethod Factory;
+                ResolvedBuilderMethod Insert;
+                ResolvedBuilderMethod Finish;
                 hir::TypeId BuilderType;
                 const hir::SemFuncSig* InsertSignature = nullptr;
         };
@@ -49,7 +57,7 @@ namespace ink::sema
         const auto Maximum = Session.target().maximumPointerSizeValue();
         const auto Protocol = [&](bool Map) -> std::optional<BuilderProtocol>
         {
-            const auto Method = [&](hir::TypeId Owner, ProtocolMethod Id) -> hir::DefId
+            const auto Method = [&](hir::TypeId Owner, ProtocolMethod Id) -> ResolvedBuilderMethod
             {
                 const auto Name = protocolName(Id);
                 const auto Family = protocolFamily(Id);
@@ -60,7 +68,21 @@ namespace ink::sema
                 Base.Category = hir::PlaceCategory::MutablePlace;
                 const auto Candidates = lookupMethods(Base, core::NamePool::instance().intern(Name), Span, Static);
                 INK_RETURN_IF(Candidates.size() != 1U, {});
-                const auto* Detail = Session.findFunctionDetail(Candidates.front());
+                const hir::DefId CandDef = Candidates.front();
+                const hir::MonomorphKey* OwnerInst = Table.get(Owner).InstanceKey;
+                const hir::MonomorphKey* MethodInst = nullptr;
+                const SemFunctionDetail* Detail = nullptr;
+                if (OwnerInst != nullptr && Instantiator != nullptr)
+                {
+                    MethodInst = OwnerInst;
+                    auto InstSig = Instantiator->instantiateFunctionSignature(CandDef, *MethodInst, Active->OwnerModule, Active->Source, Span, true);
+                    INK_RETURN_IF(!InstSig.has_value() || *InstSig == nullptr, {});
+                    Detail = *InstSig;
+                }
+                else
+                {
+                    Detail = Session.findFunctionDetail(CandDef);
+                }
                 INK_RETURN_IF(!Detail || (Detail->IsComptimeOnly && !Active->IsComptimeOnly), {});
                 const auto& Sig = Detail->Signature;
                 INK_RETURN_IF(Sig.HasReceiver == Static || (!Static && !Sig.ReceiverIsMutRef) || Sig.CanonicalSig.IsCVariadic || Sig.Params.size() != Arity, {});
@@ -69,19 +91,19 @@ namespace ink::sema
                     const auto& Arg = Table.get(Param.Type);
                     INK_RETURN_IF(Param.DefaultAst || Param.IsPack || Param.IsForward || (Arg.Kind == hir::SemTypeKind::Reference && !Arg.IsConstQual), {});
                 }
-                return Candidates.front();
+                return ResolvedBuilderMethod{CandDef, MethodInst, Detail};
             };
             BuilderProtocol Result;
             Result.Factory = Method(Target, Map ? ProtocolMethod::MapBuilder : ProtocolMethod::ListBuilder);
-            INK_RETURN_IF(!Result.Factory.valid(), std::nullopt);
-            const auto& Factory = Session.findFunctionDetail(Result.Factory)->Signature.CanonicalSig;
+            INK_RETURN_IF(!Result.Factory.Def.valid() || Result.Factory.Detail == nullptr, std::nullopt);
+            const auto& Factory = Result.Factory.Detail->Signature.CanonicalSig;
             Result.BuilderType = Factory.ReturnType;
             INK_RETURN_IF(Factory.Params[0].Type != Size || !Session.layoutTable().findNominalInfo(Result.BuilderType), std::nullopt);
             Result.Insert = Method(Result.BuilderType, Map ? ProtocolMethod::MapInsert : ProtocolMethod::ListPush);
             Result.Finish = Method(Result.BuilderType, Map ? ProtocolMethod::MapFinish : ProtocolMethod::ListFinish);
-            INK_RETURN_IF(!Result.Insert.valid() || !Result.Finish.valid(), std::nullopt);
-            Result.InsertSignature = &Session.findFunctionDetail(Result.Insert)->Signature.CanonicalSig;
-            INK_RETURN_IF(Result.InsertSignature->ReturnType != Table.builtinVoid() || Session.findFunctionDetail(Result.Finish)->Signature.CanonicalSig.ReturnType != Target, std::nullopt);
+            INK_RETURN_IF(!Result.Insert.Def.valid() || !Result.Finish.Def.valid() || Result.Insert.Detail == nullptr || Result.Finish.Detail == nullptr, std::nullopt);
+            Result.InsertSignature = &Result.Insert.Detail->Signature.CanonicalSig;
+            INK_RETURN_IF(Result.InsertSignature->ReturnType != Table.builtinVoid() || Result.Finish.Detail->Signature.CanonicalSig.ReturnType != Target, std::nullopt);
             return Result;
         };
         const auto* Dict = ast::dynCast<ast::MapLiteralExpr>(&Expr);
@@ -194,14 +216,15 @@ namespace ink::sema
             const auto Id = Session.constValPool().intern(ComptimeValue::makeUnsignedInt(Size, *core::IntegerBits::fromUnsigned(Width, Value)));
             return Builder.buildConstVal(Id, Size, hir::PlaceCategory::Rvalue, Span);
         };
-        const auto Call = [&](hir::DefId Method, const hir::HirExpr* Receiver, std::span<const hir::HirExpr* const> Values, core::SourceRange Site)
+        const auto Call = [&](const ResolvedBuilderMethod& Method, const hir::HirExpr* Receiver, std::span<const hir::HirExpr* const> Values, core::SourceRange Site)
         {
-            const auto* Detail = Session.findFunctionDetail(Method);
+            const auto* Detail = Method.Detail;
             const auto& Sig = Detail->Signature.CanonicalSig;
             const auto* Self = Receiver ? Builder.buildBindRef(Receiver, hir::Qualifier::Mut, Sig.ReceiverType, Site) : nullptr;
             const std::array Order{0U, 1U};
+            enqueueIfInstantiated(Method.Def, Method.Instance, Site);
             hir::HirCallDesc Desc;
-            Desc.Target = hir::HirDirectCallTarget{Method, nullptr, Self};
+            Desc.Target = hir::HirDirectCallTarget{Method.Def, Method.Instance, Self};
             Desc.OrderedEvalArgs = Values;
             Desc.ParamToEvalOrderMap = {Order.data(), Values.size()};
             Desc.ResultType = Sig.ReturnType;

@@ -2,6 +2,7 @@
 
 #include "ink/core/support/macro_utils.h"
 #include "ink/sema/flow/flow_analyzer.h"
+#include "ink/sema/generics/template_instantiator.h"
 #include "ink/sema/query/query_engine.h"
 #include "ink/sema/session/type_display.h"
 #include "ink/sema/types/type_resolver.h"
@@ -29,6 +30,22 @@ namespace ink::sema
         INK_RETURN_IF(Shape->Fields[0].FieldType != Table.internPointer(Byte, hir::Qualifier::Mut) || Shape->Fields[1].FieldType != Table.internPointer(Byte, hir::Qualifier::Const), Invalid());
         const auto* Drop = Shape->LayerDeinit.valid() ? Session.findLoadedDeclHeader(Shape->LayerDeinit.MethodDef) : nullptr;
         INK_RETURN_IF(!Drop || Drop->Kind != SemDeclKind::DeinitMethod || Drop->OwnerDef != Header->OwnerDef || Shape->LayerDeinit.InstanceKey != Ctor.InstanceKey, Invalid());
+        const auto* OwnerHdr = Session.findLoadedDeclHeader(Table.get(Handle).NominalDef);
+        const bool HasRealTemplate = OwnerHdr != nullptr && OwnerHdr->IsTemplate && (OwnerHdr->AstDecl != nullptr || Session.getSourceModule(ModuleId{OwnerHdr->Def.ModuleIndex}) == nullptr || Session.findTemplateSkeleton(OwnerHdr->Def) != nullptr);
+        if (HasRealTemplate && Instantiator != nullptr && Ctor.InstanceKey != nullptr)
+        {
+            const ModuleId ReqMod = Active != nullptr ? Active->OwnerModule : ModuleId{Ctor.MethodDef.ModuleIndex};
+            auto CtorSig = Instantiator->instantiateFunctionSignature(Ctor.MethodDef, *Ctor.InstanceKey, ReqMod, Source, Span, false);
+            INK_RETURN_IF(!CtorSig.has_value() || *CtorSig == nullptr, false);
+            auto DropSig = Instantiator->instantiateFunctionSignature(Shape->LayerDeinit.MethodDef, *Shape->LayerDeinit.InstanceKey, ReqMod, Source, Span, false);
+            INK_RETURN_IF(!DropSig.has_value() || *DropSig == nullptr, false);
+            if (EnqueueInstantiation && !Session.diagEmitter().inSfinaeTrap())
+            {
+                EnqueueInstantiation(Ctor.MethodDef, Ctor.InstanceKey, Source, Span);
+                EnqueueInstantiation(Shape->LayerDeinit.MethodDef, Shape->LayerDeinit.InstanceKey, Source, Span);
+            }
+            return true;
+        }
         auto& Engine = Session.queryEngine();
         const auto BuildMethod = [&](hir::ResolvedMethodRef Method, bool Deinit)
         {

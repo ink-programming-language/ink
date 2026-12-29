@@ -1,0 +1,447 @@
+#include "ink/inkmeta/program_link_verifier.h"
+
+#include "ink/core/diagnostic/diagnostic_engine.h"
+#include "ink/core/source/source_manager.h"
+#include "ink/core/support/native_path.h"
+#include "ink/core/support/sha256.h"
+#include "ink/frontend/context.h"
+#include "ink/hir/target_abi.h"
+#include "ink/sema/emission/reachability_collector.h"
+#include "ink/sema/session/sema_context.h"
+#include "ink/sema/session/sema_session.h"
+#include "ink/sema/types/type_key_encoder.h"
+#include "wire_codec.h"
+
+#include <algorithm>
+#include <cstring>
+#include <filesystem>
+#include <map>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace ink::inkmeta
+{
+    namespace
+    {
+        MetaError makeLinkMetaError(MetaErrorKind Kind, std::string_view ArtifactPath, std::string Message)
+        {
+            MetaError Err;
+            Err.Kind = Kind;
+            Err.ArtifactPath = std::string(ArtifactPath);
+            Err.Message = std::move(Message);
+            return Err;
+        }
+
+        std::filesystem::path toFsPath(std::string_view Text)
+        {
+            if (auto Parsed = core::pathFromUtf8(Text))
+            {
+                return std::move(*Parsed);
+            }
+            return std::filesystem::path(std::string(Text));
+        }
+
+        std::string resolveCompanionPath(std::string_view ManifestPath, std::string_view RelativePath)
+        {
+            const std::filesystem::path ManifestFs = toFsPath(ManifestPath);
+            const std::filesystem::path BaseDir = ManifestFs.has_parent_path() ? ManifestFs.parent_path() : std::filesystem::path(".");
+            const std::filesystem::path Full = BaseDir / toFsPath(RelativePath);
+            const auto U8 = Full.u8string();
+            return std::string(reinterpret_cast<const char*>(U8.data()), U8.size());
+        }
+
+        bool isPicCompatibleRelocModel(std::string_view RelocModel, const target::TargetContext& Target) noexcept
+        {
+            if (RelocModel == "pic")
+            {
+                return true;
+            }
+            if (Target.os() == target::TargetOS::MacOS && RelocModel == "dynamic-no-pic")
+            {
+                return true;
+            }
+            return false;
+        }
+
+        struct LinkSymbolClaim
+        {
+                std::string PackageName;
+                std::string OriginKind; // "Export", "Import", "Generated", "AllocatorBridge", "CompilerSupport"
+                bool IsFunction = true;
+                std::vector<std::uint8_t> DefinitionKey;
+                std::vector<std::uint8_t> PhysicalContract;
+        };
+    } // namespace
+
+    std::vector<std::uint8_t> ProgramLinkVerifier::encodeFunctionPhysicalContract(const hir::PhysicalFuncAbi& Abi, const hir::TypeTable& Types, const hir::LayoutTable& Layouts, const sema::TypeKeyEncoder* KeyEncoder)
+    {
+        return wire::encodeFunctionPhysicalContractBytes(Abi, Types, Layouts, KeyEncoder);
+    }
+
+    std::vector<std::uint8_t> ProgramLinkVerifier::encodeDataPhysicalContract(std::span<const std::uint8_t> TypeKey, const hir::TypeLayout* Layout, bool IsReadonly)
+    {
+        return wire::encodeDataPhysicalContractBytes(TypeKey, Layout, IsReadonly);
+    }
+
+    std::expected<std::vector<std::uint8_t>, MetaError> ProgramLinkVerifier::recoverPhysicalContract(PackageMetadataStore& Store, LocalRef RuntimeSymbolRef, const target::TargetContext& Target)
+    {
+        auto Syms = Store.readAllRuntimeSymbols();
+        if (!Syms)
+        {
+            return std::unexpected(std::move(Syms.error()));
+        }
+        const DecodedRuntimeSymbol* TargetSym = nullptr;
+        for (const auto& S : *Syms)
+        {
+            if (S.RecordRef == RuntimeSymbolRef)
+            {
+                TargetSym = &S;
+                break;
+            }
+        }
+        if (TargetSym == nullptr)
+        {
+            return std::unexpected(makeLinkMetaError(MetaErrorKind::InvalidRecordPayload, Store.artifactPath(), "RuntimeSymbolRef not found in Symbols section"));
+        }
+
+        // Create an isolated temporary session to hydrate the symbol's type and layout using hir::TargetAbiClassifier (zero LLVM).
+        core::SourceManager TempSources;
+        core::DiagnosticEngine TempDiags;
+        frontend::FrontendContext TempFrontend(TempSources, TempDiags);
+        sema::SemaContext Ctx(TempFrontend, core::SemaConfigLimits{});
+        sema::SemaSessionOptions Opts;
+        Opts.CurrentPackageName = std::string(Store.packageName());
+        sema::SemaSession Session(Ctx, Target, Opts);
+        Store.registry().clearAllSessionBindings();
+
+        for (const auto& Participating : Store.registry().stores())
+        {
+            if (auto Attached = Participating->attachModulesToSession(Session); !Attached)
+            {
+                Store.registry().clearAllSessionBindings();
+                return std::unexpected(std::move(Attached.error()));
+            }
+        }
+
+        auto SymType = Store.decodeOrGetType(Session, TargetSym->SymbolTypeRef);
+        if (!SymType)
+        {
+            Store.registry().clearAllSessionBindings();
+            return std::unexpected(std::move(SymType.error()));
+        }
+
+        sema::TypeKeyEncoder KeyEncoder(Session);
+        const auto& Entry = Session.typeTable().get(*SymType);
+        std::vector<std::uint8_t> Contract;
+        if (Entry.Kind == hir::SemTypeKind::Function && Entry.FuncSig != nullptr)
+        {
+            hir::TargetAbiClassifier Classifier(Session.typeTable(), Session.layoutTable());
+            const bool HasClosureEnv = TargetSym->ClosureTypeRef.has_value();
+            auto Classified = Classifier.classifyFunctionSignature(*Entry.FuncSig, HasClosureEnv);
+            if (!Classified)
+            {
+                Store.registry().clearAllSessionBindings();
+                return std::unexpected(makeLinkMetaError(MetaErrorKind::InvalidRecordPayload, Store.artifactPath(), "failed to classify physical ABI for RuntimeSymbol '" + TargetSym->MangledSymbolName + "'"));
+            }
+            if (Target.os() == target::TargetOS::Windows && Target.arch() == target::TargetArch::X86 && (Entry.FuncSig->Abi == hir::AbiKind::StdCall || Entry.FuncSig->Abi == hir::AbiKind::FastCall))
+            {
+                if (auto StackBytes = hir::computeWin32ParamStackBytes(Session.typeTable(), Session.layoutTable(), *Entry.FuncSig))
+                {
+                    Classified->Win32ParamStackBytes = *StackBytes;
+                }
+            }
+            Contract = encodeFunctionPhysicalContract(*Classified, Session.typeTable(), Session.layoutTable(), &KeyEncoder);
+        }
+        else
+        {
+            const auto EncKey = KeyEncoder.encodeType(*SymType);
+            const auto* Layout = Session.findComputedLayout(*SymType);
+            Contract = encodeDataPhysicalContract(EncKey.Bytes, Layout, TargetSym->IsReadonly.value_or(TargetSym->IsReadonlySection));
+        }
+
+        Store.registry().clearAllSessionBindings();
+        return Contract;
+    }
+
+    std::expected<void, std::variant<MetaError, ProgramLinkConflict>> ProgramLinkVerifier::verify(PackageStoreRegistry& ParticipatingPackages, const target::TargetContext& Target, std::span<const CompilerSupportRef> AdditionalSupport, bool RequirePic)
+    {
+        if (auto WireStatus = ParticipatingPackages.wireAndVerifyAllDependencies(); !WireStatus)
+        {
+            return std::unexpected(std::move(WireStatus.error()));
+        }
+
+        std::vector<std::string> CurAbiFlags(Target.abiFlags().begin(), Target.abiFlags().end());
+        std::sort(CurAbiFlags.begin(), CurAbiFlags.end());
+        CurAbiFlags.erase(std::unique(CurAbiFlags.begin(), CurAbiFlags.end()), CurAbiFlags.end());
+
+        std::unordered_set<std::string_view> TargetFeats(Target.enabledFeatures().begin(), Target.enabledFeatures().end());
+
+        std::map<std::pair<std::string, std::vector<std::uint8_t>>, std::pair<std::string, DecodedOdrDigest>> OdrByKey;
+        std::unordered_map<std::string, std::pair<std::string, std::vector<std::uint8_t>>> CompactByMangled;
+        std::unordered_map<std::string, std::pair<std::string, NativeProviderBinding>> NativeImportBySymbol;
+        std::unordered_map<std::string, std::vector<LinkSymbolClaim>> LinkClaimsByName;
+        std::map<std::vector<std::uint8_t>, std::pair<std::string, core::ProgramInstanceStartupDesc>> StartupByHost;
+        std::optional<std::string> GlobalAllocatorOwner;
+
+        for (const auto& Support : AdditionalSupport)
+        {
+            if (auto Valid = wire::validatePhysicalContractBytes(Support.PhysicalContract, true, "<compiler-support>"); !Valid)
+            {
+                return std::unexpected(std::move(Valid.error()));
+            }
+            LinkClaimsByName[Support.HelperName].push_back({"<compiler-support>", "CompilerSupport", true, {}, Support.PhysicalContract});
+        }
+
+        for (const auto& StorePtr : ParticipatingPackages.stores())
+        {
+            PackageMetadataStore& Store = *StorePtr;
+            const auto& M = Store.manifest();
+
+            // 1. Structural & manifest integrity check.
+            if (auto StructStatus = Store.verifyAllRecordsStructure(); !StructStatus)
+            {
+                return std::unexpected(std::move(StructStatus.error()));
+            }
+
+            // 2. Target admission check.
+            if (M.Arch != Target.arch() || M.OS != Target.os() || M.Backend != Target.backend() || M.AbiEnvironment != Target.abiEnvironment() || M.AbiFlags != CurAbiFlags || M.PointerBits != static_cast<std::uint32_t>(Target.pointerWidth()) || M.CIntBitWidth != Target.cIntBitWidth() || M.SupportsCVariadic != Target.supportsCVariadic() || M.MaxAlignment != Target.maxAlignment() || M.Order != Target.byteOrder())
+            {
+                return std::unexpected(makeLinkMetaError(MetaErrorKind::IncompatibleDependency, Store.artifactPath(), "package '" + M.PackageName + "' target metadata does not match link target"));
+            }
+
+            // 3. Global allocator uniqueness check.
+            if (M.GlobalAllocatorDecl.has_value())
+            {
+                if (GlobalAllocatorOwner.has_value() && *GlobalAllocatorOwner != M.PackageName)
+                {
+                    return std::unexpected(ProgramLinkConflict{"globalAllocator", "multiple packages define @globalAllocator: '" + *GlobalAllocatorOwner + "' and '" + M.PackageName + "'"});
+                }
+                GlobalAllocatorOwner = M.PackageName;
+            }
+
+            // 4. Companion artifact SHA-256, machine feature subset, PIC check, native imports, and compiler support.
+            for (const auto& Art : Store.companionArtifacts())
+            {
+                for (const auto& ReqFeat : Art.RequiredMachineFeatures)
+                {
+                    if (!TargetFeats.contains(ReqFeat))
+                    {
+                        return std::unexpected(ProgramLinkConflict{M.PackageName, "companion artifact '" + Art.RelativePath + "' requires machine feature '" + ReqFeat + "' not enabled on target"});
+                    }
+                }
+                if (RequirePic && (Art.Kind == CompanionArtifactKind::ObjectFile || Art.Kind == CompanionArtifactKind::StaticArchive))
+                {
+                    if (!isPicCompatibleRelocModel(Art.RelocModel, Target))
+                    {
+                        return std::unexpected(ProgramLinkConflict{M.PackageName, "companion artifact '" + Art.RelativePath + "' has non-PIC relocation model '" + Art.RelocModel + "' but PIC is required"});
+                    }
+                }
+                if (!Store.artifactPath().empty() && Store.artifactPath() != "<memory>")
+                {
+                    const std::string FullPath = resolveCompanionPath(Store.artifactPath(), Art.RelativePath);
+                    auto Frozen = openFileFrozenBytes(FullPath);
+                    if (!Frozen)
+                    {
+                        return std::unexpected(std::move(Frozen.error()));
+                    }
+                    auto ActualSha = hashFrozenBytes(**Frozen);
+                    if (!ActualSha)
+                    {
+                        return std::unexpected(std::move(ActualSha.error()));
+                    }
+                    if (*ActualSha != Art.Sha256)
+                    {
+                        return std::unexpected(makeLinkMetaError(MetaErrorKind::ContainerCorrupted, FullPath, "companion artifact SHA-256 mismatch for '" + Art.RelativePath + "' in package '" + M.PackageName + "'"));
+                    }
+                }
+
+                for (const auto& Support : Art.RequiredCompilerSupport)
+                {
+                    if (auto Valid = wire::validatePhysicalContractBytes(Support.PhysicalContract, true, Store.artifactPath()); !Valid)
+                    {
+                        return std::unexpected(std::move(Valid.error()));
+                    }
+                    LinkClaimsByName[Support.HelperName].push_back({M.PackageName, "CompilerSupport", true, {}, Support.PhysicalContract});
+                }
+
+                for (const auto& Native : Art.NativeImports)
+                {
+                    if (const auto It = NativeImportBySymbol.find(Native.SymbolName); It != NativeImportBySymbol.end())
+                    {
+                        const auto& Prev = It->second.second;
+                        if (Prev.ProviderKind != Native.ProviderKind || Prev.LibraryName != Native.LibraryName)
+                        {
+                            return std::unexpected(ProgramLinkConflict{Native.SymbolName, "conflicting native provider binding for '" + Native.SymbolName + "' between packages '" + It->second.first + "' and '" + M.PackageName + "'"});
+                        }
+                    }
+                    else
+                    {
+                        NativeImportBySymbol.emplace(Native.SymbolName, std::make_pair(M.PackageName, Native));
+                    }
+                }
+            }
+
+            // 5. Cross-package ODR digest verification.
+            auto Odrs = Store.readAllOdrDigests();
+            if (!Odrs)
+            {
+                return std::unexpected(std::move(Odrs.error()));
+            }
+            for (auto& D : *Odrs)
+            {
+                const auto Key = std::make_pair(D.EntityKind, D.CanonicalTargetKeyBytes);
+                if (const auto It = OdrByKey.find(Key); It != OdrByKey.end())
+                {
+                    if (It->second.second.ContentDigest != D.ContentDigest || It->second.second.StructuralSummaryBytes != D.StructuralSummaryBytes)
+                    {
+                        return std::unexpected(ProgramLinkConflict{D.EntityKind, "ODR mismatch between packages '" + It->second.first + "' and '" + M.PackageName + "'"});
+                    }
+                }
+                else
+                {
+                    OdrByKey.emplace(Key, std::make_pair(M.PackageName, std::move(D)));
+                }
+            }
+
+            // 6. Cross-package CompactSymbol collision check.
+            auto Compacts = Store.readAllCompactSymbols();
+            if (!Compacts)
+            {
+                return std::unexpected(std::move(Compacts.error()));
+            }
+            for (const auto& C : *Compacts)
+            {
+                if (const auto It = CompactByMangled.find(C.MangledSymbolName); It != CompactByMangled.end())
+                {
+                    if (It->second.second != C.CanonicalPayload)
+                    {
+                        return std::unexpected(ProgramLinkConflict{C.MangledSymbolName, "CompactSymbol hash collision between packages '" + It->second.first + "' and '" + M.PackageName + "' for symbol '" + C.MangledSymbolName + "'"});
+                    }
+                }
+                else
+                {
+                    CompactByMangled.emplace(C.MangledSymbolName, std::make_pair(M.PackageName, C.CanonicalPayload));
+                }
+            }
+
+            // 7. InstanceStartup consistency across packages.
+            auto Startup = Store.readStartupManifest();
+            if (!Startup)
+            {
+                return std::unexpected(std::move(Startup.error()));
+            }
+            for (const auto& Plan : Startup->InstanceStartups)
+            {
+                if (const auto It = StartupByHost.find(Plan.HostPathBytes); It != StartupByHost.end())
+                {
+                    const auto& Prev = It->second.second;
+                    bool Equal = (Prev.CanonicalModulePath == Plan.CanonicalModulePath && Prev.Actions.size() == Plan.Actions.size());
+                    for (std::size_t I = 0U; Equal && I < Plan.Actions.size(); ++I)
+                    {
+                        Equal = (Prev.Actions[I].ExpandedOrder == Plan.Actions[I].ExpandedOrder && Prev.Actions[I].MangledActionSymbol == Plan.Actions[I].MangledActionSymbol && Prev.Actions[I].Priority == Plan.Actions[I].Priority);
+                    }
+                    if (!Equal)
+                    {
+                        return std::unexpected(ProgramLinkConflict{Plan.CanonicalModulePath, "inconsistent InstanceStartup plan between packages '" + It->second.first + "' and '" + M.PackageName + "'"});
+                    }
+                }
+                else
+                {
+                    StartupByHost.emplace(Plan.HostPathBytes, std::make_pair(M.PackageName, Plan));
+                }
+            }
+
+            // 8. Collect explicit FFI RuntimeSymbols and GeneratedLinkSymbols for unified conflict checking.
+            auto RuntimeSyms = Store.readAllRuntimeSymbols();
+            if (!RuntimeSyms)
+            {
+                return std::unexpected(std::move(RuntimeSyms.error()));
+            }
+            for (const auto& Sym : *RuntimeSyms)
+            {
+                if (Sym.FfiDirection == "None")
+                {
+                    continue;
+                }
+                auto Contract = recoverPhysicalContract(Store, Sym.RecordRef, Target);
+                if (!Contract)
+                {
+                    return std::unexpected(std::move(Contract.error()));
+                }
+                const bool IsFunc = (Sym.SymbolKind == "Function");
+                LinkClaimsByName[Sym.MangledSymbolName].push_back({M.PackageName, Sym.FfiDirection, IsFunc, {}, std::move(*Contract)});
+            }
+
+            auto GenSyms = Store.readAllGeneratedLinkSymbols();
+            if (!GenSyms)
+            {
+                return std::unexpected(std::move(GenSyms.error()));
+            }
+            for (const auto& Gen : *GenSyms)
+            {
+                const bool IsFunc = (Gen.SymbolKind == GeneratedLinkSymbol::Kind::Function);
+                if (auto Valid = wire::validatePhysicalContractBytes(Gen.PhysicalContract, IsFunc, Store.artifactPath()); !Valid)
+                {
+                    return std::unexpected(std::move(Valid.error()));
+                }
+                LinkClaimsByName[Gen.FinalSymbolName].push_back({M.PackageName, Gen.ProviderRole == GeneratedLinkSymbol::Role::AllocatorBridge ? "AllocatorBridge" : "Generated", IsFunc, Gen.DefinitionKey, Gen.PhysicalContract});
+            }
+        }
+
+        // 9. Validate every link-name group across all participating packages.
+        for (const auto& [SymName, Claims] : LinkClaimsByName)
+        {
+            if (Claims.size() <= 1U)
+            {
+                continue;
+            }
+            const auto& First = Claims[0];
+            std::optional<std::size_t> ExportIndex;
+            std::optional<std::size_t> GeneratedIndex;
+            std::optional<std::size_t> AllocBridgeIndex;
+            for (std::size_t I = 0U; I < Claims.size(); ++I)
+            {
+                const auto& C = Claims[I];
+                const bool MixedHelperImport = (First.OriginKind == "CompilerSupport" && C.OriginKind == "Import") || (First.OriginKind == "Import" && C.OriginKind == "CompilerSupport");
+                if (C.IsFunction != First.IsFunction || (!MixedHelperImport && C.PhysicalContract != First.PhysicalContract))
+                {
+                    return std::unexpected(ProgramLinkConflict{SymName, "incompatible physical ABI contract for link symbol '" + SymName + "' between packages '" + First.PackageName + "' and '" + C.PackageName + "'"});
+                }
+                if (C.OriginKind == "Export")
+                {
+                    if (ExportIndex.has_value())
+                    {
+                        return std::unexpected(ProgramLinkConflict{SymName, "duplicate exported link symbol '" + SymName + "' defined by packages '" + Claims[*ExportIndex].PackageName + "' and '" + C.PackageName + "'"});
+                    }
+                    ExportIndex = I;
+                }
+                else if (C.OriginKind == "Generated")
+                {
+                    if (GeneratedIndex.has_value() && Claims[*GeneratedIndex].DefinitionKey != C.DefinitionKey)
+                    {
+                        return std::unexpected(ProgramLinkConflict{SymName, "conflicting generated link symbol '" + SymName + "' with different DefinitionKey between '" + Claims[*GeneratedIndex].PackageName + "' and '" + C.PackageName + "'"});
+                    }
+                    GeneratedIndex = I;
+                }
+                else if (C.OriginKind == "AllocatorBridge")
+                {
+                    if (AllocBridgeIndex.has_value())
+                    {
+                        return std::unexpected(ProgramLinkConflict{SymName, "duplicate allocator bridge symbol '" + SymName + "' between '" + Claims[*AllocBridgeIndex].PackageName + "' and '" + C.PackageName + "'"});
+                    }
+                    AllocBridgeIndex = I;
+                }
+            }
+            if (ExportIndex.has_value() && (GeneratedIndex.has_value() || AllocBridgeIndex.has_value()))
+            {
+                return std::unexpected(ProgramLinkConflict{SymName, "explicitly exported symbol '" + SymName + "' collides with compiler-generated link symbol"});
+            }
+            if (GeneratedIndex.has_value() && AllocBridgeIndex.has_value())
+            {
+                return std::unexpected(ProgramLinkConflict{SymName, "generated symbol '" + SymName + "' collides with allocator bridge symbol"});
+            }
+        }
+
+        return {};
+    }
+} // namespace ink::inkmeta

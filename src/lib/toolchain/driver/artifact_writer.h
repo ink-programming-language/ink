@@ -30,9 +30,11 @@ namespace ink::toolchain::driver
             ~ArtifactWriter();
             ArtifactWriter(const ArtifactWriter&) = delete;
             ArtifactWriter& operator=(const ArtifactWriter&) = delete;
-            bool prepare(const EmitPlan& Plan, const PackageInputs& Package, std::string_view ObjectExtension);
+            bool prepare(const EmitPlan& Plan, const PackageInputs& Package, const ResolvedTargetSpec& Target);
             bool write(EmitKind Kind, std::size_t Index, std::string_view Content);
             std::filesystem::path staged(EmitKind Kind, std::size_t Index = 0) const;
+            std::filesystem::path outputPath(EmitKind Kind, std::size_t Index = 0) const;
+            std::vector<std::filesystem::path> allNonDepInfoOutputs() const;
             void remapDiagnosticPath(core::Diagnostic& Error) const;
             bool publish(std::vector<std::filesystem::path>& Files);
 

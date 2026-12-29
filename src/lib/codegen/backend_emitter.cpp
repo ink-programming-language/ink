@@ -17,6 +17,7 @@
 #include <llvm/Analysis/CGSCCPassManager.h>
 #include <llvm/Analysis/LoopAnalysisManager.h>
 #include <llvm/Analysis/TargetLibraryInfo.h>
+#include <llvm/Bitcode/BitcodeWriter.h>
 #include <llvm/Config/llvm-config.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/RuntimeLibcalls.h>
@@ -348,7 +349,7 @@ namespace ink::codegen
         {
             Effective.RelocModel = RelocModelKind::PIC;
         }
-        const bool UnsupportedOptions = Effective.DebugInfo != DebugInfoLevel::None || codeGenOptLevelName(Effective.OptLevel).empty() || !supportsModels(Triple, Effective.CodeModel, Effective.RelocModel);
+        const bool UnsupportedOptions = debugInfoLevelName(Effective.DebugInfo).empty() || codeGenOptLevelName(Effective.OptLevel).empty() || !supportsModels(Triple, Effective.CodeModel, Effective.RelocModel);
         INK_RETURN_UNEXPECTED_IF(UnsupportedOptions, InitFailed("unsupported debug level, optimization level or target model combination"));
         std::string LookupErr;
         const llvm::Target* TargetInfo = llvm::TargetRegistry::lookupTarget(Triple, LookupErr);
@@ -375,6 +376,14 @@ namespace ink::codegen
         // Strict IEEE 754: disable FMA contraction at codegen level (emit.md#浮点精度).
         TargetOpts.AllowFPOpFusion = llvm::FPOpFusion::Strict;
         TargetOpts.NoTrappingFPMath = false;
+        if (Effective.Target.arch() == target::TargetArch::RiscV32 || Effective.Target.arch() == target::TargetArch::RiscV64)
+        {
+            const std::string_view RiscVAbi = Effective.Target.riscvAbiName();
+            if (!RiscVAbi.empty())
+            {
+                TargetOpts.MCOptions.ABIName = std::string(RiscVAbi);
+            }
+        }
 
         std::unique_ptr<llvm::TargetMachine> Machine(TargetInfo->createTargetMachine(Triple, EffectiveCpu, FeatureString, TargetOpts, mapRelocModel(Effective.RelocModel), mapCodeModel(Effective.CodeModel), mapCodeGenOptLevel(Effective.OptLevel)));
         INK_RETURN_UNEXPECTED_IF(!Machine, InitFailed("LLVM failed to create TargetMachine"));
@@ -495,6 +504,12 @@ namespace ink::codegen
         {
             Result.EmittedLlvmIr = printModuleIr(Mod);
         }
+        llvm::SmallString<0> Bitcode;
+        if (Paths.BitcodePath)
+        {
+            llvm::raw_svector_ostream BcOut(Bitcode);
+            llvm::WriteBitcodeToFile(Mod, BcOut);
+        }
         const auto Emit = [&](llvm::CodeGenFileType Kind, bool CloneBeforeEmit, llvm::SmallVectorImpl<char>& Bytes, std::vector<inkmeta::CompilerSupportRef>& Refs) -> std::expected<void, core::Diagnostic>
         {
             std::unique_ptr<llvm::Module> Cloned = CloneBeforeEmit ? llvm::CloneModule(Mod) : nullptr;
@@ -528,6 +543,10 @@ namespace ink::codegen
         if (Paths.LlvmIrPath)
         {
             INK_TRY(writeArtifact(*Paths.LlvmIrPath, Result.EmittedLlvmIr));
+        }
+        if (Paths.BitcodePath)
+        {
+            INK_TRY(writeArtifact(*Paths.BitcodePath, Bitcode));
         }
         if (WantAsm)
         {

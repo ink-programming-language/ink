@@ -16,6 +16,7 @@ namespace ink::hir
             std::uint32_t RemainingFastCallRegs = 0U;
             std::uint32_t RemainingGP = 6U;
             std::uint32_t RemainingSSE = 8U;
+            std::uint32_t RemainingRiscVFP = 0U;
             std::uint32_t RemainingVectorCallRegs = 6U;
             std::uint32_t PreassignedVectorScalars = 0U;
             UnmappedUnionTail UnsupportedTail;

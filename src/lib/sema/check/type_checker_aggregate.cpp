@@ -49,6 +49,19 @@ namespace ink::sema
     CheckedExprResult::OverloadSet TypeChecker::lookupMethods(const CheckedExprResult& Base, core::Name Name, core::SourceRange Span, bool Static, hir::DefId* HiddenPrivateOut, bool* ExplicitImplHitOut, CandidateHosts* HostInstancesOut)
     {
         const auto& Table = Session.typeTable();
+        if (Instantiator != nullptr && Base.Type.valid())
+        {
+            const auto& BaseInfo = Table.get(Base.Type);
+            if (BaseInfo.Kind == hir::SemTypeKind::NominalInstance && BaseInfo.NominalDef.valid() && BaseInfo.InstanceKey != nullptr && (Session.layoutTable().findNominalInfo(Base.Type) == nullptr || Session.findExpandedContainer(BaseInfo.NominalDef, BaseInfo.InstanceKey) == nullptr))
+            {
+                const auto* NomHdr = Session.findLoadedDeclHeader(BaseInfo.NominalDef);
+                const bool HasRealTemplate = NomHdr != nullptr && NomHdr->IsTemplate && (NomHdr->AstDecl != nullptr || Session.getSourceModule(ModuleId{NomHdr->Def.ModuleIndex}) == nullptr || Session.findTemplateSkeleton(NomHdr->Def) != nullptr);
+                if (HasRealTemplate)
+                {
+                    (void)Instantiator->instantiateNominalType(BaseInfo.NominalDef, *BaseInfo.InstanceKey, Active->OwnerModule, Active->Source, Span, Session.diagEmitter().inSfinaeTrap());
+                }
+            }
+        }
         const auto Host = Table.get(Base.Type).NominalDef;
         if (!Static && Table.isGeneratorInstance(Base.Type, hir::GeneratorKind::Async))
         {
@@ -545,6 +558,19 @@ namespace ink::sema
             }
         }
         INK_RETURN_IF(Expr.AccessKind == frontend::ast::MemberAccessKind::QuestionDot, Missing());
+        if (Instantiator != nullptr && Base.Type.valid())
+        {
+            const auto& BaseInfo = Table.get(Base.Type);
+            if (BaseInfo.Kind == hir::SemTypeKind::NominalInstance && BaseInfo.NominalDef.valid() && BaseInfo.InstanceKey != nullptr && (Session.layoutTable().findNominalInfo(Base.Type) == nullptr || Session.findExpandedContainer(BaseInfo.NominalDef, BaseInfo.InstanceKey) == nullptr))
+            {
+                const auto* NomHdr = Session.findLoadedDeclHeader(BaseInfo.NominalDef);
+                const bool HasRealTemplate = NomHdr != nullptr && NomHdr->IsTemplate && (NomHdr->AstDecl != nullptr || Session.getSourceModule(ModuleId{NomHdr->Def.ModuleIndex}) == nullptr || Session.findTemplateSkeleton(NomHdr->Def) != nullptr);
+                if (HasRealTemplate)
+                {
+                    (void)Instantiator->instantiateNominalType(BaseInfo.NominalDef, *BaseInfo.InstanceKey, Active->OwnerModule, Active->Source, Span, Session.diagEmitter().inSfinaeTrap());
+                }
+            }
+        }
 
         if (IsSuper && (Text == protocolName(ProtocolMethod::Construct) || Text == protocolName(ProtocolMethod::Init) || Text == protocolName(ProtocolMethod::Deinit)))
         {
@@ -859,6 +885,10 @@ namespace ink::sema
                 }
             }
         }
+        if (MemberObserver != nullptr && !Session.diagEmitter().inSfinaeTrap())
+        {
+            MemberObserver->onCommittedAccess(Session, Active->Source, Expr, Name, Table.get(Base.Type).InstanceKey, Base, Base, Field->FieldDef, nullptr, std::nullopt);
+        }
         return Out;
     }
 
@@ -1161,7 +1191,8 @@ namespace ink::sema
         };
         if (Info->HasUserConstructor)
         {
-            const auto* Body = Session.findExpandedContainer(Owner->Def, InstKey);
+            const auto BodyRes = Session.unwrapModuleLoad(Session.getExpandedContainer(Owner->Def, InstKey));
+            const auto* Body = BodyRes ? *BodyRes : nullptr;
             INK_RETURN_IF(!Body, Err);
             std::vector<hir::DefId> Candidates;
             hir::DefId FirstPrivateCtor;

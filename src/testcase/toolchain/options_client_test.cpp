@@ -20,14 +20,14 @@ namespace ink::toolchain::driver::test
         EXPECT_TRUE(Help.contains("--cpu"));
         EXPECT_TRUE(Help.contains("sarif"));
         EXPECT_TRUE(Help.contains("llvm-ir"));
-        EXPECT_FALSE(Help.contains("llvm-bc"));
+        EXPECT_TRUE(Help.contains("llvm-bc"));
         EXPECT_FALSE(Help.contains("rlib"));
-        EXPECT_FALSE(Help.contains("inkmeta"));
+        EXPECT_TRUE(Help.contains("inkmeta"));
         for (const auto& Desc : crateDescriptors())
         {
             EXPECT_EQ(parseCrateType(Desc.Name), Desc.Kind);
             EXPECT_EQ(crateTypeName(Desc.Kind), Desc.Name);
-            EXPECT_EQ(supportsCrateType(Desc.Kind), Desc.Kind == CrateType::Obj);
+            EXPECT_TRUE(supportsCrateType(Desc.Kind));
         }
         for (const auto& Desc : emitDescriptors())
         {
@@ -57,7 +57,7 @@ namespace ink::toolchain::driver::test
     // Invalid options return D0001 to the calling process without logging or exiting.
     TEST(OptionsClientTest, RejectsUnimplementedOrMalformedOptions)
     {
-        for (const auto* Text : {"--emit=link", "--emit=inkmeta", "--emit=obj,", "--crate-type=bin", "--crate-type=lib", "--crate-type=dylib", "--crate-type=exe", "-O4", "--help=x", "--out-dir", "--unknown", "-", "-oout", "--emit=", "--version=false", "--help=", "--verify-diagnostics=on"})
+        for (const auto* Text : {"--emit=obj,", "--crate-type=exe", "-O4", "--help=x", "--out-dir", "--unknown", "-", "-oout", "--emit=", "--version=false", "--help=", "--verify-diagnostics=on"})
         {
             const std::string_view Args[] = {Text};
             const auto Request = parseDriverArguments(Args);

@@ -56,6 +56,7 @@ namespace ink::sema
                 DirectCallPlan Plan;
                 std::vector<ConversionRank> Ranks;
                 std::size_t DefaultsUsed = 0;
+                std::uint32_t ObserverOrdinal = 0;
                 bool IsTemplate = false;
                 bool HasWhereConstraint = false;
                 CandidateDiagnostics* Diags = nullptr;
@@ -239,6 +240,63 @@ namespace ink::sema
             INK_RETURN_IF(Winners.size() != 1U, std::nullopt);
             return Winners.front();
         }
+
+        void computeObservedBindings(const SemSignatureDetail& Signature, std::span<const frontend::ast::Argument> RawArgs, std::size_t SourceOffset, std::vector<CallArgumentBinding>& OutBindings, std::optional<std::uint32_t>& OutNextParameter)
+        {
+            OutBindings.clear();
+            OutNextParameter = std::nullopt;
+            const auto& Params = Signature.Params;
+            std::vector<bool> Bound(Params.size(), false);
+            std::size_t NextPos = 0U;
+            bool SawLabeled = false;
+            for (std::size_t I = 0U; I < RawArgs.size(); ++I)
+            {
+                const auto& Arg = RawArgs[I];
+                if (Arg.Label && Arg.Label->isIdentifier())
+                {
+                    SawLabeled = true;
+                    const core::Name LabelName = Arg.Label->identifier();
+                    for (std::size_t P = 0U; P < Params.size(); ++P)
+                    {
+                        if (!Params[P].IsAnonymous && Params[P].Name == LabelName && !Bound[P])
+                        {
+                            Bound[P] = true;
+                            OutBindings.push_back(CallArgumentBinding{static_cast<std::uint32_t>(I + SourceOffset), static_cast<std::uint32_t>(P)});
+                            break;
+                        }
+                    }
+                }
+                else if (!SawLabeled)
+                {
+                    while (NextPos < Params.size() && Bound[NextPos])
+                    {
+                        ++NextPos;
+                    }
+                    if (NextPos < Params.size())
+                    {
+                        Bound[NextPos] = true;
+                        OutBindings.push_back(CallArgumentBinding{static_cast<std::uint32_t>(I + SourceOffset), static_cast<std::uint32_t>(NextPos)});
+                        ++NextPos;
+                    }
+                    else if (Signature.CanonicalSig.IsCVariadic)
+                    {
+                        OutBindings.push_back(CallArgumentBinding{static_cast<std::uint32_t>(I + SourceOffset), static_cast<std::uint32_t>(Params.size())});
+                    }
+                }
+            }
+            for (std::size_t P = 0U; P < Params.size(); ++P)
+            {
+                if (!Bound[P])
+                {
+                    OutNextParameter = static_cast<std::uint32_t>(P);
+                    return;
+                }
+            }
+            if (Signature.CanonicalSig.IsCVariadic)
+            {
+                OutNextParameter = static_cast<std::uint32_t>(Params.size());
+            }
+        }
     } // namespace
 
     OverloadResolver::OverloadResolver(SemaSession& Session, FfiValidator& Ffi)
@@ -366,15 +424,16 @@ namespace ink::sema
         return Result;
     }
 
-    std::optional<DirectCallPlan> OverloadResolver::resolveDirectCall(std::string_view CalleeName, std::span<const hir::DefId> Candidates, std::span<const frontend::ast::Argument> RawArgs, std::span<const CheckedExprResult> ProbedArgs, bool InComptimeContext, core::SourceId Source, core::SourceRange CallSpan, bool DiagnoseUnavailable, const hir::HirExpr* Receiver, const ArgumentProbe& Probe, const std::function<void()>& NoViable, const GenericCallContext* GenericCtx)
+    std::optional<DirectCallPlan> OverloadResolver::resolveDirectCall(std::string_view CalleeName, std::span<const hir::DefId> Candidates, std::span<const frontend::ast::Argument> RawArgs, std::span<const CheckedExprResult> ProbedArgs, bool InComptimeContext, core::SourceId Source, core::SourceRange CallSpan, bool DiagnoseUnavailable, const hir::HirExpr* Receiver, const ArgumentProbe& Probe, const std::function<void()>& NoViable, const GenericCallContext* GenericCtx, CallBindingObserver* Observer)
     {
-        return resolveLayeredCall(CalleeName, {}, RawArgs, ProbedArgs, InComptimeContext, Source, CallSpan, DiagnoseUnavailable, Receiver, Probe, NoViable, GenericCtx, Candidates);
+        return resolveLayeredCall(CalleeName, {}, RawArgs, ProbedArgs, InComptimeContext, Source, CallSpan, DiagnoseUnavailable, Receiver, Probe, NoViable, GenericCtx, Candidates, Observer);
     }
 
-    std::optional<DirectCallPlan> OverloadResolver::resolveLayeredCall(std::string_view CalleeName, std::span<const std::vector<hir::DefId>> CandidateLayers, std::span<const frontend::ast::Argument> AllArgs, std::span<const CheckedExprResult> AllProbed, bool InComptimeContext, core::SourceId Source, core::SourceRange CallSpan, bool DiagnoseUnavailable, const hir::HirExpr* Receiver, const ArgumentProbe& Probe, const std::function<void()>& NoViable, const GenericCallContext* GenericCtx, std::span<const hir::DefId> PrimaryLayer)
+    std::optional<DirectCallPlan> OverloadResolver::resolveLayeredCall(std::string_view CalleeName, std::span<const std::vector<hir::DefId>> CandidateLayers, std::span<const frontend::ast::Argument> AllArgs, std::span<const CheckedExprResult> AllProbed, bool InComptimeContext, core::SourceId Source, core::SourceRange CallSpan, bool DiagnoseUnavailable, const hir::HirExpr* Receiver, const ArgumentProbe& Probe, const std::function<void()>& NoViable, const GenericCallContext* GenericCtx, std::span<const hir::DefId> PrimaryLayer, CallBindingObserver* Observer)
     {
         const bool HasExplicitGen = GenericCtx != nullptr && GenericCtx->HasExplicitGenericArgs;
         std::vector<CandidateFailure> AllFailures;
+        std::uint32_t NextObserverOrdinal = 0U;
         for (std::size_t Index = 0; Index <= CandidateLayers.size(); ++Index)
         {
             const std::span<const hir::DefId> Layer = Index == 0 ? PrimaryLayer : std::span<const hir::DefId>(CandidateLayers[Index - 1]);
@@ -383,8 +442,10 @@ namespace ink::sema
                 continue;
             }
             const auto BoundLayer = CandidateHosts::bind(Layer, GenericCtx ? GenericCtx->HostInstances : nullptr, GenericCtx ? GenericCtx->DefaultHostInstance : nullptr);
+            const std::uint32_t LayerStartOrdinal = NextObserverOrdinal;
             for (;;)
             {
+                NextObserverOrdinal = LayerStartOrdinal;
                 CandidateBatch Batch{Session.queryEngine(), {}};
                 std::vector<CandidateMatch> Viable;
                 std::vector<CandidateFailure> LayerFailures;
@@ -531,6 +592,16 @@ namespace ink::sema
                         continue;
                     }
 
+                    const std::uint32_t CandOrdinal = NextObserverOrdinal++;
+                    Match.ObserverOrdinal = CandOrdinal;
+                    if (Observer != nullptr)
+                    {
+                        std::vector<CallArgumentBinding> ObservedBindings;
+                        std::optional<std::uint32_t> NextParam;
+                        computeObservedBindings(Detail->Signature, RawArgs, Offset, ObservedBindings, NextParam);
+                        Observer->onCandidate(CandOrdinal, CandDef, Detail->Signature, ObservedBindings, NextParam);
+                    }
+
                     auto& Plan = Match.Plan;
                     Plan.Header = Header;
                     Plan.Detail = Detail;
@@ -673,11 +744,19 @@ namespace ink::sema
                     Plan.ProbedConstReceiver = Plan.Detail->Signature.ReceiverIsConstRef;
                     Plan.Detail = nullptr;
                     INK_RETURN_IF(!Batch.finish(nullptr), std::nullopt);
+                    if (Observer != nullptr)
+                    {
+                        Observer->onSelection(Winner.ObserverOrdinal);
+                    }
                     return std::move(Plan);
                 }
                 if (!Batch.finish(Winner.Diags))
                 {
                     continue;
+                }
+                if (Observer != nullptr)
+                {
+                    Observer->onSelection(Winner.ObserverOrdinal);
                 }
 
                 return std::move(Winner.Plan);
