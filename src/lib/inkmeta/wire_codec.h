@@ -51,6 +51,9 @@ namespace ink::inkmeta::wire
 {
     struct WireField;
 
+    MetaError makeWireError(std::string_view ArtifactPath, std::string Message, MetaSectionKind Section, std::uint32_t RecordIndex, std::uint64_t Offset = 0ULL);
+    const WireField* findField(std::span<const WireField> Fields, std::string_view Name) noexcept;
+
     struct WireOriginQualifiedRef
     {
             std::array<std::uint8_t, 16> OriginBuildUuid{};
@@ -128,9 +131,11 @@ namespace ink::inkmeta::wire
     std::expected<WireEntityRef, MetaError> readWireEntityRef(RecordPayloadReader& In, const InkMetaContainerReader& Container, std::string_view ArtifactPath, MetaSectionKind Section, std::uint32_t RecordIndex);
 
     void writeAtom(RecordPayloadWriter& Out, const WireAtom& Atom, const std::function<LocalRef(std::string_view)>& InternStr, const std::function<LocalRef(std::span<const std::uint8_t>)>& InternBlob);
+    std::expected<WireAtom, MetaError> readAtom(RecordPayloadReader& In, const InkMetaContainerReader* Container, std::string_view ArtifactPath, MetaSectionKind Section, std::uint32_t RecordIndex, bool AllowRawContractBytes = false);
     std::expected<WireAtom, MetaError> readAtom(RecordPayloadReader& In, const InkMetaContainerReader& Container, std::string_view ArtifactPath, MetaSectionKind Section, std::uint32_t RecordIndex, bool AllowRawContractBytes = false);
 
     void writeSortedFields(RecordPayloadWriter& Out, std::vector<WireField> Fields, const std::function<LocalRef(std::string_view)>& InternStr, const std::function<LocalRef(std::span<const std::uint8_t>)>& InternBlob);
+    std::expected<std::vector<WireField>, MetaError> readSortedFields(RecordPayloadReader& In, const InkMetaContainerReader* Container, std::string_view ArtifactPath, MetaSectionKind Section, std::uint32_t RecordIndex, bool AllowRawContractBytes = false);
     std::expected<std::vector<WireField>, MetaError> readSortedFields(RecordPayloadReader& In, const InkMetaContainerReader& Container, std::string_view ArtifactPath, MetaSectionKind Section, std::uint32_t RecordIndex, bool AllowRawContractBytes = false);
 
     void writeWireNode(RecordPayloadWriter& Out, const WireNode& Node, const std::function<LocalRef(std::string_view)>& InternStr, const std::function<LocalRef(std::span<const std::uint8_t>)>& InternBlob);

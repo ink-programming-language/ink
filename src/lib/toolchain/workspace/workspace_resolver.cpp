@@ -1,7 +1,9 @@
 #include "ink/toolchain/workspace/workspace_graph.h"
+#include "ink/toolchain/workspace/workspace_path.h"
 #include "ink/toolchain/workspace/http_registry_client.h"
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
+#include "ink/core/support/file_io.h"
 #include "ink/core/name/module_names.h"
 #include "ink/core/support/byte_io.h"
 #include "ink/core/support/graph_scc.h"
@@ -12,7 +14,7 @@
 #include "ink/inkmeta/container_reader.h"
 #include "ink/inkmeta/manifest_lite.h"
 #include "ink/inkmeta/meta_format.h"
-#include "json_mini.h"
+#include "ink/toolchain/formats/json_mini.h"
 
 #include <algorithm>
 #include <array>
@@ -35,26 +37,6 @@ namespace ink::toolchain::workspace
             core::Version(0U, 0U, 1U),
             core::Version(1U, 0U, 0U),
         };
-
-        std::string toForwardSlashes(std::string Text)
-        {
-            std::replace(Text.begin(), Text.end(), '\\', '/');
-            return Text;
-        }
-
-        std::string utf8Path(const fs::path& Path)
-        {
-            return toForwardSlashes(driver::pathToUtf8(Path));
-        }
-
-        fs::path fromUtf8Path(std::string_view Text)
-        {
-            if (auto Parsed = core::pathFromUtf8(Text); Parsed.has_value())
-            {
-                return std::move(*Parsed);
-            }
-            return fs::path(std::string(Text));
-        }
 
         bool isHttpUrl(std::string_view Text) noexcept
         {
@@ -97,37 +79,18 @@ namespace ink::toolchain::workspace
 
         std::expected<std::string, core::Diagnostic> readFileString(std::string_view Path, std::string_view PackageName)
         {
-            const fs::path Native = fromUtf8Path(Path);
-            std::error_code Ec;
-            const auto Size = fs::file_size(Native, Ec);
-            INK_RETURN_UNEXPECTED_IF(Ec, core::makeDiagnostic<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>({}, std::string(PackageName), "failed to stat '" + std::string(Path) + "': " + Ec.message()));
-            std::ifstream In(Native, std::ios::binary);
-            INK_RETURN_UNEXPECTED_IF(!In.is_open(), core::makeDiagnostic<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>({}, std::string(PackageName), "failed to open '" + std::string(Path) + "'"));
-            std::string Content(static_cast<std::size_t>(Size), '\0');
-            if (Size > 0U)
-            {
-                In.read(Content.data(), static_cast<std::streamsize>(Size));
-                INK_RETURN_UNEXPECTED_IF(!In.good() || static_cast<std::uintmax_t>(In.gcount()) != Size, core::makeDiagnostic<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>({}, std::string(PackageName), "failed to read '" + std::string(Path) + "'"));
-            }
-            return Content;
+            INK_TRY_ASSIGN(const auto Native, workspacePath<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>(Path, PackageName));
+            auto Content = core::readFileText(Native);
+            INK_RETURN_UNEXPECTED_IF(!Content, core::makeDiagnostic<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>({}, std::string(PackageName), "failed to read '" + std::string(Path) + "': " + Content.error().message()));
+            return std::move(*Content);
         }
 
         std::expected<void, core::Diagnostic> writeBytesFile(const fs::path& Path, std::span<const std::uint8_t> Data)
         {
-            std::error_code Ec;
-            if (Path.has_parent_path())
+            if (auto Written = core::writeFileAtomic(Path, Data); !Written)
             {
-                fs::create_directories(Path.parent_path(), Ec);
-                INK_RETURN_UNEXPECTED_IF(Ec, core::makeDiagnostic<core::DiagnosticKind::WorkspaceCacheIoFailed>({}, utf8Path(Path), "failed to create cache directory: " + Ec.message()));
+                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceCacheIoFailed>({}, utf8Path(Path), "failed to write cached artifact: " + Written.error().message()));
             }
-            std::ofstream Out(Path, std::ios::binary | std::ios::trunc);
-            INK_RETURN_UNEXPECTED_IF(!Out.is_open(), core::makeDiagnostic<core::DiagnosticKind::WorkspaceCacheIoFailed>({}, utf8Path(Path), "failed to write cached artifact"));
-            if (!Data.empty())
-            {
-                Out.write(reinterpret_cast<const char*>(Data.data()), static_cast<std::streamsize>(Data.size()));
-            }
-            Out.flush();
-            INK_RETURN_UNEXPECTED_IF(!Out.good(), core::makeDiagnostic<core::DiagnosticKind::WorkspaceCacheIoFailed>({}, utf8Path(Path), "incomplete write to cached artifact"));
             return {};
         }
 
@@ -265,7 +228,7 @@ namespace ink::toolchain::workspace
                 std::string ManifestLocation;
         };
 
-        std::expected<IndexVersionManifest, core::Diagnostic> parseVersionManifestJson(const detail::JsonObject& Obj, std::string_view ExpectedPkg, std::string_view BaseLocation, std::string_view IndexBaseDirOrUrl)
+        std::expected<IndexVersionManifest, core::Diagnostic> parseVersionManifestJson(const formats::JsonObject& Obj, std::string_view ExpectedPkg, std::string_view BaseLocation, std::string_view IndexBaseDirOrUrl)
         {
             IndexVersionManifest Out;
             Out.ManifestLocation = std::string(BaseLocation);
@@ -308,8 +271,9 @@ namespace ink::toolchain::workspace
                     Out.Features.emplace(FName, std::move(Targets));
                 }
             }
-            const auto ResolveLoc = [&](std::string_view Rel) -> std::string
+            const auto ResolveLoc = [&](std::string_view Rel) -> std::expected<std::string, core::Diagnostic>
             {
+                INK_TRY_ASSIGN(const auto P, workspacePath<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>(Rel, ExpectedPkg));
                 if (isHttpUrl(Rel))
                 {
                     return std::string(Rel);
@@ -318,12 +282,11 @@ namespace ink::toolchain::workspace
                 {
                     return joinUrl(IndexBaseDirOrUrl, Rel);
                 }
-                const fs::path P = fromUtf8Path(Rel);
                 if (P.is_absolute())
                 {
                     return utf8Path(P.lexically_normal());
                 }
-                const fs::path BaseFs = fromUtf8Path(IndexBaseDirOrUrl);
+                const fs::path BaseFs = core::validatedPath(IndexBaseDirOrUrl);
                 std::error_code Ec;
                 const fs::path Joined = BaseFs / P;
                 const fs::path Canon = fs::weakly_canonical(Joined, Ec);
@@ -354,17 +317,17 @@ namespace ink::toolchain::workspace
                     else if (const auto MIt = DObj->find("meta"); MIt != DObj->end() && MIt->second.isString())
                     {
                         Dep.Origin = PackageOriginKind::PrebuiltMetadata;
-                        Dep.PrebuiltInkMetaPath = ResolveLoc(*MIt->second.asString());
+                        INK_TRY_ASSIGN(Dep.PrebuiltInkMetaPath, ResolveLoc(*MIt->second.asString()));
                     }
                     else if (const auto IIt = DObj->find("index"); IIt != DObj->end() && IIt->second.isString())
                     {
                         Dep.Origin = PackageOriginKind::PrebuiltIndex;
-                        Dep.PrebuiltIndexLocation = ResolveLoc(*IIt->second.asString());
+                        INK_TRY_ASSIGN(Dep.PrebuiltIndexLocation, ResolveLoc(*IIt->second.asString()));
                     }
                     else if (const auto PIt = DObj->find("path"); PIt != DObj->end() && PIt->second.isString())
                     {
                         Dep.Origin = PackageOriginKind::LocalPath;
-                        Dep.LocalPath = ResolveLoc(*PIt->second.asString());
+                        INK_TRY_ASSIGN(Dep.LocalPath, ResolveLoc(*PIt->second.asString()));
                     }
                     else
                     {
@@ -392,11 +355,11 @@ namespace ink::toolchain::workspace
                 const auto* SObj = It->second.asObject();
                 if (const auto DIt = SObj->find("local_dir"); DIt != SObj->end() && DIt->second.isString())
                 {
-                    Out.LocalSourceDir = ResolveLoc(*DIt->second.asString());
+                    INK_TRY_ASSIGN(Out.LocalSourceDir, ResolveLoc(*DIt->second.asString()));
                 }
                 if (const auto AIt = SObj->find("archive"); AIt != SObj->end() && AIt->second.isString())
                 {
-                    Out.SourceArchiveLocation = ResolveLoc(*AIt->second.asString());
+                    INK_TRY_ASSIGN(Out.SourceArchiveLocation, ResolveLoc(*AIt->second.asString()));
                 }
                 if (const auto HIt = SObj->find("sha256"); HIt != SObj->end() && HIt->second.isString())
                 {
@@ -422,11 +385,11 @@ namespace ink::toolchain::workspace
                     }
                     if (const auto F = VObj->find("meta"); F != VObj->end() && F->second.isString())
                     {
-                        Var.MetaLocation = ResolveLoc(*F->second.asString());
+                        INK_TRY_ASSIGN(Var.MetaLocation, ResolveLoc(*F->second.asString()));
                     }
                     if (const auto F = VObj->find("artifact"); F != VObj->end() && F->second.isString())
                     {
-                        Var.ArtifactLocation = ResolveLoc(*F->second.asString());
+                        INK_TRY_ASSIGN(Var.ArtifactLocation, ResolveLoc(*F->second.asString()));
                     }
                     if (const auto F = VObj->find("companions"); F != VObj->end() && F->second.isArray())
                     {
@@ -434,7 +397,8 @@ namespace ink::toolchain::workspace
                         {
                             if (const auto* CS = C.asString())
                             {
-                                Var.CompanionLocations.push_back(ResolveLoc(*CS));
+                                INK_TRY_ASSIGN(auto Resolved, ResolveLoc(*CS));
+                                Var.CompanionLocations.push_back(std::move(Resolved));
                             }
                         }
                     }
@@ -497,10 +461,10 @@ namespace ink::toolchain::workspace
             else
             {
                 INK_TRY_ASSIGN(IndexText, readFileString(IndexLocation, PackageName));
-                IndexBaseDirOrUrl = utf8Path(fromUtf8Path(IndexLocation).parent_path());
+                IndexBaseDirOrUrl = utf8Path(core::validatedPath(IndexLocation).parent_path());
             }
 
-            auto Parsed = detail::parseJson(IndexText);
+            auto Parsed = formats::parseJson(IndexText);
             INK_RETURN_UNEXPECTED_IF(!Parsed || !Parsed->isObject(), core::makeDiagnostic<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>({}, std::string(PackageName), "failed to parse index JSON '" + std::string(IndexLocation) + "'"));
             const auto& Root = *Parsed->asObject();
             const auto VIt = Root.find("versions");
@@ -513,7 +477,8 @@ namespace ink::toolchain::workspace
                 INK_RETURN_UNEXPECTED_IF(EObj == nullptr, core::makeDiagnostic<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>({}, std::string(PackageName), "index version entry must be JSON object"));
                 if (const auto MIt = EObj->find("manifest"); MIt != EObj->end() && MIt->second.isString())
                 {
-                    const std::string ManifestLoc = IsRemote ? joinUrl(IndexBaseDirOrUrl, *MIt->second.asString()) : utf8Path(fromUtf8Path(IndexBaseDirOrUrl) / fromUtf8Path(*MIt->second.asString()));
+                    INK_TRY_ASSIGN(const auto ManifestRel, workspacePath<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>(*MIt->second.asString(), PackageName));
+                    const std::string ManifestLoc = IsRemote ? joinUrl(IndexBaseDirOrUrl, *MIt->second.asString()) : utf8Path(core::validatedPath(IndexBaseDirOrUrl) / ManifestRel);
                     std::string ManifestText;
                     std::string ManifestBase;
                     if (isHttpUrl(ManifestLoc))
@@ -527,9 +492,9 @@ namespace ink::toolchain::workspace
                     else
                     {
                         INK_TRY_ASSIGN(ManifestText, readFileString(ManifestLoc, PackageName));
-                        ManifestBase = utf8Path(fromUtf8Path(ManifestLoc).parent_path());
+                        ManifestBase = utf8Path(core::validatedPath(ManifestLoc).parent_path());
                     }
-                    auto MParsed = detail::parseJson(ManifestText);
+                    auto MParsed = formats::parseJson(ManifestText);
                     INK_RETURN_UNEXPECTED_IF(!MParsed || !MParsed->isObject(), core::makeDiagnostic<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>({}, std::string(PackageName), "failed to parse version manifest JSON '" + ManifestLoc + "'"));
                     INK_TRY_ASSIGN(auto VerMan, parseVersionManifestJson(*MParsed->asObject(), PackageName, ManifestLoc, ManifestBase));
                     Out.push_back(std::move(VerMan));
@@ -562,9 +527,11 @@ namespace ink::toolchain::workspace
                 }
                 return std::string(Location);
             }
-            const std::string CacheRoot = !Options.RegistryCacheDir.empty() ? Options.RegistryCacheDir : utf8Path(fromUtf8Path(WorkspaceRootDir) / "target" / ".registry-cache");
+            const std::string CacheRoot = !Options.RegistryCacheDir.empty() ? Options.RegistryCacheDir : utf8Path(core::validatedPath(WorkspaceRootDir) / "target" / ".registry-cache");
             const std::string ShaHex = ExpectedSha.has_value() ? core::toLowerHex(*ExpectedSha) : core::toLowerHex(core::sha256(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(Location.data()), Location.size())));
-            const fs::path CachedFile = fromUtf8Path(CacheRoot) / "artifacts" / ShaHex / fromUtf8Path(FileNameHint);
+            INK_TRY_ASSIGN(const auto CacheDir, workspacePath<core::DiagnosticKind::WorkspaceCacheIoFailed>(CacheRoot));
+            INK_TRY_ASSIGN(const auto FileName, workspacePath<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>(FileNameHint, PackageName));
+            const fs::path CachedFile = CacheDir / "artifacts" / ShaHex / FileName;
             std::error_code Ec;
             if (fs::is_regular_file(CachedFile, Ec) && !Ec)
             {
@@ -1264,7 +1231,7 @@ namespace ink::toolchain::workspace
                     }
                     if (!FoundMeta.has_value())
                     {
-                        return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverSysrootNotFound>({}, utf8Path(In.Sysroot->TargetLibDir / "meta" / (PkgName + ".inkmeta")), "required standard library package '" + PkgName + "' not found in target sysroot"));
+                        return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverSysrootNotFound>({}, utf8Path(In.Sysroot->TargetLibDir / "meta" / core::validatedPath(PkgName + ".inkmeta")), "required standard library package '" + PkgName + "' not found in target sysroot"));
                     }
                     const std::string MetaPathUtf8 = utf8Path(*FoundMeta);
                     INK_TRY_ASSIGN(const auto Lite, inspectInkMetaHeader(MetaPathUtf8, PkgName));
@@ -1293,7 +1260,8 @@ namespace ink::toolchain::workspace
 
                     for (const auto& Art : Lite.Artifacts)
                     {
-                        St.PrebuiltCompanionPaths.push_back(utf8Path(FoundMeta->parent_path() / fromUtf8Path(Art.RelativePath)));
+                        INK_TRY_ASSIGN(const auto Relative, workspacePath<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>(Art.RelativePath, PkgName));
+                        St.PrebuiltCompanionPaths.push_back(utf8Path(FoundMeta->parent_path() / Relative));
                     }
                     for (const auto& SubDep : Lite.Dependencies)
                     {
@@ -1329,14 +1297,14 @@ namespace ink::toolchain::workspace
                 if (Primary.Origin == PackageOriginKind::LocalPath)
                 {
                     const std::string DepDir = Primary.LocalPath.value_or("");
-                    const std::string DepManifestPath = utf8Path(fromUtf8Path(DepDir) / "ink.toml");
+                    const std::string DepManifestPath = utf8Path(core::validatedPath(DepDir) / "ink.toml");
                     std::error_code Ec;
-                    if (!fs::is_regular_file(fromUtf8Path(DepManifestPath), Ec) || Ec)
+                    if (!fs::is_regular_file(core::validatedPath(DepManifestPath), Ec) || Ec)
                     {
                         return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>({}, PkgName, "local path dependency manifest not found at '" + DepManifestPath + "'"));
                     }
                     PackageManifestSpec DepSpec;
-                    if (const auto MIt = In.MemberByName.find(PkgName); MIt != In.MemberByName.end() && utf8Path(fromUtf8Path(MIt->second.RootDir)) == utf8Path(fromUtf8Path(DepDir)))
+                    if (const auto MIt = In.MemberByName.find(PkgName); MIt != In.MemberByName.end() && utf8Path(core::validatedPath(MIt->second.RootDir)) == utf8Path(core::validatedPath(DepDir)))
                     {
                         DepSpec = MIt->second;
                     }
@@ -1452,7 +1420,7 @@ namespace ink::toolchain::workspace
                     St.Version = *Ver;
                     St.Manifest.Name = PkgName;
                     St.Manifest.Version = *Ver;
-                    St.Manifest.RootDir = utf8Path(fromUtf8Path(MetaPath).parent_path());
+                    St.Manifest.RootDir = utf8Path(core::validatedPath(MetaPath).parent_path());
                     St.Manifest.ComptimeFileRequest = {Lite.AllowComptimeAbsIo, Lite.AllowComptimeOutsideIo};
                     St.PrebuiltInkMetaPath = MetaPath;
                     St.PrebuiltBuildUuid = Lite.BuildUuid;
@@ -1462,10 +1430,11 @@ namespace ink::toolchain::workspace
                     St.PrebuiltSelectedWithoutRequest = !AnySelReq;
                     St.ExplicitResourceRoot = MergedResourceRoot;
 
-                    const fs::path MetaParent = fromUtf8Path(MetaPath).parent_path();
+                    const fs::path MetaParent = core::validatedPath(MetaPath).parent_path();
                     for (const auto& Art : Lite.Artifacts)
                     {
-                        St.PrebuiltCompanionPaths.push_back(utf8Path(MetaParent / fromUtf8Path(Art.RelativePath)));
+                        INK_TRY_ASSIGN(const auto Relative, workspacePath<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>(Art.RelativePath, PkgName));
+                        St.PrebuiltCompanionPaths.push_back(utf8Path(MetaParent / Relative));
                     }
                     for (const auto& SubDep : Lite.Dependencies)
                     {
@@ -1491,7 +1460,8 @@ namespace ink::toolchain::workspace
                         else if (!State.IncomingDecls.contains(SubDep.PackageName))
                         {
                             // Look for sibling <Dep>.inkmeta in same directory as fixed prebuilt.
-                            const fs::path SiblingMeta = MetaParent / (SubDep.PackageName + ".inkmeta");
+                            INK_TRY_ASSIGN(const auto SiblingFile, workspacePath<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>(SubDep.PackageName + ".inkmeta", PkgName));
+                            const fs::path SiblingMeta = MetaParent / SiblingFile;
                             std::error_code SibEc;
                             if (fs::is_regular_file(SiblingMeta, SibEc) && !SibEc)
                             {
@@ -1523,7 +1493,9 @@ namespace ink::toolchain::workspace
                         // Check vendor directory first if configured.
                         if (In.Options.VendorDir.has_value())
                         {
-                            const fs::path VendoredPkg = fromUtf8Path(*In.Options.VendorDir) / PkgName;
+                            INK_TRY_ASSIGN(const auto VendorDir, workspacePath<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>(*In.Options.VendorDir, PkgName));
+                            INK_TRY_ASSIGN(const auto PackageDir, workspacePath<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>(PkgName, PkgName));
+                            const fs::path VendoredPkg = VendorDir / PackageDir;
                             const fs::path VendoredToml = VendoredPkg / "ink.toml";
                             std::error_code VEc;
                             if (fs::is_regular_file(VendoredToml, VEc) && !VEc)
@@ -1571,7 +1543,7 @@ namespace ink::toolchain::workspace
                         }
                         if (!MatchesAllConstraints(State, PkgName, Locked->Version))
                         {
-                            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceLockfileMismatch>({}, utf8Path(fromUtf8Path(In.RootSpec.WorkspaceRootDir) / "ink.lock"), "locked version " + Locked->Version.toString() + " of '" + PkgName + "' does not satisfy manifest constraint"));
+                            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceLockfileMismatch>({}, utf8Path(core::validatedPath(In.RootSpec.WorkspaceRootDir) / "ink.lock"), "locked version " + Locked->Version.toString() + " of '" + PkgName + "' does not satisfy manifest constraint"));
                         }
                         std::unordered_set<std::string> ReqNamed;
                         bool ReqDefault = false;
@@ -1625,9 +1597,10 @@ namespace ink::toolchain::workspace
                         }
                         if (ChosenVar == nullptr)
                         {
-                            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceLockfileMismatch>({}, utf8Path(fromUtf8Path(In.RootSpec.WorkspaceRootDir) / "ink.lock"), "locked package '" + PkgName + "' has no matching variant for current target/features"));
+                            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceLockfileMismatch>({}, utf8Path(core::validatedPath(In.RootSpec.WorkspaceRootDir) / "ink.lock"), "locked package '" + PkgName + "' has no matching variant for current target/features"));
                         }
-                        const std::string MetaPath = isHttpUrl(ChosenVar->ArtifactLocator) ? "" : utf8Path(fromUtf8Path(In.RootSpec.WorkspaceRootDir) / fromUtf8Path(ChosenVar->ArtifactLocator));
+                        INK_TRY_ASSIGN(const auto Locator, workspacePath<core::DiagnosticKind::WorkspaceLockfileMismatch>(ChosenVar->ArtifactLocator));
+                        const std::string MetaPath = isHttpUrl(ChosenVar->ArtifactLocator) ? "" : utf8Path(core::validatedPath(In.RootSpec.WorkspaceRootDir) / Locator);
                         std::string CachedMeta;
                         if (isHttpUrl(ChosenVar->ArtifactLocator))
                         {
@@ -1636,7 +1609,7 @@ namespace ink::toolchain::workspace
                         else
                         {
                             std::error_code ExistsEc;
-                            if (!fs::is_regular_file(fromUtf8Path(MetaPath), ExistsEc) || ExistsEc)
+                            if (!fs::is_regular_file(core::validatedPath(MetaPath), ExistsEc) || ExistsEc)
                             {
                                 return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>({}, PkgName, "offline mode: missing cached prebuilt file '" + MetaPath + "'"));
                             }
@@ -1645,7 +1618,7 @@ namespace ink::toolchain::workspace
                         INK_TRY_ASSIGN(const auto Lite, inspectInkMetaHeader(CachedMeta, PkgName));
                         if (Lite.BuildUuid != ChosenVar->BuildUuid)
                         {
-                            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceLockfileMismatch>({}, utf8Path(fromUtf8Path(In.RootSpec.WorkspaceRootDir) / "ink.lock"), "locked build UUID mismatch for '" + PkgName + "'"));
+                            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceLockfileMismatch>({}, utf8Path(core::validatedPath(In.RootSpec.WorkspaceRootDir) / "ink.lock"), "locked build UUID mismatch for '" + PkgName + "'"));
                         }
                         ResolvedDepState St;
                         St.Name = PkgName;
@@ -1654,7 +1627,7 @@ namespace ink::toolchain::workspace
                         St.Version = Locked->Version;
                         St.Manifest.Name = PkgName;
                         St.Manifest.Version = Locked->Version;
-                        St.Manifest.RootDir = utf8Path(fromUtf8Path(CachedMeta).parent_path());
+                        St.Manifest.RootDir = utf8Path(core::validatedPath(CachedMeta).parent_path());
                         St.Manifest.ComptimeFileRequest = {Lite.AllowComptimeAbsIo, Lite.AllowComptimeOutsideIo};
                         St.PrebuiltInkMetaPath = CachedMeta;
                         St.PrebuiltBuildUuid = Lite.BuildUuid;
@@ -1689,7 +1662,7 @@ namespace ink::toolchain::workspace
                         {
                             if (Ordered.empty())
                             {
-                                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceLockfileMismatch>({}, utf8Path(fromUtf8Path(In.RootSpec.WorkspaceRootDir) / "ink.lock"), "locked version " + Locked->Version.toString() + " of '" + PkgName + "' not found in index"));
+                                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceLockfileMismatch>({}, utf8Path(core::validatedPath(In.RootSpec.WorkspaceRootDir) / "ink.lock"), "locked version " + Locked->Version.toString() + " of '" + PkgName + "' not found in index"));
                             }
                         }
                         else
@@ -1707,7 +1680,7 @@ namespace ink::toolchain::workspace
                     {
                         if (StrictlyLocked)
                         {
-                            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceLockfileMismatch>({}, utf8Path(fromUtf8Path(In.RootSpec.WorkspaceRootDir) / "ink.lock"), "missing lockfile entry for '" + PkgName + "' in --locked mode"));
+                            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceLockfileMismatch>({}, utf8Path(core::validatedPath(In.RootSpec.WorkspaceRootDir) / "ink.lock"), "missing lockfile entry for '" + PkgName + "' in --locked mode"));
                         }
                         for (const auto& Cand : *Candidates)
                         {
@@ -1881,38 +1854,31 @@ namespace ink::toolchain::workspace
 
                             // Materialize companion artifacts (e.g. .a / .lib / .obj) into the same directory as CachedMeta if remote!
                             std::vector<std::string> CompanionLocalPaths;
-                            const fs::path MetaDir = fromUtf8Path(MetaLocalPath).parent_path();
+                            const fs::path MetaDir = core::validatedPath(MetaLocalPath).parent_path();
                             for (std::size_t CI = 0U; CI < Lite.Artifacts.size(); ++CI)
                             {
                                 const auto& ArtDesc = Lite.Artifacts[CI];
-                                const fs::path ExpectedLocal = MetaDir / fromUtf8Path(ArtDesc.RelativePath);
-                                std::error_code ExistEc;
-                                if (fs::is_regular_file(ExpectedLocal, ExistEc) && !ExistEc)
+                                INK_TRY_ASSIGN(const auto Relative, workspacePath<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>(ArtDesc.RelativePath, PkgName));
+                                const fs::path ExpectedLocal = MetaDir / Relative;
+                                std::error_code Ec;
+                                if (!fs::is_regular_file(ExpectedLocal, Ec) || Ec)
                                 {
-                                    CompanionLocalPaths.push_back(utf8Path(ExpectedLocal));
-                                }
-                                else if (CI < Chosen->CompanionLocations.size())
-                                {
-                                    INK_TRY_ASSIGN(const std::string MatPath, materializeArtifactToCache(PkgName, Chosen->CompanionLocations[CI], ArtDesc.Sha256, ArtDesc.RelativePath, In.Options, In.RootSpec.WorkspaceRootDir));
-                                    if (fromUtf8Path(MatPath) != ExpectedLocal)
+                                    if (CI >= Chosen->CompanionLocations.size() && (CI != 0U || Chosen->ArtifactLocation.empty()))
                                     {
-                                        std::error_code CopyEc;
-                                        fs::create_directories(ExpectedLocal.parent_path(), CopyEc);
-                                        fs::copy_file(fromUtf8Path(MatPath), ExpectedLocal, fs::copy_options::overwrite_existing, CopyEc);
+                                        continue;
                                     }
-                                    CompanionLocalPaths.push_back(utf8Path(ExpectedLocal));
-                                }
-                                else if (!Chosen->ArtifactLocation.empty() && CI == 0U)
-                                {
-                                    INK_TRY_ASSIGN(const std::string MatPath, materializeArtifactToCache(PkgName, Chosen->ArtifactLocation, ArtDesc.Sha256, ArtDesc.RelativePath, In.Options, In.RootSpec.WorkspaceRootDir));
-                                    if (fromUtf8Path(MatPath) != ExpectedLocal)
+                                    const auto& Location = CI < Chosen->CompanionLocations.size() ? Chosen->CompanionLocations[CI] : Chosen->ArtifactLocation;
+                                    INK_TRY_ASSIGN(const std::string MatPath, materializeArtifactToCache(PkgName, Location, ArtDesc.Sha256, ArtDesc.RelativePath, In.Options, In.RootSpec.WorkspaceRootDir));
+                                    const fs::path Materialized = core::validatedPath(MatPath);
+                                    if (Materialized != ExpectedLocal)
                                     {
-                                        std::error_code CopyEc;
-                                        fs::create_directories(ExpectedLocal.parent_path(), CopyEc);
-                                        fs::copy_file(fromUtf8Path(MatPath), ExpectedLocal, fs::copy_options::overwrite_existing, CopyEc);
+                                        fs::create_directories(ExpectedLocal.parent_path(), Ec);
+                                        INK_RETURN_UNEXPECTED_IF(Ec, core::makeDiagnostic<core::DiagnosticKind::WorkspaceCacheIoFailed>({}, utf8Path(ExpectedLocal), "failed to create companion directory: " + Ec.message()));
+                                        fs::copy_file(Materialized, ExpectedLocal, fs::copy_options::overwrite_existing, Ec);
+                                        INK_RETURN_UNEXPECTED_IF(Ec, core::makeDiagnostic<core::DiagnosticKind::WorkspaceCacheIoFailed>({}, utf8Path(ExpectedLocal), "failed to copy companion: " + Ec.message()));
                                     }
-                                    CompanionLocalPaths.push_back(utf8Path(ExpectedLocal));
                                 }
+                                CompanionLocalPaths.push_back(utf8Path(ExpectedLocal));
                             }
 
                             SolverState NextState = State;
@@ -1990,7 +1956,7 @@ namespace ink::toolchain::workspace
                         // Source package in registry/index (local_dir or archive).
                         if (Cand->LocalSourceDir.has_value())
                         {
-                            const std::string DepManifestPath = utf8Path(fromUtf8Path(*Cand->LocalSourceDir) / "ink.toml");
+                            const std::string DepManifestPath = utf8Path(core::validatedPath(*Cand->LocalSourceDir) / "ink.toml");
                             INK_TRY_ASSIGN(auto DepSpec, ManifestLoader::loadPackageManifest(DepManifestPath, nullptr));
                             SolverState NextState = State;
                             ResolvedDepState St;
@@ -2326,10 +2292,10 @@ namespace ink::toolchain::workspace
                         }
                     }
 
-                    const fs::path SrcRoot = (Node.Manifest.SourceRootRelPath == ".") ? fromUtf8Path(Node.Manifest.RootDir) : (fromUtf8Path(Node.Manifest.RootDir) / fromUtf8Path(Node.Manifest.SourceRootRelPath));
+                    INK_TRY_ASSIGN(const auto SrcRoot, packageSourceRoot(Node.Manifest.RootDir, Node.Manifest.SourceRootRelPath));
                     for (const std::string& File : Node.SourceFiles)
                     {
-                        const fs::path Rel = fromUtf8Path(File).lexically_relative(SrcRoot);
+                        const fs::path Rel = core::validatedPath(File).lexically_relative(SrcRoot);
                         std::string ModPath = Node.Manifest.Name;
                         const bool IsDirMod = utf8Path(Rel.filename()) == core::DirectoryModuleFile;
                         fs::path CompBase = Rel.parent_path();
@@ -2350,10 +2316,10 @@ namespace ink::toolchain::workspace
                     }
                     if (Node.IntegrationRootDir.has_value())
                     {
-                        const fs::path IntRoot = fromUtf8Path(*Node.IntegrationRootDir);
+                        const fs::path IntRoot = core::validatedPath(*Node.IntegrationRootDir);
                         for (const std::string& File : Node.IntegrationSourceFiles)
                         {
-                            const std::string Rel = utf8Path(fromUtf8Path(File).lexically_relative(IntRoot));
+                            const std::string Rel = utf8Path(core::validatedPath(File).lexically_relative(IntRoot));
                             AllPhysicalEntries.push_back({Node.Manifest.Name + "::integration", Node.Manifest.Name + "::integration::" + Rel, File});
                         }
                     }
@@ -2398,10 +2364,10 @@ namespace ink::toolchain::workspace
                 {
                     std::vector<std::string> RelInputs;
                     RelInputs.push_back("ink.toml");
-                    const fs::path PkgRoot = fromUtf8Path(Node.Manifest.RootDir);
+                    const fs::path PkgRoot = core::validatedPath(Node.Manifest.RootDir);
                     for (const std::string& Src : Node.SourceFiles)
                     {
-                        RelInputs.push_back(utf8Path(fromUtf8Path(Src).lexically_relative(PkgRoot)));
+                        RelInputs.push_back(utf8Path(core::validatedPath(Src).lexically_relative(PkgRoot)));
                     }
                     if (In.Scope.has_value() && In.Scope->OwnerPackageName == Node.Manifest.Name)
                     {
@@ -2409,14 +2375,14 @@ namespace ink::toolchain::workspace
                         {
                             for (const std::string& IntFile : Node.IntegrationSourceFiles)
                             {
-                                RelInputs.push_back(utf8Path(fromUtf8Path(IntFile).lexically_relative(PkgRoot)));
+                                RelInputs.push_back(utf8Path(core::validatedPath(IntFile).lexically_relative(PkgRoot)));
                             }
                         }
                         else if (In.Scope->Kind == TestGraphKind::CompileFailUi)
                         {
                             for (const std::string& UiFile : Node.UiSourceFiles)
                             {
-                                RelInputs.push_back(utf8Path(fromUtf8Path(UiFile).lexically_relative(PkgRoot)));
+                                RelInputs.push_back(utf8Path(core::validatedPath(UiFile).lexically_relative(PkgRoot)));
                             }
                         }
                     }
@@ -2491,12 +2457,13 @@ namespace ink::toolchain::workspace
             std::string RootManifestPath;
             if (Options.ExplicitManifestPath.has_value() && !Options.ExplicitManifestPath->empty())
             {
-                RootManifestPath = utf8Path(fromUtf8Path(*Options.ExplicitManifestPath));
+                INK_TRY_ASSIGN(const auto Manifest, workspacePath<core::DiagnosticKind::WorkspaceManifestParseFailed>(*Options.ExplicitManifestPath));
+                RootManifestPath = utf8Path(Manifest);
             }
             else
             {
                 INK_TRY_ASSIGN(const std::string RootDir, ManifestLoader::discoverWorkspaceRoot(StartDir));
-                RootManifestPath = utf8Path(fromUtf8Path(RootDir) / "ink.toml");
+                RootManifestPath = utf8Path(core::validatedPath(RootDir) / "ink.toml");
             }
 
             INK_TRY_ASSIGN(auto RootSpec, ManifestLoader::loadWorkspaceManifest(RootManifestPath));
@@ -2521,7 +2488,7 @@ namespace ink::toolchain::workspace
                 driver::SysrootLocateOptions SysOpts;
                 if (!Options.ExplicitSysroot.empty())
                 {
-                    SysOpts.ExplicitSysroot = fromUtf8Path(Options.ExplicitSysroot);
+                    INK_TRY_ASSIGN(SysOpts.ExplicitSysroot, workspacePath<core::DiagnosticKind::DriverInvalidArgument>(Options.ExplicitSysroot, "--sysroot"));
                 }
                 SysOpts.EnvInkSysroot = Options.EnvInkSysroot.has_value() ? Options.EnvInkSysroot : driver::readSysrootEnvironment();
                 SysOpts.ExecutablePath = Options.ExecutablePath;
@@ -2551,7 +2518,7 @@ namespace ink::toolchain::workspace
                 }
                 else
                 {
-                    const std::string MemberManifest = utf8Path(fromUtf8Path(RootSpec.WorkspaceRootDir) / fromUtf8Path(RelDir) / "ink.toml");
+                    const std::string MemberManifest = utf8Path(core::validatedPath(RootSpec.WorkspaceRootDir) / core::validatedPath(RelDir) / "ink.toml");
                     INK_TRY_ASSIGN(Pkg, ManifestLoader::loadPackageManifest(MemberManifest, &RootSpec));
                     INK_TRY_ASSIGN(Baseline.ManifestRevisions[Pkg.ManifestPath], LockfileManager::computeFileSha256(Pkg.ManifestPath));
                 }
@@ -2597,11 +2564,11 @@ namespace ink::toolchain::workspace
             std::ranges::sort(SelectedMemberNames);
 
             // Load existing ink.lock if present.
-            const std::string LockfilePath = utf8Path(fromUtf8Path(RootSpec.WorkspaceRootDir) / "ink.lock");
+            const std::string LockfilePath = utf8Path(core::validatedPath(RootSpec.WorkspaceRootDir) / "ink.lock");
             std::optional<LockfileDocument> ExistingLock;
             {
                 std::error_code Ec;
-                if (fs::is_regular_file(fromUtf8Path(LockfilePath), Ec) && !Ec)
+                if (fs::is_regular_file(core::validatedPath(LockfilePath), Ec) && !Ec)
                 {
                     INK_TRY_ASSIGN(auto LoadedLock, LockfileManager::readFile(LockfilePath));
                     ExistingLock = std::move(LoadedLock);

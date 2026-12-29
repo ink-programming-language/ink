@@ -167,7 +167,7 @@ namespace ink::hir
             const HirExpr* buildExplicitDeinit(const HirExpr* PlaceExpr, core::SourceRange Span);
             const HirExpr* buildMakeClosure(TypeId ClosureType, HirDestination Destination, std::span<const HirExpr* const> CaptureInits, core::SourceRange Span);
             const HirExpr* buildDynamicReflectQuery(DynamicReflectQueryKind QueryKind, const HirExpr* Operand, TypeId ResultType, core::SourceRange Span);
-            const HirExpr* buildEvalQuote(frontend::ast::CodeSlotKind SlotKind, std::uint32_t QuoteTemplateId, std::span<const HirQuoteArg> OrderedArgs, TypeId ResultType, core::SourceRange Span);
+            const HirExpr* buildEvalQuote(core::CodeSlotKind SlotKind, std::uint32_t QuoteTemplateId, std::span<const HirQuoteArg> OrderedArgs, TypeId ResultType, core::SourceRange Span);
             const HirExpr* buildConstructMetaType(const HirConstructMetaTypeDesc& Descriptor);
             const HirExpr* buildMetaTypeIs(const HirExpr* LhsTypeExpr, const HirExpr* RhsTypeExpr, core::SourceRange Span);
             const HirExpr* buildComptimeTypeQuery(ComptimeTypeQueryKind QueryKind, const HirExpr* TypeExpr, TypeId ResultType, std::uint32_t QueryingModuleIndex, std::optional<std::uint32_t> TemplateDefModuleIndex, core::SourceRange Span);

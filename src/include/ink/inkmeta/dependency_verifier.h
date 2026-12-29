@@ -8,12 +8,15 @@
 #include "ink/sema/session/sema_session.h"
 
 #include <expected>
+#include <memory>
 #include <optional>
 #include <span>
 #include <vector>
 
 namespace ink::inkmeta
 {
+    struct DecodedBuildInputs;
+
     class InkMetaDependencyVerifier final
     {
         public:
@@ -28,6 +31,8 @@ namespace ink::inkmeta
             std::expected<std::optional<std::vector<core::Diagnostic>>, MetaError> restoreSemanticWarnings(const PackageMetadataStore& Store) const;
 
         private:
+            std::expected<const DecodedBuildInputs*, MetaError> inputsFor(const PackageMetadataStore& Store) const;
+            mutable std::shared_ptr<const DecodedBuildInputs> CachedInputs;
             sema::SemaSession& Session;
             const PackageResourceRootMap& ResourceRoots;
             const PackageStoreRegistry& CurrentDependencies;

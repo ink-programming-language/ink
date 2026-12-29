@@ -143,10 +143,10 @@ namespace ink::core::test
             Override.*Field = "0";
             EXPECT_EQ(resolveRequestConfig({}, {}, Override).has_value(), Minimum == 0);
         };
-#define INK_CONFIG_LIMIT(Group, Kind, EnvironmentName, Type, DefaultValue, Minimum)           \
-    EXPECT_EQ(Defaults->Inputs.Kind.Source, ConfigValueSource::Default);                      \
-    EXPECT_EQ(Defaults->Inputs.Kind.RawValue, ConfigManager::defaultValue(ConfigKind::Kind)); \
-    EXPECT_EQ(ResolvedRequestConfig{}.Inputs.Kind.RawValue, #DefaultValue);                   \
+#define INK_CONFIG_LIMIT(Group, Kind, EnvironmentName, SnakeKey, CliFlag, TomlKey, Type, DefaultValue, Minimum) \
+    EXPECT_EQ(Defaults->Inputs.Kind.Source, ConfigValueSource::Default);                                        \
+    EXPECT_EQ(Defaults->Inputs.Kind.RawValue, ConfigManager::defaultValue(ConfigKind::Kind));                   \
+    EXPECT_EQ(ResolvedRequestConfig{}.Inputs.Kind.RawValue, #DefaultValue);                                     \
     Check(ConfigKind::Kind, &RequestLimitOverrides::Kind, Minimum, std::numeric_limits<Type>::max());
 #include "ink/core/config/config.def"
 #undef INK_CONFIG_LIMIT

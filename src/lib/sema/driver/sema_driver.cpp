@@ -1,5 +1,6 @@
 #include "ink/sema/driver/sema_driver.h"
 
+#include "ink/core/name/module_names.h"
 #include "ink/core/name/name_pool.h"
 #include "ink/core/support/byte_io.h"
 #include "ink/core/support/graph_scc.h"
@@ -452,7 +453,7 @@ namespace ink::sema
                     continue;
                 }
                 const std::string_view Path = Mod->canonicalPath();
-                if (Path == "std.core" || Path.starts_with("std.core."))
+                if (Path == core::CoreModulePath || (Path.starts_with(core::CoreModulePath) && Path.size() > core::CoreModulePath.size() && Path[core::CoreModulePath.size()] == '.'))
                 {
                     DiscoveredCore.push_back(MId);
                 }
@@ -617,36 +618,36 @@ namespace ink::sema
         }
         if (!Session.coreModules().empty())
         {
-            const auto CoreRoot = Session.findModuleByPath("std.core");
+            const auto CoreRoot = Session.findModuleByPath(core::CoreModulePath);
             if (CoreRoot && std::ranges::contains(Scc.Modules, *CoreRoot) && Session.getSourceModule(*CoreRoot) != nullptr && !Session.wellKnownItems().isBound(WellKnownItemKind::RangeType))
             {
                 Ok &= DeclExpander::bindCoreModuleDeclarations(Session, Session.coreModules());
             }
         }
-        if (const auto TaskMod = Session.findModuleByPath("std.task"); TaskMod && std::ranges::contains(Scc.Modules, *TaskMod))
+        if (const auto TaskMod = Session.findModuleByPath(core::TaskModulePath); TaskMod && std::ranges::contains(Scc.Modules, *TaskMod))
         {
-            if (const auto* SrcMod = Session.getSourceModule(*TaskMod); SrcMod != nullptr && SrcMod->packageName() == "std.task" && !Session.wellKnownItems().isBound(WellKnownItemKind::TaskType))
+            if (const auto* SrcMod = Session.getSourceModule(*TaskMod); SrcMod != nullptr && SrcMod->packageName() == core::TaskModulePath && !Session.wellKnownItems().isBound(WellKnownItemKind::TaskType))
             {
                 Ok &= DeclExpander::bindTaskModuleDeclarations(Session, *TaskMod);
             }
         }
-        if (const auto IterMod = Session.findModuleByPath("std.iter"); IterMod && std::ranges::contains(Scc.Modules, *IterMod))
+        if (const auto IterMod = Session.findModuleByPath(core::IterModulePath); IterMod && std::ranges::contains(Scc.Modules, *IterMod))
         {
-            if (const auto* SrcMod = Session.getSourceModule(*IterMod); SrcMod != nullptr && SrcMod->packageName() == "std.iter" && !Session.wellKnownItems().isBound(WellKnownItemKind::GeneratorType))
+            if (const auto* SrcMod = Session.getSourceModule(*IterMod); SrcMod != nullptr && SrcMod->packageName() == core::IterModulePath && !Session.wellKnownItems().isBound(WellKnownItemKind::GeneratorType))
             {
                 Ok &= DeclExpander::bindIterModuleDeclarations(Session, *IterMod);
             }
         }
-        if (const auto CollMod = Session.findModuleByPath("std.collections"); CollMod && std::ranges::contains(Scc.Modules, *CollMod))
+        if (const auto CollMod = Session.findModuleByPath(core::CollectionsModulePath); CollMod && std::ranges::contains(Scc.Modules, *CollMod))
         {
-            if (const auto* SrcMod = Session.getSourceModule(*CollMod); SrcMod != nullptr && SrcMod->packageName() == "std.collections" && Session.options().AuthorizedStdPackage == "std.collections" && !Session.wellKnownItems().isBound(WellKnownItemKind::TakeBufferElementIntrinsic))
+            if (const auto* SrcMod = Session.getSourceModule(*CollMod); SrcMod != nullptr && SrcMod->packageName() == core::CollectionsModulePath && Session.options().AuthorizedStdPackage == core::CollectionsModulePath && !Session.wellKnownItems().isBound(WellKnownItemKind::TakeBufferElementIntrinsic))
             {
                 Ok &= DeclExpander::bindCollectionsModuleDeclarations(Session, *CollMod);
             }
         }
-        if (const auto ConcMod = Session.findModuleByPath("std.concurrency"); ConcMod && std::ranges::contains(Scc.Modules, *ConcMod))
+        if (const auto ConcMod = Session.findModuleByPath(core::ConcurrencyModulePath); ConcMod && std::ranges::contains(Scc.Modules, *ConcMod))
         {
-            if (const auto* SrcMod = Session.getSourceModule(*ConcMod); SrcMod != nullptr && SrcMod->packageName() == "std.concurrency" && Session.options().Mode == BootstrapMode::BuildingStdConcurrency && !Session.wellKnownItems().isBound(WellKnownItemKind::MutexType))
+            if (const auto* SrcMod = Session.getSourceModule(*ConcMod); SrcMod != nullptr && SrcMod->packageName() == core::ConcurrencyModulePath && Session.options().Mode == BootstrapMode::BuildingStdConcurrency && !Session.wellKnownItems().isBound(WellKnownItemKind::MutexType))
             {
                 Ok &= DeclExpander::bindConcurrencyModuleDeclarations(Session, *ConcMod);
             }

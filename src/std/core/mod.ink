@@ -323,12 +323,8 @@ extend mut_slice[T] {
 template[T: type, N: usize] where (hasEq(T))
 extend array[T, N] {
     public func __contains__(&const self, item: &const T) -> bool {
-        for (var i: usize = 0; i < N; i += 1) {
-            if (self[i] == item) {
-                return true;
-            }
-        }
-        return false;
+        const s: slice[T] = self;
+        return s.__contains__(item);
     }
 }
 
@@ -348,13 +344,8 @@ extend slice[T] {
 template[T: type] where (hasEq(T))
 extend mut_slice[T] {
     public func __contains__(&const self, item: &const T) -> bool {
-        const n = self.len();
-        for (var i: usize = 0; i < n; i += 1) {
-            if (self[i] == item) {
-                return true;
-            }
-        }
-        return false;
+        const s: slice[T] = self;
+        return s.__contains__(item);
     }
 }
 

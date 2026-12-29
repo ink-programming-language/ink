@@ -39,10 +39,11 @@ public struct Arena {
         if (elemAlign > 1) {
             pad = elemAlign - 1;
         }
-        var allocSize: usize = maxBytes;
-        if (totalBytes <= maxBytes - pad) {
-            allocSize = totalBytes + pad;
+        if (totalBytes > maxBytes - pad) {
+            // Trigger standard buffer capacity/OOM trap instead of allocating an undersized chunk.
+            _ = allocBuffer[u8](usize.MAX);
         }
+        const allocSize = totalBytes + pad;
         const raw = allocBuffer[u8](allocSize);
         const node = new ArenaChunk(next = self.head, buf = raw);
         self.head = node;

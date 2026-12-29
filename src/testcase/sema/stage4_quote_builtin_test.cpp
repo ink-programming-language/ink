@@ -181,6 +181,36 @@ namespace ink::sema::test
         {
             const std::string BuiltinSrc = readRealStdBuiltinSource();
 
+            for (const std::string_view Replacement : {"public var data: *const T;", "private var data: *T;"})
+            {
+                std::string Changed = BuiltinSrc;
+                constexpr std::string_view Original = "private var data: *const T;";
+                const auto Pos = Changed.find(Original);
+                ASSERT_NE(Pos, std::string::npos);
+                Changed.replace(Pos, Original.size(), Replacement);
+                SemaSessionOptions Opts;
+                Opts.CurrentPackageName = "std";
+                Opts.Mode = BootstrapMode::BuildingBuiltin;
+                SemaTestHarness Harness(makeTestTarget(), Opts);
+                ASSERT_TRUE(Harness.addSourceModule("std.builtin", std::move(Changed), "std").has_value());
+                EXPECT_FALSE(Harness.compile().Succeeded);
+                EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaBootstrapLayoutMismatch)) << Harness.dumpDiagnostics();
+            }
+
+            {
+                auto WithOverload = BuiltinSrc;
+                const auto Pos = WithOverload.find("public struct string {");
+                ASSERT_NE(Pos, std::string::npos);
+                WithOverload.insert(WithOverload.find('{', Pos) + 1U, "\n    public func len(&const self, extra: usize) -> usize { return self.len() + extra; }\n");
+                SemaSessionOptions Opts;
+                Opts.CurrentPackageName = "std";
+                Opts.Mode = BootstrapMode::BuildingBuiltin;
+                SemaTestHarness Harness(makeTestTarget(), Opts);
+                ASSERT_TRUE(Harness.addSourceModule("std.builtin", std::move(WithOverload), "std"));
+                ASSERT_TRUE(Harness.addSourceModule("app", R"(public comptime const Confirm: usize = 2 / ("abc".len(2) - 3);)", "app"));
+                EXPECT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+            }
+
             // 1. Altered RuntimeTypeInfo.size return type (usize -> i32) fails Phase 2 verification with INK-S0004.
             {
                 std::string BadSize = BuiltinSrc;

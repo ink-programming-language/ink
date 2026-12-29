@@ -1,6 +1,7 @@
 #include "ink/sema/types/type_resolver.h"
 
 #include "ink/core/diagnostic/diagnostic.h"
+#include "ink/core/name/module_names.h"
 #include "ink/core/name/name_pool.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/frontend/ast/ast_context.h"
@@ -305,6 +306,17 @@ namespace ink::sema
             }
         }
 
+        if (hir::hasTypeFlag(Info.Flags, hir::TypeFlags::IsInterface))
+        {
+            // Forward parameters bind interface views. Type arguments are checked at their instantiated use sites.
+            const bool Allowed = Position == TypePositionKind::GeneralTypeExpr || Position == TypePositionKind::PointerPointee || Position == TypePositionKind::ReferenceReferent || Position == TypePositionKind::ForwardParam || Position == TypePositionKind::BaseClauseItem || Position == TypePositionKind::ExtendTarget;
+            if (!Allowed)
+            {
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaBareInterfaceByValue>(Source, Span, formatTypeName(Type), ContextName);
+                return false;
+            }
+        }
+
         if (hir::hasTypeFlag(Info.Flags, hir::TypeFlags::IsOpaqueFfi))
         {
             const bool Allowed = Position == TypePositionKind::GeneralTypeExpr || Position == TypePositionKind::PointerPointee || Position == TypePositionKind::ExtendTarget;
@@ -350,6 +362,52 @@ namespace ink::sema
     // function parameter, return type, pointer, reference or slice.
     struct TypeResolver::Resolution
     {
+            // A selected arm is type syntax, not necessarily a value expression
+            // (for example tuple[]). Resolve it in the current pack element scope.
+            const ast::TypeNode* selectedTypeSyntax(const ast::Expr* Expr, ScopeId Scope, core::SourceId Source)
+            {
+                const auto Evaluate = [&](const ast::Expr* Condition) -> std::optional<bool>
+                {
+                    const auto Value = Resolver.Services.evaluateConstant(Condition, Session.typeTable().builtinBool(), Scope, Source);
+                    INK_RETURN_IF(!Value, std::nullopt);
+                    const auto& Constant = Session.constValPool().get(*Value);
+                    INK_RETURN_IF(Constant.Kind != ComptimeValueKind::Bool, std::nullopt);
+                    return Constant.boolValue();
+                };
+                while (Expr)
+                {
+                    if (const auto* Paren = ast::dynCast<ast::ParenExpr>(Expr))
+                    {
+                        Expr = Paren->Inner;
+                        continue;
+                    }
+                    const auto* Conditional = ast::dynCast<ast::IfExpr>(Expr);
+                    if (!Conditional || !Conditional->IsComptime)
+                    {
+                        return typeSyntaxFromExpr(Session.syntheticAstContext(), Expr);
+                    }
+                    const auto First = Evaluate(Conditional->Condition);
+                    INK_RETURN_IF(!First, nullptr);
+                    if (*First)
+                    {
+                        Expr = Conditional->ThenExpr;
+                        continue;
+                    }
+                    Expr = Conditional->ElseExpr;
+                    for (const auto& Arm : Conditional->ElifBranches)
+                    {
+                        const auto Selected = Evaluate(Arm.Condition);
+                        INK_RETURN_IF(!Selected, nullptr);
+                        if (*Selected)
+                        {
+                            Expr = Arm.ThenExpr;
+                            break;
+                        }
+                    }
+                }
+                return nullptr;
+            }
+
             struct Request
             {
                     const ast::TypeNode* Node;
@@ -495,7 +553,7 @@ namespace ink::sema
                     }
                 }
                 Frame.Detail.DefinitionScope = AliasScope;
-                const auto* Target = typeSyntaxFromExpr(Session.syntheticAstContext(), Frame.Detail.TargetExprSyntax);
+                const auto* Target = selectedTypeSyntax(Frame.Detail.TargetExprSyntax, AliasScope, Header->Origin.Source);
                 if (Target == nullptr)
                 {
                     // A failed lookup may already have a cached diagnostic.
@@ -582,7 +640,7 @@ namespace ink::sema
                 case ast::TypeKind::Paren:
                     {
                         const auto& Paren = *ast::cast<ast::ParenType>(Node);
-                        const auto* Inner = typeSyntaxFromExpr(Session.syntheticAstContext(), Paren.Inner);
+                        const auto* Inner = selectedTypeSyntax(Paren.Inner, Input.Scope, Source);
                         hir::TypeId BaseTy;
                         if (Inner && Paren.Suffixes.empty() && Paren.TailSegments.empty())
                         {
@@ -866,7 +924,7 @@ namespace ink::sema
                     }
                 }
                 const auto* Expr = Target.Arguments[Target.Elements.size()].Value;
-                const auto* Element = typeSyntaxFromExpr(Session.syntheticAstContext(), Expr);
+                const auto* Element = selectedTypeSyntax(Expr, Frame.Input.Scope, Frame.Source);
                 const auto Position = Target.HandleTemplate.valid() ? TypePositionKind::GeneralTypeExpr : Target.Constructor == BuiltinTypeConstructor::Tuple ? TypePositionKind::TupleElement
                                                                                                                                                               : TypePositionKind::ArrayOrSliceElement;
                 if (!Element)
@@ -1180,7 +1238,8 @@ namespace ink::sema
 
     hir::TypeId TypeResolver::resolveTypeExpr(const frontend::ast::Expr* Expr, ScopeId Scope, HygieneId RefHygiene, TypePositionKind Position, const hir::MonomorphKey* ActiveSubst, bool InsideComptimeContext)
     {
-        const auto* Node = typeSyntaxFromExpr(Session.syntheticAstContext(), Expr);
+        Resolution Work(*this);
+        const auto* Node = Work.selectedTypeSyntax(Expr, Scope, sourceForScope(Session, Scope));
         if (Node == nullptr && Expr != nullptr)
         {
             Session.diagEmitter().reportError<core::DiagnosticKind::SemaUnsupportedSyntax>(sourceForScope(Session, Scope), Expr->getSourceRange(), "non-type expression in " + std::string(typePositionContextName(Position)));
@@ -2307,7 +2366,7 @@ namespace ink::sema
             const bool IsBuiltinTarget = TargetInfo.Kind != hir::SemTypeKind::Nominal && TargetInfo.Kind != hir::SemTypeKind::NominalInstance;
             const std::string_view MethodName = Header.Name != core::NAME_None ? core::NamePool::instance().text(Header.Name) : std::string_view{};
             const auto* ExtMod = Session.getModule(ModuleId{Header.Def.ModuleIndex});
-            const bool IsCoreModule = ExtMod != nullptr && ExtMod->packageName() == "std.core";
+            const bool IsCoreModule = ExtMod != nullptr && ExtMod->packageName() == core::CoreModulePath;
             if (IsBuiltinTarget && isKnownProtocolName(MethodName) && !IsCoreModule)
             {
                 Session.diagEmitter().reportError<core::DiagnosticKind::SemaBuiltinProtocolExtendForbidden>(Header.Origin.Source, Header.Origin.Span, MethodName, formatTypeName(OwnerExtend->ConcreteTargetType));

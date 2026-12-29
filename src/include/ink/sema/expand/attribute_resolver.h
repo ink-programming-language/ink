@@ -86,6 +86,7 @@ namespace ink::sema
             // The returned summary belongs to the session and is valid for the current query version.
             const DeclAttrSummary* decodePreSignatureForDecl(hir::DefId TargetDecl, const hir::MonomorphKey* InstanceKey, std::span<const AppliedAttribute> Attrs, const std::function<std::span<const AppliedAttribute>()>& Evaluate = {});
             bool decodeForFuncType(std::span<const AppliedAttribute> Attrs, bool IsFuncPtrSpelling, hir::AbiKind& OutAbi, bool& OutHasExplicitAbi, core::SourceId Source, core::SourceRange Span);
+            bool decodeForLambda(std::span<const AppliedAttribute> Attrs, DeclAttrSummary& OutSummary, core::SourceId Source, core::SourceRange Span);
             bool validatePostSignatureContext(hir::DefId TargetDecl, const hir::MonomorphKey* InstanceKey, const DeclAttrSummary& Summary, const PostSignatureFfiChecker& Ffi) const;
 
         private:

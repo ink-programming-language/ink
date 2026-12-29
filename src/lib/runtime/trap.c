@@ -1,4 +1,5 @@
 #include "ink/runtime/runtime.h"
+#include "ink/runtime/trap_event.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -38,11 +39,11 @@ static bool parseUnsignedDecimal(const char* Text, uint64_t* OutValue)
 
 static void emitTrapTestEvent(uint32_t KindCode)
 {
-    uint8_t Packet[8];
-    Packet[0] = 'T';
-    Packet[1] = 'R';
-    Packet[2] = 'A';
-    Packet[3] = 'P';
+    uint8_t Packet[INK_TRAP_EVENT_PACKET_BYTES];
+    Packet[0] = INK_TRAP_EVENT_MAGIC_0;
+    Packet[1] = INK_TRAP_EVENT_MAGIC_1;
+    Packet[2] = INK_TRAP_EVENT_MAGIC_2;
+    Packet[3] = INK_TRAP_EVENT_MAGIC_3;
     Packet[4] = (uint8_t)(KindCode & 0xFFU);
     Packet[5] = (uint8_t)((KindCode >> 8U) & 0xFFU);
     Packet[6] = (uint8_t)((KindCode >> 16U) & 0xFFU);
@@ -50,7 +51,7 @@ static void emitTrapTestEvent(uint32_t KindCode)
 
 #if defined(_WIN32)
     char EnvBuf[64];
-    const DWORD Len = GetEnvironmentVariableA("INK_TEST_EVENT_HANDLE", EnvBuf, (DWORD)sizeof(EnvBuf));
+    const DWORD Len = GetEnvironmentVariableA(INK_TEST_EVENT_ENV_WIN, EnvBuf, (DWORD)sizeof(EnvBuf));
     uint64_t RawHandle = 0U;
     if (Len > 0U && Len < sizeof(EnvBuf) && parseUnsignedDecimal(EnvBuf, &RawHandle) && RawHandle != 0U)
     {
@@ -67,7 +68,7 @@ static void emitTrapTestEvent(uint32_t KindCode)
         }
     }
 #else
-    const char* EnvFd = getenv("INK_TEST_EVENT_FD");
+    const char* EnvFd = getenv(INK_TEST_EVENT_ENV_POSIX);
     uint64_t RawFd = 0U;
     if (EnvFd != NULL && parseUnsignedDecimal(EnvFd, &RawFd) && RawFd <= (uint64_t)INT32_MAX)
     {
@@ -98,7 +99,7 @@ INK_RUNTIME_NORETURN void __ink_trap(uint32_t KindCode)
 {
     emitTrapTestEvent(KindCode);
     // Use an unmistakable non-zero trap exit code (200 + code) via _Exit so normal atexit handlers do NOT run.
-    const int Code = KindCode < 55U ? (200 + (int)KindCode) : 255;
+    const int Code = KindCode < (uint32_t)INK_TRAP_EXIT_CODE_SPAN ? (INK_TRAP_EXIT_CODE_BASE + (int)KindCode) : INK_TRAP_EXIT_CODE_CAP;
     _Exit(Code);
 }
 

@@ -1,3 +1,4 @@
+#include "ink/toolchain/manager/sysroot_installer.h"
 #include "ink/toolchain/driver/driver_options.h"
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
@@ -73,12 +74,23 @@ namespace ink::toolchain::driver
             return NotFound(pathToUtf8(Candidate), Message);
         }
 
-        const std::filesystem::path TargetLibDir = Candidate / *Triple;
+        std::filesystem::path TargetLibDir = Candidate / *Triple;
         Ec.clear();
         const bool TargetLibExists = std::filesystem::exists(TargetLibDir, Ec) && !Ec && std::filesystem::is_directory(TargetLibDir, Ec) && !Ec;
         INK_RETURN_IF(Options.RequireTargetLibDir && !TargetLibExists, NotFound(pathToUtf8(TargetLibDir), "target sysroot library directory not found"));
 
         ResolvedSysroot Result;
+        const bool Managed = TargetLibExists && std::filesystem::exists(TargetLibDir / ".generations", Ec);
+        INK_RETURN_IF(Ec, NotFound(pathToUtf8(TargetLibDir), "cannot inspect sysroot generations"));
+        if (Managed)
+        {
+            auto Lease = manager::SysrootGenerationLease::acquireForDirectory(TargetLibDir);
+            INK_RETURN_IF(!Lease, NotFound(pathToUtf8(TargetLibDir), "cannot pin active sysroot generation"));
+            const auto Directory = pathFromUtf8(Lease->generationDir());
+            INK_RETURN_IF(!Directory, NotFound(pathToUtf8(TargetLibDir), "invalid generation directory"));
+            TargetLibDir = *Directory;
+            Result.Generation = std::make_shared<manager::SysrootGenerationLease>(std::move(*Lease));
+        }
         Result.RootDir = Candidate;
         Result.TargetLibDir = TargetLibDir;
         Result.Exists = RootExists;

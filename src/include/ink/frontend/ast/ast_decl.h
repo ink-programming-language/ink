@@ -485,6 +485,35 @@ namespace ink::frontend::ast
             core::SourceRange Span;
     };
 
+    inline constexpr const DeclModifiers* declModifiers(const Decl* Node) noexcept
+    {
+        if (Node == nullptr)
+        {
+            return nullptr;
+        }
+        switch (Node->getKind())
+        {
+        case DeclKind::Var:
+            return &cast<VarDecl>(Node)->modifiers();
+        case DeclKind::Func:
+            return &cast<FuncDecl>(Node)->modifiers();
+        case DeclKind::CompositeType:
+            return &cast<CompositeTypeDecl>(Node)->modifiers();
+        case DeclKind::Interface:
+            return &cast<InterfaceDecl>(Node)->modifiers();
+        case DeclKind::TypeAlias:
+            return &cast<TypeAliasDecl>(Node)->modifiers();
+        case DeclKind::Extend:
+            return &cast<ExtendDecl>(Node)->modifiers();
+        case DeclKind::Attribute:
+            return &cast<AttributeDecl>(Node)->modifiers();
+        case DeclKind::Decorator:
+            return &cast<DecoratorDecl>(Node)->modifiers();
+        default:
+            return nullptr;
+        }
+    }
+
 #define INK_AST_DECL(Kind, ClassName) static_assert(std::is_trivially_destructible_v<ClassName>);
 #include "ink/frontend/ast/ast_decl.def"
 #undef INK_AST_DECL

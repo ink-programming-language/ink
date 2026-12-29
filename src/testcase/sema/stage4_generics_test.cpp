@@ -4,6 +4,21 @@
 
 namespace ink::sema::test
 {
+    // Resolve a conditional type independently for each pack element and reject a selected value in type position.
+    TEST(Stage4GenericsTest, ConditionalTupleElementTypes)
+    {
+        BuiltinSemaTestHarness Harness;
+        ASSERT_TRUE(Harness.addSourceModule("app", R"ink(
+template[Ts: type...]
+func choose() -> tuple[(comptime if (Ts == void) tuple[] elif (Ts == bool) u8 else Ts)...] {
+    return ((), 7, 42);
+}
+func check() -> tuple[tuple[], u8, i32] { return choose[void, bool, i32](); }
+)ink"));
+        EXPECT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+        expectSourceDiagnostic("func bad(v: tuple[(comptime if (true) 3 else i32)]) -> void { _ = v; }", core::DiagnosticKind::SemaUnsupportedSyntax);
+    }
+
     // gen-two-phase. Non-dependent errors fail at definition time while dependent branches wait for instantiation; parameter shadowing and definition-site bindings are enforced.
     TEST(Stage4GenericsTest, TwoPhaseCheckingShadowingAndIndependentDefaultSyntaxRoots)
     {

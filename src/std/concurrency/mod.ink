@@ -4,38 +4,56 @@ public enum MemoryOrder {
     case Relaxed, Consume, Acquire, Release, AcqRel, SeqCst;
 }
 
-private func __ink_mutex_native(op: u16, raw: *u8) -> bool {}
+// Kept in sync with the compiler intrinsic ABI by the standard library contract test.
+private comptime const MutexInit: u16 = 0;
+private comptime const MutexDestroy: u16 = 1;
+private comptime const MutexLock: u16 = 2;
+private comptime const MutexTryLock: u16 = 3;
+private comptime const MutexUnlock: u16 = 4;
+private comptime const AtomicLoad: u16 = 0;
+private comptime const AtomicStore: u16 = 1;
+private comptime const AtomicSwap: u16 = 2;
+private comptime const AtomicCompareExchange: u16 = 3;
+private comptime const AtomicFetchAdd: u16 = 4;
+private comptime const AtomicFetchSub: u16 = 5;
+private comptime const AtomicFetchAnd: u16 = 6;
+private comptime const AtomicFetchOr: u16 = 7;
+private comptime const AtomicFetchXor: u16 = 8;
+private comptime const AtomicFence: u16 = 9;
 
-template[T: type]
-private func __ink_atomic_op(op: u16, ptr: *u8, a: T, b: T, o1: MemoryOrder, o2: MemoryOrder) -> tuple[bool, T] {}
+template[Op: u16]
+private func __ink_mutex_native(raw: *u8) -> bool {}
+
+template[T: type, Op: u16]
+private func __ink_atomic_op(ptr: *u8, a: T, b: T, o1: MemoryOrder, o2: MemoryOrder) -> tuple[bool, T] {}
 
 #[noncopyable, nonmovable]
 public struct Mutex {
-    // 96 bytes, 8-byte aligned inline storage matching INK_MUTEX_STORAGE_BYTES / INK_MUTEX_STORAGE_ALIGN.
+    // 160 bytes, 8-byte aligned inline storage matching INK_MUTEX_STORAGE_BYTES / INK_MUTEX_STORAGE_ALIGN.
     #[mutable]
-    private var storage: array[u64, 12];
+    private var storage: array[u64, 20];
 
     public func __construct__(&self) -> void {
-        self.storage = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        _ = __ink_mutex_native(0, ptrCast[*u8](addrOf(self.storage)));
+        self.storage = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        _ = __ink_mutex_native[MutexInit](ptrCast[*u8](addrOf(self.storage)));
     }
 
     public func lock(&const self) -> MutexGuard {
         const raw = ptrCast[*u8](addrOf(self.storage));
-        _ = __ink_mutex_native(2, raw);
+        _ = __ink_mutex_native[MutexLock](raw);
         return MutexGuard(raw);
     }
 
     public func tryLock(&const self) -> optional[MutexGuard] {
         const raw = ptrCast[*u8](addrOf(self.storage));
-        if (__ink_mutex_native(3, raw)) {
+        if (__ink_mutex_native[MutexTryLock](raw)) {
             return optional[MutexGuard](MutexGuard(raw));
         }
         return optional[MutexGuard]();
     }
 
     public func __deinit__(&self) -> void {
-        _ = __ink_mutex_native(1, ptrCast[*u8](addrOf(self.storage)));
+        _ = __ink_mutex_native[MutexDestroy](ptrCast[*u8](addrOf(self.storage)));
     }
 }
 
@@ -56,7 +74,7 @@ public struct MutexGuard {
             return;
         }
         if (self.raw != nullptr) {
-            _ = __ink_mutex_native(4, self.raw);
+            _ = __ink_mutex_native[MutexUnlock](self.raw);
         }
         self.raw = other.raw;
         other.raw = nullptr;
@@ -64,14 +82,14 @@ public struct MutexGuard {
 
     public func __deinit__(&self) -> void {
         if (self.raw != nullptr) {
-            _ = __ink_mutex_native(4, self.raw);
+            _ = __ink_mutex_native[MutexUnlock](self.raw);
             self.raw = nullptr;
         }
     }
 }
 
 public func atomicThreadFence(order: MemoryOrder) -> void {
-    _ = __ink_atomic_op[u8](9, nullptr, 0, 0, order, MemoryOrder.Relaxed);
+    _ = __ink_atomic_op[u8, AtomicFence](nullptr, 0, 0, order, MemoryOrder.Relaxed);
 }
 
 private func defaultFailureOrder(success: MemoryOrder) -> MemoryOrder {
@@ -104,16 +122,16 @@ public struct Atomic {
 
     public func load(&const self, order: MemoryOrder = MemoryOrder.SeqCst) -> T {
         const z = Self.zeroValue();
-        const (_, v) = __ink_atomic_op[T](0, ptrCast[*u8](addrOf(self.value)), z, z, order, MemoryOrder.Relaxed);
+        const (_, v) = __ink_atomic_op[T, AtomicLoad](ptrCast[*u8](addrOf(self.value)), z, z, order, MemoryOrder.Relaxed);
         return v;
     }
 
     public func store(&const self, value: T, order: MemoryOrder = MemoryOrder.SeqCst) -> void {
-        _ = __ink_atomic_op[T](1, ptrCast[*u8](addrOf(self.value)), value, value, order, MemoryOrder.Relaxed);
+        _ = __ink_atomic_op[T, AtomicStore](ptrCast[*u8](addrOf(self.value)), value, value, order, MemoryOrder.Relaxed);
     }
 
     public func exchange(&const self, value: T, order: MemoryOrder = MemoryOrder.SeqCst) -> T {
-        const (_, old) = __ink_atomic_op[T](2, ptrCast[*u8](addrOf(self.value)), value, value, order, MemoryOrder.Relaxed);
+        const (_, old) = __ink_atomic_op[T, AtomicSwap](ptrCast[*u8](addrOf(self.value)), value, value, order, MemoryOrder.Relaxed);
         return old;
     }
 
@@ -132,6 +150,6 @@ public struct Atomic {
     }
 
     public func compareExchangeObserved(&const self, expected: T, desired: T, success: MemoryOrder, failure: MemoryOrder) -> tuple[bool, T] {
-        return __ink_atomic_op[T](3, ptrCast[*u8](addrOf(self.value)), expected, desired, success, failure);
+        return __ink_atomic_op[T, AtomicCompareExchange](ptrCast[*u8](addrOf(self.value)), expected, desired, success, failure);
     }
 }

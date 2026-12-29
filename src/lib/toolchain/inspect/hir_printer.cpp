@@ -837,9 +837,9 @@ namespace ink::toolchain::inspect
                     else if (const auto* Intrinsic = Call.intrinsicTarget())
                     {
                         Out << "intrinsic(" << hir::intrinsicKindName(Intrinsic->Kind);
-                        if (Intrinsic->SubOp != 0U)
+                        if (const std::uint16_t RawSubOp = Intrinsic->rawSubOp(); RawSubOp != 0U)
                         {
-                            Out << " subop=" << Intrinsic->SubOp;
+                            Out << " subop=" << RawSubOp;
                         }
                         if (Intrinsic->TargetType.valid())
                         {

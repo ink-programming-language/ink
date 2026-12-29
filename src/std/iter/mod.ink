@@ -9,6 +9,12 @@ private func rtGeneratorSyncNext(frame: *u8, dispatch: *const u8, out: *u8) -> u
 private func rtGeneratorDestroy(frame: *u8, dispatch: *const u8) -> void;
 
 template[T: type]
+private union GeneratorSlot {
+    var empty: u8 = 0;
+    var item: T;
+}
+
+template[T: type]
 #[noncopyable]
 public struct Generator {
     private var frame: *u8;
@@ -23,14 +29,12 @@ public struct Generator {
         if (self.frame == nullptr || self.dispatch == nullptr) {
             return optional[T]();
         }
-        const buf = allocBuffer[T](1);
-        const status = rtGeneratorSyncNext(self.frame, self.dispatch, ptrCast[*u8](buf.asMutPtr()));
+        var slot = GeneratorSlot[T]();
+        const status = rtGeneratorSyncNext(self.frame, self.dispatch, ptrCast[*u8](addrOf(slot.item)));
         if (status == 1) {
-            var val = move(*buf.asMutPtr());
-            freeBuffer[T](buf);
+            var val = move(slot).item;
             return optional[T](move(val));
         }
-        freeBuffer[T](buf);
         return optional[T]();
     }
 

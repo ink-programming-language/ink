@@ -60,6 +60,20 @@ namespace ink::toolchain::driver
         }
     } // namespace
 
+    fs::path reserveArtifactDirectory(const fs::path& Parent)
+    {
+        static std::atomic<unsigned long long> Sequence{};
+        constexpr unsigned MaxStagingAttempts = 32;
+        std::error_code Ec;
+        for (unsigned Attempt = 0; Attempt < MaxStagingAttempts; ++Attempt)
+        {
+            auto Candidate = Parent / (".ink-" + std::to_string(currentProcessId()) + "-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "-" + std::to_string(++Sequence));
+            INK_RETURN_IF(fs::create_directory(Candidate, Ec), Candidate);
+            INK_RETURN_IF(Ec, {});
+        }
+        return {};
+    }
+
     bool EmitPlan::selects(EmitKind Kind) const noexcept
     {
         return std::ranges::contains(Outputs, Kind, &EmitDescriptor::Kind);
@@ -68,9 +82,12 @@ namespace ink::toolchain::driver
     std::expected<EmitPlan, core::Diagnostic> planEmits(const DriverCompileRequest& Request)
     {
         INK_RETURN_UNEXPECTED_IF(Request.VerifyDiagnostics && !Request.EmitKinds.empty(), core::makeDiagnostic<core::DiagnosticKind::DriverInvalidArgument>({}, "--verify-diagnostics", "cannot be combined with explicit --emit"));
-        INK_RETURN_UNEXPECTED_IF(!supportsCrateType(Request.OutputCrateType), core::makeDiagnostic<core::DiagnosticKind::DriverInvalidArgument>({}, "--crate-type", "unsupported crate type '" + std::string(crateTypeName(Request.OutputCrateType)) + "'"));
+        const auto Crates = crateDescriptors();
+        const auto Crate = std::ranges::find(Crates, Request.OutputCrateType, &CrateDescriptor::Kind);
+        INK_RETURN_UNEXPECTED_IF(Crate == Crates.end() || !Crate->Supported, core::makeDiagnostic<core::DiagnosticKind::DriverInvalidArgument>({}, "--crate-type", "unsupported crate type '" + std::string(crateTypeName(Request.OutputCrateType)) + "'"));
         EmitPlan Plan;
-        for (const auto Kind : Request.EmitKinds)
+        const auto Kinds = Request.EmitKinds.empty() && !Request.VerifyDiagnostics ? Crate->DefaultOutputs : std::span<const EmitKind>(Request.EmitKinds);
+        for (const auto Kind : Kinds)
         {
             const auto* Desc = describeEmit(Kind);
             INK_RETURN_UNEXPECTED_IF(!Desc || Desc->Stage == EmitStage::Unsupported, core::makeDiagnostic<core::DiagnosticKind::DriverInvalidArgument>({}, "--emit", "unsupported output kind '" + std::string(emitKindName(Kind)) + "'"));
@@ -84,25 +101,9 @@ namespace ink::toolchain::driver
                 Plan.Primary = Desc;
             }
         }
-        if (Plan.selects(EmitKind::Link) && Request.OutputCrateType != CrateType::Bin && Request.OutputCrateType != CrateType::Dylib && Request.OutputCrateType != CrateType::StaticLib)
+        if (Plan.selects(EmitKind::Link) && !std::ranges::contains(Crate->DefaultOutputs, EmitKind::Link))
         {
             return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverInvalidArgument>({}, "--emit=link", "requires --crate-type=bin, dylib, or staticlib"));
-        }
-        if (Plan.Outputs.empty() && !Request.VerifyDiagnostics)
-        {
-            if (Request.OutputCrateType == CrateType::Lib)
-            {
-                const auto* ObjDesc = describeEmit(EmitKind::Obj);
-                const auto* MetaDesc = describeEmit(EmitKind::InkMeta);
-                Plan.Outputs.push_back(ObjDesc);
-                Plan.Outputs.push_back(MetaDesc);
-                Plan.Primary = MetaDesc;
-            }
-            else
-            {
-                Plan.Primary = describeEmit(EmitKind::Obj);
-                Plan.Outputs.push_back(Plan.Primary);
-            }
         }
         if (Request.OutputInkMetaFile.has_value() && Request.OutputFile.has_value() && Plan.Primary != nullptr && Plan.Primary->Kind == EmitKind::InkMeta)
         {
@@ -131,8 +132,7 @@ namespace ink::toolchain::driver
         {
             if (!E.Directory.empty())
             {
-                fs::remove(E.stagedPath(), Ec);
-                fs::remove(E.Directory, Ec);
+                fs::remove_all(E.Directory, Ec);
             }
         }
     }
@@ -143,39 +143,89 @@ namespace ink::toolchain::driver
         return false;
     }
 
-    bool ArtifactWriter::validate()
+    void ArtifactWriter::protectInput(std::string Path)
+    {
+        ProtectedInputs.addInput(std::move(Path));
+    }
+
+    DeliveryPlan ArtifactWriter::deliveryPlan(bool PackagePublished) const
+    {
+        DeliveryPlan Plan = ProtectedInputs;
+        for (const auto& Input : Request.InputFiles)
+        {
+            Plan.addInput(pathToUtf8(Input));
+        }
+        for (const auto& E : Entries)
+        {
+            if (PackagePublished && E.Kind == EmitKind::InkMeta)
+            {
+                Plan.addInput(pathToUtf8(E.Output));
+            }
+            else
+            {
+                Plan.addOutput(pathToUtf8(E.Output));
+            }
+        }
+        return Plan;
+    }
+
+    std::expected<void, core::Diagnostic> DeliveryPlan::validate() const
     {
         std::error_code Ec;
         std::vector<fs::path> Occupied;
-        Occupied.reserve(Request.InputFiles.size() + Entries.size());
-        for (const auto& Input : Request.InputFiles)
+        Occupied.reserve(InputPaths.size() + OutputPaths.size());
+        for (const auto& Input : InputPaths)
         {
-            Occupied.push_back(normalizedPath(Input, Ec));
-            INK_RETURN_IF(Ec, fail(Input, "cannot resolve input path"));
+            const auto Native = pathFromUtf8(Input);
+            INK_RETURN_UNEXPECTED_IF(!Native, core::makeDiagnostic<core::DiagnosticKind::DriverArtifactWriteFailed>({}, Input, "invalid input path"));
+            Occupied.push_back(normalizedPath(*Native, Ec));
+            INK_RETURN_UNEXPECTED_IF(Ec, core::makeDiagnostic<core::DiagnosticKind::DriverArtifactWriteFailed>({}, Input, "cannot resolve input path"));
         }
-        for (const Entry& E : Entries)
+        for (const auto& Output : OutputPaths)
         {
-            const auto Path = normalizedPath(E.Output, Ec);
-            INK_RETURN_IF(Ec || !E.Output.has_filename(), fail(E.Output, "invalid output path"));
+            const auto Fail = [&](std::string_view Reason)
+            {
+                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverArtifactWriteFailed>({}, Output, std::string(Reason)));
+            };
+            const auto Native = pathFromUtf8(Output);
+            INK_RETURN_IF(!Native || !Native->has_filename(), Fail("invalid output path"));
+            const auto Path = normalizedPath(*Native, Ec);
+            INK_RETURN_IF(Ec, Fail("invalid output path"));
             const fs::file_status LinkStatus = fs::symlink_status(Path, Ec);
-            INK_RETURN_IF(Ec && LinkStatus.type() != fs::file_type::not_found, fail(E.Output, "unable to inspect output path"));
+            INK_RETURN_IF(Ec && LinkStatus.type() != fs::file_type::not_found, Fail("unable to inspect output path"));
             Ec.clear();
             const bool Exists = LinkStatus.type() != fs::file_type::not_found;
-            INK_RETURN_IF(Exists && (fs::is_symlink(LinkStatus) || !fs::is_regular_file(LinkStatus)), fail(E.Output, "output is not a regular file"));
+            INK_RETURN_IF(Exists && (fs::is_symlink(LinkStatus) || !fs::is_regular_file(LinkStatus)), Fail("output is not a regular file"));
             for (const auto& Other : Occupied)
             {
-                INK_RETURN_IF(samePath(Path, Other) || (Exists && fs::exists(Other, Ec) && !Ec && fs::equivalent(Path, Other, Ec)), fail(E.Output, "output would overwrite a source or another output"));
-                INK_RETURN_IF(Ec, fail(E.Output, "unable to compare file identities"));
+                INK_RETURN_IF(samePath(Path, Other) || (Exists && fs::exists(Other, Ec) && !Ec && fs::equivalent(Path, Other, Ec)), Fail("output would overwrite a source or another output"));
+                INK_RETURN_IF(Ec, Fail("unable to compare file identities"));
             }
             Occupied.push_back(Path);
         }
-        return true;
+        return {};
+    }
+
+    bool ArtifactWriter::validate(bool PackagePublished)
+    {
+        auto Valid = deliveryPlan(PackagePublished).validate();
+        if (!Valid)
+        {
+            Diagnostics.report(std::move(Valid.error()));
+        }
+        return Valid.has_value();
     }
 
     bool ArtifactWriter::prepare(const EmitPlan& Plan, const PackageInputs& Package, const ResolvedTargetSpec& Target)
     {
         const auto Directory = Request.OutDir.value_or(Request.PackageRoot.value_or(Request.InputFiles.front().parent_path()));
-        for (const auto* Desc : Plan.Outputs)
+        auto Outputs = Plan.Outputs;
+        // Reserve the cache manifest even when only a user object or link image is requested.
+        if (Plan.publishesPackage() && !Plan.selects(EmitKind::InkMeta))
+        {
+            Outputs.push_back(describeEmit(EmitKind::InkMeta));
+        }
+        for (const auto* Desc : Outputs)
         {
             const bool PerFile = Desc->Scope == EmitScope::File;
             const auto Count = PerFile ? Package.Files.size() : 1U;
@@ -220,11 +270,10 @@ namespace ink::toolchain::driver
                 {
                     Output = *Request.OutputFile;
                 }
-                Entries.push_back(Entry{Desc->Kind, I, Output, {}});
+                Entries.push_back(Entry{Desc->Kind, I, Output, {}, Plan.selects(Desc->Kind)});
             }
         }
-        INK_RETURN_IF(!validate(), false);
-        static std::atomic<unsigned long long> Sequence{};
+        INK_RETURN_IF(!validate(false), false);
         std::error_code Ec;
         for (auto& E : Entries)
         {
@@ -234,21 +283,12 @@ namespace ink::toolchain::driver
                 fs::create_directories(Parent, Ec);
                 INK_RETURN_IF(Ec, fail(E.Output, "unable to create output directory"));
             }
-            // Exclusive creation reserves both names on the destination volume.
-            constexpr unsigned MaxStagingAttempts = 32;
-            for (unsigned Attempt = 0; Attempt < MaxStagingAttempts; ++Attempt)
+            // Only PackageCompiler may commit the generation manifest.
+            if (E.Kind == EmitKind::InkMeta)
             {
-                auto Candidate = Parent / (".ink-" + std::to_string(currentProcessId()) + "-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "-" + std::to_string(++Sequence));
-                if (fs::create_directory(Candidate, Ec))
-                {
-                    E.Directory = std::move(Candidate);
-                    break;
-                }
-                if (Ec)
-                {
-                    break;
-                }
+                continue;
             }
+            E.Directory = reserveArtifactDirectory(Parent);
             INK_RETURN_IF(E.Directory.empty(), fail(E.Output, "could not reserve temporary output"));
         }
         return true;
@@ -280,7 +320,7 @@ namespace ink::toolchain::driver
         std::vector<fs::path> Result;
         for (const auto& E : Entries)
         {
-            if (E.Kind != EmitKind::DepInfo)
+            if (E.Requested && E.Kind != EmitKind::DepInfo)
             {
                 Result.push_back(E.Output);
             }
@@ -295,6 +335,18 @@ namespace ink::toolchain::driver
             INK_RETURN_IF(!E.Directory.empty() && samePath(E.stagedPath(), StagedPath), E.Output);
         }
         return std::nullopt;
+    }
+
+    void ArtifactWriter::consume(const core::Diagnostic& Entry)
+    {
+        if (Entry.Kind == core::DiagnosticKind::CodeGenArtifactWriteFailed)
+        {
+            auto Error = Entry;
+            remapDiagnosticPath(Error);
+            Diagnostics.report(std::move(Error));
+            return;
+        }
+        Diagnostics.report(Entry);
     }
 
     void ArtifactWriter::remapDiagnosticPath(core::Diagnostic& Error) const
@@ -329,60 +381,99 @@ namespace ink::toolchain::driver
         return Out.good() || fail(Target->Output, "failed to write or close output artifact");
     }
 
-    bool ArtifactWriter::Entry::publish(bool KeepBackup)
+    bool ArtifactWriter::addLinkCompanion(std::string_view Path)
     {
-        std::error_code Ec;
-        if (KeepBackup && fs::exists(Output, Ec))
-        {
-            BackedUp = atomicReplaceFile(Output, backupPath());
-            INK_RETURN_IF(!BackedUp, false);
-        }
-        Published = !Ec && atomicReplaceFile(stagedPath(), Output);
-        return Published;
+        const auto Native = pathFromUtf8(Path);
+        const auto* Link = findEntry(EmitKind::Link, 0);
+        INK_RETURN_IF(!Native || !Link || Native->parent_path() != Link->Directory || !Native->has_filename() || Native->filename() == "." || Native->filename() == "..", fail({}, "invalid staged link companion"));
+        Entries.push_back({EmitKind::Link, Entries.size(), Link->Output.parent_path() / Native->filename(), Link->Directory});
+        return true;
     }
 
-    void ArtifactWriter::rollback()
+    std::expected<void, core::Diagnostic> publishArtifacts(std::span<const PendingArtifact> Artifacts)
     {
-        // Restore in reverse order. Never remove a backup if restoring it fails.
-        std::error_code Ec;
-        for (auto It = Entries.rbegin(); It != Entries.rend(); ++It)
+        struct Replacement
         {
-            if (It->BackedUp)
+                fs::path BackupDir;
+                bool BackedUp = false;
+                bool Published = false;
+        };
+
+        std::vector<Replacement> Changes(Artifacts.size());
+        std::error_code Ec;
+        for (std::size_t I = 0; I < Artifacts.size(); ++I)
+        {
+            const auto& Art = Artifacts[I];
+            auto& Change = Changes[I];
+            bool Ready = true;
+            if (Artifacts.size() > 1U && fs::exists(Art.Output, Ec))
             {
-                const auto Backup = It->backupPath();
-                if (!atomicReplaceFile(Backup, It->Output))
-                {
-                    fail(Backup, "could not restore previous output, backup retained");
-                }
+                // Store backups outside the producer's temporary directory so a failed restore can be recovered.
+                Change.BackupDir = reserveArtifactDirectory(Art.Output.parent_path());
+                Change.BackedUp = !Change.BackupDir.empty() && atomicReplaceFile(Art.Output, Change.BackupDir / "previous");
+                Ready = Change.BackedUp;
             }
-            else if (It->Published)
+            Change.Published = Ready && !Ec && atomicReplaceFile(Art.Staged, Art.Output);
+            if (!Change.Published)
             {
-                fs::remove(It->Output, Ec);
+                std::string Reason = "could not publish output";
+                for (std::size_t N = I + 1; N > 0; --N)
+                {
+                    const auto& Previous = Changes[N - 1];
+                    const auto& Output = Artifacts[N - 1].Output;
+                    if (Previous.BackedUp)
+                    {
+                        const auto Backup = Previous.BackupDir / "previous";
+                        if (!atomicReplaceFile(Backup, Output))
+                        {
+                            Reason += ", could not restore previous output, backup retained at " + pathToUtf8(Backup);
+                        }
+                    }
+                    else if (Previous.Published)
+                    {
+                        fs::remove(Output, Ec);
+                    }
+                    if (!Previous.BackupDir.empty())
+                    {
+                        fs::remove(Previous.BackupDir, Ec);
+                    }
+                }
+                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverArtifactWriteFailed>({}, pathToUtf8(Art.Output), Reason));
             }
         }
+        for (const auto& Change : Changes)
+        {
+            if (Change.BackedUp)
+            {
+                fs::remove(Change.BackupDir / "previous", Ec);
+                fs::remove(Change.BackupDir, Ec);
+            }
+        }
+        return {};
     }
 
     bool ArtifactWriter::publish(std::vector<fs::path>& Files)
     {
-        INK_RETURN_IF(!validate(), false);
-        // A single atomic replacement never needs a backup for a later failure.
-        const bool KeepBackups = Entries.size() > 1U;
-        for (auto& E : Entries)
-        {
-            if (!E.publish(KeepBackups))
-            {
-                rollback();
-                return fail(E.Output, "could not publish output");
-            }
-        }
-        std::error_code Ec;
+        INK_RETURN_IF(!validate(true), false);
+        std::vector<PendingArtifact> Pending;
         for (const auto& E : Entries)
         {
-            if (E.BackedUp)
+            if (E.Kind != EmitKind::InkMeta)
             {
-                fs::remove(E.backupPath(), Ec);
+                Pending.push_back({E.stagedPath(), E.Output});
             }
-            Files.push_back(E.Output);
+        }
+        if (auto Published = publishArtifacts(Pending); !Published)
+        {
+            Diagnostics.report(std::move(Published.error()));
+            return false;
+        }
+        for (const auto& E : Entries)
+        {
+            if (E.Requested)
+            {
+                Files.push_back(E.Output);
+            }
         }
         return true;
     }

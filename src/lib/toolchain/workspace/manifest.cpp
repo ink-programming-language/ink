@@ -1,13 +1,14 @@
 #include "ink/toolchain/workspace/manifest.h"
+#include "ink/toolchain/workspace/workspace_path.h"
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/name/module_names.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/core/support/native_path.h"
 #include "ink/core/support/unicode.h"
-#include "toml_codec.h"
+#include "ink/toolchain/formats/toml_codec.h"
 
-#include <utf8proc.h>
+#include "ink/lexical/identifier.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -23,29 +24,9 @@ namespace ink::toolchain::workspace
     {
         namespace fs = std::filesystem;
 
-        std::string toForwardSlashes(std::string Text)
-        {
-            std::replace(Text.begin(), Text.end(), '\\', '/');
-            return Text;
-        }
-
-        std::string utf8Path(const fs::path& Path)
-        {
-            return toForwardSlashes(driver::pathToUtf8(Path));
-        }
-
-        fs::path fromUtf8Path(std::string_view Text)
-        {
-            if (auto Parsed = core::pathFromUtf8(Text); Parsed.has_value())
-            {
-                return std::move(*Parsed);
-            }
-            return fs::path(std::string(Text));
-        }
-
         std::expected<std::string, core::Diagnostic> readManifestBytes(std::string_view PathText)
         {
-            const fs::path Native = fromUtf8Path(PathText);
+            INK_TRY_ASSIGN(const auto Native, workspacePath<core::DiagnosticKind::WorkspaceManifestParseFailed>(PathText));
             std::error_code Ec;
             const auto Size = fs::file_size(Native, Ec);
             INK_RETURN_UNEXPECTED_IF(Ec, core::makeDiagnostic<core::DiagnosticKind::WorkspaceManifestParseFailed>({}, std::string(PathText), "unable to inspect manifest file: " + Ec.message()));
@@ -72,7 +53,9 @@ namespace ink::toolchain::workspace
                 return std::unexpected("directory path cannot be empty");
             }
             std::string Clean = toForwardSlashes(std::string(Raw));
-            const fs::path P = fromUtf8Path(Clean).lexically_normal();
+            const auto Native = core::pathFromUtf8(Clean);
+            INK_RETURN_UNEXPECTED_IF(!Native, std::string("expected a UTF-8 directory path without embedded NUL"));
+            const fs::path P = Native->lexically_normal();
             if (P.is_absolute())
             {
                 return std::unexpected("expected relative directory path, got '" + std::string(Raw) + "'");
@@ -98,26 +81,20 @@ namespace ink::toolchain::workspace
             return Text.starts_with("http://") || Text.starts_with("https://");
         }
 
-        std::string resolveRelativeToDir(std::string_view BaseDir, std::string_view RelativeOrAbs)
+        std::expected<std::string, core::Diagnostic> resolveRelativeToDir(std::string_view BaseDir, std::string_view RelativeOrAbs)
         {
+            INK_TRY_ASSIGN(const auto P, workspacePath<core::DiagnosticKind::WorkspaceManifestParseFailed>(RelativeOrAbs));
             if (RelativeOrAbs.empty() || isHttpUrl(RelativeOrAbs))
             {
                 return std::string(RelativeOrAbs);
             }
-            const fs::path P = fromUtf8Path(RelativeOrAbs);
-            if (P.is_absolute())
-            {
-                std::error_code Ec;
-                const fs::path Norm = fs::weakly_canonical(P, Ec);
-                return Ec ? utf8Path(P.lexically_normal()) : utf8Path(Norm);
-            }
-            const fs::path Joined = fromUtf8Path(BaseDir) / P;
+            const fs::path Joined = P.is_absolute() ? P : core::validatedPath(BaseDir) / P;
             std::error_code Ec;
             const fs::path Norm = fs::weakly_canonical(Joined, Ec);
             return Ec ? utf8Path(Joined.lexically_normal()) : utf8Path(Norm);
         }
 
-        std::expected<void, core::Diagnostic> checkAllowedKeys(const detail::TomlTable& Table, std::initializer_list<std::string_view> Allowed, std::string_view ManifestPath, std::string_view SectionName)
+        std::expected<void, core::Diagnostic> checkAllowedKeys(const formats::TomlTable& Table, std::initializer_list<std::string_view> Allowed, std::string_view ManifestPath, std::string_view SectionName)
         {
             for (const auto& [Key, Val] : Table)
             {
@@ -141,7 +118,7 @@ namespace ink::toolchain::workspace
                 ProfileOverrides Overrides;
         };
 
-        std::expected<RawProfileDecl, core::Diagnostic> parseRawProfile(std::string_view Name, const detail::TomlTable& Table, std::string_view ManifestPath)
+        std::expected<RawProfileDecl, core::Diagnostic> parseRawProfile(std::string_view Name, const formats::TomlTable& Table, std::string_view ManifestPath)
         {
             INK_TRY(checkAllowedKeys(Table, {"inherits", "build-mode", "opt-level", "debug-info", "reloc-model", "code-model", "strip"}, ManifestPath, "profile." + std::string(Name)));
             RawProfileDecl Decl;
@@ -210,7 +187,7 @@ namespace ink::toolchain::workspace
             return Decl;
         }
 
-        std::expected<std::unordered_map<std::string, ProfileSpec>, core::Diagnostic> resolveProfiles(const detail::TomlTable* ProfilesTable, std::string_view ManifestPath)
+        std::expected<std::unordered_map<std::string, ProfileSpec>, core::Diagnostic> resolveProfiles(const formats::TomlTable* ProfilesTable, std::string_view ManifestPath)
         {
             std::unordered_map<std::string, RawProfileDecl> RawDecls;
             if (ProfilesTable != nullptr)
@@ -287,7 +264,7 @@ namespace ink::toolchain::workspace
             return Resolved;
         }
 
-        std::expected<DependencyDecl, core::Diagnostic> parseDependencyEntry(std::string_view DepName, const detail::TomlValue& Value, std::string_view ManifestPath, std::string_view ManifestDir, const WorkspaceManifestSpec* Workspace, bool AllowWorkspaceInherit)
+        std::expected<DependencyDecl, core::Diagnostic> parseDependencyEntry(std::string_view DepName, const formats::TomlValue& Value, std::string_view ManifestPath, std::string_view ManifestDir, const WorkspaceManifestSpec* Workspace, bool AllowWorkspaceInherit)
         {
             const bool IsStdDep = isValidStdPackageName(DepName);
             if (!IsStdDep)
@@ -408,7 +385,7 @@ namespace ink::toolchain::workspace
                 const auto* PathStr = Tab->at("path").asString();
                 INK_RETURN_UNEXPECTED_IF(PathStr == nullptr || PathStr->empty(), manifestError(ManifestPath, "dependency '" + Decl.Name + "' path must be a non-empty string"));
                 Decl.Origin = PackageOriginKind::LocalPath;
-                Decl.LocalPath = resolveRelativeToDir(ManifestDir, *PathStr);
+                INK_TRY_ASSIGN(Decl.LocalPath, resolveRelativeToDir(ManifestDir, *PathStr));
             }
             else if (HasGit)
             {
@@ -428,14 +405,14 @@ namespace ink::toolchain::workspace
                 const auto* MetaStr = Tab->at("meta").asString();
                 INK_RETURN_UNEXPECTED_IF(MetaStr == nullptr || MetaStr->empty(), manifestError(ManifestPath, "dependency '" + Decl.Name + "' meta must be a non-empty string"));
                 Decl.Origin = PackageOriginKind::PrebuiltMetadata;
-                Decl.PrebuiltInkMetaPath = resolveRelativeToDir(ManifestDir, *MetaStr);
+                INK_TRY_ASSIGN(Decl.PrebuiltInkMetaPath, resolveRelativeToDir(ManifestDir, *MetaStr));
             }
             else if (HasIndex)
             {
                 const auto* IndexStr = Tab->at("index").asString();
                 INK_RETURN_UNEXPECTED_IF(IndexStr == nullptr || IndexStr->empty(), manifestError(ManifestPath, "dependency '" + Decl.Name + "' index must be a non-empty string"));
                 Decl.Origin = PackageOriginKind::PrebuiltIndex;
-                Decl.PrebuiltIndexLocation = isHttpUrl(*IndexStr) ? *IndexStr : resolveRelativeToDir(ManifestDir, *IndexStr);
+                INK_TRY_ASSIGN(Decl.PrebuiltIndexLocation, resolveRelativeToDir(ManifestDir, *IndexStr));
             }
             else
             {
@@ -453,7 +430,7 @@ namespace ink::toolchain::workspace
             {
                 const auto* RootStr = It->second.asString();
                 INK_RETURN_UNEXPECTED_IF(RootStr == nullptr || RootStr->empty(), manifestError(ManifestPath, "dependency '" + Decl.Name + "' resource-root must be a non-empty string"));
-                Decl.ExplicitResourceRoot = resolveRelativeToDir(ManifestDir, *RootStr);
+                INK_TRY_ASSIGN(Decl.ExplicitResourceRoot, resolveRelativeToDir(ManifestDir, *RootStr));
             }
             if (const auto It = Tab->find("default-features"); It != Tab->end())
             {
@@ -465,7 +442,7 @@ namespace ink::toolchain::workspace
             return Decl;
         }
 
-        std::expected<void, core::Diagnostic> flattenConfigTable(const detail::TomlTable& Table, const std::string& Prefix, std::unordered_map<std::string, ConfigValue>& Out, std::string_view ManifestPath)
+        std::expected<void, core::Diagnostic> flattenConfigTable(const formats::TomlTable& Table, const std::string& Prefix, std::unordered_map<std::string, ConfigValue>& Out, std::string_view ManifestPath)
         {
             for (const auto& [RawKey, Val] : Table)
             {
@@ -503,7 +480,7 @@ namespace ink::toolchain::workspace
             return {};
         }
 
-        std::expected<PackageManifestSpec, core::Diagnostic> parsePackageFromDocument(const detail::TomlTable& Root, std::string_view ManifestPath, const WorkspaceManifestSpec* Workspace, bool IsWorkspaceRoot)
+        std::expected<PackageManifestSpec, core::Diagnostic> parsePackageFromDocument(const formats::TomlTable& Root, std::string_view ManifestPath, const WorkspaceManifestSpec* Workspace, bool IsWorkspaceRoot)
         {
             INK_TRY(checkAllowedKeys(Root, {"package", "workspace", "dependencies", "dev-dependencies", "features", "config", "comptime", "profile", "native", "test", "registries"}, ManifestPath, "root"));
             if (!IsWorkspaceRoot && Root.contains("profile"))
@@ -517,7 +494,7 @@ namespace ink::toolchain::workspace
             INK_TRY(checkAllowedKeys(PkgTab, {"name", "version", "ink-version", "kind", "src-root", "unit-tests", "integration-tests", "ui-tests", "no-core", "inputs"}, ManifestPath, "package"));
 
             PackageManifestSpec Spec;
-            const fs::path ManifestFs = fromUtf8Path(ManifestPath);
+            const fs::path ManifestFs = core::validatedPath(ManifestPath);
             std::error_code Ec;
             const fs::path CanonicalManifest = fs::weakly_canonical(ManifestFs, Ec);
             const fs::path EffectiveManifest = Ec ? ManifestFs.lexically_normal() : CanonicalManifest;
@@ -778,22 +755,24 @@ namespace ink::toolchain::workspace
                 const struct LimitKeyMap
                 {
                         std::string_view TomlKey;
-                        std::string_view OverrideKey;
+                        core::ConfigKind Kind;
                 } LimitMaps[] = {
-                    {"max-steps", "comptime_max_steps"},
-                    {"max-call-depth", "comptime_max_call_depth"},
-                    {"max-heap-bytes", "comptime_max_heap_bytes"},
-                    {"max-heap-slots", "comptime_max_heap_slots"},
-                    {"max-template-depth", "template_max_depth"},
+#define INK_CONFIG_SEMA_LIMIT(Kind, EnvironmentName, SnakeKey, CliFlag, TomlKey, Type, DefaultValue, Minimum) {TomlKey, core::ConfigKind::Kind},
+#include "ink/core/config/config.def"
+#undef INK_CONFIG_SEMA_LIMIT
                 };
                 for (const auto& Entry : LimitMaps)
                 {
+                    if (Entry.TomlKey.empty())
+                    {
+                        continue;
+                    }
                     if (const auto F = Tab->find(Entry.TomlKey); F != Tab->end())
                     {
                         const auto* Num = F->second.asInteger();
                         INK_RETURN_UNEXPECTED_IF(Num == nullptr, manifestError(ManifestPath, "[comptime]." + std::string(Entry.TomlKey) + " must be a TOML integer"));
                         INK_RETURN_UNEXPECTED_IF(*Num < 0, manifestError(ManifestPath, "[comptime]." + std::string(Entry.TomlKey) + " cannot be negative"));
-                        auto Status = Spec.LimitOverrides.parseAndAddOverride(std::string(Entry.OverrideKey) + "=" + std::to_string(*Num));
+                        auto Status = Spec.LimitOverrides.set(Entry.Kind, std::to_string(*Num));
                         if (!Status)
                         {
                             return std::unexpected(manifestError(ManifestPath, "invalid [comptime]." + std::string(Entry.TomlKey) + " value " + std::to_string(*Num)));
@@ -821,7 +800,15 @@ namespace ink::toolchain::workspace
                     {
                         const auto* Str = Elem.asString();
                         INK_RETURN_UNEXPECTED_IF(Str == nullptr || Str->empty(), manifestError(ManifestPath, "[native]." + std::string(Field) + " elements must be non-empty strings"));
-                        Dest.push_back(ResolvePaths ? resolveRelativeToDir(Spec.RootDir, *Str) : *Str);
+                        if (ResolvePaths)
+                        {
+                            INK_TRY_ASSIGN(auto Resolved, resolveRelativeToDir(Spec.RootDir, *Str));
+                            Dest.push_back(std::move(Resolved));
+                        }
+                        else
+                        {
+                            Dest.push_back(*Str);
+                        }
                     }
                     return {};
                 };
@@ -854,8 +841,9 @@ namespace ink::toolchain::workspace
                         {
                             const auto F = PTab->find("kind");
                             const auto* S = F != PTab->end() ? F->second.asString() : nullptr;
-                            INK_RETURN_UNEXPECTED_IF(S == nullptr || (*S != "static" && *S != "dylib"), manifestError(ManifestPath, "[[native.providers]].kind must be 'static' or 'dylib'"));
-                            Prov.Kind = (*S == "dylib") ? target::NativeProviderKind::Dylib : target::NativeProviderKind::Static;
+                            const auto Kind = S != nullptr ? target::parseNativeProviderKind(*S) : std::nullopt;
+                            INK_RETURN_UNEXPECTED_IF(!Kind.has_value(), manifestError(ManifestPath, "[[native.providers]].kind must be 'static' or 'dylib'"));
+                            Prov.Kind = *Kind;
                         }
                         {
                             const auto F = PTab->find("symbols");
@@ -929,7 +917,7 @@ namespace ink::toolchain::workspace
             const std::string ParentRel = (Clean == "*") ? "." : Clean.substr(0U, Clean.size() - 2U);
             auto NormParent = normalizeRelativeDirPath(ParentRel);
             INK_RETURN_UNEXPECTED_IF(!NormParent, manifestError(ManifestPath, "invalid workspace member glob '" + Clean + "': " + NormParent.error()));
-            const fs::path SearchDir = (*NormParent == ".") ? fromUtf8Path(WorkspaceRootDir) : (fromUtf8Path(WorkspaceRootDir) / fromUtf8Path(*NormParent));
+            const fs::path SearchDir = (*NormParent == ".") ? core::validatedPath(WorkspaceRootDir) : (core::validatedPath(WorkspaceRootDir) / core::validatedPath(*NormParent));
             std::error_code Ec;
             if (!fs::exists(SearchDir, Ec) || Ec || !fs::is_directory(SearchDir, Ec) || Ec)
             {
@@ -1179,150 +1167,11 @@ namespace ink::toolchain::workspace
         {
             return std::unexpected("key must not be empty");
         }
-        auto NormalizeSegment = [](std::string_view Seg) -> std::expected<std::string, std::string>
+        const auto NormalizeSegment = [](std::string_view Segment) -> std::expected<std::string, std::string>
         {
-            if (Seg.empty())
-            {
-                return std::unexpected("empty key segment is not permitted");
-            }
-            if (Seg == "_")
-            {
-                return std::unexpected("standalone '_' is not a valid key identifier");
-            }
-            // Validate UTF-8 and normalize to Unicode 15.1 NFC via utf8proc.
-            std::size_t Offset = 0U;
-            while (Offset < Seg.size())
-            {
-                const auto Dec = core::decodeUtf8(Seg, Offset);
-                if (!Dec.Valid || !core::isUnicodeScalarValue(Dec.Value))
-                {
-                    return std::unexpected("key segment contains invalid UTF-8");
-                }
-                Offset += Dec.Length;
-            }
-            utf8proc_uint8_t* NfcPtr = nullptr;
-            const utf8proc_ssize_t NfcLen = utf8proc_map(reinterpret_cast<const utf8proc_uint8_t*>(Seg.data()), static_cast<utf8proc_ssize_t>(Seg.size()), &NfcPtr, static_cast<utf8proc_option_t>(UTF8PROC_STABLE | UTF8PROC_COMPOSE));
-            if (NfcLen < 0 || NfcPtr == nullptr)
-            {
-                std::free(NfcPtr);
-                return std::unexpected("failed to normalize key segment to Unicode NFC");
-            }
-            std::string Normalized(reinterpret_cast<const char*>(NfcPtr), static_cast<std::size_t>(NfcLen));
-            std::free(NfcPtr);
-
-            // Check identifier start/continue using utf8proc Unicode categories.
-            std::size_t Pos = 0U;
-            bool First = true;
-            while (Pos < Normalized.size())
-            {
-                const auto Dec = core::decodeUtf8(Normalized, Pos);
-                if (!Dec.Valid)
-                {
-                    return std::unexpected("invalid UTF-8 after NFC normalization");
-                }
-                const char32_t Cp = Dec.Value;
-                const auto Cat = utf8proc_category(static_cast<utf8proc_int32_t>(Cp));
-                const bool IsStart = (Cp == U'_') || (Cp >= U'a' && Cp <= U'z') || (Cp >= U'A' && Cp <= U'Z') || Cat == UTF8PROC_CATEGORY_LU || Cat == UTF8PROC_CATEGORY_LL || Cat == UTF8PROC_CATEGORY_LT || Cat == UTF8PROC_CATEGORY_LM || Cat == UTF8PROC_CATEGORY_LO || Cat == UTF8PROC_CATEGORY_NL;
-                const bool IsContinue = IsStart || (Cp >= U'0' && Cp <= U'9') || Cat == UTF8PROC_CATEGORY_MN || Cat == UTF8PROC_CATEGORY_MC || Cat == UTF8PROC_CATEGORY_ND || Cat == UTF8PROC_CATEGORY_PC;
-                if (First ? !IsStart : !IsContinue)
-                {
-                    return std::unexpected("key segment must be one complete UTF-8 identifier");
-                }
-                First = false;
-                Pos += Dec.Length;
-            }
-
-            // Reject Ink keywords (matching frontend::tokenizer::classifyIdentifier).
-            static constexpr std::string_view ReservedKeywords[] = {
-                "as",
-                "async",
-                "await",
-                "bool",
-                "break",
-                "case",
-                "catch",
-                "char",
-                "class",
-                "comptime",
-                "const",
-                "continue",
-                "default",
-                "defer",
-                "delete",
-                "do",
-                "else",
-                "enum",
-                "export",
-                "extend",
-                "extern",
-                "f32",
-                "f64",
-                "false",
-                "final",
-                "for",
-                "from",
-                "func",
-                "gen",
-                "i16",
-                "i32",
-                "i64",
-                "i8",
-                "if",
-                "import",
-                "in",
-                "inline",
-                "interface",
-                "is",
-                "isize",
-                "match",
-                "module",
-                "move",
-                "mut",
-                "new",
-                "null",
-                "nullptr",
-                "operator",
-                "override",
-                "private",
-                "protected",
-                "public",
-                "quote",
-                "return",
-                "self",
-                "Self",
-                "splice",
-                "static",
-                "string",
-                "struct",
-                "super",
-                "switch",
-                "template",
-                "this",
-                "throw",
-                "true",
-                "try",
-                "type",
-                "typeof",
-                "u16",
-                "u32",
-                "u64",
-                "u8",
-                "union",
-                "unsafe",
-                "using",
-                "usize",
-                "var",
-                "virtual",
-                "void",
-                "where",
-                "while",
-                "yield",
-            };
-            if (std::ranges::contains(ReservedKeywords, std::string_view(Normalized)))
-            {
-                return std::unexpected("keyword '" + Normalized + "' is not a valid key identifier");
-            }
-            return Normalized;
+            auto Result = lexical::normalizeIdentifierSegment(Segment);
+            INK_RETURN_UNEXPECTED_IF(!Result, std::move(Result.error().Message));
+            return std::move(*Result);
         };
 
         if (!AllowDots)
@@ -1356,22 +1205,21 @@ namespace ink::toolchain::workspace
 
     bool isReservedStdPackageName(std::string_view Name) noexcept
     {
-        return Name == core::BuiltinPackage || Name.starts_with(std::string(core::BuiltinPackage) + ".");
+        return Name == core::BuiltinPackage || (Name.size() > core::BuiltinPackage.size() && Name.starts_with(core::BuiltinPackage) && Name[core::BuiltinPackage.size()] == '.');
     }
 
-    bool isValidStdPackageName(std::string_view Name) noexcept
+    bool isValidStdPackageName(std::string_view Name)
     {
-        const std::string Prefix = std::string(core::BuiltinPackage) + ".";
-        if (!Name.starts_with(Prefix))
+        if (Name.size() <= core::BuiltinPackage.size() + 1U || !Name.starts_with(core::BuiltinPackage) || Name[core::BuiltinPackage.size()] != '.')
         {
             return false;
         }
-        const std::string_view Sub = Name.substr(Prefix.size());
+        const std::string_view Sub = Name.substr(core::BuiltinPackage.size() + 1U);
         auto Norm = normalizeWorkspaceKey(Sub, false);
         return Norm.has_value() && *Norm == Sub && *Norm != core::DirectoryModuleName;
     }
 
-    bool isValidCanonicalTestName(std::string_view Name, std::optional<TestGraphKind>* OutKind) noexcept
+    bool isValidCanonicalTestName(std::string_view Name, std::optional<TestGraphKind>* OutKind)
     {
         const std::size_t FirstSep = Name.find("::");
         if (FirstSep == std::string_view::npos || FirstSep == 0U)
@@ -1457,7 +1305,7 @@ namespace ink::toolchain::workspace
     std::expected<std::string, core::Diagnostic> ManifestLoader::discoverWorkspaceRoot(std::string_view StartDir)
     {
         std::error_code Ec;
-        fs::path Current = fromUtf8Path(StartDir.empty() ? "." : StartDir);
+        INK_TRY_ASSIGN(auto Current, workspacePath<core::DiagnosticKind::WorkspaceManifestParseFailed>(StartDir.empty() ? "." : StartDir));
         if (fs::is_regular_file(Current, Ec) && !Ec)
         {
             Current = Current.parent_path();
@@ -1485,7 +1333,7 @@ namespace ink::toolchain::workspace
                 auto Text = readManifestBytes(utf8Path(Candidate));
                 if (Text)
                 {
-                    auto Parsed = detail::parseToml(*Text);
+                    auto Parsed = formats::parseToml(*Text);
                     if (Parsed && Parsed->contains("workspace"))
                     {
                         // Check if this enclosing workspace includes FirstManifestDir (or is FirstManifestDir itself).
@@ -1529,15 +1377,15 @@ namespace ink::toolchain::workspace
     std::expected<WorkspaceManifestSpec, core::Diagnostic> ManifestLoader::loadWorkspaceManifest(std::string_view ManifestPath)
     {
         INK_TRY_ASSIGN(const std::string Bytes, readManifestBytes(ManifestPath));
-        auto Parsed = detail::parseToml(Bytes);
+        auto Parsed = formats::parseToml(Bytes);
         if (!Parsed)
         {
             return std::unexpected(manifestError(ManifestPath, "TOML parse error at line " + std::to_string(Parsed.error().Line) + ": " + Parsed.error().Message));
         }
-        const detail::TomlTable& Root = *Parsed;
+        const formats::TomlTable& Root = *Parsed;
         INK_TRY(checkAllowedKeys(Root, {"package", "workspace", "dependencies", "dev-dependencies", "features", "config", "comptime", "profile", "native", "test", "registries"}, ManifestPath, "root"));
 
-        const fs::path ManifestFs = fromUtf8Path(ManifestPath);
+        const fs::path ManifestFs = core::validatedPath(ManifestPath);
         std::error_code Ec;
         const fs::path CanonicalManifest = fs::weakly_canonical(ManifestFs, Ec);
         const fs::path EffectiveManifest = Ec ? ManifestFs.lexically_normal() : CanonicalManifest;
@@ -1546,7 +1394,7 @@ namespace ink::toolchain::workspace
         Ws.ManifestPath = utf8Path(EffectiveManifest);
         Ws.WorkspaceRootDir = utf8Path(EffectiveManifest.parent_path());
 
-        const detail::TomlTable* ProfilesTab = nullptr;
+        const formats::TomlTable* ProfilesTab = nullptr;
         if (const auto PIt = Root.find("profile"); PIt != Root.end())
         {
             ProfilesTab = PIt->second.asTable();
@@ -1693,14 +1541,15 @@ namespace ink::toolchain::workspace
     std::expected<PackageManifestSpec, core::Diagnostic> ManifestLoader::loadPackageManifest(std::string_view ManifestPath, const WorkspaceManifestSpec* Workspace)
     {
         INK_TRY_ASSIGN(const std::string Bytes, readManifestBytes(ManifestPath));
-        auto Parsed = detail::parseToml(Bytes);
+        auto Parsed = formats::parseToml(Bytes);
         if (!Parsed)
         {
             return std::unexpected(manifestError(ManifestPath, "TOML parse error at line " + std::to_string(Parsed.error().Line) + ": " + Parsed.error().Message));
         }
         std::error_code Ec;
-        const fs::path NormManifest = fs::weakly_canonical(fromUtf8Path(ManifestPath), Ec);
-        const std::string ManifestUtf8 = Ec ? utf8Path(fromUtf8Path(ManifestPath).lexically_normal()) : utf8Path(NormManifest);
+        const fs::path ManifestFs = core::validatedPath(ManifestPath);
+        const fs::path NormManifest = fs::weakly_canonical(ManifestFs, Ec);
+        const std::string ManifestUtf8 = Ec ? utf8Path(ManifestFs.lexically_normal()) : utf8Path(NormManifest);
         const bool IsRoot = (Workspace == nullptr) || (Workspace->ManifestPath == ManifestUtf8);
         return parsePackageFromDocument(*Parsed, ManifestUtf8, Workspace, IsRoot);
     }

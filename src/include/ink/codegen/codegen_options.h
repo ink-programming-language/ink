@@ -1,6 +1,8 @@
 #ifndef INK_CODEGEN_CODEGEN_OPTIONS_H
 #define INK_CODEGEN_CODEGEN_OPTIONS_H
 
+#include "ink/target/target_context.h"
+
 #include <cstdint>
 #include <optional>
 #include <string_view>
@@ -143,6 +145,19 @@ namespace ink::codegen
 #include "ink/codegen/codegen_options.def"
 #undef INK_CODE_MODEL
         return std::nullopt;
+    }
+
+    constexpr RelocModelKind resolveDefaultRelocModel(RelocModelKind Requested, const target::TargetContext& Target) noexcept
+    {
+        if (Requested != RelocModelKind::Default)
+        {
+            return Requested;
+        }
+        if (Target.os() == target::TargetOS::Linux || Target.os() == target::TargetOS::MacOS || Target.arch() == target::TargetArch::X86_64 || Target.arch() == target::TargetArch::AArch64 || Target.arch() == target::TargetArch::RiscV64)
+        {
+            return RelocModelKind::PIC;
+        }
+        return RelocModelKind::Static;
     }
 } // namespace ink::codegen
 

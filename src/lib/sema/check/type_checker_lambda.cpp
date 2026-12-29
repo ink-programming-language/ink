@@ -3,8 +3,10 @@
 #include "ink/core/diagnostic/diagnostic.h"
 #include "ink/core/name/name_pool.h"
 #include "ink/core/support/macro_utils.h"
+#include "ink/core/name/module_names.h"
 #include "ink/hir/hir_builder.h"
 #include "ink/sema/check/conversion_checker.h"
+#include "ink/sema/comptime/comptime_evaluator.h"
 #include "ink/sema/comptime/comptime_value.h"
 #include "ink/sema/diagnostics/lint_registry.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
@@ -83,48 +85,7 @@ namespace ink::sema
             const auto EvalAttrs = AttrResolver.evalDeclAttributes(InstantiatedDeclKey{}, CurrentScope, Expr.Attributes, MetaTargetBit::Lambda, AttributeScope::Local, false);
             INK_RETURN_IF(Session.diagEmitter().hardErrorCount() > ErrorsBefore, Err);
             LambdaAllowMask = AttrResolver.collectAllowLintMask(EvalAttrs);
-            for (const auto& Attr : EvalAttrs)
-            {
-                if (Attr.BuiltinKind == BuiltinAttrKind::NoReturn)
-                {
-                    AttrSummary.IsNoReturn = true;
-                }
-                else if (Attr.BuiltinKind == BuiltinAttrKind::Cold)
-                {
-                    AttrSummary.IsCold = true;
-                }
-                else if (Attr.BuiltinKind == BuiltinAttrKind::Inline)
-                {
-                    AttrSummary.InlineHint = hir::InlineHintKind::Hint;
-                    if (!Attr.EvaluatedArgs.empty())
-                    {
-                        const auto& Val = Session.constValPool().get(Attr.EvaluatedArgs.front());
-                        if (Val.Kind == ComptimeValueKind::String)
-                        {
-                            if (Val.stringValue() == "always")
-                            {
-                                AttrSummary.InlineHint = hir::InlineHintKind::Always;
-                            }
-                            else if (Val.stringValue() == "never")
-                            {
-                                AttrSummary.InlineHint = hir::InlineHintKind::Never;
-                            }
-                        }
-                    }
-                }
-                else if (Attr.BuiltinKind == BuiltinAttrKind::Abi && !Attr.EvaluatedArgs.empty())
-                {
-                    const auto& Val = Session.constValPool().get(Attr.EvaluatedArgs.front());
-                    if (Val.Kind == ComptimeValueKind::String)
-                    {
-                        if (const auto Parsed = hir::parseAbi(Val.stringValue()))
-                        {
-                            AttrSummary.HasExplicitAbi = true;
-                            AttrSummary.ExplicitAbi = *Parsed;
-                        }
-                    }
-                }
-            }
+            INK_RETURN_IF(!BuiltinAttrDecoder(Session).decodeForLambda(EvalAttrs, AttrSummary, Active->Source, Span), Err);
         }
 
         // Extract expected signature hints when ExpectedType is a Function type.
@@ -499,7 +460,7 @@ namespace ink::sema
         if (HasSplicedLambdaParam)
         {
             const HygieneId SiteHyg = Active->CurrentHygiene.valid() ? Active->CurrentHygiene : Session.hygieneTable().rootHygieneForModule(Active->OwnerModule);
-            QuoteSpliceEngine Engine(Session);
+            QuoteSpliceEngine Engine(Session, Evaluator);
             auto ConvertParamToLambdaParam = [&](const frontend::ast::Param& SubP) -> bool
             {
                 const auto* Norm = SubP.normal();
@@ -985,7 +946,7 @@ namespace ink::sema
             const auto TaskDef = Session.wellKnownItems().tryGet(WellKnownItemKind::TaskType);
             if (!TaskDef.has_value())
             {
-                Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapItemMissing>(Active->Source, Span, "Task", "std.task");
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapItemMissing>(Active->Source, Span, "Task", core::TaskModulePath);
                 return Err;
             }
             const hir::GenericArg ItemArg = hir::GenericArg::makeType(FinalRetType);
@@ -1044,7 +1005,7 @@ namespace ink::sema
                 const auto Ctor = Session.wellKnownItems().tryGet(WellKnownItemKind::TaskCtor);
                 if (!Ctor)
                 {
-                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapItemMissing>(Active->Source, Span, protocolName(ProtocolMethod::Construct), "std.task");
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapItemMissing>(Active->Source, Span, protocolName(ProtocolMethod::Construct), core::TaskModulePath);
                     return Err;
                 }
                 HandleCtor = {*Ctor, Key};

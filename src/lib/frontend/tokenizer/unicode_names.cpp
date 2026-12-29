@@ -1,0 +1,82 @@
+#include "ink/frontend/tokenizer/unicode.h"
+#include "ink/core/support/hex.h"
+#include "ink/core/support/macro_utils.h"
+#include "ink/core/support/optional.h"
+
+#include <cstdint>
+#include <algorithm>
+#include <iterator>
+
+#include <llvm/ADT/StringRef.h>
+#include <llvm/Support/Unicode.h>
+
+namespace ink::frontend::tokenizer::unicode
+{
+    namespace
+    {
+        struct NameAlias
+        {
+                std::string_view Name;
+                char32_t Value;
+        };
+
+        constexpr NameAlias NameAliases[] = {
+#include "unicode_name_aliases.inc"
+        };
+
+        consteval bool nameAliasesAreSorted() noexcept
+        {
+            for (std::size_t Index = 1; Index < std::size(NameAliases); ++Index)
+            {
+                INK_RETURN_IF(!(NameAliases[Index - 1].Name < NameAliases[Index].Name), false);
+            }
+            return true;
+        }
+
+        static_assert(nameAliasesAreSorted(), "unicode_name_aliases.inc must remain strictly sorted for binary search");
+    } // namespace
+
+    std::optional<char32_t> lookupName(std::string_view Name)
+    {
+        std::string Uppercase;
+        Uppercase.reserve(Name.size());
+        for (const unsigned char Character : Name)
+        {
+            INK_RETURN_IF(!core::isAscii(Character), std::nullopt);
+            Uppercase.push_back(static_cast<char>(Character >= 'a' && Character <= 'z' ? Character - 'a' + 'A' : Character));
+        }
+        // LLVM omits figment and abbreviation aliases for C++ compatibility.
+        const auto LessThanName = [](const NameAlias& Entry, std::string_view Query)
+        {
+            return Entry.Name < Query;
+        };
+        const auto Alias = std::lower_bound(std::begin(NameAliases), std::end(NameAliases), std::string_view(Uppercase), LessThanName);
+        INK_RETURN_IF(Alias != std::end(NameAliases) && Alias->Name == Uppercase, Alias->Value);
+        INK_TRY_OPTIONAL_ASSIGN(const auto Value, llvm::sys::unicode::nameToCodepointStrict(llvm::StringRef(Uppercase)));
+        // LLVM's algorithmic-name parser also accepts extra leading zeroes and
+        // numeric prefixes. Require the actual Unicode spelling of its suffix.
+        constexpr std::string_view Prefixes[] = {
+            "CJK UNIFIED IDEOGRAPH-",
+            "CJK COMPATIBILITY IDEOGRAPH-",
+            "TANGUT IDEOGRAPH-",
+            "KHITAN SMALL SCRIPT CHARACTER-",
+            "NUSHU CHARACTER-",
+        };
+        for (const std::string_view Prefix : Prefixes)
+        {
+            if (Uppercase.compare(0, Prefix.size(), Prefix) != 0)
+            {
+                continue;
+            }
+            std::string Suffix;
+            for (char32_t Remaining = Value; Remaining != 0; Remaining >>= core::HexDigitBits)
+            {
+                Suffix.push_back(core::UpperHexDigits[Remaining & core::HexDigitMask]);
+            }
+            std::reverse(Suffix.begin(), Suffix.end());
+            INK_RETURN_IF(std::string_view(Uppercase).substr(Prefix.size()) != Suffix, std::nullopt);
+            break;
+        }
+        return Value;
+    }
+} // namespace ink::frontend::tokenizer::unicode

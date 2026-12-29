@@ -1,6 +1,7 @@
 #include "ink/codegen/function_emitter.h"
 
 #include "function_storage.h"
+#include "runtime_layouts.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/sema/comptime/comptime_value.h"
 #include "ink/sema/session/well_known_items.h"
@@ -51,7 +52,6 @@ namespace ink::codegen
         auto* PtrTy = llvm::PointerType::getUnqual(Ctx);
         auto* USizeTy = Abi.pointerSizedIntType();
         auto* I1Ty = llvm::Type::getInt1Ty(Ctx);
-        auto* I8Ty = llvm::Type::getInt8Ty(Ctx);
         auto* KeyTy = Globals.rttiKeySliceType();
 
         auto* FnTy = llvm::FunctionType::get(I1Ty, {PtrTy, PtrTy}, false);
@@ -61,8 +61,8 @@ namespace ink::codegen
         auto* EntryBB = llvm::BasicBlock::Create(Ctx, "entry", Fn);
         auto* HashBB = llvm::BasicBlock::Create(Ctx, "check.hash", Fn);
         auto* LenBB = llvm::BasicBlock::Create(Ctx, "check.len", Fn);
-        auto* LoopCondBB = llvm::BasicBlock::Create(Ctx, "loop.cond", Fn);
-        auto* LoopBodyBB = llvm::BasicBlock::Create(Ctx, "loop.body", Fn);
+        auto* ZeroLenBB = llvm::BasicBlock::Create(Ctx, "check.zero", Fn);
+        auto* MemcmpBB = llvm::BasicBlock::Create(Ctx, "check.memcmp", Fn);
         auto* RetTrueBB = llvm::BasicBlock::Create(Ctx, "ret.true", Fn);
         auto* RetFalseBB = llvm::BasicBlock::Create(Ctx, "ret.false", Fn);
 
@@ -72,28 +72,24 @@ namespace ink::codegen
         B.CreateCondBr(B.CreateICmpEQ(A, BP), RetTrueBB, HashBB);
 
         B.SetInsertPoint(HashBB);
-        llvm::Value* HA = B.CreateLoad(llvm::Type::getInt64Ty(Ctx), B.CreateStructGEP(KeyTy, A, 2U));
-        llvm::Value* HB = B.CreateLoad(llvm::Type::getInt64Ty(Ctx), B.CreateStructGEP(KeyTy, BP, 2U));
+        llvm::Value* HA = B.CreateLoad(llvm::Type::getInt64Ty(Ctx), B.CreateStructGEP(KeyTy, A, RttiKeySliceField::Hash));
+        llvm::Value* HB = B.CreateLoad(llvm::Type::getInt64Ty(Ctx), B.CreateStructGEP(KeyTy, BP, RttiKeySliceField::Hash));
         B.CreateCondBr(B.CreateICmpEQ(HA, HB), LenBB, RetFalseBB);
 
         B.SetInsertPoint(LenBB);
-        llvm::Value* LA = B.CreateLoad(USizeTy, B.CreateStructGEP(KeyTy, A, 1U));
-        llvm::Value* LB = B.CreateLoad(USizeTy, B.CreateStructGEP(KeyTy, BP, 1U));
-        llvm::Value* DataA = B.CreateLoad(PtrTy, B.CreateStructGEP(KeyTy, A, 0U));
-        llvm::Value* DataB = B.CreateLoad(PtrTy, B.CreateStructGEP(KeyTy, BP, 0U));
-        B.CreateCondBr(B.CreateICmpEQ(LA, LB), LoopCondBB, RetFalseBB);
+        llvm::Value* LA = B.CreateLoad(USizeTy, B.CreateStructGEP(KeyTy, A, RttiKeySliceField::Len));
+        llvm::Value* LB = B.CreateLoad(USizeTy, B.CreateStructGEP(KeyTy, BP, RttiKeySliceField::Len));
+        B.CreateCondBr(B.CreateICmpEQ(LA, LB), ZeroLenBB, RetFalseBB);
 
-        B.SetInsertPoint(LoopCondBB);
-        auto* IdxPhi = B.CreatePHI(USizeTy, 2U, "idx");
-        IdxPhi->addIncoming(llvm::ConstantInt::get(USizeTy, 0U), LenBB);
-        B.CreateCondBr(B.CreateICmpULT(IdxPhi, LA), LoopBodyBB, RetTrueBB);
+        B.SetInsertPoint(ZeroLenBB);
+        B.CreateCondBr(B.CreateICmpEQ(LA, llvm::ConstantInt::get(USizeTy, 0U)), RetTrueBB, MemcmpBB);
 
-        B.SetInsertPoint(LoopBodyBB);
-        llvm::Value* ByteA = B.CreateLoad(I8Ty, B.CreateInBoundsGEP(I8Ty, DataA, IdxPhi));
-        llvm::Value* ByteB = B.CreateLoad(I8Ty, B.CreateInBoundsGEP(I8Ty, DataB, IdxPhi));
-        llvm::Value* NextIdx = B.CreateAdd(IdxPhi, llvm::ConstantInt::get(USizeTy, 1U));
-        IdxPhi->addIncoming(NextIdx, LoopBodyBB);
-        B.CreateCondBr(B.CreateICmpEQ(ByteA, ByteB), LoopCondBB, RetFalseBB);
+        B.SetInsertPoint(MemcmpBB);
+        llvm::Value* DataA = B.CreateLoad(PtrTy, B.CreateStructGEP(KeyTy, A, RttiKeySliceField::Data));
+        llvm::Value* DataB = B.CreateLoad(PtrTy, B.CreateStructGEP(KeyTy, BP, RttiKeySliceField::Data));
+        auto Memcmp = getOrDeclareMemcmp(LlvmMod, USizeTy);
+        llvm::Value* Cmp = B.CreateCall(Memcmp, {DataA, DataB, LA});
+        B.CreateRet(B.CreateICmpEQ(Cmp, B.getInt32(0)));
 
         B.SetInsertPoint(RetTrueBB);
         B.CreateRet(llvm::ConstantInt::getTrue(Ctx));
@@ -113,7 +109,6 @@ namespace ink::codegen
         auto* PtrTy = llvm::PointerType::getUnqual(Ctx);
         auto* USizeTy = Abi.pointerSizedIntType();
         auto* I1Ty = llvm::Type::getInt1Ty(Ctx);
-        auto* I8Ty = llvm::Type::getInt8Ty(Ctx);
         auto* StrTy = Abi.lowerStorageType(Session.typeTable().builtinString());
 
         auto* FnTy = llvm::FunctionType::get(I1Ty, {PtrTy, PtrTy}, false);
@@ -121,35 +116,29 @@ namespace ink::codegen
         Fn->addFnAttr(llvm::Attribute::NoUnwind);
 
         auto* EntryBB = llvm::BasicBlock::Create(Ctx, "entry", Fn);
-        auto* LoopCondBB = llvm::BasicBlock::Create(Ctx, "loop.cond", Fn);
-        auto* LoopBodyBB = llvm::BasicBlock::Create(Ctx, "loop.body", Fn);
+        auto* ZeroLenBB = llvm::BasicBlock::Create(Ctx, "check.zero", Fn);
+        auto* MemcmpBB = llvm::BasicBlock::Create(Ctx, "check.memcmp", Fn);
         auto* RetTrueBB = llvm::BasicBlock::Create(Ctx, "ret.true", Fn);
         auto* RetFalseBB = llvm::BasicBlock::Create(Ctx, "ret.false", Fn);
 
         llvm::IRBuilder<> B(EntryBB);
-        const unsigned PtrBits = static_cast<unsigned>(Session.target().pointerWidth());
-        const std::uint64_t LenMask = (std::uint64_t{1U} << (PtrBits - 1U)) - 1U;
-        llvm::Value* MaskVal = llvm::ConstantInt::get(USizeTy, LenMask);
+        llvm::Value* MaskVal = llvm::ConstantInt::get(USizeTy, stringLengthMask(Session.target()));
 
         llvm::Value* A = Fn->getArg(0U);
         llvm::Value* BP = Fn->getArg(1U);
-        llvm::Value* DataA = B.CreateLoad(PtrTy, B.CreateStructGEP(StrTy, A, 0U));
-        llvm::Value* LenA = B.CreateAnd(B.CreateLoad(USizeTy, B.CreateStructGEP(StrTy, A, 1U)), MaskVal);
-        llvm::Value* DataB = B.CreateLoad(PtrTy, B.CreateStructGEP(StrTy, BP, 0U));
-        llvm::Value* LenB = B.CreateAnd(B.CreateLoad(USizeTy, B.CreateStructGEP(StrTy, BP, 1U)), MaskVal);
-        B.CreateCondBr(B.CreateICmpEQ(LenA, LenB), LoopCondBB, RetFalseBB);
+        llvm::Value* LenA = B.CreateAnd(B.CreateLoad(USizeTy, B.CreateStructGEP(StrTy, A, StringField::TaggedLen)), MaskVal);
+        llvm::Value* LenB = B.CreateAnd(B.CreateLoad(USizeTy, B.CreateStructGEP(StrTy, BP, StringField::TaggedLen)), MaskVal);
+        B.CreateCondBr(B.CreateICmpEQ(LenA, LenB), ZeroLenBB, RetFalseBB);
 
-        B.SetInsertPoint(LoopCondBB);
-        auto* IdxPhi = B.CreatePHI(USizeTy, 2U, "idx");
-        IdxPhi->addIncoming(llvm::ConstantInt::get(USizeTy, 0U), EntryBB);
-        B.CreateCondBr(B.CreateICmpULT(IdxPhi, LenA), LoopBodyBB, RetTrueBB);
+        B.SetInsertPoint(ZeroLenBB);
+        B.CreateCondBr(B.CreateICmpEQ(LenA, llvm::ConstantInt::get(USizeTy, 0U)), RetTrueBB, MemcmpBB);
 
-        B.SetInsertPoint(LoopBodyBB);
-        llvm::Value* ByteA = B.CreateLoad(I8Ty, B.CreateInBoundsGEP(I8Ty, DataA, IdxPhi));
-        llvm::Value* ByteB = B.CreateLoad(I8Ty, B.CreateInBoundsGEP(I8Ty, DataB, IdxPhi));
-        llvm::Value* NextIdx = B.CreateAdd(IdxPhi, llvm::ConstantInt::get(USizeTy, 1U));
-        IdxPhi->addIncoming(NextIdx, LoopBodyBB);
-        B.CreateCondBr(B.CreateICmpEQ(ByteA, ByteB), LoopCondBB, RetFalseBB);
+        B.SetInsertPoint(MemcmpBB);
+        llvm::Value* DataA = B.CreateLoad(PtrTy, B.CreateStructGEP(StrTy, A, StringField::Data));
+        llvm::Value* DataB = B.CreateLoad(PtrTy, B.CreateStructGEP(StrTy, BP, StringField::Data));
+        auto Memcmp = getOrDeclareMemcmp(LlvmMod, USizeTy);
+        llvm::Value* Cmp = B.CreateCall(Memcmp, {DataA, DataB, LenA});
+        B.CreateRet(B.CreateICmpEQ(Cmp, B.getInt32(0)));
 
         B.SetInsertPoint(RetTrueBB);
         B.CreateRet(llvm::ConstantInt::getTrue(Ctx));
@@ -186,8 +175,8 @@ namespace ink::codegen
         llvm::IRBuilder<> B(EntryBB);
         llvm::Value* RttiPtr = Fn->getArg(0U);
         llvm::Value* NamePtr = Fn->getArg(1U);
-        llvm::Value* FieldsPtr = B.CreateLoad(PtrTy, B.CreateStructGEP(MetaTy, RttiPtr, 9U));
-        llvm::Value* FieldsLen = B.CreateLoad(USizeTy, B.CreateStructGEP(MetaTy, RttiPtr, 10U));
+        llvm::Value* FieldsPtr = B.CreateLoad(PtrTy, B.CreateStructGEP(MetaTy, RttiPtr, RttiTypeMetaField::FieldsPtr));
+        llvm::Value* FieldsLen = B.CreateLoad(USizeTy, B.CreateStructGEP(MetaTy, RttiPtr, RttiTypeMetaField::FieldsLen));
         B.CreateBr(LoopCondBB);
 
         B.SetInsertPoint(LoopCondBB);
@@ -200,7 +189,7 @@ namespace ink::codegen
         RemPhi->addIncoming(Idx, LoopBodyBB);
         llvm::Value* HandleSlotPtr = B.CreateInBoundsGEP(PtrTy, FieldsPtr, Idx);
         llvm::Value* FieldMetaPtr = B.CreateLoad(PtrTy, HandleSlotPtr);
-        llvm::Value* FieldNamePtr = B.CreateStructGEP(FieldMetaTy, FieldMetaPtr, 0U);
+        llvm::Value* FieldNamePtr = B.CreateStructGEP(FieldMetaTy, FieldMetaPtr, RttiFieldMetaField::Name);
         llvm::Value* Match = B.CreateCall(StrEqFn, {FieldNamePtr, NamePtr});
         B.CreateCondBr(Match, FoundBB, LoopCondBB);
 
@@ -244,8 +233,8 @@ namespace ink::codegen
         llvm::Value* NamePtr = Fn->getArg(1U);
         llvm::Value* FilterIfaceKey = Fn->getArg(2U);
         llvm::Value* HasFilter = B.CreateICmpNE(FilterIfaceKey, llvm::ConstantPointerNull::get(PtrTy));
-        llvm::Value* MethodsPtr = B.CreateLoad(PtrTy, B.CreateStructGEP(MetaTy, RttiPtr, 11U));
-        llvm::Value* MethodsLen = B.CreateLoad(USizeTy, B.CreateStructGEP(MetaTy, RttiPtr, 12U));
+        llvm::Value* MethodsPtr = B.CreateLoad(PtrTy, B.CreateStructGEP(MetaTy, RttiPtr, RttiTypeMetaField::MethodsPtr));
+        llvm::Value* MethodsLen = B.CreateLoad(USizeTy, B.CreateStructGEP(MetaTy, RttiPtr, RttiTypeMetaField::MethodsLen));
         B.CreateBr(LoopCondBB);
 
         B.SetInsertPoint(LoopCondBB);
@@ -256,7 +245,7 @@ namespace ink::codegen
         B.SetInsertPoint(LoopBodyBB);
         llvm::Value* HandleSlotPtr = B.CreateInBoundsGEP(PtrTy, MethodsPtr, IdxPhi);
         llvm::Value* MethodMetaPtr = B.CreateLoad(PtrTy, HandleSlotPtr);
-        llvm::Value* MethodNamePtr = B.CreateStructGEP(MethodMetaTy, MethodMetaPtr, 1U);
+        llvm::Value* MethodNamePtr = B.CreateStructGEP(MethodMetaTy, MethodMetaPtr, RttiMethodMetaField::Name);
         llvm::Value* NameOk = B.CreateCall(StrEqFn, {MethodNamePtr, NamePtr});
         B.CreateCondBr(NameOk, CheckIfaceBB, StepBB);
 
@@ -265,7 +254,7 @@ namespace ink::codegen
         B.CreateCondBr(HasFilter, IfaceTestBB, FoundBB);
 
         B.SetInsertPoint(IfaceTestBB);
-        llvm::Value* SrcIfaceKeyPtr = B.CreateStructGEP(MethodMetaTy, MethodMetaPtr, 8U);
+        llvm::Value* SrcIfaceKeyPtr = B.CreateStructGEP(MethodMetaTy, MethodMetaPtr, RttiMethodMetaField::SourceIfaceKey);
         llvm::Value* IfaceOk = B.CreateCall(KeyEqFn, {SrcIfaceKeyPtr, FilterIfaceKey});
         B.CreateCondBr(IfaceOk, FoundBB, StepBB);
 
@@ -318,14 +307,14 @@ namespace ink::codegen
 
         B.SetInsertPoint(LoopBodyBB);
         llvm::Value* TagMetaPtr = B.CreateLoad(PtrTy, B.CreateInBoundsGEP(PtrTy, TagsPtr, IdxPhi));
-        llvm::Value* RecKeyPtr = B.CreateStructGEP(TagMetaTy, TagMetaPtr, 5U);
+        llvm::Value* RecKeyPtr = B.CreateStructGEP(TagMetaTy, TagMetaPtr, RttiTagMetaField::RecordTypeKey);
         llvm::Value* NextIdx = B.CreateAdd(IdxPhi, llvm::ConstantInt::get(USizeTy, 1U));
         IdxPhi->addIncoming(NextIdx, LoopBodyBB);
         llvm::Value* Match = B.CreateCall(KeyEqFn, {RecKeyPtr, TargetKey});
         B.CreateCondBr(Match, FoundBB, LoopCondBB);
 
         B.SetInsertPoint(FoundBB);
-        llvm::Value* RawData = B.CreateLoad(PtrTy, B.CreateStructGEP(TagMetaTy, TagMetaPtr, 2U));
+        llvm::Value* RawData = B.CreateLoad(PtrTy, B.CreateStructGEP(TagMetaTy, TagMetaPtr, RttiTagMetaField::RawDataPtr));
         B.CreateRet(RawData);
 
         B.SetInsertPoint(NotFoundBB);
@@ -381,52 +370,52 @@ namespace ink::codegen
         Sw->addCase(llvm::ConstantInt::get(I8Ty, 3U), VariantBB);
         Sw->addCase(llvm::ConstantInt::get(I8Ty, 4U), TagBB);
 
-        // 0: RuntimeTypeInfo -> selfTypeKey (field 18)
+        // 0: RuntimeTypeInfo -> selfTypeKey
         B.SetInsertPoint(TypeBB);
         {
             auto* TMeta = Globals.rttiTypeMetadataType();
-            B.CreateRet(B.CreateCall(KeyEqFn, {B.CreateStructGEP(TMeta, A, 18U), B.CreateStructGEP(TMeta, BP, 18U)}));
+            B.CreateRet(B.CreateCall(KeyEqFn, {B.CreateStructGEP(TMeta, A, RttiTypeMetaField::SelfTypeKey), B.CreateStructGEP(TMeta, BP, RttiTypeMetaField::SelfTypeKey)}));
         }
 
-        // 1: RuntimeFieldInfo -> queryHostKey (8) && ownerKey (9) && name (0)
+        // 1: RuntimeFieldInfo -> queryHostKey && ownerKey && name
         B.SetInsertPoint(FieldBB);
         {
             auto* FMeta = Globals.rttiFieldMetadataType();
-            llvm::Value* HostOk = B.CreateCall(KeyEqFn, {B.CreateStructGEP(FMeta, A, 8U), B.CreateStructGEP(FMeta, BP, 8U)});
-            llvm::Value* OwnerOk = B.CreateCall(KeyEqFn, {B.CreateStructGEP(FMeta, A, 9U), B.CreateStructGEP(FMeta, BP, 9U)});
-            llvm::Value* NameOk = B.CreateCall(StrEqFn, {B.CreateStructGEP(FMeta, A, 0U), B.CreateStructGEP(FMeta, BP, 0U)});
+            llvm::Value* HostOk = B.CreateCall(KeyEqFn, {B.CreateStructGEP(FMeta, A, RttiFieldMetaField::QueryHostKey), B.CreateStructGEP(FMeta, BP, RttiFieldMetaField::QueryHostKey)});
+            llvm::Value* OwnerOk = B.CreateCall(KeyEqFn, {B.CreateStructGEP(FMeta, A, RttiFieldMetaField::OwnerKey), B.CreateStructGEP(FMeta, BP, RttiFieldMetaField::OwnerKey)});
+            llvm::Value* NameOk = B.CreateCall(StrEqFn, {B.CreateStructGEP(FMeta, A, RttiFieldMetaField::Name), B.CreateStructGEP(FMeta, BP, RttiFieldMetaField::Name)});
             B.CreateRet(B.CreateAnd(B.CreateAnd(HostOk, OwnerOk), NameOk));
         }
 
-        // 2: RuntimeMethodInfo -> queryHostKey (6) && declIdentityKey (7)
+        // 2: RuntimeMethodInfo -> queryHostKey && declIdentityKey
         B.SetInsertPoint(MethodBB);
         {
             auto* MMeta = Globals.rttiMethodMetadataType();
-            llvm::Value* HostOk = B.CreateCall(KeyEqFn, {B.CreateStructGEP(MMeta, A, 6U), B.CreateStructGEP(MMeta, BP, 6U)});
-            llvm::Value* DeclOk = B.CreateCall(KeyEqFn, {B.CreateStructGEP(MMeta, A, 7U), B.CreateStructGEP(MMeta, BP, 7U)});
+            llvm::Value* HostOk = B.CreateCall(KeyEqFn, {B.CreateStructGEP(MMeta, A, RttiMethodMetaField::QueryHostKey), B.CreateStructGEP(MMeta, BP, RttiMethodMetaField::QueryHostKey)});
+            llvm::Value* DeclOk = B.CreateCall(KeyEqFn, {B.CreateStructGEP(MMeta, A, RttiMethodMetaField::DeclIdentityKey), B.CreateStructGEP(MMeta, BP, RttiMethodMetaField::DeclIdentityKey)});
             B.CreateRet(B.CreateAnd(HostOk, DeclOk));
         }
 
-        // 3: RuntimeVariantInfo -> enumKey (6) && isSigned (1) && (signedVal/unsignedVal)
+        // 3: RuntimeVariantInfo -> enumKey && isSigned && unsignedVal
         B.SetInsertPoint(VariantBB);
         {
             auto* VMeta = Globals.rttiVariantMetadataType();
-            llvm::Value* EnumOk = B.CreateCall(KeyEqFn, {B.CreateStructGEP(VMeta, A, 6U), B.CreateStructGEP(VMeta, BP, 6U)});
-            llvm::Value* SignA = B.CreateLoad(I8Ty, B.CreateStructGEP(VMeta, A, 1U));
-            llvm::Value* SignB = B.CreateLoad(I8Ty, B.CreateStructGEP(VMeta, BP, 1U));
-            llvm::Value* ValA = B.CreateLoad(llvm::Type::getInt64Ty(Ctx), B.CreateStructGEP(VMeta, A, 3U));
-            llvm::Value* ValB = B.CreateLoad(llvm::Type::getInt64Ty(Ctx), B.CreateStructGEP(VMeta, BP, 3U));
+            llvm::Value* EnumOk = B.CreateCall(KeyEqFn, {B.CreateStructGEP(VMeta, A, RttiVariantMetaField::EnumKey), B.CreateStructGEP(VMeta, BP, RttiVariantMetaField::EnumKey)});
+            llvm::Value* SignA = B.CreateLoad(I8Ty, B.CreateStructGEP(VMeta, A, RttiVariantMetaField::IsSigned));
+            llvm::Value* SignB = B.CreateLoad(I8Ty, B.CreateStructGEP(VMeta, BP, RttiVariantMetaField::IsSigned));
+            llvm::Value* ValA = B.CreateLoad(llvm::Type::getInt64Ty(Ctx), B.CreateStructGEP(VMeta, A, RttiVariantMetaField::UnsignedVal));
+            llvm::Value* ValB = B.CreateLoad(llvm::Type::getInt64Ty(Ctx), B.CreateStructGEP(VMeta, BP, RttiVariantMetaField::UnsignedVal));
             B.CreateRet(B.CreateAnd(B.CreateAnd(EnumOk, B.CreateICmpEQ(SignA, SignB)), B.CreateICmpEQ(ValA, ValB)));
         }
 
-        // 4: RuntimeTagInfo -> targetKind (4) && targetKey (3) && recordTypeKey (5) && typeOccurrence (6)
+        // 4: RuntimeTagInfo -> targetKind && targetKey && recordTypeKey && typeOccurrence
         B.SetInsertPoint(TagBB);
         {
             auto* TagMeta = Globals.rttiTagMetadataType();
-            llvm::Value* KindOk = B.CreateICmpEQ(B.CreateLoad(I8Ty, B.CreateStructGEP(TagMeta, A, 4U)), B.CreateLoad(I8Ty, B.CreateStructGEP(TagMeta, BP, 4U)));
-            llvm::Value* OccOk = B.CreateICmpEQ(B.CreateLoad(llvm::Type::getInt32Ty(Ctx), B.CreateStructGEP(TagMeta, A, 6U)), B.CreateLoad(llvm::Type::getInt32Ty(Ctx), B.CreateStructGEP(TagMeta, BP, 6U)));
-            llvm::Value* TargetOk = B.CreateCall(KeyEqFn, {B.CreateStructGEP(TagMeta, A, 3U), B.CreateStructGEP(TagMeta, BP, 3U)});
-            llvm::Value* RecOk = B.CreateCall(KeyEqFn, {B.CreateStructGEP(TagMeta, A, 5U), B.CreateStructGEP(TagMeta, BP, 5U)});
+            llvm::Value* KindOk = B.CreateICmpEQ(B.CreateLoad(I8Ty, B.CreateStructGEP(TagMeta, A, RttiTagMetaField::TargetKind)), B.CreateLoad(I8Ty, B.CreateStructGEP(TagMeta, BP, RttiTagMetaField::TargetKind)));
+            llvm::Value* OccOk = B.CreateICmpEQ(B.CreateLoad(llvm::Type::getInt32Ty(Ctx), B.CreateStructGEP(TagMeta, A, RttiTagMetaField::TypeOccurrence)), B.CreateLoad(llvm::Type::getInt32Ty(Ctx), B.CreateStructGEP(TagMeta, BP, RttiTagMetaField::TypeOccurrence)));
+            llvm::Value* TargetOk = B.CreateCall(KeyEqFn, {B.CreateStructGEP(TagMeta, A, RttiTagMetaField::TargetKey), B.CreateStructGEP(TagMeta, BP, RttiTagMetaField::TargetKey)});
+            llvm::Value* RecOk = B.CreateCall(KeyEqFn, {B.CreateStructGEP(TagMeta, A, RttiTagMetaField::RecordTypeKey), B.CreateStructGEP(TagMeta, BP, RttiTagMetaField::RecordTypeKey)});
             B.CreateRet(B.CreateAnd(B.CreateAnd(KindOk, OccOk), B.CreateAnd(TargetOk, RecOk)));
         }
 
@@ -497,14 +486,14 @@ namespace ink::codegen
         auto* HeaderTy = Globals.vtableHeaderType();
         if (Expr.QueryKind == hir::DynamicReflectQueryKind::SizeOf)
         {
-            return Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(HeaderTy, VTableHeaderPtr, 3U), "dyn.size");
+            return Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(HeaderTy, VTableHeaderPtr, VTableHeaderField::Size), "dyn.size");
         }
         if (Expr.QueryKind == hir::DynamicReflectQueryKind::AlignOf)
         {
-            return Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(HeaderTy, VTableHeaderPtr, 4U), "dyn.align");
+            return Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(HeaderTy, VTableHeaderPtr, VTableHeaderField::Align), "dyn.align");
         }
         // DynamicReflectQueryKind::TypeOf -> optional[RuntimeTypeInfo]
-        llvm::Value* RttiPtr = Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(HeaderTy, VTableHeaderPtr, 1U), "dyn.rtti");
+        llvm::Value* RttiPtr = Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(HeaderTy, VTableHeaderPtr, VTableHeaderField::Rtti), "dyn.rtti");
         return emitOptionalResult(Expr, RttiPtr, Builder.CreateIsNotNull(RttiPtr), {}, Builder);
     }
 
@@ -515,7 +504,9 @@ namespace ink::codegen
         auto* USizeTy = Abi.pointerSizedIntType();
         auto* I8Ty = llvm::Type::getInt8Ty(Ctx);
         auto* StrTy = Abi.lowerStorageType(Session.typeTable().builtinString());
-        const auto Op = static_cast<hir::HirRuntimeReflectOpKind>(Target.SubOp);
+        const auto OpOpt = Target.runtimeReflectOp();
+        INK_RETURN_IF(!OpOpt, failExpression(Expr, "unsupported runtime reflection operation"));
+        const auto Op = *OpOpt;
 
         const auto OptionalHandle = [&](llvm::Value* Handle)
         {
@@ -606,37 +597,37 @@ namespace ink::codegen
         switch (Op)
         {
         case TypeInfoName:
-            return StoreIfDest(Builder.CreateLoad(StrTy, Builder.CreateStructGEP(TypeMetaTy, SelfMeta, 0U)));
+            return StoreIfDest(Builder.CreateLoad(StrTy, Builder.CreateStructGEP(TypeMetaTy, SelfMeta, RttiTypeMetaField::Name)));
         case TypeInfoKind:
             {
                 auto* ResTy = Abi.lowerStorageType(Expr.type());
-                llvm::Value* Raw = Builder.CreateLoad(llvm::Type::getInt32Ty(Ctx), Builder.CreateStructGEP(TypeMetaTy, SelfMeta, 1U));
+                llvm::Value* Raw = Builder.CreateLoad(llvm::Type::getInt32Ty(Ctx), Builder.CreateStructGEP(TypeMetaTy, SelfMeta, RttiTypeMetaField::TypeKind));
                 return StoreIfDest(Builder.CreateIntCast(Raw, ResTy, false));
             }
         case TypeInfoSize:
-            return StoreIfDest(Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(TypeMetaTy, SelfMeta, 2U)));
+            return StoreIfDest(Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(TypeMetaTy, SelfMeta, RttiTypeMetaField::Size)));
         case TypeInfoAlign:
-            return StoreIfDest(Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(TypeMetaTy, SelfMeta, 3U)));
+            return StoreIfDest(Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(TypeMetaTy, SelfMeta, RttiTypeMetaField::Align)));
         case TypeInfoBaseType:
-            return OptionalHandle(Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(TypeMetaTy, SelfMeta, 4U)));
+            return OptionalHandle(Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(TypeMetaTy, SelfMeta, RttiTypeMetaField::BaseTypeRtti)));
         case TypeInfoDirectInterfaces:
-            return StoreIfDest(MakeSlice(Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(TypeMetaTy, SelfMeta, 5U)), Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(TypeMetaTy, SelfMeta, 6U))));
+            return StoreIfDest(MakeSlice(Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(TypeMetaTy, SelfMeta, RttiTypeMetaField::DirectIfacesPtr)), Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(TypeMetaTy, SelfMeta, RttiTypeMetaField::DirectIfacesLen))));
         case TypeInfoAllInterfaces:
-            return StoreIfDest(MakeSlice(Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(TypeMetaTy, SelfMeta, 7U)), Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(TypeMetaTy, SelfMeta, 8U))));
+            return StoreIfDest(MakeSlice(Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(TypeMetaTy, SelfMeta, RttiTypeMetaField::AllIfacesPtr)), Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(TypeMetaTy, SelfMeta, RttiTypeMetaField::AllIfacesLen))));
         case TypeInfoFields:
-            return StoreIfDest(MakeSlice(Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(TypeMetaTy, SelfMeta, 9U)), Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(TypeMetaTy, SelfMeta, 10U))));
+            return StoreIfDest(MakeSlice(Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(TypeMetaTy, SelfMeta, RttiTypeMetaField::FieldsPtr)), Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(TypeMetaTy, SelfMeta, RttiTypeMetaField::FieldsLen))));
         case TypeInfoMethods:
-            return StoreIfDest(MakeSlice(Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(TypeMetaTy, SelfMeta, 11U)), Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(TypeMetaTy, SelfMeta, 12U))));
+            return StoreIfDest(MakeSlice(Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(TypeMetaTy, SelfMeta, RttiTypeMetaField::MethodsPtr)), Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(TypeMetaTy, SelfMeta, RttiTypeMetaField::MethodsLen))));
         case TypeInfoTagStorageIsSigned:
             {
-                auto* State = Builder.CreateLoad(I8Ty, Builder.CreateStructGEP(TypeMetaTy, SelfMeta, 13U));
+                auto* State = Builder.CreateLoad(I8Ty, Builder.CreateStructGEP(TypeMetaTy, SelfMeta, RttiTypeMetaField::TagStorageSignedState));
                 auto* IsSigned = Builder.CreateICmpEQ(State, llvm::ConstantInt::get(I8Ty, 2U));
                 return emitOptionalResult(Expr, Builder.CreateZExt(IsSigned, I8Ty), Builder.CreateIsNotNull(State), Dest, Builder);
             }
         case TypeInfoVariants:
-            return StoreIfDest(MakeSlice(Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(TypeMetaTy, SelfMeta, 14U)), Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(TypeMetaTy, SelfMeta, 15U))));
+            return StoreIfDest(MakeSlice(Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(TypeMetaTy, SelfMeta, RttiTypeMetaField::VariantsPtr)), Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(TypeMetaTy, SelfMeta, RttiTypeMetaField::VariantsLen))));
         case TypeInfoTags:
-            return StoreIfDest(MakeSlice(Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(TypeMetaTy, SelfMeta, 16U)), Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(TypeMetaTy, SelfMeta, 17U))));
+            return StoreIfDest(MakeSlice(Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(TypeMetaTy, SelfMeta, RttiTypeMetaField::TagsPtr)), Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(TypeMetaTy, SelfMeta, RttiTypeMetaField::TagsLen))));
         case TypeInfoFindField:
             {
                 INK_RETURN_IF(Expr.OrderedEvalArgs.size() != 2U, failExpression(Expr, "findField expects name argument"));
@@ -657,41 +648,41 @@ namespace ink::codegen
             }
         case TypeInfoFindTag:
             {
-                llvm::Value* TagsPtr = Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(TypeMetaTy, SelfMeta, 16U));
-                llvm::Value* TagsLen = Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(TypeMetaTy, SelfMeta, 17U));
+                llvm::Value* TagsPtr = Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(TypeMetaTy, SelfMeta, RttiTypeMetaField::TagsPtr));
+                llvm::Value* TagsLen = Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(TypeMetaTy, SelfMeta, RttiTypeMetaField::TagsLen));
                 return StoreIfDest(Builder.CreateCall(getOrEmitRttiFindTagHelper(), {TagsPtr, TagsLen, EmitTargetKeyGlobal(Target.TargetType)}));
             }
 
         case FieldName:
-            return StoreIfDest(Builder.CreateLoad(StrTy, Builder.CreateStructGEP(FieldMetaTy, SelfMeta, 0U)));
+            return StoreIfDest(Builder.CreateLoad(StrTy, Builder.CreateStructGEP(FieldMetaTy, SelfMeta, RttiFieldMetaField::Name)));
         case FieldOffset:
-            return StoreIfDest(Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(FieldMetaTy, SelfMeta, 1U)));
+            return StoreIfDest(Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(FieldMetaTy, SelfMeta, RttiFieldMetaField::Offset)));
         case FieldSize:
-            return StoreIfDest(Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(FieldMetaTy, SelfMeta, 2U)));
+            return StoreIfDest(Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(FieldMetaTy, SelfMeta, RttiFieldMetaField::Size)));
         case FieldAlign:
-            return StoreIfDest(Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(FieldMetaTy, SelfMeta, 3U)));
+            return StoreIfDest(Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(FieldMetaTy, SelfMeta, RttiFieldMetaField::EffectiveAlign)));
         case FieldType:
-            return OptionalHandle(Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(FieldMetaTy, SelfMeta, 4U)));
+            return OptionalHandle(Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(FieldMetaTy, SelfMeta, RttiFieldMetaField::FieldTypeRtti)));
         case FieldIsPublic:
         case FieldIsConst:
         case FieldIsMutable:
         case FieldIsPacked:
         case FieldIsRef:
             {
-                const unsigned Bit = Op == FieldIsPublic ? 0U : Op == FieldIsConst ? 1U
-                                                            : Op == FieldIsMutable ? 2U
-                                                            : Op == FieldIsPacked  ? 3U
-                                                                                   : 4U;
-                llvm::Value* Flags = Builder.CreateLoad(I8Ty, Builder.CreateStructGEP(FieldMetaTy, SelfMeta, 5U));
+                const unsigned Bit = Op == FieldIsPublic ? RttiFieldFlagBit::IsPublic : Op == FieldIsConst ? RttiFieldFlagBit::IsConst
+                                                                                    : Op == FieldIsMutable ? RttiFieldFlagBit::IsMutable
+                                                                                    : Op == FieldIsPacked  ? RttiFieldFlagBit::IsPacked
+                                                                                                           : RttiFieldFlagBit::IsRef;
+                llvm::Value* Flags = Builder.CreateLoad(I8Ty, Builder.CreateStructGEP(FieldMetaTy, SelfMeta, RttiFieldMetaField::Flags));
                 llvm::Value* Masked = Builder.CreateICmpNE(Builder.CreateAnd(Flags, llvm::ConstantInt::get(I8Ty, 1ULL << Bit)), llvm::ConstantInt::get(I8Ty, 0U));
                 return StoreIfDest(convertI1ToStorageBool(Masked, Builder));
             }
         case FieldTags:
-            return StoreIfDest(MakeSlice(Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(FieldMetaTy, SelfMeta, 6U)), Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(FieldMetaTy, SelfMeta, 7U))));
+            return StoreIfDest(MakeSlice(Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(FieldMetaTy, SelfMeta, RttiFieldMetaField::TagsPtr)), Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(FieldMetaTy, SelfMeta, RttiFieldMetaField::TagsLen))));
         case FieldFindTag:
             {
-                llvm::Value* TagsPtr = Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(FieldMetaTy, SelfMeta, 6U));
-                llvm::Value* TagsLen = Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(FieldMetaTy, SelfMeta, 7U));
+                llvm::Value* TagsPtr = Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(FieldMetaTy, SelfMeta, RttiFieldMetaField::TagsPtr));
+                llvm::Value* TagsLen = Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(FieldMetaTy, SelfMeta, RttiFieldMetaField::TagsLen));
                 return StoreIfDest(Builder.CreateCall(getOrEmitRttiFindTagHelper(), {TagsPtr, TagsLen, EmitTargetKeyGlobal(Target.TargetType)}));
             }
         case FieldRawPtrConst:
@@ -700,12 +691,12 @@ namespace ink::codegen
                 INK_RETURN_IF(Expr.OrderedEvalArgs.size() != 2U, failExpression(Expr, "rawPtr expects obj argument"));
                 llvm::Value* ObjPtr = emitRvalue(Expr.OrderedEvalArgs[1], Builder);
                 INK_RETURN_IF(!ObjPtr, ExpressionStatus::Failed);
-                llvm::Value* Offset = Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(FieldMetaTy, SelfMeta, 1U));
+                llvm::Value* Offset = Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(FieldMetaTy, SelfMeta, RttiFieldMetaField::Offset));
                 llvm::Value* Addr = Builder.CreateInBoundsGEP(I8Ty, ObjPtr, Offset, "rfield.raw");
                 if (Op == FieldRawPtrMut)
                 {
-                    llvm::Value* Flags = Builder.CreateLoad(I8Ty, Builder.CreateStructGEP(FieldMetaTy, SelfMeta, 5U));
-                    llvm::Value* IsConst = Builder.CreateICmpNE(Builder.CreateAnd(Flags, llvm::ConstantInt::get(I8Ty, 1U << 1U)), llvm::ConstantInt::get(I8Ty, 0U));
+                    llvm::Value* Flags = Builder.CreateLoad(I8Ty, Builder.CreateStructGEP(FieldMetaTy, SelfMeta, RttiFieldMetaField::Flags));
+                    llvm::Value* IsConst = Builder.CreateICmpNE(Builder.CreateAnd(Flags, llvm::ConstantInt::get(I8Ty, 1U << RttiFieldFlagBit::IsConst)), llvm::ConstantInt::get(I8Ty, 0U));
                     Addr = Builder.CreateSelect(IsConst, llvm::ConstantPointerNull::get(PtrTy), Addr);
                 }
                 return StoreIfDest(Addr);
@@ -734,81 +725,81 @@ namespace ink::codegen
                 const auto* TargetLayout = Session.findComputedLayout(Target.TargetType);
                 const std::uint64_t ReqAlign = (TargetLayout && TargetLayout->ByteAlign > 0U) ? TargetLayout->ByteAlign : 1U;
 
-                llvm::Value* Flags = Builder.CreateLoad(I8Ty, Builder.CreateStructGEP(FieldMetaTy, SelfMeta, 5U));
-                llvm::Value* NotRef = Builder.CreateICmpEQ(Builder.CreateAnd(Flags, llvm::ConstantInt::get(I8Ty, 1U << 4U)), llvm::ConstantInt::get(I8Ty, 0U));
+                llvm::Value* Flags = Builder.CreateLoad(I8Ty, Builder.CreateStructGEP(FieldMetaTy, SelfMeta, RttiFieldMetaField::Flags));
+                llvm::Value* NotRef = Builder.CreateICmpEQ(Builder.CreateAnd(Flags, llvm::ConstantInt::get(I8Ty, 1U << RttiFieldFlagBit::IsRef)), llvm::ConstantInt::get(I8Ty, 0U));
                 llvm::Value* AccessOk = NotRef;
                 if (Op == FieldGetMutPtr)
                 {
-                    llvm::Value* NotConst = Builder.CreateICmpEQ(Builder.CreateAnd(Flags, llvm::ConstantInt::get(I8Ty, 1U << 1U)), llvm::ConstantInt::get(I8Ty, 0U));
+                    llvm::Value* NotConst = Builder.CreateICmpEQ(Builder.CreateAnd(Flags, llvm::ConstantInt::get(I8Ty, 1U << RttiFieldFlagBit::IsConst)), llvm::ConstantInt::get(I8Ty, 0U));
                     AccessOk = Builder.CreateAnd(AccessOk, NotConst);
                 }
-                llvm::Value* EffAlign = Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(FieldMetaTy, SelfMeta, 3U));
+                llvm::Value* EffAlign = Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(FieldMetaTy, SelfMeta, RttiFieldMetaField::EffectiveAlign));
                 llvm::Value* AlignOk = Builder.CreateICmpUGE(EffAlign, llvm::ConstantInt::get(USizeTy, ReqAlign));
-                llvm::Value* FieldTypeKeyPtr = Builder.CreateStructGEP(FieldMetaTy, SelfMeta, 10U);
+                llvm::Value* FieldTypeKeyPtr = Builder.CreateStructGEP(FieldMetaTy, SelfMeta, RttiFieldMetaField::FieldTypeKey);
                 llvm::Value* TypeOk = Builder.CreateCall(getOrEmitRttiKeyEqHelper(), {FieldTypeKeyPtr, EmitTargetKeyGlobal(Target.TargetType)});
                 llvm::Value* AllOk = Builder.CreateAnd(Builder.CreateAnd(AccessOk, AlignOk), TypeOk);
 
-                llvm::Value* Offset = Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(FieldMetaTy, SelfMeta, 1U));
+                llvm::Value* Offset = Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(FieldMetaTy, SelfMeta, RttiFieldMetaField::Offset));
                 llvm::Value* Addr = Builder.CreateInBoundsGEP(I8Ty, ObjPtr, Offset, "rfield.ptr");
                 return StoreIfDest(Builder.CreateSelect(AllOk, Addr, llvm::Constant::getNullValue(RetStorageTy)));
             }
 
         case MethodSourceInterface:
-            return OptionalHandle(Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(MethodMetaTy, SelfMeta, 0U)));
+            return OptionalHandle(Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(MethodMetaTy, SelfMeta, RttiMethodMetaField::SourceIfaceRtti)));
         case MethodName:
-            return StoreIfDest(Builder.CreateLoad(StrTy, Builder.CreateStructGEP(MethodMetaTy, SelfMeta, 1U)));
+            return StoreIfDest(Builder.CreateLoad(StrTy, Builder.CreateStructGEP(MethodMetaTy, SelfMeta, RttiMethodMetaField::Name)));
         case MethodIsPublic:
         case MethodIsStatic:
         case MethodIsVirtual:
             {
-                const unsigned Bit = Op == MethodIsPublic ? 0U : Op == MethodIsStatic ? 1U
-                                                                                      : 2U;
-                llvm::Value* Flags = Builder.CreateLoad(I8Ty, Builder.CreateStructGEP(MethodMetaTy, SelfMeta, 2U));
+                const unsigned Bit = Op == MethodIsPublic ? RttiMethodFlagBit::IsPublic : Op == MethodIsStatic ? RttiMethodFlagBit::IsStatic
+                                                                                                               : RttiMethodFlagBit::IsVirtual;
+                llvm::Value* Flags = Builder.CreateLoad(I8Ty, Builder.CreateStructGEP(MethodMetaTy, SelfMeta, RttiMethodMetaField::Flags));
                 llvm::Value* Masked = Builder.CreateICmpNE(Builder.CreateAnd(Flags, llvm::ConstantInt::get(I8Ty, 1ULL << Bit)), llvm::ConstantInt::get(I8Ty, 0U));
                 return StoreIfDest(convertI1ToStorageBool(Masked, Builder));
             }
         case MethodParamCount:
-            return StoreIfDest(Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(MethodMetaTy, SelfMeta, 3U)));
+            return StoreIfDest(Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(MethodMetaTy, SelfMeta, RttiMethodMetaField::ParamCount)));
         case MethodTags:
-            return StoreIfDest(MakeSlice(Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(MethodMetaTy, SelfMeta, 4U)), Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(MethodMetaTy, SelfMeta, 5U))));
+            return StoreIfDest(MakeSlice(Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(MethodMetaTy, SelfMeta, RttiMethodMetaField::TagsPtr)), Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(MethodMetaTy, SelfMeta, RttiMethodMetaField::TagsLen))));
         case MethodFindTag:
             {
-                llvm::Value* TagsPtr = Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(MethodMetaTy, SelfMeta, 4U));
-                llvm::Value* TagsLen = Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(MethodMetaTy, SelfMeta, 5U));
+                llvm::Value* TagsPtr = Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(MethodMetaTy, SelfMeta, RttiMethodMetaField::TagsPtr));
+                llvm::Value* TagsLen = Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(MethodMetaTy, SelfMeta, RttiMethodMetaField::TagsLen));
                 return StoreIfDest(Builder.CreateCall(getOrEmitRttiFindTagHelper(), {TagsPtr, TagsLen, EmitTargetKeyGlobal(Target.TargetType)}));
             }
 
         case VariantName:
-            return StoreIfDest(Builder.CreateLoad(StrTy, Builder.CreateStructGEP(VariantMetaTy, SelfMeta, 0U)));
+            return StoreIfDest(Builder.CreateLoad(StrTy, Builder.CreateStructGEP(VariantMetaTy, SelfMeta, RttiVariantMetaField::Name)));
         case VariantIsSigned:
             {
-                llvm::Value* SignedByte = Builder.CreateLoad(I8Ty, Builder.CreateStructGEP(VariantMetaTy, SelfMeta, 1U));
+                llvm::Value* SignedByte = Builder.CreateLoad(I8Ty, Builder.CreateStructGEP(VariantMetaTy, SelfMeta, RttiVariantMetaField::IsSigned));
                 return StoreIfDest(convertI1ToStorageBool(Builder.CreateICmpNE(SignedByte, llvm::ConstantInt::get(I8Ty, 0U)), Builder));
             }
         case VariantSignedVal:
-            return StoreIfDest(Builder.CreateLoad(llvm::Type::getInt64Ty(Ctx), Builder.CreateStructGEP(VariantMetaTy, SelfMeta, 2U)));
+            return StoreIfDest(Builder.CreateLoad(llvm::Type::getInt64Ty(Ctx), Builder.CreateStructGEP(VariantMetaTy, SelfMeta, RttiVariantMetaField::SignedVal)));
         case VariantUnsignedVal:
-            return StoreIfDest(Builder.CreateLoad(llvm::Type::getInt64Ty(Ctx), Builder.CreateStructGEP(VariantMetaTy, SelfMeta, 3U)));
+            return StoreIfDest(Builder.CreateLoad(llvm::Type::getInt64Ty(Ctx), Builder.CreateStructGEP(VariantMetaTy, SelfMeta, RttiVariantMetaField::UnsignedVal)));
         case VariantTags:
-            return StoreIfDest(MakeSlice(Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(VariantMetaTy, SelfMeta, 4U)), Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(VariantMetaTy, SelfMeta, 5U))));
+            return StoreIfDest(MakeSlice(Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(VariantMetaTy, SelfMeta, RttiVariantMetaField::TagsPtr)), Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(VariantMetaTy, SelfMeta, RttiVariantMetaField::TagsLen))));
         case VariantFindTag:
             {
-                llvm::Value* TagsPtr = Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(VariantMetaTy, SelfMeta, 4U));
-                llvm::Value* TagsLen = Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(VariantMetaTy, SelfMeta, 5U));
+                llvm::Value* TagsPtr = Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(VariantMetaTy, SelfMeta, RttiVariantMetaField::TagsPtr));
+                llvm::Value* TagsLen = Builder.CreateLoad(USizeTy, Builder.CreateStructGEP(VariantMetaTy, SelfMeta, RttiVariantMetaField::TagsLen));
                 return StoreIfDest(Builder.CreateCall(getOrEmitRttiFindTagHelper(), {TagsPtr, TagsLen, EmitTargetKeyGlobal(Target.TargetType)}));
             }
 
         case TagName:
-            return StoreIfDest(Builder.CreateLoad(StrTy, Builder.CreateStructGEP(TagMetaTy, SelfMeta, 0U)));
+            return StoreIfDest(Builder.CreateLoad(StrTy, Builder.CreateStructGEP(TagMetaTy, SelfMeta, RttiTagMetaField::Name)));
         case TagType:
-            return OptionalHandle(Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(TagMetaTy, SelfMeta, 1U)));
+            return OptionalHandle(Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(TagMetaTy, SelfMeta, RttiTagMetaField::TagTypeRtti)));
         case TagRawData:
-            return StoreIfDest(Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(TagMetaTy, SelfMeta, 2U)));
+            return StoreIfDest(Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(TagMetaTy, SelfMeta, RttiTagMetaField::RawDataPtr)));
         case TagAsPtr:
             {
-                llvm::Value* RecKeyPtr = Builder.CreateStructGEP(TagMetaTy, SelfMeta, 5U);
+                llvm::Value* RecKeyPtr = Builder.CreateStructGEP(TagMetaTy, SelfMeta, RttiTagMetaField::RecordTypeKey);
                 llvm::Value* Match = Builder.CreateCall(getOrEmitRttiKeyEqHelper(), {RecKeyPtr, EmitTargetKeyGlobal(Target.TargetType)});
-                llvm::Value* RawData = Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(TagMetaTy, SelfMeta, 2U));
+                llvm::Value* RawData = Builder.CreateLoad(PtrTy, Builder.CreateStructGEP(TagMetaTy, SelfMeta, RttiTagMetaField::RawDataPtr));
                 return StoreIfDest(Builder.CreateSelect(Match, RawData, llvm::ConstantPointerNull::get(PtrTy)));
             }
         case HandleEqual:

@@ -108,7 +108,7 @@ namespace ink::hir
     namespace runtime
     {
         using enum NativeScalar;
-#define INK_RUNTIME_ENTRY(Id, Name, Abi, NoReturn, Result, ...) inline constexpr RuntimeEntry Id{Name, {AbiKind::Abi, Result, {__VA_ARGS__}}, NoReturn};
+#define INK_RUNTIME_ENTRY(Id, Name, Abi, NoReturn, Result, ...) inline constexpr RuntimeEntry Id{#Name, {AbiKind::Abi, Result, {__VA_ARGS__}}, NoReturn};
 #include "ink/hir/runtime_entries.def"
 #undef INK_RUNTIME_ENTRY
         const RuntimeEntry* findEntry(const target::TargetContext& Target, std::string_view Decorated);
@@ -140,6 +140,7 @@ namespace ink::hir
             static std::span<const TargetHelperEntry> entriesForTarget(const target::TargetContext& Target) noexcept;
             static std::optional<TargetHelperEntry> findHelper(const target::TargetContext& Target, std::string_view LinkerName);
             static std::vector<std::uint8_t> encodeHelperPhysicalContract(const target::TargetContext& Target, const TargetHelperEntry& Entry);
+            static bool validateHelperPhysicalContract(std::span<const std::uint8_t> Bytes) noexcept;
     };
 } // namespace ink::hir
 

@@ -1,5 +1,7 @@
 // std.task — Task handle, local executor, combinators, and thread pool (docs/std/task.md).
 
+private using NativeAction = #[abi("C")] func(*u8) -> void;
+
 #[abi("C"), linkImport("__ink_task_destroy")]
 private func rtTaskDestroy(frame: *u8, dispatch: *const u8) -> void;
 
@@ -34,7 +36,7 @@ private func rtGroupCreate() -> *u8;
 private func rtGroupDestroy(group: *u8) -> void;
 
 #[abi("C"), linkImport("__ink_group_spawn")]
-private func rtGroupSpawn(group: *u8, frame: *u8, dispatch: *const u8, resSize: usize, resAlign: usize, resDrop: *const u8) -> *u8;
+private func rtGroupSpawn(group: *u8, frame: *u8, dispatch: *const u8, resSize: usize, resAlign: usize, resDrop: NativeAction) -> *u8;
 
 #[abi("C"), linkImport("__ink_group_request_cancel")]
 private func rtGroupRequestCancel(group: *u8) -> void;
@@ -51,8 +53,20 @@ private func rtJoinHandleDestroy(handle: *u8) -> void;
 #[abi("C"), linkImport("__ink_join_handle_wait_create")]
 private func rtJoinHandleWaitCreate(handle: *u8, outFrame: **u8, outDispatch: **const u8) -> void;
 
+#[abi("C"), linkImport("__ink_combine_create")]
+private func rtCombineCreate(race: u8, capacity: usize, outFrame: **u8, outDispatch: **const u8) -> void;
+
+#[abi("C"), linkImport("__ink_combine_add")]
+private func rtCombineAdd(state: *u8, frame: *u8, dispatch: *const u8, size: usize, align: usize, drop: NativeAction) -> void;
+
+#[abi("C"), linkImport("__ink_join_take_next")]
+private func rtJoinTakeNext(state: *u8) -> *u8;
+
+#[abi("C"), linkImport("__ink_join_release")]
+private func rtJoinRelease(state: *u8) -> void;
+
 #[abi("C"), linkImport("__ink_timeout_create")]
-private func rtTimeoutCreate(frame: *u8, dispatch: *const u8, ms: u64, resSize: usize, resAlign: usize, resDrop: *const u8, outFrame: **u8, outDispatch: **const u8) -> void;
+private func rtTimeoutCreate(frame: *u8, dispatch: *const u8, ms: u64, resSize: usize, resAlign: usize, resDrop: NativeAction, outFrame: **u8, outDispatch: **const u8) -> void;
 
 #[abi("C"), linkImport("__ink_completion_source_retain")]
 private func rtCompletionRetain(state: *u8) -> *u8;
@@ -69,14 +83,77 @@ private func rtCompletionFinishPublish(state: *u8) -> void;
 #[abi("C"), linkImport("__ink_completion_source_confirm_stopped")]
 private func rtCompletionConfirmStopped(state: *u8) -> void;
 
+#[abi("C"), linkImport("__ink_callback_task_create")]
+private func rtCallbackTaskCreate(context: *u8, start: #[abi("C")] func(*u8, *u8, **u8, *NativeAction, *NativeAction) -> void, drop: NativeAction, size: usize, align: usize, resultDrop: NativeAction, outFrame: **u8, outDispatch: **const u8) -> void;
+
+#[abi("C"), linkImport("__ink_threadpool_submit_create")]
+private func rtThreadPoolSubmit(pool: *u8, entry: *u8, input: *u8, inputSize: usize, inputAlign: usize, inputDrop: NativeAction, size: usize, align: usize, resultDrop: NativeAction, invoke: #[abi("C")] func(*u8, *u8, *u8) -> void, outFrame: **u8, outDispatch: **const u8) -> void;
+
 #[abi("C"), linkImport("__ink_threadpool_create")]
 private func rtThreadPoolCreate(workers: usize) -> *u8;
 
 #[abi("C"), linkImport("__ink_threadpool_destroy")]
 private func rtThreadPoolDestroy(pool: *u8) -> void;
 
+private comptime const ContractAssertion: u32 = 11;
+
 #[abi("C"), linkImport("__ink_trap")]
 private func rtTrap(code: u32) -> void;
+
+// Runtime slots contain one live value until it is moved out or dropped.
+private struct SlotLayout {
+    public var size: usize;
+    public var align: usize;
+    public var drop: NativeAction;
+
+    public func __construct__(&self, size: usize, align: usize, drop: NativeAction) -> void {
+        self.size = size;
+        self.align = align;
+        self.drop = drop;
+    }
+}
+
+template[T: type]
+#[abi("C")]
+private func dropSlot(slot: *u8) -> void {
+    var value = move(*ptrCast[*T](slot));
+    _ = move(value);
+}
+
+// Task results are void, movable values, or references. A single-field
+// tuple stores the complete reference binding (including an interface view)
+// without creating a pointer-to-reference or moving the borrowed object.
+template[T: type]
+private func slotLayout() -> SlotLayout {
+    comptime if (T == void) ${
+        return SlotLayout(0, 1, nullptr);
+    } elif (!isMovable(T)) ${
+        comptime const size: usize = typeInfo(tuple[T]).size.value();
+        comptime const align: usize = typeInfo(tuple[T]).align.value();
+        return SlotLayout(size, align, nullptr);
+    } else ${
+        comptime const size: usize = typeInfo(T).size.value();
+        comptime const align: usize = typeInfo(T).align.value();
+        comptime if (isUnmanaged(T)) ${
+            return SlotLayout(size, align, nullptr);
+        } else ${
+            return SlotLayout(size, align, dropSlot[T]);
+        }
+    }
+}
+
+template[T: type]
+private func takeSlot(slot: *u8) -> T {
+    comptime if (!isMovable(T)) ${
+        var binding = takeSlot[tuple[T]](slot);
+        return binding[0];
+    } else ${
+        const ptr = ptrCast[*T](slot);
+        var value = move(*ptr);
+        freeBuffer[T](mut_slice[T].fromRawParts(ptr, 1));
+        return value;
+    }
+}
 
 template[T: type]
 #[noncopyable]
@@ -131,12 +208,10 @@ public struct LocalExecutor {
             rtExecutorRun(self.state, f, d, nullptr);
             return;
         } else ${
-            const buf = allocBuffer[T](1);
+            const buf = allocBuffer[(comptime if (!isMovable(T)) tuple[T] else T)](1);
             const rawOut = ptrCast[*u8](buf.asMutPtr());
             rtExecutorRun(self.state, f, d, rawOut);
-            var result = move(*buf.asMutPtr());
-            freeBuffer[T](buf);
-            return result;
+            return takeSlot[T](rawOut);
         }
     }
 
@@ -185,11 +260,50 @@ public func sleep(milliseconds: u64) -> Task[void] {
     return Task[void](f, d);
 }
 
+template[T: type]
+private func addBranch(state: *u8, task: Task[T]) -> void {
+    const layout = slotLayout[T]();
+    rtCombineAdd(state, task.frame, task.dispatch, layout.size, layout.align, layout.drop);
+    task.frame = nullptr;
+    task.dispatch = nullptr;
+}
+
+#[noncopyable]
+private struct JoinSlots {
+    public var state: *u8;
+
+    public func __deinit__(&self) -> void {
+        if (self.state != nullptr) {
+            rtJoinRelease(self.state);
+        }
+    }
+}
+
+template[T: type]
+private func takeJoined(state: *u8) -> (comptime if (T == void) tuple[] else T) {
+    const slot = rtJoinTakeNext(state);
+    comptime if (T == void) ${
+        return ();
+    } else ${
+        return takeSlot[T](slot);
+    }
+}
+
+template[Ts: type...]
+private async func collectJoined(task: Task[JoinSlots]) -> Task[tuple[(comptime if (Ts == void) tuple[] else Ts)...]] {
+    var results = await move(task);
+    return (takeJoined[Ts](results.state)...);
+}
+
 template[Ts: type...]
 public func join(tasks: Task[Ts]...) -> Task[tuple[(comptime if (Ts == void) tuple[] else Ts)...]] {
-    _ = tasks;
-    rtTrap(11);
-    while (true) {}
+    var f: *u8 = nullptr;
+    var d: *const u8 = nullptr;
+    rtCombineCreate(0, packLen(Ts), addrOf(f), addrOf(d));
+    comptime for (var i: usize = 0; i < packLen(Ts); i += 1) {
+        addBranch(f, move(tasks...[i]));
+    }
+    return collectJoined[Ts...](Task[JoinSlots](f, d));
 }
 
 #[noncopyable, nonmovable]
@@ -206,14 +320,9 @@ public struct TaskGroup {
         const d = task.dispatch;
         task.frame = nullptr;
         task.dispatch = nullptr;
-        comptime if (T == void) ${
-            const h = rtGroupSpawn(self.state, f, d, 0, 1, nullptr);
-            return JoinHandle[T](h);
-        } else ${
-            const ti = typeInfo(T);
-            const h = rtGroupSpawn(self.state, f, d, ti.size, ti.align, nullptr);
-            return JoinHandle[T](h);
-        }
+        const layout = slotLayout[T]();
+        const h = rtGroupSpawn(self.state, f, d, layout.size, layout.align, layout.drop);
+        return JoinHandle[T](h);
     }
 
     public func requestCancel(&self) -> void {
@@ -268,29 +377,50 @@ public func wait(handle: JoinHandle[T]) -> Task[T] {
     return Task[T](f, d);
 }
 
+// Race and timeout transfer the same owned payload into their result wrappers.
 template[T: type]
-#[noncopyable]
+private func consumeResult(state: &*u8) -> T {
+    const slot = state;
+    state = nullptr;
+    comptime if (T == void) ${
+        return;
+    } else ${
+        return takeSlot[T](slot);
+    }
+}
+
+template[T: type]
+private func discardResult(state: &*u8) -> void {
+    if (state != nullptr) {
+        _ = consumeResult[T](state);
+    }
+}
+
+template[T: type]
+#[noncopyable, repr("C")]
 public struct RaceResult {
     public const index: usize;
     private var state: *u8;
 
     public func take(self) -> T {
-        _ = self;
-        rtTrap(11);
-        while (true) {}
+        return consumeResult[T](self.state);
     }
 
     public func __deinit__(&self) -> void {
-        _ = self;
+        discardResult[T](self.state);
     }
 }
 
 template[T: type, Ts: type...] where ((Ts == T)...)
 public func race(first: Task[T], rest: Task[Ts]...) -> Task[RaceResult[T]] {
-    _ = move(first);
-    _ = rest;
-    rtTrap(11);
-    while (true) {}
+    var f: *u8 = nullptr;
+    var d: *const u8 = nullptr;
+    rtCombineCreate(1, packLen(Ts) + 1, addrOf(f), addrOf(d));
+    addBranch(f, move(first));
+    comptime for (var i: usize = 0; i < packLen(Ts); i += 1) {
+        addBranch(f, move(rest...[i]));
+    }
+    return Task[RaceResult[T]](f, d);
 }
 
 template[T: type]
@@ -304,33 +434,13 @@ public struct TimeoutResult {
 
     public func take(self) -> T {
         if (self.state == nullptr) {
-            rtTrap(11);
+            rtTrap(ContractAssertion);
         }
-        const ptr = self.state;
-        self.state = nullptr;
-        comptime if (T == void) ${
-            return;
-        } else ${
-            const typed = ptrCast[*T](ptr);
-            var val = move(*typed);
-            const slice = mut_slice[T].fromRawParts(typed, 1);
-            freeBuffer[T](slice);
-            return val;
-        }
+        return consumeResult[T](self.state);
     }
 
     public func __deinit__(&self) -> void {
-        if (self.state != nullptr) {
-            const ptr = self.state;
-            self.state = nullptr;
-            comptime if (T != void) ${
-                const typed = ptrCast[*T](ptr);
-                var dropped = move(*typed);
-                _ = move(dropped);
-                const slice = mut_slice[T].fromRawParts(typed, 1);
-                freeBuffer[T](slice);
-            }
-        }
+        discardResult[T](self.state);
     }
 }
 
@@ -342,12 +452,8 @@ public func timeout(task: Task[T], milliseconds: u64) -> Task[TimeoutResult[T]] 
     task.dispatch = nullptr;
     var outF: *u8 = nullptr;
     var outD: *const u8 = nullptr;
-    comptime if (T == void) ${
-        rtTimeoutCreate(f, d, milliseconds, 0, 1, nullptr, addrOf(outF), addrOf(outD));
-    } else ${
-        const ti = typeInfo(T);
-        rtTimeoutCreate(f, d, milliseconds, ti.size, ti.align, nullptr, addrOf(outF), addrOf(outD));
-    }
+    const layout = slotLayout[T]();
+    rtTimeoutCreate(f, d, milliseconds, layout.size, layout.align, layout.drop, addrOf(outF), addrOf(outD));
     return Task[TimeoutResult[T]](outF, outD);
 }
 
@@ -381,7 +487,11 @@ public struct CompletionSource {
         public func complete(&const self, value: T) -> void {
             var slot: *u8 = nullptr;
             if (rtCompletionTryAcquire(self.state, addrOf(slot)) != 0) {
-                _ = new[ptrCast[*T](slot)] T(move(value));
+                comptime if (isMovable(T)) ${
+                    _ = new[ptrCast[*T](slot)] T(move(value));
+                } else ${
+                    _ = new[ptrCast[*tuple[T]](slot)] tuple[T]((value,));
+                }
                 rtCompletionFinishPublish(self.state);
             }
         }
@@ -393,10 +503,61 @@ public struct CompletionSource {
 }
 
 template[T: type]
+private func boxValue(value: T) -> *u8 {
+    const slot = allocBuffer[T](1).asMutPtr();
+    _ = new[slot] T(move(value));
+    return ptrCast[*u8](slot);
+}
+
+template[T: type]
+#[abi("C")]
+private func dropBox(context: *u8) -> void {
+    _ = takeSlot[T](context);
+}
+
+#[abi("C")]
+private func cancelCallback(context: *u8) -> void {
+    (*ptrCast[*func() -> void](context))();
+}
+
+template[T: type]
+#[abi("C")]
+private func startCallback(context: *u8, source: *u8, cancelContext: **u8, cancel: *#[abi("C")] func(*u8) -> void, drop: *#[abi("C")] func(*u8) -> void) -> void {
+    const start = ptrCast[*func(CompletionSource[T]) -> func() -> void](context);
+    const stop = (*start)(CompletionSource[T](source));
+    *cancelContext = boxValue[func() -> void](move(stop));
+    *cancel = cancelCallback;
+    *drop = dropBox[func() -> void];
+}
+
+template[T: type]
 public func fromCallback(start: func(CompletionSource[T]) -> func() -> void) -> Task[T] {
-    _ = move(start);
-    rtTrap(11);
-    while (true) {}
+    const context = boxValue[func(CompletionSource[T]) -> func() -> void](move(start));
+    const layout = slotLayout[T]();
+    var f: *u8 = nullptr;
+    var d: *const u8 = nullptr;
+    rtCallbackTaskCreate(context, startCallback[T], dropBox[func(CompletionSource[T]) -> func() -> void], layout.size, layout.align, layout.drop, addrOf(f), addrOf(d));
+    return Task[T](f, d);
+}
+
+template[A: type, R: type]
+#[abi("C")]
+private func dropJob(slot: *u8) -> void {
+    _ = takeSlot[tuple[func_ptr(A) -> R, A]](*ptrCast[**u8](slot));
+}
+
+template[A: type, R: type]
+#[abi("C")]
+private func invokeJob(context: *u8, slot: *u8, output: *u8) -> void {
+    _ = slot;
+    var (entry, input) = takeSlot[tuple[func_ptr(A) -> R, A]](context);
+    comptime if (R == void) ${
+        entry(move(input));
+    } elif (isMovable(R)) ${
+        _ = new[ptrCast[*R](output)] R(entry(move(input)));
+    } else ${
+        _ = new[ptrCast[*tuple[R]](output)] tuple[R]((entry(move(input)),));
+    }
 }
 
 #[noncopyable]
@@ -409,11 +570,14 @@ public struct ThreadPool {
 
     template[A: type, R: type] where (isMovable(A))
     public func submit(&self, entry: func_ptr(A) -> R, input: A) -> Task[R] {
-        _ = self;
-        _ = entry;
-        _ = move(input);
-        rtTrap(11);
-        while (true) {}
+        // The worker owns the typed entry and input together. The C queue copies only their owning pointer.
+        var context = boxValue[tuple[func_ptr(A) -> R, A]]((entry, move(input)));
+        const pointer = slotLayout[*u8]();
+        const layout = slotLayout[R]();
+        var f: *u8 = nullptr;
+        var d: *const u8 = nullptr;
+        rtThreadPoolSubmit(self.state, context, ptrCast[*u8](addrOf(context)), pointer.size, pointer.align, dropJob[A, R], layout.size, layout.align, layout.drop, invokeJob[A, R], addrOf(f), addrOf(d));
+        return Task[R](f, d);
     }
 
     public func __deinit__(&self) -> void {

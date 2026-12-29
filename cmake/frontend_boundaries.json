@@ -45,7 +45,7 @@
             "preprocessor"
         ]
     },
-    "allowed_clang_private_include_file": "src/lib/frontend/tokenizer/unicode.cpp",
+    "allowed_clang_private_include_file": "src/lib/lexical/unicode.cpp",
     "driver_options_files": [
         "toolchain/driver/arguments.h",
         "toolchain/driver/driver_options.h",
@@ -56,5 +56,36 @@
         "toolchain/driver/response_file.h",
         "toolchain/driver/response_file.cpp",
         "toolchain/driver/options.td"
+    ],
+    "inkmeta_container_files": [
+        "inkmeta/build_types.cpp",
+        "inkmeta/format_generated.h",
+        "inkmeta/meta_format.h",
+        "inkmeta/meta_format.cpp",
+        "inkmeta/container_writer.h",
+        "inkmeta/container_writer.cpp",
+        "inkmeta/container_reader.h",
+        "inkmeta/container_reader.cpp",
+        "inkmeta/manifest_lite.h",
+        "inkmeta/manifest_lite.cpp"
+    ],
+    "workspace_model_files": [
+        "toolchain/workspace/manifest.h",
+        "toolchain/workspace/manifest.cpp",
+        "toolchain/workspace/lockfile.h",
+        "toolchain/workspace/lockfile.cpp",
+        "toolchain/workspace/source_discovery.h",
+        "toolchain/workspace/source_discovery.cpp",
+        "toolchain/workspace/workspace_graph.h",
+        "toolchain/workspace/http_registry_client.h",
+        "toolchain/workspace/http_registry_client.cpp",
+        "toolchain/workspace/workspace_model.cpp",
+        "toolchain/workspace/workspace_resolver.cpp",
+        "toolchain/workspace/workspace_path.h"
+    ],
+    "workspace_check_files": [
+        "toolchain/workspace/workspace_check.h",
+        "toolchain/workspace/workspace_check.cpp",
+        "toolchain/workspace/cross_session_identity.cpp"
     ]
 }

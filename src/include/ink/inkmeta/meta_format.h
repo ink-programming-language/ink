@@ -1,6 +1,7 @@
 #ifndef INK_INKMETA_META_FORMAT_H
 #define INK_INKMETA_META_FORMAT_H
 
+#include "ink/core/diagnostic/diagnostic.h"
 #include "ink/core/support/sha256.h"
 #include "ink/core/support/symbol_format.h"
 #include "ink/inkmeta/format_generated.h"
@@ -159,6 +160,8 @@ namespace ink::inkmeta
             std::uint32_t RecordIndex = 0xFFFF'FFFFU;
             std::uint64_t ByteOffset = 0;
     };
+
+    core::Diagnostic metaErrorToDiagnostic(const MetaError& Error);
 
     class FrozenBytes
     {

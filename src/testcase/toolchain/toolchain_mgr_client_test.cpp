@@ -125,6 +125,14 @@ namespace
         ASSERT_TRUE(Reg.setDirectoryOverride(utf8Path(ParentDir), "v2").has_value());
         ASSERT_TRUE(Reg.setDirectoryOverride(utf8Path(ChildDir), "v1").has_value());
 
+        const auto Quoted = utf8Path(ParentDir / "a=b#c");
+        ASSERT_TRUE(Reg.setDirectoryOverride(Quoted, "v3").has_value());
+        ASSERT_TRUE(Reg.setDirectoryOverride(utf8Path(ChildDir), "v1").has_value());
+        auto Selected = Reg.resolveActiveToolchain(Quoted, std::string_view(""));
+        ASSERT_TRUE(Selected);
+        EXPECT_EQ(Selected->ActiveToolchainName, "v3");
+        ASSERT_TRUE(Reg.removeDirectoryOverride(Quoted));
+
         // 1. Explicit env selects v3 even from ChildDir!
         {
             auto Sel = Reg.resolveActiveToolchain(utf8Path(ChildDir), std::string_view("v3"));
@@ -166,7 +174,9 @@ namespace
         }
 
         // 5. Component add/list/remove on v2.
-        ASSERT_TRUE(Reg.addComponent("v2", "ink-fmt").has_value());
+        EXPECT_FALSE(Reg.addComponent("v2", "ink-fmt").has_value());
+        ASSERT_TRUE(Reg.addComponent("v2", "ink-fmt", utf8Path(SrcV3 / "bin" / ("ink-lsp" + ExeSuffix))).has_value());
+        EXPECT_TRUE(Reg.resolveToolBinary(utf8Path(ChildDir), "ink-fmt", std::string_view("v2")).has_value());
         auto Comps = Reg.listComponents("v2");
         ASSERT_TRUE(Comps.has_value());
         EXPECT_TRUE(std::ranges::contains(*Comps, "ink-fmt"));
@@ -174,6 +184,21 @@ namespace
         Comps = Reg.listComponents("v2");
         ASSERT_TRUE(Comps.has_value());
         EXPECT_FALSE(std::ranges::contains(*Comps, "ink-fmt"));
+    }
+
+    // Parsing a damaged registry must fail before any override is written.
+    TEST(ToolchainMgrClientTest, InvalidTomlIsNeverReplaced)
+    {
+        ScopedTempDir Tmp;
+        const auto Path = Tmp.Root / "overrides.toml";
+        constexpr std::string_view Broken = "[overrides]\n\"unfinished = 42";
+        writeText(Path, std::string(Broken));
+        mgr::ToolchainRegistry Reg(utf8Path(Tmp.Root));
+        EXPECT_FALSE(Reg.setDirectoryOverride(utf8Path(Tmp.Root), "v2"));
+        EXPECT_FALSE(Reg.listDirectoryOverrides());
+        std::ifstream In(Path, std::ios::binary);
+        const std::string Actual((std::istreambuf_iterator<char>(In)), std::istreambuf_iterator<char>());
+        EXPECT_EQ(Actual, Broken);
     }
 
     // Verifies SysrootInstaller SHA-256 verification, atomic generation switching, active SysrootGenerationLease pinning across concurrent update/removal, and GC reclaiming old generations only after the last reader lease releases.

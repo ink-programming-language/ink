@@ -1,3 +1,5 @@
+#include "ink/toolchain/cli/arguments.h"
+#include "ink/toolchain/cli/option_parser.h"
 #include "ink/core/diagnostic/diagnostic.h"
 #include "ink/core/diagnostic/diagnostic_consumer.h"
 #include "ink/core/diagnostic/diagnostic_engine.h"
@@ -53,86 +55,13 @@ namespace
     using ink::core::DiagnosticOutputStyle;
     using ink::core::ToolExitCode;
 
-    fs::path fromUtf8Path(std::string_view Text)
-    {
-        if (auto Parsed = ink::core::pathFromUtf8(Text))
-        {
-            return std::move(*Parsed);
-        }
-        return fs::path(std::string(Text));
-    }
-
-    std::string utf8Path(const fs::path& Path)
-    {
-        const auto U8 = Path.u8string();
-        return std::string(reinterpret_cast<const char*>(U8.data()), U8.size());
-    }
-
-    std::expected<std::vector<std::string>, std::string> collectUtf8Arguments(int Argc, char** Argv)
-    {
-#if defined(_WIN32)
-        (void)Argc;
-        (void)Argv;
-        int WideArgc = 0;
-        LPWSTR* WideArgv = CommandLineToArgvW(GetCommandLineW(), &WideArgc);
-        if (WideArgv == nullptr)
-        {
-            return std::unexpected("failed to retrieve Windows command line");
-        }
-        std::vector<std::string> Result;
-        Result.reserve(static_cast<std::size_t>(WideArgc));
-        for (int I = 0; I < WideArgc; ++I)
-        {
-            const int Needed = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, WideArgv[I], -1, nullptr, 0, nullptr, nullptr);
-            if (Needed <= 0)
-            {
-                LocalFree(WideArgv);
-                return std::unexpected("command-line argument contains invalid UTF-16");
-            }
-            std::string Str(static_cast<std::size_t>(Needed - 1), '\0');
-            WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, WideArgv[I], -1, Str.data(), Needed, nullptr, nullptr);
-            Result.push_back(std::move(Str));
-        }
-        LocalFree(WideArgv);
-        return Result;
-#else
-        std::vector<std::string> Result;
-        Result.reserve(static_cast<std::size_t>(Argc));
-        for (int I = 0; I < Argc; ++I)
-        {
-            Result.emplace_back(Argv[I] != nullptr ? Argv[I] : "");
-        }
-        return Result;
-#endif
-    }
-
-    std::optional<fs::path> resolveExecutablePath(std::string_view Argv0)
-    {
-#if defined(_WIN32)
-        std::wstring Buf(32768U, L'\0');
-        const DWORD Len = GetModuleFileNameW(nullptr, Buf.data(), static_cast<DWORD>(Buf.size()));
-        if (Len > 0U && Len < Buf.size())
-        {
-            Buf.resize(Len);
-            return fs::path(Buf);
-        }
-#endif
-        if (Argv0.empty())
-        {
-            return std::nullopt;
-        }
-        std::error_code Ec;
-        const fs::path Abs = fs::absolute(fromUtf8Path(Argv0), Ec);
-        return Ec ? std::optional<fs::path>(fromUtf8Path(Argv0)) : std::optional<fs::path>(Abs);
-    }
-
     void emitDiagnostics(spdlog::logger& ErrLog, const ink::core::SourceManager& Sources, std::span<const Diagnostic> Diags, DiagnosticOutputStyle Style, ColorPolicy Color)
     {
         if (Diags.empty())
         {
             return;
         }
-        ink::core::StructuredDiagnosticFormatter Formatter(Sources, Style, Color == ColorPolicy::Always);
+        ink::core::StructuredDiagnosticFormatter Formatter(Sources, Style, ink::toolchain::cli::useColor(Style, Color));
         if (Style == DiagnosticOutputStyle::Sarif210)
         {
             ErrLog.info("{}", Formatter.formatSarifLog(Diags, "ink-doc", ink::core::DefaultInkVersion.toString(), false));
@@ -155,10 +84,6 @@ namespace
             std::unordered_map<std::string, std::string> ExternHtmlRootUrls;
             bool CheckLinks = false;
             bool OpenBrowser = false;
-            DiagnosticOutputStyle ErrorStyle = DiagnosticOutputStyle::Human;
-            ColorPolicy Color = ColorPolicy::Auto;
-            bool ShowHelp = false;
-            bool ShowVersion = false;
     };
 
     std::string buildHelpText()
@@ -187,257 +112,55 @@ namespace
                "  -V, --version                         Show version";
     }
 
-    std::expected<DocCliOptions, Diagnostic> parseArgs(std::span<const std::string> Args, const std::optional<fs::path>& ExePath)
+    std::expected<DocCliOptions, Diagnostic> parseArgs(std::span<const std::string> Args, const std::optional<fs::path>& ExePath, ink::toolchain::cli::CommonOptions& Common)
     {
         DocCliOptions Opts;
         Opts.Plan.ExecutablePath = ExePath;
         Opts.Plan.CheckOnly = true;
         Opts.Plan.WriteLockfile = false;
+        ws::WorkspacePlanParseState PlanState;
 
-        for (std::size_t I = 0U; I < Args.size(); ++I)
+        ws::WorkspacePlanRegisterOptions WsOpts;
+        WsOpts.IncludeProfile = false;
+        WsOpts.IncludeBuildControls = false;
+        WsOpts.IncludeTargetCpuAndFeatures = false;
+        WsOpts.IncludeCodegen = false;
+        WsOpts.IncludeConfigAndLimits = false;
+        WsOpts.IncludeLintOverrides = false;
+        WsOpts.IncludeLinker = false;
+        WsOpts.IncludeNativeToolchain = false;
+
+        static constexpr ink::toolchain::cli::Choice<dg::DocOutputFormat> Formats[] = {
+            {"html", dg::DocOutputFormat::Html},
+            {"markdown", dg::DocOutputFormat::Markdown},
+            {"md", dg::DocOutputFormat::Markdown},
+            {"json", dg::DocOutputFormat::Json},
+        };
+
+        ink::toolchain::cli::OptionParser Parser("Usage: ink-doc [OPTIONS]");
+        ink::toolchain::cli::registerCommonOptions(Parser, Common);
+        ws::registerWorkspacePlanOptions(Parser, Opts.Plan, PlanState, WsOpts);
+        Parser.optionalString("-o,--out-dir", "<DIR>", Opts.OutDir, "Output directory");
+        Parser.choice("--format", "<html|markdown|json>", Formats, Opts.Format, "Documentation output format");
+        Parser.flag("--no-deps", Opts.NoDeps, "Generate docs for selected workspace members only");
+        Parser.flag("--document-private-items", Opts.DocumentPrivateItems, "Include private declarations in documentation");
+        Parser.string("--base-url", "<URL>", Opts.BaseUrl, "Base URL prefix for generated HTML links");
+        Parser.keyValueMap("--extern-html-root-url", "<PKG=URL>", Opts.ExternHtmlRootUrls, "External documentation base URL for dependency package");
+        Parser.flag("--check-links", Opts.CheckLinks, "Verify ink: cross-links and coverage");
+        Parser.flag("--open", Opts.OpenBrowser, "Open generated index page in system browser");
+
+        auto Parsed = Parser.parse(Args, ink::toolchain::cli::OptionParseOptions{.CaptureDoubleDashTail = false});
+        if (!Parsed)
         {
-            const std::string_view Arg = Args[I];
-            std::string_view Flag = Arg;
-            std::optional<std::string_view> InlineVal;
-            if (Arg.starts_with("--"))
-            {
-                if (const std::size_t Eq = Arg.find('='); Eq != std::string_view::npos)
-                {
-                    Flag = Arg.substr(0U, Eq);
-                    InlineVal = Arg.substr(Eq + 1U);
-                }
-            }
-            auto TakeVal = [&]() -> std::expected<std::string_view, Diagnostic>
-            {
-                if (InlineVal.has_value())
-                {
-                    return *InlineVal;
-                }
-                if (I + 1U >= Args.size())
-                {
-                    return std::unexpected(ink::core::makeDiagnostic<DiagnosticKind::DriverInvalidArgument>({}, std::string(Flag), "missing option value"));
-                }
-                return std::string_view(Args[++I]);
-            };
-
-            if (Flag == "-h" || Flag == "--help")
-            {
-                Opts.ShowHelp = true;
-                return Opts;
-            }
-            if (Flag == "-V" || Flag == "--version")
-            {
-                Opts.ShowVersion = true;
-                return Opts;
-            }
-            if (Flag == "-o" || Flag == "--out-dir")
-            {
-                auto V = TakeVal();
-                if (!V)
-                {
-                    return std::unexpected(std::move(V.error()));
-                }
-                Opts.OutDir = std::string(*V);
-            }
-            else if (Flag == "--format")
-            {
-                auto V = TakeVal();
-                if (!V)
-                {
-                    return std::unexpected(std::move(V.error()));
-                }
-                if (*V == "html")
-                {
-                    Opts.Format = dg::DocOutputFormat::Html;
-                }
-                else if (*V == "markdown" || *V == "md")
-                {
-                    Opts.Format = dg::DocOutputFormat::Markdown;
-                }
-                else if (*V == "json")
-                {
-                    Opts.Format = dg::DocOutputFormat::Json;
-                }
-                else
-                {
-                    return std::unexpected(ink::core::makeDiagnostic<DiagnosticKind::DriverInvalidArgument>({}, "--format", "expected html, markdown, or json"));
-                }
-            }
-            else if (Flag == "--no-deps")
-            {
-                Opts.NoDeps = true;
-            }
-            else if (Flag == "--document-private-items")
-            {
-                Opts.DocumentPrivateItems = true;
-            }
-            else if (Flag == "--base-url")
-            {
-                auto V = TakeVal();
-                if (!V)
-                {
-                    return std::unexpected(std::move(V.error()));
-                }
-                Opts.BaseUrl = std::string(*V);
-            }
-            else if (Flag == "--extern-html-root-url")
-            {
-                auto V = TakeVal();
-                if (!V)
-                {
-                    return std::unexpected(std::move(V.error()));
-                }
-                const std::size_t Eq = V->find('=');
-                if (Eq == std::string_view::npos || Eq == 0U || Eq + 1U >= V->size())
-                {
-                    return std::unexpected(ink::core::makeDiagnostic<DiagnosticKind::DriverInvalidArgument>({}, "--extern-html-root-url", "expected PKG=URL"));
-                }
-                Opts.ExternHtmlRootUrls.insert_or_assign(std::string(V->substr(0U, Eq)), std::string(V->substr(Eq + 1U)));
-            }
-            else if (Flag == "--check-links")
-            {
-                Opts.CheckLinks = true;
-            }
-            else if (Flag == "--open")
-            {
-                Opts.OpenBrowser = true;
-            }
-            else if (Flag == "-p" || Flag == "--package")
-            {
-                auto V = TakeVal();
-                if (!V)
-                {
-                    return std::unexpected(std::move(V.error()));
-                }
-                Opts.Plan.SelectedPackages.emplace_back(*V);
-            }
-            else if (Flag == "--workspace")
-            {
-                Opts.Plan.AllWorkspaceMembers = true;
-            }
-            else if (Flag == "--manifest-path")
-            {
-                auto V = TakeVal();
-                if (!V)
-                {
-                    return std::unexpected(std::move(V.error()));
-                }
-                Opts.Plan.ExplicitManifestPath = std::string(*V);
-            }
-            else if (Flag == "--target-dir")
-            {
-                auto V = TakeVal();
-                if (!V)
-                {
-                    return std::unexpected(std::move(V.error()));
-                }
-                Opts.Plan.TargetDir = std::string(*V);
-            }
-            else if (Flag == "--target")
-            {
-                auto V = TakeVal();
-                if (!V)
-                {
-                    return std::unexpected(std::move(V.error()));
-                }
-                Opts.Plan.TargetSpec.Triple = std::string(*V);
-            }
-            else if (Flag == "--sysroot")
-            {
-                auto V = TakeVal();
-                if (!V)
-                {
-                    return std::unexpected(std::move(V.error()));
-                }
-                Opts.Plan.ExplicitSysroot = std::string(*V);
-            }
-            else if (Flag == "--features")
-            {
-                auto V = TakeVal();
-                if (!V)
-                {
-                    return std::unexpected(std::move(V.error()));
-                }
-                std::string_view Rest = *V;
-                while (!Rest.empty())
-                {
-                    const std::size_t Comma = Rest.find(',');
-                    const std::string_view Part = Comma == std::string_view::npos ? Rest : Rest.substr(0U, Comma);
-                    if (!Part.empty())
-                    {
-                        Opts.Plan.ExtraFeatures.emplace_back(Part);
-                    }
-                    if (Comma == std::string_view::npos)
-                    {
-                        break;
-                    }
-                    Rest.remove_prefix(Comma + 1U);
-                }
-            }
-            else if (Flag == "--all-features")
-            {
-                Opts.Plan.AllFeatures = true;
-            }
-            else if (Flag == "--no-default-features")
-            {
-                Opts.Plan.NoDefaultFeatures = true;
-            }
-            else if (Flag == "--error-format")
-            {
-                auto V = TakeVal();
-                if (!V)
-                {
-                    return std::unexpected(std::move(V.error()));
-                }
-                if (*V == "human")
-                {
-                    Opts.ErrorStyle = DiagnosticOutputStyle::Human;
-                }
-                else if (*V == "short")
-                {
-                    Opts.ErrorStyle = DiagnosticOutputStyle::Short;
-                }
-                else if (*V == "json")
-                {
-                    Opts.ErrorStyle = DiagnosticOutputStyle::JsonLines;
-                }
-                else if (*V == "sarif")
-                {
-                    Opts.ErrorStyle = DiagnosticOutputStyle::Sarif210;
-                }
-                else
-                {
-                    return std::unexpected(ink::core::makeDiagnostic<DiagnosticKind::DriverInvalidArgument>({}, "--error-format", "unknown format"));
-                }
-            }
-            else if (Flag == "--color")
-            {
-                auto V = TakeVal();
-                if (!V)
-                {
-                    return std::unexpected(std::move(V.error()));
-                }
-                if (*V == "auto")
-                {
-                    Opts.Color = ColorPolicy::Auto;
-                }
-                else if (*V == "always")
-                {
-                    Opts.Color = ColorPolicy::Always;
-                }
-                else if (*V == "never")
-                {
-                    Opts.Color = ColorPolicy::Never;
-                }
-                else
-                {
-                    return std::unexpected(ink::core::makeDiagnostic<DiagnosticKind::DriverInvalidArgument>({}, "--color", "unknown color policy"));
-                }
-            }
-            else
-            {
-                return std::unexpected(ink::core::makeDiagnostic<DiagnosticKind::DriverInvalidArgument>({}, std::string(Flag), "unknown option"));
-            }
+            return std::unexpected(std::move(Parsed.error()));
+        }
+        if (!Parsed->Positionals.empty())
+        {
+            return std::unexpected(ink::toolchain::cli::invalidOption(Parsed->Positionals.front(), "unexpected positional argument"));
+        }
+        if (auto Valid = Common.validate(); !Valid)
+        {
+            return std::unexpected(std::move(Valid.error()));
         }
         return Opts;
     }
@@ -522,144 +245,55 @@ int main(int Argc, char** Argv)
     OutLog.set_pattern("%v");
     ErrLog.set_pattern("%v");
 
-    const auto Collected = collectUtf8Arguments(Argc, Argv);
+    const auto Collected = ink::toolchain::cli::collectUtf8Arguments(Argc, Argv);
     if (!Collected || Collected->empty())
     {
         ErrLog.info("error: failed to decode command-line arguments as UTF-8");
         return ToolExitCode::InvocationFailed;
     }
-    const auto ExePath = resolveExecutablePath((*Collected)[0]);
-    std::vector<std::string_view> RawViews;
-    for (std::size_t I = 1U; I < Collected->size(); ++I)
-    {
-        RawViews.emplace_back((*Collected)[I]);
-    }
-    auto Expanded = drv::ResponseFileExpander::expand(RawViews);
-    if (!Expanded)
-    {
-        ink::core::SourceManager Sources;
-        std::vector<Diagnostic> Diags{std::move(Expanded.error())};
-        emitDiagnostics(ErrLog, Sources, Diags, DiagnosticOutputStyle::Human, ColorPolicy::Auto);
-        return ToolExitCode::InvocationFailed;
-    }
-
-    auto OptsRes = parseArgs(*Expanded, ExePath);
+    const auto ExePath = ink::toolchain::cli::resolveExecutablePath((*Collected)[0]);
+    ink::toolchain::cli::CommonOptions Common;
+    auto OptsRes = parseArgs(std::span<const std::string>(*Collected).subspan(1U), ExePath, Common);
     if (!OptsRes)
     {
         ink::core::SourceManager Sources;
         std::vector<Diagnostic> Diags{std::move(OptsRes.error())};
-        emitDiagnostics(ErrLog, Sources, Diags, DiagnosticOutputStyle::Human, ColorPolicy::Auto);
+        emitDiagnostics(ErrLog, Sources, Diags, Common.ErrorStyle, Common.Color);
         return ToolExitCode::InvocationFailed;
     }
     auto& Opts = *OptsRes;
-    if (Opts.ShowVersion)
+    if (Common.ShowVersion)
     {
         OutLog.info("ink-doc {}", ink::core::DefaultInkVersion.toString());
         return ToolExitCode::Success;
     }
-    if (Opts.ShowHelp)
+    if (Common.ShowHelp)
     {
         OutLog.info("{}", buildHelpText());
         return ToolExitCode::Success;
     }
 
     ink::core::SourceManager DiagSources;
-    const std::string Cwd = utf8Path(fs::current_path());
+    auto WorkingDirectory = ink::toolchain::cli::currentDirectory();
+    if (!WorkingDirectory)
+    {
+        emitDiagnostics(ErrLog, DiagSources, std::span(&WorkingDirectory.error(), 1U), Common.ErrorStyle, Common.Color);
+        return ToolExitCode::InvocationFailed;
+    }
+    const auto& Cwd = *WorkingDirectory;
     auto GraphRes = ws::WorkspaceResolver::resolve(Cwd, Opts.Plan);
     if (!GraphRes)
     {
         std::vector<Diagnostic> Diags{std::move(GraphRes.error())};
-        emitDiagnostics(ErrLog, DiagSources, Diags, Opts.ErrorStyle, Opts.Color);
+        emitDiagnostics(ErrLog, DiagSources, Diags, Common.ErrorStyle, Common.Color);
         return ToolExitCode::InvocationFailed;
     }
     const auto& Graph = *GraphRes;
 
     std::unordered_set<std::uint32_t> SelectedSet(Graph.SelectedRootIndices.begin(), Graph.SelectedRootIndices.end());
 
-    // Helper to map PackageNode -> PreprocessorStandardOptions + PackageSourceFile list.
-    auto BuildPreproc = [&](const ws::PackageNode& Node) -> ink::frontend::preprocessor::PreprocessorStandardOptions
-    {
-        ink::frontend::preprocessor::PreprocessorStandardOptions P;
-        P.Target = Graph.EffectiveTarget.Target;
-        P.Mode = (Graph.EffectiveProfile.BuildModeValue == drv::DriverBuildMode::Release) ? ink::frontend::preprocessor::BuildMode::Release : ink::frontend::preprocessor::BuildMode::Debug;
-        P.InkVersion = ink::core::DefaultInkVersion;
-        for (const auto& [K, V] : Node.FeatureInputs)
-        {
-            P.FeatureEntries.emplace_back(K, V);
-        }
-        std::sort(P.FeatureEntries.begin(), P.FeatureEntries.end());
-        for (const auto& [K, V] : Node.EffectiveConfig)
-        {
-            if (const auto* B = std::get_if<bool>(&V))
-            {
-                P.ConfigEntries.emplace_back(K, ink::frontend::preprocessor::PreprocessorConfigValue{*B});
-            }
-            else if (const auto* I = std::get_if<std::int64_t>(&V))
-            {
-                P.ConfigEntries.emplace_back(K, ink::frontend::preprocessor::PreprocessorConfigValue{*I});
-            }
-            else if (const auto* S = std::get_if<std::string>(&V))
-            {
-                P.ConfigEntries.emplace_back(K, ink::frontend::preprocessor::PreprocessorConfigValue{*S});
-            }
-        }
-        return P;
-    };
-
-    auto BuildSourceFiles = [](const ws::PackageNode& Node) -> std::vector<ws::PackageSourceFile>
-    {
-        std::vector<ws::PackageSourceFile> Out;
-        const fs::path SrcRoot = fromUtf8Path(Node.Manifest.RootDir) / fromUtf8Path(Node.Manifest.SourceRootRelPath);
-        for (const std::string& FileStr : Node.SourceFiles)
-        {
-            ws::PackageSourceFile Entry;
-            Entry.PhysicalPath = fromUtf8Path(FileStr);
-            std::error_code Ec;
-            const fs::path Rel = fs::relative(Entry.PhysicalPath, SrcRoot, Ec);
-            std::string RelStr = Ec ? utf8Path(Entry.PhysicalPath.filename()) : utf8Path(Rel);
-            std::replace(RelStr.begin(), RelStr.end(), '\\', '/');
-            if (RelStr.ends_with(".ink"))
-            {
-                RelStr.resize(RelStr.size() - 4U);
-            }
-            if (RelStr == "mod")
-            {
-                Entry.CanonicalModulePath = Node.Manifest.Name;
-                Entry.IsDirectoryMod = true;
-            }
-            else if (RelStr.ends_with("/mod"))
-            {
-                RelStr.resize(RelStr.size() - 4U);
-                std::replace(RelStr.begin(), RelStr.end(), '/', '.');
-                Entry.CanonicalModulePath = Node.Manifest.Name + "." + RelStr;
-                Entry.IsDirectoryMod = true;
-            }
-            else
-            {
-                std::replace(RelStr.begin(), RelStr.end(), '/', '.');
-                Entry.CanonicalModulePath = Node.Manifest.Name + "." + RelStr;
-            }
-            Out.push_back(std::move(Entry));
-        }
-        return Out;
-    };
-
-    // Build sysroot metadata deps list for CheckOnly checks.
-    std::vector<ws::ExternalMetadataDep> SysrootDeps;
-    if (Graph.Sysroot.has_value())
-    {
-        for (const auto& [PkgName, MetaPath] : Graph.Sysroot->StdPackages)
-        {
-            ws::ExternalMetadataDep Dep;
-            Dep.PackageName = PkgName;
-            Dep.InkMetaPath = utf8Path(MetaPath);
-            Dep.IsDirect = (PkgName == "std.builtin" || PkgName == "std.core");
-            SysrootDeps.push_back(std::move(Dep));
-        }
-    }
-
     // Check every source package in topological order and collect CheckedPackage snapshots.
-    std::vector<std::shared_ptr<const ws::CheckedPackage>> CheckedSnapshots(Graph.Nodes.size());
+    ws::CheckedPackages CheckedSnapshots;
     std::vector<SourceLineCommentStore> CommentStores(Graph.Nodes.size());
     std::vector<std::unique_ptr<ink::inkmeta::PackageStoreRegistry>> PrebuiltRegistries(Graph.Nodes.size());
     std::vector<ink::inkmeta::PackageMetadataStore*> PrebuiltStores(Graph.Nodes.size(), nullptr);
@@ -685,48 +319,24 @@ int main(int Argc, char** Argv)
             continue;
         }
 
-        ws::PackageCheckRequest Req;
-        Req.Node.NodeIndex = NodeIdx;
-        Req.Node.PackageName = Node.Manifest.Name;
-        Req.Node.PackageSemVer = Node.Manifest.Version.toString();
-        Req.Node.PackageRootDir = fromUtf8Path(Node.Manifest.RootDir);
-        Req.Node.SourceFiles = BuildSourceFiles(Node);
-        Req.Node.BootstrapMode = Node.BootstrapMode;
-        Req.Node.IsExecutableRoot = (Node.Manifest.Kind == drv::CrateType::Bin);
-        Req.Target = &Graph.EffectiveTarget.Target;
-        Req.NormalizedTriple = Graph.EffectiveTarget.NormalizedTriple;
-        Req.Preprocessor = BuildPreproc(Node);
-        Req.ExternalMetadataDeps = SysrootDeps;
-        Req.BuildFileAccess = Graph.BuildFileAccess;
-        Req.EnforceDirectDependencies = true;
-        for (const std::uint32_t DepIdx : Node.DirectDepIndices)
+        auto Request = ws::makeCheckRequest(Graph, Node, Opts.Plan, CheckedSnapshots, Node.Manifest.Kind == drv::CrateType::Bin, Graph.Sysroot);
+        if (!Request)
         {
-            Req.DirectDependencyNames.push_back(Graph.Nodes[DepIdx].Manifest.Name);
-            if (CheckedSnapshots[DepIdx] != nullptr)
-            {
-                Req.PinnedDependencies.push_back(CheckedSnapshots[DepIdx]);
-            }
-            else if (Graph.Nodes[DepIdx].PrebuiltInkMetaPath.has_value())
-            {
-                ws::ExternalMetadataDep Dep;
-                Dep.PackageName = Graph.Nodes[DepIdx].Manifest.Name;
-                Dep.InkMetaPath = *Graph.Nodes[DepIdx].PrebuiltInkMetaPath;
-                Dep.IsDirect = true;
-                Req.ExternalMetadataDeps.push_back(std::move(Dep));
-            }
+            const std::vector<Diagnostic> Errors{std::move(Request.error())};
+            emitDiagnostics(ErrLog, DiagSources, Errors, Common.ErrorStyle, Common.Color);
+            return ToolExitCode::InvocationFailed;
         }
-
-        auto Outcome = ws::WorkspaceChecker::checkPackage(Req);
+        auto Outcome = ws::WorkspaceChecker::checkPackage(*Request);
         if (!Outcome.Succeeded || Outcome.Snapshot == nullptr)
         {
             AnyCheckFailed = true;
             if (Outcome.DiagnosticSources != nullptr)
             {
-                emitDiagnostics(ErrLog, *Outcome.DiagnosticSources, Outcome.Diagnostics, Opts.ErrorStyle, Opts.Color);
+                emitDiagnostics(ErrLog, *Outcome.DiagnosticSources, Outcome.Diagnostics, Common.ErrorStyle, Common.Color);
             }
             else
             {
-                emitDiagnostics(ErrLog, DiagSources, Outcome.Diagnostics, Opts.ErrorStyle, Opts.Color);
+                emitDiagnostics(ErrLog, DiagSources, Outcome.Diagnostics, Common.ErrorStyle, Common.Color);
             }
             continue;
         }
@@ -867,11 +477,11 @@ int main(int Argc, char** Argv)
     }
     else if (!Opts.Plan.TargetDir.empty())
     {
-        OutDir = utf8Path(fromUtf8Path(Opts.Plan.TargetDir) / "doc");
+        OutDir = ink::toolchain::driver::pathToUtf8(ink::core::validatedPath(Opts.Plan.TargetDir) / "doc");
     }
     else
     {
-        OutDir = utf8Path(fromUtf8Path(Graph.RootSpec.WorkspaceRootDir) / "target" / "doc");
+        OutDir = ink::toolchain::driver::pathToUtf8(ink::core::validatedPath(Graph.RootSpec.WorkspaceRootDir) / "target" / "doc");
     }
 
     auto Renderer = dg::createDocRenderer(Opts.Format, Opts.ExternHtmlRootUrls);
@@ -882,7 +492,7 @@ int main(int Argc, char** Argv)
 
     if (!AllDiags.empty())
     {
-        emitDiagnostics(ErrLog, DiagSources, AllDiags, Opts.ErrorStyle, Opts.Color);
+        emitDiagnostics(ErrLog, DiagSources, AllDiags, Common.ErrorStyle, Common.Color);
         return ToolExitCode::CheckFailed;
     }
 
@@ -890,7 +500,7 @@ int main(int Argc, char** Argv)
 
     if (Opts.OpenBrowser && Opts.Format == dg::DocOutputFormat::Html)
     {
-        const fs::path IndexPath = fromUtf8Path(OutDir) / "index.html";
+        const fs::path IndexPath = ink::core::validatedPath(OutDir) / "index.html";
 #if defined(_WIN32)
         ShellExecuteW(nullptr, L"open", IndexPath.wstring().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 #endif

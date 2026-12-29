@@ -329,6 +329,33 @@ namespace ink::toolchain::test
             EXPECT_NE(TreeCli.Stdout.find("\"app\""), std::string::npos);
             EXPECT_NE(TreeCli.Stdout.find("\"lib_m\""), std::string::npos);
 
+            const auto Read = [](const fs::path& Path)
+            {
+                std::ifstream In(Path, std::ios::binary);
+                return std::string((std::istreambuf_iterator<char>(In)), std::istreambuf_iterator<char>());
+            };
+            const auto Existing = Root / "existing";
+            writeFile(Existing / ".gitignore", "keep-me");
+            writeFile(Existing / "src/mod.ink", "user contents");
+            const auto Init = runProcess(inkExe(), {"init", pathString(Existing), "--vcs=git"});
+            ASSERT_EQ(Init.ExitCode, 0) << Init.Stderr;
+            EXPECT_EQ(Read(Existing / ".gitignore"), "keep-me");
+            EXPECT_EQ(Read(Existing / "src/mod.ink"), "user contents");
+            const auto Vendor = Root / "vendor";
+            writeFile(Vendor / "unrelated", "keep-me");
+            const auto Refused = runProcess(inkExe(), {"pkg", "vendor", pathString(Vendor), "--manifest-path", pathString(Root / "ink.toml")});
+            EXPECT_NE(Refused.ExitCode, 0);
+            EXPECT_NE(Refused.Stderr.find("not managed"), std::string::npos) << Refused.Stderr;
+            EXPECT_EQ(Read(Vendor / "unrelated"), "keep-me");
+            const auto Fresh = Root / "managed";
+            const auto Published = runProcess(inkExe(), {"pkg", "vendor", pathString(Fresh), "--manifest-path", pathString(Root / "ink.toml")});
+            EXPECT_EQ(Published.ExitCode, 0) << Published.Stderr;
+            EXPECT_FALSE(Read(Fresh / ".ink-vendor").empty());
+            writeFile(Fresh / "lib_m" / "extra", "retained");
+            const auto Merge = runProcess(inkExe(), {"pkg", "vendor", pathString(Fresh), "--no-delete", "--manifest-path", pathString(Root / "ink.toml")});
+            EXPECT_EQ(Merge.ExitCode, 0) << Merge.Stderr;
+            EXPECT_EQ(Read(Fresh / "lib_m" / "extra"), "retained");
+
             const ProcessResult NewCli = runProcess(inkExe(), {"new", pathString(Root / "fresh_bin"), "--bin"});
             EXPECT_EQ(NewCli.ExitCode, 0) << NewCli.Stderr;
             EXPECT_TRUE(fs::is_regular_file(Root / "fresh_bin/ink.toml"));

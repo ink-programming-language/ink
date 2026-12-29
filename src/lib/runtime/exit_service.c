@@ -1,79 +1,10 @@
 #include "ink/runtime/runtime.h"
+#include "os_sync.h"
 
 #include <stdlib.h>
 
-#if defined(_WIN32)
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-typedef DWORD InkThreadId;
-static SRWLOCK ExitLock = SRWLOCK_INIT;
-static CONDITION_VARIABLE ExitCond = CONDITION_VARIABLE_INIT;
-
-static InkThreadId currentThreadId(void)
-{
-    return GetCurrentThreadId();
-}
-
-static bool threadIdsEqual(InkThreadId Left, InkThreadId Right)
-{
-    return Left == Right;
-}
-
-static void lockExit(void)
-{
-    AcquireSRWLockExclusive(&ExitLock);
-}
-
-static void unlockExit(void)
-{
-    ReleaseSRWLockExclusive(&ExitLock);
-}
-
-static void waitExitDrain(void)
-{
-    SleepConditionVariableSRW(&ExitCond, &ExitLock, INFINITE, 0);
-}
-
-static void broadcastExitDrain(void)
-{
-    WakeAllConditionVariable(&ExitCond);
-}
-#else
-#include <pthread.h>
-typedef pthread_t InkThreadId;
-static pthread_mutex_t ExitLock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t ExitCond = PTHREAD_COND_INITIALIZER;
-
-static InkThreadId currentThreadId(void)
-{
-    return pthread_self();
-}
-
-static bool threadIdsEqual(InkThreadId Left, InkThreadId Right)
-{
-    return pthread_equal(Left, Right) != 0;
-}
-
-static void lockExit(void)
-{
-    pthread_mutex_lock(&ExitLock);
-}
-
-static void unlockExit(void)
-{
-    pthread_mutex_unlock(&ExitLock);
-}
-
-static void waitExitDrain(void)
-{
-    pthread_cond_wait(&ExitCond, &ExitLock);
-}
-
-static void broadcastExitDrain(void)
-{
-    pthread_cond_broadcast(&ExitCond);
-}
-#endif
+static InkOsLock ExitLock = INK_OS_LOCK_INIT;
+static InkOsCond ExitCond = INK_OS_COND_INIT;
 
 typedef struct InkExitEntry
 {
@@ -93,7 +24,7 @@ static InkExitEntry* ExitHead = NULL;
 static enum InkExitState ExitState = INK_EXIT_OPEN;
 static bool AtexitRegistered = false;
 static bool HasDrainerThread = false;
-static InkThreadId DrainerThread;
+static InkOsThreadId DrainerThread;
 
 static void (*HostPreDrainFn)(void*) = NULL;
 static void (*HostPostDrainFn)(void*) = NULL;
@@ -106,7 +37,7 @@ static void atexitDrainCallback(void)
 
 void __ink_exit_service_set_host_hooks(void (*PreDrainFn)(void*), void (*PostDrainFn)(void*), void* UserData)
 {
-    lockExit();
+    osLockAcquire(&ExitLock);
     HostPreDrainFn = PreDrainFn;
     HostPostDrainFn = PostDrainFn;
     HostUserData = UserData;
@@ -117,42 +48,42 @@ void __ink_exit_service_set_host_hooks(void (*PreDrainFn)(void*), void (*PostDra
             AtexitRegistered = true;
         }
     }
-    unlockExit();
+    osLockRelease(&ExitLock);
 }
 
 bool __ink_exit_service_is_draining(void)
 {
-    lockExit();
+    osLockAcquire(&ExitLock);
     const bool Draining = (ExitState != INK_EXIT_OPEN);
-    unlockExit();
+    osLockRelease(&ExitLock);
     return Draining;
 }
 
 void __ink_exit_service_drain(void)
 {
-    const InkThreadId Self = currentThreadId();
+    const InkOsThreadId Self = osCurrentThreadId();
     void (*PreDrain)(void*) = NULL;
     void (*PostDrain)(void*) = NULL;
     void* UserData = NULL;
 
-    lockExit();
+    osLockAcquire(&ExitLock);
     if (ExitState == INK_EXIT_DRAINED)
     {
-        unlockExit();
+        osLockRelease(&ExitLock);
         return;
     }
     if (ExitState == INK_EXIT_DRAINING)
     {
-        if (HasDrainerThread && threadIdsEqual(DrainerThread, Self))
+        if (HasDrainerThread && osThreadEq(DrainerThread, Self))
         {
-            unlockExit();
+            osLockRelease(&ExitLock);
             return;
         }
         while (ExitState != INK_EXIT_DRAINED)
         {
-            waitExitDrain();
+            osCondWait(&ExitCond, &ExitLock);
         }
-        unlockExit();
+        osLockRelease(&ExitLock);
         return;
     }
     ExitState = INK_EXIT_DRAINING;
@@ -161,7 +92,7 @@ void __ink_exit_service_drain(void)
     PreDrain = HostPreDrainFn;
     PostDrain = HostPostDrainFn;
     UserData = HostUserData;
-    unlockExit();
+    osLockRelease(&ExitLock);
 
     if (PreDrain != NULL)
     {
@@ -170,15 +101,15 @@ void __ink_exit_service_drain(void)
 
     for (;;)
     {
-        lockExit();
+        osLockAcquire(&ExitLock);
         InkExitEntry* Entry = ExitHead;
         if (Entry == NULL)
         {
-            unlockExit();
+            osLockRelease(&ExitLock);
             break;
         }
         ExitHead = Entry->Previous;
-        unlockExit();
+        osLockRelease(&ExitLock);
         Entry->Drop(Entry->Object);
         free(Entry);
     }
@@ -188,14 +119,14 @@ void __ink_exit_service_drain(void)
         PostDrain(UserData);
     }
 
-    lockExit();
+    osLockAcquire(&ExitLock);
     HostPreDrainFn = NULL;
     HostPostDrainFn = NULL;
     HostUserData = NULL;
     HasDrainerThread = false;
     ExitState = INK_EXIT_DRAINED;
-    broadcastExitDrain();
-    unlockExit();
+    osCondSignalAll(&ExitCond);
+    osLockRelease(&ExitLock);
 }
 
 void __ink_register_global_dtor(void* Object, void (*Drop)(void*))
@@ -209,10 +140,10 @@ void __ink_register_global_dtor(void* Object, void (*Drop)(void*))
     {
         __ink_trap(INK_TRAP_OUT_OF_MEMORY);
     }
-    lockExit();
+    osLockAcquire(&ExitLock);
     if (ExitState != INK_EXIT_OPEN)
     {
-        unlockExit();
+        osLockRelease(&ExitLock);
         free(Entry);
         __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
     }
@@ -220,7 +151,7 @@ void __ink_register_global_dtor(void* Object, void (*Drop)(void*))
     {
         if (atexit(atexitDrainCallback) != 0)
         {
-            unlockExit();
+            osLockRelease(&ExitLock);
             free(Entry);
             __ink_trap(INK_TRAP_OUT_OF_MEMORY);
         }
@@ -230,5 +161,5 @@ void __ink_register_global_dtor(void* Object, void (*Drop)(void*))
     Entry->Object = Object;
     Entry->Drop = Drop;
     ExitHead = Entry;
-    unlockExit();
+    osLockRelease(&ExitLock);
 }

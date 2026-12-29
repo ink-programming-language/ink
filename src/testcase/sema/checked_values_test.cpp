@@ -546,4 +546,61 @@ public func canonicalAcrossRuntimeBoundary() -> f32
         EXPECT_EQ(ComptimePayload->intValue().tryGetUInt64(), 0x7FC00001ULL);
         EXPECT_EQ(std::bit_cast<std::uint32_t>(RuntimeCanon->float32Value()), 0x7FC00000U);
     }
+
+    // Verify comptime-for by-const-reference iteration, comptime interface subtype meta-type check, and lambda invalid attribute rejection.
+    TEST(CheckedValuesTest, ComptimeForConstRefInterfaceSubtypeAndLambdaAttributes)
+    {
+        BuiltinSemaTestHarness Harness;
+        const auto Mod = Harness.addSourceModule("app", R"ink(
+interface IBase
+{
+    func id(&const self) -> i32;
+}
+interface ISub : IBase
+{
+    func extra(&const self) -> i32;
+}
+comptime func isBase(t: type) -> bool
+{
+    return t is IBase;
+}
+template[T: type]
+comptime func checkSub() -> bool
+{
+    return isBase(T);
+}
+public func sumByConstRef() -> i32
+{
+    const pair: tuple[i32, i32, i32] = (10, 20, 12);
+    var total: i32 = 0;
+    comptime for (&const elem in pair)
+    {
+        total += elem;
+    }
+    return total;
+}
+public func isSubBase() -> bool
+{
+    return comptime(checkSub[ISub]());
+}
+)ink");
+        ASSERT_TRUE(Mod) << Harness.dumpDiagnostics();
+        ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+        const auto* SubBase = returnedConstant(Harness, *Mod, "isSubBase");
+        ASSERT_NE(SubBase, nullptr);
+        EXPECT_TRUE(SubBase->boolValue());
+
+        // Lambda with conflicting #[hot] and #[cold] attributes must be rejected.
+        {
+            BuiltinSemaTestHarness BadHarness;
+            ASSERT_TRUE(BadHarness.addSourceModule("bad_lambda", R"ink(
+public func bad() -> void
+{
+    const f = #[hot] #[cold] lambda() -> i32 { return 1; };
+    _ = f;
+}
+)ink"));
+            EXPECT_FALSE(BadHarness.compile().Succeeded);
+        }
+    }
 } // namespace ink::sema::test

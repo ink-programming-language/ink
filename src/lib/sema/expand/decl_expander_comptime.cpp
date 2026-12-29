@@ -1,6 +1,7 @@
 #include "ink/sema/expand/decl_expander.h"
 
 #include "ink/core/diagnostic/diagnostic.h"
+#include "ink/core/name/module_names.h"
 #include "ink/core/name/name_pool.h"
 #include "ink/core/support/core_define.h"
 #include "ink/core/support/macro_utils.h"
@@ -48,63 +49,9 @@ namespace ink::sema
 
     namespace
     {
-        SemDeclKind methodDeclKind(const frontend::ast::FuncDecl& Fn)
-        {
-            INK_RETURN_IF(Fn.ExplicitInterfaceQualifier != nullptr, SemDeclKind::ExplicitInterfaceImplMethod);
-            const auto Name = core::NamePool::instance().text(Fn.Name.identifier());
-            INK_RETURN_IF(Name == protocolName(ProtocolMethod::Construct), SemDeclKind::Constructor);
-            INK_RETURN_IF(Name == protocolName(ProtocolMethod::Init), SemDeclKind::InitHookMethod);
-            INK_RETURN_IF(Name == protocolName(ProtocolMethod::Deinit), SemDeclKind::DeinitMethod);
-            return SemDeclKind::Method;
-        }
-
-        struct BuiltinTopLevelBinding
-        {
-                std::string_view Name;
-                WellKnownItemKind Kind;
-        };
-
-        inline constexpr BuiltinTopLevelBinding BuiltinTopLevelBindings[] = {
-            {"slice", WellKnownItemKind::SliceType},
-            {"mut_slice", WellKnownItemKind::MutSliceType},
-            {"string", WellKnownItemKind::StringType},
-            {"optional", WellKnownItemKind::OptionalType},
-            {"CodeKind", WellKnownItemKind::CodeKindEnum},
-            {"AttrRetention", WellKnownItemKind::AttrRetentionEnum},
-            {"MetaTarget", WellKnownItemKind::MetaTargetEnum},
-            {"DecoratorRole", WellKnownItemKind::DecoratorRoleEnum},
-            {"DeclScope", WellKnownItemKind::DeclScopeEnum},
-            {"TypeKind", WellKnownItemKind::TypeKindEnum},
-            {"DiscriminantValue", WellKnownItemKind::DiscriminantValueStruct},
-            {"AttrInfo", WellKnownItemKind::AttrInfoStruct},
-            {"TemplateParamInfo", WellKnownItemKind::TemplateParamInfoStruct},
-            {"ParamInfo", WellKnownItemKind::ParamInfoStruct},
-            {"FieldInfo", WellKnownItemKind::FieldInfoStruct},
-            {"MethodInfo", WellKnownItemKind::MethodInfoStruct},
-            {"VariantInfo", WellKnownItemKind::VariantInfoStruct},
-            {"TypeInfo", WellKnownItemKind::TypeInfoStruct},
-            {"FuncInfo", WellKnownItemKind::FuncInfoStruct},
-            {"ParamDeclInfo", WellKnownItemKind::ParamDeclInfoStruct},
-            {"FieldDeclInfo", WellKnownItemKind::FieldDeclInfoStruct},
-            {"VariantDeclInfo", WellKnownItemKind::VariantDeclInfoStruct},
-            {"FuncDeclInfo", WellKnownItemKind::FuncDeclInfoStruct},
-            {"VarDeclInfo", WellKnownItemKind::VarDeclInfoStruct},
-            {"TypeDeclInfo", WellKnownItemKind::TypeDeclInfoStruct},
-            {"WrapFuncInfo", WellKnownItemKind::WrapFuncInfoStruct},
-            {"DeclInfo", WellKnownItemKind::DeclInfoStruct},
-            {"TypeAugment", WellKnownItemKind::TypeAugmentStruct},
-            {"InterfaceAugment", WellKnownItemKind::InterfaceAugmentStruct},
-            {"FuncWrap", WellKnownItemKind::FuncWrapStruct},
-            {"RuntimeTypeInfo", WellKnownItemKind::RuntimeTypeInfoStruct},
-            {"RuntimeFieldInfo", WellKnownItemKind::RuntimeFieldInfoStruct},
-            {"RuntimeMethodInfo", WellKnownItemKind::RuntimeMethodInfoStruct},
-            {"RuntimeVariantInfo", WellKnownItemKind::RuntimeVariantInfoStruct},
-            {"RuntimeTagInfo", WellKnownItemKind::RuntimeTagInfoStruct},
-        };
-
         std::optional<WellKnownItemKind> findBuiltinTopLevelKind(std::string_view Name) noexcept
         {
-            for (const auto& Entry : BuiltinTopLevelBindings)
+            for (const auto& Entry : BuiltinSourceDecls)
             {
                 if (Entry.Name == Name)
                 {
@@ -182,13 +129,13 @@ namespace ink::sema
             }
             if (const auto Existing = Items.tryGet(*Kind); Existing.has_value() && *Existing != Header.Def)
             {
-                Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapItemDuplicate>(Header.Origin.Source, Header.Origin.Span, NameText, "std.builtin");
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapItemDuplicate>(Header.Origin.Source, Header.Origin.Span, NameText, core::BuiltinModulePath);
                 AllOk = false;
                 continue;
             }
             if (!Items.bind(*Kind, Header.Def))
             {
-                Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapItemDuplicate>(Header.Origin.Source, Header.Origin.Span, NameText, "std.builtin");
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapItemDuplicate>(Header.Origin.Source, Header.Origin.Span, NameText, core::BuiltinModulePath);
                 AllOk = false;
             }
             else if (WellKnownItems::isComptimeOnlyBuiltinKind(*Kind))
@@ -283,11 +230,11 @@ namespace ink::sema
         }
 
         // Report any missing top-level required bootstrap declarations right away.
-        for (const auto& Entry : BuiltinTopLevelBindings)
+        for (const auto& Entry : BuiltinSourceDecls)
         {
             if (!Items.isBound(Entry.Kind))
             {
-                Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapItemMissing>(ModSource, {}, Entry.Name, "std.builtin");
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapItemMissing>(ModSource, {}, Entry.Name, core::BuiltinModulePath);
                 AllOk = false;
             }
         }
@@ -317,7 +264,7 @@ namespace ink::sema
             }
             if (!Items.bind(Spec.Kind, Header.Def))
             {
-                Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapItemDuplicate>(Header.Origin.Source, Header.Origin.Span, Spec.Name, "std.core");
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapItemDuplicate>(Header.Origin.Source, Header.Origin.Span, Spec.Name, core::CoreModulePath);
                 AllOk = false;
             }
         };
@@ -364,7 +311,7 @@ namespace ink::sema
             {
                 if (!Items.isBound(Spec.Kind))
                 {
-                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapItemMissing>(FallbackSource, {}, Spec.Name, "std.core");
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapItemMissing>(FallbackSource, {}, Spec.Name, core::CoreModulePath);
                     AllOk = false;
                 }
             };
@@ -513,13 +460,13 @@ namespace ink::sema
 
     bool DeclExpander::bindTaskModuleDeclarations(SemaSession& Session, ModuleId TaskModule)
     {
-        return bindCoroutineHandleDecl(Session, TaskModule, "std.task", "Task", WellKnownItemKind::TaskType, WellKnownItemKind::TaskCtor, std::nullopt, std::nullopt);
+        return bindCoroutineHandleDecl(Session, TaskModule, core::TaskModulePath, "Task", WellKnownItemKind::TaskType, WellKnownItemKind::TaskCtor, std::nullopt, std::nullopt);
     }
 
     bool DeclExpander::bindIterModuleDeclarations(SemaSession& Session, ModuleId IterModule)
     {
-        const bool GenOk = bindCoroutineHandleDecl(Session, IterModule, "std.iter", "Generator", WellKnownItemKind::GeneratorType, WellKnownItemKind::GeneratorCtor, std::nullopt, hir::GeneratorKind::Sync);
-        const bool AsyncGenOk = bindCoroutineHandleDecl(Session, IterModule, "std.iter", "AsyncGenerator", WellKnownItemKind::AsyncGeneratorType, WellKnownItemKind::AsyncGeneratorCtor, WellKnownItemKind::AsyncGeneratorNext, hir::GeneratorKind::Async);
+        const bool GenOk = bindCoroutineHandleDecl(Session, IterModule, core::IterModulePath, "Generator", WellKnownItemKind::GeneratorType, WellKnownItemKind::GeneratorCtor, std::nullopt, hir::GeneratorKind::Sync);
+        const bool AsyncGenOk = bindCoroutineHandleDecl(Session, IterModule, core::IterModulePath, "AsyncGenerator", WellKnownItemKind::AsyncGeneratorType, WellKnownItemKind::AsyncGeneratorCtor, WellKnownItemKind::AsyncGeneratorNext, hir::GeneratorKind::Async);
         return GenOk && AsyncGenOk;
     }
 
@@ -1324,7 +1271,7 @@ namespace ink::sema
                     continue;
                 }
                 SemDeclHeader Header;
-                Header.Kind = Record.Kind == DeclContainerKind::ModuleTopLevel || Record.Kind == DeclContainerKind::LocalBlock ? SemDeclKind::Function : methodDeclKind(*Fn);
+                Header.Kind = Record.Kind == DeclContainerKind::ModuleTopLevel || Record.Kind == DeclContainerKind::LocalBlock ? SemDeclKind::Function : methodKind(*Fn, ResolvedName);
                 Header.Name = ResolvedName;
                 Header.Visibility = Fn->modifiers().Visibility;
                 if (Record.Kind == DeclContainerKind::InterfaceBody && Header.Visibility == frontend::ast::VisibilityKind::Default)

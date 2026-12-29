@@ -137,7 +137,7 @@ namespace ink::hir
           Target(Target),
           HashStructure(HashStructure)
     {
-        auto AddBuiltin = [this](SemTypeKind Kind, TypeFlags Flags, std::uint16_t BitWidth, frontend::ast::CodeSlotKind CodeKind = frontend::ast::CodeSlotKind::Expr)
+        auto AddBuiltin = [this](SemTypeKind Kind, TypeFlags Flags, std::uint16_t BitWidth, core::CodeSlotKind CodeKind = core::CodeSlotKind::Expr)
         {
             SemType Entry;
             Entry.Kind = Kind;
@@ -155,13 +155,13 @@ namespace ink::hir
 #include "ink/hir/builtin_types.def"
 #undef INK_BUILTIN_TYPE
 
-        for (std::size_t SlotIndex = 0; SlotIndex < frontend::ast::CodeSlotKindCount; ++SlotIndex)
+        for (std::size_t SlotIndex = 0; SlotIndex < core::CodeSlotKindCount; ++SlotIndex)
         {
-            const auto SlotKind = static_cast<frontend::ast::CodeSlotKind>(SlotIndex);
+            const auto SlotKind = static_cast<core::CodeSlotKind>(SlotIndex);
             AddBuiltin(SemTypeKind::CodeFragment, ComptimeScalarFlags, 0U, SlotKind);
         }
 
-        INK_CHECK(Types.size() == std::size(BuiltinTypes) + frontend::ast::CodeSlotKindCount);
+        INK_CHECK(Types.size() == std::size(BuiltinTypes) + core::CodeSlotKindCount);
         for (std::size_t Index = 0U; Index < std::size(BuiltinTypes); ++Index)
         {
             INK_CHECK(Types[Index].Kind == BuiltinTypes[Index].Kind);
@@ -191,55 +191,10 @@ namespace ink::hir
         return {};
     }
 
-    TypeId TypeTable::builtinError() const noexcept
-    {
-        return builtin(BuiltinType::Error);
-    }
-
-    TypeId TypeTable::builtinVoid() const noexcept
-    {
-        return builtin(BuiltinType::Void);
-    }
-
-    TypeId TypeTable::builtinBool() const noexcept
-    {
-        return builtin(BuiltinType::Bool);
-    }
-
-    TypeId TypeTable::builtinChar() const noexcept
-    {
-        return builtin(BuiltinType::Char);
-    }
-
-    TypeId TypeTable::builtinString() const noexcept
-    {
-        return builtin(BuiltinType::String);
-    }
-
-    TypeId TypeTable::builtinMetaType() const noexcept
-    {
-        return builtin(BuiltinType::Meta);
-    }
-
-    TypeId TypeTable::builtinComptimeInt() const noexcept
-    {
-        return builtin(BuiltinType::ComptimeInt);
-    }
-
-    TypeId TypeTable::builtinComptimeFloat() const noexcept
-    {
-        return builtin(BuiltinType::ComptimeFloat);
-    }
-
-    TypeId TypeTable::builtinUntypedNullptr() const noexcept
-    {
-        return builtin(BuiltinType::UntypedNullptr);
-    }
-
-    TypeId TypeTable::builtinCodeFragment(frontend::ast::CodeSlotKind Kind) const noexcept
+    TypeId TypeTable::builtinCodeFragment(core::CodeSlotKind Kind) const noexcept
     {
         const auto Index = static_cast<std::uint32_t>(Kind);
-        INK_CHECK(Index < frontend::ast::CodeSlotKindCount);
+        INK_CHECK(Index < core::CodeSlotKindCount);
         return TypeId{static_cast<std::uint32_t>(std::size(BuiltinTypes)) + Index};
     }
 
@@ -259,11 +214,6 @@ namespace ink::hir
         default:
             return builtinError();
         }
-    }
-
-    TypeId TypeTable::builtinSizeInt(Signedness Sign) const noexcept
-    {
-        return builtin(Sign == Signedness::Signed ? BuiltinType::ISize : BuiltinType::USize);
     }
 
     TypeId TypeTable::builtinFloat(std::uint16_t Bits) const noexcept

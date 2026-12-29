@@ -1,12 +1,16 @@
-#include "ink/core/config/config_manager.h"
 #include "ink/core/diagnostic/diagnostic_consumer.h"
 #include "ink/core/diagnostic/diagnostic_engine.h"
 #include "ink/core/diagnostic/structured_diagnostic_formatter.h"
 #include "ink/core/diagnostic/tool_exit_code.h"
 #include "ink/core/source/source_manager.h"
+#include "ink/core/support/json_string.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/core/support/native_path.h"
 #include "ink/core/support/symbol_format.h"
+#include "ink/core/support/version.h"
+#include "ink/inkmeta/package_metadata_store.h"
+#include "ink/toolchain/cli/arguments.h"
+#include "ink/toolchain/cli/option_parser.h"
 #include "ink/toolchain/demangle/symbol_demangler.h"
 #include "ink/toolchain/inspect/meta_inspector.h"
 
@@ -20,11 +24,6 @@
 #include <string>
 #include <string_view>
 #include <vector>
-
-#if defined(_WIN32)
-#include <windows.h>
-#include <shellapi.h>
-#endif
 
 namespace
 {
@@ -46,57 +45,6 @@ namespace
             Text.pop_back();
         }
         Log.log(Level, "{}", Text);
-    }
-
-    std::optional<std::vector<std::string>> collectUtf8Arguments([[maybe_unused]] int Argc, [[maybe_unused]] char** Argv)
-    {
-        std::vector<std::string> Args;
-#if defined(_WIN32)
-        int WideArgc = 0;
-        LPWSTR* WideArgv = CommandLineToArgvW(GetCommandLineW(), &WideArgc);
-        INK_RETURN_IF(!WideArgv, std::nullopt);
-        Args.reserve(static_cast<std::size_t>(WideArgc));
-        for (int I = 0; I < WideArgc; ++I)
-        {
-            auto Utf8 = ink::core::wideToUtf8(WideArgv[I]);
-            if (!Utf8)
-            {
-                LocalFree(WideArgv);
-                return std::nullopt;
-            }
-            Args.push_back(std::move(*Utf8));
-        }
-        LocalFree(WideArgv);
-#else
-        Args.assign(Argv, Argv + Argc);
-#endif
-        return Args;
-    }
-
-    std::string escapeJson(std::string_view Text)
-    {
-        std::string Out;
-        Out.reserve(Text.size() + 8U);
-        for (const char Ch : Text)
-        {
-            if (Ch == '"')
-            {
-                Out.append("\\\"");
-            }
-            else if (Ch == '\\')
-            {
-                Out.append("\\\\");
-            }
-            else if (Ch == '\n')
-            {
-                Out.append("\\n");
-            }
-            else
-            {
-                Out.push_back(Ch);
-            }
-        }
-        return Out;
     }
 
     std::string_view stripPlatformUnderscore(std::string_view Name, bool Strip) noexcept
@@ -121,7 +69,7 @@ namespace
         {
             if (JsonOut)
             {
-                return "{\"mangled\": \"" + escapeJson(Input) + "\", \"demangled\": null, \"signature\": null}";
+                return "{\"mangled\": \"" + ink::core::escapeJsonContent(Input) + "\", \"demangled\": null, \"signature\": null}";
             }
             return std::string(Input);
         }
@@ -139,10 +87,10 @@ namespace
         if (JsonOut)
         {
             std::ostringstream Js;
-            Js << "{\"mangled\": \"" << escapeJson(Input) << "\", \"demangled\": \"" << escapeJson(Display) << "\", \"kind\": \"" << escapeJson(Parsed->KindTag) << "\", \"resolvedFromMetadata\": " << (Parsed->ResolvedFromMetadata ? "true" : "false") << ", \"signature\": ";
+            Js << "{\"mangled\": \"" << ink::core::escapeJsonContent(Input) << "\", \"demangled\": \"" << ink::core::escapeJsonContent(Display) << "\", \"kind\": \"" << ink::core::escapeJsonContent(Parsed->KindTag) << "\", \"resolvedFromMetadata\": " << (Parsed->ResolvedFromMetadata ? "true" : "false") << ", \"signature\": ";
             if (Sig.has_value())
             {
-                Js << "\"" << escapeJson(*Sig) << "\"";
+                Js << "\"" << ink::core::escapeJsonContent(*Sig) << "\"";
             }
             else
             {
@@ -184,19 +132,6 @@ namespace
         }
         return Out;
     }
-
-    std::string helpText()
-    {
-        return "Usage: ink-demangle [OPTIONS] [SYMBOLS...]\n"
-               "Options:\n"
-               "  --no-types                  Hide recovered parameter and return type suffixes\n"
-               "  --strip-hash                Hide trailing hash suffixes on unresolved compact symbols\n"
-               "  --strip-leading-underscore  Strip a single leading '_' platform prefix\n"
-               "  --with-meta <PATH.inkmeta>  Load metadata to expand compact names and signatures (repeatable)\n"
-               "  --format <text|json>        Output format (default: text)\n"
-               "  -h, --help                  Show this help message\n"
-               "  -V, --version               Show tool version\n";
-    }
 } // namespace
 
 int main(int Argc, char** Argv)
@@ -204,6 +139,7 @@ int main(int Argc, char** Argv)
     using namespace ink::core;
     using namespace ink::toolchain::demangle;
     using namespace ink::toolchain::inspect;
+    namespace cli = ink::toolchain::cli;
 
     auto StdoutLog = createRawStreamLogger("ink_demangle_stdout", false);
     auto StderrLog = createRawStreamLogger("ink_demangle_stderr", true);
@@ -213,8 +149,9 @@ int main(int Argc, char** Argv)
     DiagnosticEngine Diagnostics(Sources);
     ScopedDiagnosticConsumer Subscription(Diagnostics, Collector);
 
+    cli::CommonOptions Common;
     int ExitCode = ToolExitCode::Success;
-    const auto FullArgs = collectUtf8Arguments(Argc, Argv);
+    const auto FullArgs = cli::collectUtf8Arguments(Argc, Argv);
     if (!FullArgs || FullArgs->empty())
     {
         Diagnostics.report<DiagnosticKind::DriverInvalidArgument>({}, ToolName, "unable to decode command line");
@@ -227,113 +164,49 @@ int main(int Argc, char** Argv)
         bool IncludeTypes = true;
         bool StripHash = false;
         bool JsonOut = false;
-        bool ShowHelp = false;
-        bool ShowVersion = false;
         std::vector<std::string> MetaPaths;
-        std::vector<std::string> Symbols;
-        bool PositionalOnly = false;
 
-        bool ArgOk = true;
-        for (std::size_t I = 1U; I < FullArgs->size() && ArgOk; ++I)
+        static constexpr cli::Choice<bool> Formats[] = {
+            {"text", false},
+            {"json", true},
+        };
+
+        cli::OptionParser Parser("Usage: ink-demangle [OPTIONS] [SYMBOLS...]");
+        cli::registerCommonOptions(Parser, Common);
+        Parser.flag("--no-types", [&IncludeTypes]() -> std::expected<void, Diagnostic>
+                    {
+                        IncludeTypes = false;
+                        return {};
+                    },
+                    "Hide recovered parameter and return type suffixes");
+        Parser.flag("--strip-hash", StripHash, "Hide trailing hash suffixes on unresolved compact symbols");
+        Parser.flag("--strip-leading-underscore", Opts.StripLeadingUnderscore, "Strip a single leading '_' platform prefix");
+        Parser.repeatableString("--with-meta", "<PATH.inkmeta>", MetaPaths, "Load metadata to expand compact names and signatures");
+        Parser.choice("--format", "<text|json>", Formats, JsonOut, "Output format");
+
+        auto Parsed = Parser.parse(std::span<const std::string>(*FullArgs).subspan(1U), cli::OptionParseOptions{.CaptureDoubleDashTail = false});
+        bool ArgOk = Parsed.has_value();
+        if (!Parsed)
         {
-            const std::string_view Arg = (*FullArgs)[I];
-            if (!PositionalOnly && Arg == "--")
-            {
-                PositionalOnly = true;
-                continue;
-            }
-            if (!PositionalOnly && Arg.starts_with('-'))
-            {
-                if (Arg == "-h" || Arg == "--help")
-                {
-                    ShowHelp = true;
-                }
-                else if (Arg == "-V" || Arg == "--version")
-                {
-                    ShowVersion = true;
-                }
-                else if (Arg == "--no-types")
-                {
-                    IncludeTypes = false;
-                }
-                else if (Arg == "--strip-hash")
-                {
-                    StripHash = true;
-                }
-                else if (Arg == "--strip-leading-underscore")
-                {
-                    Opts.StripLeadingUnderscore = true;
-                }
-                else if (Arg == "--with-meta" || Arg.starts_with("--with-meta="))
-                {
-                    if (const std::size_t Eq = Arg.find('='); Eq != std::string_view::npos)
-                    {
-                        MetaPaths.emplace_back(Arg.substr(Eq + 1U));
-                    }
-                    else if (I + 1U < FullArgs->size())
-                    {
-                        MetaPaths.push_back((*FullArgs)[++I]);
-                    }
-                    else
-                    {
-                        Diagnostics.report<DiagnosticKind::DriverInvalidArgument>({}, "--with-meta", "option requires a value");
-                        ArgOk = false;
-                    }
-                }
-                else if (Arg == "--format" || Arg.starts_with("--format="))
-                {
-                    std::string_view Val;
-                    if (const std::size_t Eq = Arg.find('='); Eq != std::string_view::npos)
-                    {
-                        Val = Arg.substr(Eq + 1U);
-                    }
-                    else if (I + 1U < FullArgs->size())
-                    {
-                        Val = (*FullArgs)[++I];
-                    }
-                    else
-                    {
-                        Diagnostics.report<DiagnosticKind::DriverInvalidArgument>({}, "--format", "option requires a value");
-                        ArgOk = false;
-                        break;
-                    }
-                    if (Val == "json")
-                    {
-                        JsonOut = true;
-                    }
-                    else if (Val == "text")
-                    {
-                        JsonOut = false;
-                    }
-                    else
-                    {
-                        Diagnostics.report<DiagnosticKind::DriverInvalidArgument>({}, "--format", "expected 'text' or 'json'");
-                        ArgOk = false;
-                    }
-                }
-                else
-                {
-                    Diagnostics.report<DiagnosticKind::DriverInvalidArgument>({}, std::string(Arg), "unknown option");
-                    ArgOk = false;
-                }
-            }
-            else
-            {
-                Symbols.emplace_back(Arg);
-            }
+            Diagnostics.report(std::move(Parsed.error()));
+        }
+        if (auto Valid = Common.validate(); ArgOk && !Valid)
+        {
+            Diagnostics.report(std::move(Valid.error()));
+            ArgOk = false;
         }
 
         if (!ArgOk)
         {
             ExitCode = ToolExitCode::InvocationFailed;
         }
-        else if (ShowHelp)
+        else if (Common.ShowHelp)
         {
-            writeRecord(*StdoutLog, spdlog::level::info, helpText());
+            writeRecord(*StdoutLog, spdlog::level::info, Parser.helpText());
         }
-        else if (ShowVersion)
+        else if (Common.ShowVersion)
         {
-            writeRecord(*StdoutLog, spdlog::level::info, std::string(ToolName) + " " + std::string(ConfigManager::defaultValue<ConfigKind::InkVersion>()));
+            writeRecord(*StdoutLog, spdlog::level::info, std::string(ToolName) + " " + DefaultInkVersion.toString());
         }
         else
         {
@@ -343,27 +216,9 @@ int main(int Argc, char** Argv)
                 auto Built = buildDetailedSymbolLookup(MetaPaths);
                 if (!Built)
                 {
-                    const auto& Err = Built.error();
-                    if (Err.Kind == ink::inkmeta::MetaErrorKind::Io)
-                    {
-                        Diagnostics.report<DiagnosticKind::DriverSourceReadFailed>({}, Err.ArtifactPath, Err.Message);
-                        ExitCode = ToolExitCode::InvocationFailed;
-                    }
-                    else if (Err.Kind == ink::inkmeta::MetaErrorKind::InvalidRecordPayload)
-                    {
-                        Diagnostics.report<DiagnosticKind::InkMetaInvalidRecordPayload>({}, Err.ArtifactPath, Err.Message);
-                        ExitCode = ToolExitCode::CheckFailed;
-                    }
-                    else if (Err.Kind == ink::inkmeta::MetaErrorKind::IncompatibleDependency)
-                    {
-                        Diagnostics.report<DiagnosticKind::InkMetaIncompatibleDependency>({}, Err.ArtifactPath, Err.Message);
-                        ExitCode = ToolExitCode::CheckFailed;
-                    }
-                    else
-                    {
-                        Diagnostics.report<DiagnosticKind::InkMetaContainerCorrupted>({}, Err.ArtifactPath, Err.Message);
-                        ExitCode = ToolExitCode::CheckFailed;
-                    }
+                    auto Diag = ink::inkmeta::metaErrorToDiagnostic(Built.error());
+                    ExitCode = classifyDiagnosticExitCode(Diag);
+                    Diagnostics.report(std::move(Diag));
                 }
                 else
                 {
@@ -373,6 +228,7 @@ int main(int Argc, char** Argv)
 
             if (ExitCode == ToolExitCode::Success)
             {
+                const auto& Symbols = Parsed->Positionals;
                 if (!Symbols.empty())
                 {
                     if (JsonOut)
@@ -421,10 +277,17 @@ int main(int Argc, char** Argv)
         }
     }
 
-    StructuredDiagnosticFormatter Formatter(Sources, DiagnosticOutputStyle::Human, false);
-    for (const auto& Entry : Collector.diagnostics())
+    StructuredDiagnosticFormatter Formatter(Sources, Common.ErrorStyle, cli::useColor(Common.ErrorStyle, Common.Color));
+    if (Common.ErrorStyle == DiagnosticOutputStyle::Sarif210 && !Collector.diagnostics().empty())
     {
-        writeRecord(*StderrLog, spdlog::level::err, Formatter.formatDiagnostic(Entry));
+        writeRecord(*StderrLog, spdlog::level::err, Formatter.formatSarifLog(Collector.diagnostics(), ToolName, DefaultInkVersion.toString(), false));
+    }
+    else
+    {
+        for (const auto& Entry : Collector.diagnostics())
+        {
+            writeRecord(*StderrLog, spdlog::level::err, Formatter.formatDiagnostic(Entry));
+        }
     }
     return ExitCode;
 }

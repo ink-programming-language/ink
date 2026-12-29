@@ -204,9 +204,18 @@ namespace ink::toolchain::docgen
     } // namespace
 
     DocCommentExtractor::DocCommentExtractor(const core::SourceManager& Sources, std::span<const DocSourceInput> Inputs)
-        : Sources(Sources),
-          Inputs(Inputs)
+        : Sources(Sources)
     {
+        SortedCommentsBySource.reserve(Inputs.size());
+        for (const auto& Entry : Inputs)
+        {
+            std::vector<core::SourceRange> Sorted(Entry.LineComments.begin(), Entry.LineComments.end());
+            std::sort(Sorted.begin(), Sorted.end(), [](core::SourceRange A, core::SourceRange B)
+                      {
+                          return A.getBegin().getByteOffset() < B.getBegin().getByteOffset();
+                      });
+            SortedCommentsBySource.insert_or_assign(Entry.Source, std::move(Sorted));
+        }
     }
 
     DocBody DocCommentExtractor::extractDocBody(const sema::SemaSession& Session, hir::DefId DeclDef) const
@@ -226,19 +235,12 @@ namespace ink::toolchain::docgen
             return Result;
         }
 
-        const DocSourceInput* Input = nullptr;
-        for (const auto& Entry : Inputs)
-        {
-            if (Entry.Source == Header->Origin.Source)
-            {
-                Input = &Entry;
-                break;
-            }
-        }
-        if (Input == nullptr)
+        const auto CommentIt = SortedCommentsBySource.find(Header->Origin.Source);
+        if (CommentIt == SortedCommentsBySource.end())
         {
             return Result;
         }
+        const auto& SortedComments = CommentIt->second;
 
         const std::string_view SourceText = Buffer->text();
         Result.OriginalSource = Header->Origin.Source;
@@ -316,30 +318,17 @@ namespace ink::toolchain::docgen
             return Result;
         }
 
-        // Find the last line comment that strictly ends before AnchorOffset.
-        std::vector<core::SourceRange> SortedComments(Input->LineComments.begin(), Input->LineComments.end());
-        std::sort(SortedComments.begin(), SortedComments.end(), [](core::SourceRange A, core::SourceRange B)
-                  {
-                      return A.getBegin().getByteOffset() < B.getBegin().getByteOffset();
-                  });
-
-        std::optional<std::size_t> LastIdx;
-        for (std::size_t I = 0U; I < SortedComments.size(); ++I)
-        {
-            if (SortedComments[I].getEnd().getByteOffset() <= AnchorOffset)
-            {
-                LastIdx = I;
-            }
-            else
-            {
-                break;
-            }
-        }
-        if (!LastIdx.has_value())
+        // Find the last line comment that strictly ends at or before AnchorOffset via binary search.
+        const auto Upper = std::upper_bound(SortedComments.begin(), SortedComments.end(), AnchorOffset, [](std::size_t Offset, core::SourceRange Range)
+                                            {
+                                                return Offset < Range.getEnd().getByteOffset();
+                                            });
+        if (Upper == SortedComments.begin())
         {
             Result.Status = DocBodyStatus::Absent;
             return Result;
         }
+        const std::optional<std::size_t> LastIdx = static_cast<std::size_t>(Upper - SortedComments.begin() - 1);
 
         auto IsDocComment = [&](core::SourceRange Range) -> bool
         {

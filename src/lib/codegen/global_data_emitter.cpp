@@ -1,4 +1,5 @@
 #include "local_name_allocator.h"
+#include "runtime_layouts.h"
 #include "ink/sema/reflect/runtime_reflect_planner.h"
 #include "ink/codegen/global_data_emitter.h"
 
@@ -176,9 +177,7 @@ namespace ink::codegen
         auto* BufGlobal = new llvm::GlobalVariable(LlvmMod, BytesConst->getType(), true, llvm::GlobalValue::PrivateLinkage, BytesConst, BufName);
         BufGlobal->setAlignment(llvm::Align(1U));
 
-        const unsigned PtrBits = static_cast<unsigned>(Session.target().pointerWidth());
-        const std::uint64_t StaticTagBit = std::uint64_t{1U} << (PtrBits - 1U);
-        const std::uint64_t TaggedLen = StaticTagBit | static_cast<std::uint64_t>(Utf8Text.size());
+        const std::uint64_t TaggedLen = stringStaticTagBit(Session.target()) | static_cast<std::uint64_t>(Utf8Text.size());
 
         llvm::Type* StrStructTy = Abi.lowerStorageType(Session.typeTable().builtinString());
         llvm::Constant* LenConst = llvm::ConstantInt::get(Abi.pointerSizedIntType(), TaggedLen, false);
@@ -563,7 +562,7 @@ namespace ink::codegen
             KeyBuf->setAlignment(llvm::Align(1U));
             KeyPtrConst = KeyBuf;
         }
-        auto* SliceTy = llvm::cast<llvm::StructType>(DescTy->getElementType(3U));
+        auto* SliceTy = llvm::cast<llvm::StructType>(DescTy->getElementType(TypeDescField::Key));
         auto* KeySlice = llvm::ConstantStruct::get(SliceTy, {KeyPtrConst, llvm::ConstantInt::get(USizeTy, KeyBytes.size())});
         auto* Init = llvm::ConstantStruct::get(DescTy, {llvm::ConstantInt::get(llvm::Type::getInt32Ty(Ctx), KindOrd), BaseConst, llvm::ConstantInt::get(llvm::Type::getInt64Ty(Ctx), Hash64), KeySlice});
         GV->setInitializer(Init);
@@ -1196,23 +1195,23 @@ namespace ink::codegen
                 std::uint8_t Flags = 0U;
                 if (F.IsPublic)
                 {
-                    Flags |= 1U << 0U;
+                    Flags |= static_cast<std::uint8_t>(1U << RttiFieldFlagBit::IsPublic);
                 }
                 if (F.IsConst)
                 {
-                    Flags |= 1U << 1U;
+                    Flags |= static_cast<std::uint8_t>(1U << RttiFieldFlagBit::IsConst);
                 }
                 if (F.IsMutable)
                 {
-                    Flags |= 1U << 2U;
+                    Flags |= static_cast<std::uint8_t>(1U << RttiFieldFlagBit::IsMutable);
                 }
                 if (F.IsPacked)
                 {
-                    Flags |= 1U << 3U;
+                    Flags |= static_cast<std::uint8_t>(1U << RttiFieldFlagBit::IsPacked);
                 }
                 if (F.IsRef)
                 {
-                    Flags |= 1U << 4U;
+                    Flags |= static_cast<std::uint8_t>(1U << RttiFieldFlagBit::IsRef);
                 }
                 const auto [FTagsPtr, FTagsLen] = emitRuntimeTagsHandleSlice(F.Tags);
                 auto* FInit = llvm::ConstantStruct::get(FieldMetaTy, {
@@ -1259,15 +1258,15 @@ namespace ink::codegen
                 std::uint8_t Flags = 0U;
                 if (M.IsPublic)
                 {
-                    Flags |= 1U << 0U;
+                    Flags |= static_cast<std::uint8_t>(1U << RttiMethodFlagBit::IsPublic);
                 }
                 if (M.IsStatic)
                 {
-                    Flags |= 1U << 1U;
+                    Flags |= static_cast<std::uint8_t>(1U << RttiMethodFlagBit::IsStatic);
                 }
                 if (M.IsVirtual)
                 {
-                    Flags |= 1U << 2U;
+                    Flags |= static_cast<std::uint8_t>(1U << RttiMethodFlagBit::IsVirtual);
                 }
                 const auto [MTagsPtr, MTagsLen] = emitRuntimeTagsHandleSlice(M.Tags);
                 auto* MInit = llvm::ConstantStruct::get(MethodMetaTy, {

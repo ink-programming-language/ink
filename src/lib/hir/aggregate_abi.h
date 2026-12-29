@@ -13,13 +13,35 @@ namespace ink::hir
     // The fixed signature and promoted variadic arguments share one allocation state.
     struct TargetAbiClassifier::ArgumentState
     {
+            static constexpr std::uint32_t SysVGpRegCount = 6U;
+            static constexpr std::uint32_t SysVSseRegCount = 8U;
+            static constexpr std::uint32_t RiscVGpRegCount = 8U;
+            static constexpr std::uint32_t RiscVFpRegCount = 8U;
+            static constexpr std::uint32_t VectorCallRegCount = 6U;
+            static constexpr std::uint32_t X86FastCallRegCount = 2U;
+
             std::uint32_t RemainingFastCallRegs = 0U;
-            std::uint32_t RemainingGP = 6U;
-            std::uint32_t RemainingSSE = 8U;
+            std::uint32_t RemainingGP = SysVGpRegCount;
+            std::uint32_t RemainingSSE = SysVSseRegCount;
             std::uint32_t RemainingRiscVFP = 0U;
-            std::uint32_t RemainingVectorCallRegs = 6U;
+            std::uint32_t RemainingVectorCallRegs = VectorCallRegCount;
             std::uint32_t PreassignedVectorScalars = 0U;
             UnmappedUnionTail UnsupportedTail;
+
+            static ArgumentState forSignature(const target::TargetContext& Target, AbiKind Abi) noexcept
+            {
+                ArgumentState State;
+                if (Target.arch() == target::TargetArch::X86 && (Abi == AbiKind::FastCall || (Abi == AbiKind::VectorCall && Target.os() == target::TargetOS::Windows)))
+                {
+                    State.RemainingFastCallRegs = X86FastCallRegCount;
+                }
+                if (Target.isRiscV() && Abi != AbiKind::Ink)
+                {
+                    State.RemainingGP = RiscVGpRegCount;
+                    State.RemainingRiscVFP = Target.isRiscVHardFloatDoubleAbi() ? RiscVFpRegCount : 0U;
+                }
+                return State;
+            }
     };
 
     struct TargetAbiClassifier::AggregateClassification

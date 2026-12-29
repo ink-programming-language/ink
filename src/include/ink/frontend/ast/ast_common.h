@@ -6,6 +6,7 @@
 #include "ink/core/source/source_range.h"
 #include "ink/core/support/core_define.h"
 #include "ink/core/support/macro_utils.h"
+#include "ink/core/syntax/syntax_kinds.h"
 #include "ink/frontend/tokenizer/token.h"
 
 #include <concepts>
@@ -156,20 +157,10 @@ namespace ink::frontend::ast
 #undef INK_AST_ASSIGN_OP
     };
 
-    enum class CodeSlotKind : std::uint8_t
-    {
-#define INK_CODE_SLOT(Name) Name,
-#include "ink/frontend/ast/code_slot.def"
-#undef INK_CODE_SLOT
-    };
-
-    inline constexpr std::string_view CodeSlotKindNames[] = {
-#define INK_CODE_SLOT(Name) #Name,
-#include "ink/frontend/ast/code_slot.def"
-#undef INK_CODE_SLOT
-    };
-
-    inline constexpr std::size_t CodeSlotKindCount = std::size(CodeSlotKindNames);
+    using core::CodeSlotKind;
+    using core::CodeSlotKindCount;
+    using core::codeSlotKindName;
+    using core::CodeSlotKindNames;
 
     // Records the originating source file, token span, and pre-prune ordinal of an introducing token.
     struct TokenOrigin
@@ -789,7 +780,6 @@ namespace ink::frontend::ast
     std::string_view unaryOpKindName(UnaryOpKind Kind) noexcept;
     std::string_view binaryOpKindName(BinaryOpKind Kind) noexcept;
     std::string_view assignOpKindName(AssignOpKind Kind) noexcept;
-    std::string_view codeSlotKindName(CodeSlotKind Kind) noexcept;
 } // namespace ink::frontend::ast
 
 #endif

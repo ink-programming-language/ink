@@ -43,7 +43,7 @@ namespace ink::target
 
     enum class TargetArch : std::uint8_t
     {
-#define INK_TARGET_ARCH(Name, Spelling, DefaultPointerWidth) Name,
+#define INK_TARGET_ARCH(Name, Spelling, DefaultPointerWidth, DefaultCpu) Name,
 #include "ink/target/target.def"
 #undef INK_TARGET_ARCH
     };
@@ -92,7 +92,7 @@ namespace ink::target
     constexpr auto allTargetArches() noexcept
     {
         return std::array{
-#define INK_TARGET_ARCH(Name, Spelling, DefaultPointerWidth) TargetArch::Name,
+#define INK_TARGET_ARCH(Name, Spelling, DefaultPointerWidth, DefaultCpu) TargetArch::Name,
 #include "ink/target/target.def"
 #undef INK_TARGET_ARCH
         };
@@ -143,8 +143,8 @@ namespace ink::target
     {
         switch (Arch)
         {
-#define INK_TARGET_ARCH(Name, Spelling, DefaultPointerWidth) \
-    case TargetArch::Name:                                   \
+#define INK_TARGET_ARCH(Name, Spelling, DefaultPointerWidth, DefaultCpu) \
+    case TargetArch::Name:                                               \
         return Spelling;
 #include "ink/target/target.def"
 #undef INK_TARGET_ARCH
@@ -195,13 +195,26 @@ namespace ink::target
     {
         switch (Arch)
         {
-#define INK_TARGET_ARCH(Name, Spelling, DefaultPointerWidth) \
-    case TargetArch::Name:                                   \
+#define INK_TARGET_ARCH(Name, Spelling, DefaultPointerWidth, DefaultCpu) \
+    case TargetArch::Name:                                               \
         return DefaultPointerWidth;
 #include "ink/target/target.def"
 #undef INK_TARGET_ARCH
         }
         return std::nullopt;
+    }
+
+    constexpr std::string_view defaultCpuForArch(TargetArch Arch) noexcept
+    {
+        switch (Arch)
+        {
+#define INK_TARGET_ARCH(Name, Spelling, DefaultPointerWidth, DefaultCpu) \
+    case TargetArch::Name:                                               \
+        return DefaultCpu;
+#include "ink/target/target.def"
+#undef INK_TARGET_ARCH
+        }
+        return {};
     }
 
     constexpr bool isValidPointerWidth(PointerWidth Width) noexcept
@@ -242,25 +255,16 @@ namespace ink::target
         }
     }
 
-    constexpr std::string_view defaultCpuForArch(TargetArch Arch) noexcept
+    struct RiscVAbiValidation
     {
-        switch (Arch)
-        {
-        case TargetArch::X86_64:
-            return "x86-64";
-        case TargetArch::X86:
-            return "pentium4";
-        case TargetArch::AArch64:
-            return "generic";
-        case TargetArch::RiscV64:
-            return "generic-rv64";
-        case TargetArch::RiscV32:
-            return "generic-rv32";
-        case TargetArch::Unknown:
-            return {};
-        }
-        return {};
-    }
+            std::string_view ExplicitAbi;
+            bool Conflicting = false;
+            bool Unsupported = false;
+    };
+
+    bool isKnownRiscVAbiFlagName(std::string_view Flag) noexcept;
+    bool isSupportedRiscVAbiForArch(TargetArch Arch, std::string_view Flag) noexcept;
+    RiscVAbiValidation validateRiscVAbiFlags(TargetArch Arch, std::span<const std::string> AbiFlags) noexcept;
 
     struct TargetContextMetadata
     {
@@ -280,39 +284,22 @@ namespace ink::target
         public:
             // Minimal LLVM-free host baseline: carries host pointer width, byte order, arch, OS, ABI environment, and default CPU,
             // leaving EnabledFeatures empty. Callers needing full LLVM CPU default feature sets must resolve via TargetSpecResolver::resolve({}).
-            static TargetContext native()
-            {
-                static_assert(validate(hostPointerWidth(), hostByteOrder(), hostArch(), hostOS(), TargetBackend::AOT, hostAbiEnvironment()).has_value());
-                TargetContextMetadata Metadata;
-                Metadata.AbiEnvironment = std::string(hostAbiEnvironment());
-                Metadata.Cpu = std::string(defaultCpuForArch(hostArch()));
-                return TargetContext(hostPointerWidth(), hostByteOrder(), hostArch(), hostOS(), true, std::move(Metadata));
-            }
+            static TargetContext native();
 
             // An explicit pointer width also permits a target with unknown architecture.
-            [[nodiscard]] static std::expected<TargetContext, TargetValidationError> tryCreate(PointerWidth Width, ByteOrder Order, TargetArch Arch = TargetArch::Unknown, TargetOS OS = TargetOS::Unknown, bool SupportsCVariadic = true, TargetContextMetadata Metadata = {})
-            {
-                if (const auto Result = validate(Width, Order, Arch, OS, Metadata.Backend, Metadata.AbiEnvironment); !Result)
-                {
-                    return std::unexpected(Result.error());
-                }
-                return TargetContext(Width, Order, Arch, OS, SupportsCVariadic, std::move(Metadata));
-            }
+            [[nodiscard]] static std::expected<TargetContext, TargetValidationError> tryCreate(PointerWidth Width, ByteOrder Order, TargetArch Arch = TargetArch::Unknown, TargetOS OS = TargetOS::Unknown, bool SupportsCVariadic = true, TargetContextMetadata Metadata = {});
 
             // Derive the pointer width from the same table used for explicit-width validation.
-            [[nodiscard]] static std::expected<TargetContext, TargetValidationError> tryCreate(TargetArch Arch, TargetOS OS, ByteOrder Order = ByteOrder::LittleEndian, bool SupportsCVariadic = true, TargetContextMetadata Metadata = {})
-            {
-                const auto Width = defaultPointerWidth(Arch);
-                if (!Width)
-                {
-                    return std::unexpected(Arch == TargetArch::Unknown ? TargetValidationError::InvalidPointerWidth : TargetValidationError::InvalidArchitecture);
-                }
-                return tryCreate(*Width, Order, Arch, OS, SupportsCVariadic, std::move(Metadata));
-            }
+            [[nodiscard]] static std::expected<TargetContext, TargetValidationError> tryCreate(TargetArch Arch, TargetOS OS, ByteOrder Order = ByteOrder::LittleEndian, bool SupportsCVariadic = true, TargetContextMetadata Metadata = {});
 
             TargetArch arch() const noexcept
             {
                 return Arch;
+            }
+
+            bool isRiscV() const noexcept
+            {
+                return Arch == TargetArch::RiscV32 || Arch == TargetArch::RiscV64;
             }
 
             TargetOS os() const noexcept
@@ -373,77 +360,9 @@ namespace ink::target
                 return Convention == CallingConvention::DefaultC || Convention == CallingConvention::CDecl;
             }
 
-            std::string_view riscvAbiName() const noexcept
-            {
-                if ((Arch != TargetArch::RiscV32 && Arch != TargetArch::RiscV64) || Order != ByteOrder::LittleEndian)
-                {
-                    return {};
-                }
-                const bool Is64 = (Arch == TargetArch::RiscV64);
-                std::string_view Explicit;
-                for (const std::string& Flag : AbiFlags)
-                {
-                    if (Flag == "ilp32" || Flag == "ilp32d" || Flag == "ilp32f" || Flag == "ilp32e" || Flag == "lp64" || Flag == "lp64d" || Flag == "lp64f" || Flag == "lp64q")
-                    {
-                        if (!Explicit.empty() && Explicit != Flag)
-                        {
-                            return {};
-                        }
-                        Explicit = Flag;
-                    }
-                }
-                if (!Explicit.empty())
-                {
-                    if (Is64)
-                    {
-                        return (Explicit == "lp64" || Explicit == "lp64d") ? Explicit : std::string_view{};
-                    }
-                    return (Explicit == "ilp32" || Explicit == "ilp32d") ? Explicit : std::string_view{};
-                }
-                const bool HasDoubleFloat = std::ranges::contains(EnabledFeatures, "d");
-                if (Is64)
-                {
-                    return HasDoubleFloat ? "lp64d" : "lp64";
-                }
-                return HasDoubleFloat ? "ilp32d" : "ilp32";
-            }
-
-            bool isRiscVHardFloatDoubleAbi() const noexcept
-            {
-                const std::string_view Abi = riscvAbiName();
-                return Abi == "ilp32d" || Abi == "lp64d";
-            }
-
-            bool supportsCallingConvention(CallingConvention Convention) const noexcept
-            {
-                if (Arch == TargetArch::RiscV32 || Arch == TargetArch::RiscV64)
-                {
-                    if (Convention == CallingConvention::Ink)
-                    {
-                        return true;
-                    }
-                    if (Convention == CallingConvention::DefaultC)
-                    {
-                        return !riscvAbiName().empty();
-                    }
-                    return false;
-                }
-                switch (Convention)
-                {
-                case CallingConvention::Ink:
-                    return true;
-                case CallingConvention::DefaultC:
-                    return true;
-                case CallingConvention::CDecl:
-                    return Arch == TargetArch::X86 || (Arch == TargetArch::X86_64 && OS == TargetOS::Windows);
-                case CallingConvention::StdCall:
-                case CallingConvention::FastCall:
-                    return Arch == TargetArch::X86;
-                case CallingConvention::VectorCall:
-                    return (Arch == TargetArch::X86 || Arch == TargetArch::X86_64) && OS == TargetOS::Windows;
-                }
-                return false;
-            }
+            std::string_view riscvAbiName() const noexcept;
+            bool isRiscVHardFloatDoubleAbi() const noexcept;
+            bool supportsCallingConvention(CallingConvention Convention) const noexcept;
 
             bool supportsVariadicCallingConvention(CallingConvention Convention) const noexcept
             {
@@ -480,136 +399,38 @@ namespace ink::target
                 return Width == PointerWidth::Bits32 ? std::numeric_limits<std::uint32_t>::max() : std::numeric_limits<std::uint64_t>::max();
             }
 
+            std::uint64_t maximumSignedPointerSizeValue() const noexcept
+            {
+                return Width == PointerWidth::Bits32 ? static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()) : static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+            }
+
             ByteOrder byteOrder() const noexcept
             {
                 return Order;
             }
 
-            bool isNativeAbiCompatible() const noexcept
-            {
-                return Arch != TargetArch::Unknown && OS != TargetOS::Unknown && Width == hostPointerWidth() && Order == hostByteOrder() && Arch == hostArch() && OS == hostOS() && Backend == TargetBackend::AOT && AbiEnvironment == hostAbiEnvironment() && AbiFlags.empty();
-            }
+            bool isNativeAbiCompatible() const noexcept;
 
             // Scalar alignment is a pure function of target attributes, independent of host compiler flags.
             // Windows MSVC x86-32 and RISC-V ILP32 align 64-bit scalars to 8 bytes rather than 4.
-            std::uint64_t integerAlignment(std::uint32_t Bits) const noexcept
-            {
-                if (Bits == 0U)
-                {
-                    return 1U;
-                }
-                const std::uint64_t Bytes = bytesForBits(Bits);
-                std::uint64_t Maximum = Width == PointerWidth::Bits64 ? 16U : static_cast<std::uint64_t>(pointerByteWidth());
-                if (Width == PointerWidth::Bits32 && ((Arch == TargetArch::X86 && OS == TargetOS::Windows) || Arch == TargetArch::RiscV32))
-                {
-                    Maximum = 8U;
-                }
-                return std::min(std::bit_ceil(Bytes), Maximum);
-            }
+            std::uint64_t integerAlignment(std::uint32_t Bits) const noexcept;
 
             std::uint64_t floatAlignment(std::uint32_t Bits) const noexcept
             {
                 return integerAlignment(Bits);
             }
 
-            std::uint64_t maxAlignment() const noexcept
-            {
-                static constexpr std::uint64_t CoffMaxAlignment = 8192U;
-                static constexpr std::uint64_t MachOMaxAlignment = std::uint64_t{1U} << 28U;
-                static constexpr std::uint64_t Elf32MaxAlignment = std::uint64_t{1U} << 28U;
-                static constexpr std::uint64_t Elf64MaxAlignment = std::uint64_t{1U} << 29U;
-                if (OS == TargetOS::Windows)
-                {
-                    return CoffMaxAlignment;
-                }
-                if (OS == TargetOS::MacOS)
-                {
-                    return MachOMaxAlignment;
-                }
-                return Width == PointerWidth::Bits32 ? Elf32MaxAlignment : Elf64MaxAlignment;
-            }
-
-            bool supportsOverAlignedByValCAbi(std::uint64_t Align) const noexcept
-            {
-                if (Align == 0U || !std::has_single_bit(Align) || Align > maxAlignment())
-                {
-                    return false;
-                }
-                if (!supportsCallingConvention(CallingConvention::DefaultC))
-                {
-                    return false;
-                }
-                if (Arch == TargetArch::Unknown || OS == TargetOS::Unknown || OS == TargetOS::None)
-                {
-                    return Align <= std::max(pointerAlignment(), integerAlignment(64U));
-                }
-                return true;
-            }
-
-            bool needsParamStackBytes(CallingConvention Conv) const noexcept
-            {
-                if (OS != TargetOS::Windows)
-                {
-                    return false;
-                }
-                if (Conv == CallingConvention::VectorCall)
-                {
-                    return Arch == TargetArch::X86 || Arch == TargetArch::X86_64;
-                }
-                return Arch == TargetArch::X86 && (Conv == CallingConvention::StdCall || Conv == CallingConvention::FastCall);
-            }
+            std::uint64_t maxAlignment() const noexcept;
+            bool supportsOverAlignedByValCAbi(std::uint64_t Align) const noexcept;
+            bool needsParamStackBytes(CallingConvention Conv) const noexcept;
 
             // Precondition: callers should verify supportsCallingConvention(Conv) before decorating.
-            std::string decorateExternalSymbol(std::string_view RawName, CallingConvention Conv, bool IsFunction, std::uint64_t Win32ParamStackBytes = 0U) const
-            {
-                if (Conv == CallingConvention::Ink)
-                {
-                    return std::string(RawName);
-                }
-                const bool WindowsX86 = OS == TargetOS::Windows && Arch == TargetArch::X86;
-                if (OS == TargetOS::MacOS || (WindowsX86 && (!IsFunction || Conv == CallingConvention::DefaultC || Conv == CallingConvention::CDecl)))
-                {
-                    std::string Result;
-                    Result.reserve(RawName.size() + 1U);
-                    Result.push_back('_');
-                    Result.append(RawName);
-                    return Result;
-                }
-                if (IsFunction && needsParamStackBytes(Conv))
-                {
-                    const std::string Suffix = std::to_string(Win32ParamStackBytes);
-                    std::string Result;
-                    Result.reserve(RawName.size() + Suffix.size() + 2U);
-                    if (Conv != CallingConvention::VectorCall)
-                    {
-                        Result.push_back(Conv == CallingConvention::StdCall ? '_' : '@');
-                    }
-                    Result.append(RawName);
-                    Result.append(Conv == CallingConvention::VectorCall ? "@@" : "@");
-                    Result.append(Suffix);
-                    return Result;
-                }
-                return std::string(RawName);
-            }
+            std::string decorateExternalSymbol(std::string_view RawName, CallingConvention Conv, bool IsFunction, std::uint64_t Win32ParamStackBytes = 0U) const;
 
             bool operator==(const TargetContext& Other) const noexcept = default;
 
         private:
-            TargetContext(PointerWidth Width, ByteOrder Order, TargetArch Arch, TargetOS OS, bool SupportsCVariadic, TargetContextMetadata Metadata)
-                : Width(Width),
-                  Order(Order),
-                  Arch(Arch),
-                  OS(OS),
-                  Backend(Metadata.Backend),
-                  AllowsCVariadic(false),
-                  AbiEnvironment(std::move(Metadata.AbiEnvironment)),
-                  AbiFlags(normalizeSortedUnique(std::move(Metadata.AbiFlags))),
-                  Cpu(std::move(Metadata.Cpu)),
-                  MachineFeatures(std::move(Metadata.MachineFeatures)),
-                  EnabledFeatures(normalizeSortedUnique(std::move(Metadata.EnabledFeatures)))
-            {
-                AllowsCVariadic = SupportsCVariadic && supportsCallingConvention(CallingConvention::DefaultC);
-            }
+            TargetContext(PointerWidth Width, ByteOrder Order, TargetArch Arch, TargetOS OS, bool SupportsCVariadic, TargetContextMetadata Metadata);
 
             static constexpr std::expected<void, TargetValidationError> validate(PointerWidth Width, ByteOrder Order, TargetArch Arch, TargetOS OS, TargetBackend Backend, std::string_view AbiEnvironment = {}) noexcept
             {
@@ -706,12 +527,7 @@ namespace ink::target
 #endif
             }
 
-            static std::vector<std::string> normalizeSortedUnique(std::vector<std::string> Items)
-            {
-                std::sort(Items.begin(), Items.end());
-                Items.erase(std::unique(Items.begin(), Items.end()), Items.end());
-                return Items;
-            }
+            static std::vector<std::string> normalizeSortedUnique(std::vector<std::string> Items);
 
             PointerWidth Width;
             ByteOrder Order;

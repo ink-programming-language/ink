@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import subprocess
@@ -18,7 +19,7 @@ import sys
 import tempfile
 import xml.etree.ElementTree as ET
 
-from check_docs import ARCHITECTURE_DIAGNOSTIC_REGISTRIES, iter_markdown_lines, parse_architecture_diagnostic_registry, parse_diagnostic_domains
+from check_docs import ARCHITECTURE_DIAGNOSTIC_REGISTRIES, collect_rule_headings, iter_markdown_lines, parse_architecture_diagnostic_registry, parse_diagnostic_domains
 
 
 DIAG_USER_DEF = Path("src/include/ink/core/diagnostic/diagnostic_user.def")
@@ -28,6 +29,9 @@ TESTCASE_CMAKELISTS = Path("src/testcase/CMakeLists.txt")
 # These checks must remain required even if their add_test() calls disappear.
 REQUIRED_STAGE0_CHECKS = frozenset({"DocsAndGrammarAlignmentTest", "FrontendDependencyBoundaryTest", "Stage0CoverageCheckerTest"})
 STAGE0_DOMAINS = frozenset({"Core", "Tokenizer", "Preprocessor", "Parser"})
+# Stages after the legacy Stage 1 diagnostic-only manifest have rule/task ownership.
+STAGE_TASK_COUNTS = {2: 5, 3: 6, 4: 7, 5: 5, 6: 7, 7: 5, 8: 8}
+LATER_STAGE_CODE = re.compile(r"INK-[SGDMWL]\d{4}")
 
 
 @dataclass(frozen=True)
@@ -246,7 +250,23 @@ def collect_owned_test_files(repository: Path) -> list[Path]:
     return sorted([p for p in (repository / "src/testcase").rglob("*_test.cpp") if not any(part.startswith("cmake-build-") or part == "build" for part in p.parts)], key=lambda p: p.as_posix())
 
 
+def read_build_info_json(build_dir: Path) -> dict[str, object] | None:
+    info_path = build_dir / "ink_test_build_info.json"
+    if not info_path.is_file():
+        return None
+    data = json.loads(info_path.read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict):
+        raise ValueError(f"invalid build info JSON in {info_path}")
+    return data
+
+
 def read_build_target_flags(build_dir: Path) -> tuple[bool, bool, bool]:
+    info = read_build_info_json(build_dir)
+    if info is not None and all(key in info for key in ("is_windows", "enable_assertions", "llvm_targets")):
+        targets = info["llvm_targets"]
+        if isinstance(info["is_windows"], bool) and isinstance(info["enable_assertions"], bool) and isinstance(targets, list):
+            target_set = {str(item) for item in targets}
+            return info["is_windows"], info["enable_assertions"], ("X86" in target_set or "all" in target_set)
     is_windows = os.name == "nt"
     enable_assertions = True
     has_llvm_x86 = True
@@ -279,7 +299,11 @@ def read_build_target_flags(build_dir: Path) -> tuple[bool, bool, bool]:
                 if native_match and native_match.group(1).strip():
                     targets.add(native_match.group(1).strip())
                 else:
-                    targets.add("X86")
+                    machine = platform.machine().lower()
+                    if machine in {"x86_64", "amd64", "i386", "i686", "x86"}:
+                        targets.add("X86")
+                    elif machine in {"aarch64", "arm64"}:
+                        targets.add("AArch64")
             if targets:
                 has_llvm_x86 = "X86" in targets or "all" in targets
     return is_windows, enable_assertions, has_llvm_x86
@@ -294,6 +318,9 @@ class PreprocFrame:
 
 
 def read_host_execution_flag(build_dir: Path) -> bool:
+    info = read_build_info_json(build_dir)
+    if info is not None and isinstance(info.get("can_run_host"), bool):
+        return bool(info["can_run_host"])
     # Mirrors INK_TEST_CAN_RUN_HOST on ink_codegen_tests. Missing build
     # information cannot establish that the target can execute on this host.
     cache = build_dir / "CMakeCache.txt"
@@ -313,6 +340,9 @@ def read_host_execution_flag(build_dir: Path) -> bool:
 
 
 def read_clang_import_flag(build_dir: Path) -> bool:
+    info = read_build_info_json(build_dir)
+    if info is not None and isinstance(info.get("enable_clang_import"), bool):
+        return bool(info["enable_clang_import"])
     cache_file = build_dir / "CMakeCache.txt"
     if cache_file.is_file():
         cache_text = cache_file.read_text(encoding="utf-8-sig", errors="replace")
@@ -541,7 +571,7 @@ def check_stage_assertions(
         if owner not in eligible:
             errors.append(f"STAGE{stage}_OWNER_NOT_PASSED: {owner}")
         for code in codes:
-            if code not in defined or not re.fullmatch(r"INK-[SGDMWL]\d{4}", code):
+            if code not in defined or not LATER_STAGE_CODE.fullmatch(code):
                 errors.append(f"INVALID_STAGE{stage}_DIAGNOSTIC: {owner} {code}")
             elif owner not in run.checks.get(code, set()):
                 errors.append(f"UNCOVERED_STAGE{stage}_DIAGNOSTIC: {code} in {owner}")
@@ -555,11 +585,9 @@ def check_stage1_assertions(
 
 
 def semantic_rules(repository: Path) -> set[str]:
-    rules = set()
+    rules: set[str] = set()
     for document in (repository / "docs/semantic").glob("*.md"):
-        for _, line, fenced in iter_markdown_lines(document):
-            if not fenced and (match := re.fullmatch(r"#{2,6}\s+([a-z][a-z0-9-]+)\s*", line)):
-                rules.add(match[1])
+        rules.update(collect_rule_headings(document))
     return rules
 
 
@@ -570,10 +598,16 @@ def all_documented_rules(repository: Path) -> set[str]:
         if not base.is_dir():
             continue
         for document in base.rglob("*.md"):
-            for _, line, fenced in iter_markdown_lines(document):
-                if not fenced and (match := re.fullmatch(r"#{2,6}\s+([a-z][a-z0-9-]+)\s*", line)):
-                    rules.add(match[1])
+            rules.update(collect_rule_headings(document))
     return rules
+
+
+def check_unowned_rule_markers(rule_markers: dict[str, str], all_owners: set[str], all_rules: set[str]) -> list[str]:
+    errors: list[str] = []
+    for owner, marker in sorted(rule_markers.items()):
+        if owner not in all_owners and (marker in all_rules or marker.startswith("arch-")):
+            errors.append(f"MISSING_STAGE_OWNER: {owner} ({marker})")
+    return errors
 
 
 def expected_layer(entry: dict, can_run_host: bool) -> str | None:
@@ -591,15 +625,18 @@ def stage_evidence(entry: dict, passed: bool, can_run_host: bool, observed: set[
 
 
 def check_stage_manifest_assertions(
-    stage: int, allowed_tasks: tuple[str, ...], manifest: dict[str, dict], declared: set[str], excluded: set[str],
+    stage: int, manifest: dict[str, dict], declared: set[str], excluded: set[str],
     registered: set[str], run: TestRun, defined: set[str], rules: set[str], *, can_run_host: bool = True,
     rule_markers: dict[str, str] | None = None, other_owners: set[str] | None = None,
+    check_missing_owners: bool = True,
 ) -> list[str]:
+    allowed_tasks = {f"{stage}.{task}" for task in range(1, STAGE_TASK_COUNTS[stage] + 1)}
     checks = {}
     errors = []
-    for owner, marker in sorted((rule_markers or {}).items()):
-        if owner not in manifest and owner not in (other_owners or ()) and (marker in rules or marker.startswith("arch-")):
-            errors.append(f"MISSING_STAGE{stage}_OWNER: {owner} ({marker})")
+    if check_missing_owners:
+        for owner, marker in sorted((rule_markers or {}).items()):
+            if owner not in manifest and owner not in (other_owners or ()) and (marker in rules or marker.startswith("arch-")):
+                errors.append(f"MISSING_STAGE{stage}_OWNER: {owner} ({marker})")
     for owner, entry in manifest.items():
         if not isinstance(entry, dict):
             errors.append(f"INVALID_STAGE{stage}_ENTRY: {owner}")
@@ -634,83 +671,6 @@ def check_stage_manifest_assertions(
     return errors
 
 
-def check_stage2_assertions(
-    manifest: dict[str, dict], declared: set[str], excluded: set[str], registered: set[str], run: TestRun,
-    defined: set[str], rules: set[str], *, can_run_host: bool = True, rule_markers: dict[str, str] | None = None,
-    stage1_owners: set[str] | None = None,
-) -> list[str]:
-    return check_stage_manifest_assertions(
-        2, ("2.1", "2.2", "2.3", "2.4", "2.5"), manifest, declared, excluded, registered, run, defined, rules,
-        can_run_host=can_run_host, rule_markers=rule_markers, other_owners=stage1_owners,
-    )
-
-
-def check_stage3_assertions(
-    manifest: dict[str, dict], declared: set[str], excluded: set[str], registered: set[str], run: TestRun,
-    defined: set[str], rules: set[str], *, can_run_host: bool = True, rule_markers: dict[str, str] | None = None,
-    other_owners: set[str] | None = None,
-) -> list[str]:
-    return check_stage_manifest_assertions(
-        3, ("3.1", "3.2", "3.3", "3.4", "3.5", "3.6"), manifest, declared, excluded, registered, run, defined, rules,
-        can_run_host=can_run_host, rule_markers=rule_markers, other_owners=other_owners,
-    )
-
-
-def check_stage4_assertions(
-    manifest: dict[str, dict], declared: set[str], excluded: set[str], registered: set[str], run: TestRun,
-    defined: set[str], rules: set[str], *, can_run_host: bool = True, rule_markers: dict[str, str] | None = None,
-    other_owners: set[str] | None = None,
-) -> list[str]:
-    return check_stage_manifest_assertions(
-        4, ("4.1", "4.2", "4.3", "4.4", "4.5", "4.6", "4.7"), manifest, declared, excluded, registered, run, defined, rules,
-        can_run_host=can_run_host, rule_markers=rule_markers, other_owners=other_owners,
-    )
-
-
-def check_stage5_assertions(
-    manifest: dict[str, dict], declared: set[str], excluded: set[str], registered: set[str], run: TestRun,
-    defined: set[str], rules: set[str], *, can_run_host: bool = True, rule_markers: dict[str, str] | None = None,
-    other_owners: set[str] | None = None,
-) -> list[str]:
-    return check_stage_manifest_assertions(
-        5, ("5.1", "5.2", "5.3", "5.4", "5.5"), manifest, declared, excluded, registered, run, defined, rules,
-        can_run_host=can_run_host, rule_markers=rule_markers, other_owners=other_owners,
-    )
-
-
-def check_stage6_assertions(
-    manifest: dict[str, dict], declared: set[str], excluded: set[str], registered: set[str], run: TestRun,
-    defined: set[str], rules: set[str], *, can_run_host: bool = True, rule_markers: dict[str, str] | None = None,
-    other_owners: set[str] | None = None,
-) -> list[str]:
-    return check_stage_manifest_assertions(
-        6, ("6.1", "6.2", "6.3", "6.4", "6.5", "6.6", "6.7"), manifest, declared, excluded, registered, run, defined, rules,
-        can_run_host=can_run_host, rule_markers=rule_markers, other_owners=other_owners,
-    )
-
-
-def check_stage7_assertions(
-    manifest: dict[str, dict], declared: set[str], excluded: set[str], registered: set[str], run: TestRun,
-    defined: set[str], rules: set[str], *, can_run_host: bool = True, rule_markers: dict[str, str] | None = None,
-    other_owners: set[str] | None = None,
-) -> list[str]:
-    return check_stage_manifest_assertions(
-        7, ("7.1", "7.2", "7.3", "7.4", "7.5"), manifest, declared, excluded, registered, run, defined, rules,
-        can_run_host=can_run_host, rule_markers=rule_markers, other_owners=other_owners,
-    )
-
-
-def check_stage8_assertions(
-    manifest: dict[str, dict], declared: set[str], excluded: set[str], registered: set[str], run: TestRun,
-    defined: set[str], rules: set[str], *, can_run_host: bool = True, rule_markers: dict[str, str] | None = None,
-    other_owners: set[str] | None = None,
-) -> list[str]:
-    return check_stage_manifest_assertions(
-        8, ("8.1", "8.2", "8.3", "8.4", "8.5", "8.6", "8.7", "8.8"), manifest, declared, excluded, registered, run, defined, rules,
-        can_run_host=can_run_host, rule_markers=rule_markers, other_owners=other_owners,
-    )
-
-
 def report_stage_manifest(stage: int, manifest: dict[str, dict], run: TestRun, can_run_host: bool, diagnostic_count: int) -> None:
     verified = 0
     lower_layer = 0
@@ -733,34 +693,6 @@ def report_stage_manifest(stage: int, manifest: dict[str, dict], run: TestRun, c
           f"({lower_layer} lower-layer passes, {len(manifest.keys() - run.passed)} excluded)")
 
 
-def report_stage2(manifest: dict[str, dict], run: TestRun, can_run_host: bool, diagnostic_count: int) -> None:
-    report_stage_manifest(2, manifest, run, can_run_host, diagnostic_count)
-
-
-def report_stage3(manifest: dict[str, dict], run: TestRun, can_run_host: bool, diagnostic_count: int) -> None:
-    report_stage_manifest(3, manifest, run, can_run_host, diagnostic_count)
-
-
-def report_stage4(manifest: dict[str, dict], run: TestRun, can_run_host: bool, diagnostic_count: int) -> None:
-    report_stage_manifest(4, manifest, run, can_run_host, diagnostic_count)
-
-
-def report_stage5(manifest: dict[str, dict], run: TestRun, can_run_host: bool, diagnostic_count: int) -> None:
-    report_stage_manifest(5, manifest, run, can_run_host, diagnostic_count)
-
-
-def report_stage6(manifest: dict[str, dict], run: TestRun, can_run_host: bool, diagnostic_count: int) -> None:
-    report_stage_manifest(6, manifest, run, can_run_host, diagnostic_count)
-
-
-def report_stage7(manifest: dict[str, dict], run: TestRun, can_run_host: bool, diagnostic_count: int) -> None:
-    report_stage_manifest(7, manifest, run, can_run_host, diagnostic_count)
-
-
-def report_stage8(manifest: dict[str, dict], run: TestRun, can_run_host: bool, diagnostic_count: int) -> None:
-    report_stage_manifest(8, manifest, run, can_run_host, diagnostic_count)
-
-
 def stage1_emission_sites(repository: Path, entries: list[DiagnosticEntry]) -> set[str]:
     # Follow both direct template emissions and indirect DiagnosticKind value references
     # (runtime calls, tables, returns, assignments), excluding pure switch/comparison classifiers
@@ -779,11 +711,20 @@ def stage1_emission_sites(repository: Path, entries: list[DiagnosticEntry]) -> s
                 if prefix.endswith(("==", "!=")) or re.search(r"\bcase$", prefix):
                     continue
                 names.add(match.group(1))
-    return {entry.code for entry in entries if entry.name in names and re.fullmatch(r"INK-[SGDMWL]\d{4}", entry.code)}
+    return {entry.code for entry in entries if entry.name in names and LATER_STAGE_CODE.fullmatch(entry.code)}
 
 
 def check_stage1_gaps(emitted: set[str], checked: set[str]) -> list[str]:
     return [f"UNOWNED_STAGE1_DIAGNOSTIC: {code}" for code in sorted(emitted - checked)]
+
+
+def check_registered_emissions(entries: list[DiagnosticEntry], emitted: set[str]) -> list[str]:
+    """Stage 0 has its own registry audit. All later user diagnostics need a production emission site."""
+    return sorted(
+        f"MISSING_DIAGNOSTIC_EMISSION: {entry.code} {entry.name}"
+        for entry in entries
+        if entry.diag_class == "User" and entry.domain not in STAGE0_DOMAINS and entry.code not in emitted
+    )
 
 
 def parse_arguments() -> argparse.Namespace:
@@ -870,47 +811,27 @@ def main() -> int:
         rule_markers = {}
         declared, excluded, comment_errors = collect_declared_tests(repository, test_files, is_windows, enable_assertions, has_llvm_x86, can_run_host, rule_markers=rule_markers, has_clang_import=has_clang_import)
         errors.extend(comment_errors)
-        stage1 = parse_coverage_manifest((repository / "cmake/stage1_diagnostic_checks.json").read_text(encoding="utf-8"))
-        stage2 = parse_coverage_manifest((repository / "cmake/stage2_diagnostic_checks.json").read_text(encoding="utf-8"))
-        stage3 = parse_coverage_manifest((repository / "cmake/stage3_diagnostic_checks.json").read_text(encoding="utf-8"))
-        stage4 = parse_coverage_manifest((repository / "cmake/stage4_diagnostic_checks.json").read_text(encoding="utf-8"))
-        stage5 = parse_coverage_manifest((repository / "cmake/stage5_diagnostic_checks.json").read_text(encoding="utf-8"))
-        stage6 = parse_coverage_manifest((repository / "cmake/stage6_diagnostic_checks.json").read_text(encoding="utf-8"))
-        stage7 = parse_coverage_manifest((repository / "cmake/stage7_diagnostic_checks.json").read_text(encoding="utf-8"))
-        stage8 = parse_coverage_manifest((repository / "cmake/stage8_diagnostic_checks.json").read_text(encoding="utf-8"))
+        manifests = {
+            stage: parse_coverage_manifest((repository / f"cmake/stage{stage}_diagnostic_checks.json").read_text(encoding="utf-8"))
+            for stage in (1, *STAGE_TASK_COUNTS)
+        }
         registered, run = collect_run(arguments, build_dir)
     except (OSError, ValueError, KeyError, ET.ParseError, subprocess.CalledProcessError) as error:
         print(f"ERROR: could not verify CTest run: {error}", file=sys.stderr)
         return 1
     errors.extend(check_inventory(declared, registered, run, required, all_defined))
+    stage1 = manifests[1]
     errors.extend(check_stage1_assertions(stage1, declared, registered, run, all_defined))
-    checked = {code for codes in stage1.values() for code in codes}
+    checked = {1: {code for codes in stage1.values() for code in codes}}
     rules = semantic_rules(repository)
     all_rules = all_documented_rules(repository)
-    all_owners = {
-        1: set(stage1),
-        2: set(stage2),
-        3: set(stage3),
-        4: set(stage4),
-        5: set(stage5),
-        6: set(stage6),
-        7: set(stage7),
-        8: set(stage8),
-    }
-
-    def others(stage_idx: int) -> set[str]:
-        return set().union(*(owners for idx, owners in all_owners.items() if idx != stage_idx))
-
-    errors.extend(check_stage2_assertions(stage2, declared, excluded, registered, run, all_defined, rules, can_run_host=can_run_host, rule_markers=rule_markers, stage1_owners=others(2)))
-    errors.extend(check_stage3_assertions(stage3, declared, excluded, registered, run, all_defined, rules, can_run_host=can_run_host, rule_markers=rule_markers, other_owners=others(3)))
-    errors.extend(check_stage4_assertions(stage4, declared, excluded, registered, run, all_defined, rules, can_run_host=can_run_host, rule_markers=rule_markers, other_owners=others(4)))
-    errors.extend(check_stage5_assertions(stage5, declared, excluded, registered, run, all_defined, rules, can_run_host=can_run_host, rule_markers=rule_markers, other_owners=others(5)))
-    errors.extend(check_stage6_assertions(stage6, declared, excluded, registered, run, all_defined, all_rules, can_run_host=can_run_host, rule_markers=rule_markers, other_owners=others(6)))
-    errors.extend(check_stage7_assertions(stage7, declared, excluded, registered, run, all_defined, all_rules, can_run_host=can_run_host, rule_markers=rule_markers, other_owners=others(7)))
-    errors.extend(check_stage8_assertions(stage8, declared, excluded, registered, run, all_defined, all_rules, can_run_host=can_run_host, rule_markers=rule_markers, other_owners=others(8)))
-
-    def manifest_codes(manifest: dict[str, dict]) -> set[str]:
-        return {
+    owners = set().union(*(manifest.keys() for manifest in manifests.values()))
+    errors.extend(check_unowned_rule_markers(rule_markers, owners, all_rules))
+    for stage in STAGE_TASK_COUNTS:
+        manifest = manifests[stage]
+        stage_rules = rules if stage < 6 else all_rules
+        errors.extend(check_stage_manifest_assertions(stage, manifest, declared, excluded, registered, run, all_defined, stage_rules, can_run_host=can_run_host, rule_markers=rule_markers, other_owners=owners - manifest.keys(), check_missing_owners=False))
+        checked[stage] = {
             code
             for entry in manifest.values()
             if isinstance(entry, dict) and isinstance(entry.get("diagnostics"), list)
@@ -918,15 +839,9 @@ def main() -> int:
             if isinstance(code, str)
         }
 
-    stage2_checked = manifest_codes(stage2)
-    stage3_checked = manifest_codes(stage3)
-    stage4_checked = manifest_codes(stage4)
-    stage5_checked = manifest_codes(stage5)
-    stage6_checked = manifest_codes(stage6)
-    stage7_checked = manifest_codes(stage7)
-    stage8_checked = manifest_codes(stage8)
     emitted = stage1_emission_sites(repository, def_entries)
-    errors.extend(check_stage1_gaps(emitted, checked | stage2_checked | stage3_checked | stage4_checked | stage5_checked | stage6_checked | stage7_checked | stage8_checked))
+    errors.extend(check_registered_emissions(def_entries, emitted))
+    errors.extend(check_stage1_gaps(emitted, set().union(*checked.values())))
     if errors:
         for error in errors:
             print(f"ERROR: {error}", file=sys.stderr)
@@ -943,14 +858,9 @@ def main() -> int:
     print(f"OK: {len(required)} Stage 0 diagnostics checked by passing tests")
     for owner, codes in stage1.items():
         print(f"  {owner} [{' '.join(codes)}]")
-    print(f"OK: {len(checked)} Stage 1 diagnostics checked by {len(stage1)} passing tests")
-    report_stage2(stage2, run, can_run_host, len(stage2_checked))
-    report_stage3(stage3, run, can_run_host, len(stage3_checked))
-    report_stage4(stage4, run, can_run_host, len(stage4_checked))
-    report_stage5(stage5, run, can_run_host, len(stage5_checked))
-    report_stage6(stage6, run, can_run_host, len(stage6_checked))
-    report_stage7(stage7, run, can_run_host, len(stage7_checked))
-    report_stage8(stage8, run, can_run_host, len(stage8_checked))
+    print(f"OK: {len(checked[1])} Stage 1 diagnostics checked by {len(stage1)} passing tests")
+    for stage in STAGE_TASK_COUNTS:
+        report_stage_manifest(stage, manifests[stage], run, can_run_host, len(checked[stage]))
     print(f"OK: all {len(emitted)} literal Stage 1 through Stage 8 emission codes have verified owners")
     return 0
 

@@ -2,8 +2,7 @@
 #define INK_HIR_HIR_EXPR_H
 
 #include "ink/core/support/macro_utils.h"
-#include "ink/frontend/ast/ast_common.h"
-#include "ink/frontend/ast/ast_type.h"
+#include "ink/core/syntax/syntax_kinds.h"
 #include "ink/hir/hir_module.h"
 
 #include <cstdint>
@@ -158,25 +157,16 @@ namespace ink::hir
 
     enum class HirAtomicOpKind : std::uint16_t
     {
-        Load,
-        Store,
-        Swap,
-        CompareExchange,
-        FetchAdd,
-        FetchSub,
-        FetchAnd,
-        FetchOr,
-        FetchXor,
-        Fence,
+#define INK_HIR_ATOMIC_OP(Name, Code) Name = Code,
+#include "ink/hir/hir_expr_kinds.def"
+#undef INK_HIR_ATOMIC_OP
     };
 
     enum class HirMutexOpKind : std::uint16_t
     {
-        Init,
-        Destroy,
-        Lock,
-        TryLock,
-        Unlock,
+#define INK_HIR_MUTEX_OP(Name, Code) Name = Code,
+#include "ink/hir/hir_expr_kinds.def"
+#undef INK_HIR_MUTEX_OP
     };
 
     enum class HirIntrinsicKind : std::uint8_t
@@ -632,14 +622,94 @@ namespace ink::hir
             std::optional<TypeId> InterfaceType;
     };
 
+    using HirIntrinsicSubOp = std::variant<std::monostate, HirRuntimeReflectOpKind, HirAtomicOpKind, HirMutexOpKind>;
+
     struct HirIntrinsicCallTarget
     {
             HirIntrinsicKind Kind = HirIntrinsicKind::None;
-            std::uint16_t SubOp = 0;
+            HirIntrinsicSubOp SubOp{};
             TypeId TargetType;
             const HirExpr* ElementInit = nullptr;
             DefId DirectCallee;
             const MonomorphKey* CalleeInstance = nullptr;
+
+            constexpr std::uint16_t rawSubOp() const noexcept
+            {
+                if (const auto* Reflect = std::get_if<HirRuntimeReflectOpKind>(&SubOp))
+                {
+                    return static_cast<std::uint16_t>(*Reflect);
+                }
+                if (const auto* Atomic = std::get_if<HirAtomicOpKind>(&SubOp))
+                {
+                    return static_cast<std::uint16_t>(*Atomic);
+                }
+                if (const auto* Mutex = std::get_if<HirMutexOpKind>(&SubOp))
+                {
+                    return static_cast<std::uint16_t>(*Mutex);
+                }
+                return 0U;
+            }
+
+            constexpr bool setSubOpFromRaw(HirIntrinsicKind IntrinsicKind, std::uint16_t Raw) noexcept
+            {
+                switch (IntrinsicKind)
+                {
+                case HirIntrinsicKind::RuntimeReflectOp:
+                    if (Raw <= static_cast<std::uint16_t>(HirRuntimeReflectOpKind::HandleEqual))
+                    {
+                        SubOp = static_cast<HirRuntimeReflectOpKind>(Raw);
+                        return true;
+                    }
+                    return false;
+                case HirIntrinsicKind::AtomicOp:
+                    switch (static_cast<HirAtomicOpKind>(Raw))
+                    {
+#define INK_HIR_ATOMIC_OP(Name, Code)  \
+    case HirAtomicOpKind::Name:        \
+        SubOp = HirAtomicOpKind::Name; \
+        return true;
+#include "ink/hir/hir_expr_kinds.def"
+#undef INK_HIR_ATOMIC_OP
+                    }
+                    return false;
+                case HirIntrinsicKind::MutexOp:
+                    switch (static_cast<HirMutexOpKind>(Raw))
+                    {
+#define INK_HIR_MUTEX_OP(Name, Code)  \
+    case HirMutexOpKind::Name:        \
+        SubOp = HirMutexOpKind::Name; \
+        return true;
+#include "ink/hir/hir_expr_kinds.def"
+#undef INK_HIR_MUTEX_OP
+                    }
+                    return false;
+                default:
+                    if (Raw != 0U)
+                    {
+                        return false;
+                    }
+                    SubOp = std::monostate{};
+                    return true;
+                }
+            }
+
+            constexpr std::optional<HirRuntimeReflectOpKind> runtimeReflectOp() const noexcept
+            {
+                const auto* Op = std::get_if<HirRuntimeReflectOpKind>(&SubOp);
+                return Op ? std::optional(*Op) : std::nullopt;
+            }
+
+            constexpr std::optional<HirAtomicOpKind> atomicOp() const noexcept
+            {
+                const auto* Op = std::get_if<HirAtomicOpKind>(&SubOp);
+                return Op ? std::optional(*Op) : std::nullopt;
+            }
+
+            constexpr std::optional<HirMutexOpKind> mutexOp() const noexcept
+            {
+                const auto* Op = std::get_if<HirMutexOpKind>(&SubOp);
+                return Op ? std::optional(*Op) : std::nullopt;
+            }
     };
 
     using HirCallTarget = std::variant<HirDirectCallTarget, HirIndirectCallTarget, HirVirtualCallTarget, HirIntrinsicCallTarget>;
@@ -865,7 +935,7 @@ namespace ink::hir
     class HirEvalQuoteExpr final : public HirExpr
     {
         public:
-            frontend::ast::CodeSlotKind SlotKind = frontend::ast::CodeSlotKind::Expr;
+            core::CodeSlotKind SlotKind = core::CodeSlotKind::Expr;
             std::uint32_t QuoteTemplateId = 0;
             std::span<const HirQuoteArg> OrderedArgs;
 
@@ -882,7 +952,7 @@ namespace ink::hir
             DefId TemplateDef;
             const HirExpr* ParentMetaTypeExpr = nullptr;
             AbiKind FuncAbi = AbiKind::Ink;
-            frontend::ast::FuncTypeSpelling FuncSpelling = frontend::ast::FuncTypeSpelling::Func;
+            core::FuncTypeSpelling FuncSpelling = core::FuncTypeSpelling::Func;
             std::span<const HirExpr* const> Operands;
             std::span<const std::uint32_t> ParamIndexMap;
             core::SourceRange Span;
@@ -897,7 +967,7 @@ namespace ink::hir
             DefId TemplateDef;
             const HirExpr* ParentMetaTypeExpr = nullptr;
             AbiKind FuncAbi = AbiKind::Ink;
-            frontend::ast::FuncTypeSpelling FuncSpelling = frontend::ast::FuncTypeSpelling::Func;
+            core::FuncTypeSpelling FuncSpelling = core::FuncTypeSpelling::Func;
             std::span<const HirExpr* const> TypeOrValueOperands;
             std::span<const std::uint32_t> ParamIndexMap;
 

@@ -10,17 +10,17 @@
 #endif
 
 #ifndef INK_CONFIG_LIMIT
-#define INK_CONFIG_LIMIT(Group, Kind, EnvironmentName, Type, DefaultValue, Minimum) INK_CONFIG(Kind, EnvironmentName, #DefaultValue)
+#define INK_CONFIG_LIMIT(Group, Kind, EnvironmentName, SnakeKey, CliFlag, TomlKey, Type, DefaultValue, Minimum) INK_CONFIG(Kind, EnvironmentName, #DefaultValue)
 #define INK_CONFIG_LIMIT_DEFAULTED
 #endif
 
 #ifndef INK_CONFIG_FRONTEND_LIMIT
-#define INK_CONFIG_FRONTEND_LIMIT(Kind, EnvironmentName, Type, DefaultValue, Minimum) INK_CONFIG_LIMIT(Frontend, Kind, EnvironmentName, Type, DefaultValue, Minimum)
+#define INK_CONFIG_FRONTEND_LIMIT(Kind, EnvironmentName, SnakeKey, CliFlag, TomlKey, Type, DefaultValue, Minimum) INK_CONFIG_LIMIT(Frontend, Kind, EnvironmentName, SnakeKey, CliFlag, TomlKey, Type, DefaultValue, Minimum)
 #define INK_CONFIG_FRONTEND_LIMIT_DEFAULTED
 #endif
 
 #ifndef INK_CONFIG_SEMA_LIMIT
-#define INK_CONFIG_SEMA_LIMIT(Kind, EnvironmentName, Type, DefaultValue, Minimum) INK_CONFIG_LIMIT(Sema, Kind, EnvironmentName, Type, DefaultValue, Minimum)
+#define INK_CONFIG_SEMA_LIMIT(Kind, EnvironmentName, SnakeKey, CliFlag, TomlKey, Type, DefaultValue, Minimum) INK_CONFIG_LIMIT(Sema, Kind, EnvironmentName, SnakeKey, CliFlag, TomlKey, Type, DefaultValue, Minimum)
 #define INK_CONFIG_SEMA_LIMIT_DEFAULTED
 #endif
 
@@ -28,23 +28,23 @@
 // Ink version, expressed as major.minor.patch.
 INK_CONFIG(InkVersion, "INK_VERSION", "0.0.1")
 
-// INK_CONFIG_FRONTEND_LIMIT(Kind, EnvironmentName, Type, DefaultValue, Minimum)
+// INK_CONFIG_FRONTEND_LIMIT(Kind, EnvironmentName, SnakeKey, CliFlag, TomlKey, Type, DefaultValue, Minimum)
 // Maximum nesting depth for Layer 1 preprocessor conditionals and condition expressions.
-INK_CONFIG_FRONTEND_LIMIT(PreprocessorMaxNestingDepth, "INK_PREPROCESSOR_MAX_NESTING_DEPTH", std::uint32_t, 256, 1)
+INK_CONFIG_FRONTEND_LIMIT(PreprocessorMaxNestingDepth, "INK_PREPROCESSOR_MAX_NESTING_DEPTH", "preproc_max_depth", "preproc-max-depth", "", std::uint32_t, 256, 1)
 // Maximum recursion depth for Layer 2 parser grammar rules.
-INK_CONFIG_FRONTEND_LIMIT(ParserMaxRecursionDepth, "INK_PARSER_MAX_RECURSION_DEPTH", std::uint32_t, 128, 1)
+INK_CONFIG_FRONTEND_LIMIT(ParserMaxRecursionDepth, "INK_PARSER_MAX_RECURSION_DEPTH", "parser_max_depth", "parser-max-depth", "", std::uint32_t, 128, 1)
 
-// INK_CONFIG_SEMA_LIMIT(Kind, EnvironmentName, Type, DefaultValue, Minimum)
+// INK_CONFIG_SEMA_LIMIT(Kind, EnvironmentName, SnakeKey, CliFlag, TomlKey, Type, DefaultValue, Minimum)
 // Maximum compile-time evaluation steps per evaluation.
-INK_CONFIG_SEMA_LIMIT(ComptimeMaxSteps, "INK_COMPTIME_MAX_STEPS", std::uint64_t, 1000000, 1)
+INK_CONFIG_SEMA_LIMIT(ComptimeMaxSteps, "INK_COMPTIME_MAX_STEPS", "comptime_max_steps", "comptime-max-steps", "max-steps", std::uint64_t, 1000000, 1)
 // Maximum compile-time call stack depth.
-INK_CONFIG_SEMA_LIMIT(ComptimeMaxCallDepth, "INK_COMPTIME_MAX_CALL_DEPTH", std::uint32_t, 256, 1)
+INK_CONFIG_SEMA_LIMIT(ComptimeMaxCallDepth, "INK_COMPTIME_MAX_CALL_DEPTH", "comptime_max_call_depth", "comptime-max-call-depth", "max-call-depth", std::uint32_t, 256, 1)
 // Maximum live compile-time heap bytes for layouted allocations: 64 MiB.
-INK_CONFIG_SEMA_LIMIT(ComptimeMaxHeapBytes, "INK_COMPTIME_MAX_HEAP_BYTES", std::uint64_t, 67108864, 0)
+INK_CONFIG_SEMA_LIMIT(ComptimeMaxHeapBytes, "INK_COMPTIME_MAX_HEAP_BYTES", "comptime_max_heap_bytes", "comptime-max-heap-bytes", "max-heap-bytes", std::uint64_t, 67108864, 0)
 // Maximum live compile-time heap logical slots for comptime-only allocations.
-INK_CONFIG_SEMA_LIMIT(ComptimeMaxHeapSlots, "INK_COMPTIME_MAX_HEAP_SLOTS", std::uint64_t, 1048576, 0)
+INK_CONFIG_SEMA_LIMIT(ComptimeMaxHeapSlots, "INK_COMPTIME_MAX_HEAP_SLOTS", "comptime_max_heap_slots", "comptime-max-heap-slots", "max-heap-slots", std::uint64_t, 1048576, 0)
 // Maximum template instantiation depth.
-INK_CONFIG_SEMA_LIMIT(TemplateMaxInstantiationDepth, "INK_TEMPLATE_MAX_INSTANTIATION_DEPTH", std::uint32_t, 128, 1)
+INK_CONFIG_SEMA_LIMIT(TemplateMaxInstantiationDepth, "INK_TEMPLATE_MAX_INSTANTIATION_DEPTH", "template_max_depth", "template-max-depth", "max-template-depth", std::uint32_t, 128, 1)
 
 #ifdef INK_CONFIG_SEMA_LIMIT_DEFAULTED
 #undef INK_CONFIG_SEMA_LIMIT_DEFAULTED

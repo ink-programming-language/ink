@@ -579,7 +579,7 @@ namespace ink::inkmeta
         {
             return std::nullopt;
         }
-        auto Def = Store.resolveEntityRef(Session, *Manifest.GlobalAllocatorDecl);
+        auto Def = Store.resolveWireEntityRef(Session, *Manifest.GlobalAllocatorDecl);
         if (!Def)
         {
             return std::unexpected(toModuleLoadError(Def.error(), Store.artifactPath()));

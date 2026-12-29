@@ -1,15 +1,21 @@
 #include "ink/core/diagnostic/diagnostic.h"
+#include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/diagnostic/diagnostic_consumer.h"
 #include "ink/core/diagnostic/diagnostic_engine.h"
 #include "ink/core/diagnostic/structured_diagnostic_formatter.h"
 #include "ink/core/diagnostic/tool_exit_code.h"
 #include "ink/core/name/module_names.h"
+#include "ink/core/support/file_io.h"
 #include "ink/core/support/native_path.h"
+#include "ink/core/support/sha256.h"
 #include "ink/core/support/version.h"
 #include "ink/sema/diagnostics/lint_registry.h"
+#include "ink/toolchain/cli/arguments.h"
+#include "ink/toolchain/cli/option_parser.h"
 #include "ink/toolchain/driver/driver_options.h"
 #include "ink/toolchain/lint/fixit_engine.h"
 #include "ink/toolchain/lint/lint_pass.h"
+#include "ink/toolchain/workspace/source_discovery.h"
 #include "ink/toolchain/workspace/workspace_check.h"
 #include "ink/toolchain/workspace/workspace_graph.h"
 
@@ -19,7 +25,6 @@
 #include <algorithm>
 #include <expected>
 #include <filesystem>
-#include <fstream>
 #include <memory>
 #include <optional>
 #include <span>
@@ -29,15 +34,10 @@
 #include <unordered_set>
 #include <vector>
 
-#if defined(_WIN32)
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#include <shellapi.h>
-#endif
-
 namespace
 {
     namespace fs = std::filesystem;
+    namespace cli = ink::toolchain::cli;
     namespace ws = ink::toolchain::workspace;
     namespace lnt = ink::toolchain::lint;
     namespace drv = ink::toolchain::driver;
@@ -48,84 +48,13 @@ namespace
     using ink::core::DiagnosticOutputStyle;
     using ink::core::ToolExitCode;
 
-    fs::path fromUtf8Path(std::string_view Text)
-    {
-        if (auto Parsed = ink::core::pathFromUtf8(Text))
-        {
-            return std::move(*Parsed);
-        }
-        return fs::path(std::string(Text));
-    }
-
-    std::string utf8Path(const fs::path& Path)
-    {
-        const auto U8 = Path.u8string();
-        std::string S(reinterpret_cast<const char*>(U8.data()), U8.size());
-        std::replace(S.begin(), S.end(), '\\', '/');
-        return S;
-    }
-
-    std::vector<std::string> collectArgs(int Argc, char** Argv)
-    {
-        std::vector<std::string> Out;
-#if defined(_WIN32)
-        static_cast<void>(Argc);
-        static_cast<void>(Argv);
-        int WideArgc = 0;
-        if (LPWSTR* WideArgv = CommandLineToArgvW(GetCommandLineW(), &WideArgc); WideArgv != nullptr)
-        {
-            for (int I = 0; I < WideArgc; ++I)
-            {
-                const int Need = WideCharToMultiByte(CP_UTF8, 0, WideArgv[I], -1, nullptr, 0, nullptr, nullptr);
-                if (Need > 0)
-                {
-                    std::string S(static_cast<std::size_t>(Need - 1), '\0');
-                    WideCharToMultiByte(CP_UTF8, 0, WideArgv[I], -1, S.data(), Need, nullptr, nullptr);
-                    Out.push_back(std::move(S));
-                }
-            }
-            LocalFree(WideArgv);
-            return Out;
-        }
-#endif
-        for (int I = 0; I < Argc; ++I)
-        {
-            Out.emplace_back(Argv[I] != nullptr ? Argv[I] : "");
-        }
-        return Out;
-    }
-
-    std::string buildHelpText()
-    {
-        return "Usage: ink-lint [OPTIONS]\n"
-               "Options:\n"
-               "  --lint-profile <default|pedantic|perf|ffi|all> Select lint rule profile\n"
-               "  -A <RULE>                      Allow (suppress) lint rule\n"
-               "  -W <RULE>                      Set lint rule to warning\n"
-               "  -D <RULE>                      Deny lint rule (treat as error)\n"
-               "  --fix                          Apply MachineApplicable fixes automatically\n"
-               "  --fix-dry-run                  Validate and preview fixes without writing files\n"
-               "  --allow-dirty                  Allow --fix in a dirty VCS working tree\n"
-               "  --migrate-member-access <JSON> Plan pointer member migration from snapshot JSON\n"
-               "  --list-rules                   List all registered extension lint rules\n"
-               "  -p, --package <PKG>            Select workspace package\n"
-               "  --workspace                    Lint all workspace members\n"
-               "  --manifest-path <PATH>         Explicit ink.toml path\n"
-               "  --target <TRIPLE>              Target triple\n"
-               "  --sysroot <DIR>                Explicit Ink sysroot\n"
-               "  --error-format <human|short|json|sarif> Diagnostic format\n"
-               "  --color <auto|always|never>    Color policy\n"
-               "  -h, --help                     Show help\n"
-               "  -V, --version                  Show version";
-    }
-
     void emitDiagnostics(spdlog::logger& ErrLog, const ink::core::SourceManager& Sources, std::span<const Diagnostic> Diags, DiagnosticOutputStyle Style, ColorPolicy Color)
     {
         if (Diags.empty())
         {
             return;
         }
-        ink::core::StructuredDiagnosticFormatter Formatter(Sources, Style, Color == ColorPolicy::Always);
+        ink::core::StructuredDiagnosticFormatter Formatter(Sources, Style, cli::useColor(Style, Color));
         if (Style == DiagnosticOutputStyle::Sarif210)
         {
             ErrLog.info("{}", Formatter.formatSarifLog(Diags, "ink-lint", ink::core::DefaultInkVersion.toString(), false));
@@ -135,40 +64,6 @@ namespace
         {
             ErrLog.info("{}", Formatter.formatDiagnostic(D));
         }
-    }
-
-    std::vector<ws::PackageSourceFile> buildPackageSourceFiles(const ws::PackageNode& Node)
-    {
-        std::vector<ws::PackageSourceFile> Out;
-        const fs::path SrcRoot = (Node.Manifest.SourceRootRelPath == ".") ? fromUtf8Path(Node.Manifest.RootDir) : (fromUtf8Path(Node.Manifest.RootDir) / fromUtf8Path(Node.Manifest.SourceRootRelPath));
-        for (const std::string& File : Node.SourceFiles)
-        {
-            ws::PackageSourceFile Entry;
-            Entry.PhysicalPath = fromUtf8Path(File);
-            std::error_code Ec;
-            const fs::path Rel = fs::relative(Entry.PhysicalPath, SrcRoot, Ec);
-            const fs::path EffRel = Ec ? Entry.PhysicalPath.lexically_relative(SrcRoot) : Rel;
-            const std::string FileName = utf8Path(EffRel.filename());
-            Entry.IsDirectoryMod = (FileName == ink::core::DirectoryModuleFile);
-            std::string ModPath = Node.Manifest.Name;
-            fs::path Base = EffRel.parent_path();
-            if (!Entry.IsDirectoryMod)
-            {
-                Base /= EffRel.stem();
-            }
-            for (const auto& Part : Base)
-            {
-                const std::string Seg = utf8Path(Part);
-                if (!Seg.empty() && Seg != ".")
-                {
-                    ModPath.push_back('.');
-                    ModPath.append(Seg);
-                }
-            }
-            Entry.CanonicalModulePath = std::move(ModPath);
-            Out.push_back(std::move(Entry));
-        }
-        return Out;
     }
 } // namespace
 
@@ -181,8 +76,16 @@ int main(int Argc, char** Argv)
     OutLog.set_pattern("%v");
     ErrLog.set_pattern("%v");
 
-    const std::vector<std::string> Args = collectArgs(Argc, Argv);
+    const auto Collected = cli::collectUtf8Arguments(Argc, Argv);
+    if (!Collected || Collected->empty())
+    {
+        ErrLog.error("unable to decode command line");
+        return ToolExitCode::InvocationFailed;
+    }
+    const auto& Args = *Collected;
+
     ws::BuildPlanOptions PlanOpts;
+    ws::WorkspacePlanParseState PlanState;
     std::string LintProfile = "default";
     std::vector<std::pair<std::string, lnt::LintLevel>> RuleOverrides;
     bool ApplyFix = false;
@@ -190,113 +93,77 @@ int main(int Argc, char** Argv)
     bool AllowDirty = false;
     bool ListRules = false;
     std::optional<std::string> MigrateSnapshotPath;
-    DiagnosticOutputStyle ErrorStyle = DiagnosticOutputStyle::Human;
-    ColorPolicy Color = ColorPolicy::Auto;
+    cli::CommonOptions Common;
 
-    for (std::size_t I = 1U; I < Args.size(); ++I)
+    ink::core::SourceManager FallbackSources;
+    auto Fail = [&](Diagnostic Entry)
     {
-        const std::string_view Arg = Args[I];
-        if (Arg == "-h" || Arg == "--help")
-        {
-            OutLog.info("{}", buildHelpText());
-            return ToolExitCode::Success;
-        }
-        if (Arg == "-V" || Arg == "--version")
-        {
-            OutLog.info("ink-lint {}", ink::core::DefaultInkVersion.toString());
-            return ToolExitCode::Success;
-        }
-        if (Arg == "--fix")
-        {
-            ApplyFix = true;
-        }
-        else if (Arg == "--fix-dry-run")
-        {
-            FixDryRun = true;
-        }
-        else if (Arg == "--allow-dirty")
-        {
-            AllowDirty = true;
-        }
-        else if (Arg == "--workspace")
-        {
-            PlanOpts.AllWorkspaceMembers = true;
-        }
-        else if (Arg == "--lint-profile" && I + 1U < Args.size())
-        {
-            LintProfile = Args[++I];
-        }
-        else if (Arg == "-A" && I + 1U < Args.size())
-        {
-            RuleOverrides.emplace_back(Args[++I], lnt::LintLevel::Allow);
-        }
-        else if (Arg == "-W" && I + 1U < Args.size())
-        {
-            RuleOverrides.emplace_back(Args[++I], lnt::LintLevel::Warn);
-        }
-        else if (Arg == "-D" && I + 1U < Args.size())
-        {
-            RuleOverrides.emplace_back(Args[++I], lnt::LintLevel::Deny);
-        }
-        else if ((Arg == "--migrate-member-access" || Arg == "--migrate-pointer-member") && I + 1U < Args.size())
-        {
-            MigrateSnapshotPath = Args[++I];
-        }
-        else if (Arg == "--list-rules")
-        {
-            ListRules = true;
-        }
-        else if ((Arg == "-p" || Arg == "--package") && I + 1U < Args.size())
-        {
-            PlanOpts.SelectedPackages.push_back(Args[++I]);
-        }
-        else if (Arg == "--manifest-path" && I + 1U < Args.size())
-        {
-            PlanOpts.ExplicitManifestPath = Args[++I];
-        }
-        else if (Arg == "--target" && I + 1U < Args.size())
-        {
-            PlanOpts.TargetSpec.Triple = Args[++I];
-        }
-        else if (Arg == "--sysroot" && I + 1U < Args.size())
-        {
-            PlanOpts.ExplicitSysroot = Args[++I];
-        }
-        else if (Arg == "--error-format" && I + 1U < Args.size())
-        {
-            const std::string_view V = Args[++I];
-            if (V == "human")
-            {
-                ErrorStyle = DiagnosticOutputStyle::Human;
-            }
-            else if (V == "short")
-            {
-                ErrorStyle = DiagnosticOutputStyle::Short;
-            }
-            else if (V == "json")
-            {
-                ErrorStyle = DiagnosticOutputStyle::JsonLines;
-            }
-            else if (V == "sarif")
-            {
-                ErrorStyle = DiagnosticOutputStyle::Sarif210;
-            }
-            else
-            {
-                ErrLog.info("ink-lint: unknown error format '{}'", V);
-                return ToolExitCode::InvocationFailed;
-            }
-        }
-        else if (Arg == "--color" && I + 1U < Args.size())
-        {
-            const std::string_view V = Args[++I];
-            Color = (V == "always") ? ColorPolicy::Always : (V == "never" ? ColorPolicy::Never : ColorPolicy::Auto);
-        }
-        else
-        {
-            ErrLog.info("ink-lint: unknown option '{}'", Arg);
-            return ToolExitCode::InvocationFailed;
-        }
+        emitDiagnostics(ErrLog, FallbackSources, std::span(&Entry, 1U), Common.ErrorStyle, Common.Color);
+        return ToolExitCode::InvocationFailed;
+    };
+
+    ws::WorkspacePlanRegisterOptions WsOpts;
+    WsOpts.IncludeProfile = false;
+    WsOpts.IncludeFeatures = false;
+    WsOpts.IncludeBuildControls = false;
+    WsOpts.IncludeTargetCpuAndFeatures = false;
+    WsOpts.IncludeCodegen = false;
+    WsOpts.IncludeConfigAndLimits = false;
+    WsOpts.IncludeLintOverrides = false;
+    WsOpts.IncludeLinker = false;
+    WsOpts.IncludeTargetDir = false;
+    WsOpts.IncludeNativeToolchain = false;
+
+    cli::OptionParser Parser("Usage: ink-lint [OPTIONS]");
+    cli::registerCommonOptions(Parser, Common);
+    ws::registerWorkspacePlanOptions(Parser, PlanOpts, PlanState, WsOpts);
+    Parser.string("--lint-profile", "<default|pedantic|perf|ffi|all>", LintProfile, "Select lint rule profile");
+    Parser.value("-A,--allow", "<RULE>", [&RuleOverrides](std::string_view Rule) -> std::expected<void, Diagnostic>
+                 {
+                     RuleOverrides.emplace_back(std::string(Rule), lnt::LintLevel::Allow);
+                     return {};
+                 },
+                 "Allow (suppress) lint rule");
+    Parser.value("-W,--warn", "<RULE>", [&RuleOverrides](std::string_view Rule) -> std::expected<void, Diagnostic>
+                 {
+                     RuleOverrides.emplace_back(std::string(Rule), lnt::LintLevel::Warn);
+                     return {};
+                 },
+                 "Set lint rule to warning");
+    Parser.value("-D,--deny", "<RULE>", [&RuleOverrides](std::string_view Rule) -> std::expected<void, Diagnostic>
+                 {
+                     RuleOverrides.emplace_back(std::string(Rule), lnt::LintLevel::Deny);
+                     return {};
+                 },
+                 "Deny lint rule (treat as error)");
+    Parser.flag("--fix", ApplyFix, "Apply MachineApplicable fixes automatically");
+    Parser.flag("--fix-dry-run", FixDryRun, "Validate and preview fixes without writing files");
+    Parser.flag("--allow-dirty", AllowDirty, "Allow --fix in a dirty VCS working tree");
+    Parser.optionalString("--migrate-member-access,--migrate-pointer-member", "<JSON>", MigrateSnapshotPath, "Plan pointer member migration from snapshot JSON");
+    Parser.flag("--list-rules", ListRules, "List all registered extension lint rules");
+
+    auto ParseRes = Parser.parse(std::span<const std::string>(Args).subspan(1U), cli::OptionParseOptions{.CaptureDoubleDashTail = false});
+    if (!ParseRes)
+    {
+        return Fail(std::move(ParseRes.error()));
+    }
+    if (!ParseRes->Positionals.empty())
+    {
+        return Fail(cli::invalidOption(ParseRes->Positionals.front(), "unexpected positional argument"));
+    }
+    if (auto Valid = Common.validate(); !Valid)
+    {
+        return Fail(std::move(Valid.error()));
+    }
+    if (Common.ShowHelp)
+    {
+        OutLog.info("{}", Parser.helpText());
+        return ToolExitCode::Success;
+    }
+    if (Common.ShowVersion)
+    {
+        OutLog.info("ink-lint {}", ink::core::DefaultInkVersion.toString());
+        return ToolExitCode::Success;
     }
 
     lnt::LintPassManager Manager;
@@ -312,8 +179,7 @@ int main(int Argc, char** Argv)
     }
     if (!Manager.applyProfile(LintProfile))
     {
-        ErrLog.info("ink-lint: unknown lint profile '{}'", LintProfile);
-        return ToolExitCode::InvocationFailed;
+        return Fail(cli::invalidOption("--lint-profile", "unknown lint profile '" + LintProfile + "'"));
     }
     for (const auto& [Rule, Level] : RuleOverrides)
     {
@@ -325,46 +191,41 @@ int main(int Argc, char** Argv)
     std::string LintRegErr;
     if (!ValidatedLints->registerExtensions(ExtRegs, LintRegErr))
     {
-        ErrLog.info("ink-lint: failed to register extension lints: {}", LintRegErr);
-        return ToolExitCode::InvocationFailed;
+        return Fail(cli::invalidOption("ink-lint", "failed to register extension lints: " + LintRegErr));
     }
 
-    ink::core::SourceManager FallbackSources;
     if (MigrateSnapshotPath.has_value())
     {
-        std::ifstream In(fromUtf8Path(*MigrateSnapshotPath), std::ios::binary);
-        if (!In.is_open())
+        auto JsonRes = ink::core::readFileText(ink::core::validatedPath(*MigrateSnapshotPath));
+        if (!JsonRes)
         {
-            ErrLog.info("ink-lint: failed to open migration snapshot '{}'", *MigrateSnapshotPath);
-            return ToolExitCode::InvocationFailed;
+            return Fail(ink::core::makeDiagnostic<DiagnosticKind::DriverSourceReadFailed>({}, *MigrateSnapshotPath, "failed to open migration snapshot"));
         }
-        std::string Json((std::istreambuf_iterator<char>(In)), std::istreambuf_iterator<char>());
         lnt::MigrationInputs Inputs;
         Inputs.PackageName = *MigrateSnapshotPath;
-        auto PlanRes = lnt::MemberMigration::plan(Json, Inputs, {});
+        auto PlanRes = lnt::MemberMigration::plan(*JsonRes, Inputs, {});
         if (!PlanRes)
         {
-            std::vector<Diagnostic> Diags{std::move(PlanRes.error())};
-            emitDiagnostics(ErrLog, FallbackSources, Diags, ErrorStyle, Color);
-            return ToolExitCode::InvocationFailed;
+            return Fail(std::move(PlanRes.error()));
         }
         std::vector<Diagnostic> AllDiags;
         for (const auto& F : *PlanRes)
         {
             AllDiags.push_back(F.Diag);
         }
-        emitDiagnostics(ErrLog, FallbackSources, AllDiags, ErrorStyle, Color);
+        emitDiagnostics(ErrLog, FallbackSources, AllDiags, Common.ErrorStyle, Common.Color);
         return ToolExitCode::Success;
     }
 
-    std::error_code CwdEc;
-    const std::string Cwd = utf8Path(fs::current_path(CwdEc));
-    auto GraphRes = ws::WorkspaceResolver::resolve(Cwd, PlanOpts);
+    auto WorkingDirectory = cli::currentDirectory();
+    if (!WorkingDirectory)
+    {
+        return Fail(std::move(WorkingDirectory.error()));
+    }
+    auto GraphRes = ws::WorkspaceResolver::resolve(*WorkingDirectory, PlanOpts);
     if (!GraphRes)
     {
-        std::vector<Diagnostic> Diags{std::move(GraphRes.error())};
-        emitDiagnostics(ErrLog, FallbackSources, Diags, ErrorStyle, Color);
-        return ToolExitCode::InvocationFailed;
+        return Fail(std::move(GraphRes.error()));
     }
     const auto& Graph = *GraphRes;
 
@@ -372,6 +233,53 @@ int main(int Argc, char** Argv)
     std::unordered_set<std::uint32_t> SelectedSet(Graph.SelectedRootIndices.begin(), Graph.SelectedRootIndices.end());
     bool HasError = false;
     lnt::FixBatch PendingFixes;
+    const bool CaptureInputs = ApplyFix || FixDryRun;
+    if (CaptureInputs)
+    {
+        PendingFixes.Inputs.PackageName = Graph.RootSpec.WorkspaceRootDir;
+        for (const auto& [Path, Digest] : Graph.Baseline.ManifestRevisions)
+        {
+            PendingFixes.FileDigests.emplace(Path, ink::core::toLowerHex(Digest));
+        }
+        const auto LockPath = ink::core::validatedPath(Graph.RootSpec.WorkspaceRootDir) / "ink.lock";
+        std::error_code CwdEc;
+        const bool HadLock = fs::exists(LockPath, CwdEc);
+        if (CwdEc)
+        {
+            return Fail(cli::invalidOption("ink.lock", CwdEc.message()));
+        }
+        if (HadLock)
+        {
+            const auto Lock = drv::pathToUtf8(LockPath);
+            auto Digest = lnt::FixItEngine::computeFileDigestHex(Lock);
+            if (!Digest)
+            {
+                return Fail(std::move(Digest.error()));
+            }
+            PendingFixes.FileDigests.emplace(Lock, std::move(*Digest));
+        }
+        PendingFixes.ValidateInputs = [&Graph, LockPath, HadLock](const lnt::MigrationInputs&, const auto&) -> std::expected<bool, Diagnostic>
+        {
+            std::error_code Ec;
+            if (fs::exists(LockPath, Ec) != HadLock || Ec)
+            {
+                return false;
+            }
+            for (const auto& Node : Graph.Nodes)
+            {
+                if (Node.isPrebuilt())
+                {
+                    continue;
+                }
+                auto Current = ws::PackageSourceDiscovery::discoverAllForPackage(Node.Manifest, Node.IsUnitTestBuild, false, false);
+                if (!Current || Current->SourceFiles != Node.SourceFiles)
+                {
+                    return false;
+                }
+            }
+            return true;
+        };
+    }
 
     for (const std::uint32_t NodeIdx : Graph.TopologicalOrder)
     {
@@ -380,58 +288,62 @@ int main(int Argc, char** Argv)
         {
             continue;
         }
-        ws::PackageCheckRequest Req;
-        Req.Node.NodeIndex = NodeIdx;
-        Req.Node.PackageName = Node.Manifest.Name;
-        Req.Node.PackageSemVer = Node.Manifest.Version.toString();
-        Req.Node.PackageRootDir = fromUtf8Path(Node.Manifest.RootDir);
-        Req.Node.BootstrapMode = Node.BootstrapMode;
-        const bool HasSysrootBuiltin = Graph.Sysroot.has_value() && Graph.Sysroot->BuiltinInkMetaPath.has_value();
-        if (!HasSysrootBuiltin && !Graph.findNode(ink::core::BuiltinModulePath).has_value() && (Req.Node.BootstrapMode == drv::DriverBootstrapMode::NoCore || Req.Node.BootstrapMode == drv::DriverBootstrapMode::Normal))
+        auto Request = ws::makeCheckRequest(Graph, Node, PlanOpts, CheckedByNode, Node.Manifest.Kind == drv::CrateType::Bin, Graph.Sysroot);
+        if (!Request)
         {
-            Req.Node.BootstrapMode = drv::DriverBootstrapMode::BuildingBuiltin;
+            return Fail(std::move(Request.error()));
         }
-        Req.Node.SourceFiles = buildPackageSourceFiles(Node);
-        Req.Target = &Graph.EffectiveTarget.Target;
-        Req.NormalizedTriple = Graph.EffectiveTarget.NormalizedTriple;
-        Req.ValidatedLints = ValidatedLints;
-        Req.BuildFileAccess = Graph.BuildFileAccess;
-
-        for (const std::uint32_t DepIdx : Node.DirectDepIndices)
+        if (CaptureInputs)
         {
-            if (const auto CIt = CheckedByNode.find(DepIdx); CIt != CheckedByNode.end())
+            for (const auto& Dep : Request->ExternalMetadataDeps)
             {
-                Req.PinnedDependencies.push_back(CIt->second);
+                if (!PendingFixes.FileDigests.contains(Dep.InkMetaPath))
+                {
+                    auto Digest = lnt::FixItEngine::computeFileDigestHex(Dep.InkMetaPath);
+                    if (!Digest)
+                    {
+                        return Fail(std::move(Digest.error()));
+                    }
+                    PendingFixes.FileDigests.emplace(Dep.InkMetaPath, std::move(*Digest));
+                }
             }
         }
-        if (Graph.Sysroot.has_value())
-        {
-            const auto& Sys = *Graph.Sysroot;
-            if (Sys.BuiltinInkMetaPath.has_value())
-            {
-                Req.ExternalMetadataDeps.push_back({std::string(ink::core::BuiltinModulePath), utf8Path(*Sys.BuiltinInkMetaPath), true, std::nullopt});
-            }
-            if (Node.BootstrapMode == drv::DriverBootstrapMode::Normal && Sys.CoreInkMetaPath.has_value())
-            {
-                Req.ExternalMetadataDeps.push_back({std::string(ink::core::CoreModulePath), utf8Path(*Sys.CoreInkMetaPath), true, std::nullopt});
-            }
-        }
-
-        auto CheckOut = ws::WorkspaceChecker::checkPackage(Req);
+        Request->ValidatedLints = ValidatedLints;
+        auto CheckOut = ws::WorkspaceChecker::checkPackage(*Request);
         if (!CheckOut.Succeeded || CheckOut.Snapshot == nullptr)
         {
-            emitDiagnostics(ErrLog, CheckOut.DiagnosticSources != nullptr ? *CheckOut.DiagnosticSources : FallbackSources, CheckOut.Diagnostics, ErrorStyle, Color);
+            emitDiagnostics(ErrLog, CheckOut.DiagnosticSources != nullptr ? *CheckOut.DiagnosticSources : FallbackSources, CheckOut.Diagnostics, Common.ErrorStyle, Common.Color);
+            if (CaptureInputs)
+            {
+                return ToolExitCode::CheckFailed;
+            }
             HasError = true;
             continue;
         }
         CheckedByNode[NodeIdx] = CheckOut.Snapshot;
 
+        const auto& Snap = *CheckOut.Snapshot;
+        if (CaptureInputs)
+        {
+            for (const auto& Module : Snap.modulePaths())
+            {
+                const auto Id = Snap.session().findModuleByPath(Module);
+                const auto* Source = Id ? Snap.session().getSourceModule(*Id) : nullptr;
+                const auto Original = Source ? Snap.sourceManager().findSource(Source->sourceId()) : nullptr;
+                if (!Original || !Original->hasSourceText())
+                {
+                    return Fail(cli::invalidOption(Module, "missing analysis snapshot"));
+                }
+                const auto& Text = Original->text();
+                const auto Digest = ink::core::sha256(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(Text.data()), Text.size()));
+                PendingFixes.FileDigests.try_emplace(ink::core::normalizeForwardSlashes(std::string(Original->name())), ink::core::toLowerHex(Digest));
+            }
+        }
         if (!SelectedSet.contains(NodeIdx))
         {
             continue;
         }
 
-        const auto& Snap = *CheckOut.Snapshot;
         std::vector<const ink::hir::HirModule*> HirMods;
         for (const std::string& ModPath : Snap.modulePaths())
         {
@@ -453,32 +365,20 @@ int main(int Argc, char** Argv)
             {
                 if (Sug.MachineApplicable)
                 {
-                    for (const auto& [Path, Edits] : Sug.FileEdits)
-                    {
-                        static_cast<void>(Edits);
-                        if (!PendingFixes.FileDigests.contains(Path))
-                        {
-                            if (auto Dig = lnt::FixItEngine::computeFileDigestHex(Path); Dig.has_value())
-                            {
-                                PendingFixes.FileDigests.emplace(Path, *Dig);
-                            }
-                        }
-                    }
                     PendingFixes.Suggestions.push_back(std::move(Sug));
                 }
             }
         }
-        emitDiagnostics(ErrLog, Snap.sourceManager(), LintDiags, ErrorStyle, Color);
+        emitDiagnostics(ErrLog, Snap.sourceManager(), LintDiags, Common.ErrorStyle, Common.Color);
     }
 
     if ((ApplyFix || FixDryRun) && !PendingFixes.Suggestions.empty())
     {
-        PendingFixes.Inputs.PackageName = Graph.RootSpec.WorkspaceRootDir;
         auto FixRes = lnt::FixItEngine::applyFixes(PendingFixes, FixDryRun, AllowDirty);
         if (!FixRes)
         {
             std::vector<Diagnostic> Diags{std::move(FixRes.error())};
-            emitDiagnostics(ErrLog, FallbackSources, Diags, ErrorStyle, Color);
+            emitDiagnostics(ErrLog, FallbackSources, Diags, Common.ErrorStyle, Common.Color);
             return ToolExitCode::CheckFailed;
         }
         OutLog.info("ink-lint: {} {} edit(s)", FixDryRun ? "validated (dry-run)" : "applied", *FixRes);

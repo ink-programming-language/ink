@@ -59,8 +59,6 @@ namespace ink::sema
             std::function<bool(hir::DefId, const hir::MonomorphKey*)> CheckNominalInstance;
             std::function<bool(hir::DefId, const hir::MonomorphKey*)> ResolveFuncSignature;
             std::function<const hir::HirFuncBody*(hir::DefId, const hir::MonomorphKey*, core::SourceId, core::SourceRange)> LowerFunctionBody;
-            std::function<void(hir::DefId, const hir::MonomorphKey*, std::uint32_t, const InstantiationTraceNode*, core::SourceId, core::SourceRange)> EnqueueFunctionWork;
-            std::function<void(hir::DefId, const hir::MonomorphKey*, core::SourceId, core::SourceRange)> EnqueueStaticFieldWork;
     };
 
     class TemplateInstantiator final
@@ -72,8 +70,6 @@ namespace ink::sema
 
             const hir::MonomorphKey* internMonomorphKey(const hir::MonomorphKey* ParentInstance, hir::DefId TemplateDef, std::span<const hir::GenericArg> CanonicalArgs, std::span<const hir::ForwardMode> ForwardModes = {});
 
-            std::expected<const InstantiationTraceNode*, core::Diagnostic> pushAliasDepthFrame(hir::DefId AliasDef, const hir::MonomorphKey* Key, core::SourceId UseSource, core::SourceRange UseSpan);
-            std::expected<const InstantiationTraceNode*, core::Diagnostic> pushDelegationDepthFrame(hir::DefId CtorDef, const hir::MonomorphKey* Key, core::SourceId UseSource, core::SourceRange UseSpan);
             void popDepthFrame(const InstantiationTraceNode* SavedParent) noexcept;
 
             ExpansionResult<hir::TypeId> instantiateNominalType(hir::DefId NominalDef, const hir::MonomorphKey& Key, ModuleId RequestorModule, core::SourceId UseSource, core::SourceRange UseSpan, bool IsSfinaeContext = false);
@@ -108,7 +104,6 @@ namespace ink::sema
 
             SemaSession& Session;
             TypeResolver& Types;
-            const SemaServices& Services;
             InstantiatorHooks Hooks;
             GenericDeducer Deducer;
             std::deque<InstantiationTraceNode> TraceNodes;

@@ -1,10 +1,16 @@
 #include "ink/toolchain/lsp/transport.h"
 
+#include "ink/core/support/ascii.h"
+
 #include <algorithm>
-#include <cctype>
+#include <cerrno>
 #include <charconv>
+#include <cstring>
 
 #if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #else
@@ -15,29 +21,8 @@ namespace ink::toolchain::lsp
 {
     namespace
     {
-        std::string asciiLower(std::string_view S)
-        {
-            std::string Out;
-            Out.reserve(S.size());
-            for (const char C : S)
-            {
-                Out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(C))));
-            }
-            return Out;
-        }
-
-        std::string_view trimSpaces(std::string_view S)
-        {
-            while (!S.empty() && (S.front() == ' ' || S.front() == '\t' || S.front() == '\r'))
-            {
-                S.remove_prefix(1U);
-            }
-            while (!S.empty() && (S.back() == ' ' || S.back() == '\t' || S.back() == '\r'))
-            {
-                S.remove_suffix(1U);
-            }
-            return S;
-        }
+        constexpr std::size_t MaxLspFrameBytes = 64U * 1024U * 1024U;
+        constexpr std::size_t MaxHeaderLineBytes = 16U * 1024U;
 
         class StdioJsonRpcTransport final : public JsonRpcTransport
         {
@@ -50,34 +35,18 @@ namespace ink::toolchain::lsp
 
                     for (;;)
                     {
-                        Line.clear();
-                        char Ch = '\0';
-                        bool GotByte = false;
-                        while (true)
+                        auto LineRes = readBufferedLine(Line);
+                        if (!LineRes)
                         {
-                            auto Rd = readExactBytes(&Ch, 1U);
-                            if (!Rd)
-                            {
-                                return std::unexpected(std::move(Rd.error()));
-                            }
-                            if (*Rd == 0U)
-                            {
-                                if (!AnyHeaderRead && Line.empty())
-                                {
-                                    return std::optional<std::string>{std::nullopt};
-                                }
-                                return std::unexpected("unexpected EOF while reading LSP frame headers");
-                            }
-                            GotByte = true;
-                            if (Ch == '\n')
-                            {
-                                break;
-                            }
-                            Line.push_back(Ch);
+                            return std::unexpected(std::move(LineRes.error()));
                         }
-                        if (!GotByte)
+                        if (!*LineRes)
                         {
-                            return std::optional<std::string>{std::nullopt};
+                            if (!AnyHeaderRead && Line.empty())
+                            {
+                                return std::optional<std::string>{std::nullopt};
+                            }
+                            return std::unexpected("unexpected EOF while reading LSP frame headers");
                         }
                         if (!Line.empty() && Line.back() == '\r')
                         {
@@ -91,8 +60,8 @@ namespace ink::toolchain::lsp
                         const std::size_t Colon = Line.find(':');
                         if (Colon != std::string::npos)
                         {
-                            const std::string Name = asciiLower(trimSpaces(std::string_view(Line).substr(0U, Colon)));
-                            const std::string_view Val = trimSpaces(std::string_view(Line).substr(Colon + 1U));
+                            const std::string Name = core::asciiToLower(core::trimAscii(std::string_view(Line).substr(0U, Colon)));
+                            const std::string_view Val = core::trimAscii(std::string_view(Line).substr(Colon + 1U));
                             if (Name == "content-length")
                             {
                                 std::size_t Parsed = 0U;
@@ -100,6 +69,10 @@ namespace ink::toolchain::lsp
                                 if (Res.ec != std::errc{} || Res.ptr != Val.data() + Val.size())
                                 {
                                     return std::unexpected("invalid Content-Length header");
+                                }
+                                if (Parsed > MaxLspFrameBytes)
+                                {
+                                    return std::unexpected("LSP Content-Length exceeds 64 MiB limit");
                                 }
                                 ContentLength = Parsed;
                             }
@@ -115,7 +88,21 @@ namespace ink::toolchain::lsp
                     std::size_t Offset = 0U;
                     while (Offset < *ContentLength)
                     {
-                        auto Rd = readExactBytes(Payload.data() + Offset, *ContentLength - Offset);
+                        if (ReadPos < ReadBuf.size())
+                        {
+                            const std::size_t Avail = ReadBuf.size() - ReadPos;
+                            const std::size_t Take = std::min(Avail, *ContentLength - Offset);
+                            std::memcpy(Payload.data() + Offset, ReadBuf.data() + ReadPos, Take);
+                            ReadPos += Take;
+                            Offset += Take;
+                            if (ReadPos == ReadBuf.size())
+                            {
+                                ReadBuf.clear();
+                                ReadPos = 0U;
+                            }
+                            continue;
+                        }
+                        auto Rd = readRawBytes(Payload.data() + Offset, *ContentLength - Offset);
                         if (!Rd)
                         {
                             return std::unexpected(std::move(Rd.error()));
@@ -141,7 +128,55 @@ namespace ink::toolchain::lsp
                 }
 
             private:
-                static std::expected<std::size_t, std::string> readExactBytes(char* Buf, std::size_t MaxBytes)
+                std::expected<bool, std::string> readBufferedLine(std::string& OutLine)
+                {
+                    OutLine.clear();
+                    for (;;)
+                    {
+                        if (ReadPos < ReadBuf.size())
+                        {
+                            const std::size_t Nl = ReadBuf.find('\n', ReadPos);
+                            if (Nl != std::string::npos)
+                            {
+                                const std::size_t ChunkLen = Nl - ReadPos;
+                                if (OutLine.size() + ChunkLen > MaxHeaderLineBytes)
+                                {
+                                    return std::unexpected("LSP header line exceeds limit");
+                                }
+                                OutLine.append(ReadBuf.data() + ReadPos, ChunkLen);
+                                ReadPos = Nl + 1U;
+                                if (ReadPos == ReadBuf.size())
+                                {
+                                    ReadBuf.clear();
+                                    ReadPos = 0U;
+                                }
+                                return true;
+                            }
+                            const std::size_t ChunkLen = ReadBuf.size() - ReadPos;
+                            if (OutLine.size() + ChunkLen > MaxHeaderLineBytes)
+                            {
+                                return std::unexpected("LSP header line exceeds limit");
+                            }
+                            OutLine.append(ReadBuf.data() + ReadPos, ChunkLen);
+                            ReadBuf.clear();
+                            ReadPos = 0U;
+                        }
+                        char Chunk[4096];
+                        auto Rd = readRawBytes(Chunk, sizeof(Chunk));
+                        if (!Rd)
+                        {
+                            return std::unexpected(std::move(Rd.error()));
+                        }
+                        if (*Rd == 0U)
+                        {
+                            return false;
+                        }
+                        ReadBuf.assign(Chunk, *Rd);
+                        ReadPos = 0U;
+                    }
+                }
+
+                static std::expected<std::size_t, std::string> readRawBytes(char* Buf, std::size_t MaxBytes)
                 {
 #if defined(_WIN32)
                     const HANDLE H = GetStdHandle(STD_INPUT_HANDLE);
@@ -162,12 +197,19 @@ namespace ink::toolchain::lsp
                     }
                     return static_cast<std::size_t>(ReadCount);
 #else
-                    const ssize_t N = ::read(STDIN_FILENO, Buf, MaxBytes);
-                    if (N < 0)
+                    for (;;)
                     {
-                        return std::unexpected("read failed on stdin");
+                        const ssize_t N = ::read(STDIN_FILENO, Buf, MaxBytes);
+                        if (N < 0)
+                        {
+                            if (errno == EINTR)
+                            {
+                                continue;
+                            }
+                            return std::unexpected("read failed on stdin");
+                        }
+                        return static_cast<std::size_t>(N);
                     }
-                    return static_cast<std::size_t>(N);
 #endif
                 }
 
@@ -191,9 +233,17 @@ namespace ink::toolchain::lsp
                         Sent += static_cast<std::size_t>(Written);
 #else
                         const ssize_t N = ::write(STDOUT_FILENO, Data + Sent, Len - Sent);
-                        if (N <= 0)
+                        if (N < 0)
                         {
+                            if (errno == EINTR)
+                            {
+                                continue;
+                            }
                             return std::unexpected("write failed on stdout");
+                        }
+                        if (N == 0)
+                        {
+                            return std::unexpected("write returned 0 bytes on stdout");
                         }
                         Sent += static_cast<std::size_t>(N);
 #endif
@@ -201,6 +251,8 @@ namespace ink::toolchain::lsp
                     return {};
                 }
 
+                std::string ReadBuf;
+                std::size_t ReadPos = 0U;
                 std::mutex WriteMutex;
         };
     } // namespace

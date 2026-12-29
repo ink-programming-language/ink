@@ -246,6 +246,19 @@ namespace ink::hir
         return Found != NominalInfos.end() ? &Found->second : nullptr;
     }
 
+    bool LayoutTable::isDerivedOrSameClass(TypeId Candidate, TypeId Base) const noexcept
+    {
+        INK_RETURN_IF(!Candidate.valid() || !Base.valid(), false);
+        hir::TypeId Cur = Candidate;
+        for (std::size_t Depth = 0U; Depth < 1024U && Cur.valid(); ++Depth)
+        {
+            INK_RETURN_IF(Cur == Base, true);
+            const auto* Info = findNominalInfo(Cur);
+            Cur = Info ? Info->DirectBaseType : TypeId{};
+        }
+        return false;
+    }
+
     ClosureStorageMode LayoutTable::closureStorageMode(hir::TypeId ClosureType) const noexcept
     {
         if (!ClosureType.valid() || !Types.contains(ClosureType))

@@ -1,3 +1,4 @@
+#include "ink/lexical/identifier.h"
 #include "ink/frontend/tokenizer/token.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/core/support/unicode.h"
@@ -210,16 +211,7 @@ namespace ink::frontend::tokenizer
 
     std::size_t detail::xidContinueEnd(std::string_view Text, std::size_t Offset) noexcept
     {
-        while (Offset < Text.size())
-        {
-            const auto Next = core::decodeUtf8(Text, Offset);
-            if (!Next.Valid || !unicode::isXidContinue(Next.Value))
-            {
-                break;
-            }
-            Offset += Next.Length;
-        }
-        return Offset;
+        return lexical::xidContinueEnd(Text, Offset);
     }
 
     const char* tokenKindName(TokenKind Kind) noexcept
@@ -284,9 +276,7 @@ namespace ink::frontend::tokenizer
 
     std::size_t identifierPrefixLength(std::string_view Text) noexcept
     {
-        const auto First = core::decodeUtf8(Text, 0);
-        INK_RETURN_IF(!First.Valid || (First.Value != '_' && !unicode::isXidStart(First.Value)), 0);
-        return detail::xidContinueEnd(Text, First.Length);
+        return lexical::identifierPrefixLength(Text);
     }
 
     TokenKind classifyIdentifier(std::string_view Normalized) noexcept

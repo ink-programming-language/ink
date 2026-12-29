@@ -140,11 +140,7 @@ namespace ink::frontend::ast
             std::span<const TypeSegment> Segments;
     };
 
-    enum class FuncTypeSpelling : std::uint8_t
-    {
-        Func,
-        FuncPtr,
-    };
+    using core::FuncTypeSpelling;
 
     class FuncType final : public detail::TypedNode<TypeNode, FuncType>
     {

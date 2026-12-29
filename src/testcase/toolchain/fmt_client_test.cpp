@@ -8,10 +8,34 @@
 #include "ink/toolchain/fmt/doc_ir.h"
 #include "ink/toolchain/fmt/source_formatter.h"
 
+#include "ink/core/support/native_path.h"
+
+#include <fstream>
 #include <gtest/gtest.h>
 
 namespace ink::toolchain::fmt::test
 {
+    // TOML string escapes and trailing comments are interpreted before formatter option validation.
+    TEST(FmtClientTest, ParsesTypedConfigurationAndRejectsDuplicateKeys)
+    {
+        std::error_code Ec;
+        const auto Temp = std::filesystem::temp_directory_path(Ec);
+        ASSERT_FALSE(Ec);
+        const auto Stage = core::createSiblingStage(Temp / "fmt");
+        ASSERT_TRUE(Stage);
+        const auto Path = *Stage / ".inkfmt.toml";
+        const auto File = core::pathToUtf8(Path);
+        ASSERT_TRUE(File);
+        std::ofstream(Path) << "indent-width = 3\nbrace-style = \"all\\u006Dan\" # trailing\n";
+        const auto Config = SourceFormatter::loadConfig(*File);
+        ASSERT_TRUE(Config);
+        EXPECT_EQ(Config->IndentWidth, 3U);
+        std::ofstream(Path) << "use-tabs = true\nuse-tabs = false\n";
+        EXPECT_FALSE(SourceFormatter::loadConfig(*File));
+        EXPECT_TRUE(std::filesystem::remove(Path, Ec));
+        EXPECT_TRUE(std::filesystem::remove(*Stage, Ec));
+    }
+
     // Verify lossless Trivia collection in Tokenizer and inactive #if/#elif/#else byte range collection in Preprocessor.
     TEST(FmtClientTest, LosslessTriviaAndInactivePreprocessorRanges)
     {
@@ -175,5 +199,36 @@ namespace ink::toolchain::fmt::test
             ASSERT_FALSE(Diags.empty());
             ink::test::expectDiagnostic(Diags.front(), core::DiagnosticKind::ToolFormatSyntaxError);
         }
+    }
+
+    // Verify range formatting preserves lines before the requested range even when full-file formatting changes their line count.
+    TEST(FmtClientTest, RangeFormattingPreservesPrefixWhenEarlierLinesChangeLineCount)
+    {
+        core::SourceManager Sources;
+        core::CollectingDiagnosticConsumer Sink;
+        core::DiagnosticEngine Diags(Sources);
+        core::ScopedDiagnosticConsumer Sub(Diags, Sink);
+
+        const std::string Input =
+            "func a()->i32{return 1;}\n"
+            "func b(x:i32)->bool{\n"
+            "return x==2;\n"
+            "}\n";
+        const auto SrcId = Sources.tryAddSource("range_shift.ink", Input);
+        ASSERT_TRUE(SrcId.has_value());
+
+        const std::size_t Line2Start = Input.find("func b");
+        ASSERT_NE(Line2Start, std::string::npos);
+        const core::SourceRange Range = core::SourceRange::fromByteOffsets(Line2Start, Input.size());
+
+        SourceFormatter Formatter(FormatConfig{});
+        const auto Res = Formatter.formatSource(Sources, Diags, *SrcId, Range);
+        ASSERT_TRUE(Res.Succeeded);
+        EXPECT_TRUE(Res.Changed);
+        // Line 1 was outside the requested range and must remain verbatim.
+        EXPECT_TRUE(Res.FormattedUtf8.starts_with("func a()->i32{return 1;}\n")) << Res.FormattedUtf8;
+        // Lines 2..4 inside the range must be formatted.
+        EXPECT_NE(Res.FormattedUtf8.find("func b(x: i32) -> bool"), std::string::npos) << Res.FormattedUtf8;
+        EXPECT_NE(Res.FormattedUtf8.find("    return x == 2;"), std::string::npos) << Res.FormattedUtf8;
     }
 } // namespace ink::toolchain::fmt::test

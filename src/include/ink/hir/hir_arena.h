@@ -38,16 +38,7 @@ namespace ink::hir
             template <typename ElemType>
             std::span<ElemType> allocateArray(std::size_t Count)
             {
-                static_assert(std::is_trivially_destructible_v<ElemType>);
-                INK_RETURN_IF(Count == 0U, {});
-                INK_PANIC_IF(Count > std::numeric_limits<std::size_t>::max() / sizeof(ElemType), "HirArena::allocateArray byte size overflow");
-                void* Memory = allocateBytes(Count * sizeof(ElemType), alignof(ElemType));
-                auto* Target = static_cast<ElemType*>(Memory);
-                for (std::size_t Index = 0; Index < Count; ++Index)
-                {
-                    ::new (Target + Index) ElemType{};
-                }
-                return {Target, Count};
+                return Storage.allocateArray<ElemType>(Count);
             }
 
             template <typename ElemType>
@@ -60,12 +51,7 @@ namespace ink::hir
             template <typename ElemType, typename TransformFn>
             std::span<const ElemType> transformSlice(std::span<const ElemType> Elements, TransformFn&& Transform)
             {
-                const auto Copied = allocateArray<ElemType>(Elements.size());
-                for (std::size_t Index = 0; Index < Elements.size(); ++Index)
-                {
-                    Copied[Index] = Transform(Elements[Index]);
-                }
-                return Copied;
+                return Storage.transformSlice(Elements, std::forward<TransformFn>(Transform));
             }
 
         private:

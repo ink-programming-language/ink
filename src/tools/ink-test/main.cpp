@@ -1,9 +1,12 @@
+#include "ink/toolchain/cli/arguments.h"
+#include "ink/toolchain/cli/option_parser.h"
 #include "ink/core/diagnostic/diagnostic.h"
 #include "ink/core/diagnostic/diagnostic_consumer.h"
 #include "ink/core/diagnostic/diagnostic_engine.h"
 #include "ink/core/diagnostic/structured_diagnostic_formatter.h"
 #include "ink/core/diagnostic/tool_exit_code.h"
 #include "ink/core/source/source_manager.h"
+#include "ink/core/support/file_io.h"
 #include "ink/core/support/native_path.h"
 #include "ink/core/support/version.h"
 #include "ink/toolchain/driver/driver_options.h"
@@ -26,18 +29,11 @@
 #include <string_view>
 #include <vector>
 
-#if defined(_WIN32)
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#include <shellapi.h>
-#endif
-
 namespace
 {
     namespace fs = std::filesystem;
     namespace ws = ink::toolchain::workspace;
     namespace tst = ink::toolchain::testing;
-    namespace drv = ink::toolchain::driver;
 
     using ink::core::ColorPolicy;
     using ink::core::Diagnostic;
@@ -45,86 +41,13 @@ namespace
     using ink::core::DiagnosticOutputStyle;
     using ink::core::ToolExitCode;
 
-    fs::path fromUtf8Path(std::string_view Text)
-    {
-        if (auto Parsed = ink::core::pathFromUtf8(Text))
-        {
-            return std::move(*Parsed);
-        }
-        return fs::path(std::string(Text));
-    }
-
-    std::string utf8Path(const fs::path& Path)
-    {
-        const auto U8 = Path.u8string();
-        return std::string(reinterpret_cast<const char*>(U8.data()), U8.size());
-    }
-
-    std::expected<std::vector<std::string>, std::string> collectUtf8Arguments(int Argc, char** Argv)
-    {
-#if defined(_WIN32)
-        (void)Argc;
-        (void)Argv;
-        int WideArgc = 0;
-        LPWSTR* WideArgv = CommandLineToArgvW(GetCommandLineW(), &WideArgc);
-        if (WideArgv == nullptr)
-        {
-            return std::unexpected("failed to retrieve Windows command line");
-        }
-        std::vector<std::string> Result;
-        Result.reserve(static_cast<std::size_t>(WideArgc));
-        for (int I = 0; I < WideArgc; ++I)
-        {
-            const int Needed = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, WideArgv[I], -1, nullptr, 0, nullptr, nullptr);
-            if (Needed <= 0)
-            {
-                LocalFree(WideArgv);
-                return std::unexpected("command-line argument contains invalid UTF-16");
-            }
-            std::string Str(static_cast<std::size_t>(Needed - 1), '\0');
-            WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, WideArgv[I], -1, Str.data(), Needed, nullptr, nullptr);
-            Result.push_back(std::move(Str));
-        }
-        LocalFree(WideArgv);
-        return Result;
-#else
-        std::vector<std::string> Result;
-        Result.reserve(static_cast<std::size_t>(Argc));
-        for (int I = 0; I < Argc; ++I)
-        {
-            Result.emplace_back(Argv[I] != nullptr ? Argv[I] : "");
-        }
-        return Result;
-#endif
-    }
-
-    std::optional<fs::path> resolveExecutablePath(std::string_view Argv0)
-    {
-#if defined(_WIN32)
-        std::wstring Buf(32768U, L'\0');
-        const DWORD Len = GetModuleFileNameW(nullptr, Buf.data(), static_cast<DWORD>(Buf.size()));
-        if (Len > 0U && Len < Buf.size())
-        {
-            Buf.resize(Len);
-            return fs::path(Buf);
-        }
-#endif
-        if (Argv0.empty())
-        {
-            return std::nullopt;
-        }
-        std::error_code Ec;
-        const fs::path Abs = fs::absolute(fromUtf8Path(Argv0), Ec);
-        return Ec ? std::optional<fs::path>(fromUtf8Path(Argv0)) : std::optional<fs::path>(Abs);
-    }
-
     void emitDiagnostics(spdlog::logger& ErrLog, const ink::core::SourceManager& Sources, std::span<const Diagnostic> Diags, DiagnosticOutputStyle Style, ColorPolicy Color)
     {
         if (Diags.empty())
         {
             return;
         }
-        ink::core::StructuredDiagnosticFormatter Formatter(Sources, Style, Color == ColorPolicy::Always);
+        ink::core::StructuredDiagnosticFormatter Formatter(Sources, Style, ink::toolchain::cli::useColor(Style, Color));
         if (Style == DiagnosticOutputStyle::Sarif210)
         {
             ErrLog.info("{}", Formatter.formatSarifLog(Diags, "ink-test", ink::core::DefaultInkVersion.toString(), false));
@@ -170,398 +93,104 @@ namespace
                "  -V, --version                  Show version";
     }
 
-    struct TestCliParsed
+    std::expected<tst::TestRunRequest, Diagnostic> parseArgs(std::span<const std::string> Args, const std::optional<fs::path>& ExePath, ink::toolchain::cli::CommonOptions& Common)
     {
-            tst::TestRunRequest Req;
-            std::optional<std::string> LogFile;
-            ColorPolicy Color = ColorPolicy::Auto;
-            bool ShowHelp = false;
-            bool ShowVersion = false;
-    };
-
-    std::expected<TestCliParsed, Diagnostic> parseArgs(std::span<const std::string> Args, const std::optional<fs::path>& ExePath)
-    {
-        TestCliParsed Parsed;
-        Parsed.Req.BuildOptions.ExecutablePath = ExePath;
+        namespace cli = ink::toolchain::cli;
+        tst::TestRunRequest Parsed;
+        Parsed.BuildOptions.ExecutablePath = ExePath;
+        ws::WorkspacePlanParseState PlanState;
         bool AnyExplicitSuite = false;
         bool WantUnit = false;
         bool WantIntegration = false;
         bool WantDoc = false;
         bool WantUi = false;
 
-        for (std::size_t I = 0U; I < Args.size(); ++I)
-        {
-            if (Args[I] == "--")
-            {
-                for (std::size_t J = I + 1U; J < Args.size(); ++J)
-                {
-                    Parsed.Req.HarnessArgs.push_back(Args[J]);
-                }
-                break;
-            }
-            const std::string_view Arg = Args[I];
-            std::string_view Flag = Arg;
-            std::optional<std::string_view> InlineVal;
-            if (Arg.starts_with("--"))
-            {
-                if (const std::size_t Eq = Arg.find('='); Eq != std::string_view::npos)
-                {
-                    Flag = Arg.substr(0U, Eq);
-                    InlineVal = Arg.substr(Eq + 1U);
-                }
-            }
-            auto TakeVal = [&]() -> std::expected<std::string_view, Diagnostic>
-            {
-                if (InlineVal.has_value())
-                {
-                    return *InlineVal;
-                }
-                if (I + 1U >= Args.size())
-                {
-                    return std::unexpected(ink::core::makeDiagnostic<DiagnosticKind::DriverInvalidArgument>({}, std::string(Flag), "missing option value"));
-                }
-                return std::string_view(Args[++I]);
-            };
+        ws::WorkspacePlanRegisterOptions WsOpts;
+        WsOpts.IncludeBuildControls = false;
+        WsOpts.IncludeTargetCpuAndFeatures = false;
+        WsOpts.IncludeCodegen = false;
+        WsOpts.IncludeConfigAndLimits = false;
+        WsOpts.IncludeLintOverrides = false;
+        WsOpts.IncludeNativeToolchain = false;
 
-            if (Flag == "-h" || Flag == "--help")
-            {
-                Parsed.ShowHelp = true;
-                return Parsed;
-            }
-            if (Flag == "-V" || Flag == "--version")
-            {
-                Parsed.ShowVersion = true;
-                return Parsed;
-            }
-            if (Flag == "--unit")
-            {
-                AnyExplicitSuite = true;
-                WantUnit = true;
-            }
-            else if (Flag == "--integration")
-            {
-                AnyExplicitSuite = true;
-                WantIntegration = true;
-            }
-            else if (Flag == "--doc")
-            {
-                AnyExplicitSuite = true;
-                WantDoc = true;
-            }
-            else if (Flag == "--ui")
-            {
-                AnyExplicitSuite = true;
-                WantUi = true;
-            }
-            else if (Flag == "--exact")
-            {
-                Parsed.Req.ExactFilter = true;
-            }
-            else if (Flag == "--list")
-            {
-                Parsed.Req.ListOnly = true;
-            }
-            else if (Flag == "--no-run")
-            {
-                Parsed.Req.CompileOnly = true;
-            }
-            else if (Flag == "--nocapture")
-            {
-                Parsed.Req.NoCapture = true;
-            }
-            else if (Flag == "--fail-fast")
-            {
-                Parsed.Req.FailFast = true;
-            }
-            else if (Flag == "--include-ignored")
-            {
-                Parsed.Req.IncludeIgnored = true;
-            }
-            else if (Flag == "--ignored")
-            {
-                Parsed.Req.OnlyIgnored = true;
-            }
-            else if (Flag == "--test-threads")
-            {
-                auto V = TakeVal();
-                if (!V)
-                {
-                    return std::unexpected(std::move(V.error()));
-                }
-                std::uint32_t N = 0U;
-                const auto [End, Ec] = std::from_chars(V->data(), V->data() + V->size(), N);
-                if (Ec != std::errc{} || End != V->data() + V->size())
-                {
-                    return std::unexpected(ink::core::makeDiagnostic<DiagnosticKind::DriverInvalidArgument>({}, "--test-threads", "invalid integer"));
-                }
-                Parsed.Req.TestThreads = N;
-            }
-            else if (Flag == "--timeout-ms")
-            {
-                auto V = TakeVal();
-                if (!V)
-                {
-                    return std::unexpected(std::move(V.error()));
-                }
-                std::uint64_t N = 0U;
-                const auto [End, Ec] = std::from_chars(V->data(), V->data() + V->size(), N);
-                if (Ec != std::errc{} || End != V->data() + V->size())
-                {
-                    return std::unexpected(ink::core::makeDiagnostic<DiagnosticKind::DriverInvalidArgument>({}, "--timeout-ms", "invalid integer"));
-                }
-                Parsed.Req.TimeoutMillis = N;
-            }
-            else if (Flag == "--runner")
-            {
-                auto V = TakeVal();
-                if (!V)
-                {
-                    return std::unexpected(std::move(V.error()));
-                }
-                Parsed.Req.ExternalRunnerPrefix = std::string(*V);
-            }
-            else if (Flag == "--output-report")
-            {
-                auto V = TakeVal();
-                if (!V)
-                {
-                    return std::unexpected(std::move(V.error()));
-                }
-                Parsed.Req.ReportOutputPath = std::string(*V);
-            }
-            else if (Flag == "--capture-stdout")
-            {
-                auto V = TakeVal();
-                if (!V)
-                {
-                    return std::unexpected(std::move(V.error()));
-                }
-                Parsed.Req.StdoutCapturePath = std::string(*V);
-            }
-            else if (Flag == "--capture-stderr")
-            {
-                auto V = TakeVal();
-                if (!V)
-                {
-                    return std::unexpected(std::move(V.error()));
-                }
-                Parsed.Req.StderrCapturePath = std::string(*V);
-            }
-            else if (Flag == "--log-file")
-            {
-                auto V = TakeVal();
-                if (!V)
-                {
-                    return std::unexpected(std::move(V.error()));
-                }
-                Parsed.LogFile = std::string(*V);
-            }
-            else if (Flag == "--format")
-            {
-                auto V = TakeVal();
-                if (!V)
-                {
-                    return std::unexpected(std::move(V.error()));
-                }
-                if (*V == "pretty")
-                {
-                    Parsed.Req.ReportFormat = tst::TestReportFormat::Pretty;
-                }
-                else if (*V == "terse")
-                {
-                    Parsed.Req.ReportFormat = tst::TestReportFormat::Terse;
-                }
-                else if (*V == "json")
-                {
-                    Parsed.Req.ReportFormat = tst::TestReportFormat::Json;
-                }
-                else if (*V == "junit")
-                {
-                    Parsed.Req.ReportFormat = tst::TestReportFormat::JUnit;
-                }
-                else
-                {
-                    return std::unexpected(ink::core::makeDiagnostic<DiagnosticKind::DriverInvalidArgument>({}, "--format", "expected pretty, terse, json, or junit"));
-                }
-            }
-            else if (Flag == "-p" || Flag == "--package")
-            {
-                auto V = TakeVal();
-                if (!V)
-                {
-                    return std::unexpected(std::move(V.error()));
-                }
-                Parsed.Req.BuildOptions.SelectedPackages.emplace_back(*V);
-            }
-            else if (Flag == "--workspace")
-            {
-                Parsed.Req.BuildOptions.AllWorkspaceMembers = true;
-            }
-            else if (Flag == "--manifest-path")
-            {
-                auto V = TakeVal();
-                if (!V)
-                {
-                    return std::unexpected(std::move(V.error()));
-                }
-                Parsed.Req.BuildOptions.ExplicitManifestPath = std::string(*V);
-            }
-            else if (Flag == "--target-dir")
-            {
-                auto V = TakeVal();
-                if (!V)
-                {
-                    return std::unexpected(std::move(V.error()));
-                }
-                Parsed.Req.BuildOptions.TargetDir = std::string(*V);
-            }
-            else if (Flag == "--target")
-            {
-                auto V = TakeVal();
-                if (!V)
-                {
-                    return std::unexpected(std::move(V.error()));
-                }
-                Parsed.Req.BuildOptions.TargetSpec.Triple = std::string(*V);
-            }
-            else if (Flag == "--sysroot")
-            {
-                auto V = TakeVal();
-                if (!V)
-                {
-                    return std::unexpected(std::move(V.error()));
-                }
-                Parsed.Req.BuildOptions.ExplicitSysroot = std::string(*V);
-            }
-            else if (Flag == "--linker")
-            {
-                auto V = TakeVal();
-                if (!V)
-                {
-                    return std::unexpected(std::move(V.error()));
-                }
-                Parsed.Req.BuildOptions.LinkerChoice = std::string(*V);
-            }
-            else if (Flag == "--features")
-            {
-                auto V = TakeVal();
-                if (!V)
-                {
-                    return std::unexpected(std::move(V.error()));
-                }
-                std::string_view Rest = *V;
-                while (!Rest.empty())
-                {
-                    const std::size_t Comma = Rest.find(',');
-                    const std::string_view Part = Comma == std::string_view::npos ? Rest : Rest.substr(0U, Comma);
-                    if (!Part.empty())
+        static constexpr cli::Choice<tst::TestReportFormat> ReportFormats[] = {
+            {"pretty", tst::TestReportFormat::Pretty},
+            {"terse", tst::TestReportFormat::Terse},
+            {"json", tst::TestReportFormat::Json},
+            {"junit", tst::TestReportFormat::JUnit},
+        };
+
+        cli::OptionParser Parser("Usage: ink-test [OPTIONS] [FILTER...] [-- HARNESS_ARGS...]");
+        cli::registerCommonOptions(Parser, Common);
+        ws::registerWorkspacePlanOptions(Parser, Parsed.BuildOptions, PlanState, WsOpts);
+        Parser.flag("--unit", [&]() -> std::expected<void, Diagnostic>
                     {
-                        Parsed.Req.BuildOptions.ExtraFeatures.emplace_back(Part);
-                    }
-                    if (Comma == std::string_view::npos)
+                        AnyExplicitSuite = true;
+                        WantUnit = true;
+                        return {};
+                    },
+                    "Run unit tests");
+        Parser.flag("--integration", [&]() -> std::expected<void, Diagnostic>
                     {
-                        break;
-                    }
-                    Rest.remove_prefix(Comma + 1U);
-                }
-            }
-            else if (Flag == "--all-features")
-            {
-                Parsed.Req.BuildOptions.AllFeatures = true;
-            }
-            else if (Flag == "--no-default-features")
-            {
-                Parsed.Req.BuildOptions.NoDefaultFeatures = true;
-            }
-            else if (Flag == "--release")
-            {
-                Parsed.Req.BuildOptions.ProfileName = "release";
-                Parsed.Req.BuildOptions.HasExplicitProfile = true;
-            }
-            else if (Flag == "--profile")
-            {
-                auto V = TakeVal();
-                if (!V)
-                {
-                    return std::unexpected(std::move(V.error()));
-                }
-                Parsed.Req.BuildOptions.ProfileName = std::string(*V);
-                Parsed.Req.BuildOptions.HasExplicitProfile = true;
-            }
-            else if (Flag == "--error-format")
-            {
-                auto V = TakeVal();
-                if (!V)
-                {
-                    return std::unexpected(std::move(V.error()));
-                }
-                if (*V == "human")
-                {
-                    Parsed.Req.ErrorStyle = DiagnosticOutputStyle::Human;
-                }
-                else if (*V == "short")
-                {
-                    Parsed.Req.ErrorStyle = DiagnosticOutputStyle::Short;
-                }
-                else if (*V == "json")
-                {
-                    Parsed.Req.ErrorStyle = DiagnosticOutputStyle::JsonLines;
-                }
-                else if (*V == "sarif")
-                {
-                    Parsed.Req.ErrorStyle = DiagnosticOutputStyle::Sarif210;
-                }
-                else
-                {
-                    return std::unexpected(ink::core::makeDiagnostic<DiagnosticKind::DriverInvalidArgument>({}, "--error-format", "unknown error format"));
-                }
-            }
-            else if (Flag == "--color")
-            {
-                auto V = TakeVal();
-                if (!V)
-                {
-                    return std::unexpected(std::move(V.error()));
-                }
-                if (*V == "auto")
-                {
-                    Parsed.Color = ColorPolicy::Auto;
-                }
-                else if (*V == "always")
-                {
-                    Parsed.Color = ColorPolicy::Always;
-                }
-                else if (*V == "never")
-                {
-                    Parsed.Color = ColorPolicy::Never;
-                }
-                else
-                {
-                    return std::unexpected(ink::core::makeDiagnostic<DiagnosticKind::DriverInvalidArgument>({}, "--color", "unknown color policy"));
-                }
-            }
-            else if (!Arg.starts_with('-'))
-            {
-                Parsed.Req.Filters.emplace_back(Arg);
-            }
-            else
-            {
-                return std::unexpected(ink::core::makeDiagnostic<DiagnosticKind::DriverInvalidArgument>({}, std::string(Flag), "unknown option"));
-            }
+                        AnyExplicitSuite = true;
+                        WantIntegration = true;
+                        return {};
+                    },
+                    "Run integration tests");
+        Parser.flag("--doc", [&]() -> std::expected<void, Diagnostic>
+                    {
+                        AnyExplicitSuite = true;
+                        WantDoc = true;
+                        return {};
+                    },
+                    "Run doc tests");
+        Parser.flag("--ui", [&]() -> std::expected<void, Diagnostic>
+                    {
+                        AnyExplicitSuite = true;
+                        WantUi = true;
+                        return {};
+                    },
+                    "Run compile-fail UI diagnostic tests");
+        Parser.flag("--exact", Parsed.ExactFilter, "Match filters against exact canonical test names");
+        Parser.flag("--list", Parsed.ListOnly, "List matching tests without running them");
+        Parser.flag("--no-run", Parsed.CompileOnly, "Compile tests without running executables");
+        Parser.flag("--nocapture", Parsed.NoCapture, "Stream test process output directly");
+        Parser.flag("--fail-fast", Parsed.FailFast, "Cancel remaining tests after first failure");
+        Parser.flag("--include-ignored", Parsed.IncludeIgnored, "Run ignored tests as well");
+        Parser.flag("--ignored", Parsed.OnlyIgnored, "Run only ignored tests");
+        Parser.uint32("--test-threads", "<N>", Parsed.TestThreads, "Maximum concurrent test executions");
+        Parser.uint64("--timeout-ms", "<N>", Parsed.TimeoutMillis, "Per-test timeout in milliseconds");
+        Parser.optionalString("--runner", "<CMD>", Parsed.ExternalRunnerPrefix, "External runner command prefix");
+        Parser.optionalString("--output-report", "<PATH>", Parsed.ReportOutputPath, "Write formatted report to file");
+        Parser.optionalString("--capture-stdout", "<PATH>", Parsed.StdoutCapturePath, "Capture test stdout to file");
+        Parser.optionalString("--capture-stderr", "<PATH>", Parsed.StderrCapturePath, "Capture test stderr to file");
+        Parser.choice("--format", "<pretty|terse|json|junit>", ReportFormats, Parsed.ReportFormat, "Test summary output format");
+
+        auto Res = Parser.parse(Args, cli::OptionParseOptions{.CaptureDoubleDashTail = true});
+        if (!Res)
+        {
+            return std::unexpected(std::move(Res.error()));
         }
+        Parsed.Filters = std::move(Res->Positionals);
+        Parsed.HarnessArgs = std::move(Res->PassthroughArgs);
 
         if (AnyExplicitSuite)
         {
-            Parsed.Req.RunUnit = WantUnit;
-            Parsed.Req.RunIntegration = WantIntegration;
-            Parsed.Req.RunDocTests = WantDoc;
-            Parsed.Req.RunCompileFailUi = WantUi;
+            Parsed.RunUnit = WantUnit;
+            Parsed.RunIntegration = WantIntegration;
+            Parsed.RunDocTests = WantDoc;
+            Parsed.RunCompileFailUi = WantUi;
         }
 
-        Parsed.Req.BuildOptions.BuildUnitTests = Parsed.Req.RunUnit;
-        Parsed.Req.BuildOptions.DiscoverIntegrationTests = Parsed.Req.RunIntegration;
-        Parsed.Req.BuildOptions.BuildDocTests = Parsed.Req.RunDocTests;
-        Parsed.Req.BuildOptions.DiscoverUiTests = Parsed.Req.RunCompileFailUi;
+        Parsed.BuildOptions.BuildUnitTests = Parsed.RunUnit;
+        Parsed.BuildOptions.DiscoverIntegrationTests = Parsed.RunIntegration;
+        Parsed.BuildOptions.BuildDocTests = Parsed.RunDocTests;
+        Parsed.BuildOptions.DiscoverUiTests = Parsed.RunCompileFailUi;
+        if (auto Valid = Common.validate(); !Valid)
+        {
+            return std::unexpected(std::move(Valid.error()));
+        }
+        Parsed.ErrorStyle = Common.ErrorStyle;
         return Parsed;
     }
 } // namespace
@@ -575,86 +204,76 @@ int main(int Argc, char** Argv)
     OutLog.set_pattern("%v");
     ErrLog.set_pattern("%v");
 
-    const auto Collected = collectUtf8Arguments(Argc, Argv);
+    const auto Collected = ink::toolchain::cli::collectUtf8Arguments(Argc, Argv);
     if (!Collected || Collected->empty())
     {
         ErrLog.info("error: failed to decode command-line arguments as UTF-8");
         return ToolExitCode::InvocationFailed;
     }
-    const auto ExePath = resolveExecutablePath((*Collected)[0]);
+    const auto ExePath = ink::toolchain::cli::resolveExecutablePath((*Collected)[0]);
 
-    std::vector<std::string_view> RawViews;
-    for (std::size_t I = 1U; I < Collected->size(); ++I)
-    {
-        RawViews.emplace_back((*Collected)[I]);
-    }
-    auto Expanded = drv::ResponseFileExpander::expand(RawViews, [](std::string_view Tok) -> bool
-                                                      {
-                                                          return Tok == "--";
-                                                      });
-    if (!Expanded)
-    {
-        ink::core::SourceManager Sources;
-        std::vector<Diagnostic> Diags{std::move(Expanded.error())};
-        emitDiagnostics(ErrLog, Sources, Diags, DiagnosticOutputStyle::Human, ColorPolicy::Auto);
-        return ToolExitCode::InvocationFailed;
-    }
-
-    auto ParsedRes = parseArgs(*Expanded, ExePath);
+    ink::toolchain::cli::CommonOptions Common;
+    auto ParsedRes = parseArgs(std::span<const std::string>(*Collected).subspan(1U), ExePath, Common);
     if (!ParsedRes)
     {
         ink::core::SourceManager Sources;
         std::vector<Diagnostic> Diags{std::move(ParsedRes.error())};
-        emitDiagnostics(ErrLog, Sources, Diags, DiagnosticOutputStyle::Human, ColorPolicy::Auto);
+        emitDiagnostics(ErrLog, Sources, Diags, Common.ErrorStyle, Common.Color);
         return ToolExitCode::InvocationFailed;
     }
     auto& Parsed = *ParsedRes;
-    if (Parsed.ShowVersion)
+    if (Common.ShowVersion)
     {
         OutLog.info("ink-test {}", ink::core::DefaultInkVersion.toString());
         return ToolExitCode::Success;
     }
-    if (Parsed.ShowHelp)
+    if (Common.ShowHelp)
     {
         OutLog.info("{}", buildHelpText());
         return ToolExitCode::Success;
     }
 
     ink::core::SourceManager Sources;
-    if (auto Ch = tst::precheckTestChannels(Parsed.Req, Parsed.LogFile); !Ch)
+    if (auto Ch = tst::precheckTestChannels(Parsed, Common.LogFile); !Ch)
     {
         std::vector<Diagnostic> Diags{std::move(Ch.error())};
-        emitDiagnostics(ErrLog, Sources, Diags, Parsed.Req.ErrorStyle, Parsed.Color);
+        emitDiagnostics(ErrLog, Sources, Diags, Parsed.ErrorStyle, Common.Color);
         return ToolExitCode::InvocationFailed;
     }
 
-    const std::string Cwd = utf8Path(fs::current_path());
-    auto GraphRes = ws::WorkspaceResolver::resolve(Cwd, Parsed.Req.BuildOptions);
+    auto WorkingDirectory = ink::toolchain::cli::currentDirectory();
+    if (!WorkingDirectory)
+    {
+        emitDiagnostics(ErrLog, Sources, std::span(&WorkingDirectory.error(), 1U), Common.ErrorStyle, Common.Color);
+        return ToolExitCode::InvocationFailed;
+    }
+    const auto& Cwd = *WorkingDirectory;
+    auto GraphRes = ws::WorkspaceResolver::resolve(Cwd, Parsed.BuildOptions);
     if (!GraphRes)
     {
         std::vector<Diagnostic> Diags{std::move(GraphRes.error())};
-        emitDiagnostics(ErrLog, Sources, Diags, Parsed.Req.ErrorStyle, Parsed.Color);
+        emitDiagnostics(ErrLog, Sources, Diags, Parsed.ErrorStyle, Common.Color);
         return ToolExitCode::InvocationFailed;
     }
     const auto& Graph = *GraphRes;
 
-    std::string TargetDir = Parsed.Req.BuildOptions.TargetDir;
+    std::string TargetDir = Parsed.BuildOptions.TargetDir;
     if (TargetDir.empty())
     {
-        TargetDir = utf8Path(fromUtf8Path(Graph.RootSpec.WorkspaceRootDir) / "target");
+        TargetDir = ink::toolchain::driver::pathToUtf8(ink::core::validatedPath(Graph.RootSpec.WorkspaceRootDir) / "target");
     }
     ws::ArtifactCacheStore Cache(TargetDir);
 
-    if (Parsed.Req.RunCompileFailUi)
+    if (Parsed.RunCompileFailUi)
     {
-        auto UiCasesRes = tst::buildUiCaseInputsFromGraph(Graph, Cache, Parsed.Req.BuildOptions);
+        auto UiCasesRes = tst::buildUiCaseInputsFromGraph(Graph, Cache, Parsed.BuildOptions);
         if (!UiCasesRes)
         {
             std::vector<Diagnostic> Diags{std::move(UiCasesRes.error())};
-            emitDiagnostics(ErrLog, Sources, Diags, Parsed.Req.ErrorStyle, Parsed.Color);
+            emitDiagnostics(ErrLog, Sources, Diags, Parsed.ErrorStyle, Common.Color);
             return ToolExitCode::InvocationFailed;
         }
-        Parsed.Req.UiCases = std::move(*UiCasesRes);
+        Parsed.UiCases = std::move(*UiCasesRes);
     }
 
     ink::core::CollectingDiagnosticConsumer DiagSink;
@@ -663,17 +282,17 @@ int main(int Argc, char** Argv)
 
     tst::TestDiscoveryHook Discovery;
     tst::TestRunner Runner(Graph, Cache, DiagEngine, Discovery, nullptr);
-    auto RunRes = Runner.execute(Parsed.Req);
+    auto RunRes = Runner.execute(Parsed);
     auto Diags = DiagSink.takeDiagnostics();
 
     if (!RunRes)
     {
         Diags.push_back(std::move(RunRes.error()));
-        emitDiagnostics(ErrLog, Sources, Diags, Parsed.Req.ErrorStyle, Parsed.Color);
+        emitDiagnostics(ErrLog, Sources, Diags, Parsed.ErrorStyle, Common.Color);
         return ToolExitCode::InvocationFailed;
     }
 
-    if (Parsed.Req.ListOnly)
+    if (Parsed.ListOnly)
     {
         for (const auto& O : RunRes->Outcomes)
         {
@@ -682,18 +301,22 @@ int main(int Argc, char** Argv)
         return ToolExitCode::Success;
     }
 
-    auto Reporter = tst::createTestReporter(Parsed.Req.ReportFormat);
+    auto Reporter = tst::createTestReporter(Parsed.ReportFormat);
     const std::string Report = Reporter->formatSummary(*RunRes);
-    if (Parsed.Req.ReportOutputPath.has_value())
+    if (Parsed.ReportOutputPath.has_value())
     {
-        const fs::path RepPath = fromUtf8Path(*Parsed.Req.ReportOutputPath);
+        const fs::path RepPath = ink::core::validatedPath(*Parsed.ReportOutputPath);
         if (RepPath.has_parent_path())
         {
             std::error_code Ec;
             fs::create_directories(RepPath.parent_path(), Ec);
         }
-        std::ofstream Out(RepPath, std::ios::binary | std::ios::trunc);
-        Out.write(Report.data(), static_cast<std::streamsize>(Report.size()));
+        if (auto Written = ink::core::writeFileText(RepPath, Report); !Written)
+        {
+            const auto Error = ink::core::makeDiagnostic<DiagnosticKind::DriverArtifactWriteFailed>({}, *Parsed.ReportOutputPath, "could not write test report");
+            emitDiagnostics(ErrLog, Sources, std::span(&Error, 1U), Parsed.ErrorStyle, Common.Color);
+            return ToolExitCode::InvocationFailed;
+        }
     }
     else
     {
@@ -714,7 +337,7 @@ int main(int Argc, char** Argv)
     }
     if (!Diags.empty())
     {
-        emitDiagnostics(ErrLog, Sources, Diags, Parsed.Req.ErrorStyle, Parsed.Color);
+        emitDiagnostics(ErrLog, Sources, Diags, Parsed.ErrorStyle, Common.Color);
     }
 
     if (RunRes->Cancelled)

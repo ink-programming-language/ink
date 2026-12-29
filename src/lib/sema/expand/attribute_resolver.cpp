@@ -1,6 +1,7 @@
 #include "ink/sema/expand/quote_splice_engine.h"
 #include "ink/sema/expand/attribute_resolver.h"
 #include "ink/sema/resolve/operator_protocol.h"
+#include "meta_option_util.h"
 
 #include "ink/core/diagnostic/diagnostic.h"
 #include "ink/core/name/name_pool.h"
@@ -68,6 +69,59 @@ namespace ink::sema
             return true;
         }
 
+        bool decodeInlineAttribute(SemaSession& Session, const AppliedAttribute& Attr, hir::InlineHintKind& OutInlineHint)
+        {
+            if (Attr.EvaluatedArgs.empty())
+            {
+                OutInlineHint = hir::InlineHintKind::Hint;
+                return true;
+            }
+            const std::string& Mode = Session.constValPool().get(Attr.EvaluatedArgs.front()).stringValue();
+            if (Mode == "hint")
+            {
+                OutInlineHint = hir::InlineHintKind::Hint;
+                return true;
+            }
+            if (Mode == "always")
+            {
+                OutInlineHint = hir::InlineHintKind::Always;
+                return true;
+            }
+            if (Mode == "never")
+            {
+                OutInlineHint = hir::InlineHintKind::Never;
+                return true;
+            }
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict>(Attr.Source, Attr.Span, "inline", "expected 'hint', 'always', or 'never'");
+            return false;
+        }
+
+        namespace meta_enum
+        {
+            enum class MetaTargetOrdinal : std::uint64_t
+            {
+#define INK_META_TARGET_ENUM(Name, Ordinal) Name = Ordinal,
+#include "ink/sema/session/builtin_meta_enums.def"
+#undef INK_META_TARGET_ENUM
+            };
+
+            enum class DeclScopeOrdinal : std::uint64_t
+            {
+#define INK_DECL_SCOPE_ENUM(Name, Ordinal) Name = Ordinal,
+#include "ink/sema/session/builtin_meta_enums.def"
+#undef INK_DECL_SCOPE_ENUM
+            };
+
+            enum class AttrRetentionOrdinal : std::uint64_t
+            {
+#define INK_ATTR_RETENTION_ENUM(Name, Ordinal) Name = Ordinal,
+#include "ink/sema/session/builtin_meta_enums.def"
+#undef INK_ATTR_RETENTION_ENUM
+            };
+
+            constexpr std::uint64_t DeclScopeCount = static_cast<std::uint64_t>(DeclScopeOrdinal::Local) + 1U;
+        } // namespace meta_enum
+
         std::string_view attributeName(SemaSession& Session, const AttributeDef& Definition)
         {
             if (const auto* Builtin = builtinAttribute(Definition.BuiltinKind))
@@ -127,108 +181,109 @@ namespace ink::sema
     bool addMetaTargetMask(std::uint64_t Ordinal, AttributeTargetMasks& OutMasks, bool AllowFuncBody) noexcept
     {
         using namespace MetaTargetBit;
+        using Ord = meta_enum::MetaTargetOrdinal;
         constexpr std::size_t Top = static_cast<std::size_t>(AttributeScope::TopLevel);
         constexpr std::size_t Mem = static_cast<std::size_t>(AttributeScope::Member);
         constexpr std::size_t Loc = static_cast<std::size_t>(AttributeScope::Local);
-        switch (Ordinal)
+        switch (static_cast<Ord>(Ordinal))
         {
-        case 0U: // Struct
+        case Ord::Struct:
             OutMasks[Top] |= Struct;
             OutMasks[Mem] |= Struct;
             OutMasks[Loc] |= Struct;
             return true;
-        case 1U: // Class
+        case Ord::Class:
             OutMasks[Top] |= Class;
             OutMasks[Mem] |= Class;
             OutMasks[Loc] |= Class;
             return true;
-        case 2U: // Union
+        case Ord::Union:
             OutMasks[Top] |= Union;
             OutMasks[Mem] |= Union;
             OutMasks[Loc] |= Union;
             return true;
-        case 3U: // Enum
+        case Ord::Enum:
             OutMasks[Top] |= Enum;
             OutMasks[Mem] |= Enum;
             OutMasks[Loc] |= Enum;
             return true;
-        case 4U: // Interface
+        case Ord::Interface:
             OutMasks[Top] |= Interface;
             OutMasks[Mem] |= Interface;
             OutMasks[Loc] |= Interface;
             return true;
-        case 5U: // TypeAlias
+        case Ord::TypeAlias:
             OutMasks[Top] |= TypeAlias;
             OutMasks[Mem] |= TypeAlias;
             OutMasks[Loc] |= TypeAlias;
             return true;
-        case 6U: // Extend
+        case Ord::Extend:
             OutMasks[Top] |= Extend;
             return true;
-        case 7U: // Attribute
+        case Ord::Attribute:
             OutMasks[Top] |= Attribute;
             return true;
-        case 8U: // Decorator (forbidden)
+        case Ord::Decorator:
             return false;
-        case 9U: // TopLevelVar
+        case Ord::TopLevelVar:
             OutMasks[Top] |= TopLevelVar;
             return true;
-        case 10U: // TopLevelFunc
+        case Ord::TopLevelFunc:
             OutMasks[Top] |= TopLevelFunc;
             return true;
-        case 11U: // Field
+        case Ord::Field:
             OutMasks[Mem] |= Field;
             return true;
-        case 12U: // MemberFunc
+        case Ord::MemberFunc:
             OutMasks[Mem] |= MemberFunc;
             return true;
-        case 13U: // InterfaceFunc
+        case Ord::InterfaceFunc:
             OutMasks[Mem] |= InterfaceFunc;
             return true;
-        case 14U: // LocalFunc
+        case Ord::LocalFunc:
             OutMasks[Loc] |= LocalFunc;
             return true;
-        case 15U: // EnumCase
+        case Ord::EnumCase:
             OutMasks[Mem] |= EnumCase;
             return true;
-        case 16U: // MemberType
+        case Ord::MemberType:
             OutMasks[Mem] |= MemberType;
             return true;
-        case 17U: // MemberTypeAlias
+        case Ord::MemberTypeAlias:
             OutMasks[Mem] |= MemberTypeAlias;
             return true;
-        case 18U: // LocalType
+        case Ord::LocalType:
             OutMasks[Loc] |= LocalType;
             return true;
-        case 19U: // LocalTypeAlias
+        case Ord::LocalTypeAlias:
             OutMasks[Loc] |= LocalTypeAlias;
             return true;
-        case 20U: // Import
+        case Ord::Import:
             OutMasks[Top] |= Import;
             return true;
-        case 21U: // FuncType (builtin-only)
+        case Ord::FuncType:
             return false;
-        case 22U: // Lambda
+        case Ord::Lambda:
             OutMasks[Loc] |= Lambda;
             return true;
-        case 23U: // FuncBody (DecoratorRole.Wrap only)
+        case Ord::FuncBody:
             INK_RETURN_IF(!AllowFuncBody, false);
             [[fallthrough]];
-        case 27U: // AnyFunc wildcard
+        case Ord::AnyFunc:
             OutMasks[Top] |= TopLevelFunc;
             OutMasks[Mem] |= MemberFunc | InterfaceFunc;
             OutMasks[Loc] |= LocalFunc;
             return true;
-        case 24U: // TopLevelDecl wildcard
+        case Ord::TopLevelDecl:
             OutMasks[Top] |= TopLevelDecl;
             return true;
-        case 25U: // TypeMember wildcard
+        case Ord::TypeMember:
             OutMasks[Mem] |= TypeMember;
             return true;
-        case 26U: // InterfaceMember wildcard
+        case Ord::InterfaceMember:
             OutMasks[Mem] |= InterfaceMember;
             return true;
-        case 28U: // LocalDecl wildcard (excludes LocalVar)
+        case Ord::LocalDecl:
             OutMasks[Loc] |= LocalFunc | LocalType | LocalTypeAlias;
             return true;
         default:
@@ -272,68 +327,17 @@ namespace ink::sema
             Ok = false;
         }
 
-        const auto MetaTargetDef = Session.wellKnownItems().tryGet(WellKnownItemKind::MetaTargetEnum);
-        const auto DeclScopeDef = Session.wellKnownItems().tryGet(WellKnownItemKind::DeclScopeEnum);
-        const auto AttrRetDef = Session.wellKnownItems().tryGet(WellKnownItemKind::AttrRetentionEnum);
-        const hir::TypeId MetaTargetTy = MetaTargetDef ? Session.typeTable().findNominal(*MetaTargetDef).value_or(Session.typeTable().internNominal(*MetaTargetDef, hir::TypeFlags::None)) : hir::TypeId{};
-        const hir::TypeId DeclScopeTy = DeclScopeDef ? Session.typeTable().findNominal(*DeclScopeDef).value_or(Session.typeTable().internNominal(*DeclScopeDef, hir::TypeFlags::None)) : hir::TypeId{};
-        const hir::TypeId AttrRetTy = AttrRetDef ? Session.typeTable().findNominal(*AttrRetDef).value_or(Session.typeTable().internNominal(*AttrRetDef, hir::TypeFlags::None)) : hir::TypeId{};
+        const hir::TypeId MetaTargetTy = Session.wellKnownNominalType(WellKnownItemKind::MetaTargetEnum);
+        const hir::TypeId DeclScopeTy = Session.wellKnownNominalType(WellKnownItemKind::DeclScopeEnum);
+        const hir::TypeId AttrRetTy = Session.wellKnownNominalType(WellKnownItemKind::AttrRetentionEnum);
 
         auto EvalOptionEnumList = [&](const frontend::ast::MetaOption& Opt, hir::TypeId ExpectedEnumTy, std::string_view KeyName, std::vector<std::uint64_t>& OutOrdinals) -> bool
         {
-            if (Opt.Value == nullptr)
+            const auto Report = [&](core::SourceRange ErrSpan, std::string_view Message)
             {
-                Session.diagEmitter().reportError<core::DiagnosticKind::SemaMetaOptionInvalid>(Source, Opt.Span, KeyName, AttrName, "missing option value");
-                return false;
-            }
-            if (!ExpectedEnumTy.valid())
-            {
-                Session.diagEmitter().reportError<core::DiagnosticKind::SemaMetaOptionInvalid>(Source, Opt.Span, KeyName, AttrName, "built-in meta enum is unavailable");
-                return false;
-            }
-            if (const auto* Arr = frontend::ast::dynCast<frontend::ast::ArrayLiteralExpr>(Opt.Value))
-            {
-                if (Arr->Elements.empty())
-                {
-                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaMetaOptionInvalid>(Source, Opt.Span, KeyName, AttrName, "option list cannot be empty");
-                    return false;
-                }
-                bool ElemOk = true;
-                for (const auto& Elem : Arr->Elements)
-                {
-                    if (Elem.IsPackExpansion || Elem.Value == nullptr)
-                    {
-                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaMetaOptionInvalid>(Source, Elem.Span, KeyName, AttrName, "invalid element in meta option list");
-                        ElemOk = false;
-                        continue;
-                    }
-                    const auto Val = Evaluate(Elem.Value, ExpectedEnumTy, Scope, Source);
-                    if (!Val)
-                    {
-                        ElemOk = false;
-                        continue;
-                    }
-                    const auto Ord = Session.constValPool().get(*Val).intValue().tryGetUInt64();
-                    if (!Ord)
-                    {
-                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaMetaOptionInvalid>(Source, Elem.Span, KeyName, AttrName, "invalid enum value");
-                        ElemOk = false;
-                        continue;
-                    }
-                    OutOrdinals.push_back(*Ord);
-                }
-                return ElemOk;
-            }
-            const auto Val = Evaluate(Opt.Value, ExpectedEnumTy, Scope, Source);
-            INK_RETURN_IF(!Val, false);
-            const auto Ord = Session.constValPool().get(*Val).intValue().tryGetUInt64();
-            if (!Ord)
-            {
-                Session.diagEmitter().reportError<core::DiagnosticKind::SemaMetaOptionInvalid>(Source, Opt.Span, KeyName, AttrName, "invalid enum value");
-                return false;
-            }
-            OutOrdinals.push_back(*Ord);
-            return true;
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaMetaOptionInvalid>(Source, ErrSpan, KeyName, AttrName, Message);
+            };
+            return evalMetaOptionEnumList(Session, Opt, ExpectedEnumTy, Scope, Source, Evaluate, Report, OutOrdinals);
         };
 
         bool SeenTarget = false;
@@ -390,7 +394,7 @@ namespace ink::sema
                 AllowedScopes = {false, false, false};
                 for (const std::uint64_t Ord : ScopeOrds)
                 {
-                    if (Ord < 3U)
+                    if (Ord < meta_enum::DeclScopeCount)
                     {
                         AllowedScopes[Ord] = true;
                     }
@@ -423,13 +427,13 @@ namespace ink::sema
                     continue;
                 }
                 const auto Ord = Session.constValPool().get(*Val).intValue().tryGetUInt64();
-                if (!Ord || *Ord > 1U)
+                if (!Ord || (*Ord != static_cast<std::uint64_t>(meta_enum::AttrRetentionOrdinal::Comptime) && *Ord != static_cast<std::uint64_t>(meta_enum::AttrRetentionOrdinal::Runtime)))
                 {
                     Session.diagEmitter().reportError<core::DiagnosticKind::SemaMetaOptionInvalid>(Source, Opt.Span, KeyText, AttrName, "invalid AttrRetention value");
                     Ok = false;
                     continue;
                 }
-                Retention = *Ord == 1U ? AttrRetentionKind::Runtime : AttrRetentionKind::Comptime;
+                Retention = *Ord == static_cast<std::uint64_t>(meta_enum::AttrRetentionOrdinal::Runtime) ? AttrRetentionKind::Runtime : AttrRetentionKind::Comptime;
             }
             else if (KeyText == "repeatable")
             {
@@ -1340,31 +1344,7 @@ namespace ink::sema
                 }
                 break;
             case BuiltinAttrKind::Inline:
-                if (Attr.EvaluatedArgs.empty())
-                {
-                    Summary.InlineHint = hir::InlineHintKind::Hint;
-                }
-                else
-                {
-                    const std::string& Mode = Session.constValPool().get(Attr.EvaluatedArgs[0]).stringValue();
-                    if (Mode == "hint")
-                    {
-                        Summary.InlineHint = hir::InlineHintKind::Hint;
-                    }
-                    else if (Mode == "always")
-                    {
-                        Summary.InlineHint = hir::InlineHintKind::Always;
-                    }
-                    else if (Mode == "never")
-                    {
-                        Summary.InlineHint = hir::InlineHintKind::Never;
-                    }
-                    else
-                    {
-                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict>(Attr.Source, Attr.Span, "inline", "expected 'hint', 'always', or 'never'");
-                        Ok = false;
-                    }
-                }
+                Ok &= decodeInlineAttribute(Session, Attr, Summary.InlineHint);
                 break;
             case BuiltinAttrKind::Deprecated:
                 Summary.IsDeprecated = true;
@@ -1475,6 +1455,54 @@ namespace ink::sema
                 Session.diagEmitter().reportError<core::DiagnosticKind::SemaAttributeTargetOrScopeMismatch>(Attr.Source, Attr.Span, "<attr>", "function type");
                 Ok = false;
             }
+        }
+        return Ok;
+    }
+
+    bool BuiltinAttrDecoder::decodeForLambda(std::span<const AppliedAttribute> Attrs, DeclAttrSummary& OutSummary, core::SourceId Source, core::SourceRange Span)
+    {
+        OutSummary = DeclAttrSummary{};
+        bool Ok = true;
+        for (const AppliedAttribute& Attr : Attrs)
+        {
+            if (Attr.BuiltinKind == BuiltinAttrKind::None || Attr.BuiltinKind == BuiltinAttrKind::Allow)
+            {
+                continue;
+            }
+            if (!Attr.IsEvaluated)
+            {
+                Ok = false;
+                continue;
+            }
+            switch (Attr.BuiltinKind)
+            {
+            case BuiltinAttrKind::NoReturn:
+                OutSummary.IsNoReturn = true;
+                break;
+            case BuiltinAttrKind::Cold:
+                OutSummary.IsCold = true;
+                break;
+            case BuiltinAttrKind::Inline:
+                Ok &= decodeInlineAttribute(Session, Attr, OutSummary.InlineHint);
+                break;
+            case BuiltinAttrKind::Abi:
+                if (Attr.EvaluatedArgs.empty())
+                {
+                    Ok = false;
+                }
+                else
+                {
+                    Ok &= decodeAbiAttribute(Session, Attr, OutSummary.ExplicitAbi, OutSummary.HasExplicitAbi);
+                }
+                break;
+            default:
+                break;
+            }
+        }
+        if (OutSummary.InlineHint == hir::InlineHintKind::Always && OutSummary.IsCold)
+        {
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict>(Source, Span, "inline", "#[inline(\"always\")] conflicts with #[cold]");
+            Ok = false;
         }
         return Ok;
     }

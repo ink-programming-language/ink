@@ -197,6 +197,29 @@ namespace ink::toolchain::workspace
             std::optional<frontend::preprocessor::PreprocessorStandardOptions> Preprocessor;
     };
 
+    using CheckedPackages = std::unordered_map<std::uint32_t, std::shared_ptr<const CheckedPackage>>;
+
+    inline constexpr sema::BootstrapMode toSemaBootstrapMode(driver::DriverBootstrapMode Mode) noexcept
+    {
+        switch (Mode)
+        {
+        case driver::DriverBootstrapMode::Normal:
+            return sema::BootstrapMode::Normal;
+        case driver::DriverBootstrapMode::NoCore:
+            return sema::BootstrapMode::NoCore;
+        case driver::DriverBootstrapMode::BuildingBuiltin:
+            return sema::BootstrapMode::BuildingBuiltin;
+        case driver::DriverBootstrapMode::BuildingCore:
+            return sema::BootstrapMode::BuildingCore;
+        case driver::DriverBootstrapMode::BuildingStdConcurrency:
+            return sema::BootstrapMode::BuildingStdConcurrency;
+        }
+        return sema::BootstrapMode::Normal;
+    }
+
+    frontend::preprocessor::PreprocessorStandardOptions buildPreprocOptions(const PackageNode& Node, const ProfileSpec& Profile, const driver::ResolvedTargetSpec& Target, const core::Version& InkVersion);
+    std::expected<PackageCheckRequest, core::Diagnostic> makeCheckRequest(const WorkspaceGraph& Graph, const PackageNode& Node, const BuildPlanOptions& Options, const CheckedPackages& CheckedLibByNode, bool IsExecutableRoot, const std::optional<driver::ResolvedSysroot>& ActiveSysroot);
+
     struct PackageCheckOutcome
     {
             std::uint32_t NodeIndex = 0;

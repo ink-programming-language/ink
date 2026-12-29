@@ -94,6 +94,19 @@ namespace ink::inkmeta
             std::vector<std::pair<std::vector<std::uint8_t>, std::uint32_t>> StartupHosts;
     };
 
+    struct WireEntityRef
+    {
+            std::uint16_t DepPackageOrdinal = 0U;
+            LocalRef LocalDeclRef = LocalRef::null();
+            std::string ModulePath;
+            std::vector<std::uint8_t> StableDeclKey;
+
+            bool isLocal() const noexcept
+            {
+                return DepPackageOrdinal == 0U;
+            }
+    };
+
     struct PackageManifestSummary
     {
             std::string PackageName;
@@ -123,23 +136,10 @@ namespace ink::inkmeta
             std::vector<LocalRef> DepPackageRefs;
             std::vector<LocalRef> ArtifactRefs;
             std::optional<LocalRef> GlobalAllocatorModuleRef;
-            std::optional<EntityRef> GlobalAllocatorDecl;
+            std::optional<WireEntityRef> GlobalAllocatorDecl;
             std::optional<LocalRef> GlobalAllocatorInstanceRef;
             std::optional<LocalRef> WellKnownItemsRef;
             DefinitionCoverageSummary Coverage;
-    };
-
-    struct WireEntityRef
-    {
-            std::uint16_t DepPackageOrdinal = 0U;
-            LocalRef LocalDeclRef = LocalRef::null();
-            std::string ModulePath;
-            std::vector<std::uint8_t> StableDeclKey;
-
-            bool isLocal() const noexcept
-            {
-                return DepPackageOrdinal == 0U;
-            }
     };
 
     struct GeneratedLinkSymbol
@@ -315,6 +315,7 @@ namespace ink::inkmeta
 
             PackageMetadataStore(PackageStoreRegistry& Owner, std::string Path, std::unique_ptr<GenerationLease> Lease, std::shared_ptr<InkMetaContainerReader> Container);
             PackageMetadataStore(PackageStoreRegistry& Owner, const PackageMetadataStore& Fixed);
+            std::expected<void, MetaError> initFromManifestLite(const struct PackageManifestLite& Lite);
             std::expected<void, MetaError> loadManifestSummary(std::optional<std::string_view> ExpectedPackageName);
             std::expected<void, MetaError> buildDeclKeyIndex() const;
             void bindResolvedDependencies(std::vector<PackageMetadataStore*> Dependencies) noexcept;
@@ -385,6 +386,7 @@ namespace ink::inkmeta
                 return ResourceRoots;
             }
 
+            void bindSessionHygieneMark(std::span<const std::uint8_t, 16> OriginBuildUuid, bool IsExpansionMark, std::uint32_t OriginMarkValue, std::uint32_t SessionMarkValue);
             std::expected<std::uint32_t, MetaError> mapOrAllocateSessionHygieneMark(sema::SemaSession& Session, std::span<const std::uint8_t, 16> OriginBuildUuid, bool IsExpansionMark, std::uint32_t OriginMarkValue);
             std::expected<std::uint32_t, MetaError> resolveOrDecodeAttrRecordSlot(sema::SemaSession& Session, std::span<const std::uint8_t, 16> OriginBuildUuid, LocalRef OriginSlotRef);
             std::optional<AttrRecordSlotOrigin> findAttrRecordSlotOrigin(std::uint32_t ReadonlyRecordSlotId) const noexcept;
@@ -424,6 +426,33 @@ namespace ink::inkmeta
 
     // Helper for loading a full PackageManifestSummary from a standalone reader without a registry (for `ink-meta info`).
     std::expected<PackageManifestSummary, MetaError> inspectPackageManifestOnly(const InkMetaContainerReader& Reader, std::vector<DependentPackageSummary>* OutDeps = nullptr, std::vector<CompanionArtifactDesc>* OutArtifacts = nullptr);
+
+    // Reconstruct a TargetContext directly from a decoded package manifest summary.
+    target::TargetContext targetFromManifest(const PackageManifestSummary& Manifest);
+
+    // Convert a Sema ModuleLoadError into its canonical user-facing Diagnostic.
+    core::Diagnostic moduleLoadErrorToDiagnostic(const sema::ModuleLoadError& Failure);
+
+    // RAII guard clearing all session bindings on a PackageStoreRegistry when leaving scope.
+    class ScopedMetadataSession final
+    {
+        public:
+            explicit ScopedMetadataSession(PackageStoreRegistry& Registry) noexcept
+                : Registry(Registry)
+            {
+            }
+
+            ~ScopedMetadataSession() noexcept
+            {
+                Registry.clearAllSessionBindings();
+            }
+
+            ScopedMetadataSession(const ScopedMetadataSession&) = delete;
+            ScopedMetadataSession& operator=(const ScopedMetadataSession&) = delete;
+
+        private:
+            PackageStoreRegistry& Registry;
+    };
 } // namespace ink::inkmeta
 
 #endif

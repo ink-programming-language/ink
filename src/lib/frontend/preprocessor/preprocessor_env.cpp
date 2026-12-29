@@ -1,12 +1,10 @@
 #include "ink/core/support/byte_io.h"
 #include "ink/core/support/expected.h"
 #include "ink/core/support/macro_utils.h"
+#include "ink/core/support/sha256.h"
 #include "ink/frontend/preprocessor/preprocessor.h"
-#include "ink/frontend/tokenizer/unicode.h"
+#include "ink/lexical/identifier.h"
 #include "preprocessor_internal.h"
-
-#include <llvm/ADT/ArrayRef.h>
-#include <llvm/Support/SHA256.h>
 
 #include <algorithm>
 #include <array>
@@ -24,7 +22,6 @@ namespace ink::frontend::preprocessor
 {
     namespace
     {
-        using tokenizer::TokenKind;
 
         constexpr char TargetFeatureQuery[] = "target.hasFeature";
         constexpr char ConfigNamespace[] = "config";
@@ -48,35 +45,48 @@ namespace ink::frontend::preprocessor
 
         std::expected<std::string, PreprocessorKeyError> normalizeIdentifierSegment(std::string_view FullKey, std::string_view Segment, std::string_view Namespace)
         {
-            const auto InvalidKey = [&](std::string Message, std::string CanonicalKey = {})
+            auto Result = lexical::normalizeIdentifierSegment(Segment);
+            if (!Result)
             {
-                return PreprocessorKeyError{PreprocessorKeyErrorKind::InvalidKey, std::string(Namespace), std::string(FullKey), std::move(CanonicalKey), std::move(Message)};
-            };
-            INK_RETURN_UNEXPECTED_IF(Segment.empty(), InvalidKey("empty key segment is not permitted"));
-            INK_RETURN_UNEXPECTED_IF(tokenizer::identifierPrefixLength(Segment) != Segment.size(), InvalidKey("key segment must be one complete UTF-8 identifier"));
-            std::string Normalized;
-            INK_RETURN_UNEXPECTED_IF(!tokenizer::unicode::normalizeNfc(Segment, Normalized), InvalidKey("failed to normalize key segment to Unicode NFC"));
-            const TokenKind Kind = tokenizer::classifyIdentifier(Normalized);
-            INK_RETURN_UNEXPECTED_IF(Kind == TokenKind::Underscore, InvalidKey("standalone '_' is not a valid preprocessor key identifier", Normalized));
-            INK_RETURN_UNEXPECTED_IF(Kind != TokenKind::Identifier, InvalidKey("keyword '" + Normalized + "' is not a valid preprocessor key identifier", Normalized));
-            return Normalized;
+                std::string Message;
+                switch (Result.error().Kind)
+                {
+                case lexical::IdentifierErrorKind::Empty:
+                    Message = "empty key segment is not permitted";
+                    break;
+                case lexical::IdentifierErrorKind::InvalidSyntax:
+                    Message = "key segment must be one complete UTF-8 identifier";
+                    break;
+                case lexical::IdentifierErrorKind::NormalizationFailed:
+                    Message = "failed to normalize key segment to Unicode NFC";
+                    break;
+                case lexical::IdentifierErrorKind::StandaloneUnderscore:
+                    Message = "standalone '_' is not a valid preprocessor key identifier";
+                    break;
+                case lexical::IdentifierErrorKind::ReservedKeyword:
+                    Message = "keyword '" + Result.error().Canonical + "' is not a valid preprocessor key identifier";
+                    break;
+                }
+                return std::unexpected(PreprocessorKeyError{PreprocessorKeyErrorKind::InvalidKey, std::string(Namespace), std::string(FullKey), std::move(Result.error().Canonical), std::move(Message)});
+            }
+            return std::move(*Result);
         }
 
-        void hashU8(llvm::SHA256& Hasher, std::uint8_t Value)
+        void hashU8(core::Sha256Hasher& Hasher, std::uint8_t Value)
         {
-            Hasher.update(llvm::ArrayRef<std::uint8_t>(&Value, 1U));
+            Hasher.update(std::span<const std::uint8_t>(&Value, 1U));
         }
 
-        void hashU32LE(llvm::SHA256& Hasher, std::uint32_t Value)
+        void hashU32LE(core::Sha256Hasher& Hasher, std::uint32_t Value)
         {
             const auto Bytes = core::littleEndianBytes(Value);
-            Hasher.update(llvm::ArrayRef<std::uint8_t>(Bytes.data(), Bytes.size()));
+            Hasher.update(Bytes);
         }
 
-        void hashU64LE(llvm::SHA256& Hasher, std::uint64_t Value)
+        void hashU64LE(core::Sha256Hasher& Hasher, std::uint64_t Value)
         {
             const auto Bytes = core::littleEndianBytes(Value);
-            Hasher.update(llvm::ArrayRef<std::uint8_t>(Bytes.data(), Bytes.size()));
+            Hasher.update(Bytes);
         }
 
         std::expected<std::string, PreprocessorKeyError> normalizePreprocessorKeyWithNamespace(std::string_view Key, bool AllowDotted, std::string_view Namespace)
@@ -109,18 +119,18 @@ namespace ink::frontend::preprocessor
             return Count <= static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max());
         }
 
-        bool hashString(llvm::SHA256& Hasher, std::string_view Text)
+        bool hashString(core::Sha256Hasher& Hasher, std::string_view Text)
         {
             INK_RETURN_IF(!fitsU32(Text.size()), false);
             hashU32LE(Hasher, static_cast<std::uint32_t>(Text.size()));
             if (!Text.empty())
             {
-                Hasher.update(llvm::ArrayRef<std::uint8_t>(reinterpret_cast<const std::uint8_t*>(Text.data()), Text.size()));
+                Hasher.update(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(Text.data()), Text.size()));
             }
             return true;
         }
 
-        bool hashPreprocessorValue(llvm::SHA256& Hasher, const PreprocessorValue& Value)
+        bool hashPreprocessorValue(core::Sha256Hasher& Hasher, const PreprocessorValue& Value)
         {
             return std::visit(
                 detail::Overloaded{
@@ -205,18 +215,6 @@ namespace ink::frontend::preprocessor
             return {};
         }
     } // namespace
-
-    std::string_view buildModeName(BuildMode Mode) noexcept
-    {
-        switch (Mode)
-        {
-        case BuildMode::Debug:
-            return "Debug";
-        case BuildMode::Release:
-            return "Release";
-        }
-        return "Debug";
-    }
 
     std::expected<std::string, PreprocessorKeyError> normalizePreprocessorKey(std::string_view Key, bool AllowDotted)
     {
@@ -376,7 +374,7 @@ namespace ink::frontend::preprocessor
     std::optional<PreprocessorEnvDigest> PreprocessorEnvironment::computeDigest() const
     {
         INK_RETURN_IF(HasOpaqueCustomFunction, std::nullopt);
-        llvm::SHA256 Hasher;
+        core::Sha256Hasher Hasher;
         hashU8(Hasher, static_cast<std::uint8_t>(hasTargetFeatureQuery()));
 
         std::vector<const std::pair<const std::string, PreprocessorValue>*> SortedValues;
@@ -405,7 +403,7 @@ namespace ink::frontend::preprocessor
         }
 
         PreprocessorEnvDigest Digest;
-        Digest.Sha256 = Hasher.final();
+        Digest.Sha256 = Hasher.finalize();
         return Digest;
     }
 } // namespace ink::frontend::preprocessor

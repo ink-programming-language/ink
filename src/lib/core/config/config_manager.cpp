@@ -1,10 +1,9 @@
 #include "ink/core/config/config_manager.h"
-#include "ink/core/config.h"
 #include "ink/core/diagnostic/diagnostic_engine.h"
 #include "ink/core/support/core_define.h"
+#include "ink/core/support/env.h"
 #include "ink/core/support/macro_utils.h"
 
-#include <cstdlib>
 #include <iterator>
 #include <optional>
 #include <string>
@@ -20,22 +19,6 @@ namespace ink::core
             INK_REPORT_ICE_IF(Index >= std::size(detail::ConfigEntries), DiagnosticEngine{}, DiagnosticKind::ConfigNotFound, {}, Index);
             return detail::ConfigEntries[Index];
         }
-
-        std::optional<std::string> readRawEnvironment(const char* Name)
-        {
-#if INK_COMPILER_MSVC_ABI
-            char* Buffer = nullptr;
-            std::size_t Length = 0;
-            INK_RETURN_IF(_dupenv_s(&Buffer, &Length, Name) != 0 || Buffer == nullptr, std::nullopt);
-            std::string Result(Buffer);
-            std::free(Buffer);
-            return Result;
-#else
-            const char* EnvironmentValue = std::getenv(Name);
-            INK_RETURN_IF(EnvironmentValue == nullptr, std::nullopt);
-            return std::string(EnvironmentValue);
-#endif
-        }
     } // namespace
 
     const char* ConfigManager::environmentName(ConfigKind Kind)
@@ -50,6 +33,6 @@ namespace ink::core
 
     std::optional<std::string> ConfigManager::captureEnvironmentValue(ConfigKind Kind)
     {
-        return readRawEnvironment(findConfig(Kind).EnvironmentName);
+        return readEnvUtf8Raw(findConfig(Kind).EnvironmentName);
     }
 } // namespace ink::core

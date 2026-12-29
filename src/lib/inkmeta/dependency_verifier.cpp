@@ -6,9 +6,10 @@
 #include "ink/core/support/sha256.h"
 #include "ink/core/support/version.h"
 #include "wire_codec.h"
+#include "ink/core/support/expected.h"
+#include "ink/sema/comptime/sandbox_file_reader.h"
 
 #include <algorithm>
-#include <cstring>
 #include <filesystem>
 #include <unordered_map>
 #include <unordered_set>
@@ -120,42 +121,42 @@ namespace ink::inkmeta
             }
         }
 
-        struct DecodedBuildInputs
-        {
-                std::vector<std::pair<std::string, core::Sha256Digest>> SourceFiles;
-                std::vector<std::pair<std::string, std::string>> PackageRoots;
-                std::vector<std::pair<std::string, std::string>> SessionOptions;
-                std::vector<std::pair<std::string, sema::PackageFilePermission>> PackageFileAccess;
-                std::vector<core::LintOverrideEntry> LintOverrides;
-                std::vector<std::pair<std::string, std::uint64_t>> Limits;
-                std::string OptLevel;
-                std::string DebugInfo;
-                std::string CodeModel;
-                std::string RelocModel;
-                bool DisableFmaContraction = true;
-                std::string Cpu;
-                std::vector<std::string> MachineFeatures;
-                core::Sha256Digest BackendDigest{};
-                struct SavedWarning
-                {
-                        std::string KindName;
-                        LocalRef SourceRef = LocalRef::null();
-                        std::uint64_t Start = 0ULL;
-                        std::uint64_t End = 0ULL;
-                        std::vector<core::DiagnosticArgument> Arguments;
-                        struct SavedRelated
-                        {
-                                std::string KindName;
-                                LocalRef SourceRef = LocalRef::null();
-                                std::uint64_t Start = 0ULL;
-                                std::uint64_t End = 0ULL;
-                                std::vector<core::DiagnosticArgument> Arguments;
-                        };
-                        std::vector<SavedRelated> Related;
-                };
-                std::vector<SavedWarning> Warnings;
-        };
+    } // namespace
 
+    struct DecodedBuildInputs : BuildInputSummary
+    {
+            const PackageMetadataStore* Store = nullptr;
+            std::array<std::uint8_t, 16> BuildUuid{};
+            std::string OptLevel;
+            std::string DebugInfo;
+            std::string CodeModel;
+            std::string RelocModel;
+            bool DisableFmaContraction = true;
+            std::string Cpu;
+            std::vector<std::string> MachineFeatures;
+            core::Sha256Digest BackendDigest{};
+            struct SavedWarning
+            {
+                    std::string KindName;
+                    LocalRef SourceRef = LocalRef::null();
+                    std::uint64_t Start = 0ULL;
+                    std::uint64_t End = 0ULL;
+                    std::vector<core::DiagnosticArgument> Arguments;
+                    struct SavedRelated
+                    {
+                            std::string KindName;
+                            LocalRef SourceRef = LocalRef::null();
+                            std::uint64_t Start = 0ULL;
+                            std::uint64_t End = 0ULL;
+                            std::vector<core::DiagnosticArgument> Arguments;
+                    };
+                    std::vector<SavedRelated> Related;
+            };
+            std::vector<SavedWarning> Warnings;
+    };
+
+    namespace
+    {
         std::expected<std::optional<DecodedBuildInputs>, MetaError> decodeBuildInputs(const PackageMetadataStore& Store)
         {
             const auto& Reader = Store.container();
@@ -172,7 +173,7 @@ namespace ink::inkmeta
             DecodedBuildInputs Out;
 
             std::uint32_t SrcCount = 0U;
-            if (!Rec->readULEB32(SrcCount))
+            if (!Rec->readULEB32(SrcCount) || static_cast<std::uint64_t>(SrcCount) * (LocalRefByteSize + 32ULL) > Rec->remaining())
             {
                 return std::unexpected(makeDepError(MetaErrorKind::InvalidRecordPayload, Store.artifactPath(), "malformed BuildInputs SourceFiles count"));
             }
@@ -194,7 +195,7 @@ namespace ink::inkmeta
             }
 
             std::uint32_t RootCount = 0U;
-            if (!Rec->readULEB32(RootCount))
+            if (!Rec->readULEB32(RootCount) || static_cast<std::uint64_t>(RootCount) * (LocalRefByteSize * 2ULL) > Rec->remaining())
             {
                 return std::unexpected(makeDepError(MetaErrorKind::InvalidRecordPayload, Store.artifactPath(), "malformed BuildInputs PackageRoots count"));
             }
@@ -217,7 +218,7 @@ namespace ink::inkmeta
             }
 
             std::uint32_t OptCount = 0U;
-            if (!Rec->readULEB32(OptCount))
+            if (!Rec->readULEB32(OptCount) || static_cast<std::uint64_t>(OptCount) * 2ULL > Rec->remaining())
             {
                 return std::unexpected(makeDepError(MetaErrorKind::InvalidRecordPayload, Store.artifactPath(), "malformed BuildInputs SessionOptions count"));
             }
@@ -234,7 +235,7 @@ namespace ink::inkmeta
             }
 
             std::uint32_t AccCount = 0U;
-            if (!Rec->readULEB32(AccCount))
+            if (!Rec->readULEB32(AccCount) || static_cast<std::uint64_t>(AccCount) * 3ULL > Rec->remaining())
             {
                 return std::unexpected(makeDepError(MetaErrorKind::InvalidRecordPayload, Store.artifactPath(), "malformed BuildInputs PackageFileAccess count"));
             }
@@ -252,7 +253,7 @@ namespace ink::inkmeta
             }
 
             std::uint32_t LintCount = 0U;
-            if (!Rec->readULEB32(LintCount))
+            if (!Rec->readULEB32(LintCount) || static_cast<std::uint64_t>(LintCount) * 2ULL > Rec->remaining())
             {
                 return std::unexpected(makeDepError(MetaErrorKind::InvalidRecordPayload, Store.artifactPath(), "malformed BuildInputs LintOverrides count"));
             }
@@ -274,7 +275,7 @@ namespace ink::inkmeta
             }
 
             std::uint32_t LimitCount = 0U;
-            if (!Rec->readULEB32(LimitCount))
+            if (!Rec->readULEB32(LimitCount) || static_cast<std::uint64_t>(LimitCount) * 2ULL > Rec->remaining())
             {
                 return std::unexpected(makeDepError(MetaErrorKind::InvalidRecordPayload, Store.artifactPath(), "malformed BuildInputs Limits count"));
             }
@@ -291,7 +292,7 @@ namespace ink::inkmeta
             }
 
             std::uint32_t FeatCount = 0U;
-            if (!Rec->readFramedString(Out.OptLevel) || !Rec->readFramedString(Out.DebugInfo) || !Rec->readFramedString(Out.CodeModel) || !Rec->readFramedString(Out.RelocModel) || !Rec->readBool(Out.DisableFmaContraction) || !Rec->readFramedString(Out.Cpu) || !Rec->readULEB32(FeatCount))
+            if (!Rec->readFramedString(Out.OptLevel) || !Rec->readFramedString(Out.DebugInfo) || !Rec->readFramedString(Out.CodeModel) || !Rec->readFramedString(Out.RelocModel) || !Rec->readBool(Out.DisableFmaContraction) || !Rec->readFramedString(Out.Cpu) || !Rec->readULEB32(FeatCount) || static_cast<std::uint64_t>(FeatCount) > Rec->remaining())
             {
                 return std::unexpected(makeDepError(MetaErrorKind::InvalidRecordPayload, Store.artifactPath(), "malformed BuildInputs BackendBuildKey"));
             }
@@ -311,7 +312,7 @@ namespace ink::inkmeta
             }
 
             std::uint32_t WarnCount = 0U;
-            if (!Rec->readULEB32(WarnCount))
+            if (!Rec->readULEB32(WarnCount) || static_cast<std::uint64_t>(WarnCount) * (LocalRefByteSize + 5ULL) > Rec->remaining())
             {
                 return std::unexpected(makeDepError(MetaErrorKind::InvalidRecordPayload, Store.artifactPath(), "malformed BuildInputs Warnings count"));
             }
@@ -320,7 +321,7 @@ namespace ink::inkmeta
             {
                 DecodedBuildInputs::SavedWarning W;
                 std::uint32_t ArgCount = 0U;
-                if (!Rec->readFramedString(W.KindName) || !Rec->readLocalRef(W.SourceRef) || !Rec->readULEB128(W.Start) || !Rec->readULEB128(W.End) || !Rec->readULEB32(ArgCount))
+                if (!Rec->readFramedString(W.KindName) || !Rec->readLocalRef(W.SourceRef) || !Rec->readULEB128(W.Start) || !Rec->readULEB128(W.End) || !Rec->readULEB32(ArgCount) || static_cast<std::uint64_t>(ArgCount) * 2ULL > Rec->remaining())
                 {
                     return std::unexpected(makeDepError(MetaErrorKind::InvalidRecordPayload, Store.artifactPath(), "malformed BuildInputs Warning entry"));
                 }
@@ -335,7 +336,7 @@ namespace ink::inkmeta
                     W.Arguments.push_back(std::move(Arg));
                 }
                 std::uint32_t RelCount = 0U;
-                if (!Rec->readULEB32(RelCount))
+                if (!Rec->readULEB32(RelCount) || static_cast<std::uint64_t>(RelCount) * (LocalRefByteSize + 4ULL) > Rec->remaining())
                 {
                     return std::unexpected(makeDepError(MetaErrorKind::InvalidRecordPayload, Store.artifactPath(), "malformed Warning related count"));
                 }
@@ -344,7 +345,7 @@ namespace ink::inkmeta
                 {
                     DecodedBuildInputs::SavedWarning::SavedRelated Rel;
                     std::uint32_t RArgCount = 0U;
-                    if (!Rec->readFramedString(Rel.KindName) || !Rec->readLocalRef(Rel.SourceRef) || !Rec->readULEB128(Rel.Start) || !Rec->readULEB128(Rel.End) || !Rec->readULEB32(RArgCount))
+                    if (!Rec->readFramedString(Rel.KindName) || !Rec->readLocalRef(Rel.SourceRef) || !Rec->readULEB128(Rel.Start) || !Rec->readULEB128(Rel.End) || !Rec->readULEB32(RArgCount) || static_cast<std::uint64_t>(RArgCount) * 2ULL > Rec->remaining())
                     {
                         return std::unexpected(makeDepError(MetaErrorKind::InvalidRecordPayload, Store.artifactPath(), "malformed Warning related location"));
                     }
@@ -375,6 +376,20 @@ namespace ink::inkmeta
           ResourceRoots(ResourceRoots),
           CurrentDependencies(CurrentDependencies)
     {
+    }
+
+    std::expected<const DecodedBuildInputs*, MetaError> InkMetaDependencyVerifier::inputsFor(const PackageMetadataStore& Store) const
+    {
+        if (CachedInputs && CachedInputs->Store == &Store && std::ranges::equal(CachedInputs->BuildUuid, Store.buildUuid()))
+        {
+            return CachedInputs.get();
+        }
+        INK_TRY_ASSIGN(auto Decoded, decodeBuildInputs(Store));
+        INK_RETURN_IF(!Decoded, nullptr);
+        Decoded->Store = &Store;
+        std::ranges::copy(Store.buildUuid(), Decoded->BuildUuid.begin());
+        CachedInputs = std::make_shared<const DecodedBuildInputs>(std::move(*Decoded));
+        return CachedInputs.get();
     }
 
     std::expected<bool, MetaError> InkMetaDependencyVerifier::verifyTargetAndPreprocCompatibility(const PackageMetadataStore& Store, bool IsSamePackageIncrementalReuse) const
@@ -440,21 +455,24 @@ namespace ink::inkmeta
         {
             return false;
         }
+        // Adding a package or changing an edge from direct to transitive can change name lookup even if every old UUID is present.
+        const auto Mounted = CurrentDependencies.stores().size() - (CurrentDependencies.findPackage(Store.packageName()) ? 1U : 0U);
+        INK_RETURN_IF(Mounted != Store.dependentPackages().size(), false);
         for (const auto& Dep : Store.dependentPackages())
         {
             const PackageMetadataStore* Cur = CurrentDependencies.findPackage(Dep.PackageName);
-            if (Cur == nullptr || std::memcmp(Cur->buildUuid().data(), Dep.BuildUuid.data(), 16U) != 0)
+            if (Cur == nullptr || !std::ranges::equal(Cur->buildUuid(), Dep.BuildUuid) || CurrentDependencies.isDirectDependency(Dep.PackageName) != Dep.IsDirect)
             {
                 return false;
             }
         }
 
-        auto InputsOpt = decodeBuildInputs(Store);
+        auto InputsOpt = inputsFor(Store);
         if (!InputsOpt)
         {
             return std::unexpected(std::move(InputsOpt.error()));
         }
-        if (!InputsOpt->has_value())
+        if (*InputsOpt == nullptr)
         {
             return false;
         }
@@ -544,82 +562,73 @@ namespace ink::inkmeta
         {
             return std::unexpected(std::move(Rec.error()));
         }
-        return !Rec->atEnd();
+        // A readable payload does not prove the query dependencies and probes are complete.
+        return false;
     }
 
     std::expected<bool, MetaError> InkMetaDependencyVerifier::verifyExternalFileDependencies(const PackageMetadataStore& Store, std::span<const LocalRef> FileDepRefs) const
     {
+        std::unordered_map<const PackageMetadataStore*, std::unordered_set<std::string>> Modules;
+        const auto HasModule = [&](const PackageMetadataStore& Owner, const std::string& ModulePath) -> std::expected<bool, MetaError>
+        {
+            auto [It, Inserted] = Modules.try_emplace(&Owner);
+            if (Inserted)
+            {
+                for (const auto HeaderRef : Owner.manifest().ModuleHeaderRefs)
+                {
+                    INK_TRY_ASSIGN(auto Header, Owner.container().readRecord(HeaderRef, MetaRecordKind::ModuleHeader));
+                    LocalRef Name;
+                    INK_RETURN_UNEXPECTED_IF(!Header.readLocalRef(Name), makeDepError(MetaErrorKind::InvalidRecordPayload, Owner.artifactPath(), "missing module name", HeaderRef.SectionKind, HeaderRef.RecordIndex));
+                    INK_TRY_ASSIGN(auto Path, Owner.readUtf8String(Name));
+                    It->second.insert(std::move(Path));
+                }
+            }
+            return !ModulePath.empty() && It->second.contains(ModulePath);
+        };
         for (const LocalRef Ref : FileDepRefs)
         {
-            auto Rec = Store.container().readRecord(Ref, MetaRecordKind::ExternalFileDepRecord);
-            if (!Rec)
-            {
-                return std::unexpected(std::move(Rec.error()));
-            }
+            INK_TRY_ASSIGN(auto Rec, Store.container().readRecord(Ref, MetaRecordKind::ExternalFileDepRecord));
+            LocalRef BaseModuleRef;
+            LocalRef ConsumerRef;
             LocalRef SrcPkgRef;
             LocalRef ExecPkgRef;
-            bool SrcAbs = false;
-            bool SrcOut = false;
-            bool ExecAbs = false;
-            bool ExecOut = false;
-            std::string ReadKindStr;
             LocalRef RawPathRef;
             LocalRef BaseDirRef;
             LocalRef ResolvedPathRef;
-            bool ReadSucceeded = false;
-            std::uint64_t ContentSize = 0ULL;
-            core::Sha256Digest ExpectedSha{};
-            if (!Rec->readLocalRef(SrcPkgRef) || !Rec->readLocalRef(ExecPkgRef) || !Rec->readBool(SrcAbs) || !Rec->readBool(SrcOut) || !Rec->readBool(ExecAbs) || !Rec->readBool(ExecOut) || !Rec->readFramedString(ReadKindStr) || !Rec->readLocalRef(RawPathRef) || !Rec->readLocalRef(BaseDirRef) || !Rec->readLocalRef(ResolvedPathRef) || !Rec->readBool(ReadSucceeded) || !Rec->readULEB128(ContentSize) || !Rec->readSha256(ExpectedSha) || !Rec->atEnd())
+            std::string ReadKindStr;
+            bool HasDigest = false;
+            sema::ExternalFileDepEntry Old;
+            if (!Rec.readLocalRef(BaseModuleRef) || !Rec.readLocalRef(ConsumerRef) || !Rec.readLocalRef(SrcPkgRef) || !Rec.readLocalRef(ExecPkgRef) || !Rec.readLocalRef(RawPathRef) || !Rec.readFramedString(ReadKindStr) || !Rec.readLocalRef(BaseDirRef) || !Rec.readLocalRef(ResolvedPathRef) || !Rec.readBool(Old.ReadSucceeded) || !Rec.readULEB128(Old.ContentSize) || !Rec.readBool(HasDigest) || (HasDigest && !Rec.readSha256(Old.ContentSha256)) || !Rec.atEnd())
             {
                 return std::unexpected(makeDepError(MetaErrorKind::InvalidRecordPayload, Store.artifactPath(), "malformed ExternalFileDepRecord", Ref.SectionKind, Ref.RecordIndex));
             }
-            auto ResolvedPath = Store.readUtf8String(ResolvedPathRef);
-            if (!ResolvedPath)
-            {
-                return std::unexpected(std::move(ResolvedPath.error()));
-            }
-            const std::filesystem::path FsPath = toFsPath(*ResolvedPath);
-            std::error_code Ec;
-            const bool Exists = std::filesystem::is_regular_file(FsPath, Ec);
-            if (!ReadSucceeded)
-            {
-                if (Exists)
-                {
-                    return false;
-                }
-                continue;
-            }
-            if (!Exists || Ec)
-            {
-                return false;
-            }
-            const auto Size = std::filesystem::file_size(FsPath, Ec);
-            if (Ec || Size != ContentSize)
-            {
-                return false;
-            }
-            auto Frozen = openFileFrozenBytes(*ResolvedPath);
-            if (!Frozen)
-            {
-                return false;
-            }
-            auto ActualSha = hashFrozenBytes(**Frozen);
-            if (!ActualSha || *ActualSha != ExpectedSha)
-            {
-                return false;
-            }
+            const auto Kind = wire::parseFileReadKind(ReadKindStr);
+            INK_RETURN_IF(!Kind || Old.ReadSucceeded != HasDigest || (!Old.ReadSucceeded && Old.ContentSize != 0U) || !ResolvedPathRef.isValid(), false);
+            Old.ReadKind = *Kind;
+            INK_TRY_ASSIGN(const auto BaseModule, Store.readUtf8String(BaseModuleRef));
+            INK_TRY_ASSIGN(const auto Consumer, Store.readUtf8String(ConsumerRef));
+            INK_TRY_ASSIGN(Old.SourcePackage, Store.readUtf8String(SrcPkgRef));
+            INK_TRY_ASSIGN(Old.ExecutingPackage, Store.readUtf8String(ExecPkgRef));
+            INK_TRY_ASSIGN(Old.RawPath, Store.readUtf8String(RawPathRef));
+            INK_TRY_ASSIGN(Old.BaseDirectory, Store.readUtf8String(BaseDirRef));
+            INK_TRY_ASSIGN(Old.ResolvedCanonicalPath, Store.readUtf8String(ResolvedPathRef));
+            const auto* BaseOwner = Old.SourcePackage == Store.packageName() ? &Store : CurrentDependencies.findPackage(Old.SourcePackage);
+            INK_RETURN_IF(!BaseOwner || Store.packageName() != Old.ExecutingPackage, false);
+            INK_TRY_ASSIGN(const bool KnownSource, HasModule(*BaseOwner, BaseModule));
+            INK_TRY_ASSIGN(const bool KnownConsumer, HasModule(Store, Consumer));
+            INK_RETURN_IF(!KnownSource || !KnownConsumer || !Session.sandboxFileReader().replayDependency(Old), false);
         }
         return true;
     }
 
     std::expected<bool, MetaError> InkMetaDependencyVerifier::canReuseCodeArtifact(const PackageMetadataStore& Store, const BackendBuildKey& Backend, CompanionArtifactKind ArtifactKind) const
     {
-        auto InputsOpt = decodeBuildInputs(Store);
+        auto InputsOpt = inputsFor(Store);
         if (!InputsOpt)
         {
             return std::unexpected(std::move(InputsOpt.error()));
         }
-        if (!InputsOpt->has_value())
+        if (*InputsOpt == nullptr)
         {
             return false;
         }
@@ -667,12 +676,12 @@ namespace ink::inkmeta
 
     std::expected<std::optional<std::vector<core::Diagnostic>>, MetaError> InkMetaDependencyVerifier::restoreSemanticWarnings(const PackageMetadataStore& Store) const
     {
-        auto InputsOpt = decodeBuildInputs(Store);
+        auto InputsOpt = inputsFor(Store);
         if (!InputsOpt)
         {
             return std::unexpected(std::move(InputsOpt.error()));
         }
-        if (!InputsOpt->has_value())
+        if (*InputsOpt == nullptr)
         {
             return std::nullopt;
         }

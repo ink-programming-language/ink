@@ -1,3 +1,4 @@
+#include "ink/toolchain/cli/arguments.h"
 #include "ink/toolchain/testing/test_runner.h"
 
 #include "ink/codegen/backend_emitter.h"
@@ -6,14 +7,18 @@
 #include "ink/core/diagnostic/diagnostic_formatter.h"
 #include "ink/core/name/name_pool.h"
 #include "ink/core/source/source_manager.h"
+#include "ink/core/support/expected.h"
+#include "ink/core/support/hex.h"
 #include "ink/core/support/native_path.h"
 #include "ink/core/support/sha256.h"
+#include "ink/core/support/subprocess.h"
 #include "ink/frontend/context.h"
 #include "ink/frontend/tokenizer/tokenizer.h"
 #include "ink/hir/hir_builder.h"
 #include "ink/hir/hir_module.h"
 #include "ink/inkmeta/inkmeta_serializer.h"
 #include "ink/inkmeta/package_metadata_store.h"
+#include "ink/runtime/trap_event.h"
 #include "ink/sema/comptime/comptime_value.h"
 #include "ink/sema/diagnostics/lint_registry.h"
 #include "ink/sema/driver/sema_driver.h"
@@ -41,50 +46,57 @@
 #include <unordered_map>
 #include <unordered_set>
 
-#if defined(_WIN32)
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#else
-#include <fcntl.h>
-#include <poll.h>
-#include <signal.h>
-#include <sys/types.h>
-#include <sys/wait.h>
-#include <unistd.h>
-#endif
-
 namespace ink::toolchain::testing
 {
     namespace
     {
         namespace fs = std::filesystem;
 
-        fs::path toFsPath(std::string_view Text)
+        constexpr std::uint32_t MaxKnownTrapCode = []() constexpr noexcept
         {
-            if (auto Parsed = core::pathFromUtf8(Text))
+            std::uint32_t MaxCode = 0U;
+#define INK_TRAP_CODE(Name, CName, Code, Spelling)  \
+    if (static_cast<std::uint32_t>(Code) > MaxCode) \
+    {                                               \
+        MaxCode = static_cast<std::uint32_t>(Code); \
+    }
+#include "ink/core/support/trap_codes.def"
+#undef INK_TRAP_CODE
+            return MaxCode;
+        }();
+
+        void appendPreprocConfigEntries(const frontend::preprocessor::PreprocessorStandardOptions& PreprocOpts, std::vector<driver::DriverConfigEntry>& Out)
+        {
+            for (const auto& [K, V] : PreprocOpts.ConfigEntries)
             {
-                return std::move(*Parsed);
+                driver::DriverConfigEntry Entry;
+                Entry.Key = K;
+                if (const auto* B = std::get_if<bool>(&V.Storage))
+                {
+                    Entry.Value = *B;
+                }
+                else if (const auto* I = std::get_if<std::int64_t>(&V.Storage))
+                {
+                    Entry.Value = *I;
+                }
+                else if (const auto* S = std::get_if<std::string>(&V.Storage))
+                {
+                    Entry.Value = *S;
+                }
+                Out.push_back(std::move(Entry));
             }
-            return fs::path(std::string(Text));
         }
 
-        std::string toUtf8Path(const fs::path& Path)
+        std::expected<void, core::Diagnostic> ensureTestDirectory(const fs::path& Directory)
         {
-            const auto U8 = Path.u8string();
-            return std::string(reinterpret_cast<const char*>(U8.data()), U8.size());
-        }
-
-        std::string toLowerHex(std::span<const std::uint8_t> Bytes)
-        {
-            static constexpr char Hex[] = "0123456789abcdef";
-            std::string Out;
-            Out.reserve(Bytes.size() * 2U);
-            for (const std::uint8_t B : Bytes)
+            std::error_code Ec;
+            fs::create_directories(Directory, Ec);
+            if (Ec)
             {
-                Out.push_back(Hex[(B >> 4U) & 0xFU]);
-                Out.push_back(Hex[B & 0xFU]);
+                INK_TRY_ASSIGN(const auto Path, cli::formatPath(Directory));
+                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceCacheIoFailed>({}, Path, "failed to create test directory: " + Ec.message()));
             }
-            return Out;
+            return {};
         }
 
         std::string sanitizePackageSegment(std::string_view Input)
@@ -124,25 +136,6 @@ namespace ink::toolchain::testing
                     return Candidate;
                 }
             }
-        }
-
-        std::string computeCasesDigest(std::span<const TestCaseDescriptor> Cases)
-        {
-            core::Sha256Hasher Hasher;
-            for (const auto& C : Cases)
-            {
-                Hasher.update(C.CanonicalTestName);
-                Hasher.update("\x01");
-                Hasher.update(C.UnitDeclKeyBytes);
-                Hasher.update("\x01");
-                Hasher.update(C.UnitDispatchSymbol);
-                Hasher.update("\x01");
-                Hasher.update(std::to_string(C.UnitOrdinal));
-                Hasher.update("\x01");
-                Hasher.update(C.SourcePath);
-                Hasher.update("\n");
-            }
-            return toLowerHex(Hasher.finalize());
         }
 
         bool matchesFilters(std::string_view Name, std::span<const std::string> Filters, bool Exact)
@@ -219,506 +212,45 @@ namespace ink::toolchain::testing
             return Tokens;
         }
 
-        struct ChildExecOutcome
+        core::SubprocessResult runTestChildProcess(const std::vector<std::string>& Argv, std::uint64_t TimeoutMillis, bool InheritStdout, bool InheritStderr)
         {
-                bool SpawnFailed = false;
-                bool TimedOut = false;
-                int ExitCode = -1;
-                std::string StdoutText;
-                std::string StderrText;
-                std::vector<std::uint8_t> EventBytes;
-                std::string ErrorMessage;
-        };
-
-#if defined(_WIN32)
-        std::wstring utf8ToWide(std::string_view Text)
-        {
-            if (Text.empty())
-            {
-                return {};
-            }
-            const int Needed = MultiByteToWideChar(CP_UTF8, 0, Text.data(), static_cast<int>(Text.size()), nullptr, 0);
-            if (Needed <= 0)
-            {
-                return {};
-            }
-            std::wstring Out(static_cast<std::size_t>(Needed), L'\0');
-            MultiByteToWideChar(CP_UTF8, 0, Text.data(), static_cast<int>(Text.size()), Out.data(), Needed);
-            return Out;
-        }
-
-        std::wstring quoteWinArg(const std::wstring& Arg)
-        {
-            if (!Arg.empty() && Arg.find_first_of(L" \t\n\v\"") == std::wstring::npos)
-            {
-                return Arg;
-            }
-            std::wstring Out;
-            Out.push_back(L'"');
-            for (std::size_t I = 0U; I < Arg.size(); ++I)
-            {
-                std::size_t Backslashes = 0U;
-                while (I < Arg.size() && Arg[I] == L'\\')
-                {
-                    ++Backslashes;
-                    ++I;
-                }
-                if (I == Arg.size())
-                {
-                    Out.append(Backslashes * 2U, L'\\');
-                    break;
-                }
-                if (Arg[I] == L'"')
-                {
-                    Out.append(Backslashes * 2U + 1U, L'\\');
-                    Out.push_back(L'"');
-                }
-                else
-                {
-                    Out.append(Backslashes, L'\\');
-                    Out.push_back(Arg[I]);
-                }
-            }
-            Out.push_back(L'"');
-            return Out;
-        }
-
-        void drainWinPipe(HANDLE ReadHandle, std::vector<std::uint8_t>& Out)
-        {
-            char Buf[4096];
-            DWORD ReadBytes = 0U;
-            while (ReadFile(ReadHandle, Buf, sizeof(Buf), &ReadBytes, nullptr) && ReadBytes > 0U)
-            {
-                Out.insert(Out.end(), reinterpret_cast<const std::uint8_t*>(Buf), reinterpret_cast<const std::uint8_t*>(Buf) + ReadBytes);
-            }
-        }
-
-        std::vector<wchar_t> buildChildEnvironmentBlock(std::uint64_t EventHandleVal)
-        {
-            std::vector<std::wstring> Entries;
-            if (LPWCH RawEnv = GetEnvironmentStringsW(); RawEnv != nullptr)
-            {
-                const wchar_t* Cursor = RawEnv;
-                while (*Cursor != L'\0')
-                {
-                    std::wstring Entry(Cursor);
-                    Cursor += Entry.size() + 1U;
-                    // Strip any inherited INK_TEST_EVENT_* variables to avoid stale handle inheritance.
-                    std::wstring UpperPrefix = Entry.substr(0U, std::min<std::size_t>(Entry.size(), 24U));
-                    for (wchar_t& C : UpperPrefix)
-                    {
-                        if (C >= L'a' && C <= L'z')
-                        {
-                            C = static_cast<wchar_t>(C - L'a' + L'A');
-                        }
-                    }
-                    if (UpperPrefix.starts_with(L"INK_TEST_EVENT_HANDLE=") || UpperPrefix.starts_with(L"INK_TEST_EVENT_FD="))
-                    {
-                        continue;
-                    }
-                    Entries.push_back(std::move(Entry));
-                }
-                FreeEnvironmentStringsW(RawEnv);
-            }
-            Entries.push_back(L"INK_TEST_EVENT_HANDLE=" + std::to_wstring(EventHandleVal));
-            std::vector<wchar_t> Block;
-            for (const auto& E : Entries)
-            {
-                Block.insert(Block.end(), E.begin(), E.end());
-                Block.push_back(L'\0');
-            }
-            Block.push_back(L'\0');
-            return Block;
-        }
-
-        ChildExecOutcome runTestChildProcess(const std::vector<std::string>& Argv, std::uint64_t TimeoutMillis, bool InheritStdout, bool InheritStderr)
-        {
-            ChildExecOutcome Out;
+            core::SubprocessResult Out;
             if (Argv.empty())
             {
                 Out.SpawnFailed = true;
                 Out.ErrorMessage = "empty test command";
                 return Out;
             }
-
-            SECURITY_ATTRIBUTES Sa{};
-            Sa.nLength = sizeof(Sa);
-            Sa.bInheritHandle = TRUE;
-
-            HANDLE EventRead = nullptr;
-            HANDLE EventWrite = nullptr;
-            if (!CreatePipe(&EventRead, &EventWrite, &Sa, 0U))
+            const auto ExePath = core::pathFromUtf8(Argv.front());
+            if (!ExePath)
             {
                 Out.SpawnFailed = true;
-                Out.ErrorMessage = "CreatePipe failed for test event channel";
+                Out.ErrorMessage = "invalid UTF-8 test executable path";
                 return Out;
             }
-            SetHandleInformation(EventRead, HANDLE_FLAG_INHERIT, 0U);
-
-            HANDLE StdoutRead = nullptr;
-            HANDLE StdoutWrite = nullptr;
-            HANDLE StderrRead = nullptr;
-            HANDLE StderrWrite = nullptr;
-            if (!InheritStdout)
-            {
-                if (!CreatePipe(&StdoutRead, &StdoutWrite, &Sa, 0U))
-                {
-                    CloseHandle(EventRead);
-                    CloseHandle(EventWrite);
-                    Out.SpawnFailed = true;
-                    Out.ErrorMessage = "CreatePipe failed for stdout";
-                    return Out;
-                }
-                SetHandleInformation(StdoutRead, HANDLE_FLAG_INHERIT, 0U);
-            }
-            if (!InheritStderr)
-            {
-                if (!CreatePipe(&StderrRead, &StderrWrite, &Sa, 0U))
-                {
-                    CloseHandle(EventRead);
-                    CloseHandle(EventWrite);
-                    if (StdoutRead)
-                    {
-                        CloseHandle(StdoutRead);
-                        CloseHandle(StdoutWrite);
-                    }
-                    Out.SpawnFailed = true;
-                    Out.ErrorMessage = "CreatePipe failed for stderr";
-                    return Out;
-                }
-                SetHandleInformation(StderrRead, HANDLE_FLAG_INHERIT, 0U);
-            }
-
-            std::wstring CmdLine;
-            for (std::size_t I = 0U; I < Argv.size(); ++I)
-            {
-                if (I > 0U)
-                {
-                    CmdLine.push_back(L' ');
-                }
-                CmdLine.append(quoteWinArg(utf8ToWide(Argv[I])));
-            }
-
-            // Restrict inherited handles strictly to the child's own event/stdout/stderr handles using STARTUPINFOEXW
-            // so parallel tests never inherit another test's write handles!
-            std::vector<HANDLE> InheritList;
-            InheritList.push_back(EventWrite);
-            if (StdoutWrite != nullptr)
-            {
-                InheritList.push_back(StdoutWrite);
-            }
-            if (StderrWrite != nullptr)
-            {
-                InheritList.push_back(StderrWrite);
-            }
-
-            SIZE_T AttrListSize = 0U;
-            InitializeProcThreadAttributeList(nullptr, 1U, 0U, &AttrListSize);
-            std::vector<std::uint8_t> AttrBuf(AttrListSize);
-            auto* AttrList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(AttrBuf.data());
-            const bool HasAttrList = InitializeProcThreadAttributeList(AttrList, 1U, 0U, &AttrListSize) && UpdateProcThreadAttribute(AttrList, 0U, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, InheritList.data(), InheritList.size() * sizeof(HANDLE), nullptr, nullptr);
-
-            STARTUPINFOEXW SiEx{};
-            SiEx.StartupInfo.cb = HasAttrList ? sizeof(STARTUPINFOEXW) : sizeof(STARTUPINFOW);
-            SiEx.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-            SiEx.StartupInfo.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-            SiEx.StartupInfo.hStdOutput = InheritStdout ? GetStdHandle(STD_OUTPUT_HANDLE) : StdoutWrite;
-            SiEx.StartupInfo.hStdError = InheritStderr ? GetStdHandle(STD_ERROR_HANDLE) : StderrWrite;
-            SiEx.lpAttributeList = HasAttrList ? AttrList : nullptr;
-
-            std::vector<wchar_t> EnvBlock = buildChildEnvironmentBlock(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(EventWrite)));
-            PROCESS_INFORMATION Pi{};
-            const DWORD Flags = CREATE_UNICODE_ENVIRONMENT | (HasAttrList ? EXTENDED_STARTUPINFO_PRESENT : 0U);
-            const BOOL Ok = CreateProcessW(nullptr, CmdLine.data(), nullptr, nullptr, TRUE, Flags, EnvBlock.data(), nullptr, &SiEx.StartupInfo, &Pi);
-
-            if (HasAttrList)
-            {
-                DeleteProcThreadAttributeList(AttrList);
-            }
-            // Immediately close parent's write ends so EOF is seen as soon as the child exits.
-            CloseHandle(EventWrite);
-            if (StdoutWrite)
-            {
-                CloseHandle(StdoutWrite);
-            }
-            if (StderrWrite)
-            {
-                CloseHandle(StderrWrite);
-            }
-
-            if (!Ok)
-            {
-                const DWORD Err = GetLastError();
-                CloseHandle(EventRead);
-                if (StdoutRead)
-                {
-                    CloseHandle(StdoutRead);
-                }
-                if (StderrRead)
-                {
-                    CloseHandle(StderrRead);
-                }
-                Out.SpawnFailed = true;
-                Out.ErrorMessage = "CreateProcessW failed (error=" + std::to_string(Err) + ")";
-                return Out;
-            }
-
-            // Concurrently drain event pipe, stdout, and stderr so child never blocks on pipe buffers.
-            std::vector<std::uint8_t> RawStdout;
-            std::vector<std::uint8_t> RawStderr;
-            std::thread EventReader([&]()
-                                    {
-                                        drainWinPipe(EventRead, Out.EventBytes);
-                                    });
-            std::thread StdoutReader;
-            if (StdoutRead)
-            {
-                StdoutReader = std::thread([&]()
-                                           {
-                                               drainWinPipe(StdoutRead, RawStdout);
-                                           });
-            }
-            std::thread StderrReader;
-            if (StderrRead)
-            {
-                StderrReader = std::thread([&]()
-                                           {
-                                               drainWinPipe(StderrRead, RawStderr);
-                                           });
-            }
-
-            const DWORD WaitMs = TimeoutMillis == 0U ? INFINITE : static_cast<DWORD>(std::min<std::uint64_t>(TimeoutMillis, 0xFFFFFFFEULL));
-            const DWORD WaitRes = WaitForSingleObject(Pi.hProcess, WaitMs);
-            if (WaitRes == WAIT_TIMEOUT)
-            {
-                Out.TimedOut = true;
-                TerminateProcess(Pi.hProcess, 137U);
-                WaitForSingleObject(Pi.hProcess, 5000U);
-            }
-            DWORD Code = 0U;
-            GetExitCodeProcess(Pi.hProcess, &Code);
-            Out.ExitCode = static_cast<int>(Code);
-
-            CloseHandle(Pi.hThread);
-            CloseHandle(Pi.hProcess);
-
-            if (EventReader.joinable())
-            {
-                EventReader.join();
-            }
-            if (StdoutReader.joinable())
-            {
-                StdoutReader.join();
-            }
-            if (StderrReader.joinable())
-            {
-                StderrReader.join();
-            }
-            CloseHandle(EventRead);
-            if (StdoutRead)
-            {
-                CloseHandle(StdoutRead);
-            }
-            if (StderrRead)
-            {
-                CloseHandle(StderrRead);
-            }
-
-            Out.StdoutText.assign(reinterpret_cast<const char*>(RawStdout.data()), RawStdout.size());
-            Out.StderrText.assign(reinterpret_cast<const char*>(RawStderr.data()), RawStderr.size());
-            return Out;
-        }
+            core::SubprocessOptions Opts;
+            Opts.Executable = *ExePath;
+            Opts.Args.assign(Argv.begin() + 1, Argv.end());
+            Opts.ResolveInPath = Argv.front().find_first_of("/\\") == std::string::npos;
+            Opts.CaptureStdout = !InheritStdout;
+            Opts.CaptureStderr = !InheritStderr;
+            Opts.CaptureExtraPipe = true;
+#if INK_PLATFORM_WINDOWS
+            Opts.ExtraPipeEnvVar = INK_TEST_EVENT_ENV_WIN;
+            Opts.EnvOverrides.emplace_back(INK_TEST_EVENT_ENV_POSIX, std::nullopt);
 #else
-        ChildExecOutcome runTestChildProcess(const std::vector<std::string>& Argv, std::uint64_t TimeoutMillis, bool InheritStdout, bool InheritStderr)
-        {
-            ChildExecOutcome Out;
-            if (Argv.empty())
-            {
-                Out.SpawnFailed = true;
-                Out.ErrorMessage = "empty test command";
-                return Out;
-            }
-            int EventPipe[2] = {-1, -1};
-            int StdoutPipe[2] = {-1, -1};
-            int StderrPipe[2] = {-1, -1};
-            if (pipe(EventPipe) != 0)
-            {
-                Out.SpawnFailed = true;
-                Out.ErrorMessage = "pipe failed for test event channel";
-                return Out;
-            }
-            fcntl(EventPipe[0], F_SETFD, FD_CLOEXEC);
-            if (!InheritStdout && pipe(StdoutPipe) != 0)
-            {
-                close(EventPipe[0]);
-                close(EventPipe[1]);
-                Out.SpawnFailed = true;
-                Out.ErrorMessage = "pipe failed for stdout";
-                return Out;
-            }
-            if (!InheritStderr && pipe(StderrPipe) != 0)
-            {
-                close(EventPipe[0]);
-                close(EventPipe[1]);
-                if (!InheritStdout)
-                {
-                    close(StdoutPipe[0]);
-                    close(StdoutPipe[1]);
-                }
-                Out.SpawnFailed = true;
-                Out.ErrorMessage = "pipe failed for stderr";
-                return Out;
-            }
-
-            const pid_t Pid = fork();
-            if (Pid < 0)
-            {
-                Out.SpawnFailed = true;
-                Out.ErrorMessage = "fork failed";
-                close(EventPipe[0]);
-                close(EventPipe[1]);
-                if (!InheritStdout)
-                {
-                    close(StdoutPipe[0]);
-                    close(StdoutPipe[1]);
-                }
-                if (!InheritStderr)
-                {
-                    close(StderrPipe[0]);
-                    close(StderrPipe[1]);
-                }
-                return Out;
-            }
-            if (Pid == 0)
-            {
-                close(EventPipe[0]);
-                if (!InheritStdout)
-                {
-                    close(StdoutPipe[0]);
-                    dup2(StdoutPipe[1], STDOUT_FILENO);
-                    close(StdoutPipe[1]);
-                }
-                if (!InheritStderr)
-                {
-                    close(StderrPipe[0]);
-                    dup2(StderrPipe[1], STDERR_FILENO);
-                    close(StderrPipe[1]);
-                }
-                unsetenv("INK_TEST_EVENT_HANDLE");
-                const std::string FdStr = std::to_string(EventPipe[1]);
-                setenv("INK_TEST_EVENT_FD", FdStr.c_str(), 1);
-                std::vector<char*> ExecArgv;
-                ExecArgv.reserve(Argv.size() + 1U);
-                for (const auto& A : Argv)
-                {
-                    ExecArgv.push_back(const_cast<char*>(A.c_str()));
-                }
-                ExecArgv.push_back(nullptr);
-                execvp(ExecArgv[0], ExecArgv.data());
-                _exit(127);
-            }
-
-            close(EventPipe[1]);
-            if (!InheritStdout)
-            {
-                close(StdoutPipe[1]);
-            }
-            if (!InheritStderr)
-            {
-                close(StderrPipe[1]);
-            }
-
-            auto DrainFd = [](int Fd, std::vector<std::uint8_t>& Buf)
-            {
-                char Tmp[4096];
-                ssize_t N = 0;
-                while ((N = read(Fd, Tmp, sizeof(Tmp))) > 0)
-                {
-                    Buf.insert(Buf.end(), reinterpret_cast<const std::uint8_t*>(Tmp), reinterpret_cast<const std::uint8_t*>(Tmp) + N);
-                }
-            };
-            std::vector<std::uint8_t> RawStdout;
-            std::vector<std::uint8_t> RawStderr;
-            std::thread EvT([&]()
-                            {
-                                DrainFd(EventPipe[0], Out.EventBytes);
-                            });
-            std::thread OutT;
-            if (!InheritStdout)
-            {
-                OutT = std::thread([&]()
-                                   {
-                                       DrainFd(StdoutPipe[0], RawStdout);
-                                   });
-            }
-            std::thread ErrT;
-            if (!InheritStderr)
-            {
-                ErrT = std::thread([&]()
-                                   {
-                                       DrainFd(StderrPipe[0], RawStderr);
-                                   });
-            }
-
-            const auto Deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(TimeoutMillis == 0U ? 600000ULL : TimeoutMillis);
-            int Status = 0;
-            while (true)
-            {
-                const pid_t W = waitpid(Pid, &Status, WNOHANG);
-                if (W == Pid)
-                {
-                    break;
-                }
-                if (std::chrono::steady_clock::now() >= Deadline)
-                {
-                    Out.TimedOut = true;
-                    kill(Pid, SIGKILL);
-                    waitpid(Pid, &Status, 0);
-                    break;
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
-            }
-            if (WIFEXITED(Status))
-            {
-                Out.ExitCode = WEXITSTATUS(Status);
-            }
-            else if (WIFSIGNALED(Status))
-            {
-                Out.ExitCode = 128 + WTERMSIG(Status);
-            }
-
-            if (EvT.joinable())
-            {
-                EvT.join();
-            }
-            if (OutT.joinable())
-            {
-                OutT.join();
-            }
-            if (ErrT.joinable())
-            {
-                ErrT.join();
-            }
-            close(EventPipe[0]);
-            if (!InheritStdout)
-            {
-                close(StdoutPipe[0]);
-            }
-            if (!InheritStderr)
-            {
-                close(StderrPipe[0]);
-            }
-            Out.StdoutText.assign(reinterpret_cast<const char*>(RawStdout.data()), RawStdout.size());
-            Out.StderrText.assign(reinterpret_cast<const char*>(RawStderr.data()), RawStderr.size());
-            return Out;
-        }
+            Opts.ExtraPipeEnvVar = INK_TEST_EVENT_ENV_POSIX;
+            Opts.EnvOverrides.emplace_back(INK_TEST_EVENT_ENV_WIN, std::nullopt);
 #endif
+            Opts.TimeoutMillis = TimeoutMillis;
+            return core::runSubprocess(Opts);
+        }
 
         // Evaluate child exit status + binary TRAP event channel per testing.md#测试进程事件.
-        void evaluateChildOutcome(const ChildExecOutcome& Child, const TestCaseDescriptor& Desc, TestCaseOutcome& Out)
+        void evaluateChildOutcome(const core::SubprocessResult& Child, const TestCaseDescriptor& Desc, TestCaseOutcome& Out)
         {
-            Out.CapturedStdout = Child.StdoutText;
-            Out.CapturedStderr = Child.StderrText;
+            Out.CapturedStdout = Child.Stdout;
+            Out.CapturedStderr = Child.Stderr;
 
             if (Child.SpawnFailed)
             {
@@ -734,15 +266,15 @@ namespace ink::toolchain::testing
             }
 
             // Parse strict 8-byte binary event packet: 'T','R','A','P' + little-endian uint32_t TrapKind.
-            const bool HasAnyEventBytes = !Child.EventBytes.empty();
+            const bool HasAnyEventBytes = !Child.ExtraPipeBytes.empty();
             std::optional<std::uint32_t> ValidTrapCode;
             bool EventMalformed = false;
             if (HasAnyEventBytes)
             {
-                if (Child.EventBytes.size() == 8U && Child.EventBytes[0] == 'T' && Child.EventBytes[1] == 'R' && Child.EventBytes[2] == 'A' && Child.EventBytes[3] == 'P')
+                if (Child.ExtraPipeBytes.size() == INK_TRAP_EVENT_PACKET_BYTES && Child.ExtraPipeBytes[0] == INK_TRAP_EVENT_MAGIC_0 && Child.ExtraPipeBytes[1] == INK_TRAP_EVENT_MAGIC_1 && Child.ExtraPipeBytes[2] == INK_TRAP_EVENT_MAGIC_2 && Child.ExtraPipeBytes[3] == INK_TRAP_EVENT_MAGIC_3)
                 {
-                    const std::uint32_t Reason = static_cast<std::uint32_t>(Child.EventBytes[4]) | (static_cast<std::uint32_t>(Child.EventBytes[5]) << 8U) | (static_cast<std::uint32_t>(Child.EventBytes[6]) << 16U) | (static_cast<std::uint32_t>(Child.EventBytes[7]) << 24U);
-                    if (Reason <= 12U)
+                    const std::uint32_t Reason = static_cast<std::uint32_t>(Child.ExtraPipeBytes[4]) | (static_cast<std::uint32_t>(Child.ExtraPipeBytes[5]) << 8U) | (static_cast<std::uint32_t>(Child.ExtraPipeBytes[6]) << 16U) | (static_cast<std::uint32_t>(Child.ExtraPipeBytes[7]) << 24U);
+                    if (Reason <= MaxKnownTrapCode)
                     {
                         ValidTrapCode = Reason;
                     }
@@ -760,7 +292,7 @@ namespace ink::toolchain::testing
             if (EventMalformed)
             {
                 Out.Status = TestStatus::Failed;
-                Out.FailureSummary = "corrupt or duplicate binary test trap event (" + std::to_string(Child.EventBytes.size()) + " bytes)";
+                Out.FailureSummary = "corrupt or duplicate binary test trap event (" + std::to_string(Child.ExtraPipeBytes.size()) + " bytes)";
                 return;
             }
 
@@ -813,100 +345,16 @@ namespace ink::toolchain::testing
 
         core::Diagnostic metaErrToDiag(const inkmeta::MetaError& Err)
         {
-            switch (Err.Kind)
-            {
-            case inkmeta::MetaErrorKind::ContainerCorrupted:
-                return core::makeDiagnostic<core::DiagnosticKind::InkMetaContainerCorrupted>({}, Err.ArtifactPath, Err.Message);
-            case inkmeta::MetaErrorKind::InvalidRecordPayload:
-                return core::makeDiagnostic<core::DiagnosticKind::InkMetaInvalidRecordPayload>({}, Err.ArtifactPath, Err.Message);
-            case inkmeta::MetaErrorKind::IncompatibleDependency:
-                return core::makeDiagnostic<core::DiagnosticKind::InkMetaIncompatibleDependency>({}, Err.ArtifactPath, Err.Message);
-            case inkmeta::MetaErrorKind::CapacityExceeded:
-                return core::makeDiagnostic<core::DiagnosticKind::InkMetaCapacityExceeded>({}, Err.ArtifactPath, Err.Message);
-            case inkmeta::MetaErrorKind::Io:
-                return core::makeDiagnostic<core::DiagnosticKind::DriverSourceReadFailed>({}, Err.ArtifactPath, Err.Message);
-            }
-            return core::makeDiagnostic<core::DiagnosticKind::InkMetaContainerCorrupted>({}, Err.ArtifactPath, Err.Message);
-        }
-
-        frontend::preprocessor::PreprocessorStandardOptions buildNodePreprocOptions(const workspace::PackageNode& Node, const workspace::WorkspaceGraph& Graph)
-        {
-            frontend::preprocessor::PreprocessorStandardOptions P;
-            P.Target = Graph.EffectiveTarget.Target;
-            P.Mode = (Graph.EffectiveProfile.BuildModeValue == driver::DriverBuildMode::Release) ? frontend::preprocessor::BuildMode::Release : frontend::preprocessor::BuildMode::Debug;
-            P.InkVersion = core::DefaultInkVersion;
-            for (const auto& [K, V] : Node.FeatureInputs)
-            {
-                P.FeatureEntries.emplace_back(K, V);
-            }
-            std::sort(P.FeatureEntries.begin(), P.FeatureEntries.end());
-            for (const auto& [K, V] : Node.EffectiveConfig)
-            {
-                if (const auto* B = std::get_if<bool>(&V))
-                {
-                    P.ConfigEntries.emplace_back(K, frontend::preprocessor::PreprocessorConfigValue{*B});
-                }
-                else if (const auto* I = std::get_if<std::int64_t>(&V))
-                {
-                    P.ConfigEntries.emplace_back(K, frontend::preprocessor::PreprocessorConfigValue{*I});
-                }
-                else if (const auto* S = std::get_if<std::string>(&V))
-                {
-                    P.ConfigEntries.emplace_back(K, frontend::preprocessor::PreprocessorConfigValue{*S});
-                }
-            }
-            return P;
-        }
-
-        std::vector<workspace::PackageSourceFile> buildPackageSourceFiles(const workspace::PackageNode& Node)
-        {
-            std::vector<workspace::PackageSourceFile> Out;
-            const fs::path SrcRoot = toFsPath(Node.Manifest.RootDir) / toFsPath(Node.Manifest.SourceRootRelPath);
-            for (const std::string& FileStr : Node.SourceFiles)
-            {
-                workspace::PackageSourceFile Entry;
-                Entry.PhysicalPath = toFsPath(FileStr);
-                std::error_code Ec;
-                const fs::path Rel = fs::relative(Entry.PhysicalPath, SrcRoot, Ec);
-                std::string RelStr = Ec ? toUtf8Path(Entry.PhysicalPath.filename()) : toUtf8Path(Rel);
-                std::replace(RelStr.begin(), RelStr.end(), '\\', '/');
-                if (RelStr.ends_with(".ink"))
-                {
-                    RelStr.resize(RelStr.size() - 4U);
-                }
-                if (RelStr == "mod")
-                {
-                    Entry.CanonicalModulePath = Node.Manifest.Name;
-                    Entry.IsDirectoryMod = true;
-                }
-                else if (RelStr.ends_with("/mod"))
-                {
-                    RelStr.resize(RelStr.size() - 4U);
-                    std::replace(RelStr.begin(), RelStr.end(), '/', '.');
-                    Entry.CanonicalModulePath = Node.Manifest.Name + "." + RelStr;
-                    Entry.IsDirectoryMod = true;
-                }
-                else
-                {
-                    std::replace(RelStr.begin(), RelStr.end(), '/', '.');
-                    Entry.CanonicalModulePath = Node.Manifest.Name + "." + RelStr;
-                }
-                Out.push_back(std::move(Entry));
-            }
-            return Out;
+            return inkmeta::metaErrorToDiagnostic(Err);
         }
 
         // Synthesize and link an independent executable root harness package for a unit-test package.
         // Verifies every UnitDispatchSymbol against the pinned unit-test .inkmeta RuntimeSymbol table and resolves WireEntityRef directly.
         std::expected<std::string, core::Diagnostic> buildUnitTestHarness(const workspace::WorkspaceGraph& Graph, const workspace::ArtifactCacheStore& Cache, const workspace::BuildPlanOptions& PlanOpts, const std::string& OwnerPackageName, const std::string& UnitMetaPath, const std::vector<std::pair<std::string, std::string>>& TransitiveDepMetas, std::span<const TestCaseDescriptor> AllUnitCases, core::DiagnosticEngine& Diagnostics)
         {
-            const fs::path HarnessDir = toFsPath(Cache.cacheRootDir()) / "test-harnesses" / sanitizePackageSegment(OwnerPackageName);
-            std::error_code Ec;
-            fs::create_directories(HarnessDir, Ec);
-            if (Ec)
-            {
-                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceCacheIoFailed>({}, toUtf8Path(HarnessDir), "failed to create harness directory: " + Ec.message()));
-            }
+            INK_TRY_ASSIGN(const auto CacheRoot, cli::parsePath(Cache.cacheRootDir()));
+            const fs::path HarnessDir = CacheRoot / "test-harnesses" / sanitizePackageSegment(OwnerPackageName);
+            INK_TRY(ensureTestDirectory(HarnessDir));
 
             // 1. Mount pinned unit-test package and its full dependency closure into a single PackageStoreRegistry.
             auto Registry = std::make_unique<inkmeta::PackageStoreRegistry>();
@@ -932,10 +380,8 @@ namespace ink::toolchain::testing
             {
                 for (const auto& [StdName, StdPath] : Graph.Sysroot->StdPackages)
                 {
-                    if (auto R = LoadDep(StdName, toUtf8Path(StdPath)); !R)
-                    {
-                        return std::unexpected(std::move(R.error()));
-                    }
+                    INK_TRY_ASSIGN(const auto StdMetadata, cli::formatPath(StdPath));
+                    INK_TRY(LoadDep(StdName, StdMetadata));
                 }
             }
             for (const auto& [DepName, DepPath] : TransitiveDepMetas)
@@ -1039,12 +485,13 @@ namespace ink::toolchain::testing
             }
 
             // 4. Register synthetic root module for harness and construct `func main(args: slice[string]) -> i32`.
-            auto SynthSrc = HarnessSources.tryAddSource(toUtf8Path(HarnessDir / "harness.ink"), "// synthesized unit test harness\n");
+            INK_TRY_ASSIGN(const auto HarnessSourcePath, cli::formatPath(HarnessDir / "harness.ink"));
+            auto SynthSrc = HarnessSources.tryAddSource(HarnessSourcePath, "// synthesized unit test harness\n");
             if (!SynthSrc)
             {
                 return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverArtifactWriteFailed>({}, HarnessPkgName, "failed to register synthetic harness source"));
             }
-            auto ModIdRes = Session.registerSourceModule(HarnessPkgName, HarnessPkgName, toUtf8Path(HarnessDir / "harness.ink"), false, *SynthSrc, nullptr);
+            auto ModIdRes = Session.registerSourceModule(HarnessPkgName, HarnessPkgName, HarnessSourcePath, false, *SynthSrc, nullptr);
             if (!ModIdRes)
             {
                 return std::unexpected(std::move(ModIdRes.error()));
@@ -1112,7 +559,7 @@ namespace ink::toolchain::testing
             const std::array<std::uint32_t, 1U> SingleArgMap{0U};
             const hir::HirExpr* ArgsRefForLen = Builder.buildSlotRef(ArgsSlot, SliceStringType, hir::PlaceCategory::ConstPlace, {});
             hir::HirCallDesc LenCallDesc;
-            LenCallDesc.Target = hir::HirIntrinsicCallTarget{hir::HirIntrinsicKind::SliceLength, 0U, SliceStringType, nullptr, {}, nullptr};
+            LenCallDesc.Target = hir::HirIntrinsicCallTarget{hir::HirIntrinsicKind::SliceLength, std::monostate{}, SliceStringType, nullptr, {}, nullptr};
             const std::array<const hir::HirExpr*, 1U> LenArgs{ArgsRefForLen};
             LenCallDesc.OrderedEvalArgs = LenArgs;
             LenCallDesc.ParamToEvalOrderMap = SingleArgMap;
@@ -1185,11 +632,11 @@ namespace ink::toolchain::testing
             }
 
             // 5. Emit object file & .inkmeta for harness, then link executable with ProgramLinker!
-            const fs::path HarnessObjPath = HarnessDir / (HarnessPkgName + (Graph.EffectiveTarget.Target.os() == target::TargetOS::Windows ? ".obj" : ".o"));
-            const fs::path HarnessMetaPath = HarnessDir / (HarnessPkgName + ".inkmeta");
-            const fs::path HarnessExePath = HarnessDir / (HarnessPkgName + (Graph.EffectiveTarget.Target.os() == target::TargetOS::Windows ? ".exe" : ""));
+            INK_TRY_ASSIGN(const auto HarnessObjPath, cli::formatPath(HarnessDir / (HarnessPkgName + (Graph.EffectiveTarget.Target.os() == target::TargetOS::Windows ? ".obj" : ".o"))));
+            INK_TRY_ASSIGN(const auto HarnessMetaPath, cli::formatPath(HarnessDir / (HarnessPkgName + ".inkmeta")));
+            INK_TRY_ASSIGN(const auto HarnessExePath, cli::formatPath(HarnessDir / (HarnessPkgName + (Graph.EffectiveTarget.Target.os() == target::TargetOS::Windows ? ".exe" : ""))));
 
-            auto PubRes = inkmeta::PackagePublication::begin(toUtf8Path(HarnessMetaPath), toUtf8Path(HarnessObjPath));
+            auto PubRes = inkmeta::PackagePublication::begin(HarnessMetaPath, HarnessObjPath);
             if (!PubRes)
             {
                 return std::unexpected(metaErrToDiag(PubRes.error()));
@@ -1204,7 +651,7 @@ namespace ink::toolchain::testing
             BackOpts.CodeModel = PlanOpts.ProfileOptions.CodeModel.value_or(codegen::CodeModelKind::Small);
 
             codegen::BackendOutputPaths BackPaths;
-            BackPaths.ObjectFilePath = toFsPath((*PubRes)->codeArtifactPath());
+            INK_TRY_ASSIGN(BackPaths.ObjectFilePath, cli::parsePath((*PubRes)->codeArtifactPath()));
 
             sema::TypeKeyEncoder TypeKeys(Session);
             if (!TypeKeys.prepareStableDeclKeys(HarnessMods))
@@ -1225,7 +672,7 @@ namespace ink::toolchain::testing
                 return std::unexpected(metaErrToDiag(SerRes.error()));
             }
 
-            LinkInputs.push_back({HarnessPkgName, toUtf8Path(HarnessMetaPath)});
+            LinkInputs.push_back({HarnessPkgName, HarnessMetaPath});
             driver::ProgramLinkRequest LinkReq;
             LinkReq.Kind = driver::LinkOutputKind::Executable;
             LinkReq.Target = Graph.EffectiveTarget;
@@ -1239,7 +686,7 @@ namespace ink::toolchain::testing
             LinkReq.NativeToolchainPath = PlanOpts.NativeToolchainPath;
             LinkReq.ParticipatingPackages = std::move(LinkInputs);
             LinkReq.LinkerChoice = PlanOpts.LinkerChoice;
-            LinkReq.OutputPath = toUtf8Path(HarnessExePath);
+            LinkReq.OutputPath = HarnessExePath;
             LinkReq.Cancel = PlanOpts.Cancel;
 
             // Add owner package's native libraries/search dirs if any.
@@ -1269,19 +716,15 @@ namespace ink::toolchain::testing
             {
                 return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverArtifactWriteFailed>({}, HarnessPkgName, "unit-test harness link cancelled"));
             }
-            return toUtf8Path(HarnessExePath);
+            return HarnessExePath;
         }
 
         // Compile & link a single standalone executable test file (integration test or doc test) against pinned dependency .inkmetas.
         std::expected<std::string, core::Diagnostic> buildStandaloneTestExecutable(const workspace::WorkspaceGraph& Graph, const workspace::ArtifactCacheStore& Cache, const workspace::BuildPlanOptions& PlanOpts, const std::string& DerivedPkgName, const fs::path& SourceFilePath, const std::vector<std::pair<std::string, std::string>>& DepMetas, const std::vector<std::string>& DirectDepNames, bool NoCore, const frontend::preprocessor::PreprocessorStandardOptions& PreprocOpts, core::DiagnosticEngine& Diagnostics)
         {
-            const fs::path OutDir = toFsPath(Cache.cacheRootDir()) / "test-bins" / sanitizePackageSegment(DerivedPkgName);
-            std::error_code Ec;
-            fs::create_directories(OutDir, Ec);
-            if (Ec)
-            {
-                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceCacheIoFailed>({}, toUtf8Path(OutDir), "failed to create test output directory: " + Ec.message()));
-            }
+            INK_TRY_ASSIGN(const auto CacheRoot, cli::parsePath(Cache.cacheRootDir()));
+            const fs::path OutDir = CacheRoot / "test-bins" / sanitizePackageSegment(DerivedPkgName);
+            INK_TRY(ensureTestDirectory(OutDir));
 
             const fs::path ExePath = OutDir / (DerivedPkgName + (Graph.EffectiveTarget.Target.os() == target::TargetOS::Windows ? ".exe" : ""));
             const fs::path MetaPath = OutDir / (DerivedPkgName + ".inkmeta");
@@ -1297,30 +740,13 @@ namespace ink::toolchain::testing
             Req.HasExplicitCrateType = true;
             Req.EmitKinds.push_back(driver::EmitKind::Link);
             Req.Features = PreprocOpts.FeatureEntries;
-            for (const auto& [K, V] : PreprocOpts.ConfigEntries)
-            {
-                driver::DriverConfigEntry Entry;
-                Entry.Key = K;
-                if (const auto* B = std::get_if<bool>(&V.Storage))
-                {
-                    Entry.Value = *B;
-                }
-                else if (const auto* I = std::get_if<std::int64_t>(&V.Storage))
-                {
-                    Entry.Value = *I;
-                }
-                else if (const auto* S = std::get_if<std::string>(&V.Storage))
-                {
-                    Entry.Value = *S;
-                }
-                Req.ConfigEntries.push_back(std::move(Entry));
-            }
+            appendPreprocConfigEntries(PreprocOpts, Req.ConfigEntries);
             std::unordered_set<std::string> DirectSet(DirectDepNames.begin(), DirectDepNames.end());
             for (const auto& [PkgName, Path] : DepMetas)
             {
                 driver::DriverExternDep Dep;
                 Dep.PackageName = PkgName;
-                Dep.InkMetaPath = toFsPath(Path);
+                INK_TRY_ASSIGN(Dep.InkMetaPath, cli::parsePath(Path));
                 Dep.IsDirect = DirectSet.contains(PkgName);
                 Req.ExternDeps.push_back(std::move(Dep));
             }
@@ -1331,7 +757,7 @@ namespace ink::toolchain::testing
             Req.CodeModel = PlanOpts.ProfileOptions.CodeModel.value_or(codegen::CodeModelKind::Small);
             if (!PlanOpts.ExplicitSysroot.empty())
             {
-                Req.ExplicitSysroot = toFsPath(PlanOpts.ExplicitSysroot);
+                INK_TRY_ASSIGN(Req.ExplicitSysroot, cli::parsePath(PlanOpts.ExplicitSysroot));
             }
             else if (Graph.Sysroot.has_value())
             {
@@ -1339,7 +765,7 @@ namespace ink::toolchain::testing
             }
             if (PlanOpts.NativeToolchainPath.has_value())
             {
-                Req.NativeToolchainPath = toFsPath(*PlanOpts.NativeToolchainPath);
+                INK_TRY_ASSIGN(Req.NativeToolchainPath, cli::parsePath(*PlanOpts.NativeToolchainPath));
             }
             Req.LinkerChoice = PlanOpts.LinkerChoice;
             Req.Cancel = PlanOpts.Cancel;
@@ -1361,7 +787,7 @@ namespace ink::toolchain::testing
                 }
                 return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverArtifactWriteFailed>({}, DerivedPkgName, "failed to compile standalone test executable"));
             }
-            return toUtf8Path(ExePath);
+            return cli::formatPath(ExePath);
         }
     } // namespace
 
@@ -1381,7 +807,12 @@ namespace ink::toolchain::testing
                 continue;
             }
             const workspace::PackageNode& Owner = SubGraph.Nodes[*OwnerOpt];
-            const auto PreprocOpts = buildNodePreprocOptions(Owner, SubGraph);
+            auto Check = workspace::makeCheckRequest(SubGraph, Owner, Options, {}, false, SubGraph.Sysroot);
+            if (!Check)
+            {
+                return std::unexpected(std::move(Check.error()));
+            }
+            const auto& PreprocOpts = *Check->Preprocessor;
             for (const auto& Group : Owner.UiGroups)
             {
                 UiCaseInput Case;
@@ -1401,40 +832,24 @@ namespace ink::toolchain::testing
                 Case.Compile.TargetInput.Triple = SubGraph.EffectiveTarget.NormalizedTriple;
                 if (!Options.ExplicitSysroot.empty())
                 {
-                    Case.Compile.ExplicitSysroot = toFsPath(Options.ExplicitSysroot);
+                    INK_TRY_ASSIGN(Case.Compile.ExplicitSysroot, cli::parsePath(Options.ExplicitSysroot));
                 }
                 else if (SubGraph.Sysroot.has_value())
                 {
                     Case.Compile.ExplicitSysroot = SubGraph.Sysroot->RootDir;
                 }
                 Case.Compile.Features = PreprocOpts.FeatureEntries;
-                for (const auto& [K, V] : PreprocOpts.ConfigEntries)
-                {
-                    driver::DriverConfigEntry Entry;
-                    Entry.Key = K;
-                    if (const auto* B = std::get_if<bool>(&V.Storage))
-                    {
-                        Entry.Value = *B;
-                    }
-                    else if (const auto* I = std::get_if<std::int64_t>(&V.Storage))
-                    {
-                        Entry.Value = *I;
-                    }
-                    else if (const auto* S = std::get_if<std::string>(&V.Storage))
-                    {
-                        Entry.Value = *S;
-                    }
-                    Case.Compile.ConfigEntries.push_back(std::move(Entry));
-                }
+                appendPreprocConfigEntries(PreprocOpts, Case.Compile.ConfigEntries);
 
                 for (const std::string& Src : Group.SourceFiles)
                 {
-                    Case.Compile.InputFiles.push_back(toFsPath(Src));
+                    INK_TRY_ASSIGN(auto SourcePath, cli::parsePath(Src));
+                    Case.Compile.InputFiles.push_back(std::move(SourcePath));
                 }
                 // Directory UI group specifies explicit PackageRoot; single top-level file uses single-file mapping.
                 if (Owner.UiRootDir.has_value() && Group.RootDir != *Owner.UiRootDir)
                 {
-                    Case.Compile.PackageRoot = toFsPath(Group.RootDir);
+                    INK_TRY_ASSIGN(Case.Compile.PackageRoot, cli::parsePath(Group.RootDir));
                 }
 
                 // Wire dependency .inkmetas built by the CompileFailUi test graph closure (if present in cache).
@@ -1444,11 +859,12 @@ namespace ink::toolchain::testing
                     const workspace::PackageNode& DepNode = SubGraph.Nodes[DepIdx];
                     const std::string MetaPath = DepNode.PrebuiltInkMetaPath.has_value() ? *DepNode.PrebuiltInkMetaPath : Cache.packageInkMetaPath(DepNode, SubGraph.EffectiveTarget.NormalizedTriple, ProfileDir, false);
                     std::error_code Ec;
-                    if (fs::is_regular_file(toFsPath(MetaPath), Ec) && !Ec)
+                    INK_TRY_ASSIGN(const auto NativeMeta, cli::parsePath(MetaPath));
+                    if (fs::is_regular_file(NativeMeta, Ec) && !Ec)
                     {
                         driver::DriverExternDep Ext;
                         Ext.PackageName = DepNode.Manifest.Name;
-                        Ext.InkMetaPath = toFsPath(MetaPath);
+                        Ext.InkMetaPath = NativeMeta;
                         Ext.IsDirect = (DepIdx == *OwnerOpt) || std::ranges::contains(Spec.DirectDepIndices, DepIdx) || std::ranges::contains(Owner.DirectDepIndices, DepIdx);
                         Case.Compile.ExternDeps.push_back(std::move(Ext));
                     }
@@ -1707,11 +1123,14 @@ namespace ink::toolchain::testing
 
                 const std::string Triple = UnitSubGraph.EffectiveTarget.NormalizedTriple;
                 const std::string ProfileName = UnitSubGraph.EffectiveProfile.Name;
-                const fs::path UnitCacheDir = toFsPath(Cache.cacheRootDir()) / "unit-builds" / sanitizePackageSegment(Owner.Manifest.Name);
-                std::error_code DirEc;
-                fs::create_directories(UnitCacheDir, DirEc);
-                const std::string UnitMetaPath = toUtf8Path(UnitCacheDir / (Owner.Manifest.Name + ".unit.inkmeta"));
-                const std::string UnitObjPath = toUtf8Path(UnitCacheDir / (Owner.Manifest.Name + (UnitSubGraph.EffectiveTarget.Target.os() == target::TargetOS::Windows ? ".unit.obj" : ".unit.o")));
+                INK_TRY_ASSIGN(const auto CacheRoot, cli::parsePath(Cache.cacheRootDir()));
+                const fs::path UnitCacheDir = CacheRoot / "unit-builds" / sanitizePackageSegment(Owner.Manifest.Name);
+                INK_TRY(ensureTestDirectory(UnitCacheDir));
+                INK_TRY_ASSIGN(const auto UnitMetaName, cli::parsePath(Owner.Manifest.Name + ".unit.inkmeta"));
+                INK_TRY_ASSIGN(const auto UnitObjName, cli::parsePath(Owner.Manifest.Name + (UnitSubGraph.EffectiveTarget.Target.os() == target::TargetOS::Windows ? ".unit.obj" : ".unit.o")));
+                INK_TRY_ASSIGN(const auto UnitMetaPath, cli::formatPath(UnitCacheDir / UnitMetaName));
+                const auto UnitObjFile = UnitCacheDir / UnitObjName;
+                INK_TRY_ASSIGN(const auto UnitObjPath, cli::formatPath(UnitObjFile));
 
                 core::SourceManager UnitSources;
                 core::CollectingDiagnosticConsumer UnitDiagSink;
@@ -1725,13 +1144,19 @@ namespace ink::toolchain::testing
                 BuildOpts.PackageSemVer = Owner.Manifest.Version.toString();
                 BuildOpts.PackageRootDir = Owner.Manifest.RootDir;
                 BuildOpts.SourceFilePaths = Owner.SourceFiles;
-                for (const auto& SrcFile : buildPackageSourceFiles(Owner))
+                auto Check = workspace::makeCheckRequest(UnitSubGraph, Owner, Request.BuildOptions, {}, false, UnitSubGraph.Sysroot);
+                if (!Check)
                 {
-                    BuildOpts.SourceInputs.push_back({toUtf8Path(SrcFile.PhysicalPath), SrcFile.CanonicalModulePath, SrcFile.IsDirectoryMod});
+                    return std::unexpected(std::move(Check.error()));
+                }
+                for (const auto& SrcFile : Check->Node.SourceFiles)
+                {
+                    INK_TRY_ASSIGN(auto PhysicalPath, cli::formatPath(SrcFile.PhysicalPath));
+                    BuildOpts.SourceInputs.push_back({std::move(PhysicalPath), SrcFile.CanonicalModulePath, SrcFile.IsDirectoryMod});
                 }
                 BuildOpts.Target = UnitSubGraph.EffectiveTarget.Target;
                 BuildOpts.NormalizedTriple = Triple;
-                BuildOpts.PreprocOptions = buildNodePreprocOptions(Owner, UnitSubGraph);
+                BuildOpts.PreprocOptions = *Check->Preprocessor;
                 BuildOpts.SessionOptions.CurrentPackageName = Owner.Manifest.Name;
                 BuildOpts.SessionOptions.PackageSemVer = Owner.Manifest.Version.toString();
                 BuildOpts.SessionOptions.PackageRootDir = Owner.Manifest.RootDir;
@@ -1754,13 +1179,14 @@ namespace ink::toolchain::testing
                 BuildOpts.CodeModel = Request.BuildOptions.ProfileOptions.CodeModel.value_or(codegen::CodeModelKind::Small);
                 BuildOpts.OutputInkMetaPath = UnitMetaPath;
                 BuildOpts.OutputCodeArtifactPath = UnitObjPath;
-                BuildOpts.BackendOutputs.ObjectFilePath = toFsPath(UnitObjPath);
+                BuildOpts.BackendOutputs.ObjectFilePath = UnitObjFile;
 
                 if (UnitSubGraph.Sysroot.has_value())
                 {
                     for (const auto& [StdName, StdPath] : UnitSubGraph.Sysroot->StdPackages)
                     {
-                        BuildOpts.Dependencies.push_back({StdName, toUtf8Path(StdPath), StdName == "std.builtin" || StdName == "std.core"});
+                        INK_TRY_ASSIGN(auto StdMetadata, cli::formatPath(StdPath));
+                        BuildOpts.Dependencies.push_back({StdName, std::move(StdMetadata), StdName == "std.builtin" || StdName == "std.core"});
                     }
                 }
                 for (const auto& [DName, DPath] : DepMetas)
@@ -1785,15 +1211,6 @@ namespace ink::toolchain::testing
                 PkgData.UnitMetaPath = UnitMetaPath;
                 PkgData.TransitiveMetas = std::move(DepMetas);
                 PkgData.AllCases = std::move(Sink.DiscoveredCases);
-
-                UnitDiscovery DiscRecord;
-                if (UnitBuildRes.PublishedPackage != nullptr)
-                {
-                    const auto Uuid = UnitBuildRes.PublishedPackage->buildUuid();
-                    std::copy(Uuid.begin(), Uuid.end(), DiscRecord.BuildUuid.begin());
-                }
-                DiscRecord.OrderedCasesDigest = computeCasesDigest(PkgData.AllCases);
-                DiscRecord.Cases = PkgData.AllCases;
 
                 for (std::size_t Idx = 0U; Idx < PkgData.AllCases.size(); ++Idx)
                 {
@@ -1826,12 +1243,13 @@ namespace ink::toolchain::testing
                 {
                     continue;
                 }
-                const fs::path RootFs = toFsPath(*Owner.IntegrationRootDir);
+                INK_TRY_ASSIGN(const fs::path RootFs, cli::parsePath(*Owner.IntegrationRootDir));
                 for (const std::string& FilePath : Owner.IntegrationSourceFiles)
                 {
                     std::error_code Ec;
-                    const fs::path Rel = fs::relative(toFsPath(FilePath), RootFs, Ec);
-                    std::string RelStr = Ec ? toUtf8Path(toFsPath(FilePath).filename()) : toUtf8Path(Rel);
+                    INK_TRY_ASSIGN(const auto NativeFile, cli::parsePath(FilePath));
+                    const fs::path Rel = fs::relative(NativeFile, RootFs, Ec);
+                    INK_TRY_ASSIGN(auto RelStr, cli::formatPath(Ec ? NativeFile.filename() : Rel));
                     std::replace(RelStr.begin(), RelStr.end(), '\\', '/');
 
                     PlannedExecution Exec;
@@ -1866,39 +1284,32 @@ namespace ink::toolchain::testing
                 }
 
                 // Check owner package to get SemaSession + SourceManager, then call DocModelBuilder::buildFromSession.
-                workspace::PackageCheckRequest CheckReq;
-                CheckReq.Node.NodeIndex = *MainOwnerIdxOpt;
-                CheckReq.Node.PackageName = Owner.Manifest.Name;
-                CheckReq.Node.PackageSemVer = Owner.Manifest.Version.toString();
-                CheckReq.Node.PackageRootDir = toFsPath(Owner.Manifest.RootDir);
-                CheckReq.Node.SourceFiles = buildPackageSourceFiles(Owner);
-                CheckReq.Node.BootstrapMode = Owner.BootstrapMode;
-                CheckReq.Node.IsExecutableRoot = false;
-                CheckReq.Target = &Graph.EffectiveTarget.Target;
-                CheckReq.NormalizedTriple = Graph.EffectiveTarget.NormalizedTriple;
-                CheckReq.Preprocessor = buildNodePreprocOptions(Owner, Graph);
-                CheckReq.BuildFileAccess = Graph.BuildFileAccess;
-                if (Graph.Sysroot.has_value())
+                const auto& DocGraph = *Spec.Graph;
+                const auto DocOwner = DocGraph.findNode(Spec.OwnerPackageName);
+                if (!DocOwner)
                 {
-                    for (const auto& [StdName, StdPath] : Graph.Sysroot->StdPackages)
-                    {
-                        CheckReq.ExternalMetadataDeps.push_back({StdName, toUtf8Path(StdPath), StdName == "std.builtin" || StdName == "std.core", std::nullopt});
-                    }
+                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverMissingInput>({}, Owner.Manifest.Name, "missing doc-test owner in test graph"));
                 }
-                for (const std::uint32_t PIdx : Spec.Graph->TopologicalOrder)
+                auto CheckReq = workspace::makeCheckRequest(DocGraph, DocGraph.Nodes[*DocOwner], Request.BuildOptions, {}, false, DocGraph.Sysroot);
+                if (!CheckReq)
                 {
-                    const std::string& DName = Spec.Graph->Nodes[PIdx].Manifest.Name;
-                    if (DName == Owner.Manifest.Name)
+                    return std::unexpected(std::move(CheckReq.error()));
+                }
+                // Source dependencies have already been compiled by the test build. Preserve the
+                // graph's direct/transitive visibility when substituting their published metadata.
+                for (const auto DepIdx : DocGraph.transitiveClosure(*DocOwner))
+                {
+                    const auto& Dep = DocGraph.Nodes[DepIdx];
+                    if (Dep.isPrebuilt() || DepIdx == *DocOwner)
                     {
                         continue;
                     }
-                    if (const auto It = BuiltLibMetas.find(DName); It != BuiltLibMetas.end())
+                    if (const auto It = BuiltLibMetas.find(Dep.Manifest.Name); It != BuiltLibMetas.end())
                     {
-                        CheckReq.ExternalMetadataDeps.push_back({DName, It->second, true, std::nullopt});
+                        CheckReq->ExternalMetadataDeps.push_back({Dep.Manifest.Name, It->second, std::ranges::contains(CheckReq->DirectDependencyNames, Dep.Manifest.Name), std::nullopt});
                     }
                 }
-
-                auto CheckOut = workspace::WorkspaceChecker::checkPackage(CheckReq);
+                auto CheckOut = workspace::WorkspaceChecker::checkPackage(*CheckReq);
                 if (!CheckOut.Succeeded || CheckOut.Snapshot == nullptr)
                 {
                     for (const auto& D : CheckOut.Diagnostics)
@@ -2144,19 +1555,30 @@ namespace ink::toolchain::testing
                 fs::path SourcePathFs;
                 if (Item.Descriptor.Kind == TestSuiteKind::Integration)
                 {
-                    SourcePathFs = toFsPath(Item.Descriptor.SourcePath);
+                    INK_TRY_ASSIGN(SourcePathFs, cli::parsePath(Item.Descriptor.SourcePath));
                 }
                 else
                 {
-                    const fs::path DocSrcDir = toFsPath(Cache.cacheRootDir()) / "test-doctests";
-                    std::error_code DirEc;
-                    fs::create_directories(DocSrcDir, DirEc);
+                    INK_TRY_ASSIGN(const auto CacheRoot, cli::parsePath(Cache.cacheRootDir()));
+                    const fs::path DocSrcDir = CacheRoot / "test-doctests";
+                    INK_TRY(ensureTestDirectory(DocSrcDir));
                     SourcePathFs = DocSrcDir / (DerivedPkg + ".ink");
                     std::ofstream Out(SourcePathFs, std::ios::binary | std::ios::trunc);
                     Out << Item.DocSnippet->SynthesizedSource;
+                    Out.close();
+                    if (!Out)
+                    {
+                        INK_TRY_ASSIGN(const auto DocPath, cli::formatPath(SourcePathFs));
+                        return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceCacheIoFailed>({}, DocPath, "failed to write doctest source"));
+                    }
                 }
 
-                auto ExeRes = buildStandaloneTestExecutable(Graph, Cache, Request.BuildOptions, DerivedPkg, SourcePathFs, DepMetas, DirectDeps, Owner.Manifest.NoCore, buildNodePreprocOptions(Owner, Graph), Diagnostics);
+                auto Check = workspace::makeCheckRequest(Graph, Owner, Request.BuildOptions, {}, false, Graph.Sysroot);
+                if (!Check)
+                {
+                    return std::unexpected(std::move(Check.error()));
+                }
+                auto ExeRes = buildStandaloneTestExecutable(Graph, Cache, Request.BuildOptions, DerivedPkg, SourcePathFs, DepMetas, DirectDeps, Owner.Manifest.NoCore, *Check->Preprocessor, Diagnostics);
                 if (!ExeRes)
                 {
                     return std::unexpected(std::move(ExeRes.error()));
@@ -2307,41 +1729,32 @@ namespace ink::toolchain::testing
         }
         Result.Outcomes = std::move(FinalOutcomes);
 
-        // Write per-case captured stdout/stderr in discovery order when explicit capture paths were requested.
-        if (Request.StdoutCapturePath.has_value() && !Request.StdoutCapturePath->empty())
+        // Preserve discovery order in each independent capture stream.
+        const auto WriteCapture = [&](const std::optional<std::string>& CapturePath, std::string TestCaseOutcome::* Stream) -> std::expected<void, core::Diagnostic>
         {
-            const fs::path P = toFsPath(*Request.StdoutCapturePath);
-            if (P.has_parent_path())
+            if (!CapturePath || CapturePath->empty())
             {
-                std::error_code CapEc;
-                fs::create_directories(P.parent_path(), CapEc);
+                return {};
             }
-            std::ofstream Out(P, std::ios::binary | std::ios::trunc);
-            for (const auto& O : Result.Outcomes)
+            INK_TRY_ASSIGN(const auto Path, cli::parsePath(*CapturePath));
+            if (Path.has_parent_path())
             {
-                if (!O.CapturedStdout.empty())
-                {
-                    Out.write(O.CapturedStdout.data(), static_cast<std::streamsize>(O.CapturedStdout.size()));
-                }
+                std::error_code Ec;
+                fs::create_directories(Path.parent_path(), Ec);
+                INK_RETURN_UNEXPECTED_IF(Ec, core::makeDiagnostic<core::DiagnosticKind::DriverArtifactWriteFailed>({}, *CapturePath, Ec.message()));
             }
-        }
-        if (Request.StderrCapturePath.has_value() && !Request.StderrCapturePath->empty())
-        {
-            const fs::path P = toFsPath(*Request.StderrCapturePath);
-            if (P.has_parent_path())
+            std::ofstream Out(Path, std::ios::binary | std::ios::trunc);
+            for (const auto& Outcome : Result.Outcomes)
             {
-                std::error_code CapEc;
-                fs::create_directories(P.parent_path(), CapEc);
+                const auto& Text = Outcome.*Stream;
+                Out.write(Text.data(), static_cast<std::streamsize>(Text.size()));
             }
-            std::ofstream Out(P, std::ios::binary | std::ios::trunc);
-            for (const auto& O : Result.Outcomes)
-            {
-                if (!O.CapturedStderr.empty())
-                {
-                    Out.write(O.CapturedStderr.data(), static_cast<std::streamsize>(O.CapturedStderr.size()));
-                }
-            }
-        }
+            Out.close();
+            INK_RETURN_UNEXPECTED_IF(!Out, core::makeDiagnostic<core::DiagnosticKind::DriverArtifactWriteFailed>({}, *CapturePath, "failed to save captured output"));
+            return {};
+        };
+        INK_TRY(WriteCapture(Request.StdoutCapturePath, &TestCaseOutcome::CapturedStdout));
+        INK_TRY(WriteCapture(Request.StderrCapturePath, &TestCaseOutcome::CapturedStderr));
 
         return Result;
     }

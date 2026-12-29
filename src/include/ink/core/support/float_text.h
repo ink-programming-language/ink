@@ -1,4 +1,5 @@
-#pragma once
+#ifndef INK_CORE_SUPPORT_FLOAT_TEXT_H
+#define INK_CORE_SUPPORT_FLOAT_TEXT_H
 
 #include <charconv>
 #include <cmath>
@@ -81,3 +82,5 @@ namespace ink::core
         return Text;
     }
 } // namespace ink::core
+
+#endif

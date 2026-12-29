@@ -1,11 +1,17 @@
+#include "ink/toolchain/cli/arguments.h"
+#include "ink/toolchain/cli/option_parser.h"
 #include "ink/toolchain/driver/program_linker.h"
+#include "artifact_writer.h"
 
 #include "ink/codegen/aot_program_init_synthesizer.h"
 #include "ink/core/config/config_manager.h"
 #include "ink/core/diagnostic/diagnostic_builder.h"
+#include "ink/core/support/expected.h"
+#include "ink/core/support/file_io.h"
 #include "ink/core/support/hex.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/core/support/native_path.h"
+#include "ink/core/support/subprocess.h"
 #include "ink/inkmeta/package_metadata_store.h"
 #include "ink/inkmeta/program_link_verifier.h"
 #include "ink/sema/emission/init_hook_scheduler.h"
@@ -17,7 +23,6 @@
 #include <llvm/Object/ObjectFile.h>
 #include <llvm/Support/Error.h>
 #include <llvm/Support/MemoryBuffer.h>
-#include <llvm/Support/Program.h>
 
 #include <algorithm>
 #include <atomic>
@@ -33,124 +38,13 @@
 #include <unordered_map>
 #include <unordered_set>
 
-#if defined(_WIN32)
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
-#else
-#include <fcntl.h>
-#include <signal.h>
-#include <sys/wait.h>
-#include <unistd.h>
-#endif
-
 namespace ink::toolchain::driver
 {
     namespace
     {
         namespace fs = std::filesystem;
 
-        unsigned long currentPid() noexcept
-        {
-#if defined(_WIN32)
-            return static_cast<unsigned long>(GetCurrentProcessId());
-#else
-            return static_cast<unsigned long>(::getpid());
-#endif
-        }
-
-        fs::path toNativePath(std::string_view Path)
-        {
-            if (auto P = pathFromUtf8(Path); P.has_value())
-            {
-                return std::move(*P);
-            }
-            return fs::path(std::string(Path));
-        }
-
-        bool sameNormalizedPath(const fs::path& Left, const fs::path& Right)
-        {
-#if defined(_WIN32)
-            return CompareStringOrdinal(Left.c_str(), -1, Right.c_str(), -1, TRUE) == CSTR_EQUAL;
-#else
-            return Left == Right;
-#endif
-        }
-
-        fs::path normalizePath(const fs::path& Raw, std::error_code& Ec)
-        {
-            const auto Abs = fs::absolute(Raw, Ec);
-            INK_RETURN_IF(Ec, {});
-            const auto Parent = fs::weakly_canonical(Abs.parent_path(), Ec);
-            INK_RETURN_IF(Ec, {});
-            return (Parent / Abs.filename()).lexically_normal();
-        }
-
-        bool atomicReplaceFile(const fs::path& Src, const fs::path& Dst)
-        {
-#if defined(_WIN32)
-            return MoveFileExW(Src.c_str(), Dst.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
-#else
-            std::error_code Ec;
-            fs::rename(Src, Dst, Ec);
-            return !Ec;
-#endif
-        }
-
-        std::string readFileText(const fs::path& Path)
-        {
-            std::ifstream In(Path, std::ios::binary);
-            if (!In.good())
-            {
-                return {};
-            }
-            return std::string(std::istreambuf_iterator<char>(In), std::istreambuf_iterator<char>());
-        }
-
-        std::vector<std::uint8_t> readFileBytes(const fs::path& Path, std::error_code& Ec)
-        {
-            Ec.clear();
-            const auto Size = fs::file_size(Path, Ec);
-            if (Ec)
-            {
-                return {};
-            }
-            std::ifstream In(Path, std::ios::binary);
-            if (!In.good())
-            {
-                Ec = std::make_error_code(std::errc::io_error);
-                return {};
-            }
-            std::vector<std::uint8_t> Data(static_cast<std::size_t>(Size));
-            if (Size > 0U)
-            {
-                In.read(reinterpret_cast<char*>(Data.data()), static_cast<std::streamsize>(Size));
-                if (!In.good() || static_cast<std::uintmax_t>(In.gcount()) != Size)
-                {
-                    Ec = std::make_error_code(std::errc::io_error);
-                    return {};
-                }
-            }
-            return Data;
-        }
-
-        core::Diagnostic metaErrorToDiagnostic(const inkmeta::MetaError& Error)
-        {
-            switch (Error.Kind)
-            {
-            case inkmeta::MetaErrorKind::Io:
-                return core::makeDiagnostic<core::DiagnosticKind::DriverSourceReadFailed>({}, Error.ArtifactPath, Error.Message);
-            case inkmeta::MetaErrorKind::ContainerCorrupted:
-                return core::makeDiagnostic<core::DiagnosticKind::InkMetaContainerCorrupted>({}, Error.ArtifactPath, Error.Message);
-            case inkmeta::MetaErrorKind::InvalidRecordPayload:
-                return core::makeDiagnostic<core::DiagnosticKind::InkMetaInvalidRecordPayload>({}, Error.ArtifactPath, Error.Message);
-            case inkmeta::MetaErrorKind::IncompatibleDependency:
-                return core::makeDiagnostic<core::DiagnosticKind::InkMetaIncompatibleDependency>({}, Error.ArtifactPath, Error.Message);
-            case inkmeta::MetaErrorKind::CapacityExceeded:
-                return core::makeDiagnostic<core::DiagnosticKind::InkMetaCapacityExceeded>({}, Error.ArtifactPath, Error.Message);
-            }
-            return core::makeDiagnostic<core::DiagnosticKind::InkMetaContainerCorrupted>({}, Error.ArtifactPath, Error.Message);
-        }
+        using inkmeta::metaErrorToDiagnostic;
 
         std::string appendDemangledNotes(std::string Message)
         {
@@ -185,7 +79,7 @@ namespace ink::toolchain::driver
                 std::string CombinedOutput;
         };
 
-        SubprocessExecResult runSubprocessWithCancel(const std::string& ProgramPath, const std::vector<std::string>& Args, const fs::path& OutputCaptureFile, core::CancellationToken Cancel)
+        SubprocessExecResult runSubprocessWithCancel(const std::string& ProgramPath, const std::vector<std::string>& Args, core::CancellationToken Cancel)
         {
             SubprocessExecResult Res;
             if (Cancel.isCancelled())
@@ -193,50 +87,34 @@ namespace ink::toolchain::driver
                 Res.Cancelled = true;
                 return Res;
             }
-            std::vector<llvm::StringRef> ArgRefs;
-            ArgRefs.reserve(Args.size() + 1U);
-            ArgRefs.push_back(ProgramPath);
-            for (const std::string& A : Args)
+            const auto ExePath = core::pathFromUtf8(ProgramPath);
+            if (!ExePath)
             {
-                ArgRefs.push_back(A);
+                Res.CombinedOutput = "invalid executable path '" + ProgramPath + "'";
+                return Res;
             }
-            const std::string CaptureStr = pathToUtf8(OutputCaptureFile);
-            std::optional<llvm::StringRef> Redirects[3] = {std::nullopt, llvm::StringRef(CaptureStr), llvm::StringRef(CaptureStr)};
-            std::string ErrMsg;
-            bool ExecFailed = false;
-            llvm::sys::ProcessInfo Pi = llvm::sys::ExecuteNoWait(ProgramPath, ArgRefs, std::nullopt, Redirects, 0U, &ErrMsg, &ExecFailed);
-            if (ExecFailed || Pi.Pid == llvm::sys::ProcessInfo::InvalidPid)
+            core::SubprocessOptions Opts;
+            Opts.Executable = *ExePath;
+            Opts.Args = Args;
+            Opts.ResolveInPath = ProgramPath.find_first_of("/\\") == std::string::npos;
+            Opts.CaptureStdout = true;
+            Opts.MergeStderrIntoStdout = true;
+            Opts.NoWindow = true;
+            Opts.Cancel = Cancel;
+            auto Sub = core::runSubprocess(Opts);
+            if (Sub.Cancelled)
             {
-                Res.CombinedOutput = ErrMsg.empty() ? "failed to spawn process '" + ProgramPath + "'" : ErrMsg;
+                Res.Cancelled = true;
+                return Res;
+            }
+            if (Sub.SpawnFailed)
+            {
+                Res.CombinedOutput = Sub.ErrorMessage.empty() ? ("failed to spawn process '" + ProgramPath + "'") : std::move(Sub.ErrorMessage);
                 return Res;
             }
             Res.Launched = true;
-
-            for (;;)
-            {
-                if (Cancel.isCancelled())
-                {
-#if defined(_WIN32)
-                    if (Pi.Process != nullptr)
-                    {
-                        TerminateProcess(Pi.Process, 1U);
-                    }
-#else
-                    ::kill(Pi.Pid, SIGKILL);
-#endif
-                    (void)llvm::sys::Wait(Pi, /*SecondsToWait=*/std::nullopt, &ErrMsg);
-                    Res.Cancelled = true;
-                    return Res;
-                }
-                llvm::sys::ProcessInfo Done = llvm::sys::Wait(Pi, /*SecondsToWait=*/0U, &ErrMsg, nullptr, /*Polling=*/true);
-                if (Done.Pid != 0)
-                {
-                    Res.ExitCode = Done.ReturnCode;
-                    break;
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
-            }
-            Res.CombinedOutput = readFileText(OutputCaptureFile);
+            Res.ExitCode = Sub.ExitCode;
+            Res.CombinedOutput = std::move(Sub.Stdout);
             return Res;
         }
 
@@ -255,6 +133,7 @@ namespace ink::toolchain::driver
 
         std::expected<void, core::Diagnostic> createStaticArchiveImpl(const target::TargetContext& Target, std::span<const LinkArtifact> PackageArtifacts, std::span<const std::string> ExtraObjects, std::string_view OutputArchivePath)
         {
+            INK_TRY(cli::parsePath(OutputArchivePath, "archive output"));
             std::vector<llvm::NewArchiveMember> Members;
             std::vector<std::string> OwnedNames;
             std::vector<std::unique_ptr<llvm::MemoryBuffer>> OwnedBuffers;
@@ -278,6 +157,7 @@ namespace ink::toolchain::driver
 
             for (const LinkArtifact& Art : PackageArtifacts)
             {
+                INK_TRY_ASSIGN(const auto ObjectPath, cli::parsePath(Art.AbsolutePath, "archive input"));
                 auto BufOrErr = llvm::MemoryBuffer::getFile(Art.AbsolutePath);
                 if (!BufOrErr)
                 {
@@ -305,7 +185,8 @@ namespace ink::toolchain::driver
                         {
                             return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverLinkerInvocationFailed>({}, 1, "failed reading member from '" + Art.AbsolutePath + "': " + llvm::toString(DataOrErr.takeError())));
                         }
-                        const std::string Unique = Art.PackageName + "_r" + std::to_string(Art.RecordIndex) + "_m" + std::to_string(MemberIdx++) + "_" + fs::path(BaseName).filename().string();
+                        INK_TRY_ASSIGN(const auto MemberPath, cli::parsePath(BaseName, "archive member"));
+                        const std::string Unique = Art.PackageName + "_r" + std::to_string(Art.RecordIndex) + "_m" + std::to_string(MemberIdx++) + "_" + pathToUtf8(MemberPath.filename());
                         auto CopyBuf = llvm::MemoryBuffer::getMemBufferCopy(*DataOrErr, Unique);
                         INK_TRY(AddObjectBuffer(Unique, std::move(CopyBuf)));
                     }
@@ -317,7 +198,7 @@ namespace ink::toolchain::driver
                 }
                 else
                 {
-                    const std::string Base = toNativePath(Art.AbsolutePath).filename().string();
+                    const std::string Base = pathToUtf8(ObjectPath.filename());
                     const std::string Unique = Art.PackageName + "_r" + std::to_string(Art.RecordIndex) + "_" + Base;
                     INK_TRY(AddObjectBuffer(Unique, std::move(*BufOrErr)));
                 }
@@ -325,12 +206,13 @@ namespace ink::toolchain::driver
 
             for (std::size_t I = 0U; I < ExtraObjects.size(); ++I)
             {
+                INK_TRY_ASSIGN(const auto ObjectPath, cli::parsePath(ExtraObjects[I], "archive input"));
                 auto BufOrErr = llvm::MemoryBuffer::getFile(ExtraObjects[I]);
                 if (!BufOrErr)
                 {
                     return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverSourceReadFailed>({}, ExtraObjects[I], BufOrErr.getError().message()));
                 }
-                const std::string Base = toNativePath(ExtraObjects[I]).filename().string();
+                const std::string Base = pathToUtf8(ObjectPath.filename());
                 const std::string Unique = "extra_" + std::to_string(I) + "_" + Base;
                 INK_TRY(AddObjectBuffer(Unique, std::move(*BufOrErr)));
             }
@@ -378,11 +260,12 @@ namespace ink::toolchain::driver
             {
                 Raw.remove_prefix(6U);
             }
-            const fs::path Direct = toNativePath(Raw);
+            const auto Direct = core::pathFromUtf8(Raw);
+            INK_RETURN_IF(!Direct, std::nullopt);
             std::error_code Ec;
-            if (fs::exists(Direct, Ec) && !Ec && fs::is_regular_file(Direct, Ec) && !Ec)
+            if (fs::exists(*Direct, Ec) && !Ec && fs::is_regular_file(*Direct, Ec) && !Ec)
             {
-                return Direct;
+                return *Direct;
             }
             std::vector<std::string> Candidates;
             if (Target.os() == target::TargetOS::Windows)
@@ -396,9 +279,13 @@ namespace ink::toolchain::driver
             }
             for (const std::string& Dir : SearchDirs)
             {
+                const auto Directory = core::pathFromUtf8(Dir);
+                INK_RETURN_IF(!Directory, std::nullopt);
                 for (const std::string& Name : Candidates)
                 {
-                    const fs::path Cand = toNativePath(Dir) / toNativePath(Name);
+                    const auto Candidate = core::pathFromUtf8(Name);
+                    INK_RETURN_IF(!Candidate, std::nullopt);
+                    const fs::path Cand = *Directory / *Candidate;
                     Ec.clear();
                     if (fs::exists(Cand, Ec) && !Ec && fs::is_regular_file(Cand, Ec) && !Ec)
                     {
@@ -508,8 +395,7 @@ namespace ink::toolchain::driver
                     {
                         return std::unexpected(std::move(Args.error()));
                     }
-                    const fs::path CaptureFile = toNativePath(Command.TempDir) / "linker_output.log";
-                    const auto Res = runSubprocessWithCancel(Command.Toolchain.Linker, *Args, CaptureFile, Cancel);
+                    const auto Res = runSubprocessWithCancel(Command.Toolchain.Linker, *Args, Cancel);
                     if (Res.Cancelled)
                     {
                         return LinkStatus::Cancelled;
@@ -527,8 +413,7 @@ namespace ink::toolchain::driver
                     if (Command.Target.os() == target::TargetOS::MacOS && Command.DebugInfo != codegen::DebugInfoLevel::None && Command.StagedSymbolPath.has_value())
                     {
                         const std::string DsymBin = Command.Toolchain.Dsymutil.value_or("dsymutil");
-                        const fs::path DsymLog = toNativePath(Command.TempDir) / "dsymutil_output.log";
-                        const auto DsRes = runSubprocessWithCancel(DsymBin, {Command.OutputPath, "-o", *Command.StagedSymbolPath}, DsymLog, Cancel);
+                        const auto DsRes = runSubprocessWithCancel(DsymBin, {Command.OutputPath, "-o", *Command.StagedSymbolPath}, Cancel);
                         if (DsRes.Cancelled)
                         {
                             return LinkStatus::Cancelled;
@@ -561,8 +446,8 @@ namespace ink::toolchain::driver
                     {
                         return std::unexpected(std::move(LinkerArgs.error()));
                     }
-                    const fs::path ResultFile = toNativePath(Command.TempDir) / "lld_worker_result.bin";
-                    const fs::path StdoutFile = toNativePath(Command.TempDir) / "lld_worker_stdio.log";
+                    INK_TRY_ASSIGN(const auto TempDir, cli::parsePath(Command.TempDir, "linker temporary directory"));
+                    const fs::path ResultFile = TempDir / "lld_worker_result.bin";
                     std::vector<std::string> WorkerArgs;
                     WorkerArgs.push_back("--flavor");
                     WorkerArgs.push_back(Command.Toolchain.LinkerFlavor);
@@ -574,7 +459,7 @@ namespace ink::toolchain::driver
                         WorkerArgs.push_back(std::move(A));
                     }
 
-                    const auto Res = runSubprocessWithCancel(Command.Toolchain.Linker, WorkerArgs, StdoutFile, Cancel);
+                    const auto Res = runSubprocessWithCancel(Command.Toolchain.Linker, WorkerArgs, Cancel);
                     if (Res.Cancelled)
                     {
                         return LinkStatus::Cancelled;
@@ -585,9 +470,8 @@ namespace ink::toolchain::driver
                     }
 
                     // Strict framing check: MUST receive complete {u32 retCode, u8 canRunAgain, u32 diagLen, diagBytes} AND exitCode == 0 AND retCode == 0 AND canRunAgain == 1.
-                    std::error_code ReadEc;
-                    const auto Raw = readFileBytes(ResultFile, ReadEc);
-                    if (ReadEc || Raw.size() < 9U)
+                    const auto RawRes = core::readFileBytes(ResultFile);
+                    if (!RawRes || RawRes->size() < 9U)
                     {
                         std::string Detail = "ink-lld-worker exited abnormally (code " + std::to_string(Res.ExitCode) + ") with missing or truncated result payload";
                         if (!Res.CombinedOutput.empty())
@@ -596,6 +480,7 @@ namespace ink::toolchain::driver
                         }
                         return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverLinkerInvocationFailed>({}, static_cast<std::int64_t>(Res.ExitCode == 0 ? 1 : Res.ExitCode), appendDemangledNotes(std::move(Detail))));
                     }
+                    const auto& Raw = *RawRes;
                     const auto ReadU32 = [&](std::size_t Off) -> std::uint32_t
                     {
                         return static_cast<std::uint32_t>(Raw[Off]) | (static_cast<std::uint32_t>(Raw[Off + 1U]) << 8U) | (static_cast<std::uint32_t>(Raw[Off + 2U]) << 16U) | (static_cast<std::uint32_t>(Raw[Off + 3U]) << 24U);
@@ -655,59 +540,6 @@ namespace ink::toolchain::driver
         {
             OutputPaths.push_back(std::move(Path));
         }
-    }
-
-    std::expected<void, core::Diagnostic> DeliveryPlan::validate() const
-    {
-        std::error_code Ec;
-        std::vector<fs::path> NormalizedInputs;
-        for (const std::string& In : InputPaths)
-        {
-            Ec.clear();
-            const fs::path N = normalizePath(toNativePath(In), Ec);
-            if (!Ec && !N.empty())
-            {
-                NormalizedInputs.push_back(N);
-            }
-        }
-        std::vector<fs::path> NormalizedOutputs;
-        for (const std::string& Out : OutputPaths)
-        {
-            const fs::path Raw = toNativePath(Out);
-            Ec.clear();
-            const fs::path N = normalizePath(Raw, Ec);
-            if (Ec || !Raw.has_filename())
-            {
-                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverArtifactWriteFailed>({}, Out, "invalid output delivery path"));
-            }
-            const fs::file_status St = fs::symlink_status(N, Ec);
-            if (Ec && St.type() != fs::file_type::not_found)
-            {
-                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverArtifactWriteFailed>({}, Out, "unable to inspect output delivery path"));
-            }
-            Ec.clear();
-            const bool Exists = (St.type() != fs::file_type::not_found);
-            if (Exists && (fs::is_symlink(St) || !fs::is_regular_file(St)))
-            {
-                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverArtifactWriteFailed>({}, Out, "output delivery path is a directory or symlink"));
-            }
-            for (const fs::path& Other : NormalizedInputs)
-            {
-                if (sameNormalizedPath(N, Other))
-                {
-                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverArtifactWriteFailed>({}, Out, "output path collides with an input file"));
-                }
-            }
-            for (const fs::path& Other : NormalizedOutputs)
-            {
-                if (sameNormalizedPath(N, Other))
-                {
-                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverArtifactWriteFailed>({}, Out, "duplicate output delivery path"));
-                }
-            }
-            NormalizedOutputs.push_back(N);
-        }
-        return {};
     }
 
     std::expected<std::unique_ptr<NativeLinkerInvoker>, core::Diagnostic> DefaultLinkerInvokerFactory::create(std::string_view LinkerChoice, const ResolvedNativeToolchain&)
@@ -1012,7 +844,8 @@ namespace ink::toolchain::driver
                 Args.push_back("/DLL");
                 if (!Command.CoffExports.empty())
                 {
-                    const fs::path DefPath = toNativePath(Command.TempDir) / "ink_exports.def";
+                    INK_TRY_ASSIGN(const auto TempDir, cli::parsePath(Command.TempDir, "linker temporary directory"));
+                    const fs::path DefPath = TempDir / "ink_exports.def";
                     std::ofstream DefOut(DefPath, std::ios::binary | std::ios::trunc);
                     if (!DefOut.good())
                     {
@@ -1229,6 +1062,8 @@ namespace ink::toolchain::driver
 
     std::expected<void, core::Diagnostic> verifyPePdbDebugIdentityMatch(std::string_view PeImagePath, std::string_view PdbPath)
     {
+        INK_TRY(cli::parsePath(PeImagePath, "PE image"));
+        INK_TRY_ASSIGN(const auto PdbFile, cli::parsePath(PdbPath, "PDB"));
         auto PeBuf = llvm::MemoryBuffer::getFile(PeImagePath);
         if (!PeBuf)
         {
@@ -1251,12 +1086,12 @@ namespace ink::toolchain::driver
         }
 
         // Read PDB MSF 7.00 superblock -> stream directory -> stream 1 (PDB info stream) header {Version(4), Signature(4), Age(4), Guid(16)}.
-        std::error_code Ec;
-        const auto PdbBytes = readFileBytes(toNativePath(PdbPath), Ec);
-        if (Ec || PdbBytes.size() < 64U)
+        const auto PdbBytesRes = core::readFileBytes(PdbFile);
+        if (!PdbBytesRes || PdbBytesRes->size() < 64U)
         {
             return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverLinkerInvocationFailed>({}, 1, "companion PDB file missing or truncated: " + std::string(PdbPath)));
         }
+        const auto& PdbBytes = *PdbBytesRes;
         static constexpr char MsfMagic[32] = "Microsoft C/C++ MSF 7.00\r\n\x1a\x44\x53\x00\x00";
         if (std::memcmp(PdbBytes.data(), MsfMagic, 32U) != 0)
         {
@@ -1362,7 +1197,22 @@ namespace ink::toolchain::driver
 
     std::expected<ProgramLinkRequest, core::Diagnostic> ProgramLinker::parseArguments(std::span<const std::string_view> Args, std::optional<std::filesystem::path> ExecutablePath, core::DiagnosticOutputStyle* ParsedStyle, core::ColorPolicy* ParsedColor)
     {
-        auto Expanded = ResponseFileExpander::expand(Args);
+        cli::CommonOptions Common;
+        cli::prescanDiagnosticFormat(Args, Common.ErrorStyle, Common.Color);
+        if (ParsedStyle)
+        {
+            *ParsedStyle = Common.ErrorStyle;
+        }
+        if (ParsedColor)
+        {
+            *ParsedColor = Common.Color;
+        }
+
+        const auto IsPassthrough = [](std::string_view Arg) -> bool
+        {
+            return Arg == "--link-arg";
+        };
+        auto Expanded = ResponseFileExpander::expand(Args, IsPassthrough);
         if (!Expanded)
         {
             return std::unexpected(std::move(Expanded.error()));
@@ -1372,387 +1222,107 @@ namespace ink::toolchain::driver
         Req.ExecutablePath = std::move(ExecutablePath);
         TargetSpecInput TargetIn;
 
-        for (std::size_t I = 0U; I < Expanded->size(); ++I)
-        {
-            const std::string_view Arg = (*Expanded)[I];
-            const auto NextVal = [&](std::string_view OptName) -> std::expected<std::string_view, core::Diagnostic>
-            {
-                if (const std::size_t Eq = Arg.find('='); Eq != std::string_view::npos)
-                {
-                    return Arg.substr(Eq + 1U);
-                }
-                if (I + 1U >= Expanded->size())
-                {
-                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverInvalidArgument>({}, std::string(OptName), "option requires a value"));
-                }
-                return std::string_view((*Expanded)[++I]);
-            };
+        static constexpr cli::Choice<LinkOutputKind> LinkKinds[] = {
+            {"exe", LinkOutputKind::Executable},
+            {"dylib", LinkOutputKind::DynamicLibrary},
+            {"staticlib", LinkOutputKind::StaticLibrary},
+        };
 
-            if (Arg == "-h" || Arg == "--help")
-            {
-                Req.ShowHelp = true;
-                return Req;
-            }
-            if (Arg == "-V" || Arg == "--version")
-            {
-                Req.ShowVersion = true;
-                return Req;
-            }
-            if (Arg == "--verify-only")
-            {
-                Req.VerifyOnly = true;
-            }
-            else if (Arg == "--strip")
-            {
-                Req.StripSymbols = true;
-            }
-            else if (Arg == "--gc-sections")
-            {
-                Req.GcSections = true;
-            }
-            else if (Arg == "--no-gc-sections")
-            {
-                Req.GcSections = false;
-            }
-            else if (Arg == "-g")
-            {
-                Req.DebugInfo = codegen::DebugInfoLevel::Full;
-            }
-            else if (Arg == "-v" || Arg == "--verbose")
-            {
-                continue;
-            }
-            else if (Arg == "--meta" || Arg.starts_with("--meta="))
-            {
-                auto Val = NextVal("--meta");
-                if (!Val)
-                {
-                    return std::unexpected(std::move(Val.error()));
-                }
-                const std::size_t Eq = Val->find('=');
-                if (Eq == std::string_view::npos || Eq == 0U || Eq + 1U >= Val->size())
-                {
-                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverInvalidArgument>({}, "--meta", "expected PKG=PATH.inkmeta"));
-                }
-                Req.ParticipatingPackages.push_back({std::string(Val->substr(0U, Eq)), std::string(Val->substr(Eq + 1U))});
-            }
-            else if (Arg == "--kind" || Arg.starts_with("--kind="))
-            {
-                auto Val = NextVal("--kind");
-                if (!Val)
-                {
-                    return std::unexpected(std::move(Val.error()));
-                }
-                if (*Val == "exe")
-                {
-                    Req.Kind = LinkOutputKind::Executable;
-                }
-                else if (*Val == "dylib")
-                {
-                    Req.Kind = LinkOutputKind::DynamicLibrary;
-                }
-                else if (*Val == "staticlib")
-                {
-                    Req.Kind = LinkOutputKind::StaticLibrary;
-                }
-                else
-                {
-                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverInvalidArgument>({}, "--kind", "expected exe, dylib, or staticlib"));
-                }
-            }
-            else if (Arg == "-o" || Arg == "--output" || Arg.starts_with("--output="))
-            {
-                auto Val = NextVal("-o");
-                if (!Val)
-                {
-                    return std::unexpected(std::move(Val.error()));
-                }
-                Req.OutputPath = std::string(*Val);
-            }
-            else if (Arg == "--runtime-lib" || Arg.starts_with("--runtime-lib="))
-            {
-                auto Val = NextVal("--runtime-lib");
-                if (!Val)
-                {
-                    return std::unexpected(std::move(Val.error()));
-                }
-                Req.ExplicitRuntimeLibPath = std::string(*Val);
-            }
-            else if (Arg == "--sysroot" || Arg.starts_with("--sysroot="))
-            {
-                auto Val = NextVal("--sysroot");
-                if (!Val)
-                {
-                    return std::unexpected(std::move(Val.error()));
-                }
-                Req.ExplicitSysroot = std::string(*Val);
-            }
-            else if (Arg == "--native-toolchain" || Arg.starts_with("--native-toolchain="))
-            {
-                auto Val = NextVal("--native-toolchain");
-                if (!Val)
-                {
-                    return std::unexpected(std::move(Val.error()));
-                }
-                Req.NativeToolchainPath = std::string(*Val);
-            }
-            else if (Arg == "--linker" || Arg.starts_with("--linker="))
-            {
-                auto Val = NextVal("--linker");
-                if (!Val)
-                {
-                    return std::unexpected(std::move(Val.error()));
-                }
-                Req.LinkerChoice = std::string(*Val);
-            }
-            else if (Arg == "--object" || Arg.starts_with("--object="))
-            {
-                auto Val = NextVal("--object");
-                if (!Val)
-                {
-                    return std::unexpected(std::move(Val.error()));
-                }
-                Req.ExtraObjectFiles.push_back(std::string(*Val));
-            }
-            else if (Arg == "-L")
-            {
-                auto Val = NextVal("-L");
-                if (!Val)
-                {
-                    return std::unexpected(std::move(Val.error()));
-                }
-                Req.NativeSearchDirs.push_back(std::string(*Val));
-            }
-            else if (Arg.starts_with("-L") && Arg.size() > 2U)
-            {
-                Req.NativeSearchDirs.push_back(std::string(Arg.substr(2U)));
-            }
-            else if (Arg == "-l")
-            {
-                auto Val = NextVal("-l");
-                if (!Val)
-                {
-                    return std::unexpected(std::move(Val.error()));
-                }
-                Req.NativeLibraries.push_back(std::string(*Val));
-            }
-            else if (Arg.starts_with("-l") && Arg.size() > 2U)
-            {
-                Req.NativeLibraries.push_back(std::string(Arg.substr(2U)));
-            }
-            else if (Arg == "--link-arg" || Arg.starts_with("--link-arg="))
-            {
-                auto Val = NextVal("--link-arg");
-                if (!Val)
-                {
-                    return std::unexpected(std::move(Val.error()));
-                }
-                Req.ExtraLinkerArgs.push_back(std::string(*Val));
-            }
-            else if (Arg.starts_with("-Wl,"))
-            {
-                std::string_view Rest = Arg.substr(4U);
-                while (!Rest.empty())
-                {
-                    const std::size_t Comma = Rest.find(',');
-                    if (Comma == std::string_view::npos)
+        cli::OptionParser Parser("Usage: ink-link [OPTIONS] --meta <PKG>=<PATH.inkmeta>... [-o <OUTPUT>]");
+        cli::registerCommonOptions(Parser, Common);
+        Parser.flag("--verify-only", Req.VerifyOnly, "Verify closure and startup plan only");
+        Parser.flag("--strip", Req.StripSymbols, "Strip symbols from final image");
+        Parser.flag("--gc-sections", Req.GcSections, "Enable dead section elimination");
+        Parser.flag("--no-gc-sections", [&Req]() -> std::expected<void, core::Diagnostic>
                     {
-                        Req.ExtraLinkerArgs.push_back(std::string(Rest));
-                        break;
-                    }
-                    Req.ExtraLinkerArgs.push_back(std::string(Rest.substr(0U, Comma)));
-                    Rest.remove_prefix(Comma + 1U);
-                }
-            }
-            else if (Arg == "--keep-init-stub" || Arg.starts_with("--keep-init-stub="))
-            {
-                auto Val = NextVal("--keep-init-stub");
-                if (!Val)
-                {
-                    return std::unexpected(std::move(Val.error()));
-                }
-                Req.KeepInitStubPath = std::string(*Val);
-            }
-            else if (Arg == "--emit-startup-plan" || Arg.starts_with("--emit-startup-plan="))
-            {
-                auto Val = NextVal("--emit-startup-plan");
-                if (!Val)
-                {
-                    return std::unexpected(std::move(Val.error()));
-                }
-                Req.EmitStartupPlanPath = std::string(*Val);
-            }
-            else if (Arg == "--target" || Arg.starts_with("--target="))
-            {
-                auto Val = NextVal("--target");
-                if (!Val)
-                {
-                    return std::unexpected(std::move(Val.error()));
-                }
-                TargetIn.Triple = std::string(*Val);
-            }
-            else if (Arg == "--target-cpu" || Arg.starts_with("--target-cpu="))
-            {
-                auto Val = NextVal("--target-cpu");
-                if (!Val)
-                {
-                    return std::unexpected(std::move(Val.error()));
-                }
-                TargetIn.Cpu = std::string(*Val);
-            }
-            else if (Arg == "--target-feature" || Arg.starts_with("--target-feature="))
-            {
-                auto Val = NextVal("--target-feature");
-                if (!Val)
-                {
-                    return std::unexpected(std::move(Val.error()));
-                }
-                TargetIn.MachineFeatures.push_back(std::string(*Val));
-            }
-            else if (Arg == "--abi-env" || Arg.starts_with("--abi-env="))
-            {
-                auto Val = NextVal("--abi-env");
-                if (!Val)
-                {
-                    return std::unexpected(std::move(Val.error()));
-                }
-                TargetIn.AbiEnvironment = std::string(*Val);
-            }
-            else if (Arg == "--abi-flag" || Arg.starts_with("--abi-flag="))
-            {
-                auto Val = NextVal("--abi-flag");
-                if (!Val)
-                {
-                    return std::unexpected(std::move(Val.error()));
-                }
-                TargetIn.AbiFlags.push_back(std::string(*Val));
-            }
-            else if (Arg == "--debug-info" || Arg.starts_with("--debug-info="))
-            {
-                auto Val = NextVal("--debug-info");
-                if (!Val)
-                {
-                    return std::unexpected(std::move(Val.error()));
-                }
-                auto Parsed = codegen::parseDebugInfoLevel(*Val);
-                if (!Parsed)
-                {
-                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverInvalidArgument>({}, "--debug-info", "expected none, line-tables, or full"));
-                }
-                Req.DebugInfo = *Parsed;
-            }
-            else if (Arg == "-O" || Arg.starts_with("-O"))
-            {
-                std::string_view LevelStr;
-                if (Arg == "-O")
-                {
-                    auto Val = NextVal("-O");
-                    if (!Val)
-                    {
-                        return std::unexpected(std::move(Val.error()));
-                    }
-                    LevelStr = *Val;
-                }
-                else
-                {
-                    LevelStr = Arg.substr(2U);
-                }
-                const std::string Full = "O" + std::string(LevelStr);
-                auto Parsed = codegen::parseCodeGenOptLevel(Full);
-                if (!Parsed)
-                {
-                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverInvalidArgument>({}, "-O", "invalid optimization level"));
-                }
-                Req.OptLevel = *Parsed;
-            }
-            else if (Arg == "--reloc-model" || Arg.starts_with("--reloc-model="))
-            {
-                auto Val = NextVal("--reloc-model");
-                if (!Val)
-                {
-                    return std::unexpected(std::move(Val.error()));
-                }
-                auto Parsed = codegen::parseRelocModelKind(*Val);
-                if (!Parsed)
-                {
-                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverInvalidArgument>({}, "--reloc-model", "invalid reloc model"));
-                }
-                Req.RelocModel = *Parsed;
-            }
-            else if (Arg == "--code-model" || Arg.starts_with("--code-model="))
-            {
-                auto Val = NextVal("--code-model");
-                if (!Val)
-                {
-                    return std::unexpected(std::move(Val.error()));
-                }
-                auto Parsed = codegen::parseCodeModelKind(*Val);
-                if (!Parsed)
-                {
-                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverInvalidArgument>({}, "--code-model", "invalid code model"));
-                }
-                Req.CodeModel = *Parsed;
-            }
-            else if (Arg == "--error-format" || Arg.starts_with("--error-format="))
-            {
-                auto Val = NextVal("--error-format");
-                if (!Val)
-                {
-                    return std::unexpected(std::move(Val.error()));
-                }
-                if (ParsedStyle != nullptr)
-                {
-                    if (*Val == "human")
-                    {
-                        *ParsedStyle = core::DiagnosticOutputStyle::Human;
-                    }
-                    else if (*Val == "json")
-                    {
-                        *ParsedStyle = core::DiagnosticOutputStyle::JsonLines;
-                    }
-                    else if (*Val == "sarif")
-                    {
-                        *ParsedStyle = core::DiagnosticOutputStyle::Sarif210;
-                    }
-                    else
-                    {
-                        return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverInvalidArgument>({}, "--error-format", "expected human, json, or sarif"));
-                    }
-                }
-            }
-            else if (Arg == "--color" || Arg.starts_with("--color="))
-            {
-                auto Val = NextVal("--color");
-                if (!Val)
-                {
-                    return std::unexpected(std::move(Val.error()));
-                }
-                if (ParsedColor != nullptr)
-                {
-                    if (*Val == "auto")
-                    {
-                        *ParsedColor = core::ColorPolicy::Auto;
-                    }
-                    else if (*Val == "always")
-                    {
-                        *ParsedColor = core::ColorPolicy::Always;
-                    }
-                    else if (*Val == "never")
-                    {
-                        *ParsedColor = core::ColorPolicy::Never;
-                    }
-                    else
-                    {
-                        return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverInvalidArgument>({}, "--color", "expected auto, always, or never"));
-                    }
-                }
-            }
-            else
-            {
-                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverInvalidArgument>({}, std::string(Arg), "unknown option"));
-            }
+                        Req.GcSections = false;
+                        return {};
+                    },
+                    "Disable dead section elimination");
+        Parser.value("--meta", "<PKG=PATH.inkmeta>", [&Req](std::string_view Val) -> std::expected<void, core::Diagnostic>
+                     {
+                         INK_TRY_ASSIGN(auto Kv, cli::splitKeyValue(Val, "--meta", "PKG=PATH.inkmeta"));
+                         Req.ParticipatingPackages.push_back({std::move(Kv.first), std::move(Kv.second)});
+                         return {};
+                     },
+                     "Package metadata in closure");
+        Parser.choice("--kind", "<exe|dylib|staticlib>", LinkKinds, Req.Kind, "Output kind");
+        Parser.string("-o,--output", "<PATH>", Req.OutputPath, "Output artifact path");
+        Parser.optionalString("--runtime-lib", "<PATH>", Req.ExplicitRuntimeLibPath, "Explicit ink_runtime static library path");
+        Parser.string("--sysroot", "<DIR>", Req.ExplicitSysroot, "Target sysroot root directory");
+        Parser.optionalString("--native-toolchain", "<PATH>", Req.NativeToolchainPath, "Explicit native toolchain configuration");
+        Parser.string("--linker", "<lld|system|PATH>", Req.LinkerChoice, "Native linker selection");
+        Parser.repeatableString("--object", "<FILE>", Req.ExtraObjectFiles, "Additional native object file");
+        Parser.repeatableString("-L", "<DIR>", Req.NativeSearchDirs, "Native library search directory", true);
+        Parser.repeatableString("-l", "<LIB>", Req.NativeLibraries, "Native library", true);
+        Parser.repeatableString("--link-arg", "<ARG>", Req.ExtraLinkerArgs, "Pass raw argument to native linker");
+        Parser.value("-Wl,", "<ARG,...>", [&Req](std::string_view Rest) -> std::expected<void, core::Diagnostic>
+                     {
+                         while (!Rest.empty())
+                         {
+                             const std::size_t Comma = Rest.find(',');
+                             if (Comma == std::string_view::npos)
+                             {
+                                 Req.ExtraLinkerArgs.emplace_back(Rest);
+                                 break;
+                             }
+                             Req.ExtraLinkerArgs.emplace_back(Rest.substr(0U, Comma));
+                             Rest.remove_prefix(Comma + 1U);
+                         }
+                         return {};
+                     },
+                     "Pass comma-separated arguments to native linker", true);
+        Parser.optionalString("--keep-init-stub", "<PATH>", Req.KeepInitStubPath, "Preserve synthesized startup stub object");
+        Parser.optionalString("--emit-startup-plan", "<PATH>", Req.EmitStartupPlanPath, "Write three-phase ProgramStartupPlan");
+        registerTargetSpecOptions(Parser, TargetIn, true);
+        CodegenOptionBindings CodegenBindings;
+        CodegenBindings.SupportShortDebugFlag = true;
+        CodegenBindings.SetOptLevel = [&Req](codegen::CodeGenOptLevel Level)
+        {
+            Req.OptLevel = Level;
+        };
+        CodegenBindings.SetDebugInfo = [&Req](codegen::DebugInfoLevel Level)
+        {
+            Req.DebugInfo = Level;
+        };
+        CodegenBindings.SetRelocModel = [&Req](codegen::RelocModelKind Model)
+        {
+            Req.RelocModel = Model;
+        };
+        CodegenBindings.SetCodeModel = [&Req](codegen::CodeModelKind Model)
+        {
+            Req.CodeModel = Model;
+        };
+        registerCodegenOptions(Parser, std::move(CodegenBindings));
+
+        auto ParseRes = Parser.parse(*Expanded, cli::OptionParseOptions{.CaptureDoubleDashTail = false});
+        if (ParsedStyle)
+        {
+            *ParsedStyle = Common.ErrorStyle;
+        }
+        if (ParsedColor)
+        {
+            *ParsedColor = Common.Color;
+        }
+        if (!ParseRes)
+        {
+            return std::unexpected(std::move(ParseRes.error()));
+        }
+        if (!ParseRes->Positionals.empty())
+        {
+            return std::unexpected(cli::invalidOption(ParseRes->Positionals.front(), "unexpected positional argument"));
         }
 
+        if (auto Valid = Common.validate(); !Valid)
+        {
+            return std::unexpected(std::move(Valid.error()));
+        }
+        if (Common.ShowHelp || Common.ShowVersion)
+        {
+            Req.ShowHelp = Common.ShowHelp;
+            Req.ShowVersion = Common.ShowVersion;
+            return Req;
+        }
         if (Req.ParticipatingPackages.empty())
         {
             return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverMissingInput>({}, "ink-link", "at least one --meta <PKG>=<PATH.inkmeta> input is required"));
@@ -1938,11 +1508,13 @@ namespace ink::toolchain::driver
         for (inkmeta::PackageMetadataStore* S : SortedStores)
         {
             Delivery.addInput(std::string(S->artifactPath()));
-            const fs::path MetaParent = toNativePath(S->artifactPath()).parent_path();
+            INK_TRY_ASSIGN(const auto MetadataPath, cli::parsePath(S->artifactPath(), "metadata"));
+            const fs::path MetaParent = MetadataPath.parent_path();
             const auto& Comps = S->companionArtifacts();
             for (std::uint32_t Idx = 0U; Idx < static_cast<std::uint32_t>(Comps.size()); ++Idx)
             {
-                const fs::path Resolved = MetaParent / toNativePath(Comps[Idx].RelativePath);
+                INK_TRY_ASSIGN(const auto RelativePath, cli::parsePath(Comps[Idx].RelativePath, "companion artifact"));
+                const fs::path Resolved = MetaParent / RelativePath;
                 std::error_code ExistEc;
                 if (!fs::exists(Resolved, ExistEc) || ExistEc)
                 {
@@ -1973,20 +1545,18 @@ namespace ink::toolchain::driver
         }
 
         // Create temporary staging directory on output filesystem.
-        const fs::path FinalOutputPath = toNativePath(Request.OutputPath);
-        const fs::path OutputParent = FinalOutputPath.has_parent_path() ? FinalOutputPath.parent_path() : fs::current_path();
+        INK_TRY_ASSIGN(const auto FinalOutputPath, cli::parsePath(Request.OutputPath, "-o"));
+        const fs::path OutputParent = FinalOutputPath.has_parent_path() ? FinalOutputPath.parent_path() : fs::path(".");
         std::error_code DirEc;
         fs::create_directories(OutputParent, DirEc);
         if (DirEc)
         {
             return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverArtifactWriteFailed>({}, Request.OutputPath, DirEc.message()));
         }
-        static std::atomic<std::uint64_t> TempCounter{0U};
-        const fs::path TempDir = OutputParent / (".ink-link-" + std::to_string(currentPid()) + "-" + std::to_string(TempCounter.fetch_add(1U, std::memory_order_relaxed)));
-        fs::create_directories(TempDir, DirEc);
-        if (DirEc)
+        const auto TempDir = reserveArtifactDirectory(OutputParent);
+        if (TempDir.empty())
         {
-            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverArtifactWriteFailed>({}, Request.OutputPath, DirEc.message()));
+            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverArtifactWriteFailed>({}, Request.OutputPath, "could not reserve temporary link directory"));
         }
         struct TempDirGuard
         {
@@ -2026,9 +1596,10 @@ namespace ink::toolchain::driver
             {
                 return ProgramLinkResult{LinkStatus::Cancelled, {}};
             }
-            if (!atomicReplaceFile(StagedArchive, FinalOutputPath))
+            const PendingArtifact Archive[] = {{StagedArchive, FinalOutputPath}};
+            if (auto Delivered = publishArtifacts(Archive); !Delivered)
             {
-                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverArtifactWriteFailed>({}, Request.OutputPath, "failed to move static archive into destination"));
+                return std::unexpected(std::move(Delivered.error()));
             }
             return ProgramLinkResult{LinkStatus::Succeeded, {Request.OutputPath}};
         }
@@ -2051,14 +1622,14 @@ namespace ink::toolchain::driver
         }
 
         std::optional<ResolvedSysroot> Sysroot = Request.PreparedSysroot;
-        std::string RuntimeLibPath;
+        fs::path NativeRuntimePath;
         if (Request.ExplicitRuntimeLibPath.has_value() && !Request.ExplicitRuntimeLibPath->empty())
         {
-            RuntimeLibPath = *Request.ExplicitRuntimeLibPath;
+            INK_TRY_ASSIGN(NativeRuntimePath, cli::parsePath(*Request.ExplicitRuntimeLibPath, "--runtime-lib"));
             std::error_code ExistEc;
-            if (!fs::exists(toNativePath(RuntimeLibPath), ExistEc) || ExistEc)
+            if (!fs::exists(NativeRuntimePath, ExistEc) || ExistEc)
             {
-                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverSysrootNotFound>({}, RuntimeLibPath, "explicit --runtime-lib file does not exist"));
+                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverSysrootNotFound>({}, *Request.ExplicitRuntimeLibPath, "explicit --runtime-lib file does not exist"));
             }
         }
         else
@@ -2068,7 +1639,7 @@ namespace ink::toolchain::driver
                 SysrootLocateOptions LocOpts;
                 if (!Request.ExplicitSysroot.empty())
                 {
-                    LocOpts.ExplicitSysroot = toNativePath(Request.ExplicitSysroot);
+                    INK_TRY_ASSIGN(LocOpts.ExplicitSysroot, cli::parsePath(Request.ExplicitSysroot, "--sysroot"));
                 }
                 LocOpts.EnvInkSysroot = readSysrootEnvironment();
                 LocOpts.ExecutablePath = Request.ExecutablePath;
@@ -2085,8 +1656,9 @@ namespace ink::toolchain::driver
             {
                 return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverSysrootNotFound>({}, pathToUtf8(Sysroot->TargetLibDir), "ink_runtime static library not found in sysroot"));
             }
-            RuntimeLibPath = pathToUtf8(*Sysroot->RuntimeStaticLibPath);
+            NativeRuntimePath = *Sysroot->RuntimeStaticLibPath;
         }
+        INK_TRY_ASSIGN(const auto RuntimeLibPath, cli::formatPath(NativeRuntimePath, "--runtime-lib"));
         Delivery.addInput(RuntimeLibPath);
 
         // Step 6: Synthesize startup stub object and optional startup plan text.
@@ -2174,11 +1746,12 @@ namespace ink::toolchain::driver
         }
         if (!RequiredSupportLibs.empty())
         {
-            const fs::path SupportLibDir = Sysroot.has_value() ? (Sysroot->TargetLibDir / "lib") : toNativePath(RuntimeLibPath).parent_path();
+            const fs::path SupportLibDir = Sysroot.has_value() ? (Sysroot->TargetLibDir / "lib") : NativeRuntimePath.parent_path();
             for (const std::string& Kind : RequiredSupportLibs)
             {
                 const std::string FileName = Request.Target.Target.os() == target::TargetOS::Windows ? (Kind + ".lib") : ("lib" + Kind + ".a");
-                const fs::path SupPath = SupportLibDir / toNativePath(FileName);
+                INK_TRY_ASSIGN(const auto SupportLibrary, cli::parsePath(FileName, "compiler support library"));
+                const fs::path SupPath = SupportLibDir / SupportLibrary;
                 std::error_code ExistEc;
                 if (!fs::exists(SupPath, ExistEc) || ExistEc)
                 {
@@ -2227,27 +1800,20 @@ namespace ink::toolchain::driver
 
         // Compute independent debug symbol file path (PDB on Windows COFF, dSYM on Mach-O).
         std::optional<fs::path> FinalSymbolPath;
-        if (Request.DebugInfo != codegen::DebugInfoLevel::None)
+        std::optional<fs::path> StagedSymbol;
+        const auto TargetOS = Request.Target.Target.os();
+        if (Request.DebugInfo != codegen::DebugInfoLevel::None && (TargetOS == target::TargetOS::Windows || TargetOS == target::TargetOS::MacOS))
         {
             static std::atomic<std::uint64_t> SymGenCounter{1U};
             const std::uint64_t GenTag = SymGenCounter.fetch_add(1U, std::memory_order_relaxed);
-            if (Request.Target.Target.os() == target::TargetOS::Windows)
-            {
-                const std::string PdbFileName = pathToUtf8(FinalOutputPath.filename()) + "." + std::to_string(currentPid()) + "_" + std::to_string(GenTag) + ".pdb";
-                FinalSymbolPath = OutputParent / toNativePath(PdbFileName);
-                Cmd.StagedSymbolPath = pathToUtf8(TempDir / toNativePath(PdbFileName));
-                Cmd.FinalSymbolFileName = PdbFileName;
-                Delivery.addOutput(pathToUtf8(*FinalSymbolPath));
-            }
-            else if (Request.Target.Target.os() == target::TargetOS::MacOS)
-            {
-                const std::string DsymName = pathToUtf8(FinalOutputPath.filename()) + "." + std::to_string(currentPid()) + "_" + std::to_string(GenTag) + ".dSYM";
-                FinalSymbolPath = OutputParent / toNativePath(DsymName);
-                Cmd.StagedSymbolPath = pathToUtf8(TempDir / toNativePath(DsymName));
-                Cmd.FinalSymbolFileName = DsymName;
-            }
+            auto SymbolFileName = FinalOutputPath.filename();
+            SymbolFileName += "." + std::to_string(core::currentProcessId()) + "_" + std::to_string(GenTag) + (TargetOS == target::TargetOS::Windows ? ".pdb" : ".dSYM");
+            FinalSymbolPath = OutputParent / SymbolFileName;
+            StagedSymbol = TempDir / SymbolFileName;
+            Cmd.StagedSymbolPath = pathToUtf8(*StagedSymbol);
+            Cmd.FinalSymbolFileName = pathToUtf8(SymbolFileName);
+            Delivery.addOutput(pathToUtf8(*FinalSymbolPath));
         }
-
         Cmd.RescanGroups = analyzeNativeStaticLibraryRescan(Cmd);
         if (auto Valid = Delivery.validate(); !Valid)
         {
@@ -2299,62 +1865,61 @@ namespace ink::toolchain::driver
             return ProgramLinkResult{LinkStatus::Cancelled, {}};
         }
 
-        std::vector<std::string> Emitted;
-        if (Request.EmitStartupPlanPath.has_value())
+        std::vector<PendingArtifact> Pending;
+        if (Request.EmitStartupPlanPath)
         {
-            const fs::path Dst = toNativePath(*Request.EmitStartupPlanPath);
-            if (Dst.has_parent_path())
-            {
-                fs::create_directories(Dst.parent_path(), DirEc);
-            }
-            if (!atomicReplaceFile(StagedStartupPlan, Dst))
-            {
-                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverArtifactWriteFailed>({}, *Request.EmitStartupPlanPath, "failed delivering startup plan"));
-            }
-            Emitted.push_back(*Request.EmitStartupPlanPath);
+            INK_TRY_ASSIGN(const auto Destination, cli::parsePath(*Request.EmitStartupPlanPath));
+            Pending.push_back({StagedStartupPlan, Destination});
         }
-        if (Request.KeepInitStubPath.has_value())
+        if (Request.KeepInitStubPath)
         {
-            const fs::path Dst = toNativePath(*Request.KeepInitStubPath);
-            if (Dst.has_parent_path())
-            {
-                fs::create_directories(Dst.parent_path(), DirEc);
-            }
-            if (!atomicReplaceFile(StagedInitStub, Dst))
-            {
-                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverArtifactWriteFailed>({}, *Request.KeepInitStubPath, "failed delivering init stub object"));
-            }
-            Emitted.push_back(*Request.KeepInitStubPath);
+            INK_TRY_ASSIGN(const auto Destination, cli::parsePath(*Request.KeepInitStubPath));
+            Pending.push_back({StagedInitStub, Destination});
         }
-        if (FinalSymbolPath.has_value() && Cmd.StagedSymbolPath.has_value())
+        if (FinalSymbolPath && StagedSymbol)
         {
-            if (!atomicReplaceFile(toNativePath(*Cmd.StagedSymbolPath), *FinalSymbolPath))
-            {
-                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverArtifactWriteFailed>({}, pathToUtf8(*FinalSymbolPath), "failed delivering companion debug symbols"));
-            }
-            Emitted.push_back(pathToUtf8(*FinalSymbolPath));
+            Pending.push_back({*StagedSymbol, *FinalSymbolPath});
         }
-        // On Windows DLL, also deliver generated import library (.lib) next to the DLL if present.
         if (Request.Kind == LinkOutputKind::DynamicLibrary && Request.Target.Target.os() == target::TargetOS::Windows)
         {
-            fs::path StagedImpLib = StagedImage;
-            StagedImpLib.replace_extension(".lib");
+            auto StagedImpLib = StagedImage;
+            StagedImpLib.replace_extension(Request.Target.StaticLibExtension);
             std::error_code LibEc;
-            if (fs::exists(StagedImpLib, LibEc) && !LibEc)
+            const auto Exists = fs::exists(StagedImpLib, LibEc);
+            if (LibEc)
             {
-                fs::path FinalImpLib = FinalOutputPath;
-                FinalImpLib.replace_extension(".lib");
-                if (atomicReplaceFile(StagedImpLib, FinalImpLib))
-                {
-                    Emitted.push_back(pathToUtf8(FinalImpLib));
-                }
+                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverArtifactWriteFailed>({}, pathToUtf8(StagedImpLib), LibEc.message()));
+            }
+            if (Exists)
+            {
+                auto FinalImpLib = FinalOutputPath;
+                FinalImpLib.replace_extension(Request.Target.StaticLibExtension);
+                Delivery.addOutput(pathToUtf8(FinalImpLib));
+                Pending.push_back({StagedImpLib, FinalImpLib});
             }
         }
-        if (!atomicReplaceFile(StagedImage, FinalOutputPath))
+        Pending.push_back({StagedImage, FinalOutputPath});
+        if (auto Valid = Delivery.validate(); !Valid)
         {
-            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverArtifactWriteFailed>({}, Request.OutputPath, "failed delivering final linked output"));
+            return std::unexpected(std::move(Valid.error()));
         }
-        Emitted.push_back(Request.OutputPath);
+        std::vector<std::string> Emitted;
+        for (const auto& Art : Pending)
+        {
+            if (Art.Output.has_parent_path())
+            {
+                fs::create_directories(Art.Output.parent_path(), DirEc);
+                if (DirEc)
+                {
+                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverArtifactWriteFailed>({}, pathToUtf8(Art.Output), DirEc.message()));
+                }
+            }
+            Emitted.push_back(pathToUtf8(Art.Output));
+        }
+        if (auto Delivered = publishArtifacts(Pending); !Delivered)
+        {
+            return std::unexpected(std::move(Delivered.error()));
+        }
         return ProgramLinkResult{LinkStatus::Succeeded, std::move(Emitted)};
     }
 } // namespace ink::toolchain::driver

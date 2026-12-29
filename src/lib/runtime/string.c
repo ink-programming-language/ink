@@ -72,3 +72,164 @@ void __ink_string_free(const InkString* Value)
         __ink_heap_free((void*)Value->ptr, Value->tagged_len + 1U, 1U);
     }
 }
+
+bool __ink_decode_argv_utf8(const uint8_t* Raw, InkString* Out)
+{
+    if (Raw == NULL || Out == NULL)
+    {
+        return false;
+    }
+    size_t Pos = 0U;
+    while (Raw[Pos] != 0U)
+    {
+        const uint8_t B0 = Raw[Pos];
+        if (B0 < 0x80U)
+        {
+            ++Pos;
+            continue;
+        }
+        if (B0 >= 0xC2U && B0 <= 0xDFU)
+        {
+            const uint8_t B1 = Raw[Pos + 1U];
+            if (B1 < 0x80U || B1 > 0xBFU)
+            {
+                return false;
+            }
+            Pos += 2U;
+            continue;
+        }
+        if (B0 >= 0xE0U && B0 <= 0xEFU)
+        {
+            const uint8_t B1 = Raw[Pos + 1U];
+            const uint8_t Lo = B0 == 0xE0U ? 0xA0U : 0x80U;
+            const uint8_t Hi = B0 == 0xEDU ? 0x9FU : 0xBFU;
+            if (B1 < Lo || B1 > Hi)
+            {
+                return false;
+            }
+            const uint8_t B2 = Raw[Pos + 2U];
+            if (B2 < 0x80U || B2 > 0xBFU)
+            {
+                return false;
+            }
+            Pos += 3U;
+            continue;
+        }
+        if (B0 >= 0xF0U && B0 <= 0xF4U)
+        {
+            const uint8_t B1 = Raw[Pos + 1U];
+            const uint8_t Lo = B0 == 0xF0U ? 0x90U : 0x80U;
+            const uint8_t Hi = B0 == 0xF4U ? 0x8FU : 0xBFU;
+            if (B1 < Lo || B1 > Hi)
+            {
+                return false;
+            }
+            const uint8_t B2 = Raw[Pos + 2U];
+            const uint8_t B3 = Raw[Pos + 3U];
+            if (B2 < 0x80U || B2 > 0xBFU || B3 < 0x80U || B3 > 0xBFU)
+            {
+                return false;
+            }
+            Pos += 4U;
+            continue;
+        }
+        return false;
+    }
+    if (Pos > INK_STRING_STATIC_TAG - 1U)
+    {
+        __ink_trap(INK_TRAP_OUT_OF_MEMORY);
+    }
+    uint8_t* Buf = allocateHeapStringBuffer(Pos);
+    if (Pos > 0U)
+    {
+        memcpy(Buf, Raw, Pos);
+    }
+    Out->ptr = Buf;
+    Out->tagged_len = Pos;
+    return true;
+}
+
+bool __ink_decode_argv_utf16(const uint16_t* Raw, InkString* Out)
+{
+    if (Raw == NULL || Out == NULL)
+    {
+        return false;
+    }
+    size_t OutLen = 0U;
+    for (size_t I = 0U; Raw[I] != 0U;)
+    {
+        const uint16_t Unit = Raw[I];
+        size_t Add = 0U;
+        if (Unit < 0x80U)
+        {
+            Add = 1U;
+            ++I;
+        }
+        else if (Unit < 0x800U)
+        {
+            Add = 2U;
+            ++I;
+        }
+        else if (Unit >= 0xD800U && Unit <= 0xDFFFU)
+        {
+            if (Unit > 0xDBFFU)
+            {
+                return false;
+            }
+            const uint16_t Low = Raw[I + 1U];
+            if (Low < 0xDC00U || Low > 0xDFFFU)
+            {
+                return false;
+            }
+            Add = 4U;
+            I += 2U;
+        }
+        else
+        {
+            Add = 3U;
+            ++I;
+        }
+        if (Add > (INK_STRING_STATIC_TAG - 1U) - OutLen)
+        {
+            __ink_trap(INK_TRAP_OUT_OF_MEMORY);
+        }
+        OutLen += Add;
+    }
+
+    uint8_t* Buf = allocateHeapStringBuffer(OutLen);
+    size_t Pos = 0U;
+    for (size_t I = 0U; Raw[I] != 0U;)
+    {
+        const uint16_t Unit = Raw[I];
+        if (Unit < 0x80U)
+        {
+            Buf[Pos++] = (uint8_t)Unit;
+            ++I;
+        }
+        else if (Unit < 0x800U)
+        {
+            Buf[Pos++] = (uint8_t)(0xC0U | (Unit >> 6U));
+            Buf[Pos++] = (uint8_t)(0x80U | (Unit & 0x3FU));
+            ++I;
+        }
+        else if (Unit >= 0xD800U && Unit <= 0xDBFFU)
+        {
+            const uint32_t Cp = 0x10000U + (((uint32_t)(Unit - 0xD800U) << 10U) | (uint32_t)(Raw[I + 1U] - 0xDC00U));
+            Buf[Pos++] = (uint8_t)(0xF0U | (Cp >> 18U));
+            Buf[Pos++] = (uint8_t)(0x80U | ((Cp >> 12U) & 0x3FU));
+            Buf[Pos++] = (uint8_t)(0x80U | ((Cp >> 6U) & 0x3FU));
+            Buf[Pos++] = (uint8_t)(0x80U | (Cp & 0x3FU));
+            I += 2U;
+        }
+        else
+        {
+            Buf[Pos++] = (uint8_t)(0xE0U | (Unit >> 12U));
+            Buf[Pos++] = (uint8_t)(0x80U | ((Unit >> 6U) & 0x3FU));
+            Buf[Pos++] = (uint8_t)(0x80U | (Unit & 0x3FU));
+            ++I;
+        }
+    }
+    Out->ptr = Buf;
+    Out->tagged_len = OutLen;
+    return true;
+}

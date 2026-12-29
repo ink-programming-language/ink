@@ -1,20 +1,27 @@
 #include "ink/toolchain/driver/native_toolchain.h"
+#include "ink/toolchain/formats/toml_codec.h"
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
+#include "ink/core/support/ascii.h"
+#include "ink/core/support/env.h"
+#include "ink/core/support/file_io.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/core/support/native_path.h"
+#include "ink/core/support/subprocess.h"
 
 #include <llvm/Support/Program.h>
 #include <llvm/TargetParser/Triple.h>
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cstdlib>
-#include <fstream>
-#include <sstream>
 #include <system_error>
 
 #if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #endif
@@ -24,49 +31,6 @@ namespace ink::toolchain::driver
     namespace
     {
         namespace fs = std::filesystem;
-
-        std::string trimAscii(std::string_view Text)
-        {
-            while (!Text.empty() && std::isspace(static_cast<unsigned char>(Text.front())) != 0)
-            {
-                Text.remove_prefix(1U);
-            }
-            while (!Text.empty() && std::isspace(static_cast<unsigned char>(Text.back())) != 0)
-            {
-                Text.remove_suffix(1U);
-            }
-            return std::string(Text);
-        }
-
-        std::optional<std::string> readEnvUtf8(const char* Name)
-        {
-#if defined(_WIN32)
-            std::wstring WideName;
-            for (const char* P = Name; *P != '\0'; ++P)
-            {
-                WideName.push_back(static_cast<wchar_t>(static_cast<unsigned char>(*P)));
-            }
-            wchar_t* Val = nullptr;
-            std::size_t Len = 0U;
-            if (_wdupenv_s(&Val, &Len, WideName.c_str()) != 0 || Val == nullptr)
-            {
-                return std::nullopt;
-            }
-            auto Utf8 = core::wideToUtf8(Val);
-            std::free(Val);
-            if (!Utf8 || Utf8->empty())
-            {
-                return std::nullopt;
-            }
-            return std::move(*Utf8);
-#else
-            if (const char* Val = std::getenv(Name); Val != nullptr && *Val != '\0')
-            {
-                return std::string(Val);
-            }
-            return std::nullopt;
-#endif
-        }
 
         bool fileExists(const fs::path& Path)
         {
@@ -78,118 +42,6 @@ namespace ink::toolchain::driver
         {
             std::error_code Ec;
             return !Path.empty() && fs::exists(Path, Ec) && !Ec && fs::is_directory(Path, Ec) && !Ec;
-        }
-
-        std::string unquoteTomlString(std::string_view Raw)
-        {
-            std::string S = trimAscii(Raw);
-            if (S.size() >= 2U && ((S.front() == '"' && S.back() == '"') || (S.front() == '\'' && S.back() == '\'')))
-            {
-                std::string Out;
-                const bool Double = (S.front() == '"');
-                for (std::size_t I = 1U; I + 1U < S.size(); ++I)
-                {
-                    if (Double && S[I] == '\\' && I + 2U < S.size())
-                    {
-                        ++I;
-                        switch (S[I])
-                        {
-                        case 'n':
-                            Out.push_back('\n');
-                            break;
-                        case 't':
-                            Out.push_back('\t');
-                            break;
-                        case 'r':
-                            Out.push_back('\r');
-                            break;
-                        case '\\':
-                            Out.push_back('\\');
-                            break;
-                        case '"':
-                            Out.push_back('"');
-                            break;
-                        default:
-                            Out.push_back(S[I]);
-                            break;
-                        }
-                    }
-                    else
-                    {
-                        Out.push_back(S[I]);
-                    }
-                }
-                return Out;
-            }
-            return S;
-        }
-
-        std::vector<std::string> parseStringList(std::string_view Raw)
-        {
-            std::vector<std::string> Out;
-            std::string Trimmed = trimAscii(Raw);
-            if (Trimmed.size() >= 2U && Trimmed.front() == '[' && Trimmed.back() == ']')
-            {
-                Trimmed = Trimmed.substr(1U, Trimmed.size() - 2U);
-            }
-            std::string Current;
-            bool InQuotes = false;
-            char QuoteChar = 0;
-            bool Escaped = false;
-            for (const char Ch : Trimmed)
-            {
-                if (Escaped)
-                {
-                    Current.push_back(Ch);
-                    Escaped = false;
-                    continue;
-                }
-                if (InQuotes)
-                {
-                    if (QuoteChar == '"' && Ch == '\\')
-                    {
-                        Current.push_back(Ch);
-                        Escaped = true;
-                    }
-                    else if (Ch == QuoteChar)
-                    {
-                        Current.push_back(Ch);
-                        InQuotes = false;
-                    }
-                    else
-                    {
-                        Current.push_back(Ch);
-                    }
-                }
-                else
-                {
-                    if (Ch == '"' || Ch == '\'')
-                    {
-                        InQuotes = true;
-                        QuoteChar = Ch;
-                        Current.push_back(Ch);
-                    }
-                    else if (Ch == ',')
-                    {
-                        std::string Item = unquoteTomlString(Current);
-                        if (!Item.empty())
-                        {
-                            Out.push_back(std::move(Item));
-                        }
-                        Current.clear();
-                    }
-                    else
-                    {
-                        Current.push_back(Ch);
-                    }
-                }
-            }
-            std::string Tail = unquoteTomlString(Current);
-            if (!Tail.empty())
-            {
-                Out.push_back(std::move(Tail));
-            }
-            return Out;
         }
 
         std::string defaultLinkerFlavorForTarget(const target::TargetContext& Target)
@@ -207,9 +59,11 @@ namespace ink::toolchain::driver
 
         std::optional<std::string> findProgramOnPath(std::string_view Name, const std::vector<fs::path>& ExtraDirs = {})
         {
+            const auto Native = core::pathFromUtf8(Name);
+            INK_RETURN_IF(!Native, std::nullopt);
             if (Name.find_first_of("/\\") != std::string_view::npos)
             {
-                const fs::path Direct = pathFromUtf8(Name).value_or(fs::path(Name));
+                const fs::path Direct = *Native;
                 if (fileExists(Direct))
                 {
                     return pathToUtf8(Direct);
@@ -218,7 +72,7 @@ namespace ink::toolchain::driver
             }
             for (const fs::path& Dir : ExtraDirs)
             {
-                const fs::path Cand = Dir / pathFromUtf8(Name).value_or(fs::path(Name));
+                const fs::path Cand = Dir / *Native;
                 if (fileExists(Cand))
                 {
                     return pathToUtf8(Cand);
@@ -226,7 +80,8 @@ namespace ink::toolchain::driver
 #if defined(_WIN32)
                 if (!Name.ends_with(".exe"))
                 {
-                    const fs::path CandExe = Dir / pathFromUtf8(std::string(Name) + ".exe").value_or(fs::path(std::string(Name) + ".exe"));
+                    auto CandExe = Cand;
+                    CandExe += ".exe";
                     if (fileExists(CandExe))
                     {
                         return pathToUtf8(CandExe);
@@ -288,6 +143,175 @@ namespace ink::toolchain::driver
             return true;
         }
 
+        std::expected<void, core::Diagnostic> resolveRequestedLinker(ResolvedNativeToolchain& Out, std::string_view LinkerChoice, const std::optional<fs::path>& ExecutablePath, const std::vector<fs::path>& ExtraBins, bool AllowConfigDefault)
+        {
+            if (LinkerChoice == "lld")
+            {
+                auto Worker = NativeToolchainResolver::locateLldWorker(ExecutablePath);
+                if (!Worker)
+                {
+                    return std::unexpected(std::move(Worker.error()));
+                }
+                Out.Linker = pathToUtf8(*Worker);
+                return {};
+            }
+            if (LinkerChoice == "system" || LinkerChoice.empty())
+            {
+                if (AllowConfigDefault)
+                {
+                    if (Out.Linker.empty())
+                    {
+                        return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverLinkerNotFound>({}, std::string(LinkerChoice), "no linker configured in native toolchain"));
+                    }
+                    return {};
+                }
+#if defined(_WIN32)
+                if (auto LinkExe = findProgramOnPath("link.exe", ExtraBins))
+                {
+                    Out.Linker = *LinkExe;
+                    return {};
+                }
+                if (auto LldLink = findProgramOnPath("lld-link.exe", ExtraBins))
+                {
+                    Out.Linker = *LldLink;
+                    return {};
+                }
+                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverLinkerNotFound>({}, "link.exe", "MSVC link.exe not found on PATH"));
+#else
+                if (auto Cc = findProgramOnPath("cc", ExtraBins))
+                {
+                    Out.Linker = *Cc;
+                    Out.LinkerFlavor = "cc";
+                    return {};
+                }
+                if (auto Ld = findProgramOnPath("ld", ExtraBins))
+                {
+                    Out.Linker = *Ld;
+                    return {};
+                }
+                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverLinkerNotFound>({}, "cc", "system linker not found on PATH"));
+#endif
+            }
+            const fs::path Custom = core::validatedPath(LinkerChoice);
+            if (fileExists(Custom))
+            {
+                Out.Linker = pathToUtf8(Custom);
+                return {};
+            }
+            if (auto Found = findProgramOnPath(LinkerChoice, ExtraBins))
+            {
+                Out.Linker = *Found;
+                return {};
+            }
+            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverLinkerNotFound>({}, std::string(LinkerChoice), "explicit linker executable not found"));
+        }
+
+#if defined(_WIN32)
+        std::vector<std::uint64_t> parseDottedVersionComponents(std::string_view Name)
+        {
+            std::vector<std::uint64_t> Parts;
+            std::size_t Pos = 0U;
+            while (Pos < Name.size())
+            {
+                const std::size_t Dot = Name.find('.', Pos);
+                const std::string_view Seg = Dot == std::string_view::npos ? Name.substr(Pos) : Name.substr(Pos, Dot - Pos);
+                std::uint64_t Val = 0U;
+                const auto [Ptr, Ec] = std::from_chars(Seg.data(), Seg.data() + Seg.size(), Val);
+                if (Ec != std::errc{} || Ptr != Seg.data() + Seg.size())
+                {
+                    Parts.clear();
+                    return Parts;
+                }
+                Parts.push_back(Val);
+                if (Dot == std::string_view::npos)
+                {
+                    break;
+                }
+                Pos = Dot + 1U;
+            }
+            return Parts;
+        }
+
+        bool dottedVersionPathLess(const fs::path& Left, const fs::path& Right)
+        {
+            const std::string LName = pathToUtf8(Left.filename());
+            const std::string RName = pathToUtf8(Right.filename());
+            const auto LParts = parseDottedVersionComponents(LName);
+            const auto RParts = parseDottedVersionComponents(RName);
+            if (!LParts.empty() && !RParts.empty())
+            {
+                const std::size_t N = std::max(LParts.size(), RParts.size());
+                for (std::size_t I = 0U; I < N; ++I)
+                {
+                    const std::uint64_t A = I < LParts.size() ? LParts[I] : 0U;
+                    const std::uint64_t B = I < RParts.size() ? RParts[I] : 0U;
+                    if (A != B)
+                    {
+                        return A < B;
+                    }
+                }
+            }
+            return LName < RName;
+        }
+
+        std::string_view windowsArchDirName(target::TargetArch Arch) noexcept
+        {
+            switch (Arch)
+            {
+            case target::TargetArch::X86:
+                return "x86";
+            case target::TargetArch::AArch64:
+                return "arm64";
+            default:
+                return "x64";
+            }
+        }
+
+        std::vector<fs::path> probeVisualStudioInstallRoots()
+        {
+            std::vector<fs::path> Roots;
+            const auto AddUnique = [&](fs::path Root)
+            {
+                if (dirExists(Root) && !std::ranges::contains(Roots, Root))
+                {
+                    Roots.push_back(std::move(Root));
+                }
+            };
+            const std::string Pf86 = core::readEnvUtf8("ProgramFiles(x86)").value_or(R"(C:\Program Files (x86))");
+            if (const auto Pf86Path = core::pathFromUtf8(Pf86))
+            {
+                const fs::path VsWhere = *Pf86Path / "Microsoft Visual Studio" / "Installer" / "vswhere.exe";
+                if (fileExists(VsWhere))
+                {
+                    core::SubprocessOptions Opts;
+                    Opts.Executable = VsWhere;
+                    Opts.Args = {"-latest", "-products", "*", "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath"};
+                    Opts.CaptureStdout = true;
+                    Opts.NoWindow = true;
+                    Opts.TimeoutMillis = 3000U;
+                    const auto Res = core::runSubprocess(Opts);
+                    if (!Res.SpawnFailed && !Res.TimedOut && Res.ExitCode == 0)
+                    {
+                        const std::string Trimmed(core::trimAscii(Res.Stdout));
+                        if (const auto FoundRoot = core::pathFromUtf8(Trimmed); FoundRoot && !FoundRoot->empty())
+                        {
+                            AddUnique(*FoundRoot);
+                        }
+                    }
+                }
+            }
+            const std::string Pf = core::readEnvUtf8("ProgramFiles").value_or(R"(C:\Program Files)");
+            if (const auto PfPath = core::pathFromUtf8(Pf))
+            {
+                for (const char* Edition : {"Community", "Professional", "Enterprise", "BuildTools"})
+                {
+                    AddUnique(*PfPath / "Microsoft Visual Studio" / "2022" / Edition);
+                }
+            }
+            return Roots;
+        }
+#endif
+
         std::expected<ResolvedNativeToolchain, core::Diagnostic> parseToolchainFile(const fs::path& ConfigPath, const ResolvedTargetSpec& Target, NativeToolchainUse Use, std::string_view LinkerChoice, const std::optional<fs::path>& ExecutablePath)
         {
             const auto FailToolchain = [&](std::string Msg)
@@ -299,10 +323,10 @@ namespace ink::toolchain::driver
             {
                 return FailToolchain("native toolchain config file not found: " + pathToUtf8(ConfigPath));
             }
-            std::ifstream In(ConfigPath, std::ios::binary);
-            if (!In.good())
+            const auto ConfigText = core::readFileText(ConfigPath);
+            if (!ConfigText)
             {
-                return FailToolchain("unable to open native toolchain config: " + pathToUtf8(ConfigPath));
+                return FailToolchain("unable to read native toolchain config: " + pathToUtf8(ConfigPath));
             }
 
             ResolvedNativeToolchain Out;
@@ -314,100 +338,117 @@ namespace ink::toolchain::driver
 
             std::string ConfigTarget;
             std::string ConfigAbiEnv;
-            std::string Line;
-            while (std::getline(In, Line))
+            const auto Parsed = formats::parseToml(*ConfigText);
+            if (!Parsed)
             {
-                if (const std::size_t Hash = Line.find('#'); Hash != std::string::npos)
+                return FailToolchain("invalid toolchain TOML at line " + std::to_string(Parsed.error().Line) + ": " + Parsed.error().Message);
+            }
+            const auto& Fields = Parsed->size() == 1U && Parsed->begin()->second.isTable() ? *Parsed->begin()->second.asTable() : *Parsed;
+            for (const auto& [Key, Value] : Fields)
+            {
+                if (Key == "requires_pic")
                 {
-                    Line.resize(Hash);
-                }
-                Line = trimAscii(Line);
-                if (Line.empty() || Line.front() == '[')
-                {
-                    continue;
-                }
-                const std::size_t Eq = Line.find('=');
-                if (Eq == std::string::npos)
-                {
-                    continue;
-                }
-                const std::string Key = trimAscii(std::string_view(Line).substr(0U, Eq));
-                const std::string Val = trimAscii(std::string_view(Line).substr(Eq + 1U));
-                if (Key == "target")
-                {
-                    ConfigTarget = llvm::Triple::normalize(unquoteTomlString(Val));
-                }
-                else if (Key == "abi_env")
-                {
-                    ConfigAbiEnv = unquoteTomlString(Val);
-                }
-                else if (Key == "sdk_root")
-                {
-                    Out.SdkRoot = unquoteTomlString(Val);
-                }
-                else if (Key == "c_compiler")
-                {
-                    Out.CCompiler = unquoteTomlString(Val);
-                }
-                else if (Key == "c_args")
-                {
-                    Out.CArgs = parseStringList(Val);
-                }
-                else if (Key == "archiver")
-                {
-                    Out.Archiver = unquoteTomlString(Val);
-                }
-                else if (Key == "archive_indexer")
-                {
-                    const std::string Idx = unquoteTomlString(Val);
-                    if (!Idx.empty())
+                    if (!Value.isBool())
                     {
-                        Out.ArchiveIndexer = Idx;
+                        return FailToolchain(Key + " must be a boolean");
                     }
+                    Out.RequiresPic = *Value.asBool();
+                    continue;
                 }
-                else if (Key == "requires_pic")
+                std::vector<std::string>* List = nullptr;
+                if (Key == "c_args")
                 {
-                    Out.RequiresPic = (Val == "true" || Val == "1");
-                }
-                else if (Key == "linker")
-                {
-                    Out.Linker = unquoteTomlString(Val);
-                }
-                else if (Key == "linker_flavor")
-                {
-                    Out.LinkerFlavor = unquoteTomlString(Val);
+                    List = &Out.CArgs;
                 }
                 else if (Key == "link_args")
                 {
-                    Out.LinkArgs = parseStringList(Val);
+                    List = &Out.LinkArgs;
                 }
                 else if (Key == "library_search_dirs")
                 {
-                    Out.LibrarySearchDirs = parseStringList(Val);
+                    List = &Out.LibrarySearchDirs;
                 }
                 else if (Key == "crt_before")
                 {
-                    Out.CrtBefore = parseStringList(Val);
+                    List = &Out.CrtBefore;
                 }
                 else if (Key == "crt_after")
                 {
-                    Out.CrtAfter = parseStringList(Val);
+                    List = &Out.CrtAfter;
+                }
+                if (List)
+                {
+                    if (!Value.isArray())
+                    {
+                        return FailToolchain(Key + " must be an array of strings");
+                    }
+                    for (const auto& Item : *Value.asArray())
+                    {
+                        if (!Item.isString() || !core::pathFromUtf8(*Item.asString()))
+                        {
+                            return FailToolchain("invalid string in " + Key);
+                        }
+                        List->push_back(*Item.asString());
+                    }
+                    continue;
+                }
+                if (!Value.isString() || !core::pathFromUtf8(*Value.asString()))
+                {
+                    return FailToolchain("invalid string in " + Key);
+                }
+                const auto& Text = *Value.asString();
+                if (Key == "target")
+                {
+                    ConfigTarget = llvm::Triple::normalize(Text);
+                }
+                else if (Key == "abi_env")
+                {
+                    ConfigAbiEnv = Text;
+                }
+                else if (Key == "sdk_root")
+                {
+                    Out.SdkRoot = Text;
+                }
+                else if (Key == "c_compiler")
+                {
+                    Out.CCompiler = Text;
+                }
+                else if (Key == "archiver")
+                {
+                    Out.Archiver = Text;
+                }
+                else if (Key == "archive_indexer")
+                {
+                    if (!Text.empty())
+                    {
+                        Out.ArchiveIndexer = Text;
+                    }
+                }
+                else if (Key == "linker")
+                {
+                    Out.Linker = Text;
+                }
+                else if (Key == "linker_flavor")
+                {
+                    Out.LinkerFlavor = Text;
                 }
                 else if (Key == "dsymutil")
                 {
-                    const std::string Ds = unquoteTomlString(Val);
-                    if (!Ds.empty())
+                    if (!Text.empty())
                     {
-                        Out.Dsymutil = Ds;
+                        Out.Dsymutil = Text;
                     }
                 }
                 else if (Key == "runner")
                 {
-                    const std::string Rn = unquoteTomlString(Val);
-                    if (!Rn.empty())
+                    if (!Text.empty())
                     {
-                        Out.Runner = Rn;
+                        Out.Runner = Text;
                     }
+                }
+                else
+                {
+                    return FailToolchain("unknown native toolchain config key '" + Key + "'");
                 }
             }
 
@@ -421,13 +462,13 @@ namespace ink::toolchain::driver
             }
 
             // Validate required inputs for the requested use.
-            if (!Out.SdkRoot.empty() && !dirExists(pathFromUtf8(Out.SdkRoot).value_or(fs::path(Out.SdkRoot))))
+            if (!Out.SdkRoot.empty() && !dirExists(core::validatedPath(Out.SdkRoot)))
             {
                 return FailToolchain("configured sdk_root does not exist: " + Out.SdkRoot);
             }
             if (Use == NativeToolchainUse::BuildRuntime)
             {
-                if (Out.CCompiler.empty() || !fileExists(pathFromUtf8(Out.CCompiler).value_or(fs::path(Out.CCompiler))))
+                if (Out.CCompiler.empty() || !fileExists(core::validatedPath(Out.CCompiler)))
                 {
                     return FailToolchain("missing C compiler for BuildRuntime: " + Out.CCompiler);
                 }
@@ -436,7 +477,7 @@ namespace ink::toolchain::driver
             {
                 for (const std::string& Crt : Out.CrtBefore)
                 {
-                    const fs::path P = pathFromUtf8(Crt).value_or(fs::path(Crt));
+                    const fs::path P = core::validatedPath(Crt);
                     if (P.is_absolute() && !fileExists(P))
                     {
                         return FailToolchain("configured crt_before file not found: " + Crt);
@@ -444,41 +485,13 @@ namespace ink::toolchain::driver
                 }
                 for (const std::string& Crt : Out.CrtAfter)
                 {
-                    const fs::path P = pathFromUtf8(Crt).value_or(fs::path(Crt));
+                    const fs::path P = core::validatedPath(Crt);
                     if (P.is_absolute() && !fileExists(P))
                     {
                         return FailToolchain("configured crt_after file not found: " + Crt);
                     }
                 }
-                if (LinkerChoice == "lld")
-                {
-                    auto Worker = NativeToolchainResolver::locateLldWorker(ExecutablePath);
-                    if (!Worker)
-                    {
-                        return std::unexpected(std::move(Worker.error()));
-                    }
-                    Out.Linker = pathToUtf8(*Worker);
-                }
-                else if (LinkerChoice != "system" && !LinkerChoice.empty())
-                {
-                    const fs::path Custom = pathFromUtf8(LinkerChoice).value_or(fs::path(LinkerChoice));
-                    if (fileExists(Custom))
-                    {
-                        Out.Linker = pathToUtf8(Custom);
-                    }
-                    else if (auto Found = findProgramOnPath(LinkerChoice); Found)
-                    {
-                        Out.Linker = *Found;
-                    }
-                    else
-                    {
-                        return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverLinkerNotFound>({}, std::string(LinkerChoice), "explicit linker executable not found"));
-                    }
-                }
-                if (Out.Linker.empty())
-                {
-                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverLinkerNotFound>({}, std::string(LinkerChoice), "no linker configured in native toolchain"));
-                }
+                INK_TRY(resolveRequestedLinker(Out, LinkerChoice, ExecutablePath, {}, true));
             }
             else if (Use == NativeToolchainUse::Run)
             {
@@ -515,24 +528,30 @@ namespace ink::toolchain::driver
         }
         if (auto OnPath = findProgramOnPath(WorkerName); OnPath)
         {
-            return pathFromUtf8(*OnPath).value_or(fs::path(*OnPath));
+            if (const auto Path = core::pathFromUtf8(*OnPath))
+            {
+                return *Path;
+            }
         }
         return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverLinkerNotFound>({}, WorkerName, "bundled ink-lld-worker not installed (build with -DINK_ENABLE_LLD=ON or specify --linker=system)"));
     }
 
     std::expected<ResolvedNativeToolchain, core::Diagnostic> NativeToolchainResolver::resolve(const ResolvedTargetSpec& Target, const std::optional<std::string>& NativeToolchainPath, NativeToolchainUse Use, std::string_view LinkerChoice, const std::optional<fs::path>& ExecutablePath)
     {
+        INK_RETURN_UNEXPECTED_IF(!core::pathFromUtf8(LinkerChoice) || (NativeToolchainPath && !core::pathFromUtf8(*NativeToolchainPath)), core::makeDiagnostic<core::DiagnosticKind::DriverNativeToolchainUnavailable>({}, Target.NormalizedTriple, "invalid native toolchain path"));
         // 1. Explicit --native-toolchain <PATH>.
         if (NativeToolchainPath.has_value() && !NativeToolchainPath->empty())
         {
-            const fs::path P = pathFromUtf8(*NativeToolchainPath).value_or(fs::path(*NativeToolchainPath));
+            const fs::path P = core::validatedPath(*NativeToolchainPath);
             return parseToolchainFile(P, Target, Use, LinkerChoice, ExecutablePath);
         }
 
         // 2. Registered config under $INK_HOME/native-toolchains/<triple>.toml.
-        if (const auto InkHome = readEnvUtf8("INK_HOME"); InkHome.has_value())
+        if (const auto InkHome = core::readEnvUtf8("INK_HOME"); InkHome.has_value())
         {
-            const fs::path RegFile = pathFromUtf8(*InkHome).value_or(fs::path(*InkHome)) / "native-toolchains" / (Target.NormalizedTriple + ".toml");
+            const auto Home = core::pathFromUtf8(*InkHome);
+            INK_RETURN_UNEXPECTED_IF(!Home, core::makeDiagnostic<core::DiagnosticKind::DriverNativeToolchainUnavailable>({}, Target.NormalizedTriple, "invalid INK_HOME"));
+            const fs::path RegFile = *Home / "native-toolchains" / (Target.NormalizedTriple + ".toml");
             if (fileExists(RegFile))
             {
                 return parseToolchainFile(RegFile, Target, Use, LinkerChoice, ExecutablePath);
@@ -553,21 +572,28 @@ namespace ink::toolchain::driver
 
 #if defined(_WIN32)
         Out.RequiresPic = false;
+        const std::string_view ArchDir = windowsArchDirName(Target.Target.arch());
+        const auto VsRoots = probeVisualStudioInstallRoots();
         std::vector<fs::path> ExtraBins;
-        ExtraBins.push_back(fs::path(R"(C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\Llvm\x64\bin)"));
-        ExtraBins.push_back(fs::path(R"(C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\Llvm\x64\bin)"));
-        ExtraBins.push_back(fs::path(R"(C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin)"));
+        for (const fs::path& VsRoot : VsRoots)
+        {
+            const fs::path LlvmBin = VsRoot / "VC" / "Tools" / "Llvm" / ArchDir / "bin";
+            if (dirExists(LlvmBin))
+            {
+                ExtraBins.push_back(LlvmBin);
+            }
+        }
         ExtraBins.push_back(fs::path(R"(C:\Program Files\LLVM\bin)"));
 
-        if (const auto LibEnv = readEnvUtf8("LIB"); LibEnv.has_value())
+        if (const auto LibEnv = core::readEnvUtf8("LIB"); LibEnv.has_value())
         {
             std::size_t Start = 0U;
             while (Start <= LibEnv->size())
             {
                 const std::size_t Semi = LibEnv->find(';', Start);
                 const std::string_view Part = Semi == std::string::npos ? std::string_view(*LibEnv).substr(Start) : std::string_view(*LibEnv).substr(Start, Semi - Start);
-                const std::string Clean = trimAscii(Part);
-                if (!Clean.empty() && dirExists(pathFromUtf8(Clean).value_or(fs::path(Clean))))
+                const std::string Clean(core::trimAscii(Part));
+                if (const auto Path = core::pathFromUtf8(Clean); Path && !Path->empty() && dirExists(*Path))
                 {
                     Out.LibrarySearchDirs.push_back(Clean);
                 }
@@ -578,13 +604,17 @@ namespace ink::toolchain::driver
                 Start = Semi + 1U;
             }
         }
-        // Fallback probe of VS 2022 MSVC + Windows 10 SDK libs when LIB is not set in environment.
+        // Fallback probe of VS MSVC + Windows 10 SDK libs when LIB is not set in environment.
         if (Out.LibrarySearchDirs.empty())
         {
-            const fs::path MsvcBase(R"(C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC)");
             std::error_code Ec;
-            if (dirExists(MsvcBase))
+            for (const fs::path& VsRoot : VsRoots)
             {
+                const fs::path MsvcBase = VsRoot / "VC" / "Tools" / "MSVC";
+                if (!dirExists(MsvcBase))
+                {
+                    continue;
+                }
                 std::vector<fs::path> Vers;
                 for (const auto& E : fs::directory_iterator(MsvcBase, Ec))
                 {
@@ -593,22 +623,27 @@ namespace ink::toolchain::driver
                         Vers.push_back(E.path());
                     }
                 }
-                std::ranges::sort(Vers);
+                std::ranges::sort(Vers, dottedVersionPathLess);
                 if (!Vers.empty())
                 {
-                    const fs::path LibX64 = Vers.back() / "lib" / "x64";
-                    if (dirExists(LibX64))
+                    const fs::path LibArch = Vers.back() / "lib" / ArchDir;
+                    if (dirExists(LibArch))
                     {
-                        Out.LibrarySearchDirs.push_back(pathToUtf8(LibX64));
+                        Out.LibrarySearchDirs.push_back(pathToUtf8(LibArch));
                     }
-                    const fs::path BinX64 = Vers.back() / "bin" / "Hostx64" / "x64";
-                    if (dirExists(BinX64))
+                    const fs::path BinArch = Vers.back() / "bin" / "Hostx64" / ArchDir;
+                    if (dirExists(BinArch))
                     {
-                        ExtraBins.insert(ExtraBins.begin(), BinX64);
+                        ExtraBins.insert(ExtraBins.begin(), BinArch);
+                    }
+                    if (!Out.LibrarySearchDirs.empty())
+                    {
+                        break;
                     }
                 }
             }
-            const fs::path SdkBase(R"(C:\Program Files (x86)\Windows Kits\10\Lib)");
+            const std::string Pf86 = core::readEnvUtf8("ProgramFiles(x86)").value_or(R"(C:\Program Files (x86))");
+            const fs::path SdkBase = core::pathFromUtf8(Pf86).value_or(fs::path(R"(C:\Program Files (x86))")) / "Windows Kits" / "10" / "Lib";
             if (dirExists(SdkBase))
             {
                 std::vector<fs::path> Vers;
@@ -619,13 +654,13 @@ namespace ink::toolchain::driver
                         Vers.push_back(E.path());
                     }
                 }
-                std::ranges::sort(Vers);
+                std::ranges::sort(Vers, dottedVersionPathLess);
                 if (!Vers.empty())
                 {
                     Out.SdkRoot = pathToUtf8(Vers.back());
                     for (const char* Sub : {"ucrt", "um"})
                     {
-                        const fs::path Dir = Vers.back() / Sub / "x64";
+                        const fs::path Dir = Vers.back() / Sub / ArchDir;
                         if (dirExists(Dir))
                         {
                             Out.LibrarySearchDirs.push_back(pathToUtf8(Dir));
@@ -658,46 +693,7 @@ namespace ink::toolchain::driver
             {
                 return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverNativeToolchainUnavailable>({}, Target.NormalizedTriple, "Windows SDK / MSVC library directories not found (run inside VS Developer environment or pass --native-toolchain)"));
             }
-            if (LinkerChoice == "lld")
-            {
-                auto Worker = locateLldWorker(ExecutablePath);
-                if (!Worker)
-                {
-                    return std::unexpected(std::move(Worker.error()));
-                }
-                Out.Linker = pathToUtf8(*Worker);
-            }
-            else if (LinkerChoice == "system" || LinkerChoice.empty())
-            {
-                if (auto LinkExe = findProgramOnPath("link.exe", ExtraBins))
-                {
-                    Out.Linker = *LinkExe;
-                }
-                else if (auto LldLink = findProgramOnPath("lld-link.exe", ExtraBins))
-                {
-                    Out.Linker = *LldLink;
-                }
-                else
-                {
-                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverLinkerNotFound>({}, "link.exe", "MSVC link.exe not found on PATH"));
-                }
-            }
-            else
-            {
-                const fs::path Custom = pathFromUtf8(LinkerChoice).value_or(fs::path(LinkerChoice));
-                if (fileExists(Custom))
-                {
-                    Out.Linker = pathToUtf8(Custom);
-                }
-                else if (auto Found = findProgramOnPath(LinkerChoice, ExtraBins))
-                {
-                    Out.Linker = *Found;
-                }
-                else
-                {
-                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverLinkerNotFound>({}, std::string(LinkerChoice), "linker executable not found"));
-                }
-            }
+            INK_TRY(resolveRequestedLinker(Out, LinkerChoice, ExecutablePath, ExtraBins, false));
             Out.CrtAfter = {"msvcrt.lib", "vcruntime.lib", "ucrt.lib", "legacy_stdio_definitions.lib", "kernel32.lib"};
         }
 #else
@@ -720,47 +716,7 @@ namespace ink::toolchain::driver
         }
         if (Use == NativeToolchainUse::LinkExecutable || Use == NativeToolchainUse::LinkDynamicLibrary)
         {
-            if (LinkerChoice == "lld")
-            {
-                auto Worker = locateLldWorker(ExecutablePath);
-                if (!Worker)
-                {
-                    return std::unexpected(std::move(Worker.error()));
-                }
-                Out.Linker = pathToUtf8(*Worker);
-            }
-            else if (LinkerChoice == "system" || LinkerChoice.empty())
-            {
-                if (auto Cc = findProgramOnPath("cc"))
-                {
-                    Out.Linker = *Cc;
-                    Out.LinkerFlavor = "cc";
-                }
-                else if (auto Ld = findProgramOnPath("ld"))
-                {
-                    Out.Linker = *Ld;
-                }
-                else
-                {
-                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverLinkerNotFound>({}, "cc", "system linker not found on PATH"));
-                }
-            }
-            else
-            {
-                const fs::path Custom = pathFromUtf8(LinkerChoice).value_or(fs::path(LinkerChoice));
-                if (fileExists(Custom))
-                {
-                    Out.Linker = pathToUtf8(Custom);
-                }
-                else if (auto Found = findProgramOnPath(LinkerChoice))
-                {
-                    Out.Linker = *Found;
-                }
-                else
-                {
-                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverLinkerNotFound>({}, std::string(LinkerChoice), "linker executable not found"));
-                }
-            }
+            INK_TRY(resolveRequestedLinker(Out, LinkerChoice, ExecutablePath, {}, false));
             if (Target.Target.os() == target::TargetOS::Linux)
             {
                 Out.CrtAfter = {"-lpthread", "-lm"};

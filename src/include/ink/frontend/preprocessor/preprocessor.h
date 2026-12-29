@@ -4,6 +4,7 @@
 #include "ink/core/support/hash.h"
 #include "ink/core/support/sha256.h"
 #include "ink/core/support/version.h"
+#include "ink/core/syntax/syntax_kinds.h"
 #include "ink/frontend/context.h"
 #include "ink/frontend/tokenizer/tokenizer.h"
 #include "ink/target/target_context.h"
@@ -132,13 +133,8 @@ namespace ink::frontend::preprocessor
 
     using PreprocessorFunction = std::function<PreprocessorCallResult(std::span<const PreprocessorValue>)>;
 
-    enum class BuildMode : std::uint8_t
-    {
-        Debug,
-        Release,
-    };
-
-    std::string_view buildModeName(BuildMode Mode) noexcept;
+    using core::BuildMode;
+    using core::buildModeName;
 
     enum class PreprocessorKeyErrorKind : std::uint8_t
     {

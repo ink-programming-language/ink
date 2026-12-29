@@ -776,29 +776,16 @@ namespace ink::sema
         {
             std::vector<frontend::ast::Argument> ExpandedArgs;
             ExpandedArgs.reserve(Expr.Args.size());
-            const HygieneId SiteHyg = Active->CurrentHygiene.valid() ? Active->CurrentHygiene : Session.hygieneTable().rootHygieneForModule(Active->OwnerModule);
-            QuoteSpliceEngine Engine(Session);
             for (const frontend::ast::Argument& Arg : Expr.Args)
             {
                 if (Arg.IsPackExpansion && Arg.Value != nullptr && Arg.Value->getKind() == frontend::ast::ExprKind::Splice)
                 {
                     const auto* Splice = frontend::ast::cast<frontend::ast::SpliceExpr>(Arg.Value);
-                    const auto Val = resolveSpliceConstant(*Splice, CurrentScope);
-                    INK_RETURN_IF(!Val, Err);
-                    auto Seq = Engine.spliceSequence(*Val, frontend::ast::CodeSlotKind::Expr, SiteHyg, Active->OwnerModule, Splice->DollarTokenOrdinal, Active->Source, Arg.Span);
-                    if (!Seq)
+                    std::vector<const frontend::ast::Expr*> Spliced;
+                    INK_RETURN_IF(!expandExprSpliceSequence(*Splice, CurrentScope, Arg.Span, Spliced), Err);
+                    for (const frontend::ast::Expr* SplicedExpr : Spliced)
                     {
-                        Session.diagEmitter().emitErrorDiagnostic(std::move(Seq.error()));
-                        return Err;
-                    }
-                    std::uint32_t Index = 0U;
-                    for (const SplicedCodeSlot& Item : *Seq)
-                    {
-                        if (Item.Slot.Expression != nullptr)
-                        {
-                            Active->SplicedExpressions[Item.Slot.Expression] = {Item.AppliedHygiene, Item.CallSiteHygiene, {ExpansionPointKind::Splice, expressionModule(), Splice->DollarTokenOrdinal, Index++}};
-                            ExpandedArgs.push_back(frontend::ast::Argument{std::nullopt, Item.Slot.Expression, false, frontend::tokenizer::Token::InvalidPrePruneOrdinal, Arg.Span});
-                        }
+                        ExpandedArgs.push_back(frontend::ast::Argument{std::nullopt, SplicedExpr, false, frontend::tokenizer::Token::InvalidPrePruneOrdinal, Arg.Span});
                     }
                     continue;
                 }
@@ -1776,7 +1763,7 @@ namespace ink::sema
                 IntrTarget.Kind = IsAsRecord ? hir::HirIntrinsicKind::AttrInfoAsRecord : hir::HirIntrinsicKind::RuntimeReflectOp;
                 if (ReflectOp.has_value())
                 {
-                    IntrTarget.SubOp = static_cast<std::uint16_t>(*ReflectOp);
+                    IntrTarget.SubOp = *ReflectOp;
                 }
                 if (Direct->InstanceKey != nullptr && !Direct->InstanceKey->CanonicalArgs.empty() && Direct->InstanceKey->CanonicalArgs[0].isType())
                 {

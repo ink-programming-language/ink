@@ -1,6 +1,8 @@
+#include "paths.h"
 #include "ink/toolchain/manager/sysroot_installer.h"
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
+#include "ink/core/support/file_lock.h"
 #include "ink/core/support/hex.h"
 #include "ink/core/support/native_path.h"
 #include "ink/core/support/sha256.h"
@@ -15,15 +17,6 @@
 #include <string_view>
 #include <vector>
 
-#if defined(_WIN32)
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#else
-#include <fcntl.h>
-#include <sys/file.h>
-#include <unistd.h>
-#endif
-
 namespace ink::toolchain::manager
 {
     namespace
@@ -31,89 +24,6 @@ namespace ink::toolchain::manager
         namespace fs = std::filesystem;
 
         std::atomic<std::uint64_t> GenNonce{1U};
-
-        fs::path toFsPath(std::string_view Text)
-        {
-            if (auto Parsed = core::pathFromUtf8(Text))
-            {
-                return std::move(*Parsed);
-            }
-            return fs::path(std::string(Text));
-        }
-
-        std::string toUtf8Path(const fs::path& Path)
-        {
-            const auto U8 = Path.u8string();
-            std::string S(reinterpret_cast<const char*>(U8.data()), U8.size());
-            std::replace(S.begin(), S.end(), '\\', '/');
-            return S;
-        }
-
-        core::Diagnostic makeMgrErr(std::string_view Context, std::string_view Desc)
-        {
-            return core::makeDiagnostic<core::DiagnosticKind::ToolManagerOperationFailed>({}, std::string(Context), std::string(Desc));
-        }
-
-        // Cross-process exclusive write lock for target sysroot generation transitions.
-        struct ScopedWriteLock
-        {
-#if defined(_WIN32)
-                HANDLE Handle = INVALID_HANDLE_VALUE;
-#else
-                int Fd = -1;
-#endif
-                bool acquire(const fs::path& LockPath)
-                {
-                    std::error_code Ec;
-                    fs::create_directories(LockPath.parent_path(), Ec);
-#if defined(_WIN32)
-                    Handle = CreateFileW(LockPath.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-                    if (Handle == INVALID_HANDLE_VALUE)
-                    {
-                        return false;
-                    }
-                    OVERLAPPED Ov{};
-                    if (!LockFileEx(Handle, LOCKFILE_EXCLUSIVE_LOCK, 0, MAXDWORD, MAXDWORD, &Ov))
-                    {
-                        CloseHandle(Handle);
-                        Handle = INVALID_HANDLE_VALUE;
-                        return false;
-                    }
-                    return true;
-#else
-                    Fd = ::open(LockPath.c_str(), O_CREAT | O_RDWR, 0644);
-                    if (Fd < 0)
-                    {
-                        return false;
-                    }
-                    if (::flock(Fd, LOCK_EX) != 0)
-                    {
-                        ::close(Fd);
-                        Fd = -1;
-                        return false;
-                    }
-                    return true;
-#endif
-                }
-
-                ~ScopedWriteLock()
-                {
-#if defined(_WIN32)
-                    if (Handle != INVALID_HANDLE_VALUE)
-                    {
-                        OVERLAPPED Ov{};
-                        UnlockFileEx(Handle, 0, MAXDWORD, MAXDWORD, &Ov);
-                        CloseHandle(Handle);
-                    }
-#else
-                    if (Fd >= 0)
-                    {
-                        ::flock(Fd, LOCK_UN);
-                        ::close(Fd);
-                    }
-#endif
-                }
-        };
 
         std::expected<std::array<std::uint8_t, 32>, core::Diagnostic> computeSourceDigest(const fs::path& SourcePath, std::string_view Context)
         {
@@ -153,38 +63,13 @@ namespace ink::toolchain::manager
             {
                 Hasher.update(Rel);
                 Hasher.update(Sep);
-                std::ifstream In(SourcePath / toFsPath(Rel), std::ios::binary);
+                INK_TRY_ASSIGN(const auto File, managerPath(Rel));
+                std::ifstream In(SourcePath / File, std::ios::binary);
                 const std::string Bytes((std::istreambuf_iterator<char>(In)), std::istreambuf_iterator<char>());
                 Hasher.update(Bytes);
                 Hasher.update(Sep);
             }
             return Hasher.finalize();
-        }
-
-        bool atomicWriteString(const fs::path& Target, std::string_view Text)
-        {
-            std::error_code Ec;
-            fs::create_directories(Target.parent_path(), Ec);
-            const fs::path Tmp = Target.string() + ".tmp";
-            {
-                std::ofstream Out(Tmp, std::ios::binary | std::ios::trunc);
-                if (!Out.is_open())
-                {
-                    return false;
-                }
-                Out.write(Text.data(), static_cast<std::streamsize>(Text.size()));
-                Out.flush();
-                if (!Out.good())
-                {
-                    return false;
-                }
-            }
-#if defined(_WIN32)
-            return MoveFileExW(Tmp.c_str(), Target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
-#else
-            fs::rename(Tmp, Target, Ec);
-            return !Ec;
-#endif
         }
 
         bool hasActiveLeaseInDir(const fs::path& GenDir)
@@ -197,10 +82,28 @@ namespace ink::toolchain::manager
             }
             for (const auto& Entry : fs::directory_iterator(LeasesDir, Ec))
             {
-                if (Entry.is_regular_file())
+                if (!Entry.is_regular_file())
                 {
+                    continue;
+                }
+                auto Probe = core::ScopedFileLock::tryAcquireExclusive(Entry.path(), false);
+                if (!Probe)
+                {
+                    if (Probe.error() == std::errc::no_such_file_or_directory)
+                    {
+                        continue;
+                    }
                     return true;
                 }
+                if (!Probe->has_value())
+                {
+                    // Another live process (or active in-process reader handle) still holds the OS lock.
+                    return true;
+                }
+                // Lock acquired: previous lease owner exited or crashed without removing the stale lease file.
+                Probe->reset();
+                std::error_code RemoveEc;
+                fs::remove(Entry.path(), RemoveEc);
             }
             return false;
         }
@@ -211,6 +114,7 @@ namespace ink::toolchain::manager
             std::string GenDir;
             std::string GenId;
             fs::path LeaseFile;
+            core::ScopedFileLock LeaseLock;
             bool Active = false;
     };
 
@@ -220,13 +124,27 @@ namespace ink::toolchain::manager
     }
 
     SysrootGenerationLease::SysrootGenerationLease(SysrootGenerationLease&& Other) noexcept = default;
-    SysrootGenerationLease& SysrootGenerationLease::operator=(SysrootGenerationLease&& Other) noexcept = default;
+    SysrootGenerationLease& SysrootGenerationLease::operator=(SysrootGenerationLease&& Other) noexcept
+    {
+        if (this != &Other)
+        {
+            release();
+            Impl = std::move(Other.Impl);
+        }
+        return *this;
+    }
 
     std::expected<SysrootGenerationLease, core::Diagnostic> SysrootGenerationLease::acquire(const ToolchainRegistry& Registry, std::string_view ToolchainName, std::string_view TargetTriple)
     {
-        const fs::path TargetDir = toFsPath(Registry.toolchainInstallDir(ToolchainName)) / "lib" / "ink" / "sysroot" / toFsPath(TargetTriple);
-        ScopedWriteLock Lock;
-        if (!Lock.acquire(TargetDir / ".sysroot.lock"))
+        INK_TRY_ASSIGN(const auto TargetDir, sysrootDirectory(Registry, ToolchainName, TargetTriple));
+        return acquireForDirectory(TargetDir);
+    }
+
+    std::expected<SysrootGenerationLease, core::Diagnostic> SysrootGenerationLease::acquireForDirectory(const fs::path& TargetDir)
+    {
+        const std::string TargetTriple = toUtf8Path(TargetDir.filename());
+        auto Lock = core::ScopedFileLock::acquireExclusive(TargetDir / ".sysroot.lock");
+        if (!Lock)
         {
             return std::unexpected(makeMgrErr(TargetTriple, "failed acquiring sysroot lock"));
         }
@@ -234,7 +152,7 @@ namespace ink::toolchain::manager
         std::ifstream In(CurPtr, std::ios::binary);
         if (!In.is_open())
         {
-            return std::unexpected(makeMgrErr(TargetTriple, "target sysroot '" + std::string(TargetTriple) + "' is not installed for toolchain '" + std::string(ToolchainName) + "'"));
+            return std::unexpected(makeMgrErr(TargetTriple, "no active target sysroot generation"));
         }
         std::string GenId;
         std::getline(In, GenId);
@@ -242,7 +160,11 @@ namespace ink::toolchain::manager
         {
             GenId.pop_back();
         }
-        const fs::path GenDir = TargetDir / ".generations" / toFsPath(GenId);
+        if (!GenId.starts_with("gen_") || GenId.find_first_not_of("0123456789abcdefgn_") != std::string::npos)
+        {
+            return std::unexpected(makeMgrErr(TargetTriple, "invalid active sysroot generation selector"));
+        }
+        const fs::path GenDir = TargetDir / ".generations" / core::validatedPath(GenId);
         std::error_code Ec;
         if (GenId.empty() || !fs::is_directory(GenDir, Ec))
         {
@@ -252,12 +174,13 @@ namespace ink::toolchain::manager
         fs::create_directories(LeasesDir, Ec);
         const auto Stamp = std::chrono::steady_clock::now().time_since_epoch().count();
         const fs::path LeaseFile = LeasesDir / ("lease_" + std::to_string(Stamp) + "_" + std::to_string(GenNonce.fetch_add(1U)) + ".lock");
+        auto LeaseLock = core::ScopedFileLock::acquireExclusive(LeaseFile);
+        if (!LeaseLock)
         {
-            std::ofstream Out(LeaseFile, std::ios::binary | std::ios::trunc);
-            Out << GenId << "\n";
+            return std::unexpected(makeMgrErr(TargetTriple, "cannot acquire sysroot lease lock"));
         }
         SysrootGenerationLease Lease;
-        Lease.Impl = std::make_unique<State>(State{toUtf8Path(GenDir), std::move(GenId), LeaseFile, true});
+        Lease.Impl = std::make_unique<State>(State{toUtf8Path(GenDir), std::move(GenId), LeaseFile, std::move(*LeaseLock), true});
         return Lease;
     }
 
@@ -280,6 +203,7 @@ namespace ink::toolchain::manager
     {
         if (Impl != nullptr && Impl->Active)
         {
+            Impl->LeaseLock.release();
             std::error_code Ec;
             fs::remove(Impl->LeaseFile, Ec);
             Impl->Active = false;
@@ -297,7 +221,7 @@ namespace ink::toolchain::manager
         {
             return std::unexpected(makeMgrErr(TargetTriple, "toolchain name, target triple, and source path are required"));
         }
-        const fs::path TcDir = toFsPath(Registry.toolchainInstallDir(ToolchainName));
+        INK_TRY_ASSIGN(const auto TcDir, installDirectory(Registry, ToolchainName));
         std::error_code Ec;
         if (!fs::is_directory(TcDir, Ec))
         {
@@ -305,7 +229,7 @@ namespace ink::toolchain::manager
         }
 
         // Verify SHA-256 BEFORE staging or touching the active sysroot generation!
-        const fs::path SrcPath = toFsPath(ArchivePathOrDir);
+        INK_TRY_ASSIGN(const auto SrcPath, managerPath(ArchivePathOrDir));
         auto ActualDigest = computeSourceDigest(SrcPath, TargetTriple);
         if (!ActualDigest)
         {
@@ -316,11 +240,23 @@ namespace ink::toolchain::manager
             return std::unexpected(makeMgrErr(TargetTriple, "sysroot SHA-256 verification failed: expected " + core::toLowerHex(ExpectedSha256) + ", got " + core::toLowerHex(*ActualDigest)));
         }
 
-        const fs::path TargetDir = TcDir / "lib" / "ink" / "sysroot" / toFsPath(TargetTriple);
-        const std::string GenId = "gen_" + core::toLowerHex(*ActualDigest).substr(0U, 16U) + "_" + std::to_string(GenNonce.fetch_add(1U));
-        const fs::path GenDir = TargetDir / ".generations" / toFsPath(GenId);
-
-        fs::create_directories(GenDir, Ec);
+        INK_TRY_ASSIGN(const auto TargetDir, sysrootDirectory(Registry, ToolchainName, TargetTriple));
+        // GC, installation and reader pinning serialize on the same per-target lock.
+        auto Lock = core::ScopedFileLock::acquireExclusive(TargetDir / ".sysroot.lock");
+        if (!Lock)
+        {
+            return std::unexpected(makeMgrErr(TargetTriple, "failed acquiring sysroot write lock"));
+        }
+        const auto Generations = TargetDir / ".generations";
+        fs::create_directories(Generations, Ec);
+        const std::string Prefix = "gen_" + core::toLowerHex(*ActualDigest).substr(0U, 16U) + "_";
+        std::string GenId;
+        fs::path GenDir;
+        do
+        {
+            GenId = Prefix + std::to_string(GenNonce.fetch_add(1U));
+            GenDir = Generations / core::validatedPath(GenId);
+        } while (!fs::create_directory(GenDir, Ec) && !Ec);
         if (Ec)
         {
             return std::unexpected(makeMgrErr(TargetTriple, "failed creating generation staging directory: " + Ec.message()));
@@ -345,59 +281,36 @@ namespace ink::toolchain::manager
             }
         }
 
-        // Atomically switch the active generation selection under cross-process write lock.
-        ScopedWriteLock Lock;
-        if (!Lock.acquire(TargetDir / ".sysroot.lock"))
+        if (const auto Published = atomicWriteText(TargetDir / "current.generation", GenId + "\n", TargetTriple); !Published)
         {
             fs::remove_all(GenDir, Ec);
-            return std::unexpected(makeMgrErr(TargetTriple, "failed acquiring sysroot write lock"));
-        }
-        if (!atomicWriteString(TargetDir / "current.generation", GenId + "\n"))
-        {
-            fs::remove_all(GenDir, Ec);
-            return std::unexpected(makeMgrErr(TargetTriple, "failed writing active sysroot generation selector"));
+            return std::unexpected(Published.error());
         }
 
-        // Mirror top-level relative paths from the newly committed generation for legacy direct SysrootLocator readers.
-        for (const auto& Entry : fs::directory_iterator(GenDir, Ec))
-        {
-            const std::string Name = toUtf8Path(Entry.path().filename());
-            if (Name.empty() || Name.front() == '.')
-            {
-                continue;
-            }
-            const fs::path Dest = TargetDir / Entry.path().filename();
-            if (Entry.is_directory())
-            {
-                fs::copy(Entry.path(), Dest, fs::copy_options::recursive | fs::copy_options::overwrite_existing, Ec);
-            }
-            else if (Entry.is_regular_file())
-            {
-                fs::copy_file(Entry.path(), Dest, fs::copy_options::overwrite_existing, Ec);
-            }
-        }
         return {};
     }
 
     std::expected<void, core::Diagnostic> SysrootInstaller::removeTargetSysroot(std::string_view ToolchainName, std::string_view TargetTriple)
     {
-        const fs::path TargetDir = toFsPath(Registry.toolchainInstallDir(ToolchainName)) / "lib" / "ink" / "sysroot" / toFsPath(TargetTriple);
+        INK_TRY_ASSIGN(const auto TargetDir, sysrootDirectory(Registry, ToolchainName, TargetTriple));
         std::error_code Ec;
         if (!fs::is_directory(TargetDir, Ec))
         {
             return std::unexpected(makeMgrErr(TargetTriple, "target sysroot '" + std::string(TargetTriple) + "' is not installed"));
         }
-        ScopedWriteLock Lock;
-        if (!Lock.acquire(TargetDir / ".sysroot.lock"))
+        auto Lock = core::ScopedFileLock::acquireExclusive(TargetDir / ".sysroot.lock");
+        if (!Lock)
         {
             return std::unexpected(makeMgrErr(TargetTriple, "failed acquiring sysroot write lock"));
         }
         // Revoke active selection first so new readers cannot enter removed target.
-        fs::remove(TargetDir / "current.generation", Ec);
+        if (!fs::remove(TargetDir / "current.generation", Ec))
+        {
+            return std::unexpected(makeMgrErr(TargetTriple, "failed revoking active sysroot generation"));
+        }
 
         // Remove unreferenced generations, preserving any generation still pinned by an active reader lease!
         const fs::path GensRoot = TargetDir / ".generations";
-        bool AnyPinned = false;
         if (fs::is_directory(GensRoot, Ec))
         {
             for (const auto& Entry : fs::directory_iterator(GensRoot, Ec))
@@ -406,33 +319,18 @@ namespace ink::toolchain::manager
                 {
                     continue;
                 }
-                if (hasActiveLeaseInDir(Entry.path()))
-                {
-                    AnyPinned = true;
-                }
-                else
+                if (!hasActiveLeaseInDir(Entry.path()))
                 {
                     fs::remove_all(Entry.path(), Ec);
                 }
             }
         }
-        // Clean top-level mirrored files.
-        for (const auto& Entry : fs::directory_iterator(TargetDir, Ec))
-        {
-            const std::string Name = toUtf8Path(Entry.path().filename());
-            if (Name == ".generations" || Name == ".sysroot.lock")
-            {
-                continue;
-            }
-            fs::remove_all(Entry.path(), Ec);
-        }
-        static_cast<void>(AnyPinned);
         return {};
     }
 
     std::expected<std::vector<std::string>, core::Diagnostic> SysrootInstaller::listInstalledTargets(std::string_view ToolchainName) const
     {
-        const fs::path TcDir = toFsPath(Registry.toolchainInstallDir(ToolchainName));
+        INK_TRY_ASSIGN(const auto TcDir, installDirectory(Registry, ToolchainName));
         std::error_code Ec;
         if (!fs::is_directory(TcDir, Ec))
         {
@@ -456,14 +354,14 @@ namespace ink::toolchain::manager
 
     std::expected<std::size_t, core::Diagnostic> SysrootInstaller::gcUnreferencedGenerations(std::string_view ToolchainName, std::string_view TargetTriple)
     {
-        const fs::path TargetDir = toFsPath(Registry.toolchainInstallDir(ToolchainName)) / "lib" / "ink" / "sysroot" / toFsPath(TargetTriple);
+        INK_TRY_ASSIGN(const auto TargetDir, sysrootDirectory(Registry, ToolchainName, TargetTriple));
         std::error_code Ec;
         if (!fs::is_directory(TargetDir, Ec))
         {
             return 0U;
         }
-        ScopedWriteLock Lock;
-        if (!Lock.acquire(TargetDir / ".sysroot.lock"))
+        auto Lock = core::ScopedFileLock::acquireExclusive(TargetDir / ".sysroot.lock");
+        if (!Lock)
         {
             return std::unexpected(makeMgrErr(TargetTriple, "failed acquiring sysroot write lock"));
         }

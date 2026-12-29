@@ -1,3 +1,5 @@
+#include "ink/toolchain/cli/arguments.h"
+#include "ink/toolchain/cli/option_parser.h"
 #include "ink/core/diagnostic/tool_exit_code.h"
 #include "ink/core/support/native_path.h"
 #include "ink/core/support/version.h"
@@ -10,7 +12,8 @@
 #include "ink/toolchain/workspace/workspace_graph.h"
 
 #include <spdlog/logger.h>
-#include <spdlog/sinks/basic_file_sink.h>
+#include <spdlog/sinks/ostream_sink.h>
+#include <fstream>
 #include <spdlog/sinks/stdout_sinks.h>
 
 #include <filesystem>
@@ -20,83 +23,11 @@
 #include <string_view>
 #include <vector>
 
-#if defined(_WIN32)
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#include <shellapi.h>
-#endif
-
 namespace
 {
-    namespace fs = std::filesystem;
     namespace ws = ink::toolchain::workspace;
     namespace ide = ink::toolchain::ide;
     namespace lsp = ink::toolchain::lsp;
-
-    fs::path fromUtf8Path(std::string_view Text)
-    {
-        if (auto Parsed = ink::core::pathFromUtf8(Text))
-        {
-            return std::move(*Parsed);
-        }
-        return fs::path(std::string(Text));
-    }
-
-    std::string utf8Path(const fs::path& Path)
-    {
-        const auto U8 = Path.u8string();
-        return std::string(reinterpret_cast<const char*>(U8.data()), U8.size());
-    }
-
-    std::vector<std::string> collectArgs(int Argc, char** Argv)
-    {
-        std::vector<std::string> Out;
-#if defined(_WIN32)
-        static_cast<void>(Argc);
-        static_cast<void>(Argv);
-        int WideArgc = 0;
-        if (LPWSTR* WideArgv = CommandLineToArgvW(GetCommandLineW(), &WideArgc); WideArgv != nullptr)
-        {
-            for (int I = 0; I < WideArgc; ++I)
-            {
-                const int Need = WideCharToMultiByte(CP_UTF8, 0, WideArgv[I], -1, nullptr, 0, nullptr, nullptr);
-                if (Need > 0)
-                {
-                    std::string S(static_cast<std::size_t>(Need - 1), '\0');
-                    WideCharToMultiByte(CP_UTF8, 0, WideArgv[I], -1, S.data(), Need, nullptr, nullptr);
-                    Out.push_back(std::move(S));
-                }
-            }
-            LocalFree(WideArgv);
-            return Out;
-        }
-#endif
-        for (int I = 0; I < Argc; ++I)
-        {
-            Out.emplace_back(Argv[I] != nullptr ? Argv[I] : "");
-        }
-        return Out;
-    }
-
-    std::optional<fs::path> resolveExecutablePath(std::string_view Argv0)
-    {
-#if defined(_WIN32)
-        std::wstring Buf(32768U, L'\0');
-        const DWORD Len = GetModuleFileNameW(nullptr, Buf.data(), static_cast<DWORD>(Buf.size()));
-        if (Len > 0U && Len < Buf.size())
-        {
-            Buf.resize(Len);
-            return fs::path(Buf);
-        }
-#endif
-        if (Argv0.empty())
-        {
-            return std::nullopt;
-        }
-        std::error_code Ec;
-        const fs::path Abs = fs::absolute(fromUtf8Path(Argv0), Ec);
-        return Ec ? std::optional<fs::path>(fromUtf8Path(Argv0)) : std::optional<fs::path>(Abs);
-    }
 
     std::string buildHelpText()
     {
@@ -116,61 +47,76 @@ namespace
 int main(int Argc, char** Argv)
 {
     // stdout is STRICTLY reserved for LSP Content-Length JSON-RPC frames! All logs go to stderr or --log-file.
+    std::ofstream LogStream;
     auto StderrSink = std::make_shared<spdlog::sinks::stderr_sink_mt>();
     spdlog::logger Log("ink_lsp_log", StderrSink);
     Log.set_pattern("%v");
 
-    const std::vector<std::string> Args = collectArgs(Argc, Argv);
-    const auto ExePath = Args.empty() ? std::nullopt : resolveExecutablePath(Args[0]);
+    const auto Collected = ink::toolchain::cli::collectUtf8Arguments(Argc, Argv);
+    if (!Collected || Collected->empty())
+    {
+        Log.error("unable to decode command line");
+        return ink::core::ToolExitCode::InvocationFailed;
+    }
+    const auto& Args = *Collected;
+    const auto ExePath = Args.empty() ? std::nullopt : ink::toolchain::cli::resolveExecutablePath(Args[0]);
 
     lsp::LspServerOptions ServerOpts;
     ServerOpts.EnvOptions.ExecutablePath = ExePath;
-    bool ShowHelp = false;
-    bool ShowVersion = false;
-
-    for (std::size_t I = 1U; I < Args.size(); ++I)
+    ink::toolchain::cli::CommonOptions Common;
+    auto Fail = [&](const ink::core::Diagnostic& Entry)
     {
-        const std::string_view Arg = Args[I];
-        if (Arg == "-h" || Arg == "--help")
+        ink::core::SourceManager Sources;
+        ink::core::StructuredDiagnosticFormatter Formatter(Sources, Common.ErrorStyle, ink::toolchain::cli::useColor(Common.ErrorStyle, Common.Color));
+        if (Common.ErrorStyle == ink::core::DiagnosticOutputStyle::Sarif210)
         {
-            ShowHelp = true;
-        }
-        else if (Arg == "-V" || Arg == "--version")
-        {
-            ShowVersion = true;
-        }
-        else if (Arg == "--stdio")
-        {
-            // Default mode.
-        }
-        else if (Arg == "--allow-comptime-io")
-        {
-            ServerOpts.AllowComptimeIo = true;
-        }
-        else if (Arg == "--log-file" && I + 1U < Args.size())
-        {
-            ServerOpts.LogFilePath = Args[++I];
-        }
-        else if (Arg == "--manifest-path" && I + 1U < Args.size())
-        {
-            ServerOpts.EnvOptions.ExplicitManifestPath = Args[++I];
-        }
-        else if (Arg == "--target" && I + 1U < Args.size())
-        {
-            ServerOpts.EnvOptions.TargetSpec.Triple = Args[++I];
-        }
-        else if (Arg == "--sysroot" && I + 1U < Args.size())
-        {
-            ServerOpts.EnvOptions.ExplicitSysroot = Args[++I];
+            Log.error("{}", Formatter.formatSarifLog(std::span(&Entry, 1U), "ink-lsp", ink::core::DefaultInkVersion.toString(), false));
         }
         else
         {
-            Log.info("ink-lsp: unknown or incomplete option '{}'", Arg);
-            return ink::core::ToolExitCode::InvocationFailed;
+            Log.error("{}", Formatter.formatDiagnostic(Entry));
         }
-    }
+        return ink::core::ToolExitCode::InvocationFailed;
+    };
 
-    if (ShowVersion)
+    ws::WorkspacePlanParseState PlanState;
+    ws::WorkspacePlanRegisterOptions WsOpts;
+    WsOpts.IncludePackageSelection = false;
+    WsOpts.IncludeProfile = false;
+    WsOpts.IncludeFeatures = false;
+    WsOpts.IncludeBuildControls = false;
+    WsOpts.IncludeTargetCpuAndFeatures = false;
+    WsOpts.IncludeCodegen = false;
+    WsOpts.IncludeConfigAndLimits = false;
+    WsOpts.IncludeLintOverrides = false;
+    WsOpts.IncludeLinker = false;
+    WsOpts.IncludeTargetDir = false;
+    WsOpts.IncludeNativeToolchain = false;
+
+    bool StdioMode = true;
+    ink::toolchain::cli::OptionParser Parser("Usage: ink-lsp [OPTIONS]");
+    ink::toolchain::cli::registerCommonOptions(Parser, Common);
+    ws::registerWorkspacePlanOptions(Parser, ServerOpts.EnvOptions, PlanState, WsOpts);
+    Parser.flag("--stdio", StdioMode, "Communicate using LSP JSON-RPC over stdin/stdout (default)");
+    Parser.flag("--allow-comptime-io", ServerOpts.AllowComptimeIo, "Allow comptime file I/O permitted by package manifest");
+
+    auto ParseRes = Parser.parse(std::span<const std::string>(Args).subspan(1U), ink::toolchain::cli::OptionParseOptions{.CaptureDoubleDashTail = false});
+    if (!ParseRes)
+    {
+        return Fail(ParseRes.error());
+    }
+    if (!ParseRes->Positionals.empty())
+    {
+        return Fail(ink::toolchain::cli::invalidOption(ParseRes->Positionals.front(), "unexpected positional argument"));
+    }
+    static_cast<void>(StdioMode);
+
+    if (auto Valid = Common.validate(); !Valid)
+    {
+        return Fail(Valid.error());
+    }
+    ServerOpts.LogFilePath = Common.LogFile;
+    if (Common.ShowVersion)
     {
         auto StdoutSink = std::make_shared<spdlog::sinks::stdout_sink_mt>();
         spdlog::logger OutLog("ink_lsp_version", StdoutSink);
@@ -178,7 +124,7 @@ int main(int Argc, char** Argv)
         OutLog.info("ink-lsp {}", ink::core::DefaultInkVersion.toString());
         return ink::core::ToolExitCode::Success;
     }
-    if (ShowHelp)
+    if (Common.ShowHelp)
     {
         auto StdoutSink = std::make_shared<spdlog::sinks::stdout_sink_mt>();
         spdlog::logger OutLog("ink_lsp_help", StdoutSink);
@@ -189,11 +135,21 @@ int main(int Argc, char** Argv)
 
     if (ServerOpts.LogFilePath.has_value())
     {
-        auto FileSink = std::make_shared<spdlog::sinks::basic_file_sink_mt>(*ServerOpts.LogFilePath, true);
+        LogStream.open(ink::core::validatedPath(*ServerOpts.LogFilePath), std::ios::app | std::ios::binary);
+        if (!LogStream)
+        {
+            return Fail(ink::toolchain::cli::invalidOption("--log-file", "could not open log file"));
+        }
+        auto FileSink = std::make_shared<spdlog::sinks::ostream_sink_mt>(LogStream, true);
         Log = spdlog::logger("ink_lsp_file", FileSink);
         Log.set_pattern("[%H:%M:%S] %v");
     }
 
+    if (Common.Verbose)
+    {
+        Log.set_level(spdlog::level::debug);
+        Log.debug("ink-lsp: starting stdio transport");
+    }
     ide::VirtualFileSystem Vfs;
     ide::AnalysisHost Host(Vfs);
 
@@ -249,21 +205,20 @@ int main(int Argc, char** Argv)
                                     });
 
     // Attempt to resolve workspace upfront if --manifest-path or a nearby ink.toml exists.
-    std::error_code CwdEc;
-    const fs::path Cwd = fs::current_path(CwdEc);
-    if (!CwdEc)
+    auto Cwd = ink::toolchain::cli::currentDirectory();
+    if (!Cwd)
     {
-        auto GraphRes = ws::WorkspaceResolver::resolve(utf8Path(Cwd), ServerOpts.EnvOptions);
-        if (GraphRes.has_value())
-        {
-            Host.configureWorkspace(std::move(*GraphRes), ServerOpts.EnvOptions, ServerOpts.AllowComptimeIo);
-            Log.info("ink-lsp: workspace configured");
-        }
-        else if (ServerOpts.EnvOptions.ExplicitManifestPath.has_value())
-        {
-            Log.info("ink-lsp: failed to resolve explicit manifest '{}'", *ServerOpts.EnvOptions.ExplicitManifestPath);
-            return ink::core::ToolExitCode::InvocationFailed;
-        }
+        return Fail(Cwd.error());
+    }
+    auto GraphRes = ws::WorkspaceResolver::resolve(*Cwd, ServerOpts.EnvOptions);
+    if (GraphRes)
+    {
+        Host.configureWorkspace(std::move(*GraphRes), ServerOpts.EnvOptions, ServerOpts.AllowComptimeIo);
+        Log.debug("ink-lsp: workspace configured");
+    }
+    else if (ServerOpts.EnvOptions.ExplicitManifestPath)
+    {
+        return Fail(GraphRes.error());
     }
 
     lsp::LspServer Server(lsp::createStdioJsonRpcTransport(), Host, Vfs, std::move(ServerOpts));

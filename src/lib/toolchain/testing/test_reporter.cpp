@@ -1,3 +1,4 @@
+#include "ink/toolchain/formats/json_mini.h"
 #include "ink/toolchain/testing/test_reporter.h"
 
 #include <cstdio>
@@ -28,58 +29,19 @@ namespace ink::toolchain::testing
             return "unknown";
         }
 
-        std::string escapeJson(std::string_view Text)
-        {
-            std::string Out;
-            Out.reserve(Text.size() + 16U);
-            for (const unsigned char Ch : Text)
-            {
-                switch (Ch)
-                {
-                case '"':
-                    Out.append("\\\"");
-                    break;
-                case '\\':
-                    Out.append("\\\\");
-                    break;
-                case '\b':
-                    Out.append("\\b");
-                    break;
-                case '\f':
-                    Out.append("\\f");
-                    break;
-                case '\n':
-                    Out.append("\\n");
-                    break;
-                case '\r':
-                    Out.append("\\r");
-                    break;
-                case '\t':
-                    Out.append("\\t");
-                    break;
-                default:
-                    if (Ch < 0x20U)
-                    {
-                        char Buf[8];
-                        std::snprintf(Buf, sizeof(Buf), "\\u%04x", static_cast<unsigned>(Ch));
-                        Out.append(Buf);
-                    }
-                    else
-                    {
-                        Out.push_back(static_cast<char>(Ch));
-                    }
-                    break;
-                }
-            }
-            return Out;
-        }
-
         std::string escapeXml(std::string_view Text)
         {
             std::string Out;
             Out.reserve(Text.size() + 16U);
             for (const char Ch : Text)
             {
+                const unsigned char Byte = static_cast<unsigned char>(Ch);
+                if (Byte < 0x20U && Byte != '\t' && Byte != '\n' && Byte != '\r')
+                {
+                    // XML 1.0 forbids NUL and other C0 control characters; replace with U+FFFD.
+                    Out.append("\xEF\xBF\xBD");
+                    continue;
+                }
                 switch (Ch)
                 {
                 case '&':
@@ -211,37 +173,47 @@ namespace ink::toolchain::testing
             public:
                 std::string formatSummary(const TestRunResult& Result) const override
                 {
+                    using formats::JsonArray;
+                    using formats::JsonObject;
+                    using formats::JsonValue;
+
                     const auto C = countOutcomes(Result);
-                    std::ostringstream Os;
-                    Os << "{\"complete\":" << (Result.Cancelled ? "false" : "true") << ",\"cancelled\":" << (Result.Cancelled ? "true" : "false") << ",\"passed\":" << C.Passed << ",\"failed\":" << C.Failed << ",\"skipped\":" << C.Skipped << ",\"duration_us\":" << C.TotalMicros << ",\"tests\":[";
-                    for (std::size_t I = 0U; I < Result.Outcomes.size(); ++I)
+                    JsonArray Tests;
+                    Tests.reserve(Result.Outcomes.size());
+                    for (const auto& O : Result.Outcomes)
                     {
-                        const auto& O = Result.Outcomes[I];
-                        if (I > 0U)
-                        {
-                            Os << ",";
-                        }
-                        Os << "{\"package\":\"" << escapeJson(O.Descriptor.PackageName) << "\",\"name\":\"" << escapeJson(O.Descriptor.CanonicalTestName) << "\",\"status\":\"" << statusLabel(O.Status) << "\",\"duration_us\":" << O.DurationMicros;
+                        JsonObject Entry;
+                        Entry["package"] = JsonValue{O.Descriptor.PackageName};
+                        Entry["name"] = JsonValue{O.Descriptor.CanonicalTestName};
+                        Entry["status"] = JsonValue{std::string(statusLabel(O.Status))};
+                        Entry["duration_us"] = JsonValue{static_cast<std::int64_t>(O.DurationMicros)};
                         if (O.TrapReason.has_value())
                         {
-                            Os << ",\"trap_reason\":" << *O.TrapReason;
+                            Entry["trap_reason"] = JsonValue{static_cast<std::int64_t>(*O.TrapReason)};
                         }
                         if (O.FailureSummary.has_value())
                         {
-                            Os << ",\"failure\":\"" << escapeJson(*O.FailureSummary) << "\"";
+                            Entry["failure"] = JsonValue{*O.FailureSummary};
                         }
                         if (!O.CapturedStdout.empty())
                         {
-                            Os << ",\"stdout\":\"" << escapeJson(O.CapturedStdout) << "\"";
+                            Entry["stdout"] = JsonValue{O.CapturedStdout};
                         }
                         if (!O.CapturedStderr.empty())
                         {
-                            Os << ",\"stderr\":\"" << escapeJson(O.CapturedStderr) << "\"";
+                            Entry["stderr"] = JsonValue{O.CapturedStderr};
                         }
-                        Os << "}";
+                        Tests.push_back(JsonValue{std::move(Entry)});
                     }
-                    Os << "]}\n";
-                    return Os.str();
+                    JsonObject Root;
+                    Root["complete"] = JsonValue{!Result.Cancelled};
+                    Root["cancelled"] = JsonValue{Result.Cancelled};
+                    Root["passed"] = JsonValue{static_cast<std::int64_t>(C.Passed)};
+                    Root["failed"] = JsonValue{static_cast<std::int64_t>(C.Failed)};
+                    Root["skipped"] = JsonValue{static_cast<std::int64_t>(C.Skipped)};
+                    Root["duration_us"] = JsonValue{static_cast<std::int64_t>(C.TotalMicros)};
+                    Root["tests"] = JsonValue{std::move(Tests)};
+                    return formats::serializeJson(JsonValue{std::move(Root)}) + "\n";
                 }
         };
 

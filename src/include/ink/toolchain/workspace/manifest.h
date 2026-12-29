@@ -182,8 +182,8 @@ namespace ink::toolchain::workspace
     // Validates and normalizes an external key (package name, feature name, or dotted config key) using Unicode 15.1 NFC.
     std::expected<std::string, std::string> normalizeWorkspaceKey(std::string_view Raw, bool AllowDots);
     bool isReservedStdPackageName(std::string_view Name) noexcept;
-    bool isValidStdPackageName(std::string_view Name) noexcept;
-    bool isValidCanonicalTestName(std::string_view Name, std::optional<TestGraphKind>* OutKind = nullptr) noexcept;
+    bool isValidStdPackageName(std::string_view Name);
+    bool isValidCanonicalTestName(std::string_view Name, std::optional<TestGraphKind>* OutKind = nullptr);
 
     class ManifestLoader final
     {

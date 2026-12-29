@@ -256,4 +256,32 @@ namespace ink::hir
         }
         return Bytes;
     }
+
+    bool TargetHelperTable::validateHelperPhysicalContract(std::span<const std::uint8_t> Bytes) noexcept
+    {
+        INK_RETURN_IF(Bytes.empty() || Bytes[0] != HelperPhysicalContractVersion, false);
+        core::ByteReader In(Bytes);
+        const auto ReadNonEmptyString = [&]() noexcept -> bool
+        {
+            const auto Slice = In.readFramedBytes();
+            return Slice.has_value() && !Slice->empty();
+        };
+        const auto Ver = In.readByte();
+        INK_RETURN_IF(!Ver || *Ver != HelperPhysicalContractVersion, false);
+        INK_RETURN_IF(!ReadNonEmptyString() || !ReadNonEmptyString() || !ReadNonEmptyString(), false);
+        const auto PtrWidth = In.readByte();
+        INK_RETURN_IF(!PtrWidth || (*PtrWidth != 32U && *PtrWidth != 64U), false);
+        INK_RETURN_IF(!In.readFramedBytes().has_value(), false); // AbiEnv may be empty
+        INK_RETURN_IF(!ReadNonEmptyString() || !ReadNonEmptyString() || !ReadNonEmptyString(), false);
+        const auto IsData = In.readByte();
+        INK_RETURN_IF(!IsData || *IsData > 1U, false);
+        INK_RETURN_IF(!ReadNonEmptyString(), false);
+        const auto ParamCount = In.readLeb128();
+        INK_RETURN_IF(!ParamCount || *ParamCount > 64ULL, false);
+        for (std::uint64_t I = 0ULL; I < *ParamCount; ++I)
+        {
+            INK_RETURN_IF(!ReadNonEmptyString(), false);
+        }
+        return In.atEnd();
+    }
 } // namespace ink::hir

@@ -62,7 +62,6 @@ namespace ink::sema
     TemplateInstantiator::TemplateInstantiator(SemaSession& Session, TypeResolver& Types, const SemaServices& Services)
         : Session(Session),
           Types(Types),
-          Services(Services),
           Deducer(Session, Types, Services)
     {
     }
@@ -128,16 +127,6 @@ namespace ink::sema
         });
         ActiveTraceNode = &TraceNodes.back();
         return Saved;
-    }
-
-    std::expected<const InstantiationTraceNode*, core::Diagnostic> TemplateInstantiator::pushAliasDepthFrame(hir::DefId AliasDef, const hir::MonomorphKey* Key, core::SourceId UseSource, core::SourceRange UseSpan)
-    {
-        return pushDepthFrame(AliasDef, Key, UseSource, UseSpan);
-    }
-
-    std::expected<const InstantiationTraceNode*, core::Diagnostic> TemplateInstantiator::pushDelegationDepthFrame(hir::DefId CtorDef, const hir::MonomorphKey* Key, core::SourceId UseSource, core::SourceRange UseSpan)
-    {
-        return pushDepthFrame(CtorDef, Key, UseSource, UseSpan);
     }
 
     void TemplateInstantiator::popDepthFrame(const InstantiationTraceNode* SavedParent) noexcept

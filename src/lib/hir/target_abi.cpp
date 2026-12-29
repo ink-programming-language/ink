@@ -12,18 +12,11 @@ namespace ink::hir
 {
     namespace
     {
-        constexpr std::uint32_t X86FastCallRegisterCount = 2U;
-
         bool isRuntimeValueType(const TypeTable& Types, TypeId Type) noexcept
         {
             INK_RETURN_IF(!Types.contains(Type), false);
             const SemType& Entry = Types.get(Type);
             return Entry.Kind != SemTypeKind::Void && Entry.Kind != SemTypeKind::Error && !hasTypeFlag(Entry.Flags, TypeFlags::IsComptimeOnly);
-        }
-
-        bool isInterfaceHandle(const TypeTable& Types, const SemType& Entry) noexcept
-        {
-            return (Entry.Kind == SemTypeKind::Pointer || Entry.Kind == SemTypeKind::Reference) && Entry.ElementType.valid() && Types.contains(Entry.ElementType) && hasTypeFlag(Types.get(Entry.ElementType).Flags, TypeFlags::IsInterface);
         }
 
         std::optional<PhysicalType> makeScalarPhysicalType(const TypeTable& Types, const SemType& Entry, AbiKind Abi)
@@ -75,7 +68,7 @@ namespace ink::hir
     ScalarExtension scalarExtension(const target::TargetContext& Target, AbiKind Abi, SemTypeKind Kind, std::uint32_t Width) noexcept
     {
         INK_RETURN_IF(Abi == AbiKind::Ink, {});
-        if (Target.arch() == target::TargetArch::RiscV32 || Target.arch() == target::TargetArch::RiscV64)
+        if (Target.isRiscV())
         {
             const std::uint32_t XLen = static_cast<std::uint32_t>(Target.pointerWidth());
             INK_RETURN_IF(Width >= XLen, {});
@@ -165,7 +158,7 @@ namespace ink::hir
         Param.SignExt = Ext.SignExt;
         Param.ZeroExt = Ext.ZeroExt;
 
-        if ((Target.arch() == target::TargetArch::RiscV32 || Target.arch() == target::TargetArch::RiscV64) && Abi != AbiKind::Ink)
+        if (Target.isRiscV() && Abi != AbiKind::Ink)
         {
             const std::uint64_t XLenBytes = Target.pointerByteWidth();
             if (!IsVariadicTail && Param.Type.Form == PhysicalType::Kind::Float && State.RemainingRiscVFP != 0U)
@@ -264,15 +257,7 @@ namespace ink::hir
         const target::CallingConvention Conv = toCallingConvention(Sig.Abi);
         INK_RETURN_IF(!Target.supportsCallingConvention(Conv), std::nullopt);
         INK_RETURN_IF(Sig.IsCVariadic && !Target.supportsVariadicCallingConvention(Conv), std::nullopt);
-        if (Target.arch() == target::TargetArch::X86 && (Sig.Abi == AbiKind::FastCall || (Sig.Abi == AbiKind::VectorCall && Target.os() == target::TargetOS::Windows)))
-        {
-            State.RemainingFastCallRegs = X86FastCallRegisterCount;
-        }
-        if ((Target.arch() == target::TargetArch::RiscV32 || Target.arch() == target::TargetArch::RiscV64) && Sig.Abi != AbiKind::Ink)
-        {
-            State.RemainingGP = 8U;
-            State.RemainingRiscVFP = Target.isRiscVHardFloatDoubleAbi() ? 8U : 0U;
-        }
+        State = ArgumentState::forSignature(Target, Sig.Abi);
 
         PhysicalFuncAbi Out;
         Out.CallingConv = Sig.Abi;
@@ -296,7 +281,7 @@ namespace ink::hir
         {
             State.RemainingGP -= static_cast<std::uint32_t>(Out.Params.size());
         }
-        if ((Target.arch() == target::TargetArch::RiscV32 || Target.arch() == target::TargetArch::RiscV64) && Sig.Abi != AbiKind::Ink)
+        if (Target.isRiscV() && Sig.Abi != AbiKind::Ink)
         {
             State.RemainingGP -= std::min<std::uint32_t>(State.RemainingGP, static_cast<std::uint32_t>(Out.Params.size()));
         }

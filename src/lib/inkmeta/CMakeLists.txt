@@ -8,10 +8,11 @@ set(INKMETA_FORMAT_GENERATED_H "${INKMETA_GENERATED_INCLUDE_DIR}/ink/inkmeta/for
 add_custom_command(OUTPUT "${INKMETA_FORMAT_GENERATED_H}" COMMAND "${Python3_EXECUTABLE}" -B "${INKMETA_FORMAT_GENERATOR}" --registry "${INKMETA_FORMAT_REGISTRY}" --output "${INKMETA_FORMAT_GENERATED_H}" DEPENDS "${INKMETA_FORMAT_REGISTRY}" "${INKMETA_FORMAT_GENERATOR}" COMMENT "Generating ink/inkmeta/format_generated.h from inkmeta_format_registry.json" VERBATIM)
 
 # Lightweight container & manifest layer: strictly zero frontend, hir, sema, codegen, or LLVM dependencies.
-ink_add_library(inkmeta_container build_types.cpp meta_format.cpp container_writer.cpp container_reader.cpp manifest_lite.cpp "${INKMETA_FORMAT_GENERATED_H}")
+ink_boundary_cpp_sources(inkmeta_container_files "inkmeta" INKMETA_CONTAINER_SOURCES)
+ink_add_library(inkmeta_container ${INKMETA_CONTAINER_SOURCES} "${INKMETA_FORMAT_GENERATED_H}")
 target_include_directories(ink_inkmeta_container PUBLIC "$<BUILD_INTERFACE:${INKMETA_GENERATED_INCLUDE_DIR}>")
-target_link_libraries(ink_inkmeta_container PUBLIC ink::core ink::target ink::codegen_options)
+target_link_libraries(ink_inkmeta_container PUBLIC ink::core ink::target ink::codegen_options PRIVATE ink::lexical)
 
 # Full semantic metadata store, serializer, dependency verifier, and program link verifier (zero codegen/LLVM).
-ink_add_library(inkmeta wire_codec.cpp ast_codec.cpp package_metadata_store.cpp inkmeta_module_provider.cpp inkmeta_serializer.cpp dependency_verifier.cpp program_link_verifier.cpp)
+ink_add_library(inkmeta wire_codec.cpp wire_enums.cpp ast_codec.cpp hir_encoder.cpp hir_decoder.cpp physical_contract_codec.cpp package_metadata_store.cpp package_link_records.cpp package_type_records.cpp package_decl_records.cpp package_body_records.cpp inkmeta_module_provider.cpp inkmeta_serializer.cpp dependency_verifier.cpp program_link_verifier.cpp)
 target_link_libraries(ink_inkmeta PUBLIC ink::inkmeta_container ink::frontend ink::hir ink::sema)

@@ -500,13 +500,20 @@ namespace ink::toolchain::lint
 
     std::vector<std::pair<std::string, std::string>> builtinExtensionLintRegistrations()
     {
-        return {
-            {"lint", "correctness_empty_block"},
-            {"lint", "correctness_self_comparison"},
-            {"lint", "perf_redundant_move"},
-            {"lint", "ffi_large_by_value_param"},
-            {"lint", "style_excessive_params"},
-            {"lint", "migration_pointer_member_arrow"},
-        };
+        LintPassManager Manager;
+        registerBuiltinLintPasses(Manager);
+        std::vector<std::pair<std::string, std::string>> Out;
+        constexpr std::string_view Prefix = "lint_";
+        for (const auto& Meta : Manager.allRuleMetadata())
+        {
+            std::string_view Suffix = Meta.RuleName;
+            if (Suffix.starts_with(Prefix))
+            {
+                Suffix.remove_prefix(Prefix.size());
+            }
+            Out.emplace_back("lint", std::string(Suffix));
+        }
+        Out.emplace_back("lint", "migration_pointer_member_arrow");
+        return Out;
     }
 } // namespace ink::toolchain::lint

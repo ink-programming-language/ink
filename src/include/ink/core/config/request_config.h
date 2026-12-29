@@ -26,14 +26,14 @@ namespace ink::core
 
     struct FrontendConfigLimits
     {
-#define INK_CONFIG_FRONTEND_LIMIT(Kind, EnvironmentName, Type, DefaultValue, Minimum) Type Kind{DefaultValue};
+#define INK_CONFIG_FRONTEND_LIMIT(Kind, EnvironmentName, SnakeKey, CliFlag, TomlKey, Type, DefaultValue, Minimum) Type Kind{DefaultValue};
 #include "ink/core/config/config.def"
 #undef INK_CONFIG_FRONTEND_LIMIT
 
             constexpr FrontendConfigLimits clamped() const noexcept
             {
                 FrontendConfigLimits Clamped = *this;
-#define INK_CONFIG_FRONTEND_LIMIT(Kind, EnvironmentName, Type, DefaultValue, Minimum) Clamped.Kind = std::max<Type>(Clamped.Kind, Type{Minimum});
+#define INK_CONFIG_FRONTEND_LIMIT(Kind, EnvironmentName, SnakeKey, CliFlag, TomlKey, Type, DefaultValue, Minimum) Clamped.Kind = std::max<Type>(Clamped.Kind, Type{Minimum});
 #include "ink/core/config/config.def"
 #undef INK_CONFIG_FRONTEND_LIMIT
                 return Clamped;
@@ -44,7 +44,7 @@ namespace ink::core
 
     struct SemaConfigLimits
     {
-#define INK_CONFIG_SEMA_LIMIT(Kind, EnvironmentName, Type, DefaultValue, Minimum) Type Kind{DefaultValue};
+#define INK_CONFIG_SEMA_LIMIT(Kind, EnvironmentName, SnakeKey, CliFlag, TomlKey, Type, DefaultValue, Minimum) Type Kind{DefaultValue};
 #include "ink/core/config/config.def"
 #undef INK_CONFIG_SEMA_LIMIT
 
@@ -69,7 +69,7 @@ namespace ink::core
 
     struct RequestLimitOverrides
     {
-#define INK_CONFIG_LIMIT(Group, Kind, EnvironmentName, Type, DefaultValue, Minimum) std::optional<std::string> Kind;
+#define INK_CONFIG_LIMIT(Group, Kind, EnvironmentName, SnakeKey, CliFlag, TomlKey, Type, DefaultValue, Minimum) std::optional<std::string> Kind;
 #include "ink/core/config/config.def"
 #undef INK_CONFIG_LIMIT
     };
@@ -83,7 +83,7 @@ namespace ink::core
     struct RequestLimitInputs
     {
             RequestLimitInput InkVersion{ConfigValueSource::Default, std::string(ConfigManager::defaultValue<ConfigKind::InkVersion>())};
-#define INK_CONFIG_LIMIT(Group, Kind, EnvironmentName, Type, DefaultValue, Minimum) RequestLimitInput Kind{ConfigValueSource::Default, #DefaultValue};
+#define INK_CONFIG_LIMIT(Group, Kind, EnvironmentName, SnakeKey, CliFlag, TomlKey, Type, DefaultValue, Minimum) RequestLimitInput Kind{ConfigValueSource::Default, #DefaultValue};
 #include "ink/core/config/config.def"
 #undef INK_CONFIG_LIMIT
     };

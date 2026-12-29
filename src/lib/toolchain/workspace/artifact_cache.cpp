@@ -1,4 +1,5 @@
 #include "ink/toolchain/workspace/artifact_cache.h"
+#include "ink/toolchain/workspace/workspace_path.h"
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/support/hex.h"
@@ -28,26 +29,6 @@ namespace ink::toolchain::workspace
     namespace
     {
         namespace fs = std::filesystem;
-
-        std::string toForwardSlashes(std::string Text)
-        {
-            std::replace(Text.begin(), Text.end(), '\\', '/');
-            return Text;
-        }
-
-        std::string utf8Path(const fs::path& Path)
-        {
-            return toForwardSlashes(driver::pathToUtf8(Path));
-        }
-
-        fs::path fromUtf8Path(std::string_view Text)
-        {
-            if (auto Parsed = core::pathFromUtf8(Text); Parsed.has_value())
-            {
-                return std::move(*Parsed);
-            }
-            return fs::path(std::string(Text));
-        }
 
         bool is32LowerHex(std::string_view Text) noexcept
         {
@@ -245,26 +226,26 @@ namespace ink::toolchain::workspace
         {
             DirName.append("-unit");
         }
-        const fs::path Dir = fromUtf8Path(CacheRootDir) / fromUtf8Path(CanonicalTriple) / fromUtf8Path(Profile) / "pkgs" / fromUtf8Path(DirName);
+        const fs::path Dir = core::validatedPath(CacheRootDir) / core::validatedPath(CanonicalTriple) / core::validatedPath(Profile) / "pkgs" / core::validatedPath(DirName);
         return utf8Path(Dir);
     }
 
     std::string ArtifactCacheStore::packageInkMetaPath(const PackageNode& Node, std::string_view CanonicalTriple, std::string_view Profile, bool IsExecutableRoot) const
     {
-        const fs::path Dir = fromUtf8Path(packageDir(Node, CanonicalTriple, Profile, IsExecutableRoot));
-        return utf8Path(Dir / (Node.Manifest.Name + ".inkmeta"));
+        const fs::path Dir = core::validatedPath(packageDir(Node, CanonicalTriple, Profile, IsExecutableRoot));
+        return utf8Path(Dir / core::validatedPath(Node.Manifest.Name + ".inkmeta"));
     }
 
     std::string ArtifactCacheStore::packageObjectPath(const PackageNode& Node, std::string_view CanonicalTriple, std::string_view Profile, std::string_view ObjectExtension, bool IsExecutableRoot) const
     {
-        const fs::path Dir = fromUtf8Path(packageDir(Node, CanonicalTriple, Profile, IsExecutableRoot));
+        const fs::path Dir = core::validatedPath(packageDir(Node, CanonicalTriple, Profile, IsExecutableRoot));
         const std::string Ext = ObjectExtension.empty() ? std::string(".obj") : std::string(ObjectExtension);
-        return utf8Path(Dir / (Node.Manifest.Name + Ext));
+        return utf8Path(Dir / core::validatedPath(Node.Manifest.Name + Ext));
     }
 
     std::string ArtifactCacheStore::finalArtifactPath(const PackageNode& Node, std::string_view CanonicalTriple, std::string_view Profile, const driver::ResolvedTargetSpec& Target) const
     {
-        const fs::path Base = fromUtf8Path(CacheRootDir) / fromUtf8Path(CanonicalTriple) / fromUtf8Path(Profile);
+        const fs::path Base = core::validatedPath(CacheRootDir) / core::validatedPath(CanonicalTriple) / core::validatedPath(Profile);
         std::string FileName;
         const bool IsWindows = Target.Target.os() == target::TargetOS::Windows;
         switch (Node.Manifest.Kind)
@@ -282,7 +263,7 @@ namespace ink::toolchain::workspace
         case driver::CrateType::Obj:
             return packageInkMetaPath(Node, CanonicalTriple, Profile, false);
         }
-        return utf8Path(Base / fromUtf8Path(FileName));
+        return utf8Path(Base / core::validatedPath(FileName));
     }
 
     std::string ArtifactCacheStore::finalArtifactPath(const PackageNode& Node, std::string_view CanonicalTriple, std::string_view Profile) const
@@ -294,13 +275,13 @@ namespace ink::toolchain::workspace
         {
             return finalArtifactPath(Node, CanonicalTriple, Profile, *Resolved);
         }
-        const fs::path Base = fromUtf8Path(CacheRootDir) / fromUtf8Path(CanonicalTriple) / fromUtf8Path(Profile);
-        return utf8Path(Base / fromUtf8Path(Node.Manifest.Name));
+        const fs::path Base = core::validatedPath(CacheRootDir) / core::validatedPath(CanonicalTriple) / core::validatedPath(Profile);
+        return utf8Path(Base / core::validatedPath(Node.Manifest.Name));
     }
 
     std::expected<void, core::Diagnostic> ArtifactCacheStore::clean(std::optional<std::string_view> OnlyPackage, std::optional<std::string_view> OnlyTriple)
     {
-        const fs::path Root = fromUtf8Path(CacheRootDir);
+        INK_TRY_ASSIGN(const auto Root, workspacePath<core::DiagnosticKind::WorkspaceCacheIoFailed>(CacheRootDir));
         std::error_code Ec;
         if (!fs::exists(Root, Ec) || Ec)
         {
@@ -316,7 +297,8 @@ namespace ink::toolchain::workspace
         std::vector<fs::path> TripleDirs;
         if (OnlyTriple.has_value())
         {
-            const fs::path TDir = Root / fromUtf8Path(*OnlyTriple);
+            INK_TRY_ASSIGN(const auto Triple, workspacePath<core::DiagnosticKind::WorkspaceCacheIoFailed>(*OnlyTriple));
+            const fs::path TDir = Root / Triple;
             if (fs::is_directory(TDir, Ec) && !Ec)
             {
                 TripleDirs.push_back(TDir);
@@ -387,7 +369,7 @@ namespace ink::toolchain::workspace
 
     std::expected<std::size_t, core::Diagnostic> ArtifactCacheStore::gcUnreferencedGenerations()
     {
-        const fs::path Root = fromUtf8Path(CacheRootDir);
+        INK_TRY_ASSIGN(const auto Root, workspacePath<core::DiagnosticKind::WorkspaceCacheIoFailed>(CacheRootDir));
         std::error_code Ec;
         if (!fs::exists(Root, Ec) || Ec)
         {

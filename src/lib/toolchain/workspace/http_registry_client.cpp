@@ -1,9 +1,12 @@
 #include "ink/toolchain/workspace/http_registry_client.h"
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
+#include "ink/core/support/ascii.h"
 #include "ink/core/support/native_path.h"
+#include "ink/core/support/version.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <charconv>
 #include <cstring>
 #include <string>
@@ -18,6 +21,7 @@
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 #endif
 
@@ -136,7 +140,9 @@ namespace ink::toolchain::workspace
                 return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>({}, std::string(Url), "invalid UTF-8 in registry URL"));
             }
 
-            ScopedWinHttp Session{WinHttpOpen(L"ink-toolchain/0.1", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0)};
+            const std::string AgentUtf8 = "ink-toolchain/" + core::DefaultInkVersion.toString();
+            const std::wstring WideAgent = core::wideFromUtf8(AgentUtf8).value_or(L"ink-toolchain");
+            ScopedWinHttp Session{WinHttpOpen(WideAgent.c_str(), WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0)};
             if (Session.Handle == nullptr)
             {
                 return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>({}, std::string(Url), "WinHttpOpen failed (error " + std::to_string(GetLastError()) + ")"));
@@ -248,7 +254,14 @@ namespace ink::toolchain::workspace
                 return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>({}, std::string(Url), "failed to connect to registry server"));
             }
 
-            std::string Req = std::string(Method) + " " + Parsed.PathAndQuery + " HTTP/1.1\r\nHost: " + Parsed.Host + ":" + PortStr + "\r\nConnection: close\r\nContent-Length: " + std::to_string(Body.size()) + "\r\n";
+            struct timeval Timeout{};
+            Timeout.tv_sec = 30;
+            Timeout.tv_usec = 0;
+            ::setsockopt(Sock, SOL_SOCKET, SO_RCVTIMEO, &Timeout, sizeof(Timeout));
+            ::setsockopt(Sock, SOL_SOCKET, SO_SNDTIMEO, &Timeout, sizeof(Timeout));
+
+            const std::string Agent = "ink-toolchain/" + core::DefaultInkVersion.toString();
+            std::string Req = std::string(Method) + " " + Parsed.PathAndQuery + " HTTP/1.1\r\nHost: " + Parsed.Host + ":" + PortStr + "\r\nUser-Agent: " + Agent + "\r\nConnection: close\r\nContent-Length: " + std::to_string(Body.size()) + "\r\n";
             if (!ContentType.empty())
             {
                 Req += "Content-Type: " + std::string(ContentType) + "\r\n";
@@ -261,6 +274,10 @@ namespace ink::toolchain::workspace
                 while (Sent < Len)
                 {
                     const ssize_t N = ::send(Sock, Ptr + Sent, Len - Sent, 0);
+                    if (N < 0 && errno == EINTR)
+                    {
+                        continue;
+                    }
                     if (N <= 0)
                     {
                         return false;
@@ -279,7 +296,16 @@ namespace ink::toolchain::workspace
             while (true)
             {
                 const ssize_t N = ::recv(Sock, Buf, sizeof(Buf), 0);
-                if (N <= 0)
+                if (N < 0 && errno == EINTR)
+                {
+                    continue;
+                }
+                if (N < 0)
+                {
+                    ::close(Sock);
+                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>({}, std::string(Url), "HTTP receive timed out or failed"));
+                }
+                if (N == 0)
                 {
                     break;
                 }
@@ -298,9 +324,49 @@ namespace ink::toolchain::workspace
             {
                 std::from_chars(View.data() + Sp1 + 1U, View.data() + Sp1 + 4U, Code);
             }
+            const std::string LowerHeaders = core::asciiLower(View.substr(0U, HeaderEnd));
+            const bool IsChunked = LowerHeaders.find("transfer-encoding:") != std::string::npos && LowerHeaders.find("chunked") != std::string::npos;
             HttpResponse Resp;
             Resp.StatusCode = Code;
-            Resp.Body.assign(Raw.begin() + static_cast<std::ptrdiff_t>(HeaderEnd + 4U), Raw.end());
+            const std::string_view RawBody = View.substr(HeaderEnd + 4U);
+            if (!IsChunked)
+            {
+                Resp.Body.assign(Raw.begin() + static_cast<std::ptrdiff_t>(HeaderEnd + 4U), Raw.end());
+                return Resp;
+            }
+            std::size_t Cursor = 0U;
+            while (Cursor < RawBody.size())
+            {
+                const std::size_t LineEnd = RawBody.find("\r\n", Cursor);
+                if (LineEnd == std::string_view::npos)
+                {
+                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>({}, std::string(Url), "malformed HTTP chunked response"));
+                }
+                std::string_view SizeToken = RawBody.substr(Cursor, LineEnd - Cursor);
+                if (const std::size_t Semi = SizeToken.find(';'); Semi != std::string_view::npos)
+                {
+                    SizeToken = SizeToken.substr(0U, Semi);
+                }
+                SizeToken = core::trimAscii(SizeToken);
+                std::size_t ChunkSize = 0U;
+                const auto ParsedChunk = std::from_chars(SizeToken.data(), SizeToken.data() + SizeToken.size(), ChunkSize, 16);
+                if (ParsedChunk.ec != std::errc{} || ParsedChunk.ptr != SizeToken.data() + SizeToken.size())
+                {
+                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>({}, std::string(Url), "invalid HTTP chunk size"));
+                }
+                Cursor = LineEnd + 2U;
+                if (ChunkSize == 0U)
+                {
+                    break;
+                }
+                if (ChunkSize > RawBody.size() - Cursor || RawBody.size() - Cursor - ChunkSize < 2U)
+                {
+                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>({}, std::string(Url), "truncated HTTP chunk payload"));
+                }
+                const auto* DataPtr = reinterpret_cast<const std::uint8_t*>(RawBody.data() + Cursor);
+                Resp.Body.insert(Resp.Body.end(), DataPtr, DataPtr + ChunkSize);
+                Cursor += ChunkSize + 2U;
+            }
             return Resp;
         }
 #endif

@@ -20,7 +20,7 @@ class Stage0CoverageTest(unittest.TestCase):
                 parse_coverage_manifest(text)
 
     def test_stage2_requires_real_owner_rule_and_assertion(self):
-        from check_stage0_coverage import check_stage2_assertions
+        from check_stage0_coverage import check_stage_manifest_assertions
 
         manifest = {"Member.Duplicate": {"task": "2.1", "rule": "basic-namespace-single", "layer": "diagnostic", "diagnostics": ["INK-S0211"]}}
         declared = set(manifest)
@@ -29,7 +29,7 @@ class Stage0CoverageTest(unittest.TestCase):
         run = parse_ctest_junit(BytesIO(b'<testsuite><testcase name="Member.Duplicate"><system-out>INK_CHECKED_DIAGNOSTIC INK-S0211</system-out></testcase></testsuite>'))
 
         def check():
-            return check_stage2_assertions(manifest, declared, set(), declared, run, defined, rules)
+            return check_stage_manifest_assertions(2, manifest, declared, set(), declared, run, defined, rules)
 
         self.assertFalse(check())
         manifest["Member.Duplicate"]["diagnostics"] = ["INK-S0210"]
@@ -41,7 +41,7 @@ class Stage0CoverageTest(unittest.TestCase):
         self.assertFalse(check())
 
     def test_stage2_rejects_unregistered_unexecuted_skipped_and_failed_owners(self):
-        from check_stage0_coverage import check_stage2_assertions
+        from check_stage0_coverage import check_stage_manifest_assertions
 
         owner = "Materialize.Union"
         manifest = {owner: {"task": "2.2", "rule": "ct-materialize", "layer": "component"}}
@@ -55,7 +55,7 @@ class Stage0CoverageTest(unittest.TestCase):
                 run = parse_ctest_junit(BytesIO(f"<testsuite>{case}</testsuite>".encode()))
                 errors = check_inventory({owner}, registered, run, set())
                 self.assertIn(f"{mismatch}: {owner}", errors)
-                errors = check_stage2_assertions(manifest, {owner}, set(), registered, run, set(), {"ct-materialize"})
+                errors = check_stage_manifest_assertions(2, manifest, {owner}, set(), registered, run, set(), {"ct-materialize"})
                 self.assertIn(f"STAGE2_OWNER_NOT_PASSED: {owner}", errors)
 
     def test_stage2_cross_configuration_distinguishes_native_and_object_tests(self):
@@ -66,7 +66,7 @@ class Stage0CoverageTest(unittest.TestCase):
         self.assertFalse(errors)
 
     def test_stage2_reports_only_layers_reached_in_this_configuration(self):
-        from check_stage0_coverage import check_stage2_assertions, report_stage2
+        from check_stage0_coverage import check_stage_manifest_assertions, report_stage_manifest
 
         native = {"task": "2.5", "rule": "drop-order", "layer": "native"}
         manifest = {
@@ -84,10 +84,10 @@ class Stage0CoverageTest(unittest.TestCase):
             run.layers["Mixed.Guard"] = {"native" if can_run_host else "object"}
             if can_run_host:
                 run.layers["Host.Archive"] = {"native"}
-            errors = check_stage2_assertions(manifest, active, excluded, active, run, set(), {"drop-order"}, can_run_host=can_run_host)
+            errors = check_stage_manifest_assertions(2, manifest, active, excluded, active, run, set(), {"drop-order"}, can_run_host=can_run_host)
             self.assertFalse(errors)
             with redirect_stdout(StringIO()) as output:
-                report_stage2(manifest, run, can_run_host, 0)
+                report_stage_manifest(2, manifest, run, can_run_host, 0)
             report = output.getvalue()
             self.assertIn("[component] Driver.C11 passed", report)
             self.assertIn("[object] Target.Object passed", report)
@@ -100,14 +100,14 @@ class Stage0CoverageTest(unittest.TestCase):
                 self.assertIn("3 CTest passes, 2 expected layers verified, 2 unverified (1 lower-layer passes, 1 excluded)", report)
 
     def test_stage2_rejects_invented_cross_evidence_and_missing_registration(self):
-        from check_stage0_coverage import check_stage2_assertions, stage_evidence
+        from check_stage0_coverage import check_stage_manifest_assertions, stage_evidence
 
         owner = "Mixed.Guard"
         entry = {"task": "2.5", "rule": "drop-order", "layer": "native"}
         run = parse_ctest_junit(BytesIO(b'<testsuite><testcase name="Mixed.Guard"/></testsuite>'))
 
         def check(registered):
-            return check_stage2_assertions({owner: entry}, {owner}, set(), registered, run, set(), {"drop-order"}, can_run_host=False)
+            return check_stage_manifest_assertions(2, {owner: entry}, {owner}, set(), registered, run, set(), {"drop-order"}, can_run_host=False)
 
         self.assertIsNone(stage_evidence(entry, True, False, {"ir"}))
         self.assertIn(f"STAGE2_OWNER_NOT_PASSED: {owner}", check(set()))
@@ -123,7 +123,7 @@ class Stage0CoverageTest(unittest.TestCase):
         self.assertIn(f"UNVERIFIED_STAGE2_DIAGNOSTIC_OWNER: {owner}", check({owner}))
 
     def test_stage2_checks_marked_tests_in_both_directions(self):
-        from check_stage0_coverage import check_stage2_assertions
+        from check_stage0_coverage import check_stage_manifest_assertions
 
         source = '''
 const auto text = R"ink(
@@ -151,7 +151,7 @@ TEST(Host, Only) {}
         manifest = {"Mixed.Guard": dict(entry, without_host="object"), "Host.Only": entry}
 
         def check():
-            return check_stage2_assertions(manifest, active, excluded, active, run, set(), {"drop-order"}, can_run_host=False, rule_markers=markers, stage1_owners={"Legacy.Tracked"})
+            return check_stage_manifest_assertions(2, manifest, active, excluded, active, run, set(), {"drop-order"}, can_run_host=False, rule_markers=markers, other_owners={"Legacy.Tracked"})
 
         self.assertFalse(check())
         del manifest["Mixed.Guard"]
@@ -160,39 +160,39 @@ TEST(Host, Only) {}
         self.assertIn("MISSING_STAGE2_OWNER: Host.Only (arch-sema-query)", check())
 
     def test_stage_evidence_requires_observation_in_passing_owner(self):
-        from check_stage0_coverage import check_stage3_assertions, stage_evidence
+        from check_stage0_coverage import check_stage_manifest_assertions, stage_evidence
 
         entry = {"task": "3.6", "rule": "basic-init-order", "layer": "native", "without_host": "object"}
         owner = "Startup.Native"
         run = parse_ctest_junit(BytesIO(b'<testsuite><testcase name="Startup.Native"><system-out>INK_CHECKED_LAYER object</system-out></testcase><testcase name="Other.Native"><system-out>INK_CHECKED_LAYER native</system-out></testcase></testsuite>'))
         args = ({owner: entry}, {owner}, set(), {owner}, run, set(), {"basic-init-order", "drop-order"})
-        self.assertIn("MISSING_STAGE3_LAYER_EVIDENCE: Startup.Native native", check_stage3_assertions(*args))
-        self.assertFalse(check_stage3_assertions(*args, can_run_host=False))
+        self.assertIn("MISSING_STAGE3_LAYER_EVIDENCE: Startup.Native native", check_stage_manifest_assertions(3, *args))
+        self.assertFalse(check_stage_manifest_assertions(3, *args, can_run_host=False))
         self.assertIsNone(stage_evidence(entry, False, True, {"native"}))
         self.assertIsNone(stage_evidence(entry, True, False, {"ir"}))
         self.assertIsNone(stage_evidence(dict(entry, layer="hir"), True, True, {"source"}))
         run.layers[owner].add("native")
-        self.assertFalse(check_stage3_assertions(*args))
-        errors = check_stage3_assertions(*args, rule_markers={owner: "drop-order"})
+        self.assertFalse(check_stage_manifest_assertions(3, *args))
+        errors = check_stage_manifest_assertions(3, *args, rule_markers={owner: "drop-order"})
         self.assertTrue(any("RULE_MISMATCH" in error for error in errors))
 
     def test_stage3_rejects_wrong_expected_unregistered_unexecuted_and_skipped(self):
-        from check_stage0_coverage import check_stage3_assertions, report_stage3
+        from check_stage0_coverage import check_stage_manifest_assertions, report_stage_manifest
 
         owner = "Stage3InitSchedulerTest.Cycle"
         manifest = {owner: {"task": "3.6", "rule": "basic-init-order", "layer": "diagnostic", "diagnostics": ["INK-S0965"]}}
         rules = {"basic-init-order"}
         defined = {"INK-S0965", "INK-S0966"}
         ok_run = parse_ctest_junit(BytesIO(b'<testsuite><testcase name="Stage3InitSchedulerTest.Cycle"><system-out>INK_CHECKED_DIAGNOSTIC INK-S0965</system-out></testcase></testsuite>'))
-        self.assertFalse(check_stage3_assertions(manifest, {owner}, set(), {owner}, ok_run, defined, rules))
+        self.assertFalse(check_stage_manifest_assertions(3, manifest, {owner}, set(), {owner}, ok_run, defined, rules))
 
         # Wrong expected diagnostic code is caught.
         wrong_manifest = {owner: {"task": "3.6", "rule": "basic-init-order", "layer": "diagnostic", "diagnostics": ["INK-S0966"]}}
-        self.assertIn("UNCOVERED_STAGE3_DIAGNOSTIC: INK-S0966 in Stage3InitSchedulerTest.Cycle", check_stage3_assertions(wrong_manifest, {owner}, set(), {owner}, ok_run, defined, rules))
+        self.assertIn("UNCOVERED_STAGE3_DIAGNOSTIC: INK-S0966 in Stage3InitSchedulerTest.Cycle", check_stage_manifest_assertions(3, wrong_manifest, {owner}, set(), {owner}, ok_run, defined, rules))
 
         # Invalid Stage 3 task is caught.
         bad_task = {owner: {"task": "2.5", "rule": "basic-init-order", "layer": "diagnostic", "diagnostics": ["INK-S0965"]}}
-        self.assertIn(f"INVALID_STAGE3_TASK: {owner}", check_stage3_assertions(bad_task, {owner}, set(), {owner}, ok_run, defined, rules))
+        self.assertIn(f"INVALID_STAGE3_TASK: {owner}", check_stage_manifest_assertions(3, bad_task, {owner}, set(), {owner}, ok_run, defined, rules))
 
         # Missing registration, unexecuted, and skipped tests are each caught.
         for registered, case, mismatch in (
@@ -203,27 +203,27 @@ TEST(Host, Only) {}
             with self.subTest(mismatch=mismatch):
                 run = parse_ctest_junit(BytesIO(f"<testsuite>{case}</testsuite>".encode()))
                 self.assertIn(f"{mismatch}: {owner}", check_inventory({owner}, registered, run, set()))
-                self.assertIn(f"STAGE3_OWNER_NOT_PASSED: {owner}", check_stage3_assertions(manifest, {owner}, set(), registered, run, defined, rules))
+                self.assertIn(f"STAGE3_OWNER_NOT_PASSED: {owner}", check_stage_manifest_assertions(3, manifest, {owner}, set(), registered, run, defined, rules))
 
         with redirect_stdout(StringIO()) as output:
-            report_stage3(manifest, ok_run, True, 1)
+            report_stage_manifest(3, manifest, ok_run, True, 1)
         self.assertIn("OK: 1 Stage 3 diagnostics, 1 CTest passes, 1 expected layers verified, 0 unverified", output.getvalue())
 
     def test_stage4_rejects_wrong_expected_unregistered_unexecuted_and_skipped(self):
-        from check_stage0_coverage import check_stage4_assertions, report_stage4
+        from check_stage0_coverage import check_stage_manifest_assertions, report_stage_manifest
 
         owner = "Stage4CoreRangeIntegrationTest.SixRangeSubscriptsDynamicVarRejectedAndBoundsChecks"
         manifest = {owner: {"task": "4.7", "rule": "op-indexing-slicing", "layer": "diagnostic", "diagnostics": ["INK-S0933"]}}
         rules = {"op-indexing-slicing"}
         defined = {"INK-S0933", "INK-S0934"}
         ok_run = parse_ctest_junit(BytesIO(f'<testsuite><testcase name="{owner}"><system-out>INK_CHECKED_DIAGNOSTIC INK-S0933</system-out></testcase></testsuite>'.encode()))
-        self.assertFalse(check_stage4_assertions(manifest, {owner}, set(), {owner}, ok_run, defined, rules))
+        self.assertFalse(check_stage_manifest_assertions(4, manifest, {owner}, set(), {owner}, ok_run, defined, rules))
 
         wrong_manifest = {owner: {"task": "4.7", "rule": "op-indexing-slicing", "layer": "diagnostic", "diagnostics": ["INK-S0934"]}}
-        self.assertIn(f"UNCOVERED_STAGE4_DIAGNOSTIC: INK-S0934 in {owner}", check_stage4_assertions(wrong_manifest, {owner}, set(), {owner}, ok_run, defined, rules))
+        self.assertIn(f"UNCOVERED_STAGE4_DIAGNOSTIC: INK-S0934 in {owner}", check_stage_manifest_assertions(4, wrong_manifest, {owner}, set(), {owner}, ok_run, defined, rules))
 
         bad_task = {owner: {"task": "3.6", "rule": "op-indexing-slicing", "layer": "diagnostic", "diagnostics": ["INK-S0933"]}}
-        self.assertIn(f"INVALID_STAGE4_TASK: {owner}", check_stage4_assertions(bad_task, {owner}, set(), {owner}, ok_run, defined, rules))
+        self.assertIn(f"INVALID_STAGE4_TASK: {owner}", check_stage_manifest_assertions(4, bad_task, {owner}, set(), {owner}, ok_run, defined, rules))
 
         for registered, case, mismatch in (
             (set(), "", "MISSING_REGISTRATION"),
@@ -233,27 +233,27 @@ TEST(Host, Only) {}
             with self.subTest(mismatch=mismatch):
                 run = parse_ctest_junit(BytesIO(f"<testsuite>{case}</testsuite>".encode()))
                 self.assertIn(f"{mismatch}: {owner}", check_inventory({owner}, registered, run, set()))
-                self.assertIn(f"STAGE4_OWNER_NOT_PASSED: {owner}", check_stage4_assertions(manifest, {owner}, set(), registered, run, defined, rules))
+                self.assertIn(f"STAGE4_OWNER_NOT_PASSED: {owner}", check_stage_manifest_assertions(4, manifest, {owner}, set(), registered, run, defined, rules))
 
         with redirect_stdout(StringIO()) as output:
-            report_stage4(manifest, ok_run, True, 1)
+            report_stage_manifest(4, manifest, ok_run, True, 1)
         self.assertIn("OK: 1 Stage 4 diagnostics, 1 CTest passes, 1 expected layers verified, 0 unverified", output.getvalue())
 
     def test_stage5_rejects_wrong_expected_unregistered_unexecuted_and_skipped(self):
-        from check_stage0_coverage import check_stage5_assertions, report_stage5
+        from check_stage0_coverage import check_stage_manifest_assertions, report_stage_manifest
 
         owner = "Stage5OptionalTest.OptionalInkVerbatimAndInvertedCompileErrors"
         manifest = {owner: {"task": "5.5", "rule": "type-optional", "layer": "diagnostic", "diagnostics": ["INK-S0970"]}}
         rules = {"type-optional"}
         defined = {"INK-S0970", "INK-S0820"}
         ok_run = parse_ctest_junit(BytesIO(f'<testsuite><testcase name="{owner}"><system-out>INK_CHECKED_DIAGNOSTIC INK-S0970</system-out></testcase></testsuite>'.encode()))
-        self.assertFalse(check_stage5_assertions(manifest, {owner}, set(), {owner}, ok_run, defined, rules))
+        self.assertFalse(check_stage_manifest_assertions(5, manifest, {owner}, set(), {owner}, ok_run, defined, rules))
 
         wrong_manifest = {owner: {"task": "5.5", "rule": "type-optional", "layer": "diagnostic", "diagnostics": ["INK-S0820"]}}
-        self.assertIn(f"UNCOVERED_STAGE5_DIAGNOSTIC: INK-S0820 in {owner}", check_stage5_assertions(wrong_manifest, {owner}, set(), {owner}, ok_run, defined, rules))
+        self.assertIn(f"UNCOVERED_STAGE5_DIAGNOSTIC: INK-S0820 in {owner}", check_stage_manifest_assertions(5, wrong_manifest, {owner}, set(), {owner}, ok_run, defined, rules))
 
         bad_task = {owner: {"task": "4.7", "rule": "type-optional", "layer": "diagnostic", "diagnostics": ["INK-S0970"]}}
-        self.assertIn(f"INVALID_STAGE5_TASK: {owner}", check_stage5_assertions(bad_task, {owner}, set(), {owner}, ok_run, defined, rules))
+        self.assertIn(f"INVALID_STAGE5_TASK: {owner}", check_stage_manifest_assertions(5, bad_task, {owner}, set(), {owner}, ok_run, defined, rules))
 
         for registered, case, mismatch in (
             (set(), "", "MISSING_REGISTRATION"),
@@ -263,10 +263,10 @@ TEST(Host, Only) {}
             with self.subTest(mismatch=mismatch):
                 run = parse_ctest_junit(BytesIO(f"<testsuite>{case}</testsuite>".encode()))
                 self.assertIn(f"{mismatch}: {owner}", check_inventory({owner}, registered, run, set()))
-                self.assertIn(f"STAGE5_OWNER_NOT_PASSED: {owner}", check_stage5_assertions(manifest, {owner}, set(), registered, run, defined, rules))
+                self.assertIn(f"STAGE5_OWNER_NOT_PASSED: {owner}", check_stage_manifest_assertions(5, manifest, {owner}, set(), registered, run, defined, rules))
 
         with redirect_stdout(StringIO()) as output:
-            report_stage5(manifest, ok_run, True, 1)
+            report_stage_manifest(5, manifest, ok_run, True, 1)
         self.assertIn("OK: 1 Stage 5 diagnostics, 1 CTest passes, 1 expected layers verified, 0 unverified", output.getvalue())
 
     def test_stage2_requires_an_unambiguous_build_host_flag(self):
@@ -467,6 +467,16 @@ TEST(Suite, CustomB) {}
         self.assertEqual(check_stage1_gaps(emitted, set()), ["UNOWNED_STAGE1_DIAGNOSTIC: INK-M0002", "UNOWNED_STAGE1_DIAGNOSTIC: INK-S0123", "UNOWNED_STAGE1_DIAGNOSTIC: INK-S0124", "UNOWNED_STAGE1_DIAGNOSTIC: INK-W0002"])
         self.assertFalse(check_stage1_gaps(emitted, emitted))
 
+    def test_registered_user_diagnostic_must_retain_emission(self):
+        from check_stage0_coverage import DiagnosticEntry, check_registered_emissions
+
+        entries = [
+            DiagnosticEntry("Missing", 1, "Semantic", "INK-S0001", "User", "sample.def"),
+            DiagnosticEntry("Invariant", 2, "Semantic", "INK-S9901", "InternalCompilerError", "sample.def"),
+        ]
+        self.assertEqual(check_registered_emissions(entries, set()), ["MISSING_DIAGNOSTIC_EMISSION: INK-S0001 Missing"])
+        self.assertFalse(check_registered_emissions(entries, {"INK-S0001"}))
+
     def test_stage1_missing_diagnostic_assertion(self):
         run = parse_ctest_junit(BytesIO(b'<testsuite><testcase name="T"/></testsuite>'))
         errors = check_stage1_assertions({"T": ["INK-S0704"]}, {"T"}, {"T"}, run, {"INK-S0704"})
@@ -576,37 +586,81 @@ TEST(Suite, CustomB) {}
             root = Path(tmp)
             for mod in ("core", "frontend", "target"):
                 (root / "src/include/ink" / mod).mkdir(parents=True)
-            for mod in ("core", "frontend"):
                 (root / "src/lib" / mod).mkdir(parents=True)
             (root / "src/include/ink/core/ok.h").write_text("int ok = 1;\n", encoding="utf-8")
             (root / "src/include/ink/target/ok.h").write_text("int ok = 1;\n", encoding="utf-8")
             (root / "src/lib/core/ok.cpp").write_text("int ok = 1;\n", encoding="utf-8")
+            (root / "src/lib/target/ok.cpp").write_text("int ok = 1;\n", encoding="utf-8")
             (root / "src/include/ink/frontend/bad.h").write_text("constexpr unsigned X = 0xFFFF'FFFFU; void f() { ink::sema::leak(); }\n", encoding="utf-8")
+            (root / "src/include/ink/core/bad_llvm.h").write_text('#include <llvm/ADT/StringRef.h>\n', encoding="utf-8")
             (root / "src/lib/frontend/ok.cpp").write_text("constexpr int N = 1'000 + 2'000;\n", encoding="utf-8")
             (root / "src/include/ink/frontend/tokenizer").mkdir(parents=True)
             (root / "src/include/ink/frontend/parser").mkdir(parents=True)
             (root / "src/include/ink/runtime").mkdir(parents=True)
-            (root / "src/include/ink/runtime/stub.h").write_text("int stub = 0;\n", encoding="utf-8")
+            (root / "src/lib/runtime").mkdir(parents=True)
+            (root / "src/include/ink/runtime/stub.h").write_text('#include "../core/support/trap_codes.def"\n', encoding="utf-8")
+            (root / "src/lib/runtime/bad_rt.c").write_text('#include "ink/core/config.h"\n', encoding="utf-8")
             (root / "src/include/ink/frontend/parser/p.h").write_text("int p = 0;\n", encoding="utf-8")
             (root / "src/include/ink/frontend/tokenizer/bad_sub.h").write_text('#include "../parser/p.h"\n', encoding="utf-8")
             (root / "src/include/ink/frontend/tokenizer/bad_rel.h").write_text('#include "../../runtime/stub.h"\n', encoding="utf-8")
             (root / "src/include/ink/frontend/tokenizer/bad_path.h").write_text('#include "ink/frontend/tokenizer/../ast/ast_expr.h"\n#include <ink/frontend/..//sema/session.h>\n', encoding="utf-8")
             (root / "src/include/ink/frontend/tokenizer/bad_private.h").write_text('#include <UnicodeCharSets.h>\n', encoding="utf-8")
-            (root / "src/lib/frontend/tokenizer").mkdir()
-            (root / "src/lib/frontend/tokenizer/unicode.cpp").write_text('#include <UnicodeCharSets.h>\n#include "clang/lib/Lex/Other.h"\n#include <Other.h>\n', encoding="utf-8")
+            (root / "src/lib/lexical").mkdir(parents=True)
+            (root / "src/lib/lexical/unicode.cpp").write_text('#include <UnicodeCharSets.h>\n#include "clang/lib/Lex/Other.h"\n#include <Other.h>\n', encoding="utf-8")
             private = root / "src/third_party/llvm/clang/lib/Lex"
             private.mkdir(parents=True)
             (private / "Other.h").write_text("", encoding="utf-8")
             violations = check_source_boundaries(root)
             self.assertTrue(any("bad.h" in v for v in violations), violations)
+            self.assertTrue(any("bad_llvm.h" in v and "LLVM/Clang" in v for v in violations), violations)
+            self.assertTrue(any("bad_rt.c" in v and "reverse header" in v for v in violations), violations)
+            self.assertFalse(any(v.startswith("src/include/ink/runtime/stub.h:") for v in violations), violations)
             self.assertTrue(any("bad_sub.h" in v for v in violations), violations)
             self.assertTrue(any("bad_rel.h" in v for v in violations), violations)
             self.assertTrue(any("bad_path.h" in v and "ast_expr.h" in v for v in violations), violations)
             self.assertTrue(any("bad_path.h" in v and "session.h" in v for v in violations), violations)
             self.assertTrue(any("bad_private.h" in v and "UnicodeCharSets.h" in v for v in violations), violations)
-            self.assertEqual(sum("unicode.cpp" in v and "Other.h" in v for v in violations), 2, violations)
+            self.assertEqual(sum("unicode.cpp" in v and "private Clang header" in v and "Other.h" in v for v in violations), 2, violations)
             self.assertFalse(any("unicode.cpp" in v and "UnicodeCharSets.h" in v for v in violations), violations)
             self.assertFalse(any("ok.cpp" in v for v in violations), violations)
+
+    def test_stages_6_to_8_coverage_excluded_owners_and_build_info_json(self):
+        from check_stage0_coverage import check_stage_manifest_assertions, check_unowned_rule_markers, read_build_target_flags, read_clang_import_flag, read_host_execution_flag, report_stage_manifest
+
+        for stage, task, rule, diag in (
+            (6, "6.4", "arch-linker-driver", "INK-D0011"),
+            (7, "7.3", "arch-testing-harness", "INK-L0005"),
+            (8, "8.5", "arch-ffigen-clang", "INK-L0011"),
+        ):
+            with self.subTest(stage=stage):
+                owner = f"Stage{stage}Test.Owner"
+                manifest = {owner: {"task": task, "rule": rule, "layer": "diagnostic", "diagnostics": [diag]}}
+                rules = {rule}
+                defined = {diag, "INK-L0099"}
+                ok_run = parse_ctest_junit(BytesIO(f'<testsuite><testcase name="{owner}"><system-out>INK_CHECKED_DIAGNOSTIC {diag}</system-out></testcase></testsuite>'.encode()))
+                self.assertFalse(check_stage_manifest_assertions(stage, manifest, {owner}, set(), {owner}, ok_run, defined, rules))
+                wrong = {owner: {"task": task, "rule": rule, "layer": "diagnostic", "diagnostics": ["INK-L0099"]}}
+                self.assertIn(f"UNCOVERED_STAGE{stage}_DIAGNOSTIC: INK-L0099 in {owner}", check_stage_manifest_assertions(stage, wrong, {owner}, set(), {owner}, ok_run, defined, rules))
+
+                # Stage 6..8 conditionally excluded owner passes validation and reports as excluded.
+                empty_run = parse_ctest_junit(BytesIO(b"<testsuite></testsuite>"))
+                self.assertFalse(check_stage_manifest_assertions(stage, manifest, set(), {owner}, set(), empty_run, defined, rules))
+                with redirect_stdout(StringIO()) as output:
+                    report_stage_manifest(stage, manifest, empty_run, True, 1)
+                self.assertIn("unverified (excluded by configuration)", output.getvalue())
+                self.assertIn("1 excluded", output.getvalue())
+
+        # Unowned rule markers are reported once globally rather than duplicated per stage.
+        unowned = check_unowned_rule_markers({"Suite.Unmapped": "arch-testing-harness", "Suite.Owned": "arch-testing-harness"}, {"Suite.Owned"}, {"arch-testing-harness"})
+        self.assertEqual(unowned, ["MISSING_STAGE_OWNER: Suite.Unmapped (arch-testing-harness)"])
+
+        # Structured ink_test_build_info.json takes precedence over CMakeCache/CMakeSystem heuristics.
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp)
+            (bdir / "ink_test_build_info.json").write_text('{"is_windows": false, "enable_assertions": false, "can_run_host": false, "enable_clang_import": true, "llvm_targets": ["AArch64"]}\n', encoding="utf-8")
+            self.assertEqual(read_build_target_flags(bdir), (False, False, False))
+            self.assertFalse(read_host_execution_flag(bdir))
+            self.assertTrue(read_clang_import_flag(bdir))
 
     def test_declared_test_scanner_checks_comments_duplicates_and_assertion_guards(self):
         missing_comment = "TEST(Suite, NoComment) {}\n"

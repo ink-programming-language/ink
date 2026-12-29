@@ -92,6 +92,10 @@ namespace ink::sema
             // Only three states are possible for a first-stage field. A join
             // with one initialized predecessor keeps MayInit but loses MustInit.
             std::vector<SlotState> ConstructorFields;
+            // A local retains its complete allocation only if all incoming
+            // paths agree. Owner fields must be restored after release.
+            std::map<ObjectPath, const hir::HirExpr*> FullBuffers;
+            std::set<ObjectPath> InvalidBuffers;
             std::set<std::pair<std::uint32_t, std::uint32_t>> PendingLoopMoves;
             std::unordered_map<std::uint32_t, std::set<BorrowAlternative>> Borrows;
             std::map<ObjectPath, AddressTable> SourceBorrows;
@@ -99,6 +103,8 @@ namespace ink::sema
             std::map<std::uint32_t, std::map<ObjectPath, AddressTable>> RelatedAddresses;
             std::map<RestorationCheck, AddressTable> PendingRestorations;
             std::set<std::uint32_t> ManuallyDestroyed;
+            // Each pair describes a concrete acquisition on a reachable path.
+            std::map<ObjectPath, std::set<ObjectPath>> GuardOwners;
 
             bool operator==(const FlowState& Other) const noexcept = default;
             static SlotState joinSlot(SlotState Left, SlotState Right) noexcept;
@@ -173,6 +179,10 @@ namespace ink::sema
             std::optional<ObjectPath> resolveFixedPlace(const hir::HirExpr* Place) const;
             std::optional<ObjectPath> resolveFixedAddress(const hir::HirExpr* Address) const;
             bool isUnionMember(const ObjectPath& Path) const;
+            void checkCasRetry(const hir::HirExpr* Cond, const hir::HirBlockStmt* LoopBody, const hir::HirBlockStmt* Step) const;
+            void transferGuard(const ObjectPath& Destination, const hir::HirExpr* Value, FlowState& State) const;
+            void updateGuardCall(const hir::HirCallExpr& Call, FlowState& State) const;
+            void checkGuardCleanup(hir::LocalSlotId Slot, FlowState& State, bool EmitDiags);
             void applyScopeExit(hir::CleanupScopeId From, hir::CleanupScopeId To, FlowState& State, core::SourceRange Exit, bool EmitDiags);
             void collectDestructorReads(hir::LocalSlotId Slot, const hir::HirExpr* Value);
             void checkDestructorReads(hir::LocalSlotId Slot, const FlowState& State);

@@ -148,6 +148,60 @@ namespace ink::sema
         Count,
     };
 
+    struct BuiltinDeclExpectation
+    {
+            WellKnownItemKind Kind;
+            std::string_view Name;
+            SemDeclKind DeclKind;
+            bool IsTemplate;
+    };
+
+    inline constexpr BuiltinDeclExpectation BuiltinSourceDecls[] = {
+        {WellKnownItemKind::SliceType, "slice", SemDeclKind::Struct, true},
+        {WellKnownItemKind::MutSliceType, "mut_slice", SemDeclKind::Struct, true},
+        {WellKnownItemKind::StringType, "string", SemDeclKind::Struct, false},
+        {WellKnownItemKind::OptionalType, "optional", SemDeclKind::Struct, true},
+        {WellKnownItemKind::CodeKindEnum, "CodeKind", SemDeclKind::Enum, false},
+        {WellKnownItemKind::AttrRetentionEnum, "AttrRetention", SemDeclKind::Enum, false},
+        {WellKnownItemKind::MetaTargetEnum, "MetaTarget", SemDeclKind::Enum, false},
+        {WellKnownItemKind::DecoratorRoleEnum, "DecoratorRole", SemDeclKind::Enum, false},
+        {WellKnownItemKind::DeclScopeEnum, "DeclScope", SemDeclKind::Enum, false},
+        {WellKnownItemKind::TypeKindEnum, "TypeKind", SemDeclKind::Enum, false},
+        {WellKnownItemKind::DiscriminantValueStruct, "DiscriminantValue", SemDeclKind::Struct, false},
+        {WellKnownItemKind::AttrInfoStruct, "AttrInfo", SemDeclKind::Struct, false},
+        {WellKnownItemKind::TemplateParamInfoStruct, "TemplateParamInfo", SemDeclKind::Struct, false},
+        {WellKnownItemKind::ParamInfoStruct, "ParamInfo", SemDeclKind::Struct, false},
+        {WellKnownItemKind::FieldInfoStruct, "FieldInfo", SemDeclKind::Struct, false},
+        {WellKnownItemKind::MethodInfoStruct, "MethodInfo", SemDeclKind::Struct, false},
+        {WellKnownItemKind::VariantInfoStruct, "VariantInfo", SemDeclKind::Struct, false},
+        {WellKnownItemKind::TypeInfoStruct, "TypeInfo", SemDeclKind::Struct, false},
+        {WellKnownItemKind::FuncInfoStruct, "FuncInfo", SemDeclKind::Struct, false},
+        {WellKnownItemKind::ParamDeclInfoStruct, "ParamDeclInfo", SemDeclKind::Struct, false},
+        {WellKnownItemKind::FieldDeclInfoStruct, "FieldDeclInfo", SemDeclKind::Struct, false},
+        {WellKnownItemKind::VariantDeclInfoStruct, "VariantDeclInfo", SemDeclKind::Struct, false},
+        {WellKnownItemKind::FuncDeclInfoStruct, "FuncDeclInfo", SemDeclKind::Struct, false},
+        {WellKnownItemKind::VarDeclInfoStruct, "VarDeclInfo", SemDeclKind::Struct, false},
+        {WellKnownItemKind::TypeDeclInfoStruct, "TypeDeclInfo", SemDeclKind::Struct, false},
+        {WellKnownItemKind::WrapFuncInfoStruct, "WrapFuncInfo", SemDeclKind::Struct, false},
+        {WellKnownItemKind::DeclInfoStruct, "DeclInfo", SemDeclKind::Struct, false},
+        {WellKnownItemKind::TypeAugmentStruct, "TypeAugment", SemDeclKind::Struct, false},
+        {WellKnownItemKind::InterfaceAugmentStruct, "InterfaceAugment", SemDeclKind::Struct, false},
+        {WellKnownItemKind::FuncWrapStruct, "FuncWrap", SemDeclKind::Struct, false},
+        {WellKnownItemKind::RuntimeTypeInfoStruct, "RuntimeTypeInfo", SemDeclKind::Struct, false},
+        {WellKnownItemKind::RuntimeFieldInfoStruct, "RuntimeFieldInfo", SemDeclKind::Struct, false},
+        {WellKnownItemKind::RuntimeMethodInfoStruct, "RuntimeMethodInfo", SemDeclKind::Struct, false},
+        {WellKnownItemKind::RuntimeVariantInfoStruct, "RuntimeVariantInfo", SemDeclKind::Struct, false},
+        {WellKnownItemKind::RuntimeTagInfoStruct, "RuntimeTagInfo", SemDeclKind::Struct, false},
+    };
+
+    enum class RepresentationMethod : std::uint8_t
+    {
+        Length,
+        Pointer,
+        MutablePointer,
+        Bytes,
+    };
+
     enum class BuiltinTypeConstructor : std::uint8_t
     {
         Array,
@@ -328,6 +382,7 @@ namespace ink::sema
 
             static std::optional<hir::HirRuntimeReflectOpKind> identifyRuntimeReflectMethod(const SemaSession& Session, hir::DefId MethodDef) noexcept;
             static std::optional<hir::HirIntrinsicKind> identifyCoreEmptyBodyIntrinsic(const SemaSession& Session, hir::DefId FuncDef) noexcept;
+            static std::optional<RepresentationMethod> identifyRepresentationMethod(const SemaSession& Session, hir::DefId MethodDef);
             static bool isBuiltinEmptyBodyIntrinsic(const SemaSession& Session, hir::DefId MethodDef) noexcept;
 
             bool bind(WellKnownItemKind Kind, hir::DefId Def);

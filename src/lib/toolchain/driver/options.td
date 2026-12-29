@@ -65,6 +65,8 @@ defm ComptimeMaxHeapSlots : LongValue<"comptime-max-heap-slots", "N", "Override 
 defm TemplateMaxDepth : LongValue<"template-max-depth", "N", "Override template instantiation depth limit">;
 defm PreprocMaxDepth : LongValue<"preproc-max-depth", "N", "Override preprocessor nesting depth limit">;
 defm ParserMaxDepth : LongValue<"parser-max-depth", "N", "Override parser nesting depth limit">;
+defm Verbose : LongFlag<"verbose", "Enable verbose logging", "v">;
+defm LogFile : LongValue<"log-file", "path", "Write logs and timings to file">;
 defm TimePasses : LongFlag<"time-passes", "Report elapsed time for compilation phases">;
 defm Verify : LongFlag<"verify-diagnostics", "Verify inline // expected-* diagnostic markers">;
 let Flags = [Repeatable] in defm Limit : LongValue<"config-limit", "K=V", "Override a request config limit">;

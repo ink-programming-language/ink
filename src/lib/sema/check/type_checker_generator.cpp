@@ -1,6 +1,7 @@
 #include "ink/sema/check/type_checker.h"
 
 #include "ink/sema/types/coroutine_handle.h"
+#include "ink/core/name/module_names.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/sema/flow/flow_analyzer.h"
 #include "ink/sema/generics/template_instantiator.h"
@@ -26,9 +27,9 @@ namespace ink::sema
         const auto OptionalDef = Items.tryGet(WellKnownItemKind::OptionalType);
         const auto TaskDef = Items.tryGet(WellKnownItemKind::TaskType);
         const auto TaskCtor = Items.tryGet(WellKnownItemKind::TaskCtor);
-        INK_RETURN_IF(!Next, errorExpr<core::DiagnosticKind::SemaBootstrapItemMissing>(Span, "AsyncGenerator.next", "std.iter"));
-        INK_RETURN_IF(!OptionalDef, errorExpr<core::DiagnosticKind::SemaBootstrapItemMissing>(Span, "optional", "std.builtin"));
-        INK_RETURN_IF(!TaskDef || !TaskCtor, errorExpr<core::DiagnosticKind::SemaBootstrapItemMissing>(Span, "Task.__construct__", "std.task"));
+        INK_RETURN_IF(!Next, errorExpr<core::DiagnosticKind::SemaBootstrapItemMissing>(Span, "AsyncGenerator.next", core::IterModulePath));
+        INK_RETURN_IF(!OptionalDef, errorExpr<core::DiagnosticKind::SemaBootstrapItemMissing>(Span, "optional", core::BuiltinModulePath));
+        INK_RETURN_IF(!TaskDef || !TaskCtor, errorExpr<core::DiagnosticKind::SemaBootstrapItemMissing>(Span, "Task.__construct__", core::TaskModulePath));
         const auto Invalid = [&](std::string_view Reason)
         {
             return errorExpr<core::DiagnosticKind::SemaBootstrapLayoutMismatch>(Span, formatTypeName(Session, Generator), Reason);

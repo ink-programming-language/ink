@@ -15,12 +15,15 @@ namespace ink::sema
 {
     class SemaSession;
     class SymbolMangler;
+    struct CompactSymbol;
     struct SemaCompileOutput;
 } // namespace ink::sema
 
 namespace ink::codegen
 {
     class DebugInfoEmitter;
+
+    std::expected<void, core::Diagnostic> validateCompactSymbols(std::span<const sema::CompactSymbol> Symbols);
 
     std::expected<void, core::Diagnostic> emitCheckedModules(llvm::Module& LlvmMod, sema::SemaSession& Session, const sema::SymbolMangler& Mangler, const sema::SemaCompileOutput& Output, std::span<const inkmeta::NativeProviderBinding> NativeImports = {}, DebugInfoEmitter* DebugInfo = nullptr, std::vector<inkmeta::GeneratedLinkSymbol>* OutGeneratedSymbols = nullptr);
 } // namespace ink::codegen

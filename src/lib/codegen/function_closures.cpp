@@ -1,6 +1,7 @@
 #include "ink/codegen/function_emitter.h"
 
 #include "function_storage.h"
+#include "runtime_layouts.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/hir/hir_visitor.h"
 #include "ink/sema/session/sem_decl.h"
@@ -68,7 +69,7 @@ namespace ink::codegen
         INK_RETURN_IF(!VTable, false);
 
         Dest = selectResultAddress(Dest, Builder);
-        const std::uint64_t StorageBytes = std::max<std::uint64_t>(Session.target().pointerByteWidth(), Session.target().functionPointerByteWidth());
+        const std::uint64_t StorageBytes = funcValueStorageBytes(Session.target());
         const auto PtrAlign = llvm::Align(Session.target().pointerAlignment());
         Builder.CreateMemSet(Dest.Address, Builder.getInt8(0), StorageBytes, Dest.GuaranteedAlign);
         auto* VTableSlot = Builder.CreateConstInBoundsGEP1_64(Builder.getInt8Ty(), Dest.Address, StorageBytes);
@@ -92,7 +93,7 @@ namespace ink::codegen
         INK_RETURN_IF(!VTable, false);
 
         Dest = selectResultAddress(Dest, Builder);
-        const std::uint64_t StorageBytes = std::max<std::uint64_t>(Session.target().pointerByteWidth(), Session.target().functionPointerByteWidth());
+        const std::uint64_t StorageBytes = funcValueStorageBytes(Session.target());
         const auto PtrAlign = llvm::Align(Session.target().pointerAlignment());
         Builder.CreateAlignedStore(FnPtr, Dest.Address, Dest.GuaranteedAlign);
         auto* VTableSlot = Builder.CreateConstInBoundsGEP1_64(Builder.getInt8Ty(), Dest.Address, StorageBytes);
@@ -112,7 +113,7 @@ namespace ink::codegen
         INK_RETURN_IF(!Layout, false);
 
         Dest = selectResultAddress(Dest, Builder);
-        const std::uint64_t StorageBytes = std::max<std::uint64_t>(Session.target().pointerByteWidth(), Session.target().functionPointerByteWidth());
+        const std::uint64_t StorageBytes = funcValueStorageBytes(Session.target());
         const auto PtrAlign = llvm::Align(Session.target().pointerAlignment());
         const ClosureStorageMode Mode = Session.layoutTable().closureStorageMode(ClosureTy);
 
@@ -482,8 +483,7 @@ namespace ink::codegen
                         }
                         auto* FreeFn = getOrDeclareRuntime(hir::runtime::HeapFree);
                         INK_RETURN_IF(!FreeFn, false);
-                        auto* USize = Abi.pointerSizedIntType();
-                        Builder.CreateCall(FreeFn, {HeapPtr, llvm::ConstantInt::get(USize, Layout->ByteSize), llvm::ConstantInt::get(USize, Layout->ByteAlign)});
+                        freeHeapStorage(FreeFn, Abi.pointerSizedIntType(), *Layout, HeapPtr, Builder);
                     }
                     if (canEmit(Builder))
                     {
@@ -510,8 +510,7 @@ namespace ink::codegen
                     {
                         if (Item.StorageMode == ClosureStorageMode::Heap && Layout && FreeFn)
                         {
-                            auto* USize = Abi.pointerSizedIntType();
-                            CleanupBuilder.CreateCall(FreeFn, {EnvPtr, llvm::ConstantInt::get(USize, Layout->ByteSize), llvm::ConstantInt::get(USize, Layout->ByteAlign)});
+                            freeHeapStorage(FreeFn, Abi.pointerSizedIntType(), *Layout, EnvPtr, CleanupBuilder);
                         }
                     };
                     const bool Ok = ClosureBodyFn != nullptr && emitForwardingCall(*Item.TakeInvokeFn, *InvokeAbi, ClosureBodyFn, *ClosureInfo.FuncSig, true, EnvPtr, Builder, FreeHeapShell);

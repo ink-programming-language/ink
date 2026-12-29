@@ -70,127 +70,7 @@ namespace ink::toolchain::ide
 
         std::string renderDeclSignature(const sema::SemaSession& Session, const sema::SemDeclHeader& Hdr)
         {
-            std::ostringstream Out;
-            if (Hdr.Visibility == frontend::ast::VisibilityKind::Public)
-            {
-                Out << "public ";
-            }
-            else if (Hdr.Visibility == frontend::ast::VisibilityKind::Private)
-            {
-                Out << "private ";
-            }
-            if (Hdr.IsComptime)
-            {
-                Out << "comptime ";
-            }
-            if (Hdr.IsStatic)
-            {
-                Out << "static ";
-            }
-            if (Hdr.IsAsync)
-            {
-                Out << "async ";
-            }
-            if (Hdr.IsGenerator)
-            {
-                Out << "generator ";
-            }
-
-            const std::string_view Name = Hdr.Name != core::NAME_None ? core::NamePool::instance().text(Hdr.Name) : std::string_view("<anon>");
-            switch (Hdr.Kind)
-            {
-            case sema::SemDeclKind::Function:
-            case sema::SemDeclKind::Method:
-            case sema::SemDeclKind::Constructor:
-            case sema::SemDeclKind::DeinitMethod:
-                Out << (Hdr.Kind == sema::SemDeclKind::Constructor ? "init " : (Hdr.Kind == sema::SemDeclKind::DeinitMethod ? "deinit " : "func ")) << Name << "(";
-                if (const auto* Fn = Session.findFunctionDetail(Hdr.Def))
-                {
-                    bool First = true;
-                    if (Fn->Signature.HasReceiver)
-                    {
-                        Out << (Fn->Signature.ReceiverIsMutRef ? "&self" : (Fn->Signature.ReceiverIsConstRef ? "&const self" : "self"));
-                        First = false;
-                    }
-                    for (std::size_t I = 0U; I < Fn->Signature.Params.size(); ++I)
-                    {
-                        if (!First)
-                        {
-                            Out << ", ";
-                        }
-                        First = false;
-                        const auto& P = Fn->Signature.Params[I];
-                        if (!P.IsAnonymous && P.Name != core::NAME_None)
-                        {
-                            Out << core::NamePool::instance().text(P.Name) << ": ";
-                        }
-                        Out << inspect::HirTextPrinter::formatType(Session, P.Type);
-                    }
-                    if (Fn->Signature.CanonicalSig.IsCVariadic)
-                    {
-                        if (!First)
-                        {
-                            Out << ", ";
-                        }
-                        Out << "...";
-                    }
-                    Out << ") -> " << inspect::HirTextPrinter::formatType(Session, Fn->Signature.CanonicalSig.ReturnType);
-                }
-                else
-                {
-                    Out << ")";
-                }
-                break;
-            case sema::SemDeclKind::Struct:
-                Out << "struct " << Name;
-                break;
-            case sema::SemDeclKind::Class:
-                Out << "class " << Name;
-                break;
-            case sema::SemDeclKind::Union:
-                Out << "union " << Name;
-                break;
-            case sema::SemDeclKind::Enum:
-                Out << "enum " << Name;
-                break;
-            case sema::SemDeclKind::Interface:
-                Out << "interface " << Name;
-                break;
-            case sema::SemDeclKind::TypeAlias:
-                Out << "using " << Name;
-                if (const auto* Alias = Session.findTypeAliasDetail(Hdr.Def); Alias != nullptr && Alias->ResolvedTargetType.valid())
-                {
-                    Out << " = " << inspect::HirTextPrinter::formatType(Session, Alias->ResolvedTargetType);
-                }
-                break;
-            case sema::SemDeclKind::GlobalVar:
-            case sema::SemDeclKind::Field:
-            case sema::SemDeclKind::StaticField:
-            case sema::SemDeclKind::LocalVar:
-            case sema::SemDeclKind::Param:
-                if (const auto* Var = Session.findVarDetail(Hdr.Def))
-                {
-                    Out << (Var->Mutability == frontend::ast::MutabilityKind::Var ? "var " : "const ") << Name << ": " << inspect::HirTextPrinter::formatType(Session, Var->Type);
-                }
-                else
-                {
-                    Out << "const " << Name;
-                }
-                break;
-            case sema::SemDeclKind::EnumVariant:
-                Out << Name;
-                break;
-            case sema::SemDeclKind::Attribute:
-                Out << "attribute " << Name;
-                break;
-            case sema::SemDeclKind::Decorator:
-                Out << "decorator " << Name;
-                break;
-            default:
-                Out << Name;
-                break;
-            }
-            return Out.str();
+            return docgen::renderDeclSignature(Session, Hdr, docgen::DeclSignatureStyle::Ide);
         }
 
         SignaturePreview synthesizeSignaturePreview(const sema::SemaSession& Session, const sema::SemDeclHeader& Hdr)
@@ -541,25 +421,20 @@ namespace ink::toolchain::ide
             return Matches;
         }
 
-        // Convert an LSP/semantic token kind to a numeric index matching the LSP legend.
-        // Legend order:
-        // 0=namespace, 1=type, 2=class, 3=enum, 4=interface, 5=struct, 6=typeParameter,
-        // 7=parameter, 8=variable, 9=property, 10=enumMember, 11=function, 12=method,
-        // 13=macro, 14=keyword, 15=comment, 16=string, 17=number, 18=operator
         std::optional<std::uint16_t> classifyKeywordOrLiteral(frontend::tokenizer::TokenKind Kind) noexcept
         {
             using TK = frontend::tokenizer::TokenKind;
             if (Kind == TK::IntegerLiteral || Kind == TK::FloatLiteral)
             {
-                return std::uint16_t{17U};
+                return static_cast<std::uint16_t>(SemanticTokenType::Number);
             }
             if (Kind == TK::StringLiteral || Kind == TK::CharLiteral)
             {
-                return std::uint16_t{16U};
+                return static_cast<std::uint16_t>(SemanticTokenType::String);
             }
             if (frontend::tokenizer::isKeyword(Kind))
             {
-                return std::uint16_t{14U};
+                return static_cast<std::uint16_t>(SemanticTokenType::Keyword);
             }
             return std::nullopt;
         }
@@ -569,41 +444,41 @@ namespace ink::toolchain::ide
             switch (Kind)
             {
             case sema::SemDeclKind::Module:
-                return 0U;
+                return static_cast<std::uint16_t>(SemanticTokenType::Namespace);
             case sema::SemDeclKind::TypeAlias:
-                return 1U;
+                return static_cast<std::uint16_t>(SemanticTokenType::Type);
             case sema::SemDeclKind::Class:
-                return 2U;
+                return static_cast<std::uint16_t>(SemanticTokenType::Class);
             case sema::SemDeclKind::Enum:
-                return 3U;
+                return static_cast<std::uint16_t>(SemanticTokenType::Enum);
             case sema::SemDeclKind::Interface:
-                return 4U;
+                return static_cast<std::uint16_t>(SemanticTokenType::Interface);
             case sema::SemDeclKind::Struct:
             case sema::SemDeclKind::Union:
-                return 5U;
+                return static_cast<std::uint16_t>(SemanticTokenType::Struct);
             case sema::SemDeclKind::TemplateParam:
-                return 6U;
+                return static_cast<std::uint16_t>(SemanticTokenType::TypeParameter);
             case sema::SemDeclKind::Param:
-                return 7U;
+                return static_cast<std::uint16_t>(SemanticTokenType::Parameter);
             case sema::SemDeclKind::LocalVar:
             case sema::SemDeclKind::GlobalVar:
-                return 8U;
+                return static_cast<std::uint16_t>(SemanticTokenType::Variable);
             case sema::SemDeclKind::Field:
             case sema::SemDeclKind::StaticField:
-                return 9U;
+                return static_cast<std::uint16_t>(SemanticTokenType::Property);
             case sema::SemDeclKind::EnumVariant:
-                return 10U;
+                return static_cast<std::uint16_t>(SemanticTokenType::EnumMember);
             case sema::SemDeclKind::Function:
-                return 11U;
+                return static_cast<std::uint16_t>(SemanticTokenType::Function);
             case sema::SemDeclKind::Method:
             case sema::SemDeclKind::Constructor:
             case sema::SemDeclKind::DeinitMethod:
-                return 12U;
+                return static_cast<std::uint16_t>(SemanticTokenType::Method);
             case sema::SemDeclKind::Attribute:
             case sema::SemDeclKind::Decorator:
-                return 13U;
+                return static_cast<std::uint16_t>(SemanticTokenType::Macro);
             default:
-                return 8U;
+                return static_cast<std::uint16_t>(SemanticTokenType::Variable);
             }
         }
 
@@ -935,11 +810,11 @@ namespace ink::toolchain::ide
                     std::uint16_t Mod = 0U;
                     if (Hdr.IsStatic)
                     {
-                        Mod |= (1U << 2U); // static
+                        Mod |= static_cast<std::uint16_t>(SemanticTokenModifier::Static);
                     }
                     if (Hdr.DecodedAttrs != nullptr && Hdr.DecodedAttrs->IsDeprecated)
                     {
-                        Mod |= (1U << 3U); // deprecated
+                        Mod |= static_cast<std::uint16_t>(SemanticTokenModifier::Deprecated);
                     }
                     NameKinds.try_emplace(std::string(core::NamePool::instance().text(Hdr.Name)), classifyDeclKind(Hdr.Kind), Mod);
                 }
@@ -951,7 +826,7 @@ namespace ink::toolchain::ide
         {
             if (Tr.Kind == frontend::tokenizer::TriviaKind::LineComment || Tr.Kind == frontend::tokenizer::TriviaKind::BlockComment)
             {
-                Out.push_back(SemanticTokenSpan{Tr.Span, 15U, 0U});
+                Out.push_back(SemanticTokenSpan{Tr.Span, static_cast<std::uint16_t>(SemanticTokenType::Comment), 0U});
             }
         }
 
@@ -982,7 +857,7 @@ namespace ink::toolchain::ide
                     }
                     else
                     {
-                        Out.push_back(SemanticTokenSpan{Tok.Span, 8U, 0U});
+                        Out.push_back(SemanticTokenSpan{Tok.Span, static_cast<std::uint16_t>(SemanticTokenType::Variable), 0U});
                     }
                 }
             }
@@ -2071,6 +1946,7 @@ namespace ink::toolchain::ide
 
             workspace::PackageCheckRequest TrialReq = OrigEntry.CheckRequest;
             TrialReq.Target = &OrigEntry.OwnedTarget;
+            TrialReq.Cancel = Cancel;
             TrialReq.PinnedDependencies.clear();
             for (const auto& OrigDep : OrigEntry.CheckRequest.PinnedDependencies)
             {
@@ -2114,6 +1990,10 @@ namespace ink::toolchain::ide
             }
 
             auto TrialOut = workspace::WorkspaceChecker::checkPackage(TrialReq);
+            if (TrialOut.Cancelled)
+            {
+                return std::unexpected(QueryCancelStatus::Cancelled);
+            }
             for (const auto& D : TrialOut.Diagnostics)
             {
                 if (D.effectiveSeverity() == core::DiagnosticSeverity::Error)

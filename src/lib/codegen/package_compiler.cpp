@@ -5,6 +5,7 @@
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/diagnostic/diagnostic_consumer.h"
 #include "ink/core/name/module_names.h"
+#include "ink/core/support/file_io.h"
 #include "ink/core/support/hex.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/core/support/native_path.h"
@@ -22,43 +23,16 @@
 #include <atomic>
 #include <chrono>
 #include <filesystem>
-#include <fstream>
 #include <map>
 #include <set>
 #include <unordered_map>
 #include <unordered_set>
-
-#if defined(_WIN32)
-#include <windows.h>
-#else
-#include <unistd.h>
-#endif
 
 namespace ink::codegen
 {
     namespace
     {
         namespace fs = std::filesystem;
-
-        unsigned long currentPid() noexcept
-        {
-#if defined(_WIN32)
-            return static_cast<unsigned long>(GetCurrentProcessId());
-#else
-            return static_cast<unsigned long>(::getpid());
-#endif
-        }
-
-        bool atomicReplaceArtifact(const fs::path& Source, const fs::path& Destination)
-        {
-#if defined(_WIN32)
-            return MoveFileExW(Source.c_str(), Destination.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
-#else
-            std::error_code Ec;
-            fs::rename(Source, Destination, Ec);
-            return !Ec;
-#endif
-        }
 
         std::string pathToUtf8Str(const fs::path& Path)
         {
@@ -72,40 +46,6 @@ namespace ink::codegen
                 return std::move(*Parsed);
             }
             return fs::path(std::string(Text));
-        }
-
-        core::Diagnostic metaErrorToDiagnostic(const inkmeta::MetaError& Error)
-        {
-            switch (Error.Kind)
-            {
-            case inkmeta::MetaErrorKind::Io:
-                return core::makeDiagnostic<core::DiagnosticKind::DriverSourceReadFailed>({}, Error.ArtifactPath, Error.Message);
-            case inkmeta::MetaErrorKind::ContainerCorrupted:
-                return core::makeDiagnostic<core::DiagnosticKind::InkMetaContainerCorrupted>({}, Error.ArtifactPath, Error.Message);
-            case inkmeta::MetaErrorKind::InvalidRecordPayload:
-                return core::makeDiagnostic<core::DiagnosticKind::InkMetaInvalidRecordPayload>({}, Error.ArtifactPath, Error.Message);
-            case inkmeta::MetaErrorKind::IncompatibleDependency:
-                return core::makeDiagnostic<core::DiagnosticKind::InkMetaIncompatibleDependency>({}, Error.ArtifactPath, Error.Message);
-            case inkmeta::MetaErrorKind::CapacityExceeded:
-                return core::makeDiagnostic<core::DiagnosticKind::InkMetaCapacityExceeded>({}, Error.ArtifactPath, Error.Message);
-            }
-            return core::makeDiagnostic<core::DiagnosticKind::InkMetaContainerCorrupted>({}, Error.ArtifactPath, Error.Message);
-        }
-
-        core::Diagnostic moduleLoadErrorToDiagnostic(const sema::ModuleLoadError& Failure)
-        {
-            switch (Failure.Kind)
-            {
-            case sema::ModuleLoadErrorKind::Io:
-                return core::makeDiagnostic<core::DiagnosticKind::DriverSourceReadFailed>({}, Failure.ArtifactPath, Failure.Message);
-            case sema::ModuleLoadErrorKind::ContainerCorrupted:
-                return core::makeDiagnostic<core::DiagnosticKind::InkMetaContainerCorrupted>({}, Failure.ArtifactPath, Failure.Message);
-            case sema::ModuleLoadErrorKind::InvalidRecordPayload:
-                return core::makeDiagnostic<core::DiagnosticKind::InkMetaInvalidRecordPayload>({}, Failure.ArtifactPath, Failure.Message);
-            case sema::ModuleLoadErrorKind::IncompatibleDependency:
-                return core::makeDiagnostic<core::DiagnosticKind::InkMetaIncompatibleDependency>({}, Failure.ArtifactPath, Failure.Message);
-            }
-            return core::makeDiagnostic<core::DiagnosticKind::InkMetaContainerCorrupted>({}, Failure.ArtifactPath, Failure.Message);
         }
 
         bool isRecoverableMetaIoError(const inkmeta::MetaError& Error) noexcept
@@ -148,46 +88,7 @@ namespace ink::codegen
             {
                 return Options.NormalizedTriple;
             }
-            const auto& Target = Options.Target;
-            std::string Arch;
-            switch (Target.arch())
-            {
-            case target::TargetArch::X86_64:
-                Arch = "x86_64";
-                break;
-            case target::TargetArch::X86:
-                Arch = "i686";
-                break;
-            case target::TargetArch::AArch64:
-                Arch = "aarch64";
-                break;
-            case target::TargetArch::RiscV64:
-                Arch = "riscv64";
-                break;
-            case target::TargetArch::RiscV32:
-                Arch = "riscv32";
-                break;
-            default:
-                Arch = "unknown";
-                break;
-            }
-            std::string Triple;
-            switch (Target.os())
-            {
-            case target::TargetOS::Windows:
-                Triple = Arch + "-pc-windows-" + (Target.abiEnvironment().empty() ? "msvc" : std::string(Target.abiEnvironment()));
-                break;
-            case target::TargetOS::MacOS:
-                Triple = Arch + "-apple-darwin";
-                break;
-            case target::TargetOS::Linux:
-                Triple = Arch + "-unknown-linux-" + (Target.abiEnvironment().empty() ? "gnu" : std::string(Target.abiEnvironment()));
-                break;
-            default:
-                Triple = Arch + "-unknown-none";
-                break;
-            }
-            return llvm::Triple::normalize(Triple);
+            return llvm_target::canonicalTripleString(Options.Target);
         }
 
         std::expected<std::vector<inkmeta::NativeProviderBinding>, core::Diagnostic> resolveNativeProvidersForTarget(const PackageBuildOptions& Options, std::string_view NormalizedTriple)
@@ -272,7 +173,7 @@ namespace ink::codegen
             return Out;
         }
 
-        inkmeta::BuildInputSummary buildInputSummary(const PackageBuildOptions& Options, const std::vector<std::pair<std::string, core::Sha256Digest>>& SourceDigests, const sema::SemaSessionOptions& EffectiveSessionOpts, const std::unordered_map<std::string, bool>& EffectiveFeatures)
+        inkmeta::BuildInputSummary buildInputSummary(const PackageBuildOptions& Options, const std::vector<std::pair<std::string, core::Sha256Digest>>& SourceDigests, const sema::SemaSessionOptions& EffectiveSessionOpts, const core::FrontendConfigLimits& FrontendLimits, std::span<const PackageSourceInput> Sources)
         {
             inkmeta::BuildInputSummary Summary;
             Summary.SourceFiles = SourceDigests;
@@ -293,13 +194,27 @@ namespace ink::codegen
                 Summary.PackageFileAccess.emplace_back(Pkg, Perm);
             }
             Summary.LintOverrides = EffectiveSessionOpts.LintOverrides;
-            Summary.Limits.emplace_back("ComptimeMaxSteps", Options.Limits.ComptimeMaxSteps);
-            Summary.Limits.emplace_back("ComptimeMaxCallDepth", Options.Limits.ComptimeMaxCallDepth);
-            Summary.Limits.emplace_back("ComptimeMaxHeapBytes", Options.Limits.ComptimeMaxHeapBytes);
-            Summary.Limits.emplace_back("ComptimeMaxHeapSlots", Options.Limits.ComptimeMaxHeapSlots);
-            Summary.Limits.emplace_back("TemplateMaxInstantiationDepth", Options.Limits.TemplateMaxInstantiationDepth);
+#define INK_CONFIG_FRONTEND_LIMIT(Kind, EnvironmentName, SnakeKey, CliFlag, TomlKey, Type, DefaultValue, Minimum) Summary.Limits.emplace_back(#Kind, FrontendLimits.Kind);
+#define INK_CONFIG_SEMA_LIMIT(Kind, EnvironmentName, SnakeKey, CliFlag, TomlKey, Type, DefaultValue, Minimum) Summary.Limits.emplace_back(#Kind, Options.Limits.Kind);
+#include "ink/core/config/config.def"
+#undef INK_CONFIG_SEMA_LIMIT
+#undef INK_CONFIG_FRONTEND_LIMIT
             Summary.IncludeDependenciesSection = true;
-            (void)EffectiveFeatures;
+            // Keep the binding from a module to its package-relative source, including directory modules.
+            for (const auto& Src : Sources)
+            {
+                const auto File = utf8ToPath(Src.FilePath);
+                auto Relative = File.lexically_relative(utf8ToPath(Options.PackageRootDir));
+                if (Relative.empty())
+                {
+                    Relative = File;
+                }
+                auto Name = pathToUtf8Str(Relative.lexically_normal());
+#ifdef _WIN32
+                std::replace(Name.begin(), Name.end(), '\\', '/');
+#endif
+                Summary.SessionOptions.emplace_back((Src.IsDirectoryMod ? "directory_module:" : "leaf_module:") + Src.CanonicalModulePath, std::move(Name));
+            }
             return Summary;
         }
 
@@ -320,28 +235,12 @@ namespace ink::codegen
 
         std::expected<std::string, core::Diagnostic> readWholeFileBytes(std::string_view FilePath)
         {
-            const fs::path Native = utf8ToPath(FilePath);
-            std::error_code Ec;
-            const auto Size = fs::file_size(Native, Ec);
-            if (Ec)
+            auto Content = core::readFileText(utf8ToPath(FilePath));
+            if (!Content)
             {
-                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverSourceReadFailed>({}, std::string(FilePath), Ec.message()));
+                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverSourceReadFailed>({}, std::string(FilePath), Content.error().message()));
             }
-            std::ifstream In(Native, std::ios::binary);
-            if (!In.good())
-            {
-                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverSourceReadFailed>({}, std::string(FilePath), "unable to open source file"));
-            }
-            std::string Content(static_cast<std::size_t>(Size), '\0');
-            if (Size > 0U)
-            {
-                In.read(Content.data(), static_cast<std::streamsize>(Size));
-                if (!In.good() || static_cast<std::uintmax_t>(In.gcount()) != Size)
-                {
-                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverSourceReadFailed>({}, std::string(FilePath), "incomplete source file read"));
-                }
-            }
-            return Content;
+            return std::move(*Content);
         }
 
         std::vector<inkmeta::NativeProviderBinding> filterUsedNativeBindings(std::span<const inkmeta::NativeProviderBinding> AllBindings, const sema::SemaCompileOutput& CompileOutput)
@@ -443,7 +342,7 @@ namespace ink::codegen
         const auto PreprocDigest = PreprocEnv.computeDigest();
         const auto EffectiveFeatures = buildEffectiveFeatureMap(Options);
 
-        // Prepare BackendEmitter before probing cache so BackendBuildKey reflects exact LLVM settings.
+        // Delay target-machine construction until the inputs match or code generation is required.
         BackendOptions BackendOpts;
         BackendOpts.Target = Options.Target;
         BackendOpts.NormalizedTriple = NormalizedTriple;
@@ -453,18 +352,11 @@ namespace ink::codegen
         BackendOpts.CodeModel = Options.CodeModel;
         BackendOpts.DebugInfo = Options.DebugInfo;
 
-        auto BaseBackend = BackendEmitter::create(BackendOpts, nullptr);
-        if (!BaseBackend)
-        {
-            Frontend.diagnosticEngine().report(std::move(BaseBackend.error()));
-            return Result;
-        }
-        inkmeta::BackendBuildKey ProbeBackendKey = (*BaseBackend)->buildKey();
-        ProbeBackendKey.NativeProviders = *ResolvedNativeProviders;
-
         const inkmeta::CompanionArtifactKind ArtifactKind = Options.BuildCompanionArchive ? inkmeta::CompanionArtifactKind::StaticArchive : inkmeta::CompanionArtifactKind::ObjectFile;
         const bool CanProbeCache = Options.EnableIncremental && Options.PublishPackage && !Options.OutputInkMetaPath.empty() && Options.IntermediateOutputs == nullptr && !hasExplicitIntermediateBackendOutputs(Options.BackendOutputs);
 
+        std::unique_ptr<BackendEmitter> Backend;
+        std::optional<inkmeta::BackendBuildKey> ProbeBackendKey;
         std::set<std::tuple<std::string, std::string, std::string>> RetriedFailures;
         bool SkipSamePackageCache = !CanProbeCache;
 
@@ -486,26 +378,32 @@ namespace ink::codegen
             core::ScopedDiagnosticConsumer AttemptSub(AttemptDiagEngine, AttemptDiags);
             frontend::FrontendContext AttemptFrontend(Frontend.sourceManager(), AttemptDiagEngine, Frontend.limits());
 
-            const auto FlushDiagnostics = [&](bool FlushAll)
+            const auto FlushDiagnostics = [&]()
             {
-                if (!FlushAll)
-                {
-                    return;
-                }
                 for (const auto& Diag : AttemptDiags.diagnostics())
                 {
                     Frontend.diagnosticEngine().report(Diag);
                 }
             };
 
-            const auto TryDependencyFallback = [&](const std::string& FailedArtifactPath, const std::string& FallbackPkgName, const inkmeta::PackageStoreRegistry* ActiveReg, const core::Diagnostic& OriginalDiag) -> bool
+            const auto TryDependencyFallback = [&](const std::string& FailedArtifactPath, const std::string& FallbackPkgName, const inkmeta::PackageStoreRegistry* ActiveReg, const core::Diagnostic& OriginalDiag, bool Recoverable = true) -> bool
             {
-                if (Options.Cancel.isCancelled() || !Options.DependencySourceFallback)
+                if (Options.Cancel.isCancelled())
                 {
-                    FlushDiagnostics(true);
-                    Frontend.diagnosticEngine().report(OriginalDiag);
+                    Result.Cancelled = true;
                     return false;
                 }
+                const auto ReportFailure = [&](const core::Diagnostic* FallbackError = nullptr)
+                {
+                    FlushDiagnostics();
+                    Frontend.diagnosticEngine().report(OriginalDiag);
+                    if (FallbackError)
+                    {
+                        Frontend.diagnosticEngine().report(*FallbackError);
+                    }
+                    return false;
+                };
+                INK_RETURN_IF(!Recoverable || !Options.DependencySourceFallback, ReportFailure());
                 std::size_t MatchIdx = WorkingDeps.size();
                 for (std::size_t I = 0U; I < WorkingDeps.size(); ++I)
                 {
@@ -519,12 +417,7 @@ namespace ink::codegen
                         MatchIdx = I;
                     }
                 }
-                if (MatchIdx >= WorkingDeps.size())
-                {
-                    FlushDiagnostics(true);
-                    Frontend.diagnosticEngine().report(OriginalDiag);
-                    return false;
-                }
+                INK_RETURN_IF(MatchIdx >= WorkingDeps.size(), ReportFailure());
 
                 FailedDependency Failure;
                 Failure.ExpectedPackageName = WorkingDeps[MatchIdx].ExpectedPackageName;
@@ -532,12 +425,7 @@ namespace ink::codegen
                 Failure.GenerationId = canonicalGenerationTag(Failure.ManifestPath, ActiveReg);
 
                 const auto RetryKey = std::make_tuple(Failure.ExpectedPackageName, Failure.ManifestPath, Failure.GenerationId);
-                if (!RetriedFailures.insert(RetryKey).second)
-                {
-                    FlushDiagnostics(true);
-                    Frontend.diagnosticEngine().report(OriginalDiag);
-                    return false;
-                }
+                INK_RETURN_IF(!RetriedFailures.insert(RetryKey).second, ReportFailure());
 
                 if (Options.IntermediateOutputs != nullptr)
                 {
@@ -549,13 +437,7 @@ namespace ink::codegen
                     Result.Cancelled = true;
                     return false;
                 }
-                if (!RebuiltPath)
-                {
-                    FlushDiagnostics(true);
-                    Frontend.diagnosticEngine().report(OriginalDiag);
-                    Frontend.diagnosticEngine().report(std::move(RebuiltPath.error()));
-                    return false;
-                }
+                INK_RETURN_IF(!RebuiltPath, ReportFailure(&RebuiltPath.error()));
                 WorkingDeps[MatchIdx].InkMetaPath = std::move(*RebuiltPath);
                 return true;
             };
@@ -569,17 +451,13 @@ namespace ink::codegen
                 if (!Loaded)
                 {
                     const auto& Err = Loaded.error();
-                    const core::Diagnostic Diag = metaErrorToDiagnostic(Err);
-                    if (isRecoverableMetaIoError(Err) && TryDependencyFallback(Dep.InkMetaPath, Dep.ExpectedPackageName, Registry.get(), Diag))
+                    const core::Diagnostic Diag = inkmeta::metaErrorToDiagnostic(Err);
+                    if (TryDependencyFallback(Dep.InkMetaPath, Dep.ExpectedPackageName, Registry.get(), Diag, isRecoverableMetaIoError(Err)))
                     {
                         NeedsRetry = true;
                         break;
                     }
-                    if (!Result.Cancelled && !Options.DependencySourceFallback)
-                    {
-                        Frontend.diagnosticEngine().report(Diag);
-                    }
-                    Result.IoFailure = (Err.Kind == inkmeta::MetaErrorKind::Io);
+                    Result.IoFailure = !Result.Cancelled && Err.Kind == inkmeta::MetaErrorKind::Io;
                     return Result;
                 }
             }
@@ -590,16 +468,12 @@ namespace ink::codegen
             if (auto Wired = Registry->wireAndVerifyAllDependencies(); !Wired)
             {
                 const auto& Err = Wired.error();
-                const core::Diagnostic Diag = metaErrorToDiagnostic(Err);
-                if (isRecoverableMetaIoError(Err) && TryDependencyFallback(Err.ArtifactPath, "", Registry.get(), Diag))
+                const core::Diagnostic Diag = inkmeta::metaErrorToDiagnostic(Err);
+                if (TryDependencyFallback(Err.ArtifactPath, "", Registry.get(), Diag, isRecoverableMetaIoError(Err)))
                 {
                     continue;
                 }
-                if (!Result.Cancelled && !Options.DependencySourceFallback)
-                {
-                    Frontend.diagnosticEngine().report(Diag);
-                }
-                Result.IoFailure = (Err.Kind == inkmeta::MetaErrorKind::Io);
+                Result.IoFailure = !Result.Cancelled && Err.Kind == inkmeta::MetaErrorKind::Io;
                 return Result;
             }
 
@@ -647,7 +521,7 @@ namespace ink::codegen
                 SourceDigests.emplace_back(Src.CanonicalModulePath, core::sha256(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(Bytes->data()), Bytes->size())));
                 SourceContents.push_back(std::move(*Bytes));
             }
-            const auto InputSummary = buildInputSummary(Options, SourceDigests, EffectiveSessionOpts, EffectiveFeatures);
+            const auto InputSummary = buildInputSummary(Options, SourceDigests, EffectiveSessionOpts, Frontend.limits(), *ResolvedSources);
 
             // Step 2: Same-package incremental cache probe (isolated registry).
             if (!SkipSamePackageCache)
@@ -662,9 +536,20 @@ namespace ink::codegen
                         if (Cand && IsoReg->wireAndVerifyAllDependencies().has_value())
                         {
                             inkmeta::InkMetaDependencyVerifier Verifier(*Session, Options.DependencyResourceRoots, *Registry);
-                            auto Compat = Verifier.verifyTargetAndPreprocCompatibility(**Cand, true);
-                            auto InputsOk = (Compat && *Compat) ? Verifier.verifyBuildInputs(**Cand, InputSummary, EffectiveFeatures) : std::expected<bool, inkmeta::MetaError>{false};
-                            auto CodeOk = (InputsOk && *InputsOk) ? Verifier.canReuseCodeArtifact(**Cand, ProbeBackendKey, ArtifactKind) : std::expected<bool, inkmeta::MetaError>{false};
+                            auto InputsOk = Verifier.verifyBuildInputs(**Cand, InputSummary, EffectiveFeatures);
+                            if (InputsOk && *InputsOk && !ProbeBackendKey)
+                            {
+                                auto Probe = BackendEmitter::create(BackendOpts, nullptr);
+                                if (!Probe)
+                                {
+                                    Frontend.diagnosticEngine().report(std::move(Probe.error()));
+                                    return Result;
+                                }
+                                Backend = std::move(*Probe);
+                                ProbeBackendKey = Backend->buildKey();
+                                ProbeBackendKey->NativeProviders = *ResolvedNativeProviders;
+                            }
+                            auto CodeOk = (InputsOk && *InputsOk) ? Verifier.canReuseCodeArtifact(**Cand, *ProbeBackendKey, ArtifactKind) : std::expected<bool, inkmeta::MetaError>{false};
                             if (CodeOk && *CodeOk)
                             {
                                 auto Warnings = Verifier.restoreSemanticWarnings(**Cand);
@@ -716,17 +601,13 @@ namespace ink::codegen
                 if (!Attached)
                 {
                     const auto& Err = Attached.error();
-                    const core::Diagnostic Diag = metaErrorToDiagnostic(Err);
-                    if (isRecoverableMetaIoError(Err) && TryDependencyFallback(std::string(Store->artifactPath()), std::string(Store->packageName()), Registry.get(), Diag))
+                    const core::Diagnostic Diag = inkmeta::metaErrorToDiagnostic(Err);
+                    if (TryDependencyFallback(std::string(Store->artifactPath()), std::string(Store->packageName()), Registry.get(), Diag, isRecoverableMetaIoError(Err)))
                     {
                         NeedsRetry = true;
                         break;
                     }
-                    if (!Result.Cancelled && !Options.DependencySourceFallback)
-                    {
-                        Frontend.diagnosticEngine().report(Diag);
-                    }
-                    Result.IoFailure = (Err.Kind == inkmeta::MetaErrorKind::Io);
+                    Result.IoFailure = !Result.Cancelled && Err.Kind == inkmeta::MetaErrorKind::Io;
                     return Result;
                 }
             }
@@ -763,7 +644,7 @@ namespace ink::codegen
                 auto Tokens = frontend::tokenizer::tokenizeSource(AttemptFrontend, SrcId);
                 if (Options.IntermediateOutputs != nullptr && !Options.IntermediateOutputs->onTokens(Tokens))
                 {
-                    FlushDiagnostics(true);
+                    FlushDiagnostics();
                     return Result;
                 }
                 if (!Tokens.succeeded())
@@ -774,7 +655,7 @@ namespace ink::codegen
                 auto Preproc = frontend::preprocessor::preprocess(AttemptFrontend, Tokens, PreprocEnv);
                 if (Options.IntermediateOutputs != nullptr && !Options.IntermediateOutputs->onPreprocessed(Preproc))
                 {
-                    FlushDiagnostics(true);
+                    FlushDiagnostics();
                     return Result;
                 }
                 if (!Preproc.succeeded())
@@ -785,7 +666,7 @@ namespace ink::codegen
                 auto Unit = frontend::parser::parse(AttemptFrontend, Preproc);
                 if (Options.IntermediateOutputs != nullptr && !Options.IntermediateOutputs->onParsed(Unit))
                 {
-                    FlushDiagnostics(true);
+                    FlushDiagnostics();
                     return Result;
                 }
                 if (!Unit.Succeeded || Unit.Root == nullptr)
@@ -805,7 +686,7 @@ namespace ink::codegen
             }
             if (!FrontendOk || AttemptDiags.hasErrors())
             {
-                FlushDiagnostics(true);
+                FlushDiagnostics();
                 return Result;
             }
 
@@ -824,22 +705,17 @@ namespace ink::codegen
             if (CompileOutput.LoadFailure)
             {
                 const auto& Failure = *CompileOutput.LoadFailure;
-                const core::Diagnostic Diag = moduleLoadErrorToDiagnostic(Failure);
+                const core::Diagnostic Diag = inkmeta::moduleLoadErrorToDiagnostic(Failure);
                 if (TryDependencyFallback(Failure.ArtifactPath, "", Registry.get(), Diag))
                 {
                     continue;
                 }
-                if (!Result.Cancelled && !Options.DependencySourceFallback)
-                {
-                    FlushDiagnostics(true);
-                    Frontend.diagnosticEngine().report(Diag);
-                }
-                Result.IoFailure = (Failure.Kind == sema::ModuleLoadErrorKind::Io);
+                Result.IoFailure = !Result.Cancelled && Failure.Kind == sema::ModuleLoadErrorKind::Io;
                 return Result;
             }
             if (CompileOutput.TargetFailure)
             {
-                FlushDiagnostics(true);
+                FlushDiagnostics();
                 const auto& TF = *CompileOutput.TargetFailure;
                 Frontend.diagnosticEngine().report(core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenTargetInitFailed>(TF.Span, NormalizedTriple, TF.Description).source(TF.Source).build());
                 return Result;
@@ -855,51 +731,48 @@ namespace ink::codegen
             }
             if (!CompileOutput.Succeeded || AttemptDiags.hasErrors())
             {
-                FlushDiagnostics(true);
+                FlushDiagnostics();
                 return Result;
             }
             if (Options.IntermediateOutputs != nullptr && !Options.IntermediateOutputs->onChecked(*Session, CompileOutput))
             {
-                FlushDiagnostics(true);
+                FlushDiagnostics();
                 return Result;
             }
 
             // Check CompactSymbol collisions before emitting.
+            if (auto CompactOk = validateCompactSymbols(CompileOutput.CompactSymbols); !CompactOk)
             {
-                std::unordered_map<std::string_view, const sema::CompactSymbol*> SeenCompact;
-                for (const auto& Sym : CompileOutput.CompactSymbols)
-                {
-                    const auto [It, Added] = SeenCompact.emplace(Sym.MangledName, &Sym);
-                    if (!Added && It->second->CanonicalPayload != Sym.CanonicalPayload)
-                    {
-                        FlushDiagnostics(true);
-                        Frontend.diagnosticEngine().report(core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenProgramLinkConflict>(Sym.Span, Sym.MangledName, "distinct entities share a compact symbol").source(Sym.Source).related(core::DiagnosticRelatedKind::PreviousDeclaration, It->second->Source, It->second->Span).build());
-                        return Result;
-                    }
-                }
+                FlushDiagnostics();
+                Frontend.diagnosticEngine().report(std::move(CompactOk.error()));
+                return Result;
             }
 
             // Step 4: Emit LLVM IR, DebugInfo, Host Entry Adapter, and Backend artifacts.
             const std::vector<inkmeta::NativeProviderBinding> UsedNativeImports = filterUsedNativeBindings(*ResolvedNativeProviders, CompileOutput);
-            BackendOptions EffectiveBackendOpts = BackendOpts;
-            EffectiveBackendOpts.NativeProviders = UsedNativeImports;
             const PackageSymbols Symbols{*Session, CompileOutput};
-            auto Backend = BackendEmitter::create(EffectiveBackendOpts, &Symbols);
-            if (!Backend)
+            // A failed companion check can still reuse the target machine. Native binding validation needs sealed symbols.
+            if (!Backend || !UsedNativeImports.empty())
             {
-                FlushDiagnostics(true);
-                Frontend.diagnosticEngine().report(std::move(Backend.error()));
-                return Result;
+                BackendOpts.NativeProviders = UsedNativeImports;
+                auto Created = BackendEmitter::create(BackendOpts, &Symbols);
+                if (!Created)
+                {
+                    FlushDiagnostics();
+                    Frontend.diagnosticEngine().report(std::move(Created.error()));
+                    return Result;
+                }
+                Backend = std::move(*Created);
             }
 
             llvm::LLVMContext LlvmCtx;
             llvm::Module LlvmMod(Options.PackageName, LlvmCtx);
-            (*Backend)->configureModule(LlvmMod);
+            Backend->configureModule(LlvmMod);
             DebugInfoEmitter DebugEmitter(LlvmMod, *Session, Options.DebugInfo, Options.OptLevel != CodeGenOptLevel::O0);
             std::vector<inkmeta::GeneratedLinkSymbol> GeneratedSymbols;
-            if (auto EmitRes = emitCheckedModules(LlvmMod, *Session, Driver->mangler(), CompileOutput, (*Backend)->options().NativeProviders, &DebugEmitter, &GeneratedSymbols); !EmitRes)
+            if (auto EmitRes = emitCheckedModules(LlvmMod, *Session, Driver->mangler(), CompileOutput, Backend->options().NativeProviders, &DebugEmitter, &GeneratedSymbols); !EmitRes)
             {
-                FlushDiagnostics(true);
+                FlushDiagnostics();
                 Frontend.diagnosticEngine().report(std::move(EmitRes.error()));
                 return Result;
             }
@@ -912,12 +785,12 @@ namespace ink::codegen
 
             if (!Options.PublishPackage)
             {
-                auto BackRes = (*Backend)->emitAotObjectFile(LlvmMod, Options.BackendOutputs, &AttemptDiagEngine, &Symbols);
+                auto BackRes = Backend->emitAotObjectFile(LlvmMod, Options.BackendOutputs, &AttemptDiagEngine, &Symbols);
                 if (!BackRes)
                 {
-                    FlushDiagnostics(true);
+                    FlushDiagnostics();
+                    Result.IoFailure = BackRes.error().Kind == core::DiagnosticKind::CodeGenArtifactWriteFailed;
                     Frontend.diagnosticEngine().report(std::move(BackRes.error()));
-                    Result.IoFailure = (BackRes.error().Kind == core::DiagnosticKind::CodeGenArtifactWriteFailed);
                     return Result;
                 }
                 if (Options.Cancel.isCancelled())
@@ -925,7 +798,7 @@ namespace ink::codegen
                     Result.Cancelled = true;
                     return Result;
                 }
-                FlushDiagnostics(true);
+                FlushDiagnostics();
                 Result.BuildKey = std::move(BackRes->BuildKey);
                 Result.EmittedLlvmIr = std::move(BackRes->EmittedLlvmIr);
                 Result.RequiredCompilerSupport = std::move(BackRes->RequiredCompilerSupport);
@@ -938,8 +811,8 @@ namespace ink::codegen
             auto Publication = inkmeta::PackagePublication::begin(Options.OutputInkMetaPath, Options.OutputCodeArtifactPath);
             if (!Publication)
             {
-                FlushDiagnostics(true);
-                Frontend.diagnosticEngine().report(metaErrorToDiagnostic(Publication.error()));
+                FlushDiagnostics();
+                Frontend.diagnosticEngine().report(inkmeta::metaErrorToDiagnostic(Publication.error()));
                 Result.IoFailure = (Publication.error().Kind == inkmeta::MetaErrorKind::Io);
                 return Result;
             }
@@ -951,13 +824,13 @@ namespace ink::codegen
             fs::create_directories(CodeDir, DirEc);
             if (DirEc)
             {
-                FlushDiagnostics(true);
+                FlushDiagnostics();
                 Frontend.diagnosticEngine().report<core::DiagnosticKind::CodeGenArtifactWriteFailed>({}, pathToUtf8Str(FinalCodePath), DirEc.message());
                 Result.IoFailure = true;
                 return Result;
             }
 
-            const std::string Suffix = std::to_string(currentPid()) + "." + std::to_string(TempSeq.fetch_add(1U, std::memory_order_relaxed));
+            const std::string Suffix = std::to_string(core::currentProcessId()) + "." + std::to_string(TempSeq.fetch_add(1U, std::memory_order_relaxed));
             const fs::path TempObjPath = CodeDir / (".ink-obj-" + Suffix + ".tmp");
             const fs::path TempArchivePath = CodeDir / (".ink-ar-" + Suffix + ".tmp");
 
@@ -981,12 +854,12 @@ namespace ink::codegen
 
             BackendOutputPaths EmitPaths = Options.BackendOutputs;
             EmitPaths.ObjectFilePath = TempObjPath;
-            auto BackRes = (*Backend)->emitAotObjectFile(LlvmMod, EmitPaths, &AttemptDiagEngine, &Symbols);
+            auto BackRes = Backend->emitAotObjectFile(LlvmMod, EmitPaths, &AttemptDiagEngine, &Symbols);
             if (!BackRes)
             {
-                FlushDiagnostics(true);
+                FlushDiagnostics();
+                Result.IoFailure = BackRes.error().Kind == core::DiagnosticKind::CodeGenArtifactWriteFailed;
                 Frontend.diagnosticEngine().report(std::move(BackRes.error()));
-                Result.IoFailure = (BackRes.error().Kind == core::DiagnosticKind::CodeGenArtifactWriteFailed);
                 return Result;
             }
             if (Options.Cancel.isCancelled())
@@ -1001,16 +874,17 @@ namespace ink::codegen
                 auto ArRes = Options.BuildCompanionArchive(pathToUtf8Str(TempObjPath), pathToUtf8Str(TempArchivePath));
                 if (!ArRes)
                 {
-                    FlushDiagnostics(true);
+                    FlushDiagnostics();
                     Frontend.diagnosticEngine().report(std::move(ArRes.error()));
                     Result.IoFailure = true;
                     return Result;
                 }
                 ReadyCodePath = TempArchivePath;
             }
-            if (!atomicReplaceArtifact(ReadyCodePath, FinalCodePath))
+            std::error_code ReplaceEc;
+            if (!core::atomicReplaceFile(ReadyCodePath, FinalCodePath, ReplaceEc))
             {
-                FlushDiagnostics(true);
+                FlushDiagnostics();
                 Frontend.diagnosticEngine().report<core::DiagnosticKind::CodeGenArtifactWriteFailed>({}, pathToUtf8Str(FinalCodePath), "failed to move code artifact into published generation slot");
                 Result.IoFailure = true;
                 return Result;
@@ -1045,8 +919,8 @@ namespace ink::codegen
             auto Published = Serializer.emitPackageMetadata(Options.PackageName, PackageModules, **Publication, ArtifactKind, PublishedKey, EffectiveFeatures, CommittedWarnings, GeneratedSymbols, BackRes->RequiredCompilerSupport, UsedNativeImports, *Registry, &InputSummary);
             if (!Published)
             {
-                FlushDiagnostics(true);
-                Frontend.diagnosticEngine().report(metaErrorToDiagnostic(Published.error()));
+                FlushDiagnostics();
+                Frontend.diagnosticEngine().report(inkmeta::metaErrorToDiagnostic(Published.error()));
                 Result.IoFailure = (Published.error().Kind == inkmeta::MetaErrorKind::Io);
                 return Result;
             }
@@ -1057,7 +931,7 @@ namespace ink::codegen
             SemaCtx.reset();
             Registry->clearAllSessionBindings();
 
-            FlushDiagnostics(true);
+            FlushDiagnostics();
             Result.PublishedPackage = *Published;
             Result.PinnedPackages = std::move(Registry);
             Result.BuildKey = std::move(PublishedKey);

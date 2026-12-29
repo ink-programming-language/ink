@@ -1,39 +1,37 @@
-#include "ink/core/config/config_manager.h"
 #include "ink/core/diagnostic/diagnostic_consumer.h"
 #include "ink/core/diagnostic/diagnostic_engine.h"
 #include "ink/core/diagnostic/structured_diagnostic_formatter.h"
 #include "ink/core/diagnostic/tool_exit_code.h"
 #include "ink/core/source/source_manager.h"
+#include "ink/core/support/file_io.h"
 #include "ink/core/support/hex.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/core/support/native_path.h"
 #include "ink/core/support/sha256.h"
+#include "ink/core/support/version.h"
 #include "ink/inkmeta/package_metadata_store.h"
+#include "ink/toolchain/cli/arguments.h"
+#include "ink/toolchain/cli/option_parser.h"
 #include "ink/toolchain/driver/compiler_driver.h"
+#include "ink/toolchain/formats/json_mini.h"
 
-#include <llvm/Support/JSON.h>
 #include <spdlog/logger.h>
 #include <spdlog/sinks/stdout_sinks.h>
 
 #include <filesystem>
-#include <fstream>
 #include <map>
 #include <memory>
 #include <optional>
 #include <set>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
 
-#if defined(_WIN32)
-#include <windows.h>
-#include <shellapi.h>
-#endif
-
 namespace
 {
     namespace fs = std::filesystem;
+    namespace cli = ink::toolchain::cli;
+    namespace formats = ink::toolchain::formats;
     constexpr char ToolName[] = "ink-std-build";
 
     std::shared_ptr<spdlog::logger> createRawStreamLogger(const std::string& Name, bool IsStderr)
@@ -54,67 +52,26 @@ namespace
         Log.log(Level, "{}", Text);
     }
 
-    std::optional<std::vector<std::string>> collectUtf8Arguments([[maybe_unused]] int Argc, [[maybe_unused]] char** Argv)
-    {
-        std::vector<std::string> Args;
-#if defined(_WIN32)
-        int WideArgc = 0;
-        LPWSTR* WideArgv = CommandLineToArgvW(GetCommandLineW(), &WideArgc);
-        INK_RETURN_IF(!WideArgv, std::nullopt);
-        Args.reserve(static_cast<std::size_t>(WideArgc));
-        for (int I = 0; I < WideArgc; ++I)
-        {
-            auto Utf8 = ink::core::wideToUtf8(WideArgv[I]);
-            if (!Utf8)
-            {
-                LocalFree(WideArgv);
-                return std::nullopt;
-            }
-            Args.push_back(std::move(*Utf8));
-        }
-        LocalFree(WideArgv);
-#else
-        Args.assign(Argv, Argv + Argc);
-#endif
-        return Args;
-    }
-
-    std::string escapeJson(std::string_view Text)
-    {
-        std::string Out;
-        Out.reserve(Text.size() + 8U);
-        for (const unsigned char Ch : Text)
-        {
-            if (Ch == '"')
-            {
-                Out.append("\\\"");
-            }
-            else if (Ch == '\\')
-            {
-                Out.append("\\\\");
-            }
-            else if (Ch == '\n')
-            {
-                Out.append("\\n");
-            }
-            else
-            {
-                Out.push_back(static_cast<char>(Ch));
-            }
-        }
-        return Out;
-    }
-
     std::optional<std::string> sha256FileHex(const fs::path& File)
     {
-        std::ifstream In(File, std::ios::binary);
-        if (!In.good())
+        auto Data = ink::core::readFileBytes(File);
+        if (!Data)
         {
             return std::nullopt;
         }
-        const std::string Data((std::istreambuf_iterator<char>(In)), std::istreambuf_iterator<char>());
-        const auto Digest = ink::core::sha256(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(Data.data()), Data.size()));
-        return ink::core::toLowerHex(Digest);
+        return ink::core::toLowerHex(ink::core::sha256(*Data));
+    }
+
+    std::string jsonStringOr(const formats::JsonObject& Obj, std::string_view Key, std::string_view DefaultValue)
+    {
+        if (const auto* Val = formats::findKey(Obj, Key); Val != nullptr)
+        {
+            if (const auto* Str = Val->asString(); Str != nullptr)
+            {
+                return *Str;
+            }
+        }
+        return std::string(DefaultValue);
     }
 
     struct StdPkgSpec
@@ -127,20 +84,6 @@ namespace
             std::vector<std::string> Sources;
             std::vector<std::string> DirectDeps;
     };
-
-    std::string helpText()
-    {
-        return "Usage: ink-std-build --manifest <std_build_manifest.json> --sysroot-out <DIR> [OPTIONS]\n"
-               "Options:\n"
-               "  --manifest <PATH>      Path to std_build_manifest.json\n"
-               "  --sysroot-out <DIR>    Output sysroot root directory (writes <DIR>/<triple>/meta and lib)\n"
-               "  --target <TRIPLE>      Target triple (defaults to host)\n"
-               "  --runtime-lib <PATH>   Prebuilt target ink_runtime static library to install\n"
-               "  --only-base            Build only std.builtin and std.core\n"
-               "  -O <LEVEL>             Optimization level (0, 1, 2, 3, s, z)\n"
-               "  --debug-info <LEVEL>   Debug info level (none, line-tables, full)\n"
-               "  --reloc-model <MODEL>  Relocation model (default, static, pic)\n";
-    }
 } // namespace
 
 int main(int Argc, char** Argv)
@@ -157,10 +100,11 @@ int main(int Argc, char** Argv)
     DiagnosticEngine Diagnostics(Sources);
     ScopedDiagnosticConsumer Subscription(Diagnostics, Collector);
 
+    cli::CommonOptions Common;
     int ExitCode = ToolExitCode::Success;
     std::string StdoutText;
 
-    const auto FullArgs = collectUtf8Arguments(Argc, Argv);
+    const auto FullArgs = cli::collectUtf8Arguments(Argc, Argv);
     if (!FullArgs || FullArgs->empty())
     {
         Diagnostics.report<DiagnosticKind::DriverInvalidArgument>({}, ToolName, "unable to decode command line");
@@ -176,155 +120,53 @@ int main(int Argc, char** Argv)
         ink::codegen::DebugInfoLevel DebugInfo = ink::codegen::DebugInfoLevel::None;
         ink::codegen::RelocModelKind RelocModel = ink::codegen::RelocModelKind::Default;
         bool OnlyBase = false;
-        bool ShowHelp = false;
-        bool ShowVersion = false;
-        bool ArgOk = true;
 
-        for (std::size_t I = 1U; I < FullArgs->size() && ArgOk; ++I)
+        cli::OptionParser Parser("Usage: ink-std-build --manifest <std_build_manifest.json> --sysroot-out <DIR> [OPTIONS]");
+        cli::registerCommonOptions(Parser, Common);
+        registerTargetSpecOptions(Parser, TargetIn, false);
+        CodegenOptionBindings CodegenBindings;
+        CodegenBindings.SetOptLevel = [&OptLevel](ink::codegen::CodeGenOptLevel Level)
         {
-            const std::string_view Arg = (*FullArgs)[I];
-            const auto NextVal = [&](std::string_view Opt) -> std::optional<std::string_view>
-            {
-                if (const std::size_t Eq = Arg.find('='); Eq != std::string_view::npos)
-                {
-                    return Arg.substr(Eq + 1U);
-                }
-                if (I + 1U >= FullArgs->size())
-                {
-                    Diagnostics.report<DiagnosticKind::DriverInvalidArgument>({}, std::string(Opt), "option requires a value");
-                    ArgOk = false;
-                    return std::nullopt;
-                }
-                return (*FullArgs)[++I];
-            };
+            OptLevel = Level;
+        };
+        CodegenBindings.SetDebugInfo = [&DebugInfo](ink::codegen::DebugInfoLevel Level)
+        {
+            DebugInfo = Level;
+        };
+        CodegenBindings.SetRelocModel = [&RelocModel](ink::codegen::RelocModelKind Model)
+        {
+            RelocModel = Model;
+        };
+        registerCodegenOptions(Parser, std::move(CodegenBindings));
+        Parser.flag("--only-base", OnlyBase, "Build only std.builtin and std.core");
+        Parser.optionalPath("--manifest", "<PATH>", ManifestPath, "Path to std_build_manifest.json");
+        Parser.optionalPath("--sysroot-out", "<DIR>", SysrootOut, "Output sysroot root directory");
+        Parser.optionalPath("--runtime-lib", "<PATH>", RuntimeLibIn, "Prebuilt target ink_runtime static library");
 
-            if (Arg == "-h" || Arg == "--help")
-            {
-                ShowHelp = true;
-                break;
-            }
-            if (Arg == "-V" || Arg == "--version")
-            {
-                ShowVersion = true;
-                break;
-            }
-            if (Arg == "--only-base")
-            {
-                OnlyBase = true;
-            }
-            else if (Arg == "--manifest" || Arg.starts_with("--manifest="))
-            {
-                if (auto V = NextVal("--manifest"))
-                {
-                    ManifestPath = pathFromUtf8(*V).value_or(fs::path(*V));
-                }
-            }
-            else if (Arg == "--sysroot-out" || Arg.starts_with("--sysroot-out="))
-            {
-                if (auto V = NextVal("--sysroot-out"))
-                {
-                    SysrootOut = pathFromUtf8(*V).value_or(fs::path(*V));
-                }
-            }
-            else if (Arg == "--runtime-lib" || Arg.starts_with("--runtime-lib="))
-            {
-                if (auto V = NextVal("--runtime-lib"))
-                {
-                    RuntimeLibIn = pathFromUtf8(*V).value_or(fs::path(*V));
-                }
-            }
-            else if (Arg == "--target" || Arg.starts_with("--target="))
-            {
-                if (auto V = NextVal("--target"))
-                {
-                    TargetIn.Triple = std::string(*V);
-                }
-            }
-            else if (Arg == "--abi-env" || Arg.starts_with("--abi-env="))
-            {
-                if (auto V = NextVal("--abi-env"))
-                {
-                    TargetIn.AbiEnvironment = std::string(*V);
-                }
-            }
-            else if (Arg == "--abi-flag" || Arg.starts_with("--abi-flag="))
-            {
-                if (auto V = NextVal("--abi-flag"))
-                {
-                    TargetIn.AbiFlags.push_back(std::string(*V));
-                }
-            }
-            else if (Arg == "--debug-info" || Arg.starts_with("--debug-info="))
-            {
-                if (auto V = NextVal("--debug-info"))
-                {
-                    if (auto D = ink::codegen::parseDebugInfoLevel(*V))
-                    {
-                        DebugInfo = *D;
-                    }
-                    else
-                    {
-                        Diagnostics.report<DiagnosticKind::DriverInvalidArgument>({}, "--debug-info", "invalid level");
-                        ArgOk = false;
-                    }
-                }
-            }
-            else if (Arg == "--reloc-model" || Arg.starts_with("--reloc-model="))
-            {
-                if (auto V = NextVal("--reloc-model"))
-                {
-                    if (auto R = ink::codegen::parseRelocModelKind(*V))
-                    {
-                        RelocModel = *R;
-                    }
-                    else
-                    {
-                        Diagnostics.report<DiagnosticKind::DriverInvalidArgument>({}, "--reloc-model", "invalid reloc model");
-                        ArgOk = false;
-                    }
-                }
-            }
-            else if (Arg == "-O" || Arg.starts_with("-O"))
-            {
-                std::string_view LevelStr;
-                if (Arg == "-O")
-                {
-                    if (auto V = NextVal("-O"))
-                    {
-                        LevelStr = *V;
-                    }
-                }
-                else
-                {
-                    LevelStr = Arg.substr(2U);
-                }
-                if (ArgOk)
-                {
-                    if (auto L = ink::codegen::parseCodeGenOptLevel("O" + std::string(LevelStr)))
-                    {
-                        OptLevel = *L;
-                    }
-                    else
-                    {
-                        Diagnostics.report<DiagnosticKind::DriverInvalidArgument>({}, "-O", "invalid optimization level");
-                        ArgOk = false;
-                    }
-                }
-            }
-            else
-            {
-                Diagnostics.report<DiagnosticKind::DriverInvalidArgument>({}, std::string(Arg), "unknown option");
-                ArgOk = false;
-            }
+        auto ParsedArgs = Parser.parse(std::span<const std::string>(*FullArgs).subspan(1U), cli::OptionParseOptions{.CaptureDoubleDashTail = false});
+        bool ArgOk = ParsedArgs.has_value();
+        if (!ParsedArgs)
+        {
+            Diagnostics.report(std::move(ParsedArgs.error()));
+        }
+        else if (!ParsedArgs->Positionals.empty())
+        {
+            Diagnostics.report(cli::invalidOption(ParsedArgs->Positionals.front(), "unexpected positional argument"));
+            ArgOk = false;
+        }
+        if (auto Valid = Common.validate(); ArgOk && !Valid)
+        {
+            Diagnostics.report(std::move(Valid.error()));
+            ArgOk = false;
         }
 
-        if (ShowHelp)
+        if (ArgOk && Common.ShowHelp)
         {
-            StdoutText = helpText();
+            StdoutText = Parser.helpText();
         }
-        else if (ShowVersion)
+        else if (ArgOk && Common.ShowVersion)
         {
-            StdoutText = std::string(ToolName) + " " + std::string(ConfigManager::defaultValue<ConfigKind::InkVersion>()) + "\n";
+            StdoutText = std::string(ToolName) + " " + DefaultInkVersion.toString() + "\n";
         }
         else if (!ArgOk)
         {
@@ -345,29 +187,25 @@ int main(int Argc, char** Argv)
             }
             else
             {
-                std::ifstream In(*ManifestPath, std::ios::binary);
-                if (!In.good())
+                auto RawJsonRes = readFileText(*ManifestPath);
+                if (!RawJsonRes)
                 {
                     Diagnostics.report<DiagnosticKind::DriverSourceReadFailed>({}, pathToUtf8(*ManifestPath), "cannot open std build manifest");
                     ExitCode = ToolExitCode::InvocationFailed;
                 }
                 else
                 {
-                    const std::string RawJson((std::istreambuf_iterator<char>(In)), std::istreambuf_iterator<char>());
-                    auto Parsed = llvm::json::parse(RawJson);
-                    if (!Parsed || Parsed->getAsObject() == nullptr)
+                    auto Parsed = formats::parseJson(*RawJsonRes);
+                    if (!Parsed || !Parsed->isObject())
                     {
-                        if (!Parsed)
-                        {
-                            llvm::consumeError(Parsed.takeError());
-                        }
                         Diagnostics.report<DiagnosticKind::DriverSourceReadFailed>({}, pathToUtf8(*ManifestPath), "invalid JSON in std build manifest");
                         ExitCode = ToolExitCode::InvocationFailed;
                     }
                     else
                     {
-                        const auto* RootObj = Parsed->getAsObject();
-                        const auto* PkgsArr = RootObj->getArray("packages");
+                        const auto* RootObj = Parsed->asObject();
+                        const auto* PkgsVal = formats::findKey(*RootObj, "packages");
+                        const auto* PkgsArr = PkgsVal != nullptr ? PkgsVal->asArray() : nullptr;
                         if (PkgsArr == nullptr)
                         {
                             Diagnostics.report<DiagnosticKind::DriverSourceReadFailed>({}, pathToUtf8(*ManifestPath), "missing 'packages' array");
@@ -378,34 +216,34 @@ int main(int Argc, char** Argv)
                             std::vector<StdPkgSpec> Specs;
                             for (const auto& Elem : *PkgsArr)
                             {
-                                const auto* Obj = Elem.getAsObject();
+                                const auto* Obj = Elem.asObject();
                                 if (Obj == nullptr)
                                 {
                                     continue;
                                 }
                                 StdPkgSpec Spec;
-                                Spec.Name = Obj->getString("name").value_or("").str();
-                                Spec.Version = Obj->getString("version").value_or("0.1.0").str();
-                                Spec.BootstrapMode = Obj->getString("bootstrapMode").value_or("normal").str();
-                                Spec.RootMode = Obj->getString("rootMode").value_or("directory").str();
-                                Spec.PackageRoot = Obj->getString("packageRoot").value_or("").str();
-                                if (const auto* Srcs = Obj->getArray("sources"))
+                                Spec.Name = jsonStringOr(*Obj, "name", "");
+                                Spec.Version = jsonStringOr(*Obj, "version", "0.1.0");
+                                Spec.BootstrapMode = jsonStringOr(*Obj, "bootstrapMode", "normal");
+                                Spec.RootMode = jsonStringOr(*Obj, "rootMode", "directory");
+                                Spec.PackageRoot = jsonStringOr(*Obj, "packageRoot", "");
+                                if (const auto* SrcsVal = formats::findKey(*Obj, "sources"); SrcsVal != nullptr && SrcsVal->isArray())
                                 {
-                                    for (const auto& S : *Srcs)
+                                    for (const auto& S : *SrcsVal->asArray())
                                     {
-                                        if (auto Str = S.getAsString())
+                                        if (const auto* Str = S.asString(); Str != nullptr)
                                         {
-                                            Spec.Sources.push_back(Str->str());
+                                            Spec.Sources.push_back(*Str);
                                         }
                                     }
                                 }
-                                if (const auto* Deps = Obj->getArray("directDependencies"))
+                                if (const auto* DepsVal = formats::findKey(*Obj, "directDependencies"); DepsVal != nullptr && DepsVal->isArray())
                                 {
-                                    for (const auto& D : *Deps)
+                                    for (const auto& D : *DepsVal->asArray())
                                     {
-                                        if (auto Str = D.getAsString())
+                                        if (const auto* Str = D.asString(); Str != nullptr)
                                         {
-                                            Spec.DirectDeps.push_back(Str->str());
+                                            Spec.DirectDeps.push_back(*Str);
                                         }
                                     }
                                 }
@@ -417,7 +255,7 @@ int main(int Argc, char** Argv)
                             }
 
                             const fs::path StdSourceDir = ManifestPath->parent_path();
-                            const fs::path TargetDir = *SysrootOut / pathFromUtf8(ResolvedTarget->NormalizedTriple).value_or(fs::path(ResolvedTarget->NormalizedTriple));
+                            const fs::path TargetDir = *SysrootOut / validatedPath(ResolvedTarget->NormalizedTriple);
                             const fs::path MetaDir = TargetDir / "meta";
                             const fs::path LibDir = TargetDir / "lib";
                             std::error_code DirEc;
@@ -481,14 +319,33 @@ int main(int Argc, char** Argv)
 
                                 if (Spec.RootMode == "directory" && !Spec.PackageRoot.empty())
                                 {
-                                    Req.PackageRoot = StdSourceDir / pathFromUtf8(Spec.PackageRoot).value_or(fs::path(Spec.PackageRoot));
+                                    auto Root = pathFromUtf8(Spec.PackageRoot);
+                                    if (!Root)
+                                    {
+                                        Diagnostics.report<DiagnosticKind::DriverInvalidArgument>({}, Spec.Name, "invalid package root path");
+                                        ExitCode = ToolExitCode::InvocationFailed;
+                                        AllOk = false;
+                                        break;
+                                    }
+                                    Req.PackageRoot = StdSourceDir / *Root;
                                 }
                                 for (const std::string& RelSrc : Spec.Sources)
                                 {
-                                    Req.InputFiles.push_back(StdSourceDir / pathFromUtf8(RelSrc).value_or(fs::path(RelSrc)));
+                                    auto Input = pathFromUtf8(RelSrc);
+                                    if (!Input || Input->empty())
+                                    {
+                                        Diagnostics.report<DiagnosticKind::DriverInvalidArgument>({}, Spec.Name, "invalid source path");
+                                        ExitCode = ToolExitCode::InvocationFailed;
+                                        AllOk = false;
+                                        break;
+                                    }
+                                    Req.InputFiles.push_back(StdSourceDir / *Input);
+                                }
+                                if (!AllOk)
+                                {
+                                    break;
                                 }
 
-                                // Provide direct dependencies plus exact transitive closure of Spec.DirectDeps only.
                                 std::set<std::string> DirectSet(Spec.DirectDeps.begin(), Spec.DirectDeps.end());
                                 std::set<std::string> ClosureSet;
                                 std::vector<std::string> Queue(Spec.DirectDeps.begin(), Spec.DirectDeps.end());
@@ -533,8 +390,9 @@ int main(int Argc, char** Argv)
                                 auto Root = VerifyReg.loadInspectionRoot(pathToUtf8(OutMeta));
                                 if (!Root)
                                 {
-                                    Diagnostics.report<DiagnosticKind::InkMetaContainerCorrupted>({}, pathToUtf8(OutMeta), Root.error().Message);
-                                    ExitCode = ToolExitCode::CheckFailed;
+                                    auto Diag = ink::inkmeta::metaErrorToDiagnostic(Root.error());
+                                    ExitCode = classifyDiagnosticExitCode(Diag);
+                                    Diagnostics.report(std::move(Diag));
                                     AllOk = false;
                                     break;
                                 }
@@ -547,7 +405,15 @@ int main(int Argc, char** Argv)
                                 Info.DirectDeps = Spec.DirectDeps;
                                 for (const auto& Comp : (*Root)->companionArtifacts())
                                 {
-                                    const fs::path CompAbs = MetaDir / pathFromUtf8(Comp.RelativePath).value_or(fs::path(Comp.RelativePath));
+                                    auto Path = pathFromUtf8(Comp.RelativePath);
+                                    if (!Path || Path->empty())
+                                    {
+                                        Diagnostics.report<DiagnosticKind::DriverInvalidArgument>({}, Spec.Name, "invalid companion path");
+                                        ExitCode = ToolExitCode::InvocationFailed;
+                                        AllOk = false;
+                                        break;
+                                    }
+                                    const fs::path CompAbs = MetaDir / *Path;
                                     Info.Companions.emplace_back("meta/" + Comp.RelativePath, sha256FileHex(CompAbs).value_or(""));
                                 }
                                 Delivered.push_back(std::move(Info));
@@ -576,46 +442,50 @@ int main(int Argc, char** Argv)
 
                                 if (AllOk)
                                 {
-                                    std::ostringstream Out;
-                                    Out << "{\n";
-                                    Out << "  \"schemaVersion\": 1,\n";
-                                    Out << "  \"target\": \"" << escapeJson(ResolvedTarget->NormalizedTriple) << "\",\n";
-                                    Out << "  \"complete\": " << (OnlyBase ? "false" : "true") << ",\n";
+                                    formats::JsonArray PkgEntries;
+                                    PkgEntries.reserve(Delivered.size());
+                                    for (const auto& P : Delivered)
+                                    {
+                                        formats::JsonArray DepArr;
+                                        for (const auto& D : P.DirectDeps)
+                                        {
+                                            DepArr.push_back(formats::JsonValue{D});
+                                        }
+                                        formats::JsonArray CompArr;
+                                        for (const auto& [CPath, CSha] : P.Companions)
+                                        {
+                                            formats::JsonObject CompObj;
+                                            CompObj.emplace("path", formats::JsonValue{CPath});
+                                            CompObj.emplace("sha256", formats::JsonValue{CSha});
+                                            CompArr.push_back(formats::JsonValue{std::move(CompObj)});
+                                        }
+                                        formats::JsonObject PkgObj;
+                                        PkgObj.emplace("name", formats::JsonValue{P.Name});
+                                        PkgObj.emplace("version", formats::JsonValue{P.Version});
+                                        PkgObj.emplace("buildUuid", formats::JsonValue{P.BuildUuidHex});
+                                        PkgObj.emplace("metaPath", formats::JsonValue{P.MetaRelPath});
+                                        PkgObj.emplace("metaSha256", formats::JsonValue{P.MetaSha256});
+                                        PkgObj.emplace("directDependencies", formats::JsonValue{std::move(DepArr)});
+                                        PkgObj.emplace("companions", formats::JsonValue{std::move(CompArr)});
+                                        PkgEntries.push_back(formats::JsonValue{std::move(PkgObj)});
+                                    }
+
+                                    formats::JsonObject ManifestRoot;
+                                    ManifestRoot.emplace("schemaVersion", formats::JsonValue{std::int64_t{1}});
+                                    ManifestRoot.emplace("target", formats::JsonValue{ResolvedTarget->NormalizedTriple});
+                                    ManifestRoot.emplace("complete", formats::JsonValue{!OnlyBase});
                                     if (RuntimeEntry.has_value())
                                     {
-                                        Out << "  \"runtime\": {\"path\": \"" << escapeJson(RuntimeEntry->first) << "\", \"sha256\": \"" << RuntimeEntry->second << "\"},\n";
+                                        formats::JsonObject RtObj;
+                                        RtObj.emplace("path", formats::JsonValue{RuntimeEntry->first});
+                                        RtObj.emplace("sha256", formats::JsonValue{RuntimeEntry->second});
+                                        ManifestRoot.emplace("runtime", formats::JsonValue{std::move(RtObj)});
                                     }
-                                    Out << "  \"packages\": [\n";
-                                    for (std::size_t I = 0U; I < Delivered.size(); ++I)
-                                    {
-                                        const auto& P = Delivered[I];
-                                        Out << "    {\"name\": \"" << escapeJson(P.Name) << "\", \"version\": \"" << escapeJson(P.Version) << "\", \"buildUuid\": \"" << P.BuildUuidHex << "\", \"metaPath\": \"" << escapeJson(P.MetaRelPath) << "\", \"metaSha256\": \"" << P.MetaSha256 << "\", \"directDependencies\": [";
-                                        for (std::size_t D = 0U; D < P.DirectDeps.size(); ++D)
-                                        {
-                                            if (D > 0U)
-                                            {
-                                                Out << ", ";
-                                            }
-                                            Out << "\"" << escapeJson(P.DirectDeps[D]) << "\"";
-                                        }
-                                        Out << "], \"companions\": [";
-                                        for (std::size_t C = 0U; C < P.Companions.size(); ++C)
-                                        {
-                                            if (C > 0U)
-                                            {
-                                                Out << ", ";
-                                            }
-                                            Out << "{\"path\": \"" << escapeJson(P.Companions[C].first) << "\", \"sha256\": \"" << P.Companions[C].second << "\"}";
-                                        }
-                                        Out << "]}" << (I + 1U < Delivered.size() ? "," : "") << "\n";
-                                    }
-                                    Out << "  ]\n";
-                                    Out << "}\n";
+                                    ManifestRoot.emplace("packages", formats::JsonValue{std::move(PkgEntries)});
+
                                     const fs::path DeliveryManifestPath = TargetDir / "delivery_manifest.json";
-                                    std::ofstream ManifestOut(DeliveryManifestPath, std::ios::binary | std::ios::trunc);
-                                    ManifestOut << std::move(Out).str();
-                                    ManifestOut.close();
-                                    if (!ManifestOut.good())
+                                    const std::string Serialized = formats::serializeJson(formats::JsonValue{std::move(ManifestRoot)}, true) + "\n";
+                                    if (auto Written = writeFileText(DeliveryManifestPath, Serialized); !Written)
                                     {
                                         Diagnostics.report<DiagnosticKind::DriverArtifactWriteFailed>({}, pathToUtf8(DeliveryManifestPath), "failed writing delivery_manifest.json");
                                         ExitCode = ToolExitCode::InvocationFailed;
@@ -637,10 +507,17 @@ int main(int Argc, char** Argv)
     {
         writeRecord(*StdoutLog, spdlog::level::info, std::move(StdoutText));
     }
-    StructuredDiagnosticFormatter Formatter(Sources, DiagnosticOutputStyle::Human, false);
-    for (const auto& Entry : Collector.diagnostics())
+    StructuredDiagnosticFormatter Formatter(Sources, Common.ErrorStyle, cli::useColor(Common.ErrorStyle, Common.Color));
+    if (Common.ErrorStyle == DiagnosticOutputStyle::Sarif210 && !Collector.diagnostics().empty())
     {
-        writeRecord(*StderrLog, spdlog::level::err, Formatter.formatDiagnostic(Entry));
+        writeRecord(*StderrLog, spdlog::level::err, Formatter.formatSarifLog(Collector.diagnostics(), ToolName, DefaultInkVersion.toString(), false));
+    }
+    else
+    {
+        for (const auto& Entry : Collector.diagnostics())
+        {
+            writeRecord(*StderrLog, spdlog::level::err, Formatter.formatDiagnostic(Entry));
+        }
     }
     StdoutLog->flush();
     StderrLog->flush();

@@ -13,6 +13,7 @@
 #include "ink/sema/session/sema_session.h"
 #include "ink/sema/types/type_key_encoder.h"
 #include "ink/target/target_context.h"
+#include "ink/toolchain/formats/json_mini.h"
 #include "ink/toolchain/inspect/hir_printer.h"
 
 #include <algorithm>
@@ -26,49 +27,6 @@ namespace ink::toolchain::inspect
 {
     namespace
     {
-        std::string escapeJson(std::string_view Text)
-        {
-            std::string Out;
-            Out.reserve(Text.size() + 8U);
-            for (const unsigned char Ch : Text)
-            {
-                if (Ch == '"')
-                {
-                    Out.append("\\\"");
-                }
-                else if (Ch == '\\')
-                {
-                    Out.append("\\\\");
-                }
-                else if (Ch == '\n')
-                {
-                    Out.append("\\n");
-                }
-                else if (Ch == '\r')
-                {
-                    Out.append("\\r");
-                }
-                else if (Ch == '\t')
-                {
-                    Out.append("\\t");
-                }
-                else
-                {
-                    Out.push_back(static_cast<char>(Ch));
-                }
-            }
-            return Out;
-        }
-
-        target::TargetContext targetFromManifest(const inkmeta::PackageManifestSummary& Manifest)
-        {
-            target::TargetContextMetadata Meta;
-            Meta.AbiEnvironment = Manifest.AbiEnvironment;
-            Meta.AbiFlags = Manifest.AbiFlags;
-            auto Created = target::TargetContext::tryCreate(Manifest.Arch, Manifest.OS, Manifest.Order, Manifest.Backend == target::TargetBackend::AOT, std::move(Meta));
-            return Created ? std::move(*Created) : target::TargetContext::native();
-        }
-
         struct FuncSurface
         {
                 std::string ModulePath;
@@ -179,7 +137,7 @@ namespace ink::toolchain::inspect
                 return std::unexpected(std::move(StructOk.error()));
             }
 
-            const target::TargetContext Target = targetFromManifest(Store.manifest());
+            const target::TargetContext Target = inkmeta::targetFromManifest(Store.manifest());
             PackageSurface Surface;
 
             // 1. Recover physical contracts for all runtime symbols first (recoverPhysicalContract creates its own isolated session).
@@ -207,12 +165,12 @@ namespace ink::toolchain::inspect
             Opts.CurrentPackageName = std::string(Store.packageName());
             sema::SemaSession Session(Ctx, Target, Opts);
             Registry.clearAllSessionBindings();
+            inkmeta::ScopedMetadataSession ScopedSession(Registry);
 
             for (const auto& S : Registry.stores())
             {
                 if (auto Attached = S->attachModulesToSession(Session); !Attached)
                 {
-                    Registry.clearAllSessionBindings();
                     return std::unexpected(std::move(Attached.error()));
                 }
             }
@@ -265,7 +223,6 @@ namespace ink::toolchain::inspect
                 auto Exported = Mod->allExportedDecls();
                 if (!Exported)
                 {
-                    Registry.clearAllSessionBindings();
                     return std::unexpected(inkmeta::MetaError{inkmeta::MetaErrorKind::InvalidRecordPayload, Exported.error().Message, std::string(Store.artifactPath())});
                 }
                 for (const hir::DefId Def : *Exported)
@@ -455,7 +412,6 @@ namespace ink::toolchain::inspect
                 }
             }
 
-            Registry.clearAllSessionBindings();
             return Surface;
         }
     } // namespace
@@ -743,18 +699,26 @@ namespace ink::toolchain::inspect
     std::string AbiSurfaceDiffer::formatDiff(std::span<const AbiDiffEntry> Entries, OutputFormat Format, bool AbiOnly)
     {
         const auto Filtered = filterEntries(Entries, AbiOnly);
-        std::ostringstream Out;
         if (Format == OutputFormat::Json)
         {
-            Out << "{\n  \"abiOnly\": " << (AbiOnly ? "true" : "false") << ",\n  \"breaking\": " << (hasBreakingChange(Filtered, AbiOnly) ? "true" : "false") << ",\n  \"entries\": [\n";
-            for (std::size_t I = 0U; I < Filtered.size(); ++I)
+            formats::JsonObject Root;
+            Root.emplace("abiOnly", formats::JsonValue{AbiOnly});
+            Root.emplace("breaking", formats::JsonValue{hasBreakingChange(Filtered, AbiOnly)});
+            formats::JsonArray Arr;
+            for (const auto& E : Filtered)
             {
-                const auto& E = Filtered[I];
-                Out << "    {\"sourceImpact\": \"" << impactName(E.SourceImpact) << "\", \"abiImpact\": \"" << impactName(E.AbiImpact) << "\", \"module\": \"" << escapeJson(E.ModulePath) << "\", \"entity\": \"" << escapeJson(E.EntityName) << "\", \"description\": \"" << escapeJson(E.Description) << "\"}" << (I + 1U < Filtered.size() ? "," : "") << "\n";
+                formats::JsonObject Obj;
+                Obj.emplace("sourceImpact", formats::JsonValue{std::string(impactName(E.SourceImpact))});
+                Obj.emplace("abiImpact", formats::JsonValue{std::string(impactName(E.AbiImpact))});
+                Obj.emplace("module", formats::JsonValue{E.ModulePath});
+                Obj.emplace("entity", formats::JsonValue{E.EntityName});
+                Obj.emplace("description", formats::JsonValue{E.Description});
+                Arr.push_back(formats::JsonValue{std::move(Obj)});
             }
-            Out << "  ]\n}\n";
-            return std::move(Out).str();
+            Root.emplace("entries", formats::JsonValue{std::move(Arr)});
+            return formats::serializeJson(formats::JsonValue{std::move(Root)}, true) + "\n";
         }
+        std::ostringstream Out;
         if (Filtered.empty())
         {
             Out << "No differences found.\n";

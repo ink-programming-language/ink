@@ -91,6 +91,11 @@ namespace ink::core
                 return Offset >= Data.size();
             }
 
+            std::size_t offset() const noexcept
+            {
+                return Offset;
+            }
+
             std::optional<std::uint8_t> readByte() noexcept
             {
                 INK_RETURN_IF(Offset >= Data.size(), std::nullopt);

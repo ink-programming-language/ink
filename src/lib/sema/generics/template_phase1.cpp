@@ -36,7 +36,14 @@ namespace ink::sema
 
         bool isRuntimeReflectHandleName(std::string_view Name) noexcept
         {
-            return Name == "RuntimeTypeInfo" || Name == "RuntimeFieldInfo" || Name == "RuntimeMethodInfo" || Name == "RuntimeVariantInfo" || Name == "RuntimeAttrInfo";
+            for (const auto& Entry : BuiltinSourceDecls)
+            {
+                if (WellKnownItems::isRuntimeReflectHandleKind(Entry.Kind) && Entry.Name == Name)
+                {
+                    return true;
+                }
+            }
+            return false;
         }
 
         bool isValidValueGenericParamTypeImpl(const SemaSession& Session, hir::TypeId Type, std::unordered_set<std::uint32_t>& Visited)
@@ -78,12 +85,9 @@ namespace ink::sema
                         return true;
                     }
                     INK_RETURN_IF(Header->Kind != SemDeclKind::Struct, false);
-                    if (const auto Wk = Session.wellKnownItems().identify(Info.NominalDef); Wk.has_value())
+                    if (const auto Wk = Session.wellKnownItems().identify(Info.NominalDef); Wk.has_value() && WellKnownItems::isRuntimeReflectHandleKind(*Wk))
                     {
-                        if (*Wk == WellKnownItemKind::RuntimeTypeInfoStruct || *Wk == WellKnownItemKind::RuntimeFieldInfoStruct || *Wk == WellKnownItemKind::RuntimeMethodInfoStruct || *Wk == WellKnownItemKind::RuntimeVariantInfoStruct || *Wk == WellKnownItemKind::RuntimeTagInfoStruct)
-                        {
-                            return false;
-                        }
+                        return false;
                     }
                     if (Header->Name != core::NAME_None && isRuntimeReflectHandleName(core::NamePool::instance().text(Header->Name)))
                     {
@@ -116,26 +120,8 @@ namespace ink::sema
 
         const ast::TemplateHeader* templateHeaderOf(const ast::Decl* AstDecl) noexcept
         {
-            INK_RETURN_IF(AstDecl == nullptr, nullptr);
-            switch (AstDecl->getKind())
-            {
-            case ast::DeclKind::Func:
-                return ast::cast<ast::FuncDecl>(AstDecl)->modifiers().Template;
-            case ast::DeclKind::CompositeType:
-                return ast::cast<ast::CompositeTypeDecl>(AstDecl)->modifiers().Template;
-            case ast::DeclKind::Interface:
-                return ast::cast<ast::InterfaceDecl>(AstDecl)->modifiers().Template;
-            case ast::DeclKind::TypeAlias:
-                return ast::cast<ast::TypeAliasDecl>(AstDecl)->modifiers().Template;
-            case ast::DeclKind::Extend:
-                return ast::cast<ast::ExtendDecl>(AstDecl)->modifiers().Template;
-            case ast::DeclKind::Attribute:
-                return ast::cast<ast::AttributeDecl>(AstDecl)->modifiers().Template;
-            case ast::DeclKind::Decorator:
-                return ast::cast<ast::DecoratorDecl>(AstDecl)->modifiers().Template;
-            default:
-                return nullptr;
-            }
+            const auto* Modifiers = ast::declModifiers(AstDecl);
+            return Modifiers != nullptr ? Modifiers->Template : nullptr;
         }
 
         bool hasDependentExtendComputation(const ast::TypeNode* Node, const std::unordered_set<core::Name>& TemplateNames, std::string& OutReason)

@@ -12,15 +12,6 @@ namespace ink::toolchain::ide
     {
         namespace fs = std::filesystem;
 
-        fs::path toFsPath(std::string_view Path)
-        {
-            if (auto Parsed = core::pathFromUtf8(Path))
-            {
-                return std::move(*Parsed);
-            }
-            return fs::path(std::string(Path));
-        }
-
         std::string toUtf8Path(const fs::path& Path)
         {
             const auto U8 = Path.u8string();
@@ -37,7 +28,12 @@ namespace ink::toolchain::ide
             return {};
         }
         std::error_code Ec;
-        const fs::path Raw = toFsPath(RawPath);
+        const auto Native = core::pathFromUtf8(RawPath);
+        if (!Native)
+        {
+            return {};
+        }
+        const auto& Raw = *Native;
         const fs::path Weak = fs::weakly_canonical(Raw, Ec);
         std::string Out = Ec ? toUtf8Path(Raw.lexically_normal()) : toUtf8Path(Weak);
 #if defined(_WIN32)
@@ -52,6 +48,10 @@ namespace ink::toolchain::ide
     std::expected<DocumentSnapshot, std::error_code> VirtualFileSystem::capture(std::string_view CanonicalPath) const
     {
         const std::string Key = normalizePath(CanonicalPath);
+        if (Key.empty())
+        {
+            return std::unexpected(std::make_error_code(std::errc::invalid_argument));
+        }
         {
             std::shared_lock<std::shared_mutex> Lock(Mutex);
             if (const auto It = Overlays.find(Key); It != Overlays.end())
@@ -79,6 +79,10 @@ namespace ink::toolchain::ide
     void VirtualFileSystem::setOverlay(std::string CanonicalPath, std::int64_t DocumentVersion, std::string Utf8Text)
     {
         const std::string Key = normalizePath(CanonicalPath);
+        if (Key.empty())
+        {
+            return;
+        }
         std::unique_lock<std::shared_mutex> Lock(Mutex);
         const std::uint64_t Rev = ++RevisionCounter;
         Overlays[Key] = OverlayEntry{std::make_shared<const std::string>(std::move(Utf8Text)), Rev, DocumentVersion};
@@ -87,6 +91,10 @@ namespace ink::toolchain::ide
     void VirtualFileSystem::removeOverlay(std::string_view CanonicalPath)
     {
         const std::string Key = normalizePath(CanonicalPath);
+        if (Key.empty())
+        {
+            return;
+        }
         std::unique_lock<std::shared_mutex> Lock(Mutex);
         if (Overlays.erase(Key) > 0U)
         {
@@ -97,6 +105,10 @@ namespace ink::toolchain::ide
     std::expected<std::string, std::error_code> VirtualFileSystem::readFile(std::string_view CanonicalPath) const
     {
         const std::string Key = normalizePath(CanonicalPath);
+        if (Key.empty())
+        {
+            return std::unexpected(std::make_error_code(std::errc::invalid_argument));
+        }
         {
             std::shared_lock<std::shared_mutex> Lock(Mutex);
             if (const auto It = Overlays.find(Key); It != Overlays.end() && It->second.Text != nullptr)
@@ -105,7 +117,7 @@ namespace ink::toolchain::ide
             }
         }
 
-        const fs::path Path = toFsPath(Key);
+        const fs::path Path = core::validatedPath(Key);
         std::error_code Ec;
         const auto Size = fs::file_size(Path, Ec);
         if (Ec)

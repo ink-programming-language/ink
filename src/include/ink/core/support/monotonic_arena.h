@@ -104,6 +104,21 @@ namespace ink::core
             }
 
             template <typename ElementType>
+            std::span<ElementType> allocateArray(std::size_t Count)
+            {
+                static_assert(std::is_trivially_destructible_v<ElementType>, "MonotonicByteArena only owns trivially destructible arrays");
+                INK_RETURN_IF(Count == 0U, {});
+                INK_PANIC_IF(Count > std::numeric_limits<std::size_t>::max() / sizeof(ElementType), "MonotonicByteArena::allocateArray byte size overflow");
+                void* Memory = allocateStorage(Count * sizeof(ElementType), alignof(ElementType));
+                auto* Target = static_cast<ElementType*>(Memory);
+                for (std::size_t Index = 0U; Index < Count; ++Index)
+                {
+                    ::new (Target + Index) ElementType{};
+                }
+                return {Target, Count};
+            }
+
+            template <typename ElementType>
             std::span<ElementType> copySlice(std::span<const ElementType> Elements)
             {
                 static_assert(std::is_trivially_destructible_v<ElementType>, "MonotonicByteArena only owns trivially destructible arrays");
@@ -124,6 +139,17 @@ namespace ink::core
                     }
                     return {Target, Elements.size()};
                 }
+            }
+
+            template <typename ElementType, typename TransformFn>
+            std::span<const ElementType> transformSlice(std::span<const ElementType> Elements, TransformFn&& Transform)
+            {
+                const auto Copied = allocateArray<ElementType>(Elements.size());
+                for (std::size_t Index = 0U; Index < Elements.size(); ++Index)
+                {
+                    Copied[Index] = Transform(Elements[Index]);
+                }
+                return Copied;
             }
 
             // Infallible allocation under the host allocation policy; panics on unrepresentable requests.

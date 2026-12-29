@@ -74,19 +74,9 @@ namespace ink::core
 
     enum class DiagnosticRelatedKind : std::uint8_t
     {
-        Unknown,
-        UnmatchedOpeningDelimiter,
-        UnclosedPreprocessorDirective,
-        PreviousDeclaration,
-        ConflictCandidate,
-        FirstMovedHere,
-        DeferBoundHere,
-        InstantiationSite,
-        ExpansionOrigin,
-        AllocationSite,
-        BorrowedHere,
-        CycleEdge,
-        InheritedFrom,
+#define INK_DIAGNOSTIC_RELATED_KIND(Name) Name,
+#include "ink/core/diagnostic/diagnostic_related.def"
+#undef INK_DIAGNOSTIC_RELATED_KIND
     };
 
     enum class DiagnosticKind : std::uint32_t
@@ -129,6 +119,8 @@ namespace ink::core
     const char* diagnosticClassName(DiagnosticClass Class) noexcept;
     const char* diagnosticSeverityName(DiagnosticSeverity Severity) noexcept;
     const char* diagnosticArgumentName(DiagnosticArgumentName Name) noexcept;
+    std::string_view diagnosticRelatedKindName(DiagnosticRelatedKind Kind) noexcept;
+    std::optional<DiagnosticRelatedKind> parseDiagnosticRelatedKind(std::string_view Name) noexcept;
 
     using DiagnosticArgumentValue = std::variant<bool, std::int64_t, std::uint64_t, char32_t, std::string>;
 

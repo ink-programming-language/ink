@@ -333,6 +333,35 @@ namespace ink::runtime::test
         }
     } // namespace
 
+    // A queued wake and a worker's retained reference survive root shutdown without pinning the executor.
+    TEST(RuntimeC11Test, RetainedWakeCanBeNotifiedAndReleasedAfterExecutorDestruction)
+    {
+        const InkTaskDispatch Dispatch = {
+            [](void* Frame, const InkPollContext* Ctx, void*) -> std::uint8_t
+            {
+                auto& Ref = *static_cast<void**>(Frame);
+                Ref = __ink_wait_token_retain(Ctx->wake_token);
+                __ink_wait_token_notify(Ref);
+                return INK_POLL_READY;
+            },
+            nullptr,
+        };
+        void* Exec = __ink_executor_create();
+        void* Ref = nullptr;
+        __ink_executor_run(Exec, &Ref, &Dispatch, nullptr);
+        ASSERT_NE(Ref, nullptr);
+        void* OtherRef = __ink_wait_token_retain(Ref);
+        __ink_executor_destroy(Exec);
+        std::thread Worker([Ref]()
+                           {
+                               __ink_wait_token_notify(Ref);
+                               __ink_wait_token_release(Ref);
+                           });
+        __ink_wait_token_notify(OtherRef);
+        __ink_wait_token_release(OtherRef);
+        Worker.join();
+    }
+
     // Verify C11 runtime Dragon4 __ink_f32_to_string and __ink_f64_to_string match ink::core::formatFloat across edge values, subnormals, and halfway cases.
     TEST(RuntimeC11Test, FloatFormattingMatchesCoreDragon4)
     {
@@ -459,6 +488,66 @@ namespace ink::runtime::test
         __ink_mutex_destroy(Storage);
     }
 
+    // A wake from the second racer must not repoll its idle sibling. A losing result produced during cancellation is dropped once.
+    TEST(RuntimeC11Test, RacePollsOnlyReadyBranchesAndDropsLateResult)
+    {
+        struct Branch
+        {
+                bool Winner;
+                int Polls = 0;
+                int Cancellations = 0;
+                int Drops = 0;
+        };
+        const auto Poll = [](void* Raw, const InkPollContext* Context, void* Out) -> std::uint8_t
+        {
+            auto& B = *static_cast<Branch*>(Raw);
+            if (Context->cancel)
+            {
+                ++B.Cancellations;
+            }
+            else if (++B.Polls == 1 || !B.Winner)
+            {
+                if (B.Winner)
+                {
+                    __ink_wait_token_notify(Context->wake_token);
+                }
+                return INK_POLL_PENDING;
+            }
+            *static_cast<Branch**>(Out) = &B;
+            return INK_POLL_READY;
+        };
+        const auto Drop = [](void* Slot)
+        {
+            ++(*static_cast<Branch**>(Slot))->Drops;
+        };
+        const InkTaskDispatch Dispatch = {Poll, nullptr};
+        Branch Idle{false};
+        Branch Winner{true};
+        void* Frame = nullptr;
+        const void* Table = nullptr;
+        __ink_combine_create(1U, 2U, &Frame, &Table);
+        __ink_combine_add(Frame, &Idle, &Dispatch, sizeof(Branch*), alignof(Branch*), Drop);
+        __ink_combine_add(Frame, &Winner, &Dispatch, sizeof(Branch*), alignof(Branch*), Drop);
+        struct Result
+        {
+                std::size_t Index;
+                Branch** Slot;
+        };
+        Result Out{};
+        auto* Executor = __ink_executor_create();
+        __ink_executor_run(Executor, Frame, Table, &Out);
+        __ink_executor_destroy(Executor);
+        EXPECT_EQ(Idle.Polls, 1);
+        EXPECT_EQ(Idle.Cancellations, 1);
+        EXPECT_EQ(Idle.Drops, 1);
+        EXPECT_EQ(Winner.Polls, 2);
+        EXPECT_EQ(Winner.Drops, 0);
+        EXPECT_EQ(Out.Index, 1U);
+        ASSERT_NE(Out.Slot, nullptr);
+        EXPECT_EQ(*Out.Slot, &Winner);
+        __ink_heap_free(Out.Slot, sizeof(Branch*), alignof(Branch*));
+    }
+
     // Verify C11 runtime LocalExecutor runs yieldNow, sleep, TaskGroup, Timeout, CompletionSource, ThreadPool, and synchronous Generator cleanly.
     TEST(RuntimeC11Test, ExecutorTasksTimeoutCallbackThreadPoolAndGenerator)
     {
@@ -559,5 +648,14 @@ namespace ink::runtime::test
         __ink_exit_service_set_host_hooks(nullptr, nullptr, nullptr);
         ExitEventLog = nullptr;
         EXPECT_EQ(Log, (std::vector<int>{100, 2, 1, 200}));
+    }
+
+    // Verify opaque Mutex storage budget satisfies cross-platform pthread/SRWLOCK capacity requirements.
+    TEST(RuntimeC11Test, MutexStorageBudgetMeetsMinimumContract)
+    {
+        static_assert(INK_MUTEX_STORAGE_BYTES >= 160U, "Mutex storage must accommodate macOS/Linux/Windows sync primitives");
+        static_assert(INK_MUTEX_STORAGE_ALIGN >= 8U, "Mutex storage must be at least 8-byte aligned");
+        EXPECT_GE(INK_MUTEX_STORAGE_BYTES, 160U);
+        EXPECT_GE(INK_MUTEX_STORAGE_ALIGN, 8U);
     }
 } // namespace ink::runtime::test

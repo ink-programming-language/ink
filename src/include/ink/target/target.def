@@ -7,12 +7,12 @@ INK_BYTE_ORDER(BigEndian, "BigEndian")
 #endif
 
 #ifdef INK_TARGET_ARCH
-INK_TARGET_ARCH(Unknown, "Unknown", std::nullopt)
-INK_TARGET_ARCH(X86, "X86", PointerWidth::Bits32)
-INK_TARGET_ARCH(X86_64, "X86_64", PointerWidth::Bits64)
-INK_TARGET_ARCH(AArch64, "AArch64", PointerWidth::Bits64)
-INK_TARGET_ARCH(RiscV32, "RiscV32", PointerWidth::Bits32)
-INK_TARGET_ARCH(RiscV64, "RiscV64", PointerWidth::Bits64)
+INK_TARGET_ARCH(Unknown, "Unknown", std::nullopt, "")
+INK_TARGET_ARCH(X86, "X86", PointerWidth::Bits32, "pentium4")
+INK_TARGET_ARCH(X86_64, "X86_64", PointerWidth::Bits64, "x86-64")
+INK_TARGET_ARCH(AArch64, "AArch64", PointerWidth::Bits64, "generic")
+INK_TARGET_ARCH(RiscV32, "RiscV32", PointerWidth::Bits32, "generic-rv32")
+INK_TARGET_ARCH(RiscV64, "RiscV64", PointerWidth::Bits64, "generic-rv64")
 #endif
 
 #ifdef INK_TARGET_OS

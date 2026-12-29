@@ -110,7 +110,7 @@ namespace ink::hir
                     {
                         return Layout->EnumStorageType != Type && collect(Layout->EnumStorageType, Start, Size, Ink, Floats);
                     }
-                    if ((Entry.Kind == SemTypeKind::Pointer || Entry.Kind == SemTypeKind::Reference) && Entry.ElementType.valid() && Types.contains(Entry.ElementType) && hasTypeFlag(Types.get(Entry.ElementType).Flags, TypeFlags::IsInterface))
+                    if (isInterfaceHandle(Types, Entry))
                     {
                         const auto Width = Target.pointerByteWidth();
                         INK_RETURN_IF(Size != Width * 2U, false);
@@ -378,6 +378,274 @@ namespace ink::hir
         }
     } // namespace
 
+    struct TargetAbiClassifier::ExternalAggregateHelper
+    {
+            const TypeTable& Types;
+            const LayoutTable& Layouts;
+            const SemFuncSig& Sig;
+            const TypeLayout& Layout;
+            const AggregateShape& Shape;
+            const FloatShape& Floats;
+            ArgumentState* State = nullptr;
+            bool HasShape = false;
+            bool IsVariadicTail = false;
+            std::uint64_t AbiAlign = 0U;
+
+            bool isReturn() const noexcept
+            {
+                return State == nullptr;
+            }
+
+            AggregateClassification makeDirect(PhysicalType Type, std::uint64_t StackAlign = 0U) const
+            {
+                AggregateClassification Result;
+                Result.ParamRole = LoweredParamRole::DirectAggregate;
+                Result.StackAlign = StackAlign;
+                Result.Components.push_back(Shape.map(std::move(Type), 0U, Layout.ByteSize));
+                return Result;
+            }
+
+            std::optional<AggregateClassification> classifyHfa() const
+            {
+                const auto& Target = Types.target();
+                const bool Windows = Target.os() == target::TargetOS::Windows;
+                INK_RETURN_IF(!HasShape || !Floats.Count || (Sig.Abi != AbiKind::VectorCall && Target.arch() != target::TargetArch::AArch64), std::nullopt);
+
+                const auto Element = Shape.Slots.front().physical();
+                if (isReturn() || (Sig.Abi == AbiKind::VectorCall && Floats.Count <= State->RemainingVectorCallRegs))
+                {
+                    // A vectorcall HVA must remain one struct argument. Splitting it
+                    // defeats LLVM's second pass over the remaining XMM registers.
+                    PhysicalType Hfa{.Form = Form::Aggregate};
+                    Hfa.Elements.assign(Floats.Count, Element);
+                    if (isReturn())
+                    {
+                        return makeDirect(std::move(Hfa));
+                    }
+                    State->RemainingVectorCallRegs -= Floats.Count;
+                    AggregateClassification Result;
+                    Result.ParamRole = LoweredParamRole::DirectInRegHvaAggregate;
+                    Result.InReg = true;
+                    Result.Components.push_back(Shape.map(std::move(Hfa), 0U, Layout.ByteSize));
+                    return Result;
+                }
+                if (Sig.Abi == AbiKind::VectorCall)
+                {
+                    AggregateClassification Result;
+                    if (State->RemainingFastCallRegs != 0U)
+                    {
+                        Result.InReg = true;
+                        --State->RemainingFastCallRegs;
+                    }
+                    return Result;
+                }
+                if (!Windows || !Sig.IsCVariadic)
+                {
+                    // AAPCS64 rounds the natural stack alignment of a homogeneous
+                    // floating argument up to one doubleword on ELF. This belongs
+                    // to the direct array parameter, not to the pointed-to data.
+                    const std::uint64_t StackAlign = Target.os() == target::TargetOS::Linux ? std::clamp<std::uint64_t>(AbiAlign, 8U, 16U) : 0U;
+                    return makeDirect(repeated(Form::Array, Element, Floats.Count), StackAlign);
+                }
+                return std::nullopt;
+            }
+
+            AggregateClassification classifyRiscV() const
+            {
+                const auto& Target = Types.target();
+                const std::uint64_t XLenBytes = Target.pointerByteWidth();
+                const auto Size = Layout.ByteSize;
+                // Step 1: Hard-float double ABI (ILP32D / LP64D) attempts FP struct flattening for return values and fixed parameters.
+                if (Target.isRiscVHardFloatDoubleAbi() && (isReturn() || !IsVariadicTail) && HasShape && !Layout.IsUnion && !Shape.HasUnion && !Shape.HasUnalignedField && !Shape.Slots.empty() && Shape.Slots.size() <= 2U)
+                {
+                    std::uint32_t NeedFP = 0U;
+                    std::uint32_t NeedGP = 0U;
+                    bool Eligible = true;
+                    for (const Slot& S : Shape.Slots)
+                    {
+                        if (S.Kind == Form::Float)
+                        {
+                            if (S.Size > 8U)
+                            {
+                                Eligible = false;
+                                break;
+                            }
+                            ++NeedFP;
+                        }
+                        else
+                        {
+                            if (S.Size > XLenBytes)
+                            {
+                                Eligible = false;
+                                break;
+                            }
+                            ++NeedGP;
+                        }
+                    }
+                    const bool FitsQuota = Eligible && NeedFP > 0U && (isReturn() ? (NeedFP <= 2U && NeedGP <= 2U) : (NeedFP <= State->RemainingRiscVFP && NeedGP <= State->RemainingGP));
+                    if (FitsQuota)
+                    {
+                        if (!isReturn())
+                        {
+                            State->RemainingRiscVFP -= NeedFP;
+                            State->RemainingGP -= NeedGP;
+                        }
+                        AggregateClassification Result;
+                        Result.ParamRole = LoweredParamRole::DirectAggregate;
+                        for (const Slot& S : Shape.Slots)
+                        {
+                            Result.Components.push_back(Shape.scalar(S));
+                        }
+                        return Result;
+                    }
+                }
+
+                // Step 2: Integer classification fallback (soft-float, non-eligible structs, unions, exhausted FP quota, or variadic tail).
+                if (HasShape && Size <= XLenBytes)
+                {
+                    if (!isReturn() && State->RemainingGP != 0U)
+                    {
+                        --State->RemainingGP;
+                    }
+                    return makeDirect(integer(XLenBytes));
+                }
+                if (HasShape && Size <= 2U * XLenBytes)
+                {
+                    const bool DoubleAligned = Layout.ByteAlign >= 2U * XLenBytes;
+                    if (!isReturn())
+                    {
+                        if (IsVariadicTail && DoubleAligned && (State->RemainingGP % 2U) == 1U)
+                        {
+                            --State->RemainingGP;
+                        }
+                        State->RemainingGP -= std::min<std::uint32_t>(State->RemainingGP, 2U);
+                    }
+                    if (DoubleAligned)
+                    {
+                        return makeDirect(integer(2U * XLenBytes));
+                    }
+                    return makeDirect(repeated(Form::Array, integer(XLenBytes), 2U));
+                }
+                // Larger than 2 * XLEN: indirect caller copy pointer for params (consuming 1 GP reg if available), sret for return.
+                if (!isReturn() && State->RemainingGP != 0U)
+                {
+                    --State->RemainingGP;
+                }
+                AggregateClassification Result;
+                Result.ParamRole = LoweredParamRole::IndirectCallerCopyPtr;
+                return Result;
+            }
+
+            AggregateClassification classifyAArch64() const
+            {
+                const auto& Target = Types.target();
+                const auto Size = Layout.ByteSize;
+                INK_RETURN_IF(!HasShape || Size > 16U, {});
+                if (isReturn() && Size <= 8U && Target.byteOrder() == target::ByteOrder::LittleEndian)
+                {
+                    return makeDirect(integer(Size));
+                }
+                if (AbiAlign >= 16U)
+                {
+                    return makeDirect(integer(16U));
+                }
+                const bool Pointers = !isReturn() && !Shape.Slots.empty() && std::ranges::all_of(Shape.Slots, [](Slot S)
+                                                                                                 {
+                                                                                                     return S.Kind == Form::Pointer;
+                                                                                                 });
+                const auto Word = Pointers ? PhysicalType{.Form = Form::Pointer} : integer(8U);
+                return makeDirect(Size <= 8U ? Word : repeated(Form::Array, Word, 2U));
+            }
+
+            AggregateClassification classifySysVX86_64() const
+            {
+                AggregateClassification Result;
+                Result.ParamRole = LoweredParamRole::IndirectByValPtr;
+                Result.StackAlign = std::max<std::uint64_t>(Layout.ByteAlign, 8U);
+                const auto Size = Layout.ByteSize;
+                INK_RETURN_IF(!HasShape || Size > 16U || Shape.HasUnalignedField, Result);
+
+                std::uint32_t GP = 0U;
+                std::uint32_t SSE = 0U;
+                std::vector<PhysicalType> Components;
+                bool UnmappedTail = false;
+                for (std::uint64_t Start = 0U; Start < Size; Start += 8U)
+                {
+                    auto Component = classifyEightbyte(Shape, Start, std::min<std::uint64_t>(8U, Size - Start));
+                    if (Component.Form == Form::Void)
+                    {
+                        // NO_CLASS omits a padding-only eightbyte. Ink preserves those
+                        // bytes in a union, but only a stack copy can transport them.
+                        UnmappedTail |= Shape.HasUnion && Start != 0U && (Shape.Bytes >> Start).any();
+                        continue;
+                    }
+                    if (Component.Form == Form::Float || Component.Form == Form::Vector)
+                    {
+                        ++SSE;
+                    }
+                    else
+                    {
+                        ++GP;
+                    }
+                    Components.push_back(std::move(Component));
+                }
+                INK_RETURN_IF(Components.empty(), Result);
+                if (!isReturn())
+                {
+                    // Commit both register classes together, including for promoted tail arguments.
+                    INK_RETURN_IF(GP > State->RemainingGP || SSE > State->RemainingSSE, Result);
+                    State->RemainingGP -= GP;
+                    State->RemainingSSE -= SSE;
+                }
+                // A literal return pair must locate its second member at byte eight.
+                if (Components.size() == 2U && Components.front().BitWidth > 0U && Components.front().BitWidth <= 32U && Components.back().BitWidth > 0U && Components.back().BitWidth <= 32U)
+                {
+                    Components.front().BitWidth = 64U;
+                }
+                Result.ParamRole = LoweredParamRole::DirectAggregate;
+                Result.HasUnmappedUnionTail = UnmappedTail;
+                Result.StackAlign = 0U;
+                Result.Components = std::move(Components);
+                return Result;
+            }
+
+            AggregateClassification classifyX86() const
+            {
+                AggregateClassification Result;
+                const bool Windows = Types.target().os() == target::TargetOS::Windows;
+                if (Windows && !IsVariadicTail && Layout.RequiredAlign > 4U)
+                {
+                    if (State->RemainingFastCallRegs != 0U)
+                    {
+                        Result.InReg = true;
+                        --State->RemainingFastCallRegs;
+                    }
+                    return Result;
+                }
+
+                bool NeedsPadding = false;
+                if (!Windows && State->RemainingFastCallRegs != 0U && !(HasShape && isSingleX86Float(Types, Layouts, Layout.Type)))
+                {
+                    const auto Words = Layout.ByteSize / 4U + (Layout.ByteSize % 4U != 0U);
+                    State->RemainingFastCallRegs -= static_cast<std::uint32_t>(std::min<std::uint64_t>(Words, State->RemainingFastCallRegs));
+                    NeedsPadding = Words == 1U && State->RemainingFastCallRegs != 0U;
+                }
+                if (HasShape && canExpandX86StackRecord(Types, Layouts, Layout))
+                {
+                    Result.ParamRole = LoweredParamRole::ExpandedStackAggregate;
+                    Result.AddPadding = NeedsPadding;
+                    for (const Slot& Value : Shape.Slots)
+                    {
+                        Result.Components.push_back(Shape.scalar(Value));
+                    }
+                    return Result;
+                }
+                Result.ParamRole = LoweredParamRole::IndirectByValPtr;
+                Result.StackAlign = 4U;
+                return Result;
+            }
+    };
+
     bool verifyAggregateMapping(const TypeTable& Types, const LayoutTable& Layouts, TypeId Type, AbiKind Abi, std::span<const PhysicalType> Components)
     {
         const auto* Layout = Layouts.findLayout(Type);
@@ -445,13 +713,12 @@ namespace ink::hir
 
     TargetAbiClassifier::AggregateClassification TargetAbiClassifier::classifyExternalAggregate(const SemFuncSig& Sig, const TypeLayout& Layout, ArgumentState* State, bool IsVariadicTail) const
     {
-        AggregateClassification Result;
         const auto& Target = Types.target();
         const bool Windows = Target.os() == target::TargetOS::Windows;
         const bool IsReturn = State == nullptr;
         const auto Size = Layout.ByteSize;
         // Opaque and non-C layouts have no agreed direct physical representation.
-        INK_RETURN_IF(!Layout.IsReprC || Size == 0U, Result);
+        INK_RETURN_IF(!Layout.IsReprC || Size == 0U, {});
 
         AggregateShape Shape{Types, Layouts};
         FloatShape Floats;
@@ -464,236 +731,30 @@ namespace ink::hir
         {
             AbiAlign = std::ranges::max_element(Layout.Fields, {}, &FieldLayout::EffectiveAlign)->EffectiveAlign;
         }
-        const auto Direct = [&](PhysicalType Type)
-        {
-            Result.ParamRole = LoweredParamRole::DirectAggregate;
-            Result.Components.push_back(Shape.map(std::move(Type), 0U, Size));
-            return std::move(Result);
-        };
-        if (HasShape && Floats.Count && (Sig.Abi == AbiKind::VectorCall || Target.arch() == target::TargetArch::AArch64))
-        {
-            const auto Element = Shape.Slots.front().physical();
-            if (IsReturn || (Sig.Abi == AbiKind::VectorCall && Floats.Count <= State->RemainingVectorCallRegs))
-            {
-                // A vectorcall HVA must remain one struct argument. Splitting it
-                // defeats LLVM's second pass over the remaining XMM registers.
-                PhysicalType Hfa{.Form = Form::Aggregate};
-                Hfa.Elements.assign(Floats.Count, Element);
-                if (IsReturn)
-                {
-                    return Direct(std::move(Hfa));
-                }
-                State->RemainingVectorCallRegs -= Floats.Count;
-                Result.ParamRole = LoweredParamRole::DirectInRegHvaAggregate;
-                Result.InReg = true;
-                Result.Components.push_back(Shape.map(std::move(Hfa), 0U, Size));
-                return Result;
-            }
-            if (Sig.Abi == AbiKind::VectorCall)
-            {
-                if (State->RemainingFastCallRegs != 0U)
-                {
-                    Result.InReg = true;
-                    --State->RemainingFastCallRegs;
-                }
-                return Result;
-            }
-            if (!Windows || !Sig.IsCVariadic)
-            {
-                // AAPCS64 rounds the natural stack alignment of a homogeneous
-                // floating argument up to one doubleword on ELF. This belongs
-                // to the direct array parameter, not to the pointed-to data.
-                if (Target.os() == target::TargetOS::Linux)
-                {
-                    Result.StackAlign = std::clamp<std::uint64_t>(AbiAlign, 8U, 16U);
-                }
-                return Direct(repeated(Form::Array, Element, Floats.Count));
-            }
-        }
-        if (Target.arch() == target::TargetArch::RiscV32 || Target.arch() == target::TargetArch::RiscV64)
-        {
-            const std::uint64_t XLenBytes = Target.pointerByteWidth();
-            // Step 1: Hard-float double ABI (ILP32D / LP64D) attempts FP struct flattening for return values and fixed parameters.
-            if (Target.isRiscVHardFloatDoubleAbi() && (IsReturn || !IsVariadicTail) && HasShape && !Layout.IsUnion && !Shape.HasUnion && !Shape.HasUnalignedField && !Shape.Slots.empty() && Shape.Slots.size() <= 2U)
-            {
-                std::uint32_t NeedFP = 0U;
-                std::uint32_t NeedGP = 0U;
-                bool Eligible = true;
-                for (const Slot& S : Shape.Slots)
-                {
-                    if (S.Kind == Form::Float)
-                    {
-                        if (S.Size > 8U)
-                        {
-                            Eligible = false;
-                            break;
-                        }
-                        ++NeedFP;
-                    }
-                    else
-                    {
-                        if (S.Size > XLenBytes)
-                        {
-                            Eligible = false;
-                            break;
-                        }
-                        ++NeedGP;
-                    }
-                }
-                const bool FitsQuota = Eligible && NeedFP > 0U && (IsReturn ? (NeedFP <= 2U && NeedGP <= 2U) : (NeedFP <= State->RemainingRiscVFP && NeedGP <= State->RemainingGP));
-                if (FitsQuota)
-                {
-                    if (!IsReturn)
-                    {
-                        State->RemainingRiscVFP -= NeedFP;
-                        State->RemainingGP -= NeedGP;
-                    }
-                    Result.ParamRole = LoweredParamRole::DirectAggregate;
-                    for (const Slot& S : Shape.Slots)
-                    {
-                        Result.Components.push_back(Shape.scalar(S));
-                    }
-                    return Result;
-                }
-            }
 
-            // Step 2: Integer classification fallback (soft-float, non-eligible structs, unions, exhausted FP quota, or variadic tail).
-            if (HasShape && Size <= XLenBytes)
-            {
-                if (!IsReturn && State->RemainingGP != 0U)
-                {
-                    --State->RemainingGP;
-                }
-                return Direct(integer(XLenBytes));
-            }
-            if (HasShape && Size <= 2U * XLenBytes)
-            {
-                const bool DoubleAligned = Layout.ByteAlign >= 2U * XLenBytes;
-                if (!IsReturn)
-                {
-                    if (IsVariadicTail && DoubleAligned && (State->RemainingGP % 2U) == 1U)
-                    {
-                        --State->RemainingGP;
-                    }
-                    State->RemainingGP -= std::min<std::uint32_t>(State->RemainingGP, 2U);
-                }
-                if (DoubleAligned)
-                {
-                    return Direct(integer(2U * XLenBytes));
-                }
-                return Direct(repeated(Form::Array, integer(XLenBytes), 2U));
-            }
-            // Larger than 2 * XLEN: indirect caller copy pointer for params (consuming 1 GP reg if available), sret for return.
-            if (!IsReturn && State->RemainingGP != 0U)
-            {
-                --State->RemainingGP;
-            }
-            Result.ParamRole = LoweredParamRole::IndirectCallerCopyPtr;
-            return Result;
+        const ExternalAggregateHelper Helper{Types, Layouts, Sig, Layout, Shape, Floats, State, HasShape, IsVariadicTail, AbiAlign};
+        if (auto Hfa = Helper.classifyHfa())
+        {
+            return std::move(*Hfa);
+        }
+        if (Target.isRiscV())
+        {
+            return Helper.classifyRiscV();
         }
         if (Target.arch() == target::TargetArch::AArch64)
         {
-            INK_RETURN_IF(!HasShape || Size > 16U, Result);
-            if (IsReturn && Size <= 8U && Target.byteOrder() == target::ByteOrder::LittleEndian)
-            {
-                return Direct(integer(Size));
-            }
-            if (AbiAlign >= 16U)
-            {
-                return Direct(integer(16U));
-            }
-            const bool Pointers = !IsReturn && !Shape.Slots.empty() && std::ranges::all_of(Shape.Slots, [](Slot S)
-                                                                                           {
-                                                                                               return S.Kind == Form::Pointer;
-                                                                                           });
-            const auto Word = Pointers ? PhysicalType{.Form = Form::Pointer} : integer(8U);
-            return Direct(Size <= 8U ? Word : repeated(Form::Array, Word, 2U));
+            return Helper.classifyAArch64();
         }
         if (Windows && (Target.arch() == target::TargetArch::X86_64 || IsReturn))
         {
-            INK_RETURN_IF(!HasShape || Size > 8U || !std::has_single_bit(Size), Result);
-            return Direct(integer(Size));
+            INK_RETURN_IF(!HasShape || Size > 8U || !std::has_single_bit(Size), {});
+            return Helper.makeDirect(integer(Size));
         }
         if (Target.arch() == target::TargetArch::X86_64)
         {
-            Result.ParamRole = LoweredParamRole::IndirectByValPtr;
-            Result.StackAlign = std::max<std::uint64_t>(Layout.ByteAlign, 8U);
-            INK_RETURN_IF(!HasShape || Size > 16U || Shape.HasUnalignedField, Result);
-
-            std::uint32_t GP = 0U;
-            std::uint32_t SSE = 0U;
-            std::vector<PhysicalType> Components;
-            bool UnmappedTail = false;
-            for (std::uint64_t Start = 0U; Start < Size; Start += 8U)
-            {
-                auto Component = classifyEightbyte(Shape, Start, std::min<std::uint64_t>(8U, Size - Start));
-                if (Component.Form == Form::Void)
-                {
-                    // NO_CLASS omits a padding-only eightbyte. Ink preserves those
-                    // bytes in a union, but only a stack copy can transport them.
-                    UnmappedTail |= Shape.HasUnion && Start != 0U && (Shape.Bytes >> Start).any();
-                    continue;
-                }
-                if (Component.Form == Form::Float || Component.Form == Form::Vector)
-                {
-                    ++SSE;
-                }
-                else
-                {
-                    ++GP;
-                }
-                Components.push_back(std::move(Component));
-            }
-            INK_RETURN_IF(Components.empty(), Result);
-            if (!IsReturn)
-            {
-                // Commit both register classes together, including for promoted tail arguments.
-                INK_RETURN_IF(GP > State->RemainingGP || SSE > State->RemainingSSE, Result);
-                State->RemainingGP -= GP;
-                State->RemainingSSE -= SSE;
-            }
-            // A literal return pair must locate its second member at byte eight.
-            if (Components.size() == 2U && Components.front().BitWidth > 0U && Components.front().BitWidth <= 32U && Components.back().BitWidth > 0U && Components.back().BitWidth <= 32U)
-            {
-                Components.front().BitWidth = 64U;
-            }
-            Result.ParamRole = LoweredParamRole::DirectAggregate;
-            Result.HasUnmappedUnionTail = UnmappedTail;
-            Result.StackAlign = 0U;
-            Result.Components = std::move(Components);
-            return Result;
+            return Helper.classifySysVX86_64();
         }
-        INK_RETURN_IF(Target.arch() != target::TargetArch::X86 || IsReturn, Result);
-
-        if (Windows && !IsVariadicTail && Layout.RequiredAlign > 4U)
-        {
-            if (State->RemainingFastCallRegs != 0U)
-            {
-                Result.InReg = true;
-                --State->RemainingFastCallRegs;
-            }
-            return Result;
-        }
-
-        bool NeedsPadding = false;
-        if (!Windows && State->RemainingFastCallRegs != 0U && !(HasShape && isSingleX86Float(Types, Layouts, Layout.Type)))
-        {
-            const auto Words = Size / 4U + (Size % 4U != 0U);
-            State->RemainingFastCallRegs -= static_cast<std::uint32_t>(std::min<std::uint64_t>(Words, State->RemainingFastCallRegs));
-            NeedsPadding = Words == 1U && State->RemainingFastCallRegs != 0U;
-        }
-        if (HasShape && canExpandX86StackRecord(Types, Layouts, Layout))
-        {
-            Result.ParamRole = LoweredParamRole::ExpandedStackAggregate;
-            Result.AddPadding = NeedsPadding;
-            for (const Slot& Value : Shape.Slots)
-            {
-                Result.Components.push_back(Shape.scalar(Value));
-            }
-            return Result;
-        }
-        Result.ParamRole = LoweredParamRole::IndirectByValPtr;
-        Result.StackAlign = 4U;
-        return Result;
+        INK_RETURN_IF(Target.arch() != target::TargetArch::X86 || IsReturn, {});
+        return Helper.classifyX86();
     }
 } // namespace ink::hir

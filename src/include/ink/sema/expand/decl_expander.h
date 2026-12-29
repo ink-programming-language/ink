@@ -87,6 +87,7 @@ namespace ink::sema
             std::expected<const ExpandedContainer*, ModuleLoadError> getExpandedContainer(hir::DefId ContainerDef, const hir::MonomorphKey* InstanceKey = nullptr);
 
         private:
+            static SemDeclKind methodKind(const frontend::ast::FuncDecl& Fn, core::Name ResolvedName);
             struct PendingContainerEntry
             {
                     ModuleId ModId;

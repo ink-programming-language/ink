@@ -12,29 +12,6 @@ from pathlib import Path
 import sys
 
 
-REQUIRED_EXTENSION_GROUPS = (
-    "AssignmentReachability",
-    "TypeQueryContext",
-    "CoroutineReservations",
-    "AsyncClosureTransfer",
-    "LanguageItems",
-    "BindingOrigins",
-    "PendingSyntax",
-    "DefinitionCoverage",
-    "PhysicalContracts",
-    "OrderedMembers",
-    "TagOccurrence",
-    "StableFields",
-    "LintMask",
-    "NegativeShiftTrap",
-    "LogicalByteRange",
-    "BufferElementTake",
-    "RetainedBytes",
-    "ConcreteExtendKey",
-    "FileAuthority",
-)
-
-
 def validate_registry(data: dict) -> list[str]:
     errors: list[str] = []
 
@@ -107,15 +84,15 @@ def validate_registry(data: dict) -> list[str]:
             continue
         ext_bits.add(bit)
 
-    missing_groups = [name for name in REQUIRED_EXTENSION_GROUPS if name not in ext_group_names]
-    if missing_groups:
-        errors.append(f"missing required extension groups: {', '.join(missing_groups)}")
+    if not ext_group_names:
+        errors.append("extension_features must be a non-empty list")
 
     field_groups = data.get("persistent_field_groups")
     if not isinstance(field_groups, list) or not field_groups:
         errors.append("persistent_field_groups must be a non-empty list")
     else:
         seen_fields: set[str] = set()
+        referenced_groups: set[str] = set()
         for entry in field_groups:
             if not isinstance(entry, dict):
                 errors.append("persistent_field_groups entry must be an object")
@@ -130,6 +107,10 @@ def validate_registry(data: dict) -> list[str]:
             seen_fields.add(field)
             if not isinstance(group, str) or group not in ext_group_names:
                 errors.append(f"persistent field '{field}' is not assigned to a registered extension group ({group!r})")
+            else:
+                referenced_groups.add(group)
+        for unused_group in sorted(ext_group_names - referenced_groups):
+            errors.append(f"extension group '{unused_group}' has no assigned persistent_field_groups entry")
 
     sections = data.get("sections")
     record_kinds = data.get("record_kinds")
@@ -139,7 +120,7 @@ def validate_registry(data: dict) -> list[str]:
 
     sec_ids: set[int] = set()
     sec_names: dict[str, dict] = {}
-    sec_record_owner: dict[str, str] = {}
+    sec_record_counts: dict[str, int] = {}
     for sec in sections:
         if not isinstance(sec, dict):
             errors.append("section entry must be an object")
@@ -155,15 +136,10 @@ def validate_registry(data: dict) -> list[str]:
         if not isinstance(sname, str) or not sname or sname in sec_names:
             errors.append(f"invalid or duplicate section name {sname!r}")
             continue
+        if "records" in sec:
+            errors.append(f"section '{sname}' must not duplicate record membership; declare ownership only on record_kinds[*].section")
         sec_names[sname] = sec
-        recs = sec.get("records")
-        if not isinstance(recs, list) or not recs:
-            errors.append(f"section '{sname}' must list allowed records")
-            continue
-        for rec_name in recs:
-            if rec_name in sec_record_owner:
-                errors.append(f"record '{rec_name}' listed in multiple sections ({sec_record_owner[rec_name]} and {sname})")
-            sec_record_owner[rec_name] = sname
+        sec_record_counts[sname] = 0
 
     rec_ids: set[int] = set()
     rec_names: set[str] = set()
@@ -186,12 +162,12 @@ def validate_registry(data: dict) -> list[str]:
         rec_names.add(rname)
         if rsec not in sec_names:
             errors.append(f"record '{rname}' references unknown section {rsec!r}")
-        elif sec_record_owner.get(rname) != rsec:
-            errors.append(f"record '{rname}' section '{rsec}' disagrees with section registry")
+        else:
+            sec_record_counts[rsec] += 1
 
-    for rec_name in sorted(sec_record_owner):
-        if rec_name not in rec_names:
-            errors.append(f"section '{sec_record_owner[rec_name]}' lists undefined record '{rec_name}'")
+    for sname, count in sorted(sec_record_counts.items()):
+        if count == 0:
+            errors.append(f"section '{sname}' has no assigned record_kinds")
 
     return errors
 

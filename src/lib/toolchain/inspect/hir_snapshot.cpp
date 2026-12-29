@@ -1,6 +1,7 @@
 #include "ink/toolchain/inspect/hir_snapshot.h"
 
 #include "ink/core/name/name_pool.h"
+#include "ink/core/support/hex.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/hir/hir_expr.h"
 #include "ink/hir/hir_stmt.h"
@@ -20,19 +21,6 @@ namespace ink::toolchain::inspect
 {
     namespace
     {
-        std::string bytesToHex(std::span<const std::uint8_t> Bytes)
-        {
-            static constexpr char Hex[] = "0123456789abcdef";
-            std::string Out;
-            Out.reserve(Bytes.size() * 2U);
-            for (const std::uint8_t B : Bytes)
-            {
-                Out.push_back(Hex[(B >> 4U) & 0xFU]);
-                Out.push_back(Hex[B & 0xFU]);
-            }
-            return Out;
-        }
-
         class SnapshotBuilder final
         {
             public:
@@ -75,7 +63,7 @@ namespace ink::toolchain::inspect
                         fail(Header ? "missing stable declaration key for " + std::string(core::NamePool::instance().text(Header->Name)) + " (kind " + std::to_string(static_cast<int>(Header->Kind)) + ")" : "missing declaration header");
                         return {};
                     }
-                    std::string Key = bytesToHex(Bytes);
+                    std::string Key = core::toLowerHex(Bytes);
                     if (Instance)
                     {
                         const auto Arguments = Encoder.encodeInstanceKey(Instance);
@@ -83,7 +71,7 @@ namespace ink::toolchain::inspect
                         {
                             fail("missing instance key");
                         }
-                        Key += "/" + bytesToHex(Arguments);
+                        Key += "/" + core::toLowerHex(Arguments);
                     }
                     return Key;
                 }
@@ -130,7 +118,7 @@ namespace ink::toolchain::inspect
                             fail("missing semantic type");
                         }
                     }
-                    return bytesToHex(Encoded.Bytes);
+                    return core::toLowerHex(Encoded.Bytes);
                 }
 
                 static std::string moduleSource(const sema::ModuleInterface& Module)
@@ -369,7 +357,7 @@ namespace ink::toolchain::inspect
                     }
                     if (Val.PackedElements)
                     {
-                        Out << "packed=" << bytesToHex(*Val.PackedElements);
+                        Out << "packed=" << core::toLowerHex(*Val.PackedElements);
                     }
                     if (Val.HiddenAttrRecordSlotId != sema::ComptimeValue::InvalidIndex)
                     {
@@ -462,7 +450,7 @@ namespace ink::toolchain::inspect
                             Out << " type=" << stableTypeKey(Slot.ElementType) << " len=" << Slot.LogicalLength;
                             if (Slot.PackedElements)
                             {
-                                Out << bytesToHex(*Slot.PackedElements);
+                                Out << core::toLowerHex(*Slot.PackedElements);
                             }
                             for (const auto& Item : Slot.Elements)
                             {
@@ -472,7 +460,7 @@ namespace ink::toolchain::inspect
                     }
                     else if (P.Origin == sema::PtrOriginKind::StaticReadonlyBytes)
                     {
-                        Out << " bytes=" << bytesToHex(Session.constValPool().getReadonlyBytes(P.AllocOrBlobId));
+                        Out << " bytes=" << core::toLowerHex(Session.constValPool().getReadonlyBytes(P.AllocOrBlobId));
                     }
                     return Out.str() + ")";
                 }
@@ -877,7 +865,7 @@ namespace ink::toolchain::inspect
                             }
                             else if (const auto* Intr = C.intrinsicTarget())
                             {
-                                Out << "intrinsic:" << hir::intrinsicKindName(Intr->Kind) << "#" << Intr->SubOp << " ty=" << stableTypeKey(Intr->TargetType) << " element_init=" << formatExpr(Intr->ElementInit);
+                                Out << "intrinsic:" << hir::intrinsicKindName(Intr->Kind) << "#" << Intr->rawSubOp() << " ty=" << stableTypeKey(Intr->TargetType) << " element_init=" << formatExpr(Intr->ElementInit);
                                 if (Intr->DirectCallee.valid())
                                 {
                                     Out << " callee=" << stableDeclKey(Intr->DirectCallee, Intr->CalleeInstance);

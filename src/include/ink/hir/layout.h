@@ -127,6 +127,7 @@ namespace ink::hir
             void storeInterfaceTable(TypeId ImplType, TypeId InterfaceType, InterfaceTableLayout ITable);
 
             const NominalTypeInfo* findNominalInfo(TypeId Type) const noexcept;
+            bool isDerivedOrSameClass(TypeId Candidate, TypeId Base) const noexcept;
             const TypeLayout* findLayout(TypeId Type) const noexcept;
             ClosureStorageMode closureStorageMode(TypeId ClosureType) const noexcept;
             const VTableLayout* findClassVTable(TypeId ClassType) const noexcept;

@@ -825,6 +825,7 @@ namespace ink::sema
         if (Header.Kind == SemDeclKind::Function || Header.Kind == SemDeclKind::Method || Header.Kind == SemDeclKind::BuiltinIntrinsic)
         {
             INK_RETURN_IF(Header.isInitHook(), errorExpr<core::DiagnosticKind::SemaInitHookDirectReferenceForbidden>(Span, std::string(core::NamePool::instance().text(Header.Name))));
+            INK_RETURN_IF(Session.wellKnownItems().identify(Header.Def) == WellKnownItemKind::TakeBufferElementIntrinsic && (Use != ExprUse::Callee || Active->OwnerDef.ModuleIndex != Header.Def.ModuleIndex), errorExpr<core::DiagnosticKind::SemaInvalidBufferTakeSource>(Span, "only a direct call inside the defining collection module is allowed"));
             if (Use == ExprUse::Callee || Decls.size() != 1U || Header.IsTemplate)
             {
                 Out.Payload = CheckedExprResult::OverloadSet(Decls.begin(), Decls.end());
@@ -1589,6 +1590,7 @@ namespace ink::sema
         Sig.Spelling = frontend::ast::FuncTypeSpelling::Func;
         CheckedExprResult Out;
         Out.Type = Session.typeTable().internFunc(Sig);
+        INK_RETURN_IF(Session.wellKnownItems().identify(Win.Header->Def) == WellKnownItemKind::TakeBufferElementIntrinsic, errorExpr<core::DiagnosticKind::SemaInvalidBufferTakeSource>(Span, "the buffer transfer primitive has no function value"));
         Out.Payload = Active->Builder->buildFuncRef(Win.Header->Def, Win.Key, Out.Type, Span);
         Out.ConstValue = Session.constValPool().intern(ComptimeValue::makeFuncSym(Out.Type, Win.Header->Def, Win.Key));
         enqueueIfInstantiated(Win.Header->Def, Win.Key, Span);
@@ -1699,6 +1701,7 @@ namespace ink::sema
         INK_RETURN_IF(Win.Header->IsComptime && !Active->IsComptimeOnly, errorExpr<core::DiagnosticKind::SemaComptimeFuncCalledInRuntime>(Span, Name));
         CheckedExprResult Out;
         Out.Type = ExpectedFuncType;
+        INK_RETURN_IF(Session.wellKnownItems().identify(Win.Header->Def) == WellKnownItemKind::TakeBufferElementIntrinsic, errorExpr<core::DiagnosticKind::SemaInvalidBufferTakeSource>(Span, "the buffer transfer primitive has no function value"));
         Out.Payload = Active->Builder->buildFuncRef(Win.Header->Def, Win.Key, ExpectedFuncType, Span);
         Out.ConstValue = Session.constValPool().intern(ComptimeValue::makeFuncSym(ExpectedFuncType, Win.Header->Def, Win.Key));
         enqueueIfInstantiated(Win.Header->Def, Win.Key, Span);
@@ -1998,7 +2001,7 @@ namespace ink::sema
             const std::array<const hir::HirExpr*, 2U> ArgsArr = {Lhs.expression(), Rhs.expression()};
             constexpr std::array<std::uint32_t, 2U> MapArr = {0U, 1U};
             hir::HirCallDesc Call;
-            Call.Target = hir::HirIntrinsicCallTarget{.Kind = hir::HirIntrinsicKind::RuntimeReflectOp, .SubOp = static_cast<std::uint16_t>(hir::HirRuntimeReflectOpKind::HandleEqual), .TargetType = Lhs.Type};
+            Call.Target = hir::HirIntrinsicCallTarget{.Kind = hir::HirIntrinsicKind::RuntimeReflectOp, .SubOp = hir::HirRuntimeReflectOpKind::HandleEqual, .TargetType = Lhs.Type};
             Call.OrderedEvalArgs = ArgsArr;
             Call.ParamToEvalOrderMap = MapArr;
             Call.ResultType = BoolTy;
@@ -2672,19 +2675,36 @@ namespace ink::sema
         const auto TargetType = Types.resolveTypeNode(Expr.TargetType, CurrentScope, {}, TypePositionKind::GeneralTypeExpr, nullptr, Active->IsComptimeOnly || Lhs.Type == Table.builtinMetaType());
         INK_RETURN_IF(TargetType == Err.Type, Err);
 
-        // Compile-time type value test: T is U.
-        if (Lhs.Type == Table.builtinMetaType() && Lhs.ConstValue)
+        // Compile-time type value test: T is U / T !is U.
+        if (Lhs.Type == Table.builtinMetaType())
         {
-            const hir::TypeId T = Session.constValPool().get(*Lhs.ConstValue).metaTypeValue();
-            const hir::TypeId U = TargetType;
-            const bool UClass = hir::hasTypeFlag(Table.get(U).Flags, hir::TypeFlags::IsClass);
-            const bool UIface = hir::hasTypeFlag(Table.get(U).Flags, hir::TypeFlags::IsInterface);
-            bool Match = (T == U) || (UClass && ConversionChecker::isDerivedClassOf(Session, T, U)) || (UIface && ConversionChecker::implementsInterface(Session, T, U));
-            if (Expr.Negated)
+            if (Lhs.ConstValue)
             {
-                Match = !Match;
+                const hir::TypeId T = Session.constValPool().get(*Lhs.ConstValue).metaTypeValue();
+                const hir::TypeId U = TargetType;
+                const bool UClass = hir::hasTypeFlag(Table.get(U).Flags, hir::TypeFlags::IsClass);
+                const bool UIface = hir::hasTypeFlag(Table.get(U).Flags, hir::TypeFlags::IsInterface);
+                bool Match = (T == U) || (UClass && ConversionChecker::isDerivedClassOf(Session, T, U)) || (UIface && ConversionChecker::implementsInterface(Session, T, U));
+                if (Expr.Negated)
+                {
+                    Match = !Match;
+                }
+                return buildConstantRvalue(Session.constValPool().intern(ComptimeValue::makeBool(BoolTy, Match)), Span);
             }
-            return buildConstantRvalue(Session.constValPool().intern(ComptimeValue::makeBool(BoolTy, Match)), Span);
+            if (Lhs.expression() != nullptr)
+            {
+                const auto TargetVal = Session.constValPool().intern(ComptimeValue::makeMetaType(Table.builtinMetaType(), TargetType));
+                const auto* RhsExpr = Active->Builder->buildConstVal(TargetVal, Table.builtinMetaType(), hir::PlaceCategory::Rvalue, Expr.TargetType->getSourceRange());
+                const hir::HirExpr* ResultExpr = Active->Builder->buildMetaTypeIs(Lhs.expression(), RhsExpr, Span);
+                if (Expr.Negated)
+                {
+                    ResultExpr = Active->Builder->buildUnaryArith(hir::HirUnaryOpKind::LogicalNot, ResultExpr, BoolTy, Span);
+                }
+                CheckedExprResult Result;
+                Result.Type = BoolTy;
+                Result.Payload = ResultExpr;
+                return Result;
+            }
         }
 
         // Runtime value test: expr is TargetType / expr !is TargetType.

@@ -984,7 +984,7 @@ namespace ink::hir
         return Node;
     }
 
-    const HirExpr* HirBuilder::buildEvalQuote(frontend::ast::CodeSlotKind SlotKind, std::uint32_t QuoteTemplateId, std::span<const HirQuoteArg> OrderedArgs, TypeId ResultType, core::SourceRange Span)
+    const HirExpr* HirBuilder::buildEvalQuote(core::CodeSlotKind SlotKind, std::uint32_t QuoteTemplateId, std::span<const HirQuoteArg> OrderedArgs, TypeId ResultType, core::SourceRange Span)
     {
         auto* Node = createExpr<HirExprKind::EvalQuote>(ResultType, Span);
         Node->SlotKind = SlotKind;

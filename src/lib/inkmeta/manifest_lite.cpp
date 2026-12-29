@@ -1,6 +1,8 @@
+#include "ink/lexical/identifier.h"
 #include "ink/inkmeta/manifest_lite.h"
 
 #include "ink/core/support/macro_utils.h"
+#include "ink/core/support/expected.h"
 
 #include <algorithm>
 #include <array>
@@ -117,30 +119,8 @@ namespace ink::inkmeta
 
         bool isValidCanonicalFeatureName(std::string_view Name) noexcept
         {
-            if (Name.empty())
-            {
-                return false;
-            }
-            auto isStart = [](unsigned char Ch) noexcept
-            {
-                return (Ch >= 'a' && Ch <= 'z') || (Ch >= 'A' && Ch <= 'Z') || Ch == '_';
-            };
-            auto isContinue = [](unsigned char Ch) noexcept
-            {
-                return (Ch >= 'a' && Ch <= 'z') || (Ch >= 'A' && Ch <= 'Z') || (Ch >= '0' && Ch <= '9') || Ch == '_' || Ch == '-';
-            };
-            if (!isStart(static_cast<unsigned char>(Name.front())))
-            {
-                return false;
-            }
-            for (std::size_t I = 1U; I < Name.size(); ++I)
-            {
-                if (!isContinue(static_cast<unsigned char>(Name[I])))
-                {
-                    return false;
-                }
-            }
-            return true;
+            const auto Normalized = lexical::normalizeIdentifierSegment(Name);
+            return Normalized && *Normalized == Name;
         }
 
         bool isKnownBootstrapModeName(std::string_view Name) noexcept
@@ -169,8 +149,24 @@ namespace ink::inkmeta
         return Text;
     }
 
-    std::expected<std::vector<std::uint8_t>, MetaError> readContainerBlobBytes(const InkMetaContainerReader& Reader, LocalRef Ref, std::string_view ArtifactPath)
+    std::expected<FrozenByteView, MetaError> readContainerBlobView(const InkMetaContainerReader& Reader, LocalRef Ref, std::string_view ArtifactPath)
     {
+        const auto RawView = [&](LocalRef Raw) -> std::expected<FrozenByteView, MetaError>
+        {
+            INK_TRY_ASSIGN(auto View, Reader.recordView(Raw, MetaRecordKind::RawByteBlob));
+            // A framed byte length is ULEB32. Read the prefix independently of the blob's size.
+            constexpr std::size_t MaxPrefix = (std::numeric_limits<std::uint32_t>::digits + 6U) / 7U;
+            std::array<std::uint8_t, MaxPrefix> Buffer{};
+            const auto Prefix = std::span(Buffer).first(static_cast<std::size_t>(std::min<std::uint64_t>(Buffer.size(), View->size())));
+            INK_TRY(View->read(0, Prefix));
+            RecordPayloadReader Rec(Prefix);
+            std::uint32_t Length = 0;
+            if (!Rec.readULEB32(Length) || Length > MaxRawByteBlobSize || Rec.cursor() + static_cast<std::uint64_t>(Length) != View->size())
+            {
+                return std::unexpected(makeManifestError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed RawByteBlob record", Raw.SectionKind, Raw.RecordIndex));
+            }
+            return makeSubrangeFrozenBytes(std::move(View), Rec.cursor(), Length);
+        };
         auto Kind = Reader.recordKind(Ref);
         if (!Kind)
         {
@@ -183,17 +179,7 @@ namespace ink::inkmeta
         }
         if (*Kind == MetaRecordKind::RawByteBlob)
         {
-            auto Rec = Reader.readRecord(Ref, MetaRecordKind::RawByteBlob);
-            if (!Rec)
-            {
-                return std::unexpected(std::move(Rec.error()));
-            }
-            std::span<const std::uint8_t> Slice;
-            if (!Rec->readFramedBytes(Slice) || !Rec->atEnd())
-            {
-                return std::unexpected(makeManifestError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed RawByteBlob record", Ref.SectionKind, Ref.RecordIndex));
-            }
-            return std::vector<std::uint8_t>(Slice.begin(), Slice.end());
+            return RawView(Ref);
         }
         if (*Kind == MetaRecordKind::ChunkedByteBlob)
         {
@@ -208,75 +194,44 @@ namespace ink::inkmeta
             {
                 return std::unexpected(makeManifestError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed ChunkedByteBlob header", Ref.SectionKind, Ref.RecordIndex));
             }
-            if (TotalLength <= MaxRawByteBlobSize || ChunkCount < 2U)
+            const auto Plan = planBlobStorage(TotalLength, ArtifactPath);
+            if (!Plan || !Plan->IsChunked || Plan->ChunkCount != ChunkCount || static_cast<std::uint64_t>(ChunkCount) * LocalRefByteSize != Rec->remaining())
             {
-                return std::unexpected(makeManifestError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "ChunkedByteBlob must represent > MaxRawByteBlobSize across >= 2 chunks", Ref.SectionKind, Ref.RecordIndex));
+                return std::unexpected(makeManifestError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "inconsistent ChunkedByteBlob length or chunk count", Ref.SectionKind, Ref.RecordIndex));
             }
-            if (static_cast<std::uint64_t>(ChunkCount) * LocalRefByteSize > Rec->remaining())
-            {
-                return std::unexpected(makeManifestError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "ChunkedByteBlob chunk count exceeds remaining payload bytes", Ref.SectionKind, Ref.RecordIndex));
-            }
-            std::vector<LocalRef> ChunkRefs;
-            ChunkRefs.reserve(ChunkCount);
-            for (std::uint32_t I = 0U; I < ChunkCount; ++I)
+            std::vector<FrozenByteView> Parts;
+            for (std::uint32_t I = 0; I < ChunkCount; ++I)
             {
                 LocalRef ChunkRef;
                 if (!Rec->readLocalRef(ChunkRef) || !ChunkRef.isValid())
                 {
                     return std::unexpected(makeManifestError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "invalid chunk reference in ChunkedByteBlob", Ref.SectionKind, Ref.RecordIndex));
                 }
-                ChunkRefs.push_back(ChunkRef);
-            }
-            if (!Rec->atEnd())
-            {
-                return std::unexpected(makeManifestError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "trailing bytes in ChunkedByteBlob", Ref.SectionKind, Ref.RecordIndex));
-            }
-            if (TotalLength > 512ULL * 1024ULL * 1024ULL)
-            {
-                MetaError IoErr;
-                IoErr.Kind = MetaErrorKind::Io;
-                IoErr.IoStage = MetaIoStage::Read;
-                IoErr.ArtifactPath = std::string(ArtifactPath);
-                IoErr.Section = Ref.SectionKind;
-                IoErr.RecordIndex = Ref.RecordIndex;
-                IoErr.Message = "ChunkedByteBlob contiguous read exceeds host memory budget";
-                return std::unexpected(std::move(IoErr));
-            }
-            std::vector<std::uint8_t> Combined;
-            Combined.reserve(static_cast<std::size_t>(TotalLength));
-            std::uint64_t Sum = 0ULL;
-            for (std::size_t I = 0U; I < ChunkRefs.size(); ++I)
-            {
-                auto ChunkRec = Reader.readRecord(ChunkRefs[I], MetaRecordKind::RawByteBlob);
-                if (!ChunkRec)
+                INK_TRY_ASSIGN(auto Chunk, RawView(ChunkRef));
+                const auto Expected = I + 1 == ChunkCount ? Plan->LastChunkBytes : MaxRawByteBlobSize;
+                if (Chunk->size() != Expected)
                 {
-                    return std::unexpected(std::move(ChunkRec.error()));
+                    return std::unexpected(makeManifestError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "invalid chunk length inside ChunkedByteBlob", ChunkRef.SectionKind, ChunkRef.RecordIndex));
                 }
-                std::span<const std::uint8_t> Slice;
-                if (!ChunkRec->readFramedBytes(Slice) || !ChunkRec->atEnd())
-                {
-                    return std::unexpected(makeManifestError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed chunk RawByteBlob", ChunkRefs[I].SectionKind, ChunkRefs[I].RecordIndex));
-                }
-                const bool IsLast = (I + 1U == ChunkRefs.size());
-                if ((!IsLast && Slice.size() != MaxRawByteBlobSize) || (IsLast && (Slice.empty() || Slice.size() > MaxRawByteBlobSize)))
-                {
-                    return std::unexpected(makeManifestError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "invalid chunk length inside ChunkedByteBlob", ChunkRefs[I].SectionKind, ChunkRefs[I].RecordIndex));
-                }
-                const auto NextSum = checkedAddU64(Sum, Slice.size(), "ChunkedByteBlob total length", ArtifactPath);
-                if (!NextSum)
-                {
-                    return std::unexpected(makeManifestError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "ChunkedByteBlob length overflow", Ref.SectionKind, Ref.RecordIndex));
-                }
-                Sum = *NextSum;
-                Combined.insert(Combined.end(), Slice.begin(), Slice.end());
+                Parts.push_back(std::move(Chunk));
             }
-            if (Sum != TotalLength)
-            {
-                return std::unexpected(makeManifestError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "ChunkedByteBlob chunk sum does not match declared ByteLength", Ref.SectionKind, Ref.RecordIndex));
-            }
-            return Combined;
+            return makeSegmentedFrozenBytes(std::move(Parts));
         }
         return std::unexpected(makeManifestError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "expected RawByteBlob or ChunkedByteBlob record", Ref.SectionKind, Ref.RecordIndex));
+    }
+
+    std::expected<std::vector<std::uint8_t>, MetaError> readContainerBlobBytes(const InkMetaContainerReader& Reader, LocalRef Ref, std::string_view ArtifactPath)
+    {
+        INK_TRY_ASSIGN(auto View, readContainerBlobView(Reader, Ref, ArtifactPath));
+        auto Bytes = readAllFrozenBytes(*View);
+        if (!Bytes)
+        {
+            auto& Error = Bytes.error();
+            Error.ArtifactPath = ArtifactPath;
+            Error.Section = Ref.SectionKind;
+            Error.RecordIndex = Ref.RecordIndex;
+        }
+        return Bytes;
     }
 
     std::expected<PackageManifestLite, MetaError> readPackageManifestLite(const InkMetaContainerReader& Reader, std::string_view ArtifactPath, std::optional<std::string_view> ExpectedPackageName)

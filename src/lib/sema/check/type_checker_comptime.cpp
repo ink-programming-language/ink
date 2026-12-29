@@ -16,6 +16,7 @@
 #include "ink/sema/query/query_engine.h"
 #include "ink/sema/resolve/hygiene_table.h"
 #include "ink/sema/resolve/name_resolver.h"
+#include "ink/sema/resolve/operator_protocol.h"
 #include "ink/sema/session/module_interface.h"
 #include "ink/sema/session/sem_decl.h"
 #include "ink/sema/session/sema_context.h"
@@ -267,6 +268,30 @@ namespace ink::sema
             return std::nullopt;
         }
         return std::move(*Res);
+    }
+
+    bool TypeChecker::expandExprSpliceSequence(const frontend::ast::SpliceExpr& Splice, ScopeId CurrentScope, core::SourceRange Span, std::vector<const frontend::ast::Expr*>& OutExprs)
+    {
+        const auto Val = resolveSpliceConstant(Splice, CurrentScope);
+        INK_RETURN_IF(!Val, false);
+        const HygieneId SiteHyg = Active->CurrentHygiene.valid() ? Active->CurrentHygiene : Session.hygieneTable().rootHygieneForModule(Active->OwnerModule);
+        QuoteSpliceEngine Engine(Session, Evaluator);
+        auto Seq = Engine.spliceSequence(*Val, frontend::ast::CodeSlotKind::Expr, SiteHyg, Active->OwnerModule, Splice.DollarTokenOrdinal, Active->Source, Span);
+        if (!Seq)
+        {
+            Session.diagEmitter().emitErrorDiagnostic(std::move(Seq.error()));
+            return false;
+        }
+        std::uint32_t Index = 0U;
+        for (const SplicedCodeSlot& Item : *Seq)
+        {
+            if (Item.Slot.Expression != nullptr)
+            {
+                Active->SplicedExpressions[Item.Slot.Expression] = {Item.AppliedHygiene, Item.CallSiteHygiene, {ExpansionPointKind::Splice, expressionModule(), Splice.DollarTokenOrdinal, Index++}};
+                OutExprs.push_back(Item.Slot.Expression);
+            }
+        }
+        return true;
     }
 
     TypeChecker::StmtOutcome TypeChecker::appendSpliceStmtItem(const frontend::ast::SpliceExpr& Splice, bool IsPackExpansion, ScopeId CurrentScope, hir::CleanupScopeId CurrentCleanup, std::vector<const hir::HirStmt*>& Output, core::SourceRange Span)
@@ -1029,10 +1054,10 @@ namespace ink::sema
                 const GenericCallContext Context{.CallScope = Parent, .DefaultHostInstance = Table.get(Type).InstanceKey, .HostInstances = &Hosts};
                 return Overloads.resolveLayeredCall(Name, Layers, {}, {}, true, Source, Span, true, Receiver.expression(), {}, {}, &Context);
             };
-            const auto Iter = Resolve("__iter__", Checked.Type, hir::PlaceCategory::ConstPlace);
+            const auto Iter = Resolve(protocolName(ProtocolMethod::Iter), Checked.Type, hir::PlaceCategory::ConstPlace);
             INK_RETURN_IF(!Iter, Invalid("expected an iterable compile-time source"));
             const auto IterType = Iter->Detail->Signature.CanonicalSig.ReturnType;
-            const auto Next = Resolve("__next__", IterType, hir::PlaceCategory::MutablePlace);
+            const auto Next = Resolve(protocolName(ProtocolMethod::Next), IterType, hir::PlaceCategory::MutablePlace);
             INK_RETURN_IF(!Next, Invalid("iterator has no applicable __next__"));
             const auto OptType = Next->Detail->Signature.CanonicalSig.ReturnType;
             const auto Methods = findIterationMethods(Session, OptType, Source, Span);

@@ -345,9 +345,13 @@ namespace ink::codegen
                 INK_RETURN_UNEXPECTED_IF(I != 0U && Providers[I - 1U].SymbolName == Provider.SymbolName, InitFailed("conflicting providers for native import '" + Provider.SymbolName + "'"));
             }
         }
-        if (Effective.RelocModel == RelocModelKind::Default && (Triple.isOSLinux() || Triple.isMacOSX()))
+        if (Effective.RelocModel == RelocModelKind::Default)
         {
-            Effective.RelocModel = RelocModelKind::PIC;
+            const RelocModelKind Resolved = resolveDefaultRelocModel(Effective.RelocModel, Effective.Target);
+            if (Resolved == RelocModelKind::PIC)
+            {
+                Effective.RelocModel = Resolved;
+            }
         }
         const bool UnsupportedOptions = debugInfoLevelName(Effective.DebugInfo).empty() || codeGenOptLevelName(Effective.OptLevel).empty() || !supportsModels(Triple, Effective.CodeModel, Effective.RelocModel);
         INK_RETURN_UNEXPECTED_IF(UnsupportedOptions, InitFailed("unsupported debug level, optimization level or target model combination"));

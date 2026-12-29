@@ -3,7 +3,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     project(ink_runtime LANGUAGES C)
 endif()
 
-add_library(ink_runtime STATIC heap.c trap.c exit_service.c string.c float_format.c mutex.c task_runtime.c)
+add_library(ink_runtime STATIC heap.c trap.c exit_service.c string.c float_format.c mutex.c task_executor.c task_group.c task_combinators.c task_callback.c task_threadpool.c generator.c)
 add_library(ink::runtime ALIAS ink_runtime)
 
 target_compile_features(ink_runtime PUBLIC c_std_11)
@@ -21,4 +21,13 @@ endif()
 if(NOT WIN32)
     find_package(Threads REQUIRED)
     target_link_libraries(ink_runtime PUBLIC Threads::Threads)
+endif()
+
+include(GNUInstallDirs)
+install(TARGETS ink_runtime ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/../../include/ink/runtime/runtime.h" "${CMAKE_CURRENT_SOURCE_DIR}/../../include/ink/runtime/task_api.def" "${CMAKE_CURRENT_SOURCE_DIR}/../../include/ink/runtime/trap_event.h" DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/ink/runtime")
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/../../include/ink/core/support/trap_codes.def" DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/ink/core/support")
+
+if(NOT CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../../std/" DESTINATION "${CMAKE_INSTALL_DATADIR}/ink/std" FILES_MATCHING PATTERN "*.ink" PATTERN "std_build_manifest.json")
 endif()

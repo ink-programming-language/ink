@@ -103,142 +103,9 @@ namespace ink::toolchain::docgen
             return Out;
         }
 
-        std::string renderItemSignature(sema::SemaSession& Session, const sema::SemDeclHeader& Header)
+        std::string renderItemSignature(const sema::SemaSession& Session, const sema::SemDeclHeader& Header)
         {
-            std::ostringstream Os;
-            Os << visibilityPrefix(Header.Visibility);
-            if (Header.IsStatic)
-            {
-                Os << "static ";
-            }
-            if (Header.IsComptime)
-            {
-                Os << "comptime ";
-            }
-            if (Header.IsAsync)
-            {
-                Os << "async ";
-            }
-            if (Header.IsGenerator)
-            {
-                Os << "generator ";
-            }
-
-            const std::string_view NameStr = core::NamePool::instance().text(Header.Name);
-            switch (Header.Kind)
-            {
-            case sema::SemDeclKind::Function:
-            case sema::SemDeclKind::Method:
-            case sema::SemDeclKind::Constructor:
-                {
-                    Os << "func " << NameStr << "(";
-                    const sema::SemFunctionDetail* Detail = Session.findFunctionDetail(Header.Def);
-                    if (Detail != nullptr)
-                    {
-                        bool First = true;
-                        if (Detail->Signature.HasReceiver)
-                        {
-                            if (Detail->Signature.ReceiverIsMutRef)
-                            {
-                                Os << "ref self";
-                            }
-                            else if (Detail->Signature.ReceiverIsConstRef)
-                            {
-                                Os << "const ref self";
-                            }
-                            else
-                            {
-                                Os << "self";
-                            }
-                            First = false;
-                        }
-                        const std::size_t ParamCount = std::max(Detail->Signature.Params.size(), Detail->Signature.CanonicalSig.Params.size());
-                        for (std::size_t I = 0U; I < ParamCount; ++I)
-                        {
-                            if (!First)
-                            {
-                                Os << ", ";
-                            }
-                            First = false;
-                            if (I < Detail->Signature.Params.size() && !Detail->Signature.Params[I].IsAnonymous && Detail->Signature.Params[I].Name != core::NAME_None)
-                            {
-                                Os << core::NamePool::instance().text(Detail->Signature.Params[I].Name) << ": ";
-                            }
-                            const hir::TypeId ParamTy = I < Detail->Signature.CanonicalSig.Params.size() ? Detail->Signature.CanonicalSig.Params[I].Type : (I < Detail->Signature.Params.size() ? Detail->Signature.Params[I].Type : hir::TypeId{});
-                            Os << (ParamTy.valid() ? sema::formatTypeName(Session, ParamTy) : "<unknown>");
-                        }
-                        if (Detail->Signature.CanonicalSig.IsCVariadic)
-                        {
-                            if (!First)
-                            {
-                                Os << ", ";
-                            }
-                            Os << "...";
-                        }
-                        Os << ") -> ";
-                        const hir::TypeId RetTy = Detail->Signature.CanonicalSig.ReturnType;
-                        Os << (RetTy.valid() ? sema::formatTypeName(Session, RetTy) : "void");
-                    }
-                    else
-                    {
-                        Os << ")";
-                    }
-                    break;
-                }
-            case sema::SemDeclKind::Struct:
-                Os << "struct " << NameStr;
-                break;
-            case sema::SemDeclKind::Class:
-                Os << "class " << NameStr;
-                break;
-            case sema::SemDeclKind::Union:
-                Os << "union " << NameStr;
-                break;
-            case sema::SemDeclKind::Enum:
-                Os << "enum " << NameStr;
-                break;
-            case sema::SemDeclKind::Interface:
-                Os << "interface " << NameStr;
-                break;
-            case sema::SemDeclKind::TypeAlias:
-                {
-                    Os << "using " << NameStr;
-                    if (const auto* Alias = Session.findTypeAliasDetail(Header.Def); Alias != nullptr && Alias->ResolvedTargetType.valid())
-                    {
-                        Os << " = " << sema::formatTypeName(Session, Alias->ResolvedTargetType);
-                    }
-                    break;
-                }
-            case sema::SemDeclKind::GlobalVar:
-            case sema::SemDeclKind::StaticField:
-            case sema::SemDeclKind::Field:
-                {
-                    const auto* Var = Session.findVarDetail(Header.Def);
-                    if (Header.Kind != sema::SemDeclKind::Field)
-                    {
-                        Os << (Var != nullptr && Var->Mutability == frontend::ast::MutabilityKind::Var ? "var " : "const ");
-                    }
-                    Os << NameStr;
-                    if (Var != nullptr && Var->Type.valid())
-                    {
-                        Os << ": " << sema::formatTypeName(Session, Var->Type);
-                    }
-                    break;
-                }
-            case sema::SemDeclKind::EnumVariant:
-                Os << NameStr;
-                break;
-            case sema::SemDeclKind::Attribute:
-                Os << "attribute " << NameStr;
-                break;
-            case sema::SemDeclKind::Decorator:
-                Os << "decorator " << NameStr;
-                break;
-            default:
-                Os << NameStr;
-                break;
-            }
-            return Os.str();
+            return renderDeclSignature(Session, Header, DeclSignatureStyle::Doc);
         }
 
         // Percent-decode UTF-8 once; '+' remains literal per arch-quality-doc-links.
@@ -631,24 +498,227 @@ namespace ink::toolchain::docgen
             return Out;
         }
 
-        core::Diagnostic metaErrToDiag(const inkmeta::MetaError& Err)
+        struct ScopedStoreBindings final
         {
-            switch (Err.Kind)
-            {
-            case inkmeta::MetaErrorKind::ContainerCorrupted:
-                return core::makeDiagnostic<core::DiagnosticKind::InkMetaContainerCorrupted>({}, Err.ArtifactPath, Err.Message);
-            case inkmeta::MetaErrorKind::InvalidRecordPayload:
-                return core::makeDiagnostic<core::DiagnosticKind::InkMetaInvalidRecordPayload>({}, Err.ArtifactPath, Err.Message);
-            case inkmeta::MetaErrorKind::IncompatibleDependency:
-                return core::makeDiagnostic<core::DiagnosticKind::InkMetaIncompatibleDependency>({}, Err.ArtifactPath, Err.Message);
-            case inkmeta::MetaErrorKind::CapacityExceeded:
-                return core::makeDiagnostic<core::DiagnosticKind::InkMetaCapacityExceeded>({}, Err.ArtifactPath, Err.Message);
-            case inkmeta::MetaErrorKind::Io:
-                return core::makeDiagnostic<core::DiagnosticKind::DriverSourceReadFailed>({}, Err.ArtifactPath, Err.Message);
-            }
-            return core::makeDiagnostic<core::DiagnosticKind::InkMetaContainerCorrupted>({}, Err.ArtifactPath, Err.Message);
-        }
+                inkmeta::PackageMetadataStore& RootStore;
+
+                explicit ScopedStoreBindings(inkmeta::PackageMetadataStore& Store) noexcept
+                    : RootStore(Store)
+                {
+                }
+
+                ~ScopedStoreBindings() noexcept
+                {
+                    RootStore.clearSessionBindings();
+                    for (inkmeta::PackageMetadataStore* Dep : RootStore.resolvedDependencies())
+                    {
+                        if (Dep != nullptr)
+                        {
+                            Dep->clearSessionBindings();
+                        }
+                    }
+                }
+
+                ScopedStoreBindings(const ScopedStoreBindings&) = delete;
+                ScopedStoreBindings& operator=(const ScopedStoreBindings&) = delete;
+        };
     } // namespace
+
+    std::string renderDeclSignature(const sema::SemaSession& Session, const sema::SemDeclHeader& Header, DeclSignatureStyle Style)
+    {
+        const bool IsIde = Style == DeclSignatureStyle::Ide;
+        std::ostringstream Os;
+        Os << visibilityPrefix(Header.Visibility);
+        if (IsIde)
+        {
+            if (Header.IsComptime)
+            {
+                Os << "comptime ";
+            }
+            if (Header.IsStatic)
+            {
+                Os << "static ";
+            }
+        }
+        else
+        {
+            if (Header.IsStatic)
+            {
+                Os << "static ";
+            }
+            if (Header.IsComptime)
+            {
+                Os << "comptime ";
+            }
+        }
+        if (Header.IsAsync)
+        {
+            Os << "async ";
+        }
+        if (Header.IsGenerator)
+        {
+            Os << "generator ";
+        }
+
+        const std::string_view NameStr = (IsIde && Header.Name == core::NAME_None) ? std::string_view("<anon>") : core::NamePool::instance().text(Header.Name);
+        switch (Header.Kind)
+        {
+        case sema::SemDeclKind::Function:
+        case sema::SemDeclKind::Method:
+        case sema::SemDeclKind::Constructor:
+        case sema::SemDeclKind::DeinitMethod:
+            {
+                if (IsIde && Header.Kind == sema::SemDeclKind::Constructor)
+                {
+                    Os << "init ";
+                }
+                else if (IsIde && Header.Kind == sema::SemDeclKind::DeinitMethod)
+                {
+                    Os << "deinit ";
+                }
+                else
+                {
+                    Os << "func ";
+                }
+                Os << NameStr << "(";
+                const sema::SemFunctionDetail* Detail = Session.findFunctionDetail(Header.Def);
+                if (Detail != nullptr)
+                {
+                    bool First = true;
+                    if (Detail->Signature.HasReceiver)
+                    {
+                        if (Detail->Signature.ReceiverIsMutRef)
+                        {
+                            Os << (IsIde ? "&self" : "ref self");
+                        }
+                        else if (Detail->Signature.ReceiverIsConstRef)
+                        {
+                            Os << (IsIde ? "&const self" : "const ref self");
+                        }
+                        else
+                        {
+                            Os << "self";
+                        }
+                        First = false;
+                    }
+                    const std::size_t ParamCount = IsIde ? Detail->Signature.Params.size() : std::max(Detail->Signature.Params.size(), Detail->Signature.CanonicalSig.Params.size());
+                    for (std::size_t I = 0U; I < ParamCount; ++I)
+                    {
+                        if (!First)
+                        {
+                            Os << ", ";
+                        }
+                        First = false;
+                        if (I < Detail->Signature.Params.size() && !Detail->Signature.Params[I].IsAnonymous && Detail->Signature.Params[I].Name != core::NAME_None)
+                        {
+                            Os << core::NamePool::instance().text(Detail->Signature.Params[I].Name) << ": ";
+                        }
+                        if (IsIde)
+                        {
+                            Os << sema::formatTypeName(Session, Detail->Signature.Params[I].Type);
+                        }
+                        else
+                        {
+                            const hir::TypeId ParamTy = I < Detail->Signature.CanonicalSig.Params.size() ? Detail->Signature.CanonicalSig.Params[I].Type : (I < Detail->Signature.Params.size() ? Detail->Signature.Params[I].Type : hir::TypeId{});
+                            Os << (ParamTy.valid() ? sema::formatTypeName(Session, ParamTy) : "<unknown>");
+                        }
+                    }
+                    if (Detail->Signature.CanonicalSig.IsCVariadic)
+                    {
+                        if (!First)
+                        {
+                            Os << ", ";
+                        }
+                        Os << "...";
+                    }
+                    Os << ") -> ";
+                    const hir::TypeId RetTy = Detail->Signature.CanonicalSig.ReturnType;
+                    if (IsIde)
+                    {
+                        Os << sema::formatTypeName(Session, RetTy);
+                    }
+                    else
+                    {
+                        Os << (RetTy.valid() ? sema::formatTypeName(Session, RetTy) : "void");
+                    }
+                }
+                else
+                {
+                    Os << ")";
+                }
+                break;
+            }
+        case sema::SemDeclKind::Struct:
+            Os << "struct " << NameStr;
+            break;
+        case sema::SemDeclKind::Class:
+            Os << "class " << NameStr;
+            break;
+        case sema::SemDeclKind::Union:
+            Os << "union " << NameStr;
+            break;
+        case sema::SemDeclKind::Enum:
+            Os << "enum " << NameStr;
+            break;
+        case sema::SemDeclKind::Interface:
+            Os << "interface " << NameStr;
+            break;
+        case sema::SemDeclKind::TypeAlias:
+            {
+                Os << "using " << NameStr;
+                if (const auto* Alias = Session.findTypeAliasDetail(Header.Def); Alias != nullptr && Alias->ResolvedTargetType.valid())
+                {
+                    Os << " = " << sema::formatTypeName(Session, Alias->ResolvedTargetType);
+                }
+                break;
+            }
+        case sema::SemDeclKind::GlobalVar:
+        case sema::SemDeclKind::StaticField:
+        case sema::SemDeclKind::Field:
+        case sema::SemDeclKind::LocalVar:
+        case sema::SemDeclKind::Param:
+            {
+                const auto* Var = Session.findVarDetail(Header.Def);
+                if (IsIde)
+                {
+                    if (Var != nullptr)
+                    {
+                        Os << (Var->Mutability == frontend::ast::MutabilityKind::Var ? "var " : "const ") << NameStr << ": " << sema::formatTypeName(Session, Var->Type);
+                    }
+                    else
+                    {
+                        Os << "const " << NameStr;
+                    }
+                }
+                else
+                {
+                    if (Header.Kind != sema::SemDeclKind::Field)
+                    {
+                        Os << (Var != nullptr && Var->Mutability == frontend::ast::MutabilityKind::Var ? "var " : "const ");
+                    }
+                    Os << NameStr;
+                    if (Var != nullptr && Var->Type.valid())
+                    {
+                        Os << ": " << sema::formatTypeName(Session, Var->Type);
+                    }
+                }
+                break;
+            }
+        case sema::SemDeclKind::EnumVariant:
+            Os << NameStr;
+            break;
+        case sema::SemDeclKind::Attribute:
+            Os << "attribute " << NameStr;
+            break;
+        case sema::SemDeclKind::Decorator:
+            Os << "decorator " << NameStr;
+            break;
+        default:
+            Os << NameStr;
+            break;
+        }
+        return Os.str();
+    }
 
     DocModelBuilder::DocModelBuilder(const DocCommentExtractor* Extractor)
         : Extractor(Extractor)
@@ -801,7 +871,7 @@ namespace ink::toolchain::docgen
         core::DiagnosticEngine LocalDiag(LocalSources);
         core::ScopedDiagnosticConsumer Sub(LocalDiag, LocalCollector);
 
-        target::TargetContext Target = target::TargetContext::native();
+        const target::TargetContext Target = inkmeta::targetFromManifest(Manifest);
         Model.TargetTriple = targetSummaryString(Target);
 
         frontend::FrontendContext LocalFrontend(LocalSources, LocalDiag);
@@ -811,6 +881,7 @@ namespace ink::toolchain::docgen
         SessOpts.PackageSemVer = Manifest.PackageSemVer;
         SessOpts.Mode = Manifest.Mode;
         sema::SemaSession Session(SemaCtx, Target, std::move(SessOpts));
+        ScopedStoreBindings CleanupBindings(Store);
 
         // Mount transitive dependency stores first so WireEntityRef resolution works cleanly.
         std::unordered_map<std::string, std::string> KnownExtern;
@@ -826,7 +897,7 @@ namespace ink::toolchain::docgen
         auto Attached = Store.attachModulesToSession(Session);
         if (!Attached)
         {
-            return std::unexpected(metaErrToDiag(Attached.error()));
+            return std::unexpected(inkmeta::metaErrorToDiagnostic(Attached.error()));
         }
 
         // Index optional PublishedDocs strictly by matching BuildUuid + StableDeclKeyBytes.
@@ -908,14 +979,6 @@ namespace ink::toolchain::docgen
         }
 
         validateCrossLinksForModel(Model, Options, KnownExtern);
-        Store.clearSessionBindings();
-        for (inkmeta::PackageMetadataStore* Dep : Store.resolvedDependencies())
-        {
-            if (Dep != nullptr)
-            {
-                Dep->clearSessionBindings();
-            }
-        }
         return Model;
     }
 } // namespace ink::toolchain::docgen

@@ -1,66 +1,29 @@
 #include "ink/toolchain/workspace/lockfile.h"
+#include "ink/toolchain/workspace/workspace_path.h"
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/support/byte_io.h"
+#include "ink/core/support/file_io.h"
+#include "ink/core/support/file_lock.h"
 #include "ink/core/support/hex.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/core/support/native_path.h"
 #include "ink/core/support/sha256.h"
 #include "ink/toolchain/driver/driver_options.h"
-#include "toml_codec.h"
+#include "ink/toolchain/formats/toml_codec.h"
 
 #include <algorithm>
-#include <atomic>
-#include <chrono>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <map>
 #include <set>
 #include <unordered_set>
-
-#if defined(_WIN32)
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#else
-#include <cerrno>
-#include <fcntl.h>
-#include <sys/file.h>
-#include <unistd.h>
-#endif
 
 namespace ink::toolchain::workspace
 {
     namespace
     {
         namespace fs = std::filesystem;
-
-        std::atomic<std::uint64_t> TempSeq{1U};
-
-        std::string toForwardSlashes(std::string Text)
-        {
-            std::replace(Text.begin(), Text.end(), '\\', '/');
-            return Text;
-        }
-
-        std::string utf8Path(const fs::path& Path)
-        {
-            return toForwardSlashes(driver::pathToUtf8(Path));
-        }
-
-        fs::path fromUtf8Path(std::string_view Text)
-        {
-            if (auto Parsed = core::pathFromUtf8(Text); Parsed.has_value())
-            {
-                return std::move(*Parsed);
-            }
-            return fs::path(std::string(Text));
-        }
 
         core::Diagnostic lockError(std::string_view LockfilePath, std::string Reason)
         {
@@ -69,156 +32,38 @@ namespace ink::toolchain::workspace
 
         std::expected<std::string, core::Diagnostic> readWholeFile(std::string_view FilePath, std::string_view LockPathForError)
         {
-            const fs::path Native = fromUtf8Path(FilePath);
-            std::error_code Ec;
-            const auto Size = fs::file_size(Native, Ec);
-            INK_RETURN_UNEXPECTED_IF(Ec, lockError(LockPathForError, "unable to stat '" + std::string(FilePath) + "': " + Ec.message()));
-            std::ifstream In(Native, std::ios::binary);
-            INK_RETURN_UNEXPECTED_IF(!In.is_open(), lockError(LockPathForError, "unable to open '" + std::string(FilePath) + "'"));
-            std::string Content(static_cast<std::size_t>(Size), '\0');
-            if (Size > 0U)
+            INK_TRY_ASSIGN(const auto Native, workspacePath<core::DiagnosticKind::WorkspaceLockfileMismatch>(FilePath));
+            auto Text = core::readFileText(Native);
+            if (!Text)
             {
-                In.read(Content.data(), static_cast<std::streamsize>(Size));
-                INK_RETURN_UNEXPECTED_IF(!In.good() || static_cast<std::uintmax_t>(In.gcount()) != Size, lockError(LockPathForError, "incomplete read of '" + std::string(FilePath) + "'"));
+                return std::unexpected(lockError(LockPathForError, "unable to read '" + std::string(FilePath) + "': " + Text.error().message()));
             }
-            return Content;
+            return std::move(*Text);
         }
 
         std::expected<void, core::Diagnostic> atomicWriteFile(const fs::path& Destination, std::string_view Bytes, std::string_view ErrorPath)
         {
-            std::error_code Ec;
-            if (Destination.has_parent_path())
+            auto Written = core::writeFileAtomic(Destination, Bytes);
+            if (!Written)
             {
-                fs::create_directories(Destination.parent_path(), Ec);
-                INK_RETURN_UNEXPECTED_IF(Ec, core::makeDiagnostic<core::DiagnosticKind::WorkspaceCacheIoFailed>({}, std::string(ErrorPath), "failed to create parent directory: " + Ec.message()));
+                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceCacheIoFailed>({}, std::string(ErrorPath), "atomic replace failed: " + Written.error().message()));
             }
-            const std::uint64_t Seq = TempSeq.fetch_add(1U, std::memory_order_relaxed);
-#if defined(_WIN32)
-            const std::uint64_t Pid = static_cast<std::uint64_t>(GetCurrentProcessId());
-#else
-            const std::uint64_t Pid = static_cast<std::uint64_t>(::getpid());
-#endif
-            const fs::path TempPath = Destination.parent_path() / (Destination.filename().string() + ".tmp." + std::to_string(Pid) + "." + std::to_string(Seq));
-            {
-                std::ofstream Out(TempPath, std::ios::binary | std::ios::trunc);
-                INK_RETURN_UNEXPECTED_IF(!Out.is_open(), core::makeDiagnostic<core::DiagnosticKind::WorkspaceCacheIoFailed>({}, std::string(ErrorPath), "failed to create temporary file for atomic replace"));
-                if (!Bytes.empty())
-                {
-                    Out.write(Bytes.data(), static_cast<std::streamsize>(Bytes.size()));
-                }
-                Out.flush();
-                INK_RETURN_UNEXPECTED_IF(!Out.good(), core::makeDiagnostic<core::DiagnosticKind::WorkspaceCacheIoFailed>({}, std::string(ErrorPath), "failed to write temporary file for atomic replace"));
-            }
-#if defined(_WIN32)
-            if (MoveFileExW(TempPath.c_str(), Destination.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0)
-            {
-                const DWORD Err = GetLastError();
-                fs::remove(TempPath, Ec);
-                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceCacheIoFailed>({}, std::string(ErrorPath), "atomic replace failed with Win32 error " + std::to_string(Err)));
-            }
-#else
-            fs::rename(TempPath, Destination, Ec);
-            if (Ec)
-            {
-                std::error_code Ignored;
-                fs::remove(TempPath, Ignored);
-                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceCacheIoFailed>({}, std::string(ErrorPath), "atomic replace failed: " + Ec.message()));
-            }
-#endif
             return {};
         }
 
-        class LockfileWriteLock final
+        std::expected<core::ScopedFileLock, core::Diagnostic> acquireLockfileWriteLock(std::string_view LockfilePath)
         {
-            public:
-                LockfileWriteLock() = default;
-                ~LockfileWriteLock()
-                {
-                    release();
-                }
-
-                LockfileWriteLock(const LockfileWriteLock&) = delete;
-                LockfileWriteLock& operator=(const LockfileWriteLock&) = delete;
-
-                LockfileWriteLock(LockfileWriteLock&& Other) noexcept
-                {
-#if defined(_WIN32)
-                    Handle = Other.Handle;
-                    Other.Handle = INVALID_HANDLE_VALUE;
-#else
-                    Fd = Other.Fd;
-                    Other.Fd = -1;
-#endif
-                }
-
-                static std::expected<LockfileWriteLock, core::Diagnostic> acquire(std::string_view LockfilePath)
-                {
-                    const fs::path Target = fromUtf8Path(LockfilePath);
-                    const fs::path Parent = Target.has_parent_path() ? Target.parent_path() : fs::path(".");
-                    std::error_code Ec;
-                    fs::create_directories(Parent, Ec);
-                    INK_RETURN_UNEXPECTED_IF(Ec, core::makeDiagnostic<core::DiagnosticKind::WorkspaceCacheIoFailed>({}, std::string(LockfilePath), "failed to create lockfile directory: " + Ec.message()));
-                    const fs::path LockPath = Parent / (Target.filename().string() + ".lock");
-                    LockfileWriteLock Guard;
-#if defined(_WIN32)
-                    HANDLE H = CreateFileW(LockPath.native().c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-                    if (H == INVALID_HANDLE_VALUE)
-                    {
-                        return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceCacheIoFailed>({}, utf8Path(LockPath), "failed to open cross-process lockfile mutex"));
-                    }
-                    OVERLAPPED Ov{};
-                    if (!LockFileEx(H, LOCKFILE_EXCLUSIVE_LOCK, 0U, MAXDWORD, MAXDWORD, &Ov))
-                    {
-                        CloseHandle(H);
-                        return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceCacheIoFailed>({}, utf8Path(LockPath), "failed to acquire cross-process lockfile mutex"));
-                    }
-                    Guard.Handle = H;
-#else
-                    const int F = ::open(LockPath.c_str(), O_RDWR | O_CREAT, 0644);
-                    if (F < 0)
-                    {
-                        return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceCacheIoFailed>({}, utf8Path(LockPath), "failed to open cross-process lockfile mutex"));
-                    }
-                    while (::flock(F, LOCK_EX) != 0)
-                    {
-                        if (errno != EINTR)
-                        {
-                            ::close(F);
-                            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceCacheIoFailed>({}, utf8Path(LockPath), "failed to acquire cross-process lockfile mutex"));
-                        }
-                    }
-                    Guard.Fd = F;
-#endif
-                    return Guard;
-                }
-
-                void release() noexcept
-                {
-#if defined(_WIN32)
-                    if (Handle != INVALID_HANDLE_VALUE)
-                    {
-                        OVERLAPPED Ov{};
-                        UnlockFileEx(Handle, 0U, MAXDWORD, MAXDWORD, &Ov);
-                        CloseHandle(Handle);
-                        Handle = INVALID_HANDLE_VALUE;
-                    }
-#else
-                    if (Fd >= 0)
-                    {
-                        ::flock(Fd, LOCK_UN);
-                        ::close(Fd);
-                        Fd = -1;
-                    }
-#endif
-                }
-
-            private:
-#if defined(_WIN32)
-                HANDLE Handle = INVALID_HANDLE_VALUE;
-#else
-                int Fd = -1;
-#endif
-        };
+            INK_TRY_ASSIGN(const auto Target, workspacePath<core::DiagnosticKind::WorkspaceCacheIoFailed>(LockfilePath));
+            const fs::path Parent = Target.has_parent_path() ? Target.parent_path() : fs::path(".");
+            fs::path LockPath = Parent / Target.filename();
+            LockPath += ".lock";
+            auto Guard = core::ScopedFileLock::acquireExclusive(LockPath);
+            if (!Guard)
+            {
+                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceCacheIoFailed>({}, utf8Path(LockPath), "failed to acquire cross-process lockfile mutex: " + Guard.error().message()));
+            }
+            return std::move(*Guard);
+        }
 
         template <std::size_t N>
         std::expected<std::array<std::uint8_t, N>, core::Diagnostic> parseFixedLowerHex(std::string_view Hex, std::string_view LockfilePath, std::string_view FieldName)
@@ -280,7 +125,7 @@ namespace ink::toolchain::workspace
             return A.EffectiveFeatures < B.EffectiveFeatures;
         }
 
-        std::expected<void, core::Diagnostic> checkAllowedLockKeys(const detail::TomlTable& Tab, std::initializer_list<std::string_view> Allowed, std::string_view LockfilePath, std::string_view Context)
+        std::expected<void, core::Diagnostic> checkAllowedLockKeys(const formats::TomlTable& Tab, std::initializer_list<std::string_view> Allowed, std::string_view LockfilePath, std::string_view Context)
         {
             for (const auto& [K, V] : Tab)
             {
@@ -303,7 +148,7 @@ namespace ink::toolchain::workspace
                 {
                     Out.append(", ");
                 }
-                Out.append(detail::formatCanonicalTomlString(Items[I]));
+                Out.append(formats::formatCanonicalTomlString(Items[I]));
             }
             Out.push_back(']');
             return Out;
@@ -318,12 +163,12 @@ namespace ink::toolchain::workspace
 
     std::expected<LockfileDocument, core::Diagnostic> LockfileManager::parseText(std::string_view Text, std::string_view LockfilePath)
     {
-        auto Parsed = detail::parseToml(Text);
+        auto Parsed = formats::parseToml(Text);
         if (!Parsed)
         {
             return std::unexpected(lockError(LockfilePath, "TOML parse error at line " + std::to_string(Parsed.error().Line) + ": " + Parsed.error().Message));
         }
-        const detail::TomlTable& Root = *Parsed;
+        const formats::TomlTable& Root = *Parsed;
         INK_TRY(checkAllowedLockKeys(Root, {"FormatVersion", "Packages"}, LockfilePath, "lockfile root"));
 
         const auto VerIt = Root.find("FormatVersion");
@@ -536,15 +381,15 @@ namespace ink::toolchain::workspace
             Out.append("[[Packages]]\n");
             if (Pkg.Scope.has_value())
             {
-                Out.append("Scope = { OwnerPackageName = ").append(detail::formatCanonicalTomlString(Pkg.Scope->OwnerPackageName)).append(", Kind = ").append(detail::formatCanonicalTomlString(testGraphKindName(Pkg.Scope->Kind))).append(" }\n");
+                Out.append("Scope = { OwnerPackageName = ").append(formats::formatCanonicalTomlString(Pkg.Scope->OwnerPackageName)).append(", Kind = ").append(formats::formatCanonicalTomlString(testGraphKindName(Pkg.Scope->Kind))).append(" }\n");
             }
-            Out.append("Name = ").append(detail::formatCanonicalTomlString(Pkg.Name)).push_back('\n');
-            Out.append("Version = ").append(detail::formatCanonicalTomlString(Pkg.Version.toString())).push_back('\n');
-            Out.append("Origin = ").append(detail::formatCanonicalTomlString(packageOriginKindName(Pkg.Origin))).push_back('\n');
-            Out.append("SourceLocator = ").append(detail::formatCanonicalTomlString(Pkg.SourceLocator)).push_back('\n');
+            Out.append("Name = ").append(formats::formatCanonicalTomlString(Pkg.Name)).push_back('\n');
+            Out.append("Version = ").append(formats::formatCanonicalTomlString(Pkg.Version.toString())).push_back('\n');
+            Out.append("Origin = ").append(formats::formatCanonicalTomlString(packageOriginKindName(Pkg.Origin))).push_back('\n');
+            Out.append("SourceLocator = ").append(formats::formatCanonicalTomlString(Pkg.SourceLocator)).push_back('\n');
             if (Pkg.SourceSha256.has_value())
             {
-                Out.append("SourceSha256 = ").append(detail::formatCanonicalTomlString(core::toLowerHex(*Pkg.SourceSha256))).push_back('\n');
+                Out.append("SourceSha256 = ").append(formats::formatCanonicalTomlString(core::toLowerHex(*Pkg.SourceSha256))).push_back('\n');
             }
             if (Pkg.Variants.empty())
             {
@@ -555,7 +400,7 @@ namespace ink::toolchain::workspace
             for (const auto& Var : Pkg.Variants)
             {
                 Out.append("[[Packages.Variants]]\n");
-                Out.append("TargetKey = ").append(detail::formatCanonicalTomlString(Var.TargetKey)).push_back('\n');
+                Out.append("TargetKey = ").append(formats::formatCanonicalTomlString(Var.TargetKey)).push_back('\n');
                 Out.append("EffectiveFeatures = [");
                 for (std::size_t I = 0U; I < Var.EffectiveFeatures.size(); ++I)
                 {
@@ -564,15 +409,15 @@ namespace ink::toolchain::workspace
                         Out.append(", ");
                     }
                     Out.push_back('[');
-                    Out.append(detail::formatCanonicalTomlString(Var.EffectiveFeatures[I].first));
+                    Out.append(formats::formatCanonicalTomlString(Var.EffectiveFeatures[I].first));
                     Out.append(", ");
                     Out.append(Var.EffectiveFeatures[I].second ? "true" : "false");
                     Out.push_back(']');
                 }
                 Out.append("]\n");
-                Out.append("ArtifactLocator = ").append(detail::formatCanonicalTomlString(Var.ArtifactLocator)).push_back('\n');
-                Out.append("ContentSha256 = ").append(detail::formatCanonicalTomlString(core::toLowerHex(Var.ContentSha256))).push_back('\n');
-                Out.append("BuildUuid = ").append(detail::formatCanonicalTomlString(core::toLowerHex(Var.BuildUuid))).push_back('\n');
+                Out.append("ArtifactLocator = ").append(formats::formatCanonicalTomlString(Var.ArtifactLocator)).push_back('\n');
+                Out.append("ContentSha256 = ").append(formats::formatCanonicalTomlString(core::toLowerHex(Var.ContentSha256))).push_back('\n');
+                Out.append("BuildUuid = ").append(formats::formatCanonicalTomlString(core::toLowerHex(Var.BuildUuid))).push_back('\n');
                 Out.append("RequiredDependencyBuilds = [");
                 for (std::size_t I = 0U; I < Var.RequiredDependencyBuilds.size(); ++I)
                 {
@@ -581,9 +426,9 @@ namespace ink::toolchain::workspace
                         Out.append(", ");
                     }
                     Out.push_back('[');
-                    Out.append(detail::formatCanonicalTomlString(Var.RequiredDependencyBuilds[I].first));
+                    Out.append(formats::formatCanonicalTomlString(Var.RequiredDependencyBuilds[I].first));
                     Out.append(", ");
-                    Out.append(detail::formatCanonicalTomlString(core::toLowerHex(Var.RequiredDependencyBuilds[I].second)));
+                    Out.append(formats::formatCanonicalTomlString(core::toLowerHex(Var.RequiredDependencyBuilds[I].second)));
                     Out.push_back(']');
                 }
                 Out.append("]\n");
@@ -606,15 +451,15 @@ namespace ink::toolchain::workspace
         SortedFlags.erase(std::unique(SortedFlags.begin(), SortedFlags.end()), SortedFlags.end());
 
         std::string Out = "[";
-        Out.append(detail::formatCanonicalTomlString(target::targetArchName(Arch))).append(", ");
-        Out.append(detail::formatCanonicalTomlString(target::targetOSName(OS))).append(", ");
-        Out.append(detail::formatCanonicalTomlString(AbiEnvironment)).append(", ");
+        Out.append(formats::formatCanonicalTomlString(target::targetArchName(Arch))).append(", ");
+        Out.append(formats::formatCanonicalTomlString(target::targetOSName(OS))).append(", ");
+        Out.append(formats::formatCanonicalTomlString(AbiEnvironment)).append(", ");
         Out.append(formatStringList(SortedFlags)).append(", ");
         Out.append(std::to_string(PointerBits)).append(", ");
         Out.append(std::to_string(CIntBitWidth)).append(", ");
         Out.append(SupportsCVariadic ? "true" : "false").append(", ");
         Out.append(std::to_string(MaxAlignment)).append(", ");
-        Out.append(detail::formatCanonicalTomlString(target::byteOrderName(Order)));
+        Out.append(formats::formatCanonicalTomlString(target::byteOrderName(Order)));
         Out.push_back(']');
         return Out;
     }
@@ -626,11 +471,13 @@ namespace ink::toolchain::workspace
             return std::string(TargetPath);
         }
         std::error_code Ec;
-        const fs::path TargetCanon = fs::weakly_canonical(fromUtf8Path(TargetPath), Ec);
-        const fs::path EffectiveTarget = Ec ? fromUtf8Path(TargetPath).lexically_normal() : TargetCanon;
+        const fs::path Target = core::validatedPath(TargetPath);
+        const fs::path TargetCanon = fs::weakly_canonical(Target, Ec);
+        const fs::path EffectiveTarget = Ec ? Target.lexically_normal() : TargetCanon;
         Ec.clear();
-        const fs::path BaseCanon = fs::weakly_canonical(fromUtf8Path(BaseDir), Ec);
-        const fs::path EffectiveBase = Ec ? fromUtf8Path(BaseDir).lexically_normal() : BaseCanon;
+        const fs::path Base = core::validatedPath(BaseDir);
+        const fs::path BaseCanon = fs::weakly_canonical(Base, Ec);
+        const fs::path EffectiveBase = Ec ? Base.lexically_normal() : BaseCanon;
         const fs::path Rel = EffectiveTarget.lexically_relative(EffectiveBase);
         if (Rel.empty())
         {
@@ -646,7 +493,7 @@ namespace ink::toolchain::workspace
 
     std::string LockfileManager::formatGitLocator(std::string_view GitUrl, std::string_view GitRev)
     {
-        return "[" + detail::formatCanonicalTomlString(GitUrl) + ", " + detail::formatCanonicalTomlString(GitRev) + "]";
+        return "[" + formats::formatCanonicalTomlString(GitUrl) + ", " + formats::formatCanonicalTomlString(GitRev) + "]";
     }
 
     std::expected<std::array<std::uint8_t, 32>, core::Diagnostic> LockfileManager::computePathSourceSha256(std::string_view PackageRootDir, std::span<const std::string> RelativeInputFiles)
@@ -665,14 +512,15 @@ namespace ink::toolchain::workspace
             }
         }
 
-        const fs::path Root = fromUtf8Path(PackageRootDir);
+        INK_TRY_ASSIGN(const auto Root, workspacePath<core::DiagnosticKind::WorkspaceLockfileMismatch>(PackageRootDir));
         core::Sha256Hasher Hasher;
         const auto CountBytes = core::littleEndianBytes(static_cast<std::uint64_t>(UniqueRelPaths.size()));
         Hasher.update(CountBytes);
 
         for (const std::string& Rel : UniqueRelPaths)
         {
-            const fs::path FullPath = Root / fromUtf8Path(Rel);
+            INK_TRY_ASSIGN(const auto NativeRel, workspacePath<core::DiagnosticKind::WorkspaceLockfileMismatch>(Rel));
+            const fs::path FullPath = Root / NativeRel;
             INK_TRY_ASSIGN(const std::string Content, readWholeFile(utf8Path(FullPath), utf8Path(FullPath)));
             const auto PathLenBytes = core::littleEndianBytes(static_cast<std::uint64_t>(Rel.size()));
             Hasher.update(PathLenBytes);
@@ -694,7 +542,7 @@ namespace ink::toolchain::workspace
 
     std::expected<LockfileCommit, core::Diagnostic> LockfileManager::commit(std::string_view LockfilePath, const LockfileBaseline& Base, const LockfileDocument& Proposed, std::span<const std::optional<TestScope>> ReadScopes, const std::unordered_map<std::string, std::string>& ManifestUpdates)
     {
-        INK_TRY_ASSIGN(auto Guard, LockfileWriteLock::acquire(LockfilePath));
+        INK_TRY_ASSIGN(auto Guard, acquireLockfileWriteLock(LockfilePath));
         (void)Guard;
 
         // 1. Verify none of the participating manifests changed since Base was captured.
@@ -708,7 +556,7 @@ namespace ink::toolchain::workspace
         }
 
         // 2. Re-read current lockfile on disk (if any) and compare against Base for ReadScopes.
-        const fs::path LockFs = fromUtf8Path(LockfilePath);
+        const fs::path LockFs = core::validatedPath(LockfilePath);
         std::error_code Ec;
         const bool DiskExists = fs::exists(LockFs, Ec) && !Ec;
         std::optional<LockfileDocument> DiskDoc;
@@ -768,7 +616,8 @@ namespace ink::toolchain::workspace
         // 4. Write ManifestUpdates (if any, e.g. from pkg add/remove) under the same lock before updating ink.lock.
         for (const auto& [Path, NewContent] : ManifestUpdates)
         {
-            INK_TRY(atomicWriteFile(fromUtf8Path(Path), NewContent, Path));
+            INK_TRY_ASSIGN(const auto NativeUpdate, workspacePath<core::DiagnosticKind::WorkspaceCacheIoFailed>(Path));
+            INK_TRY(atomicWriteFile(NativeUpdate, NewContent, Path));
         }
 
         // 5. Serialize and atomically replace ink.lock.

@@ -1,6 +1,7 @@
 #include "ink/core/config/request_config.h"
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/diagnostic/diagnostic_engine.h"
+#include "ink/core/name/module_names.h"
 #include "ink/core/numeric/numeric_literal.h"
 #include "ink/core/support/core_define.h"
 #include "ink/core/support/expected.h"
@@ -112,7 +113,7 @@ namespace ink::core
     {
         if (Source == ConfigValueSource::Manifest)
         {
-            const std::string Path = ManifestPath.empty() ? std::string("ink.toml") : ManifestPath;
+            const std::string Path = ManifestPath.empty() ? std::string(ManifestFileName) : ManifestPath;
             return makeDiagnostic<DiagnosticKind::WorkspaceManifestParseFailed>({}, Path, Description);
         }
         return makeDiagnostic<DiagnosticKind::DriverInvalidConfigOverride>({}, KeyName, Description);
@@ -137,7 +138,7 @@ namespace ink::core
             Resolved.Inputs.InkVersion = std::move(*VersionInput);
         }
 
-#define INK_CONFIG_LIMIT(Group, Kind, EnvironmentName, Type, DefaultValue, Minimum)                                         \
+#define INK_CONFIG_LIMIT(Group, Kind, EnvironmentName, SnakeKey, CliFlag, TomlKey, Type, DefaultValue, Minimum)             \
     static_assert(parseUnsignedDecimal<Type>(#DefaultValue) == Type{DefaultValue} && DefaultValue >= Minimum);              \
     if (auto Input = selectOverride(ConfigKind::Kind, EnvironmentSnapshot, ManifestOverrides.Kind, ExplicitOverrides.Kind)) \
     {                                                                                                                       \

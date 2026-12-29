@@ -1,6 +1,6 @@
 # ink
 
-当前主干已实现阶段 0（Core、目标平台描述、词法分析、条件预处理、语法分析与 AST 构建）及阶段 1 标量与测试基座（HIR 规范类型/布局/构造与冻结、语义会话与查询引擎、标量语义检查与流分析、目标 ABI 分类与符号修饰、`inkmeta` 构建键与辅助库契约、LLVM 22 AOT 后端与宿主标量执行、单文件前端/后端驱动 `inkc`、共享 HIR 文本打印器、符号反修饰器与 UI 诊断验证器）。阶段 2 及以后的完整值类型与生命周期、多模块增量元数据、泛型单态化、编译期执行与正式自举正在按实施路线图推进。
+Ink 仓库包含编译器、运行库、标准库和工作区工具。阶段 0 至 8 的测试由 `run_all_tests` 统一接入。各阶段的交付范围、状态与待验收项见[实施路线图](docs/architecture/implementation-roadmap.md)，本轮代码审查的依赖与验收用例见[重构路线图](docs/architecture/refactoring-roadmap.md)。异构目标的对象检查与宿主原生执行分别验收。
 
 历史精简前的快照保存在 [`saved-execution`](https://github.com/ink-programming-language/ink/tree/saved-execution) 分支（提交 `22c3946c4737a7942fc28ab7cfa6f78e6fa3bd31`），旧版命令行文档可查阅[原命令行接口](docs/command-line.md)。
 
@@ -64,3 +64,18 @@ Target 目录提供目标平台描述，头文件位于 `src/include/ink/target`
 `NamePool::instance()` 提供进程共享的名称池，以不析构的进程级静态实例持有全部驻留拼写。`NAME_None` 与默认构造的 `Name{}` 相等，索引均为 `Name::InvalidIndex`，表示无效句柄；空字符串不会注册，查找未命中的名称返回该无效句柄。名称池不预注册字符串 `"None"`，该字符串可作为普通名称注册。并发访问与视图的有效期见[名称驻留与并发访问](docs/architecture/frontend/README.md#arch-frontend-name-pool)。
 
 `core::IntegerBits` 保存固定宽度的多字位模式，声明位于 `src/include/ink/core/numeric/integer_bits.h`。有效位宽为 1 至 `IntegerBits::MaxBitWidth`（2²³），所有位宽都允许；该上限约束编译器存储资源，不表示后端或外部 ABI 已支持这些类型。`words()` 按数值位次从低到高返回只读的 64 位字，最高字超出位宽的位始终为零，与宿主及目标字节序无关。`fromWords()` 允许补齐高零和忽略额外高零，但拒绝任何非零越界位；`fromUnsigned()`、`fromSigned()` 检查宿主整数是否适合所选位宽，失败返回 `std::nullopt`。`zeroExtend()`、`signExtend()` 和 `truncate()` 显式改变位宽，`negated()` 保留位宽并按补码取负；这些是数值基础操作，没有接入源码隐式转换或常量折叠。`tryGetUInt64()`、`tryGetInt64()` 在不能精确表示时返回 `std::nullopt`，不会丢弃高位。
+
+## 安装与独立验证
+
+构建完成后，可从与上文相同的构建目录安装自有工具、运行库和标准库源码。以下命令适用于 PowerShell 和 Windows 静态运行库。
+
+```powershell
+$Prefix = Join-Path $PWD "build/installed"
+cmake --install build/src/tools --config Release --prefix "$Prefix"
+cmake --install build/src/lib/runtime --config Release --prefix "$Prefix"
+& "$Prefix/bin/ink-std-build.exe" --manifest "$Prefix/share/ink/std/std_build_manifest.json" --sysroot-out "$Prefix/lib/ink/sysroot" --runtime-lib "$Prefix/lib/ink_runtime.lib"
+```
+
+可选工具按[工具目标清单](src/tools/CMakeLists.txt)安装。验证安装时使用空目录、清除当前进程中的 `INK_SYSROOT`，再通过安装目录的 `bin/inkc` 编译并执行消费程序。各目标的核验方式见[平台与交付](docs/architecture/toolchain/ecosystem/debug.md)。
+
+[TextMate 依赖检查](editors/textmate/package.json)使用同目录锁文件。在 `editors/textmate` 下运行 `npm ci --ignore-scripts` 和 `npm test`，验证正则引擎、Wasm 加载和最小分词流程。此项未覆盖 Ink 编辑器语法及扩展打包。

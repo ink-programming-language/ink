@@ -1,3 +1,4 @@
+#include "ink/toolchain/cli/arguments.h"
 #include "ink/toolchain/driver/arguments.h"
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
@@ -58,25 +59,9 @@ namespace ink::toolchain::driver
             return Table;
         }
 
-        template <typename T>
-        struct Choice
-        {
-                std::string_view Name;
-                T Value;
-        };
-
-        constexpr Choice<core::DiagnosticOutputStyle> ErrorFormats[] = {
-            {"human", core::DiagnosticOutputStyle::Human},
-            {"short", core::DiagnosticOutputStyle::Short},
-            {"json", core::DiagnosticOutputStyle::JsonLines},
-            {"sarif", core::DiagnosticOutputStyle::Sarif210},
-        };
-
-        constexpr Choice<core::ColorPolicy> ColorPolicies[] = {
-            {"auto", core::ColorPolicy::Auto},
-            {"always", core::ColorPolicy::Always},
-            {"never", core::ColorPolicy::Never},
-        };
+        using cli::Choice;
+        using cli::ColorPolicies;
+        using cli::ErrorFormats;
 
         using Status = std::expected<void, core::Diagnostic>;
 
@@ -101,58 +86,14 @@ namespace ink::toolchain::driver
 
         Status setPath(std::optional<std::filesystem::path>& Destination, const Option& Info, std::string_view Value)
         {
-            const auto MapError = [&](std::errc)
-            {
-                return makeInvalid(Info.getPrefixedName(), "invalid UTF-8 path");
-            };
-            INK_TRY_ASSIGN(Destination, pathFromUtf8(Value).transform_error(MapError));
+            INK_TRY_ASSIGN(Destination, cli::parsePath(Value, Info.getPrefixedName()));
             return {};
         }
 
-        Status parseConfigOverride(DriverCompileRequest& Request, std::string_view Raw)
+        Status parseConfigOverrideEntry(DriverCompileRequest& Request, std::string_view Raw)
         {
-            const std::size_t Eq = Raw.find('=');
-            INK_RETURN_UNEXPECTED_IF(Eq == std::string_view::npos || Eq == 0U, core::makeDiagnostic<core::DiagnosticKind::DriverInvalidConfigOverride>({}, "--config", "expected PATH=[bool:|int:|str:]VALUE"));
-            const std::string_view Key = Raw.substr(0U, Eq);
-            const std::string_view ValText = Raw.substr(Eq + 1U);
-            DriverConfigEntry Entry;
-            Entry.Key = std::string(Key);
-            if (ValText.starts_with("bool:"))
-            {
-                const std::string_view BoolPart = ValText.substr(5U);
-                INK_RETURN_UNEXPECTED_IF(BoolPart != "true" && BoolPart != "false", core::makeDiagnostic<core::DiagnosticKind::DriverInvalidConfigOverride>({}, "--config", "invalid bool value '" + std::string(BoolPart) + "'"));
-                Entry.Value = (BoolPart == "true");
-            }
-            else if (ValText.starts_with("int:"))
-            {
-                const std::string_view IntPart = ValText.substr(4U);
-                std::int64_t Parsed = 0;
-                const auto [Ptr, Ec] = std::from_chars(IntPart.data(), IntPart.data() + IntPart.size(), Parsed);
-                INK_RETURN_UNEXPECTED_IF(Ec != std::errc{} || Ptr != IntPart.data() + IntPart.size(), core::makeDiagnostic<core::DiagnosticKind::DriverInvalidConfigOverride>({}, "--config", "invalid int value '" + std::string(IntPart) + "'"));
-                Entry.Value = Parsed;
-            }
-            else if (ValText.starts_with("str:"))
-            {
-                Entry.Value = std::string(ValText.substr(4U));
-            }
-            else if (ValText == "true" || ValText == "false")
-            {
-                Entry.Value = (ValText == "true");
-            }
-            else
-            {
-                std::int64_t Parsed = 0;
-                const auto [Ptr, Ec] = std::from_chars(ValText.data(), ValText.data() + ValText.size(), Parsed);
-                if (Ec == std::errc{} && Ptr == ValText.data() + ValText.size() && !ValText.empty())
-                {
-                    Entry.Value = Parsed;
-                }
-                else
-                {
-                    Entry.Value = std::string(ValText);
-                }
-            }
-            Request.ConfigEntries.push_back(std::move(Entry));
+            INK_TRY_ASSIGN(auto Parsed, parseConfigOverride(Raw));
+            Request.ConfigEntries.push_back(DriverConfigEntry{std::move(Parsed.Key), std::move(Parsed.Value)});
             return {};
         }
 
@@ -204,6 +145,11 @@ namespace ink::toolchain::driver
             case OptAllowComptimeOutsideIo:
                 Request.AllowComptimeOutsideIo = true;
                 break;
+            case OptVerbose:
+                Request.Verbose = true;
+                break;
+            case OptLogFile:
+                return setPath(Request.LogFile, Info, Value);
             case OptTimePasses:
                 Request.TimePasses = true;
                 break;
@@ -287,7 +233,7 @@ namespace ink::toolchain::driver
                     break;
                 }
             case OptConfig:
-                return parseConfigOverride(Request, Value);
+                return parseConfigOverrideEntry(Request, Value);
             case OptAbiEnvironment:
                 Request.TargetInput.AbiEnvironment = Value;
                 break;
@@ -374,19 +320,19 @@ namespace ink::toolchain::driver
             case OptLimit:
                 return Request.LimitOverrides.parseAndAddOverride(Value);
             case OptComptimeMaxSteps:
-                return Request.LimitOverrides.parseAndAddOverride("comptime_max_steps=" + std::string(Value));
+                return Request.LimitOverrides.set(core::ConfigKind::ComptimeMaxSteps, std::string(Value));
             case OptComptimeMaxCallDepth:
-                return Request.LimitOverrides.parseAndAddOverride("comptime_max_call_depth=" + std::string(Value));
+                return Request.LimitOverrides.set(core::ConfigKind::ComptimeMaxCallDepth, std::string(Value));
             case OptComptimeMaxHeapBytes:
-                return Request.LimitOverrides.parseAndAddOverride("comptime_max_heap_bytes=" + std::string(Value));
+                return Request.LimitOverrides.set(core::ConfigKind::ComptimeMaxHeapBytes, std::string(Value));
             case OptComptimeMaxHeapSlots:
-                return Request.LimitOverrides.parseAndAddOverride("comptime_max_heap_slots=" + std::string(Value));
+                return Request.LimitOverrides.set(core::ConfigKind::ComptimeMaxHeapSlots, std::string(Value));
             case OptTemplateMaxDepth:
-                return Request.LimitOverrides.parseAndAddOverride("template_max_depth=" + std::string(Value));
+                return Request.LimitOverrides.set(core::ConfigKind::TemplateMaxInstantiationDepth, std::string(Value));
             case OptPreprocMaxDepth:
-                return Request.LimitOverrides.parseAndAddOverride("preproc_max_depth=" + std::string(Value));
+                return Request.LimitOverrides.set(core::ConfigKind::PreprocessorMaxNestingDepth, std::string(Value));
             case OptParserMaxDepth:
-                return Request.LimitOverrides.parseAndAddOverride("parser_max_depth=" + std::string(Value));
+                return Request.LimitOverrides.set(core::ConfigKind::ParserMaxRecursionDepth, std::string(Value));
             case OptAllow:
             case OptWarn:
             case OptDeny:
@@ -465,6 +411,7 @@ namespace ink::toolchain::driver
         }
         INK_TRY(std::move(Result));
         INK_RETURN_UNEXPECTED_IF(Pending, makeInvalid(*Pending, "option requires a value"));
+        INK_TRY(cli::validateLogDestination(Request.DiagStyle, Request.Verbose || Request.TimePasses, Request.LogFile.has_value()));
         return Request;
     }
 

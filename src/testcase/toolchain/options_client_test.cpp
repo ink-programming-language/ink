@@ -1,3 +1,4 @@
+#include "ink/toolchain/cli/option_parser.h"
 #include "ink/toolchain/driver/arguments.h"
 
 #include <gtest/gtest.h>
@@ -98,5 +99,96 @@ namespace ink::toolchain::driver::test
         ASSERT_FALSE(parseDriverArguments(Invalid, {}, &Style, &Color));
         EXPECT_EQ(Style, core::DiagnosticOutputStyle::JsonLines);
         EXPECT_EQ(Color, core::ColorPolicy::Never);
+    }
+
+    // Verify declarative OptionParser flags, aliases, joined short options, ranges, choices, passthrough args, and strict parseConfigOverride.
+    TEST(OptionsClientTest, DeclarativeOptionParserAndStrictConfigOverrides)
+    {
+        cli::OptionParser Parser("Usage: demo [OPTIONS]");
+        bool Flag = false;
+        std::string OptLevel;
+        std::vector<std::string> SearchDirs;
+        std::vector<std::string> Features;
+        std::vector<std::pair<std::string, std::string>> Pairs;
+        std::uint32_t Jobs = 0U;
+        enum class Mode : std::uint8_t
+        {
+            Fast,
+            Slow,
+        };
+        Mode SelectedMode = Mode::Fast;
+        static constexpr cli::Choice<Mode> Modes[] = {
+            {"fast", Mode::Fast},
+            {"slow", Mode::Slow},
+        };
+
+        Parser.flag("-f,--flag", Flag, "Enable flag");
+        Parser.string("-O,--opt", "<LEVEL>", OptLevel, "Optimization level", true);
+        Parser.repeatableString("-L", "<DIR>", SearchDirs, "Library directory", true);
+        Parser.commaList("--features", "<LIST>", Features, "Feature list", true);
+        Parser.keyValue("--define", "<K=V>", Pairs, "Key-value pair");
+        Parser.uint32("-j,--jobs", "<N>", Jobs, "Job count", 1U, 64U);
+        Parser.choice("--mode", "<fast|slow>", Modes, SelectedMode, "Execution mode");
+
+        const std::string_view Args[] = {"-f", "-O2", "-L/tmp/lib", "--features=a,b", "--define", "k=v", "--jobs=8", "--mode=slow", "pos.ink", "--", "--raw-child"};
+        const auto Parsed = Parser.parse(Args, cli::OptionParseOptions{.CaptureDoubleDashTail = true});
+        ASSERT_TRUE(Parsed.has_value());
+        EXPECT_TRUE(Flag);
+        EXPECT_EQ(OptLevel, "2");
+        EXPECT_EQ(SearchDirs, (std::vector<std::string>{"/tmp/lib"}));
+        EXPECT_EQ(Features, (std::vector<std::string>{"a", "b"}));
+        ASSERT_EQ(Pairs.size(), 1U);
+        EXPECT_EQ(Pairs[0].first, "k");
+        EXPECT_EQ(Pairs[0].second, "v");
+        EXPECT_EQ(Jobs, 8U);
+        EXPECT_EQ(SelectedMode, Mode::Slow);
+        EXPECT_EQ(Parsed->Positionals, (std::vector<std::string>{"pos.ink"}));
+        EXPECT_EQ(Parsed->PassthroughArgs, (std::vector<std::string>{"--raw-child"}));
+        EXPECT_TRUE(Parser.helpText().contains("--features"));
+
+        const std::string_view OutOfRange[] = {"--jobs=99"};
+        EXPECT_FALSE(Parser.parse(OutOfRange).has_value());
+        const std::string_view BadChoice[] = {"--mode=unknown"};
+        EXPECT_FALSE(Parser.parse(BadChoice).has_value());
+        const std::string_view BadComma[] = {"--features=a,"};
+        EXPECT_FALSE(Parser.parse(BadComma).has_value());
+        const std::string_view Unknown[] = {"--nope"};
+        EXPECT_FALSE(Parser.parse(Unknown).has_value());
+
+        const auto BoolOk = parseConfigOverride("a.b=bool:true");
+        ASSERT_TRUE(BoolOk.has_value());
+        EXPECT_EQ(BoolOk->Key, "a.b");
+        EXPECT_EQ(std::get<bool>(BoolOk->Value), true);
+        EXPECT_FALSE(parseConfigOverride("a.b=bool:invalid").has_value());
+        EXPECT_FALSE(parseConfigOverride("a.b=int:notanint").has_value());
+        const auto StrOk = parseConfigOverride("a.b=str:true");
+        ASSERT_TRUE(StrOk.has_value());
+        EXPECT_EQ(std::get<std::string>(StrOk->Value), "true");
+    }
+
+    // Verify all seven dedicated inkc resource-limit flags parse and resolve cleanly into ResolvedRequestConfig.
+    TEST(OptionsClientTest, ParsesAndResolvesAllSevenResourceLimitFlags)
+    {
+        const std::string_view Args[] = {
+            "--comptime-max-steps=1234",
+            "--comptime-max-call-depth=56",
+            "--comptime-max-heap-bytes=65536",
+            "--comptime-max-heap-slots=789",
+            "--template-max-depth=44",
+            "--preproc-max-depth=33",
+            "--parser-max-depth=222",
+            "main.ink",
+        };
+        const auto Request = parseDriverArguments(Args);
+        ASSERT_TRUE(Request.has_value());
+        const auto Resolved = Request->LimitOverrides.resolve(core::ConfigEnvironmentSnapshot{});
+        ASSERT_TRUE(Resolved.has_value());
+        EXPECT_EQ(Resolved->Sema.ComptimeMaxSteps, 1234U);
+        EXPECT_EQ(Resolved->Sema.ComptimeMaxCallDepth, 56U);
+        EXPECT_EQ(Resolved->Sema.ComptimeMaxHeapBytes, 65536U);
+        EXPECT_EQ(Resolved->Sema.ComptimeMaxHeapSlots, 789U);
+        EXPECT_EQ(Resolved->Sema.TemplateMaxInstantiationDepth, 44U);
+        EXPECT_EQ(Resolved->Frontend.PreprocessorMaxNestingDepth, 33U);
+        EXPECT_EQ(Resolved->Frontend.ParserMaxRecursionDepth, 222U);
     }
 } // namespace ink::toolchain::driver::test

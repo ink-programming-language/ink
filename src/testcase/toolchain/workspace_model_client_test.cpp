@@ -58,6 +58,51 @@ namespace ink::toolchain::workspace::test
         };
     } // namespace
 
+    // Every token.def keyword is reserved, while non-keywords and NFC-equivalent feature names follow the scanner.
+    TEST(WorkspaceModelClientTest, ExternalKeysMatchLanguageIdentifiers)
+    {
+#define INK_KEYWORD(Name, Label, Spelling) EXPECT_FALSE(normalizeWorkspaceKey(Spelling, false)) << Spelling;
+#include "ink/frontend/tokenizer/token.def"
+#undef INK_KEYWORD
+        EXPECT_FALSE(normalizeWorkspaceKey("_", false));
+        EXPECT_FALSE(normalizeWorkspaceKey("a.b", false));
+        EXPECT_FALSE(normalizeWorkspaceKey("a.attribute", true));
+        EXPECT_TRUE(normalizeWorkspaceKey("match.catch", true));
+        EXPECT_TRUE(normalizeWorkspaceKey("_name", false));
+        const auto Key = normalizeWorkspaceKey("e\xCC\x81", false);
+        ASSERT_TRUE(Key);
+        EXPECT_EQ(*Key, "\xC3\xA9");
+    }
+
+    // A locator keeps A leased across an update, ignores stale mirror files, and refuses a revoked selector.
+    TEST(WorkspaceModelClientTest, ResolvesManagedSysrootByGeneration)
+    {
+        TempWorkspaceDir Temp("managed_sysroot");
+        Temp.write("target/.generations/gen_a/meta/std.a.inkmeta", "a");
+        Temp.write("target/.generations/gen_b/meta/std.b.inkmeta", "b");
+        Temp.write("target/meta/std.stale.inkmeta", "obsolete");
+        Temp.write("target/current.generation", "gen_a\n");
+        const driver::SysrootLocateOptions Request{.ExplicitSysroot = Temp.Root, .NormalizedTriple = "target", .RequireTargetLibDir = true};
+        std::error_code Ec;
+        const auto Leases = Temp.Root / "target/.generations/gen_a/.leases";
+        {
+            const auto First = driver::SysrootLocator::locate(Request);
+            ASSERT_TRUE(First);
+            ASSERT_EQ(First->StdPackages.size(), 1U);
+            EXPECT_EQ(First->StdPackages.front().first, "std.a");
+            Temp.write("target/current.generation", "gen_b\n");
+            const auto Next = driver::SysrootLocator::locate(Request);
+            ASSERT_TRUE(Next);
+            ASSERT_EQ(Next->StdPackages.size(), 1U);
+            EXPECT_EQ(Next->StdPackages.front().first, "std.b");
+            EXPECT_NE(First->TargetLibDir, Next->TargetLibDir);
+            EXPECT_FALSE(fs::is_empty(Leases, Ec));
+            ASSERT_TRUE(fs::remove(Temp.Root / "target/current.generation", Ec));
+            EXPECT_FALSE(driver::SysrootLocator::locate(Request));
+        }
+        EXPECT_TRUE(fs::is_empty(Leases, Ec));
+    }
+
     // Verify workspace_model builds deterministic topological order, transitive closures, and diagnoses cycles, missing dependencies, duplicate names, and empty names without codegen/sema dependencies.
     TEST(WorkspaceModelClientTest, BuildsDeterministicDagAndDiagnosesGraphErrors)
     {
@@ -468,5 +513,31 @@ namespace ink::toolchain::workspace::test
         auto Commit3 = LockfileManager::commit(LockPath, Base, DocWithUnit, UnitReadScopes);
         ASSERT_TRUE(Commit3.has_value());
         EXPECT_EQ(*Commit3, LockfileCommit::ResolveAgain);
+    }
+
+    // Verify all five ink.toml [comptime] resource-limit keys parse and resolve into ResolvedRequestConfig.
+    TEST(WorkspaceModelClientTest, ParsesAllFiveManifestComptimeLimits)
+    {
+        TempWorkspaceDir Dir("ink_manifest_comptime_limits");
+        Dir.write("ink.toml",
+                  "[package]\n"
+                  "name = \"limits_pkg\"\n"
+                  "version = \"0.1.0\"\n"
+                  "[comptime]\n"
+                  "max-steps = 2048\n"
+                  "max-call-depth = 48\n"
+                  "max-heap-bytes = 131072\n"
+                  "max-heap-slots = 512\n"
+                  "max-template-depth = 40\n");
+
+        const auto Loaded = ManifestLoader::loadPackageManifest(driver::pathToUtf8(Dir.Root / "ink.toml"));
+        ASSERT_TRUE(Loaded.has_value());
+        const auto Resolved = Loaded->LimitOverrides.resolve(core::ConfigEnvironmentSnapshot{});
+        ASSERT_TRUE(Resolved.has_value());
+        EXPECT_EQ(Resolved->Sema.ComptimeMaxSteps, 2048U);
+        EXPECT_EQ(Resolved->Sema.ComptimeMaxCallDepth, 48U);
+        EXPECT_EQ(Resolved->Sema.ComptimeMaxHeapBytes, 131072U);
+        EXPECT_EQ(Resolved->Sema.ComptimeMaxHeapSlots, 512U);
+        EXPECT_EQ(Resolved->Sema.TemplateMaxInstantiationDepth, 40U);
     }
 } // namespace ink::toolchain::workspace::test

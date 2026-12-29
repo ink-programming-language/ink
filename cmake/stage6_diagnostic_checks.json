@@ -1,5 +1,7 @@
 {
     "InkMetaContainerTest.CapacityPrecheckAndChunkPlanningBoundaries": {"task": "6.1", "rule": "arch-inkmeta-capacity", "layer": "diagnostic", "diagnostics": ["INK-M0004"]},
     "Stage6PublishInspectTest.InkMetaAndInkDemangleCliEndToEnd": {"task": "6.5", "rule": "arch-inspect-diff", "layer": "diagnostic", "diagnostics": ["INK-L0009"]},
-    "Stage6SysrootFixture.LinkerVerifyOnlyDylibLoadAndStaticLib": {"task": "6.6", "rule": "arch-driver-linker", "layer": "diagnostic", "diagnostics": ["INK-D0009", "INK-D0011", "INK-D0013"]}
+    "Stage6SysrootFixture.LinkerVerifyOnlyDylibLoadAndStaticLib": {"task": "6.6", "rule": "arch-driver-linker", "layer": "diagnostic", "diagnostics": ["INK-D0009", "INK-D0011", "INK-D0013"]},
+    "Stage6StdBuildTest.RejectsUnprovenPrivateBufferTransfers": {"task": "6.7", "rule": "mem-buffer-take", "layer": "diagnostic", "diagnostics": ["INK-S0827"]},
+    "Stage6SysrootFixture.UpperStdlibNativeExecutionAndBoundaries": {"task": "6.7", "rule": "arch-ecosystem-std-delivery", "layer": "diagnostic", "diagnostics": ["INK-S0851", "INK-S9022", "INK-S9023"]}
 }

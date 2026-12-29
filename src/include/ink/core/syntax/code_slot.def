@@ -1,0 +1,10 @@
+// In wire order. Names are also the canonical type key spellings.
+INK_CODE_SLOT(Expr)
+INK_CODE_SLOT(Stmt)
+INK_CODE_SLOT(Decl)
+INK_CODE_SLOT(TypeMember)
+INK_CODE_SLOT(InterfaceMember)
+INK_CODE_SLOT(Param)
+INK_CODE_SLOT(TemplateParam)
+INK_CODE_SLOT(Type)
+INK_CODE_SLOT(Base)

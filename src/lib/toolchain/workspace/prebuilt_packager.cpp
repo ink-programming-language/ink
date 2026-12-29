@@ -1,10 +1,12 @@
 #include "ink/toolchain/workspace/prebuilt_packager.h"
 #include "ink/toolchain/workspace/http_registry_client.h"
+#include "ink/toolchain/workspace/workspace_path.h"
 
 #include "ink/codegen/package_compiler.h"
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/diagnostic/diagnostic_consumer.h"
 #include "ink/core/name/module_names.h"
+#include "ink/core/support/file_io.h"
 #include "ink/core/support/hex.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/core/support/native_path.h"
@@ -13,21 +15,15 @@
 #include "ink/inkmeta/manifest_lite.h"
 #include "ink/sema/diagnostics/lint_registry.h"
 #include "ink/toolchain/driver/program_linker.h"
+#include "ink/toolchain/formats/json_mini.h"
 #include "ink/toolchain/workspace/lockfile.h"
+#include "ink/toolchain/workspace/workspace_check.h"
 
 #include <algorithm>
 #include <atomic>
 #include <filesystem>
-#include <fstream>
-#include <sstream>
 #include <unordered_map>
 #include <unordered_set>
-
-#if defined(_WIN32)
-#include <windows.h>
-#else
-#include <unistd.h>
-#endif
 
 namespace ink::toolchain::workspace
 {
@@ -37,101 +33,136 @@ namespace ink::toolchain::workspace
 
         std::atomic<std::uint64_t> StageSeq{1U};
 
-        std::string toForwardSlashes(std::string Text)
-        {
-            std::replace(Text.begin(), Text.end(), '\\', '/');
-            return Text;
-        }
-
-        std::string utf8Path(const fs::path& Path)
-        {
-            return toForwardSlashes(driver::pathToUtf8(Path));
-        }
-
-        fs::path fromUtf8Path(std::string_view Text)
-        {
-            if (auto Parsed = core::pathFromUtf8(Text); Parsed.has_value())
-            {
-                return std::move(*Parsed);
-            }
-            return fs::path(std::string(Text));
-        }
-
         std::expected<void, core::Diagnostic> writeTextFile(const fs::path& Path, std::string_view Text)
         {
-            std::error_code Ec;
-            if (Path.has_parent_path())
+            auto Written = core::writeFileText(Path, Text);
+            if (!Written)
             {
-                fs::create_directories(Path.parent_path(), Ec);
-                INK_RETURN_UNEXPECTED_IF(Ec, core::makeDiagnostic<core::DiagnosticKind::WorkspaceCacheIoFailed>({}, utf8Path(Path), "failed to create output directory: " + Ec.message()));
+                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceCacheIoFailed>({}, utf8Path(Path), "failed to write output file: " + Written.error().message()));
             }
-            std::ofstream Out(Path, std::ios::binary | std::ios::trunc);
-            INK_RETURN_UNEXPECTED_IF(!Out.is_open(), core::makeDiagnostic<core::DiagnosticKind::WorkspaceCacheIoFailed>({}, utf8Path(Path), "failed to open output file"));
-            Out.write(Text.data(), static_cast<std::streamsize>(Text.size()));
-            Out.flush();
-            INK_RETURN_UNEXPECTED_IF(!Out.good(), core::makeDiagnostic<core::DiagnosticKind::WorkspaceCacheIoFailed>({}, utf8Path(Path), "failed to write output file"));
             return {};
         }
 
-        sema::BootstrapMode toSemaBootstrapMode(driver::DriverBootstrapMode Mode) noexcept
+        struct PrebuiltManifestVariantInfo
         {
-            switch (Mode)
-            {
-            case driver::DriverBootstrapMode::Normal:
-                return sema::BootstrapMode::Normal;
-            case driver::DriverBootstrapMode::NoCore:
-                return sema::BootstrapMode::NoCore;
-            case driver::DriverBootstrapMode::BuildingBuiltin:
-                return sema::BootstrapMode::BuildingBuiltin;
-            case driver::DriverBootstrapMode::BuildingCore:
-                return sema::BootstrapMode::BuildingCore;
-            case driver::DriverBootstrapMode::BuildingStdConcurrency:
-                return sema::BootstrapMode::BuildingStdConcurrency;
-            }
-            return sema::BootstrapMode::Normal;
-        }
+                std::string TargetKey;
+                bool MarkAsDefaultVariant = false;
+                std::string MetaLocator;
+                std::string ArtifactLocator;
+                std::string MetaShaHex;
+                std::string ArtifactShaHex;
+                std::string BuildUuidHex;
+                std::optional<std::string> RemoteBaseUrl;
+                const std::unordered_map<std::string, std::string>* StagedMetaByPkg = nullptr;
+                std::string PkgStageDirUtf8;
+                std::span<const inkmeta::DependentPackageSummary> DependentPackages;
+        };
 
-        std::string jsonQuote(std::string_view Text)
+        std::string serializePrebuiltManifestJson(const PackageNode& Node, const PrebuiltManifestVariantInfo& Info)
         {
-            static constexpr char Hex[] = "0123456789abcdef";
-            std::string Out;
-            Out.reserve(Text.size() + 2U);
-            Out.push_back('"');
-            for (const unsigned char Ch : Text)
+            formats::JsonObject Root;
+            Root.emplace("package", formats::JsonValue{Node.Manifest.Name});
+            Root.emplace("version", formats::JsonValue{Node.Manifest.Version.toString()});
+            if (Node.Manifest.RequiredInkVersion.has_value())
             {
-                switch (Ch)
-                {
-                case '"':
-                    Out.append("\\\"");
-                    break;
-                case '\\':
-                    Out.append("\\\\");
-                    break;
-                case '\n':
-                    Out.append("\\n");
-                    break;
-                case '\r':
-                    Out.append("\\r");
-                    break;
-                case '\t':
-                    Out.append("\\t");
-                    break;
-                default:
-                    if (Ch < 0x20U)
-                    {
-                        Out.append("\\u00");
-                        Out.push_back(Hex[(Ch >> 4U) & 0x0FU]);
-                        Out.push_back(Hex[Ch & 0x0FU]);
-                    }
-                    else
-                    {
-                        Out.push_back(static_cast<char>(Ch));
-                    }
-                    break;
-                }
+                Root.emplace("ink_version", formats::JsonValue{Node.Manifest.RequiredInkVersion->toString()});
             }
-            Out.push_back('"');
-            return Out;
+
+            formats::JsonObject FeaturesObj;
+            for (const auto& [FName, Targets] : Node.Manifest.Features)
+            {
+                formats::JsonArray TargetArr;
+                for (const auto& T : Targets)
+                {
+                    TargetArr.push_back(formats::JsonValue{T});
+                }
+                FeaturesObj.emplace(FName, formats::JsonValue{std::move(TargetArr)});
+            }
+            Root.emplace("features", formats::JsonValue{std::move(FeaturesObj)});
+
+            formats::JsonArray DepsArr;
+            for (const auto& Dep : Node.Manifest.Dependencies)
+            {
+                formats::JsonObject DepObj;
+                DepObj.emplace("name", formats::JsonValue{Dep.Name});
+                if (!Dep.VersionReq.empty())
+                {
+                    DepObj.emplace("version", formats::JsonValue{Dep.VersionReq});
+                }
+                if (Dep.Origin == PackageOriginKind::Sysroot)
+                {
+                    DepObj.emplace("sysroot", formats::JsonValue{true});
+                }
+                else if (Info.RemoteBaseUrl.has_value())
+                {
+                    DepObj.emplace("index", formats::JsonValue{*Info.RemoteBaseUrl + "/v1/packages/" + Dep.Name + "/index.json"});
+                }
+                else if (Info.StagedMetaByPkg != nullptr)
+                {
+                    if (const auto MIt = Info.StagedMetaByPkg->find(Dep.Name); MIt != Info.StagedMetaByPkg->end())
+                    {
+                        DepObj.emplace("meta", formats::JsonValue{LockfileManager::formatRelativeLocator(MIt->second, Info.PkgStageDirUtf8)});
+                    }
+                }
+                if (Dep.DefaultFeatures.has_value())
+                {
+                    DepObj.emplace("default_features", formats::JsonValue{*Dep.DefaultFeatures});
+                }
+                formats::JsonArray DepFeats;
+                for (const auto& F : Dep.Features)
+                {
+                    DepFeats.push_back(formats::JsonValue{F});
+                }
+                DepObj.emplace("features", formats::JsonValue{std::move(DepFeats)});
+                DepsArr.push_back(formats::JsonValue{std::move(DepObj)});
+            }
+            Root.emplace("dependencies", formats::JsonValue{std::move(DepsArr)});
+
+            formats::JsonObject VariantObj;
+            VariantObj.emplace("target_key", formats::JsonValue{Info.TargetKey});
+            VariantObj.emplace("is_default", formats::JsonValue{Info.MarkAsDefaultVariant});
+            VariantObj.emplace("meta", formats::JsonValue{Info.MetaLocator});
+            if (!Info.ArtifactLocator.empty())
+            {
+                VariantObj.emplace("artifact", formats::JsonValue{Info.ArtifactLocator});
+            }
+            VariantObj.emplace("sha256", formats::JsonValue{Info.MetaShaHex});
+            if (!Info.ArtifactShaHex.empty())
+            {
+                VariantObj.emplace("artifact_sha256", formats::JsonValue{Info.ArtifactShaHex});
+            }
+            VariantObj.emplace("build_uuid", formats::JsonValue{Info.BuildUuidHex});
+
+            std::vector<std::pair<std::string, bool>> SortedFeats(Node.FeatureInputs.begin(), Node.FeatureInputs.end());
+            std::ranges::sort(SortedFeats, {}, &std::pair<std::string, bool>::first);
+            formats::JsonArray EffFeats;
+            for (const auto& [FName, FVal] : SortedFeats)
+            {
+                formats::JsonArray Pair;
+                Pair.push_back(formats::JsonValue{FName});
+                Pair.push_back(formats::JsonValue{FVal});
+                EffFeats.push_back(formats::JsonValue{std::move(Pair)});
+            }
+            VariantObj.emplace("effective_features", formats::JsonValue{std::move(EffFeats)});
+
+            formats::JsonArray ReqDeps;
+            for (const auto& DepSummary : Info.DependentPackages)
+            {
+                if (DepSummary.PackageName == core::BuiltinModulePath || DepSummary.PackageName == core::CoreModulePath)
+                {
+                    continue;
+                }
+                formats::JsonArray Pair;
+                Pair.push_back(formats::JsonValue{DepSummary.PackageName});
+                Pair.push_back(formats::JsonValue{core::toLowerHex(DepSummary.BuildUuid)});
+                ReqDeps.push_back(formats::JsonValue{std::move(Pair)});
+            }
+            VariantObj.emplace("required_dependency_builds", formats::JsonValue{std::move(ReqDeps)});
+
+            formats::JsonArray VariantsArr;
+            VariantsArr.push_back(formats::JsonValue{std::move(VariantObj)});
+            Root.emplace("variants", formats::JsonValue{std::move(VariantsArr)});
+            return formats::serializeJson(formats::JsonValue{std::move(Root)}, true) + "\n";
         }
 
         struct ScopedTempDir final
@@ -174,7 +205,7 @@ namespace ink::toolchain::workspace
             driver::SysrootLocateOptions SysOpts;
             if (!Options.BuildOptions.ExplicitSysroot.empty())
             {
-                SysOpts.ExplicitSysroot = fromUtf8Path(Options.BuildOptions.ExplicitSysroot);
+                INK_TRY_ASSIGN(SysOpts.ExplicitSysroot, workspacePath<core::DiagnosticKind::DriverInvalidArgument>(Options.BuildOptions.ExplicitSysroot, "--sysroot"));
             }
             SysOpts.EnvInkSysroot = Options.BuildOptions.EnvInkSysroot.has_value() ? Options.BuildOptions.EnvInkSysroot : driver::readSysrootEnvironment();
             SysOpts.ExecutablePath = Options.BuildOptions.ExecutablePath;
@@ -191,7 +222,8 @@ namespace ink::toolchain::workspace
         ScopedTempDir StageGuard;
         {
             std::error_code Ec;
-            const fs::path Base = Options.DryRun || Options.OutputDir.empty() ? (fs::temp_directory_path(Ec) / ("ink-prebuilt-stage-" + std::to_string(StageSeq.fetch_add(1U)))) : fromUtf8Path(Options.OutputDir);
+            INK_TRY_ASSIGN(const auto OutputDir, workspacePath<core::DiagnosticKind::WorkspaceCacheIoFailed>(Options.OutputDir));
+            const fs::path Base = Options.DryRun || Options.OutputDir.empty() ? (fs::temp_directory_path(Ec) / ("ink-prebuilt-stage-" + std::to_string(StageSeq.fetch_add(1U)))) : OutputDir;
             INK_RETURN_UNEXPECTED_IF(Ec, core::makeDiagnostic<core::DiagnosticKind::WorkspaceCacheIoFailed>({}, utf8Path(Base), "failed to locate staging directory: " + Ec.message()));
             fs::create_directories(Base, Ec);
             INK_RETURN_UNEXPECTED_IF(Ec, core::makeDiagnostic<core::DiagnosticKind::WorkspaceCacheIoFailed>({}, utf8Path(Base), "failed to create staging directory: " + Ec.message()));
@@ -216,7 +248,8 @@ namespace ink::toolchain::workspace
                 continue;
             }
 
-            const fs::path PkgStageDir = StageGuard.Path / fromUtf8Path(Node.Manifest.Name) / fromUtf8Path(Node.Manifest.Version.toString());
+            INK_TRY_ASSIGN(const auto PackageDir, workspacePath<core::DiagnosticKind::WorkspaceCacheIoFailed>(Node.Manifest.Name));
+            const fs::path PkgStageDir = StageGuard.Path / PackageDir / core::validatedPath(Node.Manifest.Version.toString());
             std::error_code MkEc;
             fs::create_directories(PkgStageDir, MkEc);
             INK_RETURN_UNEXPECTED_IF(MkEc, core::makeDiagnostic<core::DiagnosticKind::WorkspaceCacheIoFailed>({}, utf8Path(PkgStageDir), "failed to create package staging directory: " + MkEc.message()));
@@ -230,7 +263,8 @@ namespace ink::toolchain::workspace
             codegen::PackageBuildOptions BuildOpts;
             BuildOpts.PackageName = Node.Manifest.Name;
             BuildOpts.PackageSemVer = Node.Manifest.Version.toString();
-            BuildOpts.PackageRootDir = (Node.Manifest.SourceRootRelPath == ".") ? Node.Manifest.RootDir : utf8Path(fromUtf8Path(Node.Manifest.RootDir) / fromUtf8Path(Node.Manifest.SourceRootRelPath));
+            INK_TRY_ASSIGN(const auto SourceRoot, packageSourceRoot(Node.Manifest.RootDir, Node.Manifest.SourceRootRelPath));
+            BuildOpts.PackageRootDir = utf8Path(SourceRoot);
             BuildOpts.SourceFilePaths = Node.SourceFiles;
             BuildOpts.NativeProviders = Node.Manifest.NativeProviders;
             BuildOpts.Cancel = Options.BuildOptions.Cancel;
@@ -244,8 +278,8 @@ namespace ink::toolchain::workspace
             BuildOpts.OptLevel = Graph.EffectiveProfile.OptLevel;
             BuildOpts.RelocModel = Graph.EffectiveProfile.RelocModel == codegen::RelocModelKind::Default ? codegen::RelocModelKind::PIC : Graph.EffectiveProfile.RelocModel;
             BuildOpts.CodeModel = Graph.EffectiveProfile.CodeModel;
-            BuildOpts.OutputInkMetaPath = utf8Path(PkgStageDir / (Node.Manifest.Name + ".inkmeta"));
-            BuildOpts.OutputCodeArtifactPath = utf8Path(PkgStageDir / (Node.Manifest.Name + ResolvedTarget.StaticLibExtension));
+            BuildOpts.OutputInkMetaPath = utf8Path(PkgStageDir / core::validatedPath(Node.Manifest.Name + ".inkmeta"));
+            BuildOpts.OutputCodeArtifactPath = utf8Path(PkgStageDir / core::validatedPath(Node.Manifest.Name + ResolvedTarget.StaticLibExtension));
 
             // Single-package archive callback: invokes NativeLinkerInvoker::createStaticArchive with empty PackageArtifacts and ONLY this package's ObjectPath!
             BuildOpts.BuildCompanionArchive = [&](std::string_view ObjectPath, std::string_view ArchivePath) -> std::expected<void, core::Diagnostic>
@@ -255,30 +289,7 @@ namespace ink::toolchain::workspace
                 return Archiver->createStaticArchive(ResolvedTarget.Target, {}, SingleObj, ArchivePath);
             };
 
-            BuildOpts.PreprocOptions.Target = ResolvedTarget.Target;
-            BuildOpts.PreprocOptions.Mode = (Graph.EffectiveProfile.BuildModeValue == driver::DriverBuildMode::Release) ? frontend::preprocessor::BuildMode::Release : frontend::preprocessor::BuildMode::Debug;
-            BuildOpts.PreprocOptions.InkVersion = ResolvedReqCfg->InkVersion;
-            for (const auto& [FName, Enabled] : Node.FeatureInputs)
-            {
-                BuildOpts.PreprocOptions.FeatureEntries.emplace_back(FName, Enabled);
-            }
-            std::ranges::sort(BuildOpts.PreprocOptions.FeatureEntries, {}, &std::pair<std::string, bool>::first);
-            for (const auto& [K, V] : Node.EffectiveConfig)
-            {
-                if (const auto* B = std::get_if<bool>(&V))
-                {
-                    BuildOpts.PreprocOptions.ConfigEntries.emplace_back(K, frontend::preprocessor::PreprocessorConfigValue{*B});
-                }
-                else if (const auto* I = std::get_if<std::int64_t>(&V))
-                {
-                    BuildOpts.PreprocOptions.ConfigEntries.emplace_back(K, frontend::preprocessor::PreprocessorConfigValue{*I});
-                }
-                else if (const auto* S = std::get_if<std::string>(&V))
-                {
-                    BuildOpts.PreprocOptions.ConfigEntries.emplace_back(K, frontend::preprocessor::PreprocessorConfigValue{*S});
-                }
-            }
-            std::ranges::sort(BuildOpts.PreprocOptions.ConfigEntries, {}, &std::pair<std::string, frontend::preprocessor::PreprocessorConfigValue>::first);
+            BuildOpts.PreprocOptions = buildPreprocOptions(Node, Graph.EffectiveProfile, ResolvedTarget, ResolvedReqCfg->InkVersion);
 
             BuildOpts.SessionOptions.Cancel = Options.BuildOptions.Cancel;
             BuildOpts.SessionOptions.CurrentPackageName = Node.Manifest.Name;
@@ -337,7 +348,7 @@ namespace ink::toolchain::workspace
             core::CollectingDiagnosticConsumer LocalCollector;
             core::DiagnosticEngine LocalDiag(LocalSources);
             core::ScopedDiagnosticConsumer LocalSub(LocalDiag, LocalCollector);
-            frontend::FrontendContext LocalFrontend(LocalSources, LocalDiag);
+            frontend::FrontendContext LocalFrontend(LocalSources, LocalDiag, ResolvedReqCfg->Frontend);
             codegen::PackageCompiler Compiler(LocalFrontend);
 
             const codegen::PackageBuildResult BuildRes = Compiler.compilePackage(BuildOpts);
@@ -371,145 +382,29 @@ namespace ink::toolchain::workspace
             StagedUuidByPkg[Node.Manifest.Name] = BuildUuid;
 
             // Emit manifest.json and index.json describing this prebuilt variant and feature declarations.
-            std::ostringstream MJson;
-            MJson << "{\n";
-            MJson << "  \"package\": " << jsonQuote(Node.Manifest.Name) << ",\n";
-            MJson << "  \"version\": " << jsonQuote(Node.Manifest.Version.toString()) << ",\n";
-            if (Node.Manifest.RequiredInkVersion.has_value())
-            {
-                MJson << "  \"ink_version\": " << jsonQuote(Node.Manifest.RequiredInkVersion->toString()) << ",\n";
-            }
-            MJson << "  \"features\": {";
-            {
-                std::vector<std::string> FeatKeys;
-                FeatKeys.reserve(Node.Manifest.Features.size());
-                for (const auto& [FName, Targets] : Node.Manifest.Features)
-                {
-                    (void)Targets;
-                    FeatKeys.push_back(FName);
-                }
-                std::ranges::sort(FeatKeys);
-                for (std::size_t FI = 0U; FI < FeatKeys.size(); ++FI)
-                {
-                    if (FI > 0U)
-                    {
-                        MJson << ",";
-                    }
-                    const auto& Targets = Node.Manifest.Features.at(FeatKeys[FI]);
-                    MJson << "\n    " << jsonQuote(FeatKeys[FI]) << ": [";
-                    for (std::size_t TI = 0U; TI < Targets.size(); ++TI)
-                    {
-                        if (TI > 0U)
-                        {
-                            MJson << ", ";
-                        }
-                        MJson << jsonQuote(Targets[TI]);
-                    }
-                    MJson << "]";
-                }
-                if (!FeatKeys.empty())
-                {
-                    MJson << "\n  ";
-                }
-            }
-            MJson << "},\n";
-            MJson << "  \"dependencies\": [";
-            for (std::size_t DI = 0U; DI < Node.Manifest.Dependencies.size(); ++DI)
-            {
-                const auto& Dep = Node.Manifest.Dependencies[DI];
-                if (DI > 0U)
-                {
-                    MJson << ",";
-                }
-                MJson << "\n    {\"name\": " << jsonQuote(Dep.Name);
-                if (!Dep.VersionReq.empty())
-                {
-                    MJson << ", \"version\": " << jsonQuote(Dep.VersionReq);
-                }
-                if (Dep.Origin == PackageOriginKind::Sysroot)
-                {
-                    MJson << ", \"sysroot\": true";
-                }
-                else if (const auto MIt = StagedMetaByPkg.find(Dep.Name); MIt != StagedMetaByPkg.end())
-                {
-                    MJson << ", \"meta\": " << jsonQuote(LockfileManager::formatRelativeLocator(MIt->second, utf8Path(PkgStageDir)));
-                }
-                if (Dep.DefaultFeatures.has_value())
-                {
-                    MJson << ", \"default_features\": " << (*Dep.DefaultFeatures ? "true" : "false");
-                }
-                MJson << ", \"features\": [";
-                for (std::size_t FI = 0U; FI < Dep.Features.size(); ++FI)
-                {
-                    if (FI > 0U)
-                    {
-                        MJson << ", ";
-                    }
-                    MJson << jsonQuote(Dep.Features[FI]);
-                }
-                MJson << "]}";
-            }
-            if (!Node.Manifest.Dependencies.empty())
-            {
-                MJson << "\n  ";
-            }
-            MJson << "],\n";
-            MJson << "  \"variants\": [\n    {\n";
-            MJson << "      \"target_key\": " << jsonQuote(TargetKey) << ",\n";
-            MJson << "      \"is_default\": " << (Options.MarkAsDefaultVariant ? "true" : "false") << ",\n";
-            MJson << "      \"meta\": " << jsonQuote(Node.Manifest.Name + ".inkmeta") << ",\n";
-            if (!CompanionRelPath.empty())
-            {
-                MJson << "      \"artifact\": " << jsonQuote(CompanionRelPath) << ",\n";
-            }
-            MJson << "      \"sha256\": " << jsonQuote(core::toLowerHex(MetaSha)) << ",\n";
-            MJson << "      \"build_uuid\": " << jsonQuote(core::toLowerHex(BuildUuid)) << ",\n";
-            MJson << "      \"effective_features\": [";
-            {
-                std::vector<std::pair<std::string, bool>> SortedFeats(Node.FeatureInputs.begin(), Node.FeatureInputs.end());
-                std::ranges::sort(SortedFeats, {}, &std::pair<std::string, bool>::first);
-                for (std::size_t FI = 0U; FI < SortedFeats.size(); ++FI)
-                {
-                    if (FI > 0U)
-                    {
-                        MJson << ", ";
-                    }
-                    MJson << "[" << jsonQuote(SortedFeats[FI].first) << ", " << (SortedFeats[FI].second ? "true" : "false") << "]";
-                }
-            }
-            MJson << "],\n";
-            MJson << "      \"required_dependency_builds\": [";
-            {
-                bool FirstDep = true;
-                for (const auto& DepSummary : BuildRes.PublishedPackage->dependentPackages())
-                {
-                    if (DepSummary.PackageName == core::BuiltinModulePath || DepSummary.PackageName == core::CoreModulePath)
-                    {
-                        continue;
-                    }
-                    if (!FirstDep)
-                    {
-                        MJson << ", ";
-                    }
-                    FirstDep = false;
-                    MJson << "[" << jsonQuote(DepSummary.PackageName) << ", " << jsonQuote(core::toLowerHex(DepSummary.BuildUuid)) << "]";
-                }
-            }
-            MJson << "]\n    }\n  ]\n}\n";
+            const std::string MetaShaHex = core::toLowerHex(MetaSha);
+            const std::string BuildUuidHex = core::toLowerHex(BuildUuid);
+            const std::string LocalManifestBody = serializePrebuiltManifestJson(Node, PrebuiltManifestVariantInfo{TargetKey, Options.MarkAsDefaultVariant, Node.Manifest.Name + ".inkmeta", CompanionRelPath, MetaShaHex, {}, BuildUuidHex, std::nullopt, &StagedMetaByPkg, utf8Path(PkgStageDir), BuildRes.PublishedPackage->dependentPackages()});
 
             const fs::path ManifestJsonPath = PkgStageDir / "manifest.json";
-            INK_TRY(writeTextFile(ManifestJsonPath, MJson.str()));
+            INK_TRY(writeTextFile(ManifestJsonPath, LocalManifestBody));
 
-            const fs::path IndexJsonPath = StageGuard.Path / fromUtf8Path(Node.Manifest.Name) / "index.json";
-            std::ostringstream IJson;
-            IJson << "{\n  \"package\": " << jsonQuote(Node.Manifest.Name) << ",\n  \"versions\": [\n    {\"version\": " << jsonQuote(Node.Manifest.Version.toString()) << ", \"manifest\": " << jsonQuote(Node.Manifest.Version.toString() + "/manifest.json") << "}\n  ]\n}\n";
-            INK_TRY(writeTextFile(IndexJsonPath, IJson.str()));
+            const fs::path IndexJsonPath = StageGuard.Path / PackageDir / "index.json";
+            formats::JsonObject VersionObj;
+            VersionObj.emplace("version", formats::JsonValue{Node.Manifest.Version.toString()});
+            VersionObj.emplace("manifest", formats::JsonValue{Node.Manifest.Version.toString() + "/manifest.json"});
+            formats::JsonArray VersionsArr;
+            VersionsArr.push_back(formats::JsonValue{std::move(VersionObj)});
+            formats::JsonObject IndexObj;
+            IndexObj.emplace("package", formats::JsonValue{Node.Manifest.Name});
+            IndexObj.emplace("versions", formats::JsonValue{std::move(VersionsArr)});
+            INK_TRY(writeTextFile(IndexJsonPath, formats::serializeJson(formats::JsonValue{std::move(IndexObj)}, true) + "\n"));
 
             PublishedPackageArtifact Published;
             Published.PackageName = Node.Manifest.Name;
             Published.Version = Node.Manifest.Version.toString();
             Published.InkMetaPath = Options.DryRun ? std::string{} : BuildOpts.OutputInkMetaPath;
-            Published.CompanionArchivePath = (Options.DryRun || CompanionRelPath.empty()) ? std::string{} : utf8Path(PkgStageDir / fromUtf8Path(CompanionRelPath));
+            Published.CompanionArchivePath = (Options.DryRun || CompanionRelPath.empty()) ? std::string{} : utf8Path(PkgStageDir / core::validatedPath(CompanionRelPath));
             Published.ManifestJsonPath = Options.DryRun ? std::string{} : utf8Path(ManifestJsonPath);
             Published.IndexJsonPath = Options.DryRun ? std::string{} : utf8Path(IndexJsonPath);
             Published.BuildUuid = BuildUuid;
@@ -530,21 +425,15 @@ namespace ink::toolchain::workspace
                     BaseUrl.pop_back();
                 }
 
-                auto ReadFileBytes = [&](const fs::path& FilePath) -> std::expected<std::vector<std::uint8_t>, core::Diagnostic>
-                {
-                    std::ifstream In(FilePath, std::ios::binary);
-                    if (!In.is_open())
-                    {
-                        return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceCacheIoFailed>({}, utf8Path(FilePath), "unable to read staged artifact for remote upload"));
-                    }
-                    return std::vector<std::uint8_t>((std::istreambuf_iterator<char>(In)), std::istreambuf_iterator<char>());
-                };
-
                 auto UploadArtifact = [&](const fs::path& LocalFile, std::string_view HexDigest) -> std::expected<void, core::Diagnostic>
                 {
-                    INK_TRY_ASSIGN(const auto Bytes, ReadFileBytes(LocalFile));
+                    auto Bytes = core::readFileBytes(LocalFile);
+                    if (!Bytes)
+                    {
+                        return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceCacheIoFailed>({}, utf8Path(LocalFile), "unable to read staged artifact for remote upload: " + Bytes.error().message()));
+                    }
                     const std::string Url = BaseUrl + "/v1/artifacts/" + std::string(HexDigest);
-                    INK_TRY_ASSIGN(const auto Resp, Transport->httpPut(Url, Bytes, "application/octet-stream"));
+                    INK_TRY_ASSIGN(const auto Resp, Transport->httpPut(Url, *Bytes, "application/octet-stream"));
                     if (Resp.StatusCode == 409)
                     {
                         return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>({}, Node.Manifest.Name, "remote registry rejected conflicting artifact overwrite for sha256 '" + std::string(HexDigest) + "' (HTTP 409)"));
@@ -556,139 +445,16 @@ namespace ink::toolchain::workspace
                     return {};
                 };
 
-                const std::string MetaShaHex = core::toLowerHex(MetaSha);
-                INK_TRY(UploadArtifact(fromUtf8Path(BuildOpts.OutputInkMetaPath), MetaShaHex));
+                INK_TRY(UploadArtifact(core::validatedPath(BuildOpts.OutputInkMetaPath), MetaShaHex));
 
                 std::string ArchShaHex;
                 if (!CompanionRelPath.empty())
                 {
                     ArchShaHex = core::toLowerHex(ArchiveSha);
-                    INK_TRY(UploadArtifact(PkgStageDir / fromUtf8Path(CompanionRelPath), ArchShaHex));
+                    INK_TRY(UploadArtifact(PkgStageDir / core::validatedPath(CompanionRelPath), ArchShaHex));
                 }
 
-                // Emit remote manifest JSON referencing content-addressed `/v1/artifacts/<sha256>` URLs.
-                std::ostringstream RMJson;
-                RMJson << "{\n";
-                RMJson << "  \"package\": " << jsonQuote(Node.Manifest.Name) << ",\n";
-                RMJson << "  \"version\": " << jsonQuote(Node.Manifest.Version.toString()) << ",\n";
-                if (Node.Manifest.RequiredInkVersion.has_value())
-                {
-                    RMJson << "  \"ink_version\": " << jsonQuote(Node.Manifest.RequiredInkVersion->toString()) << ",\n";
-                }
-                RMJson << "  \"features\": {";
-                {
-                    std::vector<std::string> FeatKeys;
-                    for (const auto& [FName, Targets] : Node.Manifest.Features)
-                    {
-                        static_cast<void>(Targets);
-                        FeatKeys.push_back(FName);
-                    }
-                    std::ranges::sort(FeatKeys);
-                    for (std::size_t FI = 0U; FI < FeatKeys.size(); ++FI)
-                    {
-                        if (FI > 0U)
-                        {
-                            RMJson << ",";
-                        }
-                        const auto& Targets = Node.Manifest.Features.at(FeatKeys[FI]);
-                        RMJson << "\n    " << jsonQuote(FeatKeys[FI]) << ": [";
-                        for (std::size_t TI = 0U; TI < Targets.size(); ++TI)
-                        {
-                            if (TI > 0U)
-                            {
-                                RMJson << ", ";
-                            }
-                            RMJson << jsonQuote(Targets[TI]);
-                        }
-                        RMJson << "]";
-                    }
-                }
-                RMJson << "},\n";
-                RMJson << "  \"dependencies\": [";
-                for (std::size_t DI = 0U; DI < Node.Manifest.Dependencies.size(); ++DI)
-                {
-                    const auto& Dep = Node.Manifest.Dependencies[DI];
-                    if (DI > 0U)
-                    {
-                        RMJson << ",";
-                    }
-                    RMJson << "\n    {\"name\": " << jsonQuote(Dep.Name);
-                    if (!Dep.VersionReq.empty())
-                    {
-                        RMJson << ", \"version\": " << jsonQuote(Dep.VersionReq);
-                    }
-                    if (Dep.Origin == PackageOriginKind::Sysroot)
-                    {
-                        RMJson << ", \"sysroot\": true";
-                    }
-                    else
-                    {
-                        RMJson << ", \"index\": " << jsonQuote(BaseUrl + "/v1/packages/" + Dep.Name + "/index.json");
-                    }
-                    if (Dep.DefaultFeatures.has_value())
-                    {
-                        RMJson << ", \"default_features\": " << (*Dep.DefaultFeatures ? "true" : "false");
-                    }
-                    RMJson << ", \"features\": [";
-                    for (std::size_t FI = 0U; FI < Dep.Features.size(); ++FI)
-                    {
-                        if (FI > 0U)
-                        {
-                            RMJson << ", ";
-                        }
-                        RMJson << jsonQuote(Dep.Features[FI]);
-                    }
-                    RMJson << "]}";
-                }
-                RMJson << "],\n";
-                RMJson << "  \"variants\": [\n    {\n";
-                RMJson << "      \"target_key\": " << jsonQuote(TargetKey) << ",\n";
-                RMJson << "      \"is_default\": " << (Options.MarkAsDefaultVariant ? "true" : "false") << ",\n";
-                RMJson << "      \"meta\": " << jsonQuote(BaseUrl + "/v1/artifacts/" + MetaShaHex) << ",\n";
-                if (!ArchShaHex.empty())
-                {
-                    RMJson << "      \"artifact\": " << jsonQuote(BaseUrl + "/v1/artifacts/" + ArchShaHex) << ",\n";
-                }
-                RMJson << "      \"sha256\": " << jsonQuote(MetaShaHex) << ",\n";
-                if (!ArchShaHex.empty())
-                {
-                    RMJson << "      \"artifact_sha256\": " << jsonQuote(ArchShaHex) << ",\n";
-                }
-                RMJson << "      \"build_uuid\": " << jsonQuote(core::toLowerHex(BuildUuid)) << ",\n";
-                RMJson << "      \"effective_features\": [";
-                {
-                    std::vector<std::pair<std::string, bool>> SortedFeats(Node.FeatureInputs.begin(), Node.FeatureInputs.end());
-                    std::ranges::sort(SortedFeats, {}, &std::pair<std::string, bool>::first);
-                    for (std::size_t FI = 0U; FI < SortedFeats.size(); ++FI)
-                    {
-                        if (FI > 0U)
-                        {
-                            RMJson << ", ";
-                        }
-                        RMJson << "[" << jsonQuote(SortedFeats[FI].first) << ", " << (SortedFeats[FI].second ? "true" : "false") << "]";
-                    }
-                }
-                RMJson << "],\n";
-                RMJson << "      \"required_dependency_builds\": [";
-                {
-                    bool FirstDep = true;
-                    for (const auto& DepSummary : BuildRes.PublishedPackage->dependentPackages())
-                    {
-                        if (DepSummary.PackageName == core::BuiltinModulePath || DepSummary.PackageName == core::CoreModulePath)
-                        {
-                            continue;
-                        }
-                        if (!FirstDep)
-                        {
-                            RMJson << ", ";
-                        }
-                        FirstDep = false;
-                        RMJson << "[" << jsonQuote(DepSummary.PackageName) << ", " << jsonQuote(core::toLowerHex(DepSummary.BuildUuid)) << "]";
-                    }
-                }
-                RMJson << "]\n    }\n  ]\n}\n";
-
-                const std::string RemoteManifestBody = RMJson.str();
+                const std::string RemoteManifestBody = serializePrebuiltManifestJson(Node, PrebuiltManifestVariantInfo{TargetKey, Options.MarkAsDefaultVariant, BaseUrl + "/v1/artifacts/" + MetaShaHex, ArchShaHex.empty() ? std::string{} : (BaseUrl + "/v1/artifacts/" + ArchShaHex), MetaShaHex, ArchShaHex, BuildUuidHex, BaseUrl, nullptr, {}, BuildRes.PublishedPackage->dependentPackages()});
                 const std::string ManifestUrl = BaseUrl + "/v1/packages/" + Node.Manifest.Name + "/" + Node.Manifest.Version.toString() + "/manifest.json";
                 INK_TRY_ASSIGN(const auto PutResp, Transport->httpPut(ManifestUrl, std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(RemoteManifestBody.data()), RemoteManifestBody.size()), "application/json"));
                 if (PutResp.StatusCode == 409)

@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <expected>
+#include <filesystem>
 #include <memory>
 #include <span>
 #include <string>
@@ -26,6 +27,7 @@ namespace ink::toolchain::manager
             SysrootGenerationLease(SysrootGenerationLease&& Other) noexcept;
             SysrootGenerationLease& operator=(SysrootGenerationLease&& Other) noexcept;
 
+            static std::expected<SysrootGenerationLease, core::Diagnostic> acquireForDirectory(const std::filesystem::path& TargetDir);
             static std::expected<SysrootGenerationLease, core::Diagnostic> acquire(const ToolchainRegistry& Registry, std::string_view ToolchainName, std::string_view TargetTriple);
 
             std::string_view generationDir() const noexcept;

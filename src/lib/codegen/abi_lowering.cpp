@@ -5,6 +5,7 @@
 #include "ink/core/support/macro_utils.h"
 #include "ink/core/support/optional.h"
 #include "record_members.h"
+#include "runtime_layouts.h"
 
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/IR/Attributes.h>
@@ -244,7 +245,7 @@ namespace ink::codegen
             }
             else
             {
-                const auto Bytes = std::max(target().pointerByteWidth(), target().functionPointerByteWidth());
+                const auto Bytes = funcValueStorageBytes(target());
                 Lowered = llvm::StructType::get(LlvmCtx, {llvm::ArrayType::get(llvm::Type::getInt8Ty(LlvmCtx), Bytes), llvm::PointerType::getUnqual(LlvmCtx)}, true);
             }
             break;

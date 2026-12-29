@@ -13,8 +13,6 @@
 
 namespace ink::frontend::tokenizer
 {
-    inline constexpr const char* UnicodeVersion = "15.1.0";
-
     enum class TokenKind : std::uint8_t
     {
 #define INK_TOKEN(Name, DisplayName) Name,

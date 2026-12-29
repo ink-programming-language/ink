@@ -7,9 +7,8 @@
 #include "ink/frontend/ast/ast_expr.h"
 #include "ink/frontend/ast/ast_quote.h"
 
-#include <llvm/ADT/SmallVector.h>
-
 #include <utility>
+#include <vector>
 
 namespace ink::frontend::parser
 {
@@ -286,7 +285,8 @@ namespace ink::frontend::parser
         const std::size_t Total = streamSize();
         INK_RETURN_IF(RawIndex >= Total || isPreparsedPlaceholderAtRawIndex(RawIndex) || (!UnmatchedOpeners.empty() && UnmatchedOpeners[RawIndex]), std::nullopt);
         INK_RETURN_IF(matchingCloseDelimiter(tokenAtRawIndex(RawIndex).Kind) == TokenKind::EndOfFile, std::nullopt);
-        llvm::SmallVector<std::size_t, 16> Openers;
+        std::vector<std::size_t> Openers;
+        Openers.reserve(16U);
         Openers.push_back(RawIndex);
         for (std::size_t Scan = RawIndex + 1; Scan < Total; ++Scan)
         {

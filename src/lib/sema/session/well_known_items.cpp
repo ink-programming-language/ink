@@ -4,6 +4,7 @@
 #include "ink/core/name/name_pool.h"
 #include "ink/core/support/core_define.h"
 #include "ink/core/support/macro_utils.h"
+#include "ink/core/name/module_names.h"
 #include "ink/frontend/ast/ast_expr.h"
 #include "ink/frontend/ast/ast_type.h"
 #include "ink/frontend/ast/ast_stmt.h"
@@ -19,50 +20,69 @@ namespace ink::sema
 {
     namespace
     {
-        struct BuiltinDeclExpectation
+        bool matchesBootstrapType(const frontend::ast::TypeNode* Type, std::string_view Pattern, const auto* Template)
         {
-                WellKnownItemKind Kind;
+            namespace ast = frontend::ast;
+            const auto MatchesName = [&](core::Name Name, std::string_view Pattern)
+            {
+                if (Pattern.starts_with('$'))
+                {
+                    const auto I = static_cast<std::size_t>(Pattern[1] - '0');
+                    return Template && I < Template->Params.size() && Template->Params[I].normal() && Template->Params[I].normal()->Name.isIdentifier() && Template->Params[I].normal()->Name.identifier() == Name;
+                }
+                return core::NamePool::instance().text(Name) == Pattern;
+            };
+            if (Pattern.starts_with('*') || Pattern.starts_with('&'))
+            {
+                const bool IsPtr = Pattern.front() == '*';
+                Pattern.remove_prefix(1);
+                const bool IsConst = Pattern.starts_with("const ");
+                if (IsConst)
+                {
+                    Pattern.remove_prefix(6);
+                }
+                if (IsPtr)
+                {
+                    const auto* Pointer = ast::dynCast<ast::PointerType>(Type);
+                    INK_RETURN_IF(!Pointer || Pointer->IsConst != IsConst, false);
+                    Type = Pointer->Inner;
+                }
+                else
+                {
+                    const auto* Ref = ast::dynCast<ast::ReferenceType>(Type);
+                    INK_RETURN_IF(!Ref || Ref->IsConst != IsConst, false);
+                    Type = Ref->Inner;
+                }
+            }
+            const auto* Named = ast::dynCast<ast::NamedType>(Type);
+            INK_RETURN_IF(!Named || Named->Segments.size() != 1U, false);
+            const auto& Leaf = Named->Segments.front();
+            const auto Start = Pattern.find('[');
+            INK_RETURN_IF(!Leaf.name() || !Leaf.name()->isIdentifier() || !MatchesName(Leaf.name()->identifier(), Pattern.substr(0, Start)), false);
+            INK_RETURN_IF(Start == std::string_view::npos, Leaf.Suffixes.empty());
+            const auto* Args = Leaf.Suffixes.size() == 1U ? Leaf.Suffixes.front().genericArgs() : nullptr;
+            INK_RETURN_IF(!Args || Args->size() != 1U || Args->front().Label || Args->front().IsPackExpansion, false);
+            const auto* Arg = ast::dynCast<ast::IdentifierExpr>(Args->front().Value);
+            return Arg && MatchesName(Arg->Name, Pattern.substr(Start + 1U, Pattern.size() - Start - 2U));
+        }
+
+        struct RepresentationSignature
+        {
+                WellKnownItemKind Host;
                 std::string_view Name;
-                SemDeclKind DeclKind;
-                bool IsTemplate;
+                frontend::ast::RefModifierKind Receiver;
+                std::string_view Result;
+                RepresentationMethod Op;
         };
 
-        inline constexpr BuiltinDeclExpectation BuiltinSourceDecls[] = {
-            {WellKnownItemKind::SliceType, "slice", SemDeclKind::Struct, true},
-            {WellKnownItemKind::MutSliceType, "mut_slice", SemDeclKind::Struct, true},
-            {WellKnownItemKind::StringType, "string", SemDeclKind::Struct, false},
-            {WellKnownItemKind::OptionalType, "optional", SemDeclKind::Struct, true},
-            {WellKnownItemKind::CodeKindEnum, "CodeKind", SemDeclKind::Enum, false},
-            {WellKnownItemKind::AttrRetentionEnum, "AttrRetention", SemDeclKind::Enum, false},
-            {WellKnownItemKind::MetaTargetEnum, "MetaTarget", SemDeclKind::Enum, false},
-            {WellKnownItemKind::DecoratorRoleEnum, "DecoratorRole", SemDeclKind::Enum, false},
-            {WellKnownItemKind::DeclScopeEnum, "DeclScope", SemDeclKind::Enum, false},
-            {WellKnownItemKind::TypeKindEnum, "TypeKind", SemDeclKind::Enum, false},
-            {WellKnownItemKind::DiscriminantValueStruct, "DiscriminantValue", SemDeclKind::Struct, false},
-            {WellKnownItemKind::AttrInfoStruct, "AttrInfo", SemDeclKind::Struct, false},
-            {WellKnownItemKind::TemplateParamInfoStruct, "TemplateParamInfo", SemDeclKind::Struct, false},
-            {WellKnownItemKind::ParamInfoStruct, "ParamInfo", SemDeclKind::Struct, false},
-            {WellKnownItemKind::FieldInfoStruct, "FieldInfo", SemDeclKind::Struct, false},
-            {WellKnownItemKind::MethodInfoStruct, "MethodInfo", SemDeclKind::Struct, false},
-            {WellKnownItemKind::VariantInfoStruct, "VariantInfo", SemDeclKind::Struct, false},
-            {WellKnownItemKind::TypeInfoStruct, "TypeInfo", SemDeclKind::Struct, false},
-            {WellKnownItemKind::FuncInfoStruct, "FuncInfo", SemDeclKind::Struct, false},
-            {WellKnownItemKind::ParamDeclInfoStruct, "ParamDeclInfo", SemDeclKind::Struct, false},
-            {WellKnownItemKind::FieldDeclInfoStruct, "FieldDeclInfo", SemDeclKind::Struct, false},
-            {WellKnownItemKind::VariantDeclInfoStruct, "VariantDeclInfo", SemDeclKind::Struct, false},
-            {WellKnownItemKind::FuncDeclInfoStruct, "FuncDeclInfo", SemDeclKind::Struct, false},
-            {WellKnownItemKind::VarDeclInfoStruct, "VarDeclInfo", SemDeclKind::Struct, false},
-            {WellKnownItemKind::TypeDeclInfoStruct, "TypeDeclInfo", SemDeclKind::Struct, false},
-            {WellKnownItemKind::WrapFuncInfoStruct, "WrapFuncInfo", SemDeclKind::Struct, false},
-            {WellKnownItemKind::DeclInfoStruct, "DeclInfo", SemDeclKind::Struct, false},
-            {WellKnownItemKind::TypeAugmentStruct, "TypeAugment", SemDeclKind::Struct, false},
-            {WellKnownItemKind::InterfaceAugmentStruct, "InterfaceAugment", SemDeclKind::Struct, false},
-            {WellKnownItemKind::FuncWrapStruct, "FuncWrap", SemDeclKind::Struct, false},
-            {WellKnownItemKind::RuntimeTypeInfoStruct, "RuntimeTypeInfo", SemDeclKind::Struct, false},
-            {WellKnownItemKind::RuntimeFieldInfoStruct, "RuntimeFieldInfo", SemDeclKind::Struct, false},
-            {WellKnownItemKind::RuntimeMethodInfoStruct, "RuntimeMethodInfo", SemDeclKind::Struct, false},
-            {WellKnownItemKind::RuntimeVariantInfoStruct, "RuntimeVariantInfo", SemDeclKind::Struct, false},
-            {WellKnownItemKind::RuntimeTagInfoStruct, "RuntimeTagInfo", SemDeclKind::Struct, false},
+        constexpr RepresentationSignature RepresentationMethods[] = {
+            {WellKnownItemKind::SliceType, "len", frontend::ast::RefModifierKind::ConstRef, "usize", RepresentationMethod::Length},
+            {WellKnownItemKind::MutSliceType, "len", frontend::ast::RefModifierKind::ConstRef, "usize", RepresentationMethod::Length},
+            {WellKnownItemKind::StringType, "len", frontend::ast::RefModifierKind::ConstRef, "usize", RepresentationMethod::Length},
+            {WellKnownItemKind::SliceType, "asPtr", frontend::ast::RefModifierKind::None, "*const $0", RepresentationMethod::Pointer},
+            {WellKnownItemKind::MutSliceType, "asPtr", frontend::ast::RefModifierKind::None, "*const $0", RepresentationMethod::Pointer},
+            {WellKnownItemKind::MutSliceType, "asMutPtr", frontend::ast::RefModifierKind::None, "*$0", RepresentationMethod::MutablePointer},
+            {WellKnownItemKind::StringType, "bytes", frontend::ast::RefModifierKind::ConstRef, "slice[u8]", RepresentationMethod::Bytes},
         };
 
         struct RuntimeMethodDescriptor
@@ -312,6 +332,39 @@ namespace ink::sema
         }
     } // namespace
 
+    std::optional<RepresentationMethod> WellKnownItems::identifyRepresentationMethod(const SemaSession& Session, hir::DefId MethodDef)
+    {
+        namespace ast = frontend::ast;
+        const auto* Header = Session.findLoadedDeclHeader(MethodDef);
+        INK_RETURN_IF(!Header || Header->Kind != SemDeclKind::Method || Header->Visibility != ast::VisibilityKind::Public || Header->IsTemplate || Header->IsStatic || Header->IsAsync || Header->IsGenerator || Header->IsComptime, std::nullopt);
+        const auto Host = Session.wellKnownItems().identify(Header->OwnerDef);
+        INK_RETURN_IF(!Host, std::nullopt);
+        const auto Name = core::NamePool::instance().text(Header->Name);
+        for (const auto& Entry : RepresentationMethods)
+        {
+            if (Entry.Host != *Host || Entry.Name != Name)
+            {
+                continue;
+            }
+            if (Header->AstDecl)
+            {
+                const auto* Fn = ast::dynCast<ast::FuncDecl>(Header->AstDecl);
+                const auto* Owner = Session.findLoadedDeclHeader(Header->OwnerDef);
+                const auto* Composite = Owner && Owner->AstDecl ? ast::dynCast<ast::CompositeTypeDecl>(Owner->AstDecl) : nullptr;
+                INK_RETURN_IF(!Composite || !Fn || !Fn->Receiver || Fn->Receiver->Modifier != Entry.Receiver || !Fn->Params.Params.empty() || Fn->Params.HasCVariadic || !matchesBootstrapType(Fn->ReturnType, Entry.Result, Composite->modifiers().Template), std::nullopt);
+            }
+            else
+            {
+                // Precompiled std.builtin has passed the layout and result-type checks at publication.
+                const auto* Detail = Session.findFunctionDetail(MethodDef);
+                INK_RETURN_IF(!Detail || !Detail->Signature.CanonicalSig.Params.empty() || !Detail->Signature.HasReceiver, std::nullopt);
+                INK_RETURN_IF(Entry.Receiver == ast::RefModifierKind::ConstRef ? !Detail->Signature.ReceiverIsConstRef : !Detail->Signature.ReceiverIsByValue, std::nullopt);
+            }
+            return Entry.Op;
+        }
+        return std::nullopt;
+    }
+
     std::optional<hir::HirRuntimeReflectOpKind> WellKnownItems::identifyRuntimeReflectMethod(const SemaSession& Session, hir::DefId MethodDef) noexcept
     {
         const SemDeclHeader* Header = Session.findLoadedDeclHeader(MethodDef);
@@ -446,7 +499,7 @@ namespace ink::sema
         {
             if (!MatchesBasic(Form.Kind, Form.Name, SemDeclKind::BuiltinIntrinsic))
             {
-                Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapItemMissing>(ModSource, {}, Form.Name, "std.builtin");
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapItemMissing>(ModSource, {}, Form.Name, core::BuiltinModulePath);
                 AllOk = false;
             }
         }
@@ -457,7 +510,7 @@ namespace ink::sema
             const auto Def = tryGet(Expect.Kind);
             if (!Def || Def->ModuleIndex != BuiltinModule.Index)
             {
-                Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapItemMissing>(ModSource, {}, Expect.Name, "std.builtin");
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapItemMissing>(ModSource, {}, Expect.Name, core::BuiltinModulePath);
                 AllOk = false;
                 continue;
             }
@@ -493,33 +546,51 @@ namespace ink::sema
             }
         }
 
-        // Verify slice / mut_slice private representation field names and order.
-        const auto VerifySliceFields = [&](WellKnownItemKind SliceKind, std::string_view SliceName)
+        const auto VerifyRepresentation = [&](WellKnownItemKind Kind, std::string_view Name, std::string_view PointerPattern, std::string_view CountName)
         {
-            const auto Def = tryGet(SliceKind);
-            INK_RETURN_IF(!Def, true);
-            const auto* Hdr = Session.findLoadedDeclHeader(*Def);
-            const auto* Cont = Session.findExpandedContainer(*Def, nullptr);
-            std::vector<std::string_view> FieldNames;
-            if (Cont != nullptr)
+            const auto Def = tryGet(Kind);
+            INK_RETURN_IF(!Def, false);
+            const auto* Header = Session.findLoadedDeclHeader(*Def);
+            const auto* Host = Header && Header->AstDecl ? frontend::ast::dynCast<frontend::ast::CompositeTypeDecl>(Header->AstDecl) : nullptr;
+            const auto* Container = Session.findExpandedContainer(*Def, nullptr);
+            INK_RETURN_IF(!Container || !Host, false);
+            std::size_t FieldCount = 0U;
+            bool Valid = true;
+            for (const auto Member : Container->OrderedDecls)
             {
-                for (const hir::DefId MDef : Cont->OrderedDecls)
+                const auto* Field = Session.findLoadedDeclHeader(Member);
+                if (!Field || Field->Kind != SemDeclKind::Field)
                 {
-                    if (const auto* MHdr = Session.findLoadedDeclHeader(MDef); MHdr && MHdr->Kind == SemDeclKind::Field)
-                    {
-                        FieldNames.push_back(core::NamePool::instance().text(MHdr->Name));
-                    }
+                    continue;
                 }
+                const auto* Var = Field->AstDecl ? frontend::ast::dynCast<frontend::ast::VarDecl>(Field->AstDecl) : nullptr;
+                const bool First = FieldCount++ == 0U;
+                Valid &= Field->Visibility == frontend::ast::VisibilityKind::Private && !Field->IsStatic && core::NamePool::instance().text(Field->Name) == (First ? "data" : CountName) && Var && Var->Bindings.size() == 1U && matchesBootstrapType(Var->Bindings.front().Type, First ? PointerPattern : "usize", Host->modifiers().Template);
             }
-            if (FieldNames.size() != 2U || FieldNames[0] != "data" || FieldNames[1] != "count")
+            if (!Valid || FieldCount != 2U)
             {
-                Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapLayoutMismatch>(Hdr ? Hdr->Origin.Source : ModSource, Hdr ? Hdr->Origin.Span : core::SourceRange{}, SliceName, "expected private fields (data, count)");
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapLayoutMismatch>(Header->Origin.Source, Header->Origin.Span, Name, "invalid private representation field order, type or visibility");
                 return false;
             }
             return true;
         };
-        AllOk &= VerifySliceFields(WellKnownItemKind::SliceType, "slice");
-        AllOk &= VerifySliceFields(WellKnownItemKind::MutSliceType, "mut_slice");
+        AllOk &= VerifyRepresentation(WellKnownItemKind::StringType, "string", "*const u8", "taggedLen");
+        AllOk &= VerifyRepresentation(WellKnownItemKind::SliceType, "slice", "*const $0", "count");
+        AllOk &= VerifyRepresentation(WellKnownItemKind::MutSliceType, "mut_slice", "*$0", "count");
+        for (const auto& Entry : RepresentationMethods)
+        {
+            const auto Owner = tryGet(Entry.Host);
+            const auto* Container = Owner ? Session.findExpandedContainer(*Owner, nullptr) : nullptr;
+            if (Container && !std::ranges::any_of(Container->OrderedDecls, [&](hir::DefId Def)
+                                                  {
+                                                      return identifyRepresentationMethod(Session, Def) == Entry.Op;
+                                                  }))
+            {
+                const auto* Host = Session.findLoadedDeclHeader(*Owner);
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapMethodSignatureMismatch>(Host->Origin.Source, Host->Origin.Span, Entry.Name, core::NamePool::instance().text(Host->Name), "missing representation method with the expected receiver and result");
+                AllOk = false;
+            }
+        }
 
         // Verify decorator output structs (TypeAugment, InterfaceAugment, FuncWrap) fields, order, types, and defaults.
         const auto VerifyStructFields = [&](WellKnownItemKind StructKind, std::string_view StructName, std::span<const std::tuple<std::string_view, hir::TypeId, bool>> ExpectedFields)
@@ -566,6 +637,57 @@ namespace ink::sema
         AllOk &= VerifyStructFields(WellKnownItemKind::InterfaceAugmentStruct, "InterfaceAugment", IfaceAugmentFields);
         AllOk &= VerifyStructFields(WellKnownItemKind::FuncWrapStruct, "FuncWrap", FuncWrapFields);
 
+        // Verify meta enum variant names and ordinals match builtin_meta_enums.def.
+        const auto VerifyMetaEnum = [&](WellKnownItemKind EnumKind, std::string_view EnumName, std::span<const std::pair<std::string_view, std::uint64_t>> ExpectedVariants)
+        {
+            const auto Def = tryGet(EnumKind);
+            INK_RETURN_IF(!Def, true);
+            const auto* Hdr = Session.findLoadedDeclHeader(*Def);
+            const auto Type = Session.typeTable().findNominal(*Def);
+            const auto* Info = Type ? Session.layoutTable().findNominalInfo(*Type) : nullptr;
+            if (!Info || Info->EnumVariants.size() != ExpectedVariants.size())
+            {
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapLayoutMismatch>(Hdr ? Hdr->Origin.Source : ModSource, Hdr ? Hdr->Origin.Span : core::SourceRange{}, EnumName, "meta enum variant count mismatch");
+                return false;
+            }
+            for (std::size_t I = 0U; I < ExpectedVariants.size(); ++I)
+            {
+                const auto& [ExpName, ExpOrdinal] = ExpectedVariants[I];
+                const auto& Actual = Info->EnumVariants[I];
+                const bool NegativeSigned = Actual.IsSigned && static_cast<std::int64_t>(Actual.DiscriminantBits) < 0;
+                if (core::NamePool::instance().text(Actual.Name) != ExpName || NegativeSigned || Actual.DiscriminantBits != ExpOrdinal)
+                {
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapLayoutMismatch>(Hdr ? Hdr->Origin.Source : ModSource, Hdr ? Hdr->Origin.Span : core::SourceRange{}, EnumName, "variant '" + std::string(ExpName) + "' name or ordinal mismatch");
+                    return false;
+                }
+            }
+            return true;
+        };
+        static constexpr std::pair<std::string_view, std::uint64_t> ExpectedMetaTargets[] = {
+#define INK_META_TARGET_ENUM(Name, Ordinal) {#Name, Ordinal},
+#include "ink/sema/session/builtin_meta_enums.def"
+#undef INK_META_TARGET_ENUM
+        };
+        static constexpr std::pair<std::string_view, std::uint64_t> ExpectedDeclScopes[] = {
+#define INK_DECL_SCOPE_ENUM(Name, Ordinal) {#Name, Ordinal},
+#include "ink/sema/session/builtin_meta_enums.def"
+#undef INK_DECL_SCOPE_ENUM
+        };
+        static constexpr std::pair<std::string_view, std::uint64_t> ExpectedAttrRetentions[] = {
+#define INK_ATTR_RETENTION_ENUM(Name, Ordinal) {#Name, Ordinal},
+#include "ink/sema/session/builtin_meta_enums.def"
+#undef INK_ATTR_RETENTION_ENUM
+        };
+        static constexpr std::pair<std::string_view, std::uint64_t> ExpectedDecoratorRoles[] = {
+#define INK_DECORATOR_ROLE_ENUM(Name, Ordinal) {#Name, Ordinal},
+#include "ink/sema/session/builtin_meta_enums.def"
+#undef INK_DECORATOR_ROLE_ENUM
+        };
+        AllOk &= VerifyMetaEnum(WellKnownItemKind::MetaTargetEnum, "MetaTarget", ExpectedMetaTargets);
+        AllOk &= VerifyMetaEnum(WellKnownItemKind::DeclScopeEnum, "DeclScope", ExpectedDeclScopes);
+        AllOk &= VerifyMetaEnum(WellKnownItemKind::AttrRetentionEnum, "AttrRetention", ExpectedAttrRetentions);
+        AllOk &= VerifyMetaEnum(WellKnownItemKind::DecoratorRoleEnum, "DecoratorRole", ExpectedDecoratorRoles);
+
         // Verify AttrInfo.asRecord[T: type](&const self) -> *const T.
         if (const auto AsRecDef = tryGet(WellKnownItemKind::AttrInfoAsRecordIntrinsic))
         {
@@ -580,7 +702,7 @@ namespace ink::sema
         }
         else
         {
-            Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapItemMissing>(ModSource, {}, "AttrInfo.asRecord", "std.builtin");
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapItemMissing>(ModSource, {}, "AttrInfo.asRecord", core::BuiltinModulePath);
             AllOk = false;
         }
 
@@ -631,7 +753,7 @@ namespace ink::sema
                 }
                 if (FoundMethod == nullptr)
                 {
-                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapItemMissing>(HostHdr ? HostHdr->Origin.Source : ModSource, HostHdr ? HostHdr->Origin.Span : core::SourceRange{}, std::string(HostName) + "." + std::string(Desc.Name), "std.builtin");
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapItemMissing>(HostHdr ? HostHdr->Origin.Source : ModSource, HostHdr ? HostHdr->Origin.Span : core::SourceRange{}, std::string(HostName) + "." + std::string(Desc.Name), core::BuiltinModulePath);
                     AllOk = false;
                     continue;
                 }
@@ -651,49 +773,9 @@ namespace ink::sema
         const auto* Template = Function ? Function->modifiers().Template : Composite ? Composite->modifiers().Template
                                                                                      : nullptr;
         INK_RETURN_IF((Template ? Template->Params.size() : 0U) != Signature.TemplateArity || (Template && Template->Where), false);
-        const auto MatchesName = [&](core::Name Name, std::string_view Pattern)
-        {
-            if (Pattern.starts_with('$'))
-            {
-                const auto I = static_cast<std::size_t>(Pattern[1] - '0');
-                return Template && I < Template->Params.size() && Template->Params[I].normal() && Template->Params[I].normal()->Name.isIdentifier() && Template->Params[I].normal()->Name.identifier() == Name;
-            }
-            return core::NamePool::instance().text(Name) == Pattern;
-        };
         const auto MatchesType = [&](const ast::TypeNode* Type, std::string_view Pattern)
         {
-            if (Pattern.starts_with('*') || Pattern.starts_with('&'))
-            {
-                const bool IsPtr = Pattern.front() == '*';
-                Pattern.remove_prefix(1);
-                const bool IsConst = Pattern.starts_with("const ");
-                if (IsConst)
-                {
-                    Pattern.remove_prefix(6);
-                }
-                if (IsPtr)
-                {
-                    const auto* Pointer = ast::dynCast<ast::PointerType>(Type);
-                    INK_RETURN_IF(!Pointer || Pointer->IsConst != IsConst, false);
-                    Type = Pointer->Inner;
-                }
-                else
-                {
-                    const auto* Ref = ast::dynCast<ast::ReferenceType>(Type);
-                    INK_RETURN_IF(!Ref || Ref->IsConst != IsConst, false);
-                    Type = Ref->Inner;
-                }
-            }
-            const auto* Named = ast::dynCast<ast::NamedType>(Type);
-            INK_RETURN_IF(!Named || Named->Segments.size() != 1U, false);
-            const auto& Leaf = Named->Segments.front();
-            const auto Start = Pattern.find('[');
-            INK_RETURN_IF(!Leaf.name() || !Leaf.name()->isIdentifier() || !MatchesName(Leaf.name()->identifier(), Pattern.substr(0, Start)), false);
-            INK_RETURN_IF(Start == std::string_view::npos, Leaf.Suffixes.empty());
-            const auto* Args = Leaf.Suffixes.size() == 1U ? Leaf.Suffixes.front().genericArgs() : nullptr;
-            INK_RETURN_IF(!Args || Args->size() != 1U || Args->front().Label || Args->front().IsPackExpansion, false);
-            const auto* Arg = ast::dynCast<ast::IdentifierExpr>(Args->front().Value);
-            return Arg && MatchesName(Arg->Name, Pattern.substr(Start + 1U, Pattern.size() - Start - 2U));
+            return matchesBootstrapType(Type, Pattern, Template);
         };
         if (Template)
         {

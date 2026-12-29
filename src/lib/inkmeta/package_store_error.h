@@ -1,0 +1,23 @@
+#ifndef INK_LIB_INKMETA_PACKAGE_STORE_ERROR_H
+#define INK_LIB_INKMETA_PACKAGE_STORE_ERROR_H
+
+#include "ink/inkmeta/meta_format.h"
+
+#include <utility>
+
+namespace ink::inkmeta
+{
+    inline MetaError makeStoreError(MetaErrorKind Kind, std::string_view ArtifactPath, std::string Message, MetaSectionKind Section = MetaSectionKind::None, std::uint32_t RecordIndex = 0xFFFF'FFFFU, std::uint64_t ByteOffset = 0ULL)
+    {
+        MetaError Err;
+        Err.Kind = Kind;
+        Err.ArtifactPath = std::string(ArtifactPath);
+        Err.Message = std::move(Message);
+        Err.Section = Section;
+        Err.RecordIndex = RecordIndex;
+        Err.ByteOffset = ByteOffset;
+        return Err;
+    }
+} // namespace ink::inkmeta
+
+#endif

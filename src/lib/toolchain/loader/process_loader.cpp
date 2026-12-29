@@ -7,8 +7,10 @@
 #include "ink/runtime/runtime.h"
 #include "ink/sema/emission/init_hook_scheduler.h"
 
+#include <llvm/ExecutionEngine/JITLink/COFF_x86_64.h>
 #include <llvm/ExecutionEngine/JITLink/JITLink.h>
 #include <llvm/ExecutionEngine/JITLink/JITLinkMemoryManager.h>
+#include <llvm/ExecutionEngine/JITLink/TableManager.h>
 #include <llvm/ExecutionEngine/JITLink/x86_64.h>
 #include <llvm/ExecutionEngine/Orc/Shared/ExecutorAddress.h>
 #include <llvm/ExecutionEngine/Orc/Shared/ExecutorSymbolDef.h>
@@ -44,19 +46,9 @@ namespace ink::toolchain::loader
         namespace jl = llvm::jitlink;
         namespace orc = llvm::orc;
 
-        fs::path toFsPath(std::string_view Text)
-        {
-            if (auto Parsed = core::pathFromUtf8(Text))
-            {
-                return std::move(*Parsed);
-            }
-            return fs::path(std::string(Text));
-        }
-
         std::string toUtf8Path(const fs::path& Path)
         {
-            const auto U8 = Path.u8string();
-            std::string S(reinterpret_cast<const char*>(U8.data()), U8.size());
+            std::string S = core::pathToUtf8(Path).value_or(std::string{});
             std::replace(S.begin(), S.end(), '\\', '/');
             return S;
         }
@@ -113,8 +105,9 @@ namespace ink::toolchain::loader
             }
             if (OS == target::TargetOS::Windows)
             {
-                // COFF x86-64 image-relative and section-relative fixups supported by LLVM JITLink COFF_x86_64.
-                return true;
+                // Explicitly allow only the COFF x86-64 platform fixups implemented by LLVM JITLink COFF_x86_64.
+                const std::string_view Name = jl::getCOFFX86RelocationKindName(K);
+                return Name == "PCRel32" || Name == "Pointer32NB" || Name == "Pointer64" || Name == "SectionIdx16" || Name == "SecRel32";
             }
             return false;
         }
@@ -126,35 +119,14 @@ namespace ink::toolchain::loader
             {
                 Syms.emplace(Name, reinterpret_cast<std::uintptr_t>(FnPtr));
             };
-            Reg("__ink_heap_alloc", &__ink_heap_alloc);
-            Reg("__ink_heap_free", &__ink_heap_free);
-            Reg("__ink_trap", &__ink_trap);
-            Reg("__ink_report_invalid_argv", &__ink_report_invalid_argv);
-            Reg("__ink_register_global_dtor", &__ink_register_global_dtor);
+#define INK_RUNTIME_ENTRY(Id, Name, Abi, NoReturn, Result, ...) Reg(#Name, &Name);
+#include "ink/hir/runtime_entries.def"
+#undef INK_RUNTIME_ENTRY
             Reg("__ink_exit_service_drain", &__ink_exit_service_drain);
             Reg("__ink_exit_service_is_draining", &__ink_exit_service_is_draining);
-            Reg("__ink_string_concat", &__ink_string_concat);
-            Reg("__ink_string_copy", &__ink_string_copy);
-            Reg("__ink_string_free", &__ink_string_free);
-            Reg("__ink_f32_to_string", &__ink_f32_to_string);
-            Reg("__ink_f64_to_string", &__ink_f64_to_string);
-            Reg("__ink_mutex_init", &__ink_mutex_init);
-            Reg("__ink_mutex_destroy", &__ink_mutex_destroy);
-            Reg("__ink_mutex_lock", &__ink_mutex_lock);
-            Reg("__ink_mutex_try_lock", &__ink_mutex_try_lock);
-            Reg("__ink_mutex_unlock", &__ink_mutex_unlock);
-            Reg("__ink_task_poll_child", &__ink_task_poll_child);
-            Reg("__ink_groups_pending", &__ink_groups_pending);
-            Reg("__ink_groups_cancel", &__ink_groups_cancel);
-            Reg("__ink_groups_drained", &__ink_groups_drained);
-            Reg("__ink_groups_check_exit", &__ink_groups_check_exit);
-            Reg("__ink_task_destroy", &__ink_task_destroy);
-            Reg("__ink_executor_create", &__ink_executor_create);
-            Reg("__ink_executor_destroy", &__ink_executor_destroy);
-            Reg("__ink_executor_run", &__ink_executor_run);
-            Reg("__ink_executor_start", &__ink_executor_start);
-            Reg("__ink_executor_tick", &__ink_executor_tick);
-            Reg("__ink_executor_request_cancel", &__ink_executor_request_cancel);
+#define INK_TASK_API(ReturnType, Name, Params) Reg(#Name, &Name);
+#include "ink/runtime/task_api.def"
+#undef INK_TASK_API
             Reg("__ink_generator_sync_next", &__ink_generator_sync_next);
             Reg("__ink_generator_destroy", &__ink_generator_destroy);
             Reg("memcpy", &std::memcpy);
@@ -193,8 +165,6 @@ namespace ink::toolchain::loader
         struct ProcessControlBlock
         {
                 std::mutex MutationMutex;
-                std::atomic<bool> MutationActive{false};
-                std::thread::id MutationOwnerThread{};
 
                 mutable std::shared_mutex SnapshotMutex;
                 std::shared_ptr<const PublishedSnapshot> Snapshot;
@@ -218,23 +188,22 @@ namespace ink::toolchain::loader
             return Instance;
         }
 
+        thread_local bool InProcessLoaderMutation = false;
+
         struct MutationGateGuard
         {
-                ProcessControlBlock& Cb;
                 std::unique_lock<std::mutex> Lock;
                 bool Acquired = false;
 
                 explicit MutationGateGuard(ProcessControlBlock& Block)
-                    : Cb(Block)
                 {
-                    // Detect same-thread reentrancy BEFORE blocking on MutationMutex!
-                    if (Cb.MutationActive.load(std::memory_order_acquire) && Cb.MutationOwnerThread == std::this_thread::get_id())
+                    // Detect same-thread reentrancy via thread-local state without any cross-thread data race.
+                    if (InProcessLoaderMutation)
                     {
                         return;
                     }
-                    Lock = std::unique_lock<std::mutex>(Cb.MutationMutex);
-                    Cb.MutationOwnerThread = std::this_thread::get_id();
-                    Cb.MutationActive.store(true, std::memory_order_release);
+                    Lock = std::unique_lock<std::mutex>(Block.MutationMutex);
+                    InProcessLoaderMutation = true;
                     Acquired = true;
                 }
 
@@ -242,8 +211,7 @@ namespace ink::toolchain::loader
                 {
                     if (Acquired)
                     {
-                        Cb.MutationActive.store(false, std::memory_order_release);
-                        Cb.MutationOwnerThread = std::thread::id{};
+                        InProcessLoaderMutation = false;
                     }
                 }
         };
@@ -282,14 +250,24 @@ namespace ink::toolchain::loader
         std::expected<std::vector<StagedObjectBytes>, core::Diagnostic> collectCompanionObjectsForStore(const inkmeta::PackageMetadataStore& Store, const target::TargetContext& Target)
         {
             std::vector<StagedObjectBytes> Objects;
-            const fs::path MetaDir = toFsPath(Store.artifactPath()).parent_path();
+            const auto Artifact = core::pathFromUtf8(Store.artifactPath());
+            if (!Artifact)
+            {
+                return std::unexpected(makeLoaderErr(Store.packageName(), "invalid metadata path"));
+            }
+            const fs::path MetaDir = Artifact->parent_path();
             for (const auto& Art : Store.companionArtifacts())
             {
                 if (Art.Kind != inkmeta::CompanionArtifactKind::ObjectFile && Art.Kind != inkmeta::CompanionArtifactKind::StaticArchive)
                 {
                     continue;
                 }
-                const fs::path FullPath = MetaDir / toFsPath(Art.RelativePath);
+                const auto Relative = core::pathFromUtf8(Art.RelativePath);
+                if (!Relative || Relative->empty() || Relative->is_absolute())
+                {
+                    return std::unexpected(makeLoaderErr(Store.packageName(), "invalid companion path"));
+                }
+                const fs::path FullPath = MetaDir / *Relative;
                 const std::string PathStr = toUtf8Path(FullPath);
                 auto BufOrErr = llvm::MemoryBuffer::getFile(PathStr);
                 if (!BufOrErr)
@@ -395,7 +373,7 @@ namespace ink::toolchain::loader
                                                             {
                                                                 if (!isSupportedX86_64EdgeKind(E.getKind(), TargetOSValue))
                                                                 {
-                                                                    return llvm::make_error<jl::JITLinkError>("unsupported relocation kind in JITLink graph");
+                                                                    return llvm::make_error<jl::JITLinkError>(std::string("unsupported relocation kind in JITLink graph: ") + Graph.getEdgeKindName(E.getKind()));
                                                                 }
                                                             }
                                                         }
@@ -428,8 +406,42 @@ namespace ink::toolchain::loader
                                                             }
                                                             Graph.removeDefinedSymbol(*Sym);
                                                         }
+                                                        if (TargetOSValue == target::TargetOS::Windows)
+                                                        {
+                                                            // Promote COFF external CALL/JMP rel32 edges to BranchPCRel32 so JITLink synthesizes 64-bit indirect jump stubs when host symbols reside >2 GiB away.
+                                                            for (jl::Block* B : Graph.blocks())
+                                                            {
+                                                                if (B->isZeroFill())
+                                                                {
+                                                                    continue;
+                                                                }
+                                                                const llvm::ArrayRef<char> Bytes = B->getContent();
+                                                                for (jl::Edge& E : B->edges())
+                                                                {
+                                                                    if (!E.getTarget().isDefined() && std::string_view(jl::getCOFFX86RelocationKindName(E.getKind())) == "PCRel32" && E.getOffset() > 0U && E.getOffset() <= Bytes.size())
+                                                                    {
+                                                                        const auto Opcode = static_cast<unsigned char>(Bytes[E.getOffset() - 1U]);
+                                                                        if (Opcode == 0xE8U || Opcode == 0xE9U)
+                                                                        {
+                                                                            E.setKind(jl::x86_64::BranchPCRel32);
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
                                                         return llvm::Error::success();
                                                     });
+                    if (TargetOSValue == target::TargetOS::Windows)
+                    {
+                        Config.PostPrunePasses.push_back([](jl::LinkGraph& Graph) -> llvm::Error
+                                                         {
+                                                             jl::x86_64::GOTTableManager GOT(Graph);
+                                                             jl::x86_64::PLTTableManager PLT(Graph, GOT);
+                                                             jl::visitExistingEdges(Graph, GOT, PLT);
+                                                             return llvm::Error::success();
+                                                         });
+                        Config.PreFixupPasses.push_back(jl::x86_64::optimizeGOTAndStubAccesses);
+                    }
                     return llvm::Error::success();
                 }
 
@@ -514,38 +526,20 @@ namespace ink::toolchain::loader
                 target::TargetOS TargetOSValue;
         };
 
-        std::expected<void, core::Diagnostic> executeBatchInternal(LoadBatch&& Batch, bool IsInitial)
+        struct PreparedBatch
         {
-            auto& Cb = controlBlock();
-            MutationGateGuard Gate(Cb);
-            if (!Gate.Acquired)
-            {
-                return std::unexpected(makeLoaderErr("ProcessLoader", "reentrant loadInitial/append/shutdown call during active startup mutation is forbidden"));
-            }
+                std::shared_ptr<inkmeta::PackageStoreRegistry> Registry;
+                std::optional<std::string> AllocatorPackage;
+                std::optional<std::string> AllocatorSymbol;
+                std::vector<StagedObjectBytes> Objects;
+                std::unordered_set<std::string> LoadedKeys;
+        };
 
-            std::shared_ptr<const PublishedSnapshot> Baseline;
-            {
-                std::shared_lock<std::shared_mutex> Lock(Cb.SnapshotMutex);
-                if (IsInitial)
-                {
-                    if (Cb.Initialized && !Cb.Closed)
-                    {
-                        return std::unexpected(makeLoaderErr("loadInitial", "ProcessLoader environment is already initialized; call append() or shutdown() first"));
-                    }
-                }
-                else
-                {
-                    if (!Cb.Initialized || Cb.Closed || Cb.Snapshot == nullptr)
-                    {
-                        return std::unexpected(makeLoaderErr("append", "ProcessLoader is not initialized or has been shut down"));
-                    }
-                    Baseline = Cb.Snapshot;
-                }
-            }
-
+        std::expected<PreparedBatch, core::Diagnostic> prepareBatch(const LoadBatch& Batch, const std::shared_ptr<const PublishedSnapshot>& Baseline, std::string_view Context)
+        {
             if (Batch.NewPackages == nullptr || Batch.NewPackages->stores().empty())
             {
-                return std::unexpected(makeLoaderErr(IsInitial ? "loadInitial" : "append", "LoadBatch.NewPackages must contain at least one pinned package"));
+                return std::unexpected(makeLoaderErr(Context, "LoadBatch.NewPackages must contain at least one pinned package"));
             }
             if (!isSupportedLoaderTarget(Batch.Target))
             {
@@ -556,7 +550,7 @@ namespace ink::toolchain::loader
                 return std::unexpected(makeLoaderErr("append", "append batch target does not match the initialized ProcessLoader target"));
             }
 
-            // 1. Prepare candidate merged PackageStoreRegistry (inheriting prior pinned generations + leases first).
+            // Prepare candidate merged PackageStoreRegistry (inheriting prior pinned generations + leases first).
             auto CandidateReg = std::make_shared<inkmeta::PackageStoreRegistry>();
             if (Baseline != nullptr && Baseline->PinnedPackages != nullptr)
             {
@@ -567,14 +561,14 @@ namespace ink::toolchain::loader
             }
             if (auto InhNew = CandidateReg->inheritPinnedPackages(*Batch.NewPackages); !InhNew)
             {
-                return std::unexpected(makeLoaderErr(IsInitial ? "loadInitial" : "append", "failed inheriting new batch packages: " + InhNew.error().Message));
+                return std::unexpected(makeLoaderErr(Context, "failed inheriting new batch packages: " + InhNew.error().Message));
             }
             if (auto Wired = CandidateReg->wireAndVerifyAllDependencies(); !Wired)
             {
-                return std::unexpected(makeLoaderErr(IsInitial ? "loadInitial" : "append", "dependency verification failed: " + Wired.error().Message));
+                return std::unexpected(makeLoaderErr(Context, "dependency verification failed: " + Wired.error().Message));
             }
 
-            // 2. Global allocator immutability check (mem-new-delete): reject introducing or changing #[globalAllocator] on append!
+            // Global allocator immutability check (mem-new-delete): reject introducing or changing #[globalAllocator] on append!
             std::optional<std::string> CandidateAllocPkg;
             std::optional<std::string> CandidateAllocSym;
             for (const auto& Store : CandidateReg->stores())
@@ -605,29 +599,15 @@ namespace ink::toolchain::loader
                 }
             }
 
-            // 3. Joint ProgramLinkVerifier (checks physical contracts, ODR/strong consistency, and ELF PIC!).
+            // Joint ProgramLinkVerifier (checks physical contracts, ODR/strong consistency, and ELF PIC!).
             const bool RequirePic = (Batch.Target.os() == target::TargetOS::Linux);
             if (auto Verified = inkmeta::ProgramLinkVerifier::verify(*CandidateReg, Batch.Target, {}, RequirePic); !Verified)
             {
                 const std::string Msg = std::holds_alternative<inkmeta::MetaError>(Verified.error()) ? std::get<inkmeta::MetaError>(Verified.error()).Message : std::get<inkmeta::ProgramLinkConflict>(Verified.error()).Description;
-                return std::unexpected(makeLoaderErr(IsInitial ? "loadInitial" : "append", "joint program link verification failed: " + Msg));
+                return std::unexpected(makeLoaderErr(Context, "joint program link verification failed: " + Msg));
             }
 
-            // 4. Load requested native libraries into the host symbol search space (for host execution).
-            if (isHostExecutableTarget(Batch.Target))
-            {
-                llvm::sys::DynamicLibrary::LoadLibraryPermanently(nullptr);
-                for (const std::string& LibPath : Batch.NativeLibraries)
-                {
-                    std::string ErrMsg;
-                    if (llvm::sys::DynamicLibrary::LoadLibraryPermanently(LibPath.c_str(), &ErrMsg))
-                    {
-                        return std::unexpected(makeLoaderErr(LibPath, "failed loading native library: " + ErrMsg));
-                    }
-                }
-            }
-
-            // 5. Collect companion objects ONLY for newly introduced packages (skipping already-loaded generations!).
+            // Collect companion objects ONLY for newly introduced packages (skipping already-loaded generations!).
             std::vector<StagedObjectBytes> NewObjects;
             std::unordered_set<std::string> NextLoadedKeys;
             if (Baseline != nullptr)
@@ -651,6 +631,62 @@ namespace ink::toolchain::loader
                     NewObjects.push_back(std::move(Obj));
                 }
                 NextLoadedKeys.insert(Key);
+            }
+
+            return PreparedBatch{std::move(CandidateReg), std::move(CandidateAllocPkg), std::move(CandidateAllocSym), std::move(NewObjects), std::move(NextLoadedKeys)};
+        }
+
+        std::expected<void, core::Diagnostic> executeBatchInternal(LoadBatch&& Batch, bool IsInitial)
+        {
+            auto& Cb = controlBlock();
+            MutationGateGuard Gate(Cb);
+            if (!Gate.Acquired)
+            {
+                return std::unexpected(makeLoaderErr("ProcessLoader", "reentrant loadInitial/append/shutdown call during active startup mutation is forbidden"));
+            }
+
+            std::shared_ptr<const PublishedSnapshot> Baseline;
+            {
+                std::shared_lock<std::shared_mutex> Lock(Cb.SnapshotMutex);
+                if (IsInitial)
+                {
+                    if (Cb.Initialized && !Cb.Closed)
+                    {
+                        return std::unexpected(makeLoaderErr("loadInitial", "ProcessLoader environment is already initialized; call append() or shutdown() first"));
+                    }
+                }
+                else
+                {
+                    if (!Cb.Initialized || Cb.Closed || Cb.Snapshot == nullptr)
+                    {
+                        return std::unexpected(makeLoaderErr("append", "ProcessLoader is not initialized or has been shut down"));
+                    }
+                    Baseline = Cb.Snapshot;
+                }
+            }
+
+            if (!isHostExecutableTarget(Batch.Target))
+            {
+                return std::unexpected(makeLoaderErr("ProcessLoader", "target cannot execute on this host; use validate for cross-target object checks"));
+            }
+            auto Prepared = prepareBatch(Batch, Baseline, IsInitial ? "loadInitial" : "append");
+            if (!Prepared)
+            {
+                return std::unexpected(std::move(Prepared.error()));
+            }
+            auto& [CandidateReg, CandidateAllocPkg, CandidateAllocSym, NewObjects, NextLoadedKeys] = *Prepared;
+
+            // 4. Load requested native libraries into the host symbol search space (for host execution).
+            {
+                llvm::sys::DynamicLibrary::LoadLibraryPermanently(nullptr);
+                for (const std::string& LibPath : Batch.NativeLibraries)
+                {
+                    std::string ErrMsg;
+                    if (llvm::sys::DynamicLibrary::LoadLibraryPermanently(LibPath.c_str(), &ErrMsg))
+                    {
+                        return std::unexpected(makeLoaderErr(LibPath, "failed loading native library: " + ErrMsg));
+                    }
+                }
             }
 
             // 6. Prepare LLVM JITLink memory manager & link or validate every new object's LinkGraph!
@@ -685,8 +721,6 @@ namespace ink::toolchain::loader
                 }
             };
 
-            const bool CanExecOnHost = isHostExecutableTarget(Batch.Target);
-
             for (const auto& Obj : NewObjects)
             {
                 auto GraphOrErr = jl::createLinkGraphFromObject(Obj.Buffer->getMemBufferRef(), SSP);
@@ -696,38 +730,6 @@ namespace ink::toolchain::loader
                     return std::unexpected(makeLoaderErr(Obj.DisplayName, "JITLink failed parsing object: " + llvm::toString(GraphOrErr.takeError())));
                 }
                 auto Graph = std::move(*GraphOrErr);
-
-                if (!CanExecOnHost)
-                {
-                    // Cross-platform validation path (e.g., validating Linux ELF x86-64 PIC objects on a Windows host):
-                    // Verify every relocation edge & collect defined symbol names into StagedSymbols without jumping into foreign-OS code!
-                    for (jl::Block* B : Graph->blocks())
-                    {
-                        for (const jl::Edge& E : B->edges())
-                        {
-                            if (!isSupportedX86_64EdgeKind(E.getKind(), Batch.Target.os()))
-                            {
-                                CleanupStagedAllocs();
-                                return std::unexpected(makeLoaderErr(Obj.DisplayName, "unsupported relocation kind in ELF x86-64 object"));
-                            }
-                        }
-                    }
-                    std::uintptr_t SyntheticAddr = 0x10000000ULL + StagedSymbols.size() * 16ULL;
-                    for (jl::Symbol* Sym : Graph->defined_symbols())
-                    {
-                        if (!Sym->hasName() || Sym->getScope() == jl::Scope::Local)
-                        {
-                            continue;
-                        }
-                        const std::string Name = (*Sym->getName()).str();
-                        if (!CommittedSyms.contains(Name) && !StagedSymbols.contains(Name))
-                        {
-                            StagedSymbols.emplace(Name, SyntheticAddr);
-                            SyntheticAddr += 16ULL;
-                        }
-                    }
-                    continue;
-                }
 
                 std::string LinkErr;
                 bool LinkOk = false;
@@ -789,35 +791,26 @@ namespace ink::toolchain::loader
             AppendNewHooks(PlanRes->ModuleDynamicGlobalInits);
             AppendNewHooks(PlanRes->NonNegativeInitHooks);
 
-            // 8. Execute projected startup hooks WITHOUT holding SnapshotMutex (readers still see old snapshot; reentrancy is blocked by MutationGateGuard!).
-            if (CanExecOnHost)
+            // Resolve the entire startup sequence before the first irreversible user call.
+            using InitFn = void (*)();
+            std::vector<InitFn> Initializers;
+            for (const std::string& HookSym : HooksToRun)
             {
-                for (const std::string& HookSym : HooksToRun)
+                const auto Staged = StagedSymbols.find(HookSym);
+                const auto Previous = CommittedSyms.find(HookSym);
+                const auto Addr = Staged != StagedSymbols.end() ? Staged->second : (Previous != CommittedSyms.end() ? Previous->second : 0U);
+                if (Addr == 0U)
                 {
-                    std::uintptr_t Addr = 0U;
-                    if (const auto It = StagedSymbols.find(HookSym); It != StagedSymbols.end())
-                    {
-                        Addr = It->second;
-                    }
-                    else if (const auto It2 = CommittedSyms.find(HookSym); It2 != CommittedSyms.end())
-                    {
-                        Addr = It2->second;
-                    }
-                    if (Addr != 0U)
-                    {
-                        using InitFn = void (*)();
-                        reinterpret_cast<InitFn>(Addr)();
-                    }
-                    ExecutedHooks.insert(HookSym);
+                    CleanupStagedAllocs();
+                    return std::unexpected(makeLoaderErr("ProcessLoader", "unresolved startup hook '" + HookSym + "'"));
                 }
+                Initializers.push_back(reinterpret_cast<InitFn>(Addr));
             }
-            else
+            for (InitFn Init : Initializers)
             {
-                for (const std::string& HookSym : HooksToRun)
-                {
-                    ExecutedHooks.insert(HookSym);
-                }
+                Init();
             }
+            ExecutedHooks.insert(HooksToRun.begin(), HooksToRun.end());
 
             if (Batch.OnBeforePublish)
             {
@@ -847,13 +840,56 @@ namespace ink::toolchain::loader
                 Cb.Initialized = true;
                 Cb.Closed = false;
             }
-            if (IsInitial && CanExecOnHost)
+            if (IsInitial)
             {
                 __ink_exit_service_set_host_hooks(&processExitPreDrainHook, &processExitPostDrainHook, nullptr);
             }
             return {};
         }
     } // namespace
+
+    std::expected<std::vector<SymbolKey>, core::Diagnostic> ProcessLoader::validate(const LoadBatch& Batch)
+    {
+        auto Prepared = prepareBatch(Batch, nullptr, "validate");
+        if (!Prepared)
+        {
+            return std::unexpected(std::move(Prepared.error()));
+        }
+        auto SSP = std::make_shared<orc::SymbolStringPool>();
+        std::set<std::string> Names;
+        for (const auto& Obj : Prepared->Objects)
+        {
+            auto Graph = jl::createLinkGraphFromObject(Obj.Buffer->getMemBufferRef(), SSP);
+            if (!Graph)
+            {
+                return std::unexpected(makeLoaderErr(Obj.DisplayName, "JITLink failed parsing object: " + llvm::toString(Graph.takeError())));
+            }
+            for (jl::Block* B : (*Graph)->blocks())
+            {
+                for (const jl::Edge& E : B->edges())
+                {
+                    if (!isSupportedX86_64EdgeKind(E.getKind(), Batch.Target.os()))
+                    {
+                        return std::unexpected(makeLoaderErr(Obj.DisplayName, "unsupported relocation kind in JITLink graph"));
+                    }
+                }
+            }
+            for (jl::Symbol* Sym : (*Graph)->defined_symbols())
+            {
+                if (Sym->hasName() && Sym->getScope() != jl::Scope::Local)
+                {
+                    Names.emplace((*Sym->getName()).str());
+                }
+            }
+        }
+        std::vector<SymbolKey> Symbols;
+        Symbols.reserve(Names.size());
+        for (const auto& Name : Names)
+        {
+            Symbols.push_back(SymbolKey{Name});
+        }
+        return Symbols;
+    }
 
     std::expected<void, core::Diagnostic> ProcessLoader::loadInitial(LoadBatch&& Batch)
     {

@@ -1,20 +1,20 @@
-#include "ink/core/config/request_config.h"
+#include "ink/core/config/config_manager.h"
 #include "ink/core/diagnostic/diagnostic.h"
+#include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/diagnostic/structured_diagnostic_formatter.h"
 #include "ink/core/diagnostic/tool_exit_code.h"
 #include "ink/core/source/source_manager.h"
 #include "ink/core/support/hex.h"
-#include "ink/core/support/native_path.h"
 #include "ink/core/support/version.h"
+#include "ink/toolchain/cli/arguments.h"
+#include "ink/toolchain/cli/option_parser.h"
 #include "ink/toolchain/manager/sysroot_installer.h"
 #include "ink/toolchain/manager/toolchain_registry.h"
 
 #include <spdlog/logger.h>
 #include <spdlog/sinks/stdout_sinks.h>
 
-#include <algorithm>
 #include <array>
-#include <filesystem>
 #include <memory>
 #include <optional>
 #include <span>
@@ -22,59 +22,16 @@
 #include <string_view>
 #include <vector>
 
-#if defined(_WIN32)
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#include <shellapi.h>
-#endif
-
 namespace
 {
-    namespace fs = std::filesystem;
+    namespace cli = ink::toolchain::cli;
     namespace mgr = ink::toolchain::manager;
 
     using ink::core::ColorPolicy;
     using ink::core::Diagnostic;
+    using ink::core::DiagnosticKind;
     using ink::core::DiagnosticOutputStyle;
     using ink::core::ToolExitCode;
-
-    std::string utf8Path(const fs::path& Path)
-    {
-        const auto U8 = Path.u8string();
-        std::string S(reinterpret_cast<const char*>(U8.data()), U8.size());
-        std::replace(S.begin(), S.end(), '\\', '/');
-        return S;
-    }
-
-    std::vector<std::string> collectArgs(int Argc, char** Argv)
-    {
-        std::vector<std::string> Out;
-#if defined(_WIN32)
-        static_cast<void>(Argc);
-        static_cast<void>(Argv);
-        int WideArgc = 0;
-        if (LPWSTR* WideArgv = CommandLineToArgvW(GetCommandLineW(), &WideArgc); WideArgv != nullptr)
-        {
-            for (int I = 0; I < WideArgc; ++I)
-            {
-                const int Need = WideCharToMultiByte(CP_UTF8, 0, WideArgv[I], -1, nullptr, 0, nullptr, nullptr);
-                if (Need > 0)
-                {
-                    std::string S(static_cast<std::size_t>(Need - 1), '\0');
-                    WideCharToMultiByte(CP_UTF8, 0, WideArgv[I], -1, S.data(), Need, nullptr, nullptr);
-                    Out.push_back(std::move(S));
-                }
-            }
-            LocalFree(WideArgv);
-            return Out;
-        }
-#endif
-        for (int I = 0; I < Argc; ++I)
-        {
-            Out.emplace_back(Argv[I] != nullptr ? Argv[I] : "");
-        }
-        return Out;
-    }
 
     std::string buildHelpText()
     {
@@ -106,7 +63,7 @@ namespace
     void emitDiag(spdlog::logger& ErrLog, const Diagnostic& Diag, DiagnosticOutputStyle Style, ColorPolicy Color)
     {
         ink::core::SourceManager EmptySources;
-        ink::core::StructuredDiagnosticFormatter Fmt(EmptySources, Style, Color == ColorPolicy::Always);
+        ink::core::StructuredDiagnosticFormatter Fmt(EmptySources, Style, cli::useColor(Style, Color));
         const std::vector<Diagnostic> List{Diag};
         if (Style == DiagnosticOutputStyle::Sarif210)
         {
@@ -116,42 +73,6 @@ namespace
         {
             ErrLog.info("{}", Fmt.formatDiagnostic(Diag));
         }
-    }
-
-    std::optional<std::array<std::uint8_t, 32>> parseSha256Hex(std::string_view Hex)
-    {
-        if (Hex.size() != 64U)
-        {
-            return std::nullopt;
-        }
-        std::array<std::uint8_t, 32> Out{};
-        auto HexVal = [](char C) -> int
-        {
-            if (C >= '0' && C <= '9')
-            {
-                return C - '0';
-            }
-            if (C >= 'a' && C <= 'f')
-            {
-                return 10 + (C - 'a');
-            }
-            if (C >= 'A' && C <= 'F')
-            {
-                return 10 + (C - 'A');
-            }
-            return -1;
-        };
-        for (std::size_t I = 0U; I < 32U; ++I)
-        {
-            const int Hi = HexVal(Hex[I * 2U]);
-            const int Lo = HexVal(Hex[I * 2U + 1U]);
-            if (Hi < 0 || Lo < 0)
-            {
-                return std::nullopt;
-            }
-            Out[I] = static_cast<std::uint8_t>((Hi << 4) | Lo);
-        }
-        return Out;
     }
 } // namespace
 
@@ -164,64 +85,103 @@ int main(int Argc, char** Argv)
     OutLog.set_pattern("%v");
     ErrLog.set_pattern("%v");
 
-    const std::vector<std::string> RawArgs = collectArgs(Argc, Argv);
-    std::string InkHome = mgr::ToolchainRegistry::defaultInkHomeDir();
-    DiagnosticOutputStyle ErrorStyle = DiagnosticOutputStyle::Human;
-    ColorPolicy Color = ColorPolicy::Auto;
-
-    std::vector<std::string> Args;
-    for (std::size_t I = 1U; I < RawArgs.size(); ++I)
+    const auto Collected = cli::collectUtf8Arguments(Argc, Argv);
+    if (!Collected || Collected->empty())
     {
-        const std::string_view A = RawArgs[I];
-        if (A == "-h" || A == "--help")
+        ErrLog.error("unable to decode command line");
+        return ToolExitCode::InvocationFailed;
+    }
+
+    std::string InkHome = mgr::ToolchainRegistry::defaultInkHomeDir();
+    cli::CommonOptions Common;
+
+    auto Fail = [&](const Diagnostic& Diag, int Code = ToolExitCode::InvocationFailed)
+    {
+        emitDiag(ErrLog, Diag, Common.ErrorStyle, Common.Color);
+        return Code;
+    };
+
+    auto AddGlobalOpts = [&](cli::OptionParser& Parser)
+    {
+        cli::registerCommonOptions(Parser, Common);
+        Parser.string("--ink-home", "<DIR>", InkHome, "Override INK_HOME directory");
+    };
+
+    auto FinishCommon = [&]() -> std::optional<int>
+    {
+        if (auto Valid = Common.validate(); !Valid)
+        {
+            return Fail(Valid.error());
+        }
+        if (Common.ShowHelp)
         {
             OutLog.info("{}", buildHelpText());
             return ToolExitCode::Success;
         }
-        if (A == "-V" || A == "--version")
+        if (Common.ShowVersion)
         {
             OutLog.info("inkup {}", ink::core::DefaultInkVersion.toString());
             return ToolExitCode::Success;
         }
-        if (A == "--ink-home" && I + 1U < RawArgs.size())
-        {
-            InkHome = RawArgs[++I];
-        }
-        else if (A == "--error-format" && I + 1U < RawArgs.size())
-        {
-            const std::string_view V = RawArgs[++I];
-            ErrorStyle = (V == "short") ? DiagnosticOutputStyle::Short : ((V == "json") ? DiagnosticOutputStyle::JsonLines : ((V == "sarif") ? DiagnosticOutputStyle::Sarif210 : DiagnosticOutputStyle::Human));
-        }
-        else if (A == "--color" && I + 1U < RawArgs.size())
-        {
-            const std::string_view V = RawArgs[++I];
-            Color = (V == "always") ? ColorPolicy::Always : ((V == "never") ? ColorPolicy::Never : ColorPolicy::Auto);
-        }
-        else
-        {
-            Args.push_back(RawArgs[I]);
-        }
-    }
+        return std::nullopt;
+    };
 
-    if (Args.empty())
+    const auto RawArgs = std::span<const std::string>(*Collected).subspan(1U);
+    cli::OptionParser TopParser("Usage: inkup <COMMAND> [OPTIONS]");
+    AddGlobalOpts(TopParser);
+    auto TopRes = TopParser.parse(RawArgs, cli::OptionParseOptions{.StopAtFirstPositional = true, .CaptureDoubleDashTail = false});
+    if (!TopRes)
+    {
+        return Fail(TopRes.error());
+    }
+    if (auto Exit = FinishCommon())
+    {
+        return *Exit;
+    }
+    if (TopRes->NextIndex >= RawArgs.size())
     {
         OutLog.info("{}", buildHelpText());
         return ToolExitCode::InvocationFailed;
     }
 
-    mgr::ToolchainRegistry Registry(InkHome);
-    mgr::SysrootInstaller Installer(Registry);
-    std::error_code CwdEc;
-    const std::string Cwd = utf8Path(fs::current_path(CwdEc));
-    const std::string_view Cmd = Args[0];
+    const std::string_view Cmd = RawArgs[TopRes->NextIndex];
+    const auto CmdArgs = RawArgs.subspan(TopRes->NextIndex + 1U);
+
+    auto WorkingDirectory = cli::currentDirectory();
+    if (!WorkingDirectory)
+    {
+        return Fail(WorkingDirectory.error());
+    }
+    const auto& Cwd = *WorkingDirectory;
+
+    auto MakeRegistry = [&]()
+    {
+        return mgr::ToolchainRegistry(InkHome);
+    };
 
     if (Cmd == "show")
     {
+        cli::OptionParser Parser("Usage: inkup show [OPTIONS]");
+        AddGlobalOpts(Parser);
+        auto Parsed = Parser.parse(CmdArgs, cli::OptionParseOptions{.CaptureDoubleDashTail = false});
+        if (!Parsed)
+        {
+            return Fail(Parsed.error());
+        }
+        if (auto Exit = FinishCommon())
+        {
+            return *Exit;
+        }
+        if (!Parsed->Positionals.empty())
+        {
+            return Fail(cli::invalidOption(Parsed->Positionals.front(), "unexpected argument to 'inkup show'"));
+        }
+        mgr::ToolchainRegistry Registry = MakeRegistry();
+        mgr::SysrootInstaller Installer(Registry);
         auto Active = Registry.resolveActiveToolchain(Cwd);
         if (!Active)
         {
-            emitDiag(ErrLog, Active.error(), ErrorStyle, Color);
-            return ToolExitCode::CheckFailed;
+            return Fail(Active.error(), ToolExitCode::CheckFailed);
         }
         OutLog.info("Default host: {}", mgr::ToolchainRegistry::hostDefaultTriple());
         OutLog.info("INK_HOME: {}", Registry.inkHomeDir());
@@ -240,16 +200,26 @@ int main(int Argc, char** Argv)
 
     if (Cmd == "which")
     {
-        if (Args.size() < 2U)
+        cli::OptionParser Parser("Usage: inkup which <TOOL> [OPTIONS]");
+        AddGlobalOpts(Parser);
+        auto Parsed = Parser.parse(CmdArgs, cli::OptionParseOptions{.CaptureDoubleDashTail = false});
+        if (!Parsed)
         {
-            ErrLog.info("inkup which: missing <TOOL>");
-            return ToolExitCode::InvocationFailed;
+            return Fail(Parsed.error());
         }
-        auto Bin = Registry.resolveToolBinary(Cwd, Args[1]);
+        if (auto Exit = FinishCommon())
+        {
+            return *Exit;
+        }
+        if (Parsed->Positionals.size() != 1U)
+        {
+            return Fail(ink::core::makeDiagnostic<DiagnosticKind::DriverMissingInput>({}, "inkup which", "requires exactly one <TOOL>"));
+        }
+        mgr::ToolchainRegistry Registry = MakeRegistry();
+        auto Bin = Registry.resolveToolBinary(Cwd, Parsed->Positionals[0U]);
         if (!Bin)
         {
-            emitDiag(ErrLog, Bin.error(), ErrorStyle, Color);
-            return ToolExitCode::CheckFailed;
+            return Fail(Bin.error(), ToolExitCode::CheckFailed);
         }
         OutLog.info("{}", *Bin);
         return ToolExitCode::Success;
@@ -257,35 +227,80 @@ int main(int Argc, char** Argv)
 
     if (Cmd == "default")
     {
-        if (Args.size() < 2U)
+        cli::OptionParser Parser("Usage: inkup default <VER> [OPTIONS]");
+        AddGlobalOpts(Parser);
+        auto Parsed = Parser.parse(CmdArgs, cli::OptionParseOptions{.CaptureDoubleDashTail = false});
+        if (!Parsed)
         {
-            ErrLog.info("inkup default: missing <VER>");
-            return ToolExitCode::InvocationFailed;
+            return Fail(Parsed.error());
         }
-        if (auto Res = Registry.setDefault(Args[1]); !Res)
+        if (auto Exit = FinishCommon())
         {
-            emitDiag(ErrLog, Res.error(), ErrorStyle, Color);
-            return ToolExitCode::CheckFailed;
+            return *Exit;
         }
-        OutLog.info("default toolchain set to '{}'", Args[1]);
+        if (Parsed->Positionals.size() != 1U)
+        {
+            return Fail(ink::core::makeDiagnostic<DiagnosticKind::DriverMissingInput>({}, "inkup default", "requires exactly one <VER>"));
+        }
+        mgr::ToolchainRegistry Registry = MakeRegistry();
+        if (auto Res = Registry.setDefault(Parsed->Positionals[0U]); !Res)
+        {
+            return Fail(Res.error(), ToolExitCode::CheckFailed);
+        }
+        OutLog.info("default toolchain set to '{}'", Parsed->Positionals[0U]);
         return ToolExitCode::Success;
     }
 
+    auto ParseSubcommand = [&](std::string_view ParentCmd, std::span<const std::string> SubSpan) -> std::expected<std::pair<std::string_view, std::span<const std::string>>, int>
+    {
+        cli::OptionParser SubHead("Usage: inkup " + std::string(ParentCmd) + " <SUBCOMMAND>");
+        AddGlobalOpts(SubHead);
+        auto HeadRes = SubHead.parse(SubSpan, cli::OptionParseOptions{.StopAtFirstPositional = true, .CaptureDoubleDashTail = false});
+        if (!HeadRes)
+        {
+            return std::unexpected(Fail(HeadRes.error()));
+        }
+        if (auto Exit = FinishCommon())
+        {
+            return std::unexpected(*Exit);
+        }
+        if (HeadRes->NextIndex >= SubSpan.size())
+        {
+            return std::unexpected(Fail(ink::core::makeDiagnostic<DiagnosticKind::DriverMissingInput>({}, "inkup " + std::string(ParentCmd), "missing subcommand")));
+        }
+        return std::make_pair(std::string_view(SubSpan[HeadRes->NextIndex]), SubSpan.subspan(HeadRes->NextIndex + 1U));
+    };
+
     if (Cmd == "override")
     {
-        if (Args.size() < 2U)
+        auto SubPair = ParseSubcommand("override", CmdArgs);
+        if (!SubPair)
         {
-            ErrLog.info("inkup override: expected set, unset, or list");
-            return ToolExitCode::InvocationFailed;
+            return SubPair.error();
         }
-        const std::string_view Sub = Args[1];
+        const auto [Sub, SubArgs] = *SubPair;
         if (Sub == "list")
         {
+            cli::OptionParser Parser("Usage: inkup override list [OPTIONS]");
+            AddGlobalOpts(Parser);
+            auto Parsed = Parser.parse(SubArgs, cli::OptionParseOptions{.CaptureDoubleDashTail = false});
+            if (!Parsed)
+            {
+                return Fail(Parsed.error());
+            }
+            if (auto Exit = FinishCommon())
+            {
+                return *Exit;
+            }
+            if (!Parsed->Positionals.empty())
+            {
+                return Fail(cli::invalidOption(Parsed->Positionals.front(), "unexpected argument to 'inkup override list'"));
+            }
+            mgr::ToolchainRegistry Registry = MakeRegistry();
             auto List = Registry.listDirectoryOverrides();
             if (!List)
             {
-                emitDiag(ErrLog, List.error(), ErrorStyle, Color);
-                return ToolExitCode::CheckFailed;
+                return Fail(List.error(), ToolExitCode::CheckFailed);
             }
             for (const auto& [Dir, Tc] : *List)
             {
@@ -295,64 +310,91 @@ int main(int Argc, char** Argv)
         }
         if (Sub == "set")
         {
-            if (Args.size() < 3U)
-            {
-                ErrLog.info("inkup override set: missing <VER>");
-                return ToolExitCode::InvocationFailed;
-            }
             std::string TargetDir = Cwd;
-            for (std::size_t I = 3U; I < Args.size(); ++I)
+            cli::OptionParser Parser("Usage: inkup override set <VER> [--path <DIR>]");
+            AddGlobalOpts(Parser);
+            Parser.string("--path", "<DIR>", TargetDir, "Directory for override");
+            auto Parsed = Parser.parse(SubArgs, cli::OptionParseOptions{.CaptureDoubleDashTail = false});
+            if (!Parsed)
             {
-                if (Args[I] == "--path" && I + 1U < Args.size())
-                {
-                    TargetDir = Args[++I];
-                }
+                return Fail(Parsed.error());
             }
-            if (auto Res = Registry.setDirectoryOverride(TargetDir, Args[2]); !Res)
+            if (auto Exit = FinishCommon())
             {
-                emitDiag(ErrLog, Res.error(), ErrorStyle, Color);
-                return ToolExitCode::CheckFailed;
+                return *Exit;
             }
-            OutLog.info("override set for '{}' -> '{}'", TargetDir, Args[2]);
+            if (Parsed->Positionals.size() != 1U)
+            {
+                return Fail(ink::core::makeDiagnostic<DiagnosticKind::DriverMissingInput>({}, "inkup override set", "requires <VER>"));
+            }
+            mgr::ToolchainRegistry Registry = MakeRegistry();
+            if (auto Res = Registry.setDirectoryOverride(TargetDir, Parsed->Positionals[0U]); !Res)
+            {
+                return Fail(Res.error(), ToolExitCode::CheckFailed);
+            }
+            OutLog.info("override set for '{}' -> '{}'", TargetDir, Parsed->Positionals[0U]);
             return ToolExitCode::Success;
         }
         if (Sub == "unset")
         {
             std::string TargetDir = Cwd;
-            for (std::size_t I = 2U; I < Args.size(); ++I)
+            cli::OptionParser Parser("Usage: inkup override unset [--path <DIR>]");
+            AddGlobalOpts(Parser);
+            Parser.string("--path", "<DIR>", TargetDir, "Directory for override");
+            auto Parsed = Parser.parse(SubArgs, cli::OptionParseOptions{.CaptureDoubleDashTail = false});
+            if (!Parsed)
             {
-                if (Args[I] == "--path" && I + 1U < Args.size())
-                {
-                    TargetDir = Args[++I];
-                }
+                return Fail(Parsed.error());
             }
+            if (auto Exit = FinishCommon())
+            {
+                return *Exit;
+            }
+            if (!Parsed->Positionals.empty())
+            {
+                return Fail(cli::invalidOption(Parsed->Positionals.front(), "unexpected argument to 'inkup override unset'"));
+            }
+            mgr::ToolchainRegistry Registry = MakeRegistry();
             if (auto Res = Registry.removeDirectoryOverride(TargetDir); !Res)
             {
-                emitDiag(ErrLog, Res.error(), ErrorStyle, Color);
-                return ToolExitCode::CheckFailed;
+                return Fail(Res.error(), ToolExitCode::CheckFailed);
             }
             OutLog.info("override removed for '{}'", TargetDir);
             return ToolExitCode::Success;
         }
-        ErrLog.info("inkup override: unknown subcommand '{}'", Sub);
-        return ToolExitCode::InvocationFailed;
+        return Fail(cli::invalidOption(Sub, "unknown 'inkup override' subcommand"));
     }
 
     if (Cmd == "toolchain")
     {
-        if (Args.size() < 2U)
+        auto SubPair = ParseSubcommand("toolchain", CmdArgs);
+        if (!SubPair)
         {
-            ErrLog.info("inkup toolchain: expected install, uninstall, or list");
-            return ToolExitCode::InvocationFailed;
+            return SubPair.error();
         }
-        const std::string_view Sub = Args[1];
+        const auto [Sub, SubArgs] = *SubPair;
         if (Sub == "list")
         {
+            cli::OptionParser Parser("Usage: inkup toolchain list [OPTIONS]");
+            AddGlobalOpts(Parser);
+            auto Parsed = Parser.parse(SubArgs, cli::OptionParseOptions{.CaptureDoubleDashTail = false});
+            if (!Parsed)
+            {
+                return Fail(Parsed.error());
+            }
+            if (auto Exit = FinishCommon())
+            {
+                return *Exit;
+            }
+            if (!Parsed->Positionals.empty())
+            {
+                return Fail(cli::invalidOption(Parsed->Positionals.front(), "unexpected argument to 'inkup toolchain list'"));
+            }
+            mgr::ToolchainRegistry Registry = MakeRegistry();
             auto List = Registry.listInstalled();
             if (!List)
             {
-                emitDiag(ErrLog, List.error(), ErrorStyle, Color);
-                return ToolExitCode::CheckFailed;
+                return Fail(List.error(), ToolExitCode::CheckFailed);
             }
             for (const auto& Tc : *List)
             {
@@ -362,71 +404,85 @@ int main(int Argc, char** Argv)
         }
         if (Sub == "install")
         {
-            if (Args.size() < 3U)
-            {
-                ErrLog.info("inkup toolchain install: missing <VER>");
-                return ToolExitCode::InvocationFailed;
-            }
             std::string FromDir;
             std::string Profile = "default";
             std::optional<std::array<std::uint8_t, 32>> Sha;
-            for (std::size_t I = 3U; I < Args.size(); ++I)
+            bool NoSelfUpdate = false;
+
+            cli::OptionParser Parser("Usage: inkup toolchain install <VER> [OPTIONS]");
+            AddGlobalOpts(Parser);
+            Parser.string("--from", "<DIR>", FromDir, "Source toolchain directory");
+            Parser.string("--profile", "<minimal|default|complete>", Profile, "Install profile");
+            Parser.value("--sha256", "<HEX>", [&Sha](std::string_view Raw) -> std::expected<void, Diagnostic>
+                         {
+                             auto ParsedSha = ink::core::parseFixedHex<32U>(Raw);
+                             if (!ParsedSha)
+                             {
+                                 return std::unexpected(cli::invalidOption("--sha256", "expected 64-character hex SHA-256 digest"));
+                             }
+                             Sha = *ParsedSha;
+                             return {};
+                         },
+                         "Expected SHA-256 digest");
+            Parser.flag("--no-self-update", NoSelfUpdate, "Skip inkup self-update");
+
+            auto Parsed = Parser.parse(SubArgs, cli::OptionParseOptions{.CaptureDoubleDashTail = false});
+            if (!Parsed)
             {
-                if (Args[I] == "--from" && I + 1U < Args.size())
-                {
-                    FromDir = Args[++I];
-                }
-                else if (Args[I] == "--profile" && I + 1U < Args.size())
-                {
-                    Profile = Args[++I];
-                }
-                else if (Args[I] == "--sha256" && I + 1U < Args.size())
-                {
-                    Sha = parseSha256Hex(Args[++I]);
-                    if (!Sha)
-                    {
-                        ErrLog.info("inkup: invalid --sha256 hex digest");
-                        return ToolExitCode::InvocationFailed;
-                    }
-                }
-                else if (Args[I] == "--no-self-update")
-                {
-                    // Accepted no-op flag.
-                }
+                return Fail(Parsed.error());
             }
+            if (auto Exit = FinishCommon())
+            {
+                return *Exit;
+            }
+            if (Parsed->Positionals.size() != 1U)
+            {
+                return Fail(ink::core::makeDiagnostic<DiagnosticKind::DriverMissingInput>({}, "inkup toolchain install", "requires <VER>"));
+            }
+            static_cast<void>(NoSelfUpdate);
+
             std::optional<std::span<const std::uint8_t, 32>> ShaSpan;
             if (Sha.has_value())
             {
                 ShaSpan = *Sha;
             }
-            if (auto Res = Registry.installToolchainFromDir(Args[2], FromDir, ShaSpan, Profile); !Res)
+            mgr::ToolchainRegistry Registry = MakeRegistry();
+            if (auto Res = Registry.installToolchainFromDir(Parsed->Positionals[0U], FromDir, ShaSpan, Profile); !Res)
             {
-                emitDiag(ErrLog, Res.error(), ErrorStyle, Color);
-                return ToolExitCode::CheckFailed;
+                return Fail(Res.error(), ToolExitCode::CheckFailed);
             }
-            OutLog.info("installed toolchain '{}'", Args[2]);
+            OutLog.info("installed toolchain '{}'", Parsed->Positionals[0U]);
             return ToolExitCode::Success;
         }
         if (Sub == "uninstall")
         {
-            if (Args.size() < 3U)
+            cli::OptionParser Parser("Usage: inkup toolchain uninstall <VER> [OPTIONS]");
+            AddGlobalOpts(Parser);
+            auto Parsed = Parser.parse(SubArgs, cli::OptionParseOptions{.CaptureDoubleDashTail = false});
+            if (!Parsed)
             {
-                ErrLog.info("inkup toolchain uninstall: missing <VER>");
-                return ToolExitCode::InvocationFailed;
+                return Fail(Parsed.error());
             }
-            if (auto Res = Registry.uninstallToolchain(Args[2]); !Res)
+            if (auto Exit = FinishCommon())
             {
-                emitDiag(ErrLog, Res.error(), ErrorStyle, Color);
-                return ToolExitCode::CheckFailed;
+                return *Exit;
             }
-            OutLog.info("uninstalled toolchain '{}'", Args[2]);
+            if (Parsed->Positionals.size() != 1U)
+            {
+                return Fail(ink::core::makeDiagnostic<DiagnosticKind::DriverMissingInput>({}, "inkup toolchain uninstall", "requires <VER>"));
+            }
+            mgr::ToolchainRegistry Registry = MakeRegistry();
+            if (auto Res = Registry.uninstallToolchain(Parsed->Positionals[0U]); !Res)
+            {
+                return Fail(Res.error(), ToolExitCode::CheckFailed);
+            }
+            OutLog.info("uninstalled toolchain '{}'", Parsed->Positionals[0U]);
             return ToolExitCode::Success;
         }
-        ErrLog.info("inkup toolchain: unknown subcommand '{}'", Sub);
-        return ToolExitCode::InvocationFailed;
+        return Fail(cli::invalidOption(Sub, "unknown 'inkup toolchain' subcommand"));
     }
 
-    auto ResolveToolchainArg = [&](const std::optional<std::string>& Explicit) -> std::expected<std::string, Diagnostic>
+    auto ResolveToolchainArg = [&](mgr::ToolchainRegistry& Registry, const std::optional<std::string>& Explicit) -> std::expected<std::string, Diagnostic>
     {
         if (Explicit.has_value() && !Explicit->empty())
         {
@@ -442,144 +498,186 @@ int main(int Argc, char** Argv)
 
     if (Cmd == "target")
     {
-        if (Args.size() < 2U)
+        auto SubPair = ParseSubcommand("target", CmdArgs);
+        if (!SubPair)
         {
-            ErrLog.info("inkup target: expected add, remove, or list");
-            return ToolExitCode::InvocationFailed;
+            return SubPair.error();
         }
-        const std::string_view Sub = Args[1];
+        const auto [Sub, SubArgs] = *SubPair;
         std::optional<std::string> ExplicitTc;
         if (Sub == "list")
         {
-            for (std::size_t I = 2U; I < Args.size(); ++I)
+            bool InstalledOnly = false;
+            cli::OptionParser Parser("Usage: inkup target list [--toolchain <VER>] [--installed]");
+            AddGlobalOpts(Parser);
+            Parser.optionalString("--toolchain", "<VER>", ExplicitTc, "Toolchain version");
+            Parser.flag("--installed", InstalledOnly, "List installed target sysroots");
+
+            auto Parsed = Parser.parse(SubArgs, cli::OptionParseOptions{.CaptureDoubleDashTail = false});
+            if (!Parsed)
             {
-                if (Args[I] == "--toolchain" && I + 1U < Args.size())
-                {
-                    ExplicitTc = Args[++I];
-                }
+                return Fail(Parsed.error());
             }
-            auto Tc = ResolveToolchainArg(ExplicitTc);
+            if (auto Exit = FinishCommon())
+            {
+                return *Exit;
+            }
+            if (!Parsed->Positionals.empty())
+            {
+                return Fail(cli::invalidOption(Parsed->Positionals.front(), "unexpected argument to 'inkup target list'"));
+            }
+
+            mgr::ToolchainRegistry Registry = MakeRegistry();
+            mgr::SysrootInstaller Installer(Registry);
+            auto Tc = ResolveToolchainArg(Registry, ExplicitTc);
             if (!Tc)
             {
-                emitDiag(ErrLog, Tc.error(), ErrorStyle, Color);
-                return ToolExitCode::CheckFailed;
+                return Fail(Tc.error(), ToolExitCode::CheckFailed);
             }
             auto Targets = Installer.listInstalledTargets(*Tc);
             if (!Targets)
             {
-                emitDiag(ErrLog, Targets.error(), ErrorStyle, Color);
-                return ToolExitCode::CheckFailed;
+                return Fail(Targets.error(), ToolExitCode::CheckFailed);
             }
             for (const std::string& T : *Targets)
             {
-                OutLog.info("{}", T);
+                if (InstalledOnly)
+                {
+                    OutLog.info("{} (installed)", T);
+                }
+                else
+                {
+                    OutLog.info("{}", T);
+                }
             }
             return ToolExitCode::Success;
         }
         if (Sub == "add")
         {
-            if (Args.size() < 3U)
-            {
-                ErrLog.info("inkup target add: missing <TRIPLE>");
-                return ToolExitCode::InvocationFailed;
-            }
             std::string FromPath;
             std::optional<std::array<std::uint8_t, 32>> Sha;
-            for (std::size_t I = 3U; I < Args.size(); ++I)
+            cli::OptionParser Parser("Usage: inkup target add <TRIPLE> [--toolchain <VER>] [--from <PATH>] --sha256 <HEX>");
+            AddGlobalOpts(Parser);
+            Parser.optionalString("--toolchain", "<VER>", ExplicitTc, "Toolchain version");
+            Parser.string("--from", "<PATH>", FromPath, "Source sysroot archive or directory");
+            Parser.value("--sha256", "<HEX>", [&Sha](std::string_view Raw) -> std::expected<void, Diagnostic>
+                         {
+                             auto ParsedSha = ink::core::parseFixedHex<32U>(Raw);
+                             if (!ParsedSha)
+                             {
+                                 return std::unexpected(cli::invalidOption("--sha256", "expected 64-character hex SHA-256 digest"));
+                             }
+                             Sha = *ParsedSha;
+                             return {};
+                         },
+                         "Expected SHA-256 digest");
+
+            auto Parsed = Parser.parse(SubArgs, cli::OptionParseOptions{.CaptureDoubleDashTail = false});
+            if (!Parsed)
             {
-                if (Args[I] == "--toolchain" && I + 1U < Args.size())
-                {
-                    ExplicitTc = Args[++I];
-                }
-                else if (Args[I] == "--from" && I + 1U < Args.size())
-                {
-                    FromPath = Args[++I];
-                }
-                else if (Args[I] == "--sha256" && I + 1U < Args.size())
-                {
-                    Sha = parseSha256Hex(Args[++I]);
-                }
+                return Fail(Parsed.error());
+            }
+            if (auto Exit = FinishCommon())
+            {
+                return *Exit;
+            }
+            if (Parsed->Positionals.size() != 1U)
+            {
+                return Fail(ink::core::makeDiagnostic<DiagnosticKind::DriverMissingInput>({}, "inkup target add", "requires <TRIPLE>"));
             }
             if (!Sha.has_value())
             {
-                ErrLog.info("inkup target add: valid 64-hex --sha256 is required");
-                return ToolExitCode::InvocationFailed;
+                return Fail(cli::invalidOption("--sha256", "valid 64-hex --sha256 is required"));
             }
-            auto Tc = ResolveToolchainArg(ExplicitTc);
+
+            mgr::ToolchainRegistry Registry = MakeRegistry();
+            mgr::SysrootInstaller Installer(Registry);
+            auto Tc = ResolveToolchainArg(Registry, ExplicitTc);
             if (!Tc)
             {
-                emitDiag(ErrLog, Tc.error(), ErrorStyle, Color);
-                return ToolExitCode::CheckFailed;
+                return Fail(Tc.error(), ToolExitCode::CheckFailed);
             }
-            if (auto Res = Installer.installTargetSysroot(*Tc, Args[2], FromPath, *Sha); !Res)
+            if (auto Res = Installer.installTargetSysroot(*Tc, Parsed->Positionals[0U], FromPath, *Sha); !Res)
             {
-                emitDiag(ErrLog, Res.error(), ErrorStyle, Color);
-                return ToolExitCode::CheckFailed;
+                return Fail(Res.error(), ToolExitCode::CheckFailed);
             }
-            OutLog.info("installed target '{}' for toolchain '{}'", Args[2], *Tc);
+            OutLog.info("installed target '{}' for toolchain '{}'", Parsed->Positionals[0U], *Tc);
             return ToolExitCode::Success;
         }
         if (Sub == "remove")
         {
-            if (Args.size() < 3U)
+            cli::OptionParser Parser("Usage: inkup target remove <TRIPLE> [--toolchain <VER>]");
+            AddGlobalOpts(Parser);
+            Parser.optionalString("--toolchain", "<VER>", ExplicitTc, "Toolchain version");
+            auto Parsed = Parser.parse(SubArgs, cli::OptionParseOptions{.CaptureDoubleDashTail = false});
+            if (!Parsed)
             {
-                ErrLog.info("inkup target remove: missing <TRIPLE>");
-                return ToolExitCode::InvocationFailed;
+                return Fail(Parsed.error());
             }
-            for (std::size_t I = 3U; I < Args.size(); ++I)
+            if (auto Exit = FinishCommon())
             {
-                if (Args[I] == "--toolchain" && I + 1U < Args.size())
-                {
-                    ExplicitTc = Args[++I];
-                }
+                return *Exit;
             }
-            auto Tc = ResolveToolchainArg(ExplicitTc);
+            if (Parsed->Positionals.size() != 1U)
+            {
+                return Fail(ink::core::makeDiagnostic<DiagnosticKind::DriverMissingInput>({}, "inkup target remove", "requires <TRIPLE>"));
+            }
+
+            mgr::ToolchainRegistry Registry = MakeRegistry();
+            mgr::SysrootInstaller Installer(Registry);
+            auto Tc = ResolveToolchainArg(Registry, ExplicitTc);
             if (!Tc)
             {
-                emitDiag(ErrLog, Tc.error(), ErrorStyle, Color);
-                return ToolExitCode::CheckFailed;
+                return Fail(Tc.error(), ToolExitCode::CheckFailed);
             }
-            if (auto Res = Installer.removeTargetSysroot(*Tc, Args[2]); !Res)
+            if (auto Res = Installer.removeTargetSysroot(*Tc, Parsed->Positionals[0U]); !Res)
             {
-                emitDiag(ErrLog, Res.error(), ErrorStyle, Color);
-                return ToolExitCode::CheckFailed;
+                return Fail(Res.error(), ToolExitCode::CheckFailed);
             }
-            OutLog.info("removed target '{}' from toolchain '{}'", Args[2], *Tc);
+            OutLog.info("removed target '{}' from toolchain '{}'", Parsed->Positionals[0U], *Tc);
             return ToolExitCode::Success;
         }
-        ErrLog.info("inkup target: unknown subcommand '{}'", Sub);
-        return ToolExitCode::InvocationFailed;
+        return Fail(cli::invalidOption(Sub, "unknown 'inkup target' subcommand"));
     }
 
     if (Cmd == "component")
     {
-        if (Args.size() < 2U)
+        auto SubPair = ParseSubcommand("component", CmdArgs);
+        if (!SubPair)
         {
-            ErrLog.info("inkup component: expected add, remove, or list");
-            return ToolExitCode::InvocationFailed;
+            return SubPair.error();
         }
-        const std::string_view Sub = Args[1];
+        const auto [Sub, SubArgs] = *SubPair;
         std::optional<std::string> ExplicitTc;
         if (Sub == "list")
         {
-            for (std::size_t I = 2U; I < Args.size(); ++I)
+            cli::OptionParser Parser("Usage: inkup component list [--toolchain <VER>]");
+            AddGlobalOpts(Parser);
+            Parser.optionalString("--toolchain", "<VER>", ExplicitTc, "Toolchain version");
+            auto Parsed = Parser.parse(SubArgs, cli::OptionParseOptions{.CaptureDoubleDashTail = false});
+            if (!Parsed)
             {
-                if (Args[I] == "--toolchain" && I + 1U < Args.size())
-                {
-                    ExplicitTc = Args[++I];
-                }
+                return Fail(Parsed.error());
             }
-            auto Tc = ResolveToolchainArg(ExplicitTc);
+            if (auto Exit = FinishCommon())
+            {
+                return *Exit;
+            }
+            if (!Parsed->Positionals.empty())
+            {
+                return Fail(cli::invalidOption(Parsed->Positionals.front(), "unexpected argument to 'inkup component list'"));
+            }
+
+            mgr::ToolchainRegistry Registry = MakeRegistry();
+            auto Tc = ResolveToolchainArg(Registry, ExplicitTc);
             if (!Tc)
             {
-                emitDiag(ErrLog, Tc.error(), ErrorStyle, Color);
-                return ToolExitCode::CheckFailed;
+                return Fail(Tc.error(), ToolExitCode::CheckFailed);
             }
             auto List = Registry.listComponents(*Tc);
             if (!List)
             {
-                emitDiag(ErrLog, List.error(), ErrorStyle, Color);
-                return ToolExitCode::CheckFailed;
+                return Fail(List.error(), ToolExitCode::CheckFailed);
             }
             for (const std::string& C : *List)
             {
@@ -589,42 +687,44 @@ int main(int Argc, char** Argv)
         }
         if (Sub == "add" || Sub == "remove")
         {
-            if (Args.size() < 3U)
-            {
-                ErrLog.info("inkup component {}: missing <NAME>", Sub);
-                return ToolExitCode::InvocationFailed;
-            }
             std::optional<std::string> FromBin;
-            for (std::size_t I = 3U; I < Args.size(); ++I)
+            cli::OptionParser Parser("Usage: inkup component " + std::string(Sub) + " <NAME> [OPTIONS]");
+            AddGlobalOpts(Parser);
+            Parser.optionalString("--toolchain", "<VER>", ExplicitTc, "Toolchain version");
+            if (Sub == "add")
             {
-                if (Args[I] == "--toolchain" && I + 1U < Args.size())
-                {
-                    ExplicitTc = Args[++I];
-                }
-                else if (Args[I] == "--from" && I + 1U < Args.size())
-                {
-                    FromBin = Args[++I];
-                }
+                Parser.optionalString("--from", "<BIN>", FromBin, "Source component binary");
             }
-            auto Tc = ResolveToolchainArg(ExplicitTc);
+            auto Parsed = Parser.parse(SubArgs, cli::OptionParseOptions{.CaptureDoubleDashTail = false});
+            if (!Parsed)
+            {
+                return Fail(Parsed.error());
+            }
+            if (auto Exit = FinishCommon())
+            {
+                return *Exit;
+            }
+            if (Parsed->Positionals.size() != 1U)
+            {
+                return Fail(ink::core::makeDiagnostic<DiagnosticKind::DriverMissingInput>({}, "inkup component " + std::string(Sub), "requires <NAME>"));
+            }
+
+            mgr::ToolchainRegistry Registry = MakeRegistry();
+            auto Tc = ResolveToolchainArg(Registry, ExplicitTc);
             if (!Tc)
             {
-                emitDiag(ErrLog, Tc.error(), ErrorStyle, Color);
-                return ToolExitCode::CheckFailed;
+                return Fail(Tc.error(), ToolExitCode::CheckFailed);
             }
-            auto Res = (Sub == "add") ? Registry.addComponent(*Tc, Args[2], FromBin.has_value() ? std::optional<std::string_view>(*FromBin) : std::nullopt) : Registry.removeComponent(*Tc, Args[2]);
+            auto Res = (Sub == "add") ? Registry.addComponent(*Tc, Parsed->Positionals[0U], FromBin.has_value() ? std::optional<std::string_view>(*FromBin) : std::nullopt) : Registry.removeComponent(*Tc, Parsed->Positionals[0U]);
             if (!Res)
             {
-                emitDiag(ErrLog, Res.error(), ErrorStyle, Color);
-                return ToolExitCode::CheckFailed;
+                return Fail(Res.error(), ToolExitCode::CheckFailed);
             }
-            OutLog.info("{} component '{}' for toolchain '{}'", Sub == "add" ? "added" : "removed", Args[2], *Tc);
+            OutLog.info("{} component '{}' for toolchain '{}'", Sub == "add" ? "added" : "removed", Parsed->Positionals[0U], *Tc);
             return ToolExitCode::Success;
         }
-        ErrLog.info("inkup component: unknown subcommand '{}'", Sub);
-        return ToolExitCode::InvocationFailed;
+        return Fail(cli::invalidOption(Sub, "unknown 'inkup component' subcommand"));
     }
 
-    ErrLog.info("inkup: unknown subcommand '{}'", Cmd);
-    return ToolExitCode::InvocationFailed;
+    return Fail(cli::invalidOption(Cmd, "unknown subcommand"));
 }

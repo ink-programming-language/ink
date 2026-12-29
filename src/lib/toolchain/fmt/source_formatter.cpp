@@ -1,3 +1,4 @@
+#include "ink/toolchain/formats/toml_codec.h"
 #include "ink/toolchain/fmt/source_formatter.h"
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
@@ -8,7 +9,6 @@
 #include "ink/frontend/parser/parser.h"
 #include "ink/frontend/preprocessor/preprocessor.h"
 #include "ink/frontend/tokenizer/tokenizer.h"
-#include "ink/toolchain/fmt/doc_ir.h"
 
 #include <algorithm>
 #include <charconv>
@@ -35,19 +35,6 @@ namespace ink::toolchain::fmt
                 std::size_t Begin = 0U;
                 std::size_t End = 0U;
         };
-
-        std::string_view trimAscii(std::string_view S) noexcept
-        {
-            while (!S.empty() && (S.front() == ' ' || S.front() == '\t' || S.front() == '\r' || S.front() == '\n'))
-            {
-                S.remove_prefix(1U);
-            }
-            while (!S.empty() && (S.back() == ' ' || S.back() == '\t' || S.back() == '\r' || S.back() == '\n'))
-            {
-                S.remove_suffix(1U);
-            }
-            return S;
-        }
 
         bool isDocCommentText(std::string_view Raw) noexcept
         {
@@ -1264,63 +1251,50 @@ namespace ink::toolchain::fmt
         std::ifstream In(*Native, std::ios::binary);
         INK_RETURN_UNEXPECTED_IF(!In.is_open(), core::makeDiagnostic<core::DiagnosticKind::DriverSourceReadFailed>({}, std::string(ConfigPath), "unable to open format config file"));
         FormatConfig Cfg;
-        std::string Line;
-        while (std::getline(In, Line))
+        const std::string Text((std::istreambuf_iterator<char>(In)), std::istreambuf_iterator<char>());
+        const auto ParsedConfig = formats::parseToml(Text);
+        INK_RETURN_UNEXPECTED_IF(!ParsedConfig, core::makeDiagnostic<core::DiagnosticKind::DriverInvalidConfigOverride>({}, std::string(ConfigPath), ParsedConfig.error().Message));
+        const auto& Fields = ParsedConfig->size() == 1U && ParsedConfig->begin()->second.isTable() ? *ParsedConfig->begin()->second.asTable() : *ParsedConfig;
+        for (const auto& [Key, Value] : Fields)
         {
-            const std::size_t Hash = Line.find('#');
-            const std::string_view Clean = trimAscii(Hash == std::string::npos ? std::string_view(Line) : std::string_view(Line).substr(0U, Hash));
-            if (Clean.empty() || Clean.starts_with('['))
-            {
-                continue;
-            }
-            const std::size_t Eq = Clean.find('=');
-            INK_RETURN_UNEXPECTED_IF(Eq == std::string_view::npos, core::makeDiagnostic<core::DiagnosticKind::DriverInvalidConfigOverride>({}, std::string(ConfigPath), "expected key = value line in .inkfmt.toml"));
-            const std::string_view Key = trimAscii(Clean.substr(0U, Eq));
-            std::string_view Val = trimAscii(Clean.substr(Eq + 1U));
-            if (Val.size() >= 2U && ((Val.front() == '"' && Val.back() == '"') || (Val.front() == '\'' && Val.back() == '\'')))
-            {
-                Val = Val.substr(1U, Val.size() - 2U);
-            }
             if (Key == "indent-width" || Key == "indent_width")
             {
-                std::uint32_t N = 0U;
-                const auto [End, Ec] = std::from_chars(Val.data(), Val.data() + Val.size(), N);
-                INK_RETURN_UNEXPECTED_IF(Ec != std::errc{} || End != Val.data() + Val.size() || N == 0U || N > 16U, core::makeDiagnostic<core::DiagnosticKind::DriverInvalidConfigOverride>({}, std::string(Key), "invalid indent-width"));
-                Cfg.IndentWidth = N;
+                const auto* N = Value.asInteger();
+                INK_RETURN_UNEXPECTED_IF(!N || *N <= 0 || *N > 16, core::makeDiagnostic<core::DiagnosticKind::DriverInvalidConfigOverride>({}, std::string(Key), "invalid indent-width"));
+                Cfg.IndentWidth = static_cast<std::uint32_t>(*N);
             }
             else if (Key == "max-width" || Key == "max_line_width" || Key == "max-line-width")
             {
-                std::uint32_t N = 0U;
-                const auto [End, Ec] = std::from_chars(Val.data(), Val.data() + Val.size(), N);
-                INK_RETURN_UNEXPECTED_IF(Ec != std::errc{} || End != Val.data() + Val.size() || N < 20U, core::makeDiagnostic<core::DiagnosticKind::DriverInvalidConfigOverride>({}, std::string(Key), "invalid max-width"));
-                Cfg.MaxLineWidth = N;
+                const auto* N = Value.asInteger();
+                INK_RETURN_UNEXPECTED_IF(!N || *N < 20 || *N > UINT32_MAX, core::makeDiagnostic<core::DiagnosticKind::DriverInvalidConfigOverride>({}, std::string(Key), "invalid max-width"));
+                Cfg.MaxLineWidth = static_cast<std::uint32_t>(*N);
             }
             else if (Key == "use-tabs" || Key == "use_tabs")
             {
-                INK_RETURN_UNEXPECTED_IF(Val != "true" && Val != "false", core::makeDiagnostic<core::DiagnosticKind::DriverInvalidConfigOverride>({}, std::string(Key), "expected true or false"));
-                Cfg.UseTabs = (Val == "true");
+                INK_RETURN_UNEXPECTED_IF(!Value.isBool(), core::makeDiagnostic<core::DiagnosticKind::DriverInvalidConfigOverride>({}, std::string(Key), "expected true or false"));
+                Cfg.UseTabs = *Value.asBool();
             }
             else if (Key == "brace-style" || Key == "brace_style")
             {
-                const auto Parsed = parseBraceStyle(Val);
+                const auto Parsed = Value.isString() ? parseBraceStyle(*Value.asString()) : std::nullopt;
                 INK_RETURN_UNEXPECTED_IF(!Parsed, core::makeDiagnostic<core::DiagnosticKind::DriverInvalidConfigOverride>({}, std::string(Key), "expected 'same-line' or 'allman'"));
                 Cfg.Braces = *Parsed;
             }
             else if (Key == "newlines" || Key == "newline-style")
             {
-                const auto Parsed = parseNewlineStyle(Val);
+                const auto Parsed = Value.isString() ? parseNewlineStyle(*Value.asString()) : std::nullopt;
                 INK_RETURN_UNEXPECTED_IF(!Parsed, core::makeDiagnostic<core::DiagnosticKind::DriverInvalidConfigOverride>({}, std::string(Key), "expected 'preserve', 'lf', or 'crlf'"));
                 Cfg.Newlines = *Parsed;
             }
             else if (Key == "sort-imports" || Key == "sort_imports")
             {
-                INK_RETURN_UNEXPECTED_IF(Val != "true" && Val != "false", core::makeDiagnostic<core::DiagnosticKind::DriverInvalidConfigOverride>({}, std::string(Key), "expected true or false"));
-                Cfg.SortImports = (Val == "true");
+                INK_RETURN_UNEXPECTED_IF(!Value.isBool(), core::makeDiagnostic<core::DiagnosticKind::DriverInvalidConfigOverride>({}, std::string(Key), "expected true or false"));
+                Cfg.SortImports = *Value.asBool();
             }
             else if (Key == "trailing-comma-multiline" || Key == "trailing_comma_multiline")
             {
-                INK_RETURN_UNEXPECTED_IF(Val != "true" && Val != "false", core::makeDiagnostic<core::DiagnosticKind::DriverInvalidConfigOverride>({}, std::string(Key), "expected true or false"));
-                Cfg.TrailingCommaMultiline = (Val == "true");
+                INK_RETURN_UNEXPECTED_IF(!Value.isBool(), core::makeDiagnostic<core::DiagnosticKind::DriverInvalidConfigOverride>({}, std::string(Key), "expected true or false"));
+                Cfg.TrailingCommaMultiline = *Value.asBool();
             }
             else
             {
@@ -1473,12 +1447,14 @@ namespace ink::toolchain::fmt
         std::vector<std::size_t> RecordedCommas;
 
         // Step 4: Optional SortImports pass (only when formatting full file or whole run inside RestrictRange).
+        bool WorkingChanged = false;
         if (Config.SortImports && !RestrictRange.has_value())
         {
             Working = applySortImportsPass(Working, TokBuf.tokens(), TriviaRec.trivia(), TransformProtected, RecordedSorts);
+            WorkingChanged = !RecordedSorts.empty();
         }
 
-        // Re-tokenize Working after SortImports if changed so offsets stay exact for TrailingComma + Layout.
+        // Reuse Step 1's tokens when SortImports made no changes; only re-tokenize when Working changed.
         core::SourceManager WorkSources;
         core::CollectingDiagnosticConsumer WorkCollector;
         core::DiagnosticEngine WorkDiag(WorkSources);
@@ -1488,8 +1464,40 @@ namespace ink::toolchain::fmt
         CollectingTriviaReceiver WorkTriviaRec;
         frontend::tokenizer::TokenizeOptions WorkTokOpts;
         WorkTokOpts.Trivia = &WorkTriviaRec;
-        auto WorkBufRes = frontend::tokenizer::tryTokenize(WorkFrontend, Working, WorkTokOpts);
-        if (!WorkBufRes || !WorkBufRes->succeeded())
+        std::optional<TokenizedBuffer> WorkBufStorage;
+        const TokenizedBuffer* ActiveTokBuf = &TokBuf;
+        const std::vector<TriviaToken>* ActiveTrivia = &TriviaRec.trivia();
+        std::vector<ByteSpan> WorkVerbatimProtected = VerbatimProtected;
+        std::vector<ByteSpan> WorkTransformProtected = TransformProtected;
+
+        auto RetokenizeWorking = [&]() -> bool
+        {
+            WorkTriviaRec.clear();
+            auto Res = frontend::tokenizer::tryTokenize(WorkFrontend, Working, WorkTokOpts);
+            if (!Res || !Res->succeeded())
+            {
+                return false;
+            }
+            WorkBufStorage = std::move(*Res);
+            ActiveTokBuf = &(*WorkBufStorage);
+            ActiveTrivia = &WorkTriviaRec.trivia();
+            std::vector<CondSectionInfo> WorkConds;
+            analyzeCondSections(ActiveTokBuf->tokens(), WorkConds);
+            WorkVerbatimProtected = collectQuoteRanges(ActiveTokBuf->tokens());
+            WorkTransformProtected = WorkVerbatimProtected;
+            for (const auto& Sec : WorkConds)
+            {
+                const ByteSpan Sp{Sec.BeginByte, Sec.EndByte};
+                WorkTransformProtected.push_back(Sp);
+                if (!Sec.BalancedDelimiters)
+                {
+                    WorkVerbatimProtected.push_back(Sp);
+                }
+            }
+            return true;
+        };
+
+        if (WorkingChanged && !RetokenizeWorking())
         {
             Result.Succeeded = true;
             Result.Changed = false;
@@ -1497,52 +1505,25 @@ namespace ink::toolchain::fmt
             return Result;
         }
 
-        std::vector<CondSectionInfo> WorkConds;
-        analyzeCondSections(WorkBufRes->tokens(), WorkConds);
-        std::vector<ByteSpan> WorkVerbatimProtected = collectQuoteRanges(WorkBufRes->tokens());
-        std::vector<ByteSpan> WorkTransformProtected = WorkVerbatimProtected;
-        for (const auto& Sec : WorkConds)
-        {
-            const ByteSpan Sp{Sec.BeginByte, Sec.EndByte};
-            WorkTransformProtected.push_back(Sp);
-            if (!Sec.BalancedDelimiters)
-            {
-                WorkVerbatimProtected.push_back(Sp);
-            }
-        }
-
         // Step 5: Optional TrailingCommaMultiline pass.
         if (Config.TrailingCommaMultiline && !RestrictRange.has_value())
         {
-            Working = applyTrailingCommaPass(Working, WorkBufRes->tokens(), WorkTransformProtected, RecordedCommas);
-            if (!RecordedCommas.empty())
+            Working = applyTrailingCommaPass(Working, ActiveTokBuf->tokens(), WorkTransformProtected, RecordedCommas);
+            if (!RecordedCommas.empty() && !RetokenizeWorking())
             {
-                WorkTriviaRec.clear();
-                WorkBufRes = frontend::tokenizer::tryTokenize(WorkFrontend, Working, WorkTokOpts);
-                if (!WorkBufRes || !WorkBufRes->succeeded())
-                {
-                    Result.Succeeded = true;
-                    Result.Changed = false;
-                    Result.FormattedUtf8 = std::string(OrigText);
-                    return Result;
-                }
-                WorkConds.clear();
-                analyzeCondSections(WorkBufRes->tokens(), WorkConds);
-                WorkVerbatimProtected = collectQuoteRanges(WorkBufRes->tokens());
-                for (const auto& Sec : WorkConds)
-                {
-                    if (!Sec.BalancedDelimiters)
-                    {
-                        WorkVerbatimProtected.push_back(ByteSpan{Sec.BeginByte, Sec.EndByte});
-                    }
-                }
+                Result.Succeeded = true;
+                Result.Changed = false;
+                Result.FormattedUtf8 = std::string(OrigText);
+                return Result;
             }
         }
 
         // Step 6: Layout / whitespace / indentation pass.
-        std::string Candidate = formatWhitespaceAndLayout(Working, WorkBufRes->tokens(), WorkTriviaRec.trivia(), WorkVerbatimProtected, Config);
+        std::string Candidate = formatWhitespaceAndLayout(Working, ActiveTokBuf->tokens(), *ActiveTrivia, WorkVerbatimProtected, Config);
 
         // If RestrictRange was requested, splice only the formatted slice covering the overlapping lines back into OrigText.
+        // Because formatting lines BEFORE LineLo can insert or remove newlines (e.g. Allman braces or multiline wraps),
+        // map [LineLo, LineHi) onto Candidate via token-index correspondence instead of raw line numbers!
         if (RestrictRange.has_value() && RestrictRange->isValid())
         {
             const std::size_t Lo = std::min(RestrictRange->getBegin().getByteOffset(), OrigText.size());
@@ -1553,60 +1534,79 @@ namespace ink::toolchain::fmt
             }
             else
             {
-                // Expand to full line boundaries in OrigText and format only the selected lines with preserved surrounding context.
-                std::size_t LineLo = Lo;
-                while (LineLo > 0U && OrigText[LineLo - 1U] != '\n')
+                auto ExpandLineStart = [](std::string_view Text, std::size_t Pos) -> std::size_t
                 {
-                    --LineLo;
-                }
-                std::size_t LineHi = Hi;
-                while (LineHi < OrigText.size() && OrigText[LineHi] != '\n')
-                {
-                    ++LineHi;
-                }
-                if (LineHi < OrigText.size() && OrigText[LineHi] == '\n')
-                {
-                    ++LineHi;
-                }
-                // Match line numbers in Candidate to splice exact formatted lines cleanly.
-                auto CountLinesBefore = [](std::string_view Text, std::size_t Off)
-                {
-                    std::size_t N = 0U;
-                    for (std::size_t I = 0U; I < Off && I < Text.size(); ++I)
+                    while (Pos > 0U && Text[Pos - 1U] != '\n')
                     {
-                        if (Text[I] == '\n')
-                        {
-                            ++N;
-                        }
-                    }
-                    return N;
-                };
-                auto LineOffsetAt = [](std::string_view Text, std::size_t LineIdx)
-                {
-                    std::size_t CurLine = 0U;
-                    std::size_t Pos = 0U;
-                    while (CurLine < LineIdx && Pos < Text.size())
-                    {
-                        if (Text[Pos++] == '\n')
-                        {
-                            ++CurLine;
-                        }
+                        --Pos;
                     }
                     return Pos;
                 };
-                const std::size_t StartLine = CountLinesBefore(OrigText, LineLo);
-                const std::size_t EndLine = CountLinesBefore(OrigText, LineHi);
-                const std::size_t CandLo = LineOffsetAt(Candidate, StartLine);
-                const std::size_t CandHi = LineOffsetAt(Candidate, EndLine);
-                if (CandLo <= CandHi && CandHi <= Candidate.size())
+                auto ExpandLineEnd = [](std::string_view Text, std::size_t Pos) -> std::size_t
                 {
-                    std::string Spliced;
-                    Spliced.append(OrigText.substr(0U, LineLo));
-                    Spliced.append(Candidate.substr(CandLo, CandHi - CandLo));
-                    Spliced.append(OrigText.substr(LineHi));
-                    Candidate = std::move(Spliced);
+                    while (Pos < Text.size() && Text[Pos] != '\n')
+                    {
+                        ++Pos;
+                    }
+                    if (Pos < Text.size() && Text[Pos] == '\n')
+                    {
+                        ++Pos;
+                    }
+                    return Pos;
+                };
+                const std::size_t LineLo = ExpandLineStart(OrigText, Lo);
+                const std::size_t LineHi = ExpandLineEnd(OrigText, Hi);
+
+                // Find tokens inside [LineLo, LineHi) in OrigText and locate the matching token indices in Candidate.
+                const auto& OrigTokens = TokBuf.tokens();
+                std::optional<std::size_t> FirstTok;
+                std::optional<std::size_t> LastTok;
+                for (std::size_t I = 0U; I < OrigTokens.size(); ++I)
+                {
+                    if (OrigTokens[I].is(TokenKind::EndOfFile))
+                    {
+                        break;
+                    }
+                    const std::size_t TB = OrigTokens[I].Span.getBegin().getByteOffset();
+                    const std::size_t TE = OrigTokens[I].Span.getEnd().getByteOffset();
+                    if (TE > LineLo && TB < LineHi)
+                    {
+                        if (!FirstTok.has_value())
+                        {
+                            FirstTok = I;
+                        }
+                        LastTok = I;
+                    }
                 }
-                else
+
+                bool SplicedOk = false;
+                if (FirstTok.has_value() && LastTok.has_value())
+                {
+                    core::SourceManager CandSources;
+                    core::CollectingDiagnosticConsumer CandCollector;
+                    core::DiagnosticEngine CandDiag(CandSources);
+                    core::ScopedDiagnosticConsumer CandSub(CandDiag, CandCollector);
+                    frontend::FrontendContext CandFrontend(CandSources, CandDiag);
+                    if (auto CandBuf = frontend::tokenizer::tryTokenize(CandFrontend, Candidate); CandBuf && CandBuf->succeeded() && CandBuf->tokens().size() == OrigTokens.size())
+                    {
+                        const auto& CandTokens = CandBuf->tokens();
+                        const std::size_t CandTokBegin = CandTokens[*FirstTok].Span.getBegin().getByteOffset();
+                        const std::size_t CandTokEnd = CandTokens[*LastTok].Span.getEnd().getByteOffset();
+                        const std::size_t CandLo = ExpandLineStart(Candidate, CandTokBegin);
+                        const std::size_t CandHi = ExpandLineEnd(Candidate, CandTokEnd);
+                        if (CandLo <= CandHi && CandHi <= Candidate.size())
+                        {
+                            std::string Spliced;
+                            Spliced.reserve(LineLo + (CandHi - CandLo) + (OrigText.size() - LineHi));
+                            Spliced.append(OrigText.substr(0U, LineLo));
+                            Spliced.append(Candidate.substr(CandLo, CandHi - CandLo));
+                            Spliced.append(OrigText.substr(LineHi));
+                            Candidate = std::move(Spliced);
+                            SplicedOk = true;
+                        }
+                    }
+                }
+                if (!SplicedOk)
                 {
                     Candidate = std::string(OrigText);
                 }

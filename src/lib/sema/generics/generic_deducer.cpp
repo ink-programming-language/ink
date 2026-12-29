@@ -16,6 +16,7 @@
 #include "ink/sema/resolve/extend_registry.h"
 #include "ink/sema/resolve/hygiene_table.h"
 #include "ink/sema/resolve/name_resolver.h"
+#include "ink/sema/resolve/operator_protocol.h"
 #include "ink/sema/resolve/qualified_path_util.h"
 #include "ink/sema/session/module_interface.h"
 #include "ink/sema/session/sem_decl.h"
@@ -2116,7 +2117,7 @@ namespace ink::sema
             }
         }
 
-        const bool IsCtorQuery = TargetMemberName == core::NAME_None || core::NamePool::instance().text(TargetMemberName) == "__construct__";
+        const bool IsCtorQuery = TargetMemberName == core::NAME_None || core::NamePool::instance().text(TargetMemberName) == protocolName(ProtocolMethod::Construct);
         std::vector<std::vector<hir::GenericArg>> Solutions;
         auto AddSolution = [&](std::vector<hir::GenericArg> Args)
         {
@@ -2210,7 +2211,7 @@ namespace ink::sema
                 if (const auto* Fn = ast::dynCast<ast::FuncDecl>(M); Fn != nullptr && Fn->Name.isIdentifier())
                 {
                     const auto MName = Fn->Name.identifier();
-                    const bool IsCtor = core::NamePool::instance().text(MName) == "__construct__";
+                    const bool IsCtor = core::NamePool::instance().text(MName) == protocolName(ProtocolMethod::Construct);
                     if (IsCtor)
                     {
                         HasUserCtor = true;

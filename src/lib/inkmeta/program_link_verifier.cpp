@@ -71,6 +71,85 @@ namespace ink::inkmeta
                 std::vector<std::uint8_t> DefinitionKey;
                 std::vector<std::uint8_t> PhysicalContract;
         };
+
+        struct ReusableContractSession final
+        {
+                PackageStoreRegistry& Registry;
+                const target::TargetContext& Target;
+                std::unique_ptr<core::SourceManager> Sources;
+                std::unique_ptr<core::DiagnosticEngine> Diags;
+                std::unique_ptr<frontend::FrontendContext> Frontend;
+                std::unique_ptr<sema::SemaContext> Ctx;
+                std::unique_ptr<sema::SemaSession> Session;
+
+                ReusableContractSession(PackageStoreRegistry& Registry, const target::TargetContext& Target) noexcept
+                    : Registry(Registry),
+                      Target(Target)
+                {
+                }
+
+                ~ReusableContractSession() noexcept
+                {
+                    if (Session)
+                    {
+                        Registry.clearAllSessionBindings();
+                    }
+                }
+
+                ReusableContractSession(const ReusableContractSession&) = delete;
+                ReusableContractSession& operator=(const ReusableContractSession&) = delete;
+
+                std::expected<sema::SemaSession*, MetaError> ensureInitialized(std::string_view PackageName)
+                {
+                    if (Session)
+                    {
+                        return Session.get();
+                    }
+                    Sources = std::make_unique<core::SourceManager>();
+                    Diags = std::make_unique<core::DiagnosticEngine>();
+                    Frontend = std::make_unique<frontend::FrontendContext>(*Sources, *Diags);
+                    Ctx = std::make_unique<sema::SemaContext>(*Frontend, core::SemaConfigLimits{});
+                    sema::SemaSessionOptions Opts;
+                    Opts.CurrentPackageName = std::string(PackageName);
+                    Session = std::make_unique<sema::SemaSession>(*Ctx, Target, Opts);
+                    Registry.clearAllSessionBindings();
+                    for (const auto& Participating : Registry.stores())
+                    {
+                        if (auto Attached = Participating->attachModulesToSession(*Session); !Attached)
+                        {
+                            Registry.clearAllSessionBindings();
+                            Session.reset();
+                            return std::unexpected(std::move(Attached.error()));
+                        }
+                    }
+                    return Session.get();
+                }
+        };
+
+        std::expected<std::vector<std::uint8_t>, MetaError> recoverPhysicalContractInSession(sema::SemaSession& Session, PackageMetadataStore& Store, const DecodedRuntimeSymbol& TargetSym)
+        {
+            auto SymType = Store.decodeOrGetType(Session, TargetSym.SymbolTypeRef);
+            if (!SymType)
+            {
+                return std::unexpected(std::move(SymType.error()));
+            }
+            sema::TypeKeyEncoder KeyEncoder(Session);
+            const auto& Entry = Session.typeTable().get(*SymType);
+            if (Entry.Kind == hir::SemTypeKind::Function && Entry.FuncSig != nullptr)
+            {
+                hir::TargetAbiClassifier Classifier(Session.typeTable(), Session.layoutTable());
+                const bool HasClosureEnv = TargetSym.ClosureTypeRef.has_value();
+                auto Classified = Classifier.classifyFunctionSignature(*Entry.FuncSig, HasClosureEnv);
+                if (!Classified)
+                {
+                    return std::unexpected(makeLinkMetaError(MetaErrorKind::InvalidRecordPayload, Store.artifactPath(), "failed to classify physical ABI for RuntimeSymbol '" + TargetSym.MangledSymbolName + "'"));
+                }
+                return ProgramLinkVerifier::encodeFunctionPhysicalContract(*Classified, Session.typeTable(), Session.layoutTable(), &KeyEncoder);
+            }
+            const auto EncKey = KeyEncoder.encodeType(*SymType);
+            const auto* Layout = Session.findComputedLayout(*SymType);
+            return ProgramLinkVerifier::encodeDataPhysicalContract(EncKey.Bytes, Layout, TargetSym.IsReadonly.value_or(TargetSym.IsReadonlySection));
+        }
     } // namespace
 
     std::vector<std::uint8_t> ProgramLinkVerifier::encodeFunctionPhysicalContract(const hir::PhysicalFuncAbi& Abi, const hir::TypeTable& Types, const hir::LayoutTable& Layouts, const sema::TypeKeyEncoder* KeyEncoder)
@@ -104,63 +183,13 @@ namespace ink::inkmeta
             return std::unexpected(makeLinkMetaError(MetaErrorKind::InvalidRecordPayload, Store.artifactPath(), "RuntimeSymbolRef not found in Symbols section"));
         }
 
-        // Create an isolated temporary session to hydrate the symbol's type and layout using hir::TargetAbiClassifier (zero LLVM).
-        core::SourceManager TempSources;
-        core::DiagnosticEngine TempDiags;
-        frontend::FrontendContext TempFrontend(TempSources, TempDiags);
-        sema::SemaContext Ctx(TempFrontend, core::SemaConfigLimits{});
-        sema::SemaSessionOptions Opts;
-        Opts.CurrentPackageName = std::string(Store.packageName());
-        sema::SemaSession Session(Ctx, Target, Opts);
-        Store.registry().clearAllSessionBindings();
-
-        for (const auto& Participating : Store.registry().stores())
+        ReusableContractSession ContractSession(Store.registry(), Target);
+        auto Session = ContractSession.ensureInitialized(Store.packageName());
+        if (!Session)
         {
-            if (auto Attached = Participating->attachModulesToSession(Session); !Attached)
-            {
-                Store.registry().clearAllSessionBindings();
-                return std::unexpected(std::move(Attached.error()));
-            }
+            return std::unexpected(std::move(Session.error()));
         }
-
-        auto SymType = Store.decodeOrGetType(Session, TargetSym->SymbolTypeRef);
-        if (!SymType)
-        {
-            Store.registry().clearAllSessionBindings();
-            return std::unexpected(std::move(SymType.error()));
-        }
-
-        sema::TypeKeyEncoder KeyEncoder(Session);
-        const auto& Entry = Session.typeTable().get(*SymType);
-        std::vector<std::uint8_t> Contract;
-        if (Entry.Kind == hir::SemTypeKind::Function && Entry.FuncSig != nullptr)
-        {
-            hir::TargetAbiClassifier Classifier(Session.typeTable(), Session.layoutTable());
-            const bool HasClosureEnv = TargetSym->ClosureTypeRef.has_value();
-            auto Classified = Classifier.classifyFunctionSignature(*Entry.FuncSig, HasClosureEnv);
-            if (!Classified)
-            {
-                Store.registry().clearAllSessionBindings();
-                return std::unexpected(makeLinkMetaError(MetaErrorKind::InvalidRecordPayload, Store.artifactPath(), "failed to classify physical ABI for RuntimeSymbol '" + TargetSym->MangledSymbolName + "'"));
-            }
-            if (Target.os() == target::TargetOS::Windows && Target.arch() == target::TargetArch::X86 && (Entry.FuncSig->Abi == hir::AbiKind::StdCall || Entry.FuncSig->Abi == hir::AbiKind::FastCall))
-            {
-                if (auto StackBytes = hir::computeWin32ParamStackBytes(Session.typeTable(), Session.layoutTable(), *Entry.FuncSig))
-                {
-                    Classified->Win32ParamStackBytes = *StackBytes;
-                }
-            }
-            Contract = encodeFunctionPhysicalContract(*Classified, Session.typeTable(), Session.layoutTable(), &KeyEncoder);
-        }
-        else
-        {
-            const auto EncKey = KeyEncoder.encodeType(*SymType);
-            const auto* Layout = Session.findComputedLayout(*SymType);
-            Contract = encodeDataPhysicalContract(EncKey.Bytes, Layout, TargetSym->IsReadonly.value_or(TargetSym->IsReadonlySection));
-        }
-
-        Store.registry().clearAllSessionBindings();
-        return Contract;
+        return recoverPhysicalContractInSession(**Session, Store, *TargetSym);
     }
 
     std::expected<void, std::variant<MetaError, ProgramLinkConflict>> ProgramLinkVerifier::verify(PackageStoreRegistry& ParticipatingPackages, const target::TargetContext& Target, std::span<const CompilerSupportRef> AdditionalSupport, bool RequirePic)
@@ -182,6 +211,7 @@ namespace ink::inkmeta
         std::unordered_map<std::string, std::vector<LinkSymbolClaim>> LinkClaimsByName;
         std::map<std::vector<std::uint8_t>, std::pair<std::string, core::ProgramInstanceStartupDesc>> StartupByHost;
         std::optional<std::string> GlobalAllocatorOwner;
+        ReusableContractSession ContractSession(ParticipatingPackages, Target);
 
         for (const auto& Support : AdditionalSupport)
         {
@@ -363,7 +393,12 @@ namespace ink::inkmeta
                 {
                     continue;
                 }
-                auto Contract = recoverPhysicalContract(Store, Sym.RecordRef, Target);
+                auto Session = ContractSession.ensureInitialized(M.PackageName);
+                if (!Session)
+                {
+                    return std::unexpected(std::move(Session.error()));
+                }
+                auto Contract = recoverPhysicalContractInSession(**Session, Store, Sym);
                 if (!Contract)
                 {
                     return std::unexpected(std::move(Contract.error()));

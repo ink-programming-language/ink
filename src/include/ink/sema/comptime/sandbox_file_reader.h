@@ -37,6 +37,7 @@ namespace ink::sema
             PackageFilePermission ExecutionAccess;
             FileReadKind ReadKind = FileReadKind::Utf8Text;
             std::string RawPath;
+            // Lexical path relative to the source package resource root, before resolving symlinks.
             std::string BaseDirectory;
             std::string ResolvedCanonicalPath;
             bool ReadSucceeded = false;
@@ -51,6 +52,7 @@ namespace ink::sema
 
             std::expected<std::optional<std::string>, core::Diagnostic> readUtf8File(std::string_view RawPath, ModuleId BaseModule, ModuleId ConsumingModule, core::SourceId CallSource, core::SourceRange CallSpan);
             std::expected<std::optional<std::uint32_t>, core::Diagnostic> readRawBytesBlob(std::string_view RawPath, ModuleId BaseModule, ModuleId ConsumingModule, core::SourceId CallSource, core::SourceRange CallSpan);
+            bool replayDependency(const ExternalFileDepEntry& Old);
             bool dependencyUnchanged(ModuleId ConsumingModule, std::size_t Index);
             std::span<const ExternalFileDepEntry> recordedDeps(ModuleId ConsumingModule) const noexcept;
 
@@ -62,6 +64,8 @@ namespace ink::sema
             };
 
             std::expected<ResolvedFileAccess, core::Diagnostic> resolveAndCheckAccess(std::string_view RawPath, FileReadKind Kind, ModuleId BaseModule, ModuleId ConsumingModule, core::SourceId CallSource, core::SourceRange CallSpan);
+            std::expected<ResolvedFileAccess, core::Diagnostic> resolvePath(ExternalFileDepEntry Entry, std::optional<std::string_view> SourceFile, core::SourceRange CallSpan);
+            bool matchesObservation(ResolvedFileAccess& Access, const ExternalFileDepEntry& Old);
             std::expected<std::optional<std::vector<std::uint8_t>>, core::Diagnostic> performRead(ResolvedFileAccess& Access, bool Record = true);
             void recordDep(ExternalFileDepEntry Entry);
 

@@ -1,5 +1,6 @@
 #include "ink/inkmeta/meta_format.h"
 
+#include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/support/byte_io.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/core/support/native_path.h"
@@ -578,60 +579,33 @@ namespace ink::inkmeta
 
     bool isValidUtf8Bytes(std::span<const std::uint8_t> Data) noexcept
     {
+        const std::string_view Text(reinterpret_cast<const char*>(Data.data()), Data.size());
         std::size_t Offset = 0U;
-        while (Offset < Data.size())
+        while (Offset < Text.size())
         {
-            const std::uint8_t B0 = Data[Offset];
-            if (B0 < 0x80U)
-            {
-                ++Offset;
-                continue;
-            }
-            if ((B0 & 0xE0U) == 0xC0U)
-            {
-                if (Offset + 1U >= Data.size() || (Data[Offset + 1U] & 0xC0U) != 0x80U)
-                {
-                    return false;
-                }
-                const std::uint32_t Cp = ((static_cast<std::uint32_t>(B0 & 0x1FU)) << 6U) | static_cast<std::uint32_t>(Data[Offset + 1U] & 0x3FU);
-                if (Cp < 0x80U)
-                {
-                    return false;
-                }
-                Offset += 2U;
-                continue;
-            }
-            if ((B0 & 0xF0U) == 0xE0U)
-            {
-                if (Offset + 2U >= Data.size() || (Data[Offset + 1U] & 0xC0U) != 0x80U || (Data[Offset + 2U] & 0xC0U) != 0x80U)
-                {
-                    return false;
-                }
-                const std::uint32_t Cp = ((static_cast<std::uint32_t>(B0 & 0x0FU)) << 12U) | ((static_cast<std::uint32_t>(Data[Offset + 1U] & 0x3FU)) << 6U) | static_cast<std::uint32_t>(Data[Offset + 2U] & 0x3FU);
-                if (Cp < 0x800U || (Cp >= 0xD800U && Cp <= 0xDFFFU))
-                {
-                    return false;
-                }
-                Offset += 3U;
-                continue;
-            }
-            if ((B0 & 0xF8U) == 0xF0U)
-            {
-                if (Offset + 3U >= Data.size() || (Data[Offset + 1U] & 0xC0U) != 0x80U || (Data[Offset + 2U] & 0xC0U) != 0x80U || (Data[Offset + 3U] & 0xC0U) != 0x80U)
-                {
-                    return false;
-                }
-                const std::uint32_t Cp = ((static_cast<std::uint32_t>(B0 & 0x07U)) << 18U) | ((static_cast<std::uint32_t>(Data[Offset + 1U] & 0x3FU)) << 12U) | ((static_cast<std::uint32_t>(Data[Offset + 2U] & 0x3FU)) << 6U) | static_cast<std::uint32_t>(Data[Offset + 3U] & 0x3FU);
-                if (Cp < 0x10000U || Cp > 0x10FFFFU)
-                {
-                    return false;
-                }
-                Offset += 4U;
-                continue;
-            }
-            return false;
+            const auto Decoded = core::decodeUtf8(Text, Offset);
+            INK_RETURN_IF(!Decoded.Valid || Decoded.Length == 0U, false);
+            Offset += Decoded.Length;
         }
         return true;
+    }
+
+    core::Diagnostic metaErrorToDiagnostic(const MetaError& Error)
+    {
+        switch (Error.Kind)
+        {
+        case MetaErrorKind::Io:
+            return core::makeDiagnostic<core::DiagnosticKind::DriverSourceReadFailed>({}, Error.ArtifactPath, Error.Message);
+        case MetaErrorKind::ContainerCorrupted:
+            return core::makeDiagnostic<core::DiagnosticKind::InkMetaContainerCorrupted>({}, Error.ArtifactPath, Error.Message);
+        case MetaErrorKind::InvalidRecordPayload:
+            return core::makeDiagnostic<core::DiagnosticKind::InkMetaInvalidRecordPayload>({}, Error.ArtifactPath, Error.Message);
+        case MetaErrorKind::IncompatibleDependency:
+            return core::makeDiagnostic<core::DiagnosticKind::InkMetaIncompatibleDependency>({}, Error.ArtifactPath, Error.Message);
+        case MetaErrorKind::CapacityExceeded:
+            return core::makeDiagnostic<core::DiagnosticKind::InkMetaCapacityExceeded>({}, Error.ArtifactPath, Error.Message);
+        }
+        return core::makeDiagnostic<core::DiagnosticKind::InkMetaContainerCorrupted>({}, Error.ArtifactPath, Error.Message);
     }
 
     std::size_t encodedUleb128Size(std::uint64_t Value) noexcept
@@ -826,20 +800,12 @@ namespace ink::inkmeta
 
     bool RecordPayloadReader::readULEB128(std::uint64_t& OutValue) noexcept
     {
-        std::uint64_t Value = 0ULL;
-        for (unsigned Shift = 0U; Shift < 64U; Shift += 7U)
-        {
-            std::uint8_t Byte = 0U;
-            INK_RETURN_IF(!readU8(Byte), false);
-            INK_RETURN_IF(Byte > (std::numeric_limits<std::uint64_t>::max() >> Shift) || (Shift != 0U && Byte == 0U), false);
-            Value |= static_cast<std::uint64_t>(Byte & 0x7FU) << Shift;
-            if ((Byte & 0x80U) == 0U)
-            {
-                OutValue = Value;
-                return true;
-            }
-        }
-        return false;
+        core::ByteReader Reader(Data.subspan(Cursor));
+        const auto Value = Reader.readLeb128();
+        INK_RETURN_IF(!Value, false);
+        OutValue = *Value;
+        Cursor += Reader.offset();
+        return true;
     }
 
     bool RecordPayloadReader::readULEB32(std::uint32_t& OutValue) noexcept

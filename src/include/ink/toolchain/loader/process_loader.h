@@ -32,6 +32,8 @@ namespace ink::toolchain::loader
     class ProcessLoader final
     {
         public:
+            // Verify an independent package set and its relocation kinds without mapping or publishing code.
+            static std::expected<std::vector<SymbolKey>, core::Diagnostic> validate(const LoadBatch& Batch);
             std::expected<void, core::Diagnostic> loadInitial(LoadBatch&& Batch);
             std::expected<void, core::Diagnostic> append(LoadBatch&& Batch);
             std::optional<std::uintptr_t> lookup(SymbolKey Key) const;

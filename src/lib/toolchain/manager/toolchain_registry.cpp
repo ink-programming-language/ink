@@ -1,3 +1,6 @@
+#include "paths.h"
+#include "ink/toolchain/formats/toml_codec.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/toolchain/manager/toolchain_registry.h"
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
@@ -28,27 +31,9 @@ namespace ink::toolchain::manager
     {
         namespace fs = std::filesystem;
 
-        fs::path toFsPath(std::string_view Text)
-        {
-            if (auto Parsed = core::pathFromUtf8(Text))
-            {
-                return std::move(*Parsed);
-            }
-            return fs::path(std::string(Text));
-        }
-
-        std::string toUtf8Path(const fs::path& Path)
-        {
-            const auto U8 = Path.u8string();
-            std::string S(reinterpret_cast<const char*>(U8.data()), U8.size());
-            std::replace(S.begin(), S.end(), '\\', '/');
-            return S;
-        }
-
-        std::string normalizeDirKey(std::string_view RawDir)
+        std::string normalizeDirKey(const fs::path& P)
         {
             std::error_code Ec;
-            const fs::path P = toFsPath(RawDir);
             const fs::path Canon = fs::weakly_canonical(P, Ec);
             std::string Text = toUtf8Path(Ec ? P.lexically_normal() : Canon);
             while (Text.size() > 1U && Text.back() == '/')
@@ -98,11 +83,6 @@ namespace ink::toolchain::manager
 #endif
         }
 
-        core::Diagnostic makeMgrErr(std::string_view Context, std::string_view Desc)
-        {
-            return core::makeDiagnostic<core::DiagnosticKind::ToolManagerOperationFailed>({}, std::string(Context), std::string(Desc));
-        }
-
         std::expected<std::string, core::Diagnostic> readFileText(const fs::path& Path, std::string_view Context)
         {
             std::ifstream In(Path, std::ios::binary);
@@ -113,136 +93,46 @@ namespace ink::toolchain::manager
             return std::string((std::istreambuf_iterator<char>(In)), std::istreambuf_iterator<char>());
         }
 
-        std::expected<void, core::Diagnostic> atomicWriteText(const fs::path& Target, std::string_view Content, std::string_view Context)
+        using RegistryEntries = std::map<std::string, std::string>;
+
+        std::expected<RegistryEntries, core::Diagnostic> readEntries(const fs::path& Path, std::string_view Section = {})
         {
+            RegistryEntries Entries;
             std::error_code Ec;
-            if (Target.has_parent_path())
+            const bool Exists = fs::exists(Path, Ec);
+            const auto Context = toUtf8Path(Path);
+            INK_RETURN_UNEXPECTED_IF(Ec, makeMgrErr(Context, Ec.message()));
+            INK_RETURN_IF(!Exists, Entries);
+            INK_TRY_ASSIGN(const auto Text, readFileText(Path, Context));
+            auto Document = formats::parseToml(Text);
+            INK_RETURN_UNEXPECTED_IF(!Document, makeMgrErr(Context, Document.error().Message));
+            const auto* Values = &*Document;
+            if (!Section.empty() && !Document->empty())
             {
-                fs::create_directories(Target.parent_path(), Ec);
-                if (Ec)
-                {
-                    return std::unexpected(makeMgrErr(Context, "failed to create directory: " + Ec.message()));
-                }
+                const auto It = Document->find(Section);
+                INK_RETURN_UNEXPECTED_IF(Document->size() != 1U || It == Document->end() || !It->second.isTable(), makeMgrErr(Context, "invalid registry table"));
+                Values = It->second.asTable();
             }
-            const fs::path Tmp = Target.string() + ".tmp";
+            for (const auto& [Key, Value] : *Values)
             {
-                std::ofstream Out(Tmp, std::ios::binary | std::ios::trunc);
-                if (!Out.is_open())
-                {
-                    return std::unexpected(makeMgrErr(Context, "unable to open temporary file '" + toUtf8Path(Tmp) + "'"));
-                }
-                if (!Content.empty())
-                {
-                    Out.write(Content.data(), static_cast<std::streamsize>(Content.size()));
-                }
-                Out.flush();
-                if (!Out.good())
-                {
-                    return std::unexpected(makeMgrErr(Context, "failed writing temporary file '" + toUtf8Path(Tmp) + "'"));
-                }
+                INK_RETURN_UNEXPECTED_IF(!Value.isString(), makeMgrErr(Context, "expected string value for '" + Key + "'"));
+                Entries.emplace(Key, *Value.asString());
             }
-#if defined(_WIN32)
-            if (MoveFileExW(Tmp.c_str(), Target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0)
-            {
-                fs::remove(Tmp, Ec);
-                return std::unexpected(makeMgrErr(Context, "atomic replace failed for '" + toUtf8Path(Target) + "'"));
-            }
-#else
-            fs::rename(Tmp, Target, Ec);
-            if (Ec)
-            {
-                fs::remove(Tmp, Ec);
-                return std::unexpected(makeMgrErr(Context, "atomic replace failed for '" + toUtf8Path(Target) + "': " + Ec.message()));
-            }
-#endif
-            return {};
+            return Entries;
         }
 
-        std::string escapeTomlString(std::string_view Text)
+        std::expected<void, core::Diagnostic> writeEntries(const fs::path& Path, const RegistryEntries& Entries, std::string_view Section = {})
         {
-            std::string Out;
-            Out.reserve(Text.size() + 4U);
-            Out.push_back('"');
-            for (const char Ch : Text)
+            std::ostringstream Out;
+            if (!Section.empty())
             {
-                if (Ch == '"' || Ch == '\\')
-                {
-                    Out.push_back('\\');
-                }
-                Out.push_back(Ch);
+                Out << "[" << Section << "]\n";
             }
-            Out.push_back('"');
-            return Out;
-        }
-
-        std::optional<std::string> unquoteTomlString(std::string_view Raw)
-        {
-            while (!Raw.empty() && (Raw.front() == ' ' || Raw.front() == '\t'))
+            for (const auto& [Key, Value] : Entries)
             {
-                Raw.remove_prefix(1U);
+                Out << formats::formatCanonicalTomlString(Key) << " = " << formats::formatCanonicalTomlString(Value) << "\n";
             }
-            while (!Raw.empty() && (Raw.back() == ' ' || Raw.back() == '\t' || Raw.back() == '\r'))
-            {
-                Raw.remove_suffix(1U);
-            }
-            if (Raw.size() < 2U || Raw.front() != '"' || Raw.back() != '"')
-            {
-                return std::nullopt;
-            }
-            std::string Out;
-            for (std::size_t I = 1U; I + 1U < Raw.size(); ++I)
-            {
-                if (Raw[I] == '\\' && I + 2U < Raw.size())
-                {
-                    ++I;
-                }
-                Out.push_back(Raw[I]);
-            }
-            return Out;
-        }
-
-        std::map<std::string, std::string> parseSimpleKeyValueToml(std::string_view Text)
-        {
-            std::map<std::string, std::string> Map;
-            std::size_t Pos = 0U;
-            while (Pos < Text.size())
-            {
-                const std::size_t End = Text.find('\n', Pos);
-                std::string_view Line = (End == std::string_view::npos) ? Text.substr(Pos) : Text.substr(Pos, End - Pos);
-                Pos = (End == std::string_view::npos) ? Text.size() : (End + 1U);
-                while (!Line.empty() && (Line.front() == ' ' || Line.front() == '\t'))
-                {
-                    Line.remove_prefix(1U);
-                }
-                if (Line.empty() || Line.front() == '#' || Line.front() == '[')
-                {
-                    continue;
-                }
-                const std::size_t Eq = Line.find('=');
-                if (Eq == std::string_view::npos)
-                {
-                    continue;
-                }
-                std::string_view RawKey = Line.substr(0U, Eq);
-                while (!RawKey.empty() && (RawKey.back() == ' ' || RawKey.back() == '\t'))
-                {
-                    RawKey.remove_suffix(1U);
-                }
-                std::string Key;
-                if (auto UnqKey = unquoteTomlString(RawKey))
-                {
-                    Key = std::move(*UnqKey);
-                }
-                else
-                {
-                    Key = std::string(RawKey);
-                }
-                if (auto UnqVal = unquoteTomlString(Line.substr(Eq + 1U)))
-                {
-                    Map[std::move(Key)] = std::move(*UnqVal);
-                }
-            }
-            return Map;
+            return atomicWriteText(Path, Out.str(), toUtf8Path(Path));
         }
 
         core::Version parseVersionPrefix(std::string_view Name)
@@ -294,11 +184,50 @@ namespace ink::toolchain::manager
             return Out;
         }
 
+        constexpr std::string_view OptionalComponents[] = {
+            "ink-doc",
+            "ink-ffi",
+            "ink-fmt",
+            "ink-lint",
+            "ink-lsp",
+        };
+
         bool isKnownOptionalComponent(std::string_view Name) noexcept
         {
-            return Name == "ink-lsp" || Name == "ink-fmt" || Name == "ink-lint" || Name == "ink-doc" || Name == "ink-ffi";
+            return std::ranges::contains(OptionalComponents, Name);
         }
     } // namespace
+
+    std::expected<void, core::Diagnostic> atomicWriteText(const fs::path& Target, std::string_view Content, std::string_view Context)
+    {
+        std::error_code Ec;
+        if (Target.has_parent_path())
+        {
+            fs::create_directories(Target.parent_path(), Ec);
+            if (Ec)
+            {
+                return std::unexpected(makeMgrErr(Context, "failed to create directory: " + Ec.message()));
+            }
+        }
+        const auto Stage = core::createSiblingStage(Target);
+        INK_RETURN_UNEXPECTED_IF(!Stage, makeMgrErr(Context, Stage.error().message()));
+        const fs::path Tmp = *Stage / "registry";
+        {
+            std::ofstream Out(Tmp, std::ios::binary | std::ios::noreplace);
+            Out.write(Content.data(), static_cast<std::streamsize>(Content.size()));
+            Out.close();
+            if (!Out)
+            {
+                fs::remove_all(*Stage, Ec);
+                return std::unexpected(makeMgrErr(Context, "unable to write registry entry"));
+            }
+        }
+        fs::rename(Tmp, Target, Ec);
+        std::error_code Ignored;
+        fs::remove_all(*Stage, Ignored);
+        INK_RETURN_UNEXPECTED_IF(Ec, makeMgrErr(Context, Ec.message()));
+        return {};
+    }
 
     ToolchainRegistry::ToolchainRegistry(std::string InkHomeDir)
         : InkHomeDir(std::move(InkHomeDir))
@@ -314,16 +243,23 @@ namespace ink::toolchain::manager
 #if defined(_WIN32)
         if (auto Profile = readEnvVar("USERPROFILE"); Profile.has_value())
         {
-            return toUtf8Path(toFsPath(*Profile) / ".ink");
+            if (const auto Dir = managerPath(*Profile))
+            {
+                return toUtf8Path(*Dir / ".ink");
+            }
         }
 #else
         if (auto Home = readEnvVar("HOME"); Home.has_value())
         {
-            return toUtf8Path(toFsPath(*Home) / ".ink");
+            if (const auto Dir = managerPath(*Home))
+            {
+                return toUtf8Path(*Dir / ".ink");
+            }
         }
 #endif
         std::error_code Ec;
-        return toUtf8Path(fs::current_path(Ec) / ".ink");
+        const auto Cwd = fs::current_path(Ec);
+        return Ec ? std::string{} : toUtf8Path(Cwd / ".ink");
     }
 
     std::string ToolchainRegistry::hostDefaultTriple()
@@ -370,13 +306,15 @@ namespace ink::toolchain::manager
 
     std::string ToolchainRegistry::toolchainInstallDir(std::string_view ToolchainName) const
     {
-        return toUtf8Path(toFsPath(InkHomeDir) / "toolchains" / toFsPath(ToolchainName));
+        const auto Dir = installDirectory(*this, ToolchainName);
+        return Dir ? toUtf8Path(*Dir) : std::string{};
     }
 
     std::expected<std::vector<InstalledToolchain>, core::Diagnostic> ToolchainRegistry::listInstalled() const
     {
         std::vector<InstalledToolchain> Out;
-        const fs::path ToolchainsDir = toFsPath(InkHomeDir) / "toolchains";
+        INK_TRY_ASSIGN(const auto Home, managerPath(InkHomeDir));
+        const fs::path ToolchainsDir = Home / "toolchains";
         std::error_code Ec;
         if (!fs::exists(ToolchainsDir, Ec))
         {
@@ -418,11 +356,10 @@ namespace ink::toolchain::manager
                 std::sort(Tc.InstalledTargetTriples.begin(), Tc.InstalledTargetTriples.end());
             }
 
-            // Collect installed optional components from bin/ or components.toml.
             const fs::path BinDir = Entry.path() / "bin";
-            for (const std::string_view Comp : {"ink-doc", "ink-ffi", "ink-fmt", "ink-lint", "ink-lsp"})
+            for (const std::string_view Comp : OptionalComponents)
             {
-                if (fs::is_regular_file(BinDir / executableFileName(Comp), Ec) || fs::is_regular_file(Entry.path() / "components" / Comp, Ec))
+                if (fs::is_regular_file(BinDir / executableFileName(Comp), Ec))
                 {
                     Tc.InstalledComponents.emplace_back(Comp);
                 }
@@ -475,10 +412,11 @@ namespace ink::toolchain::manager
             }
             if (!OverrideMap.empty() && !WorkingDir.empty())
             {
-                fs::path Cur = toFsPath(normalizeDirKey(WorkingDir));
+                INK_TRY_ASSIGN(const auto Raw, managerPath(WorkingDir));
+                INK_TRY_ASSIGN(auto Cur, managerPath(normalizeDirKey(Raw)));
                 while (true)
                 {
-                    const std::string Key = normalizeDirKey(toUtf8Path(Cur));
+                    const std::string Key = normalizeDirKey(Cur);
                     if (const auto It = OverrideMap.find(Key); It != OverrideMap.end())
                     {
                         ChosenName = It->second;
@@ -516,7 +454,7 @@ namespace ink::toolchain::manager
         }
 
         // Strictly verify ONLY the first hit is installed — NEVER fall back to another installed toolchain!
-        const fs::path InstallDir = toFsPath(toolchainInstallDir(ChosenName));
+        INK_TRY_ASSIGN(const auto InstallDir, installDirectory(*this, ChosenName));
         std::error_code Ec;
         if (!fs::is_directory(InstallDir, Ec))
         {
@@ -537,7 +475,9 @@ namespace ink::toolchain::manager
         {
             return std::unexpected(std::move(SelRes.error()));
         }
-        const fs::path Candidate = toFsPath(SelRes->BinDir) / executableFileName(ToolName);
+        INK_TRY_ASSIGN(const auto Bin, managerPath(SelRes->BinDir));
+        INK_TRY_ASSIGN(const auto File, managerPath(executableFileName(ToolName), true));
+        const fs::path Candidate = Bin / File;
         std::error_code Ec;
         if (!fs::is_regular_file(Candidate, Ec))
         {
@@ -552,44 +492,24 @@ namespace ink::toolchain::manager
         {
             return std::unexpected(makeMgrErr("default", "toolchain name cannot be empty"));
         }
-        const fs::path InstallDir = toFsPath(toolchainInstallDir(ToolchainName));
+        INK_TRY_ASSIGN(const auto InstallDir, installDirectory(*this, ToolchainName));
         std::error_code Ec;
         if (!fs::is_directory(InstallDir, Ec))
         {
             return std::unexpected(makeMgrErr(ToolchainName, "cannot set default: toolchain '" + std::string(ToolchainName) + "' is not installed"));
         }
-        const fs::path SettingsPath = toFsPath(InkHomeDir) / "settings.toml";
-        std::map<std::string, std::string> Kvs;
-        if (fs::is_regular_file(SettingsPath, Ec))
-        {
-            if (auto Text = readFileText(SettingsPath, "settings.toml"); Text.has_value())
-            {
-                Kvs = parseSimpleKeyValueToml(*Text);
-            }
-        }
+        INK_TRY_ASSIGN(const auto Home, managerPath(InkHomeDir));
+        const fs::path SettingsPath = Home / "settings.toml";
+        INK_TRY_ASSIGN(auto Kvs, readEntries(SettingsPath));
         Kvs["default_toolchain"] = std::string(ToolchainName);
-        std::ostringstream Out;
-        for (const auto& [K, V] : Kvs)
-        {
-            Out << K << " = " << escapeTomlString(V) << "\n";
-        }
-        return atomicWriteText(SettingsPath, Out.str(), "settings.toml");
+        return writeEntries(SettingsPath, Kvs);
     }
 
     std::expected<std::optional<std::string>, core::Diagnostic> ToolchainRegistry::getDefault() const
     {
-        const fs::path SettingsPath = toFsPath(InkHomeDir) / "settings.toml";
-        std::error_code Ec;
-        if (!fs::is_regular_file(SettingsPath, Ec))
-        {
-            return std::nullopt;
-        }
-        auto TextRes = readFileText(SettingsPath, "settings.toml");
-        if (!TextRes)
-        {
-            return std::unexpected(std::move(TextRes.error()));
-        }
-        const auto Kvs = parseSimpleKeyValueToml(*TextRes);
+        INK_TRY_ASSIGN(const auto Home, managerPath(InkHomeDir));
+        const fs::path SettingsPath = Home / "settings.toml";
+        INK_TRY_ASSIGN(const auto Kvs, readEntries(SettingsPath));
         if (const auto It = Kvs.find("default_toolchain"); It != Kvs.end() && !It->second.empty())
         {
             return It->second;
@@ -603,69 +523,36 @@ namespace ink::toolchain::manager
         {
             return std::unexpected(makeMgrErr("override", "directory and toolchain name are required"));
         }
-        const std::string NormDir = normalizeDirKey(Directory);
-        const fs::path OverridesPath = toFsPath(InkHomeDir) / "overrides.toml";
-        std::map<std::string, std::string> Kvs;
-        std::error_code Ec;
-        if (fs::is_regular_file(OverridesPath, Ec))
-        {
-            auto TextRes = readFileText(OverridesPath, "overrides.toml");
-            if (!TextRes)
-            {
-                return std::unexpected(std::move(TextRes.error()));
-            }
-            Kvs = parseSimpleKeyValueToml(*TextRes);
-        }
+        INK_TRY_ASSIGN(const auto Dir, managerPath(Directory));
+        const std::string NormDir = normalizeDirKey(Dir);
+        INK_TRY_ASSIGN(const auto Home, managerPath(InkHomeDir));
+        const fs::path OverridesPath = Home / "overrides.toml";
+        INK_TRY_ASSIGN(auto Kvs, readEntries(OverridesPath, "overrides"));
         Kvs[NormDir] = std::string(ToolchainName);
-        std::ostringstream Out;
-        Out << "[overrides]\n";
-        for (const auto& [Dir, Tc] : Kvs)
-        {
-            Out << escapeTomlString(Dir) << " = " << escapeTomlString(Tc) << "\n";
-        }
-        return atomicWriteText(OverridesPath, Out.str(), "overrides.toml");
+        return writeEntries(OverridesPath, Kvs, "overrides");
     }
 
     std::expected<void, core::Diagnostic> ToolchainRegistry::removeDirectoryOverride(std::string_view Directory)
     {
-        const std::string NormDir = normalizeDirKey(Directory);
-        const fs::path OverridesPath = toFsPath(InkHomeDir) / "overrides.toml";
-        std::error_code Ec;
-        if (!fs::is_regular_file(OverridesPath, Ec))
+        INK_TRY_ASSIGN(const auto Dir, managerPath(Directory));
+        const std::string NormDir = normalizeDirKey(Dir);
+        INK_TRY_ASSIGN(const auto Home, managerPath(InkHomeDir));
+        const fs::path OverridesPath = Home / "overrides.toml";
+        INK_TRY_ASSIGN(auto Kvs, readEntries(OverridesPath, "overrides"));
+        if (Kvs.erase(NormDir) == 0U)
         {
             return {};
         }
-        auto TextRes = readFileText(OverridesPath, "overrides.toml");
-        if (!TextRes)
-        {
-            return std::unexpected(std::move(TextRes.error()));
-        }
-        auto Kvs = parseSimpleKeyValueToml(*TextRes);
-        Kvs.erase(NormDir);
-        std::ostringstream Out;
-        Out << "[overrides]\n";
-        for (const auto& [Dir, Tc] : Kvs)
-        {
-            Out << escapeTomlString(Dir) << " = " << escapeTomlString(Tc) << "\n";
-        }
-        return atomicWriteText(OverridesPath, Out.str(), "overrides.toml");
+        return writeEntries(OverridesPath, Kvs, "overrides");
     }
 
     std::expected<std::vector<std::pair<std::string, std::string>>, core::Diagnostic> ToolchainRegistry::listDirectoryOverrides() const
     {
         std::vector<std::pair<std::string, std::string>> Out;
-        const fs::path OverridesPath = toFsPath(InkHomeDir) / "overrides.toml";
-        std::error_code Ec;
-        if (!fs::is_regular_file(OverridesPath, Ec))
-        {
-            return Out;
-        }
-        auto TextRes = readFileText(OverridesPath, "overrides.toml");
-        if (!TextRes)
-        {
-            return std::unexpected(std::move(TextRes.error()));
-        }
-        for (const auto& [Dir, Tc] : parseSimpleKeyValueToml(*TextRes))
+        INK_TRY_ASSIGN(const auto Home, managerPath(InkHomeDir));
+        const fs::path OverridesPath = Home / "overrides.toml";
+        INK_TRY_ASSIGN(const auto Entries, readEntries(OverridesPath, "overrides"));
+        for (const auto& [Dir, Tc] : Entries)
         {
             Out.emplace_back(Dir, Tc);
         }
@@ -682,7 +569,7 @@ namespace ink::toolchain::manager
         {
             return std::unexpected(makeMgrErr("toolchain install", "unknown install profile '" + std::string(Profile) + "'"));
         }
-        const fs::path Src = toFsPath(SourceDir);
+        INK_TRY_ASSIGN(const auto Src, managerPath(SourceDir));
         std::error_code Ec;
         if (!fs::is_directory(Src, Ec))
         {
@@ -703,36 +590,41 @@ namespace ink::toolchain::manager
             }
         }
 
-        const fs::path TargetDir = toFsPath(toolchainInstallDir(ToolchainName));
-        const fs::path StagedDir = TargetDir.parent_path() / (".staging-" + std::string(ToolchainName));
-        fs::remove_all(StagedDir, Ec);
-        fs::create_directories(StagedDir / "bin", Ec);
-        fs::create_directories(StagedDir / "lib" / "ink" / "sysroot", Ec);
-        fs::create_directories(StagedDir / "share" / "ink" / "debug", Ec);
-
-        fs::copy(Src, StagedDir, fs::copy_options::recursive | fs::copy_options::overwrite_existing, Ec);
+        INK_TRY_ASSIGN(const auto TargetDir, installDirectory(*this, ToolchainName));
+        fs::create_directories(TargetDir.parent_path(), Ec);
+        INK_RETURN_UNEXPECTED_IF(Ec, makeMgrErr(ToolchainName, Ec.message()));
+        const auto CanonicalSource = fs::canonical(Src, Ec);
+        INK_RETURN_UNEXPECTED_IF(Ec, makeMgrErr(ToolchainName, Ec.message()));
+        const auto Relative = fs::weakly_canonical(TargetDir, Ec).lexically_relative(CanonicalSource);
+        INK_RETURN_UNEXPECTED_IF(Ec || (!Relative.empty() && *Relative.begin() != ".."), makeMgrErr(ToolchainName, "install destination overlaps toolchain source"));
+        const bool Exists = fs::exists(TargetDir, Ec);
+        INK_RETURN_UNEXPECTED_IF(Ec, makeMgrErr(ToolchainName, Ec.message()));
+        const auto Stage = core::createSiblingStage(TargetDir);
+        INK_RETURN_UNEXPECTED_IF(!Stage, makeMgrErr(ToolchainName, Stage.error().message()));
+        const auto StagedDir = *Stage / "next";
+        fs::copy(Src, StagedDir, fs::copy_options::recursive | fs::copy_options::copy_symlinks, Ec);
+        for (const auto& Directory : {"bin", "lib/ink/sysroot", "share/ink/debug"})
+        {
+            if (Ec)
+            {
+                break;
+            }
+            fs::create_directories(StagedDir / Directory, Ec);
+        }
         if (Ec)
         {
-            fs::remove_all(StagedDir, Ec);
-            return std::unexpected(makeMgrErr(ToolchainName, "failed staging toolchain files: " + Ec.message()));
+            const auto Reason = Ec.message();
+            fs::remove_all(*Stage, Ec);
+            return std::unexpected(makeMgrErr(ToolchainName, "failed staging toolchain files: " + Reason));
         }
-
-        if (fs::exists(TargetDir, Ec))
-        {
-            fs::remove_all(TargetDir, Ec);
-        }
-        fs::rename(StagedDir, TargetDir, Ec);
-        if (Ec)
-        {
-            fs::remove_all(StagedDir, Ec);
-            return std::unexpected(makeMgrErr(ToolchainName, "failed committing installed toolchain: " + Ec.message()));
-        }
+        const auto Published = core::publishStagedDirectory(*Stage, TargetDir, Exists);
+        INK_RETURN_UNEXPECTED_IF(!Published, makeMgrErr(ToolchainName, Published.error()));
         return {};
     }
 
     std::expected<void, core::Diagnostic> ToolchainRegistry::uninstallToolchain(std::string_view ToolchainName)
     {
-        const fs::path TargetDir = toFsPath(toolchainInstallDir(ToolchainName));
+        INK_TRY_ASSIGN(const auto TargetDir, installDirectory(*this, ToolchainName));
         std::error_code Ec;
         if (!fs::is_directory(TargetDir, Ec))
         {
@@ -750,27 +642,27 @@ namespace ink::toolchain::manager
     {
         if (!isKnownOptionalComponent(ComponentName))
         {
-            return std::unexpected(makeMgrErr(ComponentName, "unknown optional component '" + std::string(ComponentName) + "' (expected ink-lsp, ink-fmt, ink-lint, ink-doc, or ink-ffi)"));
+            return std::unexpected(makeMgrErr(ComponentName, "unknown optional component '" + std::string(ComponentName) + "'"));
         }
-        const fs::path TcDir = toFsPath(toolchainInstallDir(ToolchainName));
+        INK_TRY_ASSIGN(const auto TcDir, installDirectory(*this, ToolchainName));
         std::error_code Ec;
         if (!fs::is_directory(TcDir, Ec))
         {
             return std::unexpected(makeMgrErr(ToolchainName, "toolchain '" + std::string(ToolchainName) + "' is not installed"));
         }
-        const fs::path CompDir = TcDir / "components";
-        fs::create_directories(CompDir, Ec);
+        const fs::path BinDest = TcDir / "bin" / executableFileName(ComponentName);
         if (SourceBinaryPath.has_value() && !SourceBinaryPath->empty())
         {
-            const fs::path BinDest = TcDir / "bin" / executableFileName(ComponentName);
             fs::create_directories(BinDest.parent_path(), Ec);
-            fs::copy_file(toFsPath(*SourceBinaryPath), BinDest, fs::copy_options::overwrite_existing, Ec);
+            INK_TRY_ASSIGN(const auto Source, managerPath(*SourceBinaryPath));
+            fs::copy_file(Source, BinDest, fs::copy_options::overwrite_existing, Ec);
             if (Ec)
             {
                 return std::unexpected(makeMgrErr(ComponentName, "failed copying component binary: " + Ec.message()));
             }
         }
-        return atomicWriteText(CompDir / std::string(ComponentName), "installed = true\n", ComponentName);
+        INK_RETURN_UNEXPECTED_IF(!fs::is_regular_file(BinDest, Ec), makeMgrErr(ComponentName, "component binary is missing, supply --from <BIN>"));
+        return {};
     }
 
     std::expected<void, core::Diagnostic> ToolchainRegistry::removeComponent(std::string_view ToolchainName, std::string_view ComponentName)
@@ -779,7 +671,7 @@ namespace ink::toolchain::manager
         {
             return std::unexpected(makeMgrErr(ComponentName, "unknown optional component '" + std::string(ComponentName) + "'"));
         }
-        const fs::path TcDir = toFsPath(toolchainInstallDir(ToolchainName));
+        INK_TRY_ASSIGN(const auto TcDir, installDirectory(*this, ToolchainName));
         std::error_code Ec;
         if (!fs::is_directory(TcDir, Ec))
         {
@@ -787,12 +679,13 @@ namespace ink::toolchain::manager
         }
         fs::remove(TcDir / "components" / std::string(ComponentName), Ec);
         fs::remove(TcDir / "bin" / executableFileName(ComponentName), Ec);
+        INK_RETURN_UNEXPECTED_IF(Ec, makeMgrErr(ComponentName, Ec.message()));
         return {};
     }
 
     std::expected<std::vector<std::string>, core::Diagnostic> ToolchainRegistry::listComponents(std::string_view ToolchainName) const
     {
-        const fs::path TcDir = toFsPath(toolchainInstallDir(ToolchainName));
+        INK_TRY_ASSIGN(const auto TcDir, installDirectory(*this, ToolchainName));
         std::error_code Ec;
         if (!fs::is_directory(TcDir, Ec))
         {
@@ -800,9 +693,9 @@ namespace ink::toolchain::manager
         }
         std::vector<std::string> Out;
         const fs::path BinDir = TcDir / "bin";
-        for (const std::string_view Comp : {"ink-doc", "ink-ffi", "ink-fmt", "ink-lint", "ink-lsp"})
+        for (const std::string_view Comp : OptionalComponents)
         {
-            if (fs::is_regular_file(BinDir / executableFileName(Comp), Ec) || fs::is_regular_file(TcDir / "components" / std::string(Comp), Ec))
+            if (fs::is_regular_file(BinDir / executableFileName(Comp), Ec))
             {
                 Out.emplace_back(Comp);
             }

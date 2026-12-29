@@ -226,6 +226,21 @@ namespace ink::toolchain::driver
         }
     } // namespace
 
+    std::expected<void, core::Diagnostic> ConfigLimitOverrides::set(core::ConfigKind Kind, std::string Value)
+    {
+        switch (Kind)
+        {
+#define INK_CONFIG_LIMIT(Group, KindName, EnvironmentName, SnakeKey, CliFlag, TomlKey, Type, DefaultValue, Minimum) \
+    case core::ConfigKind::KindName:                                                                                \
+        Overrides.KindName = std::move(Value);                                                                      \
+        return {};
+#include "ink/core/config/config.def"
+#undef INK_CONFIG_LIMIT
+        default:
+            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverInvalidConfigOverride>({}, "config-limit", "unknown configuration limit key"));
+        }
+    }
+
     std::expected<void, core::Diagnostic> ConfigLimitOverrides::parseAndAddOverride(std::string_view KeyEqualsValue)
     {
         const std::size_t Eq = KeyEqualsValue.find('=');
@@ -233,11 +248,11 @@ namespace ink::toolchain::driver
         const std::string_view Key = KeyEqualsValue.substr(0U, Eq);
         const std::string Val(KeyEqualsValue.substr(Eq + 1U));
 
-#define INK_CONFIG_LIMIT(Group, Kind, EnvironmentName, Type, DefaultValue, Minimum) \
-    if (Key == #Kind || Key == EnvironmentName)                                     \
-    {                                                                               \
-        Overrides.Kind = Val;                                                       \
-        return {};                                                                  \
+#define INK_CONFIG_LIMIT(Group, Kind, EnvironmentName, SnakeKey, CliFlag, TomlKey, Type, DefaultValue, Minimum)                                                  \
+    if (Key == #Kind || Key == EnvironmentName || Key == SnakeKey || Key == CliFlag || (!std::string_view(TomlKey).empty() && Key == std::string_view(TomlKey))) \
+    {                                                                                                                                                            \
+        Overrides.Kind = Val;                                                                                                                                    \
+        return {};                                                                                                                                               \
     }
 #include "ink/core/config/config.def"
 #undef INK_CONFIG_LIMIT
@@ -302,16 +317,10 @@ namespace ink::toolchain::driver
         std::vector<std::string> ValidatedAbiFlags;
         if (!Input.AbiFlags.empty())
         {
-            const bool IsRiscV32 = (Arch == target::TargetArch::RiscV32);
-            const bool IsRiscV64 = (Arch == target::TargetArch::RiscV64);
             for (const std::string& RawFlag : Input.AbiFlags)
             {
                 const std::string Flag = llvm::StringRef(RawFlag).lower();
-                if (IsRiscV32 && (Flag == "ilp32" || Flag == "ilp32d"))
-                {
-                    ValidatedAbiFlags.push_back(Flag);
-                }
-                else if (IsRiscV64 && (Flag == "lp64" || Flag == "lp64d"))
+                if (target::isSupportedRiscVAbiForArch(Arch, Flag))
                 {
                     ValidatedAbiFlags.push_back(Flag);
                 }
@@ -328,18 +337,11 @@ namespace ink::toolchain::driver
         INK_RETURN_UNEXPECTED_IF(!resolveFeatures(Input, Arch, Metadata), MakeInvalid("unknown CPU or invalid target feature combination for '" + Metadata.Cpu + "'"));
         if ((Arch == target::TargetArch::RiscV32 || Arch == target::TargetArch::RiscV64) && !Metadata.AbiFlags.empty())
         {
-            std::string_view ChosenAbi;
-            for (const std::string& Flag : Metadata.AbiFlags)
+            const target::RiscVAbiValidation Check = target::validateRiscVAbiFlags(Arch, Metadata.AbiFlags);
+            INK_RETURN_UNEXPECTED_IF(Check.Conflicting, MakeInvalid("conflicting RISC-V ABI overrides"));
+            if ((Check.ExplicitAbi == "ilp32d" || Check.ExplicitAbi == "lp64d") && !std::ranges::contains(Metadata.EnabledFeatures, "d"))
             {
-                if (!ChosenAbi.empty() && ChosenAbi != Flag)
-                {
-                    return std::unexpected(MakeInvalid("conflicting RISC-V ABI overrides"));
-                }
-                ChosenAbi = Flag;
-            }
-            if ((ChosenAbi == "ilp32d" || ChosenAbi == "lp64d") && !std::ranges::contains(Metadata.EnabledFeatures, "d"))
-            {
-                return std::unexpected(MakeInvalid("RISC-V hard-float ABI '" + std::string(ChosenAbi) + "' requires double-precision floating-point extension '+d'"));
+                return std::unexpected(MakeInvalid("RISC-V hard-float ABI '" + std::string(Check.ExplicitAbi) + "' requires double-precision floating-point extension '+d'"));
             }
         }
 

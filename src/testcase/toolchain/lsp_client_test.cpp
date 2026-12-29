@@ -7,6 +7,7 @@
 #include <gtest/gtest.h>
 
 #include <filesystem>
+#include <latch>
 #include <string>
 #include <vector>
 
@@ -157,5 +158,108 @@ namespace ink::toolchain::lsp::test
                 ADD_FAILURE() << "LSP OUT: " << M;
             }
         }
+    }
+    // All three newline forms, including CRLF as a single indivisible break, work across forward and backward cursor moves.
+    TEST(LspClientTest, IndexedCoordinatesHandleMixedLineEndings)
+    {
+        const std::string Text = "a\r\xF0\x9F\x98\x80\r\nx\n";
+        for (auto Encoding : {PositionEncoding::Utf8, PositionEncoding::Utf16})
+        {
+            OffsetCoordinateMapper Mapper(Text, Encoding);
+            EXPECT_EQ(Mapper.offset(1U, 0U), 2U);
+            EXPECT_EQ(Mapper.offset(1U, Encoding == PositionEncoding::Utf8 ? 4U : 2U), 6U);
+            EXPECT_FALSE(Mapper.position(7U));
+            EXPECT_EQ(Mapper.offset(2U, 0U), 8U);
+            EXPECT_EQ(Mapper.offset(3U, 0U), 10U);
+            for (auto Byte : {0U, 1U, 2U, 6U, 8U, 9U, 10U, 6U, 1U})
+            {
+                auto Pos = Mapper.position(Byte);
+                ASSERT_TRUE(Pos);
+                EXPECT_EQ(Mapper.offset(Pos->first, Pos->second), Byte);
+            }
+        }
+    }
+
+    // Hold the first write until cancellation is read, so both requests are pending without sleeps or timing assumptions.
+    TEST(LspClientTest, CancelOnlyMatchingRequestAndDrainBeforeExit)
+    {
+        class GatedTransport final : public JsonRpcTransport
+        {
+            public:
+                std::expected<std::optional<std::string>, std::string> readFrame() override
+                {
+                    auto Frame = Frames.readFrame();
+                    if (Frame && *Frame && (**Frame).contains("shutdown"))
+                    {
+                        CancellationRead.count_down();
+                    }
+                    return Frame;
+                }
+
+                std::expected<void, std::string> writeFrame(std::string_view Body) override
+                {
+                    CancellationRead.wait();
+                    return Frames.writeFrame(Body);
+                }
+
+                MemoryJsonRpcTransport Frames;
+
+            private:
+                std::latch CancellationRead{1};
+        };
+
+        ide::VirtualFileSystem Vfs;
+        ide::AnalysisHost Host(Vfs);
+        auto Transport = std::make_unique<GatedTransport>();
+        auto& Frames = Transport->Frames;
+        Frames.pushIncoming(R"({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}})");
+        Frames.pushIncoming(R"({"jsonrpc":"2.0","id":"7","method":"ink/signaturePreview","params":{}})");
+        Frames.pushIncoming(R"({"jsonrpc":"2.0","id":7,"method":"ink/signaturePreview","params":{"n":1.2e+3}})");
+        Frames.pushIncoming(R"({"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":"7"}})");
+        Frames.pushIncoming(R"({"jsonrpc":"2.0","id":8,"method":"shutdown","params":null})");
+        Frames.pushIncoming(R"({"jsonrpc":"2.0","method":"exit"})");
+        LspServer Server(std::move(Transport), Host, Vfs);
+        EXPECT_EQ(Server.run(), 0);
+        const auto Results = Frames.takeOutgoing();
+        ASSERT_EQ(Results.size(), 4U);
+        EXPECT_TRUE(Results[1].contains(R"("id":"7","error":{"code":-32800)")) << Results[1];
+        EXPECT_TRUE(Results[2].contains(R"("id":7,"result":null)")) << Results[2];
+        EXPECT_TRUE(Results[3].contains(R"("id":8,"result":null)")) << Results[3];
+    }
+
+    // Verify textDocument/inlayHint filters returned hints to the requested range.
+    TEST(LspClientTest, InlayHintsFilterToRequestedRange)
+    {
+        ide::VirtualFileSystem Vfs;
+        ide::AnalysisHost Host(Vfs);
+        auto Transport = std::make_unique<MemoryJsonRpcTransport>();
+        auto* Mem = Transport.get();
+
+        const std::string Uri = "file:///inlay_range_demo.ink";
+        const std::string Src =
+            "public func f() -> i32 {\n"
+            "    var a = 1;\n"
+            "    var b = 2;\n"
+            "    return a + b;\n"
+            "}\n";
+        Mem->pushIncoming(R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})");
+        Mem->pushIncoming(R"({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":")" + Uri + R"(","languageId":"ink","version":1,"text":")" + "public func f() -> i32 {\\n    var a = 1;\\n    var b = 2;\\n    return a + b;\\n}\\n" + R"("}}})");
+        Mem->pushIncoming(R"({"jsonrpc":"2.0","id":2,"method":"textDocument/inlayHint","params":{"textDocument":{"uri":")" + Uri + R"("},"range":{"start":{"line":2,"character":0},"end":{"line":2,"character":20}}}})");
+        Mem->pushIncoming(R"({"jsonrpc":"2.0","id":3,"method":"shutdown","params":null})");
+        Mem->pushIncoming(R"({"jsonrpc":"2.0","method":"exit"})");
+
+        LspServer Server(std::move(Transport), Host, Vfs);
+        EXPECT_EQ(Server.run(), 0);
+        const auto Out = Mem->takeOutgoing();
+        bool SawResponse = false;
+        for (const auto& Msg : Out)
+        {
+            if (Msg.contains(R"("id":2)"))
+            {
+                SawResponse = true;
+                EXPECT_FALSE(Msg.contains(R"("line":1)")) << Msg;
+            }
+        }
+        EXPECT_TRUE(SawResponse);
     }
 } // namespace ink::toolchain::lsp::test

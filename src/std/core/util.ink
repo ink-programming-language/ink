@@ -15,18 +15,29 @@ func digitToString(d: u64) -> string {
     }
 }
 
+func formatDigitsSlice(digits: slice[u8]) -> string {
+    const n = digits.len();
+    if (n == 1) {
+        return digitToString(cast[u64](digits[0]));
+    }
+    const mid = n >> 1;
+    return formatDigitsSlice(digits[0..mid]) + formatDigitsSlice(digits[mid..n]);
+}
+
 public func formatUnsignedDecimal(value: u64) -> string {
     if (value == 0) {
         return "0";
     }
+    var digits: array[u8, 20] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    var pos: usize = 20;
     var cur: u64 = value;
-    var out: string = "";
     while (cur > 0) {
-        const digit: u64 = cur % 10;
-        out = digitToString(digit) + out;
+        pos -= 1;
+        digits[pos] = cast[u8](cur % 10);
         cur = cur / 10;
     }
-    return out;
+    const view: slice[u8] = digits;
+    return formatDigitsSlice(view[pos..20]);
 }
 
 public func formatSignedDecimal(value: i64) -> string {

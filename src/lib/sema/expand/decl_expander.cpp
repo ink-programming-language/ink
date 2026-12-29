@@ -33,16 +33,6 @@ namespace ink::sema
             return AttributeScope::Member;
         }
 
-        SemDeclKind methodKind(const frontend::ast::FuncDecl& Fn)
-        {
-            INK_RETURN_IF(Fn.ExplicitInterfaceQualifier != nullptr, SemDeclKind::ExplicitInterfaceImplMethod);
-            const auto Name = core::NamePool::instance().text(Fn.Name.identifier());
-            INK_RETURN_IF(Name == protocolName(ProtocolMethod::Construct), SemDeclKind::Constructor);
-            INK_RETURN_IF(Name == protocolName(ProtocolMethod::Init), SemDeclKind::InitHookMethod);
-            INK_RETURN_IF(Name == protocolName(ProtocolMethod::Deinit), SemDeclKind::DeinitMethod);
-            return SemDeclKind::Method;
-        }
-
         std::span<const frontend::ast::Attribute> rawAttributesOfDecl(const frontend::ast::Decl* AstDecl) noexcept
         {
             INK_RETURN_IF(AstDecl == nullptr, {});
@@ -97,6 +87,16 @@ namespace ink::sema
             }
         }
     } // namespace
+
+    SemDeclKind DeclExpander::methodKind(const frontend::ast::FuncDecl& Fn, core::Name ResolvedName)
+    {
+        INK_RETURN_IF(Fn.ExplicitInterfaceQualifier != nullptr, SemDeclKind::ExplicitInterfaceImplMethod);
+        const auto Name = core::NamePool::instance().text(ResolvedName);
+        INK_RETURN_IF(Name == protocolName(ProtocolMethod::Construct), SemDeclKind::Constructor);
+        INK_RETURN_IF(Name == protocolName(ProtocolMethod::Init), SemDeclKind::InitHookMethod);
+        INK_RETURN_IF(Name == protocolName(ProtocolMethod::Deinit), SemDeclKind::DeinitMethod);
+        return SemDeclKind::Method;
+    }
 
     DeclExpander::DeclExpander(SemaSession& Session, ExpansionBudget& Evaluator, AttributeResolver& AttrResolver, BuiltinAttrDecoder& AttrDecoder)
         : Session(Session),
@@ -226,7 +226,7 @@ namespace ink::sema
                 }
 
                 SemDeclHeader Header;
-                Header.Kind = Record.Kind == DeclContainerKind::ModuleTopLevel || Record.Kind == DeclContainerKind::LocalBlock ? SemDeclKind::Function : methodKind(*Fn);
+                Header.Kind = Record.Kind == DeclContainerKind::ModuleTopLevel || Record.Kind == DeclContainerKind::LocalBlock ? SemDeclKind::Function : methodKind(*Fn, Fn->Name.identifier());
                 Header.Name = Fn->Name.identifier();
                 Header.Visibility = Fn->modifiers().Visibility;
                 if (Record.Kind == DeclContainerKind::InterfaceBody && Header.Visibility == frontend::ast::VisibilityKind::Default)

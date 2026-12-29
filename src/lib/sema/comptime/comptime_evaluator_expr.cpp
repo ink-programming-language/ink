@@ -7,15 +7,12 @@
 #include "ink/core/support/unicode.h"
 #include "ink/hir/hir_builder.h"
 #include "ink/hir/hir_visitor.h"
+#include "ink/sema/comptime/scalar_ops.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
 #include "ink/sema/session/sem_decl.h"
 #include "ink/sema/session/sema_session.h"
 #include "ink/sema/session/type_display.h"
 #include "ink/sema/session/well_known_items.h"
-
-#include <llvm/ADT/APFloat.h>
-#include <llvm/ADT/APInt.h>
-#include <llvm/ADT/APSInt.h>
 
 #include <algorithm>
 #include <bit>
@@ -54,47 +51,6 @@ namespace ink::sema
                 return std::string(core::NamePool::instance().text(Hdr->Name));
             }
             return "<symbol>";
-        }
-
-        llvm::APFloat toApFloat(const ComptimeValue& Val)
-        {
-            if (Val.Kind == ComptimeValueKind::Float32)
-            {
-                return llvm::APFloat(llvm::APFloat::IEEEsingle(), llvm::APInt(32U, Val.Float32Bits));
-            }
-            return llvm::APFloat(llvm::APFloat::IEEEdouble(), llvm::APInt(64U, Val.Float64Bits));
-        }
-
-        ComptimeValue fromApFloat(hir::TypeId Type, const llvm::APFloat& Val, bool IsF32)
-        {
-            const auto Bits = Val.bitcastToAPInt().getZExtValue();
-            return IsF32 ? ComptimeValue::makeFloat32Bits(Type, static_cast<std::uint32_t>(Bits)) : ComptimeValue::makeFloat64Bits(Type, Bits);
-        }
-
-        bool isDerivedOrSameClass(const hir::LayoutTable& Layouts, hir::TypeId Candidate, hir::TypeId Base) noexcept
-        {
-            for (hir::TypeId Cur = Candidate; Cur.valid();)
-            {
-                INK_RETURN_IF(Cur == Base, true);
-                const auto* Info = Layouts.findNominalInfo(Cur);
-                Cur = Info ? Info->DirectBaseType : hir::TypeId{};
-            }
-            return false;
-        }
-
-        bool canCompareGlobalSymbols(const SemaSession& Session, hir::DefId Left, hir::DefId Right, core::SourceId Source, core::SourceRange Span)
-        {
-            const auto* LHdr = Session.findLoadedDeclHeader(Left);
-            const auto* RHdr = Session.findLoadedDeclHeader(Right);
-            INK_RETURN_IF((LHdr && LHdr->IsComptime) || (RHdr && RHdr->IsComptime), false);
-            INK_RETURN_IF(Left == Right, true);
-            const auto* LAttrs = Session.readDecodedHeaderAttrs(Left, Source, Span);
-            const auto* RAttrs = Session.readDecodedHeaderAttrs(Right, Source, Span);
-            const bool LImport = LAttrs && LAttrs->IsLinkImport;
-            const bool RImport = RAttrs && RAttrs->IsLinkImport;
-            const bool LExport = LAttrs && LAttrs->IsLinkExport;
-            const bool RExport = RAttrs && RAttrs->IsLinkExport;
-            return !(LImport && RImport) && !(LImport && RExport) && !(RImport && LExport);
         }
 
         ConstPtrVal toConstPtr(const ComptimeValue& Val)
@@ -179,7 +135,7 @@ namespace ink::sema
             {
                 return ApplyEq(Left.ClosureEntry == Right.ClosureEntry && !Left.TargetSymbolDef.valid() && !Right.TargetSymbolDef.valid());
             }
-            if (!canCompareGlobalSymbols(Session, Left.TargetSymbolDef, Right.TargetSymbolDef, Source, Span))
+            if (!canCompareExternalSymbols(Session, Left.TargetSymbolDef, Right.TargetSymbolDef, Source, Span))
             {
                 return std::unexpected(makeDiag<core::DiagnosticKind::SemaComptimeInvalidPtrCompare>(Source, Span, "external link symbols may alias at link time"));
             }
@@ -188,7 +144,7 @@ namespace ink::sema
 
         if (Left.Origin == PtrOriginKind::StaticGlobal && Right.Origin == PtrOriginKind::StaticGlobal)
         {
-            if (!canCompareGlobalSymbols(Session, Left.TargetSymbolDef, Right.TargetSymbolDef, Source, Span))
+            if (!canCompareExternalSymbols(Session, Left.TargetSymbolDef, Right.TargetSymbolDef, Source, Span))
             {
                 return std::unexpected(makeDiag<core::DiagnosticKind::SemaComptimeInvalidPtrCompare>(Source, Span, "external or comptime-const static addresses cannot be compared at compile time"));
             }
@@ -282,7 +238,9 @@ namespace ink::sema
         }
         if ((Left.Kind == ComptimeValueKind::Float32 && Right.Kind == ComptimeValueKind::Float32) || (Left.Kind == ComptimeValueKind::Float64 && Right.Kind == ComptimeValueKind::Float64))
         {
-            return toApFloat(Left).compare(toApFloat(Right)) == llvm::APFloat::cmpEqual;
+            const auto BoolTy = Session.typeTable().builtinBool();
+            const auto Eq = applyFloatBinaryOp(hir::HirBinaryOpKind::Eq, BoolTy, BoolTy, Left, Right);
+            return Eq.has_value() && Eq->boolValue();
         }
         if (Left.Kind == ComptimeValueKind::String && Right.Kind == ComptimeValueKind::String)
         {
@@ -844,7 +802,7 @@ namespace ink::sema
                     }
                     if (const auto Dyn = Ledger.dynamicClassTypeAt(Ptr); Dyn && hir::hasTypeFlag(Session.typeTable().get(DstTy.ElementType).Flags, hir::TypeFlags::IsClass))
                     {
-                        if (!isDerivedOrSameClass(Session.layoutTable(), *Dyn, DstTy.ElementType))
+                        if (!Session.isDerivedOrSameClass(*Dyn, DstTy.ElementType))
                         {
                             return failDiag<EvalResult>(makeDiag<core::DiagnosticKind::SemaComptimeCheckCastFailed>(Src, Spn, "dynamic class type does not match target"));
                         }
@@ -926,7 +884,7 @@ namespace ink::sema
                 }
                 const hir::TypeId LT = L->metaTypeValue();
                 const hir::TypeId RT = R->metaTypeValue();
-                bool Match = LT == RT || isDerivedOrSameClass(Session.layoutTable(), LT, RT) || Session.layoutTable().findInterfaceTable(LT, RT) != nullptr;
+                const bool Match = LT == RT || Session.isDerivedOrSameClass(LT, RT) || Session.implementsInterface(LT, RT);
                 return WriteToDestOrReturn(ComptimeValue::makeBool(Is.type(), Match));
             }
 
@@ -1648,27 +1606,9 @@ namespace ink::sema
         {
             return Op;
         }
-        const auto& Ty = Session.typeTable().get(Un.type());
-        switch (Un.Op)
+        if (auto Result = applyUnaryScalarOp(Session.typeTable(), Un.Op, Un.type(), *Op))
         {
-        case hir::HirUnaryOpKind::Plus:
-            return *Op;
-        case hir::HirUnaryOpKind::LogicalNot:
-            return ComptimeValue::makeBool(Un.type(), !Op->boolValue());
-        case hir::HirUnaryOpKind::Negate:
-            if (hir::isSignedIntegerType(Ty))
-            {
-                return ComptimeValue::makeSignedInt(Un.type(), Op->intValue().negated());
-            }
-            if (Ty.Kind == hir::SemTypeKind::Float32 || Ty.Kind == hir::SemTypeKind::Float64)
-            {
-                llvm::APFloat F = toApFloat(*Op);
-                F.changeSign();
-                return fromApFloat(Un.type(), F, Ty.Kind == hir::SemTypeKind::Float32);
-            }
-            break;
-        case hir::HirUnaryOpKind::BitNot:
-            return hir::isSignedIntegerType(Ty) ? ComptimeValue::makeSignedInt(Un.type(), Op->intValue().bitwiseNot()) : ComptimeValue::makeUnsignedInt(Un.type(), Op->intValue().bitwiseNot());
+            return std::move(*Result);
         }
         return failDiag<ComptimeValue>(makeDiag<core::DiagnosticKind::SemaIceComptimeLedgerCorruption>(Un.source(), Un.span(), "evalUnaryOp", "unsupported unary operand"));
     }
@@ -1739,7 +1679,7 @@ namespace ink::sema
             }
             if (Op == hir::HirBinaryOpKind::Add)
             {
-                const std::uint64_t MaxSigned = (std::uint64_t{1U} << (static_cast<unsigned>(Session.target().pointerWidth()) - 1U)) - 1U;
+                const std::uint64_t MaxSigned = Session.target().maximumSignedPointerSizeValue();
                 if (LStr.size() > MaxSigned || RStr.size() > MaxSigned - LStr.size())
                 {
                     return failDiag<ComptimeValue>(makeDiag<core::DiagnosticKind::SemaComptimeHeapBytesExceeded>(Src, Spn, Ledger.maxHeapBytes()));
@@ -1756,23 +1696,9 @@ namespace ink::sema
                 }
                 return ComptimeValue::makeDynamicString(ResultType, *Alloc);
             }
-            const auto Ord = LStr <=> RStr;
-            switch (Op)
+            if (const auto Res = evalHirOrdering(Op, LStr <=> RStr))
             {
-            case hir::HirBinaryOpKind::Eq:
-                return ComptimeValue::makeBool(BoolTy, Ord == 0);
-            case hir::HirBinaryOpKind::Ne:
-                return ComptimeValue::makeBool(BoolTy, Ord != 0);
-            case hir::HirBinaryOpKind::Lt:
-                return ComptimeValue::makeBool(BoolTy, Ord < 0);
-            case hir::HirBinaryOpKind::Le:
-                return ComptimeValue::makeBool(BoolTy, Ord <= 0);
-            case hir::HirBinaryOpKind::Gt:
-                return ComptimeValue::makeBool(BoolTy, Ord > 0);
-            case hir::HirBinaryOpKind::Ge:
-                return ComptimeValue::makeBool(BoolTy, Ord >= 0);
-            default:
-                break;
+                return ComptimeValue::makeBool(BoolTy, *Res);
             }
         }
 
@@ -1827,22 +1753,9 @@ namespace ink::sema
                 {
                     return failDiag<ComptimeValue>(makeDiag<core::DiagnosticKind::SemaIceComptimeLedgerCorruption>(Src, Spn, "evalBinaryOp", "integer width mismatch"));
                 }
-                switch (Op)
+                if (const auto Res = evalHirOrdering(Op, *Ord))
                 {
-                case hir::HirBinaryOpKind::Eq:
-                    return ComptimeValue::makeBool(BoolTy, *Ord == 0);
-                case hir::HirBinaryOpKind::Ne:
-                    return ComptimeValue::makeBool(BoolTy, *Ord != 0);
-                case hir::HirBinaryOpKind::Lt:
-                    return ComptimeValue::makeBool(BoolTy, *Ord < 0);
-                case hir::HirBinaryOpKind::Le:
-                    return ComptimeValue::makeBool(BoolTy, *Ord <= 0);
-                case hir::HirBinaryOpKind::Gt:
-                    return ComptimeValue::makeBool(BoolTy, *Ord > 0);
-                case hir::HirBinaryOpKind::Ge:
-                    return ComptimeValue::makeBool(BoolTy, *Ord >= 0);
-                default:
-                    break;
+                    return ComptimeValue::makeBool(BoolTy, *Res);
                 }
             }
             std::optional<core::IntegerBits> Res;
@@ -1890,69 +1803,21 @@ namespace ink::sema
             return Signed ? ComptimeValue::makeSignedInt(ResultType, std::move(*Res)) : ComptimeValue::makeUnsignedInt(ResultType, std::move(*Res));
         }
 
-        // IEEE-754 Floating-point arithmetic via llvm::APFloat.
+        // IEEE-754 Floating-point arithmetic via shared scalar_ops.
         if (LTy.Kind == hir::SemTypeKind::Float32 || LTy.Kind == hir::SemTypeKind::Float64)
         {
-            const bool IsF32 = LTy.Kind == hir::SemTypeKind::Float32;
-            llvm::APFloat LF = toApFloat(LhsVal);
-            const llvm::APFloat RF = toApFloat(RhsVal);
-            switch (Op)
+            if (auto Result = applyFloatBinaryOp(Op, ResultType, BoolTy, LhsVal, RhsVal))
             {
-            case hir::HirBinaryOpKind::Add:
-                LF.add(RF, llvm::APFloat::rmNearestTiesToEven);
-                return fromApFloat(ResultType, LF, IsF32);
-            case hir::HirBinaryOpKind::Sub:
-                LF.subtract(RF, llvm::APFloat::rmNearestTiesToEven);
-                return fromApFloat(ResultType, LF, IsF32);
-            case hir::HirBinaryOpKind::Mul:
-                LF.multiply(RF, llvm::APFloat::rmNearestTiesToEven);
-                return fromApFloat(ResultType, LF, IsF32);
-            case hir::HirBinaryOpKind::Div:
-                LF.divide(RF, llvm::APFloat::rmNearestTiesToEven);
-                return fromApFloat(ResultType, LF, IsF32);
-            case hir::HirBinaryOpKind::Eq:
-                return ComptimeValue::makeBool(BoolTy, LF.compare(RF) == llvm::APFloat::cmpEqual);
-            case hir::HirBinaryOpKind::Ne:
-                return ComptimeValue::makeBool(BoolTy, LF.compare(RF) != llvm::APFloat::cmpEqual);
-            case hir::HirBinaryOpKind::Lt:
-                return ComptimeValue::makeBool(BoolTy, LF.compare(RF) == llvm::APFloat::cmpLessThan);
-            case hir::HirBinaryOpKind::Le:
-                {
-                    const auto C = LF.compare(RF);
-                    return ComptimeValue::makeBool(BoolTy, C == llvm::APFloat::cmpLessThan || C == llvm::APFloat::cmpEqual);
-                }
-            case hir::HirBinaryOpKind::Gt:
-                return ComptimeValue::makeBool(BoolTy, LF.compare(RF) == llvm::APFloat::cmpGreaterThan);
-            case hir::HirBinaryOpKind::Ge:
-                {
-                    const auto C = LF.compare(RF);
-                    return ComptimeValue::makeBool(BoolTy, C == llvm::APFloat::cmpGreaterThan || C == llvm::APFloat::cmpEqual);
-                }
-            default:
-                break;
+                return std::move(*Result);
             }
         }
 
         // Bool / Char / Structural equality.
         if (LTy.Kind == hir::SemTypeKind::Char)
         {
-            const auto Ord = LhsVal.charValue() <=> RhsVal.charValue();
-            switch (Op)
+            if (const auto Res = evalHirOrdering(Op, LhsVal.charValue() <=> RhsVal.charValue()))
             {
-            case hir::HirBinaryOpKind::Eq:
-                return ComptimeValue::makeBool(BoolTy, Ord == 0);
-            case hir::HirBinaryOpKind::Ne:
-                return ComptimeValue::makeBool(BoolTy, Ord != 0);
-            case hir::HirBinaryOpKind::Lt:
-                return ComptimeValue::makeBool(BoolTy, Ord < 0);
-            case hir::HirBinaryOpKind::Le:
-                return ComptimeValue::makeBool(BoolTy, Ord <= 0);
-            case hir::HirBinaryOpKind::Gt:
-                return ComptimeValue::makeBool(BoolTy, Ord > 0);
-            case hir::HirBinaryOpKind::Ge:
-                return ComptimeValue::makeBool(BoolTy, Ord >= 0);
-            default:
-                break;
+                return ComptimeValue::makeBool(BoolTy, *Res);
             }
         }
 
@@ -2133,7 +1998,7 @@ namespace ink::sema
                     DynamicTy = Val->DynamicClassType;
                 }
                 const hir::TypeId Goal = Cast.CastKind == hir::HirCastKind::DynamicTypeTestIs ? Cast.TestedTargetType : DstTy.ElementType;
-                const bool Matches = DynamicTy == Goal || isDerivedOrSameClass(Session.layoutTable(), DynamicTy, Goal) || Session.layoutTable().findInterfaceTable(DynamicTy, Goal) != nullptr;
+                const bool Matches = DynamicTy == Goal || Session.isDerivedOrSameClass(DynamicTy, Goal) || Session.implementsInterface(DynamicTy, Goal);
                 if (Cast.CastKind == hir::HirCastKind::DynamicTypeTestIs)
                 {
                     return Finish(ComptimeValue::makeBool(Cast.type(), Matches));
@@ -2276,89 +2141,9 @@ namespace ink::sema
         {
             return propagateError<EvalResult>(std::move(Val.error()));
         }
-        const auto MakeInt = [&](core::IntegerBits Bits)
+        if (auto Converted = applyScalarCast(Session.typeTable(), Cast.CastKind, Cast.Operand->type(), Cast.type(), *Val))
         {
-            return hir::isSignedIntegerType(DstTy) ? ComptimeValue::makeSignedInt(Cast.type(), std::move(Bits)) : ComptimeValue::makeUnsignedInt(Cast.type(), std::move(Bits));
-        };
-        const auto ConvertInt = [&](const core::IntegerBits& Bits, bool SrcSigned) -> std::optional<ComptimeValue>
-        {
-            const auto DstBits = hir::integerBitWidth(DstTy, Session.target());
-            if (DstBits == Bits.bitWidth())
-            {
-                return MakeInt(Bits);
-            }
-            auto Conv = DstBits < Bits.bitWidth() ? Bits.truncate(DstBits) : (SrcSigned ? Bits.signExtend(DstBits) : Bits.zeroExtend(DstBits));
-            return Conv ? std::optional(MakeInt(std::move(*Conv))) : std::nullopt;
-        };
-
-        switch (Cast.CastKind)
-        {
-        case hir::HirCastKind::IntExtendOrTrunc:
-        case hir::HirCastKind::EnumToInt:
-            if (auto Conv = ConvertInt(Val->intValue(), Val->Kind == ComptimeValueKind::SignedInt))
-            {
-                return Finish(std::move(*Conv));
-            }
-            break;
-        case hir::HirCastKind::FloatExtendOrTrunc:
-            {
-                llvm::APFloat F = toApFloat(*Val);
-                bool LosesInfo = false;
-                const bool ToF32 = DstTy.Kind == hir::SemTypeKind::Float32;
-                F.convert(ToF32 ? llvm::APFloat::IEEEsingle() : llvm::APFloat::IEEEdouble(), llvm::APFloat::rmNearestTiesToEven, &LosesInfo);
-                return Finish(fromApFloat(Cast.type(), F, ToF32));
-            }
-        case hir::HirCastKind::IntToFloat:
-            {
-                const bool ToF32 = DstTy.Kind == hir::SemTypeKind::Float32;
-                const bool SrcSigned = Val->Kind == ComptimeValueKind::SignedInt;
-                const auto Raw = Val->intValue().tryGetUInt64().value_or(0U);
-                llvm::APFloat F(ToF32 ? llvm::APFloat::IEEEsingle() : llvm::APFloat::IEEEdouble());
-                F.convertFromAPInt(llvm::APInt(Val->intValue().bitWidth(), Raw, SrcSigned), SrcSigned, llvm::APFloat::rmNearestTiesToEven);
-                return Finish(fromApFloat(Cast.type(), F, ToF32));
-            }
-        case hir::HirCastKind::FloatToIntSaturating:
-            {
-                const llvm::APFloat F = toApFloat(*Val);
-                const std::uint32_t DstBits = hir::integerBitWidth(DstTy, Session.target());
-                const bool DstSigned = hir::isSignedIntegerType(DstTy);
-                if (F.isNaN())
-                {
-                    return Finish(MakeInt(*core::IntegerBits::fromUnsigned(DstBits, 0U)));
-                }
-                llvm::APSInt Res(DstBits, !DstSigned);
-                bool IsExact = false;
-                F.convertToInteger(Res, llvm::APFloat::rmTowardZero, &IsExact);
-                return Finish(MakeInt(*core::IntegerBits::fromUnsigned(DstBits, Res.getZExtValue())));
-            }
-        case hir::HirCastKind::BoolToInt:
-            return Finish(MakeInt(*core::IntegerBits::fromUnsigned(hir::integerBitWidth(DstTy, Session.target()), Val->boolValue() ? 1U : 0U)));
-        case hir::HirCastKind::CharToInt:
-            if (auto Conv = ConvertInt(*core::IntegerBits::fromUnsigned(32U, static_cast<std::uint64_t>(Val->charValue())), false))
-            {
-                return Finish(std::move(*Conv));
-            }
-            break;
-        case hir::HirCastKind::U8ToChar:
-            return Finish(ComptimeValue::makeChar(Cast.type(), static_cast<char32_t>(Val->intValue().tryGetUInt64().value_or(0U))));
-        case hir::HirCastKind::BitCast:
-            if (hir::isFloatType(SrcTy) && hir::isIntegerType(DstTy))
-            {
-                const std::uint64_t Bits = SrcTy.Kind == hir::SemTypeKind::Float32 ? Val->Float32Bits : Val->Float64Bits;
-                return Finish(MakeInt(*core::IntegerBits::fromUnsigned(SrcTy.BitWidth, Bits)));
-            }
-            if (hir::isIntegerType(SrcTy) && hir::isFloatType(DstTy))
-            {
-                const std::uint64_t Bits = Val->intValue().tryGetUInt64().value_or(0U);
-                return Finish(DstTy.Kind == hir::SemTypeKind::Float32 ? ComptimeValue::makeFloat32Bits(Cast.type(), static_cast<std::uint32_t>(Bits)) : ComptimeValue::makeFloat64Bits(Cast.type(), Bits));
-            }
-            if (hir::isIntegerType(SrcTy) && hir::isIntegerType(DstTy))
-            {
-                return Finish(MakeInt(Val->intValue()));
-            }
-            break;
-        default:
-            break;
+            return Finish(std::move(*Converted));
         }
         return failDiag<EvalResult>(makeDiag<core::DiagnosticKind::SemaIceComptimeLedgerCorruption>(Src, Spn, "evalCastExpr", "unsupported cast"));
     }
@@ -3207,7 +2992,7 @@ namespace ink::sema
             if (const auto* CalleeHdr = Session.findLoadedDeclHeader(CalleeDef); CalleeHdr != nullptr && CalleeHdr->Kind == SemDeclKind::Method && CalleeHdr->OwnerDef.valid())
             {
                 const auto OwnerWK = Session.wellKnownItems().identify(CalleeHdr->OwnerDef);
-                if (OwnerWK == WellKnownItemKind::SliceType || OwnerWK == WellKnownItemKind::MutSliceType || OwnerWK == WellKnownItemKind::StringType)
+                if (const auto Op = WellKnownItems::identifyRepresentationMethod(Session, CalleeDef))
                 {
                     const auto FinishBuiltinMethod = [&](ComptimeValue Val) -> ExpansionResult<EvalResult>
                     {
@@ -3225,7 +3010,6 @@ namespace ink::sema
                         }
                         return EvalResult{std::move(Val)};
                     };
-                    const std::string_view MName = core::NamePool::instance().text(CalleeHdr->Name);
                     const hir::TypeId RecvType = Call.directTarget() && Call.directTarget()->Receiver ? (Session.typeTable().get(Call.directTarget()->Receiver->type()).Kind == hir::SemTypeKind::Reference ? Session.typeTable().get(Call.directTarget()->Receiver->type()).ElementType : Call.directTarget()->Receiver->type()) : hir::TypeId{};
                     auto RecvRead = Ledger.readAt(*SavedReceiver, RecvType, Session.constValPool(), Src, Spn);
                     if (!RecvRead)
@@ -3238,7 +3022,7 @@ namespace ink::sema
                         return failDiag<EvalResult>(RecvRead.error());
                     }
                     const auto USizeBits = static_cast<std::uint32_t>(Session.target().pointerWidth());
-                    if ((OwnerWK == WellKnownItemKind::SliceType || OwnerWK == WellKnownItemKind::MutSliceType) && MName == "len")
+                    if ((OwnerWK == WellKnownItemKind::SliceType || OwnerWK == WellKnownItemKind::MutSliceType) && *Op == RepresentationMethod::Length)
                     {
                         std::uint64_t Len = 0U;
                         if (RecvRead->Kind == ComptimeValueKind::SliceView)
@@ -3251,9 +3035,9 @@ namespace ink::sema
                         }
                         return FinishBuiltinMethod(ComptimeValue::makeUnsignedInt(Call.type(), *core::IntegerBits::fromUnsigned(USizeBits, Len)));
                     }
-                    if ((OwnerWK == WellKnownItemKind::SliceType || OwnerWK == WellKnownItemKind::MutSliceType) && (MName == "asPtr" || MName == "asMutPtr"))
+                    if ((OwnerWK == WellKnownItemKind::SliceType || OwnerWK == WellKnownItemKind::MutSliceType) && (*Op == RepresentationMethod::Pointer || *Op == RepresentationMethod::MutablePointer))
                     {
-                        const bool WantConst = MName == "asPtr";
+                        const bool WantConst = *Op == RepresentationMethod::Pointer;
                         if (RecvRead->Kind == ComptimeValueKind::SliceView)
                         {
                             if (RecvRead->SliceLen == 0U)
@@ -3282,7 +3066,7 @@ namespace ink::sema
                         }
                         return FinishBuiltinMethod(ComptimeValue::makeNullPtr(Call.type()));
                     }
-                    if (OwnerWK == WellKnownItemKind::StringType && MName == "len")
+                    if (OwnerWK == WellKnownItemKind::StringType && *Op == RepresentationMethod::Length)
                     {
                         std::string Bytes;
                         if (auto Err = materializeStringBytes(*RecvRead, Bytes, Src, Spn))
@@ -3296,7 +3080,7 @@ namespace ink::sema
                         }
                         return FinishBuiltinMethod(ComptimeValue::makeUnsignedInt(Call.type(), *core::IntegerBits::fromUnsigned(USizeBits, static_cast<std::uint64_t>(Bytes.size()))));
                     }
-                    if (OwnerWK == WellKnownItemKind::StringType && MName == "bytes")
+                    if (OwnerWK == WellKnownItemKind::StringType && *Op == RepresentationMethod::Bytes)
                     {
                         if (RecvRead->IsDynamicStringHeap && RecvRead->DynamicStringAllocId != ComptimeValue::InvalidIndex)
                         {

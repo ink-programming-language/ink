@@ -65,13 +65,7 @@ namespace ink::codegen
                 INK_RETURN_UNEXPECTED_IF(!Header, moduleDiagnostic(Module, "missing explicit symbol declaration"));
                 MachineNames.emplace(Symbol.Name, PlannedSymbol{Header, !Symbol.IsExport});
             }
-            std::unordered_map<std::string_view, const sema::CompactSymbol*> Compact;
-            for (const auto& Symbol : Output.CompactSymbols)
-            {
-                const auto [It, Added] = Compact.emplace(Symbol.MangledName, &Symbol);
-                const auto& Previous = *It->second;
-                INK_RETURN_UNEXPECTED_IF(!Added && Previous.CanonicalPayload != Symbol.CanonicalPayload, core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenProgramLinkConflict>(Symbol.Span, Symbol.MangledName, "distinct entities share a compact symbol").source(Symbol.Source).related(core::DiagnosticRelatedKind::PreviousDeclaration, Previous.Source, Previous.Span).build());
-            }
+            INK_TRY(validateCompactSymbols(Output.CompactSymbols));
             std::unordered_map<std::string, PlannedSymbol> LlvmNames;
             for (const auto& Plan : Output.Reachability->symbolPlans())
             {
@@ -102,6 +96,18 @@ namespace ink::codegen
     bool PackageSymbols::isSealedForSession() const noexcept
     {
         return Output.Succeeded && Output.belongsTo(Session) && Output.Reachability && Output.ReflectPlan && Output.Reachability->belongsTo(Session);
+    }
+
+    std::expected<void, core::Diagnostic> validateCompactSymbols(std::span<const sema::CompactSymbol> Symbols)
+    {
+        std::unordered_map<std::string_view, const sema::CompactSymbol*> SeenCompact;
+        for (const auto& Symbol : Symbols)
+        {
+            const auto [It, Added] = SeenCompact.emplace(Symbol.MangledName, &Symbol);
+            const auto& Previous = *It->second;
+            INK_RETURN_UNEXPECTED_IF(!Added && Previous.CanonicalPayload != Symbol.CanonicalPayload, core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenProgramLinkConflict>(Symbol.Span, Symbol.MangledName, "distinct entities share a compact symbol").source(Symbol.Source).related(core::DiagnosticRelatedKind::PreviousDeclaration, Previous.Source, Previous.Span).build());
+        }
+        return {};
     }
 
     std::expected<void, core::Diagnostic> emitCheckedModules(llvm::Module& LlvmMod, sema::SemaSession& Session, const sema::SymbolMangler& Mangler, const sema::SemaCompileOutput& Output, std::span<const inkmeta::NativeProviderBinding> NativeImports, DebugInfoEmitter* DebugInfo, std::vector<inkmeta::GeneratedLinkSymbol>* OutGeneratedSymbols)
@@ -375,6 +381,50 @@ namespace ink::codegen
             INK_TRY(DeclarePlan(*Item.Plan, Item.Header, Item.Global, Item.AssignedName));
         }
 
+        const auto EnsureGlobalDropThunk = [&](hir::TypeId Type, bool CrossTuLinkOnce, const hir::HirFuncBody* ContextBody) -> std::expected<llvm::Function*, core::Diagnostic>
+        {
+            const auto DropName = Mangler.mangleDropInPlace(Type);
+            INK_RETURN_UNEXPECTED_IF(DropName.empty(), FunctionFailure("invalid global cleanup entry"));
+            auto* DropType = llvm::FunctionType::get(llvm::Type::getVoidTy(LlvmMod.getContext()), {llvm::PointerType::getUnqual(LlvmMod.getContext())}, false);
+            auto* Drop = LlvmMod.getFunction(DropName);
+            INK_RETURN_UNEXPECTED_IF(Drop && Drop->getFunctionType() != DropType, moduleDiagnostic(LlvmMod, "incompatible global cleanup entry"));
+            if (!Drop)
+            {
+                const auto Linkage = CrossTuLinkOnce ? llvm::GlobalValue::LinkOnceODRLinkage : llvm::GlobalValue::InternalLinkage;
+                Drop = llvm::Function::Create(DropType, Linkage, DropName, &LlvmMod);
+                if (CrossTuLinkOnce)
+                {
+                    Drop->setVisibility(llvm::GlobalValue::HiddenVisibility);
+                    if (LlvmMod.getTargetTriple().isOSBinFormatCOFF())
+                    {
+                        Drop->setComdat(LlvmMod.getOrInsertComdat(DropName));
+                    }
+                }
+                Drop->addFnAttr(llvm::Attribute::NoUnwind);
+                llvm::IRBuilder<> DropBuilder(llvm::BasicBlock::Create(LlvmMod.getContext(), "entry", Drop));
+                Functions.ActiveBody = ContextBody;
+                Functions.ActiveFunction = Drop;
+                Functions.emitDrop(Type, {Drop->getArg(0U), Functions.alignmentOfType(Type)}, DropBuilder);
+                Functions.ActiveFunction = nullptr;
+                Functions.ActiveBody = nullptr;
+                INK_RETURN_UNEXPECTED_IF(Functions.Failed, FunctionFailure("cannot emit global cleanup entry"));
+                if (Functions.canEmit(DropBuilder))
+                {
+                    DropBuilder.CreateRetVoid();
+                }
+            }
+            else if (CrossTuLinkOnce && Drop->hasLocalLinkage())
+            {
+                Drop->setLinkage(llvm::GlobalValue::LinkOnceODRLinkage);
+                Drop->setVisibility(llvm::GlobalValue::HiddenVisibility);
+                if (LlvmMod.getTargetTriple().isOSBinFormatCOFF())
+                {
+                    Drop->setComdat(LlvmMod.getOrInsertComdat(DropName));
+                }
+            }
+            return Drop;
+        };
+
         std::vector<llvm::Constant*> CompilerUsed;
         for (const auto& Entry : Initializers)
         {
@@ -382,39 +432,7 @@ namespace ink::codegen
             if (Entry.Global.InitKind == hir::GlobalInitKind::StaticMaterialized && Entry.Global.NeedsExitDestructor)
             {
                 CompilerUsed.push_back(&Entry.Declaration);
-                const auto DropName = Mangler.mangleDropInPlace(Entry.Global.Type);
-                INK_RETURN_UNEXPECTED_IF(DropName.empty(), FunctionFailure("invalid static global cleanup entry"));
-                auto* DropType = llvm::FunctionType::get(llvm::Type::getVoidTy(LlvmMod.getContext()), {llvm::PointerType::getUnqual(LlvmMod.getContext())}, false);
-                auto* Drop = LlvmMod.getFunction(DropName);
-                INK_RETURN_UNEXPECTED_IF(Drop && Drop->getFunctionType() != DropType, moduleDiagnostic(LlvmMod, "incompatible static global cleanup entry"));
-                if (!Drop)
-                {
-                    Drop = llvm::Function::Create(DropType, llvm::GlobalValue::LinkOnceODRLinkage, DropName, &LlvmMod);
-                    Drop->setVisibility(llvm::GlobalValue::HiddenVisibility);
-                    if (LlvmMod.getTargetTriple().isOSBinFormatCOFF())
-                    {
-                        Drop->setComdat(LlvmMod.getOrInsertComdat(DropName));
-                    }
-                    Drop->addFnAttr(llvm::Attribute::NoUnwind);
-                    llvm::IRBuilder<> DropBuilder(llvm::BasicBlock::Create(LlvmMod.getContext(), "entry", Drop));
-                    Functions.ActiveFunction = Drop;
-                    Functions.emitDrop(Entry.Global.Type, {Drop->getArg(0U), Functions.alignmentOfType(Entry.Global.Type)}, DropBuilder);
-                    Functions.ActiveFunction = nullptr;
-                    INK_RETURN_UNEXPECTED_IF(Functions.Failed, FunctionFailure("cannot emit static global cleanup entry"));
-                    if (Functions.canEmit(DropBuilder))
-                    {
-                        DropBuilder.CreateRetVoid();
-                    }
-                }
-                else if (Drop->hasLocalLinkage())
-                {
-                    Drop->setLinkage(llvm::GlobalValue::LinkOnceODRLinkage);
-                    Drop->setVisibility(llvm::GlobalValue::HiddenVisibility);
-                    if (LlvmMod.getTargetTriple().isOSBinFormatCOFF())
-                    {
-                        Drop->setComdat(LlvmMod.getOrInsertComdat(DropName));
-                    }
-                }
+                INK_TRY_ASSIGN(auto* Drop, EnsureGlobalDropThunk(Entry.Global.Type, true, nullptr));
                 CompilerUsed.push_back(Drop);
             }
         }
@@ -498,12 +516,10 @@ namespace ink::codegen
             LocalNames.reserveLlvmAndMachineName(LlvmHostName, FinalHostName);
 
             llvm::LLVMContext& Ctx = LlvmMod.getContext();
-            llvm::Type* I8Ty = llvm::Type::getInt8Ty(Ctx);
-            llvm::Type* I16Ty = llvm::Type::getInt16Ty(Ctx);
             llvm::Type* I32Ty = llvm::Type::getInt32Ty(Ctx);
             llvm::Type* USizeTy = Abi.pointerSizedIntType();
             llvm::Type* PtrTy = llvm::PointerType::getUnqual(Ctx);
-            const std::uint64_t PtrBytes = static_cast<std::uint64_t>(Session.target().pointerWidth()) / 8U;
+            const std::uint64_t PtrBytes = Session.target().pointerByteWidth();
             const std::uint64_t StrBytes = PtrBytes * 2U;
             llvm::StructType* StrLlvmTy = llvm::StructType::get(Ctx, {PtrTy, USizeTy});
             llvm::StructType* SliceLlvmTy = llvm::StructType::get(Ctx, {PtrTy, USizeTy});
@@ -568,7 +584,9 @@ namespace ink::codegen
                 llvm::Function* HeapFreeFn = Functions.getOrDeclareRuntime(hir::runtime::HeapFree);
                 llvm::Function* StrFreeFn = Functions.getOrDeclareRuntime(hir::runtime::StringFree);
                 llvm::Function* ReportInvalidFn = Functions.getOrDeclareRuntime(hir::runtime::ReportInvalidArgv);
-                INK_RETURN_UNEXPECTED_IF(!HeapAllocFn || !HeapFreeFn || !StrFreeFn || !ReportInvalidFn, FunctionFailure("missing runtime entries for host entry adapter"));
+                llvm::Function* DecodeArgvFn = Functions.getOrDeclareRuntime(UseWideMain ? hir::runtime::DecodeArgvUtf16 : hir::runtime::DecodeArgvUtf8);
+                llvm::Function* TrapFn = Functions.getOrDeclareTrapFunction();
+                INK_RETURN_UNEXPECTED_IF(!HeapAllocFn || !HeapFreeFn || !StrFreeFn || !ReportInvalidFn || !DecodeArgvFn || !TrapFn, FunctionFailure("missing runtime entries for host entry adapter"));
 
                 llvm::Value* Argc = HostFn->getArg(0U);
                 llvm::Value* Argv = HostFn->getArg(1U);
@@ -578,9 +596,12 @@ namespace ink::codegen
 
                 llvm::BasicBlock* EmptyBB = llvm::BasicBlock::Create(Ctx, "args.empty", HostFn);
                 llvm::BasicBlock* AllocBB = llvm::BasicBlock::Create(Ctx, "args.alloc", HostFn);
+                llvm::BasicBlock* AllocCallBB = llvm::BasicBlock::Create(Ctx, "args.alloc.call", HostFn);
+                llvm::BasicBlock* AllocOkBB = llvm::BasicBlock::Create(Ctx, "args.alloc.ok", HostFn);
+                llvm::BasicBlock* OomBB = llvm::BasicBlock::Create(Ctx, "args.oom", HostFn);
                 llvm::BasicBlock* LoopCondBB = llvm::BasicBlock::Create(Ctx, "args.loop.cond", HostFn);
                 llvm::BasicBlock* LoopBodyBB = llvm::BasicBlock::Create(Ctx, "args.loop.body", HostFn);
-                llvm::BasicBlock* StoreStrBB = llvm::BasicBlock::Create(Ctx, "args.store", HostFn);
+                llvm::BasicBlock* StepBB = llvm::BasicBlock::Create(Ctx, "args.step", HostFn);
                 llvm::BasicBlock* InvalidBB = llvm::BasicBlock::Create(Ctx, "args.invalid", HostFn);
                 llvm::BasicBlock* CallMainBB = llvm::BasicBlock::Create(Ctx, "args.call", HostFn);
 
@@ -590,13 +611,22 @@ namespace ink::codegen
                 llvm::Value* EmptyRet = CallInkMainWithSlice(Builder, llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(PtrTy)), llvm::ConstantInt::get(USizeTy, 0U));
                 Builder.CreateRet(EmptyRet);
 
+                Builder.SetInsertPoint(OomBB);
+                Builder.CreateCall(TrapFn, {llvm::ConstantInt::get(I32Ty, static_cast<std::uint32_t>(hir::HirTrapKind::OutOfMemory))})->setDoesNotReturn();
+                Builder.CreateUnreachable();
+
                 Builder.SetInsertPoint(AllocBB);
+                const std::uint64_t MaxArgs = Session.target().maximumSignedPointerSizeValue() / StrBytes;
+                Builder.CreateCondBr(Builder.CreateICmpUGT(UserCount, llvm::ConstantInt::get(USizeTy, MaxArgs)), OomBB, AllocCallBB);
+
+                Builder.SetInsertPoint(AllocCallBB);
                 llvm::Value* ArrBytes = Builder.CreateMul(UserCount, llvm::ConstantInt::get(USizeTy, StrBytes));
                 llvm::Value* ArrPtr = Builder.CreateCall(HeapAllocFn, {ArrBytes, llvm::ConstantInt::get(USizeTy, PtrBytes)});
+                Builder.CreateCondBr(Builder.CreateIsNull(ArrPtr), OomBB, AllocOkBB);
+
+                Builder.SetInsertPoint(AllocOkBB);
                 llvm::AllocaInst* IdxSlot = Builder.CreateAlloca(USizeTy, nullptr, "arg.idx");
                 Builder.CreateStore(llvm::ConstantInt::get(USizeTy, 0U), IdxSlot);
-                llvm::AllocaInst* DecodedBufSlot = Builder.CreateAlloca(PtrTy, nullptr, "dec.buf");
-                llvm::AllocaInst* DecodedLenSlot = Builder.CreateAlloca(USizeTy, nullptr, "dec.len");
                 Builder.CreateBr(LoopCondBB);
 
                 Builder.SetInsertPoint(LoopCondBB);
@@ -607,249 +637,13 @@ namespace ink::codegen
                 llvm::Value* ArgvIdx = Builder.CreateAdd(CurIdx, llvm::ConstantInt::get(USizeTy, 1U));
                 llvm::Value* RawSlotPtr = Builder.CreateGEP(PtrTy, Argv, ArgvIdx);
                 llvm::Value* RawStrPtr = Builder.CreateLoad(PtrTy, RawSlotPtr);
+                llvm::Value* ElemPtr = Builder.CreateGEP(StrLlvmTy, ArrPtr, CurIdx);
+                llvm::CallInst* Decoded = Builder.CreateCall(DecodeArgvFn, {RawStrPtr, ElemPtr});
+                llvm::Value* DecodedOk = Builder.CreateICmpNE(Decoded, llvm::ConstantInt::get(Decoded->getType(), 0U));
+                Builder.CreateCondBr(DecodedOk, StepBB, InvalidBB);
 
-                if (!UseWideMain)
-                {
-                    // Strict UTF-8 validation and byte-length scan.
-                    llvm::AllocaInst* PosSlot = Builder.CreateAlloca(USizeTy, nullptr, "utf8.pos");
-                    Builder.CreateStore(llvm::ConstantInt::get(USizeTy, 0U), PosSlot);
-                    llvm::BasicBlock* ScanBB = llvm::BasicBlock::Create(Ctx, "utf8.scan", HostFn);
-                    llvm::BasicBlock* Check2BB = llvm::BasicBlock::Create(Ctx, "utf8.c2", HostFn);
-                    llvm::BasicBlock* Check3BB = llvm::BasicBlock::Create(Ctx, "utf8.c3", HostFn);
-                    llvm::BasicBlock* Check4BB = llvm::BasicBlock::Create(Ctx, "utf8.c4", HostFn);
-                    llvm::BasicBlock* ValidCopyBB = llvm::BasicBlock::Create(Ctx, "utf8.copy", HostFn);
-                    Builder.CreateBr(ScanBB);
-
-                    const auto InRange = [&](llvm::IRBuilder<>& B, llvm::Value* Val, std::uint8_t Lo, std::uint8_t Hi) -> llvm::Value*
-                    {
-                        return B.CreateAnd(B.CreateICmpUGE(Val, llvm::ConstantInt::get(I8Ty, Lo)), B.CreateICmpULE(Val, llvm::ConstantInt::get(I8Ty, Hi)));
-                    };
-
-                    Builder.SetInsertPoint(ScanBB);
-                    llvm::Value* Pos = Builder.CreateLoad(USizeTy, PosSlot);
-                    llvm::Value* B0 = Builder.CreateLoad(I8Ty, Builder.CreateGEP(I8Ty, RawStrPtr, Pos));
-                    llvm::BasicBlock* NonZeroBB = llvm::BasicBlock::Create(Ctx, "utf8.nz", HostFn);
-                    Builder.CreateCondBr(Builder.CreateICmpEQ(B0, llvm::ConstantInt::get(I8Ty, 0U)), ValidCopyBB, NonZeroBB);
-
-                    Builder.SetInsertPoint(NonZeroBB);
-                    llvm::BasicBlock* AsciiBB = llvm::BasicBlock::Create(Ctx, "utf8.ascii", HostFn);
-                    Builder.CreateCondBr(Builder.CreateICmpULT(B0, llvm::ConstantInt::get(I8Ty, 0x80U)), AsciiBB, Check2BB);
-
-                    Builder.SetInsertPoint(AsciiBB);
-                    Builder.CreateStore(Builder.CreateAdd(Pos, llvm::ConstantInt::get(USizeTy, 1U)), PosSlot);
-                    Builder.CreateBr(ScanBB);
-
-                    Builder.SetInsertPoint(Check2BB);
-                    llvm::BasicBlock* Lead2BB = llvm::BasicBlock::Create(Ctx, "utf8.l2", HostFn);
-                    Builder.CreateCondBr(InRange(Builder, B0, 0xC2U, 0xDFU), Lead2BB, Check3BB);
-
-                    Builder.SetInsertPoint(Lead2BB);
-                    llvm::Value* B1_2 = Builder.CreateLoad(I8Ty, Builder.CreateGEP(I8Ty, RawStrPtr, Builder.CreateAdd(Pos, llvm::ConstantInt::get(USizeTy, 1U))));
-                    llvm::BasicBlock* Ok2BB = llvm::BasicBlock::Create(Ctx, "utf8.ok2", HostFn);
-                    Builder.CreateCondBr(InRange(Builder, B1_2, 0x80U, 0xBFU), Ok2BB, InvalidBB);
-                    Builder.SetInsertPoint(Ok2BB);
-                    Builder.CreateStore(Builder.CreateAdd(Pos, llvm::ConstantInt::get(USizeTy, 2U)), PosSlot);
-                    Builder.CreateBr(ScanBB);
-
-                    Builder.SetInsertPoint(Check3BB);
-                    llvm::BasicBlock* Lead3BB = llvm::BasicBlock::Create(Ctx, "utf8.l3", HostFn);
-                    Builder.CreateCondBr(InRange(Builder, B0, 0xE0U, 0xEFU), Lead3BB, Check4BB);
-
-                    Builder.SetInsertPoint(Lead3BB);
-                    llvm::Value* B1_3 = Builder.CreateLoad(I8Ty, Builder.CreateGEP(I8Ty, RawStrPtr, Builder.CreateAdd(Pos, llvm::ConstantInt::get(USizeTy, 1U))));
-                    llvm::Value* B1Lo3 = Builder.CreateSelect(Builder.CreateICmpEQ(B0, llvm::ConstantInt::get(I8Ty, 0xE0U)), llvm::ConstantInt::get(I8Ty, 0xA0U), llvm::ConstantInt::get(I8Ty, 0x80U));
-                    llvm::Value* B1Hi3 = Builder.CreateSelect(Builder.CreateICmpEQ(B0, llvm::ConstantInt::get(I8Ty, 0xEDU)), llvm::ConstantInt::get(I8Ty, 0x9FU), llvm::ConstantInt::get(I8Ty, 0xBFU));
-                    llvm::Value* B1Ok3 = Builder.CreateAnd(Builder.CreateICmpUGE(B1_3, B1Lo3), Builder.CreateICmpULE(B1_3, B1Hi3));
-                    llvm::BasicBlock* Check3B2BB = llvm::BasicBlock::Create(Ctx, "utf8.l3b2", HostFn);
-                    Builder.CreateCondBr(B1Ok3, Check3B2BB, InvalidBB);
-
-                    Builder.SetInsertPoint(Check3B2BB);
-                    llvm::Value* B2_3 = Builder.CreateLoad(I8Ty, Builder.CreateGEP(I8Ty, RawStrPtr, Builder.CreateAdd(Pos, llvm::ConstantInt::get(USizeTy, 2U))));
-                    llvm::BasicBlock* Ok3BB = llvm::BasicBlock::Create(Ctx, "utf8.ok3", HostFn);
-                    Builder.CreateCondBr(InRange(Builder, B2_3, 0x80U, 0xBFU), Ok3BB, InvalidBB);
-                    Builder.SetInsertPoint(Ok3BB);
-                    Builder.CreateStore(Builder.CreateAdd(Pos, llvm::ConstantInt::get(USizeTy, 3U)), PosSlot);
-                    Builder.CreateBr(ScanBB);
-
-                    Builder.SetInsertPoint(Check4BB);
-                    llvm::BasicBlock* Lead4BB = llvm::BasicBlock::Create(Ctx, "utf8.l4", HostFn);
-                    Builder.CreateCondBr(InRange(Builder, B0, 0xF0U, 0xF4U), Lead4BB, InvalidBB);
-
-                    Builder.SetInsertPoint(Lead4BB);
-                    llvm::Value* B1_4 = Builder.CreateLoad(I8Ty, Builder.CreateGEP(I8Ty, RawStrPtr, Builder.CreateAdd(Pos, llvm::ConstantInt::get(USizeTy, 1U))));
-                    llvm::Value* B1Lo4 = Builder.CreateSelect(Builder.CreateICmpEQ(B0, llvm::ConstantInt::get(I8Ty, 0xF0U)), llvm::ConstantInt::get(I8Ty, 0x90U), llvm::ConstantInt::get(I8Ty, 0x80U));
-                    llvm::Value* B1Hi4 = Builder.CreateSelect(Builder.CreateICmpEQ(B0, llvm::ConstantInt::get(I8Ty, 0xF4U)), llvm::ConstantInt::get(I8Ty, 0x8FU), llvm::ConstantInt::get(I8Ty, 0xBFU));
-                    llvm::Value* B1Ok4 = Builder.CreateAnd(Builder.CreateICmpUGE(B1_4, B1Lo4), Builder.CreateICmpULE(B1_4, B1Hi4));
-                    llvm::BasicBlock* Check4B2BB = llvm::BasicBlock::Create(Ctx, "utf8.l4b2", HostFn);
-                    Builder.CreateCondBr(B1Ok4, Check4B2BB, InvalidBB);
-
-                    Builder.SetInsertPoint(Check4B2BB);
-                    llvm::Value* B2_4 = Builder.CreateLoad(I8Ty, Builder.CreateGEP(I8Ty, RawStrPtr, Builder.CreateAdd(Pos, llvm::ConstantInt::get(USizeTy, 2U))));
-                    llvm::BasicBlock* Check4B3BB = llvm::BasicBlock::Create(Ctx, "utf8.l4b3", HostFn);
-                    Builder.CreateCondBr(InRange(Builder, B2_4, 0x80U, 0xBFU), Check4B3BB, InvalidBB);
-
-                    Builder.SetInsertPoint(Check4B3BB);
-                    llvm::Value* B3_4 = Builder.CreateLoad(I8Ty, Builder.CreateGEP(I8Ty, RawStrPtr, Builder.CreateAdd(Pos, llvm::ConstantInt::get(USizeTy, 3U))));
-                    llvm::BasicBlock* Ok4BB = llvm::BasicBlock::Create(Ctx, "utf8.ok4", HostFn);
-                    Builder.CreateCondBr(InRange(Builder, B3_4, 0x80U, 0xBFU), Ok4BB, InvalidBB);
-                    Builder.SetInsertPoint(Ok4BB);
-                    Builder.CreateStore(Builder.CreateAdd(Pos, llvm::ConstantInt::get(USizeTy, 4U)), PosSlot);
-                    Builder.CreateBr(ScanBB);
-
-                    Builder.SetInsertPoint(ValidCopyBB);
-                    llvm::Value* ByteLen = Builder.CreateLoad(USizeTy, PosSlot);
-                    llvm::Value* Buf = Builder.CreateCall(HeapAllocFn, {Builder.CreateAdd(ByteLen, llvm::ConstantInt::get(USizeTy, 1U)), llvm::ConstantInt::get(USizeTy, 1U)});
-                    Builder.CreateMemCpy(Buf, llvm::Align(1U), RawStrPtr, llvm::Align(1U), ByteLen);
-                    Builder.CreateStore(llvm::ConstantInt::get(I8Ty, 0U), Builder.CreateGEP(I8Ty, Buf, ByteLen));
-                    Builder.CreateStore(Buf, DecodedBufSlot);
-                    Builder.CreateStore(ByteLen, DecodedLenSlot);
-                    Builder.CreateBr(StoreStrBB);
-                }
-                else
-                {
-                    // Windows MSVC wmain: strict UTF-16 -> UTF-8 two-pass validation and encoding.
-                    llvm::AllocaInst* WPosSlot = Builder.CreateAlloca(USizeTy, nullptr, "utf16.wpos");
-                    llvm::AllocaInst* OutLenSlot = Builder.CreateAlloca(USizeTy, nullptr, "utf16.outlen");
-                    Builder.CreateStore(llvm::ConstantInt::get(USizeTy, 0U), WPosSlot);
-                    Builder.CreateStore(llvm::ConstantInt::get(USizeTy, 0U), OutLenSlot);
-                    llvm::BasicBlock* CountLoopBB = llvm::BasicBlock::Create(Ctx, "utf16.count", HostFn);
-                    llvm::BasicBlock* CountNzBB = llvm::BasicBlock::Create(Ctx, "utf16.count.nz", HostFn);
-                    llvm::BasicBlock* CountLowBB = llvm::BasicBlock::Create(Ctx, "utf16.count.low", HostFn);
-                    llvm::BasicBlock* CountHighBB = llvm::BasicBlock::Create(Ctx, "utf16.count.hi", HostFn);
-                    llvm::BasicBlock* CountSurrBB = llvm::BasicBlock::Create(Ctx, "utf16.count.surr", HostFn);
-                    llvm::BasicBlock* CountHighSurrBB = llvm::BasicBlock::Create(Ctx, "utf16.count.hsurr", HostFn);
-                    llvm::BasicBlock* CountBmp3BB = llvm::BasicBlock::Create(Ctx, "utf16.count.bmp3", HostFn);
-                    llvm::BasicBlock* AllocUtf8BB = llvm::BasicBlock::Create(Ctx, "utf16.alloc", HostFn);
-                    Builder.CreateBr(CountLoopBB);
-
-                    Builder.SetInsertPoint(CountLoopBB);
-                    llvm::Value* WPos = Builder.CreateLoad(USizeTy, WPosSlot);
-                    llvm::Value* Unit = Builder.CreateLoad(I16Ty, Builder.CreateGEP(I16Ty, RawStrPtr, WPos));
-                    Builder.CreateCondBr(Builder.CreateICmpEQ(Unit, llvm::ConstantInt::get(I16Ty, 0U)), AllocUtf8BB, CountNzBB);
-
-                    Builder.SetInsertPoint(CountNzBB);
-                    llvm::BasicBlock* Count1BB = llvm::BasicBlock::Create(Ctx, "utf16.c1", HostFn);
-                    Builder.CreateCondBr(Builder.CreateICmpULT(Unit, llvm::ConstantInt::get(I16Ty, 0x80U)), Count1BB, CountLowBB);
-                    Builder.SetInsertPoint(Count1BB);
-                    Builder.CreateStore(Builder.CreateAdd(Builder.CreateLoad(USizeTy, OutLenSlot), llvm::ConstantInt::get(USizeTy, 1U)), OutLenSlot);
-                    Builder.CreateStore(Builder.CreateAdd(WPos, llvm::ConstantInt::get(USizeTy, 1U)), WPosSlot);
-                    Builder.CreateBr(CountLoopBB);
-
-                    Builder.SetInsertPoint(CountLowBB);
-                    llvm::BasicBlock* Count2BB = llvm::BasicBlock::Create(Ctx, "utf16.c2", HostFn);
-                    Builder.CreateCondBr(Builder.CreateICmpULT(Unit, llvm::ConstantInt::get(I16Ty, 0x800U)), Count2BB, CountHighBB);
-                    Builder.SetInsertPoint(Count2BB);
-                    Builder.CreateStore(Builder.CreateAdd(Builder.CreateLoad(USizeTy, OutLenSlot), llvm::ConstantInt::get(USizeTy, 2U)), OutLenSlot);
-                    Builder.CreateStore(Builder.CreateAdd(WPos, llvm::ConstantInt::get(USizeTy, 1U)), WPosSlot);
-                    Builder.CreateBr(CountLoopBB);
-
-                    Builder.SetInsertPoint(CountHighBB);
-                    llvm::Value* IsSurr = Builder.CreateAnd(Builder.CreateICmpUGE(Unit, llvm::ConstantInt::get(I16Ty, 0xD800U)), Builder.CreateICmpULE(Unit, llvm::ConstantInt::get(I16Ty, 0xDFFFU)));
-                    Builder.CreateCondBr(IsSurr, CountSurrBB, CountBmp3BB);
-
-                    Builder.SetInsertPoint(CountSurrBB);
-                    llvm::Value* IsHiSurr = Builder.CreateICmpULE(Unit, llvm::ConstantInt::get(I16Ty, 0xDBFFU));
-                    Builder.CreateCondBr(IsHiSurr, CountHighSurrBB, InvalidBB);
-
-                    Builder.SetInsertPoint(CountHighSurrBB);
-                    llvm::Value* NextUnit = Builder.CreateLoad(I16Ty, Builder.CreateGEP(I16Ty, RawStrPtr, Builder.CreateAdd(WPos, llvm::ConstantInt::get(USizeTy, 1U))));
-                    llvm::Value* IsLoSurr = Builder.CreateAnd(Builder.CreateICmpUGE(NextUnit, llvm::ConstantInt::get(I16Ty, 0xDC00U)), Builder.CreateICmpULE(NextUnit, llvm::ConstantInt::get(I16Ty, 0xDFFFU)));
-                    llvm::BasicBlock* Count4BB = llvm::BasicBlock::Create(Ctx, "utf16.c4", HostFn);
-                    Builder.CreateCondBr(IsLoSurr, Count4BB, InvalidBB);
-                    Builder.SetInsertPoint(Count4BB);
-                    Builder.CreateStore(Builder.CreateAdd(Builder.CreateLoad(USizeTy, OutLenSlot), llvm::ConstantInt::get(USizeTy, 4U)), OutLenSlot);
-                    Builder.CreateStore(Builder.CreateAdd(WPos, llvm::ConstantInt::get(USizeTy, 2U)), WPosSlot);
-                    Builder.CreateBr(CountLoopBB);
-
-                    Builder.SetInsertPoint(CountBmp3BB);
-                    Builder.CreateStore(Builder.CreateAdd(Builder.CreateLoad(USizeTy, OutLenSlot), llvm::ConstantInt::get(USizeTy, 3U)), OutLenSlot);
-                    Builder.CreateStore(Builder.CreateAdd(WPos, llvm::ConstantInt::get(USizeTy, 1U)), WPosSlot);
-                    Builder.CreateBr(CountLoopBB);
-
-                    // Pass 2: allocate and write validated UTF-8 bytes.
-                    Builder.SetInsertPoint(AllocUtf8BB);
-                    llvm::Value* TotalUtf8 = Builder.CreateLoad(USizeTy, OutLenSlot);
-                    llvm::Value* Buf = Builder.CreateCall(HeapAllocFn, {Builder.CreateAdd(TotalUtf8, llvm::ConstantInt::get(USizeTy, 1U)), llvm::ConstantInt::get(USizeTy, 1U)});
-                    llvm::AllocaInst* WritePosSlot = Builder.CreateAlloca(USizeTy, nullptr, "utf16.outpos");
-                    Builder.CreateStore(llvm::ConstantInt::get(USizeTy, 0U), WPosSlot);
-                    Builder.CreateStore(llvm::ConstantInt::get(USizeTy, 0U), WritePosSlot);
-                    llvm::BasicBlock* EncLoopBB = llvm::BasicBlock::Create(Ctx, "utf16.enc", HostFn);
-                    llvm::BasicBlock* EncNzBB = llvm::BasicBlock::Create(Ctx, "utf16.enc.nz", HostFn);
-                    llvm::BasicBlock* Enc1BB = llvm::BasicBlock::Create(Ctx, "utf16.enc1", HostFn);
-                    llvm::BasicBlock* EncLowBB = llvm::BasicBlock::Create(Ctx, "utf16.enc.low", HostFn);
-                    llvm::BasicBlock* Enc2BB = llvm::BasicBlock::Create(Ctx, "utf16.enc2", HostFn);
-                    llvm::BasicBlock* EncHighBB = llvm::BasicBlock::Create(Ctx, "utf16.enc.hi", HostFn);
-                    llvm::BasicBlock* Enc4BB = llvm::BasicBlock::Create(Ctx, "utf16.enc4", HostFn);
-                    llvm::BasicBlock* Enc3BB = llvm::BasicBlock::Create(Ctx, "utf16.enc3", HostFn);
-                    llvm::BasicBlock* EncDoneBB = llvm::BasicBlock::Create(Ctx, "utf16.enc.done", HostFn);
-                    Builder.CreateBr(EncLoopBB);
-
-                    Builder.SetInsertPoint(EncLoopBB);
-                    llvm::Value* EWPos = Builder.CreateLoad(USizeTy, WPosSlot);
-                    llvm::Value* EOutPos = Builder.CreateLoad(USizeTy, WritePosSlot);
-                    llvm::Value* EUnit = Builder.CreateLoad(I16Ty, Builder.CreateGEP(I16Ty, RawStrPtr, EWPos));
-                    Builder.CreateCondBr(Builder.CreateICmpEQ(EUnit, llvm::ConstantInt::get(I16Ty, 0U)), EncDoneBB, EncNzBB);
-
-                    Builder.SetInsertPoint(EncNzBB);
-                    Builder.CreateCondBr(Builder.CreateICmpULT(EUnit, llvm::ConstantInt::get(I16Ty, 0x80U)), Enc1BB, EncLowBB);
-
-                    Builder.SetInsertPoint(Enc1BB);
-                    Builder.CreateStore(Builder.CreateTrunc(EUnit, I8Ty), Builder.CreateGEP(I8Ty, Buf, EOutPos));
-                    Builder.CreateStore(Builder.CreateAdd(EOutPos, llvm::ConstantInt::get(USizeTy, 1U)), WritePosSlot);
-                    Builder.CreateStore(Builder.CreateAdd(EWPos, llvm::ConstantInt::get(USizeTy, 1U)), WPosSlot);
-                    Builder.CreateBr(EncLoopBB);
-
-                    Builder.SetInsertPoint(EncLowBB);
-                    Builder.CreateCondBr(Builder.CreateICmpULT(EUnit, llvm::ConstantInt::get(I16Ty, 0x800U)), Enc2BB, EncHighBB);
-
-                    Builder.SetInsertPoint(Enc2BB);
-                    llvm::Value* U32_2 = Builder.CreateZExt(EUnit, I32Ty);
-                    Builder.CreateStore(Builder.CreateTrunc(Builder.CreateOr(llvm::ConstantInt::get(I32Ty, 0xC0U), Builder.CreateLShr(U32_2, 6U)), I8Ty), Builder.CreateGEP(I8Ty, Buf, EOutPos));
-                    Builder.CreateStore(Builder.CreateTrunc(Builder.CreateOr(llvm::ConstantInt::get(I32Ty, 0x80U), Builder.CreateAnd(U32_2, 0x3FU)), I8Ty), Builder.CreateGEP(I8Ty, Buf, Builder.CreateAdd(EOutPos, llvm::ConstantInt::get(USizeTy, 1U))));
-                    Builder.CreateStore(Builder.CreateAdd(EOutPos, llvm::ConstantInt::get(USizeTy, 2U)), WritePosSlot);
-                    Builder.CreateStore(Builder.CreateAdd(EWPos, llvm::ConstantInt::get(USizeTy, 1U)), WPosSlot);
-                    Builder.CreateBr(EncLoopBB);
-
-                    Builder.SetInsertPoint(EncHighBB);
-                    llvm::Value* EIsHiSurr = Builder.CreateAnd(Builder.CreateICmpUGE(EUnit, llvm::ConstantInt::get(I16Ty, 0xD800U)), Builder.CreateICmpULE(EUnit, llvm::ConstantInt::get(I16Ty, 0xDBFFU)));
-                    Builder.CreateCondBr(EIsHiSurr, Enc4BB, Enc3BB);
-
-                    Builder.SetInsertPoint(Enc4BB);
-                    llvm::Value* EUnit2 = Builder.CreateLoad(I16Ty, Builder.CreateGEP(I16Ty, RawStrPtr, Builder.CreateAdd(EWPos, llvm::ConstantInt::get(USizeTy, 1U))));
-                    llvm::Value* HiPart = Builder.CreateShl(Builder.CreateSub(Builder.CreateZExt(EUnit, I32Ty), llvm::ConstantInt::get(I32Ty, 0xD800U)), 10U);
-                    llvm::Value* LoPart = Builder.CreateSub(Builder.CreateZExt(EUnit2, I32Ty), llvm::ConstantInt::get(I32Ty, 0xDC00U));
-                    llvm::Value* Cp = Builder.CreateAdd(llvm::ConstantInt::get(I32Ty, 0x10000U), Builder.CreateOr(HiPart, LoPart));
-                    Builder.CreateStore(Builder.CreateTrunc(Builder.CreateOr(llvm::ConstantInt::get(I32Ty, 0xF0U), Builder.CreateLShr(Cp, 18U)), I8Ty), Builder.CreateGEP(I8Ty, Buf, EOutPos));
-                    Builder.CreateStore(Builder.CreateTrunc(Builder.CreateOr(llvm::ConstantInt::get(I32Ty, 0x80U), Builder.CreateAnd(Builder.CreateLShr(Cp, 12U), 0x3FU)), I8Ty), Builder.CreateGEP(I8Ty, Buf, Builder.CreateAdd(EOutPos, llvm::ConstantInt::get(USizeTy, 1U))));
-                    Builder.CreateStore(Builder.CreateTrunc(Builder.CreateOr(llvm::ConstantInt::get(I32Ty, 0x80U), Builder.CreateAnd(Builder.CreateLShr(Cp, 6U), 0x3FU)), I8Ty), Builder.CreateGEP(I8Ty, Buf, Builder.CreateAdd(EOutPos, llvm::ConstantInt::get(USizeTy, 2U))));
-                    Builder.CreateStore(Builder.CreateTrunc(Builder.CreateOr(llvm::ConstantInt::get(I32Ty, 0x80U), Builder.CreateAnd(Cp, 0x3FU)), I8Ty), Builder.CreateGEP(I8Ty, Buf, Builder.CreateAdd(EOutPos, llvm::ConstantInt::get(USizeTy, 3U))));
-                    Builder.CreateStore(Builder.CreateAdd(EOutPos, llvm::ConstantInt::get(USizeTy, 4U)), WritePosSlot);
-                    Builder.CreateStore(Builder.CreateAdd(EWPos, llvm::ConstantInt::get(USizeTy, 2U)), WPosSlot);
-                    Builder.CreateBr(EncLoopBB);
-
-                    Builder.SetInsertPoint(Enc3BB);
-                    llvm::Value* U32_3 = Builder.CreateZExt(EUnit, I32Ty);
-                    Builder.CreateStore(Builder.CreateTrunc(Builder.CreateOr(llvm::ConstantInt::get(I32Ty, 0xE0U), Builder.CreateLShr(U32_3, 12U)), I8Ty), Builder.CreateGEP(I8Ty, Buf, EOutPos));
-                    Builder.CreateStore(Builder.CreateTrunc(Builder.CreateOr(llvm::ConstantInt::get(I32Ty, 0x80U), Builder.CreateAnd(Builder.CreateLShr(U32_3, 6U), 0x3FU)), I8Ty), Builder.CreateGEP(I8Ty, Buf, Builder.CreateAdd(EOutPos, llvm::ConstantInt::get(USizeTy, 1U))));
-                    Builder.CreateStore(Builder.CreateTrunc(Builder.CreateOr(llvm::ConstantInt::get(I32Ty, 0x80U), Builder.CreateAnd(U32_3, 0x3FU)), I8Ty), Builder.CreateGEP(I8Ty, Buf, Builder.CreateAdd(EOutPos, llvm::ConstantInt::get(USizeTy, 2U))));
-                    Builder.CreateStore(Builder.CreateAdd(EOutPos, llvm::ConstantInt::get(USizeTy, 3U)), WritePosSlot);
-                    Builder.CreateStore(Builder.CreateAdd(EWPos, llvm::ConstantInt::get(USizeTy, 1U)), WPosSlot);
-                    Builder.CreateBr(EncLoopBB);
-
-                    Builder.SetInsertPoint(EncDoneBB);
-                    Builder.CreateStore(llvm::ConstantInt::get(I8Ty, 0U), Builder.CreateGEP(I8Ty, Buf, TotalUtf8));
-                    Builder.CreateStore(Buf, DecodedBufSlot);
-                    Builder.CreateStore(TotalUtf8, DecodedLenSlot);
-                    Builder.CreateBr(StoreStrBB);
-                }
-
-                // Store constructed heap string at ArrPtr[CurIdx] and advance loop.
-                Builder.SetInsertPoint(StoreStrBB);
-                llvm::Value* StoreIdx = Builder.CreateLoad(USizeTy, IdxSlot);
-                llvm::Value* ElemPtr = Builder.CreateGEP(StrLlvmTy, ArrPtr, StoreIdx);
-                Builder.CreateAlignedStore(Builder.CreateLoad(PtrTy, DecodedBufSlot), Builder.CreateStructGEP(StrLlvmTy, ElemPtr, 0U), llvm::Align(PtrBytes));
-                Builder.CreateAlignedStore(Builder.CreateLoad(USizeTy, DecodedLenSlot), Builder.CreateStructGEP(StrLlvmTy, ElemPtr, 1U), llvm::Align(PtrBytes));
-                Builder.CreateStore(Builder.CreateAdd(StoreIdx, llvm::ConstantInt::get(USizeTy, 1U)), IdxSlot);
+                Builder.SetInsertPoint(StepBB);
+                Builder.CreateStore(Builder.CreateAdd(CurIdx, llvm::ConstantInt::get(USizeTy, 1U)), IdxSlot);
                 Builder.CreateBr(LoopCondBB);
 
                 const auto EmitReverseFree = [&](llvm::IRBuilder<>& B, llvm::Value* CountToFree, std::string_view Prefix)
@@ -940,28 +734,8 @@ namespace ink::codegen
                 Storage = LlvmMod.getNamedGlobal(formatAotLlvmGlobalName(Symbol.Name, Symbol.IsExplicitFfi));
             }
             auto* Register = Functions.getOrDeclareRuntime(hir::runtime::RegisterGlobalDtor);
-            const auto DropName = Mangler.mangleDropInPlace(Global->Type);
-            INK_RETURN_UNEXPECTED_IF(!Storage || !Register || DropName.empty(), FunctionFailure("invalid global cleanup registration"));
-            auto* DropType = llvm::FunctionType::get(Builder.getVoidTy(), {Builder.getPtrTy()}, false);
-            auto* Drop = LlvmMod.getFunction(DropName);
-            INK_RETURN_UNEXPECTED_IF(Drop && Drop->getFunctionType() != DropType, moduleDiagnostic(LlvmMod, "incompatible global cleanup entry"));
-            if (!Drop)
-            {
-                // Use one adapter per actual type. The cleanup emitter follows
-                // the same field/element order as a local object's destructor.
-                Drop = llvm::Function::Create(DropType, llvm::GlobalValue::InternalLinkage, DropName, &LlvmMod);
-                llvm::IRBuilder<> DropBuilder(llvm::BasicBlock::Create(LlvmMod.getContext(), "entry", Drop));
-                Functions.ActiveBody = Global->DynamicInitBody;
-                Functions.ActiveFunction = Drop;
-                Functions.emitDrop(Global->Type, {Drop->getArg(0U), Functions.alignmentOfType(Global->Type)}, DropBuilder);
-                Functions.ActiveFunction = nullptr;
-                Functions.ActiveBody = nullptr;
-                INK_RETURN_UNEXPECTED_IF(Functions.Failed, FunctionFailure("cannot emit global cleanup entry"));
-                if (Functions.canEmit(DropBuilder))
-                {
-                    DropBuilder.CreateRetVoid();
-                }
-            }
+            INK_RETURN_UNEXPECTED_IF(!Storage || !Register, FunctionFailure("invalid global cleanup registration"));
+            INK_TRY_ASSIGN(auto* Drop, EnsureGlobalDropThunk(Global->Type, false, Global->DynamicInitBody));
             Builder.CreateCall(Register, {Storage, Drop});
             return {};
         };

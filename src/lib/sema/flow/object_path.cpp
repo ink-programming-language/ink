@@ -176,6 +176,7 @@ namespace ink::sema
                     {
                         checkDestructorReads(Action.TargetSlot, State);
                     }
+                    checkGuardCleanup(Action.TargetSlot, State, EmitDiags || CheckingExitBorrows);
                     verifyRestoration(Scope, State, Exit, EmitDiags, Action.TargetSlot);
                 }
                 if (Action.Kind == hir::CleanupActionKind::DeferStmtBlock && Action.DeferBody && I <= DeferEnds[Scope.Index])

@@ -72,5 +72,6 @@
     "ToolchainInkcCliTest.EndToEndCliEmitsVerifyAndIoErrors": ["INK-D0006"],
     "ToolchainUiVerifierTest.CommentExtractionOrderStringsAndBlockComments": ["INK-D0012"],
     "ToolchainUiVerifierTest.RejectsNextLineAliases": ["INK-D0012"],
-    "ToolchainUiVerifierTest.Utf8ByteColumnsCrossFileAttributionAndDuplicateMatching": ["INK-D0012"]
+    "ToolchainUiVerifierTest.Utf8ByteColumnsCrossFileAttributionAndDuplicateMatching": ["INK-D0012"],
+    "TypeResolutionTest.RejectsBareInterfaceByValue": ["INK-S0402"]
 }

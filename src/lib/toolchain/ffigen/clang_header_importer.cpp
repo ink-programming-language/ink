@@ -1,3 +1,4 @@
+#include "ink/lexical/identifier.h"
 #include "ink/toolchain/ffigen/clang_header_importer.h"
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
@@ -25,15 +26,6 @@ namespace ink::toolchain::ffigen
     {
         namespace fs = std::filesystem;
 
-        fs::path toFsPath(std::string_view Text)
-        {
-            if (auto Parsed = core::pathFromUtf8(Text))
-            {
-                return std::move(*Parsed);
-            }
-            return fs::path(std::string(Text));
-        }
-
         // Exception-free pattern matcher supporting `^`, `$`, `.*`, `.+`, `*`, `?`, `|`, and substring matching.
         bool matchSimpleAtom(std::string_view Pattern, std::string_view Text) noexcept
         {
@@ -45,6 +37,14 @@ namespace ink::toolchain::ffigen
             {
                 if (P + 1U < Pattern.size() && Pattern[P] == '.' && Pattern[P + 1U] == '*')
                 {
+                    StarP = P;
+                    StarT = T;
+                    P += 2U;
+                }
+                else if (P + 1U < Pattern.size() && Pattern[P] == '.' && Pattern[P + 1U] == '+')
+                {
+                    // `.+` requires at least one character, then matches zero or more.
+                    ++T;
                     StarP = P;
                     StarT = T;
                     P += 2U;
@@ -62,8 +62,8 @@ namespace ink::toolchain::ffigen
                 }
                 else if (StarP != std::string_view::npos)
                 {
-                    const bool IsDotStar = (StarP + 1U < Pattern.size() && Pattern[StarP] == '.' && Pattern[StarP + 1U] == '*');
-                    P = StarP + (IsDotStar ? 2U : 1U);
+                    const bool IsTwoCharWild = (StarP + 1U < Pattern.size() && Pattern[StarP] == '.' && (Pattern[StarP + 1U] == '*' || Pattern[StarP + 1U] == '+'));
+                    P = StarP + (IsTwoCharWild ? 2U : 1U);
                     T = ++StarT;
                 }
                 else
@@ -89,7 +89,7 @@ namespace ink::toolchain::ffigen
             return P == Pattern.size();
         }
 
-        bool matchesSinglePattern(std::string_view Pattern, std::string_view Text) noexcept
+        bool matchesSinglePattern(std::string_view Pattern, std::string_view Text)
         {
             if (Pattern.empty())
             {
@@ -144,7 +144,7 @@ namespace ink::toolchain::ffigen
             return false;
         }
 
-        bool matchesAny(std::span<const std::string> Patterns, std::string_view Text) noexcept
+        bool matchesAny(std::span<const std::string> Patterns, std::string_view Text)
         {
             for (const std::string& Pat : Patterns)
             {
@@ -185,65 +185,6 @@ namespace ink::toolchain::ffigen
             return std::nullopt;
         }
 
-        bool isInkKeyword(std::string_view Name) noexcept
-        {
-            static constexpr std::string_view Keywords[] = {
-                "as",
-                "async",
-                "await",
-                "break",
-                "case",
-                "class",
-                "comptime",
-                "const",
-                "continue",
-                "default",
-                "defer",
-                "else",
-                "enum",
-                "extend",
-                "false",
-                "for",
-                "func",
-                "if",
-                "import",
-                "in",
-                "interface",
-                "is",
-                "match",
-                "move",
-                "mut",
-                "new",
-                "null",
-                "override",
-                "private",
-                "public",
-                "return",
-                "self",
-                "static",
-                "struct",
-                "super",
-                "switch",
-                "this",
-                "true",
-                "type",
-                "union",
-                "unsafe",
-                "var",
-                "virtual",
-                "void",
-                "while",
-            };
-            for (const std::string_view Kw : Keywords)
-            {
-                if (Name == Kw)
-                {
-                    return true;
-                }
-            }
-            return false;
-        }
-
         std::string safeInkIdent(std::string_view Raw)
         {
             std::string Out;
@@ -264,7 +205,7 @@ namespace ink::toolchain::ffigen
             {
                 Out.insert(Out.begin(), '_');
             }
-            if (isInkKeyword(Out))
+            if (lexical::isReservedIdentifier(Out))
             {
                 Out.push_back('_');
             }
@@ -584,7 +525,8 @@ namespace ink::toolchain::ffigen
         }
 
         std::error_code ExistEc;
-        if (HeaderPath.empty() || !fs::exists(toFsPath(HeaderPath), ExistEc))
+        const auto HeaderFile = core::pathFromUtf8(HeaderPath);
+        if (!HeaderFile || HeaderFile->empty() || !fs::exists(*HeaderFile, ExistEc))
         {
             return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolFfiImportParseFailed>({}, std::string(HeaderPath), "C header file does not exist"));
         }
@@ -610,52 +552,87 @@ namespace ink::toolchain::ffigen
             RawArgs.push_back(A.c_str());
         }
 
-        CXIndex Index = clang_createIndex(0, 0);
-        if (Index == nullptr)
+        struct ScopedCxIndex
+        {
+                CXIndex Value = nullptr;
+                ~ScopedCxIndex()
+                {
+                    if (Value != nullptr)
+                    {
+                        clang_disposeIndex(Value);
+                    }
+                }
+        };
+
+        struct ScopedCxTranslationUnit
+        {
+                CXTranslationUnit Value = nullptr;
+                ~ScopedCxTranslationUnit()
+                {
+                    if (Value != nullptr)
+                    {
+                        clang_disposeTranslationUnit(Value);
+                    }
+                }
+        };
+
+        struct ScopedCxDiagnostic
+        {
+                CXDiagnostic Value = nullptr;
+                ~ScopedCxDiagnostic()
+                {
+                    if (Value != nullptr)
+                    {
+                        clang_disposeDiagnostic(Value);
+                    }
+                }
+        };
+
+        struct ScopedCxTargetInfo
+        {
+                CXTargetInfo Value = nullptr;
+                ~ScopedCxTargetInfo()
+                {
+                    if (Value != nullptr)
+                    {
+                        clang_TargetInfo_dispose(Value);
+                    }
+                }
+        };
+
+        ScopedCxIndex Index{clang_createIndex(0, 0)};
+        if (Index.Value == nullptr)
         {
             return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolFfiImportParseFailed>({}, std::string(HeaderPath), "failed to initialize libclang index"));
         }
 
-        CXTranslationUnit Tu = nullptr;
+        ScopedCxTranslationUnit Tu;
         const std::string PathStr(HeaderPath);
-        const CXErrorCode ParseErr = clang_parseTranslationUnit2(Index, PathStr.c_str(), RawArgs.data(), static_cast<int>(RawArgs.size()), nullptr, 0, CXTranslationUnit_DetailedPreprocessingRecord | CXTranslationUnit_SkipFunctionBodies, &Tu);
-        if (ParseErr != CXError_Success || Tu == nullptr)
+        const CXErrorCode ParseErr = clang_parseTranslationUnit2(Index.Value, PathStr.c_str(), RawArgs.data(), static_cast<int>(RawArgs.size()), nullptr, 0, CXTranslationUnit_DetailedPreprocessingRecord | CXTranslationUnit_SkipFunctionBodies, &Tu.Value);
+        if (ParseErr != CXError_Success || Tu.Value == nullptr)
         {
-            if (Tu != nullptr)
-            {
-                clang_disposeTranslationUnit(Tu);
-            }
-            clang_disposeIndex(Index);
             return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolFfiImportParseFailed>({}, PathStr, "libclang failed to parse header (error code " + std::to_string(static_cast<int>(ParseErr)) + ")"));
         }
 
-        const unsigned NumDiags = clang_getNumDiagnostics(Tu);
+        const unsigned NumDiags = clang_getNumDiagnostics(Tu.Value);
         for (unsigned I = 0U; I < NumDiags; ++I)
         {
-            CXDiagnostic Diag = clang_getDiagnostic(Tu, I);
-            const CXDiagnosticSeverity Sev = clang_getDiagnosticSeverity(Diag);
+            ScopedCxDiagnostic Diag{clang_getDiagnostic(Tu.Value, I)};
+            const CXDiagnosticSeverity Sev = clang_getDiagnosticSeverity(Diag.Value);
             if (Sev == CXDiagnostic_Error || Sev == CXDiagnostic_Fatal)
             {
-                const std::string Msg = takeCxString(clang_formatDiagnostic(Diag, clang_defaultDiagnosticDisplayOptions()));
-                clang_disposeDiagnostic(Diag);
-                clang_disposeTranslationUnit(Tu);
-                clang_disposeIndex(Index);
+                const std::string Msg = takeCxString(clang_formatDiagnostic(Diag.Value, clang_defaultDiagnosticDisplayOptions()));
                 return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolFfiImportParseFailed>({}, PathStr, Msg));
             }
-            clang_disposeDiagnostic(Diag);
         }
 
         // Verify Clang's effective target ABI matches the Ink TargetContext (catches indirect/config-file overrides!).
-        CXTargetInfo TargetInfo = clang_getTranslationUnitTargetInfo(Tu);
-        if (TargetInfo != nullptr)
+        if (ScopedCxTargetInfo TargetInfo{clang_getTranslationUnitTargetInfo(Tu.Value)}; TargetInfo.Value != nullptr)
         {
-            const int PtrWidth = clang_TargetInfo_getPointerWidth(TargetInfo);
-            clang_TargetInfo_dispose(TargetInfo);
+            const int PtrWidth = clang_TargetInfo_getPointerWidth(TargetInfo.Value);
             const auto ExpectedPtrWidth = static_cast<std::uint32_t>(Target.pointerWidth());
             if (PtrWidth > 0 && static_cast<std::uint32_t>(PtrWidth) != ExpectedPtrWidth)
             {
-                clang_disposeTranslationUnit(Tu);
-                clang_disposeIndex(Index);
                 return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverInvalidTargetSpec>({}, Triple, "effective Clang pointer width (" + std::to_string(PtrWidth) + ") conflicts with Ink target pointer width (" + std::to_string(ExpectedPtrWidth) + ")"));
             }
         }
@@ -700,7 +677,7 @@ namespace ink::toolchain::ffigen
         };
 
         // Pass 1: collect all top-level records, enums, typedef aliases to anon structs/enums, functions, and globals.
-        CXCursor Root = clang_getTranslationUnitCursor(Tu);
+        CXCursor Root = clang_getTranslationUnitCursor(Tu.Value);
         struct VisitTopCtx
         {
                 ImporterState* State;
@@ -892,8 +869,6 @@ namespace ink::toolchain::ffigen
             const std::string RetInk = State.mapBuiltinOrSimpleType(Fn.ResultType, false, Fn.RawName + " -> return", ImportError);
             if (ImportError.has_value())
             {
-                clang_disposeTranslationUnit(Tu);
-                clang_disposeIndex(Index);
                 return std::unexpected(std::move(*ImportError));
             }
             std::ostringstream FLine;
@@ -910,8 +885,6 @@ namespace ink::toolchain::ffigen
                 const std::string ParamInk = State.mapBuiltinOrSimpleType(Fn.Params[I].second, false, Fn.RawName + " -> param '" + Fn.Params[I].first + "'", ImportError);
                 if (ImportError.has_value())
                 {
-                    clang_disposeTranslationUnit(Tu);
-                    clang_disposeIndex(Index);
                     return std::unexpected(std::move(*ImportError));
                 }
                 FLine << Fn.Params[I].first << ": " << ParamInk;
@@ -934,8 +907,6 @@ namespace ink::toolchain::ffigen
             const std::string TyInk = State.mapBuiltinOrSimpleType(V.VarType, false, "global '" + V.RawName + "'", ImportError);
             if (ImportError.has_value())
             {
-                clang_disposeTranslationUnit(Tu);
-                clang_disposeIndex(Index);
                 return std::unexpected(std::move(*ImportError));
             }
             std::ostringstream VLine;
@@ -981,8 +952,6 @@ namespace ink::toolchain::ffigen
                     const std::string FTy = State.mapBuiltinOrSimpleType(F.Type, false, Rec.InkName + "." + F.Name, ImportError);
                     if (ImportError.has_value())
                     {
-                        clang_disposeTranslationUnit(Tu);
-                        clang_disposeIndex(Index);
                         return std::unexpected(std::move(*ImportError));
                     }
                     MappedFields.emplace_back(F.Name, FTy);
@@ -1057,8 +1026,6 @@ namespace ink::toolchain::ffigen
             Out << F << "\n";
         }
 
-        clang_disposeTranslationUnit(Tu);
-        clang_disposeIndex(Index);
         return Out.str();
 #endif
     }

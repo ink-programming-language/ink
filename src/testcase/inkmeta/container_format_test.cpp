@@ -272,6 +272,64 @@ namespace ink::inkmeta::test
         EXPECT_EQ(MulOverflow.error().Kind, MetaErrorKind::CapacityExceeded);
     }
 
+    // A legal segmented blob can exceed the contiguous allocation budget. A short non-final chunk is a separate format error.
+    TEST(InkMetaContainerTest, BlobViewsSeparateChunkValidationAndReadBudget)
+    {
+        class VirtualChunk final : public FrozenBytes
+        {
+            public:
+                std::uint64_t size() const noexcept override
+                {
+                    return MaxRawByteBlobSize;
+                }
+
+                std::expected<void, MetaError> read(std::uint64_t Offset, std::span<std::uint8_t> Destination) const override
+                {
+                    EXPECT_LE(Offset + Destination.size(), size());
+                    EXPECT_LE(Destination.size(), 2U);
+                    for (auto& Byte : Destination)
+                    {
+                        Byte = 42U;
+                    }
+                    return {};
+                }
+        };
+        const auto Large = makeSegmentedFrozenBytes({std::make_shared<VirtualChunk>(), makeMemoryFrozenBytes(std::vector<std::uint8_t>{7U})});
+        EXPECT_EQ(Large->size(), MaxRawByteBlobSize + 1);
+        const auto OverBudget = readAllFrozenBytes(*Large);
+        ASSERT_FALSE(OverBudget);
+        EXPECT_EQ(OverBudget.error().Kind, MetaErrorKind::Io);
+        EXPECT_EQ(OverBudget.error().IoStage, MetaIoStage::Read);
+        std::array<std::uint8_t, 2> Boundary{};
+        ASSERT_TRUE(Large->read(MaxRawByteBlobSize - 1, Boundary));
+        EXPECT_EQ(Boundary.front(), 42U);
+        EXPECT_EQ(Boundary.back(), 7U);
+
+        auto Writer = buildHistoricalV10Writer();
+        RecordPayloadWriter Raw;
+        Raw.writeFramedBytes(Boundary);
+        const auto Leaf = Writer.appendRecord(MetaSectionKind::Names, MetaRecordKind::RawByteBlob, Raw.bytes());
+        ASSERT_TRUE(Leaf);
+        RecordPayloadWriter Chunked;
+        Chunked.writeULEB128(MaxRawByteBlobSize + Boundary.size());
+        Chunked.writeULEB32(2);
+        Chunked.writeLocalRef(*Leaf);
+        Chunked.writeLocalRef(*Leaf);
+        const auto Root = Writer.appendRecord(MetaSectionKind::Names, MetaRecordKind::ChunkedByteBlob, Chunked.bytes());
+        ASSERT_TRUE(Root);
+        const auto Sealed = Writer.seal(0, 0);
+        ASSERT_TRUE(Sealed);
+        const auto Reader = InkMetaContainerReader::openMemory(*Sealed);
+        ASSERT_TRUE(Reader);
+        const auto Bytes = readContainerBlobBytes(**Reader, *Leaf);
+        ASSERT_TRUE(Bytes);
+        EXPECT_EQ(*Bytes, std::vector<std::uint8_t>(Boundary.begin(), Boundary.end()));
+        const auto Invalid = readContainerBlobView(**Reader, *Root);
+        ASSERT_FALSE(Invalid);
+        EXPECT_EQ(Invalid.error().Kind, MetaErrorKind::InvalidRecordPayload);
+        EXPECT_EQ(Invalid.error().RecordIndex, Leaf->RecordIndex);
+    }
+
     // Verify container seal, exact PayloadHash64 tamper detection (INK-M0001), optional vs required unknown section handling, and feature mask policy (INK-M0003).
     TEST(InkMetaContainerTest, ContainerSealVerifyTamperUnknownSectionsAndFeatureMask)
     {
@@ -409,6 +467,14 @@ namespace ink::inkmeta::test
             ASSERT_NE(Pos, std::string::npos);
             Mut.replace(Pos, 18U, "\"format_minor\": 12");
             RunBadRegistry("stale_minor.json", Mut);
+        }
+        // 5. Redundant 'records' list inside a section entry violates record_kinds[*].section SSOT.
+        {
+            std::string Mut = BaseJson;
+            const std::size_t Pos = Mut.find("\"name\": \"Manifest\", \"required\": true");
+            ASSERT_NE(Pos, std::string::npos);
+            Mut.replace(Pos, 36U, "\"name\": \"Manifest\", \"required\": true, \"records\": [\"PackageManifest\"]");
+            RunBadRegistry("redundant_section_records.json", Mut);
         }
     }
 

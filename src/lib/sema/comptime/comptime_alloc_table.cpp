@@ -26,12 +26,6 @@ namespace ink::sema
             return core::makeDiagnosticBuilder<Kind>(Span, std::forward<Args>(Arguments)...).source(Source).build();
         }
 
-        std::uint64_t targetIsizeMax(const target::TargetContext& Target) noexcept
-        {
-            const unsigned Bits = static_cast<unsigned>(Target.pointerWidth());
-            return (std::uint64_t{1U} << (Bits - 1U)) - 1U;
-        }
-
         std::vector<std::uint64_t> fullPathKey(std::uint64_t SlotIdx, std::span<const std::uint64_t> SubPath)
         {
             std::vector<std::uint64_t> Key;
@@ -44,17 +38,6 @@ namespace ink::sema
         bool isPrefixOf(std::span<const std::uint64_t> Prefix, std::span<const std::uint64_t> Full) noexcept
         {
             return Prefix.size() <= Full.size() && std::equal(Prefix.begin(), Prefix.end(), Full.begin());
-        }
-
-        bool isDerivedOrSameClass(const hir::LayoutTable& Layouts, hir::TypeId Candidate, hir::TypeId Base) noexcept
-        {
-            for (hir::TypeId Cur = Candidate; Cur.valid();)
-            {
-                INK_RETURN_IF(Cur == Base, true);
-                const auto* Info = Layouts.findNominalInfo(Cur);
-                Cur = Info ? Info->DirectBaseType : hir::TypeId{};
-            }
-            return false;
         }
 
         bool implementsInterface(const hir::LayoutTable& Layouts, hir::TypeId ImplType, hir::TypeId InterfaceType) noexcept
@@ -357,7 +340,7 @@ namespace ink::sema
 
     std::expected<std::uint32_t, core::Diagnostic> ComptimeAllocTable::allocateHeapBlock(ComptimeAllocKind AllocKind, hir::TypeId ElemType, std::uint64_t Count, core::SourceId Source, core::SourceRange Span)
     {
-        const std::uint64_t MaxSignedSize = targetIsizeMax(Types.target());
+        const std::uint64_t MaxSignedSize = Types.target().maximumSignedPointerSizeValue();
         const bool IsStringOrClosure = AllocKind == ComptimeAllocKind::DynamicString || AllocKind == ComptimeAllocKind::ClosureEnv;
         const bool IsLogical = !IsStringOrClosure && Types.contains(ElemType) && (!Types.requiresTargetLayout(ElemType) || hir::hasTypeFlag(Types.get(ElemType).Flags, hir::TypeFlags::IsComptimeOnly));
 
@@ -755,7 +738,7 @@ namespace ink::sema
 
         if (IsSliceBase)
         {
-            if (Index > targetIsizeMax(Types.target()))
+            if (Index > Types.target().maximumSignedPointerSizeValue())
             {
                 return std::unexpected(makeError<core::DiagnosticKind::SemaComptimePtrOutOfBounds>(Source, Span));
             }
@@ -851,7 +834,7 @@ namespace ink::sema
     bool ComptimeAllocTable::containsSliceRange(const ConstPtrVal& Base, hir::TypeId ElementType, std::uint64_t Count, core::SourceId Source, core::SourceRange Span, const ConstValPool& Pool)
     {
         const auto Stride = byteSizeOfType(ElementType).value_or(1U);
-        if (Base.Position.IsRawOffset || !Stride || Count > targetIsizeMax(Types.target()) / Stride)
+        if (Base.Position.IsRawOffset || !Stride || Count > Types.target().maximumSignedPointerSizeValue() / Stride)
         {
             return false;
         }
@@ -1505,7 +1488,7 @@ namespace ink::sema
                     return makeError<core::DiagnosticKind::SemaComptimeDanglingBorrow>(Source, Span);
                 }
             }
-            if (Ptr.StaticClassViewType.valid() && Cur->DynamicClassType.valid() && !isDerivedOrSameClass(Layouts, Cur->DynamicClassType, Ptr.StaticClassViewType))
+            if (Ptr.StaticClassViewType.valid() && Cur->DynamicClassType.valid() && !Layouts.isDerivedOrSameClass(Cur->DynamicClassType, Ptr.StaticClassViewType))
             {
                 return makeError<core::DiagnosticKind::SemaComptimeDanglingBorrow>(Source, Span);
             }

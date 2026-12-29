@@ -1,3 +1,4 @@
+#include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/toolchain/ide/analysis_host.h"
 
 #include "ide_internal.h"
@@ -27,97 +28,12 @@ namespace ink::toolchain::ide
     {
         namespace fs = std::filesystem;
 
-        fs::path toFsPath(std::string_view Path)
-        {
-            if (auto Parsed = core::pathFromUtf8(Path))
-            {
-                return std::move(*Parsed);
-            }
-            return fs::path(std::string(Path));
-        }
-
         std::string toUtf8Path(const fs::path& Path)
         {
             const auto U8 = Path.u8string();
             std::string Text(reinterpret_cast<const char*>(U8.data()), U8.size());
             std::replace(Text.begin(), Text.end(), '\\', '/');
             return Text;
-        }
-
-        frontend::preprocessor::PreprocessorStandardOptions buildPreprocOptions(const workspace::PackageNode& Node, const workspace::WorkspaceGraph& Graph)
-        {
-            frontend::preprocessor::PreprocessorStandardOptions Opts;
-            Opts.Target = Graph.EffectiveTarget.Target;
-            Opts.Mode = (Graph.EffectiveProfile.BuildModeValue == driver::DriverBuildMode::Release) ? frontend::preprocessor::BuildMode::Release : frontend::preprocessor::BuildMode::Debug;
-            Opts.InkVersion = core::DefaultInkVersion;
-            for (const auto& [K, V] : Node.FeatureInputs)
-            {
-                Opts.FeatureEntries.emplace_back(K, V);
-            }
-            std::sort(Opts.FeatureEntries.begin(), Opts.FeatureEntries.end());
-            for (const auto& [K, V] : Node.EffectiveConfig)
-            {
-                if (const auto* B = std::get_if<bool>(&V))
-                {
-                    Opts.ConfigEntries.emplace_back(K, frontend::preprocessor::PreprocessorConfigValue{*B});
-                }
-                else if (const auto* I = std::get_if<std::int64_t>(&V))
-                {
-                    Opts.ConfigEntries.emplace_back(K, frontend::preprocessor::PreprocessorConfigValue{*I});
-                }
-                else if (const auto* S = std::get_if<std::string>(&V))
-                {
-                    Opts.ConfigEntries.emplace_back(K, frontend::preprocessor::PreprocessorConfigValue{*S});
-                }
-            }
-            std::sort(Opts.ConfigEntries.begin(), Opts.ConfigEntries.end(), [](const auto& A, const auto& B)
-                      {
-                          return A.first < B.first;
-                      });
-            return Opts;
-        }
-
-        std::vector<workspace::PackageSourceFile> buildPackageSourceFiles(const workspace::PackageNode& Node, const VirtualFileSystem& Vfs, std::unordered_map<std::string, DocumentSnapshot>& OutDocs, std::vector<std::string>& OutCanonicalPaths)
-        {
-            std::vector<workspace::PackageSourceFile> Out;
-            const fs::path SrcRoot = (Node.Manifest.SourceRootRelPath == ".") ? toFsPath(Node.Manifest.RootDir) : (toFsPath(Node.Manifest.RootDir) / toFsPath(Node.Manifest.SourceRootRelPath));
-            for (const std::string& File : Node.SourceFiles)
-            {
-                workspace::PackageSourceFile Entry;
-                Entry.PhysicalPath = toFsPath(File);
-                const std::string CanPath = VirtualFileSystem::normalizePath(File);
-                OutCanonicalPaths.push_back(CanPath);
-
-                std::error_code RelEc;
-                const fs::path Rel = fs::relative(Entry.PhysicalPath, SrcRoot, RelEc);
-                const fs::path EffectiveRel = RelEc ? Entry.PhysicalPath.lexically_relative(SrcRoot) : Rel;
-                const std::string FileName = toUtf8Path(EffectiveRel.filename());
-                Entry.IsDirectoryMod = (FileName == core::DirectoryModuleFile);
-                std::string ModPath = Node.Manifest.Name;
-                fs::path CompBase = EffectiveRel.parent_path();
-                if (!Entry.IsDirectoryMod)
-                {
-                    CompBase /= EffectiveRel.stem();
-                }
-                for (const auto& Part : CompBase)
-                {
-                    const std::string Seg = toUtf8Path(Part);
-                    if (!Seg.empty() && Seg != ".")
-                    {
-                        ModPath.push_back('.');
-                        ModPath.append(Seg);
-                    }
-                }
-                Entry.CanonicalModulePath = std::move(ModPath);
-
-                if (auto Cap = Vfs.capture(CanPath); Cap.has_value() && Cap->Utf8Text != nullptr)
-                {
-                    Entry.InMemoryContent = *Cap->Utf8Text;
-                    OutDocs[CanPath] = *Cap;
-                }
-                Out.push_back(std::move(Entry));
-            }
-            return Out;
         }
 
         FilePreprocInfo analyzeFileLexicalAndPreproc(const std::string& CanonicalPath, const std::string& PackageName, const DocumentSnapshot& Doc, const frontend::preprocessor::PreprocessorStandardOptions& PreprocOpts)
@@ -276,6 +192,15 @@ namespace ink::toolchain::ide
         {
             // Standalone single-file mode.
             const std::string CanPath = VirtualFileSystem::normalizePath(StandaloneCanonicalPath);
+            const auto FailPath = [&](const std::string& Name, const std::string& Reason)
+            {
+                NextData->DiagnosticsByPath[CanPath].push_back(core::makeDiagnostic<core::DiagnosticKind::WorkspaceCacheIoFailed>({}, Name, Reason));
+                LatestSnapshot = NextData;
+            };
+            if (CanPath.empty())
+            {
+                return FailPath(StandaloneCanonicalPath, "invalid standalone source path");
+            }
             DocumentSnapshot Doc;
             if (auto Cap = Vfs.capture(CanPath); Cap.has_value())
             {
@@ -287,9 +212,14 @@ namespace ink::toolchain::ide
             }
             NextData->Documents[CanPath] = Doc;
 
-            const fs::path FileFs = toFsPath(CanPath);
+            const fs::path FileFs = core::validatedPath(CanPath);
             const std::string PkgName = FileFs.stem().empty() ? std::string("main") : toUtf8Path(FileFs.stem());
-            const fs::path RootDir = FileFs.has_parent_path() ? FileFs.parent_path() : fs::current_path();
+            std::error_code CwdError;
+            const fs::path RootDir = FileFs.has_parent_path() ? FileFs.parent_path() : fs::current_path(CwdError);
+            if (CwdError)
+            {
+                return FailPath(CanPath, CwdError.message());
+            }
 
             target::TargetContext Target = target::TargetContext::native();
             std::string Triple = driver::TargetSpecResolver::hostDefaultTriple();
@@ -333,7 +263,12 @@ namespace ink::toolchain::ide
             driver::SysrootLocateOptions SysReq;
             if (!EnvOptions.ExplicitSysroot.empty())
             {
-                SysReq.ExplicitSysroot = toFsPath(EnvOptions.ExplicitSysroot);
+                const auto Native = core::pathFromUtf8(EnvOptions.ExplicitSysroot);
+                if (!Native)
+                {
+                    return FailPath(EnvOptions.ExplicitSysroot, "invalid sysroot path");
+                }
+                SysReq.ExplicitSysroot = *Native;
             }
             SysReq.EnvInkSysroot = EnvOptions.EnvInkSysroot;
             SysReq.ExecutablePath = EnvOptions.ExecutablePath;
@@ -367,9 +302,10 @@ namespace ink::toolchain::ide
             Entry.PackageRootDir = toUtf8Path(RootDir);
             Entry.OwnedTarget = Target;
             Entry.OwnedCanonicalPaths.push_back(CanPath);
-            Entry.CheckRequest = Req;
-            Entry.CheckRequest.Target = &Entry.OwnedTarget;
-            Entry.Outcome = workspace::WorkspaceChecker::checkPackage(Entry.CheckRequest);
+            Entry.Outcome = workspace::WorkspaceChecker::checkPackage(Req);
+            Entry.CheckRequest = std::move(Req);
+            Entry.CheckRequest.Target = nullptr;
+            Entry.CheckRequest.Cancel = {};
             collectResourceObservations(Vfs, Entry);
             collectDiagnosticsIntoMap(Entry, NextData->DiagnosticsByPath, NextData->DiagSourcesByPath);
 
@@ -495,35 +431,35 @@ namespace ink::toolchain::ide
                 }
             }
 
-            const auto PreprocOpts = buildPreprocOptions(Node, *ActiveGraph);
             AnalyzedPackageEntry Entry;
             Entry.NodeIndex = NodeIdx;
             Entry.PackageName = Node.Manifest.Name;
             Entry.PackageRootDir = Node.Manifest.RootDir;
-
-            workspace::PackageCheckRequest Req;
-            Req.Node.NodeIndex = NodeIdx;
-            Req.Node.PackageName = Node.Manifest.Name;
-            Req.Node.PackageSemVer = Node.Manifest.Version.toString();
-            Req.Node.PackageRootDir = toFsPath(Node.Manifest.RootDir);
-            Req.Node.BootstrapMode = Node.BootstrapMode;
-            const bool HasSysrootBuiltin = ActiveGraph->Sysroot.has_value() && ActiveGraph->Sysroot->BuiltinInkMetaPath.has_value();
-            if (!HasSysrootBuiltin && !ActiveGraph->findNode(core::BuiltinModulePath).has_value() && (Req.Node.BootstrapMode == driver::DriverBootstrapMode::NoCore || Req.Node.BootstrapMode == driver::DriverBootstrapMode::Normal))
+            auto Prepared = workspace::makeCheckRequest(*ActiveGraph, Node, EnvOptions, CheckedByNode, Node.Manifest.Kind == driver::CrateType::Bin, ActiveGraph->Sysroot);
+            if (!Prepared)
             {
-                Req.Node.BootstrapMode = driver::DriverBootstrapMode::BuildingBuiltin;
+                Entry.Outcome.Diagnostics.push_back(std::move(Prepared.error()));
+                collectDiagnosticsIntoMap(Entry, NextData->DiagnosticsByPath, NextData->DiagSourcesByPath);
+                NextData->PackagesByName.emplace(Node.Manifest.Name, std::move(Entry));
+                continue;
             }
-            Req.Node.IsExecutableRoot = false;
-            Req.Node.IsUnitTestBuild = Node.IsUnitTestBuild || (ForceUnitTestBuild && TestTarget.has_value() && Node.Manifest.Name == TestTarget->OwnerPackageName);
-            Req.Node.DirectDepIndices = Node.DirectDepIndices;
+            auto& Req = *Prepared;
+            const auto& PreprocOpts = *Req.Preprocessor;
+            Req.Node.IsUnitTestBuild |= ForceUnitTestBuild && TestTarget.has_value() && Node.Manifest.Name == TestTarget->OwnerPackageName;
             Req.Node.ComptimeFileRequest = AllowComptimeIoInIde ? Node.Manifest.ComptimeFileRequest : workspace::PackageFileGrant{false, false};
-            Req.Node.PackageResourceRoots.emplace(Node.Manifest.Name, Node.Manifest.RootDir);
-            Req.Node.SourceFiles = buildPackageSourceFiles(Node, Vfs, NextData->Documents, Entry.OwnedCanonicalPaths);
-            Req.Target = &ActiveGraph->EffectiveTarget.Target;
-            Req.NormalizedTriple = ActiveGraph->EffectiveTarget.NormalizedTriple;
-            Req.Preprocessor = PreprocOpts;
             Req.BuildFileAccess = EffectiveFileAccess;
             Req.ValidatedLints = ValidatedLints;
             Req.Cancel = ActiveCancel;
+            for (auto& Src : Req.Node.SourceFiles)
+            {
+                const auto CanPath = VirtualFileSystem::normalizePath(toUtf8Path(Src.PhysicalPath));
+                Entry.OwnedCanonicalPaths.push_back(CanPath);
+                if (auto Cap = Vfs.capture(CanPath); Cap && Cap->Utf8Text)
+                {
+                    Src.InMemoryContent = *Cap->Utf8Text;
+                    NextData->Documents[CanPath] = *Cap;
+                }
+            }
 
             for (const std::string& CanPath : Entry.OwnedCanonicalPaths)
             {
@@ -534,61 +470,11 @@ namespace ink::toolchain::ide
                 }
             }
 
-            const std::vector<std::uint32_t> Closure = ActiveGraph->transitiveClosure(NodeIdx);
-            const std::unordered_set<std::uint32_t> DirectSet(Node.DirectDepIndices.begin(), Node.DirectDepIndices.end());
-            for (const std::uint32_t DepIdx : Closure)
-            {
-                const auto& DepNode = ActiveGraph->Nodes[DepIdx];
-                const bool IsDir = DirectSet.contains(DepIdx);
-                if (IsDir)
-                {
-                    Req.DirectDependencyNames.push_back(DepNode.Manifest.Name);
-                }
-                if (DepNode.ExplicitResourceRoot.has_value())
-                {
-                    Req.DependencyResourceRoots.emplace(DepNode.Manifest.Name, *DepNode.ExplicitResourceRoot);
-                }
-                else if (!DepNode.isPrebuilt())
-                {
-                    Req.DependencyResourceRoots.emplace(DepNode.Manifest.Name, DepNode.Manifest.RootDir);
-                }
-                if (DepNode.isPrebuilt() && DepNode.PrebuiltInkMetaPath.has_value())
-                {
-                    Req.ExternalMetadataDeps.push_back({DepNode.Manifest.Name, *DepNode.PrebuiltInkMetaPath, IsDir, DepNode.PrebuiltBuildUuid});
-                }
-                else if (IsDir)
-                {
-                    if (const auto CIt = CheckedByNode.find(DepIdx); CIt != CheckedByNode.end())
-                    {
-                        Req.PinnedDependencies.push_back(CIt->second);
-                    }
-                }
-            }
-
-            if (ActiveGraph->Sysroot.has_value())
-            {
-                const auto& Sys = *ActiveGraph->Sysroot;
-                if ((Node.BootstrapMode == driver::DriverBootstrapMode::Normal || Node.BootstrapMode == driver::DriverBootstrapMode::NoCore) && !ActiveGraph->findNode(core::BuiltinModulePath).has_value() && Sys.BuiltinInkMetaPath.has_value())
-                {
-                    Req.ExternalMetadataDeps.push_back({std::string(core::BuiltinModulePath), toUtf8Path(*Sys.BuiltinInkMetaPath), true, std::nullopt});
-                }
-                if (Node.BootstrapMode == driver::DriverBootstrapMode::Normal && !ActiveGraph->findNode(core::CoreModulePath).has_value() && Sys.CoreInkMetaPath.has_value())
-                {
-                    Req.ExternalMetadataDeps.push_back({std::string(core::CoreModulePath), toUtf8Path(*Sys.CoreInkMetaPath), true, std::nullopt});
-                }
-                for (const auto& [StdName, StdPath] : Sys.StdPackages)
-                {
-                    if (StdName != core::BuiltinModulePath && StdName != core::CoreModulePath && !ActiveGraph->findNode(StdName).has_value())
-                    {
-                        Req.ExternalMetadataDeps.push_back({StdName, toUtf8Path(StdPath), false, std::nullopt});
-                    }
-                }
-            }
-
             Entry.OwnedTarget = ActiveGraph->EffectiveTarget.Target;
-            Entry.CheckRequest = Req;
-            Entry.CheckRequest.Target = &Entry.OwnedTarget;
-            Entry.Outcome = workspace::WorkspaceChecker::checkPackage(Entry.CheckRequest);
+            Entry.Outcome = workspace::WorkspaceChecker::checkPackage(Req);
+            Entry.CheckRequest = std::move(Req);
+            Entry.CheckRequest.Target = nullptr;
+            Entry.CheckRequest.Cancel = {};
             collectResourceObservations(Vfs, Entry);
             collectDiagnosticsIntoMap(Entry, NextData->DiagnosticsByPath, NextData->DiagSourcesByPath);
             if (Entry.Outcome.Snapshot != nullptr)

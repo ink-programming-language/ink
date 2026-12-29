@@ -73,6 +73,8 @@ namespace ink::inkmeta
     // Validates RequiredFeatures == CurrentSemanticFeatures before decoding manifest payload.
     std::expected<PackageManifestLite, MetaError> readPackageManifestLite(const InkMetaContainerReader& Reader, std::string_view ArtifactPath = {}, std::optional<std::string_view> ExpectedPackageName = std::nullopt);
     std::expected<std::string, MetaError> readContainerUtf8String(const InkMetaContainerReader& Reader, LocalRef Ref, std::string_view ArtifactPath = {});
+    // Validates framing and chunk sizes without allocating a contiguous copy of the blob.
+    std::expected<FrozenByteView, MetaError> readContainerBlobView(const InkMetaContainerReader& Reader, LocalRef Ref, std::string_view ArtifactPath = {});
     std::expected<std::vector<std::uint8_t>, MetaError> readContainerBlobBytes(const InkMetaContainerReader& Reader, LocalRef Ref, std::string_view ArtifactPath = {});
 } // namespace ink::inkmeta
 

@@ -60,7 +60,7 @@ namespace ink::toolchain::driver
             std::optional<std::filesystem::path> PackageRoot;
             DriverBootstrapMode BootstrapMode = DriverBootstrapMode::Normal;
             std::optional<std::string> StdPackageName;
-            CrateType OutputCrateType = CrateType::Obj;
+            CrateType OutputCrateType = CrateType::Lib;
             bool HasExplicitCrateType = false;
             std::vector<EmitKind> EmitKinds;
             std::vector<std::pair<std::string, bool>> Features;
@@ -76,6 +76,8 @@ namespace ink::toolchain::driver
             bool AllowComptimeAbsIo = false;
             bool AllowComptimeOutsideIo = false;
             bool TimePasses = false;
+            bool Verbose = false;
+            std::optional<std::filesystem::path> LogFile;
             bool VerifyDiagnostics = false;
             bool ShowHelp = false;
             bool ShowVersion = false;

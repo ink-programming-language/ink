@@ -40,6 +40,7 @@
     "Stage3ExtendOverloadTest.MultiModuleExtensionsAndLayeredOverloadNativeAtO0AndO2": {"task": "3.5", "rule": "extend-methods", "layer": "native", "without_host": "object"},
     "Stage3InitSchedulerTest.DependencyOrderingCyclesDedupConflictsAndLargeGroups": {"task": "3.6", "rule": "basic-init-order", "layer": "component", "diagnostics": ["INK-G0005", "INK-S0965"]},
     "Stage3InitSchedulerTest.RealInkSourceHookCyclesAndRoadmapDemoSchedule": {"task": "3.6", "rule": "basic-init-order", "layer": "source", "diagnostics": ["INK-S0965"]},
+    "Stage3StartupObjectTest.ReportsInitStubWriteFailure": {"task": "3.6", "rule": "basic-init-order", "layer": "object", "diagnostics": ["INK-G0004"]},
     "Stage3StartupObjectTest.RoadmapDemoStartupObjectAndIsolatedProcessLogsAtO0AndO2": {"task": "3.6", "rule": "basic-init-order", "layer": "native", "without_host": "object"},
     "Stage3StartupObjectTest.StaticExitRegistrationAndLocalEntryNameCollisionAvoidanceAtO0AndO2": {"task": "3.6", "rule": "basic-global-init", "layer": "native", "without_host": "object"},
     "Stage3ReviewTest.ImportOwnChild": {"task": "3.1", "rule": "basic-module-path", "layer": "diagnostic", "diagnostics": ["INK-S0108"]},

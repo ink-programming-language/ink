@@ -5,6 +5,7 @@
 #include "ink/core/diagnostic/lint_overrides.h"
 #include "ink/core/support/cancellation.h"
 #include "ink/core/support/version.h"
+#include "ink/toolchain/cli/option_parser.h"
 #include "ink/toolchain/driver/arguments.h"
 #include "ink/toolchain/workspace/lockfile.h"
 #include "ink/toolchain/workspace/manifest.h"
@@ -208,6 +209,31 @@ namespace ink::toolchain::workspace
             static std::span<const core::Version> supportedLanguageVersions() noexcept;
             static std::expected<WorkspaceGraph, core::Diagnostic> resolve(std::string_view StartDir, const BuildPlanOptions& Options);
     };
+
+    struct WorkspacePlanParseState
+    {
+            bool HasReleaseFlag = false;
+            bool HasExplicitProfileFlag = false;
+    };
+
+    struct WorkspacePlanRegisterOptions
+    {
+            bool IncludePackageSelection = true;
+            bool IncludeProfile = true;
+            bool IncludeFeatures = true;
+            bool IncludeBuildControls = true;
+            bool IncludeTarget = true;
+            bool IncludeTargetCpuAndFeatures = true;
+            bool IncludeCodegen = true;
+            bool IncludeConfigAndLimits = true;
+            bool IncludeLintOverrides = true;
+            bool IncludeLinker = true;
+            bool IncludeTargetDir = true;
+            bool IncludeNativeToolchain = true;
+            std::optional<std::string>* OutBinPackage = nullptr;
+    };
+
+    void registerWorkspacePlanOptions(cli::OptionParser& Parser, BuildPlanOptions& Plan, WorkspacePlanParseState& State, WorkspacePlanRegisterOptions Options = {});
 } // namespace ink::toolchain::workspace
 
 #endif

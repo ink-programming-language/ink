@@ -13,9 +13,19 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <unordered_map>
+#include <vector>
 
 namespace ink::toolchain::docgen
 {
+    enum class DeclSignatureStyle : std::uint8_t
+    {
+        Doc,
+        Ide,
+    };
+
+    std::string renderDeclSignature(const sema::SemaSession& Session, const sema::SemDeclHeader& Header, DeclSignatureStyle Style = DeclSignatureStyle::Doc);
+
     class DocCommentExtractor final
     {
         public:
@@ -26,7 +36,7 @@ namespace ink::toolchain::docgen
 
         private:
             const core::SourceManager& Sources;
-            std::span<const DocSourceInput> Inputs;
+            std::unordered_map<core::SourceId, std::vector<core::SourceRange>> SortedCommentsBySource;
     };
 
     class DocModelBuilder final

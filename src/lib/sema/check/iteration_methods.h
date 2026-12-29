@@ -59,7 +59,7 @@ namespace ink::sema
                 continue;
             }
             const auto Name = core::NamePool::instance().text(Header.Name);
-            if (Header.Kind != SemDeclKind::Constructor && Name != "hasValue" && Name != "take")
+            if (Header.Kind != SemDeclKind::Constructor && Name != "hasValue" && Name != "take" && Name != "value")
             {
                 continue;
             }

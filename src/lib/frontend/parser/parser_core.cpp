@@ -224,7 +224,7 @@ namespace ink::frontend::parser::detail
         auto Builder = core::makeDiagnosticBuilder<DiagnosticKind::ParserUnclosedDelimiter>(peek().Span, std::string(Expected));
         if (OpeningSpan.isValid())
         {
-            Builder.related(DiagnosticRelatedKind::UnmatchedOpeningDelimiter, OpeningSpan);
+            Builder.related(DiagnosticRelatedKind::UnmatchedOpeningDelimiter, Source, OpeningSpan);
         }
         core::Diagnostic Entry = std::move(Builder).build();
         Entry.Source = Source;

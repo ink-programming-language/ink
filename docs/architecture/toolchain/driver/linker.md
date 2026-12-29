@@ -127,6 +127,7 @@ namespace ink::loader
     class ProcessLoader final
     {
         public:
+            static std::expected<std::vector<SymbolKey>, core::Diagnostic> validate(const LoadBatch& Batch);
             std::expected<void, core::Diagnostic> loadInitial(LoadBatch&& Batch);
             std::expected<void, core::Diagnostic> append(LoadBatch&& Batch);
             std::optional<std::uintptr_t> lookup(SymbolKey Key) const;
@@ -135,7 +136,7 @@ namespace ink::loader
 } // namespace ink::loader
 ```
 
-1. **接管**。各 `ProcessLoader` 实例共享一份[进程运行环境](../../../semantic/01-basic-concepts.md#basic-runtime-loading)控制块。`loadInitial`、`append` 和 `shutdown` 经同一变更门禁串行进入，取得变更权后才读取基线并校验状态。在控制块中记录当前变更和回调作用域，在进入可能等待的步骤前拒绝启动期间的重入变更，由相应接口返回错误。执行用户代码时不持有查询所需的锁。`loadInitial` 从空环境接收[首批输入](#arch-driver-managed-load)，`append` 只向已提交的同一目标环境增加输入。`NewPackages` 按所有权移交本次新增包及其依赖的固定注册表与[读租约](../../inkmeta/schema.md#arch-inkmeta-publication)，不复用仅借到 `linkProgram` 返回的 `PinnedPackages`。`NativeLibraries` 提供运行时、辅助库和外部入口，按[分配器桥接](../../codegen/emit.md#核心降低规则)选择归档成员，追加时保留原提供者。
+1. **接管**。各 `ProcessLoader` 实例共享一份[进程运行环境](../../../semantic/01-basic-concepts.md#basic-runtime-loading)控制块。`loadInitial`、`append` 和 `shutdown` 经同一变更门禁串行进入，取得变更权后才读取基线并校验状态。在控制块中记录当前变更和回调作用域，在进入可能等待的步骤前拒绝启动期间的重入变更，由相应接口返回错误。执行用户代码时不持有查询所需的锁。`validate` 独立检查目标与重定位并返回符号名，不装入代码、不执行启动项，也不发布地址。宿主无法执行的目标只可走这条检查路径。`loadInitial` 从空环境接收[首批输入](#arch-driver-managed-load)，`append` 只向已提交的同一目标环境增加输入。`NewPackages` 按所有权移交本次新增包及其依赖的固定注册表与[读租约](../../inkmeta/schema.md#arch-inkmeta-publication)，不复用仅借到 `linkProgram` 返回的 `PinnedPackages`。`NativeLibraries` 提供运行时、辅助库和外部入口，按[分配器桥接](../../codegen/emit.md#核心降低规则)选择归档成员，追加时保留原提供者。
 2. **准备**。创建本批私有注册表，按[注册表继承](../../inkmeta/schema.md#arch-inkmeta-link)合并已提交代和 `NewPackages`。按[容器特性](../../inkmeta/format.md#必需特性登记)与[表布局兼容条件](../../inkmeta/schema.md#arch-inkmeta-reuse)核验各固定输入。执行[联合核验、共享绑定选择与调度输入投影](../../sema/emission.md#arch-sema-loaded-state)。在 JITLink 的链接图中把重复定义及其内部引用统一指向已选绑定，禁止自动运行构造入口。暂存区持有新映射、运行库引用及待提交记录，准备失败时一并释放。
 3. **启动和提交**。按[调度计划](../../sema/emission.md#arch-sema-loaded-state)显式启动。成功后才将注册表、绑定、映射和执行记录作为不可变快照在同一同步边界发布。读者按[发布同步关系](../../../semantic/01-basic-concepts.md#basic-memory-model)取得快照并保活至此次查询结束。启动中的回查仍读取上次提交，首批尚未发布时可见集合为空。`lookup` 以[平台最终名](../../codegen/driver.md#arch-codegen-link-symbols)查询已发布入口，未发布返回空。启动失败遵循 [`basic-runtime-loading`](../../../semantic/01-basic-concepts.md#basic-runtime-loading)，不可恢复的失败不从批次接口返回。
 4. **正常退出**。把控制块与首批使用的[进程退出服务](../../codegen/emit.md#aot-运行时入口)关联。宿主满足[退出前静止条件](../../../semantic/01-basic-concepts.md#basic-runtime-loading)后发起关闭。`lookup` 返回的裸地址本身不持有快照。正常进程退出的宿主入口与显式 `shutdown` 使用同一关闭流程。排空中的重入先交退出服务判定，不等待调用者自身持有的变更权。关闭后不再受理新查询，等在途读者离开后请求该服务排空。排空期间保活所有映射和登记目标，完成后解除服务与映射的关联，最后释放快照和租约。重复关闭不再进入原映射。退出不提供单批卸载。

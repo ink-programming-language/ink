@@ -103,7 +103,7 @@ namespace ink::codegen
             struct FuncAbiCacheKey
             {
                     hir::AbiKind Abi = hir::AbiKind::Ink;
-                    frontend::ast::FuncTypeSpelling Spelling = frontend::ast::FuncTypeSpelling::Func;
+                    core::FuncTypeSpelling Spelling = core::FuncTypeSpelling::Func;
                     bool IsCVariadic = false;
                     bool HasClosureEnvParam = false;
                     hir::TypeId ReceiverType;

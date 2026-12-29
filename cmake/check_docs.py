@@ -107,8 +107,28 @@ def iter_markdown_lines(md_path: Path) -> Iterator[tuple[int, str, bool]]:
         yield lineno, line, in_code_fence
 
 
-def parse_token_def(token_def_path: Path) -> TokenDefinitions:
+def _expand_token_def_includes(token_def_path: Path) -> str:
     text = token_def_path.read_text(encoding="utf-8-sig")
+    include_root: Path | None = None
+    for parent in token_def_path.resolve().parents:
+        if (parent / "ink").is_dir():
+            include_root = parent
+            break
+    if include_root is None:
+        return text
+
+    def replace_include(match: re.Match[str]) -> str:
+        rel = match.group(1)
+        included = include_root / rel
+        if included.is_file():
+            return included.read_text(encoding="utf-8-sig")
+        return match.group(0)
+
+    return re.sub(r'^\s*#\s*include\s*"(ink/[^"]+)"\s*$', replace_include, text, flags=re.M)
+
+
+def parse_token_def(token_def_path: Path) -> TokenDefinitions:
+    text = _expand_token_def_includes(token_def_path)
     lexical_tokens = re.findall(r'^INK_TOKEN\([^,]+,\s*"([^"]+)"\)', text, re.M)
     display_names = set(lexical_tokens)
     if len(display_names) != len(lexical_tokens):
@@ -405,6 +425,15 @@ def github_heading_slug(heading_text: str) -> str:
         if ch.isalnum() or ch in {"-", "_", " "}:
             result_chars.append(ch)
     return "".join(result_chars).strip().replace(" ", "-")
+
+
+def collect_rule_headings(md_path: Path) -> set[str]:
+    """Extract lowercase hyphenated rule headings (H2..H6) outside fenced code blocks."""
+    rules: set[str] = set()
+    for _, line, in_code_fence in iter_markdown_lines(md_path):
+        if not in_code_fence and (match := re.fullmatch(r"#{2,6}\s+([a-z][a-z0-9-]+)\s*", line)):
+            rules.add(match[1])
+    return rules
 
 
 def collect_markdown_anchors(md_path: Path) -> tuple[set[str], list[tuple[int, str]]]:

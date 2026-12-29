@@ -38,90 +38,20 @@
         {"bit": 31, "name": "FileAuthority"}
     ],
     "sections": [
-        {
-            "id": 1,
-            "name": "Manifest",
-            "required": true,
-            "records": ["PackageManifest", "DependentPackage", "CompanionArtifact", "WellKnownItemsRecord"]
-        },
-        {
-            "id": 2,
-            "name": "Modules",
-            "required": true,
-            "records": ["ModuleHeader", "ModuleImportEdge", "LexicalScope"]
-        },
-        {
-            "id": 3,
-            "name": "Names",
-            "required": true,
-            "records": ["Utf8String", "RawByteBlob", "NameBucket", "ModuleExtensionIndex", "ChunkedByteBlob"]
-        },
-        {
-            "id": 4,
-            "name": "Decls",
-            "required": true,
-            "records": ["DeclHeader", "FunctionDetail", "SignatureDetail", "ParamDetail", "VarDetail", "ExtendDetail", "TypeAliasDetail", "EnumVariantDetail"]
-        },
-        {
-            "id": 5,
-            "name": "Types",
-            "required": true,
-            "records": ["CanonicalType", "NominalTypeDetail", "InstanceTypeRef", "ClosureCaptureDetail", "CanonicalFuncSig"]
-        },
-        {
-            "id": 6,
-            "name": "Layouts",
-            "required": true,
-            "records": ["ConcreteTypeLayout", "ClassVTable", "StaticInterfaceTable", "InterfaceIndex"]
-        },
-        {
-            "id": 7,
-            "name": "Symbols",
-            "required": true,
-            "records": ["RuntimeSymbol", "OdrVerificationDigest", "StartupInitHook", "ModuleDynamicGlobalInit", "CompactSymbol", "InstanceStartup", "StaticExitRegistration", "GeneratedLinkSymbol"]
-        },
-        {
-            "id": 8,
-            "name": "Templates",
-            "required": true,
-            "records": ["TemplateHeaderRecord", "TemplateShape", "Phase1BindingTable", "PendingExpansion"]
-        },
-        {
-            "id": 9,
-            "name": "Bodies",
-            "required": true,
-            "records": ["TemplateAstBody", "CheckedHirEvalBody", "StandaloneSyntaxExpr"]
-        },
-        {
-            "id": 10,
-            "name": "Fragments",
-            "required": true,
-            "records": ["QuoteTemplate", "ConstructedCodeFragment", "FragmentSubstitution"]
-        },
-        {
-            "id": 11,
-            "name": "Origins",
-            "required": true,
-            "records": ["SourceFileLineTable", "TokenOrigin", "HygieneContext"]
-        },
-        {
-            "id": 12,
-            "name": "Attributes",
-            "required": true,
-            "records": ["AttributeDefRecord", "AppliedAttrRecord", "DecoratorDefRecord"]
-        },
-        {
-            "id": 13,
-            "name": "Values",
-            "required": true,
-            "records": ["ConstScalarOrString", "ConstAggregateOrUnion", "ConstMetaHandle", "ConstSymbolicPtrOrSlice", "ComptimeReadonlySlot", "AttrRecordSlot", "StageViewRecord"]
-        },
-        {
-            "id": 14,
-            "name": "Dependencies",
-            "required": false,
-            "records": ["ItemContentVersion", "QueryResultDepRecord", "ExternalFileDepRecord", "ArtifactSymbolDepRecord", "BuildInputs"]
-        }
+        {"id": 1, "name": "Manifest", "required": true},
+        {"id": 2, "name": "Modules", "required": true},
+        {"id": 3, "name": "Names", "required": true},
+        {"id": 4, "name": "Decls", "required": true},
+        {"id": 5, "name": "Types", "required": true},
+        {"id": 6, "name": "Layouts", "required": true},
+        {"id": 7, "name": "Symbols", "required": true},
+        {"id": 8, "name": "Templates", "required": true},
+        {"id": 9, "name": "Bodies", "required": true},
+        {"id": 10, "name": "Fragments", "required": true},
+        {"id": 11, "name": "Origins", "required": true},
+        {"id": 12, "name": "Attributes", "required": true},
+        {"id": 13, "name": "Values", "required": true},
+        {"id": 14, "name": "Dependencies", "required": false}
     ],
     "record_kinds": [
         {"id": 1, "name": "PackageManifest", "section": "Manifest"},

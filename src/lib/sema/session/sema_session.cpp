@@ -640,18 +640,7 @@ namespace ink::sema
         {
             return false;
         }
-        const DeclAttrSummary* Attrs = nullptr;
-        if (T.InstanceKey != nullptr)
-        {
-            if (const auto* InstAttrs = findInstantiatedAttrs(T.NominalDef, T.InstanceKey))
-            {
-                Attrs = InstAttrs->DecodedAttrs;
-            }
-        }
-        if (Attrs == nullptr)
-        {
-            Attrs = findDecodedHeaderAttrs(T.NominalDef);
-        }
+        const DeclAttrSummary* Attrs = effectiveDecodedAttrs(T.NominalDef, T.InstanceKey);
         return Attrs != nullptr && Attrs->IsReflect;
     }
 
@@ -663,6 +652,40 @@ namespace ink::sema
         }
         const SemDeclHeader* Header = findLoadedDeclHeader(Def);
         return Header != nullptr ? Header->DecodedAttrs : nullptr;
+    }
+
+    const DeclAttrSummary* SemaSession::effectiveDecodedAttrs(hir::DefId Def, const hir::MonomorphKey* Instance) const noexcept
+    {
+        if (Instance != nullptr)
+        {
+            if (const auto* InstAttrs = findInstantiatedAttrs(Def, Instance); InstAttrs != nullptr && InstAttrs->DecodedAttrs != nullptr)
+            {
+                return InstAttrs->DecodedAttrs;
+            }
+        }
+        return findDecodedHeaderAttrs(Def);
+    }
+
+    bool SemaSession::isDerivedOrSameClass(hir::TypeId Candidate, hir::TypeId Base) const noexcept
+    {
+        return Layouts.isDerivedOrSameClass(Candidate, Base);
+    }
+
+    bool SemaSession::implementsInterface(hir::TypeId Type, hir::TypeId Iface) const noexcept
+    {
+        INK_RETURN_IF(!Type.valid() || !Iface.valid() || Type == Iface, false);
+        if (const auto* Hier = findNominalHierarchy(Type))
+        {
+            return std::ranges::contains(Hier->AllInterfaces, Iface);
+        }
+        return Layouts.findInterfaceTable(Type, Iface) != nullptr;
+    }
+
+    hir::TypeId SemaSession::wellKnownNominalType(WellKnownItemKind Kind)
+    {
+        const auto Def = wellKnownItems().tryGet(Kind);
+        INK_RETURN_IF(!Def, hir::TypeId{});
+        return Types.findNominal(*Def).value_or(Types.internNominal(*Def, hir::TypeFlags::None));
     }
 
     void SemaSession::recordUnitTest(UnitTestEntry Entry)

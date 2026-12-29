@@ -13,6 +13,7 @@
 #include "ink/sema/session/sema_context.h"
 #include "ink/sema/session/sema_session.h"
 #include "ink/target/target_context.h"
+#include "ink/toolchain/formats/json_mini.h"
 #include "ink/toolchain/inspect/hir_printer.h"
 
 #include <algorithm>
@@ -26,95 +27,11 @@ namespace ink::toolchain::inspect
 {
     namespace
     {
-        std::string escapeJson(std::string_view Text)
-        {
-            std::string Out;
-            Out.reserve(Text.size() + 8U);
-            for (const unsigned char Ch : Text)
-            {
-                switch (Ch)
-                {
-                case '"':
-                    Out.append("\\\"");
-                    break;
-                case '\\':
-                    Out.append("\\\\");
-                    break;
-                case '\b':
-                    Out.append("\\b");
-                    break;
-                case '\f':
-                    Out.append("\\f");
-                    break;
-                case '\n':
-                    Out.append("\\n");
-                    break;
-                case '\r':
-                    Out.append("\\r");
-                    break;
-                case '\t':
-                    Out.append("\\t");
-                    break;
-                default:
-                    if (Ch < 0x20U)
-                    {
-                        std::ostringstream Hex;
-                        Hex << "\\u" << std::hex << std::setw(4) << std::setfill('0') << static_cast<unsigned>(Ch);
-                        Out.append(Hex.str());
-                    }
-                    else
-                    {
-                        Out.push_back(static_cast<char>(Ch));
-                    }
-                    break;
-                }
-            }
-            return Out;
-        }
-
-        std::string_view knownSectionName(inkmeta::MetaSectionKind Kind) noexcept
-        {
-            switch (Kind)
-            {
-            case inkmeta::MetaSectionKind::Manifest:
-                return "Manifest";
-            case inkmeta::MetaSectionKind::Modules:
-                return "Modules";
-            case inkmeta::MetaSectionKind::Names:
-                return "Names";
-            case inkmeta::MetaSectionKind::Decls:
-                return "Decls";
-            case inkmeta::MetaSectionKind::Types:
-                return "Types";
-            case inkmeta::MetaSectionKind::Layouts:
-                return "Layouts";
-            case inkmeta::MetaSectionKind::Symbols:
-                return "Symbols";
-            case inkmeta::MetaSectionKind::Templates:
-                return "Templates";
-            case inkmeta::MetaSectionKind::Bodies:
-                return "Bodies";
-            case inkmeta::MetaSectionKind::Fragments:
-                return "Fragments";
-            case inkmeta::MetaSectionKind::Origins:
-                return "Origins";
-            case inkmeta::MetaSectionKind::Attributes:
-                return "Attributes";
-            case inkmeta::MetaSectionKind::Values:
-                return "Values";
-            case inkmeta::MetaSectionKind::Dependencies:
-                return "Dependencies";
-            default:
-                return {};
-            }
-        }
-
         std::string sectionNameOrRaw(inkmeta::MetaSectionKind Kind)
         {
-            const std::string_view Known = knownSectionName(Kind);
-            if (!Known.empty())
+            if (inkmeta::isKnownSection(Kind))
             {
-                return std::string(Known);
+                return std::string(inkmeta::sectionName(Kind));
             }
             return "Unknown(" + std::to_string(static_cast<std::uint16_t>(Kind)) + ")";
         }
@@ -155,15 +72,6 @@ namespace ink::toolchain::inspect
                 return "BuildingStdConcurrency";
             }
             return "Normal";
-        }
-
-        target::TargetContext targetFromManifest(const inkmeta::PackageManifestSummary& Manifest)
-        {
-            target::TargetContextMetadata Meta;
-            Meta.AbiEnvironment = Manifest.AbiEnvironment;
-            Meta.AbiFlags = Manifest.AbiFlags;
-            auto Created = target::TargetContext::tryCreate(Manifest.Arch, Manifest.OS, Manifest.Order, Manifest.Backend == target::TargetBackend::AOT, std::move(Meta));
-            return Created ? std::move(*Created) : target::TargetContext::native();
         }
 
         bool matchesFilter(std::string_view Candidate, const std::optional<std::string>& Pattern) noexcept
@@ -260,10 +168,10 @@ namespace ink::toolchain::inspect
 
     std::optional<inkmeta::MetaSectionKind> InkMetaInspector::parseSectionName(std::string_view Name) noexcept
     {
-        for (std::uint16_t Raw = 1U; Raw <= 14U; ++Raw)
+        for (std::size_t Raw = 1U; Raw < inkmeta::StandardSectionSlotCount; ++Raw)
         {
             const auto Kind = static_cast<inkmeta::MetaSectionKind>(Raw);
-            if (knownSectionName(Kind) == Name)
+            if (inkmeta::isKnownSection(Kind) && inkmeta::sectionName(Kind) == Name)
             {
                 return Kind;
             }
@@ -291,61 +199,80 @@ namespace ink::toolchain::inspect
         }
         const std::uint64_t OverheadBytes = H.FileSize >= SectionsTotal ? (H.FileSize - SectionsTotal) : 0U;
 
-        std::ostringstream Out;
         if (Format == OutputFormat::Json)
         {
-            Out << "{\n";
-            Out << "  \"formatMajor\": " << H.FormatMajor << ",\n";
-            Out << "  \"formatMinor\": " << H.FormatMinor << ",\n";
-            Out << "  \"fileSize\": " << H.FileSize << ",\n";
-            Out << "  \"requiredFeatures\": " << H.RequiredFeatures << ",\n";
-            Out << "  \"optionalFeatures\": " << H.OptionalFeatures << ",\n";
-            Out << "  \"packageName\": \"" << escapeJson(M.PackageName) << "\",\n";
-            Out << "  \"packageSemVer\": \"" << escapeJson(M.PackageSemVer) << "\",\n";
-            Out << "  \"buildUuid\": \"" << core::toLowerHex(M.BuildUuid) << "\",\n";
-            Out << "  \"toolchainVer\": \"" << escapeJson(M.ToolchainVer) << "\",\n";
-            Out << "  \"semanticsVer\": \"" << escapeJson(M.SemanticsVer) << "\",\n";
-            Out << "  \"typeKeyVer\": " << M.TypeKeyVer << ",\n";
-            Out << "  \"tableAbiVer\": " << M.TableAbiVer << ",\n";
-            Out << "  \"inkCallAbiVersion\": " << M.InkCallAbiVersion << ",\n";
-            Out << "  \"bootstrapMode\": \"" << bootstrapModeText(M.Mode) << "\",\n";
-            Out << "  \"target\": {\"arch\": \"" << target::targetArchName(M.Arch) << "\", \"os\": \"" << target::targetOSName(M.OS) << "\", \"abiEnv\": \"" << escapeJson(M.AbiEnvironment) << "\", \"pointerBits\": " << M.PointerBits << "},\n";
-            Out << "  \"effectiveFeatures\": {";
-            for (std::size_t I = 0U; I < M.EffectiveFeatures.size(); ++I)
+            formats::JsonObject Root;
+            Root.emplace("formatMajor", formats::JsonValue{static_cast<std::int64_t>(H.FormatMajor)});
+            Root.emplace("formatMinor", formats::JsonValue{static_cast<std::int64_t>(H.FormatMinor)});
+            Root.emplace("fileSize", formats::JsonValue{static_cast<std::int64_t>(H.FileSize)});
+            Root.emplace("requiredFeatures", formats::JsonValue{static_cast<std::int64_t>(H.RequiredFeatures)});
+            Root.emplace("optionalFeatures", formats::JsonValue{static_cast<std::int64_t>(H.OptionalFeatures)});
+            Root.emplace("packageName", formats::JsonValue{M.PackageName});
+            Root.emplace("packageSemVer", formats::JsonValue{M.PackageSemVer});
+            Root.emplace("buildUuid", formats::JsonValue{core::toLowerHex(M.BuildUuid)});
+            Root.emplace("toolchainVer", formats::JsonValue{M.ToolchainVer});
+            Root.emplace("semanticsVer", formats::JsonValue{M.SemanticsVer});
+            Root.emplace("typeKeyVer", formats::JsonValue{static_cast<std::int64_t>(M.TypeKeyVer)});
+            Root.emplace("tableAbiVer", formats::JsonValue{static_cast<std::int64_t>(M.TableAbiVer)});
+            Root.emplace("inkCallAbiVersion", formats::JsonValue{static_cast<std::int64_t>(M.InkCallAbiVersion)});
+            Root.emplace("bootstrapMode", formats::JsonValue{bootstrapModeText(M.Mode)});
+
+            formats::JsonObject TargetObj;
+            TargetObj.emplace("arch", formats::JsonValue{std::string(target::targetArchName(M.Arch))});
+            TargetObj.emplace("os", formats::JsonValue{std::string(target::targetOSName(M.OS))});
+            TargetObj.emplace("abiEnv", formats::JsonValue{M.AbiEnvironment});
+            TargetObj.emplace("pointerBits", formats::JsonValue{static_cast<std::int64_t>(M.PointerBits)});
+            Root.emplace("target", formats::JsonValue{std::move(TargetObj)});
+
+            formats::JsonObject FeatsObj;
+            for (const auto& [K, V] : M.EffectiveFeatures)
             {
-                if (I > 0U)
-                {
-                    Out << ", ";
-                }
-                Out << "\"" << escapeJson(M.EffectiveFeatures[I].first) << "\": " << (M.EffectiveFeatures[I].second ? "true" : "false");
+                FeatsObj.emplace(K, formats::JsonValue{V});
             }
-            Out << "},\n";
-            Out << "  \"sections\": [\n";
-            for (std::size_t I = 0U; I < Sections.size(); ++I)
+            Root.emplace("effectiveFeatures", formats::JsonValue{std::move(FeatsObj)});
+
+            formats::JsonArray SecArr;
+            for (const auto& S : Sections)
             {
-                const auto& S = Sections[I];
                 const double Ratio = H.FileSize > 0U ? static_cast<double>(S.Size) / static_cast<double>(H.FileSize) : 0.0;
-                Out << "    {\"kind\": " << static_cast<std::uint16_t>(S.Kind) << ", \"name\": \"" << escapeJson(sectionNameOrRaw(S.Kind)) << "\", \"records\": " << S.RecordCount << ", \"size\": " << S.Size << ", \"ratio\": " << std::fixed << std::setprecision(6) << Ratio << "}" << (I + 1U < Sections.size() ? "," : "") << "\n";
+                formats::JsonObject SecObj;
+                SecObj.emplace("kind", formats::JsonValue{static_cast<std::int64_t>(static_cast<std::uint16_t>(S.Kind))});
+                SecObj.emplace("name", formats::JsonValue{sectionNameOrRaw(S.Kind)});
+                SecObj.emplace("records", formats::JsonValue{static_cast<std::int64_t>(S.RecordCount)});
+                SecObj.emplace("size", formats::JsonValue{static_cast<std::int64_t>(S.Size)});
+                SecObj.emplace("ratio", formats::JsonValue{Ratio});
+                SecArr.push_back(formats::JsonValue{std::move(SecObj)});
             }
-            Out << "  ],\n";
-            Out << "  \"overheadBytes\": " << OverheadBytes << ",\n";
-            Out << "  \"dependencies\": [\n";
-            for (std::size_t I = 0U; I < Deps.size(); ++I)
+            Root.emplace("sections", formats::JsonValue{std::move(SecArr)});
+            Root.emplace("overheadBytes", formats::JsonValue{static_cast<std::int64_t>(OverheadBytes)});
+
+            formats::JsonArray DepArr;
+            for (const auto& D : Deps)
             {
-                const auto& D = Deps[I];
-                Out << "    {\"package\": \"" << escapeJson(D.PackageName) << "\", \"version\": \"" << escapeJson(D.PackageSemVer) << "\", \"buildUuid\": \"" << core::toLowerHex(D.BuildUuid) << "\", \"direct\": " << (D.IsDirect ? "true" : "false") << "}" << (I + 1U < Deps.size() ? "," : "") << "\n";
+                formats::JsonObject DepObj;
+                DepObj.emplace("package", formats::JsonValue{D.PackageName});
+                DepObj.emplace("version", formats::JsonValue{D.PackageSemVer});
+                DepObj.emplace("buildUuid", formats::JsonValue{core::toLowerHex(D.BuildUuid)});
+                DepObj.emplace("direct", formats::JsonValue{D.IsDirect});
+                DepArr.push_back(formats::JsonValue{std::move(DepObj)});
             }
-            Out << "  ],\n";
-            Out << "  \"companionArtifacts\": [\n";
-            for (std::size_t I = 0U; I < Artifacts.size(); ++I)
+            Root.emplace("dependencies", formats::JsonValue{std::move(DepArr)});
+
+            formats::JsonArray ArtArr;
+            for (const auto& A : Artifacts)
             {
-                const auto& A = Artifacts[I];
-                Out << "    {\"kind\": \"" << companionKindName(A.Kind) << "\", \"path\": \"" << escapeJson(A.RelativePath) << "\", \"sha256\": \"" << core::toLowerHex(A.Sha256) << "\", \"relocModel\": \"" << escapeJson(A.RelocModel) << "\"}" << (I + 1U < Artifacts.size() ? "," : "") << "\n";
+                formats::JsonObject ArtObj;
+                ArtObj.emplace("kind", formats::JsonValue{companionKindName(A.Kind)});
+                ArtObj.emplace("path", formats::JsonValue{A.RelativePath});
+                ArtObj.emplace("sha256", formats::JsonValue{core::toLowerHex(A.Sha256)});
+                ArtObj.emplace("relocModel", formats::JsonValue{A.RelocModel});
+                ArtArr.push_back(formats::JsonValue{std::move(ArtObj)});
             }
-            Out << "  ]\n";
-            Out << "}\n";
-            return std::move(Out).str();
+            Root.emplace("companionArtifacts", formats::JsonValue{std::move(ArtArr)});
+            return formats::serializeJson(formats::JsonValue{std::move(Root)}, true) + "\n";
         }
+
+        std::ostringstream Out;
 
         Out << "InkMeta v" << H.FormatMajor << "." << H.FormatMinor << " (" << H.FileSize << " bytes)\n";
         Out << "Package: " << M.PackageName << " " << M.PackageSemVer << " [" << core::toLowerHex(M.BuildUuid) << "]\n";
@@ -398,7 +325,7 @@ namespace ink::toolchain::inspect
         }
 
         // Hydrate all records in a temporary isolated session to catch broken cross-references or payload errors.
-        const target::TargetContext Target = targetFromManifest(TargetStore.manifest());
+        const target::TargetContext Target = inkmeta::targetFromManifest(TargetStore.manifest());
         core::SourceManager TempSources;
         core::DiagnosticEngine TempDiags(TempSources);
         frontend::FrontendContext TempFrontend(TempSources, TempDiags);
@@ -407,28 +334,25 @@ namespace ink::toolchain::inspect
         Opts.CurrentPackageName = std::string(TargetStore.packageName());
         sema::SemaSession Session(Ctx, Target, Opts);
         Registry.clearAllSessionBindings();
+        inkmeta::ScopedMetadataSession ScopedSession(Registry);
 
         for (const auto& Store : Registry.stores())
         {
             if (auto Attached = Store->attachModulesToSession(Session); !Attached)
             {
-                Registry.clearAllSessionBindings();
                 return std::unexpected(std::move(Attached.error()));
             }
         }
         if (auto Startup = TargetStore.readStartupManifest(); !Startup)
         {
-            Registry.clearAllSessionBindings();
             return std::unexpected(std::move(Startup.error()));
         }
         if (auto Syms = TargetStore.readAllRuntimeSymbols(); !Syms)
         {
-            Registry.clearAllSessionBindings();
             return std::unexpected(std::move(Syms.error()));
         }
         if (auto GenSyms = TargetStore.readAllGeneratedLinkSymbols(); !GenSyms)
         {
-            Registry.clearAllSessionBindings();
             return std::unexpected(std::move(GenSyms.error()));
         }
 
@@ -442,7 +366,6 @@ namespace ink::toolchain::inspect
             auto Exported = Mod->allExportedDecls();
             if (!Exported)
             {
-                Registry.clearAllSessionBindings();
                 return std::unexpected(inkmeta::MetaError{inkmeta::MetaErrorKind::InvalidRecordPayload, Exported.error().Message, std::string(TargetStore.artifactPath())});
             }
             for (const hir::DefId Def : *Exported)
@@ -450,13 +373,11 @@ namespace ink::toolchain::inspect
                 auto Hdr = Mod->loadDeclHeader(Def);
                 if (!Hdr)
                 {
-                    Registry.clearAllSessionBindings();
                     return std::unexpected(inkmeta::MetaError{inkmeta::MetaErrorKind::InvalidRecordPayload, Hdr.error().Message, std::string(TargetStore.artifactPath())});
                 }
             }
         }
 
-        Registry.clearAllSessionBindings();
         return {};
     }
 
@@ -467,7 +388,7 @@ namespace ink::toolchain::inspect
             return std::unexpected(std::move(Wired.error()));
         }
 
-        const target::TargetContext Target = targetFromManifest(TargetStore.manifest());
+        const target::TargetContext Target = inkmeta::targetFromManifest(TargetStore.manifest());
         core::SourceManager TempSources;
         core::DiagnosticEngine TempDiags(TempSources);
         frontend::FrontendContext TempFrontend(TempSources, TempDiags);
@@ -476,12 +397,12 @@ namespace ink::toolchain::inspect
         Opts.CurrentPackageName = std::string(TargetStore.packageName());
         sema::SemaSession Session(Ctx, Target, Opts);
         Registry.clearAllSessionBindings();
+        inkmeta::ScopedMetadataSession ScopedSession(Registry);
 
         for (const auto& Store : Registry.stores())
         {
             if (auto Attached = Store->attachModulesToSession(Session); !Attached)
             {
-                Registry.clearAllSessionBindings();
                 return std::unexpected(std::move(Attached.error()));
             }
         }
@@ -515,7 +436,6 @@ namespace ink::toolchain::inspect
             auto Exported = Mod->allExportedDecls();
             if (!Exported)
             {
-                Registry.clearAllSessionBindings();
                 return std::unexpected(inkmeta::MetaError{inkmeta::MetaErrorKind::InvalidRecordPayload, Exported.error().Message, std::string(TargetStore.artifactPath())});
             }
             for (const hir::DefId Def : *Exported)
@@ -614,43 +534,41 @@ namespace ink::toolchain::inspect
 
         auto StartupRes = TargetStore.readStartupManifest();
         auto SymsRes = TargetStore.readAllRuntimeSymbols();
-        Registry.clearAllSessionBindings();
 
-        std::ostringstream Out;
         if (Options.Format == OutputFormat::Json)
         {
-            Out << "{\n";
-            Out << "  \"package\": \"" << escapeJson(TargetStore.packageName()) << "\",\n";
-            Out << "  \"declarations\": [\n";
-            for (std::size_t I = 0U; I < Decls.size(); ++I)
+            formats::JsonObject Root;
+            Root.emplace("package", formats::JsonValue{std::string(TargetStore.packageName())});
+
+            formats::JsonArray DeclArr;
+            for (const auto& D : Decls)
             {
-                Out << "    {\"module\": \"" << escapeJson(Decls[I].ModulePath) << "\", \"kind\": \"" << escapeJson(Decls[I].Kind) << "\", \"name\": \"" << escapeJson(Decls[I].Name) << "\", \"detail\": \"" << escapeJson(Decls[I].Detail) << "\"}" << (I + 1U < Decls.size() ? "," : "") << "\n";
+                formats::JsonObject Obj;
+                Obj.emplace("module", formats::JsonValue{D.ModulePath});
+                Obj.emplace("kind", formats::JsonValue{D.Kind});
+                Obj.emplace("name", formats::JsonValue{D.Name});
+                Obj.emplace("detail", formats::JsonValue{D.Detail});
+                DeclArr.push_back(formats::JsonValue{std::move(Obj)});
             }
-            Out << "  ],\n";
-            Out << "  \"layouts\": [";
-            for (std::size_t I = 0U; I < LayoutLines.size(); ++I)
+            Root.emplace("declarations", formats::JsonValue{std::move(DeclArr)});
+
+            formats::JsonArray LayoutArr;
+            for (const auto& L : LayoutLines)
             {
-                if (I > 0U)
-                {
-                    Out << ", ";
-                }
-                Out << "\"" << escapeJson(LayoutLines[I]) << "\"";
+                LayoutArr.push_back(formats::JsonValue{L});
             }
-            Out << "],\n";
-            Out << "  \"hirBodies\": [";
-            for (std::size_t I = 0U; I < HirBlocks.size(); ++I)
+            Root.emplace("layouts", formats::JsonValue{std::move(LayoutArr)});
+
+            formats::JsonArray HirArr;
+            for (const auto& H : HirBlocks)
             {
-                if (I > 0U)
-                {
-                    Out << ", ";
-                }
-                Out << "\"" << escapeJson(HirBlocks[I]) << "\"";
+                HirArr.push_back(formats::JsonValue{H});
             }
-            Out << "],\n";
-            Out << "  \"symbols\": [\n";
+            Root.emplace("hirBodies", formats::JsonValue{std::move(HirArr)});
+
+            formats::JsonArray SymArr;
             if (SymsRes)
             {
-                bool First = true;
                 for (const auto& S : *SymsRes)
                 {
                     const std::string Disp = formatDisplaySymbol(S.MangledSymbolName, Options.DemangleSymbols);
@@ -658,22 +576,19 @@ namespace ink::toolchain::inspect
                     {
                         continue;
                     }
-                    if (!First)
-                    {
-                        Out << ",\n";
-                    }
-                    First = false;
-                    Out << "    {\"mangled\": \"" << escapeJson(S.MangledSymbolName) << "\", \"display\": \"" << escapeJson(Disp) << "\", \"kind\": \"" << escapeJson(S.SymbolKind) << "\", \"ffi\": \"" << escapeJson(S.FfiDirection) << "\"}";
-                }
-                if (!First)
-                {
-                    Out << "\n";
+                    formats::JsonObject Obj;
+                    Obj.emplace("mangled", formats::JsonValue{S.MangledSymbolName});
+                    Obj.emplace("display", formats::JsonValue{Disp});
+                    Obj.emplace("kind", formats::JsonValue{S.SymbolKind});
+                    Obj.emplace("ffi", formats::JsonValue{S.FfiDirection});
+                    SymArr.push_back(formats::JsonValue{std::move(Obj)});
                 }
             }
-            Out << "  ]\n";
-            Out << "}\n";
-            return std::move(Out).str();
+            Root.emplace("symbols", formats::JsonValue{std::move(SymArr)});
+            return formats::serializeJson(formats::JsonValue{std::move(Root)}, true) + "\n";
         }
+
+        std::ostringstream Out;
 
         Out << "Package: " << TargetStore.packageName() << " (" << TargetStore.manifest().PackageSemVer << ")\n";
         if (WantAll || !Options.OnlySection.has_value() || *Options.OnlySection == inkmeta::MetaSectionKind::Decls)
@@ -799,7 +714,7 @@ namespace ink::toolchain::inspect
             {
                 return std::unexpected(std::move(RuntimeSyms.error()));
             }
-            const target::TargetContext Target = targetFromManifest((*Root)->manifest());
+            const target::TargetContext Target = inkmeta::targetFromManifest((*Root)->manifest());
             core::SourceManager TempSources;
             core::DiagnosticEngine TempDiags(TempSources);
             frontend::FrontendContext TempFrontend(TempSources, TempDiags);
@@ -807,6 +722,7 @@ namespace ink::toolchain::inspect
             sema::SemaSessionOptions Opts;
             Opts.CurrentPackageName = std::string((*Root)->packageName());
             sema::SemaSession Session(Ctx, Target, Opts);
+            inkmeta::ScopedMetadataSession ScopedSession(Reg);
             if ((*Root)->attachModulesToSession(Session).has_value())
             {
                 for (const auto& Sym : *RuntimeSyms)
@@ -827,7 +743,6 @@ namespace ink::toolchain::inspect
                     }
                 }
             }
-            Reg.clearAllSessionBindings();
         }
         return Lookup;
     }

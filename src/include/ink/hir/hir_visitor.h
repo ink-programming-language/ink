@@ -15,31 +15,35 @@ namespace ink::hir
     namespace detail
     {
         template <typename Target>
-        constexpr bool matchesExprKind(HirExprKind Kind) noexcept
-        {
-            switch (Kind)
-            {
-#define INK_HIR_EXPR(KindName, Type, ...) \
-    case HirExprKind::KindName:           \
-        return std::is_same_v<Target, Type>;
+        struct ExprNodeKind;
+
+#define INK_HIR_EXPR(KindName, Type, ...)                                                  \
+    template <>                                                                            \
+    struct ExprNodeKind<Type> : std::integral_constant<HirExprKind, HirExprKind::KindName> \
+    {                                                                                      \
+    };
 #include "ink/hir/hir_expr.def"
 #undef INK_HIR_EXPR
-            }
-            return false;
-        }
 
         template <typename Target>
         constexpr bool matchesStmtKind(HirStmtKind Kind) noexcept
         {
-            switch (Kind)
+            if constexpr (std::is_same_v<Target, HirJumpStmt>)
             {
+                return Kind == HirStmtKind::Break || Kind == HirStmtKind::Continue;
+            }
+            else
+            {
+                switch (Kind)
+                {
 #define INK_HIR_STMT(KindName, Type, ...) \
     case HirStmtKind::KindName:           \
         return std::is_same_v<Target, Type>;
 #include "ink/hir/hir_stmt.def"
 #undef INK_HIR_STMT
+                }
+                return false;
             }
-            return false;
         }
 
         template <typename OnExpr, typename OnStmt>
@@ -95,7 +99,7 @@ namespace ink::hir
     requires std::derived_from<Target, HirExpr>
     constexpr bool isa(const HirExpr* Node) noexcept
     {
-        return Node != nullptr && detail::matchesExprKind<Target>(Node->kind());
+        return Node != nullptr && Node->kind() == detail::ExprNodeKind<Target>::value;
     }
 
     template <typename Target>
@@ -120,19 +124,6 @@ namespace ink::hir
         INK_CHECK(isa<Target>(Node));
         using ResultType = std::conditional_t<std::is_const_v<Base>, const Target, Target>;
         return static_cast<ResultType*>(Node);
-    }
-
-    constexpr const char* kindName(HirExprKind Kind) noexcept
-    {
-        switch (Kind)
-        {
-#define INK_HIR_EXPR(Name, Type, ...) \
-    case HirExprKind::Name:           \
-        return #Name;
-#include "ink/hir/hir_expr.def"
-#undef INK_HIR_EXPR
-        }
-        INK_PANIC("invalid HIR expr kind");
     }
 
     template <typename Visitor>
@@ -167,19 +158,6 @@ namespace ink::hir
 #undef INK_HIR_EXPR
         }
         INK_PANIC("invalid HIR expr kind");
-    }
-
-    constexpr const char* kindName(HirStmtKind Kind) noexcept
-    {
-        switch (Kind)
-        {
-#define INK_HIR_STMT(Name, Type, ...) \
-    case HirStmtKind::Name:           \
-        return #Name;
-#include "ink/hir/hir_stmt.def"
-#undef INK_HIR_STMT
-        }
-        INK_PANIC("invalid HIR stmt kind");
     }
 
     template <typename Visitor>

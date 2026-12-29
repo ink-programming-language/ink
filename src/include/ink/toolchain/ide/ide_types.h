@@ -116,6 +116,69 @@ namespace ink::toolchain::ide
             std::string Label;
     };
 
+    enum class SemanticTokenType : std::uint16_t
+    {
+        Namespace = 0,
+        Type = 1,
+        Class = 2,
+        Enum = 3,
+        Interface = 4,
+        Struct = 5,
+        TypeParameter = 6,
+        Parameter = 7,
+        Variable = 8,
+        Property = 9,
+        EnumMember = 10,
+        Function = 11,
+        Method = 12,
+        Macro = 13,
+        Keyword = 14,
+        Comment = 15,
+        String = 16,
+        Number = 17,
+        Operator = 18,
+    };
+
+    inline constexpr std::string_view SemanticTokenTypeNames[] = {
+        "namespace",
+        "type",
+        "class",
+        "enum",
+        "interface",
+        "struct",
+        "typeParameter",
+        "parameter",
+        "variable",
+        "property",
+        "enumMember",
+        "function",
+        "method",
+        "macro",
+        "keyword",
+        "comment",
+        "string",
+        "number",
+        "operator",
+    };
+
+    enum class SemanticTokenModifier : std::uint16_t
+    {
+        None = 0,
+        Declaration = 1U << 0U,
+        Readonly = 1U << 1U,
+        Static = 1U << 2U,
+        Deprecated = 1U << 3U,
+        DefaultLibrary = 1U << 4U,
+    };
+
+    inline constexpr std::string_view SemanticTokenModifierNames[] = {
+        "declaration",
+        "readonly",
+        "static",
+        "deprecated",
+        "defaultLibrary",
+    };
+
     struct SemanticTokenSpan
     {
             core::SourceRange Span;

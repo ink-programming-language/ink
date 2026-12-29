@@ -55,19 +55,9 @@ INK_HIR_INTRINSIC(SliceLength, "slice_length")
 #endif
 
 #ifdef INK_HIR_TRAP
-INK_HIR_TRAP(Unreachable, 0, "unreachable")
-INK_HIR_TRAP(DivideByZero, 1, "divide_by_zero")
-INK_HIR_TRAP(BoundsCheck, 2, "bounds_check")
-INK_HIR_TRAP(NullDeref, 3, "null_deref")
-INK_HIR_TRAP(NullFuncCall, 4, "null_func_call")
-INK_HIR_TRAP(NullFuncPtrToFunc, 5, "null_func_ptr_to_func")
-INK_HIR_TRAP(FromRawPartsNull, 6, "from_raw_parts_null")
-INK_HIR_TRAP(CheckCastFailed, 7, "check_cast_failed")
-INK_HIR_TRAP(CapacityOverflow, 8, "capacity_overflow")
-INK_HIR_TRAP(OutOfMemory, 9, "out_of_memory")
-INK_HIR_TRAP(AlignmentViolation, 10, "alignment_violation")
-INK_HIR_TRAP(ContractAssertion, 11, "contract_assertion")
-INK_HIR_TRAP(NegativeShift, 12, "negative_shift")
+#define INK_TRAP_CODE(Name, CName, Code, Spelling) INK_HIR_TRAP(Name, Code, Spelling)
+#include "../core/support/trap_codes.def"
+#undef INK_TRAP_CODE
 #endif
 
 #ifdef INK_HIR_CAST
@@ -97,4 +87,25 @@ INK_HIR_CAST(FuncPtrToFuncValue, "func_ptr_to_val")
 INK_HIR_CAST(ClosureToFuncPtr, "closure_to_ptr")
 INK_HIR_CAST(EraseClosureToFuncValue, "erase_closure")
 INK_HIR_CAST(ArrayToSliceView, "array_to_slice")
+#endif
+
+#ifdef INK_HIR_MUTEX_OP
+INK_HIR_MUTEX_OP(Init, 0)
+INK_HIR_MUTEX_OP(Destroy, 1)
+INK_HIR_MUTEX_OP(Lock, 2)
+INK_HIR_MUTEX_OP(TryLock, 3)
+INK_HIR_MUTEX_OP(Unlock, 4)
+#endif
+
+#ifdef INK_HIR_ATOMIC_OP
+INK_HIR_ATOMIC_OP(Load, 0)
+INK_HIR_ATOMIC_OP(Store, 1)
+INK_HIR_ATOMIC_OP(Swap, 2)
+INK_HIR_ATOMIC_OP(CompareExchange, 3)
+INK_HIR_ATOMIC_OP(FetchAdd, 4)
+INK_HIR_ATOMIC_OP(FetchSub, 5)
+INK_HIR_ATOMIC_OP(FetchAnd, 6)
+INK_HIR_ATOMIC_OP(FetchOr, 7)
+INK_HIR_ATOMIC_OP(FetchXor, 8)
+INK_HIR_ATOMIC_OP(Fence, 9)
 #endif

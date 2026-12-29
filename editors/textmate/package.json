@@ -1,0 +1,12 @@
+{
+  "name": "ink-textmate-validation",
+  "version": "0.1.0",
+  "private": true,
+  "devDependencies": {
+    "vscode-oniguruma": "2.0.1",
+    "vscode-textmate": "9.3.2"
+  },
+  "scripts": {
+    "test": "node verify.cjs"
+  }
+}

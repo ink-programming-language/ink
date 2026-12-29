@@ -2,6 +2,7 @@ add_library(ink_codegen_options INTERFACE)
 add_library(ink::codegen_options ALIAS ink_codegen_options)
 target_compile_features(ink_codegen_options INTERFACE cxx_std_23)
 target_include_directories(ink_codegen_options INTERFACE "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/src/include>")
+target_link_libraries(ink_codegen_options INTERFACE ink::target)
 
 # The driver and backend share the LLVM adapter without adding LLVM to ink::target.
 add_library(ink_llvm_target INTERFACE)
@@ -22,6 +23,8 @@ function(ink_add_library Name)
 endfunction()
 
 add_subdirectory(core)
+add_subdirectory(target)
+add_subdirectory(lexical)
 add_subdirectory(frontend)
 add_subdirectory(hir)
 add_subdirectory(sema)

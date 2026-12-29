@@ -85,6 +85,9 @@ def frontend_sublayer_of(relative_posix: str) -> str | None:
 
 # Public headers may depend only on their own layer and lower layers.
 STAGE1_IMPORTS = {
+    "lexical": set(),
+    "toolchain/cli": set(),
+    "toolchain/formats": set(),
     "hir": set(),
     "sema/session": {"hir"},
     "sema/diagnostics": {"hir"},
@@ -103,7 +106,7 @@ STAGE1_IMPORTS = {
     "sema/emission": {"hir", "sema/session"},
     "sema/driver": {"hir", "sema/session"},
     "llvm_target": {"target"},
-    "codegen/codegen_options.h": set(),
+    "codegen/codegen_options.h": {"target"},
     "inkmeta/build_types.h": {"codegen/codegen_options.h", "core", "target"},
     "inkmeta_container": {"codegen/codegen_options.h", "inkmeta/build_types.h"},
     "inkmeta": {"codegen/codegen_options.h", "frontend", "hir", "inkmeta/build_types.h", "inkmeta_container", "sema/driver", "sema/emission", "sema/session", "sema/types"},
@@ -119,8 +122,8 @@ STAGE1_IMPORTS = {
     "toolchain/loader": {"codegen/codegen_options.h", "inkmeta", "inkmeta/build_types.h", "inkmeta_container"},
     "toolchain/testing": {"codegen", "codegen/codegen_options.h", "frontend", "hir", "inkmeta", "inkmeta/build_types.h", "inkmeta_container", "sema/session", "toolchain/docgen", "toolchain/driver", "toolchain/driver_options", "toolchain/workspace", "toolchain/workspace_check", "toolchain/workspace_model"},
     "toolchain/inspect": {"hir", "sema/session", "inkmeta", "inkmeta/build_types.h", "inkmeta_container", "toolchain/demangle"},
-    "toolchain/driver_options": {"codegen/codegen_options.h"},
-    "toolchain/workspace_model": {"codegen/codegen_options.h", "toolchain/driver_options"},
+    "toolchain/driver_options": {"codegen/codegen_options.h", "toolchain/cli"},
+    "toolchain/workspace_model": {"codegen/codegen_options.h", "toolchain/cli", "toolchain/driver_options"},
     "toolchain/workspace_check": {"hir", "sema/session", "codegen/codegen_options.h", "toolchain/driver_options", "toolchain/workspace_model"},
     "toolchain/workspace": {"codegen", "codegen/codegen_options.h", "hir", "inkmeta", "inkmeta/build_types.h", "inkmeta_container", "sema/session", "toolchain/driver", "toolchain/driver_options", "toolchain/workspace_check", "toolchain/workspace_model"},
     "toolchain/driver": {"hir", "sema/session", "codegen/codegen_options.h", "inkmeta/build_types.h", "toolchain/driver_options"},
@@ -141,21 +144,11 @@ STAGE1_IMPORTS = {
     "tools/ink-lld-worker": set(),
 }
 
-DRIVER_OPTIONS_FILES = frozenset(load_boundary_config()["driver_options_files"])  # type: ignore[arg-type]
-
-
-INKMETA_CONTAINER_FILES = frozenset({
-    "inkmeta/build_types.cpp",
-    "inkmeta/format_generated.h",
-    "inkmeta/meta_format.h",
-    "inkmeta/meta_format.cpp",
-    "inkmeta/container_writer.h",
-    "inkmeta/container_writer.cpp",
-    "inkmeta/container_reader.h",
-    "inkmeta/container_reader.cpp",
-    "inkmeta/manifest_lite.h",
-    "inkmeta/manifest_lite.cpp",
-})
+_BOUNDARY_CONFIG = load_boundary_config()
+DRIVER_OPTIONS_FILES = frozenset(_BOUNDARY_CONFIG["driver_options_files"])  # type: ignore[arg-type]
+INKMETA_CONTAINER_FILES = frozenset(_BOUNDARY_CONFIG["inkmeta_container_files"])  # type: ignore[arg-type]
+WORKSPACE_MODEL_FILES = frozenset(_BOUNDARY_CONFIG["workspace_model_files"])  # type: ignore[arg-type]
+WORKSPACE_CHECK_FILES = frozenset(_BOUNDARY_CONFIG["workspace_check_files"])  # type: ignore[arg-type]
 
 
 def header_layer(path: str) -> str:
@@ -163,25 +156,9 @@ def header_layer(path: str) -> str:
         return "toolchain/driver_options"
     if path in INKMETA_CONTAINER_FILES:
         return "inkmeta_container"
-    if path in {
-        "toolchain/workspace/manifest.h",
-        "toolchain/workspace/manifest.cpp",
-        "toolchain/workspace/lockfile.h",
-        "toolchain/workspace/lockfile.cpp",
-        "toolchain/workspace/source_discovery.h",
-        "toolchain/workspace/source_discovery.cpp",
-        "toolchain/workspace/workspace_graph.h",
-        "toolchain/workspace/http_registry_client.h",
-        "toolchain/workspace/http_registry_client.cpp",
-        "toolchain/workspace/workspace_model.cpp",
-        "toolchain/workspace/workspace_resolver.cpp",
-        "toolchain/workspace/toml_codec.h",
-        "toolchain/workspace/toml_codec.cpp",
-        "toolchain/workspace/json_mini.h",
-        "toolchain/workspace/json_mini.cpp",
-    }:
+    if path in WORKSPACE_MODEL_FILES:
         return "toolchain/workspace_model"
-    if path in {"toolchain/workspace/workspace_check.h", "toolchain/workspace/workspace_check.cpp"}:
+    if path in WORKSPACE_CHECK_FILES:
         return "toolchain/workspace_check"
     if path.startswith("toolchain/workspace/"):
         return "toolchain/workspace"
@@ -216,15 +193,15 @@ STAGE1_IMPLEMENTATION_IMPORTS = {
     "toolchain/ffigen": {"frontend"},
     "toolchain/manager": set(),
     "toolchain/loader": {"hir", "runtime", "sema/emission", "sema/session"},
-    "toolchain/testing": {"sema/comptime/comptime_value.h", "sema/diagnostics", "sema/driver", "sema/emission", "sema/reflect", "sema/resolve", "sema/types"},
-    "toolchain/driver_options": {"llvm_target"},
+    "toolchain/testing": {"runtime", "sema/comptime/comptime_value.h", "sema/diagnostics", "sema/driver", "sema/emission", "sema/reflect", "sema/resolve", "sema/types"},
+    "toolchain/driver_options": {"llvm_target", "toolchain/manager"},
     "toolchain/workspace_model": {"inkmeta/build_types.h", "inkmeta_container"},
     "toolchain/workspace_check": {"inkmeta", "inkmeta/build_types.h", "inkmeta_container", "sema/comptime/comptime_value.h", "sema/driver", "sema/resolve"},
     "toolchain/workspace": {"frontend", "inkmeta", "inkmeta/build_types.h", "inkmeta_container", "sema/diagnostics", "sema/session"},
     "toolchain/driver": {"codegen", "inkmeta", "inkmeta_container", "llvm_target", "sema/comptime", "sema/driver", "sema/emission", "toolchain/demangle", "toolchain/inspect"},
     "runtime": set(),
     "tools/ink-lld-worker": set(),
-    "tools/ink-std-build": set(),
+    "tools/ink-std-build": {"toolchain/formats"},
 }
 
 LLVM_HEADER_PREFIXES = {
@@ -238,21 +215,28 @@ LLVM_IMPLEMENTATION_PREFIXES = {
     "toolchain/ffigen": ("clang-c/",),
     "toolchain/loader": ("llvm/ExecutionEngine/JITLink/", "llvm/ExecutionEngine/Orc/", "llvm/Object/", "llvm/Support/", "llvm/TargetParser/"),
     "tools/ink-lld-worker": ("lld/", "llvm/"),
-    "tools/ink-std-build": ("llvm/Support/",),
 }
 
 
 def stage1_imports(layer: str, public: bool) -> set[str]:
     allowed = STAGE1_IMPORTS[layer] | {layer}
-    if layer.endswith(".h") or layer == "llvm_target":
+    if layer == "runtime" or layer.endswith(".h") or layer == "llvm_target":
         return allowed
     allowed.add("core")
-    if layer == "toolchain/demangle":
+    if layer in {"lexical", "toolchain/cli", "toolchain/formats", "toolchain/demangle"}:
         return allowed
     allowed.add("target")
-    if layer == "hir" or layer.startswith("sema/") or layer in {"toolchain/driver", "toolchain/workspace_check"}:
+    if layer.startswith("sema/") or layer in {"toolchain/driver", "toolchain/workspace_check"}:
         allowed.add("frontend")
     if not public:
+        if layer.startswith("tools/"):
+            allowed.add("toolchain/cli")
+        if layer in {"toolchain/manager", "toolchain/workspace_model", "toolchain/workspace", "toolchain/driver", "toolchain/fmt", "toolchain/docgen", "toolchain/testing", "toolchain/inspect", "toolchain/lsp", "toolchain/lint"}:
+            allowed.add("toolchain/formats")
+        if layer in {"toolchain/driver", "toolchain/driver_options", "toolchain/testing"}:
+            allowed.add("toolchain/cli")
+        if layer in {"toolchain/workspace_model", "inkmeta_container", "toolchain/ffigen"}:
+            allowed.add("lexical")
         allowed.update(STAGE1_IMPLEMENTATION_IMPORTS.get(layer, ()))
     return allowed
 
@@ -263,8 +247,8 @@ def check_stage1_headers(root: Path) -> list[str]:
     layer_edges: dict[str, set[str]] = {}
     root = root.resolve()
     scan_groups: list[tuple[bool, Path, tuple[str, ...]]] = [
-        (True, root / "src/include/ink", ("hir", "sema", "codegen", "inkmeta", "llvm_target", "toolchain")),
-        (False, root / "src/lib", ("hir", "sema", "codegen", "inkmeta", "llvm_target", "toolchain")),
+        (True, root / "src/include/ink", ("lexical", "runtime", "hir", "sema", "codegen", "inkmeta", "llvm_target", "toolchain")),
+        (False, root / "src/lib", ("lexical", "runtime", "hir", "sema", "codegen", "inkmeta", "llvm_target", "toolchain")),
     ]
     tools_root = root / "src/tools"
     if tools_root.is_dir():
@@ -272,6 +256,8 @@ def check_stage1_headers(root: Path) -> list[str]:
         if tool_subdirs:
             scan_groups.append((False, root / "src", tuple(f"tools/{name}" for name in tool_subdirs)))
 
+    config = load_boundary_config()
+    allowed_clang_file = str(config["allowed_clang_private_include_file"])
     for public, base, modules in scan_groups:
         files = (p for module in modules for p in (base / module).rglob("*"))
         for path in sorted(p for p in files if p.is_file() and p.suffix.lower() in SOURCE_EXTENSIONS):
@@ -289,17 +275,17 @@ def check_stage1_headers(root: Path) -> list[str]:
             layer_edges.setdefault(layer, set())
             text = strip_comments_keep_include_strings(path.read_text(encoding="utf-8-sig"))
             for raw in INCLUDE_RE.findall(text):
-                target = resolve_include(root, path, raw, False)
+                target = resolve_include(root, path, raw, origin == allowed_clang_file)
                 local = (path.parent / raw).resolve()
                 if target is None and local.is_file() and local.is_relative_to(root):
                     target = local.relative_to(root).as_posix()
                 external = posixpath.normpath(raw.replace("\\", "/"))
-                if external.startswith(("llvm/", "clang/")) or (target and target.startswith("src/third_party/llvm/")):
-                    if not external.startswith(llvm_prefixes):
+                if external.startswith(("llvm/", "clang/", "clang-c/", "lld/")) or (target and target.startswith("src/third_party/llvm/")):
+                    if not (origin == allowed_clang_file and target == CLANG_UNICODE) and not external.startswith(llvm_prefixes):
                         errors.append(f"{origin}: forbidden LLVM header {raw}")
                 if not target:
                     continue
-                if target.startswith(CLANG_PRIVATE):
+                if target.startswith(CLANG_PRIVATE) and not (origin == allowed_clang_file and target == CLANG_UNICODE):
                     errors.append(f"{origin}: private Clang header {raw}")
                 if target.startswith("src/lib/"):
                     private = target.removeprefix("src/lib/")
@@ -314,10 +300,10 @@ def check_stage1_headers(root: Path) -> list[str]:
                 if target.startswith("src/include/ink/"):
                     included = target.removeprefix("src/include/ink/")
                     target_layer = header_layer(included)
-                    if target_layer not in allowed:
+                    if not (layer == "runtime" and included == "core/support/trap_codes.def") and target_layer not in allowed:
                         errors.append(f"{origin}: reverse header dependency on {included}")
                     edges[origin].add(target)
-                    if target_layer != layer:
+                    if target_layer != layer and not (layer == "runtime" and included == "core/support/trap_codes.def"):
                         layer_edges[layer].add(target_layer)
 
     done: set[str] = set()
@@ -365,7 +351,7 @@ def check_source_boundaries(source_dir: Path, config: dict[str, object] | None =
     allowed_clang_file = str(config["allowed_clang_private_include_file"])
     sublayer_rules: dict[str, list[str]] = config["frontend_sublayer_forbidden"]  # type: ignore[assignment]
 
-    for module, header_only in (("frontend", False), ("core", False), ("target", True)):
+    for module, header_only in (("frontend", False), ("core", False), ("target", False)):
         include_dir = source_dir / "src/include/ink" / module
         lib_dir = source_dir / "src/lib" / module
         if not include_dir.is_dir():
@@ -410,7 +396,12 @@ def check_source_boundaries(source_dir: Path, config: dict[str, object] | None =
                     violations.append(f"{rel}: forbidden intra-frontend dependency from '{sublayer}'")
 
             for target in INCLUDE_RE.findall(cleaned):
+                external = posixpath.normpath(target.replace("\\", "/"))
                 resolved_rel = resolve_include(source_dir, source_file, target, rel == allowed_clang_file)
+                if external.startswith(("llvm/", "clang/", "clang-c/", "lld/")) or (resolved_rel and resolved_rel.startswith("src/third_party/llvm/")):
+                    allowed_frontend_unicode_lookup = rel == "src/lib/frontend/tokenizer/unicode_names.cpp" and external in {"llvm/ADT/StringRef.h", "llvm/Support/Unicode.h"}
+                    if not (rel == allowed_clang_file and resolved_rel == CLANG_UNICODE) and not allowed_frontend_unicode_lookup:
+                        violations.append(f"{rel}: forbidden LLVM/Clang header '{target}'")
                 if resolved_rel is None:
                     continue
                 if resolved_rel.startswith(CLANG_PRIVATE) and (rel != allowed_clang_file or resolved_rel != CLANG_UNICODE):

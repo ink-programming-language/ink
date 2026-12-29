@@ -245,11 +245,11 @@ namespace ink::codegen
         private:
             void reserveRuntimeAndTargetHelpers()
             {
-#define INK_RUNTIME_ENTRY(Id, Name, Abi, NoReturn, Result, ...)                                                        \
-    do                                                                                                                 \
-    {                                                                                                                  \
-        const auto Decorated = Target.decorateExternalSymbol(Name, hir::toCallingConvention(hir::AbiKind::Abi), true); \
-        reserveMachineSymbol(Decorated);                                                                               \
+#define INK_RUNTIME_ENTRY(Id, Name, Abi, NoReturn, Result, ...)                                                         \
+    do                                                                                                                  \
+    {                                                                                                                   \
+        const auto Decorated = Target.decorateExternalSymbol(#Name, hir::toCallingConvention(hir::AbiKind::Abi), true); \
+        reserveMachineSymbol(Decorated);                                                                                \
     } while (false);
 #include "ink/hir/runtime_entries.def"
 #undef INK_RUNTIME_ENTRY

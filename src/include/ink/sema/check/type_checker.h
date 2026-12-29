@@ -477,6 +477,7 @@ namespace ink::sema
             CheckedExprResult checkArrayLiteral(const frontend::ast::Expr& Expr, ScopeId CurrentScope, std::optional<hir::TypeId> ExpectedType);
             CheckedExprResult checkBuilderLiteral(const frontend::ast::Expr& Expr, ScopeId CurrentScope, hir::TypeId Target);
             CheckedExprResult checkTupleLiteral(const frontend::ast::TupleExpr& Expr, ScopeId CurrentScope, std::optional<hir::TypeId> ExpectedType);
+            bool expandExprSpliceSequence(const frontend::ast::SpliceExpr& Splice, ScopeId CurrentScope, core::SourceRange Span, std::vector<const frontend::ast::Expr*>& OutExprs);
             std::vector<hir::StmtTemporaryCleanup> statementTemporaries(const hir::HirExpr* Value, const hir::HirExpr* Next = nullptr) const;
             const hir::HirExpr* initializeProjection(const hir::HirExpr* Projection, core::SourceRange Span);
             const hir::HirExpr* initializeOwnedValue(const CheckedExprResult& Value, core::SourceRange Span);

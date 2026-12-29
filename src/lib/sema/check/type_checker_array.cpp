@@ -52,29 +52,16 @@ namespace ink::sema
         if (HasSplicePack)
         {
             std::vector<frontend::ast::TupleElement> ExpandedElems;
-            const HygieneId SiteHyg = Active->CurrentHygiene.valid() ? Active->CurrentHygiene : Session.hygieneTable().rootHygieneForModule(Active->OwnerModule);
-            QuoteSpliceEngine Engine(Session);
             for (const frontend::ast::TupleElement& Elem : Expr.Elements)
             {
                 if (Elem.IsPackExpansion && Elem.Value != nullptr && Elem.Value->getKind() == frontend::ast::ExprKind::Splice)
                 {
                     const auto* Splice = frontend::ast::cast<frontend::ast::SpliceExpr>(Elem.Value);
-                    const auto Val = resolveSpliceConstant(*Splice, CurrentScope);
-                    INK_RETURN_IF(!Val, Err);
-                    auto Seq = Engine.spliceSequence(*Val, frontend::ast::CodeSlotKind::Expr, SiteHyg, Active->OwnerModule, Splice->DollarTokenOrdinal, Active->Source, Elem.Span);
-                    if (!Seq)
+                    std::vector<const frontend::ast::Expr*> Spliced;
+                    INK_RETURN_IF(!expandExprSpliceSequence(*Splice, CurrentScope, Elem.Span, Spliced), Err);
+                    for (const frontend::ast::Expr* SplicedExpr : Spliced)
                     {
-                        Session.diagEmitter().emitErrorDiagnostic(std::move(Seq.error()));
-                        return Err;
-                    }
-                    std::uint32_t Index = 0U;
-                    for (const SplicedCodeSlot& Item : *Seq)
-                    {
-                        if (Item.Slot.Expression != nullptr)
-                        {
-                            Active->SplicedExpressions[Item.Slot.Expression] = {Item.AppliedHygiene, Item.CallSiteHygiene, {ExpansionPointKind::Splice, expressionModule(), Splice->DollarTokenOrdinal, Index++}};
-                            ExpandedElems.push_back(frontend::ast::TupleElement{Item.Slot.Expression, false, frontend::tokenizer::Token::InvalidPrePruneOrdinal, Elem.Span});
-                        }
+                        ExpandedElems.push_back(frontend::ast::TupleElement{SplicedExpr, false, frontend::tokenizer::Token::InvalidPrePruneOrdinal, Elem.Span});
                     }
                     continue;
                 }
@@ -193,29 +180,16 @@ namespace ink::sema
             if (HasSplicePack)
             {
                 std::vector<ast::ArrayElement> ExpandedElems;
-                const HygieneId SiteHyg = Active->CurrentHygiene.valid() ? Active->CurrentHygiene : Session.hygieneTable().rootHygieneForModule(Active->OwnerModule);
-                QuoteSpliceEngine Engine(Session);
                 for (const ast::ArrayElement& Elem : Arr.Elements)
                 {
                     if (Elem.IsPackExpansion && Elem.Value != nullptr && Elem.Value->getKind() == ast::ExprKind::Splice)
                     {
                         const auto* Splice = ast::cast<ast::SpliceExpr>(Elem.Value);
-                        const auto Val = resolveSpliceConstant(*Splice, CurrentScope);
-                        INK_RETURN_IF(!Val, Err);
-                        auto Seq = Engine.spliceSequence(*Val, ast::CodeSlotKind::Expr, SiteHyg, Active->OwnerModule, Splice->DollarTokenOrdinal, Active->Source, Elem.Span);
-                        if (!Seq)
+                        std::vector<const ast::Expr*> Spliced;
+                        INK_RETURN_IF(!expandExprSpliceSequence(*Splice, CurrentScope, Elem.Span, Spliced), Err);
+                        for (const ast::Expr* SplicedExpr : Spliced)
                         {
-                            Session.diagEmitter().emitErrorDiagnostic(std::move(Seq.error()));
-                            return Err;
-                        }
-                        std::uint32_t Index = 0U;
-                        for (const SplicedCodeSlot& Item : *Seq)
-                        {
-                            if (Item.Slot.Expression != nullptr)
-                            {
-                                Active->SplicedExpressions[Item.Slot.Expression] = {Item.AppliedHygiene, Item.CallSiteHygiene, {ExpansionPointKind::Splice, expressionModule(), Splice->DollarTokenOrdinal, Index++}};
-                                ExpandedElems.push_back(ast::ArrayElement{Item.Slot.Expression, false, frontend::tokenizer::Token::InvalidPrePruneOrdinal, Elem.Span});
-                            }
+                            ExpandedElems.push_back(ast::ArrayElement{SplicedExpr, false, frontend::tokenizer::Token::InvalidPrePruneOrdinal, Elem.Span});
                         }
                         continue;
                     }

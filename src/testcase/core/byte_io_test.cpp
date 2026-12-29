@@ -1,9 +1,15 @@
+#include "ink/core/diagnostic/diagnostic_builder.h"
+#include "ink/core/diagnostic/tool_exit_code.h"
 #include "ink/core/numeric/integer_bits.h"
 #include "ink/core/support/byte_io.h"
+#include "ink/core/support/file_io.h"
+#include "ink/core/support/file_lock.h"
+#include "ink/core/support/hex.h"
 #include "ink/core/support/sha256.h"
 
 #include <gtest/gtest.h>
 
+#include <filesystem>
 #include <string_view>
 
 namespace ink::core
@@ -78,5 +84,51 @@ namespace ink::core
         EXPECT_FALSE(fromLowerHex("abc"));
         EXPECT_FALSE(fromLowerHex("AABB"));
         EXPECT_FALSE(fromLowerHex("zz"));
+    }
+
+    // Verify diagnostic exit-code classification, fixed-width hex decoding, atomic file writes, and exclusive OS file locking.
+    TEST(CorePrimitivesTest, ExitCodesFixedHexAtomicWriteAndFileLock)
+    {
+        EXPECT_EQ(classifyDiagnosticExitCode(makeDiagnostic<DiagnosticKind::CodeGenArtifactWriteFailed>({}, "out.o", "io failure")), ToolExitCode::InvocationFailed);
+        EXPECT_EQ(classifyDiagnosticExitCode(makeDiagnostic<DiagnosticKind::CodeGenInitStubFailed>({}, "init.o", "stub failure")), ToolExitCode::InvocationFailed);
+        EXPECT_EQ(classifyDiagnosticExitCode(makeDiagnostic<DiagnosticKind::SemaTypeMismatch>({}, "i32", "bool")), ToolExitCode::CheckFailed);
+
+        const auto Hex32 = parseFixedHex<32U>(std::string(64U, 'a'));
+        ASSERT_TRUE(Hex32.has_value());
+        EXPECT_EQ((*Hex32)[0], 0xAAU);
+        EXPECT_EQ((*Hex32)[31], 0xAAU);
+        EXPECT_FALSE(parseFixedHex<32U>(std::string(63U, 'a')).has_value());
+        EXPECT_FALSE(parseFixedHex<32U>(std::string(64U, 'g')).has_value());
+
+        const std::filesystem::path TempDir = std::filesystem::temp_directory_path() / ("ink_core_primitives_" + std::to_string(currentProcessId()));
+        std::error_code Ec;
+        std::filesystem::remove_all(TempDir, Ec);
+        ASSERT_TRUE(std::filesystem::create_directories(TempDir, Ec));
+
+        const std::filesystem::path AtomicPath = TempDir / "atomic.txt";
+        ASSERT_TRUE(writeFileAtomic(AtomicPath, "hello atomic").has_value());
+        const auto ReadBack = readFileText(AtomicPath);
+        ASSERT_TRUE(ReadBack.has_value());
+        EXPECT_EQ(*ReadBack, "hello atomic");
+
+        const std::filesystem::path MissingLock = TempDir / "absent.lock";
+        const auto MissingRes = ScopedFileLock::tryAcquireExclusive(MissingLock, false);
+        ASSERT_FALSE(MissingRes.has_value());
+        EXPECT_EQ(MissingRes.error(), std::errc::no_such_file_or_directory);
+        EXPECT_FALSE(std::filesystem::exists(MissingLock, Ec));
+
+        const std::filesystem::path LockPath = TempDir / "shared.lock";
+        auto Lock1 = ScopedFileLock::acquireExclusive(LockPath);
+        ASSERT_TRUE(Lock1.has_value());
+        const auto Contended = ScopedFileLock::tryAcquireExclusive(LockPath, false);
+        ASSERT_TRUE(Contended.has_value());
+        EXPECT_FALSE(Contended->has_value());
+        Lock1->release();
+        auto Lock2 = ScopedFileLock::tryAcquireExclusive(LockPath, false);
+        ASSERT_TRUE(Lock2.has_value());
+        ASSERT_TRUE(Lock2->has_value());
+        (*Lock2)->release();
+
+        std::filesystem::remove_all(TempDir, Ec);
     }
 } // namespace ink::core

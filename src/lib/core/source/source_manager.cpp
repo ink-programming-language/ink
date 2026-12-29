@@ -1,3 +1,4 @@
+#include "ink/core/source/line_index.h"
 #include "ink/core/source/source_manager.h"
 #include "ink/core/support/expected.h"
 #include "ink/core/support/macro_utils.h"
@@ -16,29 +17,36 @@ namespace ink::core
         std::atomic<std::uint64_t> NextSourceId{1};
     } // namespace
 
-    SourceBuffer::SourceBuffer(SourceId Id, std::string Name, std::string Text)
-        : Id(Id),
-          Name(std::move(Name)),
-          Text(std::move(Text)),
-          ByteLength(this->Text.size()),
-          HasSourceText(true)
+    std::vector<std::size_t> computeLineStarts(std::string_view Text)
     {
+        std::vector<std::size_t> LineStarts;
         LineStarts.push_back(0);
-        for (std::size_t Index = 0; Index < this->Text.size(); ++Index)
+        for (std::size_t Index = 0; Index < Text.size(); ++Index)
         {
-            if (this->Text[Index] == '\r')
+            if (Text[Index] == '\r')
             {
-                if (Index + 1 < this->Text.size() && this->Text[Index + 1] == '\n')
+                if (Index + 1 < Text.size() && Text[Index + 1] == '\n')
                 {
                     ++Index;
                 }
                 LineStarts.push_back(Index + 1);
             }
-            else if (this->Text[Index] == '\n')
+            else if (Text[Index] == '\n')
             {
                 LineStarts.push_back(Index + 1);
             }
         }
+        return LineStarts;
+    }
+
+    SourceBuffer::SourceBuffer(SourceId Id, std::string Name, std::string Text)
+        : Id(Id),
+          Name(std::move(Name)),
+          Text(std::move(Text)),
+          ByteLength(this->Text.size()),
+          HasSourceText(true),
+          LineStarts(computeLineStarts(this->Text))
+    {
     }
 
     SourceBuffer::SourceBuffer(SourceId Id, std::string DisplayPath, std::size_t ByteLength, std::vector<std::size_t> LineStartByteOffsets)

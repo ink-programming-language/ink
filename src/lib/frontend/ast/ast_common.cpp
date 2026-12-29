@@ -158,12 +158,6 @@ namespace ink::frontend::ast
         return "unknown";
     }
 
-    std::string_view codeSlotKindName(CodeSlotKind Kind) noexcept
-    {
-        const auto Index = static_cast<std::size_t>(Kind);
-        return Index < CodeSlotKindCount ? CodeSlotKindNames[Index] : "unknown";
-    }
-
     std::string_view quoteDelimiterKindName(QuoteDelimiterKind Kind) noexcept
     {
         switch (Kind)

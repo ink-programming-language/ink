@@ -51,8 +51,7 @@ namespace ink::inkmeta
 
         std::string pathToUtf8(const std::filesystem::path& Path)
         {
-            const auto U8 = Path.u8string();
-            return std::string(reinterpret_cast<const char*>(U8.data()), U8.size());
+            return core::pathToUtf8(Path).value_or(Path.string());
         }
 
         std::string relativeArtifactPath(std::string_view ManifestPath, std::string_view CodeArtifactPath)
@@ -261,14 +260,22 @@ namespace ink::inkmeta
 
             LocalRef addRecord(MetaSectionKind Section, MetaRecordKind Kind, std::span<const std::uint8_t> Payload)
             {
-                (void)Section;
+                if (Section != sectionForRecordKind(Kind))
+                {
+                    noteError(makeSerError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "record kind does not match target section"));
+                    return LocalRef::null();
+                }
                 return addRecord(Kind, Payload);
             }
 
             LocalRef reserveRecord(MetaSectionKind Section, MetaRecordKind Kind)
             {
-                (void)Section;
-                auto Res = Writer.reserveRecordSlot(sectionForRecordKind(Kind), Kind);
+                if (Section != sectionForRecordKind(Kind))
+                {
+                    noteError(makeSerError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "reserved record kind does not match target section"));
+                    return LocalRef::null();
+                }
+                auto Res = Writer.reserveRecordSlot(Section, Kind);
                 if (!Res)
                 {
                     noteError(std::move(Res.error()));
@@ -617,7 +624,7 @@ namespace ink::inkmeta
                 {
                     return LocalRef::null();
                 }
-                const LocalRef Slot = reserveRecord(MetaSectionKind::Types, MetaRecordKind::ConcreteTypeLayout);
+                const LocalRef Slot = reserveRecord(MetaSectionKind::Layouts, MetaRecordKind::ConcreteTypeLayout);
                 LayoutRefs.emplace(Type.Index, Slot);
 
                 RecordPayloadWriter P;
@@ -1371,7 +1378,7 @@ namespace ink::inkmeta
                 P.writeULEB32(0U);
                 P.writeLocalRef(LocalRef::null());
                 P.writeLocalRef(AstBodyRef);
-                return addRecord(MetaSectionKind::Bodies, MetaRecordKind::TemplateHeaderRecord, P.bytes());
+                return addRecord(MetaSectionKind::Templates, MetaRecordKind::TemplateHeaderRecord, P.bytes());
             }
 
             LocalRef encodeStandaloneExpr(const frontend::ast::Expr* ExprNode, core::SourceId Source, sema::ModuleId ModId, std::uint64_t InheritedLintMask)
@@ -2913,7 +2920,7 @@ namespace ink::inkmeta
                 }
                 const auto HidIt = HiddenByName.find(NameStr);
                 BP.writeU8(HidIt != HiddenByName.end() ? HidIt->second : 0U);
-                BucketRefs.push_back(State.addRecord(MetaSectionKind::Modules, MetaRecordKind::NameBucket, BP.bytes()));
+                BucketRefs.push_back(State.addRecord(MetaSectionKind::Names, MetaRecordKind::NameBucket, BP.bytes()));
             }
 
             LocalRef ExtIdxRef = LocalRef::null();
@@ -2933,7 +2940,7 @@ namespace ink::inkmeta
                                                  return State.internBlob(B);
                                              });
                 }
-                ExtIdxRef = State.addRecord(MetaSectionKind::Modules, MetaRecordKind::ModuleExtensionIndex, XP.bytes());
+                ExtIdxRef = State.addRecord(MetaSectionKind::Names, MetaRecordKind::ModuleExtensionIndex, XP.bytes());
             }
 
             RecordPayloadWriter MP;
@@ -3081,19 +3088,23 @@ namespace ink::inkmeta
                 for (const auto& Dep : Session.sandboxFileReader().recordedDeps(ModId))
                 {
                     RecordPayloadWriter FP;
+                    const auto* Base = Session.getModule(Dep.BaseModule);
+                    const auto* Consumer = Session.getModule(ModId);
+                    FP.writeLocalRef(State.internString(Base ? Base->canonicalPath() : std::string_view{}));
+                    FP.writeLocalRef(State.internString(Consumer ? Consumer->canonicalPath() : std::string_view{}));
                     FP.writeLocalRef(State.internString(Dep.SourcePackage));
                     FP.writeLocalRef(State.internString(Dep.ExecutingPackage));
-                    FP.writeBool(Dep.SourceAccess.AllowComptimeAbsIo);
-                    FP.writeBool(Dep.SourceAccess.AllowComptimeOutsideIo);
-                    FP.writeBool(Dep.ExecutionAccess.AllowComptimeAbsIo);
-                    FP.writeBool(Dep.ExecutionAccess.AllowComptimeOutsideIo);
-                    FP.writeFramedString(wire::fileReadKindName(Dep.ReadKind));
                     FP.writeLocalRef(State.internString(Dep.RawPath));
+                    FP.writeFramedString(wire::fileReadKindName(Dep.ReadKind));
                     FP.writeLocalRef(State.internString(Dep.BaseDirectory));
-                    FP.writeLocalRef(State.internString(Dep.ResolvedCanonicalPath));
+                    FP.writeLocalRef(Dep.ResolvedCanonicalPath.empty() ? LocalRef::null() : State.internString(Dep.ResolvedCanonicalPath));
                     FP.writeBool(Dep.ReadSucceeded);
                     FP.writeULEB128(Dep.ContentSize);
-                    FP.writeSha256(Dep.ContentSha256);
+                    FP.writeBool(Dep.ReadSucceeded);
+                    if (Dep.ReadSucceeded)
+                    {
+                        FP.writeSha256(Dep.ContentSha256);
+                    }
                     (void)State.addRecord(MetaSectionKind::Dependencies, MetaRecordKind::ExternalFileDepRecord, FP.bytes());
                 }
             }

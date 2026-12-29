@@ -1,4 +1,5 @@
 #include "ink/toolchain/workspace/build_scheduler.h"
+#include "ink/toolchain/workspace/workspace_path.h"
 
 #include "ink/core/config/request_config.h"
 #include "ink/core/diagnostic/diagnostic_builder.h"
@@ -59,121 +60,17 @@ namespace ink::toolchain::workspace
                 auto operator<=>(const RebuildKey&) const noexcept = default;
         };
 
-        std::string toForwardSlashes(std::string Text)
-        {
-            std::replace(Text.begin(), Text.end(), '\\', '/');
-            return Text;
-        }
-
-        std::string utf8Path(const fs::path& Path)
-        {
-            return toForwardSlashes(driver::pathToUtf8(Path));
-        }
-
-        fs::path fromUtf8Path(std::string_view Text)
-        {
-            if (auto Parsed = core::pathFromUtf8(Text); Parsed.has_value())
-            {
-                return std::move(*Parsed);
-            }
-            return fs::path(std::string(Text));
-        }
-
-        frontend::preprocessor::PreprocessorStandardOptions buildPreprocOptions(const PackageNode& Node, const ProfileSpec& Profile, const driver::ResolvedTargetSpec& Target, const core::Version& InkVersion)
-        {
-            frontend::preprocessor::PreprocessorStandardOptions Opts;
-            Opts.Target = Target.Target;
-            Opts.Mode = (Profile.BuildModeValue == driver::DriverBuildMode::Release) ? frontend::preprocessor::BuildMode::Release : frontend::preprocessor::BuildMode::Debug;
-            Opts.InkVersion = InkVersion;
-
-            std::vector<std::pair<std::string, bool>> Feats(Node.FeatureInputs.begin(), Node.FeatureInputs.end());
-            std::ranges::sort(Feats, {}, &std::pair<std::string, bool>::first);
-            Opts.FeatureEntries = std::move(Feats);
-
-            std::vector<std::pair<std::string, frontend::preprocessor::PreprocessorConfigValue>> Cfgs;
-            Cfgs.reserve(Node.EffectiveConfig.size());
-            for (const auto& [K, V] : Node.EffectiveConfig)
-            {
-                if (const auto* B = std::get_if<bool>(&V))
-                {
-                    Cfgs.emplace_back(K, frontend::preprocessor::PreprocessorConfigValue{*B});
-                }
-                else if (const auto* I = std::get_if<std::int64_t>(&V))
-                {
-                    Cfgs.emplace_back(K, frontend::preprocessor::PreprocessorConfigValue{*I});
-                }
-                else if (const auto* S = std::get_if<std::string>(&V))
-                {
-                    Cfgs.emplace_back(K, frontend::preprocessor::PreprocessorConfigValue{*S});
-                }
-            }
-            std::ranges::sort(Cfgs, {}, &std::pair<std::string, frontend::preprocessor::PreprocessorConfigValue>::first);
-            Opts.ConfigEntries = std::move(Cfgs);
-            return Opts;
-        }
-
-        sema::BootstrapMode toSemaBootstrapMode(driver::DriverBootstrapMode Mode) noexcept
-        {
-            switch (Mode)
-            {
-            case driver::DriverBootstrapMode::Normal:
-                return sema::BootstrapMode::Normal;
-            case driver::DriverBootstrapMode::NoCore:
-                return sema::BootstrapMode::NoCore;
-            case driver::DriverBootstrapMode::BuildingBuiltin:
-                return sema::BootstrapMode::BuildingBuiltin;
-            case driver::DriverBootstrapMode::BuildingCore:
-                return sema::BootstrapMode::BuildingCore;
-            case driver::DriverBootstrapMode::BuildingStdConcurrency:
-                return sema::BootstrapMode::BuildingStdConcurrency;
-            }
-            return sema::BootstrapMode::Normal;
-        }
-
-        std::vector<PackageSourceFile> makeCheckSourceFiles(const PackageNode& Node)
-        {
-            std::vector<PackageSourceFile> Out;
-            Out.reserve(Node.SourceFiles.size());
-            const fs::path SrcRoot = (Node.Manifest.SourceRootRelPath == ".") ? fromUtf8Path(Node.Manifest.RootDir) : (fromUtf8Path(Node.Manifest.RootDir) / fromUtf8Path(Node.Manifest.SourceRootRelPath));
-            for (const std::string& File : Node.SourceFiles)
-            {
-                PackageSourceFile Item;
-                Item.PhysicalPath = fromUtf8Path(File);
-                const fs::path Rel = Item.PhysicalPath.lexically_relative(SrcRoot);
-                const std::string FileName = utf8Path(Rel.filename());
-                Item.IsDirectoryMod = (FileName == core::DirectoryModuleFile);
-                std::string ModPath = Node.Manifest.Name;
-                fs::path CompBase = Rel.parent_path();
-                if (!Item.IsDirectoryMod)
-                {
-                    CompBase /= Rel.stem();
-                }
-                for (const auto& Part : CompBase)
-                {
-                    const std::string Seg = utf8Path(Part);
-                    if (!Seg.empty() && Seg != ".")
-                    {
-                        ModPath.push_back('.');
-                        ModPath.append(Seg);
-                    }
-                }
-                Item.CanonicalModulePath = std::move(ModPath);
-                Out.push_back(std::move(Item));
-            }
-            return Out;
-        }
-
         codegen::RelocModelKind resolveConcreteRelocModel(codegen::RelocModelKind Requested, driver::CrateType Crate, const target::TargetContext& Target) noexcept
         {
             if (Requested != codegen::RelocModelKind::Default)
             {
                 return Requested;
             }
-            if (Crate == driver::CrateType::Dylib || Target.os() != target::TargetOS::Windows)
+            if (Crate == driver::CrateType::Dylib)
             {
                 return codegen::RelocModelKind::PIC;
             }
-            return codegen::RelocModelKind::PIC;
+            return codegen::resolveDefaultRelocModel(Requested, Target);
         }
 
         struct ScopedPublicationPermit final : codegen::PublicationPermit
@@ -341,6 +238,9 @@ namespace ink::toolchain::workspace
             return FinalResult;
         }
 
+        INK_TRY(workspacePath<core::DiagnosticKind::WorkspaceCacheIoFailed>(Cache.cacheRootDir()));
+        INK_TRY(workspacePath<core::DiagnosticKind::DriverInvalidArgument>(Graph.EffectiveProfile.Name, "--profile"));
+
         // Determine the full set of tasks keyed by (NodeIndex, IsExecutableRoot).
         std::set<TaskKey> RequiredTasks;
         std::vector<TaskKey> OrderedTaskKeys;
@@ -402,7 +302,7 @@ namespace ink::toolchain::workspace
             driver::SysrootLocateOptions SysOpts;
             if (!Options.ExplicitSysroot.empty())
             {
-                SysOpts.ExplicitSysroot = fromUtf8Path(Options.ExplicitSysroot);
+                INK_TRY_ASSIGN(SysOpts.ExplicitSysroot, workspacePath<core::DiagnosticKind::DriverInvalidArgument>(Options.ExplicitSysroot, "--sysroot"));
             }
             SysOpts.EnvInkSysroot = Options.EnvInkSysroot.has_value() ? Options.EnvInkSysroot : driver::readSysrootEnvironment();
             SysOpts.ExecutablePath = Options.ExecutablePath;
@@ -470,94 +370,13 @@ namespace ink::toolchain::workspace
                     continue;
                 }
 
-                auto ResolvedReqCfg = core::resolveRequestConfig(Options.Environment, Node.Manifest.LimitOverrides.rawOverrides(), Options.LimitOverrides.rawOverrides(), Node.Manifest.ManifestPath);
-                if (!ResolvedReqCfg)
-                {
-                    return std::unexpected(ResolvedReqCfg.error().toDiagnostic());
-                }
-
                 const auto StartTime = std::chrono::steady_clock::now();
-                PackageCheckRequest Req;
-                Req.Node.NodeIndex = Node.NodeIndex;
-                Req.Node.PackageName = Node.Manifest.Name;
-                Req.Node.PackageSemVer = Node.Manifest.Version.toString();
-                Req.Node.PackageRootDir = fromUtf8Path(Node.Manifest.RootDir);
-                Req.Node.BootstrapMode = Node.BootstrapMode;
-                Req.Node.IsExecutableRoot = Key.IsExecutableRoot;
-                Req.Node.IsUnitTestBuild = Node.IsUnitTestBuild;
-                Req.Node.SourceFiles = makeCheckSourceFiles(Node);
-                Req.Node.DirectDepIndices = Node.DirectDepIndices;
-                Req.Node.ComptimeFileRequest = Node.Manifest.ComptimeFileRequest;
-                Req.Node.PackageResourceRoots.emplace(Node.Manifest.Name, Node.Manifest.RootDir);
-
-                // Collect transitive closure dependencies (both in-memory CheckedPackage and prebuilt .inkmeta).
-                const std::vector<std::uint32_t> Closure = Graph.transitiveClosure(Key.NodeIndex);
-                const std::unordered_set<std::uint32_t> DirectSet(Node.DirectDepIndices.begin(), Node.DirectDepIndices.end());
-                for (const std::uint32_t DepIdx : Closure)
+                auto Request = makeCheckRequest(Graph, Node, Options, CheckedLibByNode, Key.IsExecutableRoot, ActiveSysroot);
+                if (!Request)
                 {
-                    const auto& DepNode = Graph.Nodes[DepIdx];
-                    const bool IsDir = DirectSet.contains(DepIdx);
-                    if (IsDir)
-                    {
-                        Req.DirectDependencyNames.push_back(DepNode.Manifest.Name);
-                    }
-                    if (DepNode.ExplicitResourceRoot.has_value())
-                    {
-                        Req.DependencyResourceRoots.emplace(DepNode.Manifest.Name, *DepNode.ExplicitResourceRoot);
-                    }
-                    else if (!DepNode.isPrebuilt())
-                    {
-                        Req.DependencyResourceRoots.emplace(DepNode.Manifest.Name, DepNode.Manifest.RootDir);
-                    }
-                    if (DepNode.isPrebuilt())
-                    {
-                        ExternalMetadataDep Ext;
-                        Ext.PackageName = DepNode.Manifest.Name;
-                        Ext.InkMetaPath = *DepNode.PrebuiltInkMetaPath;
-                        Ext.IsDirect = IsDir;
-                        Ext.ExpectedBuildUuid = DepNode.PrebuiltBuildUuid;
-                        Req.ExternalMetadataDeps.push_back(std::move(Ext));
-                    }
-                    else if (IsDir)
-                    {
-                        if (const auto CIt = CheckedLibByNode.find(DepIdx); CIt != CheckedLibByNode.end())
-                        {
-                            Req.PinnedDependencies.push_back(CIt->second);
-                        }
-                    }
+                    return std::unexpected(std::move(Request.error()));
                 }
-                // Mount bootstrap std.builtin / std.core from sysroot if not already in workspace graph.
-                if (ActiveSysroot.has_value())
-                {
-                    if ((Node.BootstrapMode == driver::DriverBootstrapMode::Normal || Node.BootstrapMode == driver::DriverBootstrapMode::NoCore) && !Graph.findNode(core::BuiltinModulePath).has_value() && ActiveSysroot->BuiltinInkMetaPath.has_value())
-                    {
-                        ExternalMetadataDep Ext;
-                        Ext.PackageName = std::string(core::BuiltinModulePath);
-                        Ext.InkMetaPath = utf8Path(*ActiveSysroot->BuiltinInkMetaPath);
-                        Ext.IsDirect = true;
-                        Req.ExternalMetadataDeps.push_back(std::move(Ext));
-                    }
-                    if (Node.BootstrapMode == driver::DriverBootstrapMode::Normal && !Graph.findNode(core::CoreModulePath).has_value() && ActiveSysroot->CoreInkMetaPath.has_value())
-                    {
-                        ExternalMetadataDep Ext;
-                        Ext.PackageName = std::string(core::CoreModulePath);
-                        Ext.InkMetaPath = utf8Path(*ActiveSysroot->CoreInkMetaPath);
-                        Ext.IsDirect = true;
-                        Req.ExternalMetadataDeps.push_back(std::move(Ext));
-                    }
-                }
-
-                Req.EnforceDirectDependencies = true;
-                Req.Target = &Graph.EffectiveTarget.Target;
-                Req.NormalizedTriple = Graph.EffectiveTarget.NormalizedTriple;
-                Req.FrontendLimits = ResolvedReqCfg->Frontend;
-                Req.SemaLimits = ResolvedReqCfg->Sema;
-                Req.Cancel = Options.Cancel;
-                Req.LintOverrides = Options.LintOverrides;
-                Req.BuildFileAccess = Graph.BuildFileAccess;
-                Req.Preprocessor = buildPreprocOptions(Node, Graph.EffectiveProfile, Graph.EffectiveTarget, ResolvedReqCfg->InkVersion);
-
-                PackageCheckOutcome CheckRes = WorkspaceChecker::checkPackage(Req);
+                PackageCheckOutcome CheckRes = WorkspaceChecker::checkPackage(*Request);
                 const auto EndTime = std::chrono::steady_clock::now();
                 Rec.Outcome.DurationMicros = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(EndTime - StartTime).count());
 
@@ -751,7 +570,13 @@ namespace ink::toolchain::workspace
             EnqueueReadyTasksLocked();
         };
 
-        auto BuildCompileOptionsForNode = [&](std::uint32_t NodeIndex, bool IsExecRoot, bool EnableIncremental, std::uint64_t AttemptEpoch, const std::unordered_map<std::string, SelectedGenEntry>& SnapshotGens, codegen::DependencySourceFallbackFn FallbackFn) -> std::expected<codegen::PackageBuildOptions, core::Diagnostic>
+        struct NodeCompileOptions
+        {
+                codegen::PackageBuildOptions Package;
+                core::FrontendConfigLimits Frontend;
+        };
+
+        auto BuildCompileOptionsForNode = [&](std::uint32_t NodeIndex, bool IsExecRoot, bool EnableIncremental, std::uint64_t AttemptEpoch, const std::unordered_map<std::string, SelectedGenEntry>& SnapshotGens, codegen::DependencySourceFallbackFn FallbackFn) -> std::expected<NodeCompileOptions, core::Diagnostic>
         {
             const auto& Node = Graph.Nodes[NodeIndex];
             auto ResolvedReqCfg = core::resolveRequestConfig(Options.Environment, Node.Manifest.LimitOverrides.rawOverrides(), Options.LimitOverrides.rawOverrides(), Node.Manifest.ManifestPath);
@@ -766,7 +591,8 @@ namespace ink::toolchain::workspace
             codegen::PackageBuildOptions Opts;
             Opts.PackageName = Node.Manifest.Name;
             Opts.PackageSemVer = Node.Manifest.Version.toString();
-            Opts.PackageRootDir = (Node.Manifest.SourceRootRelPath == ".") ? Node.Manifest.RootDir : utf8Path(fromUtf8Path(Node.Manifest.RootDir) / fromUtf8Path(Node.Manifest.SourceRootRelPath));
+            INK_TRY_ASSIGN(const auto SourceRoot, packageSourceRoot(Node.Manifest.RootDir, Node.Manifest.SourceRootRelPath));
+            Opts.PackageRootDir = utf8Path(SourceRoot);
             Opts.SourceFilePaths = Node.SourceFiles;
             Opts.NativeProviders = Node.Manifest.NativeProviders;
             Opts.Cancel = Options.Cancel;
@@ -900,7 +726,7 @@ namespace ink::toolchain::workspace
                 return std::make_unique<ScopedPublicationPermit>(StateMutex, PermitCv, ActivePermitCount);
             };
 
-            return Opts;
+            return NodeCompileOptions{std::move(Opts), ResolvedReqCfg->Frontend};
         };
 
         // Shared concurrent dependency source fallback (coalesced by RebuildKey, never holding RebuildMutex during I/O!).
@@ -968,15 +794,15 @@ namespace ink::toolchain::workspace
                 {
                     // Do not deadlock waiting for our own permit inside rebuild: clear permit check for the rebuilt dependency itself,
                     // we synchronize via ActivePermitCount == 0 when publishing the new selected generation below.
-                    BuildOpts->AcquirePublicationPermit = nullptr;
+                    BuildOpts->Package.AcquirePublicationPermit = nullptr;
 
                     auto LocalSources = std::make_shared<core::SourceManager>();
                     core::CollectingDiagnosticConsumer LocalCollector;
                     core::DiagnosticEngine LocalDiag(*LocalSources);
                     core::ScopedDiagnosticConsumer LocalSub(LocalDiag, LocalCollector);
-                    frontend::FrontendContext LocalFrontend(*LocalSources, LocalDiag);
+                    frontend::FrontendContext LocalFrontend(*LocalSources, LocalDiag, BuildOpts->Frontend);
                     codegen::PackageCompiler Compiler(LocalFrontend);
-                    auto ResPtr = std::make_shared<codegen::PackageBuildResult>(Compiler.compilePackage(*BuildOpts));
+                    auto ResPtr = std::make_shared<codegen::PackageBuildResult>(Compiler.compilePackage(BuildOpts->Package));
 
                     if (ResPtr->Cancelled || Options.Cancel.isCancelled())
                     {
@@ -1009,7 +835,7 @@ namespace ink::toolchain::workspace
                                           });
                             ++GlobalGenEpoch;
                             SelectedGenEntry NewGen;
-                            NewGen.InkMetaPath = BuildOpts->OutputInkMetaPath;
+                            NewGen.InkMetaPath = BuildOpts->Package.OutputInkMetaPath;
                             NewGen.BuildUuid = NewUuid;
                             NewGen.GenerationEpoch = GlobalGenEpoch;
                             NewGen.PinnedBuild = ResPtr;
@@ -1022,15 +848,15 @@ namespace ink::toolchain::workspace
                                 TIt->second.Outcome.Succeeded = true;
                                 TIt->second.Outcome.ReusedFromCache = false;
                                 TIt->second.Outcome.Build = ResPtr;
-                                TIt->second.Outcome.OutputInkMetaPath = BuildOpts->OutputInkMetaPath;
-                                TIt->second.Outcome.OutputCodeArtifactPath = BuildOpts->OutputCodeArtifactPath;
+                                TIt->second.Outcome.OutputInkMetaPath = BuildOpts->Package.OutputInkMetaPath;
+                                TIt->second.Outcome.OutputCodeArtifactPath = BuildOpts->Package.OutputCodeArtifactPath;
                                 TIt->second.CommittedDiagnostics = AttemptDiagnostics{LocalSources, LocalCollector.takeDiagnostics()};
                                 TIt->second.HasCommittedDiagnostics = true;
                             }
                             InvalidateReverseDependentsLocked(TaskKey{*DepIdxOpt, false});
                             WorkCv.notify_all();
                         }
-                        Outcome = BuildOpts->OutputInkMetaPath;
+                        Outcome = BuildOpts->Package.OutputInkMetaPath;
                     }
                 }
             }
@@ -1154,9 +980,12 @@ namespace ink::toolchain::workspace
                 }
             }
 
-            auto LinkSources = std::make_shared<core::SourceManager>();
+            if (DiagBatch.Sources == nullptr)
+            {
+                DiagBatch.Sources = std::make_shared<core::SourceManager>();
+            }
             core::CollectingDiagnosticConsumer LinkCollector;
-            core::DiagnosticEngine LinkDiag(*LinkSources);
+            core::DiagnosticEngine LinkDiag(*DiagBatch.Sources);
             core::ScopedDiagnosticConsumer LinkSub(LinkDiag, LinkCollector);
             driver::ProgramLinker Linker(LinkDiag);
 
@@ -1246,15 +1075,15 @@ namespace ink::toolchain::workspace
             }
 
             std::unique_ptr<codegen::PackageOutputSink> CustomSink = SinkFactory ? SinkFactory(Key.NodeIndex, Key.IsExecutableRoot) : nullptr;
-            BuildOpts->IntermediateOutputs = CustomSink.get();
+            BuildOpts->Package.IntermediateOutputs = CustomSink.get();
 
             auto AttemptSources = std::make_shared<core::SourceManager>();
             core::CollectingDiagnosticConsumer AttemptCollector;
             core::DiagnosticEngine AttemptDiag(*AttemptSources);
             core::ScopedDiagnosticConsumer AttemptSub(AttemptDiag, AttemptCollector);
-            frontend::FrontendContext AttemptFrontend(*AttemptSources, AttemptDiag);
+            frontend::FrontendContext AttemptFrontend(*AttemptSources, AttemptDiag, BuildOpts->Frontend);
             codegen::PackageCompiler Compiler(AttemptFrontend);
-            auto ResPtr = std::make_shared<codegen::PackageBuildResult>(Compiler.compilePackage(*BuildOpts));
+            auto ResPtr = std::make_shared<codegen::PackageBuildResult>(Compiler.compilePackage(BuildOpts->Package));
             auto AttemptEntries = AttemptCollector.takeDiagnostics();
 
             // Check cancellation BEFORE NeedsReschedule!
@@ -1365,8 +1194,8 @@ namespace ink::toolchain::workspace
             Rec.Outcome.Succeeded = OverallSuccess;
             Rec.Outcome.ReusedFromCache = ResPtr->ReusedIncrementalCache;
             Rec.Outcome.Build = ResPtr;
-            Rec.Outcome.OutputInkMetaPath = BuildOpts->OutputInkMetaPath;
-            Rec.Outcome.OutputCodeArtifactPath = BuildOpts->OutputCodeArtifactPath;
+            Rec.Outcome.OutputInkMetaPath = BuildOpts->Package.OutputInkMetaPath;
+            Rec.Outcome.OutputCodeArtifactPath = BuildOpts->Package.OutputCodeArtifactPath;
             Rec.Outcome.FinalLinkedArtifactPath = std::move(FinalLinkedPath);
             Rec.Outcome.LinkedArtifacts = std::move(LinkedArtifacts);
             Rec.CommittedDiagnostics = std::move(Batch);
@@ -1381,7 +1210,7 @@ namespace ink::toolchain::workspace
                     const auto Span = ResPtr->PublishedPackage->buildUuid();
                     std::copy(Span.begin(), Span.end(), Uuid.begin());
                     auto& GenSlot = SelectedGenerations[Node.Manifest.Name];
-                    GenSlot.InkMetaPath = BuildOpts->OutputInkMetaPath;
+                    GenSlot.InkMetaPath = BuildOpts->Package.OutputInkMetaPath;
                     GenSlot.BuildUuid = Uuid;
                     GenSlot.GenerationEpoch = ++GlobalGenEpoch;
                     GenSlot.PinnedBuild = ResPtr;

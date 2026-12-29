@@ -5,6 +5,7 @@
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/support/expected.h"
 #include "ink/core/support/macro_utils.h"
+#include "ink/core/support/native_path.h"
 #include "ink/core/support/symbol_format.h"
 #include "ink/hir/target_helpers.h"
 
@@ -175,6 +176,21 @@ namespace ink::codegen
         auto* UsedVar = new llvm::GlobalVariable(Mod, UsedArrTy, false, llvm::GlobalValue::AppendingLinkage, llvm::ConstantArray::get(UsedArrTy, {EntryFn}), "llvm.used");
         UsedVar->setSection("llvm.metadata");
 
-        return Backend->emitAotObjectFile(Mod, Paths, Diagnostics, nullptr);
+        auto Result = Backend->emitAotObjectFile(Mod, Paths, Diagnostics, nullptr);
+        if (!Result && Result.error().Kind == core::DiagnosticKind::CodeGenArtifactWriteFailed)
+        {
+            // The two diagnostics share Path and Description. Keep failures of auxiliary outputs distinct.
+            const auto Object = core::pathToUtf8(Paths.ObjectFilePath).value_or("<path>");
+            for (const auto& Arg : Result.error().Arguments)
+            {
+                const auto* Path = std::get_if<std::string>(&Arg.Value);
+                if (Arg.Name == core::DiagnosticArgumentName::Path && Path && *Path == Object)
+                {
+                    Result.error().Kind = core::DiagnosticKind::CodeGenInitStubFailed;
+                    break;
+                }
+            }
+        }
+        return Result;
     }
 } // namespace ink::codegen

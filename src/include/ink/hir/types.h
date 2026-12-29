@@ -1,11 +1,10 @@
 #ifndef INK_HIR_TYPES_H
 #define INK_HIR_TYPES_H
 
-#include "ink/core/support/index_id.h"
 #include "ink/core/name/name.h"
+#include "ink/core/support/index_id.h"
 #include "ink/core/support/macro_utils.h"
-#include "ink/frontend/ast/ast_common.h"
-#include "ink/frontend/ast/ast_type.h"
+#include "ink/core/syntax/syntax_kinds.h"
 #include "ink/target/target_context.h"
 
 #include <cstddef>
@@ -268,7 +267,7 @@ namespace ink::hir
     struct SemFuncSig
     {
             AbiKind Abi = AbiKind::Ink;
-            frontend::ast::FuncTypeSpelling Spelling = frontend::ast::FuncTypeSpelling::Func;
+            core::FuncTypeSpelling Spelling = core::FuncTypeSpelling::Func;
             bool IsCVariadic = false;
             TypeId ReceiverType;
             std::span<const SemFuncParam> Params;
@@ -277,7 +276,7 @@ namespace ink::hir
 
     constexpr bool isSingleSlotFunction(const SemFuncSig& Sig) noexcept
     {
-        return Sig.Spelling == frontend::ast::FuncTypeSpelling::FuncPtr || Sig.Abi != AbiKind::Ink;
+        return Sig.Spelling == core::FuncTypeSpelling::FuncPtr || Sig.Abi != AbiKind::Ink;
     }
 
     enum class TypeFlags : std::uint16_t
@@ -348,7 +347,7 @@ namespace ink::hir
             std::uint16_t BitWidth = 0;
             bool IsConstQual = false;
             bool IsComptimeLambda = false;
-            frontend::ast::CodeSlotKind CodeKind = frontend::ast::CodeSlotKind::Expr;
+            core::CodeSlotKind CodeKind = core::CodeSlotKind::Expr;
             TypeId ElementType;
             std::uint64_t ArrayCount = 0;
             std::span<const TypeId> TupleElements;
@@ -481,18 +480,60 @@ namespace ink::hir
 
             TypeId lookupBuiltin(std::string_view Name) const noexcept;
             static std::string_view builtinName(const SemType& Type) noexcept;
-            TypeId builtinError() const noexcept;
-            TypeId builtinVoid() const noexcept;
-            TypeId builtinBool() const noexcept;
-            TypeId builtinChar() const noexcept;
-            TypeId builtinString() const noexcept;
-            TypeId builtinMetaType() const noexcept;
-            TypeId builtinComptimeInt() const noexcept;
-            TypeId builtinComptimeFloat() const noexcept;
-            TypeId builtinUntypedNullptr() const noexcept;
-            TypeId builtinCodeFragment(frontend::ast::CodeSlotKind Kind) const noexcept;
+
+            static constexpr TypeId builtinError() noexcept
+            {
+                return builtin(BuiltinType::Error);
+            }
+
+            static constexpr TypeId builtinVoid() noexcept
+            {
+                return builtin(BuiltinType::Void);
+            }
+
+            static constexpr TypeId builtinBool() noexcept
+            {
+                return builtin(BuiltinType::Bool);
+            }
+
+            static constexpr TypeId builtinChar() noexcept
+            {
+                return builtin(BuiltinType::Char);
+            }
+
+            static constexpr TypeId builtinString() noexcept
+            {
+                return builtin(BuiltinType::String);
+            }
+
+            static constexpr TypeId builtinMetaType() noexcept
+            {
+                return builtin(BuiltinType::Meta);
+            }
+
+            static constexpr TypeId builtinComptimeInt() noexcept
+            {
+                return builtin(BuiltinType::ComptimeInt);
+            }
+
+            static constexpr TypeId builtinComptimeFloat() noexcept
+            {
+                return builtin(BuiltinType::ComptimeFloat);
+            }
+
+            static constexpr TypeId builtinUntypedNullptr() noexcept
+            {
+                return builtin(BuiltinType::UntypedNullptr);
+            }
+
+            TypeId builtinCodeFragment(core::CodeSlotKind Kind) const noexcept;
             TypeId builtinInt(std::uint16_t Bits, Signedness Sign) const noexcept;
-            TypeId builtinSizeInt(Signedness Sign) const noexcept;
+
+            static constexpr TypeId builtinSizeInt(Signedness Sign) noexcept
+            {
+                return builtin(Sign == Signedness::Signed ? BuiltinType::ISize : BuiltinType::USize);
+            }
+
             TypeId builtinFloat(std::uint16_t Bits) const noexcept;
 
             TypeId internPointer(TypeId Pointee, Qualifier Qual);
@@ -557,6 +598,11 @@ namespace ink::hir
             std::unordered_map<MonomorphKey, const MonomorphKey*, MonomorphKeyHash> InternedMonomorphKeys;
             std::uint64_t FlagGeneration = 0U;
     };
+
+    inline bool isInterfaceHandle(const TypeTable& Types, const SemType& Entry) noexcept
+    {
+        return (Entry.Kind == SemTypeKind::Pointer || Entry.Kind == SemTypeKind::Reference) && Entry.ElementType.valid() && Types.contains(Entry.ElementType) && hasTypeFlag(Types.get(Entry.ElementType).Flags, TypeFlags::IsInterface);
+    }
 } // namespace ink::hir
 
 #endif

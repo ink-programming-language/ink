@@ -80,6 +80,121 @@ namespace ink::sema
                 Inspect(*Argument);
             }
         }
+        // Only the module owning the bound collection intrinsic can establish
+        // the invariant for private fields. Ordinary slice values never imply it.
+        bool checksBuffers(const SemaSession& Session, hir::DefId Owner)
+        {
+            const auto Take = Session.wellKnownItems().tryGet(WellKnownItemKind::TakeBufferElementIntrinsic);
+            return Take && Owner.ModuleIndex == Take->ModuleIndex;
+        }
+
+        bool bufferOwnerField(const SemaSession& Session, const hir::HirExpr* Expr)
+        {
+            const auto* Field = hir::dynCast<hir::HirFieldAccessExpr>(Expr);
+            INK_RETURN_IF(!Field, false);
+            const auto Owner = Field->Base->type();
+            const auto* Info = Session.layoutTable().findNominalInfo(Owner);
+            INK_RETURN_IF(!Info || Field->FieldIndex >= Info->Fields.size(), false);
+            const auto& Meta = Info->Fields[Field->FieldIndex];
+            const auto* Header = Session.findLoadedDeclHeader(Meta.FieldDef);
+            INK_RETURN_IF(!Header || Header->Visibility != frontend::ast::VisibilityKind::Private || !checksBuffers(Session, Meta.FieldDef), false);
+            const auto& Type = Session.typeTable().get(Owner);
+            const auto* Instance = Type.InstanceKey ? Session.findInstantiatedAttrs(Type.NominalDef, Type.InstanceKey) : nullptr;
+            const auto* Attrs = Instance && Instance->DecodedAttrs ? Instance->DecodedAttrs : Session.findDecodedHeaderAttrs(Type.NominalDef);
+            return Attrs && Attrs->IsNonCopyable && !Meta.IsRef;
+        }
+
+        const hir::HirExpr* bufferSource(const hir::HirExpr* Expr)
+        {
+            // Passing a descriptor by value introduces an implicit memberwise
+            // copy. No user constructor, cast or slice projection is transparent.
+            while (const auto* Copy = hir::dynCast<hir::HirConstructExpr>(Expr))
+            {
+                INK_RETURN_IF(Copy->Plan.InitKind != hir::ConstructInitKind::SynthesizedMemberwiseCopy || Copy->OrderedEvalArgs.size() != 1U || Copy->OrderedEvalArgs.front()->type() != Expr->type(), Expr);
+                Expr = Copy->OrderedEvalArgs.front();
+            }
+            return Expr;
+        }
+
+        std::optional<ObjectPath> bufferPath(const hir::HirExpr* Expr)
+        {
+            ObjectPath Path;
+            while (const auto* Field = hir::dynCast<hir::HirFieldAccessExpr>(Expr))
+            {
+                Path.Components.push_back(Field->FieldIndex);
+                Expr = Field->Base;
+            }
+            if (const auto* Ref = hir::dynCast<hir::HirDerefExpr>(Expr))
+            {
+                Expr = Ref->PtrExpr;
+            }
+            const auto* Slot = hir::dynCast<hir::HirSlotRefExpr>(Expr);
+            INK_RETURN_IF(!Slot, std::nullopt);
+            Path.Slot = Slot->Slot;
+            std::ranges::reverse(Path.Components);
+            return Path;
+        }
+
+        const hir::HirExpr* fullBuffer(const SemaSession& Session, const FlowState& State, const hir::HirExpr* Value)
+        {
+            Value = bufferSource(Value);
+            if (const auto* Call = hir::dynCast<hir::HirCallExpr>(Value))
+            {
+                const auto* Intrinsic = Call->intrinsicTarget();
+                return Intrinsic && Intrinsic->Kind == hir::HirIntrinsicKind::RawAlloc && Intrinsic->TargetType == Session.typeTable().get(Value->type()).ElementType ? Value : nullptr;
+            }
+            const auto Path = bufferPath(Value);
+            INK_RETURN_IF(!Path || State.InvalidBuffers.contains(*Path), nullptr);
+            if (!Path->Components.empty())
+            {
+                return bufferOwnerField(Session, Value) ? Value : nullptr;
+            }
+            const auto It = State.FullBuffers.find(*Path);
+            return It == State.FullBuffers.end() ? nullptr : It->second;
+        }
+
+        void invalidateBuffer(FlowState& State, const hir::HirExpr* Value)
+        {
+            if (const auto Path = bufferPath(bufferSource(Value)))
+            {
+                State.FullBuffers.erase(*Path);
+                if (!Path->Components.empty())
+                {
+                    State.InvalidBuffers.insert(*Path);
+                }
+            }
+        }
+
+        bool bindBuffer(SemaSession& Session, FlowState& State, const ObjectPath& Destination, const hir::HirExpr* Value, bool EmitDiags)
+        {
+            INK_RETURN_IF(!Value, true);
+            const auto& Type = Session.typeTable().get(Value->type());
+            INK_RETURN_IF(Type.Kind != hir::SemTypeKind::Slice || Type.IsConstQual, true);
+            const auto* Origin = fullBuffer(Session, State, Value);
+            if (Origin)
+            {
+                invalidateBuffer(State, Value);
+                State.InvalidBuffers.erase(Destination);
+                State.FullBuffers.insert_or_assign(Destination, Origin);
+            }
+            else
+            {
+                State.FullBuffers.erase(Destination);
+                if (!Destination.Components.empty() && EmitDiags)
+                {
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidBufferTakeSource>(Value->source(), Value->span(), "a private owning field requires a complete allocBuffer allocation");
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        bool verifyBuffersRestored(SemaSession& Session, const FlowState& State, core::SourceId Source, core::SourceRange Span)
+        {
+            INK_RETURN_IF(State.IsDiverged || State.InvalidBuffers.empty(), true);
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidBufferTakeSource>(Source, Span, "an owning field was released or transferred without restoring its allocation");
+            return false;
+        }
     } // namespace
 
     SlotState FlowState::joinSlot(SlotState Left, SlotState Right) noexcept
@@ -98,6 +213,20 @@ namespace ink::sema
 
         FlowState Out;
         Out.IsDiverged = false;
+        for (const auto& [Path, Origin] : Left.FullBuffers)
+        {
+            if (const auto It = Right.FullBuffers.find(Path); It != Right.FullBuffers.end() && It->second == Origin)
+            {
+                Out.FullBuffers.emplace(Path, Origin);
+            }
+        }
+        Out.InvalidBuffers = Left.InvalidBuffers;
+        Out.InvalidBuffers.insert(Right.InvalidBuffers.begin(), Right.InvalidBuffers.end());
+        Out.GuardOwners = Left.GuardOwners;
+        for (const auto& [Guard, Mutexes] : Right.GuardOwners)
+        {
+            Out.GuardOwners[Guard].insert(Mutexes.begin(), Mutexes.end());
+        }
         Out.PendingLoopMoves = Left.PendingLoopMoves;
         Out.PendingLoopMoves.insert(Right.PendingLoopMoves.begin(), Right.PendingLoopMoves.end());
         // A transferred owner keeps its destructor facts only on the edges
@@ -270,6 +399,7 @@ namespace ink::sema
             }
             verifyAssignmentExit(ExitState, Root->span());
             verifyConstructorExit(ExitState, Root->span());
+            HadError |= !verifyBuffersRestored(Session, ExitState, Root->source(), Root->span());
             INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
         }
 
@@ -585,6 +715,10 @@ namespace ink::sema
 
     void FlowAnalyzer::analyzeLoop(const hir::HirStmt* Loop, std::uint32_t Target, const hir::HirExpr* Cond, bool AlwaysTrue, const hir::HirBlockStmt* LoopBody, const hir::HirBlockStmt* Step, bool PostTest, FlowState& State, JumpAccumulator& Jumps, bool EmitDiags)
     {
+        if (EmitDiags)
+        {
+            checkCasRetry(Cond, LoopBody, Step);
+        }
         LoopSummary& Summary = LoopSummaries[Loop];
         const auto Apply = [&]()
         {
@@ -713,9 +847,17 @@ namespace ink::sema
                 const auto* Init = static_cast<const hir::HirSlotInitStmt*>(Stmt);
                 if (Init->InitValue != nullptr)
                 {
+                    if (Init->Slot.valid())
+                    {
+                        transferGuard(ObjectPath{.Slot = Init->Slot}, Init->InitValue, State);
+                    }
                     const bool Bound = analyzeBindingValue(Init->Slot, Init->InitValue, State, EmitDiags);
                     if (!State.IsDiverged && Init->Slot.valid())
                     {
+                        if (checksBuffers(Session, Body->header().OwnerDef))
+                        {
+                            HadError |= !bindBuffer(Session, State, ObjectPath{.Slot = Init->Slot}, Init->InitValue, EmitDiags);
+                        }
                         State.LocalSlotStates[Init->Slot.Index] = SlotState::Initialized;
                         if (!Bound)
                         {
@@ -760,6 +902,22 @@ namespace ink::sema
                 }
                 FlowState ThenState = State;
                 FlowState ElseState = State;
+                if (!State.GuardOwners.empty())
+                {
+                    const auto* Condition = If->Cond;
+                    const auto* Unary = hir::dynCast<hir::HirUnaryArithExpr>(Condition);
+                    const bool Negated = Unary && Unary->Op == hir::HirUnaryOpKind::LogicalNot;
+                    const auto* Test = hir::dynCast<hir::HirCallExpr>(Negated ? Unary->Operand : Condition);
+                    const auto* Target = Test ? Test->directTarget() : nullptr;
+                    const auto* Method = Target ? Session.findLoadedDeclHeader(Target->Callee) : nullptr;
+                    if (Method && Target->Receiver && Session.wellKnownItems().identify(Method->OwnerDef) == WellKnownItemKind::OptionalType && core::NamePool::instance().text(Method->Name) == "hasValue")
+                    {
+                        if (const auto Owner = resolveFixedAddress(Target->Receiver))
+                        {
+                            (Negated ? ThenState : ElseState).GuardOwners.erase(*Owner);
+                        }
+                    }
+                }
                 analyzeBlock(If->ThenBlock, ThenState, Jumps, EmitDiags);
                 if (If->ElseBlock != nullptr)
                 {
@@ -851,6 +1009,13 @@ namespace ink::sema
 
     void FlowAnalyzer::analyzeAssignment(const hir::HirAssignStmt& Assign, FlowState& State, bool EmitDiags)
     {
+        if (checksBuffers(Session, Body->header().OwnerDef) && !Assign.isCompoundAssign() && Assign.Target && (hir::dynCast<hir::HirSlotRefExpr>(Assign.Target) || bufferOwnerField(Session, Assign.Target)))
+        {
+            if (const auto Path = bufferPath(Assign.Target))
+            {
+                HadError |= !bindBuffer(Session, State, *Path, Assign.Value, EmitDiags);
+            }
+        }
         INK_RETURN_IF(ConstructorSelf.valid() && analyzeFieldInit(Assign, State, EmitDiags));
         // Resolve an indirect destination once, before the value. A compound
         // assignment to a slot instead reads that slot after the value.
@@ -869,6 +1034,10 @@ namespace ink::sema
         }
         const auto ErrorsBeforeValue = Bases.empty() ? 0U : Session.diagEmitter().hardErrorCount();
         const auto Destination = IsSlot && !Assign.isCompoundAssign() ? hir::cast<hir::HirSlotRefExpr>(Assign.Target)->Slot : hir::LocalSlotId{};
+        if (const auto Place = resolveFixedPlace(Assign.Target); Place && !Assign.isCompoundAssign())
+        {
+            transferGuard(*Place, Assign.Value, State);
+        }
         const bool Bound = analyzeBindingValue(Destination, Assign.Value, State, EmitDiags);
         if (!IsSlot && !State.IsDiverged)
         {
@@ -1141,6 +1310,7 @@ namespace ink::sema
         {
             verifyAssignmentExit(State, Return.span());
             verifyConstructorExit(State, Return.span());
+            HadError |= !verifyBuffersRestored(Session, State, Return.source(), Return.span());
         }
         State.IsDiverged = true;
     }
@@ -1236,6 +1406,17 @@ namespace ink::sema
     void FlowAnalyzer::analyzeExpr(const hir::HirExpr* Expr, FlowState& State, bool EmitDiags, std::vector<const hir::HirSlotRefExpr*>* AssignmentBases)
     {
         INK_RETURN_IF(Expr == nullptr || State.IsDiverged);
+        if (checksBuffers(Session, Body->header().OwnerDef))
+        {
+            const auto* Address = hir::dynCast<hir::HirAddressOfExpr>(Expr);
+            const auto* Ref = hir::dynCast<hir::HirBindRefExpr>(Expr);
+            const auto* Place = Address ? Address->PlaceExpr : Ref && !Ref->IsConstRef ? Ref->TargetPlace
+                                                                                       : nullptr;
+            if (Place && Session.typeTable().get(Place->type()).Kind == hir::SemTypeKind::Slice && fullBuffer(Session, State, Place))
+            {
+                invalidateBuffer(State, Place);
+            }
+        }
 
         const auto AnalyzeChild = [&](const hir::HirExpr& Child)
         {
@@ -1359,6 +1540,23 @@ namespace ink::sema
         case hir::HirExprKind::Call:
             {
                 const auto* C = hir::dynCast<hir::HirCallExpr>(Expr);
+                if (C && checksBuffers(Session, Body->header().OwnerDef) && !C->OrderedEvalArgs.empty())
+                {
+                    if (const auto* Target = C->directTarget(); EmitDiags && Target && Session.wellKnownItems().identify(Target->Callee) == WellKnownItemKind::TakeBufferElementIntrinsic)
+                    {
+                        const auto Index = C->ParamToEvalOrderMap.empty() ? 0U : C->ParamToEvalOrderMap.front();
+                        const auto* Arg = C->OrderedEvalArgs[Index];
+                        if (!fullBuffer(Session, State, Arg))
+                        {
+                            Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidBufferTakeSource>(Arg->source(), Arg->span(), "expected a complete live allocBuffer allocation owned by this collection");
+                            HadError = true;
+                        }
+                    }
+                    if (const auto* Target = C->intrinsicTarget(); Target && Target->Kind == hir::HirIntrinsicKind::RawFree && fullBuffer(Session, State, C->OrderedEvalArgs.front()))
+                    {
+                        invalidateBuffer(State, C->OrderedEvalArgs.front());
+                    }
+                }
                 if (EmitDiags && C && C->indirectTarget())
                 {
                     const auto Place = [&](const hir::HirExpr* Node)
@@ -1408,6 +1606,10 @@ namespace ink::sema
                     }
                 };
                 hir::forEachChild(*Expr, AnalyzeArgument, IgnoreStmt);
+                if (C && !State.GuardOwners.empty())
+                {
+                    updateGuardCall(*C, State);
+                }
                 ActiveCallBorrows.resize(Previous);
                 if (const auto* Ctor = hir::dynCast<hir::HirConstructExpr>(Expr); Ctor && !State.IsDiverged)
                 {

@@ -1,3 +1,4 @@
+#include "ink/toolchain/cli/arguments.h"
 #include "response_file.h"
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
@@ -150,6 +151,10 @@ namespace ink::toolchain::driver
 
     std::expected<std::vector<std::string>, core::Diagnostic> ResponseFileExpander::expand(std::span<const std::string_view> RawArgs, const PassthroughBoundaryPredicate& IsPassthroughBoundary, std::size_t MaxDepth, std::optional<std::filesystem::path> WorkingDir)
     {
+        if (!RawArgs.empty() && RawArgs.front() == cli::ExpandedArgumentsMarker)
+        {
+            return std::vector<std::string>(RawArgs.begin() + 1, RawArgs.end());
+        }
         std::vector<std::string> Expanded;
         bool PositionalOnly = false;
         bool SkipNextExpand = false;

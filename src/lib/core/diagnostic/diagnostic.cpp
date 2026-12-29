@@ -1,9 +1,10 @@
 #include "ink/core/diagnostic/diagnostic_traits.h"
-
+#include "ink/core/diagnostic/tool_exit_code.h"
 #include "ink/core/support/macro_utils.h"
 
 #include <algorithm>
 #include <array>
+#include <string_view>
 
 namespace ink::core
 {
@@ -22,8 +23,48 @@ namespace ink::core
             return Sorted;
         }();
 
+        struct CodeEntry
+        {
+                std::string_view Code;
+                DiagnosticKind Kind;
+        };
+
+        constexpr auto SortedCodeTable = []()
+        {
+            std::array<CodeEntry, std::size(UnsortedDiagnosticTable) - 1U> Codes{};
+            std::size_t Out = 0U;
+            for (const auto& Entry : SortedDiagnosticTable)
+            {
+                if (Entry.Kind == DiagnosticKind::Unknown)
+                {
+                    continue;
+                }
+                Codes[Out++] = {Entry.Code, Entry.Kind};
+            }
+            std::ranges::sort(Codes, {}, &CodeEntry::Code);
+            return Codes;
+        }();
+
+        constexpr bool validateDiagnosticDomains() noexcept
+        {
+            for (const auto& Entry : SortedDiagnosticTable)
+            {
+                if (Entry.Kind == DiagnosticKind::Unknown)
+                {
+                    continue;
+                }
+                if ((Entry.Number >> 24U) != static_cast<std::uint32_t>(Entry.Domain))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
         static_assert(!SortedDiagnosticTable.empty() && SortedDiagnosticTable[0].Kind == DiagnosticKind::Unknown);
         static_assert(std::ranges::adjacent_find(SortedDiagnosticTable, {}, &DiagnosticMetadata::Number) == SortedDiagnosticTable.end(), "diagnostic.def diagnostic numbers must be unique");
+        static_assert(std::ranges::adjacent_find(SortedCodeTable, {}, &CodeEntry::Code) == SortedCodeTable.end(), "diagnostic.def diagnostic codes must be unique");
+        static_assert(validateDiagnosticDomains(), "diagnostic.def number top byte must match DiagnosticDomain");
     } // namespace
 
     const DiagnosticMetadata& diagnosticMetadata(DiagnosticKind Kind) noexcept
@@ -36,9 +77,8 @@ namespace ink::core
     std::optional<DiagnosticKind> findDiagnosticKindByCode(std::string_view Code) noexcept
     {
         INK_RETURN_IF(Code.empty(), std::nullopt);
-        const auto Known = std::span{SortedDiagnosticTable}.subspan(1);
-        const auto Found = std::ranges::find(Known, Code, &DiagnosticMetadata::Code);
-        return Found == Known.end() ? std::nullopt : std::optional{Found->Kind};
+        const auto Found = std::ranges::lower_bound(SortedCodeTable, Code, {}, &CodeEntry::Code);
+        return Found != SortedCodeTable.end() && Found->Code == Code ? std::optional{Found->Kind} : std::nullopt;
     }
 
     std::uint32_t diagnosticNumber(DiagnosticKind Kind) noexcept
@@ -122,6 +162,98 @@ namespace ink::core
 #undef INK_DIAGNOSTIC_ARGUMENT_NAME
         }
         return "Unknown";
+    }
+
+    std::string_view diagnosticRelatedKindName(DiagnosticRelatedKind Kind) noexcept
+    {
+        switch (Kind)
+        {
+#define INK_DIAGNOSTIC_RELATED_KIND(Name) \
+    case DiagnosticRelatedKind::Name:     \
+        return #Name;
+#include "ink/core/diagnostic/diagnostic_related.def"
+#undef INK_DIAGNOSTIC_RELATED_KIND
+        }
+        return "Unknown";
+    }
+
+    std::optional<DiagnosticRelatedKind> parseDiagnosticRelatedKind(std::string_view Name) noexcept
+    {
+#define INK_DIAGNOSTIC_RELATED_KIND(Item)   \
+    if (Name == #Item)                      \
+    {                                       \
+        return DiagnosticRelatedKind::Item; \
+    }
+#include "ink/core/diagnostic/diagnostic_related.def"
+#undef INK_DIAGNOSTIC_RELATED_KIND
+        return std::nullopt;
+    }
+
+    int classifyDiagnosticExitCode(const Diagnostic& Entry) noexcept
+    {
+        if (Entry.effectiveSeverity() != DiagnosticSeverity::Error)
+        {
+            return ToolExitCode::Success;
+        }
+        switch (Entry.Kind)
+        {
+        case DiagnosticKind::DriverInvalidArgument:
+        case DiagnosticKind::DriverMissingInput:
+        case DiagnosticKind::DriverResponseFileFailed:
+        case DiagnosticKind::DriverInvalidTargetSpec:
+        case DiagnosticKind::DriverSysrootNotFound:
+        case DiagnosticKind::DriverSourceReadFailed:
+        case DiagnosticKind::DriverArtifactWriteFailed:
+        case DiagnosticKind::DriverInvalidConfigOverride:
+        case DiagnosticKind::DriverLinkerNotFound:
+        case DiagnosticKind::DriverNativeToolchainUnavailable:
+        case DiagnosticKind::InkMetaCapacityExceeded:
+        case DiagnosticKind::CodeGenArtifactWriteFailed:
+        case DiagnosticKind::CodeGenInitStubFailed:
+        case DiagnosticKind::WorkspaceManifestNotFound:
+        case DiagnosticKind::WorkspaceManifestParseFailed:
+        case DiagnosticKind::WorkspaceLockfileMismatch:
+        case DiagnosticKind::WorkspaceUnknownFeatureOrProfile:
+        case DiagnosticKind::WorkspaceSourceDiscoveryFailed:
+        case DiagnosticKind::WorkspaceCacheIoFailed:
+        case DiagnosticKind::WorkspaceSubtoolNotFound:
+        case DiagnosticKind::ToolLintFixConflict:
+        case DiagnosticKind::ToolManagerOperationFailed:
+            return ToolExitCode::InvocationFailed;
+        default:
+            return ToolExitCode::CheckFailed;
+        }
+    }
+
+    int mergeBatchExitCode(std::span<const Diagnostic> Diagnostics, bool Cancelled, bool HadFailure) noexcept
+    {
+        bool HasInvFailed = false;
+        bool HasCheckFailed = HadFailure;
+        for (const auto& Entry : Diagnostics)
+        {
+            const int Code = classifyDiagnosticExitCode(Entry);
+            if (Code == ToolExitCode::InvocationFailed)
+            {
+                HasInvFailed = true;
+            }
+            else if (Code == ToolExitCode::CheckFailed)
+            {
+                HasCheckFailed = true;
+            }
+        }
+        if (HasInvFailed)
+        {
+            return ToolExitCode::InvocationFailed;
+        }
+        if (HasCheckFailed)
+        {
+            return ToolExitCode::CheckFailed;
+        }
+        if (Cancelled)
+        {
+            return ToolExitCode::Cancelled;
+        }
+        return ToolExitCode::Success;
     }
 
     std::uint32_t Diagnostic::number() const noexcept

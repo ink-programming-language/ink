@@ -38,6 +38,19 @@ namespace ink::codegen::test
         }
     } // namespace
 
+    // basic-init-order: an existing directory cannot be replaced with a startup object and must produce the init-specific I/O diagnostic.
+    TEST(Stage3StartupObjectTest, ReportsInitStubWriteFailure)
+    {
+        INK_ASSERT_OK_AND_ASSIGN(const auto HostSpec, toolchain::driver::TargetSpecResolver::resolve({}));
+        ink::test::TemporaryDirectory Temp;
+        ASSERT_FALSE(Temp.path().empty());
+        const AotProgramInitSynthesizer Synthesizer;
+        const auto Result = Synthesizer.emitProgramInitObject({}, {.Target = HostSpec.Target, .NormalizedTriple = HostSpec.NormalizedTriple}, {.ObjectFilePath = Temp.path()});
+        ASSERT_FALSE(Result);
+        ink::test::expectDiagnostic(Result.error(), core::DiagnosticKind::CodeGenInitStubFailed);
+        ink::test::detail::recordLayer("object");
+    }
+
     // basic-init-order / arch-codegen-driver / arch-sema-init-order: verifies roadmap demo/mod.ink + demo/watch.ink with standalone startup object (llvm.global_ctors, llvm.used, InternalLinkage entry) yielding exact isolated process logs [1, 2, 5, 3, 4] with startup object and [3] when only the startup object is removed, at both O0 and O2.
     TEST(Stage3StartupObjectTest, RoadmapDemoStartupObjectAndIsolatedProcessLogsAtO0AndO2)
     {

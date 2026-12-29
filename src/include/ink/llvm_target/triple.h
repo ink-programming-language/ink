@@ -137,6 +137,52 @@ namespace ink::llvm_target
         }
         return TargetEnv == defaultAbiEnvironmentForOS(Target.os());
     }
+
+    inline std::string canonicalTripleString(const target::TargetContext& Target)
+    {
+        std::string ArchPart;
+        switch (Target.arch())
+        {
+        case TargetArch::X86_64:
+            ArchPart = "x86_64";
+            break;
+        case TargetArch::X86:
+            ArchPart = "i686";
+            break;
+        case TargetArch::AArch64:
+            ArchPart = Target.byteOrder() == target::ByteOrder::BigEndian ? "aarch64_be" : "aarch64";
+            break;
+        case TargetArch::RiscV64:
+            ArchPart = "riscv64";
+            break;
+        case TargetArch::RiscV32:
+            ArchPart = "riscv32";
+            break;
+        case TargetArch::Unknown:
+            return {};
+        }
+
+        const std::string_view Env = Target.abiEnvironment().empty() ? defaultAbiEnvironmentForOS(Target.os()) : Target.abiEnvironment();
+        std::string Raw;
+        switch (Target.os())
+        {
+        case TargetOS::Windows:
+            Raw = ArchPart + "-pc-windows-" + std::string(Env.empty() ? target::MsvcAbiEnvironment : Env);
+            break;
+        case TargetOS::Linux:
+            Raw = ArchPart + "-unknown-linux-" + std::string(Env.empty() ? target::GnuAbiEnvironment : Env);
+            break;
+        case TargetOS::MacOS:
+            Raw = ArchPart + "-apple-darwin";
+            break;
+        case TargetOS::None:
+            Raw = ArchPart + "-unknown-none-elf";
+            break;
+        case TargetOS::Unknown:
+            return {};
+        }
+        return llvm::Triple::normalize(Raw);
+    }
 } // namespace ink::llvm_target
 
 #endif

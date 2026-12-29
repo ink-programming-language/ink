@@ -1,5 +1,7 @@
 #include "ink/sema/expand/attribute_resolver.h"
 #include "ink/sema/expand/decorator_engine.h"
+#include "ink/sema/resolve/operator_protocol.h"
+#include "meta_option_util.h"
 
 #include "ink/core/name/name_pool.h"
 #include "ink/core/support/macro_utils.h"
@@ -84,7 +86,38 @@ namespace ink::sema
         bool isLifecycleForbiddenForWrap(core::Name Name) noexcept
         {
             const std::string_view Text = core::NamePool::instance().text(Name);
-            return Text == "__construct__" || Text == "__init__" || Text == "__deinit__";
+            return Text == protocolName(ProtocolMethod::Construct) || Text == protocolName(ProtocolMethod::Init) || Text == protocolName(ProtocolMethod::Deinit);
+        }
+
+        enum class DeclScopeOrdinal : std::uint64_t
+        {
+#define INK_DECL_SCOPE_ENUM(Name, Ordinal) Name = Ordinal,
+#include "ink/sema/session/builtin_meta_enums.def"
+#undef INK_DECL_SCOPE_ENUM
+        };
+
+        enum class DecoratorRoleOrdinal : std::uint64_t
+        {
+#define INK_DECORATOR_ROLE_ENUM(Name, Ordinal) Name = Ordinal,
+#include "ink/sema/session/builtin_meta_enums.def"
+#undef INK_DECORATOR_ROLE_ENUM
+        };
+
+        std::optional<DecoratorRoleKind> decoratorRoleFromOrdinal(std::uint64_t Ord) noexcept
+        {
+            switch (static_cast<DecoratorRoleOrdinal>(Ord))
+            {
+            case DecoratorRoleOrdinal::Member:
+                return DecoratorRoleKind::Member;
+            case DecoratorRoleOrdinal::Augment:
+                return DecoratorRoleKind::Augment;
+            case DecoratorRoleOrdinal::TopLevel:
+                return DecoratorRoleKind::TopLevel;
+            case DecoratorRoleOrdinal::Wrap:
+                return DecoratorRoleKind::Wrap;
+            default:
+                return std::nullopt;
+            }
         }
 
         std::optional<hir::DefId> resolveDecoratorMetaPath(SemaSession& Session, const frontend::ast::MetaPath& Path, ScopeId Scope, core::SourceId Source, const AttributeEvalCallback& Evaluate)
@@ -194,20 +227,10 @@ namespace ink::sema
             return false;
         }
 
-        const auto& Items = Session.wellKnownItems();
         auto& Types = Session.typeTable();
-        const auto LookupWellKnownType = [&](WellKnownItemKind WK) -> hir::TypeId
-        {
-            if (const auto D = Items.tryGet(WK))
-            {
-                return Types.findNominal(*D).value_or(Types.internNominal(*D, hir::TypeFlags::None));
-            }
-            return hir::TypeId{};
-        };
-
-        const hir::TypeId MetaTargetTy = LookupWellKnownType(WellKnownItemKind::MetaTargetEnum);
-        const hir::TypeId DeclScopeTy = LookupWellKnownType(WellKnownItemKind::DeclScopeEnum);
-        const hir::TypeId DecoRoleTy = LookupWellKnownType(WellKnownItemKind::DecoratorRoleEnum);
+        const hir::TypeId MetaTargetTy = Session.wellKnownNominalType(WellKnownItemKind::MetaTargetEnum);
+        const hir::TypeId DeclScopeTy = Session.wellKnownNominalType(WellKnownItemKind::DeclScopeEnum);
+        const hir::TypeId DecoRoleTy = Session.wellKnownNominalType(WellKnownItemKind::DecoratorRoleEnum);
 
         DecoratorDef Def;
         Def.DecoratorDefId = DecoDeclDef;
@@ -253,58 +276,24 @@ namespace ink::sema
                     continue;
                 }
                 const auto Ord = Session.constValPool().get(*Val).intValue().tryGetUInt64();
-                if (!Ord || *Ord > 3U)
+                const auto Role = Ord ? decoratorRoleFromOrdinal(*Ord) : std::nullopt;
+                if (!Role)
                 {
                     Session.diagEmitter().reportError<core::DiagnosticKind::SemaDecoratorSignatureInvalid>(Source, Opt.Span, DecoName, "role", "invalid DecoratorRole value");
                     Ok = false;
                     continue;
                 }
-                Def.Role = static_cast<DecoratorRoleKind>(*Ord + 1U);
+                Def.Role = *Role;
             }
         }
 
         const auto EvalEnumListOption = [&](const frontend::ast::MetaOption& Opt, hir::TypeId EnumTy, std::string_view OptName, std::vector<std::uint64_t>& OutOrds) -> bool
         {
-            if (Opt.Value == nullptr || !EnumTy.valid() || !Hooks.EvalConstant)
+            const auto Report = [&](core::SourceRange ErrSpan, std::string_view Message)
             {
-                Session.diagEmitter().reportError<core::DiagnosticKind::SemaDecoratorSignatureInvalid>(Source, Opt.Span, DecoName, roleName(Def.Role), "invalid '" + std::string(OptName) + "' option");
-                return false;
-            }
-            if (const auto* Arr = frontend::ast::dynCast<frontend::ast::ArrayLiteralExpr>(Opt.Value))
-            {
-                if (Arr->Elements.empty())
-                {
-                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaDecoratorSignatureInvalid>(Source, Opt.Span, DecoName, roleName(Def.Role), "'" + std::string(OptName) + "' list cannot be empty");
-                    return false;
-                }
-                for (const auto& Elem : Arr->Elements)
-                {
-                    const auto V = Hooks.EvalConstant(Elem.Value, EnumTy, Scope, Source);
-                    if (!V)
-                    {
-                        return false;
-                    }
-                    const auto O = Session.constValPool().get(*V).intValue().tryGetUInt64();
-                    if (!O)
-                    {
-                        return false;
-                    }
-                    OutOrds.push_back(*O);
-                }
-                return true;
-            }
-            const auto V = Hooks.EvalConstant(Opt.Value, EnumTy, Scope, Source);
-            if (!V)
-            {
-                return false;
-            }
-            const auto O = Session.constValPool().get(*V).intValue().tryGetUInt64();
-            if (!O)
-            {
-                return false;
-            }
-            OutOrds.push_back(*O);
-            return true;
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaDecoratorSignatureInvalid>(Source, ErrSpan, DecoName, roleName(Def.Role), "'" + std::string(OptName) + "': " + std::string(Message));
+            };
+            return evalMetaOptionEnumList(Session, Opt, EnumTy, Scope, Source, Hooks.EvalConstant, Report, OutOrds);
         };
 
         for (const frontend::ast::MetaOption& Opt : AstDecl.Options)
@@ -340,7 +329,7 @@ namespace ink::sema
                 {
                     for (const std::uint64_t O : ScopeOrds)
                     {
-                        if (O < 3U)
+                        if (O <= static_cast<std::uint64_t>(DeclScopeOrdinal::Local))
                         {
                             AllowedScopes[static_cast<std::size_t>(O)] = true;
                         }
@@ -508,18 +497,18 @@ namespace ink::sema
         // 3. Validate first parameter type and return type against DecoratorRole.
         if (Ok)
         {
-            const hir::TypeId DeclInfoTy = LookupWellKnownType(WellKnownItemKind::DeclInfoStruct);
-            const hir::TypeId TypeDeclTy = LookupWellKnownType(WellKnownItemKind::TypeDeclInfoStruct);
-            const hir::TypeId FuncDeclTy = LookupWellKnownType(WellKnownItemKind::FuncDeclInfoStruct);
-            const hir::TypeId FieldDeclTy = LookupWellKnownType(WellKnownItemKind::FieldDeclInfoStruct);
-            const hir::TypeId VarDeclTy = LookupWellKnownType(WellKnownItemKind::VarDeclInfoStruct);
-            const hir::TypeId WrapInfoTy = LookupWellKnownType(WellKnownItemKind::WrapFuncInfoStruct);
-            const hir::TypeId TypeInfoTy = LookupWellKnownType(WellKnownItemKind::TypeInfoStruct);
-            const hir::TypeId FuncInfoTy = LookupWellKnownType(WellKnownItemKind::FuncInfoStruct);
-            const hir::TypeId FieldInfoTy = LookupWellKnownType(WellKnownItemKind::FieldInfoStruct);
-            const hir::TypeId TypeAugTy = LookupWellKnownType(WellKnownItemKind::TypeAugmentStruct);
-            const hir::TypeId IfaceAugTy = LookupWellKnownType(WellKnownItemKind::InterfaceAugmentStruct);
-            const hir::TypeId FuncWrapTy = LookupWellKnownType(WellKnownItemKind::FuncWrapStruct);
+            const hir::TypeId DeclInfoTy = Session.wellKnownNominalType(WellKnownItemKind::DeclInfoStruct);
+            const hir::TypeId TypeDeclTy = Session.wellKnownNominalType(WellKnownItemKind::TypeDeclInfoStruct);
+            const hir::TypeId FuncDeclTy = Session.wellKnownNominalType(WellKnownItemKind::FuncDeclInfoStruct);
+            const hir::TypeId FieldDeclTy = Session.wellKnownNominalType(WellKnownItemKind::FieldDeclInfoStruct);
+            const hir::TypeId VarDeclTy = Session.wellKnownNominalType(WellKnownItemKind::VarDeclInfoStruct);
+            const hir::TypeId WrapInfoTy = Session.wellKnownNominalType(WellKnownItemKind::WrapFuncInfoStruct);
+            const hir::TypeId TypeInfoTy = Session.wellKnownNominalType(WellKnownItemKind::TypeInfoStruct);
+            const hir::TypeId FuncInfoTy = Session.wellKnownNominalType(WellKnownItemKind::FuncInfoStruct);
+            const hir::TypeId FieldInfoTy = Session.wellKnownNominalType(WellKnownItemKind::FieldInfoStruct);
+            const hir::TypeId TypeAugTy = Session.wellKnownNominalType(WellKnownItemKind::TypeAugmentStruct);
+            const hir::TypeId IfaceAugTy = Session.wellKnownNominalType(WellKnownItemKind::InterfaceAugmentStruct);
+            const hir::TypeId FuncWrapTy = Session.wellKnownNominalType(WellKnownItemKind::FuncWrapStruct);
 
             const bool FirstOk = [&]() -> bool
             {

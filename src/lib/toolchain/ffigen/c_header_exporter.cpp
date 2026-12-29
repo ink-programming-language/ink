@@ -602,7 +602,7 @@ namespace ink::toolchain::ffigen
         SemaOpts.Mode = TargetStore.manifest().Mode;
         sema::SemaSession Session(SemaCtx, Target, std::move(SemaOpts));
 
-        Registry.clearAllSessionBindings();
+        inkmeta::ScopedMetadataSession SessionGuard(Registry);
         for (const auto& Store : Registry.stores())
         {
             if (auto Att = Store->attachModulesToSession(Session); !Att)
@@ -610,8 +610,20 @@ namespace ink::toolchain::ffigen
                 return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolFfiExportUnsupported>({}, std::string(Store->packageName()), "failed to attach metadata store: " + Att.error().Message));
             }
         }
+        struct ScopedTargetBinding
+        {
+                inkmeta::PackageMetadataStore* Store = nullptr;
+                ~ScopedTargetBinding()
+                {
+                    if (Store != nullptr)
+                    {
+                        Store->clearSessionBindings();
+                    }
+                }
+        } TargetGuard;
         if (Registry.findPackage(TargetStore.packageName()) == nullptr)
         {
+            TargetGuard.Store = &TargetStore;
             if (auto Att = TargetStore.attachModulesToSession(Session); !Att)
             {
                 return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolFfiExportUnsupported>({}, std::string(TargetStore.packageName()), "failed to attach target metadata store: " + Att.error().Message));

@@ -1,4 +1,3 @@
-#include "ink/core/config/config_manager.h"
 #include "ink/core/diagnostic/diagnostic_consumer.h"
 #include "ink/core/diagnostic/diagnostic_engine.h"
 #include "ink/core/diagnostic/structured_diagnostic_formatter.h"
@@ -6,10 +5,13 @@
 #include "ink/core/source/source_manager.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/core/support/native_path.h"
+#include "ink/core/support/version.h"
 #include "ink/inkmeta/container_reader.h"
 #include "ink/inkmeta/package_metadata_store.h"
 #include "ink/inkmeta/program_link_verifier.h"
 #include "ink/sema/emission/init_hook_scheduler.h"
+#include "ink/toolchain/cli/arguments.h"
+#include "ink/toolchain/cli/option_parser.h"
 #include "ink/toolchain/driver/driver_options.h"
 #include "ink/toolchain/inspect/abi_differ.h"
 #include "ink/toolchain/inspect/meta_inspector.h"
@@ -19,16 +21,10 @@
 
 #include <memory>
 #include <optional>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
-
-#if defined(_WIN32)
-#include <windows.h>
-#include <shellapi.h>
-#endif
 
 namespace
 {
@@ -52,62 +48,12 @@ namespace
         Log.log(Level, "{}", Text);
     }
 
-    std::optional<std::vector<std::string>> collectUtf8Arguments([[maybe_unused]] int Argc, [[maybe_unused]] char** Argv)
-    {
-        std::vector<std::string> Args;
-#if defined(_WIN32)
-        int WideArgc = 0;
-        LPWSTR* WideArgv = CommandLineToArgvW(GetCommandLineW(), &WideArgc);
-        INK_RETURN_IF(!WideArgv, std::nullopt);
-        Args.reserve(static_cast<std::size_t>(WideArgc));
-        for (int I = 0; I < WideArgc; ++I)
-        {
-            auto Utf8 = ink::core::wideToUtf8(WideArgv[I]);
-            if (!Utf8)
-            {
-                LocalFree(WideArgv);
-                return std::nullopt;
-            }
-            Args.push_back(std::move(*Utf8));
-        }
-        LocalFree(WideArgv);
-#else
-        Args.assign(Argv, Argv + Argc);
-#endif
-        return Args;
-    }
-
-    std::optional<std::pair<std::string, std::string>> splitKeyValue(std::string_view Arg)
-    {
-        const std::size_t Eq = Arg.find('=');
-        if (Eq == std::string_view::npos || Eq == 0U || Eq + 1U >= Arg.size())
-        {
-            return std::nullopt;
-        }
-        return std::make_pair(std::string(Arg.substr(0U, Eq)), std::string(Arg.substr(Eq + 1U)));
-    }
-
     int reportMetaError(ink::core::DiagnosticEngine& Diagnostics, const ink::inkmeta::MetaError& Error)
     {
-        switch (Error.Kind)
-        {
-        case ink::inkmeta::MetaErrorKind::Io:
-            Diagnostics.report<ink::core::DiagnosticKind::DriverSourceReadFailed>({}, Error.ArtifactPath, Error.Message);
-            return ink::core::ToolExitCode::InvocationFailed;
-        case ink::inkmeta::MetaErrorKind::ContainerCorrupted:
-            Diagnostics.report<ink::core::DiagnosticKind::InkMetaContainerCorrupted>({}, Error.ArtifactPath, Error.Message);
-            break;
-        case ink::inkmeta::MetaErrorKind::InvalidRecordPayload:
-            Diagnostics.report<ink::core::DiagnosticKind::InkMetaInvalidRecordPayload>({}, Error.ArtifactPath, Error.Message);
-            break;
-        case ink::inkmeta::MetaErrorKind::IncompatibleDependency:
-            Diagnostics.report<ink::core::DiagnosticKind::InkMetaIncompatibleDependency>({}, Error.ArtifactPath, Error.Message);
-            break;
-        case ink::inkmeta::MetaErrorKind::CapacityExceeded:
-            Diagnostics.report<ink::core::DiagnosticKind::InkMetaCapacityExceeded>({}, Error.ArtifactPath, Error.Message);
-            break;
-        }
-        return ink::core::ToolExitCode::CheckFailed;
+        auto Diag = ink::inkmeta::metaErrorToDiagnostic(Error);
+        const int Code = ink::core::classifyDiagnosticExitCode(Diag);
+        Diagnostics.report(std::move(Diag));
+        return Code;
     }
 
     std::string helpText()
@@ -128,6 +74,7 @@ int main(int Argc, char** Argv)
     using namespace ink::inkmeta;
     using namespace ink::toolchain::driver;
     using namespace ink::toolchain::inspect;
+    namespace cli = ink::toolchain::cli;
 
     auto StdoutLog = createRawStreamLogger("ink_meta_stdout", false);
     auto StderrLog = createRawStreamLogger("ink_meta_stderr", true);
@@ -137,35 +84,44 @@ int main(int Argc, char** Argv)
     DiagnosticEngine Diagnostics(Sources);
     ScopedDiagnosticConsumer Subscription(Diagnostics, Collector);
 
+    cli::CommonOptions Common;
     int ExitCode = ToolExitCode::Success;
     std::string StdoutText;
-    auto Style = DiagnosticOutputStyle::Human;
-    auto Color = ColorPolicy::Auto;
 
-    const auto FullArgs = collectUtf8Arguments(Argc, Argv);
+    const auto FullArgs = cli::collectUtf8Arguments(Argc, Argv);
     if (!FullArgs || FullArgs->empty())
     {
         Diagnostics.report<DiagnosticKind::DriverInvalidArgument>({}, ToolName, "unable to decode command line");
         ExitCode = ToolExitCode::InvocationFailed;
     }
-    else if (FullArgs->size() < 2U)
-    {
-        Diagnostics.report<DiagnosticKind::DriverMissingInput>({}, ToolName, "missing subcommand");
-        ExitCode = ToolExitCode::InvocationFailed;
-    }
     else
     {
-        const std::string& Sub = (*FullArgs)[1U];
-        if (Sub == "-h" || Sub == "--help")
+        const auto Args = std::span<const std::string>(*FullArgs).subspan(1U);
+        cli::OptionParser TopParser("Usage: ink-meta <info|verify|dump|diff|verify-link> [OPTIONS] <ARGS...>");
+        cli::registerCommonOptions(TopParser, Common);
+        auto TopRes = TopParser.parse(Args, cli::OptionParseOptions{.StopAtFirstPositional = true, .CaptureDoubleDashTail = false});
+        if (!TopRes)
+        {
+            Diagnostics.report(std::move(TopRes.error()));
+            ExitCode = ToolExitCode::InvocationFailed;
+        }
+        else if (Common.ShowHelp)
         {
             StdoutText = helpText();
         }
-        else if (Sub == "-V" || Sub == "--version")
+        else if (Common.ShowVersion)
         {
-            StdoutText = std::string(ToolName) + " " + std::string(ConfigManager::defaultValue<ConfigKind::InkVersion>()) + "\n";
+            StdoutText = std::string(ToolName) + " " + DefaultInkVersion.toString() + "\n";
+        }
+        else if (TopRes->NextIndex >= Args.size())
+        {
+            Diagnostics.report<DiagnosticKind::DriverMissingInput>({}, ToolName, "missing subcommand");
+            ExitCode = ToolExitCode::InvocationFailed;
         }
         else
         {
+            const std::size_t SubIdx = TopRes->NextIndex;
+            const auto& Sub = Args[SubIdx];
             OutputFormat Format = OutputFormat::Text;
             bool Strict = false;
             bool AbiOnly = false;
@@ -178,312 +134,82 @@ int main(int Argc, char** Argv)
             std::vector<std::pair<std::string, std::string>> NewDeps;
             std::vector<std::pair<std::string, std::string>> MetaClosure;
             PackageResourceRootMap ResourceRoots;
-            std::vector<std::string> Positionals;
 
-            bool ArgOk = true;
-            for (std::size_t I = 2U; I < FullArgs->size() && ArgOk; ++I)
+            static constexpr cli::Choice<OutputFormat> Formats[] = {
+                {"text", OutputFormat::Text},
+                {"json", OutputFormat::Json},
+            };
+
+            cli::OptionParser SubParser("Usage: ink-meta " + Sub + " [OPTIONS] <ARGS...>");
+            cli::registerCommonOptions(SubParser, Common);
+            registerTargetSpecOptions(SubParser, TargetInput, true);
+            SubParser.flag("--strict", Strict, "Validate all records");
+            SubParser.flag("--abi-only", AbiOnly, "Restrict diff to ABI-impacting changes");
+            SubParser.flag("--fail-on-breaking", FailOnBreaking, "Exit non-zero on breaking changes");
+            SubParser.flag("--require-pic", RequirePic, "Require PIC relocation compatibility");
+            SubParser.flag("--layouts", DumpOpts.IncludeLayouts, "Include layout records");
+            SubParser.flag("--vtables", DumpOpts.IncludeVTables, "Include vtable records");
+            SubParser.flag("--itables", DumpOpts.IncludeInterfaceTables, "Include interface tables");
+            SubParser.flag("--startup", DumpOpts.IncludeStartupManifest, "Include startup manifest");
+            SubParser.flag("--hir", DumpOpts.IncludeHirBodies, "Include HIR bodies");
+            SubParser.flag("--deps", DumpOpts.IncludeDependencies, "Include dependency records");
+            SubParser.flag("--demangle", DumpOpts.DemangleSymbols, "Demangle symbol names");
+            SubParser.flag("--no-demangle", [&DumpOpts]() -> std::expected<void, Diagnostic>
+                           {
+                               DumpOpts.DemangleSymbols = false;
+                               return {};
+                           },
+                           "Do not demangle symbol names");
+            SubParser.choice("--format", "<text|json>", Formats, Format, "Output format");
+            SubParser.value("--section", "<SECTION|all>", [&DumpOpts](std::string_view Val) -> std::expected<void, Diagnostic>
+                            {
+                                if (Val != "all")
+                                {
+                                    auto Sec = InkMetaInspector::parseSectionName(Val);
+                                    if (!Sec)
+                                    {
+                                        return std::unexpected(cli::invalidOption("--section", "unknown section '" + std::string(Val) + "'"));
+                                    }
+                                    DumpOpts.OnlySection = *Sec;
+                                }
+                                return {};
+                            },
+                            "Filter dump to a specific section");
+            SubParser.optionalString("--module", "<MODULE>", DumpOpts.FilterModulePath, "Filter dump by module path");
+            SubParser.optionalString("--symbol", "<PATTERN>", DumpOpts.FilterSymbolPattern, "Filter dump by symbol pattern");
+            SubParser.keyValue("--with-dep", "<PKG=PATH>", WithDeps, "Dependency metadata");
+            SubParser.keyValue("--old-dep", "<PKG=PATH>", OldDeps, "Old-side dependency metadata");
+            SubParser.keyValue("--new-dep", "<PKG=PATH>", NewDeps, "New-side dependency metadata");
+            SubParser.keyValue("--meta", "<PKG=PATH>", MetaClosure, "Package metadata in link closure");
+            SubParser.keyValueMap("--resource-root", "<PKG=DIR>", ResourceRoots.PackageNameToDirectory, "Package resource root directory");
+
+            auto SubRes = SubParser.parse(Args.subspan(SubIdx + 1U), cli::OptionParseOptions{.CaptureDoubleDashTail = false});
+            bool ArgOk = SubRes.has_value();
+            if (!SubRes)
             {
-                const std::string_view Arg = (*FullArgs)[I];
-                const auto NextVal = [&](std::string_view OptName) -> std::optional<std::string_view>
-                {
-                    if (const std::size_t Eq = Arg.find('='); Eq != std::string_view::npos)
-                    {
-                        return Arg.substr(Eq + 1U);
-                    }
-                    if (I + 1U >= FullArgs->size())
-                    {
-                        Diagnostics.report<DiagnosticKind::DriverInvalidArgument>({}, std::string(OptName), "option requires a value");
-                        ArgOk = false;
-                        return std::nullopt;
-                    }
-                    return (*FullArgs)[++I];
-                };
-
-                if (Arg == "-h" || Arg == "--help")
-                {
-                    StdoutText = helpText();
-                    Positionals.clear();
-                    ArgOk = false;
-                    ExitCode = ToolExitCode::Success;
-                    break;
-                }
-                else if (Arg == "--strict")
-                {
-                    Strict = true;
-                }
-                else if (Arg == "--abi-only")
-                {
-                    AbiOnly = true;
-                }
-                else if (Arg == "--fail-on-breaking")
-                {
-                    FailOnBreaking = true;
-                }
-                else if (Arg == "--require-pic")
-                {
-                    RequirePic = true;
-                }
-                else if (Arg == "--layouts")
-                {
-                    DumpOpts.IncludeLayouts = true;
-                }
-                else if (Arg == "--vtables")
-                {
-                    DumpOpts.IncludeVTables = true;
-                }
-                else if (Arg == "--itables")
-                {
-                    DumpOpts.IncludeInterfaceTables = true;
-                }
-                else if (Arg == "--startup")
-                {
-                    DumpOpts.IncludeStartupManifest = true;
-                }
-                else if (Arg == "--hir")
-                {
-                    DumpOpts.IncludeHirBodies = true;
-                }
-                else if (Arg == "--deps")
-                {
-                    DumpOpts.IncludeDependencies = true;
-                }
-                else if (Arg == "--demangle")
-                {
-                    DumpOpts.DemangleSymbols = true;
-                }
-                else if (Arg == "--no-demangle")
-                {
-                    DumpOpts.DemangleSymbols = false;
-                }
-                else if (Arg == "--format" || Arg.starts_with("--format="))
-                {
-                    if (auto Val = NextVal("--format"))
-                    {
-                        if (*Val == "json")
-                        {
-                            Format = OutputFormat::Json;
-                        }
-                        else if (*Val == "text")
-                        {
-                            Format = OutputFormat::Text;
-                        }
-                        else
-                        {
-                            Diagnostics.report<DiagnosticKind::DriverInvalidArgument>({}, "--format", "expected 'text' or 'json'");
-                            ArgOk = false;
-                        }
-                    }
-                }
-                else if (Arg == "--section" || Arg.starts_with("--section="))
-                {
-                    if (auto Val = NextVal("--section"))
-                    {
-                        if (*Val != "all")
-                        {
-                            auto Sec = InkMetaInspector::parseSectionName(*Val);
-                            if (!Sec)
-                            {
-                                Diagnostics.report<DiagnosticKind::DriverInvalidArgument>({}, "--section", "unknown section '" + std::string(*Val) + "'");
-                                ArgOk = false;
-                            }
-                            else
-                            {
-                                DumpOpts.OnlySection = *Sec;
-                            }
-                        }
-                    }
-                }
-                else if (Arg == "--module" || Arg.starts_with("--module="))
-                {
-                    if (auto Val = NextVal("--module"))
-                    {
-                        DumpOpts.FilterModulePath = std::string(*Val);
-                    }
-                }
-                else if (Arg == "--symbol" || Arg.starts_with("--symbol="))
-                {
-                    if (auto Val = NextVal("--symbol"))
-                    {
-                        DumpOpts.FilterSymbolPattern = std::string(*Val);
-                    }
-                }
-                else if (Arg == "--with-dep" || Arg.starts_with("--with-dep="))
-                {
-                    if (auto Val = NextVal("--with-dep"))
-                    {
-                        if (auto Kv = splitKeyValue(*Val))
-                        {
-                            WithDeps.push_back(std::move(*Kv));
-                        }
-                        else
-                        {
-                            Diagnostics.report<DiagnosticKind::DriverInvalidArgument>({}, "--with-dep", "expected PKG=PATH");
-                            ArgOk = false;
-                        }
-                    }
-                }
-                else if (Arg == "--old-dep" || Arg.starts_with("--old-dep="))
-                {
-                    if (auto Val = NextVal("--old-dep"))
-                    {
-                        if (auto Kv = splitKeyValue(*Val))
-                        {
-                            OldDeps.push_back(std::move(*Kv));
-                        }
-                        else
-                        {
-                            Diagnostics.report<DiagnosticKind::DriverInvalidArgument>({}, "--old-dep", "expected PKG=PATH");
-                            ArgOk = false;
-                        }
-                    }
-                }
-                else if (Arg == "--new-dep" || Arg.starts_with("--new-dep="))
-                {
-                    if (auto Val = NextVal("--new-dep"))
-                    {
-                        if (auto Kv = splitKeyValue(*Val))
-                        {
-                            NewDeps.push_back(std::move(*Kv));
-                        }
-                        else
-                        {
-                            Diagnostics.report<DiagnosticKind::DriverInvalidArgument>({}, "--new-dep", "expected PKG=PATH");
-                            ArgOk = false;
-                        }
-                    }
-                }
-                else if (Arg == "--meta" || Arg.starts_with("--meta="))
-                {
-                    if (auto Val = NextVal("--meta"))
-                    {
-                        if (auto Kv = splitKeyValue(*Val))
-                        {
-                            MetaClosure.push_back(std::move(*Kv));
-                        }
-                        else
-                        {
-                            Diagnostics.report<DiagnosticKind::DriverInvalidArgument>({}, "--meta", "expected PKG=PATH");
-                            ArgOk = false;
-                        }
-                    }
-                }
-                else if (Arg == "--resource-root" || Arg.starts_with("--resource-root="))
-                {
-                    if (auto Val = NextVal("--resource-root"))
-                    {
-                        if (auto Kv = splitKeyValue(*Val))
-                        {
-                            ResourceRoots.PackageNameToDirectory[Kv->first] = Kv->second;
-                        }
-                        else
-                        {
-                            Diagnostics.report<DiagnosticKind::DriverInvalidArgument>({}, "--resource-root", "expected PKG=DIR");
-                            ArgOk = false;
-                        }
-                    }
-                }
-                else if (Arg == "--target" || Arg.starts_with("--target="))
-                {
-                    if (auto Val = NextVal("--target"))
-                    {
-                        TargetInput.Triple = std::string(*Val);
-                    }
-                }
-                else if (Arg == "--target-cpu" || Arg.starts_with("--target-cpu="))
-                {
-                    if (auto Val = NextVal("--target-cpu"))
-                    {
-                        TargetInput.Cpu = std::string(*Val);
-                    }
-                }
-                else if (Arg == "--target-feature" || Arg.starts_with("--target-feature="))
-                {
-                    if (auto Val = NextVal("--target-feature"))
-                    {
-                        TargetInput.MachineFeatures.emplace_back(*Val);
-                    }
-                }
-                else if (Arg == "--abi-env" || Arg.starts_with("--abi-env="))
-                {
-                    if (auto Val = NextVal("--abi-env"))
-                    {
-                        TargetInput.AbiEnvironment = std::string(*Val);
-                    }
-                }
-                else if (Arg == "--abi-flag" || Arg.starts_with("--abi-flag="))
-                {
-                    if (auto Val = NextVal("--abi-flag"))
-                    {
-                        TargetInput.AbiFlags.emplace_back(*Val);
-                    }
-                }
-                else if (Arg == "--error-format" || Arg.starts_with("--error-format="))
-                {
-                    if (auto Val = NextVal("--error-format"))
-                    {
-                        if (*Val == "json")
-                        {
-                            Style = DiagnosticOutputStyle::JsonLines;
-                        }
-                        else if (*Val == "sarif")
-                        {
-                            Style = DiagnosticOutputStyle::Sarif210;
-                        }
-                        else if (*Val == "short")
-                        {
-                            Style = DiagnosticOutputStyle::Short;
-                        }
-                        else if (*Val == "human")
-                        {
-                            Style = DiagnosticOutputStyle::Human;
-                        }
-                        else
-                        {
-                            Diagnostics.report<DiagnosticKind::DriverInvalidArgument>({}, "--error-format", "unsupported error format");
-                            ArgOk = false;
-                        }
-                    }
-                }
-                else if (Arg == "--color" || Arg.starts_with("--color="))
-                {
-                    if (auto Val = NextVal("--color"))
-                    {
-                        if (*Val == "never")
-                        {
-                            Color = ColorPolicy::Never;
-                        }
-                        else if (*Val == "always")
-                        {
-                            Color = ColorPolicy::Always;
-                        }
-                        else if (*Val == "auto")
-                        {
-                            Color = ColorPolicy::Auto;
-                        }
-                        else
-                        {
-                            Diagnostics.report<DiagnosticKind::DriverInvalidArgument>({}, "--color", "unsupported color policy");
-                            ArgOk = false;
-                        }
-                    }
-                }
-                else if (Arg.starts_with('-'))
-                {
-                    Diagnostics.report<DiagnosticKind::DriverInvalidArgument>({}, std::string(Arg), "unknown option");
-                    ArgOk = false;
-                }
-                else
-                {
-                    Positionals.emplace_back(Arg);
-                }
+                Diagnostics.report(std::move(SubRes.error()));
+            }
+            if (auto Valid = Common.validate(); ArgOk && !Valid)
+            {
+                Diagnostics.report(std::move(Valid.error()));
+                ArgOk = false;
             }
 
-            if (!ArgOk && StdoutText.empty())
+            if (!ArgOk)
             {
                 ExitCode = ToolExitCode::InvocationFailed;
             }
-            else if (ArgOk)
+            else if (Common.ShowHelp)
             {
+                StdoutText = helpText();
+            }
+            else if (Common.ShowVersion)
+            {
+                StdoutText = std::string(ToolName) + " " + DefaultInkVersion.toString() + "\n";
+            }
+            else
+            {
+                const auto& Positionals = SubRes->Positionals;
                 DumpOpts.Format = Format;
                 if (Sub == "info")
                 {
@@ -728,7 +454,6 @@ int main(int Argc, char** Argv)
                                 }
                                 else
                                 {
-                                    // Also verify program startup schedule for #[init] priority group cycles.
                                     std::vector<PackageStartupManifest> Manifests;
                                     bool StartupOk = true;
                                     for (const auto& Store : Reg.stores())
@@ -786,11 +511,10 @@ int main(int Argc, char** Argv)
     {
         writeRecord(*StdoutLog, spdlog::level::info, std::move(StdoutText));
     }
-    StructuredDiagnosticFormatter Formatter(Sources, Style, Color == ColorPolicy::Always);
-    if (Style == DiagnosticOutputStyle::Sarif210)
+    StructuredDiagnosticFormatter Formatter(Sources, Common.ErrorStyle, cli::useColor(Common.ErrorStyle, Common.Color));
+    if (Common.ErrorStyle == DiagnosticOutputStyle::Sarif210 && (!Collector.diagnostics().empty() || (!Common.ShowHelp && !Common.ShowVersion)))
     {
-        constexpr auto Version = ConfigManager::defaultValue<ConfigKind::InkVersion>();
-        writeRecord(*StderrLog, spdlog::level::err, Formatter.formatSarifLog(Collector.diagnostics(), ToolName, Version, false));
+        writeRecord(*StderrLog, spdlog::level::err, Formatter.formatSarifLog(Collector.diagnostics(), ToolName, DefaultInkVersion.toString(), false));
     }
     else
     {

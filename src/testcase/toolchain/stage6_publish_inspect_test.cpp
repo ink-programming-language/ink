@@ -256,6 +256,7 @@ namespace ink::toolchain::test
             };
             const auto Built = Compiler.compilePackage(Opts);
             EXPECT_TRUE(FallbackInvoked);
+            EXPECT_FALSE(Collector.hasErrors());
             std::string DiagSummary;
             for (const auto& D : Collector.diagnostics())
             {
@@ -275,6 +276,178 @@ namespace ink::toolchain::test
             EXPECT_EQ(Built.PublishedPackage->dependentPackages().front().PackageName, "mathlib");
             EXPECT_TRUE(Built.PublishedPackage->dependentPackages().front().IsDirect);
         }
+    }
+
+    // A new dependency or visibility change must not inherit the old manifest even when no source bytes change.
+    TEST(Stage6PublishInspectTest, IncrementalReuseRequiresExactDependencyEdges)
+    {
+        ink::test::TemporaryDirectory Temp;
+        ASSERT_FALSE(Temp.path().empty());
+        const auto Compile = [&](const codegen::PackageBuildOptions& Options)
+        {
+            core::SourceManager Sources;
+            core::DiagnosticEngine Diagnostics(Sources);
+            frontend::FrontendContext Frontend(Sources, Diagnostics);
+            const auto Result = codegen::PackageCompiler(Frontend).compilePackage(Options);
+            return std::pair{Result.Succeeded, Result.ReusedIncrementalCache};
+        };
+        const auto Input = Temp.path() / "app.ink";
+        const auto Library = Temp.path() / "library.ink";
+        writeTextFile(Input, "public func answer() -> i32 { return 42; }\n");
+        writeTextFile(Library, "public func value() -> i32 { return 5; }\n");
+        const auto Dependency = makeSimpleBuildOptions("library", Library, Temp.path() / "library.inkmeta", Temp.path() / "library.obj");
+        auto Options = makeSimpleBuildOptions("app", Input, Temp.path() / "app.inkmeta", Temp.path() / "app.obj");
+        const std::pair Fresh{true, false};
+        const std::pair Hit{true, true};
+        ASSERT_EQ(Compile(Dependency), Fresh);
+        ASSERT_EQ(Compile(Options), Fresh);
+        EXPECT_EQ(Compile(Options), Hit);
+        Options.Dependencies = {{"library", Dependency.OutputInkMetaPath, true}};
+        EXPECT_EQ(Compile(Options), Fresh);
+        EXPECT_EQ(Compile(Options), Hit);
+        Options.Dependencies.front().IsDirect = false;
+        EXPECT_EQ(Compile(Options), Fresh);
+        EXPECT_EQ(Compile(Options), Hit);
+    }
+
+    // The object-only path must re-deliver cached bytes, and HIR still requires fresh intermediate results.
+    TEST(Stage6PublishInspectTest, DriverObjectDeliveryAndMixedOutputs)
+    {
+        ink::test::TemporaryDirectory Temp;
+        ASSERT_FALSE(Temp.path().empty());
+        const auto Input = Temp.path() / "mathlib.ink";
+        writeTextFile(Input, "public func answer() -> i32 { return 42; }\n");
+        driver::DriverCompileRequest Request;
+        Request.BootstrapMode = driver::DriverBootstrapMode::NoCore;
+        Request.InputFiles = {Input};
+        Request.EmitKinds = {driver::EmitKind::Obj};
+        Request.OutDir = Temp.path() / "cache";
+        Request.OutputFile = Temp.path() / "delivered.obj";
+        Request.TimePasses = true;
+        const auto Compile = [&]()
+        {
+            core::SourceManager Sources;
+            core::DiagnosticEngine Diagnostics(Sources);
+            return driver::CompilerDriver(Sources, Diagnostics).compile(Request);
+        };
+        const auto Cold = Compile();
+        ASSERT_TRUE(Cold.Succeeded);
+        ASSERT_TRUE(Cold.PublishedInkMetaPath);
+        EXPECT_FALSE(Cold.ReusedIncrementalCache);
+        EXPECT_EQ(Cold.EmittedFiles, std::vector<fs::path>{*Request.OutputFile});
+        EXPECT_TRUE(Cold.StdoutText.empty());
+        EXPECT_FALSE(Cold.PassTimingsMicros.empty());
+        const auto Bytes = readTextFile(*Request.OutputFile);
+        ASSERT_FALSE(Bytes.empty());
+        writeTextFile(*Request.OutputFile, "previous delivery");
+        const auto Hit = Compile();
+        ASSERT_TRUE(Hit.Succeeded);
+        EXPECT_TRUE(Hit.ReusedIncrementalCache);
+        EXPECT_EQ(readTextFile(*Request.OutputFile), Bytes);
+        Request.EmitKinds.push_back(driver::EmitKind::Hir);
+        const auto Mixed = Compile();
+        ASSERT_TRUE(Mixed.Succeeded);
+        EXPECT_FALSE(Mixed.ReusedIncrementalCache);
+        EXPECT_EQ(Mixed.EmittedFiles.size(), 2U);
+        EXPECT_FALSE(Mixed.EmittedHirText.empty());
+        EXPECT_EQ(readTextFile(*Request.OutDir / "mathlib.hir"), Mixed.EmittedHirText);
+        Request.EmitKinds = {driver::EmitKind::LlvmIr};
+        Request.OutputFile = Temp.path() / "mathlib.ll";
+        const auto Ir = Compile();
+        EXPECT_TRUE(Ir.Succeeded);
+        EXPECT_FALSE(Ir.PublishedInkMetaPath);
+        EXPECT_FALSE(readTextFile(*Request.OutputFile).empty());
+    }
+
+    // Leaf and directory modules have the same canonical name but distinct relative resources. Recheck subsequent edits and nesting limits.
+    TEST(Stage6PublishInspectTest, ReplaysModuleResourceAndFrontendLimits)
+    {
+        ink::test::TemporaryDirectory Temp;
+        ASSERT_FALSE(Temp.path().empty());
+        const auto Root = Temp.path() / "mod.ink";
+        const auto Leaf = Temp.path() / "x.ink";
+        const auto Directory = Temp.path() / "x" / "mod.ink";
+        const auto Metadata = Temp.path() / "out" / "pkg.inkmeta";
+        writeTextFile(Root, "#if (true)\n#if (true)\npublic func answer() -> i32 { return 42; }\n#endif\n#endif\n");
+        writeTextFile(Leaf, "comptime { _ = readFile(\"resource.txt\"); }\n");
+        writeTextFile(Temp.path() / "resource.txt", "leaf");
+        writeTextFile(Directory.parent_path() / "resource.txt", "directory");
+        const auto BuiltinMeta = Temp.path() / "out" / "std.builtin.inkmeta";
+        {
+            core::SourceManager Sources;
+            core::DiagnosticEngine Diagnostics(Sources);
+            frontend::FrontendContext Frontend(Sources, Diagnostics);
+            auto Builtin = makeSimpleBuildOptions("std.builtin", fs::path(INK_TEST_STD_MANIFEST).parent_path() / "builtin.ink", BuiltinMeta, Temp.path() / "out" / "std.builtin.obj");
+            Builtin.SessionOptions.Mode = sema::BootstrapMode::BuildingBuiltin;
+            ASSERT_TRUE(codegen::PackageCompiler(Frontend).compilePackage(Builtin).Succeeded);
+        }
+        auto Options = makeSimpleBuildOptions("pkg", Root, Metadata, Temp.path() / "out" / "pkg.obj");
+        Options.Dependencies = {{"std.builtin", ink::test::pathString(BuiltinMeta), true}};
+        Options.SessionOptions.SingleFileRootSource.reset();
+        Options.SourceFilePaths.push_back(ink::test::pathString(Leaf));
+        const auto Compile = [&](core::FrontendConfigLimits Limits = {})
+        {
+            core::SourceManager Sources;
+            core::DiagnosticEngine Diagnostics(Sources);
+            frontend::FrontendContext Frontend(Sources, Diagnostics, Limits);
+            const auto Built = codegen::PackageCompiler(Frontend).compilePackage(Options);
+            return std::pair{Built.Succeeded, Built.ReusedIncrementalCache};
+        };
+        const std::pair Fresh{true, false};
+        const std::pair Hit{true, true};
+        EXPECT_EQ(Compile(), Fresh);
+        EXPECT_EQ(Compile(), Hit);
+        std::error_code Ec;
+        fs::rename(Leaf, Directory, Ec);
+        ASSERT_FALSE(Ec);
+        Options.SourceFilePaths.back() = ink::test::pathString(Directory);
+        EXPECT_EQ(Compile(), Fresh);
+        EXPECT_EQ(Compile(), Hit);
+        writeTextFile(Temp.path() / "resource.txt", "ignored");
+        EXPECT_EQ(Compile(), Hit);
+        writeTextFile(Directory.parent_path() / "resource.txt", "new bytes");
+        EXPECT_EQ(Compile(), Fresh);
+        EXPECT_EQ(Compile(), Hit);
+        // Invalid UTF-8 returns an empty optional. An unchanged failed read can replay, then valid text invalidates it.
+        writeTextFile(Directory.parent_path() / "resource.txt", "\xFF");
+        EXPECT_EQ(Compile(), Fresh);
+        EXPECT_EQ(Compile(), Hit);
+        writeTextFile(Directory.parent_path() / "resource.txt", "x");
+        EXPECT_EQ(Compile(), Fresh);
+        EXPECT_EQ(Compile(), Hit);
+        core::FrontendConfigLimits Strict;
+        Strict.PreprocessorMaxNestingDepth = 1;
+        EXPECT_EQ(Compile(Strict), std::make_pair(false, false));
+        EXPECT_EQ(Compile(), Hit);
+    }
+
+    // A missing dependency produces one diagnostic without fallback. A cancellation during fallback must discard the failed attempt.
+    TEST(Stage6PublishInspectTest, FailedDependencyReportsOnceOrCancels)
+    {
+        ink::test::TemporaryDirectory Temp;
+        ASSERT_FALSE(Temp.path().empty());
+        const auto Input = Temp.path() / "app.ink";
+        writeTextFile(Input, "public func answer() -> i32 { return 42; }\n");
+        auto Options = makeSimpleBuildOptions("app", Input, Temp.path() / "app.inkmeta", Temp.path() / "app.obj");
+        Options.Dependencies = {{"missing", ink::test::pathString(Temp.path() / "missing.inkmeta"), true}};
+        core::SourceManager Sources;
+        core::CollectingDiagnosticConsumer Collector;
+        core::DiagnosticEngine Diagnostics(Sources);
+        core::ScopedDiagnosticConsumer Sub(Diagnostics, Collector);
+        frontend::FrontendContext Frontend(Sources, Diagnostics);
+        codegen::PackageCompiler Compiler(Frontend);
+        EXPECT_FALSE(Compiler.compilePackage(Options).Succeeded);
+        EXPECT_EQ(Collector.diagnostics().size(), 1U);
+        Collector.clear();
+        core::CancellationSource Cancel;
+        Options.Cancel = Cancel.token();
+        Options.DependencySourceFallback = [&](const codegen::FailedDependency& Failure) -> std::expected<std::string, core::Diagnostic>
+        {
+            Cancel.cancel();
+            return Failure.ManifestPath;
+        };
+        EXPECT_TRUE(Compiler.compilePackage(Options).Cancelled);
+        EXPECT_TRUE(Collector.diagnostics().empty());
     }
 
     // Three-round index-write regression: round 1 publishes, round 2 fails INK-S0731 keeping round 1 manifest intact, round 3 publishes new generation.

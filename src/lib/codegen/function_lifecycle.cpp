@@ -1,6 +1,7 @@
 #include "ink/codegen/function_emitter.h"
 
 #include "function_storage.h"
+#include "runtime_layouts.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/hir/hir_visitor.h"
 
@@ -254,10 +255,10 @@ namespace ink::codegen
             auto& Ctx = Abi.llvmContext();
             auto* PtrTy = llvm::PointerType::getUnqual(Ctx);
             const auto PtrAlign = llvm::Align(Session.target().pointerAlignment());
-            const std::uint64_t StorageBytes = std::max<std::uint64_t>(Session.target().pointerByteWidth(), Session.target().functionPointerByteWidth());
+            const std::uint64_t StorageBytes = funcValueStorageBytes(Session.target());
             auto* VTableSlot = Builder.CreateConstInBoundsGEP1_64(Builder.getInt8Ty(), Addr.Address, StorageBytes);
             auto* VTablePtr = Builder.CreateAlignedLoad(PtrTy, VTableSlot, PtrAlign, "fn.vtable");
-            auto* DestroySlot = Builder.CreateConstInBoundsGEP1_64(Builder.getInt8Ty(), VTablePtr, Session.target().pointerByteWidth());
+            auto* DestroySlot = Builder.CreateStructGEP(Globals.funcDispatchTableType(), VTablePtr, FuncDispatchTableField::Destroy);
             auto* DestroyFn = Builder.CreateAlignedLoad(PtrTy, DestroySlot, PtrAlign, "fn.destroy");
             auto* HasDestroy = Builder.CreateIsNotNull(DestroyFn);
             auto* DoDrop = llvm::BasicBlock::Create(Ctx, "fn.drop", ActiveFunction);

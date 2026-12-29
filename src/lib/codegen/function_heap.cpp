@@ -1,6 +1,7 @@
 #include "ink/codegen/function_emitter.h"
 
 #include "function_storage.h"
+#include "runtime_layouts.h"
 #include "ink/core/support/macro_utils.h"
 
 #include <llvm/IR/BasicBlock.h>
@@ -65,7 +66,7 @@ namespace ink::codegen
         if (Allocate)
         {
             // Check at target pointer width before forming the byte count.
-            const auto Limit = (Session.target().maximumPointerSizeValue() >> 1U) / Layout->ByteSize;
+            const auto Limit = Session.target().maximumSignedPointerSizeValue() / Layout->ByteSize;
             emitTrapIf(Builder.CreateICmpUGT(Count, llvm::ConstantInt::get(Width, Limit)), hir::HirTrapKind::OutOfMemory, "buffer.overflow", "buffer.allocate", Builder);
         }
         auto* Bytes = Builder.CreateMul(Count, llvm::ConstantInt::get(Width, Layout->ByteSize));
@@ -127,7 +128,7 @@ namespace ink::codegen
             const auto PtrAlign = llvm::Align(Session.target().pointerAlignment());
             llvm::Value* TablePtr = IsInterface ? emitEffectiveInterfaceTable(DataPtr, StaticITable, Type, Builder) : Builder.CreateAlignedLoad(PtrTy, DataPtr, PtrAlign, "del.vptr");
             INK_RETURN_IF(!TablePtr, ExpressionStatus::Failed);
-            auto* DeleteThunkPtr = Builder.CreateAlignedLoad(PtrTy, Builder.CreateStructGEP(HeaderTy, TablePtr, 6U), PtrAlign, "del.thunk");
+            auto* DeleteThunkPtr = Builder.CreateAlignedLoad(PtrTy, Builder.CreateStructGEP(HeaderTy, TablePtr, VTableHeaderField::DeleteThunk), PtrAlign, "del.thunk");
             auto* DeleteThunkTy = llvm::FunctionType::get(llvm::Type::getVoidTy(Ctx), {PtrTy}, false);
             Builder.CreateCall(DeleteThunkTy, DeleteThunkPtr, {DataPtr});
             Builder.CreateBr(Done);

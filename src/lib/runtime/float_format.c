@@ -142,6 +142,11 @@ static void bigShiftLeft(InkBigInt* Value, uint32_t Shift)
     const size_t WordShift = (size_t)(Shift / 32U);
     const uint32_t BitShift = Shift % 32U;
     const size_t OldLen = Value->Length;
+    const size_t MaxRequired = OldLen + WordShift + (BitShift != 0U ? 1U : 0U);
+    if (WordShift >= INK_BIGINT_MAX_LIMBS || MaxRequired > INK_BIGINT_MAX_LIMBS)
+    {
+        __ink_trap(INK_TRAP_CAPACITY_OVERFLOW);
+    }
     if (BitShift == 0U)
     {
         for (size_t I = OldLen; I > 0U; --I)

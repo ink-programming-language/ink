@@ -132,6 +132,7 @@ namespace ink::hir
         private:
             struct ArgumentState;
             struct AggregateClassification;
+            struct ExternalAggregateHelper;
 
             friend std::optional<bool> usesIndirectSretReturn(const TypeTable&, const LayoutTable&, const SemFuncSig&) noexcept;
 

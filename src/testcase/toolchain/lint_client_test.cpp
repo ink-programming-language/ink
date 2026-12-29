@@ -312,6 +312,9 @@ namespace
         // 2. Stale digest rejected with INK-L0004.
         {
             auto Batch = MakeTwoFileBatch();
+            auto Missing = Batch;
+            Missing.FileDigests.erase(PathA);
+            EXPECT_FALSE(lnt::FixItEngine::applyFixes(Missing, true, true).has_value());
             Batch.FileDigests[PathA] = "0000000000000000000000000000000000000000000000000000000000000000";
             auto StaleRes = lnt::FixItEngine::applyFixes(Batch, false, true);
             ASSERT_FALSE(StaleRes.has_value());
@@ -339,6 +342,42 @@ namespace
             EXPECT_EQ(RollRes.error().Kind, ink::core::DiagnosticKind::ToolLintFixConflict);
             EXPECT_EQ(readText(FileA), "var a = p.x;\n");
             EXPECT_EQ(readText(FileB), "var b = q.y;\n");
+        }
+
+        // A third input can invalidate the batch even when no edit targets that file.
+        {
+            const auto Manifest = Tmp.Root / "ink.toml";
+            writeText(Manifest, "old");
+            auto Batch = MakeTwoFileBatch();
+            const auto ManifestPath = utf8Path(Manifest);
+            Batch.FileDigests[ManifestPath] = *lnt::FixItEngine::computeFileDigestHex(ManifestPath);
+            Batch.InjectReplaceFailure = [&](std::string_view Target, std::size_t)
+            {
+                if (Target == PathB)
+                {
+                    writeText(Manifest, "new");
+                }
+                return false;
+            };
+            INK_ASSERT_ERROR_DIAGNOSTIC(lnt::FixItEngine::applyFixes(Batch, false, true), ToolLintFixConflict);
+            EXPECT_EQ(readText(FileA), "var a = p.x;\n");
+            EXPECT_EQ(readText(FileB), "var b = q.y;\n");
+            EXPECT_EQ(readText(Manifest), "new");
+            INK_ASSERT_ERROR_DIAGNOSTIC(lnt::FixItEngine::applyFixes(Batch, true, true), ToolLintFixConflict);
+        }
+
+        // Detect an external write during a successful recheck and never roll back the external content.
+        {
+            auto Batch = MakeTwoFileBatch();
+            Batch.Recheck = [&]() -> std::expected<bool, ink::core::Diagnostic>
+            {
+                writeText(FileA, "external\n");
+                return true;
+            };
+            INK_ASSERT_ERROR_DIAGNOSTIC(lnt::FixItEngine::applyFixes(Batch, false, true), ToolLintFixConflict);
+            EXPECT_EQ(readText(FileA), "external\n");
+            EXPECT_EQ(readText(FileB), "var b = q.y;\n");
+            writeText(FileA, "var a = p.x;\n");
         }
 
         // 5. Recheck failure after external edit to FileA preserves FileA's external content while rolling back FileB!

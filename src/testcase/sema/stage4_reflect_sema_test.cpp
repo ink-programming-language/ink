@@ -302,6 +302,15 @@ namespace ink::sema::test
                 EXPECT_FALSE(Key.Bytes.empty());
 
                 // 3. Exact boundary test on T_3 ("func(func(func(i32, i32) -> i32, ...) -> ...) -> ...").
+                hir::SemFuncSig Foreign;
+                Foreign.Abi = hir::AbiKind::C;
+                Foreign.ReturnType = Harness.Session->typeTable().builtinInt(32U, hir::Signedness::Signed);
+                const auto ForeignType = Harness.Session->typeTable().internFunc(Foreign);
+                const auto ForeignName = formatReflectTypeName(*Harness.Session, ForeignType, {}, {});
+                ASSERT_TRUE(ForeignName.has_value());
+                EXPECT_TRUE(formatReflectTypeName(*Harness.Session, ForeignType, {}, {}, ForeignName->size()).has_value());
+                EXPECT_FALSE(formatReflectTypeName(*Harness.Session, ForeignType, {}, {}, ForeignName->size() - 1U).has_value());
+
                 const hir::TypeId T3 = BuildRecursiveFuncChain(*Harness.Session, 3U);
                 const auto FullT3 = formatReflectTypeName(*Harness.Session, T3, {}, {});
                 ASSERT_TRUE(FullT3.has_value());

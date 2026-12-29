@@ -2,6 +2,7 @@
 #define INK_TARGET_NATIVE_PROVIDER_H
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -24,6 +25,19 @@ namespace ink::target
             return "dylib";
         }
         return "";
+    }
+
+    constexpr std::optional<NativeProviderKind> parseNativeProviderKind(std::string_view Name) noexcept
+    {
+        if (Name == "static")
+        {
+            return NativeProviderKind::Static;
+        }
+        if (Name == "dylib")
+        {
+            return NativeProviderKind::Dylib;
+        }
+        return std::nullopt;
     }
 
     struct NativeProviderSpec

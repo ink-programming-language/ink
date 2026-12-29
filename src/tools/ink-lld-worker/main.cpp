@@ -1,4 +1,8 @@
+#include "ink/core/support/byte_io.h"
+#include "ink/core/support/file_io.h"
 #include "ink/core/support/native_path.h"
+#include "ink/toolchain/cli/arguments.h"
+#include "ink/toolchain/cli/option_parser.h"
 
 #include <lld/Common/Driver.h>
 #include <lld/Common/ErrorHandler.h>
@@ -7,10 +11,9 @@
 #include <spdlog/sinks/stdout_sinks.h>
 
 #include <cstdint>
-#include <filesystem>
-#include <fstream>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -27,13 +30,13 @@ namespace
         return Mutex;
     }
 
-    void writeLe32(std::vector<std::uint8_t>& Out, std::uint32_t Value)
+    enum class WorkerFlavor : std::uint8_t
     {
-        Out.push_back(static_cast<std::uint8_t>(Value & 0xFFU));
-        Out.push_back(static_cast<std::uint8_t>((Value >> 8U) & 0xFFU));
-        Out.push_back(static_cast<std::uint8_t>((Value >> 16U) & 0xFFU));
-        Out.push_back(static_cast<std::uint8_t>((Value >> 24U) & 0xFFU));
-    }
+        None,
+        Coff,
+        Darwin,
+        Elf,
+    };
 
     bool writeResultFile(std::string_view ResultPath, std::uint32_t RetCode, bool CanRunAgain, std::string_view DiagText)
     {
@@ -44,88 +47,87 @@ namespace
         }
         std::vector<std::uint8_t> Payload;
         Payload.reserve(9U + DiagText.size());
-        writeLe32(Payload, RetCode);
-        Payload.push_back(CanRunAgain ? 1U : 0U);
-        writeLe32(Payload, static_cast<std::uint32_t>(DiagText.size()));
-        Payload.insert(Payload.end(), DiagText.begin(), DiagText.end());
-        std::ofstream Out(*Path, std::ios::binary | std::ios::trunc);
-        if (!Out.good())
+        if (!ink::core::appendLittleEndian(Payload, RetCode, 4U))
         {
             return false;
         }
-        Out.write(reinterpret_cast<const char*>(Payload.data()), static_cast<std::streamsize>(Payload.size()));
-        Out.close();
-        return Out.good();
+        Payload.push_back(CanRunAgain ? 1U : 0U);
+        if (!ink::core::appendLittleEndian(Payload, static_cast<std::uint32_t>(DiagText.size()), 4U))
+        {
+            return false;
+        }
+        Payload.insert(Payload.end(), DiagText.begin(), DiagText.end());
+        return ink::core::writeFileBytes(*Path, Payload).has_value();
     }
 } // namespace
 
 int main(int Argc, char** Argv)
 {
+    namespace cli = ink::toolchain::cli;
+
     auto StderrSink = std::make_shared<spdlog::sinks::stderr_sink_mt>();
     auto StderrLog = std::make_shared<spdlog::logger>("ink_lld_worker_stderr", std::move(StderrSink));
     StderrLog->set_pattern("%v");
 
-    std::string Flavor;
-    std::string ResultFile;
-    std::vector<const char*> LinkerArgs;
-    bool SeenSeparator = false;
-    for (int I = 1; I < Argc; ++I)
+    const auto Collected = cli::collectUtf8Arguments(Argc, Argv);
+    if (!Collected || Collected->empty())
     {
-        const std::string_view Arg(Argv[I]);
-        if (SeenSeparator)
-        {
-            LinkerArgs.push_back(Argv[I]);
-            continue;
-        }
-        if (Arg == "--")
-        {
-            SeenSeparator = true;
-            continue;
-        }
-        if (Arg == "--flavor" && I + 1 < Argc)
-        {
-            Flavor = Argv[++I];
-        }
-        else if (Arg == "--result-file" && I + 1 < Argc)
-        {
-            ResultFile = Argv[++I];
-        }
+        StderrLog->error("ink-lld-worker: unable to decode command line");
+        return 2;
     }
 
-    if (Flavor.empty() || ResultFile.empty())
+    WorkerFlavor Flavor = WorkerFlavor::None;
+    std::string ResultFile;
+
+    static constexpr cli::Choice<WorkerFlavor> Flavors[] = {
+        {"coff", WorkerFlavor::Coff},
+        {"darwin", WorkerFlavor::Darwin},
+        {"elf", WorkerFlavor::Elf},
+        {"gnu", WorkerFlavor::Elf},
+    };
+
+    cli::OptionParser Parser("Usage: ink-lld-worker --flavor <coff|darwin|elf> --result-file <PATH> -- <LINKER_ARGS...>");
+    Parser.choice("--flavor", "<coff|darwin|elf>", Flavors, Flavor, "Target LLD flavor");
+    Parser.string("--result-file", "<PATH>", ResultFile, "Binary result file output path");
+
+    auto Parsed = Parser.parse(std::span<const std::string>(*Collected).subspan(1U), cli::OptionParseOptions{.CaptureDoubleDashTail = true});
+    if (!Parsed)
+    {
+        StderrLog->error("ink-lld-worker: {}", Parsed.error().Message);
+        return 2;
+    }
+    if (!Parsed->Positionals.empty())
+    {
+        StderrLog->error("ink-lld-worker: unexpected positional argument '{}'", Parsed->Positionals.front());
+        return 2;
+    }
+    if (Flavor == WorkerFlavor::None || ResultFile.empty())
     {
         StderrLog->error("ink-lld-worker: missing --flavor or --result-file");
         return 2;
     }
 
     std::vector<const char*> FullArgs;
-    FullArgs.reserve(LinkerArgs.size() + 1U);
-    if (Flavor == "coff")
+    FullArgs.reserve(Parsed->PassthroughArgs.size() + 1U);
+    lld::DriverDef SelectedDriver;
+    if (Flavor == WorkerFlavor::Coff)
     {
         FullArgs.push_back("lld-link");
-    }
-    else if (Flavor == "darwin")
-    {
-        FullArgs.push_back("ld64.lld");
-    }
-    else
-    {
-        FullArgs.push_back("ld.lld");
-    }
-    FullArgs.insert(FullArgs.end(), LinkerArgs.begin(), LinkerArgs.end());
-
-    lld::DriverDef SelectedDriver;
-    if (Flavor == "coff")
-    {
         SelectedDriver = {lld::WinLink, &lld::coff::link};
     }
-    else if (Flavor == "darwin")
+    else if (Flavor == WorkerFlavor::Darwin)
     {
+        FullArgs.push_back("ld64.lld");
         SelectedDriver = {lld::Darwin, &lld::macho::link};
     }
     else
     {
+        FullArgs.push_back("ld.lld");
         SelectedDriver = {lld::Gnu, &lld::elf::link};
+    }
+    for (const std::string& Arg : Parsed->PassthroughArgs)
+    {
+        FullArgs.push_back(Arg.c_str());
     }
 
     std::string StdoutStr;
@@ -148,7 +150,7 @@ int main(int Argc, char** Argv)
             }
             Combined += StdoutStr;
         }
-        (void)writeResultFile(ResultFile, static_cast<std::uint32_t>(Res.retCode), Res.canRunAgain, Combined);
+        static_cast<void>(writeResultFile(ResultFile, static_cast<std::uint32_t>(Res.retCode), Res.canRunAgain, Combined));
         if (!Res.canRunAgain)
         {
             lld::exitLld(1);

@@ -1,8 +1,8 @@
 #include "ink/codegen/function_emitter.h"
 
 #include "function_storage.h"
+#include "runtime_layouts.h"
 #include "ink/core/support/macro_utils.h"
-#include "ink/hir/target_helpers.h"
 #include "ink/sema/reflect/runtime_reflect_plan.h"
 #include "ink/sema/session/sem_decl.h"
 
@@ -12,25 +12,6 @@
 
 namespace ink::codegen
 {
-    namespace
-    {
-        constexpr unsigned TypeDescKindField = 0U;
-        constexpr unsigned TypeDescBaseField = 1U;
-        constexpr unsigned TypeDescHashField = 2U;
-        constexpr unsigned TypeDescKeyField = 3U;
-
-        constexpr unsigned VTableTypeDescField = 0U;
-        constexpr unsigned VTableIfaceIndexField = 2U;
-        constexpr unsigned VTableDropInPlaceField = 5U;
-        constexpr unsigned VTableDeleteThunkField = 6U;
-
-        llvm::FunctionCallee getOrDeclareMemcmp(llvm::Module& Mod, llvm::Type* SizeTy)
-        {
-            auto* Sig = AbiLowering::nativeFunctionType(Mod.getContext(), hir::MemoryCompare.Signature, SizeTy->getIntegerBitWidth());
-            return Mod.getOrInsertFunction(hir::MemoryCompare.SymbolName, Sig);
-        }
-    } // namespace
-
     llvm::Value* FunctionEmitter::emitTypeDescEquals(llvm::Value* DescA, llvm::Value* DescB, llvm::IRBuilder<>& Builder)
     {
         auto& Ctx = Abi.llvmContext();
@@ -48,16 +29,16 @@ namespace ink::codegen
         Builder.CreateCondBr(SameAddr, DoneBB, SlowBB);
 
         Builder.SetInsertPoint(SlowBB);
-        auto* HashPtrA = Builder.CreateStructGEP(DescTy, DescA, TypeDescHashField);
-        auto* HashPtrB = Builder.CreateStructGEP(DescTy, DescB, TypeDescHashField);
+        auto* HashPtrA = Builder.CreateStructGEP(DescTy, DescA, TypeDescField::Hash);
+        auto* HashPtrB = Builder.CreateStructGEP(DescTy, DescB, TypeDescField::Hash);
         auto* HashA = Builder.CreateAlignedLoad(Builder.getInt64Ty(), HashPtrA, llvm::Align(8U));
         auto* HashB = Builder.CreateAlignedLoad(Builder.getInt64Ty(), HashPtrB, llvm::Align(8U));
         Builder.CreateCondBr(Builder.CreateICmpEQ(HashA, HashB), HashEqBB, DoneBB);
 
         Builder.SetInsertPoint(HashEqBB);
-        auto* KeySliceTy = DescTy->getElementType(TypeDescKeyField);
-        auto* KeyA = Builder.CreateAlignedLoad(KeySliceTy, Builder.CreateStructGEP(DescTy, DescA, TypeDescKeyField), PtrAlign);
-        auto* KeyB = Builder.CreateAlignedLoad(KeySliceTy, Builder.CreateStructGEP(DescTy, DescB, TypeDescKeyField), PtrAlign);
+        auto* KeySliceTy = DescTy->getElementType(TypeDescField::Key);
+        auto* KeyA = Builder.CreateAlignedLoad(KeySliceTy, Builder.CreateStructGEP(DescTy, DescA, TypeDescField::Key), PtrAlign);
+        auto* KeyB = Builder.CreateAlignedLoad(KeySliceTy, Builder.CreateStructGEP(DescTy, DescB, TypeDescField::Key), PtrAlign);
         auto* LenA = Builder.CreateExtractValue(KeyA, 1U);
         auto* LenB = Builder.CreateExtractValue(KeyB, 1U);
         Builder.CreateCondBr(Builder.CreateICmpEQ(LenA, LenB), LenEqBB, DoneBB);
@@ -93,11 +74,11 @@ namespace ink::codegen
         auto* Zero = llvm::ConstantInt::get(USizeTy, 0U);
         auto* One = llvm::ConstantInt::get(USizeTy, 1U);
 
-        auto* Count = Builder.CreateAlignedLoad(USizeTy, Builder.CreateStructGEP(HeaderTy, IfaceIndexPtr, 0U), PtrAlign, "iidx.count");
-        auto* Entries = Builder.CreateAlignedLoad(PtrTy, Builder.CreateStructGEP(HeaderTy, IfaceIndexPtr, 1U), PtrAlign, "iidx.entries");
-        auto* TargetHash = Builder.CreateAlignedLoad(Builder.getInt64Ty(), Builder.CreateStructGEP(DescTy, TargetIfaceDesc, TypeDescHashField), llvm::Align(8U));
-        auto* KeySliceTy = DescTy->getElementType(TypeDescKeyField);
-        auto* TargetKey = Builder.CreateAlignedLoad(KeySliceTy, Builder.CreateStructGEP(DescTy, TargetIfaceDesc, TypeDescKeyField), PtrAlign);
+        auto* Count = Builder.CreateAlignedLoad(USizeTy, Builder.CreateStructGEP(HeaderTy, IfaceIndexPtr, IfaceIndexHeaderField::Count), PtrAlign, "iidx.count");
+        auto* Entries = Builder.CreateAlignedLoad(PtrTy, Builder.CreateStructGEP(HeaderTy, IfaceIndexPtr, IfaceIndexHeaderField::Entries), PtrAlign, "iidx.entries");
+        auto* TargetHash = Builder.CreateAlignedLoad(Builder.getInt64Ty(), Builder.CreateStructGEP(DescTy, TargetIfaceDesc, TypeDescField::Hash), llvm::Align(8U));
+        auto* KeySliceTy = DescTy->getElementType(TypeDescField::Key);
+        auto* TargetKey = Builder.CreateAlignedLoad(KeySliceTy, Builder.CreateStructGEP(DescTy, TargetIfaceDesc, TypeDescField::Key), PtrAlign);
         auto* TargetPtr = Builder.CreateExtractValue(TargetKey, 0U);
         auto* TargetLen = Builder.CreateExtractValue(TargetKey, 1U);
 
@@ -122,14 +103,14 @@ namespace ink::codegen
         Builder.SetInsertPoint(LoopBodyBB);
         auto* Mid = Builder.CreateAdd(Lo, Builder.CreateLShr(Builder.CreateSub(Hi, Lo), One), "iidx.mid");
         auto* EntryPtr = Builder.CreateInBoundsGEP(EntryTy, Entries, Mid);
-        auto* EntryDesc = Builder.CreateAlignedLoad(PtrTy, Builder.CreateStructGEP(EntryTy, EntryPtr, 0U), PtrAlign);
-        auto* EntryHash = Builder.CreateAlignedLoad(Builder.getInt64Ty(), Builder.CreateStructGEP(DescTy, EntryDesc, TypeDescHashField), llvm::Align(8U));
+        auto* EntryDesc = Builder.CreateAlignedLoad(PtrTy, Builder.CreateStructGEP(EntryTy, EntryPtr, IfaceIndexEntryField::IfaceDesc), PtrAlign);
+        auto* EntryHash = Builder.CreateAlignedLoad(Builder.getInt64Ty(), Builder.CreateStructGEP(DescTy, EntryDesc, TypeDescField::Hash), llvm::Align(8U));
         auto* HashEq = Builder.CreateICmpEQ(EntryHash, TargetHash);
         auto* HashLt = Builder.CreateICmpULT(EntryHash, TargetHash);
         Builder.CreateCondBr(HashEq, HashCmpEqBB, NextIterBB);
 
         Builder.SetInsertPoint(HashCmpEqBB);
-        auto* EntryKey = Builder.CreateAlignedLoad(KeySliceTy, Builder.CreateStructGEP(DescTy, EntryDesc, TypeDescKeyField), PtrAlign);
+        auto* EntryKey = Builder.CreateAlignedLoad(KeySliceTy, Builder.CreateStructGEP(DescTy, EntryDesc, TypeDescField::Key), PtrAlign);
         auto* EntryKeyPtr = Builder.CreateExtractValue(EntryKey, 0U);
         auto* EntryKeyLen = Builder.CreateExtractValue(EntryKey, 1U);
         auto* MinLen = Builder.CreateSelect(Builder.CreateICmpULT(EntryKeyLen, TargetLen), EntryKeyLen, TargetLen);
@@ -150,7 +131,7 @@ namespace ink::codegen
         Builder.CreateCondBr(ExactMatch, FoundBB, NextIterBB);
 
         Builder.SetInsertPoint(FoundBB);
-        auto* FoundTable = Builder.CreateAlignedLoad(PtrTy, Builder.CreateStructGEP(EntryTy, EntryPtr, 1U), PtrAlign, "iidx.itable");
+        auto* FoundTable = Builder.CreateAlignedLoad(PtrTy, Builder.CreateStructGEP(EntryTy, EntryPtr, IfaceIndexEntryField::ITable), PtrAlign, "iidx.itable");
         Builder.CreateBr(DoneBB);
 
         Builder.SetInsertPoint(NextIterBB);
@@ -178,8 +159,8 @@ namespace ink::codegen
         auto* DescTy = Globals.typeDescStructType();
         const auto PtrAlign = llvm::Align(Session.target().pointerAlignment());
 
-        auto* StaticDesc = Builder.CreateAlignedLoad(PtrTy, Builder.CreateStructGEP(HeaderTy, StaticITablePtr, VTableTypeDescField), PtrAlign, "eff.static_desc");
-        auto* Kind = Builder.CreateAlignedLoad(Builder.getInt32Ty(), Builder.CreateStructGEP(DescTy, StaticDesc, TypeDescKindField), llvm::Align(4U), "eff.kind");
+        auto* StaticDesc = Builder.CreateAlignedLoad(PtrTy, Builder.CreateStructGEP(HeaderTy, StaticITablePtr, VTableHeaderField::TypeDesc), PtrAlign, "eff.static_desc");
+        auto* Kind = Builder.CreateAlignedLoad(Builder.getInt32Ty(), Builder.CreateStructGEP(DescTy, StaticDesc, TypeDescField::Kind), llvm::Align(4U), "eff.kind");
         auto* IsClass = Builder.CreateICmpEQ(Kind, Builder.getInt32(static_cast<std::uint32_t>(sema::ReflectTypeKind::Class)));
 
         auto* EntryBB = Builder.GetInsertBlock();
@@ -190,12 +171,12 @@ namespace ink::codegen
 
         Builder.SetInsertPoint(ClassBB);
         auto* LiveVPtr = Builder.CreateAlignedLoad(PtrTy, DataPtr, PtrAlign, "eff.live_vptr");
-        auto* LiveDesc = Builder.CreateAlignedLoad(PtrTy, Builder.CreateStructGEP(HeaderTy, LiveVPtr, VTableTypeDescField), PtrAlign, "eff.live_desc");
+        auto* LiveDesc = Builder.CreateAlignedLoad(PtrTy, Builder.CreateStructGEP(HeaderTy, LiveVPtr, VTableHeaderField::TypeDesc), PtrAlign, "eff.live_desc");
         auto* SameDescPtr = Builder.CreateICmpEQ(StaticDesc, LiveDesc);
         Builder.CreateCondBr(SameDescPtr, DoneBB, LookupBB);
 
         Builder.SetInsertPoint(LookupBB);
-        auto* LiveIndex = Builder.CreateAlignedLoad(PtrTy, Builder.CreateStructGEP(HeaderTy, LiveVPtr, VTableIfaceIndexField), PtrAlign, "eff.live_idx");
+        auto* LiveIndex = Builder.CreateAlignedLoad(PtrTy, Builder.CreateStructGEP(HeaderTy, LiveVPtr, VTableHeaderField::IfaceIndex), PtrAlign, "eff.live_idx");
         auto* TargetIfaceDesc = Globals.getOrEmitTypeDescriptor(TargetIface);
         INK_RETURN_IF(!TargetIfaceDesc, nullptr);
         auto* LookedUp = emitLookupInterfaceInIndex(LiveIndex, TargetIfaceDesc, Builder);
@@ -248,7 +229,7 @@ namespace ink::codegen
             Builder.CreateCondBr(Eq, DoneBB, StepBB);
 
             Builder.SetInsertPoint(StepBB);
-            auto* Base = Builder.CreateAlignedLoad(PtrTy, Builder.CreateStructGEP(DescTy, Cur, TypeDescBaseField), PtrAlign, "dyn.cls.base");
+            auto* Base = Builder.CreateAlignedLoad(PtrTy, Builder.CreateStructGEP(DescTy, Cur, TypeDescField::Base), PtrAlign, "dyn.cls.base");
             Cur->addIncoming(Base, StepBB);
             Builder.CreateBr(LoopBB);
 
@@ -283,7 +264,7 @@ namespace ink::codegen
             {
                 auto* HeaderTy = Globals.vtableHeaderType();
                 auto* LiveVPtr = Builder.CreateAlignedLoad(PtrTy, SrcVal, PtrAlign, "mkiface.vptr");
-                auto* LiveIndex = Builder.CreateAlignedLoad(PtrTy, Builder.CreateStructGEP(HeaderTy, LiveVPtr, VTableIfaceIndexField), PtrAlign);
+                auto* LiveIndex = Builder.CreateAlignedLoad(PtrTy, Builder.CreateStructGEP(HeaderTy, LiveVPtr, VTableHeaderField::IfaceIndex), PtrAlign);
                 auto* TargetDesc = Globals.getOrEmitTypeDescriptor(TargetIface);
                 INK_RETURN_IF(!TargetDesc, nullptr);
                 ITable = emitLookupInterfaceInIndex(LiveIndex, TargetDesc, Builder);
@@ -342,8 +323,8 @@ namespace ink::codegen
 
         const auto MakeNonNull = [&]() -> llvm::Value*
         {
-            auto* StaticDesc = Builder.CreateAlignedLoad(PtrTy, Builder.CreateStructGEP(HeaderTy, SrcITable, VTableTypeDescField), PtrAlign);
-            auto* Kind = Builder.CreateAlignedLoad(Builder.getInt32Ty(), Builder.CreateStructGEP(DescTy, StaticDesc, TypeDescKindField), llvm::Align(4U));
+            auto* StaticDesc = Builder.CreateAlignedLoad(PtrTy, Builder.CreateStructGEP(HeaderTy, SrcITable, VTableHeaderField::TypeDesc), PtrAlign);
+            auto* Kind = Builder.CreateAlignedLoad(Builder.getInt32Ty(), Builder.CreateStructGEP(DescTy, StaticDesc, TypeDescField::Kind), llvm::Align(4U));
             auto* IsClass = Builder.CreateICmpEQ(Kind, Builder.getInt32(static_cast<std::uint32_t>(sema::ReflectTypeKind::Class)));
             auto* NonClassBB = llvm::BasicBlock::Create(Ctx, "upcast.nonclass", ActiveFunction);
             auto* ClassBB = llvm::BasicBlock::Create(Ctx, "upcast.class", ActiveFunction);
@@ -351,12 +332,12 @@ namespace ink::codegen
             Builder.CreateCondBr(IsClass, ClassBB, NonClassBB);
 
             Builder.SetInsertPoint(NonClassBB);
-            auto* StaticIndex = Builder.CreateAlignedLoad(PtrTy, Builder.CreateStructGEP(HeaderTy, SrcITable, VTableIfaceIndexField), PtrAlign);
+            auto* StaticIndex = Builder.CreateAlignedLoad(PtrTy, Builder.CreateStructGEP(HeaderTy, SrcITable, VTableHeaderField::IfaceIndex), PtrAlign);
             Builder.CreateBr(LookupBB);
 
             Builder.SetInsertPoint(ClassBB);
             auto* LiveVPtr = Builder.CreateAlignedLoad(PtrTy, DataPtr, PtrAlign);
-            auto* LiveIndex = Builder.CreateAlignedLoad(PtrTy, Builder.CreateStructGEP(HeaderTy, LiveVPtr, VTableIfaceIndexField), PtrAlign);
+            auto* LiveIndex = Builder.CreateAlignedLoad(PtrTy, Builder.CreateStructGEP(HeaderTy, LiveVPtr, VTableHeaderField::IfaceIndex), PtrAlign);
             Builder.CreateBr(LookupBB);
 
             Builder.SetInsertPoint(LookupBB);
@@ -414,8 +395,8 @@ namespace ink::codegen
         llvm::Value* LiveTable = nullptr;
         if (StaticITable)
         {
-            auto* StaticDesc = ReadHeader(StaticITable, VTableTypeDescField);
-            auto* Kind = Builder.CreateAlignedLoad(Builder.getInt32Ty(), Builder.CreateStructGEP(Globals.typeDescStructType(), StaticDesc, TypeDescKindField), llvm::Align(4U));
+            auto* StaticDesc = ReadHeader(StaticITable, VTableHeaderField::TypeDesc);
+            auto* Kind = Builder.CreateAlignedLoad(Builder.getInt32Ty(), Builder.CreateStructGEP(Globals.typeDescStructType(), StaticDesc, TypeDescField::Kind), llvm::Align(4U));
             auto* IsClass = Builder.CreateICmpEQ(Kind, Builder.getInt32(static_cast<std::uint32_t>(sema::ReflectTypeKind::Class)));
             auto* Entry = Builder.GetInsertBlock();
             auto* Class = llvm::BasicBlock::Create(Ctx, "dyn.class", ActiveFunction);
@@ -434,8 +415,8 @@ namespace ink::codegen
         {
             LiveTable = Builder.CreateAlignedLoad(PtrTy, DataPtr, PtrAlign, "dyn.vptr");
         }
-        auto* Desc = ReadHeader(LiveTable, VTableTypeDescField);
-        auto* Index = ReadHeader(LiveTable, VTableIfaceIndexField);
+        auto* Desc = ReadHeader(LiveTable, VTableHeaderField::TypeDesc);
+        auto* Index = ReadHeader(LiveTable, VTableHeaderField::IfaceIndex);
         return emitDynamicTypeMatch(Desc, Index, Target, Builder);
     }
 
@@ -580,7 +561,7 @@ namespace ink::codegen
             TablePtr = Builder.CreateAlignedLoad(PtrTy, Addr.Address, PtrAlign, "drop.vptr");
         }
         INK_RETURN_IF(!TablePtr);
-        auto* DropPtr = Builder.CreateAlignedLoad(PtrTy, Builder.CreateStructGEP(HeaderTy, TablePtr, VTableDropInPlaceField), PtrAlign, "drop.fn");
+        auto* DropPtr = Builder.CreateAlignedLoad(PtrTy, Builder.CreateStructGEP(HeaderTy, TablePtr, VTableHeaderField::DropInPlace), PtrAlign, "drop.fn");
         auto* DropFnTy = llvm::FunctionType::get(llvm::Type::getVoidTy(Ctx), {PtrTy}, false);
         Builder.CreateCall(DropFnTy, DropPtr, {Addr.Address});
     }

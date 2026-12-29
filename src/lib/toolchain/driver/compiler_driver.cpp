@@ -57,47 +57,14 @@ namespace ink::toolchain::driver
 
         int reportLoadFailure(core::DiagnosticEngine& Diagnostics, const sema::ModuleLoadError& Failure)
         {
-            const auto& Path = Failure.ArtifactPath;
-            const auto& Message = Failure.Message;
-            switch (Failure.Kind)
-            {
-            case sema::ModuleLoadErrorKind::Io:
-                Diagnostics.report<core::DiagnosticKind::DriverSourceReadFailed>({}, Path, Message);
-                return ToolExitCode::InvocationFailed;
-            case sema::ModuleLoadErrorKind::ContainerCorrupted:
-                Diagnostics.report<core::DiagnosticKind::InkMetaContainerCorrupted>({}, Path, Message);
-                break;
-            case sema::ModuleLoadErrorKind::InvalidRecordPayload:
-                Diagnostics.report<core::DiagnosticKind::InkMetaInvalidRecordPayload>({}, Path, Message);
-                break;
-            case sema::ModuleLoadErrorKind::IncompatibleDependency:
-                Diagnostics.report<core::DiagnosticKind::InkMetaIncompatibleDependency>({}, Path, Message);
-                break;
-            }
-            return ToolExitCode::CheckFailed;
+            Diagnostics.report(inkmeta::moduleLoadErrorToDiagnostic(Failure));
+            return Failure.Kind == sema::ModuleLoadErrorKind::Io ? ToolExitCode::InvocationFailed : ToolExitCode::CheckFailed;
         }
 
         int reportMetaError(core::DiagnosticEngine& Diagnostics, const inkmeta::MetaError& Error)
         {
-            switch (Error.Kind)
-            {
-            case inkmeta::MetaErrorKind::Io:
-                Diagnostics.report<core::DiagnosticKind::DriverSourceReadFailed>({}, Error.ArtifactPath, Error.Message);
-                return ToolExitCode::InvocationFailed;
-            case inkmeta::MetaErrorKind::ContainerCorrupted:
-                Diagnostics.report<core::DiagnosticKind::InkMetaContainerCorrupted>({}, Error.ArtifactPath, Error.Message);
-                break;
-            case inkmeta::MetaErrorKind::InvalidRecordPayload:
-                Diagnostics.report<core::DiagnosticKind::InkMetaInvalidRecordPayload>({}, Error.ArtifactPath, Error.Message);
-                break;
-            case inkmeta::MetaErrorKind::IncompatibleDependency:
-                Diagnostics.report<core::DiagnosticKind::InkMetaIncompatibleDependency>({}, Error.ArtifactPath, Error.Message);
-                break;
-            case inkmeta::MetaErrorKind::CapacityExceeded:
-                Diagnostics.report<core::DiagnosticKind::InkMetaCapacityExceeded>({}, Error.ArtifactPath, Error.Message);
-                break;
-            }
-            return ToolExitCode::CheckFailed;
+            Diagnostics.report(inkmeta::metaErrorToDiagnostic(Error));
+            return Error.Kind == inkmeta::MetaErrorKind::Io ? ToolExitCode::InvocationFailed : ToolExitCode::CheckFailed;
         }
 
         std::string dumpTokenStream(const frontend::tokenizer::TokenBuffer& Buffer)
@@ -266,7 +233,7 @@ namespace ink::toolchain::driver
 
             frontend::preprocessor::PreprocessorStandardOptions PreprocOpts;
             PreprocOpts.Target = Target.Target;
-            PreprocOpts.Mode = Request.BuildMode == DriverBuildMode::Release ? frontend::preprocessor::BuildMode::Release : frontend::preprocessor::BuildMode::Debug;
+            PreprocOpts.Mode = Request.BuildMode;
             PreprocOpts.InkVersion = Limits.InkVersion;
             PreprocOpts.FeatureEntries = Request.Features;
             for (const auto& Cfg : Request.ConfigEntries)
@@ -448,10 +415,94 @@ namespace ink::toolchain::driver
                 sema::SemaContext Context;
                 sema::SemaSession Session;
                 std::vector<sema::ModuleId> PackageModules;
-                sema::SemaCompileOutput Checked;
         };
 
         using StageResult = std::optional<DriverExecutionResult>;
+
+        struct DriverOutputSink final : codegen::PackageOutputSink
+        {
+                ArtifactWriter& Writer;
+                const EmitPlan& Emits;
+                const PackageInputs& Package;
+                const ResolvedTargetSpec& Target;
+                std::span<const codegen::DependencyInput> Dependencies;
+                std::string& EmittedHirText;
+                std::size_t TokenIdx = 0U;
+                std::size_t PreprocIdx = 0U;
+                std::size_t AstIdx = 0U;
+
+                DriverOutputSink(ArtifactWriter& Writer, const EmitPlan& Emits, const PackageInputs& Package, const ResolvedTargetSpec& Target, std::span<const codegen::DependencyInput> Dependencies, std::string& EmittedHirText)
+                    : Writer(Writer),
+                      Emits(Emits),
+                      Package(Package),
+                      Target(Target),
+                      Dependencies(Dependencies),
+                      EmittedHirText(EmittedHirText)
+                {
+                }
+
+                bool onTokens(const frontend::tokenizer::TokenizedBuffer& Tokens) override
+                {
+                    const std::size_t Idx = TokenIdx++;
+                    return !Emits.selects(EmitKind::Tokens) || Writer.write(EmitKind::Tokens, Idx, dumpTokenStream(Tokens));
+                }
+
+                bool onPreprocessed(const frontend::preprocessor::PreprocessedBuffer& Tokens) override
+                {
+                    const std::size_t Idx = PreprocIdx++;
+                    return !Emits.selects(EmitKind::Preproc) || Writer.write(EmitKind::Preproc, Idx, dumpTokenStream(Tokens));
+                }
+
+                bool onParsed(const frontend::parser::ParsedUnit& Unit) override
+                {
+                    const std::size_t Idx = AstIdx++;
+                    return !Emits.selects(EmitKind::Ast) || !Unit.Root || Writer.write(EmitKind::Ast, Idx, frontend::ast::dumpAst(*Unit.Root));
+                }
+
+                bool onChecked(sema::SemaSession& Session, const sema::SemaCompileOutput& Output) override
+                {
+                    if (Emits.selects(EmitKind::ExpandedAst))
+                    {
+                        std::string Dumped;
+                        for (const auto& Mod : Output.HirModules)
+                        {
+                            if (const auto* SrcMod = Session.getSourceModule(sema::ModuleId{Mod->moduleId()}); SrcMod != nullptr && SrcMod->astRoot() != nullptr)
+                            {
+                                Dumped += frontend::ast::dumpAst(*SrcMod->astRoot());
+                            }
+                        }
+                        INK_RETURN_IF(!Writer.write(EmitKind::ExpandedAst, 0U, Dumped), false);
+                    }
+                    if (Emits.selects(EmitKind::Hir))
+                    {
+                        EmittedHirText.clear();
+                        for (const auto& Mod : Output.HirModules)
+                        {
+                            EmittedHirText += inspect::HirTextPrinter::printModule(Session, *Mod);
+                        }
+                        INK_RETURN_IF(!Writer.write(EmitKind::Hir, 0U, EmittedHirText), false);
+                    }
+                    if (Emits.selects(EmitKind::DepInfo))
+                    {
+                        std::vector<sema::ModuleId> Mods;
+                        for (const auto& Mod : Output.HirModules)
+                        {
+                            Mods.push_back(sema::ModuleId{Mod->moduleId()});
+                        }
+                        const std::string DepText = buildDepInfoText(Writer, Package, Target, Dependencies, Session, Mods);
+                        INK_RETURN_IF(!Writer.write(EmitKind::DepInfo, 0U, DepText), false);
+                    }
+                    return true;
+                }
+
+                void discardAttempt() noexcept override
+                {
+                    TokenIdx = 0U;
+                    PreprocIdx = 0U;
+                    AstIdx = 0U;
+                    EmittedHirText.clear();
+                }
+        };
 
         class CompilationSession final
         {
@@ -484,6 +535,17 @@ namespace ink::toolchain::driver
                     }
                     Plan.emplace(std::move(*Planned));
                     Result.Sysroot = Plan->Sysroot;
+                    for (const auto& Dependency : Plan->Dependencies)
+                    {
+                        Writer.protectInput(Dependency.InkMetaPath);
+                    }
+                    if (std::ranges::any_of(Plan->Emits.Outputs, [](const auto* Output)
+                                            {
+                                                return Output->Stage <= EmitStage::Sema;
+                                            }))
+                    {
+                        Sink.emplace(Writer, Plan->Emits, Plan->Package, Plan->Target, Plan->Dependencies, Result.EmittedHirText);
+                    }
                     INK_RETURN_IF(!Request.VerifyDiagnostics && !Writer.prepare(Plan->Emits, Plan->Package, Plan->Target), finish(ToolExitCode::InvocationFailed));
                     return std::nullopt;
                 }
@@ -493,19 +555,12 @@ namespace ink::toolchain::driver
                     return Plan->Emits.stage();
                 }
 
-                bool shouldUsePackageCompiler() const noexcept
-                {
-                    if (Request.VerifyDiagnostics)
-                    {
-                        return false;
-                    }
-                    return Plan->Emits.selects(EmitKind::InkMeta) || Plan->Emits.selects(EmitKind::Link) || Request.OutputInkMetaFile.has_value();
-                }
-
                 DriverExecutionResult runPackageCompilerPath()
                 {
                     const auto StartTime = std::chrono::steady_clock::now();
-                    frontend::FrontendContext Frontend(Sources, Diagnostics, Plan->Limits.Frontend);
+                    core::DiagnosticEngine PackageDiagnostics(Sources);
+                    core::ScopedDiagnosticConsumer Subscription(PackageDiagnostics, Writer);
+                    frontend::FrontendContext Frontend(Sources, PackageDiagnostics, Plan->Limits.Frontend);
                     codegen::PackageCompiler Compiler(Frontend);
 
                     codegen::PackageBuildOptions Opts;
@@ -527,17 +582,20 @@ namespace ink::toolchain::driver
                     Opts.SessionOptions = sessionOptions(Request, *Plan);
                     Opts.Limits = Plan->Limits.Sema;
                     Opts.EnableIncremental = Request.EnableIncremental;
-                    Opts.PublishPackage = true;
+                    Opts.PublishPackage = Plan->Emits.publishesPackage();
                     Opts.DebugInfo = Request.DebugInfo;
                     Opts.OptLevel = Request.OptLevel;
                     Opts.RelocModel = Request.RelocModel;
                     Opts.CodeModel = Request.CodeModel;
 
-                    const fs::path FinalInkMetaPath = Plan->Emits.selects(EmitKind::InkMeta) ? Writer.outputPath(EmitKind::InkMeta) : (Request.OutputInkMetaFile.has_value() ? *Request.OutputInkMetaFile : (Writer.staged(EmitKind::Link).parent_path() / (Plan->Package.PackageName + ".inkmeta")));
-                    const fs::path CompanionDir = FinalInkMetaPath.has_parent_path() ? FinalInkMetaPath.parent_path() : Plan->Package.Root;
-                    const fs::path CompanionBase = CompanionDir / (Plan->Package.PackageName + Plan->Target.ObjectFileExtension);
-                    Opts.OutputInkMetaPath = pathToUtf8(FinalInkMetaPath);
-                    Opts.OutputCodeArtifactPath = pathToUtf8(CompanionBase);
+                    const fs::path FinalInkMetaPath = Writer.outputPath(EmitKind::InkMeta);
+                    if (Opts.PublishPackage)
+                    {
+                        auto CodeBase = FinalInkMetaPath;
+                        CodeBase.replace_extension(Plan->Target.ObjectFileExtension);
+                        Opts.OutputInkMetaPath = pathToUtf8(FinalInkMetaPath);
+                        Opts.OutputCodeArtifactPath = pathToUtf8(CodeBase);
+                    }
 
                     const auto OptionalPath = [&](EmitKind Kind) -> std::optional<fs::path>
                     {
@@ -548,110 +606,32 @@ namespace ink::toolchain::driver
                     Opts.BackendOutputs.AsmPath = OptionalPath(EmitKind::Asm);
                     Opts.BackendOutputs.CaptureLlvmIr = Request.CaptureLlvmIr;
 
-                    struct DriverOutputSink final : codegen::PackageOutputSink
-                    {
-                            ArtifactWriter& Writer;
-                            const EmitPlan& Emits;
-                            const PackageInputs& Package;
-                            const ResolvedTargetSpec& Target;
-                            std::span<const codegen::DependencyInput> Dependencies;
-                            std::string& EmittedHirText;
-                            std::size_t TokenIdx = 0U;
-                            std::size_t PreprocIdx = 0U;
-                            std::size_t AstIdx = 0U;
-
-                            DriverOutputSink(ArtifactWriter& Writer, const EmitPlan& Emits, const PackageInputs& Package, const ResolvedTargetSpec& Target, std::span<const codegen::DependencyInput> Dependencies, std::string& EmittedHirText)
-                                : Writer(Writer),
-                                  Emits(Emits),
-                                  Package(Package),
-                                  Target(Target),
-                                  Dependencies(Dependencies),
-                                  EmittedHirText(EmittedHirText)
-                            {
-                            }
-
-                            bool onTokens(const frontend::tokenizer::TokenizedBuffer& Tokens) override
-                            {
-                                const std::size_t Idx = TokenIdx++;
-                                return !Emits.selects(EmitKind::Tokens) || Writer.write(EmitKind::Tokens, Idx, dumpTokenStream(Tokens));
-                            }
-
-                            bool onPreprocessed(const frontend::preprocessor::PreprocessedBuffer& Tokens) override
-                            {
-                                const std::size_t Idx = PreprocIdx++;
-                                return !Emits.selects(EmitKind::Preproc) || Writer.write(EmitKind::Preproc, Idx, dumpTokenStream(Tokens));
-                            }
-
-                            bool onParsed(const frontend::parser::ParsedUnit& Unit) override
-                            {
-                                const std::size_t Idx = AstIdx++;
-                                return !Emits.selects(EmitKind::Ast) || !Unit.Root || Writer.write(EmitKind::Ast, Idx, frontend::ast::dumpAst(*Unit.Root));
-                            }
-
-                            bool onChecked(sema::SemaSession& Session, const sema::SemaCompileOutput& Output) override
-                            {
-                                if (Emits.selects(EmitKind::ExpandedAst))
-                                {
-                                    std::string Dumped;
-                                    for (const auto& Mod : Output.HirModules)
-                                    {
-                                        if (const auto* SrcMod = Session.getSourceModule(sema::ModuleId{Mod->moduleId()}); SrcMod != nullptr && SrcMod->astRoot() != nullptr)
-                                        {
-                                            Dumped += frontend::ast::dumpAst(*SrcMod->astRoot());
-                                        }
-                                    }
-                                    INK_RETURN_IF(!Writer.write(EmitKind::ExpandedAst, 0U, Dumped), false);
-                                }
-                                if (Emits.selects(EmitKind::Hir))
-                                {
-                                    EmittedHirText.clear();
-                                    for (const auto& Mod : Output.HirModules)
-                                    {
-                                        EmittedHirText += inspect::HirTextPrinter::printModule(Session, *Mod);
-                                    }
-                                    INK_RETURN_IF(!Writer.write(EmitKind::Hir, 0U, EmittedHirText), false);
-                                }
-                                if (Emits.selects(EmitKind::DepInfo))
-                                {
-                                    std::vector<sema::ModuleId> Mods;
-                                    for (const auto& Mod : Output.HirModules)
-                                    {
-                                        Mods.push_back(sema::ModuleId{Mod->moduleId()});
-                                    }
-                                    const std::string DepText = buildDepInfoText(Writer, Package, Target, Dependencies, Session, Mods);
-                                    INK_RETURN_IF(!Writer.write(EmitKind::DepInfo, 0U, DepText), false);
-                                }
-                                return true;
-                            }
-
-                            void discardAttempt() noexcept override
-                            {
-                                TokenIdx = 0U;
-                                PreprocIdx = 0U;
-                                AstIdx = 0U;
-                                EmittedHirText.clear();
-                            }
-                    };
-
-                    const bool NeedSink = Plan->Emits.selects(EmitKind::Tokens) || Plan->Emits.selects(EmitKind::Preproc) || Plan->Emits.selects(EmitKind::Ast) || Plan->Emits.selects(EmitKind::ExpandedAst) || Plan->Emits.selects(EmitKind::Hir) || Plan->Emits.selects(EmitKind::DepInfo);
-                    std::optional<DriverOutputSink> Sink;
-                    if (NeedSink)
-                    {
-                        Sink.emplace(Writer, Plan->Emits, Plan->Package, Plan->Target, Plan->Dependencies, Result.EmittedHirText);
-                        Opts.IntermediateOutputs = &*Sink;
-                    }
-
+                    Opts.IntermediateOutputs = Sink ? &*Sink : nullptr;
                     auto Built = Compiler.compilePackage(Opts);
                     recordPass("package_compile", StartTime);
                     if (Built.Cancelled)
                     {
                         return cancel();
                     }
-                    if (!Built.Succeeded || Built.PublishedPackage == nullptr || PublicErrors.HasErrors)
+                    if (!Built.Succeeded || (Opts.PublishPackage && Built.PublishedPackage == nullptr) || PublicErrors.HasErrors)
                     {
                         return finish(Built.IoFailure ? ToolExitCode::InvocationFailed : ToolExitCode::CheckFailed);
                     }
 
+                    if (Built.PinnedPackages)
+                    {
+                        for (const auto& Store : Built.PinnedPackages->stores())
+                        {
+                            const auto Manifest = pathFromUtf8(Store->artifactPath());
+                            INK_RETURN_IF(!Manifest, finish(ToolExitCode::InvocationFailed));
+                            for (const auto& Art : Store->companionArtifacts())
+                            {
+                                const auto Relative = pathFromUtf8(Art.RelativePath);
+                                INK_RETURN_IF(!Relative, finish(ToolExitCode::InvocationFailed));
+                                Writer.protectInput(pathToUtf8(Manifest->parent_path() / *Relative));
+                            }
+                        }
+                    }
                     // Copy the verified generation's companion object to staged Obj output when Obj was also requested.
                     if (Plan->Emits.selects(EmitKind::Obj))
                     {
@@ -706,6 +686,7 @@ namespace ink::toolchain::driver
                         }
                         LinkReq.ExtraLinkerArgs = Request.LinkerArgs;
                         LinkReq.LinkerChoice = Request.LinkerChoice;
+                        LinkReq.OuterDelivery = Writer.deliveryPlan(true);
                         LinkReq.OutputPath = pathToUtf8(Writer.staged(EmitKind::Link));
                         LinkReq.Cancel = Request.Cancel;
 
@@ -716,55 +697,25 @@ namespace ink::toolchain::driver
                         {
                             const auto Kind = Linked.error().Kind;
                             Diagnostics.report(std::move(Linked.error()));
-                            Built.PinnedPackages.reset();
-                            Built.PublishedPackage = nullptr;
                             const bool CheckErr = (Kind == core::DiagnosticKind::CodeGenProgramLinkConflict || Kind == core::DiagnosticKind::DriverEntryPointUnavailable);
                             return finish(CheckErr ? ToolExitCode::CheckFailed : ToolExitCode::InvocationFailed);
                         }
                         if (Linked->Status == LinkStatus::Cancelled)
                         {
-                            Built.PinnedPackages.reset();
-                            Built.PublishedPackage = nullptr;
                             return cancel();
                         }
-                        // Also copy companion PDB/import lib from staged directory to final output directory if produced alongside staged image.
-                        const fs::path StagedDir = Writer.staged(EmitKind::Link).parent_path();
-                        const fs::path FinalLinkPath = Writer.outputPath(EmitKind::Link);
-                        const fs::path FinalDir = FinalLinkPath.has_parent_path() ? FinalLinkPath.parent_path() : fs::current_path();
-                        for (const std::string& EmittedArt : Linked->EmittedArtifacts)
+                        for (const auto& Art : Linked->EmittedArtifacts)
                         {
-                            if (EmittedArt == LinkReq.OutputPath)
-                            {
-                                continue;
-                            }
-                            const fs::path ArtPath = pathFromUtf8(EmittedArt).value_or(fs::path(EmittedArt));
-                            std::error_code MoveEc;
-                            if (ArtPath.parent_path() == StagedDir)
-                            {
-                                fs::copy_file(ArtPath, FinalDir / ArtPath.filename(), fs::copy_options::overwrite_existing, MoveEc);
-                                Result.EmittedFiles.push_back(FinalDir / ArtPath.filename());
-                            }
+                            INK_RETURN_IF(Art != LinkReq.OutputPath && !Writer.addLinkCompanion(Art), finish(ToolExitCode::InvocationFailed));
                         }
                     }
 
-                    // PackageCompiler already atomically published FinalInkMetaPath; stage a copy if Writer expects InkMeta entry, or deliver remaining files.
-                    if (Plan->Emits.selects(EmitKind::InkMeta))
-                    {
-                        Built.PinnedPackages.reset();
-                        Built.PublishedPackage = nullptr;
-                        std::error_code CopyEc;
-                        fs::copy_file(FinalInkMetaPath, Writer.staged(EmitKind::InkMeta), fs::copy_options::overwrite_existing, CopyEc);
-                        if (CopyEc)
-                        {
-                            Diagnostics.report<core::DiagnosticKind::DriverArtifactWriteFailed>({}, pathToUtf8(FinalInkMetaPath), CopyEc.message());
-                            return finish(ToolExitCode::InvocationFailed);
-                        }
-                    }
-                    Built.PinnedPackages.reset();
-                    Built.PublishedPackage = nullptr;
-
+                    // Keep generation leases alive through delivery. PackageCompiler owns the manifest.
                     Result.ReusedIncrementalCache = Built.ReusedIncrementalCache;
-                    Result.PublishedInkMetaPath = FinalInkMetaPath;
+                    if (Opts.PublishPackage)
+                    {
+                        Result.PublishedInkMetaPath = FinalInkMetaPath;
+                    }
                     Result.BuildKey = std::move(Built.BuildKey);
                     Result.EmittedLlvmIr = std::move(Built.EmittedLlvmIr);
                     Result.RequiredCompilerSupport = std::move(Built.RequiredCompilerSupport);
@@ -805,21 +756,21 @@ namespace ink::toolchain::driver
                         INK_RETURN_IF(Request.Cancel.isCancelled(), cancel());
                         const auto Source = Plan->Package.Files[I].Source;
                         const auto Tokens = Verification ? Verification->tokenize(Frontend, Source) : frontend::tokenizer::tokenizeSource(Frontend, Source);
-                        INK_RETURN_IF(Emits.selects(EmitKind::Tokens) && !Writer.write(EmitKind::Tokens, I, dumpTokenStream(Tokens)), finish(ToolExitCode::InvocationFailed));
+                        INK_RETURN_IF(Sink && !Sink->onTokens(Tokens), finish(ToolExitCode::InvocationFailed));
                         Succeeded &= Tokens.succeeded();
                         if (!Tokens.succeeded() || Emits.stage() == EmitStage::Tokenize)
                         {
                             continue;
                         }
                         const auto Preproc = frontend::preprocessor::preprocess(Frontend, Tokens, Plan->Environment);
-                        INK_RETURN_IF(Emits.selects(EmitKind::Preproc) && !Writer.write(EmitKind::Preproc, I, dumpTokenStream(Preproc)), finish(ToolExitCode::InvocationFailed));
+                        INK_RETURN_IF(Sink && !Sink->onPreprocessed(Preproc), finish(ToolExitCode::InvocationFailed));
                         Succeeded &= Preproc.succeeded();
                         if (!Preproc.succeeded() || Emits.stage() == EmitStage::Preprocess)
                         {
                             continue;
                         }
                         const auto& Unit = Units.emplace_back(frontend::parser::parse(Frontend, Preproc));
-                        INK_RETURN_IF(Emits.selects(EmitKind::Ast) && Unit.Root && !Writer.write(EmitKind::Ast, I, frontend::ast::dumpAst(*Unit.Root)), finish(ToolExitCode::InvocationFailed));
+                        INK_RETURN_IF(Sink && !Sink->onParsed(Unit), finish(ToolExitCode::InvocationFailed));
                         Succeeded &= Unit.Succeeded;
                     }
                     recordPass("frontend", StartTime);
@@ -875,74 +826,7 @@ namespace ink::toolchain::driver
                     {
                         return Finished;
                     }
-                    if (Plan->Emits.selects(EmitKind::ExpandedAst))
-                    {
-                        std::string Dumped;
-                        for (const auto& Unit : Units)
-                        {
-                            if (Unit.Root != nullptr)
-                            {
-                                Dumped += frontend::ast::dumpAst(*Unit.Root);
-                            }
-                        }
-                        INK_RETURN_IF(!Writer.write(EmitKind::ExpandedAst, 0, Dumped), finish(ToolExitCode::InvocationFailed));
-                    }
-                    if (Plan->Emits.selects(EmitKind::Hir))
-                    {
-                        for (const auto& Module : Output->HirModules)
-                        {
-                            Result.EmittedHirText += inspect::HirTextPrinter::printModule(Sema.Session, *Module);
-                        }
-                        INK_RETURN_IF(!Writer.write(EmitKind::Hir, 0, Result.EmittedHirText), finish(ToolExitCode::InvocationFailed));
-                    }
-                    if (Plan->Emits.selects(EmitKind::DepInfo))
-                    {
-                        const std::string DepText = buildDepInfoText(Writer, Plan->Package, Plan->Target, Plan->Dependencies, Sema.Session, Sema.PackageModules);
-                        INK_RETURN_IF(!Writer.write(EmitKind::DepInfo, 0, DepText), finish(ToolExitCode::InvocationFailed));
-                    }
-                    Sema.Checked = std::move(*Output);
-                    return std::nullopt;
-                }
-
-                [[nodiscard]] StageResult runBackend(SemanticPackage& Sema)
-                {
-                    const auto StartTime = std::chrono::steady_clock::now();
-                    const auto OptionalPath = [&](EmitKind Kind) -> std::optional<std::filesystem::path>
-                    {
-                        return Plan->Emits.selects(Kind) ? std::optional(Writer.staged(Kind)) : std::nullopt;
-                    };
-                    const codegen::BackendOutputPaths Paths{
-                        .ObjectFilePath = Writer.staged(EmitKind::Obj),
-                        .LlvmIrPath = OptionalPath(EmitKind::LlvmIr),
-                        .BitcodePath = OptionalPath(EmitKind::LlvmBc),
-                        .AsmPath = OptionalPath(EmitKind::Asm),
-                        .CaptureLlvmIr = Request.CaptureLlvmIr,
-                    };
-                    const codegen::BackendOptions Options{
-                        .Target = Plan->Target.Target,
-                        .NormalizedTriple = Plan->Target.NormalizedTriple,
-                        .CompilerVersion = Plan->Limits.InkVersion.toString(),
-                        .OptLevel = Request.OptLevel,
-                        .RelocModel = Request.RelocModel,
-                        .CodeModel = Request.CodeModel,
-                        .DebugInfo = Request.DebugInfo,
-                    };
-                    auto Emitted = codegen::emitCheckedPackage(Plan->Package.PackageName, Sema.Session, Sema.Checked, Options, Paths, &Diagnostics);
-                    recordPass("codegen", StartTime);
-                    if (!Emitted)
-                    {
-                        auto& Error = Emitted.error();
-                        const int ExitCode = backendFailureExitCode(Error.Kind);
-                        Writer.remapDiagnosticPath(Error);
-                        Diagnostics.report(std::move(Error));
-                        return finish(ExitCode);
-                    }
-                    INK_RETURN_IF(Request.Cancel.isCancelled(), cancel());
-                    INK_RETURN_IF(!Emitted->Succeeded || PublicErrors.HasErrors, finish(ToolExitCode::CheckFailed));
-                    Result.EmittedLlvmIr = std::move(Emitted->EmittedLlvmIr);
-                    Result.BuildKey = std::move(Emitted->BuildKey);
-                    Result.RequiredCompilerSupport = std::move(Emitted->RequiredCompilerSupport);
-                    Result.AssemblyCompilerSupport = std::move(Emitted->AssemblyCompilerSupport);
+                    INK_RETURN_IF(Sink && !Sink->onChecked(Sema.Session, *Output), finish(ToolExitCode::InvocationFailed));
                     return std::nullopt;
                 }
 
@@ -950,15 +834,6 @@ namespace ink::toolchain::driver
                 {
                     INK_RETURN_IF(Request.Cancel.isCancelled(), cancel());
                     const bool Ok = Writer.publish(Result.EmittedFiles);
-                    if (Ok && Request.TimePasses && !Result.PassTimingsMicros.empty())
-                    {
-                        std::ostringstream Out;
-                        for (const auto& [PassName, Micros] : Result.PassTimingsMicros)
-                        {
-                            Out << "pass " << PassName << ": " << Micros << " us\n";
-                        }
-                        Result.StdoutText += std::move(Out).str();
-                    }
                     return finish(Ok ? ToolExitCode::Success : ToolExitCode::InvocationFailed);
                 }
 
@@ -1010,6 +885,7 @@ namespace ink::toolchain::driver
                 core::ScopedDiagnosticConsumer PublicErrorSubscription;
                 ArtifactWriter Writer;
                 std::optional<CompilationPlan> Plan;
+                std::optional<DriverOutputSink> Sink;
                 std::optional<DiagnosticVerification> Verification;
         };
     } // namespace
@@ -1060,7 +936,7 @@ namespace ink::toolchain::driver
     {
         CompilationSession Session(Sources, Diagnostics, Request);
         INK_RETURN_IF_FINISHED(Session.prepare());
-        if (Session.shouldUsePackageCompiler())
+        if (Session.stage() >= EmitStage::Backend)
         {
             return Session.runPackageCompilerPath();
         }
@@ -1074,10 +950,6 @@ namespace ink::toolchain::driver
         {
             auto Sema = Session.createSema(Frontend);
             INK_RETURN_IF_FINISHED(Session.runSema(Sema, Units));
-            if (Session.stage() == EmitStage::Backend)
-            {
-                INK_RETURN_IF_FINISHED(Session.runBackend(Sema));
-            }
         }
         return Session.publish();
     }

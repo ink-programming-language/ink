@@ -38,7 +38,7 @@
 
 ## Unicode 数据
 
-标识符字符查询与 NFC 规范化的依赖见[项目说明](../../../README.md)中的构建与测试。[命名转义查询](../../../src/lib/frontend/tokenizer/unicode.cpp)使用 LLVM 的字符名查询和[别名生成器](../../../cmake/generate_unicode_aliases.py)维护的[数据片段](../../../src/lib/frontend/tokenizer/unicode_name_aliases.inc)。升级时同步核对[词法采用的版本](../../Ink-Lexical-Rules.md#1-源文本编码与全局校验)、`UnicodeVersion`、依赖和别名数据。
+标识符字符查询与 NFC 规范化的依赖见[项目说明](../../../README.md)中的构建与测试。[命名转义查询](../../../src/lib/frontend/tokenizer/unicode_names.cpp)使用 LLVM 的字符名查询和[别名生成器](../../../cmake/generate_unicode_aliases.py)维护的[数据片段](../../../src/lib/frontend/tokenizer/unicode_name_aliases.inc)。升级时同步核对[词法采用的版本](../../Ink-Lexical-Rules.md#1-源文本编码与全局校验)、`UnicodeVersion`、依赖和别名数据。
 
 ## 诊断与词法规则的对应关系
 

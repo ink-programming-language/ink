@@ -184,9 +184,9 @@ namespace ink::hir
         EXPECT_EQ(Types.builtinInt(0U, Signedness::Signed), Types.builtinError());
         EXPECT_EQ(Types.builtinInt(24U, Signedness::Unsigned), Types.builtinError());
         EXPECT_EQ(Types.builtinFloat(16U), Types.builtinError());
-        for (std::uint32_t Index = 0; Index < frontend::ast::CodeSlotKindCount; ++Index)
+        for (std::uint32_t Index = 0; Index < core::CodeSlotKindCount; ++Index)
         {
-            const auto Slot = static_cast<frontend::ast::CodeSlotKind>(Index);
+            const auto Slot = static_cast<core::CodeSlotKind>(Index);
             const auto Id = Types.builtinCodeFragment(Slot);
             EXPECT_EQ(Id.Index, std::size(BuiltinTypes) + Index);
             EXPECT_EQ(Types.get(Id).Kind, SemTypeKind::CodeFragment);
@@ -259,7 +259,7 @@ namespace ink::hir
         std::array<SemFuncParam, 2> Params = {SemFuncParam{I32}, SemFuncParam{I32}};
         SemFuncSig InkSig;
         InkSig.Abi = AbiKind::Ink;
-        InkSig.Spelling = frontend::ast::FuncTypeSpelling::Func;
+        InkSig.Spelling = core::FuncTypeSpelling::Func;
         InkSig.Params = Params;
         InkSig.ReturnType = I32;
         const TypeId FnInk = Types.internFunc(InkSig);
@@ -309,7 +309,7 @@ namespace ink::hir
         Changed.Abi = AbiKind::C;
         EXPECT_NE(Types.internFunc(Changed), Function);
         Changed = Base;
-        Changed.Spelling = frontend::ast::FuncTypeSpelling::FuncPtr;
+        Changed.Spelling = core::FuncTypeSpelling::FuncPtr;
         EXPECT_NE(Types.internFunc(Changed), Function);
         Changed = Base;
         Changed.IsCVariadic = true;
@@ -1102,7 +1102,7 @@ namespace ink::hir
         EXPECT_EQ(Desc.dispatch(), HirCallDispatchKind::IndirectSingleSlotFuncPtr);
         Desc.Target = HirIndirectCallTarget{Function, IndirectCallKind::TwoSlotFuncExplicitMove};
         const auto* Indirect = hir::cast<HirCallExpr>(Builder.buildCall(Desc));
-        Desc.Target = HirIntrinsicCallTarget{HirIntrinsicKind::DefaultInitElement, 0U, I32, Left, Callee, nullptr};
+        Desc.Target = HirIntrinsicCallTarget{HirIntrinsicKind::DefaultInitElement, std::monostate{}, I32, Left, Callee, nullptr};
         const auto* Intrinsic = hir::cast<HirCallExpr>(Builder.buildCall(Desc));
         EXPECT_EQ(Indirect->dispatch(), HirCallDispatchKind::IndirectTwoSlotFunc);
         EXPECT_EQ(Indirect->directTarget(), nullptr);

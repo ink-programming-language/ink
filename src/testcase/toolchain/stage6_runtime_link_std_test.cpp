@@ -9,6 +9,7 @@
 #include "ink/toolchain/driver/driver_options.h"
 #include "ink/toolchain/driver/native_toolchain.h"
 #include "ink/toolchain/driver/program_linker.h"
+#include "ink/hir/hir_expr.h"
 
 #include <cstdint>
 #include <cstring>
@@ -249,6 +250,24 @@ namespace ink::toolchain::test
                     return Flags;
                 }
 
+                static void checkNativeExample(const std::string& Package, int Expected, std::string_view Program)
+                {
+                    TemporaryDirectory Temp;
+                    ASSERT_FALSE(Temp.path().empty());
+                    const auto Example = Temp.path() / "example.ink";
+                    const auto Exe = Temp.path() / "example.exe";
+                    writeFile(Example, std::string(Program));
+                    std::vector<std::string> Args = {pathString(Example), "--sysroot", pathString(SysrootDir), "--crate-type=bin", "--emit=link", defaultLinkerFlag(), "-o", pathString(Exe)};
+                    const auto Externs = stdDepFlags({Package});
+                    Args.insert(Args.end(), Externs.begin(), Externs.end());
+                    const auto Link = runProcess(inkcExe(), Args, 90000U);
+                    ASSERT_TRUE(Link.Launched && Link.Exited);
+                    ASSERT_EQ(Link.ExitCode, core::ToolExitCode::Success) << Link.Stderr;
+                    const auto Run = runProcess(Exe, {}, 30000U);
+                    ASSERT_TRUE(Run.Launched && Run.Exited) << Run.Stderr;
+                    EXPECT_EQ(Run.ExitCode, Expected) << Run.Stderr;
+                }
+
                 static TemporaryDirectory* SharedTemp;
                 static fs::path SysrootDir;
                 static fs::path MetaDir;
@@ -260,6 +279,75 @@ namespace ink::toolchain::test
         fs::path Stage6SysrootFixture::MetaDir{};
         std::string Stage6SysrootFixture::HostTriple{};
     } // namespace
+
+    // Compiling a real collections package rejects borrowed views and escaping the private element-transfer function.
+    TEST(Stage6StdBuildTest, RejectsUnprovenPrivateBufferTransfers)
+    {
+        TemporaryDirectory Temp;
+        ASSERT_FALSE(Temp.path().empty());
+        const auto StdInput = Temp.path() / "std";
+        std::error_code Ec;
+        fs::copy(stdManifestPath().parent_path(), StdInput, fs::copy_options::recursive, Ec);
+        ASSERT_FALSE(Ec) << Ec.message();
+        const auto Module = StdInput / "collections" / "mod.ink";
+        const auto Original = readFile(Module);
+        ASSERT_FALSE(Original.empty());
+        const auto Build = [&](std::string_view Function)
+        {
+            writeFile(Module, Original + "\n" + std::string(Function) + "\n");
+            return runProcess(inkStdBuildExe(), {"--manifest", pathString(StdInput / stdManifestPath().filename()), "--sysroot-out", pathString(Temp.path() / "sysroot"), "--runtime-lib", pathString(inkRuntimeLib()), "--error-format=json"}, 120000U);
+        };
+        const auto Owned = Build("public func good() -> i32 { const buf = allocBuffer[i32](1); _ = new[buf.asMutPtr()] i32(3); const i = __ink_take_buffer_element[i32](buf, 0); freeBuffer[i32](buf); return i; }");
+        ASSERT_EQ(Owned.ExitCode, core::ToolExitCode::Success) << Owned.Stderr;
+        constexpr std::string_view Rejected[] = {
+            "public func badView(x: mut_slice[i32]) -> i32 { return __ink_take_buffer_element[i32](x, 0); }",
+            "public func badCast(x: *u8) -> i32 { return __ink_take_buffer_element[i32](mut_slice[i32].fromRawParts(ptrCast[*i32](x), 1), 0); }",
+            "public func badFunc() -> void { const x: func_ptr(mut_slice[i32], usize) -> i32 = __ink_take_buffer_element[i32]; _ = x; }",
+            "public func badFreed() -> i32 { const a = allocBuffer[i32](2); freeBuffer[i32](a); return __ink_take_buffer_element[i32](a, 0); }",
+            "public func badAliased() -> i32 { var a = allocBuffer[i32](2); const b = addrOf(a); _ = b; return __ink_take_buffer_element[i32](a, 0); }",
+            "public func badMerged(flag: bool, v: mut_slice[i32]) -> i32 { var a = allocBuffer[i32](2); if (flag) { a = v; } return __ink_take_buffer_element[i32](a, 0); }",
+            "public func badTrunc() -> i32 { var a = allocBuffer[i32](2); return __ink_take_buffer_element[i32](a[0..1], 0); }",
+            R"ink(
+#[noncopyable]
+private struct BorrowedBuffer {
+    private var buf: mut_slice[i32];
+    public func __construct__(&self, view: mut_slice[i32]) -> void { self.buf = view; }
+    public func bad(&self) -> i32 { return __ink_take_buffer_element[i32](self.buf, 0); }
+}
+public func attempt(view: mut_slice[i32]) -> i32 { var x = BorrowedBuffer(view); return x.bad(); }
+)ink",
+        };
+        for (auto Function : Rejected)
+        {
+            SCOPED_TRACE(Function);
+            const auto Result = Build(Function);
+            ASSERT_TRUE(Result.Exited);
+            ASSERT_NE(Result.ExitCode, core::ToolExitCode::Success);
+            ASSERT_TRUE(Result.Stderr.contains("INK-S0827")) << Result.Stderr;
+        }
+        ink::test::detail::recordDiagnostic(core::DiagnosticKind::SemaInvalidBufferTakeSource);
+    }
+
+    // Verify the private operation numbers and MemoryOrder discriminants used by std.concurrency.
+    TEST(Stage6StdBuildTest, ConcurrencyOperationCodesMatchHir)
+    {
+        const auto Source = readFile(stdManifestPath().parent_path() / "concurrency" / "mod.ink");
+        ASSERT_FALSE(Source.empty());
+        const auto Check = [&](std::string_view Name, unsigned Code)
+        {
+            const auto Declaration = "private comptime const " + std::string(Name) + ": u16 = " + std::to_string(Code) + ";";
+            EXPECT_NE(Source.find(Declaration), std::string::npos) << Declaration;
+        };
+#define INK_HIR_ATOMIC_OP(Name, Code) Check("Atomic" #Name, Code);
+#define INK_HIR_MUTEX_OP(Name, Code) Check("Mutex" #Name, Code);
+#include "ink/hir/hir_expr_kinds.def"
+#undef INK_HIR_MUTEX_OP
+#undef INK_HIR_ATOMIC_OP
+        EXPECT_NE(Source.find("case Relaxed, Consume, Acquire, Release, AcqRel, SeqCst;"), std::string::npos);
+        const auto TaskSource = readFile(stdManifestPath().parent_path() / "task" / "mod.ink");
+        const auto Code = std::to_string(static_cast<std::uint32_t>(hir::HirTrapKind::ContractAssertion));
+        EXPECT_NE(TaskSource.find("private comptime const ContractAssertion: u32 = " + Code + ";"), std::string::npos);
+    }
 
     // Verify clean empty-sysroot two-phase stdlib bootstrap (--only-base followed by full 8-package build) and delivery manifest ordering.
     TEST(Stage6StdBuildTest, TwoPhaseBootstrapAndDeliveryManifest)
@@ -530,6 +618,29 @@ public func main() -> i32 {
         EXPECT_EQ(RunRes.ExitCode, 33);
     }
 
+    // In unoptimized IR a typed load still dispatches on ordering but never contains exchange, store or fence paths.
+    TEST_F(Stage6SysrootFixture, AtomicLoadSpecializesOperationBeforeOptimization)
+    {
+        TemporaryDirectory Temp;
+        ASSERT_FALSE(Temp.path().empty());
+        const auto Example = Temp.path() / "load.ink";
+        const auto IR = Temp.path() / "load.ll";
+        writeFile(Example, "from std.concurrency import Atomic, MemoryOrder;\npublic func main() -> i32 { var a = Atomic[i32](10); return a.load(MemoryOrder.SeqCst); }\n");
+        std::vector<std::string> Args = {pathString(Example), "--sysroot", pathString(SysrootDir), "--emit=llvm-ir", "-o", pathString(IR)};
+        const auto Externs = stdDepFlags({"std.concurrency"});
+        Args.insert(Args.end(), Externs.begin(), Externs.end());
+        const auto Build = runProcess(inkcExe(), Args, 30000U);
+        ASSERT_TRUE(Build.Launched && Build.Exited);
+        ASSERT_EQ(Build.ExitCode, core::ToolExitCode::Success) << Build.Stderr;
+        const auto Module = readFile(IR);
+        EXPECT_NE(Module.find("load atomic i32"), std::string::npos);
+        EXPECT_NE(Module.find("switch i8"), std::string::npos);
+        for (const auto* Forbidden : {"switch i16", "store atomic", "atomicrmw", "cmpxchg", "fence "})
+        {
+            EXPECT_EQ(Module.find(Forbidden), std::string::npos) << Forbidden;
+        }
+    }
+
     // Verify upper stdlib packages (std.collections, std.memory, std.concurrency, std.math, std.task, std.iter) execute natively and enforce private intrinsic boundaries.
     TEST_F(Stage6SysrootFixture, UpperStdlibNativeExecutionAndBoundaries)
     {
@@ -539,14 +650,50 @@ public func main() -> i32 {
         // 1. Negative check: ordinary package cannot call private __ink_take_buffer_element from std.collections.
         const fs::path BadSrc = Temp.path() / "bad_take.ink";
         writeFile(BadSrc, "import std.collections;\npublic func main() -> i32 {\n    var b = allocBuffer[i32](1);\n    _ = std.collections.__ink_take_buffer_element[i32](b, 0);\n    return 0;\n}\n");
-        std::vector<std::string> BadArgs = {pathString(BadSrc), "--sysroot", pathString(SysrootDir), "--emit=none"};
+        std::vector<std::string> BadArgs = {pathString(BadSrc), "--sysroot", pathString(SysrootDir), "--emit=hir", "-o", pathString(Temp.path() / "take.hir")};
         for (const auto& F : stdDepFlags({"std.collections"}))
         {
             BadArgs.push_back(F);
         }
         const auto BadRes = runProcess(inkcExe(), BadArgs, 30000U);
         ASSERT_TRUE(BadRes.Launched && BadRes.Exited);
-        EXPECT_NE(BadRes.ExitCode, core::ToolExitCode::Success);
+        ASSERT_EQ(BadRes.ExitCode, core::ToolExitCode::CheckFailed) << BadRes.Stderr;
+        EXPECT_NE(BadRes.Stderr.find("bad_take.ink:4:9: error[INK-S0230]"), std::string::npos) << BadRes.Stderr;
+        EXPECT_NE(BadRes.Stderr.find("__ink_take_buffer_element"), std::string::npos);
+        writeFile(BadSrc, "import std.collections;\npublic func main() -> i32 {\n    var b = allocBuffer[i32](1);\n    _ = b[0];\n    return 0;\n}\n");
+        const auto GoodRes = runProcess(inkcExe(), BadArgs, 30000U);
+        ASSERT_TRUE(GoodRes.Launched && GoodRes.Exited);
+        EXPECT_EQ(GoodRes.ExitCode, core::ToolExitCode::Success) << GoodRes.Stderr;
+
+        const auto CheckConcurrency = [&](std::string_view Statement)
+        {
+            const auto File = Temp.path() / "guard.ink";
+            writeFile(File, "from std.concurrency import Mutex, MutexGuard, Atomic;\npublic func main() -> i32 {\n" + std::string(Statement) + "\nreturn 0;\n}\n");
+            std::vector<std::string> Args = {pathString(File), "--sysroot", pathString(SysrootDir), "--emit=hir", "-o", pathString(Temp.path() / "guard.hir")};
+            for (const auto& Arg : stdDepFlags({"std.concurrency"}))
+            {
+                Args.push_back(Arg);
+            }
+            return runProcess(inkcExe(), Args, 30000U);
+        };
+        const auto Late = CheckConcurrency("var g: optional[MutexGuard]; var m = Mutex(); g = m.tryLock();");
+        ASSERT_NE(Late.Stderr.find("INK-S0851"), std::string::npos) << Late.Stderr;
+        ink::test::detail::recordDiagnostic(core::DiagnosticKind::SemaGuardOutlivesMutex);
+        const auto Reset = CheckConcurrency("var g: optional[MutexGuard]; var m = Mutex(); g = m.tryLock(); g.reset();");
+        EXPECT_EQ(Reset.ExitCode, core::ToolExitCode::Success) << Reset.Stderr;
+        const auto Conditional = CheckConcurrency("var g: optional[MutexGuard]; var m = Mutex(); g = m.tryLock(); if (g.hasValue()) { g.reset(); }");
+        EXPECT_EQ(Conditional.ExitCode, core::ToolExitCode::Success) << Conditional.Stderr;
+        const auto Discard = CheckConcurrency("var m = Mutex(); _ = m.lock();");
+        ASSERT_NE(Discard.Stderr.find("INK-S9022"), std::string::npos) << Discard.Stderr;
+        ink::test::detail::recordDiagnostic(core::DiagnosticKind::SemaWarnDiscardedLock);
+        const auto TestTemporary = CheckConcurrency("var m = Mutex(); if (m.tryLock().hasValue()) {}");
+        EXPECT_NE(TestTemporary.Stderr.find("INK-S9022"), std::string::npos) << TestTemporary.Stderr;
+        const auto Stale = CheckConcurrency("var a = Atomic[i32](1); var e: i32 = 0; while (!a.compareExchange(e, e + 1)) {}");
+        ASSERT_NE(Stale.Stderr.find("INK-S9023"), std::string::npos) << Stale.Stderr;
+        ink::test::detail::recordDiagnostic(core::DiagnosticKind::SemaWarnStaleCasExpected);
+        const auto Held = CheckConcurrency("var m = Mutex(); const _ = m.lock(); var a = Atomic[i32](1); var e: i32 = 0; while (!a.compareExchange(e, e + 1)) { e = a.load(); }");
+        EXPECT_EQ(Held.ExitCode, core::ToolExitCode::Success) << Held.Stderr;
+        EXPECT_EQ(Held.Stderr.find("INK-S902"), std::string::npos) << Held.Stderr;
 
         // 2. Positive native execution exercising std.collections, std.memory, std.concurrency, std.math, std.task, and std.iter.
         const fs::path FullSrc = Temp.path() / "upper_std_app.ink";
@@ -684,6 +831,122 @@ public func main() -> i32 {
         const auto FullRun = runProcess(FullExe, {}, 30000U);
         ASSERT_TRUE(FullRun.Launched && FullRun.Exited);
         EXPECT_EQ(FullRun.ExitCode, 55);
+    }
+
+    // Drive typed task adapters, including cancellation and destruction of discarded noncopyable results.
+    TEST_F(Stage6SysrootFixture, OwnedTaskResultsAndCombinators)
+    {
+        checkNativeExample("std.task", 59, R"INK(
+from std.task import Task, run, sleep, race, join, yieldNow, timeout, wait, TaskGroup, ThreadPool, CompletionSource, fromCallback;
+#[noncopyable]
+struct Counter {
+    var log: *i32;
+    var n: i32;
+    func __construct__(&self, log: *i32, n: i32) -> void { self.log = log; self.n = n; }
+    func __deinit__(&self) -> void { *self.log = *self.log * 10 + self.n; }
+}
+async func make(log: *i32, n: i32) -> Task[Counter] { return Counter(log,n); }
+async func discard(log: *i32) -> Task[void] {
+    var g = TaskGroup();
+    var handle = g.spawn[Counter](make(log,1));
+    await g.finish();
+}
+func passthrough(input: Counter) -> Counter { return move(input); }
+async func borrow(i: &i32) -> Task[&i32] { return i; }
+func identity(i: *i32) -> &i32 { return *i; }
+async func answer() -> Task[i32] { await yieldNow(); return 53; }
+func square(i: i32) -> i32 { return i * i; }
+public func main() -> i32 {
+    var log: i32 = 0;
+    run(discard(addrOf(log)));
+    if (log != 1) { return 1; }
+    { var x = run(timeout(make(addrOf(log),2), 100)); }
+    if (log != 12) { return 2; }
+    { var x = run(timeout(make(addrOf(log),3), 100)); var val = move(x).take(); }
+    if (log != 123) { return 3; }
+    { var x = run(race(make(addrOf(log),4), make(addrOf(log),5))); }
+    if (log != 1234) {return 4;}
+    { var pool = ThreadPool(1); const entry: func_ptr(Counter) -> Counter = passthrough;
+       var cold = pool.submit[Counter, Counter](entry, Counter(addrOf(log),5));
+       var warm = run(pool.submit[Counter, Counter](entry, Counter(addrOf(log),6))); }
+    if (log != 123465) {return 5;}
+    var win = run(race(sleep(1000), sleep(0)));
+    const pos = win.index;
+    move(win).take();
+    const (a, _) = run(join(answer(), sleep(0)));
+    _ = run(join());
+    var timed = run(timeout(join(sleep(1000), sleep(1000)), 0));
+    if (!timed.timedOut() || a != 53 || pos != 1) { return 6; }
+    const i = run(fromCallback[i32](
+        lambda(done: CompletionSource[i32]) -> func() -> void {
+            done.complete(7);
+            return lambda() -> void {};
+        }
+    ));
+    var pool = ThreadPool(1);
+    const entry: func_ptr(i32) -> i32 = square;
+    if (run(pool.submit[i32, i32](entry, i)) != 49) { return 7; }
+    var cancelled: i32 = 0;
+    const p = addrOf(cancelled);
+    var pending = fromCallback[void](lambda[p](done: CompletionSource[void]) -> func() -> void {
+        return lambda[p, done]() -> void { *p += 1; done.confirmStopped(); };
+    });
+    var limit = run(timeout(move(pending), 0));
+    if (!limit.timedOut() || cancelled != 1) { return 8; }
+    var n: i32 = 17;
+    const (v, _) = run(join(borrow(n), borrow(n)));
+    var first = run(race(borrow(n), borrow(n)));
+    move(first).take() = 19;
+    var second = run(timeout(borrow(n), 100));
+    move(second).take() += 2;
+    const ptr = addrOf(n);
+    var cb = fromCallback[&i32](lambda[ptr](done: CompletionSource[&i32]) -> func() -> void {
+        done.complete(*ptr);
+        return lambda() -> void {};
+    });
+    run(move(cb)) += 3;
+    const fn: func_ptr(*i32) -> &i32 = identity;
+    run(pool.submit[*i32, &i32](fn, ptr)) += 4;
+    if (v != 28 || n != 28) { return 9; }
+    return 59;
+}
+)INK");
+    }
+
+    // Grow and transfer a noncopyable list, check reverse destruction and preserve NaN set equality.
+    TEST_F(Stage6SysrootFixture, SharedOwnedPrefix)
+    {
+        checkNativeExample("std.collections", 66, R"INK(
+from std.collections import List, Set;
+#[noncopyable]
+struct Item {
+    var log: *i32;
+    var n: i32;
+    func __construct__(&self, log: *i32, n: i32) -> void { self.log = log; self.n = n; }
+    func __deinit__(&self) -> void { *self.log = *self.log * 10 + self.n; }
+}
+public func main() -> i32 {
+    var log: i32 = 0;
+    {
+        var items = List[Item].withCapacity(1);
+        items.push(Item(addrOf(log),1));
+        items.push(Item(addrOf(log),2));
+        items.reserve(17);
+        if (log != 0) { return 11; }
+        var other = List[Item]();
+        other.push(Item(addrOf(log),3));
+        other = move(items);
+        if (log != 3) { return 12; }
+        other.clear();
+    }
+    if (log != 321) { return 13; }
+    var keys = Set[f64]();
+    if (!keys.insert(f64.NAN) || keys.insert(f64.NAN)) { return 14; }
+    keys.reserve(16);
+    if (!keys.remove(f64.NAN) || !keys.isEmpty()) { return 15; }
+    return 66;
+}
+)INK");
     }
 
     // Verify native Ink runtime traps (bounds check and Mutex reentrancy contract trap) emit binary TRAP packets over the test event pipe.

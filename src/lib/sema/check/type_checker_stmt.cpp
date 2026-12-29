@@ -18,6 +18,7 @@
 #include "ink/sema/query/query_engine.h"
 #include "ink/sema/resolve/hygiene_table.h"
 #include "ink/sema/resolve/name_resolver.h"
+#include "ink/sema/resolve/operator_protocol.h"
 #include "ink/sema/session/module_interface.h"
 #include "ink/sema/session/sem_decl.h"
 #include "ink/sema/session/sema_session.h"
@@ -36,6 +37,36 @@ namespace ink::sema
 {
     namespace
     {
+        void warnDiscardedLock(SemaSession& Session, const hir::HirExpr* Value, bool Condition = false)
+        {
+            INK_RETURN_IF(!Value);
+            if (Condition)
+            {
+                if (const auto* Unary = hir::dynCast<hir::HirUnaryArithExpr>(Value); Unary && Unary->Op == hir::HirUnaryOpKind::LogicalNot)
+                {
+                    Value = Unary->Operand;
+                }
+                const auto* Test = hir::dynCast<hir::HirCallExpr>(Value);
+                const auto* Target = Test ? Test->directTarget() : nullptr;
+                INK_RETURN_IF(!Target || !Target->Receiver);
+                const auto* Header = Session.findLoadedDeclHeader(Target->Callee);
+                INK_RETURN_IF(!Header || Session.wellKnownItems().identify(Header->OwnerDef) != WellKnownItemKind::OptionalType || core::NamePool::instance().text(Header->Name) != "hasValue");
+                const auto* Ref = hir::dynCast<hir::HirBindRefExpr>(Target->Receiver);
+                const auto* Temp = hir::dynCast<hir::HirStmtExpr>(Ref ? Ref->TargetPlace : Target->Receiver);
+                INK_RETURN_IF(!Temp || !Temp->Block || Temp->Block->Statements.size() != 1U);
+                const auto* Init = hir::dynCast<hir::HirSlotInitStmt>(Temp->Block->Statements.front());
+                INK_RETURN_IF(!Init || !Init->InitValue);
+                Value = Init->InitValue;
+            }
+            const auto* Call = hir::dynCast<hir::HirCallExpr>(Value);
+            INK_RETURN_IF(!Call || !Call->directTarget());
+            const auto Kind = Session.wellKnownItems().identify(Call->directTarget()->Callee);
+            if (Kind == WellKnownItemKind::MutexTryLock || (!Condition && Kind == WellKnownItemKind::MutexLock))
+            {
+                Session.diagEmitter().reportWarning<core::DiagnosticKind::SemaWarnDiscardedLock>(Value->source(), Value->span(), Condition ? "before entering the controlled block" : "at the end of the statement");
+            }
+        }
+
         const hir::HirStmt* discardValue(hir::HirBuilder& Builder, const CheckedExprResult& Value, const hir::SemType& Type, hir::CleanupScopeId Scope, std::vector<hir::StmtTemporaryCleanup> Cleanup, core::SourceRange Span)
         {
             // A discarded place is only read. An owned result still has a lifetime,
@@ -174,7 +205,9 @@ namespace ink::sema
     {
         // Check nested statements for independent errors, but never send a
         // fabricated boolean or an invalid loop condition to flow analysis.
-        return checkBoolExpr(Condition, CurrentScope, StmtSpan).expression();
+        const auto* Value = checkBoolExpr(Condition, CurrentScope, StmtSpan).expression();
+        warnDiscardedLock(Session, Value, true);
+        return Value;
     }
 
     const hir::HirStmt* TypeChecker::checkIfChain(const frontend::ast::InitExprHeader& Header, const frontend::ast::BlockStmt* ThenBlock, std::span<const frontend::ast::IfStmtElifBranch> Elifs, const frontend::ast::BlockStmt* ElseBlock, ScopeId CurrentScope, hir::CleanupScopeId CurrentCleanup, core::SourceRange Span)
@@ -685,6 +718,7 @@ namespace ink::sema
             }
             CheckedExprResult Rhs = checkExpr(Stmt.Value, CurrentScope, std::nullopt);
             Rhs = landUntypedToDefault(std::move(Rhs), Stmt.Value != nullptr ? Stmt.Value->getSourceRange() : Stmt.getSourceRange());
+            warnDiscardedLock(Session, Rhs.expression());
             INK_RETURN_IF(Rhs.expression() != nullptr, discardValue(*Active->Builder, Rhs, Session.typeTable().get(Rhs.Type), CurrentCleanup, statementTemporaries(Rhs.expression()), Stmt.getSourceRange()));
             return nullptr;
         }
@@ -967,7 +1001,7 @@ namespace ink::sema
         const hir::HirExpr* SrcPlace = IsRvalueSrc ? SrcSlotRef : Builder.buildDeref(SrcSlotRef, Source.Type, BaseCat, SourceSpan);
 
         // Resolve __iter__ / __iter_ref__ / __iter_mut__ on Source.Type.
-        const std::string_view IterMethodNameStr = IsMutRef ? "__iter_mut__" : (IsRefMode ? "__iter_ref__" : "__iter__");
+        const std::string_view IterMethodNameStr = IsMutRef ? protocolName(ProtocolMethod::IterMut) : (IsRefMode ? protocolName(ProtocolMethod::IterRef) : protocolName(ProtocolMethod::Iter));
         const core::Name IterMethodName = core::NamePool::instance().intern(IterMethodNameStr);
         CheckedExprResult SrcObj;
         SrcObj.Type = Source.Type;
@@ -1348,6 +1382,7 @@ namespace ink::sema
                 const auto* ExprSt = frontend::ast::cast<frontend::ast::ExprStmt>(Stmt);
                 CheckedExprResult Res = checkExpr(ExprSt->Expression, CurrentScope, std::nullopt);
                 Res = landUntypedToDefault(std::move(Res), ExprSt->getSourceRange());
+                warnDiscardedLock(Session, Res.expression());
                 // Ignore explicit discards and user methods with the same
                 // spelling. Only a resolved builtin operation qualifies.
                 if (const auto* Value = Res.expression())

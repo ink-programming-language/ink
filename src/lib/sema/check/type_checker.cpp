@@ -3,6 +3,7 @@
 #include "ink/sema/resolve/operator_protocol.h"
 
 #include "ink/core/diagnostic/diagnostic.h"
+#include "ink/core/name/module_names.h"
 #include "ink/core/name/name_pool.h"
 #include "ink/core/numeric/integer_bits.h"
 #include "ink/core/support/macro_utils.h"
@@ -232,7 +233,7 @@ namespace ink::sema
             const auto Ctor = Session.wellKnownItems().tryGet(Entry);
             if (!Ctor)
             {
-                Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapItemMissing>(Header->Origin.Source, Header->Origin.Span, protocolName(ProtocolMethod::Construct), Header->IsGenerator ? "std.iter" : "std.task");
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapItemMissing>(Header->Origin.Source, Header->Origin.Span, protocolName(ProtocolMethod::Construct), Header->IsGenerator ? core::IterModulePath : core::TaskModulePath);
                 return nullptr;
             }
             HandleCtor = {*Ctor, Key};
@@ -424,6 +425,26 @@ namespace ink::sema
                     {
                         Target.TargetType = InstanceKey->CanonicalArgs[0].typeArg();
                     }
+                    if (*CoreOp == hir::HirIntrinsicKind::AtomicOp || *CoreOp == hir::HirIntrinsicKind::MutexOp)
+                    {
+                        const bool Atomic = *CoreOp == hir::HirIntrinsicKind::AtomicOp;
+                        const auto OpIndex = Atomic ? 1U : 0U;
+                        const auto OpType = Session.typeTable().builtinInt(16U, hir::Signedness::Unsigned);
+                        const auto* Op = InstanceKey && InstanceKey->CanonicalArgs.size() == OpIndex + 1U ? &InstanceKey->CanonicalArgs[OpIndex] : nullptr;
+                        if (!Op || !Op->isValue() || Op->valueType() != OpType || !Op->valueArg().valid() || (Atomic && !Target.TargetType.valid()) || IntrArgs.size() != (Atomic ? 5U : 1U))
+                        {
+                            Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapMethodSignatureMismatch>(State.Source, Header->Origin.Span, hir::intrinsicKindName(*CoreOp), "std.concurrency", "expected a u16 operation template argument and the intrinsic runtime arguments");
+                            return nullptr;
+                        }
+                        // Preserve the operation as a HIR discriminant across metadata round-trips.
+                        const auto& Value = Session.constValPool().get(Op->valueArg());
+                        const auto Code = Value.Kind == ComptimeValueKind::UnsignedInt ? Value.intValue().tryGetUInt64() : std::nullopt;
+                        if (!Code || *Code > std::numeric_limits<std::uint16_t>::max() || !Target.setSubOpFromRaw(*CoreOp, static_cast<std::uint16_t>(*Code)))
+                        {
+                            Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapMethodSignatureMismatch>(State.Source, Header->Origin.Span, hir::intrinsicKindName(*CoreOp), "std.concurrency", "invalid operation code");
+                            return nullptr;
+                        }
+                    }
                     if (*CoreOp == hir::HirIntrinsicKind::Swap && Target.TargetType.valid())
                     {
                         const auto& SwapTy = Session.typeTable().get(Target.TargetType);
@@ -558,7 +579,7 @@ namespace ink::sema
                 else if (const auto Op = WellKnownItems::identifyRuntimeReflectMethod(Session, FuncDef))
                 {
                     Target.Kind = hir::HirIntrinsicKind::RuntimeReflectOp;
-                    Target.SubOp = static_cast<std::uint16_t>(*Op);
+                    Target.SubOp = *Op;
                     if (InstanceKey != nullptr && !InstanceKey->CanonicalArgs.empty() && InstanceKey->CanonicalArgs[0].isType())
                     {
                         Target.TargetType = InstanceKey->CanonicalArgs[0].typeArg();

@@ -1,6 +1,7 @@
 #ifndef INK_TOOLCHAIN_LSP_LSP_SERVER_H
 #define INK_TOOLCHAIN_LSP_LSP_SERVER_H
 
+#include "ink/core/support/cancellation.h"
 #include "ink/toolchain/ide/analysis_host.h"
 #include "ink/toolchain/ide/vfs.h"
 #include "ink/toolchain/lsp/coordinate_mapper.h"
@@ -12,6 +13,11 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+
+namespace ink::toolchain::formats
+{
+    struct JsonValue;
+} // namespace ink::toolchain::formats
 
 namespace ink::toolchain::lsp
 {
@@ -38,9 +44,8 @@ namespace ink::toolchain::lsp
             static std::optional<std::string> uriToFilePath(std::string_view Uri);
 
         private:
-            void handleIncomingFrame(std::string_view JsonUtf8);
-            void handleRequest(std::string_view RequestIdJson, std::string_view Method, std::string_view ParamsJson);
-            void handleNotification(std::string_view Method, std::string_view ParamsJson);
+            void handleRequest(std::string_view RequestIdJson, std::string_view Method, const formats::JsonValue* ParamsNode);
+            void handleNotification(std::string_view Method, const formats::JsonValue* ParamsNode);
             void publishDiagnosticsFor(std::string_view CanonicalPath, const ide::AnalysisSnapshot& Snap);
             void sendResponse(std::string_view RequestIdJson, std::string_view ResultJson);
             void sendError(std::string_view RequestIdJson, std::int64_t Code, std::string_view Message);
@@ -55,7 +60,7 @@ namespace ink::toolchain::lsp
             PositionEncoding NegotiatedEncoding = PositionEncoding::Utf16;
             bool Initialized = false;
             bool ShutdownRequested = false;
-            bool ExitReceived = false;
+            core::CancellationToken ActiveRequest;
             int ExitCode = 0;
     };
 } // namespace ink::toolchain::lsp

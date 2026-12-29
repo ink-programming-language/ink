@@ -27,6 +27,10 @@
 #include "ink/toolchain/driver/compiler_driver.h"
 #include "ink/toolchain/driver/ui_verifier.h"
 #include "ink/toolchain/inspect/hir_printer.h"
+#include "ink/toolchain/workspace/artifact_cache.h"
+#include "ink/toolchain/workspace/lockfile.h"
+#include "ink/toolchain/workspace/manifest.h"
+#include "ink/toolchain/workspace/source_discovery.h"
 
 #include <cstdlib>
 #include <filesystem>
@@ -81,6 +85,50 @@ namespace ink::toolchain::test
                 std::unordered_map<std::string, demangle::SymbolMetadata> Entries;
         };
     } // namespace
+
+    // Every public workspace entry must reject malformed UTF-8 and embedded NUL before opening any file.
+    TEST(ToolchainDriverTest, RejectsMalformedWorkspacePaths)
+    {
+        ink::test::TemporaryDirectory Temp;
+        ASSERT_FALSE(Temp.path().empty());
+        const auto Entry = Temp.path() / "ink.toml";
+        writeFileText(Entry, "");
+        for (const auto& Invalid : {std::string("bad\xFF"), driver::pathToUtf8(Entry) + std::string("\0tail", 5U)})
+        {
+            const auto Root = workspace::ManifestLoader::discoverWorkspaceRoot(Invalid);
+            ASSERT_FALSE(Root);
+            ink::test::expectDiagnostic(Root.error(), core::DiagnosticKind::WorkspaceManifestParseFailed);
+            const auto Manifest = workspace::ManifestLoader::loadWorkspaceManifest(Invalid);
+            ASSERT_FALSE(Manifest);
+            ink::test::expectDiagnostic(Manifest.error(), core::DiagnosticKind::WorkspaceManifestParseFailed);
+            const auto Lock = workspace::LockfileManager::readFile(Invalid);
+            ASSERT_FALSE(Lock);
+            ink::test::expectDiagnostic(Lock.error(), core::DiagnosticKind::WorkspaceLockfileMismatch);
+            const auto Groups = workspace::PackageSourceDiscovery::groupUiSources("app", Invalid, {});
+            ASSERT_FALSE(Groups);
+            ink::test::expectDiagnostic(Groups.error(), core::DiagnosticKind::WorkspaceSourceDiscoveryFailed);
+            workspace::ArtifactCacheStore Cache(Invalid);
+            const auto Clean = Cache.clean();
+            ASSERT_FALSE(Clean);
+            ink::test::expectDiagnostic(Clean.error(), core::DiagnosticKind::WorkspaceCacheIoFailed);
+            EXPECT_FALSE(Cache.gcUnreferencedGenerations());
+        }
+    }
+
+    // The temporary and lock paths for a lockfile preserve its non-ASCII filename during atomic replacement.
+    TEST(ToolchainDriverTest, CommitsAndReadsUnicodeLockfile)
+    {
+        ink::test::TemporaryDirectory Temp;
+        ASSERT_FALSE(Temp.path().empty());
+        const auto LockPath = driver::pathToUtf8(Temp.path() / u8"子目录" / u8"工程🔒.lock");
+        const workspace::LockfileDocument Document;
+        const auto Commit = workspace::LockfileManager::commit(LockPath, {}, Document, {});
+        ASSERT_TRUE(Commit);
+        ASSERT_EQ(*Commit, workspace::LockfileCommit::Committed);
+        const auto Read = workspace::LockfileManager::readFile(LockPath);
+        ASSERT_TRUE(Read);
+        EXPECT_EQ(*Read, Document);
+    }
 
     // Verify SymbolDemangler decodes inline hex symbols, leading underscore prefixes, hashed symbols with and without SymbolLookup, and rejects non-Ink names.
     TEST(ToolchainDemangleTest, InlineHashedLookupAndLineDemangling)
@@ -567,7 +615,7 @@ namespace ink::toolchain::test
         const auto Default = driver::planEmits(Request);
         ASSERT_TRUE(Default);
         ASSERT_NE(Default->Primary, nullptr);
-        EXPECT_EQ(Default->Primary->Kind, EmitKind::Obj);
+        EXPECT_EQ(Default->Primary->Kind, EmitKind::InkMeta);
         EXPECT_EQ(Default->Primary->Scope, driver::EmitScope::Package);
         Request.EmitKinds = {EmitKind::Ast, EmitKind::Tokens, EmitKind::Ast};
         auto Plan = driver::planEmits(Request);
@@ -707,6 +755,7 @@ namespace ink::toolchain::test
         driver::DriverCompileRequest Request;
         Request.InputFiles = {Temp.path() / "sample.ink"};
         Request.OutputFile = Temp.path() / "custom.obj";
+        Request.OutputCrateType = driver::CrateType::Obj;
         writeFileText(Request.InputFiles.front(), "source");
         INK_ASSERT_OK_AND_ASSIGN(const auto Plan, driver::planEmits(Request));
         INK_ASSERT_OK_AND_ASSIGN(const auto Package, driver::planSourceInputs(Request));
@@ -732,6 +781,79 @@ namespace ink::toolchain::test
             Writer.remapDiagnosticPath(Unchanged);
             EXPECT_EQ(Unchanged, Original);
         }
+    }
+
+    // Crate defaults select a link, object or object plus manifest. Explicit outputs replace these defaults.
+    TEST(ToolchainDriverTest, CrateDefaultsAndExplicitOutputSets)
+    {
+        using driver::CrateType;
+        using driver::EmitKind;
+        driver::DriverCompileRequest Request;
+        EXPECT_EQ(Request.OutputCrateType, CrateType::Lib);
+        const std::pair<CrateType, EmitKind> Cases[] = {
+            {CrateType::Obj, EmitKind::Obj},
+            {CrateType::Lib, EmitKind::InkMeta},
+            {CrateType::Bin, EmitKind::Link},
+            {CrateType::StaticLib, EmitKind::Link},
+            {CrateType::Dylib, EmitKind::Link},
+        };
+        for (const auto& [Crate, Primary] : Cases)
+        {
+            Request.OutputCrateType = Crate;
+            Request.EmitKinds.clear();
+            INK_ASSERT_OK_AND_ASSIGN(const auto Default, driver::planEmits(Request));
+            ASSERT_NE(Default.Primary, nullptr);
+            EXPECT_EQ(Default.Primary->Kind, Primary);
+            EXPECT_TRUE(Default.publishesPackage());
+            EXPECT_EQ(Default.Outputs.size(), Crate == CrateType::Lib ? 2U : 1U);
+            EXPECT_EQ(Default.selects(EmitKind::Obj), Crate == CrateType::Lib || Crate == CrateType::Obj);
+            Request.EmitKinds = {EmitKind::LlvmIr};
+            INK_ASSERT_OK_AND_ASSIGN(const auto Explicit, driver::planEmits(Request));
+            EXPECT_TRUE(Explicit.selects(EmitKind::LlvmIr));
+            EXPECT_EQ(Explicit.Outputs.size(), 1U);
+            EXPECT_FALSE(Explicit.publishesPackage());
+        }
+    }
+
+    // Another writer can commit a newer manifest before staged link delivery. A missing companion rolls back every user output.
+    TEST(ToolchainDriverTest, LinkCompanionRollbackPreservesNewerManifest)
+    {
+        namespace fs = std::filesystem;
+        ink::test::TemporaryDirectory Temp;
+        ASSERT_FALSE(Temp.path().empty());
+        driver::DriverCompileRequest Request;
+        Request.InputFiles = {Temp.path() / "sample.ink"};
+        Request.OutputFile = Temp.path() / "library.dll";
+        Request.OutputCrateType = driver::CrateType::Dylib;
+        Request.EmitKinds = {driver::EmitKind::InkMeta, driver::EmitKind::Link};
+        const auto Import = Temp.path() / "library.lib";
+        writeFileText(Request.InputFiles.front(), "source");
+        writeFileText(*Request.OutputFile, "old image");
+        writeFileText(Import, "old import");
+        INK_ASSERT_OK_AND_ASSIGN(const auto Plan, driver::planEmits(Request));
+        INK_ASSERT_OK_AND_ASSIGN(const auto Package, driver::planSourceInputs(Request));
+        INK_ASSERT_OK_AND_ASSIGN(const auto TargetSpec, driver::TargetSpecResolver::resolve(Request.TargetInput));
+        core::SourceManager Sources;
+        core::DiagnosticEngine Diagnostics(Sources);
+        driver::ArtifactWriter Writer(Request, Diagnostics);
+        ASSERT_TRUE(Writer.prepare(Plan, Package, TargetSpec));
+        const auto Manifest = Writer.outputPath(driver::EmitKind::InkMeta);
+        EXPECT_TRUE(Writer.staged(driver::EmitKind::InkMeta).empty());
+        writeFileText(Manifest, "generation 1");
+        const auto Staged = Writer.staged(driver::EmitKind::Link);
+        ASSERT_EQ(Staged.filename(), Request.OutputFile->filename());
+        writeFileText(Staged, "new image");
+        const fs::path StagedImport = Staged.parent_path() / Import.filename();
+        writeFileText(StagedImport, "new import");
+        ASSERT_TRUE(Writer.addLinkCompanion(driver::pathToUtf8(StagedImport)));
+        ASSERT_TRUE(Writer.addLinkCompanion(driver::pathToUtf8(Staged.parent_path() / "missing.pdb")));
+        writeFileText(Manifest, "generation 2");
+        std::vector<fs::path> Delivered;
+        EXPECT_FALSE(Writer.publish(Delivered));
+        EXPECT_TRUE(Delivered.empty());
+        EXPECT_EQ(readFileText(Manifest), "generation 2");
+        EXPECT_EQ(readFileText(*Request.OutputFile), "old image");
+        EXPECT_EQ(readFileText(Import), "old import");
     }
 
     // If a later replacement fails, restore old files and never register an earlier partial output.

@@ -19,6 +19,8 @@
   └──▶ codegen               (目标专属 LLVM IR → AOT .o/.obj)
 ```
 
+阶段集成后的问题依赖、迁移顺序和回归用例见[实现重构路线图](refactoring-roadmap.md)。
+
 ## 目录与 C++ 模块一一映射
 
 `docs/architecture/` 的子目录结构与源码树 `src/include/ink/`、`src/lib/` 严格同构；测试目录遵循[仓库协作规范](../../AGENTS.md)的目录约定（既有前端测试按职责分置于 `src/testcase/{tokenizer,preprocessor,parser}`，不另建 `src/testcase/frontend/`）。

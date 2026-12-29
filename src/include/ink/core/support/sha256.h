@@ -6,11 +6,11 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <optional>
+#include <expected>
+#include <filesystem>
 #include <span>
-#include <string>
 #include <string_view>
-#include <vector>
+#include <system_error>
 
 namespace ink::core
 {
@@ -34,8 +34,8 @@ namespace ink::core
     };
 
     Sha256Digest sha256(std::span<const std::uint8_t> Data) noexcept;
-    std::string toLowerHex(std::span<const std::uint8_t> Data);
-    std::optional<std::vector<std::uint8_t>> fromLowerHex(std::string_view Text);
+    Sha256Digest sha256(std::string_view Text) noexcept;
+    std::expected<Sha256Digest, std::error_code> sha256File(const std::filesystem::path& Path);
 } // namespace ink::core
 
 #endif

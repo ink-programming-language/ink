@@ -1,9 +1,11 @@
+#include "ink/core/support/json_string.h"
 #include "ink/core/diagnostic/structured_diagnostic_formatter.h"
 #include "ink/core/diagnostic/diagnostic_formatter.h"
 #include "ink/core/source/source_manager.h"
 #include "ink/core/support/hex.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/core/support/unicode.h"
+#include "ink/core/support/uri.h"
 
 #include <spdlog/fmt/fmt.h>
 
@@ -49,69 +51,6 @@ namespace ink::core
         ResolvedLocation resolveNote(const SourceManager& Sources, const ResolvedLocation& Primary, const FormattedDiagnosticNote& Note)
         {
             return resolveLocation(Note.Source.valid() ? Sources.findSource(Note.Source) : Primary.Source, Note.Span.value_or(SourceRange{}));
-        }
-
-        std::string escapeJsonString(std::string_view Text)
-        {
-            std::string Output;
-            Output.reserve(Text.size() + 2U);
-            Output.push_back('"');
-            for (std::size_t Offset = 0; Offset < Text.size();)
-            {
-                const auto Ch = static_cast<unsigned char>(Text[Offset]);
-                if (!isAscii(Ch))
-                {
-                    const auto Scalar = decodeUtf8(Text, Offset);
-                    if (Scalar.Valid)
-                    {
-                        Output.append(Text.substr(Offset, Scalar.Length));
-                    }
-                    else
-                    {
-                        // Paths and diagnostic arguments can originate outside validated source text.
-                        Output += "\\uFFFD";
-                    }
-                    Offset += Scalar.Length;
-                    continue;
-                }
-                ++Offset;
-                switch (Ch)
-                {
-                case '"':
-                    Output += "\\\"";
-                    break;
-                case '\\':
-                    Output += "\\\\";
-                    break;
-                case '\b':
-                    Output += "\\b";
-                    break;
-                case '\f':
-                    Output += "\\f";
-                    break;
-                case '\n':
-                    Output += "\\n";
-                    break;
-                case '\r':
-                    Output += "\\r";
-                    break;
-                case '\t':
-                    Output += "\\t";
-                    break;
-                default:
-                    if (Ch < 0x20U)
-                    {
-                        Output += fmt::format("\\u{:04X}", static_cast<unsigned int>(Ch));
-                    }
-                    else
-                    {
-                        Output.push_back(static_cast<char>(Ch));
-                    }
-                    break;
-                }
-            }
-            Output.push_back('"');
-            return Output;
         }
 
         std::string_view severityColor(DiagnosticSeverity Severity) noexcept
@@ -252,7 +191,7 @@ namespace ink::core
                 return;
             }
             Output += "{\"file\":";
-            Output += escapeJsonString(Location.file());
+            Output += quoteJsonString(Location.file());
             if (Location.Line != 0)
             {
                 Output += fmt::format(",\"line\":{},\"column\":{}", Location.Line, Location.byteColumn());
@@ -266,63 +205,7 @@ namespace ink::core
 
         std::string artifactUri(std::string_view Path)
         {
-            const auto IsLetter = [](char Ch)
-            {
-                return (Ch >= 'a' && Ch <= 'z') || (Ch >= 'A' && Ch <= 'Z');
-            };
-            const auto IsDrivePath = [IsLetter](std::string_view Text)
-            {
-                return Text.size() >= 3 && IsLetter(Text[0]) && Text[1] == ':' && (Text[2] == '/' || Text[2] == '\\');
-            };
-            constexpr std::string_view ExtendedPrefix = "\\\\?\\";
-            constexpr std::string_view UncPrefix = "UNC\\";
-            const auto ExtendedPath = Path.starts_with(ExtendedPrefix) ? Path.substr(ExtendedPrefix.size()) : std::string_view{};
-            std::string Uri;
-            if (ExtendedPath.starts_with(UncPrefix) || ExtendedPath.starts_with("unc\\"))
-            {
-                Uri = "file://";
-                Path = ExtendedPath.substr(UncPrefix.size());
-            }
-            else
-            {
-                if (IsDrivePath(ExtendedPath))
-                {
-                    Path = ExtendedPath;
-                }
-                if (IsDrivePath(Path))
-                {
-                    Uri = "file:///";
-                    Uri.append(Path.substr(0, 2));
-                    Path.remove_prefix(2);
-                }
-                else if (Path.starts_with("\\\\") || Path.starts_with("//"))
-                {
-                    Uri = "file:";
-                }
-                else if (Path.starts_with('/'))
-                {
-                    Uri = "file://";
-                }
-            }
-
-            for (const char Ch : Path)
-            {
-                if (IsLetter(Ch) || (Ch >= '0' && Ch <= '9') || Ch == '-' || Ch == '.' || Ch == '_' || Ch == '~' || Ch == '/')
-                {
-                    Uri.push_back(Ch);
-                }
-                else if (Ch == '\\')
-                {
-                    Uri.push_back('/');
-                }
-                else
-                {
-                    const auto Byte = static_cast<unsigned char>(Ch);
-                    Uri.push_back('%');
-                    appendUpperHexByte(Uri, Byte);
-                }
-            }
-            return Uri;
+            return filePathToUri(Path);
         }
 
         std::optional<std::size_t> codePointColumn(const SourceBuffer& Source, std::size_t Line, std::size_t Offset)
@@ -343,7 +226,7 @@ namespace ink::core
         void appendSarifPhysicalLocation(std::string& Output, const ResolvedLocation& Location)
         {
             Output += "{\"artifactLocation\":{\"uri\":";
-            Output += escapeJsonString(artifactUri(Location.file()));
+            Output += quoteJsonString(artifactUri(Location.file()));
             Output.push_back('}');
             if (Location.Line != 0)
             {
@@ -402,13 +285,13 @@ namespace ink::core
         }
 
         Output += "{\"kind\":\"diagnostic\",\"code\":";
-        Output += escapeJsonString(Entry.code());
+        Output += quoteJsonString(Entry.code());
         Output += ",\"severity\":";
-        Output += escapeJsonString(diagnosticSeverityName(Formatted.Severity));
+        Output += quoteJsonString(diagnosticSeverityName(Formatted.Severity));
         Output += ",\"classification\":";
-        Output += escapeJsonString(diagnosticClassName(Entry.classification()));
+        Output += quoteJsonString(diagnosticClassName(Entry.classification()));
         Output += ",\"message\":";
-        Output += escapeJsonString(Formatted.Message);
+        Output += quoteJsonString(Formatted.Message);
         Output += ",\"location\":";
         appendJsonLocation(Output, PrimaryLoc);
         Output += ",\"notes\":[";
@@ -420,7 +303,7 @@ namespace ink::core
             }
             const FormattedDiagnosticNote& Note = Formatted.Notes[Index];
             Output += "{\"message\":";
-            Output += escapeJsonString(Note.Message);
+            Output += quoteJsonString(Note.Message);
             Output += ",\"location\":";
             appendJsonLocation(Output, resolveNote(Sources, PrimaryLoc, Note));
             Output.push_back('}');
@@ -433,9 +316,9 @@ namespace ink::core
     {
         std::string Output;
         Output += "{\"$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\",\"version\":\"2.1.0\",\"runs\":[{\"tool\":{\"driver\":{\"name\":";
-        Output += escapeJsonString(ToolName);
+        Output += quoteJsonString(ToolName);
         Output += ",\"version\":";
-        Output += escapeJsonString(ToolVersion);
+        Output += quoteJsonString(ToolVersion);
         Output += "}},\"columnKind\":\"unicodeCodePoints\",\"newlineSequences\":[\"\\r\\n\",\"\\r\",\"\\n\"],\"properties\":{\"cancelled\":";
         Output += Cancelled ? "true" : "false";
         Output += ",\"complete\":";
@@ -453,11 +336,11 @@ namespace ink::core
             const auto PrimaryLoc = resolveLocation(Sources.findSource(Entry.Source), Entry.Span);
 
             Output += "{\"ruleId\":";
-            Output += escapeJsonString(Entry.code());
+            Output += quoteJsonString(Entry.code());
             Output += ",\"level\":";
-            Output += escapeJsonString(Formatted.Severity == DiagnosticSeverity::Unknown ? "note" : diagnosticSeverityName(Formatted.Severity));
+            Output += quoteJsonString(Formatted.Severity == DiagnosticSeverity::Unknown ? "note" : diagnosticSeverityName(Formatted.Severity));
             Output += ",\"message\":{\"text\":";
-            Output += escapeJsonString(Formatted.Message);
+            Output += quoteJsonString(Formatted.Message);
             Output.push_back('}');
 
             if (PrimaryLoc.Source && !PrimaryLoc.file().empty())
@@ -479,7 +362,7 @@ namespace ink::core
                     const FormattedDiagnosticNote& Note = Formatted.Notes[NoteIndex];
                     const auto NoteLoc = resolveNote(Sources, PrimaryLoc, Note);
                     Output += fmt::format("{{\"id\":{},\"message\":{{\"text\":", NoteIndex + 1U);
-                    Output += escapeJsonString(Note.Message);
+                    Output += quoteJsonString(Note.Message);
                     Output.push_back('}');
                     if (NoteLoc.Source && !NoteLoc.file().empty())
                     {

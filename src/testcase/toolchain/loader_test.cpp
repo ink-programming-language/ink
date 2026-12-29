@@ -3,6 +3,7 @@
 #include "ink/core/diagnostic/diagnostic.h"
 #include "ink/core/diagnostic/diagnostic_consumer.h"
 #include "ink/core/diagnostic/diagnostic_engine.h"
+#include "ink/core/diagnostic/diagnostic_formatter.h"
 #include "ink/core/source/source_manager.h"
 #include "ink/frontend/context.h"
 #include "ink/inkmeta/package_metadata_store.h"
@@ -191,7 +192,7 @@ namespace
             };
 
             auto Load1 = Loader.loadInitial(std::move(Batch1));
-            ASSERT_TRUE(Load1.has_value()) << "loadInitial failed";
+            ASSERT_TRUE(Load1.has_value()) << "loadInitial failed: " << (Load1.has_value() ? std::string{} : ink::core::formatDiagnosticMessage(Load1.error()).Message);
         }
         EXPECT_TRUE(HiddenBeforePublish);
         EXPECT_TRUE(ReentrantRejected);
@@ -278,9 +279,32 @@ namespace
         ldr::LoadBatch Batch;
         Batch.Target = ElfTarget.Target;
         Batch.NewPackages = std::move(Reg);
-        auto LoadRes = Loader.loadInitial(std::move(Batch));
-        ASSERT_TRUE(LoadRes.has_value());
-        EXPECT_TRUE(Loader.lookup({"elf_pic_square"}).has_value());
+        bool Started = false;
+        Batch.OnBeforePublish = [&]()
+        {
+            Started = true;
+        };
+        const auto Symbols = ldr::ProcessLoader::validate(Batch);
+        ASSERT_TRUE(Symbols.has_value());
+        EXPECT_TRUE(std::ranges::contains(*Symbols, "elf_pic_square", &ldr::SymbolKey::FinalSymbolName));
+        EXPECT_FALSE(Started);
+        EXPECT_FALSE(Loader.lookup({"elf_pic_square"}).has_value());
+        const auto Native = ink::target::TargetContext::native();
+        if (Native.os() == ElfTarget.Target.os() && Native.arch() == ElfTarget.Target.arch())
+        {
+            ASSERT_TRUE(Loader.loadInitial(std::move(Batch)).has_value());
+            ASSERT_TRUE(Started);
+            const auto Address = Loader.lookup({"elf_pic_square"});
+            ASSERT_TRUE(Address.has_value());
+            using SquareFn = std::int32_t (*)(std::int32_t);
+            EXPECT_EQ(reinterpret_cast<SquareFn>(*Address)(7), 49);
+        }
+        else
+        {
+            INK_ASSERT_ERROR_DIAGNOSTIC(Loader.loadInitial(std::move(Batch)), DriverLinkerInvocationFailed);
+            EXPECT_FALSE(Started);
+            EXPECT_FALSE(Loader.lookup({"elf_pic_square"}).has_value());
+        }
         ASSERT_TRUE(Loader.shutdown().has_value());
     }
 } // namespace

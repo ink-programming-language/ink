@@ -1,48 +1,24 @@
+#include <utility>
+#include "ink/toolchain/formats/json_mini.h"
 #include "ink/toolchain/lint/fixit_engine.h"
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
+#include "ink/core/support/file_io.h"
 #include "ink/core/support/native_path.h"
 #include "ink/core/support/sha256.h"
+#include "ink/core/support/subprocess.h"
 
 #include <algorithm>
-#include <atomic>
-#include <charconv>
 #include <filesystem>
 #include <fstream>
 #include <map>
 #include <sstream>
-#include <variant>
-
-#if defined(_WIN32)
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#else
-#include <sys/wait.h>
-#include <unistd.h>
-#endif
 
 namespace ink::toolchain::lint
 {
     namespace
     {
         namespace fs = std::filesystem;
-
-        fs::path toFsPath(std::string_view Path)
-        {
-            if (auto Parsed = core::pathFromUtf8(Path))
-            {
-                return std::move(*Parsed);
-            }
-            return fs::path(std::string(Path));
-        }
-
-        std::string toUtf8Path(const fs::path& Path)
-        {
-            const auto U8 = Path.u8string();
-            std::string Text(reinterpret_cast<const char*>(U8.data()), U8.size());
-            std::replace(Text.begin(), Text.end(), '\\', '/');
-            return Text;
-        }
 
         std::string digestBytesHex(std::string_view Bytes)
         {
@@ -52,32 +28,17 @@ namespace ink::toolchain::lint
 
         std::expected<std::string, core::Diagnostic> readFileBytes(const fs::path& Path, std::string_view DisplayPath)
         {
-            std::error_code Ec;
-            const auto Size = fs::file_size(Path, Ec);
-            if (Ec)
+            auto Content = core::readFileText(Path);
+            if (!Content)
             {
-                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolLintFixConflict>({}, std::string(DisplayPath), "unable to stat target file: " + Ec.message()));
+                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolLintFixConflict>({}, std::string(DisplayPath), "unable to read target file: " + Content.error().message()));
             }
-            std::ifstream In(Path, std::ios::binary);
-            if (!In.is_open())
-            {
-                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolLintFixConflict>({}, std::string(DisplayPath), "unable to open target file"));
-            }
-            std::string Content(static_cast<std::size_t>(Size), '\0');
-            if (Size > 0U)
-            {
-                In.read(Content.data(), static_cast<std::streamsize>(Size));
-                if (!In.good() || static_cast<std::uintmax_t>(In.gcount()) != Size)
-                {
-                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolLintFixConflict>({}, std::string(DisplayPath), "incomplete file read"));
-                }
-            }
-            return Content;
+            return std::move(*Content);
         }
 
         bool writeFileBytes(const fs::path& Path, std::string_view Bytes)
         {
-            std::ofstream Out(Path, std::ios::binary | std::ios::trunc);
+            std::ofstream Out(Path, std::ios::binary | std::ios::noreplace);
             if (!Out.is_open())
             {
                 return false;
@@ -86,19 +47,14 @@ namespace ink::toolchain::lint
             {
                 Out.write(Bytes.data(), static_cast<std::streamsize>(Bytes.size()));
             }
-            Out.flush();
+            Out.close();
             return Out.good();
         }
 
         bool atomicReplace(const fs::path& Staged, const fs::path& Target)
         {
-#if defined(_WIN32)
-            return MoveFileExW(Staged.c_str(), Target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
-#else
             std::error_code Ec;
-            fs::rename(Staged, Target, Ec);
-            return !Ec;
-#endif
+            return core::atomicReplaceFile(Staged, Target, Ec);
         }
 
         // Check if target directory sits inside a dirty Git worktree (only when AllowDirtyWorkspace == false).
@@ -114,6 +70,10 @@ namespace ink::toolchain::lint
                     FoundGit = true;
                     break;
                 }
+                if (Ec)
+                {
+                    return true;
+                }
                 const fs::path Parent = Cur.parent_path();
                 if (Parent == Cur)
                 {
@@ -126,296 +86,34 @@ namespace ink::toolchain::lint
                 return false;
             }
 
-            // Run `git status --porcelain -- <target>` quietly via OS process API.
-#if defined(_WIN32)
-            SECURITY_ATTRIBUTES Sa{};
-            Sa.nLength = sizeof(Sa);
-            Sa.bInheritHandle = TRUE;
-            HANDLE OutRead = nullptr;
-            HANDLE OutWrite = nullptr;
-            if (!CreatePipe(&OutRead, &OutWrite, &Sa, 0))
+            const auto RepoUtf8 = core::pathToUtf8(Cur);
+            const auto TargetUtf8 = core::pathToUtf8(TargetFile);
+            if (!RepoUtf8 || !TargetUtf8)
             {
-                return false;
+                return true;
             }
-            SetHandleInformation(OutRead, HANDLE_FLAG_INHERIT, 0);
-            STARTUPINFOW Si{};
-            Si.cb = sizeof(Si);
-            Si.dwFlags = STARTF_USESTDHANDLES;
-            Si.hStdOutput = OutWrite;
-            Si.hStdError = OutWrite;
-            PROCESS_INFORMATION Pi{};
-            std::wstring Cmd = L"git -C \"" + Cur.wstring() + L"\" status --porcelain -- \"" + TargetFile.wstring() + L"\"";
-            const BOOL Ok = CreateProcessW(nullptr, Cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &Si, &Pi);
-            CloseHandle(OutWrite);
-            if (!Ok)
-            {
-                CloseHandle(OutRead);
-                return false;
-            }
-            std::string Output;
-            char Buf[256];
-            DWORD ReadBytes = 0;
-            while (ReadFile(OutRead, Buf, sizeof(Buf), &ReadBytes, nullptr) && ReadBytes > 0)
-            {
-                Output.append(Buf, ReadBytes);
-            }
-            WaitForSingleObject(Pi.hProcess, 5000);
-            DWORD ExitCode = 1;
-            GetExitCodeProcess(Pi.hProcess, &ExitCode);
-            CloseHandle(Pi.hProcess);
-            CloseHandle(Pi.hThread);
-            CloseHandle(OutRead);
-            return ExitCode == 0 && !Output.empty();
-#else
-            return false;
-#endif
+            core::SubprocessOptions Opts;
+            Opts.Executable = fs::path("git");
+            Opts.Args = {"-C", *RepoUtf8, "status", "--porcelain", "--", *TargetUtf8};
+            Opts.ResolveInPath = true;
+            Opts.CaptureStdout = true;
+            Opts.MergeStderrIntoStdout = true;
+            Opts.NoWindow = true;
+            Opts.TimeoutMillis = 5000U;
+            const auto Res = core::runSubprocess(Opts);
+            return Res.SpawnFailed || Res.TimedOut || Res.ExitCode != 0 || !Res.Stdout.empty();
         }
 
-        // Minimal JSON parser for MemberMigration v1 snapshot (`{"schema_version":1,"entries":[...]}`).
-        struct JsonVal;
-        using JsonObj = std::map<std::string, JsonVal, std::less<>>;
-        using JsonArr = std::vector<JsonVal>;
-
-        struct JsonVal
-        {
-                std::variant<std::nullptr_t, bool, std::int64_t, std::string, JsonArr, JsonObj> Data = nullptr;
-
-                const JsonObj* asObj() const noexcept
-                {
-                    return std::get_if<JsonObj>(&Data);
-                }
-
-                const JsonArr* asArr() const noexcept
-                {
-                    return std::get_if<JsonArr>(&Data);
-                }
-
-                const std::string* asStr() const noexcept
-                {
-                    return std::get_if<std::string>(&Data);
-                }
-
-                const std::int64_t* asInt() const noexcept
-                {
-                    return std::get_if<std::int64_t>(&Data);
-                }
-
-                const bool* asBool() const noexcept
-                {
-                    return std::get_if<bool>(&Data);
-                }
-        };
-
-        class SnapshotJsonParser final
-        {
-            public:
-                explicit SnapshotJsonParser(std::string_view S)
-                    : Input(S)
-                {
-                }
-
-                std::optional<JsonVal> parse()
-                {
-                    skipWs();
-                    auto V = parseVal();
-                    if (!V)
-                    {
-                        return std::nullopt;
-                    }
-                    skipWs();
-                    return Pos == Input.size() ? V : std::nullopt;
-                }
-
-            private:
-                void skipWs() noexcept
-                {
-                    while (Pos < Input.size() && (Input[Pos] == ' ' || Input[Pos] == '\t' || Input[Pos] == '\r' || Input[Pos] == '\n'))
-                    {
-                        ++Pos;
-                    }
-                }
-
-                std::optional<JsonVal> parseVal()
-                {
-                    skipWs();
-                    if (Pos >= Input.size())
-                    {
-                        return std::nullopt;
-                    }
-                    const char C = Input[Pos];
-                    if (C == '{')
-                    {
-                        ++Pos;
-                        skipWs();
-                        JsonObj Obj;
-                        if (Pos < Input.size() && Input[Pos] == '}')
-                        {
-                            ++Pos;
-                            return JsonVal{std::move(Obj)};
-                        }
-                        while (Pos < Input.size())
-                        {
-                            skipWs();
-                            auto K = parseStr();
-                            if (!K)
-                            {
-                                return std::nullopt;
-                            }
-                            skipWs();
-                            if (Pos >= Input.size() || Input[Pos] != ':')
-                            {
-                                return std::nullopt;
-                            }
-                            ++Pos;
-                            auto V = parseVal();
-                            if (!V)
-                            {
-                                return std::nullopt;
-                            }
-                            Obj.insert_or_assign(std::move(*K), std::move(*V));
-                            skipWs();
-                            if (Pos < Input.size() && Input[Pos] == ',')
-                            {
-                                ++Pos;
-                                continue;
-                            }
-                            if (Pos < Input.size() && Input[Pos] == '}')
-                            {
-                                ++Pos;
-                                return JsonVal{std::move(Obj)};
-                            }
-                            return std::nullopt;
-                        }
-                        return std::nullopt;
-                    }
-                    if (C == '[')
-                    {
-                        ++Pos;
-                        skipWs();
-                        JsonArr Arr;
-                        if (Pos < Input.size() && Input[Pos] == ']')
-                        {
-                            ++Pos;
-                            return JsonVal{std::move(Arr)};
-                        }
-                        while (Pos < Input.size())
-                        {
-                            auto V = parseVal();
-                            if (!V)
-                            {
-                                return std::nullopt;
-                            }
-                            Arr.push_back(std::move(*V));
-                            skipWs();
-                            if (Pos < Input.size() && Input[Pos] == ',')
-                            {
-                                ++Pos;
-                                continue;
-                            }
-                            if (Pos < Input.size() && Input[Pos] == ']')
-                            {
-                                ++Pos;
-                                return JsonVal{std::move(Arr)};
-                            }
-                            return std::nullopt;
-                        }
-                        return std::nullopt;
-                    }
-                    if (C == '"')
-                    {
-                        auto S = parseStr();
-                        return S ? std::optional<JsonVal>(JsonVal{std::move(*S)}) : std::nullopt;
-                    }
-                    if (C == 't' && Input.substr(Pos, 4U) == "true")
-                    {
-                        Pos += 4U;
-                        return JsonVal{true};
-                    }
-                    if (C == 'f' && Input.substr(Pos, 5U) == "false")
-                    {
-                        Pos += 5U;
-                        return JsonVal{false};
-                    }
-                    if (C == 'n' && Input.substr(Pos, 4U) == "null")
-                    {
-                        Pos += 4U;
-                        return JsonVal{nullptr};
-                    }
-                    if (C == '-' || (C >= '0' && C <= '9'))
-                    {
-                        const std::size_t Start = Pos;
-                        if (Input[Pos] == '-')
-                        {
-                            ++Pos;
-                        }
-                        while (Pos < Input.size() && Input[Pos] >= '0' && Input[Pos] <= '9')
-                        {
-                            ++Pos;
-                        }
-                        std::int64_t Val = 0;
-                        std::from_chars(Input.data() + Start, Input.data() + Pos, Val);
-                        return JsonVal{Val};
-                    }
-                    return std::nullopt;
-                }
-
-                std::optional<std::string> parseStr()
-                {
-                    if (Pos >= Input.size() || Input[Pos] != '"')
-                    {
-                        return std::nullopt;
-                    }
-                    ++Pos;
-                    std::string Out;
-                    while (Pos < Input.size())
-                    {
-                        const char C = Input[Pos++];
-                        if (C == '"')
-                        {
-                            return Out;
-                        }
-                        if (C == '\\' && Pos < Input.size())
-                        {
-                            const char E = Input[Pos++];
-                            if (E == 'n')
-                            {
-                                Out.push_back('\n');
-                            }
-                            else if (E == 'r')
-                            {
-                                Out.push_back('\r');
-                            }
-                            else if (E == 't')
-                            {
-                                Out.push_back('\t');
-                            }
-                            else
-                            {
-                                Out.push_back(E);
-                            }
-                        }
-                        else
-                        {
-                            Out.push_back(C);
-                        }
-                    }
-                    return std::nullopt;
-                }
-
-                std::string_view Input;
-                std::size_t Pos = 0U;
-        };
-
-        const JsonVal* getField(const JsonObj& Obj, std::string_view Key) noexcept
-        {
-            const auto It = Obj.find(Key);
-            return It == Obj.end() ? nullptr : &It->second;
-        }
     } // namespace
 
     std::expected<std::string, core::Diagnostic> FixItEngine::computeFileDigestHex(std::string_view CanonicalPath)
     {
-        auto BytesRes = readFileBytes(toFsPath(CanonicalPath), CanonicalPath);
+        const auto Path = core::pathFromUtf8(CanonicalPath);
+        if (!Path)
+        {
+            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolLintFixConflict>({}, std::string(CanonicalPath), "invalid file path"));
+        }
+        auto BytesRes = readFileBytes(*Path, CanonicalPath);
         if (!BytesRes)
         {
             return std::unexpected(std::move(BytesRes.error()));
@@ -459,13 +157,21 @@ namespace ink::toolchain::lint
 
         // 2. Verify baseline digests, VCS clean status (unless --allow-dirty), non-overlapping sorted spans, and build proposed new contents!
         std::map<std::string, std::string> OriginalContents;
-        std::map<std::string, std::string> OriginalDigests;
+        std::map<std::string, fs::path> Targets;
+        core::PhysicalFileSet Identities;
         std::map<std::string, std::string> NewContents;
         std::map<std::string, std::string> NewDigests;
 
         for (auto& [FilePath, Edits] : EditsByFile)
         {
-            const fs::path TargetFs = toFsPath(FilePath);
+            const auto Path = core::pathFromUtf8(FilePath);
+            std::error_code Ec;
+            const auto TargetFs = Path ? fs::canonical(*Path, Ec) : fs::path{};
+            if (!Path || Ec || !Identities.insert(TargetFs).value_or(false))
+            {
+                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolLintFixConflict>({}, FilePath, "invalid or aliased fix target"));
+            }
+            Targets.emplace(FilePath, TargetFs);
             if (!AllowDirtyWorkspace && isInsideDirtyGitRepo(TargetFs))
             {
                 return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolLintFixConflict>({}, FilePath, "refusing to apply fixes in dirty VCS worktree (pass --allow-dirty to override VCS check)"));
@@ -475,6 +181,10 @@ namespace ink::toolchain::lint
             if (!BytesRes)
             {
                 return std::unexpected(std::move(BytesRes.error()));
+            }
+            if (!Batch.FileDigests.contains(FilePath))
+            {
+                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolLintFixConflict>({}, FilePath, "missing analysis snapshot digest"));
             }
             const std::string ActualDigest = digestBytesHex(*BytesRes);
             if (const auto ExpIt = Batch.FileDigests.find(FilePath); ExpIt != Batch.FileDigests.end())
@@ -514,25 +224,44 @@ namespace ink::toolchain::lint
                 Updated.replace(B, E - B, It->Replacement);
             }
 
-            OriginalDigests[FilePath] = ActualDigest;
             OriginalContents[FilePath] = std::move(*BytesRes);
             NewDigests[FilePath] = digestBytesHex(Updated);
             NewContents[FilePath] = std::move(Updated);
         }
 
-        // 3. Validate whole-batch inputs via Batch.ValidateInputs BEFORE staging or writing!
-        if (Batch.ValidateInputs)
+        // Validate the whole snapshot, including dependencies and configuration with no proposed edits.
+        auto CurrentExpectedDigests = Batch.FileDigests;
+        const auto ValidateSnapshot = [&]() -> std::expected<void, core::Diagnostic>
         {
-            std::unordered_map<std::string, std::string> ExpectedMap(OriginalDigests.begin(), OriginalDigests.end());
-            auto ValidRes = Batch.ValidateInputs(Batch.Inputs, ExpectedMap);
-            if (!ValidRes)
+            for (const auto& [Path, Expected] : CurrentExpectedDigests)
             {
-                return std::unexpected(std::move(ValidRes.error()));
+                auto Actual = computeFileDigestHex(Path);
+                if (!Actual)
+                {
+                    return std::unexpected(std::move(Actual.error()));
+                }
+                if (*Actual != Expected)
+                {
+                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolLintFixConflict>({}, Path, "analysis input changed since fix batch was generated"));
+                }
             }
-            if (!*ValidRes)
+            if (Batch.ValidateInputs)
             {
-                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolLintFixConflict>({}, Batch.Inputs.PackageName, "batch input validation failed (stale dependency or config)"));
+                auto Valid = Batch.ValidateInputs(Batch.Inputs, CurrentExpectedDigests);
+                if (!Valid)
+                {
+                    return std::unexpected(std::move(Valid.error()));
+                }
+                if (!*Valid)
+                {
+                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolLintFixConflict>({}, Batch.Inputs.PackageName, "stale dependency or configuration"));
+                }
             }
+            return {};
+        };
+        if (auto Valid = ValidateSnapshot(); !Valid)
+        {
+            return std::unexpected(std::move(Valid.error()));
         }
 
         // DryRun uses the EXACT same baseline & input validation, and creates ZERO temporary files!
@@ -542,16 +271,12 @@ namespace ink::toolchain::lint
         }
 
         // 4. Two-phase staged write with backups & conditional rollback!
-        static std::atomic<std::uint64_t> BatchSeq{0U};
-        const std::uint64_t Seq = BatchSeq.fetch_add(1U, std::memory_order_relaxed);
-
         struct StagedFile
         {
                 std::string TargetPath;
                 fs::path TargetFs;
                 fs::path StagedFs;
                 fs::path BackupFs;
-                std::string OrigDigest;
                 std::string NewDigest;
                 bool Committed = false;
         };
@@ -569,32 +294,46 @@ namespace ink::toolchain::lint
                     fs::remove(St.StagedFs, Ec);
                 }
                 const bool Keep = KeepBackupsForUnresolved && std::ranges::contains(UnresolvedPaths, St.TargetPath);
-                if (!Keep && fs::exists(St.BackupFs, Ec))
+                if (!Keep)
                 {
                     fs::remove(St.BackupFs, Ec);
+                    fs::remove(St.BackupFs.parent_path(), Ec);
                 }
             }
         };
 
-        std::size_t Ordinal = 0U;
         for (const auto& [FilePath, Content] : NewContents)
         {
             StagedFile St;
             St.TargetPath = FilePath;
-            St.TargetFs = toFsPath(FilePath);
-            St.StagedFs = toFsPath(FilePath + ".ink-fix-stage-" + std::to_string(Seq) + "-" + std::to_string(Ordinal));
-            St.BackupFs = toFsPath(FilePath + ".ink-fix-backup-" + std::to_string(Seq) + "-" + std::to_string(Ordinal));
-            St.OrigDigest = OriginalDigests.at(FilePath);
+            St.TargetFs = Targets.at(FilePath);
+            const auto Stage = core::createSiblingStage(St.TargetFs);
+            if (!Stage)
+            {
+                CleanupTempFiles(false, {});
+                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolLintFixConflict>({}, FilePath, "unable to reserve staging directory"));
+            }
+            St.StagedFs = *Stage / "replacement";
+            St.BackupFs = *Stage / "original";
             St.NewDigest = NewDigests.at(FilePath);
-            ++Ordinal;
-
             if (!writeFileBytes(St.BackupFs, OriginalContents.at(FilePath)) || !writeFileBytes(St.StagedFs, Content))
             {
                 StagedList.push_back(std::move(St));
                 CleanupTempFiles(false, {});
                 return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolLintFixConflict>({}, FilePath, "failed to write staged fix or backup copy"));
             }
+            std::error_code Ec;
+            const auto Status = fs::status(St.TargetFs, Ec);
+            if (!Ec)
+            {
+                fs::permissions(St.StagedFs, Status.permissions(), Ec);
+            }
             StagedList.push_back(std::move(St));
+            if (Ec)
+            {
+                CleanupTempFiles(false, {});
+                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolLintFixConflict>({}, FilePath, "failed to preserve source permissions"));
+            }
         }
 
         // Conditional rollback helper: restores ONLY committed files whose current on-disk digest STILL matches our written NewDigest!
@@ -610,37 +349,26 @@ namespace ink::toolchain::lint
                 {
                     continue;
                 }
-                auto CurBytes = readFileBytes(It->TargetFs, It->TargetPath);
-                if (!CurBytes || digestBytesHex(*CurBytes) != It->NewDigest)
-                {
-                    // External writer modified the file after we wrote it! Preserve both on-disk state and backup!
-                    UnresolvedPaths.push_back(It->TargetPath);
-                    Detail << "; preserved externally modified file '" << It->TargetPath << "' (backup kept at '" << toUtf8Path(It->BackupFs) << "')";
-                    continue;
-                }
-                if (!atomicReplace(It->BackupFs, It->TargetFs))
+                if (!core::replaceUnchangedFile(It->TargetFs, NewContents.at(It->TargetPath), OriginalContents.at(It->TargetPath)))
                 {
                     UnresolvedPaths.push_back(It->TargetPath);
-                    Detail << "; failed to restore '" << It->TargetPath << "' (backup kept at '" << toUtf8Path(It->BackupFs) << "')";
+                    Detail << "; unable to safely restore '" << It->TargetPath << "' (backup kept at '" << core::pathToUtf8(It->BackupFs).value_or("<unavailable>") << "')";
                 }
             }
             CleanupTempFiles(!UnresolvedPaths.empty(), UnresolvedPaths);
             return core::makeDiagnostic<core::DiagnosticKind::ToolLintFixConflict>({}, Batch.Inputs.PackageName, Detail.str());
         };
 
-        // Replace targets sequentially while verifying pre-write digest & intermediate ValidateInputs.
-        std::unordered_map<std::string, std::string> CurrentExpectedDigests(OriginalDigests.begin(), OriginalDigests.end());
         for (std::size_t I = 0U; I < StagedList.size(); ++I)
         {
             auto& St = StagedList[I];
-            auto PreBytes = readFileBytes(St.TargetFs, St.TargetPath);
-            if (!PreBytes || digestBytesHex(*PreBytes) != St.OrigDigest)
-            {
-                return std::unexpected(RollbackCommitted("file changed concurrently before atomic replacement: " + St.TargetPath));
-            }
             if (Batch.InjectReplaceFailure && Batch.InjectReplaceFailure(St.TargetPath, I))
             {
                 return std::unexpected(RollbackCommitted("injected replacement failure at '" + St.TargetPath + "'"));
+            }
+            if (!ValidateSnapshot())
+            {
+                return std::unexpected(RollbackCommitted("batch inputs changed before replacing '" + St.TargetPath + "'"));
             }
             if (!atomicReplace(St.StagedFs, St.TargetFs))
             {
@@ -648,14 +376,6 @@ namespace ink::toolchain::lint
             }
             St.Committed = true;
             CurrentExpectedDigests[St.TargetPath] = St.NewDigest;
-            if (Batch.ValidateInputs && I + 1U < StagedList.size())
-            {
-                auto ValidRes = Batch.ValidateInputs(Batch.Inputs, CurrentExpectedDigests);
-                if (!ValidRes || !*ValidRes)
-                {
-                    return std::unexpected(RollbackCommitted("batch inputs invalidated mid-commit after '" + St.TargetPath + "'"));
-                }
-            }
         }
 
         // Optional post-write Recheck!
@@ -672,26 +392,29 @@ namespace ink::toolchain::lint
             }
         }
 
+        if (!ValidateSnapshot())
+        {
+            return std::unexpected(RollbackCommitted("batch inputs changed during final validation"));
+        }
         CleanupTempFiles(false, {});
         return TotalEdits;
     }
 
     std::expected<std::vector<LintFinding>, core::Diagnostic> MemberMigration::plan(std::string_view SnapshotJson, const MigrationInputs& Inputs, const RecheckFn& Recheck)
     {
-        SnapshotJsonParser Parser(SnapshotJson);
-        auto RootOpt = Parser.parse();
-        if (!RootOpt || RootOpt->asObj() == nullptr)
+        auto RootOpt = formats::parseJson(SnapshotJson);
+        if (!RootOpt || RootOpt->asObject() == nullptr)
         {
             return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolLintFixConflict>({}, Inputs.PackageName, "invalid member migration snapshot JSON"));
         }
-        const auto& Root = *RootOpt->asObj();
-        const auto* VerVal = getField(Root, "schema_version");
+        const auto& Root = *RootOpt->asObject();
+        const auto* VerVal = formats::findKey(Root, "schema_version");
         if (VerVal == nullptr || VerVal->asInt() == nullptr || *VerVal->asInt() != 1)
         {
             return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolLintFixConflict>({}, Inputs.PackageName, "unsupported member migration snapshot schema_version (expected 1)"));
         }
-        const auto* EntriesVal = getField(Root, "entries");
-        if (EntriesVal == nullptr || EntriesVal->asArr() == nullptr)
+        const auto* EntriesVal = formats::findKey(Root, "entries");
+        if (EntriesVal == nullptr || EntriesVal->asArray() == nullptr)
         {
             return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolLintFixConflict>({}, Inputs.PackageName, "missing 'entries' array in member migration snapshot"));
         }
@@ -709,39 +432,39 @@ namespace ink::toolchain::lint
         std::map<std::string, std::vector<ChainEntry>> Chains;
         std::size_t AutoChainIdx = 0U;
 
-        for (const auto& EntryVal : *EntriesVal->asArr())
+        for (const auto& EntryVal : *EntriesVal->asArray())
         {
-            const auto* Obj = EntryVal.asObj();
+            const auto* Obj = EntryVal.asObject();
             if (Obj == nullptr)
             {
                 return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolLintFixConflict>({}, Inputs.PackageName, "malformed entry in migration snapshot"));
             }
-            const auto* FileV = getField(*Obj, "file");
-            const auto* OffV = getField(*Obj, "dot_offset");
-            if (FileV == nullptr || FileV->asStr() == nullptr || OffV == nullptr || OffV->asInt() == nullptr)
+            const auto* FileV = formats::findKey(*Obj, "file");
+            const auto* OffV = formats::findKey(*Obj, "dot_offset");
+            if (FileV == nullptr || FileV->asString() == nullptr || OffV == nullptr || OffV->asInt() == nullptr || !std::in_range<std::uint32_t>(*OffV->asInt()))
             {
-                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolLintFixConflict>({}, Inputs.PackageName, "migration entry missing 'file' or 'dot_offset'"));
+                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolLintFixConflict>({}, Inputs.PackageName, "migration entry missing or invalid 'file' or 'dot_offset'"));
             }
             ChainEntry Item;
-            Item.FilePath = *FileV->asStr();
+            Item.FilePath = *FileV->asString();
             Item.DotOffset = static_cast<std::uint32_t>(*OffV->asInt());
-            if (const auto* KindV = getField(*Obj, "access_kind"); KindV != nullptr && KindV->asStr() != nullptr)
+            if (const auto* KindV = formats::findKey(*Obj, "access_kind"); KindV != nullptr && KindV->asString() != nullptr)
             {
-                Item.AccessKind = *KindV->asStr();
+                Item.AccessKind = *KindV->asString();
                 Item.IsOptionalChain = (Item.AccessKind == "?.");
             }
-            if (const auto* MemV = getField(*Obj, "member"); MemV != nullptr && MemV->asStr() != nullptr)
+            if (const auto* MemV = formats::findKey(*Obj, "member"); MemV != nullptr && MemV->asString() != nullptr)
             {
-                Item.MemberName = *MemV->asStr();
+                Item.MemberName = *MemV->asString();
             }
-            if (const auto* GenV = getField(*Obj, "generated"); GenV != nullptr && GenV->asBool() != nullptr)
+            if (const auto* GenV = formats::findKey(*Obj, "generated"); GenV != nullptr && GenV->asBool() != nullptr)
             {
                 Item.IsGenerated = *GenV->asBool();
             }
             std::string ChainKey = "chain#" + std::to_string(AutoChainIdx++);
-            if (const auto* ChainV = getField(*Obj, "chain_id"); ChainV != nullptr && ChainV->asStr() != nullptr && !ChainV->asStr()->empty())
+            if (const auto* ChainV = formats::findKey(*Obj, "chain_id"); ChainV != nullptr && ChainV->asString() != nullptr && !ChainV->asString()->empty())
             {
-                ChainKey = *ChainV->asStr();
+                ChainKey = *ChainV->asString();
             }
             Chains[ChainKey].push_back(std::move(Item));
         }

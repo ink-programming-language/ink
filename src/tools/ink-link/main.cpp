@@ -1,3 +1,4 @@
+#include "ink/toolchain/cli/arguments.h"
 #include "ink/core/config/config_manager.h"
 #include "ink/core/diagnostic/diagnostic_consumer.h"
 #include "ink/core/diagnostic/diagnostic_engine.h"
@@ -6,6 +7,7 @@
 #include "ink/core/source/source_manager.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/core/support/native_path.h"
+#include "ink/core/support/version.h"
 #include "ink/toolchain/driver/program_linker.h"
 
 #include <spdlog/logger.h>
@@ -17,11 +19,6 @@
 #include <string>
 #include <string_view>
 #include <vector>
-
-#if defined(_WIN32)
-#include <windows.h>
-#include <shellapi.h>
-#endif
 
 namespace
 {
@@ -45,30 +42,6 @@ namespace
         Log.log(Level, "{}", Text);
     }
 
-    std::optional<std::vector<std::string>> collectUtf8Arguments([[maybe_unused]] int Argc, [[maybe_unused]] char** Argv)
-    {
-        std::vector<std::string> Args;
-#if defined(_WIN32)
-        int WideArgc = 0;
-        LPWSTR* WideArgv = CommandLineToArgvW(GetCommandLineW(), &WideArgc);
-        INK_RETURN_IF(!WideArgv, std::nullopt);
-        Args.reserve(static_cast<std::size_t>(WideArgc));
-        for (int I = 0; I < WideArgc; ++I)
-        {
-            auto Utf8 = ink::core::wideToUtf8(WideArgv[I]);
-            if (!Utf8)
-            {
-                LocalFree(WideArgv);
-                return std::nullopt;
-            }
-            Args.push_back(std::move(*Utf8));
-        }
-        LocalFree(WideArgv);
-#else
-        Args.assign(Argv, Argv + Argc);
-#endif
-        return Args;
-    }
 } // namespace
 
 int main(int Argc, char** Argv)
@@ -89,7 +62,7 @@ int main(int Argc, char** Argv)
     auto Style = DiagnosticOutputStyle::Human;
     auto Color = ColorPolicy::Auto;
 
-    const auto FullArgs = collectUtf8Arguments(Argc, Argv);
+    const auto FullArgs = ink::toolchain::cli::collectUtf8Arguments(Argc, Argv);
     if (!FullArgs || FullArgs->empty())
     {
         Diagnostics.report<DiagnosticKind::DriverInvalidArgument>({}, ToolName, "unable to decode command line");
@@ -97,15 +70,8 @@ int main(int Argc, char** Argv)
     }
     else
     {
-        auto ExeParsed = pathFromUtf8(FullArgs->front());
-        const std::optional<std::filesystem::path> ExePath = ExeParsed ? std::optional<std::filesystem::path>(*ExeParsed) : std::nullopt;
-        std::vector<std::string_view> CliArgs;
-        CliArgs.reserve(FullArgs->size() - 1U);
-        for (std::size_t I = 1U; I < FullArgs->size(); ++I)
-        {
-            CliArgs.emplace_back((*FullArgs)[I]);
-        }
-
+        const auto ExePath = ink::toolchain::cli::resolveExecutablePath(FullArgs->front());
+        const std::vector<std::string_view> CliArgs(FullArgs->begin() + 1, FullArgs->end());
         auto Parsed = ProgramLinker::parseArguments(CliArgs, ExePath, &Style, &Color);
         if (!Parsed)
         {
@@ -118,7 +84,7 @@ int main(int Argc, char** Argv)
         }
         else if (Parsed->ShowVersion)
         {
-            StdoutText = std::string(ToolName) + " " + std::string(ConfigManager::defaultValue<ConfigKind::InkVersion>()) + "\n";
+            StdoutText = std::string(ToolName) + " " + DefaultInkVersion.toString() + "\n";
         }
         else
         {
@@ -126,16 +92,8 @@ int main(int Argc, char** Argv)
             auto Linked = Linker.linkProgram(*Parsed);
             if (!Linked)
             {
-                const auto Kind = Linked.error().Kind;
+                ExitCode = classifyDiagnosticExitCode(Linked.error());
                 Diagnostics.report(std::move(Linked.error()));
-                if (Kind == DiagnosticKind::CodeGenProgramLinkConflict || Kind == DiagnosticKind::DriverEntryPointUnavailable || Kind == DiagnosticKind::InkMetaIncompatibleDependency || Kind == DiagnosticKind::InkMetaContainerCorrupted || Kind == DiagnosticKind::InkMetaInvalidRecordPayload)
-                {
-                    ExitCode = ToolExitCode::CheckFailed;
-                }
-                else
-                {
-                    ExitCode = ToolExitCode::InvocationFailed;
-                }
             }
             else if (Linked->Status == LinkStatus::Cancelled)
             {
@@ -148,11 +106,10 @@ int main(int Argc, char** Argv)
     {
         writeRecord(*StdoutLog, spdlog::level::info, std::move(StdoutText));
     }
-    StructuredDiagnosticFormatter Formatter(Sources, Style, Color == ColorPolicy::Always);
+    StructuredDiagnosticFormatter Formatter(Sources, Style, ink::toolchain::cli::useColor(Style, Color));
     if (Style == DiagnosticOutputStyle::Sarif210)
     {
-        constexpr auto Version = ConfigManager::defaultValue<ConfigKind::InkVersion>();
-        writeRecord(*StderrLog, spdlog::level::err, Formatter.formatSarifLog(Collector.diagnostics(), ToolName, Version, ExitCode == ToolExitCode::Cancelled));
+        writeRecord(*StderrLog, spdlog::level::err, Formatter.formatSarifLog(Collector.diagnostics(), ToolName, DefaultInkVersion.toString(), ExitCode == ToolExitCode::Cancelled));
     }
     else
     {

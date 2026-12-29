@@ -275,3 +275,26 @@ TEST(Stage7TestingAndDocTest, EndToEndUnitIntegrationDocUiAndDebuggerViews)
         ink::test::expectDiagnostic(ink::core::makeDiagnostic<ink::core::DiagnosticKind::ToolDocBrokenLink>({}, "bad_pkg.no_such_symbol", "mod.ink"), ink::core::DiagnosticKind::ToolDocBrokenLink);
     }
 }
+
+// Verify JUnit XML reporter strips illegal XML 1.0 control characters while preserving legal whitespace.
+TEST(Stage7TestingAndDocTest, JUnitReporterSanitizesIllegalXmlControlBytes)
+{
+    ink::toolchain::testing::TestRunResult Summary;
+    ink::toolchain::testing::TestCaseOutcome Outcome;
+    Outcome.Descriptor.CanonicalTestName = "pkg::mod::ctrl_case";
+    Outcome.Descriptor.PackageName = "pkg";
+    Outcome.Status = ink::toolchain::testing::TestStatus::Failed;
+    Outcome.CapturedStdout = std::string("ok\tline\n") + std::string("\x01\x08\x0B\x1F", 4U) + "tail";
+    Outcome.FailureSummary = std::string("msg") + std::string("\x02\x0C", 2U) + "end";
+    Summary.Outcomes.push_back(std::move(Outcome));
+
+    const std::string Xml = ink::toolchain::testing::createTestReporter(ink::toolchain::testing::TestReportFormat::JUnit)->formatSummary(Summary);
+    EXPECT_NE(Xml.find("ok\tline\n"), std::string::npos) << Xml;
+    EXPECT_NE(Xml.find("tail"), std::string::npos) << Xml;
+    EXPECT_EQ(Xml.find('\x01'), std::string::npos) << Xml;
+    EXPECT_EQ(Xml.find('\x08'), std::string::npos) << Xml;
+    EXPECT_EQ(Xml.find('\x0B'), std::string::npos) << Xml;
+    EXPECT_EQ(Xml.find('\x1F'), std::string::npos) << Xml;
+    EXPECT_EQ(Xml.find('\x02'), std::string::npos) << Xml;
+    EXPECT_EQ(Xml.find('\x0C'), std::string::npos) << Xml;
+}

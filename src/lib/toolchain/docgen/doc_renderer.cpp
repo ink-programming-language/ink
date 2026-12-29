@@ -1,10 +1,14 @@
 #include "ink/toolchain/docgen/doc_renderer.h"
 
+#include "ink/core/diagnostic/diagnostic_builder.h"
+#include "ink/core/support/expected.h"
+#include "ink/core/support/file_io.h"
+#include "ink/core/support/hex.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/core/support/native_path.h"
+#include "ink/toolchain/formats/json_mini.h"
 
-#include <cstdio>
 #include <filesystem>
-#include <fstream>
 #include <sstream>
 #include <utility>
 
@@ -14,13 +18,11 @@ namespace ink::toolchain::docgen
     {
         namespace fs = std::filesystem;
 
-        fs::path toFsPath(std::string_view Path)
+        std::expected<fs::path, core::Diagnostic> outputRoot(std::string_view OutputDir)
         {
-            if (auto Parsed = core::pathFromUtf8(Path))
-            {
-                return std::move(*Parsed);
-            }
-            return fs::path(std::string(Path));
+            auto Root = core::pathFromUtf8(OutputDir);
+            INK_RETURN_UNEXPECTED_IF(!Root || Root->empty(), core::makeDiagnostic<core::DiagnosticKind::DriverArtifactWriteFailed>({}, std::string(OutputDir), "invalid output directory"));
+            return std::move(*Root);
         }
 
         std::string escapeHtml(std::string_view Text)
@@ -51,68 +53,9 @@ namespace ink::toolchain::docgen
             return Out;
         }
 
-        std::string escapeJson(std::string_view Text)
-        {
-            std::string Out;
-            Out.reserve(Text.size() + 16U);
-            for (const unsigned char Ch : Text)
-            {
-                switch (Ch)
-                {
-                case '"':
-                    Out.append("\\\"");
-                    break;
-                case '\\':
-                    Out.append("\\\\");
-                    break;
-                case '\b':
-                    Out.append("\\b");
-                    break;
-                case '\f':
-                    Out.append("\\f");
-                    break;
-                case '\n':
-                    Out.append("\\n");
-                    break;
-                case '\r':
-                    Out.append("\\r");
-                    break;
-                case '\t':
-                    Out.append("\\t");
-                    break;
-                default:
-                    if (Ch < 0x20U)
-                    {
-                        char Buf[8];
-                        std::snprintf(Buf, sizeof(Buf), "\\u%04x", static_cast<unsigned>(Ch));
-                        Out.append(Buf);
-                    }
-                    else
-                    {
-                        Out.push_back(static_cast<char>(Ch));
-                    }
-                    break;
-                }
-            }
-            return Out;
-        }
-
-        std::string toLowerHex(std::span<const std::uint8_t> Bytes)
-        {
-            static constexpr char Hex[] = "0123456789abcdef";
-            std::string Out;
-            Out.reserve(Bytes.size() * 2U);
-            for (const std::uint8_t B : Bytes)
-            {
-                Out.push_back(Hex[(B >> 4U) & 0xFU]);
-                Out.push_back(Hex[B & 0xFU]);
-            }
-            return Out;
-        }
-
         std::string toLowerHexStr(std::string_view Bytes)
         {
-            return toLowerHex(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(Bytes.data()), Bytes.size()));
+            return core::toLowerHex(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(Bytes.data()), Bytes.size()));
         }
 
         std::string_view docStatusName(DocBodyStatus Status) noexcept
@@ -131,25 +74,10 @@ namespace ink::toolchain::docgen
 
         std::expected<void, core::Diagnostic> writeUtf8File(const fs::path& Path, std::string_view Content)
         {
-            std::error_code Ec;
-            if (Path.has_parent_path())
+            auto Written = core::writeFileText(Path, Content);
+            if (!Written)
             {
-                fs::create_directories(Path.parent_path(), Ec);
-                if (Ec)
-                {
-                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverArtifactWriteFailed>({}, Path.string(), "failed to create doc output directory: " + Ec.message()));
-                }
-            }
-            std::ofstream Out(Path, std::ios::binary | std::ios::trunc);
-            if (!Out)
-            {
-                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverArtifactWriteFailed>({}, Path.string(), "failed to open doc output file for writing"));
-            }
-            Out.write(Content.data(), static_cast<std::streamsize>(Content.size()));
-            Out.flush();
-            if (!Out)
-            {
-                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverArtifactWriteFailed>({}, Path.string(), "failed to write doc output file"));
+                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverArtifactWriteFailed>({}, core::pathToUtf8(Path).value_or("<invalid path>"), "failed to write doc output file: " + Written.error().message()));
             }
             return {};
         }
@@ -157,14 +85,9 @@ namespace ink::toolchain::docgen
         class HtmlDocRenderer final : public DocRenderer
         {
             public:
-                explicit HtmlDocRenderer(std::unordered_map<std::string, std::string> ExternUrls)
-                    : ExternUrls(std::move(ExternUrls))
-                {
-                }
-
                 std::expected<void, core::Diagnostic> render(std::span<const DocPackageModel> Packages, std::string_view OutputDir, std::string_view BaseUrl) const override
                 {
-                    const fs::path Root = toFsPath(OutputDir);
+                    INK_TRY_ASSIGN(const auto Root, outputRoot(OutputDir));
                     const std::string Prefix = BaseUrl.empty() ? std::string() : (BaseUrl.ends_with('/') ? std::string(BaseUrl) : (std::string(BaseUrl) + "/"));
 
                     // Write stylesheet.
@@ -184,9 +107,7 @@ namespace ink::toolchain::docgen
                     IndexHtml << "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Ink Documentation</title><link rel=\"stylesheet\" href=\"" << escapeHtml(Prefix) << "style.css\"></head><body>\n";
                     IndexHtml << "<h1>Ink API Documentation</h1><ul>\n";
 
-                    std::ostringstream SearchJson;
-                    SearchJson << "[";
-                    bool FirstSearch = true;
+                    formats::JsonArray SearchEntries;
 
                     for (const auto& Pkg : Packages)
                     {
@@ -246,12 +167,13 @@ namespace ink::toolchain::docgen
                             }
                             PkgHtml << "</section>\n";
 
-                            if (!FirstSearch)
-                            {
-                                SearchJson << ",";
-                            }
-                            FirstSearch = false;
-                            SearchJson << "{\"package\":\"" << escapeJson(Pkg.PackageName) << "\",\"path\":\"" << escapeJson(Item.CanonicalPath) << "\",\"name\":\"" << escapeJson(Item.DisplayName) << "\",\"signature\":\"" << escapeJson(Item.RenderedSignature) << "\",\"href\":\"" << escapeJson(Prefix + PageName + "#decl-" + Anchor) << "\"}";
+                            formats::JsonObject Entry;
+                            Entry.emplace("package", formats::JsonValue{Pkg.PackageName});
+                            Entry.emplace("path", formats::JsonValue{Item.CanonicalPath});
+                            Entry.emplace("name", formats::JsonValue{Item.DisplayName});
+                            Entry.emplace("signature", formats::JsonValue{Item.RenderedSignature});
+                            Entry.emplace("href", formats::JsonValue{Prefix + PageName + "#decl-" + Anchor});
+                            SearchEntries.push_back(formats::JsonValue{std::move(Entry)});
                         }
 
                         PkgHtml << "</body></html>\n";
@@ -262,17 +184,13 @@ namespace ink::toolchain::docgen
                     }
 
                     IndexHtml << "</ul></body></html>\n";
-                    SearchJson << "]\n";
 
                     if (auto Res = writeUtf8File(Root / "index.html", IndexHtml.str()); !Res)
                     {
                         return Res;
                     }
-                    return writeUtf8File(Root / "search-index.json", SearchJson.str());
+                    return writeUtf8File(Root / "search-index.json", formats::serializeJson(formats::JsonValue{std::move(SearchEntries)}, false) + "\n");
                 }
-
-            private:
-                std::unordered_map<std::string, std::string> ExternUrls;
         };
 
         class MarkdownDocRenderer final : public DocRenderer
@@ -281,7 +199,7 @@ namespace ink::toolchain::docgen
                 std::expected<void, core::Diagnostic> render(std::span<const DocPackageModel> Packages, std::string_view OutputDir, std::string_view BaseUrl) const override
                 {
                     (void)BaseUrl;
-                    const fs::path Root = toFsPath(OutputDir);
+                    INK_TRY_ASSIGN(const auto Root, outputRoot(OutputDir));
                     std::ostringstream Summary;
                     Summary << "# Ink API Documentation\n\n";
 
@@ -325,7 +243,7 @@ namespace ink::toolchain::docgen
                 std::expected<void, core::Diagnostic> render(std::span<const DocPackageModel> Packages, std::string_view OutputDir, std::string_view BaseUrl) const override
                 {
                     (void)BaseUrl;
-                    const fs::path Root = toFsPath(OutputDir);
+                    INK_TRY_ASSIGN(const auto Root, outputRoot(OutputDir));
                     return writeUtf8File(Root / "docs.json", serializeDocModelsToJson(Packages));
                 }
         };
@@ -333,87 +251,91 @@ namespace ink::toolchain::docgen
 
     std::string serializeDocModelsToJson(std::span<const DocPackageModel> Packages)
     {
-        std::ostringstream Os;
-        Os << "{\"packages\":[";
-        for (std::size_t Pi = 0U; Pi < Packages.size(); ++Pi)
+        formats::JsonArray PkgList;
+        PkgList.reserve(Packages.size());
+        for (const auto& Pkg : Packages)
         {
-            const auto& Pkg = Packages[Pi];
-            if (Pi > 0U)
-            {
-                Os << ",";
-            }
-            Os << "{\"package_name\":\"" << escapeJson(Pkg.PackageName) << "\",\"semver\":\"" << escapeJson(Pkg.SemVer) << "\",\"target_triple\":\"" << escapeJson(Pkg.TargetTriple) << "\"";
+            formats::JsonObject PkgObj;
+            PkgObj.emplace("package_name", formats::JsonValue{Pkg.PackageName});
+            PkgObj.emplace("semver", formats::JsonValue{Pkg.SemVer});
+            PkgObj.emplace("target_triple", formats::JsonValue{Pkg.TargetTriple});
             if (Pkg.BuildUuid.has_value())
             {
-                Os << ",\"build_uuid\":\"" << toLowerHex(*Pkg.BuildUuid) << "\"";
+                PkgObj.emplace("build_uuid", formats::JsonValue{core::toLowerHex(*Pkg.BuildUuid)});
             }
-            Os << ",\"items\":[";
-            for (std::size_t I = 0U; I < Pkg.Items.size(); ++I)
+
+            formats::JsonArray ItemsArr;
+            ItemsArr.reserve(Pkg.Items.size());
+            for (const auto& Item : Pkg.Items)
             {
-                const auto& Item = Pkg.Items[I];
-                if (I > 0U)
-                {
-                    Os << ",";
-                }
-                Os << "{\"stable_decl_key\":\"" << toLowerHexStr(Item.StableDeclKeyBytes) << "\",\"canonical_path\":\"" << escapeJson(Item.CanonicalPath) << "\",\"display_name\":\"" << escapeJson(Item.DisplayName) << "\",\"signature\":\"" << escapeJson(Item.RenderedSignature) << "\",\"doc_status\":\"" << docStatusName(Item.DocMarkdown.Status) << "\",\"doc_markdown\":\"" << escapeJson(Item.DocMarkdown.Markdown) << "\"";
+                formats::JsonObject ItemObj;
+                ItemObj.emplace("stable_decl_key", formats::JsonValue{toLowerHexStr(Item.StableDeclKeyBytes)});
+                ItemObj.emplace("canonical_path", formats::JsonValue{Item.CanonicalPath});
+                ItemObj.emplace("display_name", formats::JsonValue{Item.DisplayName});
+                ItemObj.emplace("signature", formats::JsonValue{Item.RenderedSignature});
+                ItemObj.emplace("doc_status", formats::JsonValue{std::string(docStatusName(Item.DocMarkdown.Status))});
+                ItemObj.emplace("doc_markdown", formats::JsonValue{Item.DocMarkdown.Markdown});
                 if (Item.ByteSize.has_value())
                 {
-                    Os << ",\"byte_size\":" << *Item.ByteSize;
+                    ItemObj.emplace("byte_size", formats::JsonValue{static_cast<std::int64_t>(*Item.ByteSize)});
                 }
                 if (Item.ByteAlign.has_value())
                 {
-                    Os << ",\"byte_align\":" << *Item.ByteAlign;
+                    ItemObj.emplace("byte_align", formats::JsonValue{static_cast<std::int64_t>(*Item.ByteAlign)});
                 }
                 if (Item.ComptimeValueText.has_value())
                 {
-                    Os << ",\"comptime_value\":\"" << escapeJson(*Item.ComptimeValueText) << "\"";
+                    ItemObj.emplace("comptime_value", formats::JsonValue{*Item.ComptimeValueText});
                 }
-                Os << ",\"resolved_links\":[";
-                for (std::size_t L = 0U; L < Item.ResolvedLinks.size(); ++L)
+
+                formats::JsonArray ResolvedArr;
+                for (const auto& Link : Item.ResolvedLinks)
                 {
-                    if (L > 0U)
-                    {
-                        Os << ",";
-                    }
-                    Os << "{\"target_decl_key\":\"" << toLowerHexStr(Item.ResolvedLinks[L].TargetDeclKeyBytes) << "\"}";
+                    formats::JsonObject LObj;
+                    LObj.emplace("target_decl_key", formats::JsonValue{toLowerHexStr(Link.TargetDeclKeyBytes)});
+                    ResolvedArr.push_back(formats::JsonValue{std::move(LObj)});
                 }
-                Os << "],\"unverified_links\":[";
-                for (std::size_t L = 0U; L < Item.UnverifiedLinks.size(); ++L)
+                ItemObj.emplace("resolved_links", formats::JsonValue{std::move(ResolvedArr)});
+
+                formats::JsonArray UnverifiedArr;
+                for (const auto& Link : Item.UnverifiedLinks)
                 {
-                    if (L > 0U)
-                    {
-                        Os << ",";
-                    }
-                    Os << "{\"reason\":\"" << escapeJson(Item.UnverifiedLinks[L].Reason) << "\"}";
+                    formats::JsonObject LObj;
+                    LObj.emplace("reason", formats::JsonValue{Link.Reason});
+                    UnverifiedArr.push_back(formats::JsonValue{std::move(LObj)});
                 }
-                Os << "],\"invalid_link_count\":" << Item.InvalidLinks.size() << "}";
+                ItemObj.emplace("unverified_links", formats::JsonValue{std::move(UnverifiedArr)});
+                ItemObj.emplace("invalid_link_count", formats::JsonValue{static_cast<std::int64_t>(Item.InvalidLinks.size())});
+                ItemsArr.push_back(formats::JsonValue{std::move(ItemObj)});
             }
-            Os << "],\"unverified_items\":[";
-            for (std::size_t U = 0U; U < Pkg.UnverifiedItems.size(); ++U)
+            PkgObj.emplace("items", formats::JsonValue{std::move(ItemsArr)});
+
+            formats::JsonArray UnverifiedItemsArr;
+            for (const auto& Key : Pkg.UnverifiedItems)
             {
-                if (U > 0U)
-                {
-                    Os << ",";
-                }
-                Os << "\"" << toLowerHexStr(Pkg.UnverifiedItems[U]) << "\"";
+                UnverifiedItemsArr.push_back(formats::JsonValue{toLowerHexStr(Key)});
             }
-            Os << "]}";
+            PkgObj.emplace("unverified_items", formats::JsonValue{std::move(UnverifiedItemsArr)});
+            PkgList.push_back(formats::JsonValue{std::move(PkgObj)});
         }
-        Os << "]}\n";
-        return Os.str();
+
+        formats::JsonObject Root;
+        Root.emplace("packages", formats::JsonValue{std::move(PkgList)});
+        return formats::serializeJson(formats::JsonValue{std::move(Root)}, false) + "\n";
     }
 
     std::unique_ptr<DocRenderer> createDocRenderer(DocOutputFormat Format, std::unordered_map<std::string, std::string> ExternHtmlRootUrls)
     {
+        static_cast<void>(ExternHtmlRootUrls);
         switch (Format)
         {
         case DocOutputFormat::Html:
-            return std::make_unique<HtmlDocRenderer>(std::move(ExternHtmlRootUrls));
+            return std::make_unique<HtmlDocRenderer>();
         case DocOutputFormat::Markdown:
             return std::make_unique<MarkdownDocRenderer>();
         case DocOutputFormat::Json:
             return std::make_unique<JsonDocRenderer>();
         }
-        return std::make_unique<HtmlDocRenderer>(std::move(ExternHtmlRootUrls));
+        return std::make_unique<HtmlDocRenderer>();
     }
 } // namespace ink::toolchain::docgen

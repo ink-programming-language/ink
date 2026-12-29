@@ -1,4 +1,5 @@
 #include "ink/toolchain/workspace/source_discovery.h"
+#include "ink/toolchain/workspace/workspace_path.h"
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/name/module_names.h"
@@ -18,26 +19,6 @@ namespace ink::toolchain::workspace
     namespace
     {
         namespace fs = std::filesystem;
-
-        std::string toForwardSlashes(std::string Text)
-        {
-            std::replace(Text.begin(), Text.end(), '\\', '/');
-            return Text;
-        }
-
-        std::string utf8Path(const fs::path& Path)
-        {
-            return toForwardSlashes(driver::pathToUtf8(Path));
-        }
-
-        fs::path fromUtf8Path(std::string_view Text)
-        {
-            if (auto Parsed = core::pathFromUtf8(Text); Parsed.has_value())
-            {
-                return std::move(*Parsed);
-            }
-            return fs::path(std::string(Text));
-        }
 
         std::vector<std::string> splitSegments(std::string_view RelPath)
         {
@@ -222,8 +203,9 @@ namespace ink::toolchain::workspace
 
     std::expected<std::vector<std::string>, core::Diagnostic> ManifestLoader::discoverPackageSources(const PackageManifestSpec& Package, bool IsUnitTestBuild)
     {
-        const fs::path PkgRoot = fromUtf8Path(Package.RootDir);
-        const fs::path SrcRoot = (Package.SourceRootRelPath == ".") ? PkgRoot : (PkgRoot / fromUtf8Path(Package.SourceRootRelPath));
+        INK_TRY_ASSIGN(const auto PkgRoot, workspacePath(Package.RootDir));
+        INK_TRY_ASSIGN(const auto SourceDir, workspacePath(Package.SourceRootRelPath));
+        const fs::path SrcRoot = (SourceDir == ".") ? PkgRoot : (PkgRoot / SourceDir);
         const auto SrcSegs = splitSegments(Package.SourceRootRelPath);
 
         std::vector<std::vector<std::string>> Excluded;
@@ -256,7 +238,8 @@ namespace ink::toolchain::workspace
             }
             else
             {
-                const fs::path UnitPath = PkgRoot / fromUtf8Path(*Package.UnitTests);
+                INK_TRY_ASSIGN(const auto UnitDir, workspacePath(*Package.UnitTests));
+                const fs::path UnitPath = PkgRoot / UnitDir;
                 std::error_code Ec;
                 if (!fs::exists(UnitPath, Ec) || Ec || !fs::is_directory(UnitPath, Ec) || Ec)
                 {
@@ -274,10 +257,11 @@ namespace ink::toolchain::workspace
         {
             return std::vector<std::string>{};
         }
-        const fs::path PkgRoot = fromUtf8Path(Package.RootDir);
+        INK_TRY_ASSIGN(const auto PkgRoot, workspacePath(Package.RootDir));
         const bool IsExplicit = std::holds_alternative<std::string>(Package.IntegrationTests);
         const std::string RelDir = IsExplicit ? std::get<std::string>(Package.IntegrationTests) : std::string("tests");
-        const fs::path IntRoot = (RelDir == ".") ? PkgRoot : (PkgRoot / fromUtf8Path(RelDir));
+        INK_TRY_ASSIGN(const auto TestDir, workspacePath(RelDir));
+        const fs::path IntRoot = (TestDir == ".") ? PkgRoot : (PkgRoot / TestDir);
         return scanInkFilesRecursive(PkgRoot, IntRoot, {}, IsExplicit);
     }
 
@@ -287,23 +271,24 @@ namespace ink::toolchain::workspace
         {
             return std::vector<std::string>{};
         }
-        const fs::path PkgRoot = fromUtf8Path(Package.RootDir);
+        INK_TRY_ASSIGN(const auto PkgRoot, workspacePath(Package.RootDir));
         const bool IsExplicit = std::holds_alternative<std::string>(Package.UiTests);
         const std::string RelDir = IsExplicit ? std::get<std::string>(Package.UiTests) : std::string("ui");
-        const fs::path UiRoot = (RelDir == ".") ? PkgRoot : (PkgRoot / fromUtf8Path(RelDir));
+        INK_TRY_ASSIGN(const auto TestDir, workspacePath(RelDir));
+        const fs::path UiRoot = (TestDir == ".") ? PkgRoot : (PkgRoot / TestDir);
         return scanInkFilesRecursive(PkgRoot, UiRoot, {}, IsExplicit);
     }
 
     std::expected<std::vector<UiSourceGroup>, core::Diagnostic> PackageSourceDiscovery::groupUiSources(std::string_view OwnerPackageName, std::string_view UiRootDir, std::span<const std::string> UiSourceFiles)
     {
         (void)OwnerPackageName;
-        const fs::path UiRoot = fromUtf8Path(UiRootDir);
+        INK_TRY_ASSIGN(const auto UiRoot, workspacePath(UiRootDir));
         std::map<std::string, UiSourceGroup, std::less<>> GroupsByName;
         std::unordered_map<std::string, bool> GroupIsDir;
 
         for (const std::string& FilePath : UiSourceFiles)
         {
-            const fs::path Full = fromUtf8Path(FilePath);
+            INK_TRY_ASSIGN(const auto Full, workspacePath(FilePath));
             const fs::path Rel = Full.lexically_relative(UiRoot);
             const auto Segs = splitSegments(utf8Path(Rel));
             INK_RETURN_UNEXPECTED_IF(Segs.empty(), discoveryError(FilePath, "UI source file is outside UI root directory"));
@@ -321,7 +306,7 @@ namespace ink::toolchain::workspace
             else
             {
                 GroupName = Segs.front();
-                GroupRootDir = utf8Path(UiRoot / fromUtf8Path(GroupName));
+                GroupRootDir = utf8Path(UiRoot / core::validatedPath(GroupName));
             }
 
             if (isReservedStdPackageName(GroupName))
@@ -370,14 +355,14 @@ namespace ink::toolchain::workspace
         PackageSourceDiscoveryResult Result;
         INK_TRY_ASSIGN(Result.SourceFiles, ManifestLoader::discoverPackageSources(Package, IsUnitTestBuild));
 
-        const fs::path PkgRoot = fromUtf8Path(Package.RootDir);
+        const fs::path PkgRoot = core::validatedPath(Package.RootDir);
         if (DiscoverIntegration && !std::holds_alternative<DisabledTestRoot>(Package.IntegrationTests))
         {
             const std::string RelDir = std::holds_alternative<std::string>(Package.IntegrationTests) ? std::get<std::string>(Package.IntegrationTests) : std::string("tests");
             INK_TRY_ASSIGN(Result.IntegrationSourceFiles, ManifestLoader::discoverIntegrationSources(Package));
             if (!Result.IntegrationSourceFiles.empty() || std::holds_alternative<std::string>(Package.IntegrationTests))
             {
-                const fs::path IntRoot = (RelDir == ".") ? PkgRoot : (PkgRoot / fromUtf8Path(RelDir));
+                const fs::path IntRoot = (RelDir == ".") ? PkgRoot : (PkgRoot / core::validatedPath(RelDir));
                 Result.IntegrationRootDir = utf8Path(IntRoot);
             }
         }
@@ -388,7 +373,7 @@ namespace ink::toolchain::workspace
             INK_TRY_ASSIGN(Result.UiSourceFiles, ManifestLoader::discoverUiSources(Package));
             if (!Result.UiSourceFiles.empty() || std::holds_alternative<std::string>(Package.UiTests))
             {
-                const fs::path UiRoot = (RelDir == ".") ? PkgRoot : (PkgRoot / fromUtf8Path(RelDir));
+                const fs::path UiRoot = (RelDir == ".") ? PkgRoot : (PkgRoot / core::validatedPath(RelDir));
                 Result.UiRootDir = utf8Path(UiRoot);
                 INK_TRY_ASSIGN(Result.UiGroups, groupUiSources(Package.Name, *Result.UiRootDir, Result.UiSourceFiles));
             }
@@ -401,7 +386,7 @@ namespace ink::toolchain::workspace
             for (const std::string& File : Files)
             {
                 std::error_code Ec;
-                const fs::path Norm = fs::weakly_canonical(fromUtf8Path(File), Ec);
+                const fs::path Norm = fs::weakly_canonical(core::validatedPath(File), Ec);
                 const std::string Key = Ec ? File : utf8Path(Norm);
                 const auto [It, Inserted] = SeenPathToRoot.emplace(Key, std::string(RootLabel));
                 if (!Inserted)
@@ -439,7 +424,7 @@ namespace ink::toolchain::workspace
         Accepted.reserve(Sorted.size());
         for (const auto& Entry : Sorted)
         {
-            const fs::path Path = fromUtf8Path(Entry.PhysicalPath);
+            INK_TRY_ASSIGN(const auto Path, workspacePath(Entry.PhysicalPath));
             auto Inserted = PhysicalSet.insert(Path);
             if (!Inserted)
             {
@@ -452,7 +437,7 @@ namespace ink::toolchain::workspace
                 for (const auto* Prev : Accepted)
                 {
                     Ec.clear();
-                    if (fs::equivalent(fromUtf8Path(Prev->PhysicalPath), Path, Ec) && !Ec)
+                    if (fs::equivalent(core::validatedPath(Prev->PhysicalPath), Path, Ec) && !Ec)
                     {
                         FirstOwner = Prev->CanonicalModulePath + " (" + Prev->PhysicalPath + ")";
                         break;

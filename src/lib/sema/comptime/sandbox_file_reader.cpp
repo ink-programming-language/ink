@@ -131,12 +131,6 @@ namespace ink::sema
             }
             return true;
         }
-
-        std::uint64_t targetIsizeMax(const target::TargetContext& Target) noexcept
-        {
-            const unsigned Bits = static_cast<unsigned>(Target.pointerWidth());
-            return (std::uint64_t{1U} << (Bits - 1U)) - 1U;
-        }
     } // namespace
 
     SandboxFileReader::SandboxFileReader(SemaSession& Session)
@@ -161,32 +155,16 @@ namespace ink::sema
 
     std::expected<SandboxFileReader::ResolvedFileAccess, core::Diagnostic> SandboxFileReader::resolveAndCheckAccess(std::string_view RawPath, FileReadKind Kind, ModuleId BaseModule, ModuleId ConsumingModule, core::SourceId CallSource, core::SourceRange CallSpan)
     {
-        const auto& Options = Session.options();
         const ModuleInterface* BaseMod = Session.getModule(BaseModule);
-        const std::string SourcePkg = BaseMod ? std::string(BaseMod->packageName()) : Options.CurrentPackageName;
-        const std::string ExecutingPkg = Options.CurrentPackageName;
-
         const auto* SrcMod = Session.getSourceModule(BaseModule);
-        std::string PackageRootUtf8;
-        if (const auto It = Options.PackageResourceRoots.find(SourcePkg); It != Options.PackageResourceRoots.end())
-        {
-            PackageRootUtf8 = It->second;
-        }
-        else if (SrcMod && SourcePkg == ExecutingPkg)
-        {
-            PackageRootUtf8 = Options.PackageRootDir;
-        }
-        const auto NativeRoot = core::pathFromUtf8(PackageRootUtf8);
-        const auto NativeRaw = core::pathFromUtf8(RawPath);
-        if (!NativeRoot || NativeRoot->empty())
-        {
-            return std::unexpected(makeError<core::DiagnosticKind::SemaSandboxResourceRootUnavailable>(CallSource, CallSpan, SourcePkg));
-        }
-        if (!NativeRaw)
-        {
-            return std::unexpected(makeError<core::DiagnosticKind::SemaSandboxOutsidePackageDenied>(CallSource, CallSpan, RawPath));
-        }
-
+        ExternalFileDepEntry Entry;
+        Entry.CallSource = CallSource;
+        Entry.BaseModule = BaseModule;
+        Entry.ConsumingModule = ConsumingModule;
+        Entry.SourcePackage = BaseMod ? std::string(BaseMod->packageName()) : Session.options().CurrentPackageName;
+        Entry.ExecutingPackage = Session.options().CurrentPackageName;
+        Entry.ReadKind = Kind;
+        Entry.RawPath = RawPath;
         // Interface-backed modules may only have the token's source identity. Rebase
         // package-relative identities at the mounted resource root, never the cwd.
         std::string_view FileName = SrcMod ? SrcMod->physicalFileKey() : std::string_view{};
@@ -197,12 +175,59 @@ namespace ink::sema
                 FileName = Buf->name();
             }
         }
-        const auto File = core::pathFromUtf8(FileName);
-        if ((!File || File->empty()) && !NativeRaw->is_absolute())
+        return resolvePath(std::move(Entry), FileName, CallSpan);
+    }
+
+    std::expected<SandboxFileReader::ResolvedFileAccess, core::Diagnostic> SandboxFileReader::resolvePath(ExternalFileDepEntry Entry, std::optional<std::string_view> SourceFile, core::SourceRange CallSpan)
+    {
+        const auto& Options = Session.options();
+        const auto& SourcePkg = Entry.SourcePackage;
+        const auto& ExecutingPkg = Entry.ExecutingPackage;
+        const auto& RawPath = Entry.RawPath;
+        const auto CallSource = Entry.CallSource;
+        const auto Root = Options.PackageResourceRoots.find(SourcePkg);
+        const bool UsePackageRoot = SourcePkg == ExecutingPkg && (!SourceFile || Session.getSourceModule(Entry.BaseModule));
+        const auto NativeRoot = core::pathFromUtf8(Root != Options.PackageResourceRoots.end() ? Root->second : UsePackageRoot ? Options.PackageRootDir
+                                                                                                                              : std::string{});
+        const auto NativeRaw = core::pathFromUtf8(RawPath);
+        if (!NativeRoot || NativeRoot->empty())
         {
             return std::unexpected(makeError<core::DiagnosticKind::SemaSandboxResourceRootUnavailable>(CallSource, CallSpan, SourcePkg));
         }
-        const auto BaseDir = File ? (*NativeRoot / File->parent_path()) : *NativeRoot;
+        if (!NativeRaw)
+        {
+            return std::unexpected(makeError<core::DiagnosticKind::SemaSandboxOutsidePackageDenied>(CallSource, CallSpan, RawPath));
+        }
+        fs::path BaseDir;
+        if (SourceFile)
+        {
+            const auto File = core::pathFromUtf8(*SourceFile);
+            if ((!File || File->empty()) && !NativeRaw->is_absolute())
+            {
+                return std::unexpected(makeError<core::DiagnosticKind::SemaSandboxResourceRootUnavailable>(CallSource, CallSpan, SourcePkg));
+            }
+            BaseDir = File ? (*NativeRoot / File->parent_path()) : *NativeRoot;
+            // Preserve the original lexical base so a changed symlink is resolved again on replay.
+            std::error_code Ec;
+            const auto AbsoluteRoot = fs::absolute(*NativeRoot, Ec);
+            if (!Ec)
+            {
+                const auto AbsoluteBase = fs::absolute(BaseDir, Ec);
+                if (!Ec)
+                {
+                    Entry.BaseDirectory = core::pathToUtf8(AbsoluteBase.lexically_relative(AbsoluteRoot)).value_or("");
+                }
+            }
+        }
+        else
+        {
+            const auto Relative = core::pathFromUtf8(Entry.BaseDirectory);
+            if (!Relative || Relative->empty() || Relative->has_root_path())
+            {
+                return std::unexpected(makeError<core::DiagnosticKind::SemaSandboxResourceRootUnavailable>(CallSource, CallSpan, SourcePkg));
+            }
+            BaseDir = *NativeRoot / *Relative;
+        }
 
         const PackageFilePermission SourceAccess = lookupPermission(Options, SourcePkg);
         const PackageFilePermission ExecAccess = lookupPermission(Options, ExecutingPkg);
@@ -222,18 +247,11 @@ namespace ink::sema
             return std::unexpected(makeError<core::DiagnosticKind::SemaSandboxOutsidePackageDenied>(CallSource, CallSpan, RawPath));
         }
 
+        Entry.SourceAccess = SourceAccess;
+        Entry.ExecutionAccess = ExecAccess;
+        Entry.ResolvedCanonicalPath = core::pathToUtf8(ResolvedTarget).value_or("");
         ResolvedFileAccess Result;
-        Result.Entry.CallSource = CallSource;
-        Result.Entry.BaseModule = BaseModule;
-        Result.Entry.ConsumingModule = ConsumingModule;
-        Result.Entry.SourcePackage = SourcePkg;
-        Result.Entry.ExecutingPackage = ExecutingPkg;
-        Result.Entry.SourceAccess = SourceAccess;
-        Result.Entry.ExecutionAccess = ExecAccess;
-        Result.Entry.ReadKind = Kind;
-        Result.Entry.RawPath = std::string(RawPath);
-        Result.Entry.BaseDirectory = core::pathToUtf8(resolveWithMissingTail(BaseDir)).value_or("");
-        Result.Entry.ResolvedCanonicalPath = core::pathToUtf8(ResolvedTarget).value_or("");
+        Result.Entry = std::move(Entry);
         Result.TargetPath = ResolvedTarget;
         return Result;
     }
@@ -262,7 +280,7 @@ namespace ink::sema
             return Finish(std::nullopt);
         }
         const std::uintmax_t FileSize = fs::file_size(Access.TargetPath, Ec);
-        const std::uint64_t MaxTargetSize = targetIsizeMax(Session.target());
+        const std::uint64_t MaxTargetSize = Session.target().maximumSignedPointerSizeValue();
         if (Ec || FileSize > MaxTargetSize)
         {
             return Finish(std::nullopt);
@@ -298,9 +316,23 @@ namespace ink::sema
         INK_RETURN_IF(Index >= Deps.size(), false);
         const auto& Old = Deps[Index];
         auto Access = resolveAndCheckAccess(Old.RawPath, Old.ReadKind, Old.BaseModule, ConsumingModule, Old.CallSource, {});
-        INK_RETURN_IF(!Access || Access->Entry.ResolvedCanonicalPath != Old.ResolvedCanonicalPath || Access->Entry.BaseDirectory != Old.BaseDirectory, false);
-        INK_RETURN_IF(!performRead(*Access, false), false);
-        return Old.ReadSucceeded == Access->Entry.ReadSucceeded && Old.ContentSize == Access->Entry.ContentSize && Old.ContentSha256 == Access->Entry.ContentSha256;
+        return Access && Access->Entry.BaseDirectory == Old.BaseDirectory && matchesObservation(*Access, Old);
+    }
+
+    bool SandboxFileReader::replayDependency(const ExternalFileDepEntry& Old)
+    {
+        INK_RETURN_IF(Old.ExecutingPackage != Session.options().CurrentPackageName || Old.SourcePackage.empty() || Old.ResolvedCanonicalPath.empty(), false);
+        auto Access = resolvePath(Old, std::nullopt, {});
+        return Access && matchesObservation(*Access, Old);
+    }
+
+    bool SandboxFileReader::matchesObservation(ResolvedFileAccess& Access, const ExternalFileDepEntry& Old)
+    {
+        INK_RETURN_IF(Access.Entry.ResolvedCanonicalPath != Old.ResolvedCanonicalPath, false);
+        Access.Entry.ContentSize = 0;
+        Access.Entry.ContentSha256 = {};
+        INK_RETURN_IF(!performRead(Access, false), false);
+        return Old.ReadSucceeded == Access.Entry.ReadSucceeded && Old.ContentSize == Access.Entry.ContentSize && Old.ContentSha256 == Access.Entry.ContentSha256;
     }
 
     std::expected<std::optional<std::string>, core::Diagnostic> SandboxFileReader::readUtf8File(std::string_view RawPath, ModuleId BaseModule, ModuleId ConsumingModule, core::SourceId CallSource, core::SourceRange CallSpan)

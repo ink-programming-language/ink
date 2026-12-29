@@ -164,6 +164,24 @@ using Number = i32;
         EXPECT_FALSE(Harness.hasDiagnostic(core::DiagnosticKind::SemaTypeAliasNotAType));
     }
 
+    // iface-polymorphism: aliases denote the same unsized interface, while pointers, borrows and forward bindings are valid views.
+    TEST(TypeResolutionTest, RejectsBareInterfaceByValue)
+    {
+        for (const auto* Use : {"func bad(x: Alias) -> void {}", "struct Bad { var x: Alias; }", "using Bad = tuple[Alias];"})
+        {
+            SemaTestHarness Harness;
+            const std::string Source = std::string("interface I {} using Alias = I; ") + Use;
+            SCOPED_TRACE(Source);
+            ASSERT_TRUE(Harness.addSourceModule("app", Source));
+            ASSERT_FALSE(Harness.compile().Succeeded);
+            INK_ASSERT_OK_AND_ASSIGN(const auto* Diag, Harness.findUniqueDiagnostic(core::DiagnosticKind::SemaBareInterfaceByValue));
+            EXPECT_EQ(core::sourceTextInRange(Source, Diag->Span), "Alias");
+        }
+        SemaTestHarness Valid;
+        ASSERT_TRUE(Valid.addSourceModule("app", "interface I {} struct S : I {} func accept(p: *I, r: &const I) -> void {} template[T: type] func relay(forward f: I, x: T) -> void {}"));
+        EXPECT_TRUE(Valid.compile().Succeeded) << Valid.dumpDiagnostics();
+    }
+
     // Test-only declarations are excluded before body checking under either attribute spelling.
     TEST(TypeResolutionTest, RecognizesQualifiedAndShortBuiltinAttributes)
     {

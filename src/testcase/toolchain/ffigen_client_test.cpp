@@ -369,6 +369,17 @@ namespace
             ASSERT_FALSE(Res.has_value());
             ink::test::expectDiagnostic(Res.error(), ink::core::DiagnosticKind::ToolFfiImportUnsupported);
         }
+
+        // 3. Regex-like '.+' allowlist pattern matches one-or-more characters (not empty suffix).
+        {
+            ffi::HeaderImportOptions Opts;
+            Opts.BlocklistItems.push_back("^bad_bits_by_val$");
+            Opts.AllowlistFunctions.push_back("^add_.+");
+            auto Res = ffi::ClangHeaderImporter::importHeader(utf8Path(HeaderPath), Opts);
+            ASSERT_TRUE(Res.has_value());
+            EXPECT_NE(Res->find("public func add_points("), std::string::npos);
+            EXPECT_EQ(Res->find("public func touch_bits("), std::string::npos);
+        }
     }
 #endif
 } // namespace

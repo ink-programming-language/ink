@@ -5,18 +5,27 @@
 #include "ink/core/config/request_config.h"
 #include "ink/core/diagnostic/diagnostic.h"
 #include "ink/core/support/native_path.h"
+#include "ink/core/syntax/syntax_kinds.h"
 #include "ink/target/target_context.h"
+#include "ink/toolchain/cli/option_parser.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
+
+namespace ink::toolchain::manager
+{
+    class SysrootGenerationLease;
+}
 
 namespace ink::toolchain::driver
 {
@@ -32,11 +41,7 @@ namespace ink::toolchain::driver
     std::optional<DriverBootstrapMode> parseBootstrapMode(std::string_view Text) noexcept;
     std::string_view bootstrapModeName(DriverBootstrapMode Mode) noexcept;
 
-    enum class DriverBuildMode : std::uint8_t
-    {
-        Debug = 0,
-        Release = 1,
-    };
+    using DriverBuildMode = core::BuildMode;
 
     std::optional<DriverBuildMode> parseDriverBuildMode(std::string_view Text) noexcept;
     std::string_view driverBuildModeName(DriverBuildMode Mode) noexcept;
@@ -71,6 +76,7 @@ namespace ink::toolchain::driver
             CrateType Kind;
             std::string_view Name;
             bool Supported;
+            std::span<const EmitKind> DefaultOutputs;
     };
 
     std::span<const CrateDescriptor> crateDescriptors() noexcept;
@@ -116,6 +122,7 @@ namespace ink::toolchain::driver
     class ConfigLimitOverrides final
     {
         public:
+            std::expected<void, core::Diagnostic> set(core::ConfigKind Kind, std::string Value);
             std::expected<void, core::Diagnostic> parseAndAddOverride(std::string_view KeyEqualsValue);
             const core::RequestLimitOverrides& rawOverrides() const noexcept;
             std::expected<core::ResolvedRequestConfig, core::Diagnostic> resolve(const core::ConfigEnvironmentSnapshot& Env, std::optional<std::string_view> ExplicitInkVersion = std::nullopt) const;
@@ -133,6 +140,27 @@ namespace ink::toolchain::driver
             std::vector<std::string> MachineFeatures;
             bool IsAot = true;
     };
+
+    struct ConfigOverrideValue
+    {
+            std::string Key;
+            std::variant<bool, std::int64_t, std::string> Value;
+    };
+
+    std::expected<ConfigOverrideValue, core::Diagnostic> parseConfigOverride(std::string_view Raw);
+
+    void registerTargetSpecOptions(cli::OptionParser& Parser, TargetSpecInput& Target, bool IncludeCpuAndFeatures = true);
+
+    struct CodegenOptionBindings
+    {
+            std::function<void(codegen::CodeGenOptLevel)> SetOptLevel;
+            std::function<void(codegen::DebugInfoLevel)> SetDebugInfo;
+            std::function<void(codegen::RelocModelKind)> SetRelocModel;
+            std::function<void(codegen::CodeModelKind)> SetCodeModel;
+            bool SupportShortDebugFlag = false;
+    };
+
+    void registerCodegenOptions(cli::OptionParser& Parser, CodegenOptionBindings Bindings);
 
     struct ResolvedTargetSpec
     {
@@ -175,6 +203,7 @@ namespace ink::toolchain::driver
             std::optional<std::filesystem::path> CoreInkMetaPath;
             std::optional<std::filesystem::path> RuntimeStaticLibPath;
             std::vector<std::pair<std::string, std::filesystem::path>> StdPackages;
+            std::shared_ptr<const manager::SysrootGenerationLease> Generation;
     };
 
     class SysrootLocator final

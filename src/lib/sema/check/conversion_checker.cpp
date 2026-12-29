@@ -61,23 +61,12 @@ namespace ink::sema
     bool ConversionChecker::isDerivedClassOf(const SemaSession& Session, hir::TypeId Derived, hir::TypeId Base) noexcept
     {
         INK_RETURN_IF(!Derived.valid() || !Base.valid() || Derived == Base, false);
-        hir::TypeId Cur = Derived;
-        for (std::size_t Depth = 0U; Depth < 1024U; ++Depth)
-        {
-            const auto* Info = Session.layoutTable().findNominalInfo(Cur);
-            INK_RETURN_IF(!Info || !Info->DirectBaseType.valid(), false);
-            INK_RETURN_IF(Info->DirectBaseType == Base, true);
-            Cur = Info->DirectBaseType;
-        }
-        return false;
+        return Session.isDerivedOrSameClass(Derived, Base);
     }
 
     bool ConversionChecker::implementsInterface(const SemaSession& Session, hir::TypeId Type, hir::TypeId Iface) noexcept
     {
-        INK_RETURN_IF(!Type.valid() || !Iface.valid() || Type == Iface, false);
-        const auto* Hier = Session.findNominalHierarchy(Type);
-        INK_RETURN_IF(!Hier, false);
-        return std::ranges::contains(Hier->AllInterfaces, Iface);
+        return Session.implementsInterface(Type, Iface);
     }
 
     bool ConversionChecker::isFinalClass(const SemaSession& Session, hir::TypeId Type) noexcept

@@ -1,10 +1,11 @@
 #include "ink/core/support/native_path.h"
 
+#include "ink/core/support/core_define.h"
 #include "ink/core/support/expected.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/core/support/unicode.h"
 
-#if defined(_WIN32)
+#if INK_PLATFORM_WINDOWS
 #include <climits>
 #include <windows.h>
 #else
@@ -22,7 +23,7 @@ namespace ink::core
 
         std::optional<FileIdentity> fileIdentity(const std::filesystem::path& Path)
         {
-#ifdef _WIN32
+#if INK_PLATFORM_WINDOWS
             const auto Handle = CreateFileW(Path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
             INK_RETURN_IF(Handle == INVALID_HANDLE_VALUE, std::nullopt);
             BY_HANDLE_FILE_INFORMATION Info{};
@@ -68,7 +69,7 @@ namespace ink::core
         return true;
     }
 
-#if defined(_WIN32)
+#if INK_PLATFORM_WINDOWS
     std::expected<std::wstring, std::errc> wideFromUtf8(std::string_view Text)
     {
         INK_RETURN_IF(Text.empty(), std::wstring{});
@@ -112,7 +113,7 @@ namespace ink::core
 
     std::expected<std::filesystem::path, std::errc> pathFromUtf8(std::string_view Text)
     {
-#if defined(_WIN32)
+#if INK_PLATFORM_WINDOWS
         INK_TRY_ASSIGN(auto Wide, wideFromUtf8(Text));
         return std::filesystem::path(std::move(Wide));
 #else
@@ -121,9 +122,16 @@ namespace ink::core
 #endif
     }
 
+    std::filesystem::path validatedPath(std::string_view Text)
+    {
+        auto Path = pathFromUtf8(Text);
+        INK_PANIC_IF(!Path, "validatedPath requires a prevalidated UTF-8 string without NUL");
+        return std::move(*Path);
+    }
+
     std::expected<std::string, std::errc> pathToUtf8(const std::filesystem::path& Path)
     {
-#if defined(_WIN32)
+#if INK_PLATFORM_WINDOWS
         return wideToUtf8(Path.native());
 #else
         INK_TRY(checkPath(Path.native()));

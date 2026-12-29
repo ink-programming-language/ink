@@ -1,6 +1,8 @@
 #ifndef INK_CORE_NAME_MODULE_NAMES_H
 #define INK_CORE_NAME_MODULE_NAMES_H
 
+#include "ink/core/support/ascii.h"
+
 #include <string_view>
 
 namespace ink::core
@@ -11,30 +13,19 @@ namespace ink::core
     inline constexpr std::string_view CoreModulePath = "std.core";
     inline constexpr auto CoreModule = CoreModulePath.substr(BuiltinPackage.size() + 1U);
     inline constexpr std::string_view ConcurrencyModulePath = "std.concurrency";
+    inline constexpr std::string_view TaskModulePath = "std.task";
+    inline constexpr std::string_view IterModulePath = "std.iter";
+    inline constexpr std::string_view CollectionsModulePath = "std.collections";
+    inline constexpr std::string_view MathModulePath = "std.math";
+    inline constexpr std::string_view MemoryModulePath = "std.memory";
 
     inline constexpr std::string_view DirectoryModuleFile = "mod.ink";
     inline constexpr auto DirectoryModuleName = DirectoryModuleFile.substr(0, DirectoryModuleFile.find('.'));
 
-    inline bool asciiCaseInsensitiveEquals(std::string_view Left, std::string_view Right) noexcept
-    {
-        if (Left.size() != Right.size())
-        {
-            return false;
-        }
-        for (std::size_t I = 0; I < Left.size(); ++I)
-        {
-            const unsigned char A = static_cast<unsigned char>(Left[I]);
-            const unsigned char B = static_cast<unsigned char>(Right[I]);
-            const unsigned char LowA = (A >= 'A' && A <= 'Z') ? static_cast<unsigned char>(A - 'A' + 'a') : A;
-            const unsigned char LowB = (B >= 'A' && B <= 'Z') ? static_cast<unsigned char>(B - 'A' + 'a') : B;
-            if (LowA != LowB)
-            {
-                return false;
-            }
-        }
-        return true;
-    }
-
+    inline constexpr std::string_view DefaultPackageSemVer = "0.1.0";
+    inline constexpr std::string_view ManifestFileName = "ink.toml";
+    inline constexpr std::string_view LockfileFileName = "ink.lock";
+    inline constexpr std::string_view FormatConfigFileName = ".inkfmt.toml";
 } // namespace ink::core
 
 #endif
