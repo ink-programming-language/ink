@@ -67,7 +67,9 @@ namespace ink::core::test
         const auto Colored = StructuredDiagnosticFormatter(Sources, DiagnosticOutputStyle::Human, true).formatDiagnostic(Warning);
         const auto Plain = StructuredDiagnosticFormatter(Sources, DiagnosticOutputStyle::Human, false).formatDiagnostic(Warning);
         EXPECT_NE(Colored.find("\x1b[1;33mwarning[INK-S9001]\x1b[0m"), std::string::npos);
+        EXPECT_NE(Colored.find("\x1b[1;33m^\x1b[0m"), std::string::npos);
         EXPECT_EQ(withoutColor(Colored), Plain);
+        EXPECT_EQ(Plain.find("[bytes"), std::string::npos);
         EXPECT_NE(Plain.find("main.ink:2:5:"), std::string::npos);
         EXPECT_NE(Plain.find("lib/dep.ink:2:3:"), std::string::npos);
         EXPECT_NE(Plain.find("main.ink:1:1: note:"), std::string::npos);
@@ -77,6 +79,48 @@ namespace ink::core::test
         EXPECT_EQ(Short.find(" | "), std::string::npos);
         EXPECT_EQ(Short.find("[bytes"), std::string::npos);
         EXPECT_NE(Short.find("main.ink:2:5: warning[INK-S9001]: unused variable 'y'\n"), std::string::npos);
+    }
+
+    // Sourceless CLI diagnostics omit synthetic filenames and append one usage hint only in Human batch output.
+    TEST(StructuredDiagnosticFormatterTest, OmitsUnknownPrefixAndAddsCliUsageHintInHumanBatch)
+    {
+        SourceManager Sources;
+        const std::array CliErrors = {
+            makeDiagnostic<DiagnosticKind::DriverInvalidArgument>({}, "-i", "unknown option"),
+            makeDiagnostic<DiagnosticKind::DriverMissingInput>({}, "inkc", "no input source files specified"),
+        };
+
+        const auto PlainHuman = StructuredDiagnosticFormatter(Sources, DiagnosticOutputStyle::Human, false).formatBatch(CliErrors, "inkc", "0.1.0");
+        ASSERT_EQ(PlainHuman.size(), 3U);
+        EXPECT_EQ(PlainHuman[0], "error[INK-D0001]: invalid command-line option '-i': unknown option");
+        EXPECT_EQ(PlainHuman[1], "error[INK-D0002]: missing required input for 'inkc': no input source files specified");
+        EXPECT_EQ(PlainHuman[2], "note: run 'inkc --help' for usage");
+
+        const auto ColoredHuman = StructuredDiagnosticFormatter(Sources, DiagnosticOutputStyle::Human, true).formatBatch(CliErrors, "inkc", "0.1.0");
+        ASSERT_EQ(ColoredHuman.size(), 3U);
+        EXPECT_EQ(ColoredHuman[0], "\x1b[1;31merror[INK-D0001]\x1b[0m: invalid command-line option '-i': unknown option");
+        EXPECT_EQ(ColoredHuman[2], "\x1b[1;36mnote\x1b[0m: run 'inkc --help' for usage");
+        EXPECT_EQ(withoutColor(ColoredHuman[0]), PlainHuman[0]);
+        EXPECT_EQ(withoutColor(ColoredHuman[2]), PlainHuman[2]);
+
+        const auto ShortBatch = StructuredDiagnosticFormatter(Sources, DiagnosticOutputStyle::Short, false).formatBatch(CliErrors, "inkc", "0.1.0");
+        ASSERT_EQ(ShortBatch.size(), 2U);
+        EXPECT_EQ(ShortBatch[0], "error[INK-D0001]: invalid command-line option '-i': unknown option");
+        EXPECT_EQ(ShortBatch[1], "error[INK-D0002]: missing required input for 'inkc': no input source files specified");
+
+        const auto JsonBatch = StructuredDiagnosticFormatter(Sources, DiagnosticOutputStyle::JsonLines, true).formatBatch(CliErrors, "inkc", "0.1.0");
+        ASSERT_EQ(JsonBatch.size(), 2U);
+        for (const std::string& Line : JsonBatch)
+        {
+            const auto Record = parseObject(Line);
+            ASSERT_TRUE(Record);
+            EXPECT_EQ(Record->get("location")->kind(), llvm::json::Value::Null);
+        }
+
+        const std::array NonCli = {makeDiagnostic<DiagnosticKind::SemaUndefinedSymbol>({}, "foo")};
+        const auto NonCliBatch = StructuredDiagnosticFormatter(Sources, DiagnosticOutputStyle::Human, false).formatBatch(NonCli, "inkc", "0.1.0");
+        ASSERT_EQ(NonCliBatch.size(), 1U);
+        EXPECT_EQ(NonCliBatch[0], "error[INK-S0201]: use of undeclared identifier 'foo'");
     }
 
     // External paths and arguments cannot inject terminal controls or malformed bytes into text diagnostics.

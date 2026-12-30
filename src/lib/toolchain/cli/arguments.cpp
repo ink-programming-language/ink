@@ -13,9 +13,11 @@
 #include <cstdlib>
 
 #if defined(_WIN32)
-#include <io.h>
 #include <windows.h>
 #include <shellapi.h>
+#ifndef ENABLE_VIRTUAL_TERMINAL_PROCESSING
+#define ENABLE_VIRTUAL_TERMINAL_PROCESSING 0x0004
+#endif
 #elif defined(__APPLE__)
 #include <mach-o/dyld.h>
 #include <unistd.h>
@@ -95,23 +97,43 @@ namespace ink::toolchain::cli
         return core::resolveExecutablePath(FallbackArgv0);
     }
 
+#if defined(_WIN32)
+    namespace
+    {
+        bool enableWindowsStderrVirtualTerminal() noexcept
+        {
+            const HANDLE Handle = GetStdHandle(STD_ERROR_HANDLE);
+            INK_RETURN_IF(Handle == nullptr || Handle == INVALID_HANDLE_VALUE, false);
+            DWORD Mode = 0;
+            INK_RETURN_IF(GetConsoleMode(Handle, &Mode) == 0, false);
+            INK_RETURN_IF((Mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0, true);
+            INK_RETURN_IF(SetConsoleMode(Handle, Mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) == 0, false);
+            DWORD UpdatedMode = 0;
+            return GetConsoleMode(Handle, &UpdatedMode) != 0 && (UpdatedMode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0;
+        }
+    } // namespace
+#endif
+
     bool useColor(ink::core::DiagnosticOutputStyle Style, ink::core::ColorPolicy Policy) noexcept
     {
         using namespace ink::core;
         INK_RETURN_IF(Style == DiagnosticOutputStyle::Sarif210 || Style == DiagnosticOutputStyle::JsonLines || Policy == ColorPolicy::Never, false);
-        INK_RETURN_IF(Policy == ColorPolicy::Always, true);
-#if defined(_WIN32)
-        constexpr int StandardErrorDescriptor = 2;
-        const bool IsTty = _isatty(StandardErrorDescriptor) != 0;
-#else
-        const bool IsTty = isatty(STDERR_FILENO) != 0;
-#endif
-        if (!IsTty)
+        if (Policy == ColorPolicy::Always)
         {
-            return false;
+#if defined(_WIN32)
+            (void)enableWindowsStderrVirtualTerminal();
+#endif
+            return true;
         }
         const auto NoColor = core::readEnvUtf8("NO_COLOR");
-        return !NoColor || NoColor->empty();
+        INK_RETURN_IF(NoColor && !NoColor->empty(), false);
+        const auto Term = core::readEnvUtf8("TERM");
+        INK_RETURN_IF(Term && *Term == "dumb", false);
+#if defined(_WIN32)
+        return enableWindowsStderrVirtualTerminal();
+#else
+        return isatty(STDERR_FILENO) != 0;
+#endif
     }
 
     core::Diagnostic invalidOption(std::string_view Flag, std::string Reason)

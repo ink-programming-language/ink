@@ -139,4 +139,39 @@ namespace ink::toolchain::test
         ASSERT_TRUE(InstalledFlag.Exited);
         EXPECT_FALSE(InstalledFlag.Stderr.contains("INK-D0001")) << InstalledFlag.Stderr;
     }
+
+    // Human CLI invocation errors omit synthetic unknown filenames, suppress ANSI escapes on piped stderr, and include a help hint.
+    TEST(CliContractTest, HumanCliErrorsOmitUnknownPrefixSuppressPipedColorAndHintHelp)
+    {
+        const auto UnknownOpt = runProcess(INK_TEST_INKC_EXE, {"-i", "missing.ink", "-S"});
+        ASSERT_TRUE(UnknownOpt.Exited);
+        EXPECT_EQ(UnknownOpt.ExitCode, ToolExitCode::InvocationFailed);
+        EXPECT_TRUE(UnknownOpt.Stdout.empty()) << UnknownOpt.Stdout;
+        EXPECT_TRUE(UnknownOpt.Stderr.starts_with("error[INK-D0001]: ")) << UnknownOpt.Stderr;
+        EXPECT_FALSE(UnknownOpt.Stderr.contains("<unknown>")) << UnknownOpt.Stderr;
+        EXPECT_FALSE(UnknownOpt.Stderr.contains('\x1b')) << UnknownOpt.Stderr;
+        EXPECT_TRUE(UnknownOpt.Stderr.contains("note: run 'inkc --help' for usage")) << UnknownOpt.Stderr;
+
+        const auto MissingInput = runProcess(INK_TEST_INKC_EXE, {});
+        ASSERT_TRUE(MissingInput.Exited);
+        EXPECT_EQ(MissingInput.ExitCode, ToolExitCode::InvocationFailed);
+        EXPECT_TRUE(MissingInput.Stderr.starts_with("error[INK-D0002]: ")) << MissingInput.Stderr;
+        EXPECT_FALSE(MissingInput.Stderr.contains("<unknown>")) << MissingInput.Stderr;
+        EXPECT_FALSE(MissingInput.Stderr.contains('\x1b')) << MissingInput.Stderr;
+        EXPECT_TRUE(MissingInput.Stderr.contains("note: run 'inkc --help' for usage")) << MissingInput.Stderr;
+
+        const auto ForcedColor = runProcess(INK_TEST_INKC_EXE, {"--color=always", "-i"});
+        ASSERT_TRUE(ForcedColor.Exited);
+        EXPECT_EQ(ForcedColor.ExitCode, ToolExitCode::InvocationFailed);
+        EXPECT_TRUE(ForcedColor.Stderr.starts_with("\x1b[1;31merror[INK-D0001]\x1b[0m: ")) << ForcedColor.Stderr;
+        EXPECT_FALSE(ForcedColor.Stderr.contains("<unknown>")) << ForcedColor.Stderr;
+        EXPECT_TRUE(ForcedColor.Stderr.contains("\x1b[1;36mnote\x1b[0m: run 'inkc --help' for usage")) << ForcedColor.Stderr;
+
+        const auto ShortError = runProcess(INK_TEST_INKC_EXE, {"--error-format=short", "-i"});
+        ASSERT_TRUE(ShortError.Exited);
+        EXPECT_EQ(ShortError.ExitCode, ToolExitCode::InvocationFailed);
+        EXPECT_TRUE(ShortError.Stderr.starts_with("error[INK-D0001]: ")) << ShortError.Stderr;
+        EXPECT_FALSE(ShortError.Stderr.contains("<unknown>")) << ShortError.Stderr;
+        EXPECT_FALSE(ShortError.Stderr.contains("--help")) << ShortError.Stderr;
+    }
 } // namespace ink::toolchain::test

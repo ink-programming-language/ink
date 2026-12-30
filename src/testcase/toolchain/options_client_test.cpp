@@ -1,3 +1,5 @@
+#include "../core/support/environment_test_support.h"
+#include "ink/toolchain/cli/arguments.h"
 #include "ink/toolchain/cli/option_parser.h"
 #include "ink/toolchain/driver/arguments.h"
 
@@ -190,5 +192,33 @@ namespace ink::toolchain::driver::test
         EXPECT_EQ(Resolved->Sema.TemplateMaxInstantiationDepth, 44U);
         EXPECT_EQ(Resolved->Frontend.PreprocessorMaxNestingDepth, 33U);
         EXPECT_EQ(Resolved->Frontend.ParserMaxRecursionDepth, 222U);
+    }
+
+    // Color policy honors structured output formats, explicit overrides, NO_COLOR, and dumb terminals.
+    TEST(OptionsClientTest, UseColorRespectsFormatPolicyAndEnvironment)
+    {
+        using core::ColorPolicy;
+        using core::DiagnosticOutputStyle;
+
+        EXPECT_FALSE(cli::useColor(DiagnosticOutputStyle::JsonLines, ColorPolicy::Always));
+        EXPECT_FALSE(cli::useColor(DiagnosticOutputStyle::Sarif210, ColorPolicy::Always));
+        EXPECT_FALSE(cli::useColor(DiagnosticOutputStyle::Human, ColorPolicy::Never));
+        EXPECT_FALSE(cli::useColor(DiagnosticOutputStyle::Short, ColorPolicy::Never));
+        EXPECT_TRUE(cli::useColor(DiagnosticOutputStyle::Human, ColorPolicy::Always));
+        EXPECT_TRUE(cli::useColor(DiagnosticOutputStyle::Short, ColorPolicy::Always));
+
+        {
+            core::test::ScopedEnvironmentVariable NoColor("NO_COLOR");
+            ASSERT_TRUE(NoColor.set("1"));
+            EXPECT_FALSE(cli::useColor(DiagnosticOutputStyle::Human, ColorPolicy::Auto));
+            EXPECT_FALSE(cli::useColor(DiagnosticOutputStyle::Short, ColorPolicy::Auto));
+        }
+        {
+            core::test::ScopedEnvironmentVariable NoColor("NO_COLOR");
+            core::test::ScopedEnvironmentVariable Term("TERM");
+            ASSERT_TRUE(NoColor.set(nullptr));
+            ASSERT_TRUE(Term.set("dumb"));
+            EXPECT_FALSE(cli::useColor(DiagnosticOutputStyle::Human, ColorPolicy::Auto));
+        }
     }
 } // namespace ink::toolchain::driver::test

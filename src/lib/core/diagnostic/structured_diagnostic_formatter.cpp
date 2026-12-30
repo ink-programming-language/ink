@@ -72,7 +72,7 @@ namespace ink::core
             return Output;
         }
 
-        void appendSourcePreview(std::string& Output, const ResolvedLocation& Location)
+        void appendSourcePreview(std::string& Output, const ResolvedLocation& Location, std::string_view CaretColor, bool EnableAnsiColor)
         {
             const auto& Source = *Location.Source;
             const auto& Text = Source.text();
@@ -134,11 +134,12 @@ namespace ink::core
                 Output.append(NumberWidth, ' ');
                 Output.append(" | ");
                 Output.append(MarkerBegin, ' ');
-                Output.push_back('^');
+                std::string Marker(1U, '^');
                 if (MarkerEnd > MarkerBegin + 1U)
                 {
-                    Output.append(MarkerEnd - MarkerBegin - 1U, '~');
+                    Marker.append(MarkerEnd - MarkerBegin - 1U, '~');
                 }
+                Output.append(formatColoredLabel(Marker, CaretColor, EnableAnsiColor));
                 Output.push_back('\n');
             }
         }
@@ -164,23 +165,24 @@ namespace ink::core
             }
         }
 
-        void appendTextLocation(std::string& Output, const ResolvedLocation& Location, std::string_view Label, std::string_view Message, bool IncludePreview)
+        void appendTextLocation(std::string& Output, const ResolvedLocation& Location, std::string_view Label, std::string_view Color, bool EnableAnsiColor, std::string_view Message, bool IncludePreview)
         {
-            appendTextField(Output, Location.file());
-            if (Location.Line != 0)
+            if (Location.Source)
             {
-                Output += fmt::format(":{}:{}", Location.Line, Location.byteColumn());
+                appendTextField(Output, Location.file());
+                if (Location.Line != 0)
+                {
+                    Output += fmt::format(":{}:{}", Location.Line, Location.byteColumn());
+                }
+                Output += ": ";
             }
-            Output += fmt::format(": {}: ", Label);
+            Output += formatColoredLabel(Label, Color, EnableAnsiColor);
+            Output += ": ";
             appendTextField(Output, Message);
-            if (IncludePreview && Location.Span.isValid())
-            {
-                Output += fmt::format(" [bytes {}, {})", Location.Span.getBegin().getByteOffset(), Location.Span.getEnd().getByteOffset());
-            }
             Output.push_back('\n');
             if (IncludePreview && Location.Line != 0 && Location.Source->hasSourceText())
             {
-                appendSourcePreview(Output, Location);
+                appendSourcePreview(Output, Location, Color, EnableAnsiColor);
             }
         }
 
@@ -277,10 +279,10 @@ namespace ink::core
             const bool IsIce = Entry.classification() == DiagnosticClass::InternalCompilerError;
             const char* SeverityName = IsIce ? diagnosticClassName(DiagnosticClass::InternalCompilerError) : diagnosticSeverityName(Formatted.Severity);
             const auto Label = fmt::format("{}[{}]", SeverityName, Entry.code());
-            appendTextLocation(Output, PrimaryLoc, formatColoredLabel(Label, severityColor(Formatted.Severity), EnableAnsiColor), Formatted.Message, IncludePreview);
+            appendTextLocation(Output, PrimaryLoc, Label, severityColor(Formatted.Severity), EnableAnsiColor, Formatted.Message, IncludePreview);
             for (const auto& Note : Formatted.Notes)
             {
-                appendTextLocation(Output, resolveNote(Sources, PrimaryLoc, Note), formatColoredLabel("note", AnsiBoldCyan, EnableAnsiColor), Note.Message, IncludePreview);
+                appendTextLocation(Output, resolveNote(Sources, PrimaryLoc, Note), "note", AnsiBoldCyan, EnableAnsiColor, Note.Message, IncludePreview);
             }
             return Output;
         }
@@ -452,10 +454,25 @@ namespace ink::core
             }
             return Records;
         }
-        Records.reserve(Entries.size() + (Cancelled && Style == DiagnosticOutputStyle::JsonLines ? 1U : 0U));
+        Records.reserve(Entries.size() + 1U);
         for (const auto& Entry : Entries)
         {
             PushTrimmed(formatDiagnostic(Entry));
+        }
+        if (Style == DiagnosticOutputStyle::Human && !ToolName.empty())
+        {
+            const bool HasCliUsageError = std::ranges::any_of(Entries, [](const Diagnostic& Entry)
+                                                              {
+                                                                  return Entry.Kind == DiagnosticKind::DriverInvalidArgument || Entry.Kind == DiagnosticKind::DriverMissingInput;
+                                                              });
+            if (HasCliUsageError)
+            {
+                std::string Hint = formatColoredLabel("note", AnsiBoldCyan, EnableAnsiColor);
+                Hint += ": run '";
+                appendTextField(Hint, ToolName);
+                Hint += " --help' for usage";
+                Records.push_back(std::move(Hint));
+            }
         }
         if (Cancelled && Style == DiagnosticOutputStyle::JsonLines)
         {

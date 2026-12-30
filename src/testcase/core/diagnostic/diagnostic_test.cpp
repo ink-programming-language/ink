@@ -109,7 +109,7 @@ namespace ink::core::test
         DiagnosticEngine Engine(Sources);
         SuppressingConsumer Consumer;
         Engine.addConsumer(Consumer);
-        EXPECT_DEATH(Engine.reportICE<DiagnosticKind::ConfigNotFound>(Source, SourceRange::fromByteOffsets(3, 4), 300U), ::testing::AllOf(::testing::HasSubstr("fatal.ink:2:1: internal compiler error[INK-C0001]: configuration key 300 is not registered"), ::testing::HasSubstr("[bytes 3, 4)"), ::testing::HasSubstr("2 | !"), ::testing::HasSubstr("^"), ::testing::Not(::testing::HasSubstr("\n\npanic at "))));
+        EXPECT_DEATH(Engine.reportICE<DiagnosticKind::ConfigNotFound>(Source, SourceRange::fromByteOffsets(3, 4), 300U), ::testing::AllOf(::testing::HasSubstr("fatal.ink:2:1: internal compiler error[INK-C0001]: configuration key 300 is not registered"), ::testing::HasSubstr("2 | !"), ::testing::HasSubstr("^"), ::testing::Not(::testing::HasSubstr("\n\npanic at "))));
     }
 
     // A consumer cannot intercept or suppress an ICE before the engine prints and panics.

@@ -26,8 +26,8 @@ namespace ink::core::test
         }
     } // namespace
 
-    // Source identity, one-based byte coordinates and half-open offsets describe the diagnostic's registered file.
-    TEST(DiagnosticFormatterTest, RendersRegisteredSourceAndByteRange)
+    // Source identity and one-based byte coordinates describe the diagnostic's registered file cleanly without internal byte-range noise.
+    TEST(DiagnosticFormatterTest, RendersRegisteredSourceAndExcerpt)
     {
         SourceManager Sources;
         ASSERT_TRUE(Sources.tryAddSource("unrelated.ink", "not the diagnostic source").has_value());
@@ -36,8 +36,8 @@ namespace ink::core::test
         Entry.Source = Source;
 
         const std::string Text = formatHuman(Entry, Sources);
-        EXPECT_NE(Text.find("actual.ink:2:3: error[INK-PP0004]: invalid preprocessor condition: expected ';'"), std::string::npos);
-        EXPECT_NE(Text.find("[bytes 8, 11)"), std::string::npos);
+        EXPECT_NE(Text.find("actual.ink:2:3: error[INK-PP0004]: invalid preprocessor condition: expected ';'\n"), std::string::npos);
+        EXPECT_EQ(Text.find("[bytes"), std::string::npos);
         EXPECT_NE(Text.find("2 | alpha beta"), std::string::npos);
         EXPECT_NE(Text.find("^~~"), std::string::npos);
         EXPECT_EQ(Text.find("unrelated.ink"), std::string::npos);
@@ -84,7 +84,7 @@ namespace ink::core::test
 
         Entry.Span = SourceRange::fromByteOffsets(1, 11);
         const std::string AtLineBoundary = formatHuman(Entry, Sources);
-        EXPECT_NE(AtLineBoundary.find("[bytes 1, 11)"), std::string::npos);
+        EXPECT_EQ(AtLineBoundary.find("[bytes"), std::string::npos);
         EXPECT_NE(AtLineBoundary.find("2 | middle"), std::string::npos);
         EXPECT_EQ(AtLineBoundary.find("3 | last"), std::string::npos);
     }
@@ -117,8 +117,8 @@ namespace ink::core::test
         }
     }
 
-    // A missing or unknown source preserves byte offsets without fabricating a filename, line or excerpt.
-    TEST(DiagnosticFormatterTest, MissingSourceKeepsBytesWithoutCoordinates)
+    // A missing or unknown source omits any synthetic filename prefix, line coordinates and excerpt.
+    TEST(DiagnosticFormatterTest, MissingSourceOmitsUnknownPrefixAndCoordinates)
     {
         SourceManager Sources;
         ASSERT_TRUE(Sources.tryAddSource("unrelated.ink", "abcdef").has_value());
@@ -129,9 +129,9 @@ namespace ink::core::test
             Entry.Source = Source;
 
             const std::string Text = formatHuman(Entry, Sources);
-            EXPECT_NE(Text.find("<unknown>: error[INK-PP0004]: invalid preprocessor condition: unexpected token"), std::string::npos);
-            EXPECT_NE(Text.find("[bytes 2, 5)"), std::string::npos);
-            EXPECT_EQ(Text.find("<unknown>:1:"), std::string::npos);
+            EXPECT_EQ(Text, "error[INK-PP0004]: invalid preprocessor condition: unexpected token\n");
+            EXPECT_EQ(Text.find("<unknown>"), std::string::npos);
+            EXPECT_EQ(Text.find("[bytes"), std::string::npos);
             EXPECT_EQ(Text.find("unrelated.ink"), std::string::npos);
             EXPECT_EQ(Text.find(" | "), std::string::npos);
         }
@@ -190,7 +190,7 @@ namespace ink::core::test
 
         const std::string Text = formatHuman(Entry, Sources);
         EXPECT_NE(Text.find("bytes.ink:1:4:"), std::string::npos);
-        EXPECT_NE(Text.find("[bytes 3, 4)"), std::string::npos);
+        EXPECT_EQ(Text.find("[bytes"), std::string::npos);
         EXPECT_NE(Text.find("a\\xC3\\xA9\\xFFb"), std::string::npos);
         EXPECT_NE(Text.find("|          ^~~~"), std::string::npos);
         EXPECT_EQ(Text.find(static_cast<char>(0xC3)), std::string::npos);
@@ -221,8 +221,7 @@ namespace ink::core::test
         EXPECT_NE(Text.find("notes.ink:1:4: note:"), std::string::npos);
         EXPECT_NE(Text.find(Formatted.Notes[0].Message), std::string::npos);
         EXPECT_NE(Text.find(Formatted.Notes[1].Message), std::string::npos);
-        EXPECT_NE(Text.find("[bytes 2, 3)"), std::string::npos);
-        EXPECT_NE(Text.find("[bytes 3, 6)"), std::string::npos);
+        EXPECT_EQ(Text.find("[bytes"), std::string::npos);
     }
 
     // Related information without a usable location remains visible without borrowing the primary diagnostic's span.
@@ -274,14 +273,14 @@ namespace ink::core::test
         EXPECT_NE(Text.find("app.ink:1:5: error[INK-S0210]: redeclaration of 'x' in the same scope"), std::string::npos);
         EXPECT_NE(Text.find("defs.ink:2:5: note: previous declaration of 'x' is here"), std::string::npos);
         EXPECT_NE(Text.find("2 | var x: i32 = 2;"), std::string::npos);
-        EXPECT_NE(Text.find("dep.inkmeta:mod.ink:2:4: note: expanded here: macro splice [bytes 15, 20)"), std::string::npos);
+        EXPECT_NE(Text.find("dep.inkmeta:mod.ink:2:4: note: expanded here: macro splice\n"), std::string::npos);
         // Invalid note SourceId falls back to primary file.
         EXPECT_NE(Text.find("app.ink:1:1: note: dependency cycle edge: x -> x"), std::string::npos);
 
         // A primary diagnostic in a sourceless buffer prints line/column coordinates without echoing source lines.
         const Diagnostic SourcelessPrimary = makeDiagnosticBuilder<DiagnosticKind::SemaUndefinedSymbol>(SourceRange::fromByteOffsets(26, 30), "foo").source(SourcelessFile).build();
         const std::string SourcelessText = formatHuman(SourcelessPrimary, Sources);
-        EXPECT_NE(SourcelessText.find("dep.inkmeta:mod.ink:3:3: error[INK-S0201]: use of undeclared identifier 'foo' [bytes 26, 30)"), std::string::npos);
+        EXPECT_EQ(SourcelessText, "dep.inkmeta:mod.ink:3:3: error[INK-S0201]: use of undeclared identifier 'foo'\n");
         EXPECT_EQ(SourcelessText.find(" | "), std::string::npos);
     }
 
