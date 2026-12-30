@@ -119,8 +119,11 @@ include(cmake/CheckFrontendDependencies.cmake)
 
 add_subdirectory(src/lib)
 add_subdirectory(src/tools)
+add_custom_target(ink_toolchain DEPENDS ink_runtime ${INK_TOOL_TARGETS} COMMENT "Building the Ink toolchain and runtime library")
 
 install(FILES "${PROJECT_SOURCE_DIR}/share/ink/debug/ink.natvis" "${PROJECT_SOURCE_DIR}/share/ink/debug/ink_gdb.py" "${PROJECT_SOURCE_DIR}/share/ink/debug/ink_lldb.py" DESTINATION "${CMAKE_INSTALL_DATADIR}/ink/debug" COMPONENT ink)
+install(FILES "${PROJECT_SOURCE_DIR}/editors/textmate/syntaxes/ink.tmLanguage.json" DESTINATION "${CMAKE_INSTALL_DATADIR}/ink/editors/textmate" COMPONENT ink)
+install(FILES "${PROJECT_SOURCE_DIR}/LICENSE" DESTINATION "${CMAKE_INSTALL_DATADIR}/ink" COMPONENT ink)
 
 ink_check_frontend_library_dependencies()
 ink_check_phase1_library_dependencies()

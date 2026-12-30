@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+    <title>Ink Toolchain @@INK_VERSION@@</title>
+    <organization>org.ink-lang</organization>
+    <domains enable_localSystem="true" enable_anywhere="false" enable_currentUserHome="false"/>
+    <options customize="never" require-scripts="true" hostArchitectures="@@MACOS_HOST_ARCH@@"/>
+    <license file="LICENSE"/>
+    <choices-outline>
+        <line choice="default">
+            <line choice="org.ink-lang.toolchain"/>
+        </line>
+    </choices-outline>
+    <choice id="default"/>
+    <choice id="org.ink-lang.toolchain" visible="false">
+        <pkg-ref id="org.ink-lang.toolchain"/>
+    </choice>
+    <pkg-ref id="org.ink-lang.toolchain" version="@@INK_VERSION@@" onConclusion="none">ink-toolchain-component.pkg</pkg-ref>
+</installer-gui-script>

@@ -23,7 +23,7 @@ ink_add_tool(ink-lint ink::cli_support ink::lint ink::workspace_model ink::works
 ink_add_tool(ink-ffi ink::cli_support ink::ffigen ink::inkmeta ink::driver_options)
 if(INK_ENABLE_CLANG_IMPORT AND WIN32 AND TARGET libclang)
     add_custom_command(TARGET ink-ffi POST_BUILD COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:libclang>" "$<TARGET_FILE_DIR:ink-ffi>" VERBATIM)
-    install(FILES "$<TARGET_FILE:libclang>" DESTINATION "${CMAKE_INSTALL_BINDIR}")
+    install(FILES "$<TARGET_FILE:libclang>" DESTINATION "${CMAKE_INSTALL_BINDIR}" COMPONENT ink)
 endif()
 ink_add_tool(inkup ink::cli_support ink::toolchain_mgr)
 ink_add_tool(inkc ink::cli_support ink::driver)

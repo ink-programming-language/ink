@@ -67,15 +67,44 @@ Target 目录提供目标平台描述，头文件位于 `src/include/ink/target`
 
 ## 安装与独立验证
 
-构建完成后，可从与上文相同的构建目录安装自有工具、运行库和标准库源码。以下命令适用于 PowerShell 和 Windows 静态运行库。
+### 一键从源码构建并安装
+
+提供跨平台一键源码安装脚本，自动完成子模块检查、构建完整工具链与运行库、安装 `COMPONENT ink`、执行 `ink-std-build` 生成预编译标准库 Sysroot、注册 `inkup default`、配置 `PATH` / `INK_HOME` 环境变量以及端到端编译运行验证：
+
+- **Windows（PowerShell）**：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/install-from-source.ps1
+```
+
+- **Linux / macOS（Bash）**：
+
+```bash
+./scripts/install-from-source.sh
+```
+
+常用参数：`--prefix <DIR>` / `-Prefix <DIR>` 指定自定义安装目录，`--ink-home <DIR>` / `-InkHome <DIR>` 覆盖 `INK_HOME`，`--no-path` / `-NoPath` 跳过环境变量写入，`--without-lld` / `-DisableLld` 关闭内置 LLD worker，`--uninstall` / `-Uninstall` 卸载并清理环境变量。
+
+### 预编译二进制安装包（GitHub Releases）
+
+[发布工作流](.github/workflows/release.yml)支持在推送标签（如 `v0.0.1`）或手动触发 `workflow_dispatch` 时，自动构建、端到端验证并发布各平台直接可执行安装包，下载运行即可完成工具链、标准库、运行库、调试视图、TextMate 语法与环境变量安装：
+
+- **Windows (x64)**：`ink-0.0.1-x86_64-pc-windows-msvc-setup.exe`（图形化安装器，支持 `/VERYSILENT /NORESTART` 静默安装与系统应用列表卸载）及便携版 `.zip`（内置 `install.cmd` / `install.ps1` / `uninstall.ps1`）。
+- **macOS (arm64 / x64)**：`ink-0.0.1-<triple>.pkg`（双击原生安装器，安装至 `/Library/Ink` 并写入 `/etc/paths.d/ink`）、用户级自解压安装器 `ink-0.0.1-<triple>-installer.run` 及便携版 `.tar.gz`。
+- **Linux (x64 / arm64)**：自解压安装器 `ink-0.0.1-<triple>-installer.run`（`chmod +x` 后直接运行，安装至 `~/.ink` 并配置 shell 环境变量与 `inkup default`）及便携版 `.tar.gz`。
+- 随发布同时生成 `SHA256SUMS.txt` 与 `release-manifest.json`。
+
+### 手动安装与独立验证
+
+从既有构建目录手动安装全部自有组件（工具、运行库、头文件、标准库源码、调试脚本、TextMate 语法）并构建 Sysroot：
 
 ```powershell
 $Prefix = Join-Path $PWD "build/installed"
-cmake --install build/src/tools --config Release --prefix "$Prefix"
-cmake --install build/src/lib/runtime --config Release --prefix "$Prefix"
+cmake --build build --config Release --target ink_toolchain
+cmake --install build --config Release --component ink --prefix "$Prefix"
 & "$Prefix/bin/ink-std-build.exe" --manifest "$Prefix/share/ink/std/std_build_manifest.json" --sysroot-out "$Prefix/lib/ink/sysroot" --runtime-lib "$Prefix/lib/ink_runtime.lib"
 ```
 
-可选工具按[工具目标清单](src/tools/CMakeLists.txt)安装。验证安装时使用空目录、清除当前进程中的 `INK_SYSROOT`，再通过安装目录的 `bin/inkc` 编译并执行消费程序。各目标的核验方式见[平台与交付](docs/architecture/toolchain/ecosystem/debug.md)。
+也可直接调用 [打包脚本](scripts/package_release.py) 执行 `stage`、`package`、`verify` 与 `manifest`。可选工具按[工具目标清单](src/tools/CMakeLists.txt)安装。验证安装时使用空目录、清除当前进程中的 `INK_SYSROOT`，再通过安装目录的 `bin/ink` 或 `bin/inkc` 编译并执行消费程序。各目标的核验方式见[平台与交付](docs/architecture/toolchain/ecosystem/debug.md)。
 
 [TextMate 依赖检查](editors/textmate/package.json)使用同目录锁文件。在 `editors/textmate` 下运行 `npm ci --ignore-scripts` 和 `npm test`，验证正则引擎、Wasm 加载和最小分词流程。此项未覆盖 Ink 编辑器语法及扩展打包。

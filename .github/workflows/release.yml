@@ -1,0 +1,381 @@
+name: Release Ink Toolchain
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (without leading 'v')"
+        required: true
+        default: "0.0.1"
+        type: string
+      publish_release:
+        description: "Publish GitHub Release for v<version>"
+        required: true
+        default: false
+        type: boolean
+      prerelease:
+        description: "Mark GitHub Release as prerelease"
+        required: true
+        default: false
+        type: boolean
+      enable_lld:
+        description: "Bundle ink-lld-worker (LLD)"
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  resolve-meta:
+    name: Resolve Release Metadata
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      publish_release: ${{ steps.meta.outputs.publish_release }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      enable_lld: ${{ steps.meta.outputs.enable_lld }}
+    steps:
+      - name: Determine release version and flags
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "push" ]; then
+            TAG="${GITHUB_REF_NAME}"
+            VERSION="${TAG#v}"
+            PUBLISH="true"
+            PRERELEASE="false"
+            if [[ "${VERSION}" == *-* ]]; then
+              PRERELEASE="true"
+            fi
+            ENABLE_LLD="ON"
+          else
+            VERSION="${{ inputs.version }}"
+            VERSION="${VERSION#v}"
+            TAG="v${VERSION}"
+            PUBLISH="${{ inputs.publish_release }}"
+            PRERELEASE="${{ inputs.prerelease }}"
+            if [ "${{ inputs.enable_lld }}" = "true" ]; then
+              ENABLE_LLD="ON"
+            else
+              ENABLE_LLD="OFF"
+            fi
+          fi
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "publish_release=${PUBLISH}" >> "${GITHUB_OUTPUT}"
+          echo "prerelease=${PRERELEASE}" >> "${GITHUB_OUTPUT}"
+          echo "enable_lld=${ENABLE_LLD}" >> "${GITHUB_OUTPUT}"
+          echo "Resolved release: version=${VERSION}, tag=${TAG}, publish=${PUBLISH}, prerelease=${PRERELEASE}, LLD=${ENABLE_LLD}"
+
+  build-and-package:
+    name: Build & Package (${{ matrix.label }})
+    needs: resolve-meta
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: windows-x86_64
+            runner: windows-2022
+            os: windows
+            triple: x86_64-pc-windows-msvc
+          - label: linux-x86_64
+            runner: ubuntu-24.04
+            os: linux
+            triple: x86_64-unknown-linux-gnu
+          - label: linux-aarch64
+            runner: ubuntu-24.04-arm
+            os: linux
+            triple: aarch64-unknown-linux-gnu
+          - label: macos-aarch64
+            runner: macos-15
+            os: macos
+            triple: aarch64-apple-darwin
+          - label: macos-x86_64
+            runner: macos-15-intel
+            os: macos
+            triple: x86_64-apple-darwin
+
+    steps:
+      - name: Free disk space on Linux runner
+        if: matrix.os == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          df -h
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          df -h
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          submodules: false
+
+      - name: Initialize required submodules (LLVM, spdlog, utf8proc)
+        shell: bash
+        run: |
+          set -euo pipefail
+          for sub in src/third_party/llvm src/third_party/spdlog src/third_party/utf8proc; do
+            git submodule update --init --depth 1 "${sub}" || git submodule update --init "${sub}"
+          done
+
+      - name: Install Linux C++23 toolchain (GCC 14 + Ninja)
+        if: matrix.os == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-14 g++-14 ninja-build cmake python3
+          g++-14 --version
+          cmake --version
+
+      - name: Select macOS Xcode with C++23 support & install Ninja
+        if: matrix.os == 'macos'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BEST_DEV=""
+          BEST_VER=0
+          for app in /Applications/Xcode*.app; do
+            CXX_BIN="${app}/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang++"
+            if [ -x "${CXX_BIN}" ]; then
+              MAJOR="$("${CXX_BIN}" --version | sed -n 's/.*clang version \([0-9]*\).*/\1/p' | head -n 1 || echo 0)"
+              echo "Found ${app} (AppleClang ${MAJOR})"
+              if [ -n "${MAJOR}" ] && [ "${MAJOR}" -gt "${BEST_VER}" ]; then
+                BEST_VER="${MAJOR}"
+                BEST_DEV="${app}/Contents/Developer"
+              fi
+            fi
+          done
+          if [ -n "${BEST_DEV}" ] && [ "${BEST_VER}" -ge 17 ]; then
+            echo "Selecting ${BEST_DEV} (AppleClang ${BEST_VER})"
+            sudo xcode-select -s "${BEST_DEV}"
+          fi
+          clang++ --version
+          if ! command -v ninja >/dev/null 2>&1; then
+            brew install ninja
+          fi
+          cmake --version
+
+      - name: Ensure Inno Setup 6 on Windows
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: |
+          $isccPaths = @(
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe"
+          )
+          $found = $isccPaths | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $found) {
+            choco install innosetup --no-progress -y
+            $found = $isccPaths | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $found) {
+            throw "Inno Setup ISCC.exe not found after installation."
+          }
+          Write-Host "Using Inno Setup: $found"
+
+      - name: Configure and build Ink toolchain (Windows)
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
+            -DBUILD_TESTING=OFF `
+            -DINK_BUILD_MODE=shipping `
+            -DINK_ENABLE_LLD=${{ needs.resolve-meta.outputs.enable_lld }} `
+            -DLLVM_DEFAULT_TARGET_TRIPLE=${{ matrix.triple }}
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build --config Release --target ink_toolchain --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Configure and build Ink toolchain (Linux)
+        if: matrix.os == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=gcc-14 \
+            -DCMAKE_CXX_COMPILER=g++-14 \
+            -DBUILD_TESTING=OFF \
+            -DINK_BUILD_MODE=shipping \
+            -DINK_ENABLE_LLD=${{ needs.resolve-meta.outputs.enable_lld }} \
+            -DLLVM_DEFAULT_TARGET_TRIPLE=${{ matrix.triple }}
+          cmake --build build --target ink_toolchain --parallel
+
+      - name: Configure and build Ink toolchain (macOS)
+        if: matrix.os == 'macos'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=OFF \
+            -DINK_BUILD_MODE=shipping \
+            -DINK_ENABLE_LLD=${{ needs.resolve-meta.outputs.enable_lld }} \
+            -DLLVM_DEFAULT_TARGET_TRIPLE=${{ matrix.triple }}
+          cmake --build build --target ink_toolchain --parallel
+
+      - name: Stage, build stdlib sysroot, verify, and package (Windows)
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = "${{ needs.resolve-meta.outputs.version }}"
+          python scripts/package_release.py stage --build-dir build --stage-dir staged --version $ver --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/package_release.py package --stage-dir staged --output-dir dist --require-native-installer
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Stage, build stdlib sysroot, verify, and package (Unix)
+        if: matrix.os != 'windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${{ needs.resolve-meta.outputs.version }}"
+          python3 scripts/package_release.py stage --build-dir build --stage-dir staged --version "${VER}"
+          python3 scripts/package_release.py package --stage-dir staged --output-dir dist --require-native-installer
+
+      - name: End-to-end test Windows setup.exe installer
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = "${{ needs.resolve-meta.outputs.version }}"
+          $triple = "${{ matrix.triple }}"
+          $installer = Resolve-Path "dist/ink-$ver-$triple-setup.exe"
+          $testDir = Join-Path $env:RUNNER_TEMP "ink-e2e-install"
+          if (Test-Path $testDir) { Remove-Item $testDir -Recurse -Force }
+          $proc = Start-Process -FilePath $installer.Path -ArgumentList "/VERYSILENT", "/NORESTART", "/DIR=$testDir" -Wait -PassThru
+          if ($proc.ExitCode -ne 0) {
+            throw "Windows installer exited with code $($proc.ExitCode)"
+          }
+          python scripts/package_release.py verify --install-dir $testDir --test-lld
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: End-to-end test Linux / macOS .run installer (and macOS .pkg)
+        if: matrix.os != 'windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${{ needs.resolve-meta.outputs.version }}"
+          TRIPLE="${{ matrix.triple }}"
+          RUN_INSTALLER="dist/ink-${VER}-${TRIPLE}-installer.run"
+          TEST_DIR="${RUNNER_TEMP}/ink-e2e-install"
+          rm -rf "${TEST_DIR}"
+          chmod +x "${RUN_INSTALLER}"
+          "${RUN_INSTALLER}" --yes --prefix "${TEST_DIR}" --no-path
+          python3 scripts/package_release.py verify --install-dir "${TEST_DIR}" --test-lld
+          if [ "${{ matrix.os }}" = "macos" ]; then
+            PKG_FILE="dist/ink-${VER}-${TRIPLE}.pkg"
+            PKG_EXPAND="${RUNNER_TEMP}/ink-pkg-expand"
+            rm -rf "${PKG_EXPAND}"
+            pkgutil --expand "${PKG_FILE}" "${PKG_EXPAND}"
+            test -f "${PKG_EXPAND}/Distribution"
+            test -f "${PKG_EXPAND}/ink-toolchain-component.pkg/Payload"
+            echo "Verified macOS .pkg structure: ${PKG_FILE}"
+          fi
+
+      - name: Upload platform release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.label }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Assemble Manifest & Publish Release
+    needs: [resolve-meta, build-and-package]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout packaging script
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          submodules: false
+
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt and release-manifest.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -lh release-assets
+          python3 scripts/package_release.py manifest \
+            --input-dir release-assets \
+            --output-dir release-assets \
+            --version "${{ needs.resolve-meta.outputs.version }}" \
+            --tag "${{ needs.resolve-meta.outputs.tag }}" \
+            --repo "${{ github.repository }}"
+          cat release-assets/SHA256SUMS.txt
+
+      - name: Upload combined release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ink-release-${{ needs.resolve-meta.outputs.tag }}
+          path: release-assets/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: needs.resolve-meta.outputs.publish_release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${{ needs.resolve-meta.outputs.version }}"
+          TAG="${{ needs.resolve-meta.outputs.tag }}"
+          PRERELEASE="${{ needs.resolve-meta.outputs.prerelease }}"
+
+          cat > release-notes.md <<EOF
+          # Ink Toolchain ${TAG}
+
+          Self-contained binary installers including the Ink compiler (\`inkc\`), workspace driver (\`ink\`), language server (\`ink-lsp\`), formatter (\`ink-fmt\`), linter (\`ink-lint\`), test runner (\`ink-test\`), doc generator (\`ink-doc\`), linker (\`ink-link\` + bundled LLD worker), metadata & FFI tools (\`ink-meta\`, \`ink-demangle\`, \`ink-ffi\`), toolchain manager (\`inkup\`), precompiled standard library sysroot (\`std.*\`), C runtime library (\`ink_runtime\`), debugger visualizers, and TextMate syntax grammar.
+
+          ## Direct Binary Installers
+
+          - **Windows (x64)**: Download \`ink-${VER}-x86_64-pc-windows-msvc-setup.exe\` and run it directly (installs toolchain, stdlib sysroot, \`INK_HOME\`, \`PATH\`, and \`inkup default\`). Silent install: \`/VERYSILENT /NORESTART\`.
+          - **macOS (Apple Silicon / Intel)**:
+            - Double-click \`ink-${VER}-aarch64-apple-darwin.pkg\` (or \`x86_64-apple-darwin.pkg\`) for system-wide installation into \`/Library/Ink\` and \`/etc/paths.d/ink\`; or
+            - Run \`chmod +x ink-${VER}-<triple>-installer.run && ./ink-${VER}-<triple>-installer.run\` for user-level installation into \`~/.ink\`.
+          - **Linux (x86_64 / aarch64)**:
+            - Run \`chmod +x ink-${VER}-<triple>-installer.run && ./ink-${VER}-<triple>-installer.run\` (installs into \`~/.ink\`, configures shell \`PATH\` / \`INK_HOME\`, and registers \`inkup default\`).
+          - **Portable Archives**: \`.zip\` (Windows, with \`install.cmd\` / \`install.ps1\`) and \`.tar.gz\` (Linux/macOS, with \`install.sh\`) are also provided.
+
+          ## Verification
+
+          Checksums are published in \`SHA256SUMS.txt\` and machine-readable metadata in \`release-manifest.json\`.
+          EOF
+
+          EXTRA_FLAGS=()
+          if [ "${PRERELEASE}" = "true" ]; then
+            EXTRA_FLAGS+=(--prerelease)
+          fi
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" release-assets/* --clobber
+            gh release edit "${TAG}" --title "Ink Toolchain ${TAG}" --notes-file release-notes.md "${EXTRA_FLAGS[@]}"
+          else
+            gh release create "${TAG}" release-assets/* --target "${GITHUB_SHA}" --title "Ink Toolchain ${TAG}" --notes-file release-notes.md "${EXTRA_FLAGS[@]}"
+          fi

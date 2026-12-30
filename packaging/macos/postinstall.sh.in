@@ -1,0 +1,36 @@
+#!/bin/sh
+set -eu
+
+INK_VERSION="@@INK_VERSION@@"
+INK_TRIPLE="@@INK_TRIPLE@@"
+TOOLCHAIN_NAME="${INK_VERSION}-${INK_TRIPLE}"
+INK_ROOT="/Library/Ink"
+TOOLCHAIN_DIR="${INK_ROOT}/toolchains/${TOOLCHAIN_NAME}"
+
+mkdir -p "${INK_ROOT}"
+rm -rf "${INK_ROOT}/current"
+ln -s "toolchains/${TOOLCHAIN_NAME}" "${INK_ROOT}/current"
+
+mkdir -p /etc/paths.d
+printf '%s\n' "${INK_ROOT}/current/bin" > /etc/paths.d/ink
+chmod 644 /etc/paths.d/ink
+
+if [ -x "${TOOLCHAIN_DIR}/bin/inkup" ]; then
+    "${TOOLCHAIN_DIR}/bin/inkup" --ink-home "${INK_ROOT}" default "${TOOLCHAIN_NAME}" >/dev/null || true
+fi
+
+cat > "${INK_ROOT}/uninstall.sh" <<'EOF'
+#!/bin/sh
+set -eu
+if [ "$(id -u)" -ne 0 ]; then
+    echo "Please run with sudo: sudo sh /Library/Ink/uninstall.sh" >&2
+    exit 1
+fi
+rm -f /etc/paths.d/ink
+rm -rf /Library/Ink
+pkgutil --forget org.ink-lang.toolchain >/dev/null 2>&1 || true
+echo "Ink toolchain removed from /Library/Ink and /etc/paths.d/ink."
+EOF
+chmod 755 "${INK_ROOT}/uninstall.sh"
+
+exit 0
