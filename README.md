@@ -89,7 +89,7 @@ powershell -ExecutionPolicy Bypass -File scripts/install-from-source.ps1
 
 [发布工作流](.github/workflows/release.yml)支持在推送标签（如 `v0.0.1`）或手动触发 `workflow_dispatch` 时，自动构建、端到端验证并发布各平台直接可执行安装包，下载运行即可完成工具链、标准库、运行库、调试视图、TextMate 语法与环境变量安装：
 
-- **Windows (x64)**：`ink-0.0.1-x86_64-pc-windows-msvc-setup.exe`（图形化安装器，支持 `/VERYSILENT /NORESTART` 静默安装与系统应用列表卸载）及便携版 `.zip`（内置 `install.cmd` / `install.ps1` / `uninstall.ps1`）。
+- **Windows (x64)**：`ink-0.0.1-x86_64-pc-windows-msvc-setup.exe`（图形化安装器，使用 `/CURRENTUSER /VERYSILENT /SUPPRESSMSGBOXES /NORESTART` 可为当前用户静默安装，支持从系统应用列表卸载）及便携版 `.zip`（内置 `install.cmd` / `install.ps1` / `uninstall.ps1`）。
 - **macOS (arm64 / x64)**：`ink-0.0.1-<triple>.pkg`（双击原生安装器，安装至 `/Library/Ink` 并写入 `/etc/paths.d/ink`）、用户级自解压安装器 `ink-0.0.1-<triple>-installer.run` 及便携版 `.tar.gz`。
 - **Linux (x64 / arm64)**：自解压安装器 `ink-0.0.1-<triple>-installer.run`（`chmod +x` 后直接运行，安装至 `~/.ink` 并配置 shell 环境变量与 `inkup default`）及便携版 `.tar.gz`。
 - 随发布同时生成 `SHA256SUMS.txt` 与 `release-manifest.json`。

@@ -263,6 +263,7 @@ jobs:
 
       - name: End-to-end test Windows setup.exe installer
         if: matrix.os == 'windows'
+        timeout-minutes: 10
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -271,8 +272,11 @@ jobs:
           $installer = Resolve-Path "dist/ink-$ver-$triple-setup.exe"
           $testDir = Join-Path $env:RUNNER_TEMP "ink-e2e-install"
           if (Test-Path $testDir) { Remove-Item $testDir -Recurse -Force }
-          $proc = Start-Process -FilePath $installer.Path -ArgumentList "/VERYSILENT", "/NORESTART", "/DIR=$testDir" -Wait -PassThru
+          # /VERYSILENT alone still prompts for the install mode on a clean runner.
+          $setupLog = Join-Path $env:RUNNER_TEMP "ink-setup.log"
+          $proc = Start-Process -FilePath $installer.Path -ArgumentList "/CURRENTUSER", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", ('/DIR="{0}"' -f $testDir), ('/LOG="{0}"' -f $setupLog) -WindowStyle Hidden -Wait -PassThru
           if ($proc.ExitCode -ne 0) {
+            if (Test-Path $setupLog) { Get-Content $setupLog -Tail 40 }
             throw "Windows installer exited with code $($proc.ExitCode)"
           }
           python scripts/package_release.py verify --install-dir $testDir --test-lld
@@ -366,7 +370,7 @@ jobs:
 
           ## Direct Binary Installers
 
-          - **Windows (x64)**: Download \`ink-${VER}-x86_64-pc-windows-msvc-setup.exe\` and run it directly (installs toolchain, stdlib sysroot, \`INK_HOME\`, \`PATH\`, and \`inkup default\`). Silent install: \`/VERYSILENT /NORESTART\`.
+          - **Windows (x64)**: Download \`ink-${VER}-x86_64-pc-windows-msvc-setup.exe\` and run it directly (installs toolchain, stdlib sysroot, \`INK_HOME\`, \`PATH\`, and \`inkup default\`). For a silent per-user install, pass \`/CURRENTUSER /VERYSILENT /SUPPRESSMSGBOXES /NORESTART\`.
           - **macOS (Apple Silicon / Intel)**:
             - Double-click \`ink-${VER}-aarch64-apple-darwin.pkg\` (or \`x86_64-apple-darwin.pkg\`) for system-wide installation into \`/Library/Ink\` and \`/etc/paths.d/ink\`; or
             - Run \`chmod +x ink-${VER}-<triple>-installer.run && ./ink-${VER}-<triple>-installer.run\` for user-level installation into \`~/.ink\`.
