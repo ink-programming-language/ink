@@ -27,7 +27,7 @@ namespace ink::sema
         INK_RETURN_IF(Local.Kind != hir::LocalSlotKind::LocalVar || Local.IsReferenceBinding || Local.Name == core::NAME_None);
         // Only warn if the back edge cannot update expected. A nested call may mutate an alias.
         bool MayUpdate = false;
-        const auto Visit = [&](this auto&& Self, const auto& Node) -> void
+        const auto Visit = [&, &Analyzer = *this](this auto&& Self, const auto& Node) -> void
         {
             INK_RETURN_IF(MayUpdate);
             if constexpr (std::is_base_of_v<hir::HirExpr, std::remove_cvref_t<decltype(Node)>>)
@@ -37,7 +37,7 @@ namespace ink::sema
             }
             else if (const auto* Assign = hir::dynCast<hir::HirAssignStmt>(&Node))
             {
-                const auto Place = resolveFixedPlace(Assign->Target);
+                const auto Place = Analyzer.resolveFixedPlace(Assign->Target);
                 MayUpdate = !Place || Place->Slot == Expected->Slot;
             }
             hir::forEachChild(Node, Self, Self);

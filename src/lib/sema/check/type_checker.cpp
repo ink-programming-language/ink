@@ -473,7 +473,7 @@ namespace ink::sema
                         const auto* SwapAttrs = SwapTy.NominalDef.valid() ? Session.effectiveDecodedAttrs(SwapTy.NominalDef, SwapTy.InstanceKey) : nullptr;
                         const bool NonFinalClass = hir::hasTypeFlag(SwapTy.Flags, hir::TypeFlags::IsClass) && !(SwapAttrs && SwapAttrs->IsFinal);
                         std::unordered_set<std::uint32_t> Visited;
-                        const auto ContainsRestrictedField = [&](this auto&& Self, hir::TypeId Type) -> bool
+                        const auto ContainsRestrictedField = [&, &Session = Session](this auto&& Self, hir::TypeId Type) -> bool
                         {
                             INK_RETURN_IF(!Visited.insert(Type.Index).second, false);
                             const auto& Info = Session.typeTable().get(Type);

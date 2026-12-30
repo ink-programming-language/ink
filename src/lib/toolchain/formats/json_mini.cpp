@@ -1,3 +1,4 @@
+#include "ink/core/support/float_text.h"
 #include "ink/core/support/hex.h"
 #include "ink/core/support/json_string.h"
 #include "ink/toolchain/formats/json_mini.h"
@@ -225,17 +226,22 @@ namespace ink::toolchain::formats
                             return std::unexpected("missing digits in JSON exponent");
                         }
                     }
-                    const auto Read = [&]<typename Number>() -> std::expected<JsonValue, std::string>
+                    if (IsReal)
                     {
-                        Number Value{};
-                        const auto [End, Ec] = std::from_chars(Text.data() + Begin, Text.data() + Pos, Value);
-                        if (Ec != std::errc{} || End != Text.data() + Pos)
+                        const auto Value = core::parseDecimalFloat<double>(Text.substr(Begin, Pos - Begin));
+                        if (!Value)
                         {
                             return std::unexpected("JSON number out of range");
                         }
-                        return JsonValue{Value};
-                    };
-                    return IsReal ? Read.operator()<double>() : Read.operator()<std::int64_t>();
+                        return JsonValue{*Value};
+                    }
+                    std::int64_t Value{};
+                    const auto [End, Ec] = std::from_chars(Text.data() + Begin, Text.data() + Pos, Value);
+                    if (Ec != std::errc{} || End != Text.data() + Pos)
+                    {
+                        return std::unexpected("JSON number out of range");
+                    }
+                    return JsonValue{Value};
                 }
 
                 std::expected<JsonValue, std::string> parseValue(std::size_t Depth)

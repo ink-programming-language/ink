@@ -67,7 +67,7 @@ namespace ink::sema
         const auto SourceScope = Builder.pushCleanupScope(TargetScope);
         std::vector<const hir::HirStmt*> Locations, Sources, Writes;
         std::vector<WriteLeaf> Leaves;
-        const auto Prepare = [&](this auto&& Self, const ast::Expr* Syntax) -> bool
+        const auto Prepare = [&, &Checker = *this](this auto&& Self, const ast::Expr* Syntax) -> bool
         {
             Syntax = ungroup(Syntax);
             const auto Range = Syntax->getSourceRange();
@@ -84,9 +84,9 @@ namespace ink::sema
             INK_RETURN_IF(Syntax->getKind() == ast::ExprKind::Discard, true);
             if (const auto* Index = ast::dynCast<ast::SubscriptOrGenericExpr>(Syntax))
             {
-                auto Base = checkExpr(Index->Target, CurrentScope);
+                auto Base = Checker.checkExpr(Index->Target, CurrentScope);
                 INK_RETURN_IF(Base.isError(), false);
-                Base = landUntypedToDefault(std::move(Base), Index->Target->getSourceRange());
+                Base = Checker.landUntypedToDefault(std::move(Base), Index->Target->getSourceRange());
                 INK_RETURN_IF(Base.isError() || !Base.expression(), false);
                 const auto Kind = Table.get(Base.Type).Kind;
                 if (Kind == hir::SemTypeKind::Nominal || Kind == hir::SemTypeKind::NominalInstance)
@@ -99,15 +99,15 @@ namespace ink::sema
                     {
                         INK_RETURN_IF(Arg.Label || Arg.IsPackExpansion, Invalid(Arg.Span, "expected an unlabeled index argument"));
                         Leaf.Raw.push_back(Arg);
-                        INK_RETURN_IF(!probeArgument(Arg, CurrentScope, Leaf.Values.emplace_back()), false);
+                        INK_RETURN_IF(!Checker.probeArgument(Arg, CurrentScope, Leaf.Values.emplace_back()), false);
                     }
                     return true;
                 }
-                Leaf.Target = checkBuiltinIndex(*Index, CurrentScope, std::move(Base));
+                Leaf.Target = Checker.checkBuiltinIndex(*Index, CurrentScope, std::move(Base));
             }
             else
             {
-                Leaf.Target = checkExpr(Syntax, CurrentScope);
+                Leaf.Target = Checker.checkExpr(Syntax, CurrentScope);
             }
             const auto& Place = Leaf.Target;
             INK_RETURN_IF(Place.isError(), false);
@@ -115,11 +115,11 @@ namespace ink::sema
             {
                 const auto* Base = hir::dynCast<hir::HirDerefExpr>(Field->Base);
                 const auto* Ref = Base ? hir::dynCast<hir::HirSlotRefExpr>(Base->PtrExpr) : nullptr;
-                const auto* Owner = Session.findLoadedDeclHeader(Active->OwnerDef);
-                if (Ref && Ref->Slot == Active->ReceiverSlot && Owner && Owner->Kind == SemDeclKind::Constructor)
+                const auto* Owner = Checker.Session.findLoadedDeclHeader(Checker.Active->OwnerDef);
+                if (Ref && Ref->Slot == Checker.Active->ReceiverSlot && Owner && Owner->Kind == SemDeclKind::Constructor)
                 {
-                    const auto& Member = Session.layoutTable().findNominalInfo(Field->Base->type())->Fields[Field->FieldIndex];
-                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaCtorSliceFieldPartialInit>(Active->Source, Range, core::NamePool::instance().text(Member.Name));
+                    const auto& Member = Checker.Session.layoutTable().findNominalInfo(Field->Base->type())->Fields[Field->FieldIndex];
+                    Checker.Session.diagEmitter().reportError<core::DiagnosticKind::SemaCtorSliceFieldPartialInit>(Checker.Active->Source, Range, core::NamePool::instance().text(Member.Name));
                     return false;
                 }
             }
@@ -219,7 +219,7 @@ namespace ink::sema
 
         std::size_t NextLeaf = 0;
         using Path = std::vector<hir::PartialMoveStep>;
-        const auto Lower = [&](this auto&& Self, const ast::Expr* Left, const ast::Expr* Right, std::optional<CheckedExprResult> Part, TupleHost* Host, Path Steps, bool Reference) -> bool
+        const auto Lower = [&, &Checker = *this](this auto&& Self, const ast::Expr* Left, const ast::Expr* Right, std::optional<CheckedExprResult> Part, TupleHost* Host, Path Steps, bool Reference) -> bool
         {
             Left = ungroup(Left);
             Right = ungroup(Right);
@@ -228,7 +228,7 @@ namespace ink::sema
             const auto* Literal = Part ? nullptr : ast::dynCast<ast::TupleExpr>(Right);
             const auto Mismatch = [&](std::string Actual)
             {
-                Session.diagEmitter().reportError<core::DiagnosticKind::SemaTypeMismatch>(Active->Source, Range, "tuple of length " + std::to_string(Tuple->Elements.size()), Actual);
+                Checker.Session.diagEmitter().reportError<core::DiagnosticKind::SemaTypeMismatch>(Checker.Active->Source, Range, "tuple of length " + std::to_string(Tuple->Elements.size()), Actual);
                 return false;
             };
             if (Tuple && Literal)
@@ -260,24 +260,24 @@ namespace ink::sema
                 INK_RETURN_IF(!Multiple, false);
                 if (*Multiple)
                 {
-                    Value = checkExpr(Right, CurrentScope);
+                    Value = Checker.checkExpr(Right, CurrentScope);
                     INK_RETURN_IF(Value.isError(), false);
                 }
                 else
                 {
-                    INK_RETURN_IF(!probeArgument(IndexLeaf->Raw.front(), CurrentScope, Value), false);
+                    INK_RETURN_IF(!Checker.probeArgument(IndexLeaf->Raw.front(), CurrentScope, Value), false);
                 }
             }
             else
             {
-                Value = checkExpr(Right, CurrentScope, Expected);
+                Value = Checker.checkExpr(Right, CurrentScope, Expected);
                 INK_RETURN_IF(Value.isError(), false);
             }
             if (Tuple)
             {
                 INK_RETURN_IF(!Value.Type.valid(), Mismatch("non-tuple"));
                 const auto& Type = Table.get(Value.Type);
-                INK_RETURN_IF(Type.Kind != hir::SemTypeKind::Tuple || Type.TupleElements.size() != Tuple->Elements.size(), Mismatch(formatTypeName(Session, Value.Type)));
+                INK_RETURN_IF(Type.Kind != hir::SemTypeKind::Tuple || Type.TupleElements.size() != Tuple->Elements.size(), Mismatch(formatTypeName(Checker.Session, Value.Type)));
                 TupleHost Owner;
                 if (!Part)
                 {
@@ -291,7 +291,7 @@ namespace ink::sema
                     }
                     else
                     {
-                        INK_RETURN_IF(!saveOperand(Value, SourceScope, Sources, true).valid(), false);
+                        INK_RETURN_IF(!Checker.saveOperand(Value, SourceScope, Sources, true).valid(), false);
                     }
                 }
                 for (std::uint32_t I = 0; I < Type.TupleElements.size(); ++I)
@@ -315,7 +315,7 @@ namespace ink::sema
                 if (Owner.Slot.valid() && !hir::hasTypeFlag(Type.Flags, hir::TypeFlags::HasTrivialDrop))
                 {
                     const auto Flag = Builder.allocateDropFlagForSlot(Owner.Slot);
-                    Builder.registerCleanupAction(SourceScope, {.Kind = hir::CleanupActionKind::DropSlotWithPartialExclusion, .TargetSlot = Owner.Slot, .ConditionFlag = Flag, .PartialMoveExclusions = Owner.Exclusions, .Source = Active->Source, .Span = Range, .Origin = Builder.currentOrigin()});
+                    Builder.registerCleanupAction(SourceScope, {.Kind = hir::CleanupActionKind::DropSlotWithPartialExclusion, .TargetSlot = Owner.Slot, .ConditionFlag = Flag, .PartialMoveExclusions = Owner.Exclusions, .Source = Checker.Active->Source, .Span = Range, .Origin = Builder.currentOrigin()});
                 }
                 return true;
             }
@@ -324,11 +324,11 @@ namespace ink::sema
             if (Discard)
             {
                 INK_RETURN_IF(Part, true);
-                Value = landUntypedToDefault(std::move(Value), Range);
+                Value = Checker.landUntypedToDefault(std::move(Value), Range);
                 INK_RETURN_IF(Value.isError() || !Value.expression(), false);
                 if (Value.Category == hir::PlaceCategory::Rvalue && !hir::hasTypeFlag(Table.get(Value.Type).Flags, hir::TypeFlags::HasTrivialDrop))
                 {
-                    return saveOperand(Value, SourceScope, Sources, false).valid();
+                    return Checker.saveOperand(Value, SourceScope, Sources, false).valid();
                 }
                 Sources.push_back(Builder.buildExprStmt(Value.expression(), {}, Range));
                 return true;
@@ -345,28 +345,28 @@ namespace ink::sema
             const auto OriginalCategory = Value.Category;
             if (Leaf.Index)
             {
-                Value = applyConversion(std::move(Value), argumentValueType(ValuePlan.ParameterType), ValuePlan.Conversion.Action, Range);
+                Value = Checker.applyConversion(std::move(Value), Checker.argumentValueType(ValuePlan.ParameterType), ValuePlan.Conversion.Action, Range);
             }
             else
             {
-                Value = finalizeUntypedOrConvert(std::move(Value), Expected, Range);
+                Value = Checker.finalizeUntypedOrConvert(std::move(Value), Expected, Range);
             }
             INK_RETURN_IF(Value.isError() || !Value.expression(), false);
             if (!Leaf.Setter && !hir::isa<hir::HirSlotRefExpr>(Leaf.Target.expression()))
             {
-                INK_RETURN_IF(!saveOperand(Leaf.Target, TargetScope, Locations, true).valid(), false);
+                INK_RETURN_IF(!Checker.saveOperand(Leaf.Target, TargetScope, Locations, true).valid(), false);
             }
 
             // Value leaves own independent snapshots. Reference leaves retain
             // only their address so earlier writes are visible through them.
             const bool Borrowed = Reference && Value.Category != hir::PlaceCategory::Rvalue;
-            INK_RETURN_IF(!Leaf.Setter && !checkSliceLifetime(Value.expression(), false), false);
+            INK_RETURN_IF(!Leaf.Setter && !Checker.checkSliceLifetime(Value.expression(), false), false);
             if (!Borrowed)
             {
-                Value.Payload = initializeOwnedValue(Value, Range);
+                Value.Payload = Checker.initializeOwnedValue(Value, Range);
                 INK_RETURN_IF(!Value.expression(), false);
             }
-            const auto Slot = saveOperand(Value, SourceScope, Sources, Borrowed);
+            const auto Slot = Checker.saveOperand(Value, SourceScope, Sources, Borrowed);
             INK_RETURN_IF(!Slot.valid(), false);
             const bool SetterTakesValue = Leaf.Setter && Table.get(Leaf.Setter->Arguments.front().ParameterType).Kind != hir::SemTypeKind::Reference;
             if (!Borrowed && (SetterTakesValue || (!Leaf.Setter && OriginalCategory == hir::PlaceCategory::Rvalue)))
@@ -374,7 +374,7 @@ namespace ink::sema
                 const bool Fixed = hir::hasTypeFlag(Table.get(Value.Type).Flags, hir::TypeFlags::IsNonMovable);
                 if (Fixed)
                 {
-                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaMoveNonMovableType>(Active->Source, Range, formatTypeName(Session, Value.Type));
+                    Checker.Session.diagEmitter().reportError<core::DiagnosticKind::SemaMoveNonMovableType>(Checker.Active->Source, Range, formatTypeName(Checker.Session, Value.Type));
                     return false;
                 }
                 Value.Category = hir::PlaceCategory::Rvalue;
@@ -383,7 +383,7 @@ namespace ink::sema
             if (Leaf.Setter)
             {
                 Leaf.Values.front() = Value;
-                const auto Call = buildProtocolCall(*Leaf.Setter, Leaf.Base, Leaf.Raw, Leaf.Values, Span, true);
+                const auto Call = Checker.buildProtocolCall(*Leaf.Setter, Leaf.Base, Leaf.Raw, Leaf.Values, Span, true);
                 INK_RETURN_IF(Call.isError(), false);
                 Writes.push_back(Builder.buildExprStmt(Call.expression(), {}, Span));
             }

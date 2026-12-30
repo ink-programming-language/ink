@@ -1748,13 +1748,13 @@ namespace ink::sema
                     return std::unexpected(makeError<core::DiagnosticKind::SemaComptimeReadUninitializedSlot>(Source, Span));
                 }
             }
-            const auto Reconstruct = [&](this auto&& Self, hir::TypeId Ty, std::uint64_t StartLeaf, std::uint64_t LeafCount) -> ComptimeValue
+            const auto Reconstruct = [&, &Table = *this](this auto&& Self, hir::TypeId Ty, std::uint64_t StartLeaf, std::uint64_t LeafCount) -> ComptimeValue
             {
-                const auto& Info = Types.get(Ty);
+                const auto& Info = Table.Types.get(Ty);
                 if (Info.Kind != hir::SemTypeKind::Array)
                 {
                     ComptimeValue Leaf;
-                    decodeScalarBytes(Ty, std::span<const std::uint8_t>(Block->ScalarBytes).subspan(static_cast<std::size_t>(StartLeaf * Block->ScalarLeafBytes), static_cast<std::size_t>(Block->ScalarLeafBytes)), Leaf);
+                    Table.decodeScalarBytes(Ty, std::span<const std::uint8_t>(Block->ScalarBytes).subspan(static_cast<std::size_t>(StartLeaf * Block->ScalarLeafBytes), static_cast<std::size_t>(Block->ScalarLeafBytes)), Leaf);
                     return Leaf;
                 }
                 std::vector<ComptimeValue> Items;
@@ -1852,12 +1852,12 @@ namespace ink::sema
                 LinearBase += Step * Stride;
                 SubType = Arr.ElementType;
             }
-            const auto WriteArray = [&](this auto&& Self, const ComptimeValue& CurVal, hir::TypeId Ty, std::uint64_t StartLeaf, std::uint64_t LeafCount) -> bool
+            const auto WriteArray = [&, &Table = *this](this auto&& Self, const ComptimeValue& CurVal, hir::TypeId Ty, std::uint64_t StartLeaf, std::uint64_t LeafCount) -> bool
             {
-                const auto& Info = Types.get(Ty);
+                const auto& Info = Table.Types.get(Ty);
                 if (Info.Kind != hir::SemTypeKind::Array)
                 {
-                    const bool Ok = encodeScalarBytes(CurVal, std::span<std::uint8_t>(Block->ScalarBytes).subspan(static_cast<std::size_t>(StartLeaf * Block->ScalarLeafBytes), static_cast<std::size_t>(Block->ScalarLeafBytes)));
+                    const bool Ok = Table.encodeScalarBytes(CurVal, std::span<std::uint8_t>(Block->ScalarBytes).subspan(static_cast<std::size_t>(StartLeaf * Block->ScalarLeafBytes), static_cast<std::size_t>(Block->ScalarLeafBytes)));
                     if (Ok)
                     {
                         Block->InitBitmap[static_cast<std::size_t>(StartLeaf)] = true;

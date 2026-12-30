@@ -17,7 +17,7 @@ namespace ink::sema
         INK_RETURN_IF(Active->ExpressionTemporaries.empty(), Cleanup);
         // Walk only the committed operand trees. A losing overload can have created
         // its own HIR and private slots, which must never be cleaned on this edge.
-        const auto Collect = [&](this auto&& Self, const hir::HirExpr* Expr) -> void
+        const auto Collect = [&, &Active = Active](this auto&& Self, const hir::HirExpr* Expr) -> void
         {
             INK_RETURN_IF(!Expr);
             const auto VisitExpr = [&](const hir::HirExpr& Child)

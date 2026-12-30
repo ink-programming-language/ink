@@ -32,7 +32,7 @@ permissions:
 
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 
 jobs:
   resolve-meta:
@@ -137,8 +137,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-14 g++-14 ninja-build cmake python3
+          if ! command -v gcc-14 >/dev/null || ! command -v g++-14 >/dev/null || ! command -v ninja >/dev/null || ! command -v cmake >/dev/null || ! command -v python3 >/dev/null; then
+            sudo apt-get -o Acquire::Retries=3 update
+            sudo env DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends gcc-14 g++-14 ninja-build cmake python3
+          fi
           g++-14 --version
           cmake --version
 
@@ -147,23 +149,24 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          BEST_DEV=""
-          BEST_VER=0
-          for app in /Applications/Xcode*.app; do
-            CXX_BIN="${app}/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang++"
-            if [ -x "${CXX_BIN}" ]; then
-              MAJOR="$("${CXX_BIN}" --version | sed -n 's/.*clang version \([0-9]*\).*/\1/p' | head -n 1 || echo 0)"
-              echo "Found ${app} (AppleClang ${MAJOR})"
-              if [ -n "${MAJOR}" ] && [ "${MAJOR}" -gt "${BEST_VER}" ]; then
-                BEST_VER="${MAJOR}"
-                BEST_DEV="${app}/Contents/Developer"
-              fi
-            fi
-          done
-          if [ -n "${BEST_DEV}" ] && [ "${BEST_VER}" -ge 17 ]; then
-            echo "Selecting ${BEST_DEV} (AppleClang ${BEST_VER})"
-            sudo xcode-select -s "${BEST_DEV}"
-          fi
+          # Xcode 16.3 and 26.x both report AppleClang 17. Compare Xcode versions instead.
+          BEST_DEV="$(python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          versions = {}
+          for app in Path("/Applications").glob("Xcode_*.app"):
+              match = re.fullmatch(r"Xcode_(\d+(?:\.\d+)*)\.app", app.name)
+              developer = app / "Contents/Developer"
+              if match and (developer / "usr/bin/xcodebuild").is_file():
+                  versions[tuple(map(int, match[1].split(".")))] = developer
+          if not versions or max(versions) < (16, 3):
+              raise SystemExit("Ink requires Xcode 16.3 or later")
+          print(versions[max(versions)])
+          PY
+          )"
+          sudo xcode-select -s "${BEST_DEV}"
+          xcodebuild -version
           clang++ --version
           if ! command -v ninja >/dev/null 2>&1; then
             brew install ninja
@@ -193,6 +196,14 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          # Keep the SDK and MSVC paths selected by VS available to both installer smoke tests.
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -version '[17.0,18.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw "Visual Studio 2022 C++ toolchain not found." }
+          & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          if (-not ($env:LIB -split ';' | Where-Object { $_ -and (Test-Path (Join-Path $_ 'ucrt.lib')) })) { throw "The selected Windows SDK is missing ucrt.lib." }
+          "LIB=$env:LIB" >> $env:GITHUB_ENV
+          Split-Path -Parent (Get-Command link.exe).Source >> $env:GITHUB_PATH
           cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
             -DBUILD_TESTING=OFF `
             -DINK_BUILD_MODE=shipping `

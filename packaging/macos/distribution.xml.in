@@ -4,7 +4,7 @@
     <organization>org.ink-lang</organization>
     <domains enable_localSystem="true" enable_anywhere="false" enable_currentUserHome="false"/>
     <options customize="never" require-scripts="true" hostArchitectures="@@MACOS_HOST_ARCH@@"/>
-    <license file="LICENSE"/>
+    <license file="LICENSE" mime-type="text/plain"/>
     <choices-outline>
         <line choice="default">
             <line choice="org.ink-lang.toolchain"/>

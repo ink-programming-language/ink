@@ -134,7 +134,7 @@ namespace ink::sema
             INK_RETURN_IF(!Comptime && !Init, false);
             return publishLocal(Decl, CurrentScope, CurrentCleanup, StmtOrder, Name, Span, Span, Item.Type, Init, true, Item.Constant, Statements);
         };
-        const auto Match = [&](this auto&& Self, const ast::BindingTarget& Target, const Component& Base) -> bool
+        const auto Match = [&, &Session = Session, &Layouts = Layouts, &Active = Active](this auto&& Self, const ast::BindingTarget& Target, const Component& Base) -> bool
         {
             if (const auto* Name = Target.name())
             {

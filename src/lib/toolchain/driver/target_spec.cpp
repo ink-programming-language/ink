@@ -272,7 +272,13 @@ namespace ink::toolchain::driver
 
     std::string TargetSpecResolver::hostDefaultTriple()
     {
-        return llvm::Triple::normalize(llvm::sys::getDefaultTargetTriple());
+        llvm::Triple Triple(llvm::Triple::normalize(llvm::sys::getDefaultTargetTriple()));
+        // LLVM appends the running Darwin kernel version. Installed sysroots must survive OS updates.
+        if (Triple.getOS() == llvm::Triple::Darwin)
+        {
+            Triple.setOSName("darwin");
+        }
+        return Triple.str();
     }
 
     std::expected<ResolvedTargetSpec, core::Diagnostic> TargetSpecResolver::resolve(const TargetSpecInput& Input)

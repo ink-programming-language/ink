@@ -40,7 +40,7 @@ namespace ink::toolchain::formats::test
     // Reject bad Unicode, illegal escapes, ambiguous keys and out-of-range numbers before consumer-specific schema checks.
     TEST(JsonContractTest, InvalidTokensAreRejected)
     {
-        for (auto Text : {R"("\uD800")", R"("\uD800\u0041")", R"("\uDC00")", R"("\q")", "\"\xC0\xAF\"", "01", "-", "1.", "1e-", "1e309", "9223372036854775808", R"({"a":1,"\u0061":2})"})
+        for (auto Text : {R"("\uD800")", R"("\uD800\u0041")", R"("\uDC00")", R"("\q")", "\"\xC0\xAF\"", "01", "-", "1.", "1e-", "1e309", "1e-999", "9223372036854775808", R"({"a":1,"\u0061":2})"})
         {
             EXPECT_FALSE(parseJson(Text)) << Text;
         }

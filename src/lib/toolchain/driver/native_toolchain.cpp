@@ -612,8 +612,15 @@ namespace ink::toolchain::driver
                 Start = Semi + 1U;
             }
         }
-        // Fallback probe of VS MSVC + Windows 10 SDK libs when LIB is not set in environment.
-        if (Out.LibrarySearchDirs.empty())
+        // LIB can contain only part of a developer environment. Probe the toolset and SDK independently.
+        const auto HasLibrary = [&](std::string_view Name)
+        {
+            return std::ranges::any_of(Out.LibrarySearchDirs, [&](const std::string& Dir)
+                                       {
+                                           return fileExists(core::validatedPath(Dir) / Name);
+                                       });
+        };
+        if (!HasLibrary("msvcrt.lib"))
         {
             std::error_code Ec;
             for (const fs::path& VsRoot : VsRoots)
@@ -626,7 +633,7 @@ namespace ink::toolchain::driver
                 std::vector<fs::path> Vers;
                 for (const auto& E : fs::directory_iterator(MsvcBase, Ec))
                 {
-                    if (E.is_directory(Ec))
+                    if (E.is_directory(Ec) && fileExists(E.path() / "lib" / ArchDir / "msvcrt.lib"))
                     {
                         Vers.push_back(E.path());
                     }
@@ -635,21 +642,19 @@ namespace ink::toolchain::driver
                 if (!Vers.empty())
                 {
                     const fs::path LibArch = Vers.back() / "lib" / ArchDir;
-                    if (dirExists(LibArch))
-                    {
-                        Out.LibrarySearchDirs.push_back(pathToUtf8(LibArch));
-                    }
+                    Out.LibrarySearchDirs.push_back(pathToUtf8(LibArch));
                     const fs::path BinArch = Vers.back() / "bin" / windowsHostBinDirName() / ArchDir;
                     if (dirExists(BinArch))
                     {
                         ExtraBins.insert(ExtraBins.begin(), BinArch);
                     }
-                    if (!Out.LibrarySearchDirs.empty())
-                    {
-                        break;
-                    }
+                    break;
                 }
             }
+        }
+        if (!HasLibrary("ucrt.lib") || !HasLibrary("kernel32.lib"))
+        {
+            std::error_code Ec;
             const std::string Pf86 = core::readEnvUtf8("ProgramFiles(x86)").value_or(R"(C:\Program Files (x86))");
             const fs::path SdkBase = core::pathFromUtf8(Pf86).value_or(fs::path(R"(C:\Program Files (x86))")) / "Windows Kits" / "10" / "Lib";
             if (dirExists(SdkBase))
@@ -657,7 +662,7 @@ namespace ink::toolchain::driver
                 std::vector<fs::path> Vers;
                 for (const auto& E : fs::directory_iterator(SdkBase, Ec))
                 {
-                    if (E.is_directory(Ec))
+                    if (E.is_directory(Ec) && fileExists(E.path() / "ucrt" / ArchDir / "ucrt.lib") && fileExists(E.path() / "um" / ArchDir / "kernel32.lib"))
                     {
                         Vers.push_back(E.path());
                     }
@@ -666,14 +671,8 @@ namespace ink::toolchain::driver
                 if (!Vers.empty())
                 {
                     Out.SdkRoot = pathToUtf8(Vers.back());
-                    for (const char* Sub : {"ucrt", "um"})
-                    {
-                        const fs::path Dir = Vers.back() / Sub / ArchDir;
-                        if (dirExists(Dir))
-                        {
-                            Out.LibrarySearchDirs.push_back(pathToUtf8(Dir));
-                        }
-                    }
+                    Out.LibrarySearchDirs.push_back(pathToUtf8(Vers.back() / "ucrt" / ArchDir));
+                    Out.LibrarySearchDirs.push_back(pathToUtf8(Vers.back() / "um" / ArchDir));
                 }
             }
         }

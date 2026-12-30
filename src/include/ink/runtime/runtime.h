@@ -10,7 +10,9 @@ extern "C"
 {
 #endif
 
-#if defined(_MSC_VER)
+#if defined(__cplusplus)
+#define INK_RUNTIME_NORETURN [[noreturn]]
+#elif defined(_MSC_VER)
 #define INK_RUNTIME_NORETURN __declspec(noreturn)
 #else
 #define INK_RUNTIME_NORETURN _Noreturn

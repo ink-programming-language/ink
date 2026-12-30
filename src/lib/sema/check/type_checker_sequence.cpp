@@ -64,7 +64,7 @@ namespace ink::sema
             return Builder.buildCall(Desc);
         };
         const frontend::ast::BinaryExpr Equality(frontend::ast::BinaryOpKind::Equal, Expr.OpSpan, Expr.Left, Expr.Right, Span);
-        const auto Compare = [&](this auto&& Self, const hir::HirExpr* A, const hir::HirExpr* B, hir::CleanupScopeId Parent) -> const hir::HirExpr*
+        const auto Compare = [&, &Checker = *this](this auto&& Self, const hir::HirExpr* A, const hir::HirExpr* B, hir::CleanupScopeId Parent) -> const hir::HirExpr*
         {
             const auto Type = A->type();
             const auto& Value = Table.get(Type);
@@ -127,14 +127,14 @@ namespace ink::sema
                 const auto* Next = Builder.buildBinaryArith(hir::HirBinaryOpKind::Add, Index, Number(1U), Size, Span);
                 const auto* Advance = Builder.buildAssign(hir::AssignmentMode::Undetermined, Index, Next, Size, {}, {}, Span);
                 const auto* Loop = Builder.buildBlock(Body, std::array{Test, Advance}, Span);
-                Steps.push_back(Builder.buildWhile(Sequence, Condition, {}, false, Loop, Active->NextTargetId++, Span));
+                Steps.push_back(Builder.buildWhile(Sequence, Condition, {}, false, Loop, Checker.Active->NextTargetId++, Span));
                 const auto* ValueResult = Builder.buildBinaryArith(hir::HirBinaryOpKind::Eq, Match, Equal, Boolean, Span);
                 return Builder.buildStmtExpr(Builder.buildBlock(Sequence, Steps, Span), ValueResult, Span);
             }
-            if (const auto* Info = Session.layoutTable().findNominalInfo(Type); Info && !Info->EnumTagType.valid())
+            if (const auto* Info = Checker.Session.layoutTable().findNominalInfo(Type); Info && !Info->EnumTagType.valid())
             {
-                const ScopedValue ParentGuard(Active->CurrentCleanup, Parent);
-                return checkBinaryProtocol(Equality, {.Type = Type, .Category = ConstPlace, .Payload = A}, {.Type = Type, .Category = ConstPlace, .Payload = B}).expression();
+                const ScopedValue ParentGuard(Checker.Active->CurrentCleanup, Parent);
+                return Checker.checkBinaryProtocol(Equality, {.Type = Type, .Category = ConstPlace, .Payload = A}, {.Type = Type, .Category = ConstPlace, .Payload = B}).expression();
             }
             return Builder.buildBinaryArith(hir::HirBinaryOpKind::Eq, A, B, Boolean, Span);
         };

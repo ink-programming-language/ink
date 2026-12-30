@@ -104,17 +104,17 @@ namespace ink::sema
         INK_RETURN_IF(!Assign.Target, false);
         // Follow writable projections only. A conditional need not designate
         // one fixed path for either arm to write a field of the receiver.
-        const auto ReceiverField = [&](this auto&& Find, const hir::HirExpr* Part) -> const hir::HirFieldAccessExpr*
+        const auto ReceiverField = [&, &Analyzer = *this](this auto&& Find, const hir::HirExpr* Part) -> const hir::HirFieldAccessExpr*
         {
             if (const auto* Member = hir::dynCast<hir::HirFieldAccessExpr>(Part))
             {
-                return isConstructorSelf(Member->Base) ? Member : Find(Member->Base);
+                return Analyzer.isConstructorSelf(Member->Base) ? Member : Find(Member->Base);
             }
             if (const auto* Tuple = hir::dynCast<hir::HirTupleElementExpr>(Part))
             {
                 return Find(Tuple->Base);
             }
-            if (const auto* Index = hir::dynCast<hir::HirArrayOrSliceIndexExpr>(Part); Index && Session.typeTable().get(Index->Base->type()).Kind == hir::SemTypeKind::Array)
+            if (const auto* Index = hir::dynCast<hir::HirArrayOrSliceIndexExpr>(Part); Index && Analyzer.Session.typeTable().get(Index->Base->type()).Kind == hir::SemTypeKind::Array)
             {
                 return Find(Index->Base);
             }

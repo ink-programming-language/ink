@@ -66,7 +66,7 @@ namespace ink::inkmeta::wire
             using PayloadVariant = std::variant<std::monostate, bool, std::uint64_t, std::int64_t, std::string, LocalRef, std::uint32_t, WireEntityRef, WireOriginQualifiedRef, std::vector<std::uint8_t>, std::vector<WireAtom>, std::vector<WireField>>;
 
             AtomTag Tag = AtomTag::Null;
-            PayloadVariant Payload{std::monostate{}};
+            PayloadVariant Payload;
 
             bool asBool() const noexcept
             {
@@ -130,11 +130,7 @@ namespace ink::inkmeta::wire
                 return Val != nullptr ? std::span<const WireAtom>(*Val) : std::span<const WireAtom>{};
             }
 
-            std::span<const WireField> asRecord() const noexcept
-            {
-                const auto* Val = std::get_if<std::vector<WireField>>(&Payload);
-                return Val != nullptr ? std::span<const WireField>(*Val) : std::span<const WireField>{};
-            }
+            std::span<const WireField> asRecord() const noexcept;
 
             std::vector<WireAtom>& mutableSequence() noexcept
             {
@@ -174,6 +170,12 @@ namespace ink::inkmeta::wire
             std::string Name;
             WireAtom Value;
     };
+
+    inline std::span<const WireField> WireAtom::asRecord() const noexcept
+    {
+        const auto* Val = std::get_if<std::vector<WireField>>(&Payload);
+        return Val != nullptr ? std::span<const WireField>(*Val) : std::span<const WireField>{};
+    }
 
     class WireFieldReader final
     {

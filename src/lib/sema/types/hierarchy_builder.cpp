@@ -233,7 +233,7 @@ namespace ink::sema
         // Order: interfaces parent-before-child first, then classes base-before-derived, then value types.
         std::vector<TypeId> Ordered;
         std::unordered_set<TypeId> Visited;
-        const auto OrderVisit = [&](this auto&& Self, TypeId Type) -> void
+        const auto OrderVisit = [&, &Session = Session](this auto&& Self, TypeId Type) -> void
         {
             if (!HeaderByType.contains(Type) || !Visited.insert(Type).second)
             {

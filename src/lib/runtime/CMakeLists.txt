@@ -10,6 +10,10 @@ target_compile_features(ink_runtime PUBLIC c_std_11)
 set_target_properties(ink_runtime PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
 target_include_directories(ink_runtime PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../../include>")
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_compile_definitions(ink_runtime PRIVATE _POSIX_C_SOURCE=200809L)
+endif()
+
 if(MSVC)
     string(REGEX REPLACE "(^| )/RTC[1csu]+( |$)" " " CMAKE_C_FLAGS_DEBUG "${CMAKE_C_FLAGS_DEBUG}")
     set_target_properties(ink_runtime PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreadedDLL")

@@ -12,7 +12,7 @@ namespace ink::sema
 {
     bool ObjectPath::contains(const ObjectPath& Other) const noexcept
     {
-        return Slot == Other.Slot && Global == Other.Global && std::ranges::starts_with(Other.Components, Components);
+        return Slot == Other.Slot && Global == Other.Global && Components.size() <= Other.Components.size() && std::equal(Components.begin(), Components.end(), Other.Components.begin());
     }
 
     std::optional<ObjectPath> FlowAnalyzer::resolveFixedPlace(const hir::HirExpr* Place) const

@@ -363,7 +363,7 @@ namespace ink::toolchain::lsp
             }
         };
 
-        std::jthread Worker(Work);
+        std::thread Worker(Work);
         bool ReadFailed = false;
         for (;;)
         {

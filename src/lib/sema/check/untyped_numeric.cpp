@@ -1,6 +1,7 @@
 #include "ink/sema/check/untyped_numeric.h"
 
 #include "ink/core/diagnostic/diagnostic.h"
+#include "ink/core/support/float_text.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/core/support/optional.h"
 #include "ink/sema/check/binary_op_map.h"
@@ -17,7 +18,7 @@ namespace ink::sema
 {
     namespace
     {
-        // from_chars reports both overflow and rounding to zero as out of range.
+        // Decimal parsing reports both overflow and rounding to zero as out of range.
         // For a complete decimal token only the latter can have magnitude below one.
         bool magnitudeBelowOne(std::string_view Text) noexcept
         {
@@ -51,15 +52,18 @@ namespace ink::sema
         template <typename Float>
         bool parseDecimal(std::string_view Text, Float& Value) noexcept
         {
-            const auto* End = Text.data() + Text.size();
-            const auto Result = std::from_chars(Text.data(), End, Value);
-            INK_RETURN_IF(Result.ptr != End, false);
-            if (Result.ec == std::errc::result_out_of_range && magnitudeBelowOne(Text))
+            const auto Result = core::parseDecimalFloat<Float>(Text);
+            if (Result)
+            {
+                Value = *Result;
+                return true;
+            }
+            if (Result.error() == std::errc::result_out_of_range && magnitudeBelowOne(Text))
             {
                 Value = Text.starts_with('-') ? -Float{0} : Float{0};
                 return true;
             }
-            return Result.ec == std::errc{} && std::isfinite(Value);
+            return false;
         }
 
     } // namespace

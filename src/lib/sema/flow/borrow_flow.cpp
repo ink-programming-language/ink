@@ -91,7 +91,7 @@ namespace ink::sema
         std::unordered_map<std::uint32_t, std::set<std::uint32_t>> Inputs;
         std::set<std::uint32_t> MoveInputs;
         std::unordered_set<std::uint32_t> PlacementTypes;
-        const auto RequireCleanup = [&](this auto&& Self, hir::LocalSlotId Slot, const hir::HirExpr* Value) -> void
+        const auto RequireCleanup = [&, &Analyzer = *this](this auto&& Self, hir::LocalSlotId Slot, const hir::HirExpr* Value) -> void
         {
             if (const auto* Choice = hir::dynCast<hir::HirConditionalExpr>(Value))
             {
@@ -99,10 +99,10 @@ namespace ink::sema
                 Self(Slot, Choice->ElseExpr);
                 return;
             }
-            collectDestructorReads(Slot, Value);
-            INK_RETURN_IF(!DestructorSlots.contains(Slot.Index));
-            RequiredBorrowSlots.insert(Slot.Index);
-            if (const auto Found = DestructorReads.find(Value); Found != DestructorReads.end())
+            Analyzer.collectDestructorReads(Slot, Value);
+            INK_RETURN_IF(!Analyzer.DestructorSlots.contains(Slot.Index));
+            Analyzer.RequiredBorrowSlots.insert(Slot.Index);
+            if (const auto Found = Analyzer.DestructorReads.find(Value); Found != Analyzer.DestructorReads.end())
             {
                 for (const auto& [Source, Access] : Found->second)
                 {
@@ -118,7 +118,7 @@ namespace ink::sema
         // The static dependency graph includes deferred bodies, even if their
         // only use is on a return or cancellation edge. The forward pass later
         // drops unreachable definitions and kills overwritten alternatives.
-        const auto Visit = [&](this auto&& Self, const auto& Node) -> void
+        const auto Visit = [&, &Analyzer = *this](this auto&& Self, const auto& Node) -> void
         {
             if constexpr (std::is_base_of_v<hir::HirExpr, std::remove_cvref_t<decltype(Node)>>)
             {
@@ -128,26 +128,26 @@ namespace ink::sema
                 }
                 if (const auto* Read = hir::dynCast<hir::HirDerefExpr>(&Node))
                 {
-                    addressSources(Read->PtrExpr, RequiredFactsByCheck[Read]);
+                    addressSources(Read->PtrExpr, Analyzer.RequiredFactsByCheck[Read]);
                 }
                 else if (const auto* Take = hir::dynCast<hir::HirAddressOfExpr>(&Node))
                 {
-                    addressSources(Take->PlaceExpr, RequiredLocationSlots, true);
+                    addressSources(Take->PlaceExpr, Analyzer.RequiredLocationSlots, true);
                 }
                 else if (const auto* Bind = hir::dynCast<hir::HirBindRefExpr>(&Node))
                 {
-                    addressSources(Bind->TargetPlace, RequiredLocationSlots, true);
+                    addressSources(Bind->TargetPlace, Analyzer.RequiredLocationSlots, true);
                 }
                 else if (const auto* Placement = hir::dynCast<hir::HirPlacementNewExpr>(&Node))
                 {
                     addressSources(Placement->PlacementAddress, MoveInputs);
-                    collectDestructorReads({}, Placement);
-                    if (const auto Found = DestructorReads.find(Placement); Found != DestructorReads.end())
+                    Analyzer.collectDestructorReads({}, Placement);
+                    if (const auto Found = Analyzer.DestructorReads.find(Placement); Found != Analyzer.DestructorReads.end())
                     {
                         PlacementTypes.insert(Placement->Plan.ConstructedType.Index);
                         for (const auto& [Source, Access] : Found->second)
                         {
-                            addressSources(Source, RequiredBorrowSlots);
+                            addressSources(Source, Analyzer.RequiredBorrowSlots);
                         }
                     }
                 }
@@ -181,9 +181,9 @@ namespace ink::sema
                         addressSources(Assign->Value, Inputs[Target->Slot.Index]);
                         RequireCleanup(Target->Slot, Assign->Value);
                     }
-                    else if (Session.typeTable().get(Assign->Target->type()).Kind == hir::SemTypeKind::Pointer)
+                    else if (Analyzer.Session.typeTable().get(Assign->Target->type()).Kind == hir::SemTypeKind::Pointer)
                     {
-                        addressSources(Assign->Value, RequiredBorrowSlots);
+                        addressSources(Assign->Value, Analyzer.RequiredBorrowSlots);
                     }
                 }
             }
@@ -273,7 +273,7 @@ namespace ink::sema
         const hir::HirDerefExpr* Read = nullptr;
         const bool Fixed = !Local.IsMutable || Local.IsReferenceBinding || Cleanup;
         std::set<BorrowAlternative> Definitions;
-        const auto Bind = [&](this auto&& Self, const hir::HirExpr* Expr) -> void
+        const auto Bind = [&, &Analyzer = *this](this auto&& Self, const hir::HirExpr* Expr) -> void
         {
             INK_RETURN_IF(!Expr);
             if (const auto* Conditional = hir::dynCast<hir::HirConditionalExpr>(Expr))
@@ -284,7 +284,7 @@ namespace ink::sema
             }
             if (const auto* Cast = hir::dynCast<hir::HirCastExpr>(Expr))
             {
-                const auto SourceKind = Session.typeTable().get(Cast->Operand->type()).Kind;
+                const auto SourceKind = Analyzer.Session.typeTable().get(Cast->Operand->type()).Kind;
                 if (SourceKind == hir::SemTypeKind::Pointer || SourceKind == hir::SemTypeKind::Reference)
                 {
                     Self(Cast->Operand);
@@ -315,7 +315,7 @@ namespace ink::sema
                 Self(Deref->PtrExpr);
                 return;
             }
-            for (const auto& Path : possibleLocations(Expr, State.Addresses))
+            for (const auto& Path : Analyzer.possibleLocations(Expr, State.Addresses))
             {
                 if (!Path.Slot.valid() && !Path.Global.valid())
                 {
@@ -326,7 +326,7 @@ namespace ink::sema
                 // locate the storage for placement new, not to read its result.
                 for (const auto& [Check, Addresses] : State.PendingRestorations)
                 {
-                    if (!Check.Uncertain && Check.Path.contains(Path) && possibleLocations(Expr, Addresses).contains(Path))
+                    if (!Check.Uncertain && Check.Path.contains(Path) && Analyzer.possibleLocations(Expr, Addresses).contains(Path))
                     {
                         Fact.InvalidatedBy = Check.Origin;
                         break;

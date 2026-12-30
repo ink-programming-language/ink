@@ -124,26 +124,6 @@ namespace ink::sema
                 return Key;
             }
 
-            bool operator==(const QueryKey& Other) const noexcept
-            {
-                const auto Equal = [&](auto... Members)
-                {
-                    return ((this->*Members == Other.*Members) && ...);
-                };
-                return Kind == Other.Kind && visitFields(Kind, Equal);
-            }
-
-            std::size_t hash() const noexcept
-            {
-                const auto Hash = [this](auto... Members)
-                {
-                    std::size_t Seed = static_cast<std::size_t>(Kind);
-                    ((Seed = core::hashCombine(Seed, hashField(this->*Members))), ...);
-                    return Seed;
-                };
-                return visitFields(Kind, Hash);
-            }
-
         private:
             template <typename Visitor>
             static auto visitFields(QueryKind Kind, Visitor Visit) noexcept
@@ -185,6 +165,27 @@ namespace ink::sema
             static std::size_t hashField(const BodyLookupKey& BodyVal) noexcept
             {
                 return BodyLookupKeyHash{}(BodyVal);
+            }
+
+        public:
+            bool operator==(const QueryKey& Other) const noexcept
+            {
+                const auto Equal = [&](auto... Members)
+                {
+                    return ((this->*Members == Other.*Members) && ...);
+                };
+                return Kind == Other.Kind && visitFields(Kind, Equal);
+            }
+
+            std::size_t hash() const noexcept
+            {
+                const auto Hash = [this](auto... Members)
+                {
+                    std::size_t Seed = static_cast<std::size_t>(Kind);
+                    ((Seed = core::hashCombine(Seed, hashField(this->*Members))), ...);
+                    return Seed;
+                };
+                return visitFields(Kind, Hash);
             }
     };
 

@@ -4,10 +4,74 @@
 #include <charconv>
 #include <cmath>
 #include <concepts>
+#include <expected>
 #include <string>
+#include <string_view>
+#include <system_error>
+
+#if defined(__APPLE__)
+#include <cstdlib>
+#include <xlocale.h>
+#endif
 
 namespace ink::core
 {
+    // Parse a complete decimal token at its destination precision. A nonzero
+    // magnitude rounded to zero is out of range, but subnormals are valid.
+    template <typename Float>
+    requires(std::same_as<Float, float> || std::same_as<Float, double>)
+    std::expected<Float, std::errc> parseDecimalFloat(std::string_view Text) noexcept
+    {
+        if (Text.empty() || Text.starts_with('+'))
+        {
+            return std::unexpected(std::errc::invalid_argument);
+        }
+        Float Value{};
+#if defined(__APPLE__)
+        // Older Apple libc++ lacks floating-point from_chars. Restrict the
+        // C parser to decimal syntax and never use the process locale.
+        if (Text.find_first_not_of("-0123456789.eE+") != std::string_view::npos)
+        {
+            return std::unexpected(std::errc::invalid_argument);
+        }
+        const std::string Buffer(Text);
+        char* End = nullptr;
+        if constexpr (std::same_as<Float, float>)
+        {
+            Value = strtof_l(Buffer.c_str(), &End, LC_C_LOCALE);
+        }
+        else
+        {
+            Value = strtod_l(Buffer.c_str(), &End, LC_C_LOCALE);
+        }
+        if (End != Buffer.data() + Buffer.size())
+        {
+            return std::unexpected(std::errc::invalid_argument);
+        }
+        // ERANGE can also be set for a representable subnormal.
+        if (!std::isfinite(Value) || (Value == 0 && Text.substr(0, Text.find_first_of("eE")).find_first_of("123456789") != std::string_view::npos))
+        {
+            return std::unexpected(std::errc::result_out_of_range);
+        }
+#else
+        const auto* End = Text.data() + Text.size();
+        const auto Result = std::from_chars(Text.data(), End, Value);
+        if (Result.ptr != End)
+        {
+            return std::unexpected(std::errc::invalid_argument);
+        }
+        if (Result.ec != std::errc{})
+        {
+            return std::unexpected(Result.ec);
+        }
+        if (!std::isfinite(Value))
+        {
+            return std::unexpected(std::errc::invalid_argument);
+        }
+#endif
+        return Value;
+    }
+
     // docs/std/formatting.md selects the shortest significand before choosing notation.
     template <typename Float>
     requires(std::same_as<Float, float> || std::same_as<Float, double>)

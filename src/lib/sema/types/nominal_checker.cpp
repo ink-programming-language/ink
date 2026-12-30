@@ -473,7 +473,7 @@ namespace ink::sema
         std::vector<std::size_t> Ordered;
         Ordered.reserve(Entries.size());
 
-        const auto Visit = [&](this auto&& Self, std::size_t Idx) -> void
+        const auto Visit = [&](const auto& Self, std::size_t Idx) -> void
         {
             if (States[Idx] == VisitState::Done)
             {
@@ -524,7 +524,7 @@ namespace ink::sema
                     Valid = false;
                     return;
                 }
-                Self(Next);
+                Self(Self, Next);
                 if (!Entries[Next].Valid)
                 {
                     Entries[Idx].Valid = false;
@@ -547,7 +547,7 @@ namespace ink::sema
 
         for (std::size_t I = 0U; I < Entries.size(); ++I)
         {
-            Visit(I);
+            Visit(Visit, I);
         }
 
         // 3. Build NominalTypeInfo in base-before-derived order so derived classes inherit flattened fields and init hooks.

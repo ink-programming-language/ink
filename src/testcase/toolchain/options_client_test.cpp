@@ -7,6 +7,20 @@
 
 namespace ink::toolchain::driver::test
 {
+    // A native macOS install must find the same sysroot after an OS update, while explicit Darwin versions remain intact.
+    TEST(OptionsClientTest, KeepsDarwinSysrootStableAndHonorsExplicitVersions)
+    {
+        const auto Host = TargetSpecResolver::resolve({});
+        ASSERT_TRUE(Host);
+        if (Host->Target.os() == target::TargetOS::MacOS)
+        {
+            EXPECT_EQ(Host->NormalizedTriple, Host->Target.formatTriple());
+        }
+        const auto Versioned = TargetSpecResolver::resolve({.Triple = "aarch64-apple-darwin24.1.0"});
+        ASSERT_TRUE(Versioned);
+        EXPECT_EQ(Versioned->NormalizedTriple, "aarch64-apple-darwin24.1.0");
+    }
+
     // A standalone options client can parse aliases, repeated lists, scalar overrides and lint levels without Sema.
     TEST(OptionsClientTest, ParsesAndDescribesSupportedArguments)
     {
