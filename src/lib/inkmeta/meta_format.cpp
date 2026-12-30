@@ -1,5 +1,6 @@
 #include "ink/inkmeta/meta_format.h"
 
+#include "ink/core/config.h"
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/support/byte_io.h"
 #include "ink/core/support/file_io.h"
@@ -14,7 +15,7 @@
 #include <limits>
 #include <mutex>
 
-#if defined(_WIN32)
+#if INK_PLATFORM_WINDOWS
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -185,7 +186,7 @@ namespace ink::inkmeta
                 std::uint64_t Length = 0ULL;
         };
 
-#if defined(_WIN32)
+#if INK_PLATFORM_WINDOWS
         class WindowsFileFrozenBytes final : public FrozenBytes
         {
             public:
@@ -311,19 +312,19 @@ namespace ink::inkmeta
         };
 #endif
 
-        std::filesystem::path utf8ToPath(std::string_view Text)
+        std::expected<std::filesystem::path, MetaError> utf8ToPath(std::string_view Text, MetaIoStage Stage)
         {
-            if (auto Parsed = core::pathFromUtf8(Text))
+            auto Parsed = core::pathFromUtf8(Text);
+            if (!Parsed)
             {
-                return std::move(*Parsed);
+                return std::unexpected(makeIoError(Stage, Text, "invalid UTF-8 file path"));
             }
-            return std::filesystem::path(std::string(Text));
+            return std::move(*Parsed);
         }
 
         std::string pathToUtf8(const std::filesystem::path& Path)
         {
-            const auto U8 = Path.u8string();
-            return std::string(reinterpret_cast<const char*>(U8.data()), U8.size());
+            return core::pathToUtf8(Path).value_or("<invalid path>");
         }
     } // namespace
 
@@ -349,8 +350,13 @@ namespace ink::inkmeta
 
     std::expected<FrozenByteView, MetaError> openFileFrozenBytes(std::string_view FilePath)
     {
-        const std::filesystem::path NativePath = utf8ToPath(FilePath);
-#if defined(_WIN32)
+        auto NativePathRes = utf8ToPath(FilePath, MetaIoStage::OpenInput);
+        if (!NativePathRes)
+        {
+            return std::unexpected(std::move(NativePathRes.error()));
+        }
+        const std::filesystem::path& NativePath = *NativePathRes;
+#if INK_PLATFORM_WINDOWS
         const std::wstring WidePath = NativePath.native();
         HANDLE Handle = CreateFileW(WidePath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (Handle == INVALID_HANDLE_VALUE)
@@ -424,7 +430,12 @@ namespace ink::inkmeta
 
     std::expected<void, MetaError> writeFrozenBytesAtomically(const FrozenBytes& View, std::string_view FinalPath)
     {
-        const std::filesystem::path DestPath = utf8ToPath(FinalPath);
+        auto DestPathRes = utf8ToPath(FinalPath, MetaIoStage::ReserveOutput);
+        if (!DestPathRes)
+        {
+            return std::unexpected(std::move(DestPathRes.error()));
+        }
+        const std::filesystem::path& DestPath = *DestPathRes;
         const std::filesystem::path ParentDir = DestPath.has_parent_path() ? DestPath.parent_path() : std::filesystem::path(".");
         std::error_code DirEc;
         std::filesystem::create_directories(ParentDir, DirEc);
@@ -435,7 +446,12 @@ namespace ink::inkmeta
 
         const std::uint64_t Seq = TempCounter.fetch_add(1U, std::memory_order_relaxed);
         const std::uint64_t Pid = static_cast<std::uint64_t>(core::currentProcessId());
-        const std::filesystem::path TempPath = ParentDir / utf8ToPath(pathToUtf8(DestPath.filename()) + ".tmp." + std::to_string(Pid) + "." + std::to_string(Seq));
+        auto TempLeaf = utf8ToPath(pathToUtf8(DestPath.filename()) + ".tmp." + std::to_string(Pid) + "." + std::to_string(Seq), MetaIoStage::ReserveOutput);
+        if (!TempLeaf)
+        {
+            return std::unexpected(std::move(TempLeaf.error()));
+        }
+        const std::filesystem::path TempPath = ParentDir / *TempLeaf;
         const std::string TempUtf8 = pathToUtf8(TempPath);
 
         const auto CleanupTemp = [&]() noexcept
@@ -444,7 +460,7 @@ namespace ink::inkmeta
             std::filesystem::remove(TempPath, Ignored);
         };
 
-#if defined(_WIN32)
+#if INK_PLATFORM_WINDOWS
         HANDLE Handle = CreateFileW(TempPath.native().c_str(), GENERIC_WRITE, 0U, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (Handle == INVALID_HANDLE_VALUE)
         {
@@ -564,22 +580,24 @@ namespace ink::inkmeta
         return true;
     }
 
-    core::Diagnostic metaErrorToDiagnostic(const MetaError& Error)
+    core::Diagnostic metaErrorToDiagnostic(const MetaError& Error, std::string_view PackageContext)
     {
+        const std::string Target = Error.ArtifactPath.empty() ? std::string(PackageContext) : Error.ArtifactPath;
+        const std::string PkgOrTarget = PackageContext.empty() ? Target : std::string(PackageContext);
         switch (Error.Kind)
         {
         case MetaErrorKind::Io:
-            return core::makeDiagnostic<core::DiagnosticKind::DriverSourceReadFailed>({}, Error.ArtifactPath, Error.Message);
+            return core::makeDiagnostic<core::DiagnosticKind::DriverSourceReadFailed>({}, Target, Error.Message);
         case MetaErrorKind::ContainerCorrupted:
-            return core::makeDiagnostic<core::DiagnosticKind::InkMetaContainerCorrupted>({}, Error.ArtifactPath, Error.Message);
+            return core::makeDiagnostic<core::DiagnosticKind::InkMetaContainerCorrupted>({}, Target, Error.Message);
         case MetaErrorKind::InvalidRecordPayload:
-            return core::makeDiagnostic<core::DiagnosticKind::InkMetaInvalidRecordPayload>({}, Error.ArtifactPath, Error.Message);
+            return core::makeDiagnostic<core::DiagnosticKind::InkMetaInvalidRecordPayload>({}, PkgOrTarget, Error.Message);
         case MetaErrorKind::IncompatibleDependency:
-            return core::makeDiagnostic<core::DiagnosticKind::InkMetaIncompatibleDependency>({}, Error.ArtifactPath, Error.Message);
+            return core::makeDiagnostic<core::DiagnosticKind::InkMetaIncompatibleDependency>({}, PkgOrTarget, Error.Message);
         case MetaErrorKind::CapacityExceeded:
-            return core::makeDiagnostic<core::DiagnosticKind::InkMetaCapacityExceeded>({}, Error.ArtifactPath, Error.Message);
+            return core::makeDiagnostic<core::DiagnosticKind::InkMetaCapacityExceeded>({}, Target, Error.Message);
         }
-        return core::makeDiagnostic<core::DiagnosticKind::InkMetaContainerCorrupted>({}, Error.ArtifactPath, Error.Message);
+        return core::makeDiagnostic<core::DiagnosticKind::InkMetaContainerCorrupted>({}, Target, Error.Message);
     }
 
     std::size_t encodedUleb128Size(std::uint64_t Value) noexcept

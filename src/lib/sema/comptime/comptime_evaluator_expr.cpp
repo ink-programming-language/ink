@@ -9,6 +9,7 @@
 #include "ink/hir/hir_visitor.h"
 #include "ink/sema/comptime/scalar_ops.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
+#include "ink/sema/resolve/operator_protocol.h"
 #include "ink/sema/session/sem_decl.h"
 #include "ink/sema/session/sema_session.h"
 #include "ink/sema/session/type_display.h"
@@ -2446,7 +2447,7 @@ namespace ink::sema
                 const auto* HookBody = resolveAndCheckBody(Hook.MethodDef, Hook.InstanceKey, Src, Spn, HookErr);
                 if (!HookBody)
                 {
-                    return failDiag<EvalResult>(HookErr.value_or(makeDiag<core::DiagnosticKind::SemaComptimeForbiddenOperation>(Src, Spn, "__init__")));
+                    return failDiag<EvalResult>(HookErr.value_or(makeDiag<core::DiagnosticKind::SemaComptimeForbiddenOperation>(Src, Spn, protocolName(ProtocolMethod::Init))));
                 }
                 std::vector<PreparedArgument> HookArgs;
                 for (const auto& Slot : HookBody->LocalSlots)
@@ -2475,7 +2476,7 @@ namespace ink::sema
             const auto* Body = resolveAndCheckBody(Ctor.Plan.SelectedCtorOrCopy.MethodDef, Ctor.Plan.SelectedCtorOrCopy.InstanceKey, Src, Spn, BodyErr);
             if (!Body)
             {
-                return failDiag<EvalResult>(BodyErr.value_or(makeDiag<core::DiagnosticKind::SemaComptimeForbiddenOperation>(Src, Spn, "__construct__")));
+                return failDiag<EvalResult>(BodyErr.value_or(makeDiag<core::DiagnosticKind::SemaComptimeForbiddenOperation>(Src, Spn, protocolName(ProtocolMethod::Construct))));
             }
             std::vector<PreparedArgument> CtorArgs;
             std::vector<hir::LocalSlotId> ParamSlots;

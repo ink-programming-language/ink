@@ -1,5 +1,7 @@
+#include "ink/core/diagnostic/diagnostic_consumer.h"
 #include "ink/core/diagnostic/diagnostic_engine.h"
 #include "ink/core/numeric/numeric_literal.h"
+#include "ink/core/support/ascii.h"
 #include "ink/core/support/core_define.h"
 #include "ink/core/support/expected.h"
 #include "ink/core/support/macro_utils.h"
@@ -23,11 +25,6 @@ namespace ink::frontend::tokenizer
         constexpr std::string_view BlockCommentStart = "/*";
         constexpr std::string_view BlockCommentEnd = "*/";
         constexpr std::string_view MultilineDelimiter = "\"\"\"";
-
-        bool isDecimal(char Character) noexcept
-        {
-            return Character >= '0' && Character <= '9';
-        }
 
         struct DefaultNormalizer final
         {
@@ -135,7 +132,7 @@ namespace ink::frontend::tokenizer
                             INK_RETURN_IF(!Ok, false);
                             continue;
                         }
-                        if (isDecimal(Character))
+                        if (core::isAsciiDigit(Character))
                         {
                             INK_RETURN_IF(!scanNumber(), false);
                             continue;
@@ -256,7 +253,7 @@ namespace ink::frontend::tokenizer
 
                 void consumeDecimalDigits(std::size_t& Cursor) const noexcept
                 {
-                    while (Cursor < Source.size() && isDecimal(Source[Cursor]))
+                    while (Cursor < Source.size() && core::isAsciiDigit(Source[Cursor]))
                     {
                         ++Cursor;
                     }
@@ -298,7 +295,7 @@ namespace ink::frontend::tokenizer
                             }
                             ++Position;
                         }
-                        INK_RETURN_IF(Position < Source.size() && isDecimal(Source[Position]), fail<DiagnosticKind::DigitOutOfRange>(Start, detail::xidContinueEnd(Source, Position)));
+                        INK_RETURN_IF(Position < Source.size() && core::isAsciiDigit(Source[Position]), fail<DiagnosticKind::DigitOutOfRange>(Start, detail::xidContinueEnd(Source, Position)));
                         INK_RETURN_IF(Position == DigitsStart, fail<DiagnosticKind::MissingBaseDigits>(Start, detail::xidContinueEnd(Source, Position)));
                         if (Base == core::NumericBase::Hexadecimal && Position < Source.size())
                         {
@@ -306,7 +303,7 @@ namespace ink::frontend::tokenizer
                             {
                                 return fail<DiagnosticKind::HexadecimalFloat>(Start, detail::xidContinueEnd(Source, *ExpEnd));
                             }
-                            if (Source[Position] == '.' && Position + 1 < Source.size() && isDecimal(Source[Position + 1]))
+                            if (Source[Position] == '.' && Position + 1 < Source.size() && core::isAsciiDigit(Source[Position + 1]))
                             {
                                 std::size_t Cursor = Position + 2;
                                 while (Cursor < Source.size() && digitValue(Source[Cursor]) >= 0)
@@ -324,7 +321,7 @@ namespace ink::frontend::tokenizer
                     else
                     {
                         consumeDecimalDigits(Position);
-                        if (Position + 1 < Source.size() && Source[Position] == '.' && isDecimal(Source[Position + 1]))
+                        if (Position + 1 < Source.size() && Source[Position] == '.' && core::isAsciiDigit(Source[Position + 1]))
                         {
                             Floating = true;
                             ++Position;
@@ -634,6 +631,16 @@ namespace ink::frontend::tokenizer
     std::expected<TokenizedBuffer, core::SourceRegistrationError> tryTokenize(FrontendContext& Context, std::string Source, const TokenizeOptions& Options)
     {
         return detail::tokenizeRegisteredSource(Context, Context.sourceManager().tryAddSource("<memory>", std::move(Source)), Options);
+    }
+
+    std::expected<TokenizedBuffer, core::SourceRegistrationError> tokenizeInMemory(std::string VirtualName, std::string SourceText, const TokenizeOptions& Options)
+    {
+        core::SourceManager LocalSources;
+        core::CollectingDiagnosticConsumer Sink;
+        core::DiagnosticEngine LocalDiag(LocalSources);
+        core::ScopedDiagnosticConsumer Sub(LocalDiag, Sink);
+        FrontendContext LocalFrontend(LocalSources, LocalDiag);
+        return detail::tokenizeRegisteredSource(LocalFrontend, LocalSources.tryAddSource(std::move(VirtualName), std::move(SourceText)), Options);
     }
 
     std::expected<TokenizedBuffer, core::SourceRegistrationError> detail::tokenizeRegisteredSource(FrontendContext& Context, std::expected<core::SourceId, core::SourceRegistrationError> Registered, const TokenizeOptions& Options)

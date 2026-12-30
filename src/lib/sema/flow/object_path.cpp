@@ -1,4 +1,5 @@
 #include "ink/sema/flow/flow_analyzer.h"
+#include "place_walk.h"
 
 #include "ink/core/support/macro_utils.h"
 #include "ink/hir/hir_visitor.h"
@@ -35,33 +36,16 @@ namespace ink::sema
             INK_RETURN_IF(Left && Left == resolveFixedPlace(Choice->ElseExpr), Left);
             return std::nullopt;
         }
-        const auto Project = [&](const hir::HirExpr* Base, std::uint64_t Component)
-        {
-            auto Root = resolveFixedPlace(Base);
-            if (Root)
-            {
-                Root->Components.push_back(Component);
-            }
-            return Root;
-        };
-        if (const auto* Field = hir::dynCast<hir::HirFieldAccessExpr>(Place))
-        {
-            return Project(Field->Base, Field->FieldIndex);
-        }
-        if (const auto* Element = hir::dynCast<hir::HirTupleElementExpr>(Place))
-        {
-            return Project(Element->Base, Element->ElementIndex);
-        }
-        if (const auto* Subscript = hir::dynCast<hir::HirArrayOrSliceIndexExpr>(Place))
+        if (const auto Step = detail::peelPlaceProjection(Session, Place))
         {
             // A slice owns its descriptor, never the designated storage.
-            INK_RETURN_IF(Session.typeTable().get(Subscript->Base->type()).Kind != hir::SemTypeKind::Array, std::nullopt);
-            const auto* Index = hir::dynCast<hir::HirConstValExpr>(Subscript->IndexExpr);
-            INK_RETURN_IF(!Index, std::nullopt);
-            if (const auto Number = readConstantIndex(Session, Index->Value))
+            INK_RETURN_IF(Step->IsSliceIndex || !Step->Component.has_value(), std::nullopt);
+            auto Root = resolveFixedPlace(Step->Base);
+            if (Root)
             {
-                return Project(Subscript->Base, *Number);
+                Root->Components.push_back(*Step->Component);
             }
+            return Root;
         }
         return std::nullopt;
     }
@@ -73,13 +57,9 @@ namespace ink::sema
         {
             return resolveFixedAddress(Block->ResultExpr);
         }
-        if (const auto* Take = hir::dynCast<hir::HirAddressOfExpr>(Address))
+        if (const hir::HirExpr* Place = detail::addressPlaceOperand(Address))
         {
-            return resolveFixedPlace(Take->PlaceExpr);
-        }
-        if (const auto* Bind = hir::dynCast<hir::HirBindRefExpr>(Address))
-        {
-            return resolveFixedPlace(Bind->TargetPlace);
+            return resolveFixedPlace(Place);
         }
         if (const auto* New = hir::dynCast<hir::HirPlacementNewExpr>(Address))
         {

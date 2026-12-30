@@ -90,25 +90,7 @@ namespace ink::toolchain::workspace
                 }
                 PackageSourceFile Item;
                 Item.PhysicalPath = *Path;
-                const fs::path Rel = Item.PhysicalPath.lexically_relative(SrcRoot);
-                const std::string FileName = driver::pathToUtf8(Rel.filename());
-                Item.IsDirectoryMod = (FileName == core::DirectoryModuleFile);
-                std::string ModPath = Node.Manifest.Name;
-                fs::path CompBase = Rel.parent_path();
-                if (!Item.IsDirectoryMod)
-                {
-                    CompBase /= Rel.stem();
-                }
-                for (const auto& Part : CompBase)
-                {
-                    const std::string Seg = driver::pathToUtf8(Part);
-                    if (!Seg.empty() && Seg != ".")
-                    {
-                        ModPath.push_back('.');
-                        ModPath.append(Seg);
-                    }
-                }
-                Item.CanonicalModulePath = std::move(ModPath);
+                Item.CanonicalModulePath = canonicalModulePathFromSource(Node.Manifest.Name, SrcRoot, Item.PhysicalPath, &Item.IsDirectoryMod);
                 Out.push_back(std::move(Item));
             }
             return Out;
@@ -118,8 +100,7 @@ namespace ink::toolchain::workspace
 
         std::string pathToUtf8(const std::filesystem::path& Path)
         {
-            const auto U8 = Path.u8string();
-            return std::string(reinterpret_cast<const char*>(U8.data()), U8.size());
+            return driver::pathToUtf8(Path);
         }
 
         std::expected<std::string, core::Diagnostic> readFileText(const std::filesystem::path& Path)
@@ -592,10 +573,10 @@ namespace ink::toolchain::workspace
         {
             std::unordered_set<std::string> DirectPkgs(Request.DirectDependencyNames.begin(), Request.DirectDependencyNames.end());
             DirectPkgs.insert(Request.Node.PackageName);
-            DirectPkgs.insert("std.builtin");
+            DirectPkgs.insert(std::string(core::BuiltinModulePath));
             if (Store->Mode != sema::BootstrapMode::NoCore && Store->Mode != sema::BootstrapMode::BuildingBuiltin)
             {
-                DirectPkgs.insert("std.core");
+                DirectPkgs.insert(std::string(core::CoreModulePath));
             }
             SemaOpts.DirectDependencyPackages = std::move(DirectPkgs);
         }
@@ -678,24 +659,7 @@ namespace ink::toolchain::workspace
 
                 auto ReportMetaErr = [&](const inkmeta::MetaError& Err, std::string_view Pkg)
                 {
-                    switch (Err.Kind)
-                    {
-                    case inkmeta::MetaErrorKind::Io:
-                        Store->Diagnostics->report(core::makeDiagnostic<core::DiagnosticKind::DriverSourceReadFailed>(core::SourceRange{}, Err.ArtifactPath, Err.Message));
-                        break;
-                    case inkmeta::MetaErrorKind::InvalidRecordPayload:
-                        Store->Diagnostics->report(core::makeDiagnostic<core::DiagnosticKind::InkMetaInvalidRecordPayload>(core::SourceRange{}, std::string(Pkg), Err.Message));
-                        break;
-                    case inkmeta::MetaErrorKind::IncompatibleDependency:
-                        Store->Diagnostics->report(core::makeDiagnostic<core::DiagnosticKind::InkMetaIncompatibleDependency>(core::SourceRange{}, std::string(Pkg), Err.Message));
-                        break;
-                    case inkmeta::MetaErrorKind::CapacityExceeded:
-                        Store->Diagnostics->report(core::makeDiagnostic<core::DiagnosticKind::InkMetaCapacityExceeded>(core::SourceRange{}, Err.ArtifactPath, Err.Message));
-                        break;
-                    case inkmeta::MetaErrorKind::ContainerCorrupted:
-                        Store->Diagnostics->report(core::makeDiagnostic<core::DiagnosticKind::InkMetaContainerCorrupted>(core::SourceRange{}, Err.ArtifactPath, Err.Message));
-                        break;
-                    }
+                    Store->Diagnostics->report(inkmeta::metaErrorToDiagnostic(Err, Pkg));
                 };
 
                 for (const auto& Dep : OrderedMetaDeps)

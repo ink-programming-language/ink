@@ -201,14 +201,10 @@ namespace ink::sema
         bool isBuiltinOrSpecialName(const SemaSession& Session, core::Name Name) noexcept
         {
             const std::string_view Text = core::NamePool::instance().text(Name);
-            INK_RETURN_IF(Text == "Self" || Text == "self" || Text == "packLen" || Text == "typeInfo" || Text == "runtimeTypeInfo" || Text == "runtimeTypeOf" || Text == "runtimeSizeOf" || Text == "runtimeAlignOf", true);
+            INK_RETURN_IF(Text == "Self" || Text == "self", true);
             INK_RETURN_IF(Session.typeTable().lookupBuiltin(Text).valid(), true);
             INK_RETURN_IF(builtinConstructor(Text).has_value(), true);
-            for (const auto& Form : SpecialForms)
-            {
-                INK_RETURN_IF(Form.Name == Text, true);
-            }
-            return false;
+            return findSpecialForm(Text) != nullptr;
         }
 
         bool scopeHasDependentBaseOrPendingFlat(const SemaSession& Session, ScopeId Scope, core::Name Name) noexcept
@@ -663,10 +659,7 @@ namespace ink::sema
             std::optional<hir::ConstValId> ValId;
             if (Splice->Splice->Substitution.isBound())
             {
-                if (const CodeSubstitutionSlot* Slot = Session.findCodeSubstitution(Splice->Splice->Substitution, false); Slot != nullptr && Slot->CapturedPayload.valid())
-                {
-                    ValId = Slot->CapturedPayload;
-                }
+                ValId = Session.findBoundSplicePayload(Splice->Splice->Substitution, false);
             }
             else if (Splice->Splice->Inner != nullptr)
             {

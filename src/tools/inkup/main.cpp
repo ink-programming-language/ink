@@ -5,6 +5,7 @@
 #include "ink/core/diagnostic/tool_exit_code.h"
 #include "ink/core/source/source_manager.h"
 #include "ink/core/support/hex.h"
+#include "ink/core/support/native_path.h"
 #include "ink/core/support/version.h"
 #include "ink/toolchain/cli/arguments.h"
 #include "ink/toolchain/cli/option_parser.h"
@@ -12,9 +13,11 @@
 #include "ink/toolchain/manager/toolchain_registry.h"
 
 #include <spdlog/logger.h>
+#include <spdlog/sinks/ostream_sink.h>
 #include <spdlog/sinks/stdout_sinks.h>
 
 #include <array>
+#include <fstream>
 #include <memory>
 #include <optional>
 #include <span>
@@ -77,21 +80,35 @@ int main(int Argc, char** Argv)
         Parser.string("--ink-home", "<DIR>", InkHome, "Override INK_HOME directory");
     };
 
+    std::ofstream TraceFile;
+    std::shared_ptr<spdlog::logger> TraceLog;
     auto FinishCommon = [&](const cli::OptionParser& ActiveParser) -> std::optional<int>
     {
-        if (auto Valid = Common.validate(); !Valid)
+        auto Action = cli::evaluateCommonOptions(Common);
+        if (!Action)
         {
-            return Fail(Valid.error());
+            return Fail(Action.error());
         }
-        if (Common.ShowHelp)
+        if (*Action == cli::CommonOptionAction::ShowHelp)
         {
             OutLog.info("{}", ActiveParser.helpText());
             return ToolExitCode::Success;
         }
-        if (Common.ShowVersion)
+        if (*Action == cli::CommonOptionAction::ShowVersion)
         {
             OutLog.info("inkup {}", ink::core::DefaultInkVersion.toString());
             return ToolExitCode::Success;
+        }
+        if (Common.Verbose && Common.LogFile.has_value() && TraceLog == nullptr)
+        {
+            TraceFile.open(ink::core::validatedPath(*Common.LogFile), std::ios::app | std::ios::binary);
+            if (!TraceFile)
+            {
+                return Fail(cli::invalidOption("--log-file", "could not open log file"));
+            }
+            auto FileSink = std::make_shared<spdlog::sinks::ostream_sink_mt>(TraceFile);
+            TraceLog = std::make_shared<spdlog::logger>("inkup_trace", FileSink);
+            TraceLog->set_pattern("%v");
         }
         return std::nullopt;
     };
@@ -390,17 +407,7 @@ int main(int Argc, char** Argv)
             AddGlobalOpts(Parser);
             Parser.string("--from", "<DIR>", FromDir, "Source toolchain directory");
             Parser.string("--profile", "<minimal|default|complete>", Profile, "Install profile");
-            Parser.value("--sha256", "<HEX>", [&Sha](std::string_view Raw) -> std::expected<void, Diagnostic>
-                         {
-                             auto ParsedSha = ink::core::parseFixedHex<32U>(Raw);
-                             if (!ParsedSha)
-                             {
-                                 return std::unexpected(cli::invalidOption("--sha256", "expected 64-character hex SHA-256 digest"));
-                             }
-                             Sha = *ParsedSha;
-                             return {};
-                         },
-                         "Expected SHA-256 digest");
+            Parser.hexBytes<32U>("--sha256", "<HEX>", Sha, "Expected SHA-256 digest");
             Parser.flag("--no-self-update", NoSelfUpdate, "Skip inkup self-update");
 
             auto Parsed = Parser.parse(SubArgs, cli::OptionParseOptions{.CaptureDoubleDashTail = false});
@@ -537,17 +544,7 @@ int main(int Argc, char** Argv)
             AddGlobalOpts(Parser);
             Parser.optionalString("--toolchain", "<VER>", ExplicitTc, "Toolchain version");
             Parser.string("--from", "<PATH>", FromPath, "Source sysroot archive or directory");
-            Parser.value("--sha256", "<HEX>", [&Sha](std::string_view Raw) -> std::expected<void, Diagnostic>
-                         {
-                             auto ParsedSha = ink::core::parseFixedHex<32U>(Raw);
-                             if (!ParsedSha)
-                             {
-                                 return std::unexpected(cli::invalidOption("--sha256", "expected 64-character hex SHA-256 digest"));
-                             }
-                             Sha = *ParsedSha;
-                             return {};
-                         },
-                         "Expected SHA-256 digest");
+            Parser.hexBytes<32U>("--sha256", "<HEX>", Sha, "Expected SHA-256 digest");
 
             auto Parsed = Parser.parse(SubArgs, cli::OptionParseOptions{.CaptureDoubleDashTail = false});
             if (!Parsed)

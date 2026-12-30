@@ -46,6 +46,25 @@ namespace ink::toolchain::lsp
         private:
             void handleRequest(std::string_view RequestIdJson, std::string_view Method, const formats::JsonValue* ParamsNode);
             void handleNotification(std::string_view Method, const formats::JsonValue* ParamsNode);
+            void handleInitialize(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode);
+            void handleSignaturePreview(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap);
+            void handleInactiveRanges(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap);
+            void handleHover(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap);
+            void handleDefinition(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap);
+            void handleReferences(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap);
+            void handlePrepareRename(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap);
+            void handleRename(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap);
+            void handleCompletion(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap);
+            void handleSignatureHelp(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap);
+            void handleSemanticTokensFull(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap);
+            void handleInlayHint(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap);
+            void handleFormatting(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, bool RangeOnly);
+            void handleDocumentFormatting(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap);
+            void handleRangeFormatting(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap);
+            void handleCodeAction(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap);
+            void handleExpandMeta(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap);
+            void handleViewLayout(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap);
+            void handleViewHir(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap);
             void publishDiagnosticsFor(std::string_view CanonicalPath, const ide::AnalysisSnapshot& Snap);
             void sendResponse(std::string_view RequestIdJson, std::string_view ResultJson);
             void sendError(std::string_view RequestIdJson, std::int64_t Code, std::string_view Message);

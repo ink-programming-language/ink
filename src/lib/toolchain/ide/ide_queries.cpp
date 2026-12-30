@@ -615,11 +615,135 @@ namespace ink::toolchain::ide
             }
             return std::nullopt;
         }
+
+        struct ResolvedFileContext
+        {
+                std::string Key;
+                const FilePreprocInfo* Info = nullptr;
+                const AnalyzedPackageEntry* Entry = nullptr;
+                const workspace::CheckedPackage* Snapshot = nullptr;
+        };
+
+        template <typename SnapshotDataT>
+        ResolvedFileContext lookupFileContext(const SnapshotDataT* Data, std::string_view CanonicalPath)
+        {
+            ResolvedFileContext Ctx;
+            if (Data == nullptr)
+            {
+                return Ctx;
+            }
+            Ctx.Key = VirtualFileSystem::normalizePath(CanonicalPath);
+            if (const auto InfoIt = Data->FileInfo.find(Ctx.Key); InfoIt != Data->FileInfo.end())
+            {
+                Ctx.Info = &InfoIt->second;
+            }
+            if (const auto PIt = Data->PathToPackage.find(Ctx.Key); PIt != Data->PathToPackage.end())
+            {
+                if (const auto EIt = Data->PackagesByName.find(PIt->second); EIt != Data->PackagesByName.end())
+                {
+                    Ctx.Entry = &EIt->second;
+                    Ctx.Snapshot = EIt->second.Outcome.Snapshot.get();
+                }
+            }
+            return Ctx;
+        }
+
+        std::optional<FileLocation> resolveOriginDeclLocation(const workspace::CheckedPackage& Pkg, hir::DefId Def)
+        {
+            const auto& Session = Pkg.session();
+            const auto* Hdr = Session.findLoadedDeclHeader(Def);
+            if (Hdr == nullptr)
+            {
+                return std::nullopt;
+            }
+            const auto Origin = Pkg.frozenOrigins().originOfDecl(Def);
+            if (Origin.OriginSnapshotId != 0U && Origin.OriginSnapshotId != Pkg.identity().SnapshotId)
+            {
+                if (const auto OrigSnap = Pkg.findSnapshotInClosure(Origin.OriginSnapshotId); OrigSnap != nullptr)
+                {
+                    const hir::DefId OrigDef{Origin.PrimaryIndex, Origin.SecondaryIndex};
+                    if (const auto* OrigHdr = OrigSnap->session().findLoadedDeclHeader(OrigDef); OrigHdr != nullptr)
+                    {
+                        if (auto Loc = resolveDeclFileLocation(OrigSnap->session(), *OrigHdr))
+                        {
+                            return Loc;
+                        }
+                    }
+                }
+            }
+            return resolveDeclFileLocation(Session, *Hdr);
+        }
+
+        std::optional<CanonicalDeclIdentity> resolveOriginDeclIdentity(const workspace::CheckedPackage& Pkg, hir::DefId Def)
+        {
+            const auto Origin = Pkg.frozenOrigins().originOfDecl(Def);
+            if (Origin.OriginSnapshotId != 0U && Origin.OriginSnapshotId != Pkg.identity().SnapshotId)
+            {
+                if (const auto OrigSnap = Pkg.findSnapshotInClosure(Origin.OriginSnapshotId); OrigSnap != nullptr)
+                {
+                    if (auto Id = resolveDeclIdentity(OrigSnap->session(), hir::DefId{Origin.PrimaryIndex, Origin.SecondaryIndex}))
+                    {
+                        return Id;
+                    }
+                }
+            }
+            return resolveDeclIdentity(Pkg.session(), Def);
+        }
+
+        const hir::HirFuncBody* findEnclosingFunction(const workspace::CheckedPackage& Pkg, std::string_view NormalizedPath, std::uint32_t ByteOffset)
+        {
+            const auto& Session = Pkg.session();
+            const hir::HirFuncBody* BestBody = nullptr;
+            std::uint32_t BestSpanLen = UINT32_MAX;
+            for (const std::string& ModPath : Pkg.modulePaths())
+            {
+                const auto* HirMod = Pkg.findHirModule(ModPath);
+                if (HirMod == nullptr)
+                {
+                    continue;
+                }
+                for (const hir::HirFuncBody* Body : HirMod->functions())
+                {
+                    if (Body == nullptr)
+                    {
+                        continue;
+                    }
+                    if (!NormalizedPath.empty())
+                    {
+                        if (!Body->Source.valid())
+                        {
+                            continue;
+                        }
+                        const auto Buf = Session.context().sourceManager().findSource(Body->Source);
+                        if (Buf == nullptr || VirtualFileSystem::normalizePath(Buf->name()) != NormalizedPath)
+                        {
+                            continue;
+                        }
+                    }
+                    const auto* Hdr = Session.findLoadedDeclHeader(Body->OwnerDef);
+                    if (Hdr != nullptr && spanContains(Hdr->Origin.Span, ByteOffset))
+                    {
+                        const std::uint32_t Len = static_cast<std::uint32_t>(Hdr->Origin.Span.getEnd().getByteOffset() - Hdr->Origin.Span.getBegin().getByteOffset());
+                        if (Len <= BestSpanLen)
+                        {
+                            BestSpanLen = Len;
+                            BestBody = Body;
+                        }
+                    }
+                }
+            }
+            return BestBody;
+        }
     } // namespace
 
     std::uint64_t AnalysisSnapshot::generation() const noexcept
     {
         return Data != nullptr ? Data->Generation : 0U;
+    }
+
+    bool AnalysisSnapshot::isWorkspaceMode() const noexcept
+    {
+        return Data != nullptr && Data->IsWorkspaceMode;
     }
 
     std::optional<DocumentSnapshot> AnalysisSnapshot::document(std::string_view CanonicalPath) const
@@ -639,23 +763,13 @@ namespace ink::toolchain::ide
     std::vector<std::string> AnalysisSnapshot::differingResourcePaths(std::string_view ConsumerPath) const
     {
         std::vector<std::string> Out;
-        if (Data == nullptr)
-        {
-            return Out;
-        }
-        const std::string Key = VirtualFileSystem::normalizePath(ConsumerPath);
-        const auto PkgIt = Data->PathToPackage.find(Key);
-        if (PkgIt == Data->PathToPackage.end())
-        {
-            return Out;
-        }
-        const auto EntryIt = Data->PackagesByName.find(PkgIt->second);
-        if (EntryIt == Data->PackagesByName.end())
+        const auto Ctx = lookupFileContext(Data.get(), ConsumerPath);
+        if (Ctx.Entry == nullptr)
         {
             return Out;
         }
         std::set<std::string> Unique;
-        for (const auto& Obs : EntryIt->second.ResourceObservations)
+        for (const auto& Obs : Ctx.Entry->ResourceObservations)
         {
             if (Obs.OverlayDiffers && !Obs.Dependency.ResolvedCanonicalPath.empty())
             {
@@ -744,27 +858,14 @@ namespace ink::toolchain::ide
             return std::unexpected(QueryCancelStatus::Cancelled);
         }
         std::vector<SemanticTokenSpan> Out;
-        if (Data == nullptr)
+        const auto Ctx = lookupFileContext(Data.get(), CanonicalPath);
+        if (Ctx.Info == nullptr || Ctx.Info->Doc.Utf8Text == nullptr)
         {
             return Out;
         }
-        const std::string Key = VirtualFileSystem::normalizePath(CanonicalPath);
-        const auto InfoIt = Data->FileInfo.find(Key);
-        if (InfoIt == Data->FileInfo.end() || InfoIt->second.Doc.Utf8Text == nullptr)
-        {
-            return Out;
-        }
-        const auto& Info = InfoIt->second;
+        const auto& Info = *Ctx.Info;
         const std::string& Text = *Info.Doc.Utf8Text;
-
-        const workspace::CheckedPackage* Pkg = nullptr;
-        if (const auto PIt = Data->PathToPackage.find(Key); PIt != Data->PathToPackage.end())
-        {
-            if (const auto EIt = Data->PackagesByName.find(PIt->second); EIt != Data->PackagesByName.end() && EIt->second.Outcome.Snapshot != nullptr)
-            {
-                Pkg = EIt->second.Outcome.Snapshot.get();
-            }
-        }
+        const workspace::CheckedPackage* Pkg = Ctx.Snapshot;
 
         // Map identifier names in this package/session to semantic token kinds.
         std::unordered_map<std::string, std::pair<std::uint16_t, std::uint16_t>> NameKinds;
@@ -850,25 +951,15 @@ namespace ink::toolchain::ide
             return std::unexpected(QueryCancelStatus::Cancelled);
         }
         std::vector<InlayHintItem> Out;
-        if (Data == nullptr)
+        const auto Ctx = lookupFileContext(Data.get(), CanonicalPath);
+        if (Ctx.Snapshot == nullptr)
         {
             return Out;
         }
-        const std::string Key = VirtualFileSystem::normalizePath(CanonicalPath);
-        const auto PIt = Data->PathToPackage.find(Key);
-        if (PIt == Data->PathToPackage.end())
-        {
-            return Out;
-        }
-        const auto EIt = Data->PackagesByName.find(PIt->second);
-        if (EIt == Data->PackagesByName.end() || EIt->second.Outcome.Snapshot == nullptr)
-        {
-            return Out;
-        }
-        const auto& Pkg = *EIt->second.Outcome.Snapshot;
+        const std::string& Key = Ctx.Key;
+        const auto& Pkg = *Ctx.Snapshot;
         const auto& Session = Pkg.session();
-        const auto InfoIt = Data->FileInfo.find(Key);
-        const std::string_view Text = (InfoIt != Data->FileInfo.end() && InfoIt->second.Doc.Utf8Text != nullptr) ? std::string_view(*InfoIt->second.Doc.Utf8Text) : std::string_view{};
+        const std::string_view Text = (Ctx.Info != nullptr && Ctx.Info->Doc.Utf8Text != nullptr) ? std::string_view(*Ctx.Info->Doc.Utf8Text) : std::string_view{};
 
         // 1. Inferred local variable types in function HIR bodies.
         for (const std::string& ModPath : Pkg.modulePaths())
@@ -960,27 +1051,16 @@ namespace ink::toolchain::ide
         {
             return std::unexpected(QueryCancelStatus::Cancelled);
         }
-        if (Data == nullptr)
+        const auto Ctx = lookupFileContext(Data.get(), Pos.CanonicalPath);
+        if (Ctx.Info == nullptr || Ctx.Snapshot == nullptr)
         {
             return std::nullopt;
         }
-        const std::string Key = VirtualFileSystem::normalizePath(Pos.CanonicalPath);
-        const auto InfoIt = Data->FileInfo.find(Key);
-        const auto PIt = Data->PathToPackage.find(Key);
-        if (InfoIt == Data->FileInfo.end() || PIt == Data->PathToPackage.end())
-        {
-            return std::nullopt;
-        }
-        const auto EIt = Data->PackagesByName.find(PIt->second);
-        if (EIt == Data->PackagesByName.end() || EIt->second.Outcome.Snapshot == nullptr)
-        {
-            return std::nullopt;
-        }
-        const auto& Pkg = *EIt->second.Outcome.Snapshot;
+        const auto& Pkg = *Ctx.Snapshot;
         const auto& Session = Pkg.session();
 
         core::SourceRange HighlightSpan;
-        const auto Defs = resolveDefsAtPosition(Pkg, InfoIt->second, Pos.ByteOffset, &HighlightSpan);
+        const auto Defs = resolveDefsAtPosition(Pkg, *Ctx.Info, Pos.ByteOffset, &HighlightSpan);
         if (Defs.empty())
         {
             return std::nullopt;
@@ -1091,51 +1171,19 @@ namespace ink::toolchain::ide
             return std::unexpected(QueryCancelStatus::Cancelled);
         }
         std::vector<FileLocation> Out;
-        if (Data == nullptr)
+        const auto Ctx = lookupFileContext(Data.get(), Pos.CanonicalPath);
+        if (Ctx.Info == nullptr || Ctx.Snapshot == nullptr)
         {
             return Out;
         }
-        const std::string Key = VirtualFileSystem::normalizePath(Pos.CanonicalPath);
-        const auto InfoIt = Data->FileInfo.find(Key);
-        const auto PIt = Data->PathToPackage.find(Key);
-        if (InfoIt == Data->FileInfo.end() || PIt == Data->PathToPackage.end())
-        {
-            return Out;
-        }
-        const auto EIt = Data->PackagesByName.find(PIt->second);
-        if (EIt == Data->PackagesByName.end() || EIt->second.Outcome.Snapshot == nullptr)
-        {
-            return Out;
-        }
-        const auto& Pkg = *EIt->second.Outcome.Snapshot;
-        const auto& Session = Pkg.session();
+        const auto& Pkg = *Ctx.Snapshot;
 
-        const auto Defs = resolveDefsAtPosition(Pkg, InfoIt->second, Pos.ByteOffset);
+        const auto Defs = resolveDefsAtPosition(Pkg, *Ctx.Info, Pos.ByteOffset);
         for (const hir::DefId Def : Defs)
         {
-            if (const auto* Hdr = Session.findLoadedDeclHeader(Def); Hdr != nullptr)
+            if (auto Loc = resolveOriginDeclLocation(Pkg, Def))
             {
-                // If this def came from an upstream in-memory CheckedPackage in the closure, prefer its real source buffer!
-                const auto Origin = Pkg.frozenOrigins().originOfDecl(Def);
-                if (Origin.OriginSnapshotId != 0U && Origin.OriginSnapshotId != Pkg.identity().SnapshotId)
-                {
-                    if (const auto OrigSnap = Pkg.findSnapshotInClosure(Origin.OriginSnapshotId); OrigSnap != nullptr)
-                    {
-                        const hir::DefId OrigDef{Origin.PrimaryIndex, Origin.SecondaryIndex};
-                        if (const auto* OrigHdr = OrigSnap->session().findLoadedDeclHeader(OrigDef); OrigHdr != nullptr)
-                        {
-                            if (auto Loc = resolveDeclFileLocation(OrigSnap->session(), *OrigHdr))
-                            {
-                                Out.push_back(std::move(*Loc));
-                                continue;
-                            }
-                        }
-                    }
-                }
-                if (auto Loc = resolveDeclFileLocation(Session, *Hdr))
-                {
-                    Out.push_back(std::move(*Loc));
-                }
+                Out.push_back(std::move(*Loc));
             }
         }
         return Out;
@@ -1148,46 +1196,20 @@ namespace ink::toolchain::ide
             return std::unexpected(QueryCancelStatus::Cancelled);
         }
         std::vector<FileLocation> Out;
-        if (Data == nullptr)
+        const auto Ctx = lookupFileContext(Data.get(), Pos.CanonicalPath);
+        if (Ctx.Info == nullptr || Ctx.Snapshot == nullptr)
         {
             return Out;
         }
-        const std::string Key = VirtualFileSystem::normalizePath(Pos.CanonicalPath);
-        const auto InfoIt = Data->FileInfo.find(Key);
-        const auto PIt = Data->PathToPackage.find(Key);
-        if (InfoIt == Data->FileInfo.end() || PIt == Data->PathToPackage.end())
-        {
-            return Out;
-        }
-        const auto EIt = Data->PackagesByName.find(PIt->second);
-        if (EIt == Data->PackagesByName.end() || EIt->second.Outcome.Snapshot == nullptr)
-        {
-            return Out;
-        }
-        const auto& OriginPkg = *EIt->second.Outcome.Snapshot;
-        const auto Defs = resolveDefsAtPosition(OriginPkg, InfoIt->second, Pos.ByteOffset);
+        const auto& OriginPkg = *Ctx.Snapshot;
+        const auto Defs = resolveDefsAtPosition(OriginPkg, *Ctx.Info, Pos.ByteOffset);
         if (Defs.empty())
         {
             return Out;
         }
 
         // Resolve canonical identity of the target symbol across the entire workspace!
-        std::optional<CanonicalDeclIdentity> TargetId;
-        {
-            const hir::DefId Def = Defs.front();
-            const auto Origin = OriginPkg.frozenOrigins().originOfDecl(Def);
-            if (Origin.OriginSnapshotId != 0U && Origin.OriginSnapshotId != OriginPkg.identity().SnapshotId)
-            {
-                if (const auto OrigSnap = OriginPkg.findSnapshotInClosure(Origin.OriginSnapshotId); OrigSnap != nullptr)
-                {
-                    TargetId = resolveDeclIdentity(OrigSnap->session(), hir::DefId{Origin.PrimaryIndex, Origin.SecondaryIndex});
-                }
-            }
-            if (!TargetId)
-            {
-                TargetId = resolveDeclIdentity(OriginPkg.session(), Def);
-            }
-        }
+        const auto TargetId = resolveOriginDeclIdentity(OriginPkg, Defs.front());
         if (!TargetId || TargetId->Name.empty())
         {
             return Out;
@@ -1240,19 +1262,7 @@ namespace ink::toolchain::ide
                 bool Matches = false;
                 for (const hir::DefId CDef : CandDefs)
                 {
-                    std::optional<CanonicalDeclIdentity> CId;
-                    const auto COrigin = FilePkg.frozenOrigins().originOfDecl(CDef);
-                    if (COrigin.OriginSnapshotId != 0U && COrigin.OriginSnapshotId != FilePkg.identity().SnapshotId)
-                    {
-                        if (const auto CSnap = FilePkg.findSnapshotInClosure(COrigin.OriginSnapshotId); CSnap != nullptr)
-                        {
-                            CId = resolveDeclIdentity(CSnap->session(), hir::DefId{COrigin.PrimaryIndex, COrigin.SecondaryIndex});
-                        }
-                    }
-                    if (!CId)
-                    {
-                        CId = resolveDeclIdentity(FilePkg.session(), CDef);
-                    }
+                    const auto CId = resolveOriginDeclIdentity(FilePkg, CDef);
                     if (CId && CId->matches(*TargetId))
                     {
                         Matches = true;
@@ -1284,25 +1294,14 @@ namespace ink::toolchain::ide
             return std::unexpected(QueryCancelStatus::Cancelled);
         }
         std::vector<CompletionCandidate> Out;
-        if (Data == nullptr)
+        const auto Ctx = lookupFileContext(Data.get(), Pos.CanonicalPath);
+        if (Ctx.Info == nullptr || Ctx.Snapshot == nullptr)
         {
             return Out;
         }
-        const std::string Key = VirtualFileSystem::normalizePath(Pos.CanonicalPath);
-        const auto InfoIt = Data->FileInfo.find(Key);
-        const auto PIt = Data->PathToPackage.find(Key);
-        if (InfoIt == Data->FileInfo.end() || PIt == Data->PathToPackage.end())
-        {
-            return Out;
-        }
-        const auto EIt = Data->PackagesByName.find(PIt->second);
-        if (EIt == Data->PackagesByName.end() || EIt->second.Outcome.Snapshot == nullptr)
-        {
-            return Out;
-        }
-        const auto& Pkg = *EIt->second.Outcome.Snapshot;
+        const auto& Pkg = *Ctx.Snapshot;
         const auto& Session = Pkg.session();
-        const auto& Info = InfoIt->second;
+        const auto& Info = *Ctx.Info;
 
         // Detect member/dot completion (`receiver.` or `module.`).
         std::optional<std::string> DotReceiver;
@@ -1358,7 +1357,7 @@ namespace ink::toolchain::ide
             const sema::ModuleId ModId{static_cast<std::uint32_t>(M)};
             if (const auto* SrcMod = Session.getSourceModule(ModId); SrcMod != nullptr && SrcMod->sourceId().valid())
             {
-                if (const auto Buf = Session.context().sourceManager().findSource(SrcMod->sourceId()); Buf != nullptr && VirtualFileSystem::normalizePath(Buf->name()) == Key)
+                if (const auto Buf = Session.context().sourceManager().findSource(SrcMod->sourceId()); Buf != nullptr && VirtualFileSystem::normalizePath(Buf->name()) == Ctx.Key)
                 {
                     CurModId = ModId;
                     break;
@@ -1394,29 +1393,14 @@ namespace ink::toolchain::ide
             hir::TypeId ReceiverType;
             const core::Name RecvName = core::NamePool::instance().intern(*DotReceiver);
             // Check local slots in enclosing function.
-            for (const std::string& ModPath : Pkg.modulePaths())
+            if (const hir::HirFuncBody* Body = findEnclosingFunction(Pkg, {}, Pos.ByteOffset); Body != nullptr)
             {
-                if (const auto* HirMod = Pkg.findHirModule(ModPath); HirMod != nullptr)
+                for (const auto& Slot : Body->LocalSlots)
                 {
-                    for (const auto* Body : HirMod->functions())
+                    if (Slot.Name == RecvName)
                     {
-                        if (Body == nullptr)
-                        {
-                            continue;
-                        }
-                        const auto* FnHdr = Session.findLoadedDeclHeader(Body->OwnerDef);
-                        if (FnHdr == nullptr || !spanContains(FnHdr->Origin.Span, Pos.ByteOffset))
-                        {
-                            continue;
-                        }
-                        for (const auto& Slot : Body->LocalSlots)
-                        {
-                            if (Slot.Name == RecvName)
-                            {
-                                ReceiverType = Slot.Type;
-                                break;
-                            }
-                        }
+                        ReceiverType = Slot.Type;
+                        break;
                     }
                 }
             }
@@ -1526,25 +1510,14 @@ namespace ink::toolchain::ide
         {
             return std::unexpected(QueryCancelStatus::Cancelled);
         }
-        if (Data == nullptr)
+        const auto Ctx = lookupFileContext(Data.get(), Pos.CanonicalPath);
+        if (Ctx.Info == nullptr || Ctx.Snapshot == nullptr || Ctx.Info->Doc.Utf8Text == nullptr)
         {
             return std::nullopt;
         }
-        const std::string Key = VirtualFileSystem::normalizePath(Pos.CanonicalPath);
-        const auto InfoIt = Data->FileInfo.find(Key);
-        const auto PIt = Data->PathToPackage.find(Key);
-        if (InfoIt == Data->FileInfo.end() || PIt == Data->PathToPackage.end() || InfoIt->second.Doc.Utf8Text == nullptr)
-        {
-            return std::nullopt;
-        }
-        const auto EIt = Data->PackagesByName.find(PIt->second);
-        if (EIt == Data->PackagesByName.end() || EIt->second.Outcome.Snapshot == nullptr)
-        {
-            return std::nullopt;
-        }
-        const auto& Pkg = *EIt->second.Outcome.Snapshot;
+        const auto& Pkg = *Ctx.Snapshot;
         const auto& Session = Pkg.session();
-        const auto& Info = InfoIt->second;
+        const auto& Info = *Ctx.Info;
         const std::string& Text = *Info.Doc.Utf8Text;
 
         // Scan backwards in RawTokens from Pos.ByteOffset to find the innermost unclosed `callee(...)` call!
@@ -1924,15 +1897,9 @@ namespace ink::toolchain::ide
                     FInfo.CanonicalPath = CanP;
                     FInfo.PackageName = PkgName;
                     FInfo.Doc = TrialDoc;
-                    FInfo.LocalSources = std::make_shared<core::SourceManager>();
-                    core::CollectingDiagnosticConsumer LocalSink;
-                    core::DiagnosticEngine LocalDiag(*FInfo.LocalSources);
-                    core::ScopedDiagnosticConsumer SubLocal(LocalDiag, LocalSink);
-                    frontend::FrontendContext Fe(*FInfo.LocalSources, LocalDiag);
-                    if (auto SId = FInfo.LocalSources->tryAddSource(CanP, EIt->second); SId.has_value())
+                    if (auto Toks = frontend::tokenizer::tokenizeInMemory(CanP, EIt->second); Toks.has_value())
                     {
-                        auto Toks = frontend::tokenizer::tokenizeSource(Fe, *SId);
-                        FInfo.RawTokens.assign(Toks.tokens().begin(), Toks.tokens().end());
+                        FInfo.RawTokens.assign(Toks->tokens().begin(), Toks->tokens().end());
                     }
                     TrialFileInfo[CanP] = std::move(FInfo);
                 }
@@ -2006,19 +1973,7 @@ namespace ink::toolchain::ide
             bool MatchedRenamed = false;
             for (const hir::DefId RDef : ResolvedDefs)
             {
-                std::optional<CanonicalDeclIdentity> RId;
-                const auto ROrig = RefPkg.frozenOrigins().originOfDecl(RDef);
-                if (ROrig.OriginSnapshotId != 0U && ROrig.OriginSnapshotId != RefPkg.identity().SnapshotId)
-                {
-                    if (const auto RSnap = RefPkg.findSnapshotInClosure(ROrig.OriginSnapshotId); RSnap != nullptr)
-                    {
-                        RId = resolveDeclIdentity(RSnap->session(), hir::DefId{ROrig.PrimaryIndex, ROrig.SecondaryIndex});
-                    }
-                }
-                if (!RId)
-                {
-                    RId = resolveDeclIdentity(RefPkg.session(), RDef);
-                }
+                const auto RId = resolveOriginDeclIdentity(RefPkg, RDef);
                 if (RId && RId->matches(*NewDeclId))
                 {
                     MatchedRenamed = true;
@@ -2194,26 +2149,15 @@ namespace ink::toolchain::ide
         {
             return std::unexpected(QueryCancelStatus::Cancelled);
         }
-        if (Data == nullptr)
+        const auto Ctx = lookupFileContext(Data.get(), Pos.CanonicalPath);
+        if (Ctx.Info == nullptr || Ctx.Snapshot == nullptr)
         {
             return std::nullopt;
         }
-        const std::string Key = VirtualFileSystem::normalizePath(Pos.CanonicalPath);
-        const auto InfoIt = Data->FileInfo.find(Key);
-        const auto PIt = Data->PathToPackage.find(Key);
-        if (InfoIt == Data->FileInfo.end() || PIt == Data->PathToPackage.end())
-        {
-            return std::nullopt;
-        }
-        const auto EIt = Data->PackagesByName.find(PIt->second);
-        if (EIt == Data->PackagesByName.end() || EIt->second.Outcome.Snapshot == nullptr)
-        {
-            return std::nullopt;
-        }
-        const auto& Pkg = *EIt->second.Outcome.Snapshot;
+        const auto& Pkg = *Ctx.Snapshot;
         const auto& Session = Pkg.session();
 
-        const auto Defs = resolveDefsAtPosition(Pkg, InfoIt->second, Pos.ByteOffset);
+        const auto Defs = resolveDefsAtPosition(Pkg, *Ctx.Info, Pos.ByteOffset);
         if (Defs.empty())
         {
             return std::nullopt;
@@ -2292,26 +2236,15 @@ namespace ink::toolchain::ide
         {
             return std::unexpected(QueryCancelStatus::Cancelled);
         }
-        if (Data == nullptr)
+        const auto Ctx = lookupFileContext(Data.get(), Pos.CanonicalPath);
+        if (Ctx.Info == nullptr || Ctx.Snapshot == nullptr)
         {
             return std::nullopt;
         }
-        const std::string Key = VirtualFileSystem::normalizePath(Pos.CanonicalPath);
-        const auto InfoIt = Data->FileInfo.find(Key);
-        const auto PIt = Data->PathToPackage.find(Key);
-        if (InfoIt == Data->FileInfo.end() || PIt == Data->PathToPackage.end())
-        {
-            return std::nullopt;
-        }
-        const auto EIt = Data->PackagesByName.find(PIt->second);
-        if (EIt == Data->PackagesByName.end() || EIt->second.Outcome.Snapshot == nullptr)
-        {
-            return std::nullopt;
-        }
-        const auto& Pkg = *EIt->second.Outcome.Snapshot;
+        const auto& Pkg = *Ctx.Snapshot;
         const auto& Session = Pkg.session();
 
-        const auto Defs = resolveDefsAtPosition(Pkg, InfoIt->second, Pos.ByteOffset);
+        const auto Defs = resolveDefsAtPosition(Pkg, *Ctx.Info, Pos.ByteOffset);
         if (Defs.empty())
         {
             return std::nullopt;
@@ -2383,56 +2316,15 @@ namespace ink::toolchain::ide
         {
             return std::unexpected(QueryCancelStatus::Cancelled);
         }
-        if (Data == nullptr)
+        const auto Ctx = lookupFileContext(Data.get(), Pos.CanonicalPath);
+        if (Ctx.Snapshot == nullptr)
         {
             return std::nullopt;
         }
-        const std::string Key = VirtualFileSystem::normalizePath(Pos.CanonicalPath);
-        const auto PIt = Data->PathToPackage.find(Key);
-        if (PIt == Data->PathToPackage.end())
-        {
-            return std::nullopt;
-        }
-        const auto EIt = Data->PackagesByName.find(PIt->second);
-        if (EIt == Data->PackagesByName.end() || EIt->second.Outcome.Snapshot == nullptr)
-        {
-            return std::nullopt;
-        }
-        const auto& Pkg = *EIt->second.Outcome.Snapshot;
+        const auto& Pkg = *Ctx.Snapshot;
         const auto& Session = Pkg.session();
 
-        const hir::HirFuncBody* BestBody = nullptr;
-        std::uint32_t BestSpanLen = UINT32_MAX;
-        for (const std::string& ModPath : Pkg.modulePaths())
-        {
-            const auto* HirMod = Pkg.findHirModule(ModPath);
-            if (HirMod == nullptr)
-            {
-                continue;
-            }
-            for (const hir::HirFuncBody* Body : HirMod->functions())
-            {
-                if (Body == nullptr || !Body->Source.valid())
-                {
-                    continue;
-                }
-                const auto Buf = Session.context().sourceManager().findSource(Body->Source);
-                if (Buf == nullptr || VirtualFileSystem::normalizePath(Buf->name()) != Key)
-                {
-                    continue;
-                }
-                const auto* Hdr = Session.findLoadedDeclHeader(Body->OwnerDef);
-                if (Hdr != nullptr && spanContains(Hdr->Origin.Span, Pos.ByteOffset))
-                {
-                    const std::uint32_t Len = static_cast<std::uint32_t>(Hdr->Origin.Span.getEnd().getByteOffset() - Hdr->Origin.Span.getBegin().getByteOffset());
-                    if (Len <= BestSpanLen)
-                    {
-                        BestSpanLen = Len;
-                        BestBody = Body;
-                    }
-                }
-            }
-        }
+        const hir::HirFuncBody* BestBody = findEnclosingFunction(Pkg, Ctx.Key, Pos.ByteOffset);
         if (BestBody == nullptr)
         {
             return std::nullopt;

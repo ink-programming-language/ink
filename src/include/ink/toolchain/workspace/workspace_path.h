@@ -2,6 +2,7 @@
 #define INK_TOOLCHAIN_WORKSPACE_WORKSPACE_PATH_H
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
+#include "ink/core/name/module_names.h"
 #include "ink/core/support/expected.h"
 #include "ink/core/support/native_path.h"
 #include "ink/toolchain/driver/driver_options.h"
@@ -44,6 +45,32 @@ namespace ink::toolchain::workspace
             Root /= Relative;
         }
         return Root;
+    }
+
+    inline std::string canonicalModulePathFromSource(std::string_view PackageName, const std::filesystem::path& SourceRoot, const std::filesystem::path& PhysicalFile, bool* OutIsDirectoryMod = nullptr)
+    {
+        const std::filesystem::path Rel = PhysicalFile.lexically_relative(SourceRoot);
+        const bool IsDirMod = utf8Path(Rel.filename()) == core::DirectoryModuleFile;
+        if (OutIsDirectoryMod != nullptr)
+        {
+            *OutIsDirectoryMod = IsDirMod;
+        }
+        std::string ModPath(PackageName);
+        std::filesystem::path CompBase = Rel.parent_path();
+        if (!IsDirMod)
+        {
+            CompBase /= Rel.stem();
+        }
+        for (const auto& Part : CompBase)
+        {
+            const std::string Seg = utf8Path(Part);
+            if (!Seg.empty() && Seg != ".")
+            {
+                ModPath.push_back('.');
+                ModPath.append(Seg);
+            }
+        }
+        return ModPath;
     }
 } // namespace ink::toolchain::workspace
 

@@ -18,6 +18,7 @@ namespace ink::codegen
         auto* DescTy = Globals.typeDescStructType();
         auto* USizeTy = Abi.pointerSizedIntType();
         const auto PtrAlign = llvm::Align(Session.target().pointerAlignment());
+        const auto I64Align = llvm::Align(Session.target().integerAlignment(64U));
 
         auto* SameAddr = Builder.CreateICmpEQ(DescA, DescB, "tdesc.same_addr");
         auto* EntryBB = Builder.GetInsertBlock();
@@ -31,8 +32,8 @@ namespace ink::codegen
         Builder.SetInsertPoint(SlowBB);
         auto* HashPtrA = Builder.CreateStructGEP(DescTy, DescA, TypeDescField::Hash);
         auto* HashPtrB = Builder.CreateStructGEP(DescTy, DescB, TypeDescField::Hash);
-        auto* HashA = Builder.CreateAlignedLoad(Builder.getInt64Ty(), HashPtrA, llvm::Align(8U));
-        auto* HashB = Builder.CreateAlignedLoad(Builder.getInt64Ty(), HashPtrB, llvm::Align(8U));
+        auto* HashA = Builder.CreateAlignedLoad(Builder.getInt64Ty(), HashPtrA, I64Align);
+        auto* HashB = Builder.CreateAlignedLoad(Builder.getInt64Ty(), HashPtrB, I64Align);
         Builder.CreateCondBr(Builder.CreateICmpEQ(HashA, HashB), HashEqBB, DoneBB);
 
         Builder.SetInsertPoint(HashEqBB);
@@ -48,8 +49,7 @@ namespace ink::codegen
         Builder.CreateCondBr(ZeroLen, DoneBB, MemcmpBB);
 
         Builder.SetInsertPoint(MemcmpBB);
-        auto Memcmp = getOrDeclareMemcmp(LlvmMod, USizeTy);
-        auto* BytesEq = Builder.CreateICmpEQ(Builder.CreateCall(Memcmp, {Builder.CreateExtractValue(KeyA, 0U), Builder.CreateExtractValue(KeyB, 0U), LenA}), Builder.getInt32(0));
+        auto* BytesEq = Builder.CreateICmpEQ(emitMemcmpCall(Builder, LlvmMod, Session.target(), Builder.CreateExtractValue(KeyA, 0U), Builder.CreateExtractValue(KeyB, 0U), LenA), Builder.getInt32(0));
         Builder.CreateBr(DoneBB);
 
         Builder.SetInsertPoint(DoneBB);
@@ -71,12 +71,13 @@ namespace ink::codegen
         auto* EntryTy = Globals.interfaceIndexEntryType();
         auto* DescTy = Globals.typeDescStructType();
         const auto PtrAlign = llvm::Align(Session.target().pointerAlignment());
+        const auto I64Align = llvm::Align(Session.target().integerAlignment(64U));
         auto* Zero = llvm::ConstantInt::get(USizeTy, 0U);
         auto* One = llvm::ConstantInt::get(USizeTy, 1U);
 
         auto* Count = Builder.CreateAlignedLoad(USizeTy, Builder.CreateStructGEP(HeaderTy, IfaceIndexPtr, IfaceIndexHeaderField::Count), PtrAlign, "iidx.count");
         auto* Entries = Builder.CreateAlignedLoad(PtrTy, Builder.CreateStructGEP(HeaderTy, IfaceIndexPtr, IfaceIndexHeaderField::Entries), PtrAlign, "iidx.entries");
-        auto* TargetHash = Builder.CreateAlignedLoad(Builder.getInt64Ty(), Builder.CreateStructGEP(DescTy, TargetIfaceDesc, TypeDescField::Hash), llvm::Align(8U));
+        auto* TargetHash = Builder.CreateAlignedLoad(Builder.getInt64Ty(), Builder.CreateStructGEP(DescTy, TargetIfaceDesc, TypeDescField::Hash), I64Align);
         auto* KeySliceTy = DescTy->getElementType(TypeDescField::Key);
         auto* TargetKey = Builder.CreateAlignedLoad(KeySliceTy, Builder.CreateStructGEP(DescTy, TargetIfaceDesc, TypeDescField::Key), PtrAlign);
         auto* TargetPtr = Builder.CreateExtractValue(TargetKey, 0U);
@@ -104,7 +105,7 @@ namespace ink::codegen
         auto* Mid = Builder.CreateAdd(Lo, Builder.CreateLShr(Builder.CreateSub(Hi, Lo), One), "iidx.mid");
         auto* EntryPtr = Builder.CreateInBoundsGEP(EntryTy, Entries, Mid);
         auto* EntryDesc = Builder.CreateAlignedLoad(PtrTy, Builder.CreateStructGEP(EntryTy, EntryPtr, IfaceIndexEntryField::IfaceDesc), PtrAlign);
-        auto* EntryHash = Builder.CreateAlignedLoad(Builder.getInt64Ty(), Builder.CreateStructGEP(DescTy, EntryDesc, TypeDescField::Hash), llvm::Align(8U));
+        auto* EntryHash = Builder.CreateAlignedLoad(Builder.getInt64Ty(), Builder.CreateStructGEP(DescTy, EntryDesc, TypeDescField::Hash), I64Align);
         auto* HashEq = Builder.CreateICmpEQ(EntryHash, TargetHash);
         auto* HashLt = Builder.CreateICmpULT(EntryHash, TargetHash);
         Builder.CreateCondBr(HashEq, HashCmpEqBB, NextIterBB);
@@ -117,8 +118,7 @@ namespace ink::codegen
         Builder.CreateCondBr(Builder.CreateICmpEQ(MinLen, Zero), KeyCmpDoneBB, MemcmpBB);
 
         Builder.SetInsertPoint(MemcmpBB);
-        auto Memcmp = getOrDeclareMemcmp(LlvmMod, USizeTy);
-        auto* RawCmp = Builder.CreateCall(Memcmp, {EntryKeyPtr, TargetPtr, MinLen});
+        auto* RawCmp = emitMemcmpCall(Builder, LlvmMod, Session.target(), EntryKeyPtr, TargetPtr, MinLen);
         Builder.CreateBr(KeyCmpDoneBB);
 
         Builder.SetInsertPoint(KeyCmpDoneBB);
@@ -657,12 +657,7 @@ namespace ink::codegen
                 }
                 const auto* DefaultDetail = Session.findFunctionDetail(Item.Method.MethodDef, Item.Method.InstanceKey);
                 INK_RETURN_IF(!DefaultDetail, false);
-                llvm::Function* DefaultFn = Globals.findDeclaredFunction({Item.Method.MethodDef, Item.Method.InstanceKey, 0U, hir::SynthLifecycleTag::None});
-                if (!DefaultFn)
-                {
-                    const auto Mangled = Mangler.mangleFunctionSymbol(Item.Method.MethodDef, Item.Method.InstanceKey);
-                    DefaultFn = !Mangled.empty() ? LlvmMod.getFunction(formatAotLlvmGlobalName(Mangled.Name, Mangled.IsExplicitFfi)) : nullptr;
-                }
+                llvm::Function* DefaultFn = Globals.resolveDeclaredFunction(Item.Method.MethodDef, Item.Method.InstanceKey);
                 INK_RETURN_IF(!DefaultFn, false);
 
                 const auto SlotAbi = Abi.lowerInterfaceSlotSignature(Item.SlotSig);
@@ -747,12 +742,7 @@ namespace ink::codegen
                     continue;
                 }
                 const auto* ImplDetail = Session.findFunctionDetail(Item.ImplMethod.MethodDef, Item.ImplMethod.InstanceKey);
-                llvm::Function* ImplFn = Globals.findDeclaredFunction({Item.ImplMethod.MethodDef, Item.ImplMethod.InstanceKey, 0U, hir::SynthLifecycleTag::None});
-                if (!ImplFn)
-                {
-                    const auto Mangled = Mangler.mangleFunctionSymbol(Item.ImplMethod.MethodDef, Item.ImplMethod.InstanceKey);
-                    ImplFn = !Mangled.empty() ? LlvmMod.getFunction(formatAotLlvmGlobalName(Mangled.Name, Mangled.IsExplicitFfi)) : nullptr;
-                }
+                llvm::Function* ImplFn = Globals.resolveDeclaredFunction(Item.ImplMethod.MethodDef, Item.ImplMethod.InstanceKey);
                 INK_RETURN_IF(!ImplDetail || !ImplFn, false);
 
                 const auto SlotAbi = Abi.lowerInterfaceSlotSignature(Item.SlotSig);

@@ -159,13 +159,8 @@ static uint8_t combinePoll(void* Frame, const InkPollContext* Ctx, void* Out)
     {
         if (F->Race)
         {
-            // Matches the explicitly C-layout RaceResult in std.task.
-            struct RaceResult
-            {
-                    size_t Index;
-                    void* State;
-            };
-            const struct RaceResult Result = {(size_t)(F->Winner - F->Branches), takeBranchResult(F->Winner)};
+            // Matches the explicitly C-layout RaceResult in std.task and InkRaceResult in runtime.h.
+            const InkRaceResult Result = {(size_t)(F->Winner - F->Branches), takeBranchResult(F->Winner)};
             memcpy(Out, &Result, sizeof(Result));
         }
         else

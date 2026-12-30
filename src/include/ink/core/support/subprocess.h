@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -14,10 +15,6 @@
 
 namespace ink::core
 {
-#if INK_PLATFORM_WINDOWS
-    std::wstring quoteWindowsArg(std::wstring_view Arg);
-#endif
-
     struct SubprocessOptions
     {
             std::filesystem::path Executable;
@@ -48,6 +45,9 @@ namespace ink::core
     };
 
     SubprocessResult runSubprocess(const SubprocessOptions& Options);
+    bool isPathInDirtyGitWorktree(const std::filesystem::path& TargetPath);
+    // Batches `git status --porcelain` per enclosing repository root; returns the first dirty (or uncheckable) path.
+    std::optional<std::filesystem::path> findDirtyPathInGitWorktrees(std::span<const std::filesystem::path> TargetPaths);
 } // namespace ink::core
 
 #endif

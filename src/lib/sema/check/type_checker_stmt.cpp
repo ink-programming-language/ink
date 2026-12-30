@@ -1056,7 +1056,8 @@ namespace ink::sema
         IterObj.Type = IterType;
         IterObj.Category = hir::PlaceCategory::MutablePlace;
         IterObj.Payload = IterPlace;
-        const core::Name NextMethodName = core::NamePool::instance().intern("__next__");
+        const std::string_view NextName = protocolName(ProtocolMethod::Next);
+        const core::Name NextMethodName = core::NamePool::instance().intern(NextName);
         CandidateHosts NextHosts;
         auto NextCands = lookupInstanceMethods(IterObj, NextMethodName, SourceSpan, nullptr, nullptr, &NextHosts);
         auto NextExtLayers = lookupExtendMethodLayers(IterType, hir::PlaceCategory::MutablePlace, NextMethodName, SourceSpan, false, nullptr, &NextHosts);
@@ -1071,11 +1072,11 @@ namespace ink::sema
         }
         if (NextLayers.empty())
         {
-            Diags.reportError<core::DiagnosticKind::SemaIterOrCollectionProtocolInvalid>(Active->Source, SourceSpan, "__next__", "iterator type does not provide '__next__(&self)'");
+            Diags.reportError<core::DiagnosticKind::SemaIterOrCollectionProtocolInvalid>(Active->Source, SourceSpan, NextName, "iterator type does not provide '__next__(&self)'");
             return nullptr;
         }
         const GenericCallContext NextGenCtx{.CallScope = CurrentScope, .DefaultHostInstance = Table.get(IterType).InstanceKey, .HostInstances = &NextHosts};
-        const auto NextPlan = Overloads.resolveLayeredCall("__next__", NextLayers, {}, {}, Active->IsComptimeOnly, Active->Source, SourceSpan, true, IterPlace, {}, {}, &NextGenCtx);
+        const auto NextPlan = Overloads.resolveLayeredCall(NextName, NextLayers, {}, {}, Active->IsComptimeOnly, Active->Source, SourceSpan, true, IterPlace, {}, {}, &NextGenCtx);
         INK_RETURN_IF(!NextPlan, nullptr);
         const hir::TypeId NextRetType = NextPlan->Detail->Signature.CanonicalSig.ReturnType;
 
@@ -1100,7 +1101,7 @@ namespace ink::sema
             const auto& PtrTy = Table.get(NextRetType);
             if (PtrTy.Kind != hir::SemTypeKind::Pointer || (IsMutRef && PtrTy.IsConstQual))
             {
-                Diags.reportError<core::DiagnosticKind::SemaIterOrCollectionProtocolInvalid>(Active->Source, HeaderSpan, "__next__", IsMutRef ? "mutable reference iteration requires '__next__' returning '*T'" : "const reference iteration requires '__next__' returning '*const T'");
+                Diags.reportError<core::DiagnosticKind::SemaIterOrCollectionProtocolInvalid>(Active->Source, HeaderSpan, NextName, IsMutRef ? "mutable reference iteration requires '__next__' returning '*T'" : "const reference iteration requires '__next__' returning '*const T'");
                 return nullptr;
             }
             const auto* PtrRef = Builder.buildSlotRef(ResultSlot, NextRetType, hir::PlaceCategory::ConstPlace, HeaderSpan);
@@ -1128,7 +1129,7 @@ namespace ink::sema
             const auto Methods = findIterationMethods(Session, NextRetType, Active->Source, HeaderSpan);
             if (!Methods.HasValue.valid() || !Methods.Take.valid())
             {
-                Diags.reportError<core::DiagnosticKind::SemaIterOrCollectionProtocolInvalid>(Active->Source, HeaderSpan, "__next__", "by-value iteration requires '__next__' returning 'optional[T]'");
+                Diags.reportError<core::DiagnosticKind::SemaIterOrCollectionProtocolInvalid>(Active->Source, HeaderSpan, NextName, "by-value iteration requires '__next__' returning 'optional[T]'");
                 return nullptr;
             }
             const hir::TypeId ElemTy = Table.get(NextRetType).InstanceKey->CanonicalArgs.front().typeArg();

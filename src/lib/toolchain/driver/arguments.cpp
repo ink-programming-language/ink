@@ -76,26 +76,7 @@ namespace ink::toolchain::driver
             cli::OptionParser Parser("Usage: " + std::string(CompilerName) + " [options] <input.ink>...");
             cli::registerCommonOptions(Parser, Common);
             registerTargetSpecOptions(Parser, Request.TargetInput, true);
-
-            CodegenOptionBindings CodegenBindings;
-            CodegenBindings.SupportShortDebugFlag = true;
-            CodegenBindings.SetOptLevel = [&Request](codegen::CodeGenOptLevel Level)
-            {
-                Request.OptLevel = Level;
-            };
-            CodegenBindings.SetDebugInfo = [&Request](codegen::DebugInfoLevel Level)
-            {
-                Request.DebugInfo = Level;
-            };
-            CodegenBindings.SetRelocModel = [&Request](codegen::RelocModelKind Model)
-            {
-                Request.RelocModel = Model;
-            };
-            CodegenBindings.SetCodeModel = [&Request](codegen::CodeModelKind Model)
-            {
-                Request.CodeModel = Model;
-            };
-            registerCodegenOptions(Parser, std::move(CodegenBindings));
+            registerCodegenOptions(Parser, CodegenOptionTargets{&Request.OptLevel, &Request.DebugInfo, &Request.RelocModel, &Request.CodeModel, true});
 
             Parser.value("--emit", "<kinds>", [&Request](std::string_view Value) -> Status
                          {
@@ -153,83 +134,46 @@ namespace ink::toolchain::driver
                              return {};
                          },
                          "Build mode (debug or release)");
-            Parser.value("--ink-version", "<semver>", [&Request](std::string_view Value) -> Status
-                         {
-                             INK_RETURN_IF(Value.empty(), invalid("--ink-version", "option requires a value"));
-                             Request.ExplicitInkVersion = std::string(Value);
-                             return {};
-                         },
-                         "Override ink.version");
-            Parser.value("-o", "<path>", [&Request](std::string_view Value) -> Status
-                         {
-                             return setRequiredPath(Request.OutputFile, "-o", Value);
-                         },
-                         "Primary output path");
-            Parser.value("--out-dir", "<dir>", [&Request](std::string_view Value) -> Status
-                         {
-                             return setRequiredPath(Request.OutDir, "--out-dir", Value);
-                         },
-                         "Directory for other outputs");
-            Parser.value("--output-inkmeta", "<path>", [&Request](std::string_view Value) -> Status
-                         {
-                             return setRequiredPath(Request.OutputInkMetaFile, "--output-inkmeta", Value);
-                         },
-                         "Explicit .inkmeta output path");
+            Parser.optionalNonEmptyString("--ink-version", "<semver>", Request.ExplicitInkVersion, "Override ink.version");
+            Parser.requiredPath("-o", "<path>", Request.OutputFile, "Primary output path");
+            Parser.requiredPath("--out-dir", "<dir>", Request.OutDir, "Directory for other outputs");
+            Parser.requiredPath("--output-inkmeta", "<path>", Request.OutputInkMetaFile, "Explicit .inkmeta output path");
             Parser.flag("--no-incremental", [&Request]() -> Status
                         {
                             Request.EnableIncremental = false;
                             return {};
                         },
                         "Disable same-package incremental reuse");
-            Parser.value("--package-name,--package", "<name>", [&Request](std::string_view Value) -> Status
-                         {
-                             INK_RETURN_IF(Value.empty(), invalid("--package-name", "option requires a value"));
-                             Request.PackageName = Value;
-                             return {};
-                         },
-                         "Package name");
-            Parser.value("--package-version", "<semver>", [&Request](std::string_view Value) -> Status
-                         {
-                             INK_RETURN_IF(Value.empty(), invalid("--package-version", "option requires a value"));
-                             Request.PackageSemVer = std::string(Value);
-                             return {};
-                         },
-                         "Package semantic version");
-            Parser.value("--package-root", "<dir>", [&Request](std::string_view Value) -> Status
-                         {
-                             return setRequiredPath(Request.PackageRoot, "--package-root", Value);
-                         },
-                         "Package source root (required for multiple inputs, requires --package-name)");
+            Parser.optionalNonEmptyString("--package-name,--package", "<name>", Request.PackageName, "Package name");
+            Parser.nonEmptyString("--package-version", "<semver>", Request.PackageSemVer, "Package semantic version");
+            Parser.requiredPath("--package-root", "<dir>", Request.PackageRoot, "Package source root (required for multiple inputs, requires --package-name)");
             Parser.value("--extern", "<PKG=PATH>", [&Request](std::string_view Value) -> Status
                          {
                              INK_RETURN_IF(Value.empty(), invalid("--extern", "option requires a value"));
-                             const auto Eq = Value.find('=');
-                             INK_RETURN_IF(Eq == Value.npos || Eq == 0U || Eq + 1U >= Value.size(), invalid("--extern", "expected PKG=PATH"));
+                             INK_TRY_ASSIGN(auto Kv, cli::splitKeyValue(Value, "--extern", "PKG=PATH"));
                              std::optional<std::filesystem::path> MetaPath;
-                             INK_TRY(setRequiredPath(MetaPath, "--extern", Value.substr(Eq + 1U)));
-                             Request.ExternDeps.push_back(DriverExternDep{std::string(Value.substr(0U, Eq)), std::move(*MetaPath), true});
+                             INK_TRY(setRequiredPath(MetaPath, "--extern", Kv.second));
+                             Request.ExternDeps.push_back(DriverExternDep{std::move(Kv.first), std::move(*MetaPath), true});
                              return {};
                          },
                          "Direct dependency .inkmeta (repeatable)");
             Parser.value("--extern-transitive", "<PKG=PATH>", [&Request](std::string_view Value) -> Status
                          {
                              INK_RETURN_IF(Value.empty(), invalid("--extern-transitive", "option requires a value"));
-                             const auto Eq = Value.find('=');
-                             INK_RETURN_IF(Eq == Value.npos || Eq == 0U || Eq + 1U >= Value.size(), invalid("--extern-transitive", "expected PKG=PATH"));
+                             INK_TRY_ASSIGN(auto Kv, cli::splitKeyValue(Value, "--extern-transitive", "PKG=PATH"));
                              std::optional<std::filesystem::path> MetaPath;
-                             INK_TRY(setRequiredPath(MetaPath, "--extern-transitive", Value.substr(Eq + 1U)));
-                             Request.ExternDeps.push_back(DriverExternDep{std::string(Value.substr(0U, Eq)), std::move(*MetaPath), false});
+                             INK_TRY(setRequiredPath(MetaPath, "--extern-transitive", Kv.second));
+                             Request.ExternDeps.push_back(DriverExternDep{std::move(Kv.first), std::move(*MetaPath), false});
                              return {};
                          },
                          "Transitive dependency .inkmeta (repeatable)");
             Parser.value("--resource-root", "<PKG=DIR>", [&Request](std::string_view Value) -> Status
                          {
                              INK_RETURN_IF(Value.empty(), invalid("--resource-root", "option requires a value"));
-                             const auto Eq = Value.find('=');
-                             INK_RETURN_IF(Eq == Value.npos || Eq == 0U || Eq + 1U >= Value.size(), invalid("--resource-root", "expected PKG=DIR"));
+                             INK_TRY_ASSIGN(auto Kv, cli::splitKeyValue(Value, "--resource-root", "PKG=DIR"));
                              std::optional<std::filesystem::path> DirPath;
-                             INK_TRY(setRequiredPath(DirPath, "--resource-root", Value.substr(Eq + 1U)));
-                             Request.ResourceRoots.emplace_back(std::string(Value.substr(0U, Eq)), std::move(*DirPath));
+                             INK_TRY(setRequiredPath(DirPath, "--resource-root", Kv.second));
+                             Request.ResourceRoots.emplace_back(std::move(Kv.first), std::move(*DirPath));
                              return {};
                          },
                          "Resource root for dependency compile-time readFile (repeatable)");
@@ -288,23 +232,9 @@ namespace ink::toolchain::driver
                              return {};
                          },
                          buildBootstrapHelp());
-            Parser.value("--sysroot", "<dir>", [&Request](std::string_view Value) -> Status
-                         {
-                             return setRequiredPath(Request.ExplicitSysroot, "--sysroot", Value);
-                         },
-                         "Explicit Ink sysroot directory");
-            Parser.value("--native-toolchain", "<path>", [&Request](std::string_view Value) -> Status
-                         {
-                             return setRequiredPath(Request.NativeToolchainPath, "--native-toolchain", Value);
-                         },
-                         "Native toolchain specification path");
-            Parser.value("--linker", "<choice>", [&Request](std::string_view Value) -> Status
-                         {
-                             INK_RETURN_IF(Value.empty(), invalid("--linker", "option requires a value"));
-                             Request.LinkerChoice = std::string(Value);
-                             return {};
-                         },
-                         "Linker choice (lld, system, or path)");
+            Parser.requiredPath("--sysroot", "<dir>", Request.ExplicitSysroot, "Explicit Ink sysroot directory");
+            Parser.requiredPath("--native-toolchain", "<path>", Request.NativeToolchainPath, "Native toolchain specification path");
+            Parser.nonEmptyString("--linker", "<choice>", Request.LinkerChoice, "Linker choice (lld, system, or path)");
             Parser.value("--link-arg", "<arg>", [&Request](std::string_view Value) -> Status
                          {
                              INK_RETURN_IF(Value.empty(), invalid("--link-arg", "option requires a value"));
@@ -332,27 +262,7 @@ namespace ink::toolchain::driver
 #include "ink/core/config/config.def"
 #undef INK_CONFIG_LIMIT
 
-            Parser.value("-A", "<lint>", [&Request](std::string_view Value) -> Status
-                         {
-                             INK_RETURN_IF(Value.empty(), invalid("-A", "option requires a value"));
-                             Request.LintOverrides.push_back({std::string(Value), core::LintOverrideLevel::Allow});
-                             return {};
-                         },
-                         "Allow lint (repeatable)");
-            Parser.value("-W", "<lint>", [&Request](std::string_view Value) -> Status
-                         {
-                             INK_RETURN_IF(Value.empty(), invalid("-W", "option requires a value"));
-                             Request.LintOverrides.push_back({std::string(Value), core::LintOverrideLevel::Warn});
-                             return {};
-                         },
-                         "Warn on lint (repeatable)");
-            Parser.value("-D", "<lint>", [&Request](std::string_view Value) -> Status
-                         {
-                             INK_RETURN_IF(Value.empty(), invalid("-D", "option requires a value"));
-                             Request.LintOverrides.push_back({std::string(Value), core::LintOverrideLevel::Deny});
-                             return {};
-                         },
-                         "Deny lint (repeatable)");
+            cli::registerLintOverrideOptions(Parser, Request.LintOverrides, true);
             return Parser;
         }
     } // namespace

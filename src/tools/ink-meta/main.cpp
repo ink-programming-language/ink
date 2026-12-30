@@ -16,8 +16,10 @@
 #include "ink/toolchain/inspect/meta_inspector.h"
 
 #include <spdlog/logger.h>
+#include <spdlog/sinks/ostream_sink.h>
 #include <spdlog/sinks/stdout_sinks.h>
 
+#include <fstream>
 #include <memory>
 #include <optional>
 #include <string>
@@ -131,6 +133,8 @@ int main(int Argc, char** Argv)
             const std::string_view Sub = Args[SubIdx];
             const auto SubArgs = Args.subspan(SubIdx + 1U);
 
+            std::ofstream TraceFile;
+            std::shared_ptr<spdlog::logger> TraceLog;
             auto FinishSubParse = [&](cli::OptionParser& Parser) -> std::optional<cli::OptionParseResult>
             {
                 auto Parsed = Parser.parse(SubArgs, cli::OptionParseOptions{.CaptureDoubleDashTail = false});
@@ -140,21 +144,40 @@ int main(int Argc, char** Argv)
                     ExitCode = ToolExitCode::InvocationFailed;
                     return std::nullopt;
                 }
-                if (auto Valid = Common.validate(); !Valid)
+                auto Action = cli::evaluateCommonOptions(Common);
+                if (!Action)
                 {
-                    Diagnostics.report(std::move(Valid.error()));
+                    Diagnostics.report(std::move(Action.error()));
                     ExitCode = ToolExitCode::InvocationFailed;
                     return std::nullopt;
                 }
-                if (Common.ShowHelp)
+                if (*Action == cli::CommonOptionAction::ShowHelp)
                 {
                     StdoutText = Parser.helpText();
                     return std::nullopt;
                 }
-                if (Common.ShowVersion)
+                if (*Action == cli::CommonOptionAction::ShowVersion)
                 {
                     StdoutText = std::string(ToolName) + " " + DefaultInkVersion.toString() + "\n";
                     return std::nullopt;
+                }
+                if (Common.Verbose && Common.LogFile.has_value() && TraceLog == nullptr)
+                {
+                    TraceFile.open(validatedPath(*Common.LogFile), std::ios::app | std::ios::binary);
+                    if (!TraceFile)
+                    {
+                        Diagnostics.report(cli::invalidOption("--log-file", "could not open log file"));
+                        ExitCode = ToolExitCode::InvocationFailed;
+                        return std::nullopt;
+                    }
+                    auto FileSink = std::make_shared<spdlog::sinks::ostream_sink_mt>(TraceFile);
+                    TraceLog = std::make_shared<spdlog::logger>("ink_meta_trace", FileSink);
+                    TraceLog->set_pattern("%v");
+                }
+                if (Common.Verbose)
+                {
+                    auto& VerboseLog = TraceLog != nullptr ? *TraceLog : *StderrLog;
+                    VerboseLog.info("ink-meta: subcommand={}", Sub);
                 }
                 return std::move(*Parsed);
             };

@@ -5,6 +5,7 @@
 #include "ink/core/support/env.h"
 #include "ink/core/support/expected.h"
 #include "ink/core/support/file_io.h"
+#include "ink/core/support/file_update.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/core/support/native_path.h"
 #include "ink/toolchain/formats/json_mini.h"
@@ -354,18 +355,17 @@ namespace ink::toolchain::workspace
             return ManifestDepEditResult{std::move(ManifestPath), true};
         }
 
-        if (auto Written = core::writeFileAtomic(NativeManifest, Updated); !Written)
-        {
-            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceCacheIoFailed>({}, ManifestPath, Written.error().message()));
-        }
+        std::error_code CanonEc;
+        const fs::path CanonicalManifest = fs::weakly_canonical(NativeManifest, CanonEc);
+        const std::string CanonicalManifestKey = CanonEc ? utf8ForwardPath(NativeManifest.lexically_normal()) : utf8ForwardPath(CanonicalManifest);
 
         BuildPlanOptions Plan;
         Plan.ExplicitManifestPath = ManifestPath;
         Plan.ExecutablePath = Options.ExecutablePath;
+        Plan.ManifestContentOverrides.emplace(CanonicalManifestKey, Updated);
         auto Resolved = WorkspaceResolver::resolve(Options.WorkingDirectory, Plan);
         if (!Resolved)
         {
-            static_cast<void>(core::writeFileAtomic(NativeManifest, Original));
             return std::unexpected(std::move(Resolved.error()));
         }
         return ManifestDepEditResult{std::move(ManifestPath), false};
@@ -544,32 +544,6 @@ namespace ink::toolchain::workspace
         return VendorResult{Count, utf8ForwardPath(OutDir)};
     }
 
-    std::expected<std::string, core::Diagnostic> resolveWorkspaceTargetDir(const std::optional<std::string>& TargetDirOverride, const std::optional<std::string>& ManifestOverride, std::string_view WorkingDirectory, const std::optional<std::string>& ResolvedWorkspaceRoot)
-    {
-        if (TargetDirOverride.has_value() && !TargetDirOverride->empty())
-        {
-            return *TargetDirOverride;
-        }
-        if (auto EnvDir = core::readEnvUtf8("INK_TARGET_DIR"); EnvDir.has_value())
-        {
-            return std::move(*EnvDir);
-        }
-        std::string RootDir;
-        if (ResolvedWorkspaceRoot.has_value() && !ResolvedWorkspaceRoot->empty())
-        {
-            RootDir = *ResolvedWorkspaceRoot;
-        }
-        else if (ManifestOverride.has_value() && !ManifestOverride->empty())
-        {
-            RootDir = utf8ForwardPath(core::validatedPath(*ManifestOverride).parent_path());
-        }
-        else
-        {
-            INK_TRY_ASSIGN(RootDir, ManifestLoader::discoverWorkspaceRoot(WorkingDirectory));
-        }
-        return utf8ForwardPath(core::validatedPath(RootDir) / "target");
-    }
-
     std::expected<std::vector<std::string>, core::Diagnostic> collectWorkspaceFormatFiles(std::string_view WorkingDirectory, std::span<const std::string> SelectedPackages)
     {
         std::vector<std::string> Files;
@@ -578,7 +552,7 @@ namespace ink::toolchain::workspace
         {
             return Files;
         }
-        auto WsSpec = ManifestLoader::loadWorkspaceManifest(utf8ForwardPath(core::validatedPath(*RootDir) / "ink.toml"));
+        auto WsSpec = ManifestLoader::loadWorkspaceManifest(utf8ForwardPath(core::validatedPath(*RootDir) / core::ManifestFileName));
         if (!WsSpec.has_value())
         {
             return Files;
@@ -603,7 +577,7 @@ namespace ink::toolchain::workspace
 
         for (const auto& MemberDir : MemberRoots)
         {
-            auto PkgRes = ManifestLoader::loadPackageManifest(utf8ForwardPath(core::validatedPath(MemberDir) / "ink.toml"), &*WsSpec);
+            auto PkgRes = ManifestLoader::loadPackageManifest(utf8ForwardPath(core::validatedPath(MemberDir) / core::ManifestFileName), &*WsSpec);
             if (!PkgRes)
             {
                 continue;

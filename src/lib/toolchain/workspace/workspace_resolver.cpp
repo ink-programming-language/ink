@@ -1,6 +1,7 @@
 #include "ink/toolchain/workspace/workspace_graph.h"
 #include "ink/toolchain/workspace/workspace_path.h"
 #include "ink/toolchain/workspace/http_registry_client.h"
+#include "ink/toolchain/workspace/registry_schema.h"
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/support/file_io.h"
@@ -96,21 +97,12 @@ namespace ink::toolchain::workspace
 
         core::Diagnostic metaErrorToWorkspaceDiag(const inkmeta::MetaError& Err, std::string_view PackageName)
         {
-            const std::string Target = Err.ArtifactPath.empty() ? std::string(PackageName) : Err.ArtifactPath;
-            switch (Err.Kind)
+            if (Err.Kind == inkmeta::MetaErrorKind::Io)
             {
-            case inkmeta::MetaErrorKind::ContainerCorrupted:
-                return core::makeDiagnostic<core::DiagnosticKind::InkMetaContainerCorrupted>({}, Target, Err.Message);
-            case inkmeta::MetaErrorKind::InvalidRecordPayload:
-                return core::makeDiagnostic<core::DiagnosticKind::InkMetaInvalidRecordPayload>({}, std::string(PackageName), Err.Message);
-            case inkmeta::MetaErrorKind::IncompatibleDependency:
-                return core::makeDiagnostic<core::DiagnosticKind::InkMetaIncompatibleDependency>({}, std::string(PackageName), Err.Message);
-            case inkmeta::MetaErrorKind::CapacityExceeded:
-                return core::makeDiagnostic<core::DiagnosticKind::InkMetaCapacityExceeded>({}, Target, Err.Message);
-            case inkmeta::MetaErrorKind::Io:
+                const std::string Target = Err.ArtifactPath.empty() ? std::string(PackageName) : Err.ArtifactPath;
                 return core::makeDiagnostic<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>({}, std::string(PackageName), "failed to read metadata '" + Target + "': " + Err.Message);
             }
-            return core::makeDiagnostic<core::DiagnosticKind::InkMetaContainerCorrupted>({}, Target, Err.Message);
+            return inkmeta::metaErrorToDiagnostic(Err, PackageName);
         }
 
         std::expected<inkmeta::PackageManifestLite, core::Diagnostic> inspectInkMetaHeader(std::string_view MetaPath, std::string_view ExpectedPackageName)
@@ -204,6 +196,7 @@ namespace ink::toolchain::workspace
                 std::string MetaLocation;
                 std::string ArtifactLocation;
                 std::optional<std::array<std::uint8_t, 32>> ContentSha256;
+                std::optional<std::array<std::uint8_t, 32>> ArtifactSha256;
                 std::optional<std::array<std::uint8_t, 16>> BuildUuid;
                 std::vector<std::pair<std::string, std::array<std::uint8_t, 16>>> RequiredDependencyBuilds;
                 std::vector<std::string> CompanionLocations;
@@ -226,31 +219,32 @@ namespace ink::toolchain::workspace
 
         std::expected<IndexVersionManifest, core::Diagnostic> parseVersionManifestJson(const formats::JsonObject& Obj, std::string_view ExpectedPkg, std::string_view BaseLocation, std::string_view IndexBaseDirOrUrl)
         {
+            namespace rs = registry_schema;
             IndexVersionManifest Out;
             Out.ManifestLocation = std::string(BaseLocation);
             Out.PackageName = std::string(ExpectedPkg);
-            if (const auto It = Obj.find("package"); It != Obj.end())
+            if (const auto* V = formats::findKey(Obj, rs::KeyPackage); V != nullptr)
             {
-                const auto* S = It->second.asString();
+                const auto* S = V->asString();
                 INK_RETURN_UNEXPECTED_IF(S == nullptr || *S != ExpectedPkg, core::makeDiagnostic<core::DiagnosticKind::InkMetaIncompatibleDependency>({}, std::string(ExpectedPkg), "version manifest package name mismatch"));
             }
             {
-                const auto It = Obj.find("version");
-                const auto* S = It != Obj.end() ? It->second.asString() : nullptr;
-                const auto V = S != nullptr ? core::Version::parse(*S) : std::nullopt;
-                INK_RETURN_UNEXPECTED_IF(!V.has_value(), core::makeDiagnostic<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>({}, std::string(ExpectedPkg), "invalid or missing version in index manifest '" + std::string(BaseLocation) + "'"));
-                Out.Version = *V;
+                const auto* V = formats::findKey(Obj, rs::KeyVersion);
+                const auto* S = V != nullptr ? V->asString() : nullptr;
+                const auto Ver = S != nullptr ? core::Version::parse(*S) : std::nullopt;
+                INK_RETURN_UNEXPECTED_IF(!Ver.has_value(), core::makeDiagnostic<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>({}, std::string(ExpectedPkg), "invalid or missing version in index manifest '" + std::string(BaseLocation) + "'"));
+                Out.Version = *Ver;
             }
-            if (const auto It = Obj.find("ink_version"); It != Obj.end() && !It->second.isNull())
+            if (const auto* V = formats::findKey(Obj, rs::KeyInkVersion); V != nullptr && !V->isNull())
             {
-                const auto* S = It->second.asString();
-                const auto V = S != nullptr ? core::Version::parse(*S) : std::nullopt;
-                INK_RETURN_UNEXPECTED_IF(!V.has_value(), core::makeDiagnostic<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>({}, std::string(ExpectedPkg), "invalid ink_version in index manifest '" + std::string(BaseLocation) + "'"));
-                Out.RequiredInkVersion = *V;
+                const auto* S = V->asString();
+                const auto Ver = S != nullptr ? core::Version::parse(*S) : std::nullopt;
+                INK_RETURN_UNEXPECTED_IF(!Ver.has_value(), core::makeDiagnostic<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>({}, std::string(ExpectedPkg), "invalid ink_version in index manifest '" + std::string(BaseLocation) + "'"));
+                Out.RequiredInkVersion = *Ver;
             }
-            if (const auto It = Obj.find("features"); It != Obj.end() && !It->second.isNull())
+            if (const auto* V = formats::findKey(Obj, rs::KeyFeatures); V != nullptr && !V->isNull())
             {
-                const auto* FObj = It->second.asObject();
+                const auto* FObj = V->asObject();
                 INK_RETURN_UNEXPECTED_IF(FObj == nullptr, core::makeDiagnostic<core::DiagnosticKind::InkMetaIncompatibleDependency>({}, std::string(ExpectedPkg), "invalid features table in index manifest"));
                 Out.HasFeatureDecls = true;
                 for (const auto& [FName, FVal] : *FObj)
@@ -288,9 +282,9 @@ namespace ink::toolchain::workspace
                 const fs::path Canon = fs::weakly_canonical(Joined, Ec);
                 return Ec ? utf8Path(Joined.lexically_normal()) : utf8Path(Canon);
             };
-            if (const auto It = Obj.find("dependencies"); It != Obj.end() && !It->second.isNull())
+            if (const auto* V = formats::findKey(Obj, rs::KeyDependencies); V != nullptr && !V->isNull())
             {
-                const auto* Arr = It->second.asArray();
+                const auto* Arr = V->asArray();
                 INK_RETURN_UNEXPECTED_IF(Arr == nullptr, core::makeDiagnostic<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>({}, std::string(ExpectedPkg), "invalid dependencies array in index manifest"));
                 for (const auto& DElem : *Arr)
                 {
@@ -298,44 +292,44 @@ namespace ink::toolchain::workspace
                     INK_RETURN_UNEXPECTED_IF(DObj == nullptr, core::makeDiagnostic<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>({}, std::string(ExpectedPkg), "dependency entry must be object"));
                     DependencyDecl Dep;
                     Dep.DeclaringManifest = Out.ManifestLocation;
-                    const auto NIt = DObj->find("name");
-                    const auto* NStr = NIt != DObj->end() ? NIt->second.asString() : nullptr;
+                    const auto* NV = formats::findKey(*DObj, rs::KeyName);
+                    const auto* NStr = NV != nullptr ? NV->asString() : nullptr;
                     INK_RETURN_UNEXPECTED_IF(NStr == nullptr || NStr->empty(), core::makeDiagnostic<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>({}, std::string(ExpectedPkg), "dependency missing name"));
                     Dep.Name = *NStr;
-                    if (const auto VIt = DObj->find("version"); VIt != DObj->end() && VIt->second.isString())
+                    if (const auto* VV = formats::findKey(*DObj, rs::KeyVersion); VV != nullptr && VV->isString())
                     {
-                        Dep.VersionReq = *VIt->second.asString();
+                        Dep.VersionReq = *VV->asString();
                     }
-                    if (const auto SIt = DObj->find("sysroot"); SIt != DObj->end() && SIt->second.isBool() && *SIt->second.asBool())
+                    if (const auto* SV = formats::findKey(*DObj, rs::KeySysroot); SV != nullptr && SV->isBool() && *SV->asBool())
                     {
                         Dep.Origin = PackageOriginKind::Sysroot;
                     }
-                    else if (const auto MIt = DObj->find("meta"); MIt != DObj->end() && MIt->second.isString())
+                    else if (const auto* MV = formats::findKey(*DObj, rs::KeyMeta); MV != nullptr && MV->isString())
                     {
                         Dep.Origin = PackageOriginKind::PrebuiltMetadata;
-                        INK_TRY_ASSIGN(Dep.PrebuiltInkMetaPath, ResolveLoc(*MIt->second.asString()));
+                        INK_TRY_ASSIGN(Dep.PrebuiltInkMetaPath, ResolveLoc(*MV->asString()));
                     }
-                    else if (const auto IIt = DObj->find("index"); IIt != DObj->end() && IIt->second.isString())
+                    else if (const auto* IV = formats::findKey(*DObj, rs::KeyIndex); IV != nullptr && IV->isString())
                     {
                         Dep.Origin = PackageOriginKind::PrebuiltIndex;
-                        INK_TRY_ASSIGN(Dep.PrebuiltIndexLocation, ResolveLoc(*IIt->second.asString()));
+                        INK_TRY_ASSIGN(Dep.PrebuiltIndexLocation, ResolveLoc(*IV->asString()));
                     }
-                    else if (const auto PIt = DObj->find("path"); PIt != DObj->end() && PIt->second.isString())
+                    else if (const auto* PV = formats::findKey(*DObj, rs::KeyPath); PV != nullptr && PV->isString())
                     {
                         Dep.Origin = PackageOriginKind::LocalPath;
-                        INK_TRY_ASSIGN(Dep.LocalPath, ResolveLoc(*PIt->second.asString()));
+                        INK_TRY_ASSIGN(Dep.LocalPath, ResolveLoc(*PV->asString()));
                     }
                     else
                     {
                         Dep.Origin = PackageOriginKind::RegistryPackage;
                     }
-                    if (const auto DFIt = DObj->find("default_features"); DFIt != DObj->end() && DFIt->second.isBool())
+                    if (const auto* DFV = formats::findKey(*DObj, rs::KeyDefaultFeatures); DFV != nullptr && DFV->isBool())
                     {
-                        Dep.DefaultFeatures = *DFIt->second.asBool();
+                        Dep.DefaultFeatures = *DFV->asBool();
                     }
-                    if (const auto FIt = DObj->find("features"); FIt != DObj->end() && FIt->second.isArray())
+                    if (const auto* FV = formats::findKey(*DObj, rs::KeyFeatures); FV != nullptr && FV->isArray())
                     {
-                        for (const auto& F : *FIt->second.asArray())
+                        for (const auto& F : *FV->asArray())
                         {
                             if (const auto* FS = F.asString())
                             {
@@ -346,50 +340,50 @@ namespace ink::toolchain::workspace
                     Out.Dependencies.push_back(std::move(Dep));
                 }
             }
-            if (const auto It = Obj.find("source"); It != Obj.end() && It->second.isObject())
+            if (const auto* V = formats::findKey(Obj, rs::KeySource); V != nullptr && V->isObject())
             {
-                const auto* SObj = It->second.asObject();
-                if (const auto DIt = SObj->find("local_dir"); DIt != SObj->end() && DIt->second.isString())
+                const auto* SObj = V->asObject();
+                if (const auto* DV = formats::findKey(*SObj, rs::KeyLocalDir); DV != nullptr && DV->isString())
                 {
-                    INK_TRY_ASSIGN(Out.LocalSourceDir, ResolveLoc(*DIt->second.asString()));
+                    INK_TRY_ASSIGN(Out.LocalSourceDir, ResolveLoc(*DV->asString()));
                 }
-                if (const auto AIt = SObj->find("archive"); AIt != SObj->end() && AIt->second.isString())
+                if (const auto* AV = formats::findKey(*SObj, rs::KeyArchive); AV != nullptr && AV->isString())
                 {
-                    INK_TRY_ASSIGN(Out.SourceArchiveLocation, ResolveLoc(*AIt->second.asString()));
+                    INK_TRY_ASSIGN(Out.SourceArchiveLocation, ResolveLoc(*AV->asString()));
                 }
-                if (const auto HIt = SObj->find("sha256"); HIt != SObj->end() && HIt->second.isString())
+                if (const auto* HV = formats::findKey(*SObj, rs::KeySha256); HV != nullptr && HV->isString())
                 {
-                    auto ParsedSha = parseShaHex32(*HIt->second.asString());
+                    auto ParsedSha = parseShaHex32(*HV->asString());
                     INK_RETURN_UNEXPECTED_IF(!ParsedSha, core::makeDiagnostic<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>({}, std::string(ExpectedPkg), "invalid source sha256 in index manifest"));
                     Out.SourceArchiveSha256 = *ParsedSha;
                 }
             }
-            if (const auto It = Obj.find("variants"); It != Obj.end() && It->second.isArray())
+            if (const auto* V = formats::findKey(Obj, rs::KeyVariants); V != nullptr && V->isArray())
             {
-                for (const auto& VElem : *It->second.asArray())
+                for (const auto& VElem : *V->asArray())
                 {
                     const auto* VObj = VElem.asObject();
                     INK_RETURN_UNEXPECTED_IF(VObj == nullptr, core::makeDiagnostic<core::DiagnosticKind::InkMetaIncompatibleDependency>({}, std::string(ExpectedPkg), "variant record must be JSON object"));
                     IndexVariantRecord Var;
-                    if (const auto F = VObj->find("target_key"); F != VObj->end() && F->second.isString())
+                    if (const auto* F = formats::findKey(*VObj, rs::KeyTargetKey); F != nullptr && F->isString())
                     {
-                        Var.TargetKey = *F->second.asString();
+                        Var.TargetKey = *F->asString();
                     }
-                    if (const auto F = VObj->find("is_default"); F != VObj->end() && F->second.isBool())
+                    if (const auto* F = formats::findKey(*VObj, rs::KeyIsDefault); F != nullptr && F->isBool())
                     {
-                        Var.IsDefault = *F->second.asBool();
+                        Var.IsDefault = *F->asBool();
                     }
-                    if (const auto F = VObj->find("meta"); F != VObj->end() && F->second.isString())
+                    if (const auto* F = formats::findKey(*VObj, rs::KeyMeta); F != nullptr && F->isString())
                     {
-                        INK_TRY_ASSIGN(Var.MetaLocation, ResolveLoc(*F->second.asString()));
+                        INK_TRY_ASSIGN(Var.MetaLocation, ResolveLoc(*F->asString()));
                     }
-                    if (const auto F = VObj->find("artifact"); F != VObj->end() && F->second.isString())
+                    if (const auto* F = formats::findKey(*VObj, rs::KeyArtifact); F != nullptr && F->isString())
                     {
-                        INK_TRY_ASSIGN(Var.ArtifactLocation, ResolveLoc(*F->second.asString()));
+                        INK_TRY_ASSIGN(Var.ArtifactLocation, ResolveLoc(*F->asString()));
                     }
-                    if (const auto F = VObj->find("companions"); F != VObj->end() && F->second.isArray())
+                    if (const auto* F = formats::findKey(*VObj, rs::KeyCompanions); F != nullptr && F->isArray())
                     {
-                        for (const auto& C : *F->second.asArray())
+                        for (const auto& C : *F->asArray())
                         {
                             if (const auto* CS = C.asString())
                             {
@@ -398,21 +392,27 @@ namespace ink::toolchain::workspace
                             }
                         }
                     }
-                    if (const auto F = VObj->find("sha256"); F != VObj->end() && F->second.isString())
+                    if (const auto* F = formats::findKey(*VObj, rs::KeySha256); F != nullptr && F->isString())
                     {
-                        auto H = parseShaHex32(*F->second.asString());
+                        auto H = parseShaHex32(*F->asString());
                         INK_RETURN_UNEXPECTED_IF(!H, core::makeDiagnostic<core::DiagnosticKind::InkMetaIncompatibleDependency>({}, std::string(ExpectedPkg), "invalid variant sha256"));
                         Var.ContentSha256 = *H;
                     }
-                    if (const auto F = VObj->find("build_uuid"); F != VObj->end() && F->second.isString())
+                    if (const auto* F = formats::findKey(*VObj, rs::KeyArtifactSha256); F != nullptr && F->isString())
                     {
-                        auto U = parseUuidHex16(*F->second.asString());
+                        auto H = parseShaHex32(*F->asString());
+                        INK_RETURN_UNEXPECTED_IF(!H, core::makeDiagnostic<core::DiagnosticKind::InkMetaIncompatibleDependency>({}, std::string(ExpectedPkg), "invalid variant artifact_sha256"));
+                        Var.ArtifactSha256 = *H;
+                    }
+                    if (const auto* F = formats::findKey(*VObj, rs::KeyBuildUuid); F != nullptr && F->isString())
+                    {
+                        auto U = parseUuidHex16(*F->asString());
                         INK_RETURN_UNEXPECTED_IF(!U, core::makeDiagnostic<core::DiagnosticKind::InkMetaIncompatibleDependency>({}, std::string(ExpectedPkg), "invalid variant build_uuid"));
                         Var.BuildUuid = *U;
                     }
-                    if (const auto F = VObj->find("effective_features"); F != VObj->end() && F->second.isArray())
+                    if (const auto* F = formats::findKey(*VObj, rs::KeyEffectiveFeatures); F != nullptr && F->isArray())
                     {
-                        for (const auto& PairVal : *F->second.asArray())
+                        for (const auto& PairVal : *F->asArray())
                         {
                             const auto* Pair = PairVal.asArray();
                             INK_RETURN_UNEXPECTED_IF(Pair == nullptr || Pair->size() != 2U || !(*Pair)[0].isString() || !(*Pair)[1].isBool(), core::makeDiagnostic<core::DiagnosticKind::InkMetaIncompatibleDependency>({}, std::string(ExpectedPkg), "invalid effective_features entry in index variant"));
@@ -420,9 +420,9 @@ namespace ink::toolchain::workspace
                         }
                         std::ranges::sort(Var.EffectiveFeatures, {}, &std::pair<std::string, bool>::first);
                     }
-                    if (const auto F = VObj->find("required_dependency_builds"); F != VObj->end() && F->second.isArray())
+                    if (const auto* F = formats::findKey(*VObj, rs::KeyRequiredDependencyBuilds); F != nullptr && F->isArray())
                     {
-                        for (const auto& PairVal : *F->second.asArray())
+                        for (const auto& PairVal : *F->asArray())
                         {
                             const auto* Pair = PairVal.asArray();
                             INK_RETURN_UNEXPECTED_IF(Pair == nullptr || Pair->size() != 2U || !(*Pair)[0].isString() || !(*Pair)[1].isString(), core::makeDiagnostic<core::DiagnosticKind::InkMetaIncompatibleDependency>({}, std::string(ExpectedPkg), "invalid required_dependency_builds entry in index variant"));
@@ -463,18 +463,18 @@ namespace ink::toolchain::workspace
             auto Parsed = formats::parseJson(IndexText);
             INK_RETURN_UNEXPECTED_IF(!Parsed || !Parsed->isObject(), core::makeDiagnostic<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>({}, std::string(PackageName), "failed to parse index JSON '" + std::string(IndexLocation) + "'"));
             const auto& Root = *Parsed->asObject();
-            const auto VIt = Root.find("versions");
-            INK_RETURN_UNEXPECTED_IF(VIt == Root.end() || !VIt->second.isArray(), core::makeDiagnostic<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>({}, std::string(PackageName), "index JSON missing 'versions' array"));
+            const auto* VersionsVal = formats::findKey(Root, registry_schema::KeyVersions);
+            INK_RETURN_UNEXPECTED_IF(VersionsVal == nullptr || !VersionsVal->isArray(), core::makeDiagnostic<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>({}, std::string(PackageName), "index JSON missing 'versions' array"));
 
             std::vector<IndexVersionManifest> Out;
-            for (const auto& Entry : *VIt->second.asArray())
+            for (const auto& Entry : *VersionsVal->asArray())
             {
                 const auto* EObj = Entry.asObject();
                 INK_RETURN_UNEXPECTED_IF(EObj == nullptr, core::makeDiagnostic<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>({}, std::string(PackageName), "index version entry must be JSON object"));
-                if (const auto MIt = EObj->find("manifest"); MIt != EObj->end() && MIt->second.isString())
+                if (const auto* MV = formats::findKey(*EObj, registry_schema::KeyManifest); MV != nullptr && MV->isString())
                 {
-                    INK_TRY_ASSIGN(const auto ManifestRel, workspacePath<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>(*MIt->second.asString(), PackageName));
-                    const std::string ManifestLoc = IsRemote ? joinUrl(IndexBaseDirOrUrl, *MIt->second.asString()) : utf8Path(core::validatedPath(IndexBaseDirOrUrl) / ManifestRel);
+                    INK_TRY_ASSIGN(const auto ManifestRel, workspacePath<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>(*MV->asString(), PackageName));
+                    const std::string ManifestLoc = IsRemote ? joinUrl(IndexBaseDirOrUrl, *MV->asString()) : utf8Path(core::validatedPath(IndexBaseDirOrUrl) / ManifestRel);
                     std::string ManifestText;
                     std::string ManifestBase;
                     if (isHttpUrl(ManifestLoc))
@@ -923,7 +923,7 @@ namespace ink::toolchain::workspace
                 {
                     return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>({}, Decl.Name, "no registry URL configured for registry '" + RegName + "'"));
                 }
-                return joinRegistryBaseUrl(BaseUrl, "/v1/packages/" + Decl.Name + "/index.json");
+                return registry_schema::packageIndexUrl(BaseUrl, Decl.Name);
             };
 
             // Recursive backtracking solver state.
@@ -996,25 +996,26 @@ namespace ink::toolchain::workspace
                 }
             }
 
-            // Compute whether any incoming edge requests feature re-selection for a prebuilt package,
-            // plus the exact set of requested features and default-features flag for any package.
-            const auto ComputeFeatureRequestsFor = [&](const SolverState& State, std::string_view PkgName, std::unordered_set<std::string>& OutNamed, bool& OutDefault, bool& OutAnySelectionRequest) -> std::expected<void, core::Diagnostic>
+            // Unify feature requests across a set of resolved packages via a `dep_pkg/feat` fixpoint.
+            // When OutFrozen is non-null, also computes the final frozen effective feature map per package.
+            struct UnifiedFeatureState
             {
-                OutNamed.clear();
-                OutDefault = false;
-                OutAnySelectionRequest = false;
+                    std::unordered_map<std::string, std::unordered_set<std::string>> NamedByPkg;
+                    std::unordered_map<std::string, bool> DefaultByPkg;
+                    std::unordered_map<std::string, bool> ExplicitSelByPkg;
+                    std::unordered_map<std::string, std::unordered_map<std::string, bool>> FrozenByPkg;
+            };
 
-                // Evaluate already-resolved consumer packages' local features to discover `dep_pkg/feat` activations.
-                std::unordered_map<std::string, std::unordered_set<std::string>> NamedByPkg;
-                std::unordered_map<std::string, bool> DefaultByPkg;
-                std::unordered_map<std::string, bool> ExplicitSelByPkg;
+            const auto UnifyFeatures = [&](const auto& ResolvedPkgs, bool ComputeFrozen) -> std::expected<UnifiedFeatureState, core::Diagnostic>
+            {
+                UnifiedFeatureState Out;
 
                 for (const std::string& RootName : In.SelectedMemberNames)
                 {
-                    const auto& Manifest = In.MemberByName.at(RootName);
+                    const auto& Manifest = ComputeFrozen ? ResolvedPkgs.at(RootName).Manifest : In.MemberByName.at(RootName);
                     if (!In.Options.NoDefaultFeatures)
                     {
-                        DefaultByPkg[RootName] = true;
+                        Out.DefaultByPkg[RootName] = true;
                     }
                     if (In.Options.AllFeatures)
                     {
@@ -1023,7 +1024,7 @@ namespace ink::toolchain::workspace
                             (void)Targets;
                             if (FName != "default")
                             {
-                                NamedByPkg[RootName].insert(FName);
+                                Out.NamedByPkg[RootName].insert(FName);
                             }
                         }
                     }
@@ -1031,95 +1032,114 @@ namespace ink::toolchain::workspace
                     {
                         if (Manifest.Features.contains(F))
                         {
-                            NamedByPkg[RootName].insert(F);
+                            Out.NamedByPkg[RootName].insert(F);
                         }
                     }
                 }
 
-                for (const auto& [ConsumerName, ConsumerState] : State.Resolved)
+                for (const auto& [ConsumerName, ConsumerState] : ResolvedPkgs)
                 {
+                    (void)ConsumerName;
                     for (const auto& Edge : ConsumerState.ActiveDeps)
                     {
+                        const auto TargetIt = ResolvedPkgs.find(Edge.Name);
+                        if (ComputeFrozen && TargetIt == ResolvedPkgs.end())
+                        {
+                            continue;
+                        }
                         if (!Edge.Features.empty())
                         {
-                            ExplicitSelByPkg[Edge.Name] = true;
+                            Out.ExplicitSelByPkg[Edge.Name] = true;
                             for (const auto& F : Edge.Features)
                             {
-                                NamedByPkg[Edge.Name].insert(F);
+                                Out.NamedByPkg[Edge.Name].insert(F);
                             }
                             if (!Edge.DefaultFeatures.has_value() || *Edge.DefaultFeatures)
                             {
-                                DefaultByPkg[Edge.Name] = true;
+                                Out.DefaultByPkg[Edge.Name] = true;
                             }
                         }
                         if (Edge.DefaultFeatures.has_value())
                         {
-                            ExplicitSelByPkg[Edge.Name] = true;
+                            Out.ExplicitSelByPkg[Edge.Name] = true;
                             if (*Edge.DefaultFeatures)
                             {
-                                DefaultByPkg[Edge.Name] = true;
+                                Out.DefaultByPkg[Edge.Name] = true;
                             }
                         }
                         else if (Edge.Features.empty())
                         {
                             // For source packages, omitted default-features requests default.
                             // For prebuilt packages, omitted default-features with no named features does NOT trigger re-selection.
-                            const auto TargetIt = State.Resolved.find(Edge.Name);
-                            const bool IsPrebuiltTarget = (Edge.Origin == PackageOriginKind::PrebuiltMetadata || Edge.Origin == PackageOriginKind::PrebuiltIndex || Edge.Origin == PackageOriginKind::Sysroot || (TargetIt != State.Resolved.end() && TargetIt->second.PrebuiltInkMetaPath.has_value()));
+                            const bool IsPrebuiltTarget = ComputeFrozen ? TargetIt->second.PrebuiltInkMetaPath.has_value() : (Edge.Origin == PackageOriginKind::PrebuiltMetadata || Edge.Origin == PackageOriginKind::PrebuiltIndex || Edge.Origin == PackageOriginKind::Sysroot || (TargetIt != ResolvedPkgs.end() && TargetIt->second.PrebuiltInkMetaPath.has_value()));
                             if (!IsPrebuiltTarget)
                             {
-                                DefaultByPkg[Edge.Name] = true;
+                                Out.DefaultByPkg[Edge.Name] = true;
                             }
                         }
                     }
                 }
 
-                // Propagate `dep_pkg/feat` fixpoint across currently resolved packages.
+                // Propagate `dep_pkg/feat` fixpoint across resolved packages.
                 bool Changed = true;
                 while (Changed)
                 {
                     Changed = false;
-                    for (const auto& [PName, PState] : State.Resolved)
+                    for (const auto& [PName, PState] : ResolvedPkgs)
                     {
-                        if (PState.Manifest.Features.empty())
+                        if (ComputeFrozen)
+                        {
+                            if (PState.PrebuiltInkMetaPath.has_value() && (!Out.ExplicitSelByPkg[PName] || !PState.PrebuiltHasFeatureDecls))
+                            {
+                                Out.FrozenByPkg[PName] = std::unordered_map<std::string, bool>(PState.PrebuiltEffectiveFeatures.begin(), PState.PrebuiltEffectiveFeatures.end());
+                                continue;
+                            }
+                        }
+                        else if (PState.Manifest.Features.empty())
                         {
                             continue;
                         }
                         std::vector<std::pair<std::string, std::string>> CrossActivations;
-                        const auto& ReqSet = NamedByPkg[PName];
-                        const bool ReqDef = DefaultByPkg[PName];
-                        auto Eval = evaluateFeaturesForPackage(PName, PState.Manifest.Features, ReqSet, ReqDef, &CrossActivations);
-                        if (!Eval)
+                        INK_TRY_ASSIGN(auto Eval, evaluateFeaturesForPackage(PName, PState.Manifest.Features, Out.NamedByPkg[PName], Out.DefaultByPkg[PName], &CrossActivations));
+                        if (ComputeFrozen)
                         {
-                            return std::unexpected(std::move(Eval.error()));
+                            Out.FrozenByPkg[PName] = std::move(Eval);
                         }
                         for (const auto& [TargetDep, TargetFeat] : CrossActivations)
                         {
-                            if (!ExplicitSelByPkg[TargetDep])
+                            if (!Out.ExplicitSelByPkg[TargetDep])
                             {
-                                ExplicitSelByPkg[TargetDep] = true;
+                                Out.ExplicitSelByPkg[TargetDep] = true;
                                 Changed = true;
                             }
-                            if (NamedByPkg[TargetDep].insert(TargetFeat).second)
+                            if (Out.NamedByPkg[TargetDep].insert(TargetFeat).second)
                             {
                                 Changed = true;
                             }
                             // If the edge from PName to TargetDep had omitted default-features, a transitive named request along that edge also requests default.
                             for (const auto& Edge : PState.ActiveDeps)
                             {
-                                if (Edge.Name == TargetDep && !Edge.DefaultFeatures.has_value() && !DefaultByPkg[TargetDep])
+                                if (Edge.Name == TargetDep && !Edge.DefaultFeatures.has_value() && !Out.DefaultByPkg[TargetDep])
                                 {
-                                    DefaultByPkg[TargetDep] = true;
+                                    Out.DefaultByPkg[TargetDep] = true;
                                     Changed = true;
                                 }
                             }
                         }
                     }
                 }
+                return Out;
+            };
 
-                OutNamed = std::move(NamedByPkg[std::string(PkgName)]);
-                OutDefault = DefaultByPkg[std::string(PkgName)];
-                OutAnySelectionRequest = ExplicitSelByPkg[std::string(PkgName)];
+            // Compute whether any incoming edge requests feature re-selection for a prebuilt package,
+            // plus the exact set of requested features and default-features flag for any package.
+            const auto ComputeFeatureRequestsFor = [&](const SolverState& State, std::string_view PkgName, std::unordered_set<std::string>& OutNamed, bool& OutDefault, bool& OutAnySelectionRequest) -> std::expected<void, core::Diagnostic>
+            {
+                INK_TRY_ASSIGN(auto Unified, UnifyFeatures(State.Resolved, false));
+                const std::string Key(PkgName);
+                OutNamed = std::move(Unified.NamedByPkg[Key]);
+                OutDefault = Unified.DefaultByPkg[Key];
+                OutAnySelectionRequest = Unified.ExplicitSelByPkg[Key];
                 return {};
             };
 
@@ -1291,7 +1311,7 @@ namespace ink::toolchain::workspace
                 if (Primary.Origin == PackageOriginKind::LocalPath)
                 {
                     const std::string DepDir = Primary.LocalPath.value_or("");
-                    const std::string DepManifestPath = utf8Path(core::validatedPath(DepDir) / "ink.toml");
+                    const std::string DepManifestPath = utf8Path(core::validatedPath(DepDir) / core::ManifestFileName);
                     std::error_code Ec;
                     if (!fs::is_regular_file(core::validatedPath(DepManifestPath), Ec) || Ec)
                     {
@@ -1490,7 +1510,7 @@ namespace ink::toolchain::workspace
                             INK_TRY_ASSIGN(const auto VendorDir, workspacePath<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>(*In.Options.VendorDir, PkgName));
                             INK_TRY_ASSIGN(const auto PackageDir, workspacePath<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>(PkgName, PkgName));
                             const fs::path VendoredPkg = VendorDir / PackageDir;
-                            const fs::path VendoredToml = VendoredPkg / "ink.toml";
+                            const fs::path VendoredToml = VendoredPkg / core::ManifestFileName;
                             std::error_code VEc;
                             if (fs::is_regular_file(VendoredToml, VEc) && !VEc)
                             {
@@ -1537,7 +1557,7 @@ namespace ink::toolchain::workspace
                         }
                         if (!MatchesAllConstraints(State, PkgName, Locked->Version))
                         {
-                            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceLockfileMismatch>({}, utf8Path(core::validatedPath(In.RootSpec.WorkspaceRootDir) / "ink.lock"), "locked version " + Locked->Version.toString() + " of '" + PkgName + "' does not satisfy manifest constraint"));
+                            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceLockfileMismatch>({}, utf8Path(core::validatedPath(In.RootSpec.WorkspaceRootDir) / core::LockfileFileName), "locked version " + Locked->Version.toString() + " of '" + PkgName + "' does not satisfy manifest constraint"));
                         }
                         std::unordered_set<std::string> ReqNamed;
                         bool ReqDefault = false;
@@ -1591,7 +1611,7 @@ namespace ink::toolchain::workspace
                         }
                         if (ChosenVar == nullptr)
                         {
-                            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceLockfileMismatch>({}, utf8Path(core::validatedPath(In.RootSpec.WorkspaceRootDir) / "ink.lock"), "locked package '" + PkgName + "' has no matching variant for current target/features"));
+                            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceLockfileMismatch>({}, utf8Path(core::validatedPath(In.RootSpec.WorkspaceRootDir) / core::LockfileFileName), "locked package '" + PkgName + "' has no matching variant for current target/features"));
                         }
                         INK_TRY_ASSIGN(const auto Locator, workspacePath<core::DiagnosticKind::WorkspaceLockfileMismatch>(ChosenVar->ArtifactLocator));
                         const std::string MetaPath = isHttpUrl(ChosenVar->ArtifactLocator) ? "" : utf8Path(core::validatedPath(In.RootSpec.WorkspaceRootDir) / Locator);
@@ -1612,7 +1632,7 @@ namespace ink::toolchain::workspace
                         INK_TRY_ASSIGN(const auto Lite, inspectInkMetaHeader(CachedMeta, PkgName));
                         if (Lite.BuildUuid != ChosenVar->BuildUuid)
                         {
-                            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceLockfileMismatch>({}, utf8Path(core::validatedPath(In.RootSpec.WorkspaceRootDir) / "ink.lock"), "locked build UUID mismatch for '" + PkgName + "'"));
+                            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceLockfileMismatch>({}, utf8Path(core::validatedPath(In.RootSpec.WorkspaceRootDir) / core::LockfileFileName), "locked build UUID mismatch for '" + PkgName + "'"));
                         }
                         ResolvedDepState St;
                         St.Name = PkgName;
@@ -1656,7 +1676,7 @@ namespace ink::toolchain::workspace
                         {
                             if (Ordered.empty())
                             {
-                                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceLockfileMismatch>({}, utf8Path(core::validatedPath(In.RootSpec.WorkspaceRootDir) / "ink.lock"), "locked version " + Locked->Version.toString() + " of '" + PkgName + "' not found in index"));
+                                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceLockfileMismatch>({}, utf8Path(core::validatedPath(In.RootSpec.WorkspaceRootDir) / core::LockfileFileName), "locked version " + Locked->Version.toString() + " of '" + PkgName + "' not found in index"));
                             }
                         }
                         else
@@ -1674,7 +1694,7 @@ namespace ink::toolchain::workspace
                     {
                         if (StrictlyLocked)
                         {
-                            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceLockfileMismatch>({}, utf8Path(core::validatedPath(In.RootSpec.WorkspaceRootDir) / "ink.lock"), "missing lockfile entry for '" + PkgName + "' in --locked mode"));
+                            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceLockfileMismatch>({}, utf8Path(core::validatedPath(In.RootSpec.WorkspaceRootDir) / core::LockfileFileName), "missing lockfile entry for '" + PkgName + "' in --locked mode"));
                         }
                         for (const auto& Cand : *Candidates)
                         {
@@ -1852,6 +1872,10 @@ namespace ink::toolchain::workspace
                             for (std::size_t CI = 0U; CI < Lite.Artifacts.size(); ++CI)
                             {
                                 const auto& ArtDesc = Lite.Artifacts[CI];
+                                if (CI == 0U && Chosen->ArtifactSha256.has_value() && ArtDesc.Sha256 != *Chosen->ArtifactSha256)
+                                {
+                                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::InkMetaContainerCorrupted>({}, MetaLocalPath, "index artifact_sha256 does not match companion artifact digest recorded in .inkmeta for '" + PkgName + "'"));
+                                }
                                 INK_TRY_ASSIGN(const auto Relative, workspacePath<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>(ArtDesc.RelativePath, PkgName));
                                 const fs::path ExpectedLocal = MetaDir / Relative;
                                 std::error_code Ec;
@@ -1870,6 +1894,14 @@ namespace ink::toolchain::workspace
                                         INK_RETURN_UNEXPECTED_IF(Ec, core::makeDiagnostic<core::DiagnosticKind::WorkspaceCacheIoFailed>({}, utf8Path(ExpectedLocal), "failed to create companion directory: " + Ec.message()));
                                         fs::copy_file(Materialized, ExpectedLocal, fs::copy_options::overwrite_existing, Ec);
                                         INK_RETURN_UNEXPECTED_IF(Ec, core::makeDiagnostic<core::DiagnosticKind::WorkspaceCacheIoFailed>({}, utf8Path(ExpectedLocal), "failed to copy companion: " + Ec.message()));
+                                    }
+                                }
+                                else if (CI == 0U && Chosen->ArtifactSha256.has_value())
+                                {
+                                    INK_TRY_ASSIGN(const auto ActualArtSha, LockfileManager::computeFileSha256(utf8Path(ExpectedLocal)));
+                                    if (ActualArtSha != *Chosen->ArtifactSha256)
+                                    {
+                                        return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::InkMetaContainerCorrupted>({}, utf8Path(ExpectedLocal), "SHA-256 digest mismatch for local companion artifact of '" + PkgName + "'"));
                                     }
                                 }
                                 CompanionLocalPaths.push_back(utf8Path(ExpectedLocal));
@@ -1950,7 +1982,7 @@ namespace ink::toolchain::workspace
                         // Source package in registry/index (local_dir or archive).
                         if (Cand->LocalSourceDir.has_value())
                         {
-                            const std::string DepManifestPath = utf8Path(core::validatedPath(*Cand->LocalSourceDir) / "ink.toml");
+                            const std::string DepManifestPath = utf8Path(core::validatedPath(*Cand->LocalSourceDir) / core::ManifestFileName);
                             INK_TRY_ASSIGN(auto DepSpec, ManifestLoader::loadPackageManifest(DepManifestPath, nullptr));
                             SolverState NextState = State;
                             ResolvedDepState St;
@@ -1995,119 +2027,8 @@ namespace ink::toolchain::workspace
             INK_TRY_ASSIGN(auto Solved, Solve(Solve, std::move(InitialState)));
 
             // ---- Final Workspace-Wide Feature Unification ----
-            std::unordered_map<std::string, std::unordered_set<std::string>> ActiveFeaturesByPkg;
-            std::unordered_map<std::string, bool> RequestDefaultByPkg;
-            std::unordered_map<std::string, bool> HasPrebuiltSelectionReq;
-
-            for (const std::string& RootName : In.SelectedMemberNames)
-            {
-                const auto& Manifest = Solved.Resolved.at(RootName).Manifest;
-                if (!In.Options.NoDefaultFeatures)
-                {
-                    RequestDefaultByPkg[RootName] = true;
-                }
-                if (In.Options.AllFeatures)
-                {
-                    for (const auto& [FName, Targets] : Manifest.Features)
-                    {
-                        (void)Targets;
-                        if (FName != "default")
-                        {
-                            ActiveFeaturesByPkg[RootName].insert(FName);
-                        }
-                    }
-                }
-                for (const std::string& F : NormExtraFeats)
-                {
-                    if (Manifest.Features.contains(F))
-                    {
-                        ActiveFeaturesByPkg[RootName].insert(F);
-                    }
-                }
-            }
-
-            for (const auto& [PName, PState] : Solved.Resolved)
-            {
-                (void)PName;
-                for (const auto& Edge : PState.ActiveDeps)
-                {
-                    const auto TargetIt = Solved.Resolved.find(Edge.Name);
-                    if (TargetIt == Solved.Resolved.end())
-                    {
-                        continue;
-                    }
-                    const bool IsPrebuilt = TargetIt->second.PrebuiltInkMetaPath.has_value();
-                    if (!Edge.Features.empty())
-                    {
-                        HasPrebuiltSelectionReq[Edge.Name] = true;
-                        for (const auto& F : Edge.Features)
-                        {
-                            ActiveFeaturesByPkg[Edge.Name].insert(F);
-                        }
-                        if (!Edge.DefaultFeatures.has_value() || *Edge.DefaultFeatures)
-                        {
-                            RequestDefaultByPkg[Edge.Name] = true;
-                        }
-                    }
-                    if (Edge.DefaultFeatures.has_value())
-                    {
-                        HasPrebuiltSelectionReq[Edge.Name] = true;
-                        if (*Edge.DefaultFeatures)
-                        {
-                            RequestDefaultByPkg[Edge.Name] = true;
-                        }
-                    }
-                    else if (!IsPrebuilt)
-                    {
-                        RequestDefaultByPkg[Edge.Name] = true;
-                    }
-                }
-            }
-
-            std::unordered_map<std::string, std::unordered_map<std::string, bool>> FrozenFeaturesByPkg;
-            bool FeatsChanged = true;
-            while (FeatsChanged)
-            {
-                FeatsChanged = false;
-                for (const auto& [PName, PState] : Solved.Resolved)
-                {
-                    if (PState.PrebuiltInkMetaPath.has_value() && !HasPrebuiltSelectionReq[PName])
-                    {
-                        std::unordered_map<std::string, bool> FixedMap(PState.PrebuiltEffectiveFeatures.begin(), PState.PrebuiltEffectiveFeatures.end());
-                        FrozenFeaturesByPkg[PName] = std::move(FixedMap);
-                        continue;
-                    }
-                    if (PState.PrebuiltInkMetaPath.has_value() && !PState.PrebuiltHasFeatureDecls)
-                    {
-                        std::unordered_map<std::string, bool> FixedMap(PState.PrebuiltEffectiveFeatures.begin(), PState.PrebuiltEffectiveFeatures.end());
-                        FrozenFeaturesByPkg[PName] = std::move(FixedMap);
-                        continue;
-                    }
-                    std::vector<std::pair<std::string, std::string>> CrossActs;
-                    INK_TRY_ASSIGN(auto Frozen, evaluateFeaturesForPackage(PName, PState.Manifest.Features, ActiveFeaturesByPkg[PName], RequestDefaultByPkg[PName], &CrossActs));
-                    FrozenFeaturesByPkg[PName] = std::move(Frozen);
-                    for (const auto& [DepName, DepFeat] : CrossActs)
-                    {
-                        if (!HasPrebuiltSelectionReq[DepName])
-                        {
-                            HasPrebuiltSelectionReq[DepName] = true;
-                            FeatsChanged = true;
-                        }
-                        if (ActiveFeaturesByPkg[DepName].insert(DepFeat).second)
-                        {
-                            FeatsChanged = true;
-                        }
-                        for (const auto& Edge : PState.ActiveDeps)
-                        {
-                            if (Edge.Name == DepName && !Edge.DefaultFeatures.has_value() && !RequestDefaultByPkg[DepName])
-                            {
-                                RequestDefaultByPkg[DepName] = true;
-                                FeatsChanged = true;
-                            }
-                        }
-                    }
-                }
-            }
+            INK_TRY_ASSIGN(auto FinalFeatures, UnifyFeatures(Solved.Resolved, true));
+            auto& FrozenFeaturesByPkg = FinalFeatures.FrozenByPkg;
 
             // Enforce RequiredDisabledFeatures on selected roots after full unification.
             for (const std::string& Disabled : NormDisabledFeats)
@@ -2200,41 +2121,23 @@ namespace ink::toolchain::workspace
                 }
             }
 
-            const core::CondensationGraph Condensation = core::computeCondensationGraph(NodeCount, Adj);
-            for (const auto& Comp : Condensation.Components)
+            auto Sorted = core::topologicalSortAcyclic(NodeCount, Adj, [&](std::size_t Node) -> const auto&
+                                                       {
+                                                           return Graph.Nodes[Node].DirectDepIndices;
+                                                       },
+                                                       [&](std::size_t A, std::size_t B)
+                                                       {
+                                                           return Graph.Nodes[A].Manifest.Name < Graph.Nodes[B].Manifest.Name;
+                                                       },
+                                                       [&](std::size_t Node) -> std::string_view
+                                                       {
+                                                           return Graph.Nodes[Node].Manifest.Name;
+                                                       });
+            if (!Sorted)
             {
-                if (Comp.size() > 1U)
-                {
-                    const auto Cycle = core::findShortestCycleInComponent(NodeCount, Comp, [&](std::size_t Node) -> const auto&
-                                                                          {
-                                                                              return Graph.Nodes[Node].DirectDepIndices;
-                                                                          },
-                                                                          [&](std::size_t A, std::size_t B)
-                                                                          {
-                                                                              return Graph.Nodes[A].Manifest.Name < Graph.Nodes[B].Manifest.Name;
-                                                                          });
-                    std::string CycleDesc;
-                    for (std::size_t I = 0U; I < Cycle.size(); ++I)
-                    {
-                        if (I > 0U)
-                        {
-                            CycleDesc.append(" -> ");
-                        }
-                        CycleDesc.append(Graph.Nodes[Cycle[I]].Manifest.Name);
-                    }
-                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspacePackageCycle>({}, CycleDesc));
-                }
+                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspacePackageCycle>({}, Sorted.error()));
             }
-
-            const std::vector<std::size_t> TopoComp = core::topologicalOrderCondensation(Condensation, [&](std::size_t Left, std::size_t Right)
-                                                                                         {
-                                                                                             return Graph.Nodes[Condensation.Components[Left].front()].Manifest.Name < Graph.Nodes[Condensation.Components[Right].front()].Manifest.Name;
-                                                                                         });
-            Graph.TopologicalOrder.reserve(TopoComp.size());
-            for (const std::size_t Cid : TopoComp)
-            {
-                Graph.TopologicalOrder.push_back(static_cast<std::uint32_t>(Condensation.Components[Cid].front()));
-            }
+            Graph.TopologicalOrder = std::move(*Sorted);
 
             // ---- Discover Sources, Validate Limits, Check Cross-Package Physical Identity, Compute Fingerprints & Lock Entries ----
             std::vector<PhysicalSourceEntry> AllPhysicalEntries;
@@ -2274,24 +2177,7 @@ namespace ink::toolchain::workspace
                     INK_TRY_ASSIGN(const auto SrcRoot, packageSourceRoot(Node.Manifest.RootDir, Node.Manifest.SourceRootRelPath));
                     for (const std::string& File : Node.SourceFiles)
                     {
-                        const fs::path Rel = core::validatedPath(File).lexically_relative(SrcRoot);
-                        std::string ModPath = Node.Manifest.Name;
-                        const bool IsDirMod = utf8Path(Rel.filename()) == core::DirectoryModuleFile;
-                        fs::path CompBase = Rel.parent_path();
-                        if (!IsDirMod)
-                        {
-                            CompBase /= Rel.stem();
-                        }
-                        for (const auto& Part : CompBase)
-                        {
-                            const std::string Seg = utf8Path(Part);
-                            if (!Seg.empty() && Seg != ".")
-                            {
-                                ModPath.push_back('.');
-                                ModPath.append(Seg);
-                            }
-                        }
-                        AllPhysicalEntries.push_back({Node.Manifest.Name, std::move(ModPath), File});
+                        AllPhysicalEntries.push_back({Node.Manifest.Name, canonicalModulePathFromSource(Node.Manifest.Name, SrcRoot, core::validatedPath(File)), File});
                     }
                     if (Node.IntegrationRootDir.has_value())
                     {
@@ -2342,7 +2228,7 @@ namespace ink::toolchain::workspace
                 if (!Node.isPrebuilt())
                 {
                     std::vector<std::string> RelInputs;
-                    RelInputs.push_back("ink.toml");
+                    RelInputs.push_back(std::string(core::ManifestFileName));
                     const fs::path PkgRoot = core::validatedPath(Node.Manifest.RootDir);
                     for (const std::string& Src : Node.SourceFiles)
                     {
@@ -2442,10 +2328,45 @@ namespace ink::toolchain::workspace
             else
             {
                 INK_TRY_ASSIGN(const std::string RootDir, ManifestLoader::discoverWorkspaceRoot(StartDir));
-                RootManifestPath = utf8Path(core::validatedPath(RootDir) / "ink.toml");
+                RootManifestPath = utf8Path(core::validatedPath(RootDir) / core::ManifestFileName);
             }
 
-            INK_TRY_ASSIGN(auto RootSpec, ManifestLoader::loadWorkspaceManifest(RootManifestPath));
+            const auto CanonicalManifestKey = [](std::string_view Path) -> std::string
+            {
+                std::error_code Ec;
+                const fs::path Fs = core::validatedPath(Path);
+                const fs::path Canon = fs::weakly_canonical(Fs, Ec);
+                return Ec ? utf8Path(Fs.lexically_normal()) : utf8Path(Canon);
+            };
+
+            const auto FindManifestOverride = [&](std::string_view Path) -> const std::string*
+            {
+                if (Options.ManifestContentOverrides.empty())
+                {
+                    return nullptr;
+                }
+                const std::string Key = CanonicalManifestKey(Path);
+                if (const auto It = Options.ManifestContentOverrides.find(Key); It != Options.ManifestContentOverrides.end())
+                {
+                    return &It->second;
+                }
+                if (const auto It = Options.ManifestContentOverrides.find(std::string(Path)); It != Options.ManifestContentOverrides.end())
+                {
+                    return &It->second;
+                }
+                return nullptr;
+            };
+
+            auto LoadWorkspaceSpec = [&]() -> std::expected<WorkspaceManifestSpec, core::Diagnostic>
+            {
+                if (const std::string* Override = FindManifestOverride(RootManifestPath); Override != nullptr)
+                {
+                    return ManifestLoader::parseWorkspaceManifestText(*Override, RootManifestPath);
+                }
+                return ManifestLoader::loadWorkspaceManifest(RootManifestPath);
+            };
+
+            INK_TRY_ASSIGN(auto RootSpec, LoadWorkspaceSpec());
 
             LockfileBaseline Baseline;
             INK_TRY_ASSIGN(Baseline.ManifestRevisions[RootSpec.ManifestPath], LockfileManager::computeFileSha256(RootSpec.ManifestPath));
@@ -2497,8 +2418,15 @@ namespace ink::toolchain::workspace
                 }
                 else
                 {
-                    const std::string MemberManifest = utf8Path(core::validatedPath(RootSpec.WorkspaceRootDir) / core::validatedPath(RelDir) / "ink.toml");
-                    INK_TRY_ASSIGN(Pkg, ManifestLoader::loadPackageManifest(MemberManifest, &RootSpec));
+                    const std::string MemberManifest = utf8Path(core::validatedPath(RootSpec.WorkspaceRootDir) / core::validatedPath(RelDir) / core::ManifestFileName);
+                    if (const std::string* Override = FindManifestOverride(MemberManifest); Override != nullptr)
+                    {
+                        INK_TRY_ASSIGN(Pkg, ManifestLoader::parsePackageManifestText(*Override, MemberManifest, &RootSpec));
+                    }
+                    else
+                    {
+                        INK_TRY_ASSIGN(Pkg, ManifestLoader::loadPackageManifest(MemberManifest, &RootSpec));
+                    }
                     INK_TRY_ASSIGN(Baseline.ManifestRevisions[Pkg.ManifestPath], LockfileManager::computeFileSha256(Pkg.ManifestPath));
                 }
                 if (MemberByName.contains(Pkg.Name))
@@ -2543,7 +2471,7 @@ namespace ink::toolchain::workspace
             std::ranges::sort(SelectedMemberNames);
 
             // Load existing ink.lock if present.
-            const std::string LockfilePath = utf8Path(core::validatedPath(RootSpec.WorkspaceRootDir) / "ink.lock");
+            const std::string LockfilePath = utf8Path(core::validatedPath(RootSpec.WorkspaceRootDir) / core::LockfileFileName);
             std::optional<LockfileDocument> ExistingLock;
             {
                 std::error_code Ec;
@@ -2752,12 +2680,12 @@ namespace ink::toolchain::workspace
                     }
                 }
             }
-            else if (Options.WriteLockfile)
+            else if (Options.WriteLockfile || !Options.ManifestContentOverrides.empty())
             {
-                const bool NeedsWrite = !ExistingLock.has_value() || (*ExistingLock != ProposedLock);
+                const bool NeedsWrite = !ExistingLock.has_value() || (*ExistingLock != ProposedLock) || !Options.ManifestContentOverrides.empty();
                 if (NeedsWrite)
                 {
-                    INK_TRY_ASSIGN(const auto CommitStatus, LockfileManager::commit(LockfilePath, Baseline, ProposedLock, ReadScopes));
+                    INK_TRY_ASSIGN(const auto CommitStatus, LockfileManager::commit(LockfilePath, Baseline, ProposedLock, ReadScopes, Options.ManifestContentOverrides));
                     if (CommitStatus == LockfileCommit::ResolveAgain)
                     {
                         continue;
@@ -2770,6 +2698,6 @@ namespace ink::toolchain::workspace
             return MainGraph;
         }
 
-        return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceLockfileMismatch>({}, "ink.lock", "concurrent manifest/lockfile modifications prevented lockfile commit after retries"));
+        return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceLockfileMismatch>({}, std::string(core::LockfileFileName), "concurrent manifest/lockfile modifications prevented lockfile commit after retries"));
     }
 } // namespace ink::toolchain::workspace

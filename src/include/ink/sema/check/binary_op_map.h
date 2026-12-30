@@ -117,23 +117,8 @@ namespace ink::sema
     }
     constexpr std::optional<bool> evalOrdering(frontend::ast::BinaryOpKind Op, std::partial_ordering Ord) noexcept
     {
-        switch (Op)
-        {
-        case frontend::ast::BinaryOpKind::Equal:
-            return Ord == 0;
-        case frontend::ast::BinaryOpKind::NotEqual:
-            return Ord != 0;
-        case frontend::ast::BinaryOpKind::Less:
-            return Ord < 0;
-        case frontend::ast::BinaryOpKind::LessEqual:
-            return Ord <= 0;
-        case frontend::ast::BinaryOpKind::Greater:
-            return Ord > 0;
-        case frontend::ast::BinaryOpKind::GreaterEqual:
-            return Ord >= 0;
-        default:
-            return std::nullopt;
-        }
+        INK_RETURN_IF(binaryOpDomain(Op) != BinaryOpDomain::Comparison, std::nullopt);
+        return hir::evalHirOrdering(mapBinaryOp(Op), Ord);
     }
 } // namespace ink::sema
 

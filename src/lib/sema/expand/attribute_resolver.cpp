@@ -656,10 +656,7 @@ namespace ink::sema
             std::optional<hir::ConstValId> Value;
             if (Dyn->Substitution.isBound())
             {
-                if (const auto* Slot = Session.findCodeSubstitution(Dyn->Substitution, true); Slot && Slot->CapturedPayload.valid())
-                {
-                    Value = Slot->CapturedPayload;
-                }
+                Value = Session.findBoundSplicePayload(Dyn->Substitution, true);
             }
             else if (Evaluate && Dyn->NameExpr)
             {
@@ -1538,7 +1535,7 @@ namespace ink::sema
         }
         if (OutSummary.InlineHint == hir::InlineHintKind::Always && OutSummary.IsCold)
         {
-            Session.diagEmitter().reportError<core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict>(Source, Span, "inline", "#[inline(\"always\")] conflicts with #[cold]");
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict>(Source, Span, builtinAttribute(BuiltinAttrKind::Inline)->Name, "#[inline(\"always\")] conflicts with #[cold]");
             Ok = false;
         }
         return Ok;
@@ -1551,9 +1548,10 @@ namespace ink::sema
 
         bool Ok = true;
         const std::string_view DeclName = Header->Name != core::NAME_None ? core::NamePool::instance().text(Header->Name) : "<decl>";
-        const auto InvalidAttr = [&](std::string_view Name, std::string_view Message)
+        const auto InvalidAttr = [&](BuiltinAttrKind Kind, std::string_view Message)
         {
-            Session.diagEmitter().reportError<core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict>(Header->Origin.Source, Header->Origin.Span, Name, Message);
+            const auto* Attr = builtinAttribute(Kind);
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict>(Header->Origin.Source, Header->Origin.Span, Attr ? Attr->Name : std::string_view{}, Message);
             Ok = false;
         };
         const auto InvalidLinkTarget = [&](std::string_view Message)
@@ -1578,10 +1576,10 @@ namespace ink::sema
                 }
                 if (Summary.IsPacked || Summary.ExplicitAlign != 0U || Summary.IsReflect || Summary.IsNonCopyable || Summary.IsNonMovable)
                 {
-                    InvalidAttr(Summary.IsPacked ? "packed" : Summary.ExplicitAlign != 0U ? "align"
-                                                          : Summary.IsReflect             ? "reflect"
-                                                          : Summary.IsNonCopyable         ? "noncopyable"
-                                                                                          : "nonmovable",
+                    InvalidAttr(Summary.IsPacked ? BuiltinAttrKind::Packed : Summary.ExplicitAlign != 0U ? BuiltinAttrKind::Align
+                                                                         : Summary.IsReflect             ? BuiltinAttrKind::Reflect
+                                                                         : Summary.IsNonCopyable         ? BuiltinAttrKind::NonCopyable
+                                                                                                         : BuiltinAttrKind::NonMovable,
                                 "requires a type with a body");
                 }
             }
@@ -1596,11 +1594,11 @@ namespace ink::sema
             const auto* Var = Session.findVarDetail(TargetDecl, InstanceKey);
             if (Summary.ExplicitAlign != 0U && (Header->IsComptime || (Header->Kind == SemDeclKind::Field && Owner && Owner->DecodedAttrs && Owner->DecodedAttrs->IsPacked)))
             {
-                InvalidAttr("align", "cannot align a compile-time field or an instance field of a packed type");
+                InvalidAttr(BuiltinAttrKind::Align, "cannot align a compile-time field or an instance field of a packed type");
             }
             if (Summary.IsMutableField && (!Owner || (Owner->Kind != SemDeclKind::Struct && Owner->Kind != SemDeclKind::Class) || Header->Kind != SemDeclKind::Field || Header->IsComptime || !Var || Var->Mutability != frontend::ast::MutabilityKind::Var || (Var->Type.valid() && Session.typeTable().get(Var->Type).Kind == hir::SemTypeKind::Reference)))
             {
-                InvalidAttr("mutable", "requires a non-reference runtime 'var' instance field of a struct or class");
+                InvalidAttr(BuiltinAttrKind::Mutable, "requires a non-reference runtime 'var' instance field of a struct or class");
             }
         }
         else if (Header->Kind == SemDeclKind::Function || Header->Kind == SemDeclKind::Method || Header->Kind == SemDeclKind::Constructor || Header->Kind == SemDeclKind::InitHookMethod || Header->Kind == SemDeclKind::DeinitMethod)
@@ -1638,17 +1636,17 @@ namespace ink::sema
             }
             if ((Summary.InlineHint != hir::InlineHintKind::None || Summary.IsCold) && (!Fn->HasBody || Header->IsComptime))
             {
-                InvalidAttr(Summary.IsCold ? "cold" : "inline", "requires a non-comptime function with a body");
+                InvalidAttr(Summary.IsCold ? BuiltinAttrKind::Cold : BuiltinAttrKind::Inline, "requires a non-comptime function with a body");
             }
             if (Summary.HasExplicitAbi)
             {
                 if (Header->IsComptime)
                 {
-                    InvalidAttr("abi", "#[abi] cannot be used on comptime functions");
+                    InvalidAttr(BuiltinAttrKind::Abi, "#[abi] cannot be used on comptime functions");
                 }
                 else if (Header->Kind != SemDeclKind::Function && !Header->IsStatic)
                 {
-                    InvalidAttr("abi", "only static methods can specify a calling convention");
+                    InvalidAttr(BuiltinAttrKind::Abi, "only static methods can specify a calling convention");
                 }
                 else if (Ffi.CheckExternalFunc && !Ffi.CheckExternalFunc(TargetDecl, Sig, Header->Origin.Source, Header->Origin.Span))
                 {
@@ -1657,18 +1655,18 @@ namespace ink::sema
             }
             if (Summary.IsNoReturn && (Header->Kind == SemDeclKind::Constructor || Header->Kind == SemDeclKind::InitHookMethod || Header->Kind == SemDeclKind::DeinitMethod || DeclName == protocolName(ProtocolMethod::Copy) || DeclName == protocolName(ProtocolMethod::Assign) || DeclName == protocolName(ProtocolMethod::MoveAssign) || DeclName == protocolName(ProtocolMethod::CastFrom)))
             {
-                InvalidAttr("noreturn", "not permitted on lifecycle or conversion methods");
+                InvalidAttr(BuiltinAttrKind::NoReturn, "not permitted on lifecycle or conversion methods");
             }
             else if (Summary.IsNoReturn && Sig.ReturnType != Session.typeTable().builtinVoid())
             {
-                InvalidAttr("noreturn", "#[noreturn] function must return 'void'");
+                InvalidAttr(BuiltinAttrKind::NoReturn, "#[noreturn] function must return 'void'");
             }
             if (Summary.IsVirtual)
             {
                 const auto* Owner = Session.findLoadedDeclHeader(Header->OwnerDef);
                 if (!Owner || Owner->Kind != SemDeclKind::Class || Header->IsStatic || Header->Kind != SemDeclKind::Method || Header->Visibility != frontend::ast::VisibilityKind::Public || Header->IsTemplate || Header->IsComptime)
                 {
-                    InvalidAttr("virtual", "requires a public non-generic runtime instance method of a class");
+                    InvalidAttr(BuiltinAttrKind::Virtual, "requires a public non-generic runtime instance method of a class");
                 }
             }
             if (Summary.IsFinal)
@@ -1676,7 +1674,7 @@ namespace ink::sema
                 const auto* Owner = Session.findLoadedDeclHeader(Header->OwnerDef);
                 if (!Owner || Owner->Kind != SemDeclKind::Class || Header->IsStatic || Header->Kind != SemDeclKind::Method)
                 {
-                    InvalidAttr("final", "requires a class virtual instance method");
+                    InvalidAttr(BuiltinAttrKind::Final, "requires a class virtual instance method");
                 }
             }
             if (Summary.IsOverride)
@@ -1685,7 +1683,7 @@ namespace ink::sema
                 const bool ValidOwner = Owner != nullptr && ((Owner->Kind == SemDeclKind::Class || Owner->Kind == SemDeclKind::Struct || Owner->Kind == SemDeclKind::Enum || Owner->Kind == SemDeclKind::Union) || (Owner->Kind == SemDeclKind::Interface && Fn->HasBody));
                 if (!ValidOwner || Header->IsStatic || (Header->Kind != SemDeclKind::Method && Header->Kind != SemDeclKind::ExplicitInterfaceImplMethod))
                 {
-                    InvalidAttr("override", "requires a non-static instance method on a type or a default interface method");
+                    InvalidAttr(BuiltinAttrKind::Override, "requires a non-static instance method on a type or a default interface method");
                 }
             }
             const auto HasValidHookSignature = [&]()
@@ -1694,11 +1692,11 @@ namespace ink::sema
             };
             if (Summary.IsInitHook && !HasValidHookSignature())
             {
-                InvalidAttr("init", "#[init] hook must be a non-generic, non-comptime body function with signature 'func() -> void'");
+                InvalidAttr(BuiltinAttrKind::Init, "#[init] hook must be a non-generic, non-comptime body function with signature 'func() -> void'");
             }
             if (Summary.IsUnitTest && !HasValidHookSignature())
             {
-                InvalidAttr("test", "#[test] function must be a non-generic, non-comptime body function with signature 'func() -> void'");
+                InvalidAttr(BuiltinAttrKind::Test, "#[test] function must be a non-generic, non-comptime body function with signature 'func() -> void'");
             }
         }
         else if (Header->Kind == SemDeclKind::Attribute)
@@ -1708,7 +1706,7 @@ namespace ink::sema
                 const auto* AttrDef = Session.findAttributeDef(TargetDecl);
                 if (AttrDef == nullptr || AttrDef->Retention != AttrRetentionKind::Runtime)
                 {
-                    InvalidAttr("reflect", "#[reflect] on an attribute declaration requires 'retention = AttrRetention.Runtime'");
+                    InvalidAttr(BuiltinAttrKind::Reflect, "#[reflect] on an attribute declaration requires 'retention = AttrRetention.Runtime'");
                 }
             }
         }
@@ -1718,17 +1716,17 @@ namespace ink::sema
             INK_RETURN_IF(Var == nullptr, true);
             if (Summary.ExplicitAlign != 0U && (Summary.IsLinkImport || Header->IsComptime))
             {
-                InvalidAttr("align", "requires a non-imported runtime variable");
+                InvalidAttr(BuiltinAttrKind::Align, "requires a non-imported runtime variable");
             }
             if (Summary.HasExplicitAbi)
             {
                 if (!Summary.IsLinkImport && !Summary.IsLinkExport)
                 {
-                    InvalidAttr("abi", "#[abi] on global variable requires #[linkImport] or #[linkExport]");
+                    InvalidAttr(BuiltinAttrKind::Abi, "#[abi] on global variable requires #[linkImport] or #[linkExport]");
                 }
                 else if (Summary.ExplicitAbi != hir::AbiKind::C)
                 {
-                    InvalidAttr("abi", "global variable #[abi] only accepts \"C\"");
+                    InvalidAttr(BuiltinAttrKind::Abi, "global variable #[abi] only accepts \"C\"");
                 }
                 else if (Var->Type.valid() && Ffi.CheckFfiType && !Ffi.CheckFfiType(Var->Type, hir::AbiKind::C, false, Header->Origin.Source, Header->Origin.Span))
                 {

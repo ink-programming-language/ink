@@ -154,7 +154,7 @@ namespace ink::toolchain::demangle
                     return true;
                 }
 
-                std::optional<std::string> decodeTypeNode(std::size_t Depth, TypeTag* OutTag = nullptr)
+                std::optional<std::string> decodeTypeNode(std::size_t Depth, std::size_t* OutSlot = nullptr)
                 {
                     INK_RETURN_IF(Depth >= SymbolDemangler::MaxRecursionDepth, std::nullopt);
                     INK_TRY_OPTIONAL_ASSIGN(const auto Byte, Reader.readByte());
@@ -163,11 +163,12 @@ namespace ink::toolchain::demangle
                     {
                         INK_TRY_OPTIONAL_ASSIGN(const auto Ord, Reader.readLeb128());
                         INK_RETURN_IF(Ord >= SeenTypes.size(), std::nullopt);
-                        const auto& Previous = SeenTypes[static_cast<std::size_t>(Ord)];
+                        const auto Slot = static_cast<std::size_t>(Ord);
+                        const auto& Previous = SeenTypes[Slot];
                         INK_RETURN_IF(Previous.Text.empty(), std::nullopt);
-                        if (OutTag)
+                        if (OutSlot)
                         {
-                            *OutTag = Previous.Tag;
+                            *OutSlot = Slot;
                         }
                         return Previous.Text;
                     }
@@ -175,6 +176,8 @@ namespace ink::toolchain::demangle
                     const std::size_t SlotIndex = SeenTypes.size();
                     SeenTypes.emplace_back();
 
+                    DecodedType Entry;
+                    Entry.Tag = Tag;
                     std::string Result;
                     switch (Tag)
                     {
@@ -228,14 +231,18 @@ namespace ink::toolchain::demangle
                         }
                     case TypeTag::Array:
                         {
-                            INK_TRY_OPTIONAL_ASSIGN(const auto& Inner, decodeTypeNode(Depth + 1U));
+                            std::size_t ElemSlot = 0U;
+                            INK_TRY_OPTIONAL_ASSIGN(const auto& Inner, decodeTypeNode(Depth + 1U, &ElemSlot));
                             INK_TRY_OPTIONAL_ASSIGN(const auto Count, Reader.readLeb128());
+                            Entry.ElementSlot = ElemSlot;
+                            Entry.ArrayCount = Count;
                             Result = "array[" + Inner + ", " + std::to_string(Count) + "]";
                             break;
                         }
                     case TypeTag::Tuple:
                         {
                             INK_TRY_OPTIONAL_ASSIGN(const auto Count, readListCount());
+                            Entry.TupleSlots.reserve(static_cast<std::size_t>(Count));
                             Result = "tuple[";
                             for (std::uint64_t I = 0; I < Count; ++I)
                             {
@@ -243,7 +250,9 @@ namespace ink::toolchain::demangle
                                 {
                                     INK_RETURN_IF(!appendBounded(Result, ", "), std::nullopt);
                                 }
-                                INK_TRY_OPTIONAL_ASSIGN(const auto& Elem, decodeTypeNode(Depth + 1U));
+                                std::size_t ElemSlot = 0U;
+                                INK_TRY_OPTIONAL_ASSIGN(const auto& Elem, decodeTypeNode(Depth + 1U, &ElemSlot));
+                                Entry.TupleSlots.push_back(ElemSlot);
                                 INK_RETURN_IF(!appendBounded(Result, Elem), std::nullopt);
                             }
                             INK_RETURN_IF(!appendBounded(Result, "]"), std::nullopt);
@@ -292,7 +301,7 @@ namespace ink::toolchain::demangle
                     case TypeTag::Nominal:
                         {
                             std::string DummyMod;
-                            INK_TRY_OPTIONAL_ASSIGN(Result, decodeDeclChain(DummyMod, Depth + 1U));
+                            INK_TRY_OPTIONAL_ASSIGN(Result, decodeDeclChain(DummyMod, Depth + 1U, &Entry.NominalDeclTag));
                             break;
                         }
                     default:
@@ -306,15 +315,16 @@ namespace ink::toolchain::demangle
 
                     INK_RETURN_IF(Result.size() > SymbolDemangler::MaxOutputBytes || Result.size() > BudgetBytes, std::nullopt);
                     BudgetBytes -= Result.size();
-                    if (OutTag)
+                    if (OutSlot)
                     {
-                        *OutTag = Tag;
+                        *OutSlot = SlotIndex;
                     }
-                    SeenTypes[SlotIndex] = {Tag, Result};
+                    Entry.Text = Result;
+                    SeenTypes[SlotIndex] = std::move(Entry);
                     return Result;
                 }
 
-                std::optional<std::string> decodeDeclChain(std::string& OutModulePath, std::size_t Depth)
+                std::optional<std::string> decodeDeclChain(std::string& OutModulePath, std::size_t Depth, DeclTag* OutLeafTag = nullptr)
                 {
                     INK_RETURN_IF(Depth >= SymbolDemangler::MaxRecursionDepth, std::nullopt);
                     INK_TRY_OPTIONAL_ASSIGN(const auto& ModPath, Reader.readFramedString());
@@ -327,10 +337,12 @@ namespace ink::toolchain::demangle
                         INK_RETURN_IF(!appendBounded(Out, ModPath), std::nullopt);
                     }
 
+                    DeclTag LeafTag = DeclTag::Struct;
                     for (std::uint64_t I = 0; I < LayerCount; ++I)
                     {
                         INK_TRY_OPTIONAL_ASSIGN(const auto KindTag, Reader.readByte());
                         INK_RETURN_IF(!core::symbol::isValidDeclTag(KindTag), std::nullopt);
+                        LeafTag = static_cast<DeclTag>(KindTag);
                         INK_TRY_OPTIONAL_ASSIGN(const auto& Name, Reader.readFramedString());
                         std::uint64_t PosCount = 0U;
                         INK_TRY_OPTIONAL_ASSIGN(const auto LastTokenOrd, decodePositions(&PosCount));
@@ -370,67 +382,121 @@ namespace ink::toolchain::demangle
                         INK_RETURN_IF(!ArgsText.empty() && !appendBounded(Out, ArgsText), std::nullopt);
                     }
 
+                    if (OutLeafTag)
+                    {
+                        *OutLeafTag = LeafTag;
+                    }
                     return Out;
                 }
 
-                std::optional<std::string> decodeGenericArg(std::size_t Depth)
+                std::optional<std::string> decodeConstValuePayload(std::size_t TypeSlot, std::size_t Depth)
+                {
+                    INK_RETURN_IF(Depth >= SymbolDemangler::MaxRecursionDepth || TypeSlot >= SeenTypes.size(), std::nullopt);
+                    TypeTag Tag = SeenTypes[TypeSlot].Tag;
+                    if (Tag == TypeTag::Nominal)
+                    {
+                        // In v3 type keys, enum values carry an explicit integer tag type before their discriminant payload.
+                        // Struct const values omit field type descriptors on the wire and cannot be decoded without schema metadata.
+                        INK_RETURN_IF(SeenTypes[TypeSlot].NominalDeclTag != DeclTag::Enum, std::nullopt);
+                        std::size_t TagSlot = 0U;
+                        INK_RETURN_IF(!decodeTypeNode(Depth + 1U, &TagSlot), std::nullopt);
+                        Tag = SeenTypes[TagSlot].Tag;
+                        INK_RETURN_IF(!core::symbol::findFixedInteger(Tag) && Tag != TypeTag::ISize && Tag != TypeTag::USize, std::nullopt);
+                    }
+                    if (Tag == TypeTag::Array)
+                    {
+                        const std::size_t ElemSlot = SeenTypes[TypeSlot].ElementSlot;
+                        const std::uint64_t ExpectedCount = SeenTypes[TypeSlot].ArrayCount;
+                        INK_TRY_OPTIONAL_ASSIGN(const auto Count, readListCount());
+                        INK_RETURN_IF(Count != ExpectedCount, std::nullopt);
+                        std::string Out = "[";
+                        for (std::uint64_t I = 0; I < Count; ++I)
+                        {
+                            if (I > 0U)
+                            {
+                                INK_RETURN_IF(!appendBounded(Out, ", "), std::nullopt);
+                            }
+                            INK_TRY_OPTIONAL_ASSIGN(const auto& Elem, decodeConstValuePayload(ElemSlot, Depth + 1U));
+                            INK_RETURN_IF(!appendBounded(Out, Elem), std::nullopt);
+                        }
+                        INK_RETURN_IF(!appendBounded(Out, "]"), std::nullopt);
+                        return Out;
+                    }
+                    if (Tag == TypeTag::Tuple)
+                    {
+                        const std::vector<std::size_t> ElemSlots = SeenTypes[TypeSlot].TupleSlots;
+                        INK_TRY_OPTIONAL_ASSIGN(const auto Count, readListCount());
+                        INK_RETURN_IF(Count != ElemSlots.size(), std::nullopt);
+                        std::string Out = "(";
+                        for (std::size_t I = 0; I < ElemSlots.size(); ++I)
+                        {
+                            if (I > 0U)
+                            {
+                                INK_RETURN_IF(!appendBounded(Out, ", "), std::nullopt);
+                            }
+                            INK_TRY_OPTIONAL_ASSIGN(const auto& Elem, decodeConstValuePayload(ElemSlots[I], Depth + 1U));
+                            INK_RETURN_IF(!appendBounded(Out, Elem), std::nullopt);
+                        }
+                        INK_RETURN_IF(!appendBounded(Out, ")"), std::nullopt);
+                        return Out;
+                    }
+                    if (Tag == TypeTag::Bool)
+                    {
+                        INK_TRY_OPTIONAL_ASSIGN(const auto B, Reader.readByte());
+                        INK_RETURN_IF(B > 1U, std::nullopt);
+                        return B ? "true" : "false";
+                    }
+                    if (Tag == TypeTag::String)
+                    {
+                        INK_TRY_OPTIONAL_ASSIGN(const auto& Text, Reader.readFramedString());
+                        return core::quotedString(Text);
+                    }
+                    INK_RETURN_IF(Tag == TypeTag::MetaType, decodeTypeNode(Depth + 1U));
+                    std::size_t Width = 0;
+                    bool IsSigned = false;
+                    if (const auto* Integer = core::symbol::findFixedInteger(Tag))
+                    {
+                        Width = Integer->BitWidth / CHAR_BIT;
+                        IsSigned = Integer->IsSigned;
+                    }
+                    else if (Tag == TypeTag::ISize || Tag == TypeTag::USize)
+                    {
+                        Width = Options.PointerByteWidth;
+                        IsSigned = Tag == TypeTag::ISize;
+                    }
+                    else if (Tag == TypeTag::Char)
+                    {
+                        Width = sizeof(std::uint32_t);
+                    }
+                    else
+                    {
+                        return std::nullopt;
+                    }
+                    INK_TRY_OPTIONAL_ASSIGN(const auto Value, Reader.readLittleEndian(Width));
+                    if (Tag == TypeTag::Char)
+                    {
+                        const auto CodePoint = static_cast<std::uint32_t>(Value);
+                        INK_RETURN_IF(!core::isUnicodeScalarValue(CodePoint), std::nullopt);
+                        return core::quotedCharacter(CodePoint);
+                    }
+                    INK_TRY_OPTIONAL_ASSIGN(const auto& Bits, core::IntegerBits::fromUnsigned(static_cast<std::uint32_t>(Width * CHAR_BIT), Value));
+                    return Bits.toDecimalString(IsSigned);
+                }
+
+                std::optional<std::string> decodeGenericArg(std::size_t Depth, bool AllowPack = true)
                 {
                     INK_RETURN_IF(Depth >= SymbolDemangler::MaxRecursionDepth, std::nullopt);
                     INK_TRY_OPTIONAL_ASSIGN(const auto Kind, Reader.readByte());
                     INK_RETURN_IF(Kind == std::to_underlying(GenericArgTag::Type), decodeTypeNode(Depth + 1U));
                     if (Kind == std::to_underlying(GenericArgTag::Value))
                     {
-                        TypeTag Tag{};
-                        INK_RETURN_IF(!decodeTypeNode(Depth + 1U, &Tag), std::nullopt);
-                        if (Tag == TypeTag::Nominal)
-                        {
-                            // Enum constants carry an explicit tag type before their integer payload.
-                            INK_RETURN_IF(!decodeTypeNode(Depth + 1U, &Tag) || Tag < TypeTag::I8 || Tag > TypeTag::USize, std::nullopt);
-                        }
-                        if (Tag == TypeTag::Bool)
-                        {
-                            INK_TRY_OPTIONAL_ASSIGN(const auto B, Reader.readByte());
-                            INK_RETURN_IF(B > 1U, std::nullopt);
-                            return B ? "true" : "false";
-                        }
-                        if (Tag == TypeTag::String)
-                        {
-                            INK_TRY_OPTIONAL_ASSIGN(const auto& Text, Reader.readFramedString());
-                            return core::quotedString(Text);
-                        }
-                        INK_RETURN_IF(Tag == TypeTag::MetaType, decodeTypeNode(Depth + 1U));
-                        std::size_t Width = 0;
-                        bool IsSigned = false;
-                        if (const auto* Integer = core::symbol::findFixedInteger(Tag))
-                        {
-                            Width = Integer->BitWidth / CHAR_BIT;
-                            IsSigned = Integer->IsSigned;
-                        }
-                        else if (Tag == TypeTag::ISize || Tag == TypeTag::USize)
-                        {
-                            Width = Options.PointerByteWidth;
-                            IsSigned = Tag == TypeTag::ISize;
-                        }
-                        else if (Tag == TypeTag::Char)
-                        {
-                            Width = sizeof(std::uint32_t);
-                        }
-                        else
-                        {
-                            return std::nullopt;
-                        }
-                        INK_TRY_OPTIONAL_ASSIGN(const auto Value, Reader.readLittleEndian(Width));
-                        if (Tag == TypeTag::Char)
-                        {
-                            const auto CodePoint = static_cast<std::uint32_t>(Value);
-                            INK_RETURN_IF(!core::isUnicodeScalarValue(CodePoint), std::nullopt);
-                            return core::quotedCharacter(CodePoint);
-                        }
-                        INK_TRY_OPTIONAL_ASSIGN(const auto& Bits, core::IntegerBits::fromUnsigned(static_cast<std::uint32_t>(Width * CHAR_BIT), Value));
-                        return Bits.toDecimalString(IsSigned);
+                        std::size_t TypeSlot = 0U;
+                        INK_RETURN_IF(!decodeTypeNode(Depth + 1U, &TypeSlot), std::nullopt);
+                        return decodeConstValuePayload(TypeSlot, Depth + 1U);
                     }
                     if (Kind == std::to_underlying(GenericArgTag::Pack))
                     {
+                        INK_RETURN_IF(!AllowPack, std::nullopt);
                         INK_TRY_OPTIONAL_ASSIGN(const auto Count, readListCount());
                         std::string Pack = "(";
                         for (std::uint64_t I = 0; I < Count; ++I)
@@ -439,7 +505,7 @@ namespace ink::toolchain::demangle
                             {
                                 Pack.append(", ");
                             }
-                            INK_TRY_OPTIONAL_ASSIGN(const auto& Elem, decodeGenericArg(Depth + 1U));
+                            INK_TRY_OPTIONAL_ASSIGN(const auto& Elem, decodeGenericArg(Depth + 1U, false));
                             INK_RETURN_IF(!appendBounded(Pack, Elem), std::nullopt);
                         }
                         Pack.push_back(')');
@@ -455,6 +521,10 @@ namespace ink::toolchain::demangle
                 {
                         TypeTag Tag{};
                         std::string Text;
+                        std::size_t ElementSlot = 0U;
+                        std::uint64_t ArrayCount = 0U;
+                        std::vector<std::size_t> TupleSlots;
+                        DeclTag NominalDeclTag = DeclTag::Struct;
                 };
 
                 std::vector<DecodedType> SeenTypes;

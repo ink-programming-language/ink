@@ -15,21 +15,7 @@ static void memberRelease(InkGroupMember* M)
     --M->RefCount;
     if (M->RefCount == 0U)
     {
-        if (M->ResultSlot != NULL)
-        {
-            if (M->ResultInitialized && M->ResultDrop != NULL)
-            {
-                InkDriverRecord* Saved = inkTaskGetCurrentDriver();
-                inkTaskSetCurrentDriver(NULL);
-                M->ResultDrop(M->ResultSlot);
-                inkTaskSetCurrentDriver(Saved);
-            }
-            if (M->ResultSize > 0U)
-            {
-                __ink_heap_free(M->ResultSlot, M->ResultSize, M->ResultAlign == 0U ? 1U : M->ResultAlign);
-            }
-            M->ResultSlot = NULL;
-        }
+        inkOwnedSlotDropAndFree(&M->ResultSlot, M->ResultSize, M->ResultAlign, M->ResultDrop, M->ResultInitialized);
         free(M);
     }
 }
@@ -103,13 +89,7 @@ void inkDriveGroupMember(InkLocalExecutor* Exec, InkGroupMember* M)
     // Terminal state: close wake record, destroy task frame, publish result, wake waiter & group.
     inkWakeCloseAndRelease(M->Driver.Wake);
     M->Driver.Wake = NULL;
-    if (M->Frame != NULL && M->Dispatch != NULL && M->Dispatch->destroy != NULL)
-    {
-        InkDriverRecord* SavedDestroy = inkTaskGetCurrentDriver();
-        inkTaskSetCurrentDriver(NULL);
-        M->Dispatch->destroy(M->Frame);
-        inkTaskSetCurrentDriver(SavedDestroy);
-    }
+    __ink_task_destroy(M->Frame, M->Dispatch);
     M->Frame = NULL;
     M->Dispatch = NULL;
     M->Finished = 1U;
@@ -125,12 +105,7 @@ void inkDriveGroupMember(InkLocalExecutor* Exec, InkGroupMember* M)
     {
         M->Succeeded = 0U;
     }
-    if (M->WaiterWake != NULL)
-    {
-        __ink_wait_token_notify(M->WaiterWake);
-        __ink_wait_token_release(M->WaiterWake);
-        M->WaiterWake = NULL;
-    }
+    inkWakeNotifyAndRelease(&M->WaiterWake);
     if (M->Group != NULL)
     {
         InkTaskGroup* G = M->Group;
@@ -140,12 +115,7 @@ void inkDriveGroupMember(InkLocalExecutor* Exec, InkGroupMember* M)
         }
         if (G->ActiveCount == 0U)
         {
-            if (G->FinishWake != NULL)
-            {
-                __ink_wait_token_notify(G->FinishWake);
-                __ink_wait_token_release(G->FinishWake);
-                G->FinishWake = NULL;
-            }
+            inkWakeNotifyAndRelease(&G->FinishWake);
             if (G->Owner != NULL && G->Owner->Wake != NULL)
             {
                 __ink_wait_token_notify(G->Owner->Wake);

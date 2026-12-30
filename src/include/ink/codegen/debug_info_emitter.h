@@ -17,6 +17,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <string_view>
 #include <unordered_map>
 
@@ -64,6 +65,9 @@ namespace ink::codegen
             LineCol resolveLineColumn(core::SourceId Source, core::SourceRange Span) const noexcept;
             llvm::DIScope* getOrCreateModuleScope(sema::ModuleId Module);
             llvm::DISubroutineType* createSubroutineType(const hir::SemFuncSig& Sig);
+            llvm::DIType* u8DebugType();
+            llvm::DIType* usizeDebugType();
+            llvm::DIType* voidPtrDebugType();
             llvm::DIType* createTypeImpl(hir::TypeId Type);
 
             llvm::Module& Mod;
@@ -72,8 +76,12 @@ namespace ink::codegen
             std::unique_ptr<llvm::DIBuilder> Builder;
             llvm::DICompileUnit* CompileUnit = nullptr;
             llvm::DIFile* FallbackFile = nullptr;
+            llvm::DIType* CachedU8Type = nullptr;
+            llvm::DIType* CachedUSizeType = nullptr;
+            llvm::DIType* CachedVoidPtrType = nullptr;
             std::unordered_map<std::uint32_t, llvm::DIFile*> FilesBySourceId;
             std::unordered_map<std::uint32_t, llvm::DIScope*> ScopesByModuleId;
+            std::unordered_map<std::string, llvm::DIScope*> ScopesByNamespacePath;
             std::unordered_map<std::uint32_t, llvm::DIType*> TypesById;
             bool Finalized = false;
     };

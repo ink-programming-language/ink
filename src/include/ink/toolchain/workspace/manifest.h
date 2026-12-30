@@ -190,7 +190,9 @@ namespace ink::toolchain::workspace
         public:
             static std::expected<std::string, core::Diagnostic> discoverWorkspaceRoot(std::string_view StartDir);
             static std::expected<WorkspaceManifestSpec, core::Diagnostic> loadWorkspaceManifest(std::string_view ManifestPath);
+            static std::expected<WorkspaceManifestSpec, core::Diagnostic> parseWorkspaceManifestText(std::string_view Text, std::string_view ManifestPath);
             static std::expected<PackageManifestSpec, core::Diagnostic> loadPackageManifest(std::string_view ManifestPath, const WorkspaceManifestSpec* Workspace = nullptr);
+            static std::expected<PackageManifestSpec, core::Diagnostic> parsePackageManifestText(std::string_view Text, std::string_view ManifestPath, const WorkspaceManifestSpec* Workspace = nullptr);
             static std::expected<std::vector<std::string>, core::Diagnostic> discoverPackageSources(const PackageManifestSpec& Package, bool IsUnitTestBuild);
             static std::expected<std::vector<std::string>, core::Diagnostic> discoverIntegrationSources(const PackageManifestSpec& Package);
             static std::expected<std::vector<std::string>, core::Diagnostic> discoverUiSources(const PackageManifestSpec& Package);

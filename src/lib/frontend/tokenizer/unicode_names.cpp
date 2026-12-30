@@ -1,4 +1,5 @@
 #include "ink/frontend/tokenizer/unicode.h"
+#include "ink/core/support/ascii.h"
 #include "ink/core/support/hex.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/core/support/optional.h"
@@ -43,7 +44,7 @@ namespace ink::frontend::tokenizer::unicode
         for (const unsigned char Character : Name)
         {
             INK_RETURN_IF(!core::isAscii(Character), std::nullopt);
-            Uppercase.push_back(static_cast<char>(Character >= 'a' && Character <= 'z' ? Character - 'a' + 'A' : Character));
+            Uppercase.push_back(core::asciiToUpper(static_cast<char>(Character)));
         }
         // LLVM omits figment and abbreviation aliases for C++ compatibility.
         const auto LessThanName = [](const NameAlias& Entry, std::string_view Query)

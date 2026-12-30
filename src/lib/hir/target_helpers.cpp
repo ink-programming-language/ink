@@ -72,7 +72,7 @@ namespace ink::hir
         };
 
         constexpr TargetHelperEntry MsvcCommonHelpers[] = {
-            {"_fltused", SoftwareFloat, CrtRuntime, {AbiKind::C, I32, {}, true}},
+            {MsvcFloatUsedSymbol, SoftwareFloat, CrtRuntime, {AbiKind::C, I32, {}, true}},
         };
 
         constexpr TargetHelperEntry MsvcNonX86Helpers[] = {

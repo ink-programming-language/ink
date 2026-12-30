@@ -62,10 +62,14 @@ namespace ink::codegen
             FunctionEmitter(llvm::Module& LlvmMod, sema::SemaSession& Session, const sema::SymbolMangler& Mangler, AbiLowering& Abi, GlobalDataEmitter& Globals, DebugInfoEmitter* DebugInfo = nullptr);
 
             llvm::Function* getOrDeclareFunction(hir::DefId FuncDef, const hir::MonomorphKey* Instance, const hir::SemFuncSig& Sig, sema::MachineLinkageKind Linkage, std::uint32_t WrapLayerDepth = 0, hir::SynthLifecycleTag SynthTag = hir::SynthLifecycleTag::None, bool HasClosureEnvParam = false, frontend::ast::VisibilityKind SourceVisibility = frontend::ast::VisibilityKind::Public, std::string_view LlvmNameOverride = {});
+            bool checkFunctionBody(const hir::HirFuncBody& Body);
+            bool emitDeclaredBody(llvm::Function& Fn, const hir::HirFuncBody& Body, sema::MachineLinkageKind Linkage);
             bool emitFunctionBody(const hir::HirFuncBody& Body, sema::MachineLinkageKind Linkage, frontend::ast::VisibilityKind SourceVisibility = frontend::ast::VisibilityKind::Public);
+            llvm::Function* getOrEmitGlobalDropThunk(hir::TypeId Type, bool CrossTuLinkOnce, const hir::HirFuncBody* ContextBody = nullptr);
             bool emitGlobalAllocatorBridge(const sema::ResolvedGlobalAllocator& Allocator);
             bool emitPendingRuntimeThunks();
             bool emitPendingClosureAndFuncThunks();
+            llvm::Value* packComponent(ResultAddress Storage, const hir::PhysicalType& Component, llvm::IRBuilder<>& Builder);
             llvm::Function* getOrDeclareTrapFunction();
             llvm::Function* getOrDeclareRuntime(const hir::RuntimeEntry& Entry);
             const std::optional<core::Diagnostic>& error() const noexcept
@@ -75,10 +79,6 @@ namespace ink::codegen
 
         private:
             friend class LexicalCleanupStack;
-            friend std::expected<void, core::Diagnostic> emitCheckedModules(llvm::Module&, sema::SemaSession&, const sema::SymbolMangler&, const sema::SemaCompileOutput&, std::span<const inkmeta::NativeProviderBinding>, DebugInfoEmitter*, std::vector<inkmeta::GeneratedLinkSymbol>*);
-
-            bool checkFunctionBody(const hir::HirFuncBody& Body);
-            bool emitDeclaredBody(llvm::Function& Fn, const hir::HirFuncBody& Body, sema::MachineLinkageKind Linkage);
 
             struct LoopJumpTargets
             {
@@ -204,7 +204,6 @@ namespace ink::codegen
             ResultAddress emitAggregateSource(const hir::HirExpr* Expr, llvm::IRBuilder<>& Builder);
             bool emitInto(const hir::HirExpr* Expr, ResultAddress Dest, llvm::IRBuilder<>& Builder);
             ExpressionResult emitCall(const hir::HirCallExpr& Expr, llvm::IRBuilder<>& Builder, ResultAddress Dest = {});
-            llvm::Value* packComponent(ResultAddress Storage, const hir::PhysicalType& Component, llvm::IRBuilder<>& Builder);
             bool unpackComponent(llvm::Value* Value, ResultAddress Storage, const hir::PhysicalType& Component, llvm::IRBuilder<>& Builder);
             llvm::Value* packReturn(ResultAddress Storage, llvm::IRBuilder<>& Builder);
             bool unpackReturn(llvm::Value* Value, ResultAddress Storage, const hir::PhysicalType& Physical, llvm::IRBuilder<>& Builder);

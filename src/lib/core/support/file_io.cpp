@@ -223,27 +223,35 @@ namespace ink::core
         fs::create_directories(Parent, Ec);
         INK_RETURN_UNEXPECTED_IF(Ec, Ec);
 
+        constexpr unsigned MaxTempCreateAttempts = 64U;
         const auto Stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-        const std::uint64_t Seq = Sequence.fetch_add(1U, std::memory_order_relaxed);
-        const fs::path TempPath = Parent / (".ink-tmp-" + std::to_string(currentProcessId()) + "-" + std::to_string(Stamp) + "-" + std::to_string(Seq));
+        fs::path TempPath;
+        std::ofstream Out;
+        for (unsigned Attempt = 0U; Attempt < MaxTempCreateAttempts; ++Attempt)
         {
-            std::ofstream Out(TempPath, std::ios::binary | std::ios::noreplace);
-            if (!Out.is_open())
+            const std::uint64_t Seq = Sequence.fetch_add(1U, std::memory_order_relaxed);
+            TempPath = Parent / (".ink-tmp-" + std::to_string(currentProcessId()) + "-" + std::to_string(Stamp) + "-" + std::to_string(Seq));
+            Out.open(TempPath, std::ios::binary | std::ios::noreplace);
+            if (Out.is_open())
             {
-                return std::unexpected(std::make_error_code(std::errc::io_error));
+                break;
             }
-            if (!Data.empty())
-            {
-                Out.write(reinterpret_cast<const char*>(Data.data()), static_cast<std::streamsize>(Data.size()));
-            }
-            Out.flush();
-            Out.close();
-            if (!Out.good())
-            {
-                std::error_code Ignored;
-                fs::remove(TempPath, Ignored);
-                return std::unexpected(std::make_error_code(std::errc::io_error));
-            }
+        }
+        if (!Out.is_open())
+        {
+            return std::unexpected(std::make_error_code(std::errc::io_error));
+        }
+        if (!Data.empty())
+        {
+            Out.write(reinterpret_cast<const char*>(Data.data()), static_cast<std::streamsize>(Data.size()));
+        }
+        Out.flush();
+        Out.close();
+        if (!Out.good())
+        {
+            std::error_code Ignored;
+            fs::remove(TempPath, Ignored);
+            return std::unexpected(std::make_error_code(std::errc::io_error));
         }
         if (!atomicReplaceFile(TempPath, Path, Ec))
         {

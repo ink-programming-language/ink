@@ -742,31 +742,21 @@ namespace ink::toolchain::loader
             }
 
             // 7. Compute incremental InitHookScheduler projection across CandidateReg (skipping already-executed hooks!).
-            std::vector<sema::ProgramInitHookDesc> AllHooks;
-            std::vector<sema::ProgramModuleDynamicInitDesc> AllDynInits;
-            std::vector<sema::ProgramModuleDepDesc> AllEdges;
-            std::vector<sema::ProgramInstanceStartupDesc> AllInstances;
-            std::vector<sema::ProgramStaticExitDesc> AllStaticExits;
+            std::vector<inkmeta::PackageMetadataStore*> StorePtrs;
+            StorePtrs.reserve(CandidateReg->stores().size());
             for (const auto& Store : CandidateReg->stores())
             {
-                auto StartupRes = Store->readStartupManifest();
-                if (!StartupRes)
-                {
-                    CleanupStagedAllocs();
-                    return std::unexpected(makeLoaderErr(Store->packageName(), "failed reading startup manifest: " + StartupRes.error().Message));
-                }
-                AllHooks.insert(AllHooks.end(), StartupRes->InitHooks.begin(), StartupRes->InitHooks.end());
-                AllDynInits.insert(AllDynInits.end(), StartupRes->ModuleDynamicInits.begin(), StartupRes->ModuleDynamicInits.end());
-                AllEdges.insert(AllEdges.end(), StartupRes->ModuleDependencies.begin(), StartupRes->ModuleDependencies.end());
-                AllInstances.insert(AllInstances.end(), StartupRes->InstanceStartups.begin(), StartupRes->InstanceStartups.end());
-                AllStaticExits.insert(AllStaticExits.end(), StartupRes->StaticExits.begin(), StartupRes->StaticExits.end());
+                StorePtrs.push_back(Store.get());
             }
-
-            auto PlanRes = sema::InitHookScheduler::scheduleProgramStartup(AllHooks, AllDynInits, AllEdges, AllInstances, AllStaticExits);
+            auto PlanRes = inkmeta::ProgramLinkVerifier::scheduleProgramStartup(StorePtrs);
             if (!PlanRes)
             {
                 CleanupStagedAllocs();
-                return std::unexpected(std::move(PlanRes.error()));
+                if (const auto* Err = std::get_if<inkmeta::MetaError>(&PlanRes.error()))
+                {
+                    return std::unexpected(makeLoaderErr(Err->ArtifactPath.empty() ? std::string_view("startup") : std::string_view(Err->ArtifactPath), "failed reading startup manifest: " + Err->Message));
+                }
+                return std::unexpected(std::get<core::Diagnostic>(std::move(PlanRes.error())));
             }
 
             std::unordered_set<std::string> ExecutedHooks;

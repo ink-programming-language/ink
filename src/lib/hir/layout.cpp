@@ -270,8 +270,8 @@ namespace ink::hir
         {
             return ClosureStorageMode::Heap;
         }
-        const std::uint64_t StorageBytes = std::max<std::uint64_t>(Types.target().pointerByteWidth(), Types.target().functionPointerByteWidth());
-        const std::uint64_t StorageAlign = std::max<std::uint64_t>(Types.target().pointerAlignment(), Types.target().functionPointerAlignment());
+        const std::uint64_t StorageBytes = funcValueStorageBytes(Types.target());
+        const std::uint64_t StorageAlign = funcValueStorageAlign(Types.target());
         return (Layout->ByteSize <= StorageBytes && Layout->ByteAlign <= StorageAlign) ? ClosureStorageMode::Inline : ClosureStorageMode::Heap;
     }
 

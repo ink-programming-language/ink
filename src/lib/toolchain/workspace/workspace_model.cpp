@@ -1,9 +1,12 @@
 #include "ink/toolchain/workspace/workspace_graph.h"
+#include "ink/toolchain/workspace/workspace_path.h"
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
+#include "ink/core/support/env.h"
 #include "ink/core/support/expected.h"
 #include "ink/core/support/graph_scc.h"
 #include "ink/core/support/macro_utils.h"
+#include "ink/core/support/native_path.h"
 #include "ink/toolchain/driver/driver_options.h"
 
 #include <algorithm>
@@ -123,41 +126,23 @@ namespace ink::toolchain::workspace
             }
         }
 
-        const core::CondensationGraph Condensation = core::computeCondensationGraph(Count, Adj);
-        for (const auto& Comp : Condensation.Components)
+        auto Sorted = core::topologicalSortAcyclic(Count, Adj, [&](std::size_t Node) -> const auto&
+                                                   {
+                                                       return Graph.Nodes[Node].DirectDepIndices;
+                                                   },
+                                                   [&](std::size_t A, std::size_t B)
+                                                   {
+                                                       return Graph.Nodes[A].PackageName < Graph.Nodes[B].PackageName;
+                                                   },
+                                                   [&](std::size_t Node) -> std::string_view
+                                                   {
+                                                       return Graph.Nodes[Node].PackageName;
+                                                   });
+        if (!Sorted)
         {
-            if (Comp.size() > 1U)
-            {
-                const auto Cycle = core::findShortestCycleInComponent(Count, Comp, [&](std::size_t Node) -> const auto&
-                                                                      {
-                                                                          return Graph.Nodes[Node].DirectDepIndices;
-                                                                      },
-                                                                      [&](std::size_t A, std::size_t B)
-                                                                      {
-                                                                          return Graph.Nodes[A].PackageName < Graph.Nodes[B].PackageName;
-                                                                      });
-                std::string CycleDesc;
-                for (std::size_t I = 0U; I < Cycle.size(); ++I)
-                {
-                    if (I > 0U)
-                    {
-                        CycleDesc.append(" -> ");
-                    }
-                    CycleDesc.append(Graph.Nodes[Cycle[I]].PackageName);
-                }
-                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspacePackageCycle>(core::SourceRange{}, CycleDesc));
-            }
+            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspacePackageCycle>(core::SourceRange{}, Sorted.error()));
         }
-
-        const std::vector<std::size_t> Order = core::topologicalOrderCondensation(Condensation, [&](std::size_t Left, std::size_t Right)
-                                                                                  {
-                                                                                      return Graph.Nodes[Condensation.Components[Left].front()].PackageName < Graph.Nodes[Condensation.Components[Right].front()].PackageName;
-                                                                                  });
-        Graph.TopologicalOrder.reserve(Order.size());
-        for (const std::size_t Cid : Order)
-        {
-            Graph.TopologicalOrder.push_back(static_cast<std::uint32_t>(Condensation.Components[Cid].front()));
-        }
+        Graph.TopologicalOrder = std::move(*Sorted);
         return Graph;
     }
 
@@ -245,21 +230,7 @@ namespace ink::toolchain::workspace
                              return {};
                          },
                          "Override build mode");
-            Parser.optionalValueFlag("--strip", "[true|false]", [&Plan](std::optional<std::string_view> Value) -> std::expected<void, core::Diagnostic>
-                                     {
-                                         if (!Value.has_value() || *Value == "true")
-                                         {
-                                             Plan.ProfileOptions.StripSymbols = true;
-                                             return {};
-                                         }
-                                         if (*Value == "false")
-                                         {
-                                             Plan.ProfileOptions.StripSymbols = false;
-                                             return {};
-                                         }
-                                         return std::unexpected(cli::invalidOption("--strip", "expected true or false"));
-                                     },
-                                     "Strip symbols from output artifacts");
+            Parser.optionalBoolFlag("--strip", "[true|false]", Plan.ProfileOptions.StripSymbols, "Strip symbols from output artifacts");
             Parser.flag("--no-strip", [&Plan]() -> std::expected<void, core::Diagnostic>
                         {
                             Plan.ProfileOptions.StripSymbols = false;
@@ -273,24 +244,7 @@ namespace ink::toolchain::workspace
         }
         if (Options.IncludeCodegen)
         {
-            driver::CodegenOptionBindings Bindings;
-            Bindings.SetOptLevel = [&Plan](codegen::CodeGenOptLevel Level)
-            {
-                Plan.ProfileOptions.OptLevel = Level;
-            };
-            Bindings.SetDebugInfo = [&Plan](codegen::DebugInfoLevel Level)
-            {
-                Plan.ProfileOptions.DebugInfo = Level;
-            };
-            Bindings.SetRelocModel = [&Plan](codegen::RelocModelKind Model)
-            {
-                Plan.ProfileOptions.RelocModel = Model;
-            };
-            Bindings.SetCodeModel = [&Plan](codegen::CodeModelKind Model)
-            {
-                Plan.ProfileOptions.CodeModel = Model;
-            };
-            driver::registerCodegenOptions(Parser, std::move(Bindings));
+            driver::registerCodegenOptions(Parser, driver::OptionalCodegenOptionTargets{&Plan.ProfileOptions.OptLevel, &Plan.ProfileOptions.DebugInfo, &Plan.ProfileOptions.RelocModel, &Plan.ProfileOptions.CodeModel, false});
         }
         if (Options.IncludeConfigAndLimits)
         {
@@ -329,28 +283,37 @@ namespace ink::toolchain::workspace
         }
         if (Options.IncludeLintOverrides)
         {
-            Parser.value("-A,--allow", "<RULE>", [&Plan](std::string_view Value) -> std::expected<void, core::Diagnostic>
-                         {
-                             Plan.LintOverrides.push_back({std::string(Value), core::LintOverrideLevel::Allow});
-                             return {};
-                         },
-                         "Allow (suppress) lint rule");
-            Parser.value("-W,--warn", "<RULE>", [&Plan](std::string_view Value) -> std::expected<void, core::Diagnostic>
-                         {
-                             Plan.LintOverrides.push_back({std::string(Value), core::LintOverrideLevel::Warn});
-                             return {};
-                         },
-                         "Warn on lint rule");
-            Parser.value("-D,--deny", "<RULE>", [&Plan](std::string_view Value) -> std::expected<void, core::Diagnostic>
-                         {
-                             Plan.LintOverrides.push_back({std::string(Value), core::LintOverrideLevel::Deny});
-                             return {};
-                         },
-                         "Deny lint rule (error)");
+            cli::registerLintOverrideOptions(Parser, Plan.LintOverrides, true);
         }
         if (Options.OutBinPackage != nullptr)
         {
             Parser.optionalString("--bin", "<PKG>", *Options.OutBinPackage, "Select binary package to run");
         }
+    }
+
+    std::expected<std::string, core::Diagnostic> resolveWorkspaceTargetDir(const std::optional<std::string>& TargetDirOverride, const std::optional<std::string>& ManifestOverride, std::string_view WorkingDirectory, const std::optional<std::string>& ResolvedWorkspaceRoot)
+    {
+        if (TargetDirOverride.has_value() && !TargetDirOverride->empty())
+        {
+            return *TargetDirOverride;
+        }
+        if (auto EnvDir = core::readEnvUtf8("INK_TARGET_DIR"); EnvDir.has_value())
+        {
+            return std::move(*EnvDir);
+        }
+        std::string RootDir;
+        if (ResolvedWorkspaceRoot.has_value() && !ResolvedWorkspaceRoot->empty())
+        {
+            RootDir = *ResolvedWorkspaceRoot;
+        }
+        else if (ManifestOverride.has_value() && !ManifestOverride->empty())
+        {
+            RootDir = utf8Path(core::validatedPath(*ManifestOverride).parent_path());
+        }
+        else
+        {
+            INK_TRY_ASSIGN(RootDir, ManifestLoader::discoverWorkspaceRoot(WorkingDirectory));
+        }
+        return utf8Path(core::validatedPath(RootDir) / "target");
     }
 } // namespace ink::toolchain::workspace

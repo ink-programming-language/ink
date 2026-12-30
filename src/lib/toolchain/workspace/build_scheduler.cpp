@@ -138,6 +138,96 @@ namespace ink::toolchain::workspace
         };
     } // namespace
 
+    std::expected<PreparedNodeCompileOptions, core::Diagnostic> prepareNodePackageBuildOptions(const WorkspaceGraph& Graph, const PackageNode& Node, const BuildPlanOptions& Options, bool IsExecutableRoot, bool IsUnitTestBuild, const driver::ResolvedTargetSpec& Target, const std::optional<driver::ResolvedSysroot>& ActiveSysroot, std::function<std::string(const PackageNode&)> ResolveDepMetaPath)
+    {
+        auto ResolvedReqCfg = core::resolveRequestConfig(Options.Environment, Node.Manifest.LimitOverrides.rawOverrides(), Options.LimitOverrides.rawOverrides(), Node.Manifest.ManifestPath);
+        if (!ResolvedReqCfg)
+        {
+            return std::unexpected(ResolvedReqCfg.error().toDiagnostic());
+        }
+
+        codegen::PackageBuildOptions Opts;
+        Opts.PackageName = Node.Manifest.Name;
+        Opts.PackageSemVer = Node.Manifest.Version.toString();
+        INK_TRY_ASSIGN(const auto SourceRoot, packageSourceRoot(Node.Manifest.RootDir, Node.Manifest.SourceRootRelPath));
+        Opts.PackageRootDir = utf8Path(SourceRoot);
+        Opts.SourceFilePaths = Node.SourceFiles;
+        Opts.NativeProviders = Node.Manifest.NativeProviders;
+        Opts.Cancel = Options.Cancel;
+        Opts.Target = Target.Target;
+        Opts.NormalizedTriple = Target.NormalizedTriple;
+        Opts.PreprocOptions = buildPreprocOptions(Node, Graph.EffectiveProfile, Target, ResolvedReqCfg->InkVersion);
+        Opts.Limits = ResolvedReqCfg->Sema;
+        Opts.Lints = sema::LintRegistry::defaultInstance();
+        Opts.DebugInfo = Graph.EffectiveProfile.DebugInfo;
+        Opts.OptLevel = Graph.EffectiveProfile.OptLevel;
+        const driver::CrateType EffectiveCrate = IsExecutableRoot ? driver::CrateType::Bin : (Node.Manifest.Kind == driver::CrateType::Bin ? driver::CrateType::Lib : Node.Manifest.Kind);
+        Opts.RelocModel = resolveConcreteRelocModel(Graph.EffectiveProfile.RelocModel, EffectiveCrate, Target.Target);
+        Opts.CodeModel = Graph.EffectiveProfile.CodeModel;
+
+        Opts.SessionOptions.Cancel = Options.Cancel;
+        Opts.SessionOptions.CurrentPackageName = Node.Manifest.Name;
+        Opts.SessionOptions.PackageSemVer = Node.Manifest.Version.toString();
+        Opts.SessionOptions.PackageRootDir = Node.Manifest.RootDir;
+        Opts.SessionOptions.IsExecutableRoot = IsExecutableRoot;
+        Opts.SessionOptions.IsUnitTestBuild = IsUnitTestBuild;
+        Opts.SessionOptions.Mode = toSemaBootstrapMode(Node.BootstrapMode);
+        Opts.SessionOptions.ComptimeFileRequest = sema::PackageFilePermission{Node.Manifest.ComptimeFileRequest.AllowComptimeAbsIo, Node.Manifest.ComptimeFileRequest.AllowComptimeOutsideIo};
+        for (const auto& [Pkg, Grant] : Graph.BuildFileAccess)
+        {
+            Opts.SessionOptions.PackageFileAccess.emplace(Pkg, sema::PackageFilePermission{Grant.AllowComptimeAbsIo, Grant.AllowComptimeOutsideIo});
+        }
+        Opts.SessionOptions.LintOverrides = Options.LintOverrides;
+        Opts.SessionOptions.PackageResourceRoots.emplace(Node.Manifest.Name, Node.Manifest.RootDir);
+
+        const std::vector<std::uint32_t> Closure = Graph.transitiveClosure(Node.NodeIndex);
+        const std::unordered_set<std::uint32_t> DirectSet(Node.DirectDepIndices.begin(), Node.DirectDepIndices.end());
+        std::unordered_set<std::string> DirectPkgNames;
+        DirectPkgNames.insert(Node.Manifest.Name);
+        for (const std::uint32_t DepIdx : Closure)
+        {
+            const auto& DepNode = Graph.Nodes[DepIdx];
+            const bool IsDir = DirectSet.contains(DepIdx);
+            if (IsDir)
+            {
+                DirectPkgNames.insert(DepNode.Manifest.Name);
+            }
+            if (ResolveDepMetaPath)
+            {
+                std::string MetaPath = ResolveDepMetaPath(DepNode);
+                if (!MetaPath.empty())
+                {
+                    Opts.Dependencies.push_back(codegen::DependencyInput{DepNode.Manifest.Name, std::move(MetaPath), IsDir});
+                }
+            }
+            if (DepNode.ExplicitResourceRoot.has_value())
+            {
+                Opts.DependencyResourceRoots.PackageNameToDirectory.emplace(DepNode.Manifest.Name, *DepNode.ExplicitResourceRoot);
+                Opts.SessionOptions.PackageResourceRoots.emplace(DepNode.Manifest.Name, *DepNode.ExplicitResourceRoot);
+            }
+            else if (!DepNode.isPrebuilt())
+            {
+                Opts.DependencyResourceRoots.PackageNameToDirectory.emplace(DepNode.Manifest.Name, DepNode.Manifest.RootDir);
+                Opts.SessionOptions.PackageResourceRoots.emplace(DepNode.Manifest.Name, DepNode.Manifest.RootDir);
+            }
+        }
+        if (ActiveSysroot.has_value())
+        {
+            if ((Node.BootstrapMode == driver::DriverBootstrapMode::Normal || Node.BootstrapMode == driver::DriverBootstrapMode::NoCore) && !Graph.findNode(core::BuiltinModulePath).has_value() && ActiveSysroot->BuiltinInkMetaPath.has_value())
+            {
+                Opts.Dependencies.push_back(codegen::DependencyInput{std::string(core::BuiltinModulePath), utf8Path(*ActiveSysroot->BuiltinInkMetaPath), true});
+                DirectPkgNames.insert(std::string(core::BuiltinModulePath));
+            }
+            if (Node.BootstrapMode == driver::DriverBootstrapMode::Normal && !Graph.findNode(core::CoreModulePath).has_value() && ActiveSysroot->CoreInkMetaPath.has_value())
+            {
+                Opts.Dependencies.push_back(codegen::DependencyInput{std::string(core::CoreModulePath), utf8Path(*ActiveSysroot->CoreInkMetaPath), true});
+                DirectPkgNames.insert(std::string(core::CoreModulePath));
+            }
+        }
+        Opts.SessionOptions.DirectDependencyPackages = std::move(DirectPkgNames);
+        return PreparedNodeCompileOptions{std::move(Opts), ResolvedReqCfg->Frontend};
+    }
+
     const PackageBuildOutcome* BuildExecutionResult::findOutcome(std::uint32_t NodeIndex, bool IsExecutableRoot) const noexcept
     {
         for (const auto& Item : Outcomes)
@@ -570,44 +660,28 @@ namespace ink::toolchain::workspace
             EnqueueReadyTasksLocked();
         };
 
-        struct NodeCompileOptions
-        {
-                codegen::PackageBuildOptions Package;
-                core::FrontendConfigLimits Frontend;
-        };
-
-        auto BuildCompileOptionsForNode = [&](std::uint32_t NodeIndex, bool IsExecRoot, bool EnableIncremental, std::uint64_t AttemptEpoch, const std::unordered_map<std::string, SelectedGenEntry>& SnapshotGens, codegen::DependencySourceFallbackFn FallbackFn) -> std::expected<NodeCompileOptions, core::Diagnostic>
+        auto BuildCompileOptionsForNode = [&](std::uint32_t NodeIndex, bool IsExecRoot, bool EnableIncremental, std::uint64_t AttemptEpoch, const std::unordered_map<std::string, SelectedGenEntry>& SnapshotGens, codegen::DependencySourceFallbackFn FallbackFn) -> std::expected<PreparedNodeCompileOptions, core::Diagnostic>
         {
             const auto& Node = Graph.Nodes[NodeIndex];
-            auto ResolvedReqCfg = core::resolveRequestConfig(Options.Environment, Node.Manifest.LimitOverrides.rawOverrides(), Options.LimitOverrides.rawOverrides(), Node.Manifest.ManifestPath);
-            if (!ResolvedReqCfg)
-            {
-                return std::unexpected(ResolvedReqCfg.error().toDiagnostic());
-            }
-
             const std::string& Triple = Graph.EffectiveTarget.NormalizedTriple;
             const std::string& ProfileName = Graph.EffectiveProfile.Name;
 
-            codegen::PackageBuildOptions Opts;
-            Opts.PackageName = Node.Manifest.Name;
-            Opts.PackageSemVer = Node.Manifest.Version.toString();
-            INK_TRY_ASSIGN(const auto SourceRoot, packageSourceRoot(Node.Manifest.RootDir, Node.Manifest.SourceRootRelPath));
-            Opts.PackageRootDir = utf8Path(SourceRoot);
-            Opts.SourceFilePaths = Node.SourceFiles;
-            Opts.NativeProviders = Node.Manifest.NativeProviders;
-            Opts.Cancel = Options.Cancel;
-            Opts.Target = Graph.EffectiveTarget.Target;
-            Opts.NormalizedTriple = Triple;
-            Opts.PreprocOptions = buildPreprocOptions(Node, Graph.EffectiveProfile, Graph.EffectiveTarget, ResolvedReqCfg->InkVersion);
-            Opts.Limits = ResolvedReqCfg->Sema;
-            Opts.Lints = sema::LintRegistry::defaultInstance();
+            INK_TRY_ASSIGN(auto Prepared, prepareNodePackageBuildOptions(Graph, Node, Options, IsExecRoot, Node.IsUnitTestBuild, Graph.EffectiveTarget, ActiveSysroot, [&](const PackageNode& DepNode) -> std::string
+                                                                         {
+                                                                             if (const auto GIt = SnapshotGens.find(DepNode.Manifest.Name); GIt != SnapshotGens.end())
+                                                                             {
+                                                                                 return GIt->second.InkMetaPath;
+                                                                             }
+                                                                             if (DepNode.isPrebuilt())
+                                                                             {
+                                                                                 return *DepNode.PrebuiltInkMetaPath;
+                                                                             }
+                                                                             return Cache.packageInkMetaPath(DepNode, Triple, ProfileName, false);
+                                                                         }));
+
+            auto& Opts = Prepared.Package;
             Opts.EnableIncremental = EnableIncremental;
             Opts.PublishPackage = true;
-            Opts.DebugInfo = Graph.EffectiveProfile.DebugInfo;
-            Opts.OptLevel = Graph.EffectiveProfile.OptLevel;
-            const driver::CrateType EffectiveCrate = IsExecRoot ? driver::CrateType::Bin : (Node.Manifest.Kind == driver::CrateType::Bin ? driver::CrateType::Lib : Node.Manifest.Kind);
-            Opts.RelocModel = resolveConcreteRelocModel(Graph.EffectiveProfile.RelocModel, EffectiveCrate, Graph.EffectiveTarget.Target);
-            Opts.CodeModel = Graph.EffectiveProfile.CodeModel;
             Opts.OutputInkMetaPath = Cache.packageInkMetaPath(Node, Triple, ProfileName, IsExecRoot);
             Opts.OutputCodeArtifactPath = Cache.packageObjectPath(Node, Triple, ProfileName, Graph.EffectiveTarget.ObjectFileExtension, IsExecRoot);
             Opts.DependencySourceFallback = std::move(FallbackFn);
@@ -616,75 +690,6 @@ namespace ink::toolchain::workspace
             {
                 Opts.BuildCompanionArchive = ArchiveFactory(NodeIndex, IsExecRoot);
             }
-
-            // Session options & file access permissions.
-            Opts.SessionOptions.Cancel = Options.Cancel;
-            Opts.SessionOptions.CurrentPackageName = Node.Manifest.Name;
-            Opts.SessionOptions.PackageSemVer = Node.Manifest.Version.toString();
-            Opts.SessionOptions.PackageRootDir = Node.Manifest.RootDir;
-            Opts.SessionOptions.IsExecutableRoot = IsExecRoot;
-            Opts.SessionOptions.IsUnitTestBuild = Node.IsUnitTestBuild;
-            Opts.SessionOptions.Mode = toSemaBootstrapMode(Node.BootstrapMode);
-            Opts.SessionOptions.ComptimeFileRequest = sema::PackageFilePermission{Node.Manifest.ComptimeFileRequest.AllowComptimeAbsIo, Node.Manifest.ComptimeFileRequest.AllowComptimeOutsideIo};
-            for (const auto& [Pkg, Grant] : Graph.BuildFileAccess)
-            {
-                Opts.SessionOptions.PackageFileAccess.emplace(Pkg, sema::PackageFilePermission{Grant.AllowComptimeAbsIo, Grant.AllowComptimeOutsideIo});
-            }
-            Opts.SessionOptions.LintOverrides = Options.LintOverrides;
-            Opts.SessionOptions.PackageResourceRoots.emplace(Node.Manifest.Name, Node.Manifest.RootDir);
-
-            // Dependency closure & direct edges.
-            const std::vector<std::uint32_t> Closure = Graph.transitiveClosure(NodeIndex);
-            const std::unordered_set<std::uint32_t> DirectSet(Node.DirectDepIndices.begin(), Node.DirectDepIndices.end());
-            std::unordered_set<std::string> DirectPkgNames;
-            DirectPkgNames.insert(Node.Manifest.Name);
-            for (const std::uint32_t DepIdx : Closure)
-            {
-                const auto& DepNode = Graph.Nodes[DepIdx];
-                const bool IsDir = DirectSet.contains(DepIdx);
-                if (IsDir)
-                {
-                    DirectPkgNames.insert(DepNode.Manifest.Name);
-                }
-                std::string MetaPath;
-                if (const auto GIt = SnapshotGens.find(DepNode.Manifest.Name); GIt != SnapshotGens.end())
-                {
-                    MetaPath = GIt->second.InkMetaPath;
-                }
-                else if (DepNode.isPrebuilt())
-                {
-                    MetaPath = *DepNode.PrebuiltInkMetaPath;
-                }
-                else
-                {
-                    MetaPath = Cache.packageInkMetaPath(DepNode, Triple, ProfileName, false);
-                }
-                Opts.Dependencies.push_back(codegen::DependencyInput{DepNode.Manifest.Name, std::move(MetaPath), IsDir});
-                if (DepNode.ExplicitResourceRoot.has_value())
-                {
-                    Opts.DependencyResourceRoots.PackageNameToDirectory.emplace(DepNode.Manifest.Name, *DepNode.ExplicitResourceRoot);
-                    Opts.SessionOptions.PackageResourceRoots.emplace(DepNode.Manifest.Name, *DepNode.ExplicitResourceRoot);
-                }
-                else if (!DepNode.isPrebuilt())
-                {
-                    Opts.DependencyResourceRoots.PackageNameToDirectory.emplace(DepNode.Manifest.Name, DepNode.Manifest.RootDir);
-                    Opts.SessionOptions.PackageResourceRoots.emplace(DepNode.Manifest.Name, DepNode.Manifest.RootDir);
-                }
-            }
-            if (ActiveSysroot.has_value())
-            {
-                if ((Node.BootstrapMode == driver::DriverBootstrapMode::Normal || Node.BootstrapMode == driver::DriverBootstrapMode::NoCore) && !Graph.findNode(core::BuiltinModulePath).has_value() && ActiveSysroot->BuiltinInkMetaPath.has_value())
-                {
-                    Opts.Dependencies.push_back(codegen::DependencyInput{std::string(core::BuiltinModulePath), utf8Path(*ActiveSysroot->BuiltinInkMetaPath), true});
-                    DirectPkgNames.insert(std::string(core::BuiltinModulePath));
-                }
-                if (Node.BootstrapMode == driver::DriverBootstrapMode::Normal && !Graph.findNode(core::CoreModulePath).has_value() && ActiveSysroot->CoreInkMetaPath.has_value())
-                {
-                    Opts.Dependencies.push_back(codegen::DependencyInput{std::string(core::CoreModulePath), utf8Path(*ActiveSysroot->CoreInkMetaPath), true});
-                    DirectPkgNames.insert(std::string(core::CoreModulePath));
-                }
-            }
-            Opts.SessionOptions.DirectDependencyPackages = std::move(DirectPkgNames);
 
             // Bind AcquirePublicationPermit!
             const TaskKey ThisKey{NodeIndex, IsExecRoot};
@@ -726,7 +731,7 @@ namespace ink::toolchain::workspace
                 return std::make_unique<ScopedPublicationPermit>(StateMutex, PermitCv, ActivePermitCount);
             };
 
-            return NodeCompileOptions{std::move(Opts), ResolvedReqCfg->Frontend};
+            return Prepared;
         };
 
         // Shared concurrent dependency source fallback (coalesced by RebuildKey, never holding RebuildMutex during I/O!).

@@ -64,6 +64,22 @@ namespace ink::toolchain::lint
                             continue;
                         }
 
+                        auto CheckIfStmt = [&](const hir::HirStmt& Stmt) -> void
+                        {
+                            if (Stmt.kind() == hir::HirStmtKind::If)
+                            {
+                                const auto& IfS = static_cast<const hir::HirIfStmt&>(Stmt);
+                                if (IfS.ThenBlock != nullptr && IfS.ThenBlock->Statements.empty() && IfS.ElseBlock == nullptr)
+                                {
+                                    PendingLintFinding F;
+                                    F.Site = &Stmt;
+                                    F.RuleName = "lint_correctness_empty_block";
+                                    F.Diag = core::makeDiagnosticBuilder<core::DiagnosticKind::ToolLintWarning>(IfS.ThenBlock->span(), F.RuleName, "empty 'if' block has no effect").source(Body->Source).build();
+                                    OutFindings.push_back(std::move(F));
+                                }
+                            }
+                        };
+
                         auto VisitExpr = [&](this auto&& SelfExpr, const hir::HirExpr& Expr) -> void
                         {
                             if (Expr.kind() == hir::HirExprKind::BinaryArith)
@@ -87,6 +103,7 @@ namespace ink::toolchain::lint
                                               {
                                                   auto VisitS = [&](this auto&& SelfS, const hir::HirStmt& S) -> void
                                                   {
+                                                      CheckIfStmt(S);
                                                       hir::forEachChild(S, SelfExpr, SelfS);
                                                   };
                                                   VisitS(ChildStmt);
@@ -95,18 +112,7 @@ namespace ink::toolchain::lint
 
                         auto VisitStmt = [&](this auto&& SelfStmt, const hir::HirStmt& Stmt) -> void
                         {
-                            if (Stmt.kind() == hir::HirStmtKind::If)
-                            {
-                                const auto& IfS = static_cast<const hir::HirIfStmt&>(Stmt);
-                                if (IfS.ThenBlock != nullptr && IfS.ThenBlock->Statements.empty() && IfS.ElseBlock == nullptr)
-                                {
-                                    PendingLintFinding F;
-                                    F.Site = &Stmt;
-                                    F.RuleName = "lint_correctness_empty_block";
-                                    F.Diag = core::makeDiagnosticBuilder<core::DiagnosticKind::ToolLintWarning>(IfS.ThenBlock->span(), F.RuleName, "empty 'if' block has no effect").source(Body->Source).build();
-                                    OutFindings.push_back(std::move(F));
-                                }
-                            }
+                            CheckIfStmt(Stmt);
                             hir::forEachChild(Stmt, VisitExpr, SelfStmt);
                         };
                         hir::forEachBodyRoot(*Body, VisitStmt);

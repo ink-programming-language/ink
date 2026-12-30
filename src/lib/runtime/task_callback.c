@@ -59,20 +59,7 @@ void __ink_completion_source_release(void* StateRaw)
             __ink_wait_token_release(S->ObserverWake);
             S->ObserverWake = NULL;
         }
-        if (S->ResultSlot != NULL)
-        {
-            if (S->ResultInitialized && S->ResultDrop != NULL)
-            {
-                InkDriverRecord* Saved = inkTaskGetCurrentDriver();
-                inkTaskSetCurrentDriver(NULL);
-                S->ResultDrop(S->ResultSlot);
-                inkTaskSetCurrentDriver(Saved);
-            }
-            if (S->ResultSize > 0U)
-            {
-                __ink_heap_free(S->ResultSlot, S->ResultSize, S->ResultAlign);
-            }
-        }
+        inkOwnedSlotDropAndFree(&S->ResultSlot, S->ResultSize, S->ResultAlign, S->ResultDrop, S->ResultInitialized);
         osLockDestroy(&S->Lock);
         free(S);
     }

@@ -555,31 +555,11 @@ namespace ink::toolchain::driver
         }
 
         // 2. Registered config under $INK_HOME/native-toolchains/<triple>.toml (falling back to $USERPROFILE/.ink or $HOME/.ink).
-        std::optional<fs::path> InkHomeDir;
-        if (const auto InkHome = core::readEnvUtf8("INK_HOME"); InkHome.has_value())
+        auto InkHomeRes = core::resolveDefaultInkHomeDir();
+        INK_RETURN_UNEXPECTED_IF(!InkHomeRes, core::makeDiagnostic<core::DiagnosticKind::DriverNativeToolchainUnavailable>({}, Target.NormalizedTriple, InkHomeRes.error()));
+        if (InkHomeRes->has_value())
         {
-            const auto Home = core::pathFromUtf8(*InkHome);
-            INK_RETURN_UNEXPECTED_IF(!Home, core::makeDiagnostic<core::DiagnosticKind::DriverNativeToolchainUnavailable>({}, Target.NormalizedTriple, "invalid INK_HOME"));
-            InkHomeDir = *Home;
-        }
-        else
-        {
-#if defined(_WIN32)
-            const auto UserHome = core::readEnvUtf8("USERPROFILE");
-#else
-            const auto UserHome = core::readEnvUtf8("HOME");
-#endif
-            if (UserHome.has_value())
-            {
-                if (const auto Home = core::pathFromUtf8(*UserHome); Home && !Home->empty())
-                {
-                    InkHomeDir = *Home / ".ink";
-                }
-            }
-        }
-        if (InkHomeDir.has_value())
-        {
-            const fs::path RegFile = *InkHomeDir / "native-toolchains" / (Target.NormalizedTriple + ".toml");
+            const fs::path RegFile = **InkHomeRes / "native-toolchains" / (Target.NormalizedTriple + ".toml");
             if (fileExists(RegFile))
             {
                 return parseToolchainFile(RegFile, Target, Use, LinkerChoice, ExecutablePath);

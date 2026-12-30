@@ -14,9 +14,11 @@
 #include "ink/toolchain/ffigen/clang_header_importer.h"
 
 #include <spdlog/logger.h>
+#include <spdlog/sinks/ostream_sink.h>
 #include <spdlog/sinks/stdout_sinks.h>
 
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <optional>
 #include <span>
@@ -94,21 +96,35 @@ int main(int Argc, char** Argv)
         return Fail(std::move(TopRes.error()), ToolExitCode::InvocationFailed);
     }
 
+    std::ofstream TraceFile;
+    std::shared_ptr<spdlog::logger> TraceLog;
     auto FinishOptions = [&](const cli::OptionParser& ActiveParser) -> std::optional<int>
     {
-        if (auto Valid = Common.validate(); !Valid)
+        auto Action = cli::evaluateCommonOptions(Common);
+        if (!Action)
         {
-            return Fail(std::move(Valid.error()), ToolExitCode::InvocationFailed);
+            return Fail(std::move(Action.error()), ToolExitCode::InvocationFailed);
         }
-        if (Common.ShowHelp)
+        if (*Action == cli::CommonOptionAction::ShowHelp)
         {
             OutLog.info("{}", ActiveParser.helpText());
             return ToolExitCode::Success;
         }
-        if (Common.ShowVersion)
+        if (*Action == cli::CommonOptionAction::ShowVersion)
         {
             OutLog.info("ink-ffi {} (clang-import={})", ink::core::DefaultInkVersion.toString(), ffi::ClangHeaderImporter::isClangImportEnabled() ? "enabled" : "disabled");
             return ToolExitCode::Success;
+        }
+        if (Common.Verbose && Common.LogFile.has_value() && TraceLog == nullptr)
+        {
+            TraceFile.open(ink::core::validatedPath(*Common.LogFile), std::ios::app | std::ios::binary);
+            if (!TraceFile)
+            {
+                return Fail(cli::invalidOption("--log-file", "could not open log file"), ToolExitCode::InvocationFailed);
+            }
+            auto FileSink = std::make_shared<spdlog::sinks::ostream_sink_mt>(TraceFile);
+            TraceLog = std::make_shared<spdlog::logger>("ink_ffi_trace", FileSink);
+            TraceLog->set_pattern("%v");
         }
         return std::nullopt;
     };

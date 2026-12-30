@@ -3,23 +3,24 @@
 template[T: type]
 private func __ink_take_buffer_element(buf: mut_slice[T], index: usize) -> T {}
 
+template[U: type]
+private func isNanBits(bits: U, expMask: U, mantMask: U) -> bool {
+    return ((bits & expMask) == expMask) && ((bits & mantMask) != 0);
+}
+
 template[K: type]
 private func keysEqual(stored: &const K, query: &const K) -> bool {
     comptime if (K == f32) ${
-        const a = stored.toBits();
-        const b = query.toBits();
-        const aNan = ((a & 0x7F800000) == 0x7F800000) && ((a & 0x007FFFFF) != 0);
-        const bNan = ((b & 0x7F800000) == 0x7F800000) && ((b & 0x007FFFFF) != 0);
-        if (aNan && bNan) {
+        const expMask: u32 = 0x7F800000;
+        const mantMask: u32 = 0x007FFFFF;
+        if (isNanBits[u32](stored.toBits(), expMask, mantMask) && isNanBits[u32](query.toBits(), expMask, mantMask)) {
             return true;
         }
         return stored == query;
     } elif (K == f64) ${
-        const a = stored.toBits();
-        const b = query.toBits();
-        const aNan = ((a & 0x7FF0000000000000) == 0x7FF0000000000000) && ((a & 0x000FFFFFFFFFFFFF) != 0);
-        const bNan = ((b & 0x7FF0000000000000) == 0x7FF0000000000000) && ((b & 0x000FFFFFFFFFFFFF) != 0);
-        if (aNan && bNan) {
+        const expMask: u64 = 0x7FF0000000000000;
+        const mantMask: u64 = 0x000FFFFFFFFFFFFF;
+        if (isNanBits[u64](stored.toBits(), expMask, mantMask) && isNanBits[u64](query.toBits(), expMask, mantMask)) {
             return true;
         }
         return stored == query;

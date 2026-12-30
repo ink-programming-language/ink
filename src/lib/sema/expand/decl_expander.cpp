@@ -11,6 +11,7 @@
 #include "ink/sema/expand/attribute_resolver.h"
 #include "ink/sema/expand/decorator_engine.h"
 #include "ink/sema/query/query_engine.h"
+#include "ink/sema/resolve/builtin_names.h"
 #include "ink/sema/resolve/extend_registry.h"
 #include "ink/sema/resolve/hygiene_table.h"
 #include "ink/sema/resolve/label_scope_stack.h"
@@ -108,55 +109,392 @@ namespace ink::sema
     {
     }
 
-    void DeclExpander::registerBuiltinAttributes(SemaSession& Session, ModuleId BuiltinModule)
-    {
-        SourceModuleProvider* BuiltinMod = Session.getSourceModule(BuiltinModule);
-        INK_CHECK(BuiltinMod != nullptr);
-        if (!BuiltinMod->rootScope().valid())
-        {
-            const ScopeId PreludeScope = Session.nameResolver().createScope({}, BuiltinModule, ScopeKind::Prelude);
-            const ScopeId RootScope = Session.nameResolver().createScope(PreludeScope, BuiltinModule, ScopeKind::ModuleRoot, BuiltinMod->moduleDef());
-            BuiltinMod->setRootScope(RootScope);
-        }
-        const ScopeId RootScope = BuiltinMod->rootScope();
-        const HygieneId RootHygiene = Session.hygieneTable().rootHygieneForModule(BuiltinModule);
-
-        for (const auto& AttrDesc : builtinAttributes())
-        {
-            const core::Name Name = core::NamePool::instance().intern(AttrDesc.Name);
-            if (Session.nameResolver().scope(RootScope).Symbols.contains(Name))
-            {
-                continue;
-            }
-            SemDeclHeader Header;
-            Header.OwnerDef = BuiltinMod->moduleDef();
-            Header.LexicalScope = RootScope;
-            Header.Kind = SemDeclKind::Attribute;
-            Header.Name = Name;
-            Header.Visibility = frontend::ast::VisibilityKind::Public;
-            Header.Hygiene = RootHygiene;
-            Header.Origin.KeywordOriginModule = BuiltinModule;
-            const hir::DefId Def = Session.allocateDefId(BuiltinModule, std::move(Header));
-
-            AttributeDef Attr;
-            Attr.AttrDefId = Def;
-            Attr.BuiltinKind = AttrDesc.Kind;
-            Attr.TargetMaskByScope = AttrDesc.Masks;
-            Attr.IsRepeatable = AttrDesc.Repeatable;
-            Attr.RawIdentifierArgs = AttrDesc.Shape == BuiltinArgShape::LintNames;
-            static_cast<void>(Session.registerCustomAttribute(Attr));
-
-            ScopeBindingEntry Entry;
-            Entry.Def = Def;
-            Entry.Hygiene = RootHygiene;
-            Session.nameResolver().scope(RootScope).Symbols[Name].push_back(Entry);
-        }
-    }
-
     bool DeclExpander::collectModuleImports(ModuleId Module)
     {
         const auto* Mod = Session.getSourceModule(Module);
         return Mod == nullptr || Mod->astRoot() == nullptr || Imports.collectModuleImports(Module, Mod->astRoot()->Items);
+    }
+
+    ExpandControlFlow DeclExpander::registerOrdinaryDecl(const OrdinaryDeclRegistrationContext& Context, const frontend::ast::Decl* DeclNode)
+    {
+        auto& Record = Context.Record;
+        auto& Names = Session.nameResolver();
+        bool AnyError = false;
+
+        const auto CommitDecl = [&](SemDeclHeader Header, core::SourceRange NameSpan, ScopeBindingEntry Entry, bool IsDynamicName) -> hir::DefId
+        {
+            const std::string_view NameView = Header.Name != core::NAME_None ? core::NamePool::instance().text(Header.Name) : std::string_view{};
+            const bool UseCallSite = Context.CallSiteHygiene.valid() && (IsDynamicName || Header.Visibility == frontend::ast::VisibilityKind::Public || Record.Kind == DeclContainerKind::InterfaceBody || Header.Kind == SemDeclKind::EnumVariant || Header.Kind == SemDeclKind::Extend || isReservedProtocolName(NameView));
+            const HygieneId EffectiveDeclHygiene = UseCallSite ? Context.CallSiteHygiene : Context.BaseHygiene;
+            Header.OwnerDef = Record.ContainerDef;
+            Header.LexicalScope = Context.EvalScope;
+            Header.Hygiene = EffectiveDeclHygiene;
+            Header.BodyHygiene = Context.BaseHygiene;
+            Header.Origin.Source = Context.Source;
+            Header.Origin.KeywordOriginModule = Context.OwnerMod;
+            Header.Origin.ExpansionChain = Context.Chain;
+            if (Record.InstanceKey != nullptr)
+            {
+                Header.Origin.HostDefModule = Context.OwnerMod;
+                Header.Origin.HostDeclDef = Record.ContainerDef;
+                Header.Origin.HostInstanceKey = Record.InstanceKey;
+            }
+            const core::Name DeclName = Header.Name;
+            const hir::DefId Def = Session.allocateDefId(Context.OwnerMod, std::move(Header));
+            Entry.Def = Def;
+            Entry.Hygiene = EffectiveDeclHygiene;
+            if (Session.findLoadedDeclHeader(Def)->Kind != SemDeclKind::ExplicitInterfaceImplMethod && !Names.declareSymbol(Record.ContainerScope, DeclName, Entry, Context.Source, NameSpan))
+            {
+                AnyError = true;
+            }
+            Record.OrderedDecls.push_back(Def);
+            Record.DeclarationPositions.emplace_back();
+            return Def;
+        };
+
+        const auto ResolveOrDeferName = [&](const auto& NameNode, const auto& MakeDeferredNode) -> std::optional<core::Name>
+        {
+            if (NameNode.isIdentifier())
+            {
+                return NameNode.identifier();
+            }
+            if (Context.DeferDynamicNames)
+            {
+                if (NameNode.isDynamicIdent())
+                {
+                    Record.DeferredPendingDecls.push_back({MakeDeferredNode(), Record.OrderedDecls.size()});
+                }
+                return std::nullopt;
+            }
+            if (NameNode.isDynamicIdent() && Context.ResolveDynamicName)
+            {
+                if (const auto Resolved = Context.ResolveDynamicName(NameNode.dynamicIdent()))
+                {
+                    return *Resolved;
+                }
+                AnyError = true;
+            }
+            return std::nullopt;
+        };
+
+        if (DeclNode->getKind() == frontend::ast::DeclKind::Func)
+        {
+            const auto* Fn = frontend::ast::cast<frontend::ast::FuncDecl>(DeclNode);
+            if (Context.SelectTests && Context.Aliases != nullptr && AttrResolver.hasBuiltinAttribute(Record.ContainerScope, Fn->modifiers().Attributes, BuiltinAttrKind::Test, *Context.Aliases))
+            {
+                return ExpandControlFlow::Normal;
+            }
+            const auto ResolvedName = ResolveOrDeferName(Fn->Name, [&]()
+                                                         {
+                                                             return DeclNode;
+                                                         });
+            INK_RETURN_IF(!Context.DeferDynamicNames && Session.queryEngine().hasPendingExpansionWait(), ExpandControlFlow::Deferred);
+            if (!ResolvedName.has_value())
+            {
+                return AnyError ? ExpandControlFlow::Error : ExpandControlFlow::Normal;
+            }
+            SemDeclHeader Header;
+            Header.Kind = Record.Kind == DeclContainerKind::ModuleTopLevel || Record.Kind == DeclContainerKind::LocalBlock ? SemDeclKind::Function : methodKind(*Fn, *ResolvedName);
+            Header.Name = *ResolvedName;
+            Header.Visibility = Fn->modifiers().Visibility;
+            if (Record.Kind == DeclContainerKind::InterfaceBody && Header.Visibility == frontend::ast::VisibilityKind::Default)
+            {
+                if (const auto* Owner = Session.findLoadedDeclHeader(Record.ContainerDef))
+                {
+                    Header.Visibility = Owner->Visibility;
+                }
+            }
+            Header.IsStatic = Fn->modifiers().IsStatic;
+            Header.IsComptime = Fn->modifiers().IsComptime;
+            Header.IsAsync = Fn->modifiers().IsAsync;
+            Header.IsGenerator = Fn->modifiers().IsGenerator;
+            Header.IsTemplate = Fn->modifiers().Template != nullptr;
+            Header.Origin.Span = Fn->getSourceRange();
+            Header.Origin.KeywordTokenOrdinal = Fn->Introducer.PrePruneOrdinal;
+            Header.AstDecl = Fn;
+            static_cast<void>(CommitDecl(std::move(Header), Fn->Name.Span, ScopeBindingEntry{}, Fn->Name.isDynamicIdent()));
+            return AnyError ? ExpandControlFlow::Error : ExpandControlFlow::Normal;
+        }
+        if (DeclNode->getKind() == frontend::ast::DeclKind::EnumCase)
+        {
+            const auto* Case = frontend::ast::cast<frontend::ast::EnumCaseDecl>(DeclNode);
+            if (Record.Kind != DeclContainerKind::EnumBody)
+            {
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaEnumCaseOutsideEnum>(Context.Source, Case->getSourceRange());
+                return ExpandControlFlow::Error;
+            }
+            const auto* Owner = Session.findLoadedDeclHeader(Record.ContainerDef);
+            if (Owner == nullptr && Context.DeferDynamicNames)
+            {
+                return ExpandControlFlow::Error;
+            }
+            for (const auto& Variant : Case->Variants)
+            {
+                const auto ResolvedName = ResolveOrDeferName(Variant.Name, [&]() -> const frontend::ast::Decl*
+                                                             {
+                                                                 return Session.syntheticAstContext().make<frontend::ast::EnumCaseDecl>(Case->Attributes, std::span(&Variant, 1U), Case->Introducer, Case->getSourceRange());
+                                                             });
+                INK_RETURN_IF(!Context.DeferDynamicNames && Session.queryEngine().hasPendingExpansionWait(), ExpandControlFlow::Deferred);
+                if (!ResolvedName.has_value())
+                {
+                    continue;
+                }
+                SemDeclHeader Header;
+                Header.Kind = SemDeclKind::EnumVariant;
+                Header.Name = *ResolvedName;
+                Header.Visibility = Owner != nullptr ? Owner->Visibility : frontend::ast::VisibilityKind::Default;
+                Header.Origin.Span = Variant.Span;
+                Header.Origin.KeywordTokenOrdinal = Variant.Introducer.PrePruneOrdinal;
+                Header.AstDecl = Case;
+                const hir::DefId Def = CommitDecl(std::move(Header), Variant.Name.Span, ScopeBindingEntry{}, Variant.Name.isDynamicIdent());
+                Session.storeEnumVariantDetail(Def, SemEnumVariantDetail{.HasExplicitValue = Variant.Discriminant != nullptr, .DiscriminantExprAst = Variant.Discriminant});
+            }
+            return AnyError ? ExpandControlFlow::Error : ExpandControlFlow::Normal;
+        }
+        if (DeclNode->getKind() == frontend::ast::DeclKind::Var)
+        {
+            const auto* Var = frontend::ast::cast<frontend::ast::VarDecl>(DeclNode);
+            for (const frontend::ast::VarBinding& Binding : Var->Bindings)
+            {
+                if (Binding.Target == nullptr || Binding.Target->isTuple())
+                {
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaUnsupportedSyntax>(Context.Source, Binding.Span, "top-level tuple binding");
+                    AnyError = true;
+                    continue;
+                }
+                const frontend::ast::BindingName* BName = Binding.Target->name();
+                if (BName == nullptr)
+                {
+                    continue;
+                }
+                const auto ResolvedVarName = ResolveOrDeferName(*BName, [&]() -> const frontend::ast::Decl*
+                                                                {
+                                                                    return Session.syntheticAstContext().make<frontend::ast::VarDecl>(Var->Slot, Var->ModifiersPtr, Var->Mutability, std::span(&Binding, 1U), Var->Introducer, Var->getSourceRange());
+                                                                });
+                INK_RETURN_IF(!Context.DeferDynamicNames && Session.queryEngine().hasPendingExpansionWait(), ExpandControlFlow::Deferred);
+                if (!ResolvedVarName.has_value())
+                {
+                    continue;
+                }
+
+                SemDeclHeader Header;
+                Header.Kind = Record.Kind == DeclContainerKind::ModuleTopLevel ? SemDeclKind::GlobalVar : (Var->modifiers().IsStatic ? SemDeclKind::StaticField : SemDeclKind::Field);
+                Header.Name = *ResolvedVarName;
+                Header.Visibility = Var->modifiers().Visibility;
+                Header.IsStatic = Var->modifiers().IsStatic;
+                Header.IsComptime = Var->modifiers().IsComptime;
+                Header.Origin.Span = Binding.Span;
+                Header.Origin.KeywordTokenOrdinal = Var->Introducer.PrePruneOrdinal;
+                Header.AstDecl = Var;
+
+                ScopeBindingEntry Entry;
+                Entry.IsValueBinding = true;
+                Entry.IsComptimeConst = Var->modifiers().IsComptime && Var->Mutability == frontend::ast::MutabilityKind::Const;
+                Entry.IsComptimeVar = Var->modifiers().IsComptime && Var->Mutability == frontend::ast::MutabilityKind::Var;
+                const hir::DefId Def = CommitDecl(std::move(Header), BName->Span, Entry, BName->isDynamicIdent());
+
+                SemVarDetail Detail;
+                Detail.Mutability = Var->Mutability;
+                Detail.HasInitializer = Binding.Init != nullptr;
+                Detail.TypeSyntax = Binding.Type;
+                Detail.DefaultExprAst = Binding.Init;
+                Detail.DefinitionScope = Context.EvalScope;
+                Session.registerVarSyntax(Def, std::move(Detail));
+            }
+            return AnyError ? ExpandControlFlow::Error : ExpandControlFlow::Normal;
+        }
+        if (DeclNode->getKind() == frontend::ast::DeclKind::TypeAlias)
+        {
+            const auto* Alias = frontend::ast::cast<frontend::ast::TypeAliasDecl>(DeclNode);
+            const auto ResolvedName = ResolveOrDeferName(Alias->Name, [&]()
+                                                         {
+                                                             return DeclNode;
+                                                         });
+            INK_RETURN_IF(!Context.DeferDynamicNames && Session.queryEngine().hasPendingExpansionWait(), ExpandControlFlow::Deferred);
+            if (!ResolvedName.has_value())
+            {
+                return AnyError ? ExpandControlFlow::Error : ExpandControlFlow::Normal;
+            }
+            SemDeclHeader Header;
+            Header.Kind = SemDeclKind::TypeAlias;
+            Header.Name = *ResolvedName;
+            Header.Visibility = Alias->modifiers().Visibility;
+            Header.IsTemplate = Alias->modifiers().Template != nullptr;
+            Header.Origin.Span = Alias->getSourceRange();
+            Header.Origin.KeywordTokenOrdinal = Alias->Introducer.PrePruneOrdinal;
+            Header.AstDecl = Alias;
+            static_cast<void>(CommitDecl(std::move(Header), Alias->Name.Span, ScopeBindingEntry{}, Alias->Name.isDynamicIdent()));
+            return AnyError ? ExpandControlFlow::Error : ExpandControlFlow::Normal;
+        }
+        if (DeclNode->getKind() == frontend::ast::DeclKind::CompositeType)
+        {
+            const auto* Comp = frontend::ast::cast<frontend::ast::CompositeTypeDecl>(DeclNode);
+            const auto ResolvedName = ResolveOrDeferName(Comp->Name, [&]()
+                                                         {
+                                                             return DeclNode;
+                                                         });
+            INK_RETURN_IF(!Context.DeferDynamicNames && Session.queryEngine().hasPendingExpansionWait(), ExpandControlFlow::Deferred);
+            if (!ResolvedName.has_value())
+            {
+                return AnyError ? ExpandControlFlow::Error : ExpandControlFlow::Normal;
+            }
+            SemDeclHeader Header;
+            switch (Comp->TypeKind)
+            {
+            case frontend::ast::CompositeTypeKind::Struct:
+                Header.Kind = SemDeclKind::Struct;
+                break;
+            case frontend::ast::CompositeTypeKind::Class:
+                Header.Kind = SemDeclKind::Class;
+                break;
+            case frontend::ast::CompositeTypeKind::Union:
+                Header.Kind = SemDeclKind::Union;
+                break;
+            case frontend::ast::CompositeTypeKind::Enum:
+                Header.Kind = SemDeclKind::Enum;
+                break;
+            }
+            Header.Name = *ResolvedName;
+            Header.Visibility = Comp->modifiers().Visibility;
+            Header.IsTemplate = Comp->modifiers().Template != nullptr;
+            Header.IsOpaqueFfi = !Comp->Members.has_value();
+            Header.Origin.Span = Comp->getSourceRange();
+            Header.Origin.KeywordTokenOrdinal = Comp->Introducer.PrePruneOrdinal;
+            Header.AstDecl = Comp;
+            static_cast<void>(CommitDecl(std::move(Header), Comp->Name.Span, ScopeBindingEntry{}, Comp->Name.isDynamicIdent()));
+            return AnyError ? ExpandControlFlow::Error : ExpandControlFlow::Normal;
+        }
+        if (DeclNode->getKind() == frontend::ast::DeclKind::Interface)
+        {
+            const auto* Iface = frontend::ast::cast<frontend::ast::InterfaceDecl>(DeclNode);
+            const auto ResolvedName = ResolveOrDeferName(Iface->Name, [&]()
+                                                         {
+                                                             return DeclNode;
+                                                         });
+            INK_RETURN_IF(!Context.DeferDynamicNames && Session.queryEngine().hasPendingExpansionWait(), ExpandControlFlow::Deferred);
+            if (!ResolvedName.has_value())
+            {
+                return AnyError ? ExpandControlFlow::Error : ExpandControlFlow::Normal;
+            }
+            SemDeclHeader Header;
+            Header.Kind = SemDeclKind::Interface;
+            Header.Name = *ResolvedName;
+            Header.Visibility = Iface->modifiers().Visibility;
+            Header.IsTemplate = Iface->modifiers().Template != nullptr;
+            Header.Origin.Span = Iface->getSourceRange();
+            Header.Origin.KeywordTokenOrdinal = Iface->Introducer.PrePruneOrdinal;
+            Header.AstDecl = Iface;
+            static_cast<void>(CommitDecl(std::move(Header), Iface->Name.Span, ScopeBindingEntry{}, Iface->Name.isDynamicIdent()));
+            return AnyError ? ExpandControlFlow::Error : ExpandControlFlow::Normal;
+        }
+        if (DeclNode->getKind() == frontend::ast::DeclKind::Attribute)
+        {
+            const auto* AttrAst = frontend::ast::cast<frontend::ast::AttributeDecl>(DeclNode);
+            if (Record.Kind != DeclContainerKind::ModuleTopLevel)
+            {
+                const std::string AName = AttrAst->Name.isIdentifier() ? std::string(core::NamePool::instance().text(AttrAst->Name.identifier())) : std::string("<attribute>");
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaAttributeDeclInvalidContext>(Context.Source, AttrAst->getSourceRange(), AName, "attribute declarations are only allowed at module top level");
+                return ExpandControlFlow::Error;
+            }
+            const auto ResolvedName = ResolveOrDeferName(AttrAst->Name, [&]()
+                                                         {
+                                                             return DeclNode;
+                                                         });
+            INK_RETURN_IF(!Context.DeferDynamicNames && Session.queryEngine().hasPendingExpansionWait(), ExpandControlFlow::Deferred);
+            if (!ResolvedName.has_value())
+            {
+                return AnyError ? ExpandControlFlow::Error : ExpandControlFlow::Normal;
+            }
+            SemDeclHeader Header;
+            Header.Kind = SemDeclKind::Attribute;
+            Header.Name = *ResolvedName;
+            Header.Visibility = AttrAst->modifiers().Visibility;
+            Header.IsComptime = AttrAst->modifiers().IsComptime;
+            Header.IsTemplate = AttrAst->modifiers().Template != nullptr;
+            Header.Origin.Span = AttrAst->getSourceRange();
+            Header.Origin.KeywordTokenOrdinal = AttrAst->Introducer.PrePruneOrdinal;
+            Header.AstDecl = AttrAst;
+            static_cast<void>(CommitDecl(std::move(Header), AttrAst->Name.Span, ScopeBindingEntry{}, AttrAst->Name.isDynamicIdent()));
+            return AnyError ? ExpandControlFlow::Error : ExpandControlFlow::Normal;
+        }
+        if (DeclNode->getKind() == frontend::ast::DeclKind::Decorator)
+        {
+            const auto* DecoAst = frontend::ast::cast<frontend::ast::DecoratorDecl>(DeclNode);
+            if (Record.Kind != DeclContainerKind::ModuleTopLevel)
+            {
+                const std::string DName = DecoAst->Name.isIdentifier() ? std::string(core::NamePool::instance().text(DecoAst->Name.identifier())) : std::string("<decorator>");
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaDecoratorSignatureInvalid>(Context.Source, DecoAst->getSourceRange(), DName, "decorator", "decorator declarations are only allowed at module top level");
+                return ExpandControlFlow::Error;
+            }
+            const auto ResolvedName = ResolveOrDeferName(DecoAst->Name, [&]()
+                                                         {
+                                                             return DeclNode;
+                                                         });
+            INK_RETURN_IF(!Context.DeferDynamicNames && Session.queryEngine().hasPendingExpansionWait(), ExpandControlFlow::Deferred);
+            if (!ResolvedName.has_value())
+            {
+                return AnyError ? ExpandControlFlow::Error : ExpandControlFlow::Normal;
+            }
+            SemDeclHeader Header;
+            Header.Kind = SemDeclKind::Decorator;
+            Header.Name = *ResolvedName;
+            Header.Visibility = DecoAst->modifiers().Visibility;
+            Header.IsComptime = true;
+            Header.IsTemplate = DecoAst->modifiers().Template != nullptr;
+            Header.Origin.Span = DecoAst->getSourceRange();
+            Header.Origin.KeywordTokenOrdinal = DecoAst->Introducer.PrePruneOrdinal;
+            Header.AstDecl = DecoAst;
+            static_cast<void>(CommitDecl(std::move(Header), DecoAst->Name.Span, ScopeBindingEntry{}, DecoAst->Name.isDynamicIdent()));
+            return AnyError ? ExpandControlFlow::Error : ExpandControlFlow::Normal;
+        }
+        if (DeclNode->getKind() == frontend::ast::DeclKind::Extend)
+        {
+            const auto* Ext = frontend::ast::cast<frontend::ast::ExtendDecl>(DeclNode);
+            if (Record.Kind != DeclContainerKind::ModuleTopLevel)
+            {
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaUnsupportedSyntax>(Context.Source, Ext->getSourceRange(), "nested extend declaration");
+                return ExpandControlFlow::Error;
+            }
+            if (Ext->modifiers().Template != nullptr)
+            {
+                for (const auto& Param : Ext->modifiers().Template->Params)
+                {
+                    if (const auto* Normal = Param.normal(); Normal != nullptr && Normal->DefaultValue != nullptr)
+                    {
+                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaExtendDefaultTemplateParam>(Context.Source, Param.Span);
+                        AnyError = true;
+                    }
+                }
+            }
+            SemDeclHeader Header;
+            Header.OwnerDef = Record.ContainerDef;
+            Header.LexicalScope = Context.EvalScope;
+            Header.Kind = SemDeclKind::Extend;
+            Header.Name = core::NAME_None;
+            Header.Visibility = Ext->modifiers().Visibility;
+            Header.IsTemplate = Ext->modifiers().Template != nullptr;
+            Header.Hygiene = Context.BaseHygiene;
+            Header.BodyHygiene = Context.BaseHygiene;
+            Header.Origin.Source = Context.Source;
+            Header.Origin.Span = Ext->getSourceRange();
+            Header.Origin.KeywordOriginModule = Context.OwnerMod;
+            Header.Origin.KeywordTokenOrdinal = Ext->Introducer.PrePruneOrdinal;
+            Header.Origin.ExpansionChain = Context.Chain;
+            if (Record.InstanceKey != nullptr)
+            {
+                Header.Origin.HostDefModule = Context.OwnerMod;
+                Header.Origin.HostDeclDef = Record.ContainerDef;
+                Header.Origin.HostInstanceKey = Record.InstanceKey;
+            }
+            Header.AstDecl = Ext;
+            const hir::DefId Def = Session.allocateDefId(Context.OwnerMod, std::move(Header));
+            Record.OrderedDecls.push_back(Def);
+            Record.DeclarationPositions.emplace_back();
+            Session.extendRegistry().registerOwnedExtension(Context.OwnerMod, Def);
+            return AnyError ? ExpandControlFlow::Error : ExpandControlFlow::Normal;
+        }
+        Session.diagEmitter().reportError<core::DiagnosticKind::SemaUnsupportedSyntax>(Context.Source, DeclNode->getSourceRange(), frontend::ast::declKindName(DeclNode->getKind()));
+        return ExpandControlFlow::Error;
     }
 
     bool DeclExpander::preregisterStaticDecls(ExpandedContainer& Record, std::span<const frontend::ast::Decl* const> RawDecls, HygieneId BaseHygiene, std::span<const ExpansionPoint> Chain)
@@ -174,30 +512,21 @@ namespace ink::sema
 
         const bool SelectTests = Record.Kind == DeclContainerKind::ModuleTopLevel && !Session.options().IsUnitTestBuild;
         const auto Aliases = SelectTests ? Imports.builtinAliases(OwnerMod) : BuiltinImportAliases{};
-        bool AllOk = true;
-
-        const auto RegisterDecl = [&](SemDeclHeader Header, core::SourceRange NameSpan, ScopeBindingEntry Entry) -> hir::DefId
-        {
-            Header.OwnerDef = Record.ContainerDef;
-            Header.LexicalScope = Record.ContainerScope;
-            Header.Hygiene = BaseHygiene;
-            Header.BodyHygiene = BaseHygiene;
-            Header.Origin.Source = Source;
-            Header.Origin.KeywordOriginModule = OwnerMod;
-            Header.Origin.ExpansionChain = Chain;
-            const core::Name DeclName = Header.Name;
-            const hir::DefId Def = Session.allocateDefId(OwnerMod, std::move(Header));
-            Entry.Def = Def;
-            Entry.Hygiene = BaseHygiene;
-            if (Session.findLoadedDeclHeader(Def)->Kind != SemDeclKind::ExplicitInterfaceImplMethod && !Session.nameResolver().declareSymbol(Record.ContainerScope, DeclName, Entry, Source, NameSpan))
-            {
-                AllOk = false;
-            }
-            Record.OrderedDecls.push_back(Def);
-            Record.DeclarationPositions.emplace_back();
-            return Def;
+        const OrdinaryDeclRegistrationContext RegCtx{
+            .Record = Record,
+            .OwnerMod = OwnerMod,
+            .Source = Source,
+            .EvalScope = Record.ContainerScope,
+            .BaseHygiene = BaseHygiene,
+            .CallSiteHygiene = {},
+            .Chain = Chain,
+            .SelectTests = SelectTests,
+            .Aliases = &Aliases,
+            .DeferDynamicNames = true,
+            .ResolveDynamicName = {},
         };
 
+        bool AllOk = true;
         for (const frontend::ast::Decl* DeclNode : RawDecls)
         {
             if (DeclNode == nullptr)
@@ -208,312 +537,13 @@ namespace ink::sema
             {
                 continue;
             }
-
-            if (DeclNode->getKind() == frontend::ast::DeclKind::Func)
-            {
-                const auto* Fn = frontend::ast::cast<frontend::ast::FuncDecl>(DeclNode);
-                if (SelectTests && AttrResolver.hasBuiltinAttribute(Record.ContainerScope, Fn->modifiers().Attributes, BuiltinAttrKind::Test, Aliases))
-                {
-                    continue;
-                }
-                if (!Fn->Name.isIdentifier())
-                {
-                    if (Fn->Name.isDynamicIdent())
-                    {
-                        Record.DeferredPendingDecls.push_back({DeclNode, Record.OrderedDecls.size()});
-                    }
-                    continue;
-                }
-
-                SemDeclHeader Header;
-                Header.Kind = Record.Kind == DeclContainerKind::ModuleTopLevel || Record.Kind == DeclContainerKind::LocalBlock ? SemDeclKind::Function : methodKind(*Fn, Fn->Name.identifier());
-                Header.Name = Fn->Name.identifier();
-                Header.Visibility = Fn->modifiers().Visibility;
-                if (Record.Kind == DeclContainerKind::InterfaceBody && Header.Visibility == frontend::ast::VisibilityKind::Default)
-                {
-                    if (const auto* Owner = Session.findLoadedDeclHeader(Record.ContainerDef))
-                    {
-                        Header.Visibility = Owner->Visibility;
-                    }
-                }
-                Header.IsStatic = Fn->modifiers().IsStatic;
-                Header.IsComptime = Fn->modifiers().IsComptime;
-                Header.IsAsync = Fn->modifiers().IsAsync;
-                Header.IsGenerator = Fn->modifiers().IsGenerator;
-                Header.IsTemplate = Fn->modifiers().Template != nullptr;
-                Header.Origin.Span = Fn->getSourceRange();
-                Header.Origin.KeywordTokenOrdinal = Fn->Introducer.PrePruneOrdinal;
-                Header.AstDecl = Fn;
-                static_cast<void>(RegisterDecl(std::move(Header), Fn->Name.Span, ScopeBindingEntry{}));
-            }
-            else if (DeclNode->getKind() == frontend::ast::DeclKind::EnumCase)
-            {
-                const auto* Case = frontend::ast::cast<frontend::ast::EnumCaseDecl>(DeclNode);
-                if (Record.Kind != DeclContainerKind::EnumBody)
-                {
-                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaEnumCaseOutsideEnum>(Source, Case->getSourceRange());
-                    AllOk = false;
-                    continue;
-                }
-                const auto* Owner = Session.findLoadedDeclHeader(Record.ContainerDef);
-                if (Owner == nullptr)
-                {
-                    AllOk = false;
-                    continue;
-                }
-                for (const auto& Variant : Case->Variants)
-                {
-                    if (!Variant.Name.isIdentifier())
-                    {
-                        if (Variant.Name.isDynamicIdent())
-                        {
-                            const auto* Single = Session.syntheticAstContext().make<frontend::ast::EnumCaseDecl>(Case->Attributes, std::span(&Variant, 1U), Case->Introducer, Case->getSourceRange());
-                            Record.DeferredPendingDecls.push_back({Single, Record.OrderedDecls.size()});
-                        }
-                        continue;
-                    }
-                    SemDeclHeader Header;
-                    Header.Kind = SemDeclKind::EnumVariant;
-                    Header.Name = Variant.Name.identifier();
-                    Header.Visibility = Owner->Visibility;
-                    Header.Origin.Span = Variant.Span;
-                    Header.Origin.KeywordTokenOrdinal = Variant.Introducer.PrePruneOrdinal;
-                    Header.AstDecl = Case;
-                    const auto Def = RegisterDecl(std::move(Header), Variant.Name.Span, ScopeBindingEntry{});
-                    Session.storeEnumVariantDetail(Def, SemEnumVariantDetail{.HasExplicitValue = Variant.Discriminant != nullptr, .DiscriminantExprAst = Variant.Discriminant});
-                }
-            }
-            else if (DeclNode->getKind() == frontend::ast::DeclKind::Var)
-            {
-                const auto* Var = frontend::ast::cast<frontend::ast::VarDecl>(DeclNode);
-                for (const frontend::ast::VarBinding& Binding : Var->Bindings)
-                {
-                    if (Binding.Target == nullptr || Binding.Target->isTuple())
-                    {
-                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaUnsupportedSyntax>(Source, Binding.Span, "top-level tuple binding");
-                        AllOk = false;
-                        continue;
-                    }
-                    const frontend::ast::BindingName* BName = Binding.Target->name();
-                    if (BName == nullptr || !BName->isIdentifier())
-                    {
-                        if (BName != nullptr && BName->isDynamicIdent())
-                        {
-                            const auto* Single = Session.syntheticAstContext().make<frontend::ast::VarDecl>(Var->Slot, Var->ModifiersPtr, Var->Mutability, std::span(&Binding, 1U), Var->Introducer, Var->getSourceRange());
-                            Record.DeferredPendingDecls.push_back({Single, Record.OrderedDecls.size()});
-                        }
-                        continue;
-                    }
-
-                    SemDeclHeader Header;
-                    Header.Kind = Record.Kind == DeclContainerKind::ModuleTopLevel ? SemDeclKind::GlobalVar : (Var->modifiers().IsStatic ? SemDeclKind::StaticField : SemDeclKind::Field);
-                    Header.Name = BName->identifier();
-                    Header.Visibility = Var->modifiers().Visibility;
-                    Header.IsStatic = Var->modifiers().IsStatic;
-                    Header.IsComptime = Var->modifiers().IsComptime;
-                    Header.Origin.Span = Binding.Span;
-                    Header.Origin.KeywordTokenOrdinal = Var->Introducer.PrePruneOrdinal;
-                    Header.AstDecl = Var;
-
-                    ScopeBindingEntry Entry;
-                    Entry.IsValueBinding = true;
-                    Entry.IsComptimeConst = Var->modifiers().IsComptime && Var->Mutability == frontend::ast::MutabilityKind::Const;
-                    Entry.IsComptimeVar = Var->modifiers().IsComptime && Var->Mutability == frontend::ast::MutabilityKind::Var;
-                    const hir::DefId Def = RegisterDecl(std::move(Header), BName->Span, Entry);
-
-                    SemVarDetail Detail;
-                    Detail.Mutability = Var->Mutability;
-                    Detail.HasInitializer = Binding.Init != nullptr;
-                    Detail.TypeSyntax = Binding.Type;
-                    Detail.DefaultExprAst = Binding.Init;
-                    Detail.DefinitionScope = Record.ContainerScope;
-                    Session.registerVarSyntax(Def, std::move(Detail));
-                }
-            }
-            else if (DeclNode->getKind() == frontend::ast::DeclKind::TypeAlias)
-            {
-                const auto* Alias = frontend::ast::cast<frontend::ast::TypeAliasDecl>(DeclNode);
-                if (!Alias->Name.isIdentifier())
-                {
-                    if (Alias->Name.isDynamicIdent())
-                    {
-                        Record.DeferredPendingDecls.push_back({DeclNode, Record.OrderedDecls.size()});
-                    }
-                    continue;
-                }
-                SemDeclHeader Header;
-                Header.Kind = SemDeclKind::TypeAlias;
-                Header.Name = Alias->Name.identifier();
-                Header.Visibility = Alias->modifiers().Visibility;
-                Header.IsTemplate = Alias->modifiers().Template != nullptr;
-                Header.Origin.Span = Alias->getSourceRange();
-                Header.Origin.KeywordTokenOrdinal = Alias->Introducer.PrePruneOrdinal;
-                Header.AstDecl = Alias;
-                static_cast<void>(RegisterDecl(std::move(Header), Alias->Name.Span, ScopeBindingEntry{}));
-            }
-            else if (DeclNode->getKind() == frontend::ast::DeclKind::CompositeType)
-            {
-                const auto* Comp = frontend::ast::cast<frontend::ast::CompositeTypeDecl>(DeclNode);
-                if (!Comp->Name.isIdentifier())
-                {
-                    if (Comp->Name.isDynamicIdent())
-                    {
-                        Record.DeferredPendingDecls.push_back({DeclNode, Record.OrderedDecls.size()});
-                    }
-                    continue;
-                }
-                SemDeclHeader Header;
-                switch (Comp->TypeKind)
-                {
-                case frontend::ast::CompositeTypeKind::Struct:
-                    Header.Kind = SemDeclKind::Struct;
-                    break;
-                case frontend::ast::CompositeTypeKind::Class:
-                    Header.Kind = SemDeclKind::Class;
-                    break;
-                case frontend::ast::CompositeTypeKind::Union:
-                    Header.Kind = SemDeclKind::Union;
-                    break;
-                case frontend::ast::CompositeTypeKind::Enum:
-                    Header.Kind = SemDeclKind::Enum;
-                    break;
-                }
-                Header.Name = Comp->Name.identifier();
-                Header.Visibility = Comp->modifiers().Visibility;
-                Header.IsTemplate = Comp->modifiers().Template != nullptr;
-                Header.IsOpaqueFfi = !Comp->Members.has_value();
-                Header.Origin.Span = Comp->getSourceRange();
-                Header.Origin.KeywordTokenOrdinal = Comp->Introducer.PrePruneOrdinal;
-                Header.AstDecl = Comp;
-                static_cast<void>(RegisterDecl(std::move(Header), Comp->Name.Span, ScopeBindingEntry{}));
-            }
-            else if (DeclNode->getKind() == frontend::ast::DeclKind::Interface)
-            {
-                const auto* Iface = frontend::ast::cast<frontend::ast::InterfaceDecl>(DeclNode);
-                if (!Iface->Name.isIdentifier())
-                {
-                    if (Iface->Name.isDynamicIdent())
-                    {
-                        Record.DeferredPendingDecls.push_back({DeclNode, Record.OrderedDecls.size()});
-                    }
-                    continue;
-                }
-                SemDeclHeader Header;
-                Header.Kind = SemDeclKind::Interface;
-                Header.Name = Iface->Name.identifier();
-                Header.Visibility = Iface->modifiers().Visibility;
-                Header.IsTemplate = Iface->modifiers().Template != nullptr;
-                Header.Origin.Span = Iface->getSourceRange();
-                Header.Origin.KeywordTokenOrdinal = Iface->Introducer.PrePruneOrdinal;
-                Header.AstDecl = Iface;
-                static_cast<void>(RegisterDecl(std::move(Header), Iface->Name.Span, ScopeBindingEntry{}));
-            }
-            else if (DeclNode->getKind() == frontend::ast::DeclKind::ComptimeIf || DeclNode->getKind() == frontend::ast::DeclKind::ComptimeFor || DeclNode->getKind() == frontend::ast::DeclKind::ComptimeBlock || DeclNode->getKind() == frontend::ast::DeclKind::Splice)
+            if (DeclNode->getKind() == frontend::ast::DeclKind::ComptimeIf || DeclNode->getKind() == frontend::ast::DeclKind::ComptimeFor || DeclNode->getKind() == frontend::ast::DeclKind::ComptimeBlock || DeclNode->getKind() == frontend::ast::DeclKind::Splice)
             {
                 Record.DeferredPendingDecls.push_back({DeclNode, Record.OrderedDecls.size()});
                 continue;
             }
-            else if (DeclNode->getKind() == frontend::ast::DeclKind::Attribute)
+            if (registerOrdinaryDecl(RegCtx, DeclNode) == ExpandControlFlow::Error)
             {
-                const auto* AttrAst = frontend::ast::cast<frontend::ast::AttributeDecl>(DeclNode);
-                if (Record.Kind != DeclContainerKind::ModuleTopLevel)
-                {
-                    const std::string AName = AttrAst->Name.isIdentifier() ? std::string(core::NamePool::instance().text(AttrAst->Name.identifier())) : std::string("<attribute>");
-                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaAttributeDeclInvalidContext>(Source, AttrAst->getSourceRange(), AName, "attribute declarations are only allowed at module top level");
-                    AllOk = false;
-                    continue;
-                }
-                if (!AttrAst->Name.isIdentifier())
-                {
-                    if (AttrAst->Name.isDynamicIdent())
-                    {
-                        Record.DeferredPendingDecls.push_back({DeclNode, Record.OrderedDecls.size()});
-                    }
-                    continue;
-                }
-                SemDeclHeader Header;
-                Header.Kind = SemDeclKind::Attribute;
-                Header.Name = AttrAst->Name.identifier();
-                Header.Visibility = AttrAst->modifiers().Visibility;
-                Header.IsComptime = AttrAst->modifiers().IsComptime;
-                Header.IsTemplate = AttrAst->modifiers().Template != nullptr;
-                Header.Origin.Span = AttrAst->getSourceRange();
-                Header.Origin.KeywordTokenOrdinal = AttrAst->Introducer.PrePruneOrdinal;
-                Header.AstDecl = AttrAst;
-                static_cast<void>(RegisterDecl(std::move(Header), AttrAst->Name.Span, ScopeBindingEntry{}));
-            }
-            else if (DeclNode->getKind() == frontend::ast::DeclKind::Decorator)
-            {
-                const auto* DecoAst = frontend::ast::cast<frontend::ast::DecoratorDecl>(DeclNode);
-                if (Record.Kind != DeclContainerKind::ModuleTopLevel)
-                {
-                    const std::string DName = DecoAst->Name.isIdentifier() ? std::string(core::NamePool::instance().text(DecoAst->Name.identifier())) : std::string("<decorator>");
-                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaDecoratorSignatureInvalid>(Source, DecoAst->getSourceRange(), DName, "decorator", "decorator declarations are only allowed at module top level");
-                    AllOk = false;
-                    continue;
-                }
-                if (!DecoAst->Name.isIdentifier())
-                {
-                    if (DecoAst->Name.isDynamicIdent())
-                    {
-                        Record.DeferredPendingDecls.push_back({DeclNode, Record.OrderedDecls.size()});
-                    }
-                    continue;
-                }
-                SemDeclHeader Header;
-                Header.Kind = SemDeclKind::Decorator;
-                Header.Name = DecoAst->Name.identifier();
-                Header.Visibility = DecoAst->modifiers().Visibility;
-                Header.IsComptime = true;
-                Header.IsTemplate = DecoAst->modifiers().Template != nullptr;
-                Header.Origin.Span = DecoAst->getSourceRange();
-                Header.Origin.KeywordTokenOrdinal = DecoAst->Introducer.PrePruneOrdinal;
-                Header.AstDecl = DecoAst;
-                static_cast<void>(RegisterDecl(std::move(Header), DecoAst->Name.Span, ScopeBindingEntry{}));
-            }
-            else if (DeclNode->getKind() == frontend::ast::DeclKind::Extend)
-            {
-                const auto* Ext = frontend::ast::cast<frontend::ast::ExtendDecl>(DeclNode);
-                if (Record.Kind != DeclContainerKind::ModuleTopLevel)
-                {
-                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaUnsupportedSyntax>(Source, Ext->getSourceRange(), "nested extend declaration");
-                    AllOk = false;
-                    continue;
-                }
-                if (Ext->modifiers().Template != nullptr)
-                {
-                    for (const auto& Param : Ext->modifiers().Template->Params)
-                    {
-                        if (const auto* Normal = Param.normal(); Normal != nullptr && Normal->DefaultValue != nullptr)
-                        {
-                            Session.diagEmitter().reportError<core::DiagnosticKind::SemaExtendDefaultTemplateParam>(Source, Param.Span);
-                            AllOk = false;
-                        }
-                    }
-                }
-                SemDeclHeader Header;
-                Header.OwnerDef = Record.ContainerDef;
-                Header.LexicalScope = Record.ContainerScope;
-                Header.Kind = SemDeclKind::Extend;
-                Header.Name = core::NAME_None;
-                Header.Visibility = Ext->modifiers().Visibility;
-                Header.IsTemplate = Ext->modifiers().Template != nullptr;
-                Header.Hygiene = BaseHygiene;
-                Header.BodyHygiene = BaseHygiene;
-                Header.Origin.Source = Source;
-                Header.Origin.Span = Ext->getSourceRange();
-                Header.Origin.KeywordOriginModule = OwnerMod;
-                Header.Origin.KeywordTokenOrdinal = Ext->Introducer.PrePruneOrdinal;
-                Header.Origin.ExpansionChain = Chain;
-                Header.AstDecl = Ext;
-                const hir::DefId Def = Session.allocateDefId(OwnerMod, std::move(Header));
-                Record.OrderedDecls.push_back(Def);
-                Record.DeclarationPositions.emplace_back();
-                Session.extendRegistry().registerOwnedExtension(OwnerMod, Def);
-            }
-            else
-            {
-                Session.diagEmitter().reportError<core::DiagnosticKind::SemaUnsupportedSyntax>(Source, DeclNode->getSourceRange(), frontend::ast::declKindName(DeclNode->getKind()));
                 AllOk = false;
             }
         }

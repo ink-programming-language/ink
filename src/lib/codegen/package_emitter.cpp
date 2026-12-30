@@ -381,50 +381,6 @@ namespace ink::codegen
             INK_TRY(DeclarePlan(*Item.Plan, Item.Header, Item.Global, Item.AssignedName));
         }
 
-        const auto EnsureGlobalDropThunk = [&](hir::TypeId Type, bool CrossTuLinkOnce, const hir::HirFuncBody* ContextBody) -> std::expected<llvm::Function*, core::Diagnostic>
-        {
-            const auto DropName = Mangler.mangleDropInPlace(Type);
-            INK_RETURN_UNEXPECTED_IF(DropName.empty(), FunctionFailure("invalid global cleanup entry"));
-            auto* DropType = llvm::FunctionType::get(llvm::Type::getVoidTy(LlvmMod.getContext()), {llvm::PointerType::getUnqual(LlvmMod.getContext())}, false);
-            auto* Drop = LlvmMod.getFunction(DropName);
-            INK_RETURN_UNEXPECTED_IF(Drop && Drop->getFunctionType() != DropType, moduleDiagnostic(LlvmMod, "incompatible global cleanup entry"));
-            if (!Drop)
-            {
-                const auto Linkage = CrossTuLinkOnce ? llvm::GlobalValue::LinkOnceODRLinkage : llvm::GlobalValue::InternalLinkage;
-                Drop = llvm::Function::Create(DropType, Linkage, DropName, &LlvmMod);
-                if (CrossTuLinkOnce)
-                {
-                    Drop->setVisibility(llvm::GlobalValue::HiddenVisibility);
-                    if (!LlvmMod.getTargetTriple().isOSBinFormatMachO())
-                    {
-                        Drop->setComdat(LlvmMod.getOrInsertComdat(DropName));
-                    }
-                }
-                Drop->addFnAttr(llvm::Attribute::NoUnwind);
-                llvm::IRBuilder<> DropBuilder(llvm::BasicBlock::Create(LlvmMod.getContext(), "entry", Drop));
-                Functions.ActiveBody = ContextBody;
-                Functions.ActiveFunction = Drop;
-                Functions.emitDrop(Type, {Drop->getArg(0U), Functions.alignmentOfType(Type)}, DropBuilder);
-                Functions.ActiveFunction = nullptr;
-                Functions.ActiveBody = nullptr;
-                INK_RETURN_UNEXPECTED_IF(Functions.Failed, FunctionFailure("cannot emit global cleanup entry"));
-                if (Functions.canEmit(DropBuilder))
-                {
-                    DropBuilder.CreateRetVoid();
-                }
-            }
-            else if (CrossTuLinkOnce && Drop->hasLocalLinkage())
-            {
-                Drop->setLinkage(llvm::GlobalValue::LinkOnceODRLinkage);
-                Drop->setVisibility(llvm::GlobalValue::HiddenVisibility);
-                if (!LlvmMod.getTargetTriple().isOSBinFormatMachO())
-                {
-                    Drop->setComdat(LlvmMod.getOrInsertComdat(DropName));
-                }
-            }
-            return Drop;
-        };
-
         std::vector<llvm::Constant*> CompilerUsed;
         for (const auto& Entry : Initializers)
         {
@@ -432,7 +388,8 @@ namespace ink::codegen
             if (Entry.Global.InitKind == hir::GlobalInitKind::StaticMaterialized && Entry.Global.NeedsExitDestructor)
             {
                 CompilerUsed.push_back(&Entry.Declaration);
-                INK_TRY_ASSIGN(auto* Drop, EnsureGlobalDropThunk(Entry.Global.Type, true, nullptr));
+                llvm::Function* Drop = Functions.getOrEmitGlobalDropThunk(Entry.Global.Type, true, nullptr);
+                INK_RETURN_UNEXPECTED_IF(!Drop, FunctionFailure("cannot emit global cleanup entry"));
                 CompilerUsed.push_back(Drop);
             }
         }
@@ -520,6 +477,8 @@ namespace ink::codegen
             llvm::Type* USizeTy = Abi.pointerSizedIntType();
             llvm::Type* PtrTy = llvm::PointerType::getUnqual(Ctx);
             const std::uint64_t PtrBytes = Session.target().pointerByteWidth();
+            const std::uint64_t PtrAlignBytes = Session.target().pointerAlignment();
+            const llvm::Align PtrAlign(PtrAlignBytes);
             const std::uint64_t StrBytes = PtrBytes * 2U;
             llvm::StructType* StrLlvmTy = llvm::StructType::get(Ctx, {PtrTy, USizeTy});
             llvm::StructType* SliceLlvmTy = llvm::StructType::get(Ctx, {PtrTy, USizeTy});
@@ -542,11 +501,11 @@ namespace ink::codegen
                 if (HasArgs)
                 {
                     llvm::AllocaInst* SliceSlot = Builder.CreateAlloca(SliceLlvmTy, nullptr, "args.slice");
-                    SliceSlot->setAlignment(llvm::Align(PtrBytes));
+                    SliceSlot->setAlignment(PtrAlign);
                     llvm::Value* Field0 = Builder.CreateStructGEP(SliceLlvmTy, SliceSlot, 0U);
                     llvm::Value* Field1 = Builder.CreateStructGEP(SliceLlvmTy, SliceSlot, 1U);
-                    Builder.CreateAlignedStore(SliceData, Field0, llvm::Align(PtrBytes));
-                    Builder.CreateAlignedStore(SliceCount, Field1, llvm::Align(PtrBytes));
+                    Builder.CreateAlignedStore(SliceData, Field0, PtrAlign);
+                    Builder.CreateAlignedStore(SliceCount, Field1, PtrAlign);
                     const auto& Mapping = InkMainAbi->ParamMappings[0U];
                     if (Mapping.Role == hir::LoweredParamRole::IndirectByValPtr || Mapping.Role == hir::LoweredParamRole::IndirectCallerCopyPtr || Mapping.Role == hir::LoweredParamRole::IndirectOwnedParamPtr)
                     {
@@ -554,11 +513,11 @@ namespace ink::codegen
                     }
                     else if (Mapping.Role == hir::LoweredParamRole::DirectScalarOrPtr)
                     {
-                        CallArgs.push_back(Builder.CreateAlignedLoad(SliceLlvmTy, SliceSlot, llvm::Align(PtrBytes)));
+                        CallArgs.push_back(Builder.CreateAlignedLoad(SliceLlvmTy, SliceSlot, PtrAlign));
                     }
                     else
                     {
-                        const ResultAddress SliceAddr{SliceSlot, llvm::Align(PtrBytes)};
+                        const ResultAddress SliceAddr{SliceSlot, PtrAlign};
                         for (std::uint32_t Part = 0U; Part < Mapping.LlvmArgCount; ++Part)
                         {
                             const auto& PhysParam = InkMainAbi->Physical.Params[Mapping.FirstLlvmArgIndex + Part];
@@ -612,7 +571,10 @@ namespace ink::codegen
                 Builder.CreateRet(EmptyRet);
 
                 Builder.SetInsertPoint(OomBB);
-                Builder.CreateCall(TrapFn, {llvm::ConstantInt::get(I32Ty, static_cast<std::uint32_t>(hir::HirTrapKind::OutOfMemory))})->setDoesNotReturn();
+                auto* TrapCall = Builder.CreateCall(TrapFn, {llvm::ConstantInt::get(I32Ty, static_cast<std::uint32_t>(hir::HirTrapKind::OutOfMemory))});
+                TrapCall->setCallingConv(AbiLowering::toLlvmCallingConv(hir::runtime::Trap.Signature.Abi));
+                AbiLowering::applyNativeExtensions(*TrapCall, hir::runtime::Trap.Signature, Session.target());
+                TrapCall->setDoesNotReturn();
                 Builder.CreateUnreachable();
 
                 Builder.SetInsertPoint(AllocBB);
@@ -621,7 +583,7 @@ namespace ink::codegen
 
                 Builder.SetInsertPoint(AllocCallBB);
                 llvm::Value* ArrBytes = Builder.CreateMul(UserCount, llvm::ConstantInt::get(USizeTy, StrBytes));
-                llvm::Value* ArrPtr = Builder.CreateCall(HeapAllocFn, {ArrBytes, llvm::ConstantInt::get(USizeTy, PtrBytes)});
+                llvm::Value* ArrPtr = Builder.CreateCall(HeapAllocFn, {ArrBytes, llvm::ConstantInt::get(USizeTy, PtrAlignBytes)});
                 Builder.CreateCondBr(Builder.CreateIsNull(ArrPtr), OomBB, AllocOkBB);
 
                 Builder.SetInsertPoint(AllocOkBB);
@@ -638,7 +600,10 @@ namespace ink::codegen
                 llvm::Value* RawSlotPtr = Builder.CreateGEP(PtrTy, Argv, ArgvIdx);
                 llvm::Value* RawStrPtr = Builder.CreateLoad(PtrTy, RawSlotPtr);
                 llvm::Value* ElemPtr = Builder.CreateGEP(StrLlvmTy, ArrPtr, CurIdx);
+                const auto& DecodeEntry = UseWideMain ? hir::runtime::DecodeArgvUtf16 : hir::runtime::DecodeArgvUtf8;
                 llvm::CallInst* Decoded = Builder.CreateCall(DecodeArgvFn, {RawStrPtr, ElemPtr});
+                Decoded->setCallingConv(AbiLowering::toLlvmCallingConv(DecodeEntry.Signature.Abi));
+                AbiLowering::applyNativeExtensions(*Decoded, DecodeEntry.Signature, Session.target());
                 llvm::Value* DecodedOk = Builder.CreateICmpNE(Decoded, llvm::ConstantInt::get(Decoded->getType(), 0U));
                 Builder.CreateCondBr(DecodedOk, StepBB, InvalidBB);
 
@@ -663,7 +628,7 @@ namespace ink::codegen
                     B.CreateCall(StrFreeFn, {B.CreateGEP(StrLlvmTy, ArrPtr, Prev)});
                     B.CreateBr(FreeCond);
                     B.SetInsertPoint(FreeDone);
-                    B.CreateCall(HeapFreeFn, {ArrPtr, ArrBytes, llvm::ConstantInt::get(USizeTy, PtrBytes)});
+                    B.CreateCall(HeapFreeFn, {ArrPtr, ArrBytes, llvm::ConstantInt::get(USizeTy, PtrAlignBytes)});
                 };
 
                 // Decoding error: reverse-free already constructed prefix [0..CurIdx-1], report 1-based index, return 1.
@@ -727,15 +692,11 @@ namespace ink::codegen
             {
                 return {};
             }
-            llvm::GlobalVariable* Storage = Globals.findDeclaredGlobal(Def, Key);
-            if (!Storage)
-            {
-                const auto Symbol = Mangler.mangleGlobalVarSymbol(Def, Key, Global->DirectFieldOrdinal);
-                Storage = LlvmMod.getNamedGlobal(formatAotLlvmGlobalName(Symbol.Name, Symbol.IsExplicitFfi));
-            }
+            llvm::GlobalVariable* Storage = Globals.resolveDeclaredGlobal(Def, Key, Global->DirectFieldOrdinal);
             auto* Register = Functions.getOrDeclareRuntime(hir::runtime::RegisterGlobalDtor);
             INK_RETURN_UNEXPECTED_IF(!Storage || !Register, FunctionFailure("invalid global cleanup registration"));
-            INK_TRY_ASSIGN(auto* Drop, EnsureGlobalDropThunk(Global->Type, false, Global->DynamicInitBody));
+            llvm::Function* Drop = Functions.getOrEmitGlobalDropThunk(Global->Type, false, Global->DynamicInitBody);
+            INK_RETURN_UNEXPECTED_IF(!Drop, FunctionFailure("cannot emit global cleanup entry"));
             Builder.CreateCall(Register, {Storage, Drop});
             return {};
         };
@@ -785,12 +746,7 @@ namespace ink::codegen
             llvm::IRBuilder<> Builder(llvm::BasicBlock::Create(LlvmMod.getContext(), "entry", Init));
             for (const auto& Entry : Module->dynamicInitEntries())
             {
-                llvm::Function* Body = Globals.findDeclaredFunction({Entry.TargetDecl, Entry.InstanceKey, 0U, hir::SynthLifecycleTag::DynamicGlobalInit});
-                if (!Body)
-                {
-                    const auto BodyName = Mangler.mangleFunction(Entry.TargetDecl, Entry.InstanceKey, 0U, hir::SynthLifecycleTag::DynamicGlobalInit);
-                    Body = LlvmMod.getFunction(BodyName);
-                }
+                llvm::Function* Body = Globals.resolveDeclaredFunction(Entry.TargetDecl, Entry.InstanceKey, 0U, hir::SynthLifecycleTag::DynamicGlobalInit);
                 INK_RETURN_UNEXPECTED_IF(!Body || Body->getFunctionType() != Signature || Body->isDeclaration(), moduleDiagnostic(LlvmMod, "missing dynamic global initializer body"));
                 Builder.CreateCall(Body);
                 INK_TRY(RegisterCleanup(Builder, Entry.TargetDecl, Entry.InstanceKey));

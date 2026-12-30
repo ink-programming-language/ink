@@ -433,7 +433,7 @@ namespace ink::sema
                         const auto* Op = InstanceKey && InstanceKey->CanonicalArgs.size() == OpIndex + 1U ? &InstanceKey->CanonicalArgs[OpIndex] : nullptr;
                         if (!Op || !Op->isValue() || Op->valueType() != OpType || !Op->valueArg().valid() || (Atomic && !Target.TargetType.valid()) || IntrArgs.size() != (Atomic ? 5U : 1U))
                         {
-                            Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapMethodSignatureMismatch>(State.Source, Header->Origin.Span, hir::intrinsicKindName(*CoreOp), "std.concurrency", "expected a u16 operation template argument and the intrinsic runtime arguments");
+                            Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapMethodSignatureMismatch>(State.Source, Header->Origin.Span, hir::intrinsicKindName(*CoreOp), core::ConcurrencyModulePath, "expected a u16 operation template argument and the intrinsic runtime arguments");
                             return nullptr;
                         }
                         // Preserve the operation as a HIR discriminant across metadata round-trips.
@@ -441,7 +441,7 @@ namespace ink::sema
                         const auto Code = Value.Kind == ComptimeValueKind::UnsignedInt ? Value.intValue().tryGetUInt64() : std::nullopt;
                         if (!Code || *Code > std::numeric_limits<std::uint16_t>::max() || !Target.setSubOpFromRaw(*CoreOp, static_cast<std::uint16_t>(*Code)))
                         {
-                            Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapMethodSignatureMismatch>(State.Source, Header->Origin.Span, hir::intrinsicKindName(*CoreOp), "std.concurrency", "invalid operation code");
+                            Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapMethodSignatureMismatch>(State.Source, Header->Origin.Span, hir::intrinsicKindName(*CoreOp), core::ConcurrencyModulePath, "invalid operation code");
                             return nullptr;
                         }
                     }

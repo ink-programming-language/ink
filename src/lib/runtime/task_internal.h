@@ -130,6 +130,42 @@ static inline void* inkRtAlloc(size_t Size)
 InkDriverRecord* inkTaskGetCurrentDriver(void);
 void inkTaskSetCurrentDriver(InkDriverRecord* Driver);
 
+static inline void inkInvokeOutsideDriver(void (*Fn)(void*), void* Arg)
+{
+    InkDriverRecord* Saved = inkTaskGetCurrentDriver();
+    inkTaskSetCurrentDriver(NULL);
+    Fn(Arg);
+    inkTaskSetCurrentDriver(Saved);
+}
+
+static inline void inkOwnedSlotDropAndFree(void** SlotPtr, size_t Size, size_t Align, void (*DropFn)(void*), uint8_t Initialized)
+{
+    if (*SlotPtr == NULL)
+    {
+        return;
+    }
+    if (Initialized && DropFn != NULL)
+    {
+        inkInvokeOutsideDriver(DropFn, *SlotPtr);
+    }
+    if (Size > 0U)
+    {
+        __ink_heap_free(*SlotPtr, Size, Align == 0U ? 1U : Align);
+    }
+    *SlotPtr = NULL;
+}
+
+static inline void inkWakeNotifyAndRelease(InkWakeRecord** Slot)
+{
+    if (*Slot != NULL)
+    {
+        InkWakeRecord* W = *Slot;
+        *Slot = NULL;
+        __ink_wait_token_notify(W);
+        __ink_wait_token_release(W);
+    }
+}
+
 InkWakeRecord* inkWakeCreate(InkLocalExecutor* Exec, InkDriverRecord* Driver);
 void inkWakeCloseAndRelease(InkWakeRecord* W);
 void inkEnqueueMemberNextRound(InkLocalExecutor* Exec, InkGroupMember* Member);

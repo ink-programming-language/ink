@@ -2,6 +2,7 @@
 #include "ink/toolchain/driver/driver_options.h"
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
+#include "ink/core/name/module_names.h"
 #include "ink/core/support/env.h"
 #include "ink/core/support/macro_utils.h"
 
@@ -103,11 +104,11 @@ namespace ink::toolchain::driver
                     continue;
                 }
                 const std::string Stem = pathToUtf8(FilePath.stem());
-                if (Stem == "std.builtin")
+                if (Stem == core::BuiltinModulePath)
                 {
                     Result.BuiltinInkMetaPath = FilePath;
                 }
-                else if (Stem == "std.core")
+                else if (Stem == core::CoreModulePath)
                 {
                     Result.CoreInkMetaPath = FilePath;
                 }

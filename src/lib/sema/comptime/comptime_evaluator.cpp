@@ -8,6 +8,7 @@
 #include "ink/sema/diagnostics/lint_registry.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
 #include "ink/sema/query/query_engine.h"
+#include "ink/sema/resolve/operator_protocol.h"
 #include "ink/sema/session/sem_decl.h"
 #include "ink/sema/session/sema_session.h"
 #include "ink/sema/session/type_display.h"
@@ -1222,7 +1223,7 @@ namespace ink::sema
         }
 
         // Track move-assignment contract if invoking a user __move_assign__.
-        if (const auto* Hdr = Session.findLoadedDeclHeader(Body->OwnerDef); Hdr && Hdr->Kind == SemDeclKind::Method && Hdr->Name == core::NamePool::instance().intern("__move_assign__"))
+        if (const auto* Hdr = Session.findLoadedDeclHeader(Body->OwnerDef); Hdr && Hdr->Kind == SemDeclKind::Method && Hdr->Name == core::NamePool::instance().intern(protocolName(ProtocolMethod::MoveAssign)))
         {
             Frame.CheckMoveAssignContract = true;
             for (const auto& Slot : Body->LocalSlots)
@@ -2590,7 +2591,7 @@ namespace ink::sema
                         const auto* Body = resolveAndCheckBody(LayerInfo->LayerDeinit.MethodDef, LayerInfo->LayerDeinit.InstanceKey, Source, Span, BodyErr);
                         if (!Body)
                         {
-                            return BodyErr.value_or(makeDiag<core::DiagnosticKind::SemaComptimeForbiddenOperation>(Source, Span, "__deinit__"));
+                            return BodyErr.value_or(makeDiag<core::DiagnosticKind::SemaComptimeForbiddenOperation>(Source, Span, protocolName(ProtocolMethod::Deinit)));
                         }
                         std::vector<PreparedArgument> DeinitArgs;
                         for (const auto& Slot : Body->LocalSlots)
@@ -2610,7 +2611,7 @@ namespace ink::sema
                             {
                                 return *Diag;
                             }
-                            return makeDiag<core::DiagnosticKind::SemaComptimeForbiddenOperation>(Source, Span, "__deinit__");
+                            return makeDiag<core::DiagnosticKind::SemaComptimeForbiddenOperation>(Source, Span, protocolName(ProtocolMethod::Deinit));
                         }
                     }
                     const std::size_t StartField = LayerInfo->DirectFieldStartIndex;
@@ -2697,7 +2698,7 @@ namespace ink::sema
                     {
                         return *Diag;
                     }
-                    return makeDiag<core::DiagnosticKind::SemaComptimeForbiddenOperation>(Source, Span, "__copy__");
+                    return makeDiag<core::DiagnosticKind::SemaComptimeForbiddenOperation>(Source, Span, protocolName(ProtocolMethod::Copy));
                 }
                 if (IsBaseSubobject && OuterTargetAllocId != ComptimeValue::InvalidIndex)
                 {

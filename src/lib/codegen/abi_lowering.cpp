@@ -152,21 +152,35 @@ namespace ink::codegen
         return true;
     }
 
+    namespace
+    {
+        template <typename TargetT>
+        void applyNativeExtensionsImpl(TargetT& TargetInst, const hir::NativeSignature& Signature, const target::TargetContext& Target)
+        {
+            const auto Apply = [&](unsigned Index, hir::NativeScalar Scalar)
+            {
+                const auto Ext = hir::nativeExtension(Target, Signature.Abi, Scalar);
+                if (Ext.SignExt || Ext.ZeroExt)
+                {
+                    TargetInst.addAttributeAtIndex(Index, llvm::Attribute::get(TargetInst.getContext(), Ext.SignExt ? llvm::Attribute::SExt : llvm::Attribute::ZExt));
+                }
+            };
+            Apply(llvm::AttributeList::ReturnIndex, Signature.Result);
+            for (unsigned I = 0; I < Signature.paramCount(); ++I)
+            {
+                Apply(llvm::AttributeList::FirstArgIndex + I, Signature.Params[I]);
+            }
+        }
+    } // namespace
+
     void AbiLowering::applyNativeExtensions(llvm::Function& Function, const hir::NativeSignature& Signature, const target::TargetContext& Target)
     {
-        const auto Apply = [&](unsigned Index, hir::NativeScalar Scalar)
-        {
-            const auto Ext = hir::nativeExtension(Target, Signature.Abi, Scalar);
-            if (Ext.SignExt || Ext.ZeroExt)
-            {
-                Function.addAttributeAtIndex(Index, llvm::Attribute::get(Function.getContext(), Ext.SignExt ? llvm::Attribute::SExt : llvm::Attribute::ZExt));
-            }
-        };
-        Apply(llvm::AttributeList::ReturnIndex, Signature.Result);
-        for (unsigned I = 0; I < Signature.paramCount(); ++I)
-        {
-            Apply(llvm::AttributeList::FirstArgIndex + I, Signature.Params[I]);
-        }
+        applyNativeExtensionsImpl(Function, Signature, Target);
+    }
+
+    void AbiLowering::applyNativeExtensions(llvm::CallBase& Call, const hir::NativeSignature& Signature, const target::TargetContext& Target)
+    {
+        applyNativeExtensionsImpl(Call, Signature, Target);
     }
 
     llvm::CallingConv::ID AbiLowering::toLlvmCallingConv(hir::AbiKind Abi) noexcept

@@ -8,6 +8,7 @@
 #include "ink/sema/session/sem_decl.h"
 
 #include <llvm/IR/Constants.h>
+#include <llvm/TargetParser/Triple.h>
 
 #include <algorithm>
 #include <utility>
@@ -357,6 +358,8 @@ namespace ink::codegen
         }
         llvm::Value* Code = Builder.getInt32(static_cast<std::uint32_t>(TrapKind));
         llvm::CallInst* Call = Builder.CreateCall(TrapFn, {Code});
+        Call->setCallingConv(Abi.toLlvmCallingConv(hir::runtime::Trap.Signature.Abi));
+        Abi.applyNativeExtensions(*Call, hir::runtime::Trap.Signature, Session.target());
         Call->setDoesNotReturn();
         Builder.CreateUnreachable();
     }
@@ -544,6 +547,58 @@ namespace ink::codegen
             return false;
         }
         return emitDeclaredBody(*Fn, Body, Linkage);
+    }
+
+    llvm::Function* FunctionEmitter::getOrEmitGlobalDropThunk(hir::TypeId Type, bool CrossTuLinkOnce, const hir::HirFuncBody* ContextBody)
+    {
+        const auto DropName = Mangler.mangleDropInPlace(Type);
+        if (DropName.empty())
+        {
+            fail({}, {}, "invalid global cleanup entry");
+            return nullptr;
+        }
+        auto* DropType = llvm::FunctionType::get(llvm::Type::getVoidTy(LlvmMod.getContext()), {llvm::PointerType::getUnqual(LlvmMod.getContext())}, false);
+        auto* Drop = LlvmMod.getFunction(DropName);
+        if (Drop && Drop->getFunctionType() != DropType)
+        {
+            fail({}, {}, "incompatible global cleanup entry");
+            return nullptr;
+        }
+        if (!Drop)
+        {
+            const auto Linkage = CrossTuLinkOnce ? llvm::GlobalValue::LinkOnceODRLinkage : llvm::GlobalValue::InternalLinkage;
+            Drop = llvm::Function::Create(DropType, Linkage, DropName, &LlvmMod);
+            if (CrossTuLinkOnce)
+            {
+                Drop->setVisibility(llvm::GlobalValue::HiddenVisibility);
+                if (!LlvmMod.getTargetTriple().isOSBinFormatMachO())
+                {
+                    Drop->setComdat(LlvmMod.getOrInsertComdat(DropName));
+                }
+            }
+            Drop->addFnAttr(llvm::Attribute::NoUnwind);
+            llvm::IRBuilder<> DropBuilder(llvm::BasicBlock::Create(LlvmMod.getContext(), "entry", Drop));
+            ActiveBody = ContextBody;
+            ActiveFunction = Drop;
+            emitDrop(Type, {Drop->getArg(0U), alignmentOfType(Type)}, DropBuilder);
+            ActiveFunction = nullptr;
+            ActiveBody = nullptr;
+            INK_RETURN_IF(Failed, nullptr);
+            if (canEmit(DropBuilder))
+            {
+                DropBuilder.CreateRetVoid();
+            }
+        }
+        else if (CrossTuLinkOnce && Drop->hasLocalLinkage())
+        {
+            Drop->setLinkage(llvm::GlobalValue::LinkOnceODRLinkage);
+            Drop->setVisibility(llvm::GlobalValue::HiddenVisibility);
+            if (!LlvmMod.getTargetTriple().isOSBinFormatMachO())
+            {
+                Drop->setComdat(LlvmMod.getOrInsertComdat(DropName));
+            }
+        }
+        return Drop;
     }
 
     bool FunctionEmitter::emitDeclaredBody(llvm::Function& Fn, const hir::HirFuncBody& Body, sema::MachineLinkageKind Linkage)

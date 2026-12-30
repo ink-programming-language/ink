@@ -2,6 +2,13 @@
 
 #include <limits.h>
 
+enum
+{
+    INK_MS_PER_SEC = 1000ULL,
+    INK_NS_PER_MS = 1000000ULL,
+    INK_NS_PER_SEC = 1000000000ULL,
+};
+
 #if defined(_WIN32)
 static BOOL CALLBACK osInitQpcFrequency(PINIT_ONCE InitOnce, PVOID Parameter, PVOID* Context)
 {
@@ -26,7 +33,7 @@ uint64_t osMonotonicNowNs(void)
     QueryPerformanceCounter(&Counter);
     const uint64_t Sec = (uint64_t)Counter.QuadPart / (uint64_t)Freq.QuadPart;
     const uint64_t Rem = (uint64_t)Counter.QuadPart % (uint64_t)Freq.QuadPart;
-    return Sec * 1000000000ULL + (Rem * 1000000000ULL) / (uint64_t)Freq.QuadPart;
+    return Sec * INK_NS_PER_SEC + (Rem * INK_NS_PER_SEC) / (uint64_t)Freq.QuadPart;
 }
 #else
 void osLockInit(InkOsLock* Lock)
@@ -63,15 +70,15 @@ void osCondWaitMs(InkOsCond* Cond, InkOsLock* Lock, uint64_t Millis)
     const uint64_t MaxSignedSec = sizeof(time_t) == 4U ? (uint64_t)INT32_MAX : (uint64_t)INT64_MAX;
     const uint64_t CurSec = Ts.tv_sec > 0 ? (uint64_t)Ts.tv_sec : 0ULL;
     const uint64_t MaxAddSec = CurSec + 1ULL < MaxSignedSec ? (MaxSignedSec - CurSec - 1ULL) : 0ULL;
-    const uint64_t RawAddSec = Millis / 1000ULL;
+    const uint64_t RawAddSec = Millis / INK_MS_PER_SEC;
     const uint64_t AddSec = RawAddSec > MaxAddSec ? MaxAddSec : RawAddSec;
-    const uint64_t AddNs = RawAddSec > MaxAddSec ? 0ULL : (Millis % 1000ULL) * 1000000ULL;
+    const uint64_t AddNs = RawAddSec > MaxAddSec ? 0ULL : (Millis % INK_MS_PER_SEC) * INK_NS_PER_MS;
     Ts.tv_sec += (time_t)AddSec;
     Ts.tv_nsec += (long)AddNs;
-    if (Ts.tv_nsec >= 1000000000L)
+    if (Ts.tv_nsec >= (long)INK_NS_PER_SEC)
     {
         Ts.tv_sec += 1;
-        Ts.tv_nsec -= 1000000000L;
+        Ts.tv_nsec -= (long)INK_NS_PER_SEC;
     }
     pthread_cond_timedwait(Cond, Lock, &Ts);
 }
@@ -80,6 +87,6 @@ uint64_t osMonotonicNowNs(void)
 {
     struct timespec Ts;
     clock_gettime(CLOCK_MONOTONIC, &Ts);
-    return (uint64_t)Ts.tv_sec * 1000000000ULL + (uint64_t)Ts.tv_nsec;
+    return (uint64_t)Ts.tv_sec * INK_NS_PER_SEC + (uint64_t)Ts.tv_nsec;
 }
 #endif

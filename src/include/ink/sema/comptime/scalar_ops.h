@@ -18,7 +18,7 @@ namespace ink::sema
     // declaration identities when the linker cannot alias the pair.
     bool canCompareExternalSymbols(SemaSession& Session, hir::DefId Left, hir::DefId Right, core::SourceId Source, core::SourceRange Span);
 
-    std::optional<bool> evalHirOrdering(hir::HirBinaryOpKind Op, std::partial_ordering Ordering) noexcept;
+    using hir::evalHirOrdering;
 
     enum class IntegerBinaryOpError : std::uint8_t
     {

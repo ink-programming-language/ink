@@ -374,6 +374,8 @@ namespace ink::codegen
                 auto* Fn = getOrDeclareRuntime(*Entry);
                 INK_RETURN_IF(!Fn, ExpressionStatus::Failed);
                 auto* Call = Builder.CreateCall(Fn, {RawPtr});
+                Call->setCallingConv(Abi.toLlvmCallingConv(Entry->Signature.Abi));
+                Abi.applyNativeExtensions(*Call, Entry->Signature, Session.target());
                 llvm::Value* Result = Builder.getInt8(0);
                 if (Kind == hir::HirMutexOpKind::TryLock)
                 {

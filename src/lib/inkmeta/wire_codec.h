@@ -63,18 +63,88 @@ namespace ink::inkmeta::wire
 
     struct WireAtom
     {
+            using PayloadVariant = std::variant<std::monostate, bool, std::uint64_t, std::int64_t, std::string, LocalRef, std::uint32_t, WireEntityRef, WireOriginQualifiedRef, std::vector<std::uint8_t>, std::vector<WireAtom>, std::vector<WireField>>;
+
             AtomTag Tag = AtomTag::Null;
-            bool BoolVal = false;
-            std::uint64_t UnsignedVal = 0ULL;
-            std::int64_t SignedVal = 0LL;
-            std::string EnumOrStringVal;
-            LocalRef RefVal = LocalRef::null();
-            std::uint32_t NodeOrdinalVal = 0U;
-            WireEntityRef EntityVal;
-            WireOriginQualifiedRef QualifiedVal;
-            std::vector<std::uint8_t> RawBytesVal;
-            std::vector<WireAtom> SequenceVal;
-            std::vector<WireField> RecordVal;
+            PayloadVariant Payload{std::monostate{}};
+
+            bool asBool() const noexcept
+            {
+                const auto* Val = std::get_if<bool>(&Payload);
+                return Val != nullptr && *Val;
+            }
+
+            std::uint64_t asUnsigned() const noexcept
+            {
+                const auto* Val = std::get_if<std::uint64_t>(&Payload);
+                return Val != nullptr ? *Val : 0ULL;
+            }
+
+            std::int64_t asSigned() const noexcept
+            {
+                const auto* Val = std::get_if<std::int64_t>(&Payload);
+                return Val != nullptr ? *Val : 0LL;
+            }
+
+            std::string_view asEnum() const noexcept
+            {
+                const auto* Val = std::get_if<std::string>(&Payload);
+                return Val != nullptr ? std::string_view(*Val) : std::string_view{};
+            }
+
+            LocalRef asRef() const noexcept
+            {
+                const auto* Val = std::get_if<LocalRef>(&Payload);
+                return Val != nullptr ? *Val : LocalRef::null();
+            }
+
+            std::uint32_t asNodeOrdinal() const noexcept
+            {
+                const auto* Val = std::get_if<std::uint32_t>(&Payload);
+                return Val != nullptr ? *Val : 0U;
+            }
+
+            const WireEntityRef& asEntity() const noexcept
+            {
+                static const WireEntityRef Empty{};
+                const auto* Val = std::get_if<WireEntityRef>(&Payload);
+                return Val != nullptr ? *Val : Empty;
+            }
+
+            const WireOriginQualifiedRef& asQualified() const noexcept
+            {
+                static constexpr WireOriginQualifiedRef Empty{};
+                const auto* Val = std::get_if<WireOriginQualifiedRef>(&Payload);
+                return Val != nullptr ? *Val : Empty;
+            }
+
+            std::span<const std::uint8_t> asRawBytes() const noexcept
+            {
+                const auto* Val = std::get_if<std::vector<std::uint8_t>>(&Payload);
+                return Val != nullptr ? std::span<const std::uint8_t>(*Val) : std::span<const std::uint8_t>{};
+            }
+
+            std::span<const WireAtom> asSequence() const noexcept
+            {
+                const auto* Val = std::get_if<std::vector<WireAtom>>(&Payload);
+                return Val != nullptr ? std::span<const WireAtom>(*Val) : std::span<const WireAtom>{};
+            }
+
+            std::span<const WireField> asRecord() const noexcept
+            {
+                const auto* Val = std::get_if<std::vector<WireField>>(&Payload);
+                return Val != nullptr ? std::span<const WireField>(*Val) : std::span<const WireField>{};
+            }
+
+            std::vector<WireAtom>& mutableSequence() noexcept
+            {
+                return std::get<std::vector<WireAtom>>(Payload);
+            }
+
+            std::vector<WireField>& mutableRecord() noexcept
+            {
+                return std::get<std::vector<WireField>>(Payload);
+            }
 
             static WireAtom makeNull() noexcept;
             static WireAtom makeBool(bool Value) noexcept;
@@ -103,6 +173,81 @@ namespace ink::inkmeta::wire
     {
             std::string Name;
             WireAtom Value;
+    };
+
+    class WireFieldReader final
+    {
+        public:
+            explicit WireFieldReader(std::span<const WireField> Fields) noexcept
+                : Fields(Fields)
+            {
+            }
+
+            const WireAtom* find(std::string_view Name) const noexcept
+            {
+                const WireField* Entry = findField(Fields, Name);
+                return Entry != nullptr ? &Entry->Value : nullptr;
+            }
+
+            std::optional<bool> readBool(std::string_view Name) const noexcept
+            {
+                const WireAtom* Atom = find(Name);
+                return (Atom != nullptr && Atom->Tag == AtomTag::Bool) ? std::optional<bool>(Atom->asBool()) : std::nullopt;
+            }
+
+            std::optional<std::uint64_t> readUnsigned(std::string_view Name) const noexcept
+            {
+                const WireAtom* Atom = find(Name);
+                return (Atom != nullptr && Atom->Tag == AtomTag::Unsigned) ? std::optional<std::uint64_t>(Atom->asUnsigned()) : std::nullopt;
+            }
+
+            std::optional<std::string_view> readEnum(std::string_view Name) const noexcept
+            {
+                const WireAtom* Atom = find(Name);
+                return (Atom != nullptr && Atom->Tag == AtomTag::Enum) ? std::optional<std::string_view>(Atom->asEnum()) : std::nullopt;
+            }
+
+            std::optional<std::span<const WireAtom>> readSequence(std::string_view Name) const noexcept
+            {
+                const WireAtom* Atom = find(Name);
+                return (Atom != nullptr && Atom->Tag == AtomTag::Sequence) ? std::optional<std::span<const WireAtom>>(Atom->asSequence()) : std::nullopt;
+            }
+
+            std::optional<std::span<const WireField>> readRecord(std::string_view Name) const noexcept
+            {
+                const WireAtom* Atom = find(Name);
+                return (Atom != nullptr && Atom->Tag == AtomTag::Record) ? std::optional<std::span<const WireField>>(Atom->asRecord()) : std::nullopt;
+            }
+
+        private:
+            std::span<const WireField> Fields;
+    };
+
+    class WireFieldWriter final
+    {
+        public:
+            void reserve(std::size_t Count)
+            {
+                Fields.reserve(Count);
+            }
+
+            void add(std::string Name, WireAtom Value)
+            {
+                Fields.push_back({std::move(Name), std::move(Value)});
+            }
+
+            std::vector<WireField> take() noexcept
+            {
+                return std::move(Fields);
+            }
+
+            WireAtom finishRecord()
+            {
+                return WireAtom::makeRecord(std::move(Fields));
+            }
+
+        private:
+            std::vector<WireField> Fields;
     };
 
     struct WireNode

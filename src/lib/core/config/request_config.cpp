@@ -16,13 +16,6 @@ namespace ink::core
 {
     namespace
     {
-        std::size_t checkedConfigIndex(ConfigKind Kind)
-        {
-            const auto Index = static_cast<std::size_t>(Kind);
-            INK_REPORT_ICE_IF(Index >= static_cast<std::size_t>(ConfigKind::Count), DiagnosticEngine{}, DiagnosticKind::ConfigNotFound, {}, Index);
-            return Index;
-        }
-
         std::optional<RequestLimitInput> selectOverride(ConfigKind Kind, const ConfigEnvironmentSnapshot& EnvironmentSnapshot, const std::optional<std::string>& ManifestValue, const std::optional<std::string>& ExplicitValue)
         {
             INK_RETURN_IF(ExplicitValue.has_value(), RequestLimitInput{ConfigValueSource::ExplicitOverride, *ExplicitValue});
@@ -101,12 +94,12 @@ namespace ink::core
 
     void ConfigEnvironmentSnapshot::setRaw(ConfigKind Kind, std::optional<std::string> RawValue)
     {
-        Values[checkedConfigIndex(Kind)] = std::move(RawValue);
+        Values[detail::checkedConfigIndex(Kind)] = std::move(RawValue);
     }
 
     const std::optional<std::string>& ConfigEnvironmentSnapshot::rawValue(ConfigKind Kind) const
     {
-        return Values[checkedConfigIndex(Kind)];
+        return Values[detail::checkedConfigIndex(Kind)];
     }
 
     Diagnostic RequestConfigError::toDiagnostic() const

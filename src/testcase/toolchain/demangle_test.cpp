@@ -486,4 +486,91 @@ namespace ink::toolchain::test
             EXPECT_EQ(PtrDisp->Formatted, "func_invoke i32");
         }
     }
+
+    // Demangler decodes array and tuple const generic arguments recursively and rejects nested generic argument packs.
+    TEST(SymbolRoundTripTest, DecodesAggregateConstGenericArgsAndRejectsNestedPacks)
+    {
+        const std::vector<std::uint8_t> Decl = {3U, 1U, 'm', 0U, 8U, 'F', 'u', 'n', 'c', 't', 'i', 'o', 'n', 1U, 'f', 0U, 0U};
+
+        auto WrapInstance = [&](const std::vector<std::uint8_t>& InstanceBody)
+        {
+            std::vector<std::uint8_t> Instance = {3U, 1U};
+            core::appendFramed(Instance, Decl);
+            Instance.insert(Instance.end(), InstanceBody.begin(), InstanceBody.end());
+            std::vector<std::uint8_t> Payload;
+            core::appendFramed(Payload, Decl);
+            core::appendFramed(Payload, Instance);
+            Payload.insert(Payload.end(), {0U, 0U});
+            return Payload;
+        };
+
+        // 1) Array const generic arg: array[i32, 2] with values [10, 20].
+        {
+            std::vector<std::uint8_t> Body = {
+                1U, // 1 arg
+                static_cast<std::uint8_t>(core::symbol::GenericArgTag::Value),
+                static_cast<std::uint8_t>(core::symbol::TypeTag::Array), // Array
+                static_cast<std::uint8_t>(core::symbol::TypeTag::I32),   // Element: i32
+                2U,                                                      // Type array count = 2
+                2U,                                                      // Value element count = 2
+                10U,
+                0U,
+                0U,
+                0U,
+                20U,
+                0U,
+                0U,
+                0U,
+                0U, // forward modes count = 0
+            };
+            Lookup Symbols;
+            Symbols.Payload = WrapInstance(Body);
+            const auto Decoded = SymbolDemangler::parse(SymbolMangler::formatInkInternalSymbol("fn", Symbols.Payload), &Symbols);
+            ASSERT_TRUE(Decoded);
+            EXPECT_TRUE(Decoded->ResolvedFromMetadata);
+            EXPECT_EQ(Decoded->QualifiedName, "m.f[[10, 20]]");
+        }
+
+        // 2) Tuple const generic arg: tuple[i32, bool] with values (7, true).
+        {
+            std::vector<std::uint8_t> Body = {
+                1U, // 1 arg
+                static_cast<std::uint8_t>(core::symbol::GenericArgTag::Value),
+                static_cast<std::uint8_t>(core::symbol::TypeTag::Tuple), // Tuple
+                2U,                                                      // Type element count = 2
+                static_cast<std::uint8_t>(core::symbol::TypeTag::I32),   // i32
+                static_cast<std::uint8_t>(core::symbol::TypeTag::Bool),  // bool
+                2U,                                                      // Value element count = 2
+                7U,
+                0U,
+                0U,
+                0U,
+                1U, // true
+                0U, // forward modes count = 0
+            };
+            Lookup Symbols;
+            Symbols.Payload = WrapInstance(Body);
+            const auto Decoded = SymbolDemangler::parse(SymbolMangler::formatInkInternalSymbol("fn", Symbols.Payload), &Symbols);
+            ASSERT_TRUE(Decoded);
+            EXPECT_TRUE(Decoded->ResolvedFromMetadata);
+            EXPECT_EQ(Decoded->QualifiedName, "m.f[(7, true)]");
+        }
+
+        // 3) Nested GenericArgTag::Pack (tag 2 inside tag 2) is rejected.
+        {
+            std::vector<std::uint8_t> Body = {
+                1U, // 1 arg
+                2U, // GenericArgTag::Pack
+                1U, // 1 element in outer pack
+                2U, // Nested GenericArgTag::Pack (illegal)
+                0U,
+                0U,
+            };
+            Lookup Symbols;
+            Symbols.Payload = WrapInstance(Body);
+            const auto Decoded = SymbolDemangler::parse(SymbolMangler::formatInkInternalSymbol("fn", Symbols.Payload), &Symbols);
+            ASSERT_TRUE(Decoded);
+            EXPECT_FALSE(Decoded->ResolvedFromMetadata);
+        }
+    }
 } // namespace ink::toolchain::test

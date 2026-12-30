@@ -2,6 +2,7 @@
 #define INK_TOOLCHAIN_LINT_LINT_PASS_H
 
 #include "ink/core/diagnostic/diagnostic.h"
+#include "ink/core/diagnostic/lint_overrides.h"
 #include "ink/core/source/text_edit.h"
 #include "ink/hir/hir_module.h"
 #include "ink/sema/session/sema_session.h"
@@ -24,12 +25,7 @@ namespace ink::toolchain::lint
         StyleAndComplexity,
     };
 
-    enum class LintLevel : std::uint8_t
-    {
-        Allow,
-        Warn,
-        Deny,
-    };
+    using LintLevel = core::LintOverrideLevel;
 
     struct LintRuleMetadata
     {

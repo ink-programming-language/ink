@@ -8,23 +8,48 @@ namespace ink::target
 {
     namespace
     {
-        constexpr bool isKnownRiscVAbiFlag(std::string_view Flag) noexcept
+        struct RiscVAbiEntry
         {
-            return Flag == "ilp32" || Flag == "ilp32d" || Flag == "ilp32f" || Flag == "ilp32e" || Flag == "lp64" || Flag == "lp64d" || Flag == "lp64f" || Flag == "lp64q";
+                std::string_view Name;
+                TargetArch Arch;
+                bool Supported;
+                bool HardFloatDouble;
+        };
+
+        constexpr RiscVAbiEntry RiscVAbis[] = {
+            {"ilp32", TargetArch::RiscV32, true, false},
+            {"ilp32d", TargetArch::RiscV32, true, true},
+            {"ilp32f", TargetArch::RiscV32, false, false},
+            {"ilp32e", TargetArch::RiscV32, false, false},
+            {"lp64", TargetArch::RiscV64, true, false},
+            {"lp64d", TargetArch::RiscV64, true, true},
+            {"lp64f", TargetArch::RiscV64, false, false},
+            {"lp64q", TargetArch::RiscV64, false, false},
+        };
+
+        constexpr const RiscVAbiEntry* findRiscVAbi(std::string_view Flag) noexcept
+        {
+            for (const auto& Entry : RiscVAbis)
+            {
+                if (Entry.Name == Flag)
+                {
+                    return &Entry;
+                }
+            }
+            return nullptr;
         }
     } // namespace
 
     bool isSupportedRiscVAbiForArch(TargetArch Arch, std::string_view Flag) noexcept
     {
-        if (Arch == TargetArch::RiscV64)
-        {
-            return Flag == "lp64" || Flag == "lp64d";
-        }
-        if (Arch == TargetArch::RiscV32)
-        {
-            return Flag == "ilp32" || Flag == "ilp32d";
-        }
-        return false;
+        const auto* Entry = findRiscVAbi(Flag);
+        return Entry != nullptr && Entry->Supported && Entry->Arch == Arch;
+    }
+
+    bool isRiscVHardFloatDoubleAbiName(std::string_view Flag) noexcept
+    {
+        const auto* Entry = findRiscVAbi(Flag);
+        return Entry != nullptr && Entry->HardFloatDouble;
     }
 
     RiscVAbiValidation validateRiscVAbiFlags(TargetArch Arch, std::span<const std::string> AbiFlags) noexcept
@@ -36,7 +61,7 @@ namespace ink::target
         RiscVAbiValidation Result;
         for (const std::string& Flag : AbiFlags)
         {
-            if (!isKnownRiscVAbiFlag(Flag))
+            if (findRiscVAbi(Flag) == nullptr)
             {
                 continue;
             }
@@ -124,8 +149,7 @@ namespace ink::target
 
     bool TargetContext::isRiscVHardFloatDoubleAbi() const noexcept
     {
-        const std::string_view Abi = riscvAbiName();
-        return Abi == "ilp32d" || Abi == "lp64d";
+        return isRiscVHardFloatDoubleAbiName(riscvAbiName());
     }
 
     bool TargetContext::supportsCallingConvention(CallingConvention Convention) const noexcept
@@ -260,38 +284,26 @@ namespace ink::target
 
     std::string TargetContext::formatTriple() const
     {
-        std::string ArchStr = "unknown";
-        switch (Arch)
+        const std::string_view ArchStr = targetArchTripleName(Arch, Order);
+        if (ArchStr.empty())
         {
-        case TargetArch::X86_64:
-            ArchStr = "x86_64";
-            break;
-        case TargetArch::X86:
-            ArchStr = "i686";
-            break;
-        case TargetArch::AArch64:
-            ArchStr = "aarch64";
-            break;
-        case TargetArch::RiscV64:
-            ArchStr = "riscv64";
-            break;
-        case TargetArch::RiscV32:
-            ArchStr = "riscv32";
-            break;
-        default:
-            break;
+            return {};
         }
+        const std::string_view Env = AbiEnvironment.empty() ? defaultAbiEnvironmentForOS(OS) : std::string_view(AbiEnvironment);
         switch (OS)
         {
         case TargetOS::Windows:
-            return ArchStr + "-pc-windows-" + (AbiEnvironment.empty() ? std::string(MsvcAbiEnvironment) : AbiEnvironment);
+            return std::string(ArchStr) + "-pc-windows-" + std::string(Env);
         case TargetOS::MacOS:
-            return ArchStr + "-apple-darwin";
+            return std::string(ArchStr) + "-apple-darwin";
         case TargetOS::Linux:
-            return ArchStr + "-unknown-linux-" + (AbiEnvironment.empty() ? std::string(GnuAbiEnvironment) : AbiEnvironment);
-        default:
-            return ArchStr + "-unknown-none";
+            return std::string(ArchStr) + "-unknown-linux-" + std::string(Env);
+        case TargetOS::None:
+            return std::string(ArchStr) + "-unknown-none-elf";
+        case TargetOS::Unknown:
+            return {};
         }
+        return {};
     }
 
     std::vector<std::string> TargetContext::normalizeSortedUnique(std::vector<std::string> Items)

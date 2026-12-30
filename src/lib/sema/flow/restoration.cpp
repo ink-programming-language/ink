@@ -1,4 +1,5 @@
 #include "ink/sema/flow/flow_analyzer.h"
+#include "place_walk.h"
 
 #include "ink/core/name/name_pool.h"
 #include "ink/core/support/macro_utils.h"
@@ -47,16 +48,16 @@ namespace ink::sema
             {
                 return possibleLocations(Deref->PtrExpr, Addresses);
             }
-            const auto Project = [&](const hir::HirExpr* Base, std::optional<std::uint64_t> Component)
+            if (const auto Step = detail::peelPlaceProjection(Session, Expr); Step && !Step->IsSliceIndex)
             {
                 AddressSet Result;
-                for (auto Path : possibleLocations(Base, Addresses, true))
+                for (auto Path : possibleLocations(Step->Base, Addresses, true))
                 {
                     if (!Path.UnknownSuffix && (Path.Slot.valid() || Path.Global.valid()))
                     {
-                        if (Component)
+                        if (Step->Component)
                         {
-                            Path.Components.push_back(*Component);
+                            Path.Components.push_back(*Step->Component);
                         }
                         else
                         {
@@ -66,29 +67,12 @@ namespace ink::sema
                     Result.insert(std::move(Path));
                 }
                 return Result;
-            };
-            if (const auto* Field = hir::dynCast<hir::HirFieldAccessExpr>(Expr))
-            {
-                return Project(Field->Base, Field->FieldIndex);
-            }
-            if (const auto* Element = hir::dynCast<hir::HirTupleElementExpr>(Expr))
-            {
-                return Project(Element->Base, Element->ElementIndex);
-            }
-            if (const auto* Index = hir::dynCast<hir::HirArrayOrSliceIndexExpr>(Expr); Index && Session.typeTable().get(Index->Base->type()).Kind == hir::SemTypeKind::Array)
-            {
-                const auto* Number = hir::dynCast<hir::HirConstValExpr>(Index->IndexExpr);
-                return Project(Index->Base, Number ? readConstantIndex(Session, Number->Value) : std::nullopt);
             }
             return {ObjectPath{}};
         }
-        if (const auto* Address = hir::dynCast<hir::HirAddressOfExpr>(Expr))
+        if (const hir::HirExpr* Place = detail::addressPlaceOperand(Expr))
         {
-            return possibleLocations(Address->PlaceExpr, Addresses, true);
-        }
-        if (const auto* Bind = hir::dynCast<hir::HirBindRefExpr>(Expr))
-        {
-            return possibleLocations(Bind->TargetPlace, Addresses, true);
+            return possibleLocations(Place, Addresses, true);
         }
         if (const auto* New = hir::dynCast<hir::HirPlacementNewExpr>(Expr))
         {

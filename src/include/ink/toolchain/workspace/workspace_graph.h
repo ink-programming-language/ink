@@ -2,6 +2,7 @@
 #define INK_TOOLCHAIN_WORKSPACE_WORKSPACE_GRAPH_H
 
 #include "ink/core/diagnostic/diagnostic.h"
+#include "ink/core/name/module_names.h"
 #include "ink/core/diagnostic/lint_overrides.h"
 #include "ink/core/support/cancellation.h"
 #include "ink/core/support/version.h"
@@ -39,7 +40,7 @@ namespace ink::toolchain::workspace
     {
             std::uint32_t NodeIndex = 0;
             std::string PackageName;
-            std::string PackageSemVer = "0.1.0";
+            std::string PackageSemVer = std::string(core::DefaultPackageSemVer);
             std::filesystem::path PackageRootDir;
             driver::DriverBootstrapMode BootstrapMode = driver::DriverBootstrapMode::Normal;
             bool IsExecutableRoot = false;
@@ -64,7 +65,7 @@ namespace ink::toolchain::workspace
     struct PackageSpecInput
     {
             std::string PackageName;
-            std::string PackageSemVer = "0.1.0";
+            std::string PackageSemVer = std::string(core::DefaultPackageSemVer);
             std::filesystem::path PackageRootDir;
             driver::DriverBootstrapMode BootstrapMode = driver::DriverBootstrapMode::Normal;
             bool IsExecutableRoot = false;
@@ -201,6 +202,8 @@ namespace ink::toolchain::workspace
             // Optional list of package names whose locked versions should be refreshed (ink pkg update).
             std::vector<std::string> ForceUpdatePackages;
             bool ForceUpdateAll = false;
+            // Optional in-memory manifest text overrides (canonical forward-slash path -> TOML content) committed atomically alongside ink.lock.
+            std::unordered_map<std::string, std::string> ManifestContentOverrides;
     };
 
     class WorkspaceResolver final
@@ -234,6 +237,7 @@ namespace ink::toolchain::workspace
     };
 
     void registerWorkspacePlanOptions(cli::OptionParser& Parser, BuildPlanOptions& Plan, WorkspacePlanParseState& State, WorkspacePlanRegisterOptions Options = {});
+    std::expected<std::string, core::Diagnostic> resolveWorkspaceTargetDir(const std::optional<std::string>& TargetDirOverride, const std::optional<std::string>& ManifestOverride, std::string_view WorkingDirectory, const std::optional<std::string>& ResolvedWorkspaceRoot = std::nullopt);
 } // namespace ink::toolchain::workspace
 
 #endif

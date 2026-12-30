@@ -179,12 +179,26 @@ namespace ink::codegen
             return CompileUnit;
         }
         llvm::DIScope* Current = CompileUnit;
+        std::string Prefix;
         std::string_view Remaining = ModInfo->canonicalPath();
         while (!Remaining.empty())
         {
             const std::size_t Dot = Remaining.find('.');
             const std::string_view Segment = Dot == std::string_view::npos ? Remaining : Remaining.substr(0U, Dot);
-            Current = Builder->createNameSpace(Current, Segment, false);
+            if (!Prefix.empty())
+            {
+                Prefix.push_back('.');
+            }
+            Prefix.append(Segment);
+            if (const auto NsIt = ScopesByNamespacePath.find(Prefix); NsIt != ScopesByNamespacePath.end())
+            {
+                Current = NsIt->second;
+            }
+            else
+            {
+                Current = Builder->createNameSpace(Current, Segment, false);
+                ScopesByNamespacePath.emplace(Prefix, Current);
+            }
             if (Dot == std::string_view::npos)
             {
                 break;
@@ -316,10 +330,40 @@ namespace ink::codegen
         return Created;
     }
 
+    llvm::DIType* DebugInfoEmitter::u8DebugType()
+    {
+        if (CachedU8Type == nullptr)
+        {
+            CachedU8Type = Builder->createBasicType("u8", 8U, llvm::dwarf::DW_ATE_unsigned);
+        }
+        return CachedU8Type;
+    }
+
+    llvm::DIType* DebugInfoEmitter::usizeDebugType()
+    {
+        if (CachedUSizeType == nullptr)
+        {
+            CachedUSizeType = Builder->createBasicType("usize", static_cast<std::uint64_t>(Session.target().pointerWidth()), llvm::dwarf::DW_ATE_unsigned);
+        }
+        return CachedUSizeType;
+    }
+
+    llvm::DIType* DebugInfoEmitter::voidPtrDebugType()
+    {
+        if (CachedVoidPtrType == nullptr)
+        {
+            const std::uint64_t PtrBits = static_cast<std::uint64_t>(Session.target().pointerWidth());
+            const std::uint32_t PtrAlignBits = static_cast<std::uint32_t>(Session.target().pointerAlignment() * 8U);
+            CachedVoidPtrType = Builder->createPointerType(nullptr, PtrBits, PtrAlignBits);
+        }
+        return CachedVoidPtrType;
+    }
+
     llvm::DIType* DebugInfoEmitter::createTypeImpl(hir::TypeId Type)
     {
         const hir::SemType& Info = Session.typeTable().get(Type);
         const std::uint64_t PtrBits = static_cast<std::uint64_t>(Session.target().pointerWidth());
+        const std::uint32_t PtrAlignBits = static_cast<std::uint32_t>(Session.target().pointerAlignment() * 8U);
         const auto* Layout = Session.layoutTable().findLayout(Type);
         const std::uint64_t SizeBits = Layout != nullptr ? Layout->ByteSize * 8U : 0U;
         const std::uint32_t AlignBits = Layout != nullptr ? static_cast<std::uint32_t>(Layout->ByteAlign * 8U) : 8U;
@@ -340,47 +384,34 @@ namespace ink::codegen
         case hir::SemTypeKind::Float32:
         case hir::SemTypeKind::Float64:
             {
-                const std::uint64_t Bits = (Info.Kind == hir::SemTypeKind::ISize || Info.Kind == hir::SemTypeKind::USize) ? PtrBits : (Info.Kind == hir::SemTypeKind::Float32 ? 32U : (Info.Kind == hir::SemTypeKind::Float64 ? 64U : static_cast<std::uint64_t>(Info.BitWidth)));
-                std::string Name;
-                if (Info.Kind == hir::SemTypeKind::ISize)
+                if (Info.Kind == hir::SemTypeKind::UInt && Info.BitWidth == 8U)
                 {
-                    Name = "isize";
+                    return u8DebugType();
                 }
-                else if (Info.Kind == hir::SemTypeKind::USize)
+                if (Info.Kind == hir::SemTypeKind::USize)
                 {
-                    Name = "usize";
+                    return usizeDebugType();
                 }
-                else if (Info.Kind == hir::SemTypeKind::Float32 || Info.Kind == hir::SemTypeKind::Float64)
-                {
-                    Name = "f" + std::to_string(Bits);
-                }
-                else if (Info.Kind == hir::SemTypeKind::Int)
-                {
-                    Name = "i" + std::to_string(Bits);
-                }
-                else
-                {
-                    Name = "u" + std::to_string(Bits);
-                }
-                return Builder->createBasicType(Name, Bits, dwarfEncodingForBuiltin(Info.Kind));
+                const std::uint64_t Bits = Info.Kind == hir::SemTypeKind::ISize ? PtrBits : (Info.Kind == hir::SemTypeKind::Float32 ? 32U : (Info.Kind == hir::SemTypeKind::Float64 ? 64U : static_cast<std::uint64_t>(Info.BitWidth)));
+                const std::string_view Name = hir::TypeTable::builtinName(Info);
+                return Builder->createBasicType(Name.empty() ? "scalar" : Name, Bits, dwarfEncodingForBuiltin(Info.Kind));
             }
         case hir::SemTypeKind::String:
             {
-                llvm::DIType* U8PtrTy = Builder->createPointerType(Builder->createBasicType("u8", 8U, llvm::dwarf::DW_ATE_unsigned), PtrBits, static_cast<std::uint32_t>(PtrBits));
-                llvm::DIType* UsizeTy = Builder->createBasicType("usize", PtrBits, llvm::dwarf::DW_ATE_unsigned);
-                auto* DataMember = Builder->createMemberType(CompileUnit, "data", FallbackFile, 0U, PtrBits, static_cast<std::uint32_t>(PtrBits), 0U, llvm::DINode::FlagZero, U8PtrTy);
-                auto* LenMember = Builder->createMemberType(CompileUnit, "tagged_len", FallbackFile, 0U, PtrBits, static_cast<std::uint32_t>(PtrBits), PtrBits, llvm::DINode::FlagZero, UsizeTy);
-                return Builder->createStructType(CompileUnit, "string", FallbackFile, 0U, PtrBits * 2U, static_cast<std::uint32_t>(PtrBits), llvm::DINode::FlagZero, nullptr, Builder->getOrCreateArray({DataMember, LenMember}));
+                llvm::DIType* U8PtrTy = Builder->createPointerType(u8DebugType(), PtrBits, PtrAlignBits);
+                auto* DataMember = Builder->createMemberType(CompileUnit, "data", FallbackFile, 0U, PtrBits, PtrAlignBits, 0U, llvm::DINode::FlagZero, U8PtrTy);
+                auto* LenMember = Builder->createMemberType(CompileUnit, "tagged_len", FallbackFile, 0U, PtrBits, PtrAlignBits, PtrBits, llvm::DINode::FlagZero, usizeDebugType());
+                return Builder->createStructType(CompileUnit, "string", FallbackFile, 0U, PtrBits * 2U, PtrAlignBits, llvm::DINode::FlagZero, nullptr, Builder->getOrCreateArray({DataMember, LenMember}));
             }
         case hir::SemTypeKind::Pointer:
         case hir::SemTypeKind::Reference:
             {
                 if (hir::isInterfaceHandle(Session.typeTable(), Info))
                 {
-                    llvm::DIType* VoidPtrTy = Builder->createPointerType(nullptr, PtrBits, static_cast<std::uint32_t>(PtrBits));
-                    auto* DataMember = Builder->createMemberType(CompileUnit, "data", FallbackFile, 0U, PtrBits, static_cast<std::uint32_t>(PtrBits), 0U, llvm::DINode::FlagZero, VoidPtrTy);
-                    auto* TableMember = Builder->createMemberType(CompileUnit, "itable", FallbackFile, 0U, PtrBits, static_cast<std::uint32_t>(PtrBits), PtrBits, llvm::DINode::FlagZero, VoidPtrTy);
-                    return Builder->createStructType(CompileUnit, "ink_interface_ref", FallbackFile, 0U, PtrBits * 2U, static_cast<std::uint32_t>(PtrBits), llvm::DINode::FlagZero, nullptr, Builder->getOrCreateArray({DataMember, TableMember}));
+                    llvm::DIType* VoidPtrTy = voidPtrDebugType();
+                    auto* DataMember = Builder->createMemberType(CompileUnit, "data", FallbackFile, 0U, PtrBits, PtrAlignBits, 0U, llvm::DINode::FlagZero, VoidPtrTy);
+                    auto* TableMember = Builder->createMemberType(CompileUnit, "itable", FallbackFile, 0U, PtrBits, PtrAlignBits, PtrBits, llvm::DINode::FlagZero, VoidPtrTy);
+                    return Builder->createStructType(CompileUnit, "ink_interface_ref", FallbackFile, 0U, PtrBits * 2U, PtrAlignBits, llvm::DINode::FlagZero, nullptr, Builder->getOrCreateArray({DataMember, TableMember}));
                 }
                 llvm::DIType* Pointee = getOrCreateType(Info.ElementType);
                 if (Info.IsConstQual && Pointee != nullptr)
@@ -389,9 +420,9 @@ namespace ink::codegen
                 }
                 if (Info.Kind == hir::SemTypeKind::Reference)
                 {
-                    return Builder->createReferenceType(llvm::dwarf::DW_TAG_reference_type, Pointee, PtrBits, static_cast<std::uint32_t>(PtrBits));
+                    return Builder->createReferenceType(llvm::dwarf::DW_TAG_reference_type, Pointee, PtrBits, PtrAlignBits);
                 }
-                return Builder->createPointerType(Pointee, PtrBits, static_cast<std::uint32_t>(PtrBits));
+                return Builder->createPointerType(Pointee, PtrBits, PtrAlignBits);
             }
         case hir::SemTypeKind::Array:
             {
@@ -402,11 +433,10 @@ namespace ink::codegen
             }
         case hir::SemTypeKind::Slice:
             {
-                llvm::DIType* PtrTy = Builder->createPointerType(getOrCreateType(Info.ElementType), PtrBits, static_cast<std::uint32_t>(PtrBits));
-                llvm::DIType* UsizeTy = Builder->createBasicType("usize", PtrBits, llvm::dwarf::DW_ATE_unsigned);
-                auto* DataMember = Builder->createMemberType(CompileUnit, "data", FallbackFile, 0U, PtrBits, static_cast<std::uint32_t>(PtrBits), 0U, llvm::DINode::FlagZero, PtrTy);
-                auto* CountMember = Builder->createMemberType(CompileUnit, "count", FallbackFile, 0U, PtrBits, static_cast<std::uint32_t>(PtrBits), PtrBits, llvm::DINode::FlagZero, UsizeTy);
-                return Builder->createStructType(CompileUnit, Info.IsConstQual ? "slice" : "mut_slice", FallbackFile, 0U, PtrBits * 2U, static_cast<std::uint32_t>(PtrBits), llvm::DINode::FlagZero, nullptr, Builder->getOrCreateArray({DataMember, CountMember}));
+                llvm::DIType* PtrTy = Builder->createPointerType(getOrCreateType(Info.ElementType), PtrBits, PtrAlignBits);
+                auto* DataMember = Builder->createMemberType(CompileUnit, "data", FallbackFile, 0U, PtrBits, PtrAlignBits, 0U, llvm::DINode::FlagZero, PtrTy);
+                auto* CountMember = Builder->createMemberType(CompileUnit, "count", FallbackFile, 0U, PtrBits, PtrAlignBits, PtrBits, llvm::DINode::FlagZero, usizeDebugType());
+                return Builder->createStructType(CompileUnit, Info.IsConstQual ? "slice" : "mut_slice", FallbackFile, 0U, PtrBits * 2U, PtrAlignBits, llvm::DINode::FlagZero, nullptr, Builder->getOrCreateArray({DataMember, CountMember}));
             }
         case hir::SemTypeKind::Function:
             {
@@ -415,32 +445,35 @@ namespace ink::codegen
                     if (hir::isSingleSlotFunction(*Info.FuncSig))
                     {
                         llvm::DISubroutineType* Sub = createSubroutineType(*Info.FuncSig);
-                        return Builder->createPointerType(Sub, PtrBits, static_cast<std::uint32_t>(PtrBits));
+                        return Builder->createPointerType(Sub, PtrBits, PtrAlignBits);
                     }
                     const std::uint64_t StorageBytes = funcValueStorageBytes(Session.target());
                     const std::uint64_t StorageBits = StorageBytes * 8U;
-                    llvm::DIType* U8Ty = Builder->createBasicType("u8", 8U, llvm::dwarf::DW_ATE_unsigned);
+                    const std::uint32_t FuncAlignBits = static_cast<std::uint32_t>(hir::funcValueStorageAlign(Session.target()) * 8U);
                     auto* Subrange = Builder->getOrCreateSubrange(0, static_cast<std::int64_t>(StorageBytes));
-                    llvm::DIType* StorageArrTy = Builder->createArrayType(StorageBits, 8U, U8Ty, Builder->getOrCreateArray({Subrange}));
-                    llvm::DIType* VoidPtrTy = Builder->createPointerType(nullptr, PtrBits, static_cast<std::uint32_t>(PtrBits));
+                    llvm::DIType* StorageArrTy = Builder->createArrayType(StorageBits, 8U, u8DebugType(), Builder->getOrCreateArray({Subrange}));
                     auto* StorageMember = Builder->createMemberType(CompileUnit, "storage", FallbackFile, 0U, StorageBits, 8U, 0U, llvm::DINode::FlagZero, StorageArrTy);
-                    auto* VtableMember = Builder->createMemberType(CompileUnit, "vtable_ptr", FallbackFile, 0U, PtrBits, static_cast<std::uint32_t>(PtrBits), StorageBits, llvm::DINode::FlagZero, VoidPtrTy);
-                    return Builder->createStructType(CompileUnit, "ink_func_value", FallbackFile, 0U, StorageBits + PtrBits, static_cast<std::uint32_t>(PtrBits), llvm::DINode::FlagZero, nullptr, Builder->getOrCreateArray({StorageMember, VtableMember}));
+                    auto* VtableMember = Builder->createMemberType(CompileUnit, "vtable_ptr", FallbackFile, 0U, PtrBits, PtrAlignBits, StorageBits, llvm::DINode::FlagZero, voidPtrDebugType());
+                    return Builder->createStructType(CompileUnit, "ink_func_value", FallbackFile, 0U, StorageBits + PtrBits, FuncAlignBits, llvm::DINode::FlagZero, nullptr, Builder->getOrCreateArray({StorageMember, VtableMember}));
                 }
-                return Builder->createPointerType(nullptr, PtrBits, static_cast<std::uint32_t>(PtrBits));
+                return voidPtrDebugType();
             }
         case hir::SemTypeKind::Tuple:
+        case hir::SemTypeKind::Closure:
             {
-                llvm::DICompositeType* Placeholder = Builder->createStructType(CompileUnit, "tuple", FallbackFile, 0U, SizeBits, AlignBits, llvm::DINode::FlagZero, nullptr, llvm::DINodeArray{});
+                const std::string Name = Info.Kind == hir::SemTypeKind::Tuple ? std::string("tuple") : ("closure#" + std::to_string(Type.Index));
+                llvm::DICompositeType* Placeholder = Builder->createStructType(CompileUnit, Name, FallbackFile, 0U, SizeBits, AlignBits, llvm::DINode::FlagZero, nullptr, llvm::DINodeArray{});
                 TypesById[Type.Index] = Placeholder;
                 std::vector<llvm::Metadata*> Members;
                 if (Layout != nullptr)
                 {
+                    Members.reserve(Layout->Fields.size());
                     for (std::size_t I = 0U; I < Layout->Fields.size(); ++I)
                     {
                         const auto& Field = Layout->Fields[I];
+                        const std::string FieldName = (Info.Kind == hir::SemTypeKind::Closure && Field.Name != core::NAME_None) ? std::string(core::NamePool::instance().text(Field.Name)) : ("_" + std::to_string(I));
                         llvm::DIType* FieldTy = getOrCreateType(Field.FieldType);
-                        Members.push_back(Builder->createMemberType(Placeholder, "_" + std::to_string(I), FallbackFile, 0U, Field.ByteSize * 8U, static_cast<std::uint32_t>(Field.EffectiveAlign * 8U), Field.ByteOffset * 8U, llvm::DINode::FlagZero, FieldTy));
+                        Members.push_back(Builder->createMemberType(Placeholder, FieldName, FallbackFile, 0U, Field.ByteSize * 8U, static_cast<std::uint32_t>(Field.EffectiveAlign * 8U), Field.ByteOffset * 8U, llvm::DINode::FlagZero, FieldTy));
                     }
                 }
                 Builder->replaceArrays(Placeholder, Builder->getOrCreateArray(Members));
@@ -450,7 +483,12 @@ namespace ink::codegen
         case hir::SemTypeKind::NominalInstance:
             {
                 const auto* Header = Info.NominalDef.valid() ? Session.findLoadedDeclHeader(Info.NominalDef) : nullptr;
-                const std::string Name = (Header != nullptr && Header->Name != core::NAME_None) ? std::string(core::NamePool::instance().text(Header->Name)) : ("nominal." + std::to_string(Type.Index));
+                std::string Name = (Header != nullptr && Header->Name != core::NAME_None) ? std::string(core::NamePool::instance().text(Header->Name)) : ("nominal." + std::to_string(Type.Index));
+                if (Info.Kind == hir::SemTypeKind::NominalInstance && Header != nullptr && Header->Name != core::NAME_None)
+                {
+                    Name.push_back('#');
+                    Name.append(std::to_string(Type.Index));
+                }
                 llvm::DIFile* File = Header != nullptr ? getOrCreateFile(Header->Origin.Source) : FallbackFile;
                 const LineCol Pos = Header != nullptr ? resolveLineColumn(Header->Origin.Source, Header->Origin.Span) : LineCol{};
                 llvm::DIScope* Scope = Header != nullptr ? getOrCreateModuleScope(sema::ModuleId{Header->Def.ModuleIndex}) : static_cast<llvm::DIScope*>(CompileUnit);
@@ -462,7 +500,17 @@ namespace ink::codegen
                     {
                         Underlying = Builder->createBasicType("i" + std::to_string(EnumBits), EnumBits, llvm::dwarf::DW_ATE_signed);
                     }
-                    return Builder->createEnumerationType(Scope, Name, File, Pos.Line, EnumBits, AlignBits, llvm::DINodeArray{}, Underlying);
+                    std::vector<llvm::Metadata*> Enumerators;
+                    if (const auto* NominalInfo = Session.layoutTable().findNominalInfo(Type))
+                    {
+                        Enumerators.reserve(NominalInfo->EnumVariants.size());
+                        for (const auto& Variant : NominalInfo->EnumVariants)
+                        {
+                            const std::string_view VariantName = Variant.Name != core::NAME_None ? core::NamePool::instance().text(Variant.Name) : std::string_view("variant");
+                            Enumerators.push_back(Builder->createEnumerator(VariantName, Variant.DiscriminantBits, !Variant.IsSigned));
+                        }
+                    }
+                    return Builder->createEnumerationType(Scope, Name, File, Pos.Line, EnumBits, AlignBits, Builder->getOrCreateArray(Enumerators), Underlying);
                 }
                 const bool IsUnion = (Header != nullptr && Header->Kind == sema::SemDeclKind::Union) || (Layout != nullptr && Layout->IsUnion);
                 llvm::DICompositeType* Composite = IsUnion ? Builder->createUnionType(Scope, Name, File, Pos.Line, SizeBits, AlignBits, llvm::DINode::FlagZero, llvm::DINodeArray{}) : Builder->createStructType(Scope, Name, File, Pos.Line, SizeBits, AlignBits, llvm::DINode::FlagZero, nullptr, llvm::DINodeArray{});

@@ -8,21 +8,12 @@
 #include "ink/inkmeta/container_reader.h"
 #include "ink/inkmeta/manifest_lite.h"
 #include "ink/inkmeta/meta_format.h"
+#include "ink/inkmeta/package_metadata_store.h"
 
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
 #include <unordered_set>
-
-#if defined(_WIN32)
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#endif
 
 namespace ink::toolchain::workspace
 {
@@ -60,53 +51,6 @@ namespace ink::toolchain::workspace
             return std::string(Candidate);
         }
 
-        // Collects all UUID hex strings actively leased or being written inside `<dir>/.inkmeta.leases/`.
-        std::unordered_set<std::string> collectActiveLeasedUuids(const fs::path& ManifestDir)
-        {
-            std::unordered_set<std::string> Active;
-            const fs::path LeaseDir = ManifestDir / ".inkmeta.leases";
-            std::error_code Ec;
-            if (!fs::is_directory(LeaseDir, Ec) || Ec)
-            {
-                return Active;
-            }
-            for (const auto& Entry : fs::directory_iterator(LeaseDir, Ec))
-            {
-                if (Ec)
-                {
-                    break;
-                }
-                if (!Entry.is_regular_file(Ec) || Ec)
-                {
-                    Ec.clear();
-                    continue;
-                }
-                const std::string Name = utf8Path(Entry.path().filename());
-                if (Name.size() >= 32U && (Name.ends_with(".lease") || Name.ends_with(".writing")))
-                {
-                    const std::string_view Prefix = std::string_view(Name).substr(0U, 32U);
-                    if (is32LowerHex(Prefix))
-                    {
-#if defined(_WIN32)
-                        // On Windows, GenerationLease opens with FILE_FLAG_DELETE_ON_CLOSE without FILE_SHARE_WRITE.
-                        // If a stale crash-left file can be opened exclusively for write, it is no longer held.
-                        if (Name.ends_with(".lease"))
-                        {
-                            HANDLE Probe = CreateFileW(Entry.path().c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-                            if (Probe != INVALID_HANDLE_VALUE)
-                            {
-                                CloseHandle(Probe);
-                                continue;
-                            }
-                        }
-#endif
-                        Active.emplace(Prefix);
-                    }
-                }
-            }
-            return Active;
-        }
-
         std::optional<std::string> readLiveManifestUuidHex(const fs::path& InkMetaPath)
         {
             const std::string Utf8 = utf8Path(InkMetaPath);
@@ -137,7 +81,7 @@ namespace ink::toolchain::workspace
                 return true;
             }
 
-            const auto ActiveLeases = collectActiveLeasedUuids(DirPath);
+            const auto ActiveLeases = inkmeta::GenerationLease::collectActiveLeasedUuids(DirPath);
             bool FullyCleared = true;
             std::vector<fs::path> Children;
             for (const auto& Entry : fs::directory_iterator(DirPath, Ec))
@@ -148,7 +92,7 @@ namespace ink::toolchain::workspace
             for (const fs::path& Child : Children)
             {
                 const std::string Name = utf8Path(Child.filename());
-                if (Name == ".inkmeta.leases" && !ActiveLeases.empty())
+                if (Name == inkmeta::GenerationLease::LeaseDirName && !ActiveLeases.empty())
                 {
                     FullyCleared = false;
                     continue;
@@ -382,7 +326,7 @@ namespace ink::toolchain::workspace
             const fs::path Dir = MetaFile.parent_path();
             const std::string Stem = utf8Path(MetaFile.stem());
             const auto LiveUuid = readLiveManifestUuidHex(MetaFile);
-            const auto ActiveLeases = collectActiveLeasedUuids(Dir);
+            const auto ActiveLeases = inkmeta::GenerationLease::collectActiveLeasedUuids(Dir);
 
             std::vector<fs::path> Candidates;
             for (const auto& Entry : fs::directory_iterator(Dir, Ec))

@@ -98,10 +98,13 @@ namespace ink::codegen
             llvm::Function* createReflectHelper(std::string_view Role, llvm::FunctionType* Type);
 
             llvm::GlobalVariable* getOrDeclareGlobalVar(const hir::HirGlobalVar& Global, sema::MachineLinkageKind Linkage, frontend::ast::VisibilityKind SourceVisibility = frontend::ast::VisibilityKind::Public, std::string_view LlvmNameOverride = {});
+            bool emitGlobalInitializer(llvm::GlobalVariable& Declaration, const hir::HirGlobalVar& Global, sema::MachineLinkageKind Linkage);
             llvm::GlobalVariable* emitGlobalVar(const hir::HirGlobalVar& Global, sema::MachineLinkageKind Linkage, frontend::ast::VisibilityKind SourceVisibility = frontend::ast::VisibilityKind::Public);
             llvm::GlobalVariable* findDeclaredGlobal(hir::DefId GlobalDef, const hir::MonomorphKey* Host) const noexcept;
+            llvm::GlobalVariable* resolveDeclaredGlobal(hir::DefId GlobalDef, const hir::MonomorphKey* Host, std::uint32_t DirectFieldOrdinal = hir::HirGlobalVar::InvalidFieldOrdinal) const;
             void registerDeclaredGlobal(hir::DefId GlobalDef, const hir::MonomorphKey* Host, llvm::GlobalVariable* Value);
             llvm::Function* findDeclaredFunction(const sema::BodyLookupKey& Key) const noexcept;
+            llvm::Function* resolveDeclaredFunction(hir::DefId FuncDef, const hir::MonomorphKey* Instance, std::uint32_t WrapLayerDepth = 0U, hir::SynthLifecycleTag SynthTag = hir::SynthLifecycleTag::None) const;
             void registerDeclaredFunction(const sema::BodyLookupKey& Key, llvm::Function* Value);
             llvm::Constant* emitStaticStringConstant(std::string_view Utf8Text);
             llvm::Type* planInitializerType(hir::ConstValId ValId, hir::TypeId ExpectedType);
@@ -166,8 +169,6 @@ namespace ink::codegen
 
         private:
             const sema::TypeDescRecord& typeDescriptor(hir::TypeId Type);
-            friend std::expected<void, core::Diagnostic> emitCheckedModules(llvm::Module&, sema::SemaSession&, const sema::SymbolMangler&, const sema::SemaCompileOutput&, std::span<const inkmeta::NativeProviderBinding>, class DebugInfoEmitter*, std::vector<inkmeta::GeneratedLinkSymbol>*);
-            bool emitGlobalInitializer(llvm::GlobalVariable& Declaration, const hir::HirGlobalVar& Global, sema::MachineLinkageKind Linkage);
             llvm::Type* planInitializerType(const sema::ComptimeValue& Value, hir::TypeId ExpectedType);
             llvm::Constant* lowerMaterializedConst(const sema::ComptimeValue& Value, hir::TypeId ExpectedType, llvm::Type* PlannedType);
             llvm::Constant* lowerAggregate(const sema::ComptimeValue& Value, hir::TypeId ExpectedType, llvm::Type* PlannedType);
@@ -209,6 +210,7 @@ namespace ink::codegen
             std::vector<PendingFuncDispatchThunks> PendingFuncThunks;
             std::unordered_map<std::uint32_t, llvm::GlobalVariable*> EmittedReadonlyBlobs;
             std::unordered_map<std::uint32_t, llvm::GlobalVariable*> EmittedReadonlySlots;
+            std::unordered_map<std::string, llvm::GlobalVariable*> EmittedKeySliceGlobals;
             std::uint64_t NextStringId = 0;
             std::uint64_t NextKeyBufId = 0;
     };

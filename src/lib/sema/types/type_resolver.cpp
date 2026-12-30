@@ -763,6 +763,57 @@ namespace ink::sema
                 }
             }
 
+            bool appendSpliceTypeSequence(const NodeFrame& Frame, const ast::SpliceExpr* Splice, core::SourceRange Spn, TypePositionKind Position, bool AllowComptime, std::vector<hir::TypeId>& Dest)
+            {
+                const ModuleId OwnerMod = Session.nameResolver().scope(Frame.Input.Scope).OwnerModule;
+                std::optional<ComptimeValue> Val;
+                if (Splice->Substitution.isBound())
+                {
+                    Val = Session.findBoundSpliceValue(Splice->Substitution, false);
+                }
+                else if (Splice->Inner != nullptr)
+                {
+                    if (const auto ValId = Resolver.Services.evaluateConstant(Splice->Inner, hir::TypeId{}, Frame.Input.Scope, Frame.Source))
+                    {
+                        Val = Session.constValPool().get(*ValId);
+                    }
+                }
+                INK_RETURN_IF(!Val.has_value(), false);
+                const auto& SeqTy = Session.typeTable().get(Val->Type);
+                if ((SeqTy.Kind != hir::SemTypeKind::Array && SeqTy.Kind != hir::SemTypeKind::Slice && SeqTy.Kind != hir::SemTypeKind::Tuple) || Val->Kind != ComptimeValueKind::Aggregate)
+                {
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaSpliceKindMismatch>(Frame.Source, Spn, "sequence of Type or type", sema::formatTypeName(Session, Val->Type));
+                    return false;
+                }
+                const HygieneId SiteHyg = Frame.Input.Hygiene.valid() ? Frame.Input.Hygiene : Session.hygieneTable().rootHygieneForModule(OwnerMod);
+                for (const ComptimeValue& Elem : Val->Elements)
+                {
+                    if (Elem.Kind == ComptimeValueKind::MetaType)
+                    {
+                        Dest.push_back(Elem.metaTypeValue());
+                    }
+                    else if (Elem.Kind == ComptimeValueKind::CodeFragment)
+                    {
+                        INK_RETURN_IF(!Resolver.Services.SpliceCodeFragment, false);
+                        auto One = Resolver.Services.SpliceCodeFragment(CodeFragmentId{Elem.BlobOrFragmentId}, ast::CodeSlotKind::Type, SiteHyg, OwnerMod, Splice->DollarTokenOrdinal, Frame.Source, Spn);
+                        if (!One)
+                        {
+                            Session.diagEmitter().emitErrorDiagnostic(std::move(One.error()));
+                            return false;
+                        }
+                        const hir::TypeId ETy = Resolver.resolveTypeNode(One->Slot.Type, Frame.Input.Scope, One->AppliedHygiene, Position, Frame.Input.Subst, AllowComptime);
+                        INK_RETURN_IF(!ETy.valid() || ETy == Error, false);
+                        Dest.push_back(ETy);
+                    }
+                    else
+                    {
+                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaSpliceKindMismatch>(Frame.Source, Spn, "Type", sema::formatTypeName(Session, Elem.Type));
+                        return false;
+                    }
+                }
+                return true;
+            }
+
             void requestElement(NodeFrame& Frame)
             {
                 auto& Target = *Frame.Compound;
@@ -774,62 +825,9 @@ namespace ink::sema
                         const auto& PackArg = Target.Arguments[Target.Elements.size()];
                         const ModuleId OwnerMod = Session.nameResolver().scope(Frame.Input.Scope).OwnerModule;
                         std::vector<hir::TypeId> Expanded;
-                        const auto AppendSpliceTypeSequence = [&](const ast::SpliceExpr* Splice, core::SourceRange Spn, std::vector<hir::TypeId>& Dest) -> bool
-                        {
-                            std::optional<ComptimeValue> Val;
-                            if (Splice->Substitution.isBound())
-                            {
-                                if (const CodeSubstitutionSlot* Slot = Session.findCodeSubstitution(Splice->Substitution, false); Slot != nullptr && Slot->CapturedPayload.valid())
-                                {
-                                    Val = Session.constValPool().get(Slot->CapturedPayload);
-                                }
-                            }
-                            else if (Splice->Inner != nullptr)
-                            {
-                                if (const auto ValId = Resolver.Services.evaluateConstant(Splice->Inner, hir::TypeId{}, Frame.Input.Scope, Frame.Source))
-                                {
-                                    Val = Session.constValPool().get(*ValId);
-                                }
-                            }
-                            INK_RETURN_IF(!Val.has_value(), false);
-                            const auto& SeqTy = Session.typeTable().get(Val->Type);
-                            if ((SeqTy.Kind != hir::SemTypeKind::Array && SeqTy.Kind != hir::SemTypeKind::Slice && SeqTy.Kind != hir::SemTypeKind::Tuple) || Val->Kind != ComptimeValueKind::Aggregate)
-                            {
-                                Session.diagEmitter().reportError<core::DiagnosticKind::SemaSpliceKindMismatch>(Frame.Source, Spn, "sequence of Type or type", sema::formatTypeName(Session, Val->Type));
-                                return false;
-                            }
-                            const HygieneId SiteHyg = Frame.Input.Hygiene.valid() ? Frame.Input.Hygiene : Session.hygieneTable().rootHygieneForModule(OwnerMod);
-                            for (const ComptimeValue& Elem : Val->Elements)
-                            {
-                                if (Elem.Kind == ComptimeValueKind::MetaType)
-                                {
-                                    Dest.push_back(Elem.metaTypeValue());
-                                }
-                                else if (Elem.Kind == ComptimeValueKind::CodeFragment)
-                                {
-                                    INK_RETURN_IF(!Resolver.Services.SpliceCodeFragment, false);
-                                    auto One = Resolver.Services.SpliceCodeFragment(CodeFragmentId{Elem.BlobOrFragmentId}, ast::CodeSlotKind::Type, SiteHyg, OwnerMod, Splice->DollarTokenOrdinal, Frame.Source, Spn);
-                                    if (!One)
-                                    {
-                                        Session.diagEmitter().emitErrorDiagnostic(std::move(One.error()));
-                                        return false;
-                                    }
-                                    const hir::TypeId ETy = Resolver.resolveTypeNode(One->Slot.Type, Frame.Input.Scope, One->AppliedHygiene, TypePositionKind::TupleElement, Frame.Input.Subst, Frame.Input.Comptime);
-                                    INK_RETURN_IF(!ETy.valid() || ETy == Error, false);
-                                    Dest.push_back(ETy);
-                                }
-                                else
-                                {
-                                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaSpliceKindMismatch>(Frame.Source, Spn, "Type", sema::formatTypeName(Session, Elem.Type));
-                                    return false;
-                                }
-                            }
-                            return true;
-                        };
-
                         if (const auto* Splice = ast::dynCast<ast::SpliceExpr>(PackArg.Value))
                         {
-                            if (!AppendSpliceTypeSequence(Splice, PackArg.Span, Expanded))
+                            if (!appendSpliceTypeSequence(Frame, Splice, PackArg.Span, TypePositionKind::TupleElement, Frame.Input.Comptime, Expanded))
                             {
                                 Result = Error;
                                 return;
@@ -874,7 +872,7 @@ namespace ink::sema
                             {
                                 if (const auto* RemSplice = ast::dynCast<ast::SpliceExpr>(NextArg.Value))
                                 {
-                                    if (!AppendSpliceTypeSequence(RemSplice, NextArg.Span, AllElems))
+                                    if (!appendSpliceTypeSequence(Frame, RemSplice, NextArg.Span, TypePositionKind::TupleElement, Frame.Input.Comptime, AllElems))
                                     {
                                         Result = Error;
                                         return;
@@ -1067,68 +1065,15 @@ namespace ink::sema
                             const auto* SpliceP = (NamedP && NamedP->Segments.size() == 1U) ? NamedP->Segments[0].splice() : nullptr;
                             if (SpliceP != nullptr)
                             {
-                                std::optional<ComptimeValue> Val;
-                                if (SpliceP->Substitution.isBound())
-                                {
-                                    if (const CodeSubstitutionSlot* Slot = Session.findCodeSubstitution(SpliceP->Substitution, false); Slot != nullptr && Slot->CapturedPayload.valid())
-                                    {
-                                        Val = Session.constValPool().get(Slot->CapturedPayload);
-                                    }
-                                }
-                                else if (SpliceP->Inner != nullptr)
-                                {
-                                    if (const auto ValId = Resolver.Services.evaluateConstant(SpliceP->Inner, hir::TypeId{}, Frame.Input.Scope, Frame.Source))
-                                    {
-                                        Val = Session.constValPool().get(*ValId);
-                                    }
-                                }
-                                if (!Val.has_value())
+                                std::vector<hir::TypeId> Expanded;
+                                if (!appendSpliceTypeSequence(Frame, SpliceP, Node.Params[P].Span, TypePositionKind::ValueParam, false, Expanded))
                                 {
                                     Result = Error;
                                     return;
                                 }
-                                const auto& SeqTy = Session.typeTable().get(Val->Type);
-                                if ((SeqTy.Kind != hir::SemTypeKind::Array && SeqTy.Kind != hir::SemTypeKind::Slice && SeqTy.Kind != hir::SemTypeKind::Tuple) || Val->Kind != ComptimeValueKind::Aggregate)
+                                for (const hir::TypeId PTy : Expanded)
                                 {
-                                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaSpliceKindMismatch>(Frame.Source, Node.Params[P].Span, "sequence of Type or type", sema::formatTypeName(Session, Val->Type));
-                                    Result = Error;
-                                    return;
-                                }
-                                const HygieneId SiteHyg = Frame.Input.Hygiene.valid() ? Frame.Input.Hygiene : Session.hygieneTable().rootHygieneForModule(OwnerMod);
-                                for (const ComptimeValue& Elem : Val->Elements)
-                                {
-                                    if (Elem.Kind == ComptimeValueKind::MetaType)
-                                    {
-                                        Frame.Function->Params.push_back({Elem.metaTypeValue()});
-                                    }
-                                    else if (Elem.Kind == ComptimeValueKind::CodeFragment)
-                                    {
-                                        if (!Resolver.Services.SpliceCodeFragment)
-                                        {
-                                            Result = Error;
-                                            return;
-                                        }
-                                        auto One = Resolver.Services.SpliceCodeFragment(CodeFragmentId{Elem.BlobOrFragmentId}, ast::CodeSlotKind::Type, SiteHyg, OwnerMod, SpliceP->DollarTokenOrdinal, Frame.Source, Node.Params[P].Span);
-                                        if (!One)
-                                        {
-                                            Session.diagEmitter().emitErrorDiagnostic(std::move(One.error()));
-                                            Result = Error;
-                                            return;
-                                        }
-                                        const hir::TypeId PTy = Resolver.resolveTypeNode(One->Slot.Type, Frame.Input.Scope, One->AppliedHygiene, TypePositionKind::ValueParam, Frame.Input.Subst, false);
-                                        if (!PTy.valid() || PTy == Error)
-                                        {
-                                            Result = Error;
-                                            return;
-                                        }
-                                        Frame.Function->Params.push_back({PTy});
-                                    }
-                                    else
-                                    {
-                                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaSpliceKindMismatch>(Frame.Source, Node.Params[P].Span, "Type", sema::formatTypeName(Session, Elem.Type));
-                                        Result = Error;
-                                        return;
-                                    }
+                                    Frame.Function->Params.push_back({PTy});
                                 }
                                 continue;
                             }
@@ -1275,10 +1220,7 @@ namespace ink::sema
                 std::optional<ComptimeValue> Val;
                 if (Splice->Substitution.isBound())
                 {
-                    if (const CodeSubstitutionSlot* Slot = Session.findCodeSubstitution(Splice->Substitution, false); Slot != nullptr && Slot->CapturedPayload.valid())
-                    {
-                        Val = Session.constValPool().get(Slot->CapturedPayload);
-                    }
+                    Val = Session.findBoundSpliceValue(Splice->Substitution, false);
                 }
                 else if (Splice->Inner != nullptr)
                 {
@@ -1331,10 +1273,7 @@ namespace ink::sema
                         std::optional<hir::ConstValId> ValId;
                         if (Dyn->Substitution.isBound())
                         {
-                            if (const CodeSubstitutionSlot* Slot = Session.findCodeSubstitution(Dyn->Substitution, true); Slot != nullptr && Slot->CapturedPayload.valid())
-                            {
-                                ValId = Slot->CapturedPayload;
-                            }
+                            ValId = Session.findBoundSplicePayload(Dyn->Substitution, true);
                         }
                         else if (Dyn->NameExpr != nullptr)
                         {
@@ -1989,10 +1928,7 @@ namespace ink::sema
             std::optional<hir::ConstValId> ValId;
             if (Splice->Splice->Substitution.isBound())
             {
-                if (const CodeSubstitutionSlot* Slot = Session.findCodeSubstitution(Splice->Splice->Substitution, false); Slot != nullptr && Slot->CapturedPayload.valid())
-                {
-                    ValId = Slot->CapturedPayload;
-                }
+                ValId = Session.findBoundSplicePayload(Splice->Splice->Substitution, false);
             }
             else if (Splice->Splice->Inner != nullptr)
             {

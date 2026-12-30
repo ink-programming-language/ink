@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <iomanip>
+#include <locale>
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
@@ -21,6 +22,19 @@ namespace ink::toolchain::inspect
 {
     namespace
     {
+        template <typename... Fs>
+        struct Overloaded : Fs...
+        {
+                using Fs::operator()...;
+        };
+
+        std::ostringstream makeClassicStream()
+        {
+            std::ostringstream Out;
+            Out.imbue(std::locale::classic());
+            return Out;
+        }
+
         class SnapshotBuilder final
         {
             public:
@@ -88,7 +102,7 @@ namespace ink::toolchain::inspect
 
                 std::string stableSignature(const hir::SemFuncSig& Sig)
                 {
-                    std::ostringstream Out;
+                    auto Out = makeClassicStream();
                     Out << "abi=" << hir::describeAbi(Sig.Abi).DisplayName << " spelling=" << static_cast<int>(Sig.Spelling) << " vararg=" << Sig.IsCVariadic << " recv=" << stableTypeKey(Sig.ReceiverType) << "(";
                     for (const auto& Param : Sig.Params)
                     {
@@ -149,7 +163,7 @@ namespace ink::toolchain::inspect
                 std::string stableOrigin(core::SourceId Source, core::SourceRange Span, hir::HirOriginId OrigId)
                 {
                     INK_RETURN_IF(!Options.IncludeOrigins, {});
-                    std::ostringstream Out;
+                    auto Out = makeClassicStream();
                     const auto Location = [&](core::SourceId Id, core::SourceRange Range, sema::ModuleId Owner)
                     {
                         std::string Path;
@@ -218,7 +232,7 @@ namespace ink::toolchain::inspect
 
                 std::string stableComptimeValue(const sema::ComptimeValue& Val)
                 {
-                    std::ostringstream Out;
+                    auto Out = makeClassicStream();
                     Out << stableTypeKey(Val.Type) << ":";
                     switch (Val.Kind)
                     {
@@ -423,7 +437,7 @@ namespace ink::toolchain::inspect
 
                 std::string stablePointer(const sema::ConstPtrVal& P)
                 {
-                    std::ostringstream Out;
+                    auto Out = makeClassicStream();
                     Out << "ptr(" << static_cast<int>(P.Origin) << "," << P.IsNull << "," << P.IsReadonly << "," << stableDeclKey(P.TargetSymbolDef, P.TargetInstance);
                     if (P.ClosureEntry)
                     {
@@ -483,7 +497,7 @@ namespace ink::toolchain::inspect
                     Snap.WrapLayerDepth = Body.WrapLayerDepth;
                     Snap.SynthTag = Body.SynthTag;
 
-                    std::ostringstream Header;
+                    auto Header = makeClassicStream();
                     Header << "func " << Snap.CanonicalKey << " wrap=" << Body.WrapLayerDepth << " synth=" << hir::synthLifecycleTagName(Body.SynthTag) << " abi=" << hir::describeAbi(Body.Signature.Abi).DisplayName << " noreturn=" << (Body.IsNoReturn ? "1" : "0") << " ret=" << stableTypeKey(Body.Signature.ReturnType);
                     Header << " signature=" << stableSignature(Body.Signature) << " env=" << Body.HasClosureEnvParam << " comptime=" << Body.IsComptimeOnly << " delegating=" << Body.IsDelegatingConstructor << " flags=" << Body.DropFlagCount << " finalized=" << Body.IsFinalized;
                     if (Body.Signature.ReceiverType.valid())
@@ -499,7 +513,7 @@ namespace ink::toolchain::inspect
 
                     for (const auto& Slot : Body.LocalSlots)
                     {
-                        std::ostringstream L;
+                        auto L = makeClassicStream();
                         L << "slot " << remapSlot(Slot.Id) << " kind=" << hir::slotKindName(Slot.Kind) << " mut=" << (Slot.IsMutable ? "1" : "0") << " type=" << stableTypeKey(Slot.Type);
                         L << " ref=" << Slot.IsReferenceBinding << " scope=" << remapScope(Slot.DeclarationScope);
                         if (Slot.DropFlag.valid())
@@ -512,7 +526,7 @@ namespace ink::toolchain::inspect
 
                     for (const auto& Scope : Body.CleanupScopes)
                     {
-                        std::ostringstream L;
+                        auto L = makeClassicStream();
                         L << "scope " << remapScope(Scope.Id);
                         if (Scope.Parent.valid())
                         {
@@ -523,7 +537,7 @@ namespace ink::toolchain::inspect
                         for (std::size_t I = 0U; I < Scope.Actions.size(); ++I)
                         {
                             const auto& Act = Scope.Actions[I];
-                            std::ostringstream A;
+                            auto A = makeClassicStream();
                             A << "  action#" << I << " ";
                             switch (Act.Kind)
                             {
@@ -555,19 +569,19 @@ namespace ink::toolchain::inspect
                     if (Body.CoroutinePlan != nullptr)
                     {
                         const auto& Coro = *Body.CoroutinePlan;
-                        std::ostringstream C;
+                        auto C = makeClassicStream();
                         C << "coro kind=" << static_cast<int>(Coro.Kind) << " result=" << stableTypeKey(Coro.BodyResultType) << " elem=" << stableTypeKey(Coro.ElementType) << " handle_ctor=" << stableDeclKey(Coro.HandleCtor.MethodDef, Coro.HandleCtor.InstanceKey) << " suspends=" << Coro.SuspendPoints.size();
                         Snap.Lines.push_back(C.str());
                         for (const auto& Reservation : Coro.Reservations)
                         {
-                            std::ostringstream R;
+                            auto R = makeClassicStream();
                             R << "  reserve " << static_cast<int>(Reservation.Kind) << ":" << (Reservation.EvalIndex ? std::to_string(*Reservation.EvalIndex) : "-") << "=" << remapSlot(Reservation.Slot) << " owner=" << formatExpr(Reservation.Owner);
                             Snap.Lines.push_back(R.str());
                         }
                         for (std::size_t SpIdx = 0U; SpIdx < Coro.SuspendPoints.size(); ++SpIdx)
                         {
                             const auto& Sp = Coro.SuspendPoints[SpIdx];
-                            std::ostringstream S;
+                            auto S = makeClassicStream();
                             S << "  suspend " << remapSuspend(static_cast<std::uint32_t>(SpIdx)) << " reachable=" << (Sp.IsReachable ? "1" : "0") << " live=" << Sp.LiveSlots.size() << " cleanups=" << Sp.Cleanup.size();
                             for (const auto Slot : Sp.LiveSlots)
                             {
@@ -651,7 +665,7 @@ namespace ink::toolchain::inspect
 
                 std::string partialPath(std::span<const hir::PartialMoveStep> Steps)
                 {
-                    std::ostringstream Out;
+                    auto Out = makeClassicStream();
                     Out << "[";
                     for (const auto& Step : Steps)
                     {
@@ -719,7 +733,7 @@ namespace ink::toolchain::inspect
                 std::string construction(const T& Expr)
                 {
                     const auto& Plan = Expr.Plan;
-                    std::ostringstream Out;
+                    auto Out = makeClassicStream();
                     Out << "ty=" << stableTypeKey(Plan.ConstructedType) << " target=" << static_cast<int>(Plan.TargetKind) << " init=" << static_cast<int>(Plan.InitKind) << " ctor=" << method(Plan.SelectedCtorOrCopy) << " union=" << Plan.ActiveUnionFieldIndex << " vptr=" << Plan.InstallTargetVptr;
                     for (const auto& Hook : Plan.InitHooksToRun)
                     {
@@ -735,7 +749,7 @@ namespace ink::toolchain::inspect
                     {
                         return "<null>";
                     }
-                    std::ostringstream Out;
+                    auto Out = makeClassicStream();
                     const auto [It, First] = ExprLinkRemap.emplace(Expr, ExprLinkRemap.size());
                     Out << "e" << It->second;
                     if (!First)
@@ -743,258 +757,215 @@ namespace ink::toolchain::inspect
                         return Out.str();
                     }
                     Out << "=";
-                    switch (Expr->kind())
-                    {
-                    case hir::HirExprKind::ConstVal:
-                        Out << "const(" << stableConstVal(hir::cast<hir::HirConstValExpr>(Expr)->Value) << ")";
-                        break;
-                    case hir::HirExprKind::SlotRef:
-                        Out << remapSlot(hir::cast<hir::HirSlotRefExpr>(Expr)->Slot);
-                        break;
-                    case hir::HirExprKind::GlobalRef:
-                        {
-                            const auto& G = *hir::cast<hir::HirGlobalRefExpr>(Expr);
-                            Out << "global(" << stableDeclKey(G.GlobalDef, G.HostInstance) << ")";
-                            break;
-                        }
-                    case hir::HirExprKind::FuncRef:
-                        {
-                            const auto& F = *hir::cast<hir::HirFuncRefExpr>(Expr);
-                            Out << "func(" << stableDeclKey(F.FuncDef, F.InstanceKey) << ")";
-                            break;
-                        }
-                    case hir::HirExprKind::FieldAccess:
-                        {
-                            const auto& F = *hir::cast<hir::HirFieldAccessExpr>(Expr);
-                            Out << "field(" << formatExpr(F.Base) << ", #" << F.FieldIndex << ")";
-                            break;
-                        }
-                    case hir::HirExprKind::TupleElement:
-                        {
-                            const auto& T = *hir::cast<hir::HirTupleElementExpr>(Expr);
-                            Out << "tuple(" << formatExpr(T.Base) << ", #" << T.ElementIndex << ")";
-                            break;
-                        }
-                    case hir::HirExprKind::ArrayOrSliceIndex:
-                        {
-                            const auto& A = *hir::cast<hir::HirArrayOrSliceIndexExpr>(Expr);
-                            Out << "index(" << formatExpr(A.Base) << ", " << formatExpr(A.IndexExpr) << ", unchecked=" << (A.Unchecked ? "1" : "0") << ")";
-                            break;
-                        }
-                    case hir::HirExprKind::SliceRange:
-                        {
-                            const auto& S = *hir::cast<hir::HirSliceRangeExpr>(Expr);
-                            Out << "slice(" << formatExpr(S.Base) << ", " << formatExpr(S.StartExpr) << ", " << formatExpr(S.EndExpr) << ", incl=" << (S.Inclusive ? "1" : "0") << ")";
-                            break;
-                        }
-                    case hir::HirExprKind::Deref:
-                        Out << "deref(" << formatExpr(hir::cast<hir::HirDerefExpr>(Expr)->PtrExpr) << ")";
-                        break;
-                    case hir::HirExprKind::BindRef:
-                        {
-                            const auto& B = *hir::cast<hir::HirBindRefExpr>(Expr);
-                            Out << (B.IsConstRef ? "ref_const(" : "ref_mut(") << formatExpr(B.TargetPlace) << ")";
-                            break;
-                        }
-                    case hir::HirExprKind::AddressOf:
-                        {
-                            const auto& A = *hir::cast<hir::HirAddressOfExpr>(Expr);
-                            Out << "addr(" << formatExpr(A.PlaceExpr) << ", union=" << (A.IsDirectUnionFieldAddr ? "1" : "0") << ")";
-                            break;
-                        }
-                    case hir::HirExprKind::MoveSlot:
-                        Out << "move_slot(" << remapSlot(hir::cast<hir::HirMoveSlotExpr>(Expr)->Slot) << partialPath(hir::cast<hir::HirMoveSlotExpr>(Expr)->PartialMovePath) << ")";
-                        break;
-                    case hir::HirExprKind::MovePlace:
-                        Out << "move_place(" << formatExpr(hir::cast<hir::HirMovePlaceExpr>(Expr)->PlaceExpr) << ")";
-                        break;
-                    case hir::HirExprKind::ExplicitDeinit:
-                        Out << "deinit(" << formatExpr(hir::cast<hir::HirExplicitDeinitExpr>(Expr)->PlaceExpr) << ")";
-                        break;
-                    case hir::HirExprKind::UnaryArith:
-                        {
-                            const auto& U = *hir::cast<hir::HirUnaryArithExpr>(Expr);
-                            Out << "unary(" << hir::unaryOpName(U.Op) << ", " << formatExpr(U.Operand) << ")";
-                            break;
-                        }
-                    case hir::HirExprKind::BinaryArith:
-                        {
-                            const auto& B = *hir::cast<hir::HirBinaryArithExpr>(Expr);
-                            Out << "binary(" << hir::binaryOpName(B.Op) << ", " << formatExpr(B.Lhs) << ", " << formatExpr(B.Rhs) << ")";
-                            break;
-                        }
-                    case hir::HirExprKind::ShortCircuitLogical:
-                        {
-                            const auto& L = *hir::cast<hir::HirShortCircuitLogicalExpr>(Expr);
-                            Out << (L.Op == hir::HirLogicalOpKind::And ? "and(" : "or(") << formatExpr(L.Lhs) << ", " << formatExpr(L.Rhs) << ")";
-                            break;
-                        }
-                    case hir::HirExprKind::Cast:
-                        {
-                            const auto& C = *hir::cast<hir::HirCastExpr>(Expr);
-                            Out << "cast(" << hir::castKindName(C.CastKind) << ", " << formatExpr(C.Operand) << " -> " << stableTypeKey(C.type()) << " tested=" << stableTypeKey(C.TestedTargetType) << ")";
-                            break;
-                        }
-                    case hir::HirExprKind::CheckCast:
-                        Out << "check_cast(" << formatExpr(hir::cast<hir::HirCheckCastExpr>(Expr)->Operand) << " -> " << stableTypeKey(Expr->type()) << ")";
-                        break;
-                    case hir::HirExprKind::Call:
-                        {
-                            const auto& C = *hir::cast<hir::HirCallExpr>(Expr);
-                            Out << "call(";
-                            if (const auto* Direct = C.directTarget())
-                            {
-                                Out << "direct:" << stableDeclKey(Direct->Callee, Direct->Instance);
-                                if (Direct->Receiver != nullptr)
-                                {
-                                    Out << " recv=" << formatExpr(Direct->Receiver);
-                                }
-                            }
-                            else if (const auto* Virt = C.virtualTarget())
-                            {
-                                Out << "virt:" << Virt->SlotIndex;
-                                if (Virt->InterfaceType)
-                                {
-                                    Out << " iface=" << stableTypeKey(*Virt->InterfaceType);
-                                }
-                                Out << " recv=" << formatExpr(Virt->Receiver);
-                            }
-                            else if (const auto* Ind = C.indirectTarget())
-                            {
-                                Out << "indirect:" << static_cast<int>(Ind->Kind) << " " << formatExpr(Ind->Callee);
-                            }
-                            else if (const auto* Intr = C.intrinsicTarget())
-                            {
-                                Out << "intrinsic:" << hir::intrinsicKindName(Intr->Kind) << "#" << Intr->rawSubOp() << " ty=" << stableTypeKey(Intr->TargetType) << " element_init=" << formatExpr(Intr->ElementInit);
-                                if (Intr->DirectCallee.valid())
-                                {
-                                    Out << " callee=" << stableDeclKey(Intr->DirectCallee, Intr->CalleeInstance);
-                                }
-                            }
-                            Out << " args=" << exprList(C.OrderedEvalArgs) << " map=" << indexList(C.ParamToEvalOrderMap) << " variadic=" << indexList(C.VariadicEvalIndices) << " sret=" << destination(C.SretDestination) << " target=" << static_cast<int>(C.SretTargetKind) << " noreturn=" << C.IsNoReturn << ")";
-                            break;
-                        }
-                    case hir::HirExprKind::Construct:
-                        {
-                            const auto& C = *hir::cast<hir::HirConstructExpr>(Expr);
-                            Out << "construct(" << construction(C) << " dest=" << destination(C.Destination) << " array=" << static_cast<int>(C.ArrayMode);
-                            for (const auto& Proj : C.ArrayProjections)
-                            {
-                                Out << " projection=" << Proj.FirstElement << ":" << Proj.Length << ":" << Proj.IsSpread << ":" << (Proj.ElementCast ? static_cast<int>(*Proj.ElementCast) : -1);
-                            }
-                            Out << ")";
-                            break;
-                        }
-                    case hir::HirExprKind::HeapNew:
-                        Out << "new(" << construction(*hir::cast<hir::HirHeapNewExpr>(Expr)) << ")";
-                        break;
-                    case hir::HirExprKind::PlacementNew:
-                        {
-                            const auto& N = *hir::cast<hir::HirPlacementNewExpr>(Expr);
-                            Out << "placement_new(addr=" << formatExpr(N.PlacementAddress) << " union=" << N.IsDirectUnionFieldAddr << " " << construction(N) << ")";
-                            break;
-                        }
-                    case hir::HirExprKind::HeapDelete:
-                        Out << "delete(" << formatExpr(hir::cast<hir::HirHeapDeleteExpr>(Expr)->PtrExpr) << ")";
-                        break;
-                    case hir::HirExprKind::Conditional:
-                        {
-                            const auto& C = *hir::cast<hir::HirConditionalExpr>(Expr);
-                            Out << "cond(" << formatExpr(C.Cond) << " ? " << formatExpr(C.ThenExpr) << " : " << formatExpr(C.ElseExpr) << ")";
-                            break;
-                        }
-                    case hir::HirExprKind::Await:
-                        {
-                            const auto& A = *hir::cast<hir::HirAwaitExpr>(Expr);
-                            Out << "await(" << remapSuspend(A.SuspendId) << ", " << remapSlot(A.TaskSlot) << ", " << formatExpr(A.Operand) << ")";
-                            break;
-                        }
-                    case hir::HirExprKind::GeneratorNext:
-                        {
-                            const auto& G = *hir::cast<hir::HirGeneratorNextExpr>(Expr);
-                            Out << "gen_next(" << remapSlot(G.SelfSlot) << ", " << method(G.TaskCtor) << "," << method(G.EmptyCtor) << "," << method(G.ValueCtor) << ")";
-                            break;
-                        }
-                    case hir::HirExprKind::Trap:
-                        Out << "trap(" << hir::trapKindName(hir::cast<hir::HirTrapExpr>(Expr)->TrapKind) << ")";
-                        break;
-                    case hir::HirExprKind::MakeClosure:
-                        {
-                            const auto& C = *hir::cast<hir::HirMakeClosureExpr>(Expr);
-                            Out << "closure(" << destination(C.Destination) << "," << exprList(C.CaptureInits) << ")";
-                            break;
-                        }
-                    case hir::HirExprKind::DynamicReflectQuery:
-                        {
-                            const auto& Q = *hir::cast<hir::HirDynamicReflectQueryExpr>(Expr);
-                            Out << "dynamic(" << static_cast<int>(Q.QueryKind) << "," << formatExpr(Q.Operand) << ")";
-                            break;
-                        }
-                    case hir::HirExprKind::EvalQuote:
-                        {
-                            const auto& Q = *hir::cast<hir::HirEvalQuoteExpr>(Expr);
-                            Out << "quote(" << static_cast<int>(Q.SlotKind);
-                            if (const auto* Template = Session.findQuoteTemplate(Q.QuoteTemplateId))
-                            {
-                                Out << "," << std::quoted(quoteText(Template->Source, Template->Span));
-                            }
-                            for (const auto& Arg : Q.OrderedArgs)
-                            {
-                                Out << "," << Arg.IsDynamicIdent << ":" << formatExpr(Arg.Expr);
-                            }
-                            Out << ")";
-                            break;
-                        }
-                    case hir::HirExprKind::ConstructMetaType:
-                        {
-                            const auto& M = *hir::cast<hir::HirConstructMetaTypeExpr>(Expr);
-                            Out << "meta(" << static_cast<int>(M.ConstructKind) << "," << static_cast<int>(M.Qual) << "," << M.IsCVariadic << "," << stableDeclKey(M.TemplateDef, nullptr) << "," << formatExpr(M.ParentMetaTypeExpr) << "," << static_cast<int>(M.FuncAbi) << "," << static_cast<int>(M.FuncSpelling) << "," << exprList(M.TypeOrValueOperands) << "," << indexList(M.ParamIndexMap) << ")";
-                            break;
-                        }
-                    case hir::HirExprKind::MetaTypeIs:
-                        {
-                            const auto& M = *hir::cast<hir::HirMetaTypeIsExpr>(Expr);
-                            Out << "is(" << formatExpr(M.LhsTypeExpr) << "," << formatExpr(M.RhsTypeExpr) << ")";
-                            break;
-                        }
-                    case hir::HirExprKind::ComptimeTypeQuery:
-                        {
-                            const auto& Q = *hir::cast<hir::HirComptimeTypeQueryExpr>(Expr);
-                            Out << "query(" << static_cast<int>(Q.QueryKind) << "," << formatExpr(Q.TypeExpr);
-                            if (const auto* Mod = Session.getModule(sema::ModuleId{Q.QueryingModuleIndex}))
-                            {
-                                Out << "," << Mod->canonicalPath();
-                            }
-                            if (Q.TemplateDefModuleIndex)
-                            {
-                                if (const auto* Mod = Session.getModule(sema::ModuleId{*Q.TemplateDefModuleIndex}))
-                                {
-                                    Out << "," << Mod->canonicalPath();
-                                }
-                            }
-                            Out << ")";
-                            break;
-                        }
-                    case hir::HirExprKind::CompileDiag:
-                        {
-                            const auto& D = *hir::cast<hir::HirCompileDiagExpr>(Expr);
-                            Out << "diag(" << D.IsWarning << "," << formatExpr(D.MessageExpr) << ")";
-                            break;
-                        }
-                    case hir::HirExprKind::StmtExpr:
-                        {
-                            const auto& E = *hir::cast<hir::HirStmtExpr>(Expr);
-                            std::vector<std::string> Lines;
-                            emitStmt(E.Block, "", Lines);
-                            Out << "stmt(";
-                            for (const auto& Line : Lines)
-                            {
-                                Out << std::quoted(Line);
-                            }
-                            Out << "," << formatExpr(E.ResultExpr) << ")";
-                            break;
-                        }
-                    }
+                    hir::visitHir(*Expr, Overloaded{
+                                             [&](const hir::HirConstValExpr& N)
+                                             {
+                                                 Out << "const(" << stableConstVal(N.Value) << ")";
+                                             },
+                                             [&](const hir::HirSlotRefExpr& N)
+                                             {
+                                                 Out << remapSlot(N.Slot);
+                                             },
+                                             [&](const hir::HirGlobalRefExpr& G)
+                                             {
+                                                 Out << "global(" << stableDeclKey(G.GlobalDef, G.HostInstance) << ")";
+                                             },
+                                             [&](const hir::HirFuncRefExpr& F)
+                                             {
+                                                 Out << "func(" << stableDeclKey(F.FuncDef, F.InstanceKey) << ")";
+                                             },
+                                             [&](const hir::HirFieldAccessExpr& F)
+                                             {
+                                                 Out << "field(" << formatExpr(F.Base) << ", #" << F.FieldIndex << ")";
+                                             },
+                                             [&](const hir::HirTupleElementExpr& T)
+                                             {
+                                                 Out << "tuple(" << formatExpr(T.Base) << ", #" << T.ElementIndex << ")";
+                                             },
+                                             [&](const hir::HirArrayOrSliceIndexExpr& A)
+                                             {
+                                                 Out << "index(" << formatExpr(A.Base) << ", " << formatExpr(A.IndexExpr) << ", unchecked=" << (A.Unchecked ? "1" : "0") << ")";
+                                             },
+                                             [&](const hir::HirSliceRangeExpr& S)
+                                             {
+                                                 Out << "slice(" << formatExpr(S.Base) << ", " << formatExpr(S.StartExpr) << ", " << formatExpr(S.EndExpr) << ", incl=" << (S.Inclusive ? "1" : "0") << ")";
+                                             },
+                                             [&](const hir::HirDerefExpr& D)
+                                             {
+                                                 Out << "deref(" << formatExpr(D.PtrExpr) << ")";
+                                             },
+                                             [&](const hir::HirBindRefExpr& B)
+                                             {
+                                                 Out << (B.IsConstRef ? "ref_const(" : "ref_mut(") << formatExpr(B.TargetPlace) << ")";
+                                             },
+                                             [&](const hir::HirAddressOfExpr& A)
+                                             {
+                                                 Out << "addr(" << formatExpr(A.PlaceExpr) << ", union=" << (A.IsDirectUnionFieldAddr ? "1" : "0") << ")";
+                                             },
+                                             [&](const hir::HirMoveSlotExpr& M)
+                                             {
+                                                 Out << "move_slot(" << remapSlot(M.Slot) << partialPath(M.PartialMovePath) << ")";
+                                             },
+                                             [&](const hir::HirMovePlaceExpr& M)
+                                             {
+                                                 Out << "move_place(" << formatExpr(M.PlaceExpr) << ")";
+                                             },
+                                             [&](const hir::HirExplicitDeinitExpr& D)
+                                             {
+                                                 Out << "deinit(" << formatExpr(D.PlaceExpr) << ")";
+                                             },
+                                             [&](const hir::HirUnaryArithExpr& U)
+                                             {
+                                                 Out << "unary(" << hir::unaryOpName(U.Op) << ", " << formatExpr(U.Operand) << ")";
+                                             },
+                                             [&](const hir::HirBinaryArithExpr& B)
+                                             {
+                                                 Out << "binary(" << hir::binaryOpName(B.Op) << ", " << formatExpr(B.Lhs) << ", " << formatExpr(B.Rhs) << ")";
+                                             },
+                                             [&](const hir::HirShortCircuitLogicalExpr& L)
+                                             {
+                                                 Out << (L.Op == hir::HirLogicalOpKind::And ? "and(" : "or(") << formatExpr(L.Lhs) << ", " << formatExpr(L.Rhs) << ")";
+                                             },
+                                             [&](const hir::HirCastExpr& C)
+                                             {
+                                                 Out << "cast(" << hir::castKindName(C.CastKind) << ", " << formatExpr(C.Operand) << " -> " << stableTypeKey(C.type()) << " tested=" << stableTypeKey(C.TestedTargetType) << ")";
+                                             },
+                                             [&](const hir::HirCheckCastExpr& C)
+                                             {
+                                                 Out << "check_cast(" << formatExpr(C.Operand) << " -> " << stableTypeKey(C.type()) << ")";
+                                             },
+                                             [&](const hir::HirCallExpr& C)
+                                             {
+                                                 Out << "call(";
+                                                 if (const auto* Direct = C.directTarget())
+                                                 {
+                                                     Out << "direct:" << stableDeclKey(Direct->Callee, Direct->Instance);
+                                                     if (Direct->Receiver != nullptr)
+                                                     {
+                                                         Out << " recv=" << formatExpr(Direct->Receiver);
+                                                     }
+                                                 }
+                                                 else if (const auto* Virt = C.virtualTarget())
+                                                 {
+                                                     Out << "virt:" << Virt->SlotIndex;
+                                                     if (Virt->InterfaceType)
+                                                     {
+                                                         Out << " iface=" << stableTypeKey(*Virt->InterfaceType);
+                                                     }
+                                                     Out << " recv=" << formatExpr(Virt->Receiver);
+                                                 }
+                                                 else if (const auto* Ind = C.indirectTarget())
+                                                 {
+                                                     Out << "indirect:" << static_cast<int>(Ind->Kind) << " " << formatExpr(Ind->Callee);
+                                                 }
+                                                 else if (const auto* Intr = C.intrinsicTarget())
+                                                 {
+                                                     Out << "intrinsic:" << hir::intrinsicKindName(Intr->Kind) << "#" << Intr->rawSubOp() << " ty=" << stableTypeKey(Intr->TargetType) << " element_init=" << formatExpr(Intr->ElementInit);
+                                                     if (Intr->DirectCallee.valid())
+                                                     {
+                                                         Out << " callee=" << stableDeclKey(Intr->DirectCallee, Intr->CalleeInstance);
+                                                     }
+                                                 }
+                                                 Out << " args=" << exprList(C.OrderedEvalArgs) << " map=" << indexList(C.ParamToEvalOrderMap) << " variadic=" << indexList(C.VariadicEvalIndices) << " sret=" << destination(C.SretDestination) << " target=" << static_cast<int>(C.SretTargetKind) << " noreturn=" << C.IsNoReturn << ")";
+                                             },
+                                             [&](const hir::HirConstructExpr& C)
+                                             {
+                                                 Out << "construct(" << construction(C) << " dest=" << destination(C.Destination) << " array=" << static_cast<int>(C.ArrayMode);
+                                                 for (const auto& Proj : C.ArrayProjections)
+                                                 {
+                                                     Out << " projection=" << Proj.FirstElement << ":" << Proj.Length << ":" << Proj.IsSpread << ":" << (Proj.ElementCast ? static_cast<int>(*Proj.ElementCast) : -1);
+                                                 }
+                                                 Out << ")";
+                                             },
+                                             [&](const hir::HirHeapNewExpr& N)
+                                             {
+                                                 Out << "new(" << construction(N) << ")";
+                                             },
+                                             [&](const hir::HirPlacementNewExpr& N)
+                                             {
+                                                 Out << "placement_new(addr=" << formatExpr(N.PlacementAddress) << " union=" << N.IsDirectUnionFieldAddr << " " << construction(N) << ")";
+                                             },
+                                             [&](const hir::HirHeapDeleteExpr& D)
+                                             {
+                                                 Out << "delete(" << formatExpr(D.PtrExpr) << ")";
+                                             },
+                                             [&](const hir::HirConditionalExpr& C)
+                                             {
+                                                 Out << "cond(" << formatExpr(C.Cond) << " ? " << formatExpr(C.ThenExpr) << " : " << formatExpr(C.ElseExpr) << ")";
+                                             },
+                                             [&](const hir::HirAwaitExpr& A)
+                                             {
+                                                 Out << "await(" << remapSuspend(A.SuspendId) << ", " << remapSlot(A.TaskSlot) << ", " << formatExpr(A.Operand) << ")";
+                                             },
+                                             [&](const hir::HirGeneratorNextExpr& G)
+                                             {
+                                                 Out << "gen_next(" << remapSlot(G.SelfSlot) << ", " << method(G.TaskCtor) << "," << method(G.EmptyCtor) << "," << method(G.ValueCtor) << ")";
+                                             },
+                                             [&](const hir::HirTrapExpr& T)
+                                             {
+                                                 Out << "trap(" << hir::trapKindName(T.TrapKind) << ")";
+                                             },
+                                             [&](const hir::HirMakeClosureExpr& C)
+                                             {
+                                                 Out << "closure(" << destination(C.Destination) << "," << exprList(C.CaptureInits) << ")";
+                                             },
+                                             [&](const hir::HirDynamicReflectQueryExpr& Q)
+                                             {
+                                                 Out << "dynamic(" << static_cast<int>(Q.QueryKind) << "," << formatExpr(Q.Operand) << ")";
+                                             },
+                                             [&](const hir::HirEvalQuoteExpr& Q)
+                                             {
+                                                 Out << "quote(" << static_cast<int>(Q.SlotKind);
+                                                 if (const auto* Template = Session.findQuoteTemplate(Q.QuoteTemplateId))
+                                                 {
+                                                     Out << "," << std::quoted(quoteText(Template->Source, Template->Span));
+                                                 }
+                                                 for (const auto& Arg : Q.OrderedArgs)
+                                                 {
+                                                     Out << "," << Arg.IsDynamicIdent << ":" << formatExpr(Arg.Expr);
+                                                 }
+                                                 Out << ")";
+                                             },
+                                             [&](const hir::HirConstructMetaTypeExpr& M)
+                                             {
+                                                 Out << "meta(" << static_cast<int>(M.ConstructKind) << "," << static_cast<int>(M.Qual) << "," << M.IsCVariadic << "," << stableDeclKey(M.TemplateDef, nullptr) << "," << formatExpr(M.ParentMetaTypeExpr) << "," << static_cast<int>(M.FuncAbi) << "," << static_cast<int>(M.FuncSpelling) << "," << exprList(M.TypeOrValueOperands) << "," << indexList(M.ParamIndexMap) << ")";
+                                             },
+                                             [&](const hir::HirMetaTypeIsExpr& M)
+                                             {
+                                                 Out << "is(" << formatExpr(M.LhsTypeExpr) << "," << formatExpr(M.RhsTypeExpr) << ")";
+                                             },
+                                             [&](const hir::HirComptimeTypeQueryExpr& Q)
+                                             {
+                                                 Out << "query(" << static_cast<int>(Q.QueryKind) << "," << formatExpr(Q.TypeExpr);
+                                                 if (const auto* Mod = Session.getModule(sema::ModuleId{Q.QueryingModuleIndex}))
+                                                 {
+                                                     Out << "," << Mod->canonicalPath();
+                                                 }
+                                                 if (Q.TemplateDefModuleIndex)
+                                                 {
+                                                     if (const auto* Mod = Session.getModule(sema::ModuleId{*Q.TemplateDefModuleIndex}))
+                                                     {
+                                                         Out << "," << Mod->canonicalPath();
+                                                     }
+                                                 }
+                                                 Out << ")";
+                                             },
+                                             [&](const hir::HirCompileDiagExpr& D)
+                                             {
+                                                 Out << "diag(" << D.IsWarning << "," << formatExpr(D.MessageExpr) << ")";
+                                             },
+                                             [&](const hir::HirStmtExpr& E)
+                                             {
+                                                 std::vector<std::string> Lines;
+                                                 emitStmt(E.Block, "", Lines);
+                                                 Out << "stmt(";
+                                                 for (const auto& Line : Lines)
+                                                 {
+                                                     Out << std::quoted(Line);
+                                                 }
+                                                 Out << "," << formatExpr(E.ResultExpr) << ")";
+                                             },
+                                         });
                     Out << ":" << stableTypeKey(Expr->type()) << "/" << static_cast<int>(Expr->category()) << "/" << Expr->isUnalignedPacked();
                     Out << stableOrigin(Expr->source(), Expr->span(), Expr->origin());
                     return Out.str();
@@ -1007,149 +978,118 @@ namespace ink::toolchain::inspect
                         return;
                     }
                     const std::string Orig = stableOrigin(Stmt->source(), Stmt->span(), Stmt->origin());
-                    switch (Stmt->kind())
-                    {
-                    case hir::HirStmtKind::Block:
-                        {
-                            const auto& B = *hir::cast<hir::HirBlockStmt>(Stmt);
-                            Out.push_back(Indent + "block " + remapScope(B.Scope) + " target=" + remapTarget(B.BreakTargetId) + Orig);
-                            for (const auto* Child : B.Statements)
-                            {
-                                emitStmt(Child, Indent + "  ", Out);
-                            }
-                            break;
-                        }
-                    case hir::HirStmtKind::SlotInit:
-                        {
-                            const auto& S = *hir::cast<hir::HirSlotInitStmt>(Stmt);
-                            Out.push_back(Indent + "slot_init " + remapSlot(S.Slot) + " = " + formatExpr(S.InitValue) + " retain=" + std::to_string(S.RetainDirectBorrow) + " temps=" + temporaries(S.StmtTemporaries) + Orig);
-                            break;
-                        }
-                    case hir::HirStmtKind::Assign:
-                        {
-                            const auto& S = *hir::cast<hir::HirAssignStmt>(Stmt);
-                            std::ostringstream Line;
-                            Line << Indent << "assign mode=" << hir::assignmentModeName(S.Mode) << " target=" << formatExpr(S.Target) << " value=" << formatExpr(S.Value) << " init=" << static_cast<int>(S.Plan.Init) << " copy=" << method(S.Plan.CopyCtorMethod) << " update=" << updatePlan(S.Plan.Update) << " owned=" << remapSlot(S.Plan.OwnedSourceSlot) << " flag=" << remapFlag(S.Plan.TargetDropFlag) << " src=" << stableTypeKey(S.OriginalSourceType) << "/" << static_cast<int>(S.OriginalSourceCategory) << " borrow=" << S.BorrowsOwnedSubobject;
-                            if (S.CompoundOp.has_value())
-                            {
-                                Line << " compound=" << hir::binaryOpName(*S.CompoundOp);
-                            }
-                            Line << " temps=" << temporaries(S.StmtTemporaries) << Orig;
-                            Out.push_back(Line.str());
-                            break;
-                        }
-                    case hir::HirStmtKind::Expr:
-                        {
-                            const auto& S = *hir::cast<hir::HirExprStmt>(Stmt);
-                            Out.push_back(Indent + "expr " + formatExpr(S.Expr) + " temps=" + temporaries(S.StmtTemporaries) + Orig);
-                            break;
-                        }
-                    case hir::HirStmtKind::SetDropFlag:
-                        {
-                            const auto& S = *hir::cast<hir::HirSetDropFlagStmt>(Stmt);
-                            Out.push_back(Indent + "set_flag " + remapFlag(S.Flag) + " = " + (S.Value ? "1" : "0"));
-                            break;
-                        }
-                    case hir::HirStmtKind::If:
-                        {
-                            const auto& S = *hir::cast<hir::HirIfStmt>(Stmt);
-                            Out.push_back(Indent + "if " + formatExpr(S.Cond) + " temps=" + temporaries(S.CondTemporaries) + Orig);
-                            emitStmt(S.ThenBlock, Indent + "  ", Out);
-                            if (S.ElseBlock != nullptr)
-                            {
-                                Out.push_back(Indent + "else");
-                                emitStmt(S.ElseBlock, Indent + "  ", Out);
-                            }
-                            break;
-                        }
-                    case hir::HirStmtKind::While:
-                        {
-                            const auto& S = *hir::cast<hir::HirWhileStmt>(Stmt);
-                            Out.push_back(Indent + "while " + remapTarget(S.LoopTargetId) + " outer=" + remapScope(S.OuterScope) + " true=" + std::to_string(S.CondIsLiteralTrue) + " cond=" + formatExpr(S.Cond) + " temps=" + temporaries(S.CondTemporaries) + Orig);
-                            emitStmt(S.BodyBlock, Indent + "  ", Out);
-                            break;
-                        }
-                    case hir::HirStmtKind::DoWhile:
-                        {
-                            const auto& S = *hir::cast<hir::HirDoWhileStmt>(Stmt);
-                            Out.push_back(Indent + "do_while " + remapTarget(S.LoopTargetId) + " outer=" + remapScope(S.OuterScope) + " true=" + std::to_string(S.CondIsLiteralTrue) + " cond=" + formatExpr(S.Cond) + " temps=" + temporaries(S.CondTemporaries) + Orig);
-                            emitStmt(S.BodyBlock, Indent + "  ", Out);
-                            break;
-                        }
-                    case hir::HirStmtKind::ForClassic:
-                        {
-                            const auto& S = *hir::cast<hir::HirForClassicStmt>(Stmt);
-                            Out.push_back(Indent + "for " + remapTarget(S.LoopTargetId) + " scope=" + remapScope(S.InitScope) + " true=" + std::to_string(S.CondIsLiteralTrue) + " cond=" + formatExpr(S.Cond) + " temps=" + temporaries(S.CondTemporaries) + Orig);
-                            for (const auto* Init : S.InitStmts)
-                            {
-                                emitStmt(Init, Indent + "  init ", Out);
-                            }
-                            emitStmt(S.BodyBlock, Indent + "  ", Out);
-                            if (S.StepBlock != nullptr)
-                            {
-                                emitStmt(S.StepBlock, Indent + "  step ", Out);
-                            }
-                            break;
-                        }
-                    case hir::HirStmtKind::Switch:
-                        {
-                            const auto& S = *hir::cast<hir::HirSwitchStmt>(Stmt);
-                            Out.push_back(Indent + "switch " + remapTarget(S.SwitchTargetId) + " " + formatExpr(S.Scrutinee) + " init=" + remapScope(S.InitScope) + " scope=" + remapScope(S.ScrutineeScope) + " string=" + std::to_string(S.IsStringSwitch) + " full=" + std::to_string(S.CasesCoverFullDomain) + Orig);
-                            for (const auto* Init : S.InitStmts)
-                            {
-                                emitStmt(Init, Indent + "  init ", Out);
-                            }
-                            for (const auto& Arm : S.Arms)
-                            {
-                                Out.push_back(Indent + "  arm pats=" + std::to_string(Arm.Patterns.size()));
-                                for (const auto& Pattern : Arm.Patterns)
-                                {
-                                    Out.push_back(Indent + "    pattern=" + std::to_string(static_cast<int>(Pattern.Kind)) + ":" + stableConstVal(Pattern.LowOrSingle) + ".." + stableConstVal(Pattern.HighBound));
-                                }
-                                emitStmt(Arm.Body, Indent + "    ", Out);
-                            }
-                            if (S.DefaultBlock != nullptr)
-                            {
-                                Out.push_back(Indent + "  default");
-                                emitStmt(S.DefaultBlock, Indent + "    ", Out);
-                            }
-                            break;
-                        }
-                    case hir::HirStmtKind::Return:
-                        {
-                            const auto& S = *hir::cast<hir::HirReturnStmt>(Stmt);
-                            Out.push_back(Indent + "return from=" + remapScope(S.FromScope) + " " + formatExpr(S.Value) + " transfer=" + std::to_string(static_cast<int>(S.TransferKind)) + " ctor=" + method(S.CopyCtorMethod) + " temps=" + temporaries(S.StmtTemporaries) + Orig);
-                            break;
-                        }
-                    case hir::HirStmtKind::Break:
-                    case hir::HirStmtKind::Continue:
-                        {
-                            const auto& S = *hir::cast<hir::HirJumpStmt>(Stmt);
-                            Out.push_back(Indent + std::string(Stmt->kind() == hir::HirStmtKind::Break ? "break " : "continue ") + remapScope(S.FromScope) + "->" + remapScope(S.TargetScope) + " " + remapTarget(S.TargetLoopOrSwitchId) + Orig);
-                            break;
-                        }
-                    case hir::HirStmtKind::DeferReg:
-                        {
-                            const auto& S = *hir::cast<hir::HirDeferRegStmt>(Stmt);
-                            Out.push_back(Indent + "defer_reg " + remapScope(S.Scope) + " action#" + std::to_string(S.ActionIndex));
-                            break;
-                        }
-                    case hir::HirStmtKind::Yield:
-                        {
-                            const auto& S = *hir::cast<hir::HirYieldStmt>(Stmt);
-                            Out.push_back(Indent + "yield " + remapSuspend(S.SuspendId) + " " + formatExpr(S.Value) + " temps=" + temporaries(S.StmtTemporaries) + Orig);
-                            break;
-                        }
-                    case hir::HirStmtKind::RollbackClassVptr:
-                        {
-                            const auto& S = *hir::cast<hir::HirRollbackClassVptrStmt>(Stmt);
-                            Out.push_back(Indent + "rollback_vptr " + remapSlot(S.SelfSlot) + " " + stableTypeKey(S.TargetBaseClass));
-                            break;
-                        }
-                    case hir::HirStmtKind::Unreachable:
-                        Out.push_back(Indent + "unreachable" + Orig);
-                        break;
-                    }
+                    hir::visitHir(*Stmt, Overloaded{
+                                             [&](const hir::HirBlockStmt& B)
+                                             {
+                                                 Out.push_back(Indent + "block " + remapScope(B.Scope) + " target=" + remapTarget(B.BreakTargetId) + Orig);
+                                                 for (const auto* Child : B.Statements)
+                                                 {
+                                                     emitStmt(Child, Indent + "  ", Out);
+                                                 }
+                                             },
+                                             [&](const hir::HirSlotInitStmt& S)
+                                             {
+                                                 Out.push_back(Indent + "slot_init " + remapSlot(S.Slot) + " = " + formatExpr(S.InitValue) + " retain=" + std::to_string(S.RetainDirectBorrow) + " temps=" + temporaries(S.StmtTemporaries) + Orig);
+                                             },
+                                             [&](const hir::HirAssignStmt& S)
+                                             {
+                                                 auto Line = makeClassicStream();
+                                                 Line << Indent << "assign mode=" << hir::assignmentModeName(S.Mode) << " target=" << formatExpr(S.Target) << " value=" << formatExpr(S.Value) << " init=" << static_cast<int>(S.Plan.Init) << " copy=" << method(S.Plan.CopyCtorMethod) << " update=" << updatePlan(S.Plan.Update) << " owned=" << remapSlot(S.Plan.OwnedSourceSlot) << " flag=" << remapFlag(S.Plan.TargetDropFlag) << " src=" << stableTypeKey(S.OriginalSourceType) << "/" << static_cast<int>(S.OriginalSourceCategory) << " borrow=" << S.BorrowsOwnedSubobject;
+                                                 if (S.CompoundOp.has_value())
+                                                 {
+                                                     Line << " compound=" << hir::binaryOpName(*S.CompoundOp);
+                                                 }
+                                                 Line << " temps=" << temporaries(S.StmtTemporaries) << Orig;
+                                                 Out.push_back(Line.str());
+                                             },
+                                             [&](const hir::HirExprStmt& S)
+                                             {
+                                                 Out.push_back(Indent + "expr " + formatExpr(S.Expr) + " temps=" + temporaries(S.StmtTemporaries) + Orig);
+                                             },
+                                             [&](const hir::HirSetDropFlagStmt& S)
+                                             {
+                                                 Out.push_back(Indent + "set_flag " + remapFlag(S.Flag) + " = " + (S.Value ? "1" : "0"));
+                                             },
+                                             [&](const hir::HirIfStmt& S)
+                                             {
+                                                 Out.push_back(Indent + "if " + formatExpr(S.Cond) + " temps=" + temporaries(S.CondTemporaries) + Orig);
+                                                 emitStmt(S.ThenBlock, Indent + "  ", Out);
+                                                 if (S.ElseBlock != nullptr)
+                                                 {
+                                                     Out.push_back(Indent + "else");
+                                                     emitStmt(S.ElseBlock, Indent + "  ", Out);
+                                                 }
+                                             },
+                                             [&](const hir::HirWhileStmt& S)
+                                             {
+                                                 Out.push_back(Indent + "while " + remapTarget(S.LoopTargetId) + " outer=" + remapScope(S.OuterScope) + " true=" + std::to_string(S.CondIsLiteralTrue) + " cond=" + formatExpr(S.Cond) + " temps=" + temporaries(S.CondTemporaries) + Orig);
+                                                 emitStmt(S.BodyBlock, Indent + "  ", Out);
+                                             },
+                                             [&](const hir::HirDoWhileStmt& S)
+                                             {
+                                                 Out.push_back(Indent + "do_while " + remapTarget(S.LoopTargetId) + " outer=" + remapScope(S.OuterScope) + " true=" + std::to_string(S.CondIsLiteralTrue) + " cond=" + formatExpr(S.Cond) + " temps=" + temporaries(S.CondTemporaries) + Orig);
+                                                 emitStmt(S.BodyBlock, Indent + "  ", Out);
+                                             },
+                                             [&](const hir::HirForClassicStmt& S)
+                                             {
+                                                 Out.push_back(Indent + "for " + remapTarget(S.LoopTargetId) + " scope=" + remapScope(S.InitScope) + " true=" + std::to_string(S.CondIsLiteralTrue) + " cond=" + formatExpr(S.Cond) + " temps=" + temporaries(S.CondTemporaries) + Orig);
+                                                 for (const auto* Init : S.InitStmts)
+                                                 {
+                                                     emitStmt(Init, Indent + "  init ", Out);
+                                                 }
+                                                 emitStmt(S.BodyBlock, Indent + "  ", Out);
+                                                 if (S.StepBlock != nullptr)
+                                                 {
+                                                     emitStmt(S.StepBlock, Indent + "  step ", Out);
+                                                 }
+                                             },
+                                             [&](const hir::HirSwitchStmt& S)
+                                             {
+                                                 Out.push_back(Indent + "switch " + remapTarget(S.SwitchTargetId) + " " + formatExpr(S.Scrutinee) + " init=" + remapScope(S.InitScope) + " scope=" + remapScope(S.ScrutineeScope) + " string=" + std::to_string(S.IsStringSwitch) + " full=" + std::to_string(S.CasesCoverFullDomain) + Orig);
+                                                 for (const auto* Init : S.InitStmts)
+                                                 {
+                                                     emitStmt(Init, Indent + "  init ", Out);
+                                                 }
+                                                 for (const auto& Arm : S.Arms)
+                                                 {
+                                                     Out.push_back(Indent + "  arm pats=" + std::to_string(Arm.Patterns.size()));
+                                                     for (const auto& Pattern : Arm.Patterns)
+                                                     {
+                                                         Out.push_back(Indent + "    pattern=" + std::to_string(static_cast<int>(Pattern.Kind)) + ":" + stableConstVal(Pattern.LowOrSingle) + ".." + stableConstVal(Pattern.HighBound));
+                                                     }
+                                                     emitStmt(Arm.Body, Indent + "    ", Out);
+                                                 }
+                                                 if (S.DefaultBlock != nullptr)
+                                                 {
+                                                     Out.push_back(Indent + "  default");
+                                                     emitStmt(S.DefaultBlock, Indent + "    ", Out);
+                                                 }
+                                             },
+                                             [&](const hir::HirReturnStmt& S)
+                                             {
+                                                 Out.push_back(Indent + "return from=" + remapScope(S.FromScope) + " " + formatExpr(S.Value) + " transfer=" + std::to_string(static_cast<int>(S.TransferKind)) + " ctor=" + method(S.CopyCtorMethod) + " temps=" + temporaries(S.StmtTemporaries) + Orig);
+                                             },
+                                             [&](const hir::HirJumpStmt& S)
+                                             {
+                                                 Out.push_back(Indent + std::string(S.kind() == hir::HirStmtKind::Break ? "break " : "continue ") + remapScope(S.FromScope) + "->" + remapScope(S.TargetScope) + " " + remapTarget(S.TargetLoopOrSwitchId) + Orig);
+                                             },
+                                             [&](const hir::HirDeferRegStmt& S)
+                                             {
+                                                 Out.push_back(Indent + "defer_reg " + remapScope(S.Scope) + " action#" + std::to_string(S.ActionIndex));
+                                             },
+                                             [&](const hir::HirYieldStmt& S)
+                                             {
+                                                 Out.push_back(Indent + "yield " + remapSuspend(S.SuspendId) + " " + formatExpr(S.Value) + " temps=" + temporaries(S.StmtTemporaries) + Orig);
+                                             },
+                                             [&](const hir::HirRollbackClassVptrStmt& S)
+                                             {
+                                                 Out.push_back(Indent + "rollback_vptr " + remapSlot(S.SelfSlot) + " " + stableTypeKey(S.TargetBaseClass));
+                                             },
+                                             [&](const hir::HirUnreachableStmt&)
+                                             {
+                                                 Out.push_back(Indent + "unreachable" + Orig);
+                                             },
+                                         });
                 }
 
                 const sema::SemaSession& Session;
@@ -1201,7 +1141,7 @@ namespace ink::toolchain::inspect
 
         for (const auto& G : Module.globals())
         {
-            std::ostringstream Line;
+            auto Line = makeClassicStream();
             Line << "global " << Builder.stableDeclKey(G.GlobalDef, G.HostInstanceKey) << " kind=" << static_cast<int>(G.InitKind);
             Line << " type=" << Builder.stableTypeKey(G.Type) << " align=" << G.ExplicitAlign << " const=" << G.IsConst << " mutable=" << G.HasInteriorMutability << " link=" << G.IsLinkImport << G.IsLinkExport << "/" << static_cast<int>(G.LinkAbi) << " exit=" << G.NeedsExitDestructor;
             if (G.DynamicInitBody != nullptr)
@@ -1226,7 +1166,7 @@ namespace ink::toolchain::inspect
         }
         for (const auto& Hook : Module.initHooks())
         {
-            std::ostringstream Line;
+            auto Line = makeClassicStream();
             Line << "init_hook " << Builder.stableDeclKey(Hook.HookFuncDef, nullptr) << " prio=" << Hook.Priority << " order=" << Hook.ExpandedOrder;
             Snap.InitHookLines.push_back(Line.str());
         }

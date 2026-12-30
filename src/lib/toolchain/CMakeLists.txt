@@ -33,7 +33,7 @@ ink_add_library(workspace workspace/artifact_cache.cpp workspace/build_scheduler
 target_link_libraries(ink_workspace PUBLIC ink::core ink::target ink::driver_options ink::workspace_model ink::workspace_check ink::driver ink::codegen PRIVATE ink::inkmeta ink::toolchain_formats)
 
 ink_add_library(fmt fmt/doc_ir.cpp fmt/source_formatter.cpp)
-target_link_libraries(ink_fmt PUBLIC ink::core ink::target ink::frontend PRIVATE ink::toolchain_formats)
+target_link_libraries(ink_fmt PUBLIC ink::core ink::frontend PRIVATE ink::toolchain_formats)
 
 ink_add_library(docgen docgen/doc_comment.cpp docgen/doc_builder.cpp docgen/doc_renderer.cpp)
 target_link_libraries(ink_docgen PUBLIC ink::core ink::target ink::frontend ink::hir ink::sema ink::inkmeta PRIVATE ink::toolchain_formats)
@@ -42,16 +42,16 @@ ink_add_library(testing testing/test_discovery.cpp testing/test_reporter.cpp tes
 target_link_libraries(ink_testing PUBLIC ink::core ink::target ink::driver_options ink::workspace_model ink::workspace_check ink::workspace ink::docgen ink::driver ink::codegen PRIVATE ink::inkmeta ink::cli_support ink::toolchain_formats)
 
 ink_add_library(ide ide/vfs.cpp ide/analysis_host.cpp ide/ide_queries.cpp)
-target_link_libraries(ink_ide PUBLIC ink::core ink::target ink::frontend ink::hir ink::sema ink::inkmeta ink::inspect ink::workspace_model ink::workspace_check ink::fmt ink::docgen)
+target_link_libraries(ink_ide PUBLIC ink::core ink::target ink::frontend ink::hir ink::sema ink::inspect ink::workspace_model ink::workspace_check ink::fmt ink::docgen)
 
 ink_add_library(lsp lsp/coordinate_mapper.cpp lsp/transport.cpp lsp/lsp_server.cpp)
 target_link_libraries(ink_lsp PUBLIC ink::core ink::ide PRIVATE ink::toolchain_formats)
 
 ink_add_library(lint lint/lint_passes.cpp lint/fixit_engine.cpp)
-target_link_libraries(ink_lint PUBLIC ink::core ink::target ink::hir ink::sema PRIVATE ink::toolchain_formats)
+target_link_libraries(ink_lint PUBLIC ink::core ink::hir ink::sema PRIVATE ink::toolchain_formats)
 
 ink_add_library(ffigen ffigen/c_header_exporter.cpp ffigen/clang_header_importer.cpp)
-target_link_libraries(ink_ffigen PUBLIC ink::core ink::target ink::hir ink::sema ink::inkmeta ink::driver_options PRIVATE ink::frontend ink::lexical)
+target_link_libraries(ink_ffigen PUBLIC ink::core ink::target ink::hir ink::sema ink::inkmeta ink::driver_options PRIVATE ink::lexical)
 if(INK_ENABLE_CLANG_IMPORT)
     target_compile_definitions(ink_ffigen PRIVATE INK_ENABLE_CLANG_IMPORT=1)
     target_include_directories(ink_ffigen SYSTEM PRIVATE "${PROJECT_SOURCE_DIR}/src/third_party/llvm/clang/include")

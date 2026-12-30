@@ -164,7 +164,7 @@ namespace ink::toolchain::ide
             bool IsWorkspaceMode = false;
             bool AllowComptimeIoInIde = false;
             std::optional<workspace::WorkspaceGraph> WorkspaceGraphValue;
-            std::string StandaloneCanonicalPath;
+            std::vector<std::string> StandaloneCanonicalPaths;
             workspace::BuildPlanOptions EnvOptions;
             std::optional<TestAnalysisTarget> TestTarget;
             ExtraCodeActionProvider CodeActionExt;
@@ -202,37 +202,7 @@ namespace ink::toolchain::ide
 
         if (!IsWorkspaceMode)
         {
-            // Standalone single-file mode.
-            const std::string CanPath = VirtualFileSystem::normalizePath(StandaloneCanonicalPath);
-            const auto FailPath = [&](const std::string& Name, const std::string& Reason)
-            {
-                NextData->DiagnosticsByPath[CanPath].push_back(core::makeDiagnostic<core::DiagnosticKind::WorkspaceCacheIoFailed>({}, Name, Reason));
-                commitSnapshot(NextData);
-            };
-            if (CanPath.empty())
-            {
-                return FailPath(StandaloneCanonicalPath, "invalid standalone source path");
-            }
-            DocumentSnapshot Doc;
-            if (auto Cap = Vfs.capture(CanPath); Cap.has_value())
-            {
-                Doc = std::move(*Cap);
-            }
-            else
-            {
-                Doc.Utf8Text = std::make_shared<const std::string>();
-            }
-            NextData->Documents[CanPath] = Doc;
-
-            const fs::path FileFs = core::validatedPath(CanPath);
-            const std::string PkgName = FileFs.stem().empty() ? std::string("main") : toSlashUtf8(FileFs.stem());
-            std::error_code CwdError;
-            const fs::path RootDir = FileFs.has_parent_path() ? FileFs.parent_path() : fs::current_path(CwdError);
-            if (CwdError)
-            {
-                return FailPath(CanPath, CwdError.message());
-            }
-
+            // Standalone mode (supports one or more open independent files with incremental reuse).
             target::TargetContext Target = target::TargetContext::native();
             std::string Triple = driver::TargetSpecResolver::hostDefaultTriple();
             if (auto ResolvedTgt = driver::TargetSpecResolver::resolve(EnvOptions.TargetSpec); ResolvedTgt.has_value())
@@ -246,84 +216,158 @@ namespace ink::toolchain::ide
             PreprocOpts.Mode = frontend::preprocessor::BuildMode::Debug;
             PreprocOpts.InkVersion = core::DefaultInkVersion;
 
-            NextData->FileInfo[CanPath] = analyzeFileLexicalAndPreproc(CanPath, PkgName, Doc, PreprocOpts);
-
-            workspace::PackageCheckRequest Req;
-            Req.Node.NodeIndex = 0U;
-            Req.Node.PackageName = PkgName;
-            Req.Node.PackageSemVer = "0.0.0";
-            Req.Node.PackageRootDir = RootDir;
-            Req.Node.BootstrapMode = driver::DriverBootstrapMode::Normal;
-            Req.Node.IsExecutableRoot = false;
-            Req.Node.PackageResourceRoots.emplace(PkgName, toSlashUtf8(RootDir));
-            workspace::PackageSourceFile SrcFile;
-            SrcFile.PhysicalPath = FileFs;
-            SrcFile.CanonicalModulePath = PkgName;
-            SrcFile.IsDirectoryMod = true;
-            if (Doc.Utf8Text != nullptr)
+            std::optional<driver::ResolvedSysroot> Sysroot;
+            std::string SysrootErr;
             {
-                SrcFile.InMemoryContent = *Doc.Utf8Text;
-            }
-            Req.Node.SourceFiles.push_back(std::move(SrcFile));
-            Req.Target = &Target;
-            Req.NormalizedTriple = Triple;
-            Req.Preprocessor = PreprocOpts;
-            Req.ValidatedLints = ValidatedLints;
-            Req.Cancel = ActiveCancel;
-
-            // Attach sysroot stdlib packages if available.
-            driver::SysrootLocateOptions SysReq;
-            if (!EnvOptions.ExplicitSysroot.empty())
-            {
-                const auto Native = core::pathFromUtf8(EnvOptions.ExplicitSysroot);
-                if (!Native)
+                driver::SysrootLocateOptions SysReq;
+                if (!EnvOptions.ExplicitSysroot.empty())
                 {
-                    return FailPath(EnvOptions.ExplicitSysroot, "invalid sysroot path");
-                }
-                SysReq.ExplicitSysroot = *Native;
-            }
-            SysReq.EnvInkSysroot = EnvOptions.EnvInkSysroot;
-            SysReq.ExecutablePath = EnvOptions.ExecutablePath;
-            SysReq.NormalizedTriple = Triple;
-            if (auto Sys = driver::SysrootLocator::locate(SysReq); Sys.has_value() && Sys->Exists)
-            {
-                if (Sys->BuiltinInkMetaPath.has_value())
-                {
-                    Req.ExternalMetadataDeps.push_back({std::string(core::BuiltinModulePath), toSlashUtf8(*Sys->BuiltinInkMetaPath), true, std::nullopt});
-                }
-                if (Sys->CoreInkMetaPath.has_value())
-                {
-                    Req.ExternalMetadataDeps.push_back({std::string(core::CoreModulePath), toSlashUtf8(*Sys->CoreInkMetaPath), true, std::nullopt});
-                }
-                for (const auto& [StdName, StdPath] : Sys->StdPackages)
-                {
-                    if (StdName != core::BuiltinModulePath && StdName != core::CoreModulePath)
+                    if (const auto Native = core::pathFromUtf8(EnvOptions.ExplicitSysroot))
                     {
-                        Req.ExternalMetadataDeps.push_back({StdName, toSlashUtf8(StdPath), false, std::nullopt});
+                        SysReq.ExplicitSysroot = *Native;
+                    }
+                    else
+                    {
+                        SysrootErr = "invalid sysroot path";
+                    }
+                }
+                if (SysrootErr.empty())
+                {
+                    SysReq.EnvInkSysroot = EnvOptions.EnvInkSysroot;
+                    SysReq.ExecutablePath = EnvOptions.ExecutablePath;
+                    SysReq.NormalizedTriple = Triple;
+                    if (auto Sys = driver::SysrootLocator::locate(SysReq); Sys.has_value() && Sys->Exists)
+                    {
+                        Sysroot = std::move(*Sys);
                     }
                 }
             }
-            else
+
+            for (std::size_t FileIdx = 0U; FileIdx < StandaloneCanonicalPaths.size(); ++FileIdx)
             {
-                Req.Node.BootstrapMode = driver::DriverBootstrapMode::BuildingBuiltin;
+                const std::string CanPath = VirtualFileSystem::normalizePath(StandaloneCanonicalPaths[FileIdx]);
+                if (CanPath.empty())
+                {
+                    NextData->DiagnosticsByPath[CanPath].push_back(core::makeDiagnostic<core::DiagnosticKind::WorkspaceCacheIoFailed>({}, StandaloneCanonicalPaths[FileIdx], "invalid standalone source path"));
+                    continue;
+                }
+                if (!SysrootErr.empty())
+                {
+                    NextData->DiagnosticsByPath[CanPath].push_back(core::makeDiagnostic<core::DiagnosticKind::WorkspaceCacheIoFailed>({}, EnvOptions.ExplicitSysroot, SysrootErr));
+                    continue;
+                }
+
+                // Reuse previous standalone analysis when this file is unaffected by DirtyPaths.
+                if (PrevSnapshot != nullptr && !PrevSnapshot->IsWorkspaceMode && DirtyPaths != nullptr && !DirtyPaths->contains(CanPath))
+                {
+                    if (const auto PrevPIt = PrevSnapshot->PathToPackage.find(CanPath); PrevPIt != PrevSnapshot->PathToPackage.end())
+                    {
+                        if (const auto PrevEIt = PrevSnapshot->PackagesByName.find(PrevPIt->second); PrevEIt != PrevSnapshot->PackagesByName.end())
+                        {
+                            if (const auto DocIt = PrevSnapshot->Documents.find(CanPath); DocIt != PrevSnapshot->Documents.end())
+                            {
+                                NextData->Documents[CanPath] = DocIt->second;
+                            }
+                            if (const auto InfoIt = PrevSnapshot->FileInfo.find(CanPath); InfoIt != PrevSnapshot->FileInfo.end())
+                            {
+                                NextData->FileInfo[CanPath] = InfoIt->second;
+                            }
+                            NextData->PathToPackage[CanPath] = PrevPIt->second;
+                            NextData->PackageOrder.push_back(PrevPIt->second);
+                            NextData->PackagesByName.emplace(PrevPIt->second, PrevEIt->second);
+                            collectDiagnosticsIntoMap(PrevEIt->second, NextData->DiagnosticsByPath, NextData->DiagSourcesByPath);
+                            continue;
+                        }
+                    }
+                }
+
+                DocumentSnapshot Doc;
+                if (auto Cap = Vfs.capture(CanPath); Cap.has_value())
+                {
+                    Doc = std::move(*Cap);
+                }
+                else
+                {
+                    Doc.Utf8Text = std::make_shared<const std::string>();
+                }
+                NextData->Documents[CanPath] = Doc;
+
+                const fs::path FileFs = core::validatedPath(CanPath);
+                const std::string PkgName = FileFs.stem().empty() ? std::string("main") : toSlashUtf8(FileFs.stem());
+                const std::string MapKey = NextData->PackagesByName.contains(PkgName) ? (PkgName + "#" + std::to_string(FileIdx)) : PkgName;
+                std::error_code CwdError;
+                const fs::path RootDir = FileFs.has_parent_path() ? FileFs.parent_path() : fs::current_path(CwdError);
+                if (CwdError)
+                {
+                    NextData->DiagnosticsByPath[CanPath].push_back(core::makeDiagnostic<core::DiagnosticKind::WorkspaceCacheIoFailed>({}, CanPath, CwdError.message()));
+                    continue;
+                }
+
+                NextData->FileInfo[CanPath] = analyzeFileLexicalAndPreproc(CanPath, PkgName, Doc, PreprocOpts);
+
+                workspace::PackageCheckRequest Req;
+                Req.Node.NodeIndex = static_cast<std::uint32_t>(FileIdx);
+                Req.Node.PackageName = PkgName;
+                Req.Node.PackageSemVer = "0.0.0";
+                Req.Node.PackageRootDir = RootDir;
+                Req.Node.BootstrapMode = driver::DriverBootstrapMode::Normal;
+                Req.Node.IsExecutableRoot = false;
+                Req.Node.PackageResourceRoots.emplace(PkgName, toSlashUtf8(RootDir));
+                workspace::PackageSourceFile SrcFile;
+                SrcFile.PhysicalPath = FileFs;
+                SrcFile.CanonicalModulePath = PkgName;
+                SrcFile.IsDirectoryMod = true;
+                if (Doc.Utf8Text != nullptr)
+                {
+                    SrcFile.InMemoryContent = *Doc.Utf8Text;
+                }
+                Req.Node.SourceFiles.push_back(std::move(SrcFile));
+                Req.Target = &Target;
+                Req.NormalizedTriple = Triple;
+                Req.Preprocessor = PreprocOpts;
+                Req.ValidatedLints = ValidatedLints;
+                Req.Cancel = ActiveCancel;
+
+                if (Sysroot.has_value())
+                {
+                    if (Sysroot->BuiltinInkMetaPath.has_value())
+                    {
+                        Req.ExternalMetadataDeps.push_back({std::string(core::BuiltinModulePath), toSlashUtf8(*Sysroot->BuiltinInkMetaPath), true, std::nullopt});
+                    }
+                    if (Sysroot->CoreInkMetaPath.has_value())
+                    {
+                        Req.ExternalMetadataDeps.push_back({std::string(core::CoreModulePath), toSlashUtf8(*Sysroot->CoreInkMetaPath), true, std::nullopt});
+                    }
+                    for (const auto& [StdName, StdPath] : Sysroot->StdPackages)
+                    {
+                        if (StdName != core::BuiltinModulePath && StdName != core::CoreModulePath)
+                        {
+                            Req.ExternalMetadataDeps.push_back({StdName, toSlashUtf8(StdPath), false, std::nullopt});
+                        }
+                    }
+                }
+                else
+                {
+                    Req.Node.BootstrapMode = driver::DriverBootstrapMode::BuildingBuiltin;
+                }
+
+                AnalyzedPackageEntry Entry;
+                Entry.NodeIndex = static_cast<std::uint32_t>(FileIdx);
+                Entry.PackageName = PkgName;
+                Entry.PackageRootDir = toSlashUtf8(RootDir);
+                Entry.OwnedTarget = Target;
+                Entry.OwnedCanonicalPaths.push_back(CanPath);
+                Entry.Outcome = workspace::WorkspaceChecker::checkPackage(Req);
+                Entry.CheckRequest = std::move(Req);
+                Entry.CheckRequest.Target = nullptr;
+                Entry.CheckRequest.Cancel = {};
+                collectResourceObservations(Vfs, Entry);
+                collectDiagnosticsIntoMap(Entry, NextData->DiagnosticsByPath, NextData->DiagSourcesByPath);
+
+                NextData->PathToPackage[CanPath] = MapKey;
+                NextData->PackageOrder.push_back(MapKey);
+                NextData->PackagesByName.emplace(MapKey, std::move(Entry));
             }
-
-            AnalyzedPackageEntry Entry;
-            Entry.NodeIndex = 0U;
-            Entry.PackageName = PkgName;
-            Entry.PackageRootDir = toSlashUtf8(RootDir);
-            Entry.OwnedTarget = Target;
-            Entry.OwnedCanonicalPaths.push_back(CanPath);
-            Entry.Outcome = workspace::WorkspaceChecker::checkPackage(Req);
-            Entry.CheckRequest = std::move(Req);
-            Entry.CheckRequest.Target = nullptr;
-            Entry.CheckRequest.Cancel = {};
-            collectResourceObservations(Vfs, Entry);
-            collectDiagnosticsIntoMap(Entry, NextData->DiagnosticsByPath, NextData->DiagSourcesByPath);
-
-            NextData->PathToPackage[CanPath] = PkgName;
-            NextData->PackageOrder.push_back(PkgName);
-            NextData->PackagesByName.emplace(PkgName, std::move(Entry));
             commitSnapshot(std::move(NextData));
             return;
         }
@@ -522,7 +566,7 @@ namespace ink::toolchain::ide
         State->IsWorkspaceMode = true;
         State->AllowComptimeIoInIde = AllowComptimeIoInIde;
         State->WorkspaceGraphValue = std::move(Graph);
-        State->StandaloneCanonicalPath.clear();
+        State->StandaloneCanonicalPaths.clear();
         State->EnvOptions = std::move(EnvOptions);
         State->TestTarget = std::move(TestTarget);
         State->rebuildSnapshotLocked(Vfs, nullptr);
@@ -541,10 +585,64 @@ namespace ink::toolchain::ide
         State->IsWorkspaceMode = false;
         State->AllowComptimeIoInIde = AllowComptimeIoInIde;
         State->WorkspaceGraphValue.reset();
-        State->StandaloneCanonicalPath = VirtualFileSystem::normalizePath(CanonicalPath);
+        State->StandaloneCanonicalPaths = {VirtualFileSystem::normalizePath(CanonicalPath)};
         State->EnvOptions = std::move(EnvOptions);
         State->TestTarget.reset();
         State->rebuildSnapshotLocked(Vfs, nullptr);
+    }
+
+    void AnalysisHost::openStandaloneFile(std::string CanonicalPath, workspace::BuildPlanOptions EnvOptions, bool AllowComptimeIoInIde)
+    {
+        std::lock_guard<std::mutex> BuildLock(State->BuildMutex);
+        {
+            std::lock_guard<std::mutex> SnapLock(State->SnapshotMutex);
+            State->InFlightCancel->cancel();
+            State->InFlightCancel = std::make_shared<core::CancellationSource>();
+        }
+        const std::string Norm = VirtualFileSystem::normalizePath(CanonicalPath);
+        if (!State->IsConfigured || State->IsWorkspaceMode)
+        {
+            {
+                std::lock_guard<std::mutex> SnapLock(State->SnapshotMutex);
+                State->LatestSnapshot.reset();
+            }
+            State->IsConfigured = true;
+            State->IsWorkspaceMode = false;
+            State->AllowComptimeIoInIde = AllowComptimeIoInIde;
+            State->WorkspaceGraphValue.reset();
+            State->StandaloneCanonicalPaths = {Norm};
+            State->EnvOptions = std::move(EnvOptions);
+            State->TestTarget.reset();
+            State->rebuildSnapshotLocked(Vfs, nullptr);
+            return;
+        }
+        if (!std::ranges::contains(State->StandaloneCanonicalPaths, Norm))
+        {
+            State->StandaloneCanonicalPaths.push_back(Norm);
+        }
+        const std::unordered_set<std::string> Dirty{Norm};
+        State->rebuildSnapshotLocked(Vfs, &Dirty);
+    }
+
+    void AnalysisHost::closeStandaloneFile(std::string_view CanonicalPath)
+    {
+        std::lock_guard<std::mutex> BuildLock(State->BuildMutex);
+        if (!State->IsConfigured || State->IsWorkspaceMode)
+        {
+            return;
+        }
+        const std::string Norm = VirtualFileSystem::normalizePath(CanonicalPath);
+        if (std::erase(State->StandaloneCanonicalPaths, Norm) == 0U)
+        {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> SnapLock(State->SnapshotMutex);
+            State->InFlightCancel->cancel();
+            State->InFlightCancel = std::make_shared<core::CancellationSource>();
+        }
+        const std::unordered_set<std::string> Dirty{Norm};
+        State->rebuildSnapshotLocked(Vfs, &Dirty);
     }
 
     void AnalysisHost::setExtraCodeActionProvider(ExtraCodeActionProvider Provider)

@@ -121,7 +121,7 @@ namespace ink::codegen
             // directly by the target and have no corresponding RTLIB function.
             if (Entry.Signature.IsData)
             {
-                return Triple.isOSWindows() && Name == "_fltused" && Entry.Signature.Result == hir::NativeScalar::I32;
+                return Triple.isOSWindows() && Name == hir::MsvcFloatUsedSymbol && Entry.Signature.Result == hir::NativeScalar::I32;
             }
             if (Entry.UsesCustomRegisterAbi && Entry.Category == hir::TargetHelperCategory::IntegerArith)
             {

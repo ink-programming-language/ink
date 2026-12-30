@@ -77,44 +77,12 @@ namespace ink::inkmeta
 
         std::optional<CompanionArtifactKind> parseArtifactKind(std::string_view Name) noexcept
         {
-            if (Name == "ObjectFile")
-            {
-                return CompanionArtifactKind::ObjectFile;
-            }
-            if (Name == "StaticArchive" || Name == "StaticLibrary")
-            {
-                return CompanionArtifactKind::StaticArchive;
-            }
-            if (Name == "DynamicLibrary")
-            {
-                return CompanionArtifactKind::DynamicLibrary;
-            }
-            if (Name == "DebugInfo")
-            {
-                return CompanionArtifactKind::DebugInfo;
-            }
-            if (Name == "LlvmIr")
-            {
-                return CompanionArtifactKind::LlvmIr;
-            }
-            if (Name == "HirText")
-            {
-                return CompanionArtifactKind::HirText;
-            }
-            return std::nullopt;
+            return parseCompanionArtifactKind(Name);
         }
 
         std::optional<target::NativeProviderKind> parseNativeProviderKind(std::string_view Name) noexcept
         {
-            if (Name == "Static" || Name == "static")
-            {
-                return target::NativeProviderKind::Static;
-            }
-            if (Name == "Dylib" || Name == "dylib")
-            {
-                return target::NativeProviderKind::Dylib;
-            }
-            return std::nullopt;
+            return parseNativeProviderKindWire(Name);
         }
 
         bool isValidCanonicalFeatureName(std::string_view Name) noexcept
@@ -125,7 +93,7 @@ namespace ink::inkmeta
 
         bool isKnownBootstrapModeName(std::string_view Name) noexcept
         {
-            return Name == "Normal" || Name == "NoCore" || Name == "BuildingBuiltin" || Name == "BuildingCore" || Name == "BuildingStdConcurrency";
+            return isKnownBootstrapModeWireName(Name);
         }
     } // namespace
 

@@ -4,9 +4,11 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <functional>
 #include <queue>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace ink::core
@@ -188,6 +190,42 @@ namespace ink::core
         Cycle.push_back(Start);
         std::reverse(Cycle.begin(), Cycle.end());
         return Cycle;
+    }
+
+    // Compute a deterministic topological order for an acyclic dependency graph (Dep -> Dependents),
+    // or return the lexicographically shortest cycle description ("A -> B -> A").
+    template <typename GetDirectDepsFn, typename VertexLess, typename FormatNameFn>
+    std::expected<std::vector<std::uint32_t>, std::string> topologicalSortAcyclic(std::size_t VertexCount, std::span<const std::vector<std::size_t>> DepToDependents, GetDirectDepsFn&& GetDirectDeps, VertexLess Less, FormatNameFn&& FormatName)
+    {
+        const CondensationGraph Condensation = computeCondensationGraph(VertexCount, DepToDependents);
+        for (const auto& Comp : Condensation.Components)
+        {
+            if (Comp.size() > 1U)
+            {
+                const auto Cycle = findShortestCycleInComponent(VertexCount, Comp, GetDirectDeps, Less);
+                std::string CycleDesc;
+                for (std::size_t I = 0U; I < Cycle.size(); ++I)
+                {
+                    if (I > 0U)
+                    {
+                        CycleDesc.append(" -> ");
+                    }
+                    CycleDesc.append(FormatName(Cycle[I]));
+                }
+                return std::unexpected(std::move(CycleDesc));
+            }
+        }
+        const std::vector<std::size_t> Order = topologicalOrderCondensation(Condensation, [&](std::size_t Left, std::size_t Right)
+                                                                            {
+                                                                                return Less(Condensation.Components[Left].front(), Condensation.Components[Right].front());
+                                                                            });
+        std::vector<std::uint32_t> Result;
+        Result.reserve(Order.size());
+        for (const std::size_t Cid : Order)
+        {
+            Result.push_back(static_cast<std::uint32_t>(Condensation.Components[Cid].front()));
+        }
+        return Result;
     }
 } // namespace ink::core
 

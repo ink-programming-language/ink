@@ -152,16 +152,26 @@ namespace ink::toolchain::driver
 
     void registerTargetSpecOptions(cli::OptionParser& Parser, TargetSpecInput& Target, bool IncludeCpuAndFeatures = true);
 
-    struct CodegenOptionBindings
+    struct CodegenOptionTargets
     {
-            std::function<void(codegen::CodeGenOptLevel)> SetOptLevel;
-            std::function<void(codegen::DebugInfoLevel)> SetDebugInfo;
-            std::function<void(codegen::RelocModelKind)> SetRelocModel;
-            std::function<void(codegen::CodeModelKind)> SetCodeModel;
+            codegen::CodeGenOptLevel* OptLevel = nullptr;
+            codegen::DebugInfoLevel* DebugInfo = nullptr;
+            codegen::RelocModelKind* RelocModel = nullptr;
+            codegen::CodeModelKind* CodeModel = nullptr;
             bool SupportShortDebugFlag = false;
     };
 
-    void registerCodegenOptions(cli::OptionParser& Parser, CodegenOptionBindings Bindings);
+    struct OptionalCodegenOptionTargets
+    {
+            std::optional<codegen::CodeGenOptLevel>* OptLevel = nullptr;
+            std::optional<codegen::DebugInfoLevel>* DebugInfo = nullptr;
+            std::optional<codegen::RelocModelKind>* RelocModel = nullptr;
+            std::optional<codegen::CodeModelKind>* CodeModel = nullptr;
+            bool SupportShortDebugFlag = false;
+    };
+
+    void registerCodegenOptions(cli::OptionParser& Parser, CodegenOptionTargets Targets);
+    void registerCodegenOptions(cli::OptionParser& Parser, OptionalCodegenOptionTargets Targets);
 
     struct ResolvedTargetSpec
     {

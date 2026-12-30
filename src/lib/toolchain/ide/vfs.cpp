@@ -15,10 +15,7 @@ namespace ink::toolchain::ide
 
         std::string toUtf8Path(const fs::path& Path)
         {
-            const auto U8 = Path.u8string();
-            std::string Text(reinterpret_cast<const char*>(U8.data()), U8.size());
-            std::replace(Text.begin(), Text.end(), '\\', '/');
-            return Text;
+            return core::normalizeForwardSlashes(core::pathToUtf8(Path).value_or("<invalid path>"));
         }
     } // namespace
 

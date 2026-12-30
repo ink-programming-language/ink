@@ -22,6 +22,7 @@
 #include <array>
 #include <cstdint>
 #include <expected>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -49,7 +50,10 @@ namespace ink::inkmeta
             GenerationLease(GenerationLease&& Other) noexcept;
             GenerationLease& operator=(GenerationLease&& Other) noexcept;
 
+            static constexpr std::string_view LeaseDirName = ".inkmeta.leases";
+
             static std::expected<std::unique_ptr<GenerationLease>, MetaError> acquireReadLease(std::string_view ManifestPath, std::span<const std::uint8_t, 16> BuildUuid);
+            static std::unordered_set<std::string> collectActiveLeasedUuids(const std::filesystem::path& ManifestDir);
             std::string_view leasePath() const noexcept;
             bool isActive() const noexcept;
             void release() noexcept;
@@ -165,14 +169,83 @@ namespace ink::inkmeta
             core::SourceRange Span;
     };
 
+    enum class RuntimeSymbolKind : std::uint8_t
+    {
+        Function = 0U,
+        GlobalVar = 1U,
+    };
+
+    enum class RuntimeFfiDirection : std::uint8_t
+    {
+        None = 0U,
+        Import = 1U,
+        Export = 2U,
+    };
+
+    constexpr std::string_view runtimeSymbolKindName(RuntimeSymbolKind Kind) noexcept
+    {
+        switch (Kind)
+        {
+        case RuntimeSymbolKind::Function:
+            return "Function";
+        case RuntimeSymbolKind::GlobalVar:
+            return "GlobalVar";
+        }
+        return "Function";
+    }
+
+    constexpr std::optional<RuntimeSymbolKind> parseRuntimeSymbolKind(std::string_view Name) noexcept
+    {
+        if (Name == "Function")
+        {
+            return RuntimeSymbolKind::Function;
+        }
+        if (Name == "GlobalVar")
+        {
+            return RuntimeSymbolKind::GlobalVar;
+        }
+        return std::nullopt;
+    }
+
+    constexpr std::string_view runtimeFfiDirectionName(RuntimeFfiDirection Direction) noexcept
+    {
+        switch (Direction)
+        {
+        case RuntimeFfiDirection::None:
+            return "None";
+        case RuntimeFfiDirection::Import:
+            return "Import";
+        case RuntimeFfiDirection::Export:
+            return "Export";
+        }
+        return "None";
+    }
+
+    constexpr std::optional<RuntimeFfiDirection> parseRuntimeFfiDirection(std::string_view Name) noexcept
+    {
+        if (Name == "None")
+        {
+            return RuntimeFfiDirection::None;
+        }
+        if (Name == "Import")
+        {
+            return RuntimeFfiDirection::Import;
+        }
+        if (Name == "Export")
+        {
+            return RuntimeFfiDirection::Export;
+        }
+        return std::nullopt;
+    }
+
     struct DecodedRuntimeSymbol
     {
             LocalRef RecordRef = LocalRef::null();
             WireEntityRef Entity;
             std::optional<LocalRef> InstanceRef;
-            std::string SymbolKind;
+            RuntimeSymbolKind SymbolKind = RuntimeSymbolKind::Function;
             sema::MachineLinkageKind Linkage = sema::MachineLinkageKind::LocalInternal;
-            std::string FfiDirection; // "None", "Import", "Export"
+            RuntimeFfiDirection FfiDirection = RuntimeFfiDirection::None;
             std::optional<std::string> RawSymbolName;
             std::string MangledSymbolName;
             LocalRef SymbolTypeRef = LocalRef::null();

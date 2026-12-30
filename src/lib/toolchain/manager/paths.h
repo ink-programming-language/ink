@@ -3,11 +3,14 @@
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/support/expected.h"
+#include "ink/core/support/file_io.h"
 #include "ink/core/support/native_path.h"
 #include "ink/toolchain/manager/toolchain_registry.h"
 
 #include <algorithm>
 #include <filesystem>
+#include <string>
+#include <vector>
 
 namespace ink::toolchain::manager
 {
@@ -15,10 +18,7 @@ namespace ink::toolchain::manager
 
     inline std::string toUtf8Path(const std::filesystem::path& Path)
     {
-        const auto U8 = Path.u8string();
-        std::string S(reinterpret_cast<const char*>(U8.data()), U8.size());
-        std::replace(S.begin(), S.end(), '\\', '/');
-        return S;
+        return core::normalizeForwardSlashes(core::pathToUtf8(Path).value_or("<invalid path>"));
     }
 
     inline core::Diagnostic makeMgrErr(std::string_view Context, std::string_view Desc)
@@ -48,6 +48,33 @@ namespace ink::toolchain::manager
         INK_TRY_ASSIGN(const auto Dir, installDirectory(Registry, Toolchain));
         INK_TRY_ASSIGN(const auto Triple, managerPath(TargetTriple, true));
         return Dir / "lib" / "ink" / "sysroot" / Triple;
+    }
+
+    inline std::vector<std::string> collectInstalledTargetTriples(const std::filesystem::path& ToolchainDir, bool IncludeDirectSysrootLayout)
+    {
+        namespace fs = std::filesystem;
+        std::vector<std::string> Out;
+        const fs::path SysrootRoot = ToolchainDir / "lib" / "ink" / "sysroot";
+        std::error_code Ec;
+        if (!fs::is_directory(SysrootRoot, Ec))
+        {
+            return Out;
+        }
+        for (const auto& Entry : fs::directory_iterator(SysrootRoot, Ec))
+        {
+            if (Ec || !Entry.is_directory())
+            {
+                continue;
+            }
+            const bool HasGeneration = fs::is_regular_file(Entry.path() / "current.generation", Ec);
+            const bool HasDirectLayout = IncludeDirectSysrootLayout && (fs::exists(Entry.path() / "meta" / "std.builtin.inkmeta", Ec) || fs::exists(Entry.path() / "std.builtin.inkmeta", Ec));
+            if (HasGeneration || HasDirectLayout)
+            {
+                Out.push_back(toUtf8Path(Entry.path().filename()));
+            }
+        }
+        std::sort(Out.begin(), Out.end());
+        return Out;
     }
 } // namespace ink::toolchain::manager
 

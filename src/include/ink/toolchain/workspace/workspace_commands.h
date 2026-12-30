@@ -87,8 +87,6 @@ namespace ink::toolchain::workspace
 
     std::expected<VendorResult, core::Diagnostic> vendorWorkspacePackages(const WorkspaceGraph& Graph, const VendorOptions& Options);
 
-    std::expected<std::string, core::Diagnostic> resolveWorkspaceTargetDir(const std::optional<std::string>& TargetDirOverride, const std::optional<std::string>& ManifestOverride, std::string_view WorkingDirectory, const std::optional<std::string>& ResolvedWorkspaceRoot = std::nullopt);
-
     std::expected<std::vector<std::string>, core::Diagnostic> collectWorkspaceFormatFiles(std::string_view WorkingDirectory, std::span<const std::string> SelectedPackages);
 } // namespace ink::toolchain::workspace
 

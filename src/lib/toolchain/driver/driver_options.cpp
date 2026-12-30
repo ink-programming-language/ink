@@ -205,73 +205,87 @@ namespace ink::toolchain::driver
         }
     }
 
-    void registerCodegenOptions(cli::OptionParser& Parser, CodegenOptionBindings Bindings)
+    namespace
     {
-        if (Bindings.SetOptLevel)
+        template <typename TargetsT>
+        void registerCodegenOptionsImpl(cli::OptionParser& Parser, TargetsT Targets)
         {
-            Parser.value("-O,--opt-level", "<LEVEL>", [Set = std::move(Bindings.SetOptLevel)](std::string_view Value) -> std::expected<void, core::Diagnostic>
-                         {
-                             const std::string Spelling = Value.starts_with('O') ? std::string(Value) : ("O" + std::string(Value));
-                             const auto Parsed = codegen::parseCodeGenOptLevel(Spelling);
-                             if (!Parsed)
-                             {
-                                 return std::unexpected(cli::invalidOption("-O", "invalid optimization level '" + std::string(Value) + "'"));
-                             }
-                             Set(*Parsed);
-                             return {};
-                         },
-                         "Optimization level (0, 1, 2, 3, s, z)", true);
-        }
-        if (Bindings.SetDebugInfo)
-        {
-            if (Bindings.SupportShortDebugFlag)
+            if (Targets.OptLevel != nullptr)
             {
-                Parser.flag("-g", [Set = Bindings.SetDebugInfo]() -> std::expected<void, core::Diagnostic>
-                            {
-                                Set(codegen::DebugInfoLevel::Full);
-                                return {};
-                            },
-                            "Emit full debug info");
+                Parser.value("-O,--opt-level", "<LEVEL>", [Out = Targets.OptLevel](std::string_view Value) -> std::expected<void, core::Diagnostic>
+                             {
+                                 const std::string Spelling = Value.starts_with('O') ? std::string(Value) : ("O" + std::string(Value));
+                                 const auto Parsed = codegen::parseCodeGenOptLevel(Spelling);
+                                 if (!Parsed)
+                                 {
+                                     return std::unexpected(cli::invalidOption("-O", "invalid optimization level '" + std::string(Value) + "'"));
+                                 }
+                                 *Out = *Parsed;
+                                 return {};
+                             },
+                             "Optimization level (0, 1, 2, 3, s, z)", true);
             }
-            Parser.value("--debug-info", "<none|line-tables|full>", [Set = std::move(Bindings.SetDebugInfo)](std::string_view Value) -> std::expected<void, core::Diagnostic>
-                         {
-                             const auto Parsed = codegen::parseDebugInfoLevel(Value);
-                             if (!Parsed)
+            if (Targets.DebugInfo != nullptr)
+            {
+                if (Targets.SupportShortDebugFlag)
+                {
+                    Parser.flag("-g", [Out = Targets.DebugInfo]() -> std::expected<void, core::Diagnostic>
+                                {
+                                    *Out = codegen::DebugInfoLevel::Full;
+                                    return {};
+                                },
+                                "Emit full debug info");
+                }
+                Parser.value("--debug-info", "<none|line-tables|full>", [Out = Targets.DebugInfo](std::string_view Value) -> std::expected<void, core::Diagnostic>
                              {
-                                 return std::unexpected(cli::invalidOption("--debug-info", "expected none, line-tables, or full"));
-                             }
-                             Set(*Parsed);
-                             return {};
-                         },
-                         "Debug info level");
-        }
-        if (Bindings.SetRelocModel)
-        {
-            Parser.value("--reloc-model", "<default|static|pic>", [Set = std::move(Bindings.SetRelocModel)](std::string_view Value) -> std::expected<void, core::Diagnostic>
-                         {
-                             const auto Parsed = codegen::parseRelocModelKind(Value);
-                             if (!Parsed)
+                                 const auto Parsed = codegen::parseDebugInfoLevel(Value);
+                                 if (!Parsed)
+                                 {
+                                     return std::unexpected(cli::invalidOption("--debug-info", "expected none, line-tables, or full"));
+                                 }
+                                 *Out = *Parsed;
+                                 return {};
+                             },
+                             "Debug info level");
+            }
+            if (Targets.RelocModel != nullptr)
+            {
+                Parser.value("--reloc-model", "<default|static|pic>", [Out = Targets.RelocModel](std::string_view Value) -> std::expected<void, core::Diagnostic>
                              {
-                                 return std::unexpected(cli::invalidOption("--reloc-model", "invalid reloc model '" + std::string(Value) + "'"));
-                             }
-                             Set(*Parsed);
-                             return {};
-                         },
-                         "Relocation model");
-        }
-        if (Bindings.SetCodeModel)
-        {
-            Parser.value("--code-model", "<MODEL>", [Set = std::move(Bindings.SetCodeModel)](std::string_view Value) -> std::expected<void, core::Diagnostic>
-                         {
-                             const auto Parsed = codegen::parseCodeModelKind(Value);
-                             if (!Parsed)
+                                 const auto Parsed = codegen::parseRelocModelKind(Value);
+                                 if (!Parsed)
+                                 {
+                                     return std::unexpected(cli::invalidOption("--reloc-model", "invalid reloc model '" + std::string(Value) + "'"));
+                                 }
+                                 *Out = *Parsed;
+                                 return {};
+                             },
+                             "Relocation model");
+            }
+            if (Targets.CodeModel != nullptr)
+            {
+                Parser.value("--code-model", "<MODEL>", [Out = Targets.CodeModel](std::string_view Value) -> std::expected<void, core::Diagnostic>
                              {
-                                 return std::unexpected(cli::invalidOption("--code-model", "invalid code model '" + std::string(Value) + "'"));
-                             }
-                             Set(*Parsed);
-                             return {};
-                         },
-                         "Code model");
+                                 const auto Parsed = codegen::parseCodeModelKind(Value);
+                                 if (!Parsed)
+                                 {
+                                     return std::unexpected(cli::invalidOption("--code-model", "invalid code model '" + std::string(Value) + "'"));
+                                 }
+                                 *Out = *Parsed;
+                                 return {};
+                             },
+                             "Code model");
+            }
         }
+    } // namespace
+
+    void registerCodegenOptions(cli::OptionParser& Parser, CodegenOptionTargets Targets)
+    {
+        registerCodegenOptionsImpl(Parser, Targets);
+    }
+
+    void registerCodegenOptions(cli::OptionParser& Parser, OptionalCodegenOptionTargets Targets)
+    {
+        registerCodegenOptionsImpl(Parser, Targets);
     }
 } // namespace ink::toolchain::driver

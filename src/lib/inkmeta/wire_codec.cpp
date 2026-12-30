@@ -41,7 +41,7 @@ namespace ink::inkmeta::wire
     {
         WireAtom Atom;
         Atom.Tag = AtomTag::Bool;
-        Atom.BoolVal = Value;
+        Atom.Payload = Value;
         return Atom;
     }
 
@@ -49,7 +49,7 @@ namespace ink::inkmeta::wire
     {
         WireAtom Atom;
         Atom.Tag = AtomTag::Unsigned;
-        Atom.UnsignedVal = Value;
+        Atom.Payload = Value;
         return Atom;
     }
 
@@ -57,7 +57,7 @@ namespace ink::inkmeta::wire
     {
         WireAtom Atom;
         Atom.Tag = AtomTag::Signed;
-        Atom.SignedVal = Value;
+        Atom.Payload = Value;
         return Atom;
     }
 
@@ -65,7 +65,7 @@ namespace ink::inkmeta::wire
     {
         WireAtom Atom;
         Atom.Tag = AtomTag::Enum;
-        Atom.EnumOrStringVal = std::move(Name);
+        Atom.Payload = std::move(Name);
         return Atom;
     }
 
@@ -73,7 +73,7 @@ namespace ink::inkmeta::wire
     {
         WireAtom Atom;
         Atom.Tag = AtomTag::Name;
-        Atom.RefVal = StrRef;
+        Atom.Payload = StrRef;
         return Atom;
     }
 
@@ -81,7 +81,7 @@ namespace ink::inkmeta::wire
     {
         WireAtom Atom;
         Atom.Tag = AtomTag::Blob;
-        Atom.RefVal = BlobRef;
+        Atom.Payload = BlobRef;
         return Atom;
     }
 
@@ -89,7 +89,7 @@ namespace ink::inkmeta::wire
     {
         WireAtom Atom;
         Atom.Tag = AtomTag::TokenOrigin;
-        Atom.RefVal = OriginRef;
+        Atom.Payload = OriginRef;
         return Atom;
     }
 
@@ -97,7 +97,7 @@ namespace ink::inkmeta::wire
     {
         WireAtom Atom;
         Atom.Tag = AtomTag::NodeOrdinal;
-        Atom.NodeOrdinalVal = Ordinal;
+        Atom.Payload = Ordinal;
         return Atom;
     }
 
@@ -105,7 +105,7 @@ namespace ink::inkmeta::wire
     {
         WireAtom Atom;
         Atom.Tag = AtomTag::EntityRef;
-        Atom.EntityVal = std::move(Entity);
+        Atom.Payload = std::move(Entity);
         return Atom;
     }
 
@@ -113,7 +113,7 @@ namespace ink::inkmeta::wire
     {
         WireAtom Atom;
         Atom.Tag = AtomTag::CanonicalType;
-        Atom.RefVal = TypeRef;
+        Atom.Payload = TypeRef;
         return Atom;
     }
 
@@ -121,7 +121,7 @@ namespace ink::inkmeta::wire
     {
         WireAtom Atom;
         Atom.Tag = AtomTag::InstanceTypeRef;
-        Atom.RefVal = InstRef;
+        Atom.Payload = InstRef;
         return Atom;
     }
 
@@ -129,7 +129,7 @@ namespace ink::inkmeta::wire
     {
         WireAtom Atom;
         Atom.Tag = AtomTag::Value;
-        Atom.RefVal = ValRef;
+        Atom.Payload = ValRef;
         return Atom;
     }
 
@@ -137,7 +137,7 @@ namespace ink::inkmeta::wire
     {
         WireAtom Atom;
         Atom.Tag = AtomTag::QuoteTemplate;
-        Atom.RefVal = QuoteRef;
+        Atom.Payload = QuoteRef;
         return Atom;
     }
 
@@ -145,7 +145,7 @@ namespace ink::inkmeta::wire
     {
         WireAtom Atom;
         Atom.Tag = AtomTag::FragmentRef;
-        Atom.QualifiedVal = {BuildUuid, FragRef};
+        Atom.Payload = WireOriginQualifiedRef{BuildUuid, FragRef};
         return Atom;
     }
 
@@ -153,7 +153,7 @@ namespace ink::inkmeta::wire
     {
         WireAtom Atom;
         Atom.Tag = AtomTag::HygieneContext;
-        Atom.RefVal = HygieneRef;
+        Atom.Payload = HygieneRef;
         return Atom;
     }
 
@@ -161,7 +161,7 @@ namespace ink::inkmeta::wire
     {
         WireAtom Atom;
         Atom.Tag = AtomTag::Sequence;
-        Atom.SequenceVal = std::move(Items);
+        Atom.Payload = std::move(Items);
         return Atom;
     }
 
@@ -173,7 +173,7 @@ namespace ink::inkmeta::wire
                   });
         WireAtom Atom;
         Atom.Tag = AtomTag::Record;
-        Atom.RecordVal = std::move(Fields);
+        Atom.Payload = std::move(Fields);
         return Atom;
     }
 
@@ -181,7 +181,7 @@ namespace ink::inkmeta::wire
     {
         WireAtom Atom;
         Atom.Tag = AtomTag::Substitution;
-        Atom.QualifiedVal = {BuildUuid, SubRef};
+        Atom.Payload = WireOriginQualifiedRef{BuildUuid, SubRef};
         return Atom;
     }
 
@@ -189,7 +189,7 @@ namespace ink::inkmeta::wire
     {
         WireAtom Atom;
         Atom.Tag = AtomTag::SourceFile;
-        Atom.RefVal = SourceFileRef;
+        Atom.Payload = SourceFileRef;
         return Atom;
     }
 
@@ -197,7 +197,7 @@ namespace ink::inkmeta::wire
     {
         WireAtom Atom;
         Atom.Tag = AtomTag::RawContractBytes;
-        Atom.RawBytesVal = std::move(Bytes);
+        Atom.Payload = std::move(Bytes);
         return Atom;
     }
 
@@ -285,16 +285,16 @@ namespace ink::inkmeta::wire
             case AtomTag::Null:
                 break;
             case AtomTag::Bool:
-                Out.writeBool(Atom->BoolVal);
+                Out.writeBool(Atom->asBool());
                 break;
             case AtomTag::Unsigned:
-                Out.writeULEB128(Atom->UnsignedVal);
+                Out.writeULEB128(Atom->asUnsigned());
                 break;
             case AtomTag::Signed:
-                Out.writeSLEB128(Atom->SignedVal);
+                Out.writeSLEB128(Atom->asSigned());
                 break;
             case AtomTag::Enum:
-                Out.writeFramedString(Atom->EnumOrStringVal);
+                Out.writeFramedString(Atom->asEnum());
                 break;
             case AtomTag::Name:
             case AtomTag::Blob:
@@ -305,36 +305,42 @@ namespace ink::inkmeta::wire
             case AtomTag::QuoteTemplate:
             case AtomTag::HygieneContext:
             case AtomTag::SourceFile:
-                Out.writeLocalRef(Atom->RefVal);
+                Out.writeLocalRef(Atom->asRef());
                 break;
             case AtomTag::NodeOrdinal:
-                Out.writeULEB32(Atom->NodeOrdinalVal);
+                Out.writeULEB32(Atom->asNodeOrdinal());
                 break;
             case AtomTag::EntityRef:
-                writeWireEntityRef(Out, Atom->EntityVal, InternStr, InternBlob);
+                writeWireEntityRef(Out, Atom->asEntity(), InternStr, InternBlob);
                 break;
             case AtomTag::FragmentRef:
             case AtomTag::Substitution:
-                Out.writeUuid(Atom->QualifiedVal.OriginBuildUuid);
-                Out.writeLocalRef(Atom->QualifiedVal.Ref);
+                Out.writeUuid(Atom->asQualified().OriginBuildUuid);
+                Out.writeLocalRef(Atom->asQualified().Ref);
                 break;
             case AtomTag::RawContractBytes:
-                Out.writeFramedBytes(Atom->RawBytesVal);
+                Out.writeFramedBytes(Atom->asRawBytes());
                 break;
             case AtomTag::Sequence:
-                Out.writeULEB32(static_cast<std::uint32_t>(Atom->SequenceVal.size()));
-                for (std::size_t I = Atom->SequenceVal.size(); I > 0U; --I)
                 {
-                    Stack.push_back({WriteFrame::Kind::Atom, &Atom->SequenceVal[I - 1U], nullptr});
+                    const auto Seq = Atom->asSequence();
+                    Out.writeULEB32(static_cast<std::uint32_t>(Seq.size()));
+                    for (std::size_t I = Seq.size(); I > 0U; --I)
+                    {
+                        Stack.push_back({WriteFrame::Kind::Atom, &Seq[I - 1U], nullptr});
+                    }
+                    break;
                 }
-                break;
             case AtomTag::Record:
-                Out.writeULEB32(static_cast<std::uint32_t>(Atom->RecordVal.size()));
-                for (std::size_t I = Atom->RecordVal.size(); I > 0U; --I)
                 {
-                    Stack.push_back({WriteFrame::Kind::FieldHeaderAndAtom, nullptr, &Atom->RecordVal[I - 1U]});
+                    const auto Rec = Atom->asRecord();
+                    Out.writeULEB32(static_cast<std::uint32_t>(Rec.size()));
+                    for (std::size_t I = Rec.size(); I > 0U; --I)
+                    {
+                        Stack.push_back({WriteFrame::Kind::FieldHeaderAndAtom, nullptr, &Rec[I - 1U]});
+                    }
+                    break;
                 }
-                break;
             }
         }
     }
@@ -357,11 +363,11 @@ namespace ink::inkmeta::wire
                 auto& Top = Stack.back();
                 if (Top.IsRecord)
                 {
-                    Top.Target.RecordVal.push_back({std::move(Top.PendingFieldName), std::move(Completed)});
+                    Top.Target.mutableRecord().push_back({std::move(Top.PendingFieldName), std::move(Completed)});
                 }
                 else
                 {
-                    Top.Target.SequenceVal.push_back(std::move(Completed));
+                    Top.Target.mutableSequence().push_back(std::move(Completed));
                 }
                 --Top.Remaining;
                 if (Top.Remaining > 0U)
@@ -384,7 +390,8 @@ namespace ink::inkmeta::wire
                 {
                     return std::unexpected(makeWireError(ArtifactPath, "truncated record field name in Atom", Section, RecordIndex, In.cursor()));
                 }
-                if (!Top.Target.RecordVal.empty() && !(Top.Target.RecordVal.back().Name < FieldName))
+                const auto& Existing = Top.Target.mutableRecord();
+                if (!Existing.empty() && !(Existing.back().Name < FieldName))
                 {
                     return std::unexpected(makeWireError(ArtifactPath, "record fields must be strictly sorted by UTF-8 name without duplicates", Section, RecordIndex, In.cursor()));
                 }
@@ -416,6 +423,18 @@ namespace ink::inkmeta::wire
                 }
                 WireAtom ContainerAtom;
                 ContainerAtom.Tag = Tag;
+                if (Tag == AtomTag::Record)
+                {
+                    std::vector<WireField> Rec;
+                    Rec.reserve(std::min<std::uint32_t>(Count, 4096U));
+                    ContainerAtom.Payload = std::move(Rec);
+                }
+                else
+                {
+                    std::vector<WireAtom> Seq;
+                    Seq.reserve(std::min<std::uint32_t>(Count, 4096U));
+                    ContainerAtom.Payload = std::move(Seq);
+                }
                 if (Count == 0U)
                 {
                     if (auto Done = CommitAtom(std::move(ContainerAtom)))
@@ -423,14 +442,6 @@ namespace ink::inkmeta::wire
                         return std::move(*Done);
                     }
                     continue;
-                }
-                if (Tag == AtomTag::Record)
-                {
-                    ContainerAtom.RecordVal.reserve(std::min<std::uint32_t>(Count, 4096U));
-                }
-                else
-                {
-                    ContainerAtom.SequenceVal.reserve(std::min<std::uint32_t>(Count, 4096U));
                 }
                 Stack.push_back({Tag == AtomTag::Record, Count, std::move(ContainerAtom), {}});
                 continue;
@@ -443,29 +454,45 @@ namespace ink::inkmeta::wire
             case AtomTag::Null:
                 break;
             case AtomTag::Bool:
-                if (!In.readBool(Leaf.BoolVal))
                 {
-                    return std::unexpected(makeWireError(ArtifactPath, "invalid Bool Atom", Section, RecordIndex, In.cursor()));
+                    bool Val = false;
+                    if (!In.readBool(Val))
+                    {
+                        return std::unexpected(makeWireError(ArtifactPath, "invalid Bool Atom", Section, RecordIndex, In.cursor()));
+                    }
+                    Leaf.Payload = Val;
+                    break;
                 }
-                break;
             case AtomTag::Unsigned:
-                if (!In.readULEB128(Leaf.UnsignedVal))
                 {
-                    return std::unexpected(makeWireError(ArtifactPath, "invalid Unsigned Atom", Section, RecordIndex, In.cursor()));
+                    std::uint64_t Val = 0ULL;
+                    if (!In.readULEB128(Val))
+                    {
+                        return std::unexpected(makeWireError(ArtifactPath, "invalid Unsigned Atom", Section, RecordIndex, In.cursor()));
+                    }
+                    Leaf.Payload = Val;
+                    break;
                 }
-                break;
             case AtomTag::Signed:
-                if (!In.readSLEB128(Leaf.SignedVal))
                 {
-                    return std::unexpected(makeWireError(ArtifactPath, "invalid Signed Atom", Section, RecordIndex, In.cursor()));
+                    std::int64_t Val = 0LL;
+                    if (!In.readSLEB128(Val))
+                    {
+                        return std::unexpected(makeWireError(ArtifactPath, "invalid Signed Atom", Section, RecordIndex, In.cursor()));
+                    }
+                    Leaf.Payload = Val;
+                    break;
                 }
-                break;
             case AtomTag::Enum:
-                if (!In.readFramedString(Leaf.EnumOrStringVal))
                 {
-                    return std::unexpected(makeWireError(ArtifactPath, "invalid Enum Atom", Section, RecordIndex, In.cursor()));
+                    std::string Val;
+                    if (!In.readFramedString(Val))
+                    {
+                        return std::unexpected(makeWireError(ArtifactPath, "invalid Enum Atom", Section, RecordIndex, In.cursor()));
+                    }
+                    Leaf.Payload = std::move(Val);
+                    break;
                 }
-                break;
             case AtomTag::Name:
             case AtomTag::Blob:
             case AtomTag::TokenOrigin:
@@ -475,17 +502,25 @@ namespace ink::inkmeta::wire
             case AtomTag::QuoteTemplate:
             case AtomTag::HygieneContext:
             case AtomTag::SourceFile:
-                if (!In.readLocalRef(Leaf.RefVal) || !Leaf.RefVal.isValid())
                 {
-                    return std::unexpected(makeWireError(ArtifactPath, "invalid LocalRef Atom (tag=" + std::to_string(static_cast<unsigned>(Leaf.Tag)) + ", section=" + std::to_string(static_cast<unsigned>(Section)) + ", record=" + std::to_string(RecordIndex) + ")", Section, RecordIndex, In.cursor()));
+                    LocalRef Ref;
+                    if (!In.readLocalRef(Ref) || !Ref.isValid())
+                    {
+                        return std::unexpected(makeWireError(ArtifactPath, "invalid LocalRef Atom (tag=" + std::to_string(static_cast<unsigned>(Leaf.Tag)) + ", section=" + std::to_string(static_cast<unsigned>(Section)) + ", record=" + std::to_string(RecordIndex) + ")", Section, RecordIndex, In.cursor()));
+                    }
+                    Leaf.Payload = Ref;
+                    break;
                 }
-                break;
             case AtomTag::NodeOrdinal:
-                if (!In.readULEB32(Leaf.NodeOrdinalVal))
                 {
-                    return std::unexpected(makeWireError(ArtifactPath, "invalid NodeOrdinal Atom", Section, RecordIndex, In.cursor()));
+                    std::uint32_t Ord = 0U;
+                    if (!In.readULEB32(Ord))
+                    {
+                        return std::unexpected(makeWireError(ArtifactPath, "invalid NodeOrdinal Atom", Section, RecordIndex, In.cursor()));
+                    }
+                    Leaf.Payload = Ord;
+                    break;
                 }
-                break;
             case AtomTag::EntityRef:
                 {
                     if (Container == nullptr)
@@ -497,16 +532,20 @@ namespace ink::inkmeta::wire
                     {
                         return std::unexpected(std::move(Entity.error()));
                     }
-                    Leaf.EntityVal = std::move(*Entity);
+                    Leaf.Payload = std::move(*Entity);
                     break;
                 }
             case AtomTag::FragmentRef:
             case AtomTag::Substitution:
-                if (!In.readUuid(Leaf.QualifiedVal.OriginBuildUuid) || !In.readLocalRef(Leaf.QualifiedVal.Ref) || !Leaf.QualifiedVal.Ref.isValid())
                 {
-                    return std::unexpected(makeWireError(ArtifactPath, "invalid origin-qualified ref Atom", Section, RecordIndex, In.cursor()));
+                    WireOriginQualifiedRef Qual;
+                    if (!In.readUuid(Qual.OriginBuildUuid) || !In.readLocalRef(Qual.Ref) || !Qual.Ref.isValid())
+                    {
+                        return std::unexpected(makeWireError(ArtifactPath, "invalid origin-qualified ref Atom", Section, RecordIndex, In.cursor()));
+                    }
+                    Leaf.Payload = Qual;
+                    break;
                 }
-                break;
             case AtomTag::RawContractBytes:
                 {
                     std::span<const std::uint8_t> Slice;
@@ -514,7 +553,7 @@ namespace ink::inkmeta::wire
                     {
                         return std::unexpected(makeWireError(ArtifactPath, "invalid RawContractBytes Atom", Section, RecordIndex, In.cursor()));
                     }
-                    Leaf.RawBytesVal.assign(Slice.begin(), Slice.end());
+                    Leaf.Payload = std::vector<std::uint8_t>(Slice.begin(), Slice.end());
                     break;
                 }
             case AtomTag::Sequence:

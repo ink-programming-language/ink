@@ -713,6 +713,47 @@ namespace ink::sema
         return Types.findNominal(*Def).value_or(Types.internNominal(*Def, hir::TypeFlags::None));
     }
 
+    hir::TypeId SemaSession::requireWellKnownNominalType(WellKnownItemKind Kind)
+    {
+        const hir::DefId Def = wellKnownItems().require(Kind);
+        return Types.findNominal(Def).value_or(Types.internNominal(Def, hir::TypeFlags::None));
+    }
+
+    const hir::NominalTypeInfo* SemaSession::ensureSliceNominalInfo(hir::TypeId SliceType)
+    {
+        if (const auto* Existing = Layouts.findNominalInfo(SliceType))
+        {
+            return Existing;
+        }
+        INK_RETURN_IF(!Types.contains(SliceType), nullptr);
+        const auto& Value = Types.get(SliceType);
+        INK_RETURN_IF(Value.Kind != hir::SemTypeKind::Slice || !Value.NominalDef.valid(), nullptr);
+        const auto* SliceCont = findExpandedContainer(Value.NominalDef, nullptr);
+        INK_RETURN_IF(SliceCont == nullptr, nullptr);
+        hir::NominalTypeInfo SliceInfo;
+        SliceInfo.Type = SliceType;
+        std::vector<hir::FieldMeta> SliceFields;
+        const auto PtrTy = Types.internPointer(Value.ElementType, Value.IsConstQual ? hir::Qualifier::Const : hir::Qualifier::Mut);
+        const auto USizeTy = Types.builtinSizeInt(hir::Signedness::Unsigned);
+        for (const hir::DefId MDef : SliceCont->OrderedDecls)
+        {
+            const auto* MHdr = findLoadedDeclHeader(MDef);
+            if (MHdr != nullptr && MHdr->Kind == SemDeclKind::Field)
+            {
+                const std::string_view FName = core::NamePool::instance().text(MHdr->Name);
+                const hir::TypeId FTy = FName == "data" ? PtrTy : USizeTy;
+                SliceFields.push_back({MDef, SliceType, MHdr->Name, FTy, 0U, false, false, false});
+            }
+        }
+        if (SliceFields.size() == 2U)
+        {
+            SliceInfo.Fields = SliceFields;
+            storeNominalInfo(SliceType, SliceInfo);
+            return Layouts.findNominalInfo(SliceType);
+        }
+        return nullptr;
+    }
+
     void SemaSession::recordUnitTest(UnitTestEntry Entry)
     {
         UnitTests.push_back(std::move(Entry));
@@ -1001,6 +1042,20 @@ namespace ink::sema
         INK_RETURN_IF(!Fragment || Substitution.Index >= Fragment->Substitutions.size(), nullptr);
         const auto& Slot = Fragment->Substitutions[Substitution.Index];
         return Slot.IsDynamicIdent == IsDynamicIdent ? &Slot : nullptr;
+    }
+
+    std::optional<hir::ConstValId> SemaSession::findBoundSplicePayload(const frontend::ast::QuoteSubstitution& Substitution, bool IsDynamicIdent)
+    {
+        const CodeSubstitutionSlot* Slot = findCodeSubstitution(Substitution, IsDynamicIdent);
+        INK_RETURN_IF(Slot == nullptr || !Slot->CapturedPayload.valid(), std::nullopt);
+        return Slot->CapturedPayload;
+    }
+
+    std::optional<ComptimeValue> SemaSession::findBoundSpliceValue(const frontend::ast::QuoteSubstitution& Substitution, bool IsDynamicIdent)
+    {
+        const auto Payload = findBoundSplicePayload(Substitution, IsDynamicIdent);
+        INK_RETURN_IF(!Payload.has_value(), std::nullopt);
+        return constValPool().get(*Payload);
     }
 
     void SemaSession::setOnDemandTemplateSkeletonBuilder(std::function<const TemplateSkeleton*(hir::DefId)> Builder)

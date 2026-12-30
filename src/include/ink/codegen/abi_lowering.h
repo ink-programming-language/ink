@@ -86,6 +86,7 @@ namespace ink::codegen
             static bool matchesNativeDataType(llvm::Type* Type, const hir::NativeSignature& Signature, unsigned PointerBits);
             static bool matchesNativeSignature(const llvm::GlobalValue& Value, const hir::NativeSignature& Signature, const target::TargetContext& Target);
             static void applyNativeExtensions(llvm::Function& Function, const hir::NativeSignature& Signature, const target::TargetContext& Target);
+            static void applyNativeExtensions(llvm::CallBase& Call, const hir::NativeSignature& Signature, const target::TargetContext& Target);
             static llvm::CallingConv::ID toLlvmCallingConv(hir::AbiKind Abi) noexcept;
 
             std::optional<LoweredFuncAbi> lowerFunctionSignature(const hir::SemFuncSig& Sig, bool HasClosureEnvParam = false);

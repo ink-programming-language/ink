@@ -339,7 +339,7 @@ namespace ink::toolchain::driver
         {
             const target::RiscVAbiValidation Check = target::validateRiscVAbiFlags(Arch, Metadata.AbiFlags);
             INK_RETURN_UNEXPECTED_IF(Check.Conflicting, MakeInvalid("conflicting RISC-V ABI overrides"));
-            if ((Check.ExplicitAbi == "ilp32d" || Check.ExplicitAbi == "lp64d") && !std::ranges::contains(Metadata.EnabledFeatures, "d"))
+            if (target::isRiscVHardFloatDoubleAbiName(Check.ExplicitAbi) && !std::ranges::contains(Metadata.EnabledFeatures, "d"))
             {
                 return std::unexpected(MakeInvalid("RISC-V hard-float ABI '" + std::string(Check.ExplicitAbi) + "' requires double-precision floating-point extension '+d'"));
             }

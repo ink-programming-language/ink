@@ -11,13 +11,21 @@
 
 namespace ink::core
 {
+    namespace detail
+    {
+        std::size_t checkedConfigIndex(ConfigKind Kind)
+        {
+            const auto Index = static_cast<std::size_t>(Kind);
+            INK_REPORT_ICE_IF(Index >= std::size(ConfigEntries), DiagnosticEngine{}, DiagnosticKind::ConfigNotFound, {}, Index);
+            return Index;
+        }
+    } // namespace detail
+
     namespace
     {
         const detail::ConfigEntry& findConfig(ConfigKind Kind)
         {
-            const auto Index = static_cast<std::size_t>(Kind);
-            INK_REPORT_ICE_IF(Index >= std::size(detail::ConfigEntries), DiagnosticEngine{}, DiagnosticKind::ConfigNotFound, {}, Index);
-            return detail::ConfigEntries[Index];
+            return detail::ConfigEntries[detail::checkedConfigIndex(Kind)];
         }
     } // namespace
 

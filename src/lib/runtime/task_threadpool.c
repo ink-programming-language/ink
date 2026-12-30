@@ -87,34 +87,8 @@ static void poolRelease(InkThreadPool* Pool)
 static void poolJobFreeNow(InkPoolJob* Job)
 {
     InkThreadPool* Pool = Job->Pool;
-    if (Job->InputSlot != NULL)
-    {
-        if (Job->InputInitialized && Job->InputDrop != NULL)
-        {
-            InkDriverRecord* Saved = inkTaskGetCurrentDriver();
-            inkTaskSetCurrentDriver(NULL);
-            Job->InputDrop(Job->InputSlot);
-            inkTaskSetCurrentDriver(Saved);
-        }
-        if (Job->InputSize > 0U)
-        {
-            __ink_heap_free(Job->InputSlot, Job->InputSize, Job->InputAlign);
-        }
-    }
-    if (Job->ResultSlot != NULL)
-    {
-        if (Job->ResultInitialized && Job->ResultDrop != NULL)
-        {
-            InkDriverRecord* Saved = inkTaskGetCurrentDriver();
-            inkTaskSetCurrentDriver(NULL);
-            Job->ResultDrop(Job->ResultSlot);
-            inkTaskSetCurrentDriver(Saved);
-        }
-        if (Job->ResultSize > 0U)
-        {
-            __ink_heap_free(Job->ResultSlot, Job->ResultSize, Job->ResultAlign);
-        }
-    }
+    inkOwnedSlotDropAndFree(&Job->InputSlot, Job->InputSize, Job->InputAlign, Job->InputDrop, Job->InputInitialized);
+    inkOwnedSlotDropAndFree(&Job->ResultSlot, Job->ResultSize, Job->ResultAlign, Job->ResultDrop, Job->ResultInitialized);
     free(Job);
     poolRelease(Pool);
 }

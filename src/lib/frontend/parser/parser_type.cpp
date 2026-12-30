@@ -138,16 +138,14 @@ namespace ink::frontend::parser::detail
 
     ast::TypeSegment ParserImpl::parseTypeHeadSegment()
     {
-        const SourceLocation StartLoc = peek().Span.getBegin();
         if (isAtSpliceExpr())
         {
+            const SourceLocation StartLoc = peek().Span.getBegin();
             ast::SpliceExpr* Splice = parseSpliceExpr();
             const std::span<const ast::TypeSegmentSuffix> Suffixes = parseTypeSegmentSuffixes();
             return ast::TypeSegment{Splice, Suffixes, spanFrom(StartLoc)};
         }
-        const ast::DeclName Name = parseDeclName();
-        const std::span<const ast::TypeSegmentSuffix> Suffixes = parseTypeSegmentSuffixes();
-        return ast::TypeSegment{Name, Suffixes, spanFrom(StartLoc)};
+        return parseTypeMemberSegment();
     }
 
     ast::TypeSegment ParserImpl::parseTypeMemberSegment()

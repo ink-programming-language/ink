@@ -3,9 +3,13 @@
 #include "ink/core/support/macro_utils.h"
 #include "ink/toolchain/manager/toolchain_registry.h"
 
+#include "ink/core/config.h"
 #include "ink/core/diagnostic/diagnostic_builder.h"
+#include "ink/core/support/ascii.h"
 #include "ink/core/support/env.h"
 #include "ink/core/support/file_io.h"
+#include "ink/core/support/file_lock.h"
+#include "ink/core/support/file_update.h"
 #include "ink/core/support/hex.h"
 #include "ink/core/support/native_path.h"
 #include "ink/core/support/sha256.h"
@@ -13,19 +17,12 @@
 
 #include <algorithm>
 #include <array>
-#include <cstdlib>
 #include <filesystem>
-#include <fstream>
 #include <map>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
-
-#if defined(_WIN32)
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#endif
 
 namespace ink::toolchain::manager
 {
@@ -46,11 +43,8 @@ namespace ink::toolchain::manager
                 }
                 Text.pop_back();
             }
-#if defined(_WIN32)
-            std::transform(Text.begin(), Text.end(), Text.begin(), [](unsigned char C)
-                           {
-                               return static_cast<char>(std::tolower(C));
-                           });
+#if INK_PLATFORM_WINDOWS
+            Text = core::asciiToLower(Text);
 #endif
             return Text;
         }
@@ -109,45 +103,15 @@ namespace ink::toolchain::manager
 
         core::Version parseVersionPrefix(std::string_view Name)
         {
-            // Extract leading X.Y.Z from e.g. "0.1.0-x86_64-pc-windows-msvc" or "1.2.3".
-            std::size_t Dash = Name.find('-');
-            std::string_view VerPart = (Dash == std::string_view::npos) ? Name : Name.substr(0U, Dash);
-            std::uint32_t Parts[3] = {0U, 1U, 0U};
-            std::size_t Start = 0U;
-            std::size_t Idx = 0U;
-            while (Idx < 3U && Start < VerPart.size())
-            {
-                std::size_t Dot = VerPart.find('.', Start);
-                std::string_view Seg = (Dot == std::string_view::npos) ? VerPart.substr(Start) : VerPart.substr(Start, Dot - Start);
-                std::uint32_t Num = 0U;
-                bool Valid = !Seg.empty();
-                for (const char C : Seg)
-                {
-                    if (C < '0' || C > '9')
-                    {
-                        Valid = false;
-                        break;
-                    }
-                    Num = Num * 10U + static_cast<std::uint32_t>(C - '0');
-                }
-                if (!Valid)
-                {
-                    return core::Version(0U, 1U, 0U);
-                }
-                Parts[Idx++] = Num;
-                if (Dot == std::string_view::npos)
-                {
-                    break;
-                }
-                Start = Dot + 1U;
-            }
-            return core::Version(Parts[0], Parts[1], Parts[2]);
+            const std::size_t Dash = Name.find('-');
+            const std::string_view VerPart = (Dash == std::string_view::npos) ? Name : Name.substr(0U, Dash);
+            return core::Version::parse(VerPart).value_or(core::Version(0U, 1U, 0U));
         }
 
         std::string executableFileName(std::string_view ToolName)
         {
             std::string Out(ToolName);
-#if defined(_WIN32)
+#if INK_PLATFORM_WINDOWS
             if (!Out.ends_with(".exe"))
             {
                 Out.append(".exe");
@@ -172,33 +136,10 @@ namespace ink::toolchain::manager
 
     std::expected<void, core::Diagnostic> atomicWriteText(const fs::path& Target, std::string_view Content, std::string_view Context)
     {
-        std::error_code Ec;
-        if (Target.has_parent_path())
+        if (auto Written = core::writeFileAtomic(Target, Content); !Written)
         {
-            fs::create_directories(Target.parent_path(), Ec);
-            if (Ec)
-            {
-                return std::unexpected(makeMgrErr(Context, "failed to create directory: " + Ec.message()));
-            }
+            return std::unexpected(makeMgrErr(Context, "unable to write registry entry: " + Written.error().message()));
         }
-        const auto Stage = core::createSiblingStage(Target);
-        INK_RETURN_UNEXPECTED_IF(!Stage, makeMgrErr(Context, Stage.error().message()));
-        const fs::path Tmp = *Stage / "registry";
-        {
-            std::ofstream Out(Tmp, std::ios::binary | std::ios::noreplace);
-            Out.write(Content.data(), static_cast<std::streamsize>(Content.size()));
-            Out.close();
-            if (!Out)
-            {
-                fs::remove_all(*Stage, Ec);
-                return std::unexpected(makeMgrErr(Context, "unable to write registry entry"));
-            }
-        }
-        std::error_code ReplaceEc;
-        const bool Replaced = core::atomicReplaceFile(Tmp, Target, ReplaceEc);
-        std::error_code Ignored;
-        fs::remove_all(*Stage, Ignored);
-        INK_RETURN_UNEXPECTED_IF(!Replaced, makeMgrErr(Context, ReplaceEc ? ReplaceEc.message() : "unable to replace registry entry"));
         return {};
     }
 
@@ -209,27 +150,10 @@ namespace ink::toolchain::manager
 
     std::string ToolchainRegistry::defaultInkHomeDir()
     {
-        if (auto EnvHome = core::readEnvUtf8("INK_HOME"); EnvHome.has_value())
+        if (const auto Resolved = core::resolveDefaultInkHomeDir(); Resolved.has_value() && Resolved->has_value())
         {
-            return *EnvHome;
+            return toUtf8Path(**Resolved);
         }
-#if defined(_WIN32)
-        if (auto Profile = core::readEnvUtf8("USERPROFILE"); Profile.has_value())
-        {
-            if (const auto Dir = managerPath(*Profile))
-            {
-                return toUtf8Path(*Dir / ".ink");
-            }
-        }
-#else
-        if (auto Home = core::readEnvUtf8("HOME"); Home.has_value())
-        {
-            if (const auto Dir = managerPath(*Home))
-            {
-                return toUtf8Path(*Dir / ".ink");
-            }
-        }
-#endif
         std::error_code Ec;
         const auto Cwd = fs::current_path(Ec);
         return Ec ? std::string{} : toUtf8Path(Cwd / ".ink");
@@ -278,24 +202,7 @@ namespace ink::toolchain::manager
             Tc.HostTriple = hostDefaultTriple();
             Tc.InstallDir = toUtf8Path(Entry.path());
 
-            // Collect installed target sysroots (directories with active `current.generation` or direct sysroot files).
-            const fs::path SysrootBase = Entry.path() / "lib" / "ink" / "sysroot";
-            if (fs::exists(SysrootBase, Ec))
-            {
-                for (const auto& TEntry : fs::directory_iterator(SysrootBase, Ec))
-                {
-                    if (!TEntry.is_directory())
-                    {
-                        continue;
-                    }
-                    const fs::path GenPtr = TEntry.path() / "current.generation";
-                    if (fs::is_regular_file(GenPtr, Ec) || fs::exists(TEntry.path() / "meta" / "std.builtin.inkmeta", Ec) || fs::exists(TEntry.path() / "std.builtin.inkmeta", Ec))
-                    {
-                        Tc.InstalledTargetTriples.push_back(toUtf8Path(TEntry.path().filename()));
-                    }
-                }
-                std::sort(Tc.InstalledTargetTriples.begin(), Tc.InstalledTargetTriples.end());
-            }
+            Tc.InstalledTargetTriples = collectInstalledTargetTriples(Entry.path(), true);
 
             const fs::path BinDir = Entry.path() / "bin";
             for (const std::string_view Comp : OptionalComponents)
@@ -440,6 +347,10 @@ namespace ink::toolchain::manager
             return std::unexpected(makeMgrErr(ToolchainName, "cannot set default: toolchain '" + std::string(ToolchainName) + "' is not installed"));
         }
         INK_TRY_ASSIGN(const auto Home, managerPath(InkHomeDir));
+        fs::create_directories(Home, Ec);
+        INK_RETURN_UNEXPECTED_IF(Ec, makeMgrErr(ToolchainName, "failed creating ink home directory: " + Ec.message()));
+        auto Lock = core::ScopedFileLock::acquireExclusive(Home / ".registry.lock");
+        INK_RETURN_UNEXPECTED_IF(!Lock, makeMgrErr(ToolchainName, "failed acquiring registry lock"));
         const fs::path SettingsPath = Home / "settings.toml";
         INK_TRY_ASSIGN(auto Kvs, readEntries(SettingsPath));
         Kvs["default_toolchain"] = std::string(ToolchainName);
@@ -467,6 +378,11 @@ namespace ink::toolchain::manager
         INK_TRY_ASSIGN(const auto Dir, managerPath(Directory));
         const std::string NormDir = normalizeDirKey(Dir);
         INK_TRY_ASSIGN(const auto Home, managerPath(InkHomeDir));
+        std::error_code Ec;
+        fs::create_directories(Home, Ec);
+        INK_RETURN_UNEXPECTED_IF(Ec, makeMgrErr("override", "failed creating ink home directory: " + Ec.message()));
+        auto Lock = core::ScopedFileLock::acquireExclusive(Home / ".registry.lock");
+        INK_RETURN_UNEXPECTED_IF(!Lock, makeMgrErr("override", "failed acquiring registry lock"));
         const fs::path OverridesPath = Home / "overrides.toml";
         INK_TRY_ASSIGN(auto Kvs, readEntries(OverridesPath, "overrides"));
         Kvs[NormDir] = std::string(ToolchainName);
@@ -478,6 +394,11 @@ namespace ink::toolchain::manager
         INK_TRY_ASSIGN(const auto Dir, managerPath(Directory));
         const std::string NormDir = normalizeDirKey(Dir);
         INK_TRY_ASSIGN(const auto Home, managerPath(InkHomeDir));
+        std::error_code Ec;
+        fs::create_directories(Home, Ec);
+        INK_RETURN_UNEXPECTED_IF(Ec, makeMgrErr("override", "failed creating ink home directory: " + Ec.message()));
+        auto Lock = core::ScopedFileLock::acquireExclusive(Home / ".registry.lock");
+        INK_RETURN_UNEXPECTED_IF(!Lock, makeMgrErr("override", "failed acquiring registry lock"));
         const fs::path OverridesPath = Home / "overrides.toml";
         INK_TRY_ASSIGN(auto Kvs, readEntries(OverridesPath, "overrides"));
         if (Kvs.erase(NormDir) == 0U)
@@ -551,6 +472,23 @@ namespace ink::toolchain::manager
                 break;
             }
             fs::create_directories(StagedDir / Directory, Ec);
+        }
+        if (!Ec)
+        {
+            const fs::path StagedBin = StagedDir / "bin";
+            if (Profile == "minimal")
+            {
+                for (const std::string_view Comp : OptionalComponents)
+                {
+                    std::error_code RmEc;
+                    fs::remove(StagedBin / executableFileName(Comp), RmEc);
+                }
+            }
+            else if (Profile == "default")
+            {
+                std::error_code RmEc;
+                fs::remove(StagedBin / executableFileName("ink-ffi"), RmEc);
+            }
         }
         if (Ec)
         {

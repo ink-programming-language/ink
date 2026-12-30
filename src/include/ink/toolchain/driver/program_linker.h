@@ -94,6 +94,8 @@ namespace ink::toolchain::driver
             bool VerifyOnly = false;
             bool StripSymbols = false;
             bool GcSections = true;
+            bool Verbose = false;
+            std::optional<std::string> LogFile;
             bool ShowHelp = false;
             bool ShowVersion = false;
     };

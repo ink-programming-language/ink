@@ -10,6 +10,7 @@
 #include "ink/sema/session/sema_session.h"
 
 #include "ink/core/support/byte_io.h"
+#include "ink/core/support/hash.h"
 #include "ink/core/support/symbol_format.h"
 #include "ink/core/support/unicode.h"
 
@@ -169,15 +170,7 @@ namespace ink::sema
 
     std::uint64_t TypeKeyEncoder::computeFnv1a64(std::span<const std::uint8_t> Bytes) noexcept
     {
-        constexpr std::uint64_t OffsetBasis = 14695981039346656037ULL;
-        constexpr std::uint64_t Prime = 1099511628211ULL;
-        std::uint64_t Hash = OffsetBasis;
-        for (const std::uint8_t Byte : Bytes)
-        {
-            Hash ^= static_cast<std::uint64_t>(Byte);
-            Hash *= Prime;
-        }
-        return Hash;
+        return core::computeFnv1a64(Bytes);
     }
 
     EncodedTypeKey TypeKeyEncoder::encodeType(hir::TypeId CanonicalType) const

@@ -239,19 +239,21 @@ namespace ink::inkmeta::wire
         }
         if (IsFunction)
         {
-            const auto* Conv = findField(*Fields, "CallingConv");
-            const auto* RetRole = findField(*Fields, "ReturnRole");
-            const auto* Params = findField(*Fields, "Params");
-            if (Conv == nullptr || Conv->Value.Tag != AtomTag::Enum || !parseAbiKindWire(Conv->Value.EnumOrStringVal) || RetRole == nullptr || RetRole->Value.Tag != AtomTag::Enum || !parseLoweredReturnRole(RetRole->Value.EnumOrStringVal) || Params == nullptr || Params->Value.Tag != AtomTag::Sequence)
+            const WireFieldReader FieldReader(*Fields);
+            const auto Conv = FieldReader.readEnum("CallingConv");
+            const auto RetRole = FieldReader.readEnum("ReturnRole");
+            const auto Params = FieldReader.readSequence("Params");
+            if (!Conv || !parseAbiKindWire(*Conv) || !RetRole || !parseLoweredReturnRole(*RetRole) || !Params)
             {
                 return std::unexpected(makeWireError(ArtifactPath, "malformed function PhysicalContract fields", MetaSectionKind::Symbols, 0U));
             }
         }
         else
         {
-            const auto* Readonly = findField(*Fields, "IsReadonly");
-            const auto* Storage = findField(*Fields, "StorageType");
-            if (Readonly == nullptr || Readonly->Value.Tag != AtomTag::Bool || Storage == nullptr || (Storage->Value.Tag != AtomTag::Record && Storage->Value.Tag != AtomTag::Null))
+            const WireFieldReader FieldReader(*Fields);
+            const auto Readonly = FieldReader.readBool("IsReadonly");
+            const auto* Storage = FieldReader.find("StorageType");
+            if (!Readonly || Storage == nullptr || (Storage->Tag != AtomTag::Record && Storage->Tag != AtomTag::Null))
             {
                 return std::unexpected(makeWireError(ArtifactPath, "malformed data PhysicalContract fields", MetaSectionKind::Symbols, 0U));
             }
@@ -271,21 +273,22 @@ namespace ink::inkmeta::wire
         {
             return false;
         }
-        const auto* ConvF = findField(*Fields, "CallingConv");
-        const auto* VarF = findField(*Fields, "IsCVariadic");
-        const auto* RetRoleF = findField(*Fields, "ReturnRole");
-        const auto* RetTypeF = findField(*Fields, "ReturnType");
-        const auto* ParamsF = findField(*Fields, "Params");
-        if (!ConvF || !RetRoleF || !RetTypeF || !ParamsF || ConvF->Value.Tag != AtomTag::Enum || RetRoleF->Value.Tag != AtomTag::Enum || RetTypeF->Value.Tag != AtomTag::Record || ParamsF->Value.Tag != AtomTag::Sequence)
+        const WireFieldReader FieldReader(*Fields);
+        const auto ConvF = FieldReader.readEnum("CallingConv");
+        const auto VarF = FieldReader.readBool("IsCVariadic");
+        const auto RetRoleF = FieldReader.readEnum("ReturnRole");
+        const auto* RetTypeF = FieldReader.find("ReturnType");
+        const auto ParamsF = FieldReader.readSequence("Params");
+        if (!ConvF || !RetRoleF || !RetTypeF || !ParamsF || RetTypeF->Tag != AtomTag::Record)
         {
             return false;
         }
-        if (VarF && VarF->Value.Tag == AtomTag::Bool && VarF->Value.BoolVal)
+        if (VarF.value_or(false))
         {
             return false;
         }
-        const auto ParsedConv = parseAbiKindWire(ConvF->Value.EnumOrStringVal);
-        const auto ParsedRetRole = parseLoweredReturnRole(RetRoleF->Value.EnumOrStringVal);
+        const auto ParsedConv = parseAbiKindWire(*ConvF);
+        const auto ParsedRetRole = parseLoweredReturnRole(*RetRoleF);
         if (!ParsedConv || !ParsedRetRole || *ParsedConv != Helper.Signature.Abi)
         {
             return false;
@@ -297,13 +300,14 @@ namespace ink::inkmeta::wire
             {
                 return false;
             }
-            const auto* FormF = findField(TypeAtom.RecordVal, "Form");
-            const auto* WidthF = findField(TypeAtom.RecordVal, "BitWidth");
-            if (!FormF || !WidthF || FormF->Value.Tag != AtomTag::Enum || WidthF->Value.Tag != AtomTag::Unsigned)
+            const WireFieldReader TypeReader(TypeAtom.asRecord());
+            const auto FormF = TypeReader.readEnum("Form");
+            const auto WidthF = TypeReader.readUnsigned("BitWidth");
+            if (!FormF || !WidthF)
             {
                 return false;
             }
-            const auto Form = parsePhysicalTypeKind(FormF->Value.EnumOrStringVal);
+            const auto Form = parsePhysicalTypeKind(*FormF);
             if (!Form)
             {
                 return false;
@@ -313,7 +317,7 @@ namespace ink::inkmeta::wire
             {
                 return false;
             }
-            return Info.Form == hir::PhysicalType::Kind::Void || Info.Form == hir::PhysicalType::Kind::Pointer || WidthF->Value.UnsignedVal == Info.BitWidth;
+            return Info.Form == hir::PhysicalType::Kind::Void || Info.Form == hir::PhysicalType::Kind::Pointer || *WidthF == Info.BitWidth;
         };
 
         if (Helper.Signature.Result == hir::NativeScalar::Void)
@@ -323,31 +327,32 @@ namespace ink::inkmeta::wire
                 return false;
             }
         }
-        else if (*ParsedRetRole != hir::LoweredReturnRole::DirectScalarOrPtr || !MatchesScalarType(RetTypeF->Value, Helper.Signature.Result))
+        else if (*ParsedRetRole != hir::LoweredReturnRole::DirectScalarOrPtr || !MatchesScalarType(*RetTypeF, Helper.Signature.Result))
         {
             return false;
         }
 
         const std::size_t ExpectedParams = Helper.Signature.paramCount();
-        if (ParamsF->Value.SequenceVal.size() != ExpectedParams)
+        if (ParamsF->size() != ExpectedParams)
         {
             return false;
         }
         for (std::size_t I = 0U; I < ExpectedParams; ++I)
         {
-            const auto& PAtom = ParamsF->Value.SequenceVal[I];
+            const auto& PAtom = (*ParamsF)[I];
             if (PAtom.Tag != AtomTag::Record)
             {
                 return false;
             }
-            const auto* RoleF = findField(PAtom.RecordVal, "Role");
-            const auto* TypeF = findField(PAtom.RecordVal, "Type");
-            if (!RoleF || !TypeF || RoleF->Value.Tag != AtomTag::Enum)
+            const WireFieldReader ParamReader(PAtom.asRecord());
+            const auto RoleF = ParamReader.readEnum("Role");
+            const auto* TypeF = ParamReader.find("Type");
+            if (!RoleF || !TypeF)
             {
                 return false;
             }
-            const auto Role = parseLoweredParamRole(RoleF->Value.EnumOrStringVal);
-            if (!Role || *Role != hir::LoweredParamRole::DirectScalarOrPtr || !MatchesScalarType(TypeF->Value, Helper.Signature.Params[I]))
+            const auto Role = parseLoweredParamRole(*RoleF);
+            if (!Role || *Role != hir::LoweredParamRole::DirectScalarOrPtr || !MatchesScalarType(*TypeF, Helper.Signature.Params[I]))
             {
                 return false;
             }

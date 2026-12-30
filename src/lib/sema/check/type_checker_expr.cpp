@@ -2884,12 +2884,21 @@ namespace ink::sema
         const auto RangeDef = Session.wellKnownItems().tryGet(RangeKind);
         if (!RangeDef.has_value())
         {
-            return errorExpr<core::DiagnosticKind::SemaUndefinedSymbol>(Span, "std.core.Range");
+            std::string_view RangeName = "Range";
+            for (const auto& Export : CorePreludeExports)
+            {
+                if (Export.Kind == RangeKind)
+                {
+                    RangeName = Export.Name;
+                    break;
+                }
+            }
+            return errorExpr<core::DiagnosticKind::SemaUndefinedSymbol>(Span, std::string(core::CoreModulePath) + "." + std::string(RangeName));
         }
 
         if (!HasStart && !HasEnd)
         {
-            const auto FullTy = Table.findNominal(*RangeDef).value_or(Table.internNominal(*RangeDef, hir::TypeFlags::None));
+            const auto FullTy = Session.wellKnownNominalType(RangeKind);
             hir::ConstructPlan Plan;
             Plan.ConstructedType = FullTy;
             Plan.InitKind = hir::ConstructInitKind::AggregateFieldList;

@@ -1175,7 +1175,13 @@ namespace ink::toolchain::driver
             cli::OptionParser Parser("Usage: ink-link [OPTIONS] --meta <PKG>=<PATH.inkmeta>... [-o <OUTPUT>]");
             cli::registerCommonOptions(Parser, Common);
             Parser.flag("--verify-only", Req.VerifyOnly, "Verify closure and startup plan only");
-            Parser.flag("--strip", Req.StripSymbols, "Strip symbols from final image");
+            Parser.optionalBoolFlag("--strip", "[true|false]", Req.StripSymbols, "Strip symbols from final image");
+            Parser.flag("--no-strip", [&Req]() -> std::expected<void, core::Diagnostic>
+                        {
+                            Req.StripSymbols = false;
+                            return {};
+                        },
+                        "Preserve symbols in final image");
             Parser.flag("--gc-sections", Req.GcSections, "Enable dead section elimination");
             Parser.flag("--no-gc-sections", [&Req]() -> std::expected<void, core::Diagnostic>
                         {
@@ -1219,25 +1225,7 @@ namespace ink::toolchain::driver
             Parser.optionalString("--keep-init-stub", "<PATH>", Req.KeepInitStubPath, "Preserve synthesized startup stub object");
             Parser.optionalString("--emit-startup-plan", "<PATH>", Req.EmitStartupPlanPath, "Write three-phase ProgramStartupPlan");
             registerTargetSpecOptions(Parser, TargetIn, true);
-            CodegenOptionBindings CodegenBindings;
-            CodegenBindings.SupportShortDebugFlag = true;
-            CodegenBindings.SetOptLevel = [&Req](codegen::CodeGenOptLevel Level)
-            {
-                Req.OptLevel = Level;
-            };
-            CodegenBindings.SetDebugInfo = [&Req](codegen::DebugInfoLevel Level)
-            {
-                Req.DebugInfo = Level;
-            };
-            CodegenBindings.SetRelocModel = [&Req](codegen::RelocModelKind Model)
-            {
-                Req.RelocModel = Model;
-            };
-            CodegenBindings.SetCodeModel = [&Req](codegen::CodeModelKind Model)
-            {
-                Req.CodeModel = Model;
-            };
-            registerCodegenOptions(Parser, std::move(CodegenBindings));
+            registerCodegenOptions(Parser, CodegenOptionTargets{&Req.OptLevel, &Req.DebugInfo, &Req.RelocModel, &Req.CodeModel, true});
             return Parser;
         }
 
@@ -1322,6 +1310,8 @@ namespace ink::toolchain::driver
         {
             return std::unexpected(std::move(Valid.error()));
         }
+        Req.Verbose = Common.Verbose;
+        Req.LogFile = Common.LogFile;
         if (Common.ShowHelp || Common.ShowVersion)
         {
             Req.ShowHelp = Common.ShowHelp;
@@ -1742,9 +1732,9 @@ namespace ink::toolchain::driver
                 }
                 for (const auto& Sym : *Syms)
                 {
-                    if (Sym.FfiDirection == "Export")
+                    if (Sym.FfiDirection == inkmeta::RuntimeFfiDirection::Export)
                     {
-                        ExportMap[Sym.MangledSymbolName] = (Sym.SymbolKind != "Function");
+                        ExportMap[Sym.MangledSymbolName] = (Sym.SymbolKind != inkmeta::RuntimeSymbolKind::Function);
                     }
                 }
             }

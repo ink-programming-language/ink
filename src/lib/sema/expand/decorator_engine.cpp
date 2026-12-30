@@ -638,17 +638,8 @@ namespace ink::sema
         }
         if (const SemDeclHeader* Hdr = Session.findLoadedDeclHeader(TargetDecl))
         {
-            if (InstanceKey != nullptr)
-            {
-                if (const auto* IA = Session.findInstantiatedAttrs(TargetDecl, InstanceKey); IA != nullptr && !IA->AppliedAttrs.empty())
-                {
-                    View.SnapshotAttrs.assign(IA->AppliedAttrs.begin(), IA->AppliedAttrs.end());
-                }
-            }
-            if (View.SnapshotAttrs.empty())
-            {
-                View.SnapshotAttrs.assign(Hdr->AppliedAttrs.begin(), Hdr->AppliedAttrs.end());
-            }
+            const auto Effective = Session.effectiveAppliedAttrs(TargetDecl, InstanceKey);
+            View.SnapshotAttrs.assign(Effective.begin(), Effective.end());
         }
         return View;
     }

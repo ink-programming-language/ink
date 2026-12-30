@@ -486,4 +486,33 @@ namespace ink::target::test
         ASSERT_TRUE(TargetB.has_value());
         EXPECT_NE(*TargetA, *TargetB);
     }
+
+    // TargetContext::formatTriple produces canonical triples for big-endian AArch64, freestanding targets, and default OS ABIs, and identifies RISC-V hard-float double ABIs.
+    TEST(TargetContextTest, FormatsCanonicalTriplesAndRecognizesRiscVDoubleFloatAbis)
+    {
+        const auto Aarch64Be = TargetContext::tryCreate(TargetArch::AArch64, TargetOS::Linux, ByteOrder::BigEndian);
+        ASSERT_TRUE(Aarch64Be);
+        EXPECT_EQ(Aarch64Be->formatTriple(), "aarch64_be-unknown-linux-gnu");
+
+        const auto RiscVFreestanding = TargetContext::tryCreate(TargetArch::RiscV64, TargetOS::None, ByteOrder::LittleEndian);
+        ASSERT_TRUE(RiscVFreestanding);
+        EXPECT_EQ(RiscVFreestanding->formatTriple(), "riscv64-unknown-none-elf");
+
+        const auto WinX64 = TargetContext::tryCreate(TargetArch::X86_64, TargetOS::Windows);
+        ASSERT_TRUE(WinX64);
+        EXPECT_EQ(WinX64->formatTriple(), "x86_64-pc-windows-msvc");
+
+        const auto MacArm64 = TargetContext::tryCreate(TargetArch::AArch64, TargetOS::MacOS);
+        ASSERT_TRUE(MacArm64);
+        EXPECT_EQ(MacArm64->formatTriple(), "aarch64-apple-darwin");
+
+        const auto Unknown = TargetContext::tryCreate(PointerWidth::Bits64, ByteOrder::LittleEndian);
+        ASSERT_TRUE(Unknown);
+        EXPECT_TRUE(Unknown->formatTriple().empty());
+
+        EXPECT_TRUE(isRiscVHardFloatDoubleAbiName("ilp32d"));
+        EXPECT_TRUE(isRiscVHardFloatDoubleAbiName("lp64d"));
+        EXPECT_FALSE(isRiscVHardFloatDoubleAbiName("ilp32f"));
+        EXPECT_FALSE(isRiscVHardFloatDoubleAbiName("lp64"));
+    }
 } // namespace ink::target::test

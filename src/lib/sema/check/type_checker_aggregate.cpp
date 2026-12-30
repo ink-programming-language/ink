@@ -677,29 +677,7 @@ namespace ink::sema
                 const auto ElemArg = hir::GenericArg::makeType(BaseTyInfo.ElementType);
                 const auto* SliceInstKey = Instantiator->internMonomorphKey(nullptr, BaseTyInfo.NominalDef, std::span(&ElemArg, 1U));
                 // Ensure NominalTypeInfo exists for this slice[T] instantiation so method bodies can access self.data / self.count.
-                if (!Session.layoutTable().findNominalInfo(Base.Type))
-                {
-                    hir::NominalTypeInfo SliceInfo;
-                    SliceInfo.Type = Base.Type;
-                    std::vector<hir::FieldMeta> SliceFields;
-                    const auto PtrTy = Session.typeTable().internPointer(BaseTyInfo.ElementType, BaseTyInfo.IsConstQual ? hir::Qualifier::Const : hir::Qualifier::Mut);
-                    const auto USizeTy = Session.typeTable().builtinSizeInt(hir::Signedness::Unsigned);
-                    for (const hir::DefId MDef : SliceCont->OrderedDecls)
-                    {
-                        const auto* MHdr = Session.findLoadedDeclHeader(MDef);
-                        if (MHdr && MHdr->Kind == SemDeclKind::Field)
-                        {
-                            const std::string_view FName = core::NamePool::instance().text(MHdr->Name);
-                            const hir::TypeId FTy = FName == "data" ? PtrTy : USizeTy;
-                            SliceFields.push_back({MDef, Base.Type, MHdr->Name, FTy, 0U, false, false, false});
-                        }
-                    }
-                    if (SliceFields.size() == 2U)
-                    {
-                        SliceInfo.Fields = SliceFields;
-                        Session.storeNominalInfo(Base.Type, SliceInfo);
-                    }
-                }
+                static_cast<void>(Session.ensureSliceNominalInfo(Base.Type));
                 const auto& Syms = Session.nameResolver().scope(SliceCont->ContainerScope).Symbols;
                 if (const auto It = Syms.find(Name); It != Syms.end())
                 {

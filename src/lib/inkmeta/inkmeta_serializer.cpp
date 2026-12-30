@@ -40,18 +40,15 @@ namespace ink::inkmeta
             return Err;
         }
 
-        std::filesystem::path toFsPath(std::string_view Text)
+        std::optional<std::filesystem::path> toFsPath(std::string_view Text)
         {
-            if (auto Parsed = core::pathFromUtf8(Text))
-            {
-                return std::move(*Parsed);
-            }
-            return std::filesystem::path(std::string(Text));
+            auto Parsed = core::pathFromUtf8(Text);
+            return Parsed ? std::optional<std::filesystem::path>(std::move(*Parsed)) : std::nullopt;
         }
 
         std::string pathToUtf8(const std::filesystem::path& Path)
         {
-            return core::pathToUtf8(Path).value_or(Path.string());
+            return core::pathToUtf8(Path).value_or("<invalid path>");
         }
 
         std::string relativeArtifactPath(std::string_view ManifestPath, std::string_view CodeArtifactPath)
@@ -60,18 +57,22 @@ namespace ink::inkmeta
             {
                 return {};
             }
-            const std::filesystem::path ManifestFs = toFsPath(ManifestPath);
-            const std::filesystem::path CodeFs = toFsPath(CodeArtifactPath);
-            const std::filesystem::path BaseDir = ManifestFs.has_parent_path() ? ManifestFs.parent_path() : std::filesystem::path(".");
+            const auto ManifestFs = toFsPath(ManifestPath);
+            const auto CodeFs = toFsPath(CodeArtifactPath);
+            if (!ManifestFs || !CodeFs)
+            {
+                return std::string(CodeArtifactPath);
+            }
+            const std::filesystem::path BaseDir = ManifestFs->has_parent_path() ? ManifestFs->parent_path() : std::filesystem::path(".");
             std::error_code Ec;
-            const std::filesystem::path Rel = std::filesystem::relative(CodeFs, BaseDir, Ec);
+            const std::filesystem::path Rel = std::filesystem::relative(*CodeFs, BaseDir, Ec);
             if (!Ec && !Rel.empty())
             {
                 std::string Out = pathToUtf8(Rel);
                 std::replace(Out.begin(), Out.end(), '\\', '/');
                 return Out;
             }
-            std::string Out = pathToUtf8(CodeFs.filename());
+            std::string Out = pathToUtf8(CodeFs->filename());
             std::replace(Out.begin(), Out.end(), '\\', '/');
             return Out;
         }
@@ -526,6 +527,55 @@ namespace ink::inkmeta
                 return Out;
             }
 
+            void writeEntityRef(RecordPayloadWriter& Out, const WireEntityRef& Entity)
+            {
+                wire::writeWireEntityRef(Out, Entity, [this](std::string_view S)
+                                         {
+                                             return internString(S);
+                                         },
+                                         [this](std::span<const std::uint8_t> B)
+                                         {
+                                             return internBlob(B);
+                                         });
+            }
+
+            void writeEntityRef(RecordPayloadWriter& Out, hir::DefId Def)
+            {
+                writeEntityRef(Out, encodeEntityRef(Def));
+            }
+
+            wire::AstEncodeCallbacks makeAstEncodeCallbacks(sema::ModuleId ModId)
+            {
+                wire::AstEncodeCallbacks AstCb;
+                AstCb.InternString = [this](std::string_view S)
+                {
+                    return internString(S);
+                };
+                AstCb.InternBlob = [this](std::span<const std::uint8_t> B)
+                {
+                    return internBlob(B);
+                };
+                AstCb.InternTokenOrigin = [this, ModId](core::SourceId Src, core::SourceRange Span, std::uint32_t Ord)
+                {
+                    return internTokenOrigin(Src, Span, Ord, ModId, ModId);
+                };
+                AstCb.ResolveSubstitution = [this](const frontend::ast::QuoteSubstitution& Sub) -> std::optional<wire::WireOriginQualifiedRef>
+                {
+                    if (Sub.Owner == frontend::ast::QuoteSubstitution::InvalidOwner)
+                    {
+                        return std::nullopt;
+                    }
+                    const auto FragId = Session.findFragmentByOwner(Sub.Owner);
+                    if (!FragId.valid())
+                    {
+                        return std::nullopt;
+                    }
+                    const auto [OrigUuid, FragRef] = encodeCodeFragmentRef(FragId.Index);
+                    return wire::WireOriginQualifiedRef{OrigUuid, FragRef};
+                };
+                return AstCb;
+            }
+
             wire::WireGenericArg encodeGenericArg(const hir::GenericArg& Arg)
             {
                 wire::WireGenericArg Out;
@@ -567,14 +617,7 @@ namespace ink::inkmeta
 
                 RecordPayloadWriter P;
                 P.writeLocalRef(encodeInstance(Inst->ParentInstance));
-                wire::writeWireEntityRef(P, encodeEntityRef(Inst->TemplateDef), [this](std::string_view S)
-                                         {
-                                             return internString(S);
-                                         },
-                                         [this](std::span<const std::uint8_t> B)
-                                         {
-                                             return internBlob(B);
-                                         });
+                writeEntityRef(P, Inst->TemplateDef);
                 P.writeULEB32(static_cast<std::uint32_t>(Inst->CanonicalArgs.size()));
                 for (const auto& Arg : Inst->CanonicalArgs)
                 {
@@ -642,14 +685,7 @@ namespace ink::inkmeta
                     P.writeBool(FL.FieldDef.valid());
                     if (FL.FieldDef.valid())
                     {
-                        wire::writeWireEntityRef(P, encodeEntityRef(FL.FieldDef), [this](std::string_view S)
-                                                 {
-                                                     return internString(S);
-                                                 },
-                                                 [this](std::span<const std::uint8_t> B)
-                                                 {
-                                                     return internBlob(B);
-                                                 });
+                        writeEntityRef(P, FL.FieldDef);
                     }
                     P.writeLocalRef(FL.OwnerType.valid() ? encodeType(FL.OwnerType) : LocalRef::null());
                     P.writeLocalRef(FL.Name != core::NAME_None ? internString(core::NamePool::instance().text(FL.Name)) : LocalRef::null());
@@ -710,14 +746,7 @@ namespace ink::inkmeta
                 P.writeBool(HasNom);
                 if (HasNom)
                 {
-                    wire::writeWireEntityRef(P, encodeEntityRef(Entry.NominalDef), [this](std::string_view S)
-                                             {
-                                                 return internString(S);
-                                             },
-                                             [this](std::span<const std::uint8_t> B)
-                                             {
-                                                 return internBlob(B);
-                                             });
+                    writeEntityRef(P, Entry.NominalDef);
                 }
                 P.writeLocalRef(encodeInstance(Entry.InstanceKey));
 
@@ -960,14 +989,7 @@ namespace ink::inkmeta
                         P.writeBool(Val.HiddenBoundMemberDef.valid());
                         if (Val.HiddenBoundMemberDef.valid())
                         {
-                            wire::writeWireEntityRef(P, encodeEntityRef(Val.HiddenBoundMemberDef), [this](std::string_view S)
-                                                     {
-                                                         return internString(S);
-                                                     },
-                                                     [this](std::span<const std::uint8_t> B)
-                                                     {
-                                                         return internBlob(B);
-                                                     });
+                            writeEntityRef(P, Val.HiddenBoundMemberDef);
                             P.writeLocalRef(encodeInstance(Val.HiddenBoundMemberInstance));
                         }
                         P.writeLocalRef(Val.HiddenBoundOwnerType.valid() ? encodeType(Val.HiddenBoundOwnerType) : LocalRef::null());
@@ -1023,14 +1045,7 @@ namespace ink::inkmeta
                         RecordPayloadWriter P;
                         P.writeLocalRef(TypeRef);
                         P.writeFramedString("FuncValue");
-                        wire::writeWireEntityRef(P, encodeEntityRef(Val.PtrPayload.TargetSymbolDef), [this](std::string_view S)
-                                                 {
-                                                     return internString(S);
-                                                 },
-                                                 [this](std::span<const std::uint8_t> B)
-                                                 {
-                                                     return internBlob(B);
-                                                 });
+                        writeEntityRef(P, Val.PtrPayload.TargetSymbolDef);
                         P.writeLocalRef(encodeInstance(Val.PtrPayload.TargetInstance));
                         if (Val.InlineClosureEnv)
                         {
@@ -1111,14 +1126,7 @@ namespace ink::inkmeta
                             break;
                         case sema::PtrOriginKind::StaticGlobal:
                             P.writeFramedString("StaticGlobal");
-                            wire::writeWireEntityRef(P, encodeEntityRef(Ptr.TargetSymbolDef), [this](std::string_view S)
-                                                     {
-                                                         return internString(S);
-                                                     },
-                                                     [this](std::span<const std::uint8_t> B)
-                                                     {
-                                                         return internBlob(B);
-                                                     });
+                            writeEntityRef(P, Ptr.TargetSymbolDef);
                             P.writeLocalRef(encodeInstance(Ptr.TargetInstance));
                             break;
                         case sema::PtrOriginKind::FunctionSym:
@@ -1132,14 +1140,7 @@ namespace ink::inkmeta
                             else
                             {
                                 P.writeFramedString("Declared");
-                                wire::writeWireEntityRef(P, encodeEntityRef(Ptr.TargetSymbolDef), [this](std::string_view S)
-                                                         {
-                                                             return internString(S);
-                                                         },
-                                                         [this](std::span<const std::uint8_t> B)
-                                                         {
-                                                             return internBlob(B);
-                                                         });
+                                writeEntityRef(P, Ptr.TargetSymbolDef);
                                 P.writeLocalRef(encodeInstance(Ptr.TargetInstance));
                             }
                             break;
@@ -1274,33 +1275,7 @@ namespace ink::inkmeta
                 if (Skel.AstDecl != nullptr)
                 {
                     wire::EncodedAstTable Table;
-                    wire::AstEncodeCallbacks AstCb;
-                    AstCb.InternString = [this](std::string_view S)
-                    {
-                        return internString(S);
-                    };
-                    AstCb.InternBlob = [this](std::span<const std::uint8_t> B)
-                    {
-                        return internBlob(B);
-                    };
-                    AstCb.InternTokenOrigin = [this, Mod = Skel.OriginModule](core::SourceId Source, core::SourceRange Span, std::uint32_t Ord)
-                    {
-                        return internTokenOrigin(Source, Span, Ord, Mod, Mod);
-                    };
-                    AstCb.ResolveSubstitution = [this](const frontend::ast::QuoteSubstitution& Sub) -> std::optional<wire::WireOriginQualifiedRef>
-                    {
-                        if (Sub.Owner == frontend::ast::QuoteSubstitution::InvalidOwner)
-                        {
-                            return std::nullopt;
-                        }
-                        const auto FragId = Session.findFragmentByOwner(Sub.Owner);
-                        if (!FragId.valid())
-                        {
-                            return std::nullopt;
-                        }
-                        const auto [OrigUuid, FragRef] = encodeCodeFragmentRef(FragId.Index);
-                        return wire::WireOriginQualifiedRef{OrigUuid, FragRef};
-                    };
+                    wire::AstEncodeCallbacks AstCb = makeAstEncodeCallbacks(Skel.OriginModule);
 
                     auto RootOrd = wire::encodeAstDecl(Skel.AstDecl, Header.Origin.Source, Table, AstCb);
                     if (!RootOrd)
@@ -1323,14 +1298,7 @@ namespace ink::inkmeta
                 }
 
                 RecordPayloadWriter P;
-                wire::writeWireEntityRef(P, encodeEntityRef(Skel.TemplateDef), [this](std::string_view S)
-                                         {
-                                             return internString(S);
-                                         },
-                                         [this](std::span<const std::uint8_t> B)
-                                         {
-                                             return internBlob(B);
-                                         });
+                writeEntityRef(P, Skel.TemplateDef);
                 P.writeLocalRef(LocalRef::null());
                 P.writeULEB32(static_cast<std::uint32_t>(Skel.Params.size()));
                 for (const auto& Param : Skel.Params)
@@ -1353,26 +1321,12 @@ namespace ink::inkmeta
                 P.writeULEB32(static_cast<std::uint32_t>(Skel.VisibleExtensionsAtDef.size()));
                 for (const hir::DefId ExtDef : Skel.VisibleExtensionsAtDef)
                 {
-                    wire::writeWireEntityRef(P, encodeEntityRef(ExtDef), [this](std::string_view S)
-                                             {
-                                                 return internString(S);
-                                             },
-                                             [this](std::span<const std::uint8_t> B)
-                                             {
-                                                 return internBlob(B);
-                                             });
+                    writeEntityRef(P, ExtDef);
                 }
                 P.writeULEB32(static_cast<std::uint32_t>(Skel.KnownDeductibleMembers.size()));
                 for (const hir::DefId MDef : Skel.KnownDeductibleMembers)
                 {
-                    wire::writeWireEntityRef(P, encodeEntityRef(MDef), [this](std::string_view S)
-                                             {
-                                                 return internString(S);
-                                             },
-                                             [this](std::span<const std::uint8_t> B)
-                                             {
-                                                 return internBlob(B);
-                                             });
+                    writeEntityRef(P, MDef);
                 }
                 P.writeULEB32(0U);
                 P.writeULEB32(0U);
@@ -1388,33 +1342,7 @@ namespace ink::inkmeta
                     return LocalRef::null();
                 }
                 wire::EncodedAstTable Table;
-                wire::AstEncodeCallbacks AstCb;
-                AstCb.InternString = [this](std::string_view S)
-                {
-                    return internString(S);
-                };
-                AstCb.InternBlob = [this](std::span<const std::uint8_t> B)
-                {
-                    return internBlob(B);
-                };
-                AstCb.InternTokenOrigin = [this, ModId](core::SourceId Src, core::SourceRange Span, std::uint32_t Ord)
-                {
-                    return internTokenOrigin(Src, Span, Ord, ModId, ModId);
-                };
-                AstCb.ResolveSubstitution = [this](const frontend::ast::QuoteSubstitution& Sub) -> std::optional<wire::WireOriginQualifiedRef>
-                {
-                    if (Sub.Owner == frontend::ast::QuoteSubstitution::InvalidOwner)
-                    {
-                        return std::nullopt;
-                    }
-                    const auto FragId = Session.findFragmentByOwner(Sub.Owner);
-                    if (!FragId.valid())
-                    {
-                        return std::nullopt;
-                    }
-                    const auto [OrigUuid, FragRef] = encodeCodeFragmentRef(FragId.Index);
-                    return wire::WireOriginQualifiedRef{OrigUuid, FragRef};
-                };
+                wire::AstEncodeCallbacks AstCb = makeAstEncodeCallbacks(ModId);
                 auto RootOrd = wire::encodeAstExpr(ExprNode, Source, Table, AstCb);
                 if (!RootOrd)
                 {
@@ -1461,14 +1389,7 @@ namespace ink::inkmeta
                     P.writeULEB32(static_cast<std::uint32_t>(Methods.size()));
                     for (const auto& M : Methods)
                     {
-                        wire::writeWireEntityRef(P, encodeEntityRef(M.MethodDef), [this](std::string_view S)
-                                                 {
-                                                     return internString(S);
-                                                 },
-                                                 [this](std::span<const std::uint8_t> B)
-                                                 {
-                                                     return internBlob(B);
-                                                 });
+                        writeEntityRef(P, M.MethodDef);
                         P.writeLocalRef(encodeInstance(M.InstanceKey));
                     }
                 };
@@ -1513,14 +1434,7 @@ namespace ink::inkmeta
                 P.writeULEB32(static_cast<std::uint32_t>(IT->MethodImplSlots.size()));
                 for (const auto& Entry : IT->MethodImplSlots)
                 {
-                    wire::writeWireEntityRef(P, encodeEntityRef(Entry.ImplMethod.MethodDef), [this](std::string_view S)
-                                             {
-                                                 return internString(S);
-                                             },
-                                             [this](std::span<const std::uint8_t> B)
-                                             {
-                                                 return internBlob(B);
-                                             });
+                    writeEntityRef(P, Entry.ImplMethod.MethodDef);
                     P.writeLocalRef(encodeInstance(Entry.ImplMethod.InstanceKey));
                     P.writeBool(Entry.IsAdoptedDefault);
                     P.writeLocalRef(Entry.DefaultOriginInterface.valid() ? encodeType(Entry.DefaultOriginInterface) : LocalRef::null());
@@ -1589,14 +1503,7 @@ namespace ink::inkmeta
                 FP.writeBool(Detail.WrapOriginalImplDef.valid());
                 if (Detail.WrapOriginalImplDef.valid())
                 {
-                    wire::writeWireEntityRef(FP, encodeEntityRef(Detail.WrapOriginalImplDef), [this](std::string_view S)
-                                             {
-                                                 return internString(S);
-                                             },
-                                             [this](std::span<const std::uint8_t> B)
-                                             {
-                                                 return internBlob(B);
-                                             });
+                    writeEntityRef(FP, Detail.WrapOriginalImplDef);
                 }
                 FP.writeULEB32(0U);
                 return addRecord(MetaSectionKind::Decls, MetaRecordKind::FunctionDetail, FP.bytes());
@@ -1694,14 +1601,7 @@ namespace ink::inkmeta
                 P.writeULEB32(static_cast<std::uint32_t>(Info->Fields.size()));
                 for (const auto& FM : Info->Fields)
                 {
-                    wire::writeWireEntityRef(P, encodeEntityRef(FM.FieldDef), [this](std::string_view S)
-                                             {
-                                                 return internString(S);
-                                             },
-                                             [this](std::span<const std::uint8_t> B)
-                                             {
-                                                 return internBlob(B);
-                                             });
+                    writeEntityRef(P, FM.FieldDef);
                     P.writeLocalRef(encodeType(FM.OwnerType));
                     P.writeLocalRef(internString(core::NamePool::instance().text(FM.Name)));
                     P.writeLocalRef(encodeType(FM.FieldType));
@@ -1713,14 +1613,7 @@ namespace ink::inkmeta
                 P.writeULEB32(static_cast<std::uint32_t>(Info->EnumVariants.size()));
                 for (const auto& Var : Info->EnumVariants)
                 {
-                    wire::writeWireEntityRef(P, encodeEntityRef(Var.VariantDef), [this](std::string_view S)
-                                             {
-                                                 return internString(S);
-                                             },
-                                             [this](std::span<const std::uint8_t> B)
-                                             {
-                                                 return internBlob(B);
-                                             });
+                    writeEntityRef(P, Var.VariantDef);
                     P.writeLocalRef(Var.Name != core::NAME_None ? internString(core::NamePool::instance().text(Var.Name)) : LocalRef::null());
                     P.writeBool(Var.IsSigned);
                     P.writeULEB128(Var.DiscriminantBits);
@@ -1730,28 +1623,14 @@ namespace ink::inkmeta
                     P.writeBool(M.valid());
                     if (M.valid())
                     {
-                        wire::writeWireEntityRef(P, encodeEntityRef(M.MethodDef), [this](std::string_view S)
-                                                 {
-                                                     return internString(S);
-                                                 },
-                                                 [this](std::span<const std::uint8_t> B)
-                                                 {
-                                                     return internBlob(B);
-                                                 });
+                        writeEntityRef(P, M.MethodDef);
                         P.writeLocalRef(encodeInstance(M.InstanceKey));
                     }
                 };
                 P.writeULEB32(static_cast<std::uint32_t>(Info->CompleteInitHookChain.size()));
                 for (const auto& Hook : Info->CompleteInitHookChain)
                 {
-                    wire::writeWireEntityRef(P, encodeEntityRef(Hook.MethodDef), [this](std::string_view S)
-                                             {
-                                                 return internString(S);
-                                             },
-                                             [this](std::span<const std::uint8_t> B)
-                                             {
-                                                 return internBlob(B);
-                                             });
+                    writeEntityRef(P, Hook.MethodDef);
                     P.writeLocalRef(encodeInstance(Hook.InstanceKey));
                 }
                 WriteOptMethod(Info->CopyCtor);
@@ -1818,14 +1697,7 @@ namespace ink::inkmeta
             LocalRef encodeAttributeDef(const sema::AttributeDef& Def)
             {
                 RecordPayloadWriter P;
-                wire::writeWireEntityRef(P, encodeEntityRef(Def.AttrDefId), [this](std::string_view S)
-                                         {
-                                             return internString(S);
-                                         },
-                                         [this](std::span<const std::uint8_t> B)
-                                         {
-                                             return internBlob(B);
-                                         });
+                writeEntityRef(P, Def.AttrDefId);
                 P.writeFramedString(wire::builtinAttrKindName(Def.BuiltinKind));
                 for (std::size_t I = 0U; I < 3U; ++I)
                 {
@@ -1838,14 +1710,7 @@ namespace ink::inkmeta
                 P.writeBool(Def.CompanionRecordStructDef.valid());
                 if (Def.CompanionRecordStructDef.valid())
                 {
-                    wire::writeWireEntityRef(P, encodeEntityRef(Def.CompanionRecordStructDef), [this](std::string_view S)
-                                             {
-                                                 return internString(S);
-                                             },
-                                             [this](std::span<const std::uint8_t> B)
-                                             {
-                                                 return internBlob(B);
-                                             });
+                    writeEntityRef(P, Def.CompanionRecordStructDef);
                 }
                 P.writeLocalRef(Def.MetaRecordType.valid() ? encodeType(Def.MetaRecordType) : LocalRef::null());
                 return addRecord(MetaSectionKind::Attributes, MetaRecordKind::AttributeDefRecord, P.bytes());
@@ -1854,14 +1719,7 @@ namespace ink::inkmeta
             LocalRef encodeDecoratorDef(const sema::DecoratorDef& Def)
             {
                 RecordPayloadWriter P;
-                wire::writeWireEntityRef(P, encodeEntityRef(Def.DecoratorDefId), [this](std::string_view S)
-                                         {
-                                             return internString(S);
-                                         },
-                                         [this](std::span<const std::uint8_t> B)
-                                         {
-                                             return internBlob(B);
-                                         });
+                writeEntityRef(P, Def.DecoratorDefId);
                 P.writeFramedString(wire::decoratorRoleKindName(Def.Role));
                 P.writeBool(Def.IsTemplate);
                 for (std::size_t I = 0U; I < 3U; ++I)
@@ -1879,14 +1737,7 @@ namespace ink::inkmeta
             LocalRef encodeAppliedAttr(const sema::AppliedAttribute& Attr)
             {
                 RecordPayloadWriter P;
-                wire::writeWireEntityRef(P, encodeEntityRef(Attr.AttrDefId), [this](std::string_view S)
-                                         {
-                                             return internString(S);
-                                         },
-                                         [this](std::span<const std::uint8_t> B)
-                                         {
-                                             return internBlob(B);
-                                         });
+                writeEntityRef(P, Attr.AttrDefId);
                 P.writeLocalRef(encodeInstance(Attr.AttrInstanceKey));
                 P.writeFramedString(wire::builtinAttrKindName(Attr.BuiltinKind));
                 P.writeFramedString(wire::attrRetentionKindName(Attr.Retention));
@@ -2315,14 +2166,7 @@ namespace ink::inkmeta
             DP.writeBool(HasOwner);
             if (HasOwner)
             {
-                wire::writeWireEntityRef(DP, State.encodeEntityRef(Header->OwnerDef), [&State](std::string_view S)
-                                         {
-                                             return State.internString(S);
-                                         },
-                                         [&State](std::span<const std::uint8_t> B)
-                                         {
-                                             return State.internBlob(B);
-                                         });
+                State.writeEntityRef(DP, Header->OwnerDef);
             }
             DP.writeLocalRef(LocalRef::null());
             DP.writeFramedString(wire::semDeclKindName(Header->Kind));
@@ -2346,14 +2190,7 @@ namespace ink::inkmeta
             {
                 const auto* HostMod = Session.getModule(Header->Origin.HostDefModule);
                 DP.writeLocalRef(State.internString(HostMod ? HostMod->canonicalPath() : std::string_view{}));
-                wire::writeWireEntityRef(DP, State.encodeEntityRef(Header->Origin.HostDeclDef), [&State](std::string_view S)
-                                         {
-                                             return State.internString(S);
-                                         },
-                                         [&State](std::span<const std::uint8_t> B)
-                                         {
-                                             return State.internBlob(B);
-                                         });
+                State.writeEntityRef(DP, Header->Origin.HostDeclDef);
                 DP.writeLocalRef(State.encodeInstance(Header->Origin.HostInstanceKey));
             }
             DP.writeULEB32(static_cast<std::uint32_t>(AppliedRefs.size()));
@@ -2378,19 +2215,12 @@ namespace ink::inkmeta
             EmittedRuntimeSyms.insert(Sym.Name);
             const auto* Header = Session.findLoadedDeclHeader(Sym.Def);
             RecordPayloadWriter RP;
-            wire::writeWireEntityRef(RP, State.encodeEntityRef(Sym.Def), [&State](std::string_view S)
-                                     {
-                                         return State.internString(S);
-                                     },
-                                     [&State](std::span<const std::uint8_t> B)
-                                     {
-                                         return State.internBlob(B);
-                                     });
+            State.writeEntityRef(RP, Sym.Def);
             RP.writeLocalRef(LocalRef::null());
             const bool IsFunc = Header != nullptr && (Header->Kind == sema::SemDeclKind::Function || Header->Kind == sema::SemDeclKind::Method);
-            RP.writeFramedString(IsFunc ? "Function" : "GlobalVar");
+            RP.writeFramedString(runtimeSymbolKindName(IsFunc ? RuntimeSymbolKind::Function : RuntimeSymbolKind::GlobalVar));
             RP.writeFramedString(wire::machineLinkageKindName(Sym.IsExport ? sema::MachineLinkageKind::ExternalStrong : sema::MachineLinkageKind::ExternalDecl));
-            RP.writeFramedString(Sym.IsExport ? "Export" : "Import");
+            RP.writeFramedString(runtimeFfiDirectionName(Sym.IsExport ? RuntimeFfiDirection::Export : RuntimeFfiDirection::Import));
             const std::optional<std::string> RawName = (Header && Header->DecodedAttrs && Header->DecodedAttrs->ExplicitLinkSymbol) ? Header->DecodedAttrs->ExplicitLinkSymbol : std::optional<std::string>{Sym.Name};
             RP.writeLocalRef(RawName ? State.internString(*RawName) : LocalRef::null());
             RP.writeLocalRef(State.internString(Sym.Name));
@@ -2439,18 +2269,11 @@ namespace ink::inkmeta
                                 const hir::SemFuncSig& Sig = Body != nullptr ? Body->Signature : Detail->Signature.CanonicalSig;
                                 const hir::TypeId FnType = Session.typeTable().internFunc(Sig);
                                 RecordPayloadWriter RP;
-                                wire::writeWireEntityRef(RP, State.encodeEntityRef(Plan.Def), [&State](std::string_view S)
-                                                         {
-                                                             return State.internString(S);
-                                                         },
-                                                         [&State](std::span<const std::uint8_t> B)
-                                                         {
-                                                             return State.internBlob(B);
-                                                         });
+                                State.writeEntityRef(RP, Plan.Def);
                                 RP.writeLocalRef(State.encodeInstance(Plan.InstanceKey));
-                                RP.writeFramedString("Function");
+                                RP.writeFramedString(runtimeSymbolKindName(RuntimeSymbolKind::Function));
                                 RP.writeFramedString(wire::machineLinkageKindName(Plan.Linkage));
-                                RP.writeFramedString("None");
+                                RP.writeFramedString(runtimeFfiDirectionName(RuntimeFfiDirection::None));
                                 RP.writeLocalRef(LocalRef::null());
                                 RP.writeLocalRef(State.internString(Mangled.Name));
                                 RP.writeLocalRef(State.encodeType(FnType));
@@ -2468,18 +2291,11 @@ namespace ink::inkmeta
                         if (!Mangled.empty() && EmittedRuntimeSyms.insert(Mangled.Name).second)
                         {
                             RecordPayloadWriter RP;
-                            wire::writeWireEntityRef(RP, State.encodeEntityRef(Plan.Def), [&State](std::string_view S)
-                                                     {
-                                                         return State.internString(S);
-                                                     },
-                                                     [&State](std::span<const std::uint8_t> B)
-                                                     {
-                                                         return State.internBlob(B);
-                                                     });
+                            State.writeEntityRef(RP, Plan.Def);
                             RP.writeLocalRef(State.encodeInstance(Plan.InstanceKey));
-                            RP.writeFramedString("GlobalVar");
+                            RP.writeFramedString(runtimeSymbolKindName(RuntimeSymbolKind::GlobalVar));
                             RP.writeFramedString(wire::machineLinkageKindName(Plan.Linkage));
-                            RP.writeFramedString("None");
+                            RP.writeFramedString(runtimeFfiDirectionName(RuntimeFfiDirection::None));
                             RP.writeLocalRef(LocalRef::null());
                             RP.writeLocalRef(State.internString(Mangled.Name));
                             RP.writeLocalRef(State.encodeType(Global->Type));
@@ -2542,14 +2358,7 @@ namespace ink::inkmeta
             {
                 RecordPayloadWriter HP;
                 HP.writeLocalRef(State.internString(HirMod->canonicalPath()));
-                wire::writeWireEntityRef(HP, State.encodeEntityRef(Hook.HookFuncDef), [&State](std::string_view S)
-                                         {
-                                             return State.internString(S);
-                                         },
-                                         [&State](std::span<const std::uint8_t> B)
-                                         {
-                                             return State.internBlob(B);
-                                         });
+                State.writeEntityRef(HP, Hook.HookFuncDef);
                 HP.writeLocalRef(State.internString(Mangler.mangleFunction(Hook.HookFuncDef, nullptr)));
                 HP.writeSLEB128(Hook.Priority);
                 HP.writeULEB32(Hook.ExpandedOrder);
@@ -2564,14 +2373,7 @@ namespace ink::inkmeta
                 }
                 const auto* Header = Session.findLoadedDeclHeader(Glob.GlobalDef);
                 RecordPayloadWriter ExP;
-                wire::writeWireEntityRef(ExP, State.encodeEntityRef(Glob.GlobalDef), [&State](std::string_view S)
-                                         {
-                                             return State.internString(S);
-                                         },
-                                         [&State](std::span<const std::uint8_t> B)
-                                         {
-                                             return State.internBlob(B);
-                                         });
+                State.writeEntityRef(ExP, Glob.GlobalDef);
                 ExP.writeLocalRef(State.encodeInstance(Glob.HostInstanceKey));
                 ExP.writeLocalRef(State.internString(HirMod->canonicalPath()));
                 const bool IsStaticField = (Header != nullptr && Header->Kind == sema::SemDeclKind::StaticField);
@@ -2593,14 +2395,7 @@ namespace ink::inkmeta
             IP.writeULEB32(static_cast<std::uint32_t>(Plan.Actions.size()));
             for (const auto& Act : Plan.Actions)
             {
-                wire::writeWireEntityRef(IP, State.encodeEntityRef(Act.TargetDecl), [&State](std::string_view S)
-                                         {
-                                             return State.internString(S);
-                                         },
-                                         [&State](std::span<const std::uint8_t> B)
-                                         {
-                                             return State.internBlob(B);
-                                         });
+                State.writeEntityRef(IP, Act.TargetDecl);
                 IP.writeULEB32(Act.ExpandedOrder);
                 IP.writeLocalRef(State.internString(Act.MangledActionSymbol));
                 IP.writeBool(Act.Priority.has_value());
@@ -2635,14 +2430,7 @@ namespace ink::inkmeta
                 for (const auto& [Kind, Def] : OwnedItems)
                 {
                     WP.writeFramedString(wire::wellKnownItemKindName(Kind));
-                    wire::writeWireEntityRef(WP, State.encodeEntityRef(Def), [&State](std::string_view S)
-                                             {
-                                                 return State.internString(S);
-                                             },
-                                             [&State](std::span<const std::uint8_t> B)
-                                             {
-                                                 return State.internBlob(B);
-                                             });
+                    State.writeEntityRef(WP, Def);
                 }
                 WellKnownRef = State.addRecord(MetaSectionKind::Manifest, MetaRecordKind::WellKnownItemsRecord, WP.bytes());
             }
@@ -2827,14 +2615,7 @@ namespace ink::inkmeta
                             continue;
                         }
                         SP.writeLocalRef(State.internString(Name));
-                        wire::writeWireEntityRef(SP, State.encodeEntityRef(E.Def), [&State](std::string_view S)
-                                                 {
-                                                     return State.internString(S);
-                                                 },
-                                                 [&State](std::span<const std::uint8_t> B)
-                                                 {
-                                                     return State.internBlob(B);
-                                                 });
+                        State.writeEntityRef(SP, E.Def);
                         SP.writeULEB32(E.VisibleFromOrder);
                         SP.writeLocalRef(State.internHygiene(E.Hygiene));
                         std::uint8_t Flags = 0U;
@@ -2908,14 +2689,7 @@ namespace ink::inkmeta
                 {
                     for (const hir::DefId Def : ExpIt->second)
                     {
-                        wire::writeWireEntityRef(BP, State.encodeEntityRef(Def), [&State](std::string_view S)
-                                                 {
-                                                     return State.internString(S);
-                                                 },
-                                                 [&State](std::span<const std::uint8_t> B)
-                                                 {
-                                                     return State.internBlob(B);
-                                                 });
+                        State.writeEntityRef(BP, Def);
                     }
                 }
                 const auto HidIt = HiddenByName.find(NameStr);
@@ -2931,14 +2705,7 @@ namespace ink::inkmeta
                 XP.writeULEB32(static_cast<std::uint32_t>(Exts->size()));
                 for (const hir::DefId ExtDef : *Exts)
                 {
-                    wire::writeWireEntityRef(XP, State.encodeEntityRef(ExtDef), [&State](std::string_view S)
-                                             {
-                                                 return State.internString(S);
-                                             },
-                                             [&State](std::span<const std::uint8_t> B)
-                                             {
-                                                 return State.internBlob(B);
-                                             });
+                    State.writeEntityRef(XP, ExtDef);
                 }
                 ExtIdxRef = State.addRecord(MetaSectionKind::Names, MetaRecordKind::ModuleExtensionIndex, XP.bytes());
             }
@@ -3193,14 +2960,7 @@ namespace ink::inkmeta
             {
                 const LocalRef AllocModRef = State.ModuleHeaderRefs.at(Alloc->DeclDef.ModuleIndex);
                 MP.writeLocalRef(AllocModRef);
-                wire::writeWireEntityRef(MP, State.encodeEntityRef(Alloc->DeclDef), [&State](std::string_view S)
-                                         {
-                                             return State.internString(S);
-                                         },
-                                         [&State](std::span<const std::uint8_t> B)
-                                         {
-                                             return State.internBlob(B);
-                                         });
+                State.writeEntityRef(MP, Alloc->DeclDef);
                 MP.writeLocalRef(State.encodeInstance(Alloc->InstanceKey));
             }
 

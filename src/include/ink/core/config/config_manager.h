@@ -34,6 +34,8 @@ namespace ink::core
         };
 
         static_assert(std::size(ConfigEntries) == static_cast<std::size_t>(ConfigKind::Count));
+
+        std::size_t checkedConfigIndex(ConfigKind Kind);
     } // namespace detail
 
     // Read-only registry metadata and raw environment variable lookup for config.def entries.

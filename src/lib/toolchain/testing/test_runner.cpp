@@ -5,6 +5,7 @@
 #include "ink/codegen/package_compiler.h"
 #include "ink/core/diagnostic/diagnostic_consumer.h"
 #include "ink/core/diagnostic/diagnostic_formatter.h"
+#include "ink/core/name/module_names.h"
 #include "ink/core/name/name_pool.h"
 #include "ink/core/source/source_manager.h"
 #include "ink/core/support/expected.h"
@@ -439,7 +440,7 @@ namespace ink::toolchain::testing
                     {
                         return std::unexpected(metaErrToDiag(Att.error()));
                     }
-                    if (Inp.PackageName == "std.builtin" || Inp.PackageName == "std.core")
+                    if (Inp.PackageName == core::BuiltinModulePath || Inp.PackageName == core::CoreModulePath)
                     {
                         static_cast<void>(DepStore->hydrateWellKnownItems(Session, Session.wellKnownItems()));
                     }
@@ -462,7 +463,7 @@ namespace ink::toolchain::testing
                     continue;
                 }
                 const auto SymIt = RuntimeSymByName.find(Case.UnitDispatchSymbol);
-                if (SymIt == RuntimeSymByName.end() || SymIt->second.SymbolKind != "Function")
+                if (SymIt == RuntimeSymByName.end() || SymIt->second.SymbolKind != inkmeta::RuntimeSymbolKind::Function)
                 {
                     return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverInvalidArgument>({}, Case.UnitDispatchSymbol, "unit test dispatch symbol missing from pinned package metadata"));
                 }
@@ -1131,18 +1132,28 @@ namespace ink::toolchain::testing
                 const auto UnitObjFile = UnitCacheDir / UnitObjName;
                 INK_TRY_ASSIGN(const auto UnitObjPath, cli::formatPath(UnitObjFile));
 
+                std::unordered_map<std::string, std::string> DepMetaMap;
+                for (const auto& [DName, DPath] : DepMetas)
+                {
+                    DepMetaMap.emplace(DName, DPath);
+                }
+                INK_TRY_ASSIGN(auto Prepared, workspace::prepareNodePackageBuildOptions(UnitSubGraph, Owner, Request.BuildOptions, false, true, UnitSubGraph.EffectiveTarget, UnitSubGraph.Sysroot, [&](const workspace::PackageNode& DepNode) -> std::string
+                                                                                        {
+                                                                                            if (const auto It = DepMetaMap.find(DepNode.Manifest.Name); It != DepMetaMap.end())
+                                                                                            {
+                                                                                                return It->second;
+                                                                                            }
+                                                                                            return DepNode.PrebuiltInkMetaPath.value_or(std::string{});
+                                                                                        }));
+
                 core::SourceManager UnitSources;
                 core::CollectingDiagnosticConsumer UnitDiagSink;
                 core::DiagnosticEngine UnitDiag(UnitSources);
                 core::ScopedDiagnosticConsumer SubUnitDiag(UnitDiag, UnitDiagSink);
-                frontend::FrontendContext Frontend(UnitSources, UnitDiag);
+                frontend::FrontendContext Frontend(UnitSources, UnitDiag, Prepared.Frontend);
 
                 UnitSink Sink(Discovery);
-                codegen::PackageBuildOptions BuildOpts;
-                BuildOpts.PackageName = Owner.Manifest.Name;
-                BuildOpts.PackageSemVer = Owner.Manifest.Version.toString();
-                BuildOpts.PackageRootDir = Owner.Manifest.RootDir;
-                BuildOpts.SourceFilePaths = Owner.SourceFiles;
+                auto& BuildOpts = Prepared.Package;
                 auto Check = workspace::makeCheckRequest(UnitSubGraph, Owner, Request.BuildOptions, {}, false, UnitSubGraph.Sysroot);
                 if (!Check)
                 {
@@ -1153,44 +1164,28 @@ namespace ink::toolchain::testing
                     INK_TRY_ASSIGN(auto PhysicalPath, cli::formatPath(SrcFile.PhysicalPath));
                     BuildOpts.SourceInputs.push_back({std::move(PhysicalPath), SrcFile.CanonicalModulePath, SrcFile.IsDirectoryMod});
                 }
-                BuildOpts.Target = UnitSubGraph.EffectiveTarget.Target;
-                BuildOpts.NormalizedTriple = Triple;
-                BuildOpts.PreprocOptions = *Check->Preprocessor;
-                BuildOpts.SessionOptions.CurrentPackageName = Owner.Manifest.Name;
-                BuildOpts.SessionOptions.PackageSemVer = Owner.Manifest.Version.toString();
-                BuildOpts.SessionOptions.PackageRootDir = Owner.Manifest.RootDir;
-                BuildOpts.SessionOptions.IsExecutableRoot = false;
-                BuildOpts.SessionOptions.IsUnitTestBuild = true;
-                BuildOpts.SessionOptions.Mode = Owner.Manifest.NoCore ? sema::BootstrapMode::NoCore : sema::BootstrapMode::Normal;
-                BuildOpts.SessionOptions.ComptimeFileRequest = {Owner.Manifest.ComptimeFileRequest.AllowComptimeAbsIo, Owner.Manifest.ComptimeFileRequest.AllowComptimeOutsideIo};
-                for (const auto& [Pkg, Grant] : UnitSubGraph.BuildFileAccess)
-                {
-                    BuildOpts.SessionOptions.PackageFileAccess.emplace(Pkg, sema::PackageFilePermission{Grant.AllowComptimeAbsIo, Grant.AllowComptimeOutsideIo});
-                }
-                BuildOpts.SessionOptions.Cancel = Request.BuildOptions.Cancel;
-                BuildOpts.Lints = sema::LintRegistry::defaultInstance();
                 BuildOpts.EnableIncremental = false;
                 BuildOpts.PublishPackage = !Request.ListOnly;
                 BuildOpts.IntermediateOutputs = &Sink;
-                BuildOpts.DebugInfo = Request.BuildOptions.ProfileOptions.DebugInfo.value_or(codegen::DebugInfoLevel::None);
-                BuildOpts.OptLevel = Request.BuildOptions.ProfileOptions.OptLevel.value_or(codegen::CodeGenOptLevel::O0);
-                BuildOpts.RelocModel = Request.BuildOptions.ProfileOptions.RelocModel.value_or(codegen::RelocModelKind::Default);
-                BuildOpts.CodeModel = Request.BuildOptions.ProfileOptions.CodeModel.value_or(codegen::CodeModelKind::Small);
                 BuildOpts.OutputInkMetaPath = UnitMetaPath;
                 BuildOpts.OutputCodeArtifactPath = UnitObjPath;
                 BuildOpts.BackendOutputs.ObjectFilePath = UnitObjFile;
 
                 if (UnitSubGraph.Sysroot.has_value())
                 {
+                    std::unordered_set<std::string> ExistingDeps;
+                    for (const auto& Dep : BuildOpts.Dependencies)
+                    {
+                        ExistingDeps.insert(Dep.ExpectedPackageName);
+                    }
                     for (const auto& [StdName, StdPath] : UnitSubGraph.Sysroot->StdPackages)
                     {
-                        INK_TRY_ASSIGN(auto StdMetadata, cli::formatPath(StdPath));
-                        BuildOpts.Dependencies.push_back({StdName, std::move(StdMetadata), StdName == "std.builtin" || StdName == "std.core"});
+                        if (ExistingDeps.insert(StdName).second)
+                        {
+                            INK_TRY_ASSIGN(auto StdMetadata, cli::formatPath(StdPath));
+                            BuildOpts.Dependencies.push_back({StdName, std::move(StdMetadata), StdName == core::BuiltinModulePath || StdName == core::CoreModulePath});
+                        }
                     }
-                }
-                for (const auto& [DName, DPath] : DepMetas)
-                {
-                    BuildOpts.Dependencies.push_back({DName, DPath, DirectDepNames.contains(DName)});
                 }
 
                 codegen::PackageCompiler Compiler(Frontend);
@@ -1323,12 +1318,6 @@ namespace ink::toolchain::testing
                 std::vector<std::vector<core::SourceRange>> PerSrcComments;
                 std::vector<docgen::DocSourceInput> DocInputs;
 
-                core::SourceManager TokSources;
-                core::CollectingDiagnosticConsumer TokSink;
-                core::DiagnosticEngine TokDiag(TokSources);
-                core::ScopedDiagnosticConsumer SubTok(TokDiag, TokSink);
-                frontend::FrontendContext TokFrontend(TokSources, TokDiag);
-
                 std::unordered_set<std::uint64_t> SeenSrc;
                 for (const std::string& MP : Snap.modulePaths())
                 {
@@ -1339,12 +1328,11 @@ namespace ink::toolchain::testing
                         {
                             if (const auto Buf = Snap.sourceManager().findSource(SrcMod->sourceId()); Buf != nullptr && Buf->hasSourceText())
                             {
-                                if (auto TmpId = TokSources.tryAddSource(std::string(Buf->name()), std::string(Buf->text())))
+                                frontend::tokenizer::CollectingLineCommentReceiver Rec;
+                                frontend::tokenizer::TokenizeOptions TO;
+                                TO.LineComments = &Rec;
+                                if (auto TokBuf = frontend::tokenizer::tokenizeInMemory(std::string(Buf->name()), std::string(Buf->text()), TO); TokBuf.has_value())
                                 {
-                                    frontend::tokenizer::CollectingLineCommentReceiver Rec;
-                                    frontend::tokenizer::TokenizeOptions TO;
-                                    TO.LineComments = &Rec;
-                                    static_cast<void>(frontend::tokenizer::tokenizeSource(TokFrontend, *TmpId, TO));
                                     std::vector<core::SourceRange> Ranges;
                                     for (const auto& C : Rec.comments())
                                     {

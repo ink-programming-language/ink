@@ -1,3 +1,4 @@
+#include "ink/core/support/file_update.h"
 #include "ink/core/support/native_path.h"
 
 #include <gtest/gtest.h>

@@ -392,10 +392,7 @@ namespace ink::sema
                 std::optional<hir::ConstValId> ValId;
                 if (SplicePred->Substitution.isBound())
                 {
-                    if (const CodeSubstitutionSlot* Slot = Session.findCodeSubstitution(SplicePred->Substitution, false); Slot != nullptr && Slot->CapturedPayload.valid())
-                    {
-                        ValId = Slot->CapturedPayload;
-                    }
+                    ValId = Session.findBoundSplicePayload(SplicePred->Substitution, false);
                 }
                 else if (SplicePred->Inner != nullptr)
                 {

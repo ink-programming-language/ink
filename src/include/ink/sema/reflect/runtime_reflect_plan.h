@@ -16,31 +16,9 @@ namespace ink::sema
     // Matches std.builtin.TypeKind ordinals (docs/semantic/10-reflection.md#reflect-type-kind).
     enum class ReflectTypeKind : std::uint32_t
     {
-        Int = 0,
-        UInt = 1,
-        Float = 2,
-        Bool = 3,
-        Char = 4,
-        String = 5,
-        Struct = 6,
-        Class = 7,
-        Union = 8,
-        Enum = 9,
-        Interface = 10,
-        Array = 11,
-        Slice = 12,
-        MutSlice = 13,
-        Tuple = 14,
-        Ptr = 15,
-        ConstPtr = 16,
-        Ref = 17,
-        ConstRef = 18,
-        Func = 19,
-        Closure = 20,
-        Opaque = 21,
-        Void = 22,
-        MetaType = 23,
-        Code = 24,
+#define INK_REFLECT_TYPE_KIND(Name, Ordinal) Name = Ordinal,
+#include "ink/sema/session/reflect_type_kind.def"
+#undef INK_REFLECT_TYPE_KIND
     };
 
     enum class ReflectMetadataLinkage : std::uint8_t

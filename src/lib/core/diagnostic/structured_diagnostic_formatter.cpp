@@ -120,7 +120,9 @@ namespace ink::core
                     }
                     else
                     {
-                        Preview += fmt::format("\\x{:02X}", Byte);
+                        Preview.append("\\x");
+                        Preview.push_back(UpperHexDigits[(Byte >> 4U) & 0x0FU]);
+                        Preview.push_back(UpperHexDigits[Byte & 0x0FU]);
                     }
                 }
                 const std::string Number = std::to_string(Line);

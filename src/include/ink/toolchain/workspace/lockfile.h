@@ -2,6 +2,7 @@
 #define INK_TOOLCHAIN_WORKSPACE_LOCKFILE_H
 
 #include "ink/core/diagnostic/diagnostic.h"
+#include "ink/core/name/module_names.h"
 #include "ink/core/support/sha256.h"
 #include "ink/core/support/version.h"
 #include "ink/target/target_context.h"
@@ -74,7 +75,7 @@ namespace ink::toolchain::workspace
     {
         public:
             static std::expected<LockfileDocument, core::Diagnostic> readFile(std::string_view LockfilePath);
-            static std::expected<LockfileDocument, core::Diagnostic> parseText(std::string_view Text, std::string_view LockfilePath = "ink.lock");
+            static std::expected<LockfileDocument, core::Diagnostic> parseText(std::string_view Text, std::string_view LockfilePath = core::LockfileFileName);
             static void canonicalize(LockfileDocument& Document);
             static std::string serialize(const LockfileDocument& Document);
 

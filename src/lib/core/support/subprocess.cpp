@@ -4,6 +4,7 @@
 #include "ink/core/support/native_path.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <map>
 #include <string>
@@ -30,45 +31,43 @@ extern char** environ;
 
 namespace ink::core
 {
-#if INK_PLATFORM_WINDOWS
-    std::wstring quoteWindowsArg(std::wstring_view Arg)
-    {
-        const bool NeedsQuotes = Arg.empty() || Arg.find_first_of(L" \t\n\v\"") != std::wstring_view::npos;
-        if (!NeedsQuotes)
-        {
-            return std::wstring(Arg);
-        }
-        std::wstring Out;
-        Out.push_back(L'"');
-        std::size_t Backslashes = 0U;
-        for (const wchar_t Ch : Arg)
-        {
-            if (Ch == L'\\')
-            {
-                ++Backslashes;
-            }
-            else if (Ch == L'"')
-            {
-                Out.append(Backslashes * 2U + 1U, L'\\');
-                Out.push_back(L'"');
-                Backslashes = 0U;
-            }
-            else
-            {
-                Out.append(Backslashes, L'\\');
-                Backslashes = 0U;
-                Out.push_back(Ch);
-            }
-        }
-        Out.append(Backslashes * 2U, L'\\');
-        Out.push_back(L'"');
-        return Out;
-    }
-#endif
-
     namespace
     {
 #if INK_PLATFORM_WINDOWS
+        std::wstring quoteWindowsArg(std::wstring_view Arg)
+        {
+            const bool NeedsQuotes = Arg.empty() || Arg.find_first_of(L" \t\n\v\"") != std::wstring_view::npos;
+            if (!NeedsQuotes)
+            {
+                return std::wstring(Arg);
+            }
+            std::wstring Out;
+            Out.push_back(L'"');
+            std::size_t Backslashes = 0U;
+            for (const wchar_t Ch : Arg)
+            {
+                if (Ch == L'\\')
+                {
+                    ++Backslashes;
+                }
+                else if (Ch == L'"')
+                {
+                    Out.append(Backslashes * 2U + 1U, L'\\');
+                    Out.push_back(L'"');
+                    Backslashes = 0U;
+                }
+                else
+                {
+                    Out.append(Backslashes, L'\\');
+                    Backslashes = 0U;
+                    Out.push_back(Ch);
+                }
+            }
+            Out.append(Backslashes * 2U, L'\\');
+            Out.push_back(L'"');
+            return Out;
+        }
+
         struct CaseInsensitiveWideLess
         {
                 bool operator()(const std::wstring& Left, const std::wstring& Right) const noexcept
@@ -246,490 +245,467 @@ namespace ink::core
             return Out;
         }
 #endif
-    } // namespace
-
-    SubprocessResult runSubprocess(const SubprocessOptions& Options)
-    {
-        SubprocessResult Result;
-        if (Options.Cancel.isCancelled())
-        {
-            Result.Cancelled = true;
-            return Result;
-        }
-        if (Options.Executable.empty())
-        {
-            Result.SpawnFailed = true;
-            Result.ErrorMessage = "empty executable path";
-            return Result;
-        }
-
 #if INK_PLATFORM_WINDOWS
-        std::wstring CmdLine = quoteWindowsArg(Options.Executable.native());
-        for (const std::string& Arg : Options.Args)
+        SubprocessResult runSubprocessWindows(const SubprocessOptions& Options)
         {
-            const auto Wide = wideFromUtf8(Arg);
-            if (!Wide)
+            SubprocessResult Result;
+            std::wstring CmdLine = quoteWindowsArg(Options.Executable.native());
+            for (const std::string& Arg : Options.Args)
             {
-                Result.SpawnFailed = true;
-                Result.ErrorMessage = "invalid UTF-8 argument";
-                return Result;
-            }
-            CmdLine.push_back(L' ');
-            CmdLine.append(quoteWindowsArg(*Wide));
-        }
-
-        SECURITY_ATTRIBUTES PipeSa{};
-        PipeSa.nLength = sizeof(PipeSa);
-        PipeSa.bInheritHandle = TRUE;
-
-        HANDLE StdoutRead = nullptr;
-        HANDLE StdoutWrite = nullptr;
-        HANDLE StderrRead = nullptr;
-        HANDLE StderrWrite = nullptr;
-        HANDLE ExtraRead = nullptr;
-        HANDLE ExtraWrite = nullptr;
-
-        auto CloseHandleIfOpen = [](HANDLE& H)
-        {
-            if (H != nullptr && H != INVALID_HANDLE_VALUE)
-            {
-                CloseHandle(H);
-                H = nullptr;
-            }
-        };
-        auto CleanupPipes = [&]()
-        {
-            CloseHandleIfOpen(StdoutRead);
-            CloseHandleIfOpen(StdoutWrite);
-            CloseHandleIfOpen(StderrRead);
-            CloseHandleIfOpen(StderrWrite);
-            CloseHandleIfOpen(ExtraRead);
-            CloseHandleIfOpen(ExtraWrite);
-        };
-
-        const bool WantStdoutPipe = Options.CaptureStdout || Options.MergeStderrIntoStdout;
-        const bool WantStderrPipe = Options.CaptureStderr && !Options.MergeStderrIntoStdout;
-        if (WantStdoutPipe)
-        {
-            if (!CreatePipe(&StdoutRead, &StdoutWrite, &PipeSa, 0U))
-            {
-                Result.SpawnFailed = true;
-                Result.ErrorMessage = "CreatePipe failed for stdout";
-                return Result;
-            }
-            SetHandleInformation(StdoutRead, HANDLE_FLAG_INHERIT, 0U);
-        }
-        if (WantStderrPipe)
-        {
-            if (!CreatePipe(&StderrRead, &StderrWrite, &PipeSa, 0U))
-            {
-                CleanupPipes();
-                Result.SpawnFailed = true;
-                Result.ErrorMessage = "CreatePipe failed for stderr";
-                return Result;
-            }
-            SetHandleInformation(StderrRead, HANDLE_FLAG_INHERIT, 0U);
-        }
-        if (Options.CaptureExtraPipe)
-        {
-            if (!CreatePipe(&ExtraRead, &ExtraWrite, &PipeSa, 0U))
-            {
-                CleanupPipes();
-                Result.SpawnFailed = true;
-                Result.ErrorMessage = "CreatePipe failed for extra channel";
-                return Result;
-            }
-            SetHandleInformation(ExtraRead, HANDLE_FLAG_INHERIT, 0U);
-        }
-
-        std::vector<std::pair<std::string, std::optional<std::string>>> EffectiveEnv = Options.EnvOverrides;
-        if (Options.CaptureExtraPipe && !Options.ExtraPipeEnvVar.empty())
-        {
-            EffectiveEnv.emplace_back(Options.ExtraPipeEnvVar, std::to_string(reinterpret_cast<std::uintptr_t>(ExtraWrite)));
-        }
-        std::optional<std::vector<wchar_t>> EnvBlock;
-        if (!EffectiveEnv.empty())
-        {
-            EnvBlock = buildWindowsEnvironmentBlock(EffectiveEnv);
-            if (!EnvBlock)
-            {
-                CleanupPipes();
-                Result.SpawnFailed = true;
-                Result.ErrorMessage = "invalid UTF-8 environment override";
-                return Result;
-            }
-        }
-
-        const bool NeedPipes = WantStdoutPipe || WantStderrPipe || Options.CaptureExtraPipe;
-        STARTUPINFOEXW SiEx{};
-        SiEx.StartupInfo.cb = NeedPipes ? sizeof(STARTUPINFOEXW) : sizeof(STARTUPINFOW);
-        std::vector<std::uint8_t> AttrBuf;
-        std::vector<HANDLE> InheritList;
-        bool HasAttrList = false;
-
-        if (NeedPipes)
-        {
-            const HANDLE InHandle = GetStdHandle(STD_INPUT_HANDLE);
-            const HANDLE OutHandle = WantStdoutPipe ? StdoutWrite : GetStdHandle(STD_OUTPUT_HANDLE);
-            const HANDLE ErrHandle = Options.MergeStderrIntoStdout ? StdoutWrite : (WantStderrPipe ? StderrWrite : GetStdHandle(STD_ERROR_HANDLE));
-            SiEx.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-            SiEx.StartupInfo.hStdInput = InHandle;
-            SiEx.StartupInfo.hStdOutput = OutHandle;
-            SiEx.StartupInfo.hStdError = ErrHandle;
-
-            appendInheritableHandle(InheritList, InHandle);
-            appendInheritableHandle(InheritList, OutHandle);
-            appendInheritableHandle(InheritList, ErrHandle);
-            appendInheritableHandle(InheritList, ExtraWrite);
-
-            if (!InheritList.empty())
-            {
-                SIZE_T AttrSize = 0U;
-                InitializeProcThreadAttributeList(nullptr, 1U, 0U, &AttrSize);
-                AttrBuf.resize(AttrSize);
-                SiEx.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(AttrBuf.data());
-                if (InitializeProcThreadAttributeList(SiEx.lpAttributeList, 1U, 0U, &AttrSize))
+                const auto Wide = wideFromUtf8(Arg);
+                if (!Wide)
                 {
-                    HasAttrList = true;
-                    UpdateProcThreadAttribute(SiEx.lpAttributeList, 0U, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, InheritList.data(), InheritList.size() * sizeof(HANDLE), nullptr, nullptr);
+                    Result.SpawnFailed = true;
+                    Result.ErrorMessage = "invalid UTF-8 argument";
+                    return Result;
+                }
+                CmdLine.push_back(L' ');
+                CmdLine.append(quoteWindowsArg(*Wide));
+            }
+
+            SECURITY_ATTRIBUTES PipeSa{};
+            PipeSa.nLength = sizeof(PipeSa);
+            PipeSa.bInheritHandle = TRUE;
+
+            HANDLE StdoutRead = nullptr;
+            HANDLE StdoutWrite = nullptr;
+            HANDLE StderrRead = nullptr;
+            HANDLE StderrWrite = nullptr;
+            HANDLE ExtraRead = nullptr;
+            HANDLE ExtraWrite = nullptr;
+
+            auto CloseHandleIfOpen = [](HANDLE& H)
+            {
+                if (H != nullptr && H != INVALID_HANDLE_VALUE)
+                {
+                    CloseHandle(H);
+                    H = nullptr;
+                }
+            };
+            auto CleanupPipes = [&]()
+            {
+                CloseHandleIfOpen(StdoutRead);
+                CloseHandleIfOpen(StdoutWrite);
+                CloseHandleIfOpen(StderrRead);
+                CloseHandleIfOpen(StderrWrite);
+                CloseHandleIfOpen(ExtraRead);
+                CloseHandleIfOpen(ExtraWrite);
+            };
+
+            const bool WantStdoutPipe = Options.CaptureStdout || Options.MergeStderrIntoStdout;
+            const bool WantStderrPipe = Options.CaptureStderr && !Options.MergeStderrIntoStdout;
+            if (WantStdoutPipe)
+            {
+                if (!CreatePipe(&StdoutRead, &StdoutWrite, &PipeSa, 0U))
+                {
+                    Result.SpawnFailed = true;
+                    Result.ErrorMessage = "CreatePipe failed for stdout";
+                    return Result;
+                }
+                SetHandleInformation(StdoutRead, HANDLE_FLAG_INHERIT, 0U);
+            }
+            if (WantStderrPipe)
+            {
+                if (!CreatePipe(&StderrRead, &StderrWrite, &PipeSa, 0U))
+                {
+                    CleanupPipes();
+                    Result.SpawnFailed = true;
+                    Result.ErrorMessage = "CreatePipe failed for stderr";
+                    return Result;
+                }
+                SetHandleInformation(StderrRead, HANDLE_FLAG_INHERIT, 0U);
+            }
+            if (Options.CaptureExtraPipe)
+            {
+                if (!CreatePipe(&ExtraRead, &ExtraWrite, &PipeSa, 0U))
+                {
+                    CleanupPipes();
+                    Result.SpawnFailed = true;
+                    Result.ErrorMessage = "CreatePipe failed for extra channel";
+                    return Result;
+                }
+                SetHandleInformation(ExtraRead, HANDLE_FLAG_INHERIT, 0U);
+            }
+
+            std::vector<std::pair<std::string, std::optional<std::string>>> EffectiveEnv = Options.EnvOverrides;
+            if (Options.CaptureExtraPipe && !Options.ExtraPipeEnvVar.empty())
+            {
+                EffectiveEnv.emplace_back(Options.ExtraPipeEnvVar, std::to_string(reinterpret_cast<std::uintptr_t>(ExtraWrite)));
+            }
+            std::optional<std::vector<wchar_t>> EnvBlock;
+            if (!EffectiveEnv.empty())
+            {
+                EnvBlock = buildWindowsEnvironmentBlock(EffectiveEnv);
+                if (!EnvBlock)
+                {
+                    CleanupPipes();
+                    Result.SpawnFailed = true;
+                    Result.ErrorMessage = "invalid UTF-8 environment override";
+                    return Result;
                 }
             }
-        }
 
-        DWORD CreateFlags = 0U;
-        if (EnvBlock.has_value())
-        {
-            CreateFlags |= CREATE_UNICODE_ENVIRONMENT;
-        }
-        if (Options.NoWindow)
-        {
-            CreateFlags |= CREATE_NO_WINDOW;
-        }
-        if (HasAttrList)
-        {
-            CreateFlags |= EXTENDED_STARTUPINFO_PRESENT;
-        }
+            const bool NeedPipes = WantStdoutPipe || WantStderrPipe || Options.CaptureExtraPipe;
+            STARTUPINFOEXW SiEx{};
+            SiEx.StartupInfo.cb = NeedPipes ? sizeof(STARTUPINFOEXW) : sizeof(STARTUPINFOW);
+            std::vector<std::uint8_t> AttrBuf;
+            std::vector<HANDLE> InheritList;
+            bool HasAttrList = false;
 
-        const wchar_t* AppName = Options.ResolveInPath ? nullptr : Options.Executable.c_str();
-        const wchar_t* WorkDir = Options.WorkingDirectory.has_value() ? Options.WorkingDirectory->c_str() : nullptr;
-        PROCESS_INFORMATION Pi{};
-        const BOOL Ok = CreateProcessW(AppName, CmdLine.data(), nullptr, nullptr, TRUE, CreateFlags, EnvBlock ? EnvBlock->data() : nullptr, WorkDir, &SiEx.StartupInfo, &Pi);
-        const DWORD LastErr = Ok ? ERROR_SUCCESS : GetLastError();
-        if (HasAttrList)
-        {
-            DeleteProcThreadAttributeList(SiEx.lpAttributeList);
-        }
-        CloseHandleIfOpen(StdoutWrite);
-        CloseHandleIfOpen(StderrWrite);
-        CloseHandleIfOpen(ExtraWrite);
-
-        if (!Ok)
-        {
-            CleanupPipes();
-            Result.SpawnFailed = true;
-            Result.ErrorMessage = "CreateProcessW failed with Win32 error " + std::to_string(LastErr);
-            return Result;
-        }
-
-        std::thread OutThread;
-        std::thread ErrThread;
-        std::thread ExtraThread;
-        if (StdoutRead != nullptr)
-        {
-            OutThread = std::thread(drainWindowsPipe<std::string>, StdoutRead, std::ref(Result.Stdout));
-        }
-        if (StderrRead != nullptr)
-        {
-            ErrThread = std::thread(drainWindowsPipe<std::string>, StderrRead, std::ref(Result.Stderr));
-        }
-        if (ExtraRead != nullptr)
-        {
-            ExtraThread = std::thread(drainWindowsPipe<std::vector<std::uint8_t>>, ExtraRead, std::ref(Result.ExtraPipeBytes));
-        }
-
-        const auto Start = std::chrono::steady_clock::now();
-        for (;;)
-        {
-            if (Options.Cancel.isCancelled())
+            if (NeedPipes)
             {
-                Result.Cancelled = true;
-                TerminateProcess(Pi.hProcess, 1U);
-                WaitForSingleObject(Pi.hProcess, INFINITE);
-                break;
-            }
-            const DWORD WaitRes = WaitForSingleObject(Pi.hProcess, 5U);
-            if (WaitRes == WAIT_OBJECT_0)
-            {
-                break;
-            }
-            if (Options.TimeoutMillis > 0U)
-            {
-                const auto ElapsedMs = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - Start).count());
-                if (ElapsedMs >= Options.TimeoutMillis)
+                const HANDLE InHandle = GetStdHandle(STD_INPUT_HANDLE);
+                const HANDLE OutHandle = WantStdoutPipe ? StdoutWrite : GetStdHandle(STD_OUTPUT_HANDLE);
+                const HANDLE ErrHandle = Options.MergeStderrIntoStdout ? StdoutWrite : (WantStderrPipe ? StderrWrite : GetStdHandle(STD_ERROR_HANDLE));
+                SiEx.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+                SiEx.StartupInfo.hStdInput = InHandle;
+                SiEx.StartupInfo.hStdOutput = OutHandle;
+                SiEx.StartupInfo.hStdError = ErrHandle;
+
+                appendInheritableHandle(InheritList, InHandle);
+                appendInheritableHandle(InheritList, OutHandle);
+                appendInheritableHandle(InheritList, ErrHandle);
+                appendInheritableHandle(InheritList, ExtraWrite);
+
+                if (!InheritList.empty())
                 {
-                    Result.TimedOut = true;
+                    SIZE_T AttrSize = 0U;
+                    InitializeProcThreadAttributeList(nullptr, 1U, 0U, &AttrSize);
+                    AttrBuf.resize(AttrSize);
+                    SiEx.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(AttrBuf.data());
+                    if (InitializeProcThreadAttributeList(SiEx.lpAttributeList, 1U, 0U, &AttrSize))
+                    {
+                        HasAttrList = true;
+                        UpdateProcThreadAttribute(SiEx.lpAttributeList, 0U, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, InheritList.data(), InheritList.size() * sizeof(HANDLE), nullptr, nullptr);
+                    }
+                }
+            }
+
+            DWORD CreateFlags = 0U;
+            if (EnvBlock.has_value())
+            {
+                CreateFlags |= CREATE_UNICODE_ENVIRONMENT;
+            }
+            if (Options.NoWindow)
+            {
+                CreateFlags |= CREATE_NO_WINDOW;
+            }
+            if (HasAttrList)
+            {
+                CreateFlags |= EXTENDED_STARTUPINFO_PRESENT;
+            }
+
+            const wchar_t* AppName = Options.ResolveInPath ? nullptr : Options.Executable.c_str();
+            const wchar_t* WorkDir = Options.WorkingDirectory.has_value() ? Options.WorkingDirectory->c_str() : nullptr;
+            PROCESS_INFORMATION Pi{};
+            const BOOL Ok = CreateProcessW(AppName, CmdLine.data(), nullptr, nullptr, TRUE, CreateFlags, EnvBlock ? EnvBlock->data() : nullptr, WorkDir, &SiEx.StartupInfo, &Pi);
+            const DWORD LastErr = Ok ? ERROR_SUCCESS : GetLastError();
+            if (HasAttrList)
+            {
+                DeleteProcThreadAttributeList(SiEx.lpAttributeList);
+            }
+            CloseHandleIfOpen(StdoutWrite);
+            CloseHandleIfOpen(StderrWrite);
+            CloseHandleIfOpen(ExtraWrite);
+
+            if (!Ok)
+            {
+                CleanupPipes();
+                Result.SpawnFailed = true;
+                Result.ErrorMessage = "CreateProcessW failed with Win32 error " + std::to_string(LastErr);
+                return Result;
+            }
+
+            std::thread OutThread;
+            std::thread ErrThread;
+            std::thread ExtraThread;
+            if (StdoutRead != nullptr)
+            {
+                OutThread = std::thread(drainWindowsPipe<std::string>, StdoutRead, std::ref(Result.Stdout));
+            }
+            if (StderrRead != nullptr)
+            {
+                ErrThread = std::thread(drainWindowsPipe<std::string>, StderrRead, std::ref(Result.Stderr));
+            }
+            if (ExtraRead != nullptr)
+            {
+                ExtraThread = std::thread(drainWindowsPipe<std::vector<std::uint8_t>>, ExtraRead, std::ref(Result.ExtraPipeBytes));
+            }
+
+            const auto Start = std::chrono::steady_clock::now();
+            for (;;)
+            {
+                if (Options.Cancel.isCancelled())
+                {
+                    Result.Cancelled = true;
                     TerminateProcess(Pi.hProcess, 1U);
                     WaitForSingleObject(Pi.hProcess, INFINITE);
                     break;
                 }
+                const DWORD WaitRes = WaitForSingleObject(Pi.hProcess, 5U);
+                if (WaitRes == WAIT_OBJECT_0)
+                {
+                    break;
+                }
+                if (Options.TimeoutMillis > 0U)
+                {
+                    const auto ElapsedMs = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - Start).count());
+                    if (ElapsedMs >= Options.TimeoutMillis)
+                    {
+                        Result.TimedOut = true;
+                        TerminateProcess(Pi.hProcess, 1U);
+                        WaitForSingleObject(Pi.hProcess, INFINITE);
+                        break;
+                    }
+                }
             }
-        }
 
-        DWORD Code = 1U;
-        GetExitCodeProcess(Pi.hProcess, &Code);
-        Result.ExitCode = static_cast<int>(Code);
-        CloseHandle(Pi.hThread);
-        CloseHandle(Pi.hProcess);
+            DWORD Code = 1U;
+            GetExitCodeProcess(Pi.hProcess, &Code);
+            Result.ExitCode = static_cast<int>(Code);
+            CloseHandle(Pi.hThread);
+            CloseHandle(Pi.hProcess);
 
-        if (OutThread.joinable())
-        {
-            OutThread.join();
+            if (OutThread.joinable())
+            {
+                OutThread.join();
+            }
+            if (ErrThread.joinable())
+            {
+                ErrThread.join();
+            }
+            if (ExtraThread.joinable())
+            {
+                ExtraThread.join();
+            }
+            CleanupPipes();
+            return Result;
         }
-        if (ErrThread.joinable())
-        {
-            ErrThread.join();
-        }
-        if (ExtraThread.joinable())
-        {
-            ExtraThread.join();
-        }
-        CleanupPipes();
-        return Result;
 #else
-        const auto ExeUtf8 = pathToUtf8(Options.Executable);
-        if (!ExeUtf8)
+        SubprocessResult runSubprocessPosix(const SubprocessOptions& Options)
         {
-            Result.SpawnFailed = true;
-            Result.ErrorMessage = "invalid UTF-8 executable path";
-            return Result;
-        }
-        std::vector<std::string> OwnedArgs;
-        OwnedArgs.reserve(Options.Args.size() + 1U);
-        OwnedArgs.push_back(*ExeUtf8);
-        for (const std::string& Arg : Options.Args)
-        {
-            OwnedArgs.push_back(Arg);
-        }
-        std::vector<char*> ExecArgv;
-        ExecArgv.reserve(OwnedArgs.size() + 1U);
-        for (std::string& Arg : OwnedArgs)
-        {
-            ExecArgv.push_back(Arg.data());
-        }
-        ExecArgv.push_back(nullptr);
-
-        int StdoutPipe[2] = {-1, -1};
-        int StderrPipe[2] = {-1, -1};
-        int ExtraPipe[2] = {-1, -1};
-        auto ClosePair = [](int Pair[2])
-        {
-            if (Pair[0] >= 0)
+            SubprocessResult Result;
+            const auto ExeUtf8 = pathToUtf8(Options.Executable);
+            if (!ExeUtf8)
             {
-                ::close(Pair[0]);
-                Pair[0] = -1;
+                Result.SpawnFailed = true;
+                Result.ErrorMessage = "invalid UTF-8 executable path";
+                return Result;
             }
-            if (Pair[1] >= 0)
+            std::vector<std::string> OwnedArgs;
+            OwnedArgs.reserve(Options.Args.size() + 1U);
+            OwnedArgs.push_back(*ExeUtf8);
+            for (const std::string& Arg : Options.Args)
             {
-                ::close(Pair[1]);
-                Pair[1] = -1;
+                OwnedArgs.push_back(Arg);
             }
-        };
-
-        const bool WantStdoutPipe = Options.CaptureStdout || Options.MergeStderrIntoStdout;
-        const bool WantStderrPipe = Options.CaptureStderr && !Options.MergeStderrIntoStdout;
-        if (WantStdoutPipe && !createPipeCloExec(StdoutPipe))
-        {
-            Result.SpawnFailed = true;
-            Result.ErrorMessage = "pipe failed for stdout";
-            return Result;
-        }
-        if (WantStderrPipe && !createPipeCloExec(StderrPipe))
-        {
-            ClosePair(StdoutPipe);
-            Result.SpawnFailed = true;
-            Result.ErrorMessage = "pipe failed for stderr";
-            return Result;
-        }
-        if (Options.CaptureExtraPipe && !createPipeCloExec(ExtraPipe))
-        {
-            ClosePair(StdoutPipe);
-            ClosePair(StderrPipe);
-            Result.SpawnFailed = true;
-            Result.ErrorMessage = "pipe failed for extra channel";
-            return Result;
-        }
-
-        // Pre-build environment and working directory BEFORE fork() so the child calls only async-signal-safe APIs.
-        std::vector<std::pair<std::string, std::optional<std::string>>> EffectiveEnv = Options.EnvOverrides;
-        if (Options.CaptureExtraPipe && !Options.ExtraPipeEnvVar.empty())
-        {
-            EffectiveEnv.emplace_back(Options.ExtraPipeEnvVar, std::to_string(ExtraPipe[1]));
-        }
-        std::vector<std::string> OwnedEnv;
-        std::vector<char*> ExecEnvp;
-        const bool CustomEnv = !EffectiveEnv.empty();
-        if (CustomEnv)
-        {
-            OwnedEnv = buildPosixEnvironment(EffectiveEnv);
-            ExecEnvp.reserve(OwnedEnv.size() + 1U);
-            for (std::string& Entry : OwnedEnv)
+            std::vector<char*> ExecArgv;
+            ExecArgv.reserve(OwnedArgs.size() + 1U);
+            for (std::string& Arg : OwnedArgs)
             {
-                ExecEnvp.push_back(Entry.data());
+                ExecArgv.push_back(Arg.data());
             }
-            ExecEnvp.push_back(nullptr);
-        }
-        std::optional<std::string> WorkDirStr;
-        if (Options.WorkingDirectory.has_value())
-        {
-            auto DirUtf8 = pathToUtf8(*Options.WorkingDirectory);
-            if (!DirUtf8)
+            ExecArgv.push_back(nullptr);
+
+            int StdoutPipe[2] = {-1, -1};
+            int StderrPipe[2] = {-1, -1};
+            int ExtraPipe[2] = {-1, -1};
+            auto ClosePair = [](int Pair[2])
+            {
+                if (Pair[0] >= 0)
+                {
+                    ::close(Pair[0]);
+                    Pair[0] = -1;
+                }
+                if (Pair[1] >= 0)
+                {
+                    ::close(Pair[1]);
+                    Pair[1] = -1;
+                }
+            };
+
+            const bool WantStdoutPipe = Options.CaptureStdout || Options.MergeStderrIntoStdout;
+            const bool WantStderrPipe = Options.CaptureStderr && !Options.MergeStderrIntoStdout;
+            if (WantStdoutPipe && !createPipeCloExec(StdoutPipe))
+            {
+                Result.SpawnFailed = true;
+                Result.ErrorMessage = "pipe failed for stdout";
+                return Result;
+            }
+            if (WantStderrPipe && !createPipeCloExec(StderrPipe))
+            {
+                ClosePair(StdoutPipe);
+                Result.SpawnFailed = true;
+                Result.ErrorMessage = "pipe failed for stderr";
+                return Result;
+            }
+            if (Options.CaptureExtraPipe && !createPipeCloExec(ExtraPipe))
+            {
+                ClosePair(StdoutPipe);
+                ClosePair(StderrPipe);
+                Result.SpawnFailed = true;
+                Result.ErrorMessage = "pipe failed for extra channel";
+                return Result;
+            }
+
+            // Pre-build environment and working directory BEFORE fork() so the child calls only async-signal-safe APIs.
+            std::vector<std::pair<std::string, std::optional<std::string>>> EffectiveEnv = Options.EnvOverrides;
+            if (Options.CaptureExtraPipe && !Options.ExtraPipeEnvVar.empty())
+            {
+                EffectiveEnv.emplace_back(Options.ExtraPipeEnvVar, std::to_string(ExtraPipe[1]));
+            }
+            std::vector<std::string> OwnedEnv;
+            std::vector<char*> ExecEnvp;
+            const bool CustomEnv = !EffectiveEnv.empty();
+            if (CustomEnv)
+            {
+                OwnedEnv = buildPosixEnvironment(EffectiveEnv);
+                ExecEnvp.reserve(OwnedEnv.size() + 1U);
+                for (std::string& Entry : OwnedEnv)
+                {
+                    ExecEnvp.push_back(Entry.data());
+                }
+                ExecEnvp.push_back(nullptr);
+            }
+            std::optional<std::string> WorkDirStr;
+            if (Options.WorkingDirectory.has_value())
+            {
+                auto DirUtf8 = pathToUtf8(*Options.WorkingDirectory);
+                if (!DirUtf8)
+                {
+                    ClosePair(StdoutPipe);
+                    ClosePair(StderrPipe);
+                    ClosePair(ExtraPipe);
+                    Result.SpawnFailed = true;
+                    Result.ErrorMessage = "invalid UTF-8 working directory";
+                    return Result;
+                }
+                WorkDirStr = std::move(*DirUtf8);
+            }
+
+            const pid_t Pid = ::fork();
+            if (Pid < 0)
             {
                 ClosePair(StdoutPipe);
                 ClosePair(StderrPipe);
                 ClosePair(ExtraPipe);
                 Result.SpawnFailed = true;
-                Result.ErrorMessage = "invalid UTF-8 working directory";
+                Result.ErrorMessage = "fork failed";
                 return Result;
             }
-            WorkDirStr = std::move(*DirUtf8);
-        }
-
-        const pid_t Pid = ::fork();
-        if (Pid < 0)
-        {
-            ClosePair(StdoutPipe);
-            ClosePair(StderrPipe);
-            ClosePair(ExtraPipe);
-            Result.SpawnFailed = true;
-            Result.ErrorMessage = "fork failed";
-            return Result;
-        }
-        if (Pid == 0)
-        {
-            if (WorkDirStr.has_value())
+            if (Pid == 0)
             {
-                if (::chdir(WorkDirStr->c_str()) != 0)
+                if (WorkDirStr.has_value())
                 {
-                    ::_exit(127);
+                    if (::chdir(WorkDirStr->c_str()) != 0)
+                    {
+                        ::_exit(127);
+                    }
                 }
-            }
-            if (WantStdoutPipe)
-            {
-                if (::dup2(StdoutPipe[1], STDOUT_FILENO) < 0)
+                if (WantStdoutPipe)
                 {
-                    ::_exit(127);
+                    if (::dup2(StdoutPipe[1], STDOUT_FILENO) < 0)
+                    {
+                        ::_exit(127);
+                    }
+                    if (Options.MergeStderrIntoStdout && ::dup2(StdoutPipe[1], STDERR_FILENO) < 0)
+                    {
+                        ::_exit(127);
+                    }
                 }
-                if (Options.MergeStderrIntoStdout && ::dup2(StdoutPipe[1], STDERR_FILENO) < 0)
+                if (WantStderrPipe)
                 {
-                    ::_exit(127);
+                    if (::dup2(StderrPipe[1], STDERR_FILENO) < 0)
+                    {
+                        ::_exit(127);
+                    }
                 }
-            }
-            if (WantStderrPipe)
-            {
-                if (::dup2(StderrPipe[1], STDERR_FILENO) < 0)
+                if (Options.CaptureExtraPipe)
                 {
-                    ::_exit(127);
+                    // Clear FD_CLOEXEC on ExtraPipe[1] so only this child inherits it.
+                    const int Flags = ::fcntl(ExtraPipe[1], F_GETFD);
+                    if (Flags < 0 || ::fcntl(ExtraPipe[1], F_SETFD, Flags & ~FD_CLOEXEC) != 0)
+                    {
+                        ::_exit(127);
+                    }
                 }
-            }
-            if (Options.CaptureExtraPipe)
-            {
-                // Clear FD_CLOEXEC on ExtraPipe[1] so only this child inherits it.
-                const int Flags = ::fcntl(ExtraPipe[1], F_GETFD);
-                if (Flags < 0 || ::fcntl(ExtraPipe[1], F_SETFD, Flags & ~FD_CLOEXEC) != 0)
+                if (CustomEnv)
                 {
-                    ::_exit(127);
+                    if (Options.ResolveInPath)
+                    {
+                        environ = ExecEnvp.data();
+                        ::execvp(ExecArgv[0], ExecArgv.data());
+                    }
+                    else
+                    {
+                        ::execve(ExecArgv[0], ExecArgv.data(), ExecEnvp.data());
+                    }
                 }
-            }
-            if (CustomEnv)
-            {
-                if (Options.ResolveInPath)
+                else if (Options.ResolveInPath)
                 {
-                    environ = ExecEnvp.data();
                     ::execvp(ExecArgv[0], ExecArgv.data());
                 }
                 else
                 {
-                    ::execve(ExecArgv[0], ExecArgv.data(), ExecEnvp.data());
+                    ::execv(ExecArgv[0], ExecArgv.data());
                 }
+                ::_exit(127);
             }
-            else if (Options.ResolveInPath)
-            {
-                ::execvp(ExecArgv[0], ExecArgv.data());
-            }
-            else
-            {
-                ::execv(ExecArgv[0], ExecArgv.data());
-            }
-            ::_exit(127);
-        }
 
-        if (StdoutPipe[1] >= 0)
-        {
-            ::close(StdoutPipe[1]);
-            StdoutPipe[1] = -1;
-        }
-        if (StderrPipe[1] >= 0)
-        {
-            ::close(StderrPipe[1]);
-            StderrPipe[1] = -1;
-        }
-        if (ExtraPipe[1] >= 0)
-        {
-            ::close(ExtraPipe[1]);
-            ExtraPipe[1] = -1;
-        }
-
-        std::thread OutThread;
-        std::thread ErrThread;
-        std::thread ExtraThread;
-        if (StdoutPipe[0] >= 0)
-        {
-            OutThread = std::thread(drainPosixFd<std::string>, StdoutPipe[0], std::ref(Result.Stdout));
-        }
-        if (StderrPipe[0] >= 0)
-        {
-            ErrThread = std::thread(drainPosixFd<std::string>, StderrPipe[0], std::ref(Result.Stderr));
-        }
-        if (ExtraPipe[0] >= 0)
-        {
-            ExtraThread = std::thread(drainPosixFd<std::vector<std::uint8_t>>, ExtraPipe[0], std::ref(Result.ExtraPipeBytes));
-        }
-
-        int Status = 0;
-        bool Reaped = false;
-        const auto Start = std::chrono::steady_clock::now();
-        for (;;)
-        {
-            const pid_t W = ::waitpid(Pid, &Status, WNOHANG);
-            if (W == Pid)
+            if (StdoutPipe[1] >= 0)
             {
-                Reaped = true;
-                break;
+                ::close(StdoutPipe[1]);
+                StdoutPipe[1] = -1;
             }
-            if (W < 0)
+            if (StderrPipe[1] >= 0)
             {
-                if (errno == EINTR)
+                ::close(StderrPipe[1]);
+                StderrPipe[1] = -1;
+            }
+            if (ExtraPipe[1] >= 0)
+            {
+                ::close(ExtraPipe[1]);
+                ExtraPipe[1] = -1;
+            }
+
+            std::thread OutThread;
+            std::thread ErrThread;
+            std::thread ExtraThread;
+            if (StdoutPipe[0] >= 0)
+            {
+                OutThread = std::thread(drainPosixFd<std::string>, StdoutPipe[0], std::ref(Result.Stdout));
+            }
+            if (StderrPipe[0] >= 0)
+            {
+                ErrThread = std::thread(drainPosixFd<std::string>, StderrPipe[0], std::ref(Result.Stderr));
+            }
+            if (ExtraPipe[0] >= 0)
+            {
+                ExtraThread = std::thread(drainPosixFd<std::vector<std::uint8_t>>, ExtraPipe[0], std::ref(Result.ExtraPipeBytes));
+            }
+
+            int Status = 0;
+            bool Reaped = false;
+            const auto Start = std::chrono::steady_clock::now();
+            for (;;)
+            {
+                const pid_t W = ::waitpid(Pid, &Status, WNOHANG);
+                if (W == Pid)
                 {
-                    continue;
+                    Reaped = true;
+                    break;
                 }
-                break;
-            }
-            if (Options.Cancel.isCancelled())
-            {
-                Result.Cancelled = true;
-                ::kill(Pid, SIGKILL);
-                while (::waitpid(Pid, &Status, 0) < 0 && errno == EINTR)
+                if (W < 0)
                 {
+                    if (errno == EINTR)
+                    {
+                        continue;
+                    }
+                    break;
                 }
-                Reaped = true;
-                break;
-            }
-            if (Options.TimeoutMillis > 0U)
-            {
-                const auto ElapsedMs = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - Start).count());
-                if (ElapsedMs >= Options.TimeoutMillis)
+                if (Options.Cancel.isCancelled())
                 {
-                    Result.TimedOut = true;
+                    Result.Cancelled = true;
                     ::kill(Pid, SIGKILL);
                     while (::waitpid(Pid, &Status, 0) < 0 && errno == EINTR)
                     {
@@ -737,42 +713,153 @@ namespace ink::core
                     Reaped = true;
                     break;
                 }
+                if (Options.TimeoutMillis > 0U)
+                {
+                    const auto ElapsedMs = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - Start).count());
+                    if (ElapsedMs >= Options.TimeoutMillis)
+                    {
+                        Result.TimedOut = true;
+                        ::kill(Pid, SIGKILL);
+                        while (::waitpid(Pid, &Status, 0) < 0 && errno == EINTR)
+                        {
+                        }
+                        Reaped = true;
+                        break;
+                    }
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        }
 
-        if (OutThread.joinable())
-        {
-            OutThread.join();
-        }
-        if (ErrThread.joinable())
-        {
-            ErrThread.join();
-        }
-        if (ExtraThread.joinable())
-        {
-            ExtraThread.join();
-        }
-        ClosePair(StdoutPipe);
-        ClosePair(StderrPipe);
-        ClosePair(ExtraPipe);
+            if (OutThread.joinable())
+            {
+                OutThread.join();
+            }
+            if (ErrThread.joinable())
+            {
+                ErrThread.join();
+            }
+            if (ExtraThread.joinable())
+            {
+                ExtraThread.join();
+            }
+            ClosePair(StdoutPipe);
+            ClosePair(StderrPipe);
+            ClosePair(ExtraPipe);
 
-        if (Reaped)
-        {
-            if (WIFEXITED(Status))
+            if (Reaped)
             {
-                Result.ExitCode = WEXITSTATUS(Status);
+                if (WIFEXITED(Status))
+                {
+                    Result.ExitCode = WEXITSTATUS(Status);
+                }
+                else if (WIFSIGNALED(Status))
+                {
+                    Result.ExitCode = 128 + WTERMSIG(Status);
+                }
+                else
+                {
+                    Result.ExitCode = 1;
+                }
             }
-            else if (WIFSIGNALED(Status))
-            {
-                Result.ExitCode = 128 + WTERMSIG(Status);
-            }
-            else
-            {
-                Result.ExitCode = 1;
-            }
+            return Result;
         }
-        return Result;
 #endif
+    } // namespace
+
+    SubprocessResult runSubprocess(const SubprocessOptions& Options)
+    {
+        if (Options.Cancel.isCancelled())
+        {
+            SubprocessResult Result;
+            Result.Cancelled = true;
+            return Result;
+        }
+        if (Options.Executable.empty())
+        {
+            SubprocessResult Result;
+            Result.SpawnFailed = true;
+            Result.ErrorMessage = "empty executable path";
+            return Result;
+        }
+#if INK_PLATFORM_WINDOWS
+        return runSubprocessWindows(Options);
+#else
+        return runSubprocessPosix(Options);
+#endif
+    }
+
+    std::optional<std::filesystem::path> findDirtyPathInGitWorktrees(std::span<const std::filesystem::path> TargetPaths)
+    {
+        namespace fs = std::filesystem;
+        std::map<fs::path, std::vector<fs::path>> TargetsByRepo;
+
+        for (const fs::path& TargetPath : TargetPaths)
+        {
+            std::error_code Ec;
+            fs::path Cur = fs::is_directory(TargetPath, Ec) && !Ec ? TargetPath : (TargetPath.has_parent_path() ? TargetPath.parent_path() : fs::current_path(Ec));
+            Ec.clear();
+            bool FoundGit = false;
+            while (!Cur.empty())
+            {
+                if (fs::exists(Cur / ".git", Ec) && !Ec)
+                {
+                    FoundGit = true;
+                    break;
+                }
+                if (Ec)
+                {
+                    return TargetPath;
+                }
+                const fs::path Parent = Cur.parent_path();
+                if (Parent == Cur)
+                {
+                    break;
+                }
+                Cur = Parent;
+            }
+            if (FoundGit)
+            {
+                TargetsByRepo[Cur].push_back(TargetPath);
+            }
+        }
+
+        for (const auto& [RepoRoot, Paths] : TargetsByRepo)
+        {
+            const auto RepoUtf8 = pathToUtf8(RepoRoot);
+            if (!RepoUtf8)
+            {
+                return Paths.front();
+            }
+            SubprocessOptions Opts;
+            Opts.Executable = fs::path("git");
+            Opts.Args = {"-C", *RepoUtf8, "status", "--porcelain", "--"};
+            Opts.Args.reserve(Opts.Args.size() + Paths.size());
+            for (const fs::path& TargetPath : Paths)
+            {
+                const auto TargetUtf8 = pathToUtf8(TargetPath);
+                if (!TargetUtf8)
+                {
+                    return TargetPath;
+                }
+                Opts.Args.push_back(*TargetUtf8);
+            }
+            Opts.ResolveInPath = true;
+            Opts.CaptureStdout = true;
+            Opts.MergeStderrIntoStdout = true;
+            Opts.NoWindow = true;
+            Opts.TimeoutMillis = 5000U;
+            const auto Res = runSubprocess(Opts);
+            if (Res.SpawnFailed || Res.TimedOut || Res.ExitCode != 0 || !Res.Stdout.empty())
+            {
+                return Paths.front();
+            }
+        }
+        return std::nullopt;
+    }
+
+    bool isPathInDirtyGitWorktree(const std::filesystem::path& TargetPath)
+    {
+        const std::array<std::filesystem::path, 1U> Single{TargetPath};
+        return findDirtyPathInGitWorktrees(Single).has_value();
     }
 } // namespace ink::core

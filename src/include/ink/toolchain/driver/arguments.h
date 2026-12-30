@@ -2,6 +2,7 @@
 #define INK_TOOLCHAIN_DRIVER_ARGUMENTS_H
 
 #include "ink/codegen/codegen_options.h"
+#include "ink/core/name/module_names.h"
 #include "ink/core/diagnostic/diagnostic.h"
 #include "ink/core/diagnostic/lint_overrides.h"
 #include "ink/core/diagnostic/structured_diagnostic_formatter.h"
@@ -56,7 +57,7 @@ namespace ink::toolchain::driver
             std::optional<std::filesystem::path> OutDir;
             std::optional<std::filesystem::path> OutputInkMetaFile;
             std::optional<std::string> PackageName;
-            std::string PackageSemVer = "0.1.0";
+            std::string PackageSemVer = std::string(core::DefaultPackageSemVer);
             std::optional<std::filesystem::path> PackageRoot;
             DriverBootstrapMode BootstrapMode = DriverBootstrapMode::Normal;
             std::optional<std::string> StdPackageName;

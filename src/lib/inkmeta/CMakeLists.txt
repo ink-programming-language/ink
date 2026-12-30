@@ -12,5 +12,5 @@ target_include_directories(ink_inkmeta_container PUBLIC "$<BUILD_INTERFACE:${INK
 target_link_libraries(ink_inkmeta_container PUBLIC ink::core ink::target ink::codegen_options PRIVATE ink::lexical)
 
 # Full semantic metadata store, serializer, dependency verifier, and program link verifier (zero codegen/LLVM).
-ink_add_library(inkmeta wire_codec.cpp wire_enums.cpp ast_codec.cpp hir_encoder.cpp hir_decoder.cpp physical_contract_codec.cpp package_metadata_store.cpp package_link_records.cpp package_type_records.cpp package_decl_records.cpp package_body_records.cpp inkmeta_module_provider.cpp inkmeta_serializer.cpp dependency_verifier.cpp program_link_verifier.cpp)
+ink_add_library(inkmeta wire_codec.cpp wire_enums.cpp ast_codec.cpp ast_codec_type.cpp ast_codec_expr.cpp ast_codec_stmt.cpp ast_codec_decl.cpp hir_encoder.cpp hir_decoder.cpp physical_contract_codec.cpp package_metadata_store.cpp package_link_records.cpp package_type_records.cpp package_decl_records.cpp package_body_records.cpp inkmeta_module_provider.cpp inkmeta_serializer.cpp dependency_verifier.cpp program_link_verifier.cpp)
 target_link_libraries(ink_inkmeta PUBLIC ink::inkmeta_container ink::frontend ink::hir ink::sema)

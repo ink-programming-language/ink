@@ -50,6 +50,14 @@ namespace ink::toolchain::workspace
             const PackageBuildOutcome* findOutcome(std::uint32_t NodeIndex, bool IsExecutableRoot) const noexcept;
     };
 
+    struct PreparedNodeCompileOptions
+    {
+            codegen::PackageBuildOptions Package;
+            core::FrontendConfigLimits Frontend;
+    };
+
+    std::expected<PreparedNodeCompileOptions, core::Diagnostic> prepareNodePackageBuildOptions(const WorkspaceGraph& Graph, const PackageNode& Node, const BuildPlanOptions& Options, bool IsExecutableRoot, bool IsUnitTestBuild, const driver::ResolvedTargetSpec& Target, const std::optional<driver::ResolvedSysroot>& ActiveSysroot, std::function<std::string(const PackageNode&)> ResolveDepMetaPath);
+
     class ParallelBuildScheduler final
     {
         public:

@@ -111,6 +111,16 @@ namespace ink::hir
         Overflow,
     };
 
+    inline std::uint64_t funcValueStorageBytes(const target::TargetContext& Target) noexcept
+    {
+        return std::max<std::uint64_t>(Target.pointerByteWidth(), Target.functionPointerByteWidth());
+    }
+
+    inline std::uint64_t funcValueStorageAlign(const target::TargetContext& Target) noexcept
+    {
+        return std::max<std::uint64_t>(Target.pointerAlignment(), Target.functionPointerAlignment());
+    }
+
     enum class ClosureStorageMode : std::uint8_t
     {
         ZeroCapture,

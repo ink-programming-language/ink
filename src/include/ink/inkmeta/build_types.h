@@ -7,7 +7,9 @@
 #include "ink/target/native_provider.h"
 
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -67,6 +69,78 @@ namespace ink::inkmeta
         LlvmIr = 4,
         HirText = 5,
     };
+
+    constexpr std::string_view companionArtifactKindName(CompanionArtifactKind Kind) noexcept
+    {
+        switch (Kind)
+        {
+        case CompanionArtifactKind::ObjectFile:
+            return "ObjectFile";
+        case CompanionArtifactKind::StaticArchive:
+            return "StaticArchive";
+        case CompanionArtifactKind::DynamicLibrary:
+            return "DynamicLibrary";
+        case CompanionArtifactKind::DebugInfo:
+            return "DebugInfo";
+        case CompanionArtifactKind::LlvmIr:
+            return "LlvmIr";
+        case CompanionArtifactKind::HirText:
+            return "HirText";
+        }
+        return "ObjectFile";
+    }
+
+    constexpr std::optional<CompanionArtifactKind> parseCompanionArtifactKind(std::string_view Name) noexcept
+    {
+        if (Name == "ObjectFile")
+        {
+            return CompanionArtifactKind::ObjectFile;
+        }
+        if (Name == "StaticArchive" || Name == "StaticLibrary")
+        {
+            return CompanionArtifactKind::StaticArchive;
+        }
+        if (Name == "DynamicLibrary")
+        {
+            return CompanionArtifactKind::DynamicLibrary;
+        }
+        if (Name == "DebugInfo")
+        {
+            return CompanionArtifactKind::DebugInfo;
+        }
+        if (Name == "LlvmIr")
+        {
+            return CompanionArtifactKind::LlvmIr;
+        }
+        if (Name == "HirText")
+        {
+            return CompanionArtifactKind::HirText;
+        }
+        return std::nullopt;
+    }
+
+    constexpr std::string_view nativeProviderKindWireName(target::NativeProviderKind Kind) noexcept
+    {
+        return Kind == target::NativeProviderKind::Dylib ? "Dylib" : "Static";
+    }
+
+    constexpr std::optional<target::NativeProviderKind> parseNativeProviderKindWire(std::string_view Name) noexcept
+    {
+        if (Name == "Static" || Name == "static")
+        {
+            return target::NativeProviderKind::Static;
+        }
+        if (Name == "Dylib" || Name == "dylib")
+        {
+            return target::NativeProviderKind::Dylib;
+        }
+        return std::nullopt;
+    }
+
+    constexpr bool isKnownBootstrapModeWireName(std::string_view Name) noexcept
+    {
+        return Name == "Normal" || Name == "NoCore" || Name == "BuildingBuiltin" || Name == "BuildingCore" || Name == "BuildingStdConcurrency";
+    }
 
     struct EntityRef
     {

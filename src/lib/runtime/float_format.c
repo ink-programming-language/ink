@@ -476,74 +476,9 @@ static void formatDecimalDigits(InkString* Out, bool Negative, double Magnitude,
     storeFormattedString(Out, Buf, Pos);
 }
 
-void __ink_f32_to_string(InkString* Out, float Value)
+static void formatIeeeFloat(InkString* Out, bool Negative, uint32_t RawExp, uint32_t ExpAllOnes, uint64_t RawFrac, int32_t ExpBias, uint32_t FracBits, double AbsValue)
 {
-    uint32_t Bits = 0U;
-    memcpy(&Bits, &Value, sizeof(Bits));
-    const bool Negative = (Bits >> 31U) != 0U;
-    const uint32_t RawExp = (Bits >> 23U) & 0xFFU;
-    const uint32_t RawFrac = Bits & 0x7FFFFFU;
-
-    if (RawExp == 0xFFU)
-    {
-        if (RawFrac != 0U)
-        {
-            storeStaticFormattedString(Out, "NaN", 3U);
-        }
-        else if (Negative)
-        {
-            storeStaticFormattedString(Out, "-inf", 4U);
-        }
-        else
-        {
-            storeStaticFormattedString(Out, "inf", 3U);
-        }
-        return;
-    }
-    if (RawExp == 0U && RawFrac == 0U)
-    {
-        if (Negative)
-        {
-            storeStaticFormattedString(Out, "-0.0", 4U);
-        }
-        else
-        {
-            storeStaticFormattedString(Out, "0.0", 3U);
-        }
-        return;
-    }
-
-    uint64_t Mantissa = 0U;
-    int32_t BinaryExp = 0;
-    bool LowerCloser = false;
-    if (RawExp == 0U)
-    {
-        Mantissa = (uint64_t)RawFrac;
-        BinaryExp = 1 - 127 - 23;
-    }
-    else
-    {
-        Mantissa = ((uint64_t)1U << 23U) | (uint64_t)RawFrac;
-        BinaryExp = (int32_t)RawExp - 127 - 23;
-        LowerCloser = (RawFrac == 0U && RawExp > 1U);
-    }
-
-    char Digits[32];
-    size_t DigitCount = 0U;
-    int32_t LeadExp = 0;
-    dragon4Shortest(Mantissa, BinaryExp, LowerCloser, Digits, &DigitCount, &LeadExp);
-    formatDecimalDigits(Out, Negative, fabs((double)Value), Digits, DigitCount, LeadExp);
-}
-
-void __ink_f64_to_string(InkString* Out, double Value)
-{
-    uint64_t Bits = 0U;
-    memcpy(&Bits, &Value, sizeof(Bits));
-    const bool Negative = (Bits >> 63U) != 0U;
-    const uint32_t RawExp = (uint32_t)((Bits >> 52U) & 0x7FFU);
-    const uint64_t RawFrac = Bits & 0xFFFFFFFFFFFFFULL;
-
-    if (RawExp == 0x7FFU)
+    if (RawExp == ExpAllOnes)
     {
         if (RawFrac != 0U)
         {
@@ -578,12 +513,12 @@ void __ink_f64_to_string(InkString* Out, double Value)
     if (RawExp == 0U)
     {
         Mantissa = RawFrac;
-        BinaryExp = 1 - 1023 - 52;
+        BinaryExp = 1 - ExpBias - (int32_t)FracBits;
     }
     else
     {
-        Mantissa = (1ULL << 52U) | RawFrac;
-        BinaryExp = (int32_t)RawExp - 1023 - 52;
+        Mantissa = ((uint64_t)1U << FracBits) | RawFrac;
+        BinaryExp = (int32_t)RawExp - ExpBias - (int32_t)FracBits;
         LowerCloser = (RawFrac == 0U && RawExp > 1U);
     }
 
@@ -591,5 +526,19 @@ void __ink_f64_to_string(InkString* Out, double Value)
     size_t DigitCount = 0U;
     int32_t LeadExp = 0;
     dragon4Shortest(Mantissa, BinaryExp, LowerCloser, Digits, &DigitCount, &LeadExp);
-    formatDecimalDigits(Out, Negative, fabs(Value), Digits, DigitCount, LeadExp);
+    formatDecimalDigits(Out, Negative, AbsValue, Digits, DigitCount, LeadExp);
+}
+
+void __ink_f32_to_string(InkString* Out, float Value)
+{
+    uint32_t Bits = 0U;
+    memcpy(&Bits, &Value, sizeof(Bits));
+    formatIeeeFloat(Out, (Bits >> 31U) != 0U, (Bits >> 23U) & 0xFFU, 0xFFU, (uint64_t)(Bits & 0x7FFFFFU), 127, 23U, fabs((double)Value));
+}
+
+void __ink_f64_to_string(InkString* Out, double Value)
+{
+    uint64_t Bits = 0U;
+    memcpy(&Bits, &Value, sizeof(Bits));
+    formatIeeeFloat(Out, (Bits >> 63U) != 0U, (uint32_t)((Bits >> 52U) & 0x7FFU), 0x7FFU, Bits & 0xFFFFFFFFFFFFFULL, 1023, 52U, fabs(Value));
 }

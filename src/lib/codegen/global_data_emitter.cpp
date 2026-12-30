@@ -81,6 +81,23 @@ namespace ink::codegen
         return It != DeclaredGlobals.end() ? It->second : nullptr;
     }
 
+    llvm::GlobalVariable* GlobalDataEmitter::resolveDeclaredGlobal(hir::DefId GlobalDef, const hir::MonomorphKey* Host, std::uint32_t DirectFieldOrdinal) const
+    {
+        if (auto* Declared = findDeclaredGlobal(GlobalDef, Host))
+        {
+            return Declared;
+        }
+        std::uint32_t Ordinal = DirectFieldOrdinal;
+        if (Ordinal == hir::HirGlobalVar::InvalidFieldOrdinal)
+        {
+            const auto* Detail = Session.findVarDetail(GlobalDef, Host);
+            Ordinal = Detail != nullptr ? Detail->DirectFieldOrdinal : hir::HirGlobalVar::InvalidFieldOrdinal;
+        }
+        const auto Mangled = Mangler.mangleGlobalVarSymbol(GlobalDef, Host, Ordinal);
+        INK_RETURN_IF(Mangled.empty(), nullptr);
+        return LlvmMod.getNamedGlobal(formatAotLlvmGlobalName(Mangled.Name, Mangled.IsExplicitFfi));
+    }
+
     void GlobalDataEmitter::registerDeclaredGlobal(hir::DefId GlobalDef, const hir::MonomorphKey* Host, llvm::GlobalVariable* Value)
     {
         if (Value != nullptr)
@@ -93,6 +110,17 @@ namespace ink::codegen
     {
         const auto It = DeclaredFunctions.find(Key);
         return It != DeclaredFunctions.end() ? It->second : nullptr;
+    }
+
+    llvm::Function* GlobalDataEmitter::resolveDeclaredFunction(hir::DefId FuncDef, const hir::MonomorphKey* Instance, std::uint32_t WrapLayerDepth, hir::SynthLifecycleTag SynthTag) const
+    {
+        if (auto* Declared = findDeclaredFunction({FuncDef, Instance, WrapLayerDepth, SynthTag}))
+        {
+            return Declared;
+        }
+        const auto Mangled = Mangler.mangleFunctionSymbol(FuncDef, Instance, WrapLayerDepth, SynthTag);
+        INK_RETURN_IF(Mangled.empty(), nullptr);
+        return LlvmMod.getFunction(formatAotLlvmGlobalName(Mangled.Name, Mangled.IsExplicitFfi));
     }
 
     void GlobalDataEmitter::registerDeclaredFunction(const sema::BodyLookupKey& Key, llvm::Function* Value)
@@ -194,15 +222,7 @@ namespace ink::codegen
 
     llvm::Constant* GlobalDataEmitter::globalAddress(hir::DefId GlobalDef, const hir::MonomorphKey* Host, std::uint64_t ByteOffset)
     {
-        llvm::GlobalVariable* Global = findDeclaredGlobal(GlobalDef, Host);
-        if (!Global)
-        {
-            const auto* Detail = Session.findVarDetail(GlobalDef, Host);
-            const auto Ordinal = Detail ? Detail->DirectFieldOrdinal : hir::HirGlobalVar::InvalidFieldOrdinal;
-            const auto Mangled = Mangler.mangleGlobalVarSymbol(GlobalDef, Host, Ordinal);
-            INK_RETURN_IF(Mangled.empty(), nullptr);
-            Global = LlvmMod.getNamedGlobal(formatAotLlvmGlobalName(Mangled.Name, Mangled.IsExplicitFfi));
-        }
+        llvm::GlobalVariable* Global = resolveDeclaredGlobal(GlobalDef, Host);
         INK_RETURN_IF(!Global || ByteOffset == 0U, Global);
         INK_RETURN_IF(ByteOffset > LlvmMod.getDataLayout().getTypeAllocSize(Global->getValueType()).getFixedValue(), nullptr);
         auto* Offset = llvm::ConstantInt::get(Abi.pointerSizedIntType(), ByteOffset);
@@ -779,12 +799,7 @@ namespace ink::codegen
             }
             else
             {
-                llvm::Function* ImplFn = findDeclaredFunction({Entry.ImplMethod.MethodDef, Entry.ImplMethod.InstanceKey, 0U, hir::SynthLifecycleTag::None});
-                if (!ImplFn)
-                {
-                    const auto Mangled = Mangler.mangleFunctionSymbol(Entry.ImplMethod.MethodDef, Entry.ImplMethod.InstanceKey);
-                    ImplFn = !Mangled.empty() ? LlvmMod.getFunction(formatAotLlvmGlobalName(Mangled.Name, Mangled.IsExplicitFfi)) : nullptr;
-                }
+                llvm::Function* ImplFn = resolveDeclaredFunction(Entry.ImplMethod.MethodDef, Entry.ImplMethod.InstanceKey);
                 INK_RETURN_IF(!ImplFn, nullptr);
                 const auto SlotAbi = Abi.lowerInterfaceSlotSignature(SlotSig);
                 INK_RETURN_IF(!SlotAbi, nullptr);
@@ -845,12 +860,7 @@ namespace ink::codegen
         {
             for (const auto& Slot : VTable->MethodSlots)
             {
-                llvm::Function* Fn = findDeclaredFunction({Slot.MethodDef, Slot.InstanceKey, 0U, hir::SynthLifecycleTag::None});
-                if (!Fn)
-                {
-                    const auto Mangled = Mangler.mangleFunctionSymbol(Slot.MethodDef, Slot.InstanceKey);
-                    Fn = !Mangled.empty() ? LlvmMod.getFunction(formatAotLlvmGlobalName(Mangled.Name, Mangled.IsExplicitFfi)) : nullptr;
-                }
+                llvm::Function* Fn = resolveDeclaredFunction(Slot.MethodDef, Slot.InstanceKey);
                 INK_RETURN_IF(!Fn, nullptr);
                 MethodEntries.push_back(Fn);
             }
@@ -861,8 +871,7 @@ namespace ink::codegen
 
     llvm::StructType* GlobalDataEmitter::funcDispatchTableType()
     {
-        auto* PtrTy = llvm::PointerType::getUnqual(Abi.llvmContext());
-        return llvm::StructType::get(Abi.llvmContext(), {PtrTy, PtrTy, PtrTy}, false);
+        return buildRuntimeStructType(Abi.llvmContext(), makeRuntimeStructTypes(Abi, Session), FuncDispatchTableField::SlotTypes);
     }
 
     llvm::Function* GlobalDataEmitter::getOrDeclareClosureEntry(const sema::ClosureEntryKey& Key, sema::MachineLinkageKind Linkage)
@@ -1019,10 +1028,22 @@ namespace ink::codegen
 
     llvm::GlobalVariable* GlobalDataEmitter::getOrEmitKeySliceGlobal(std::uint64_t Hash64, std::span<const std::uint8_t> Bytes)
     {
+        std::string CacheKey;
+        CacheKey.reserve(sizeof(Hash64) + Bytes.size());
+        for (unsigned Shift = 0U; Shift < 64U; Shift += 8U)
+        {
+            CacheKey.push_back(static_cast<char>((Hash64 >> Shift) & 0xFFU));
+        }
+        CacheKey.append(reinterpret_cast<const char*>(Bytes.data()), Bytes.size());
+        if (const auto It = EmittedKeySliceGlobals.find(CacheKey); It != EmittedKeySliceGlobals.end())
+        {
+            return It->second;
+        }
         auto* Init = emitKeySliceConstant(Hash64, Bytes);
         auto* GV = new llvm::GlobalVariable(LlvmMod, Init->getType(), true, llvm::GlobalValue::PrivateLinkage, Init, ".ink.rkslice." + std::to_string(NextKeyBufId++));
         GV->setAlignment(llvm::Align(Session.target().pointerAlignment()));
         GV->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+        EmittedKeySliceGlobals.emplace(std::move(CacheKey), GV);
         return GV;
     }
 

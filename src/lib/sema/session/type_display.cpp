@@ -379,7 +379,7 @@ namespace ink::sema
         case ComptimeValueKind::Bool:
             return Val.boolValue() ? "true" : "false";
         case ComptimeValueKind::Char:
-            return "'" + std::to_string(static_cast<std::uint32_t>(Val.charValue())) + "'";
+            return core::quotedCharacter(Val.charValue());
         case ComptimeValueKind::SignedInt:
             return Val.intValue().toDecimalString(true);
         case ComptimeValueKind::UnsignedInt:

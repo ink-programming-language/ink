@@ -472,15 +472,12 @@ namespace ink::toolchain::docgen
         }
         std::string targetSummaryString(const target::TargetContext& Target)
         {
-            std::string Out(target::targetArchName(Target.arch()));
-            Out.push_back('-');
-            Out.append(target::targetOSName(Target.os()));
-            if (!Target.abiEnvironment().empty())
+            const std::string Triple = Target.formatTriple();
+            if (!Triple.empty())
             {
-                Out.push_back('-');
-                Out.append(Target.abiEnvironment());
+                return Triple;
             }
-            return Out;
+            return std::string(target::targetArchName(Target.arch())) + "-" + std::string(target::targetOSName(Target.os()));
         }
     } // namespace
 
@@ -489,27 +486,13 @@ namespace ink::toolchain::docgen
         const bool IsIde = Style == DeclSignatureStyle::Ide;
         std::ostringstream Os;
         Os << visibilityPrefix(Header.Visibility);
-        if (IsIde)
+        if (Header.IsComptime)
         {
-            if (Header.IsComptime)
-            {
-                Os << "comptime ";
-            }
-            if (Header.IsStatic)
-            {
-                Os << "static ";
-            }
+            Os << "comptime ";
         }
-        else
+        if (Header.IsStatic)
         {
-            if (Header.IsStatic)
-            {
-                Os << "static ";
-            }
-            if (Header.IsComptime)
-            {
-                Os << "comptime ";
-            }
+            Os << "static ";
         }
         if (Header.IsAsync)
         {
@@ -528,11 +511,11 @@ namespace ink::toolchain::docgen
         case sema::SemDeclKind::Constructor:
         case sema::SemDeclKind::DeinitMethod:
             {
-                if (IsIde && Header.Kind == sema::SemDeclKind::Constructor)
+                if (Header.Kind == sema::SemDeclKind::Constructor)
                 {
                     Os << "init ";
                 }
-                else if (IsIde && Header.Kind == sema::SemDeclKind::DeinitMethod)
+                else if (Header.Kind == sema::SemDeclKind::DeinitMethod)
                 {
                     Os << "deinit ";
                 }
@@ -549,11 +532,11 @@ namespace ink::toolchain::docgen
                     {
                         if (Detail->Signature.ReceiverIsMutRef)
                         {
-                            Os << (IsIde ? "&self" : "ref self");
+                            Os << "&self";
                         }
                         else if (Detail->Signature.ReceiverIsConstRef)
                         {
-                            Os << (IsIde ? "&const self" : "const ref self");
+                            Os << "&const self";
                         }
                         else
                         {

@@ -161,7 +161,7 @@ namespace ink::inkmeta
             std::uint64_t ByteOffset = 0;
     };
 
-    core::Diagnostic metaErrorToDiagnostic(const MetaError& Error);
+    core::Diagnostic metaErrorToDiagnostic(const MetaError& Error, std::string_view PackageContext = {});
 
     class FrozenBytes
     {

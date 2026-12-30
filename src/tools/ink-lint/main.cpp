@@ -20,11 +20,13 @@
 #include "ink/toolchain/workspace/workspace_graph.h"
 
 #include <spdlog/logger.h>
+#include <spdlog/sinks/ostream_sink.h>
 #include <spdlog/sinks/stdout_sinks.h>
 
 #include <algorithm>
 #include <expected>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <optional>
 #include <span>
@@ -78,7 +80,7 @@ int main(int Argc, char** Argv)
     ws::BuildPlanOptions PlanOpts;
     ws::WorkspacePlanParseState PlanState;
     std::string LintProfile = "default";
-    std::vector<std::pair<std::string, lnt::LintLevel>> RuleOverrides;
+    std::vector<ink::core::LintOverrideEntry> RuleOverrides;
     bool ApplyFix = false;
     bool FixDryRun = false;
     bool AllowDirty = false;
@@ -112,24 +114,7 @@ int main(int Argc, char** Argv)
     cli::registerCommonOptions(Parser, Common);
     ws::registerWorkspacePlanOptions(Parser, PlanOpts, PlanState, WsOpts);
     Parser.string("--lint-profile", "<default|pedantic|perf|ffi|all>", LintProfile, "Select lint rule profile");
-    Parser.value("-A,--allow", "<RULE>", [&RuleOverrides](std::string_view Rule) -> std::expected<void, Diagnostic>
-                 {
-                     RuleOverrides.emplace_back(std::string(Rule), lnt::LintLevel::Allow);
-                     return {};
-                 },
-                 "Allow (suppress) lint rule");
-    Parser.value("-W,--warn", "<RULE>", [&RuleOverrides](std::string_view Rule) -> std::expected<void, Diagnostic>
-                 {
-                     RuleOverrides.emplace_back(std::string(Rule), lnt::LintLevel::Warn);
-                     return {};
-                 },
-                 "Set lint rule to warning");
-    Parser.value("-D,--deny", "<RULE>", [&RuleOverrides](std::string_view Rule) -> std::expected<void, Diagnostic>
-                 {
-                     RuleOverrides.emplace_back(std::string(Rule), lnt::LintLevel::Deny);
-                     return {};
-                 },
-                 "Deny lint rule (treat as error)");
+    cli::registerLintOverrideOptions(Parser, RuleOverrides, true);
     Parser.flag("--fix", ApplyFix, "Apply MachineApplicable fixes automatically");
     Parser.flag("--fix-dry-run", FixDryRun, "Validate and preview fixes without writing files");
     Parser.flag("--allow-dirty", AllowDirty, "Allow --fix in a dirty VCS working tree");
@@ -160,6 +145,25 @@ int main(int Argc, char** Argv)
         return ToolExitCode::Success;
     }
 
+    std::ofstream TraceFile;
+    std::shared_ptr<spdlog::logger> TraceLog;
+    if (Common.Verbose && Common.LogFile.has_value())
+    {
+        TraceFile.open(ink::core::validatedPath(*Common.LogFile), std::ios::app | std::ios::binary);
+        if (!TraceFile)
+        {
+            return Fail(cli::invalidOption("--log-file", "could not open log file"));
+        }
+        auto FileSink = std::make_shared<spdlog::sinks::ostream_sink_mt>(TraceFile);
+        TraceLog = std::make_shared<spdlog::logger>("ink_lint_trace", FileSink);
+        TraceLog->set_pattern("%v");
+    }
+    auto& VerboseLog = TraceLog != nullptr ? *TraceLog : ErrLog;
+    if (Common.Verbose)
+    {
+        VerboseLog.info("ink-lint: profile={} overrides={}", LintProfile, RuleOverrides.size());
+    }
+
     lnt::LintPassManager Manager;
     lnt::registerBuiltinLintPasses(Manager);
     if (ListRules)
@@ -175,9 +179,9 @@ int main(int Argc, char** Argv)
     {
         return Fail(cli::invalidOption("--lint-profile", "unknown lint profile '" + LintProfile + "'"));
     }
-    for (const auto& [Rule, Level] : RuleOverrides)
+    for (const auto& Entry : RuleOverrides)
     {
-        Manager.setRuleLevel(Rule, Level);
+        Manager.setRuleLevel(Entry.LintName, Entry.Level);
     }
 
     auto ValidatedLints = std::make_shared<ink::sema::LintRegistry>();
@@ -236,12 +240,12 @@ int main(int Argc, char** Argv)
         {
             PendingFixes.FileDigests.emplace(Path, ink::core::toLowerHex(Digest));
         }
-        const auto LockPath = ink::core::validatedPath(Graph.RootSpec.WorkspaceRootDir) / "ink.lock";
+        const auto LockPath = ink::core::validatedPath(Graph.RootSpec.WorkspaceRootDir) / ink::core::LockfileFileName;
         std::error_code CwdEc;
         const bool HadLock = fs::exists(LockPath, CwdEc);
         if (CwdEc)
         {
-            return Fail(cli::invalidOption("ink.lock", CwdEc.message()));
+            return Fail(cli::invalidOption(ink::core::LockfileFileName, CwdEc.message()));
         }
         if (HadLock)
         {

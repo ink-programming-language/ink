@@ -1,5 +1,7 @@
 #include "ink/toolchain/workspace/prebuilt_packager.h"
+#include "ink/toolchain/workspace/build_scheduler.h"
 #include "ink/toolchain/workspace/http_registry_client.h"
+#include "ink/toolchain/workspace/registry_schema.h"
 #include "ink/toolchain/workspace/workspace_path.h"
 
 #include "ink/codegen/package_compiler.h"
@@ -60,12 +62,13 @@ namespace ink::toolchain::workspace
 
         std::string serializePrebuiltManifestJson(const PackageNode& Node, const PrebuiltManifestVariantInfo& Info)
         {
+            namespace rs = registry_schema;
             formats::JsonObject Root;
-            Root.emplace("package", formats::JsonValue{Node.Manifest.Name});
-            Root.emplace("version", formats::JsonValue{Node.Manifest.Version.toString()});
+            Root.emplace(rs::KeyPackage, formats::JsonValue{Node.Manifest.Name});
+            Root.emplace(rs::KeyVersion, formats::JsonValue{Node.Manifest.Version.toString()});
             if (Node.Manifest.RequiredInkVersion.has_value())
             {
-                Root.emplace("ink_version", formats::JsonValue{Node.Manifest.RequiredInkVersion->toString()});
+                Root.emplace(rs::KeyInkVersion, formats::JsonValue{Node.Manifest.RequiredInkVersion->toString()});
             }
 
             formats::JsonObject FeaturesObj;
@@ -78,60 +81,60 @@ namespace ink::toolchain::workspace
                 }
                 FeaturesObj.emplace(FName, formats::JsonValue{std::move(TargetArr)});
             }
-            Root.emplace("features", formats::JsonValue{std::move(FeaturesObj)});
+            Root.emplace(rs::KeyFeatures, formats::JsonValue{std::move(FeaturesObj)});
 
             formats::JsonArray DepsArr;
             for (const auto& Dep : Node.Manifest.Dependencies)
             {
                 formats::JsonObject DepObj;
-                DepObj.emplace("name", formats::JsonValue{Dep.Name});
+                DepObj.emplace(rs::KeyName, formats::JsonValue{Dep.Name});
                 if (!Dep.VersionReq.empty())
                 {
-                    DepObj.emplace("version", formats::JsonValue{Dep.VersionReq});
+                    DepObj.emplace(rs::KeyVersion, formats::JsonValue{Dep.VersionReq});
                 }
                 if (Dep.Origin == PackageOriginKind::Sysroot)
                 {
-                    DepObj.emplace("sysroot", formats::JsonValue{true});
+                    DepObj.emplace(rs::KeySysroot, formats::JsonValue{true});
                 }
                 else if (Info.RemoteBaseUrl.has_value())
                 {
-                    DepObj.emplace("index", formats::JsonValue{*Info.RemoteBaseUrl + "/v1/packages/" + Dep.Name + "/index.json"});
+                    DepObj.emplace(rs::KeyIndex, formats::JsonValue{rs::packageIndexUrl(*Info.RemoteBaseUrl, Dep.Name)});
                 }
                 else if (Info.StagedMetaByPkg != nullptr)
                 {
                     if (const auto MIt = Info.StagedMetaByPkg->find(Dep.Name); MIt != Info.StagedMetaByPkg->end())
                     {
-                        DepObj.emplace("meta", formats::JsonValue{LockfileManager::formatRelativeLocator(MIt->second, Info.PkgStageDirUtf8)});
+                        DepObj.emplace(rs::KeyMeta, formats::JsonValue{LockfileManager::formatRelativeLocator(MIt->second, Info.PkgStageDirUtf8)});
                     }
                 }
                 if (Dep.DefaultFeatures.has_value())
                 {
-                    DepObj.emplace("default_features", formats::JsonValue{*Dep.DefaultFeatures});
+                    DepObj.emplace(rs::KeyDefaultFeatures, formats::JsonValue{*Dep.DefaultFeatures});
                 }
                 formats::JsonArray DepFeats;
                 for (const auto& F : Dep.Features)
                 {
                     DepFeats.push_back(formats::JsonValue{F});
                 }
-                DepObj.emplace("features", formats::JsonValue{std::move(DepFeats)});
+                DepObj.emplace(rs::KeyFeatures, formats::JsonValue{std::move(DepFeats)});
                 DepsArr.push_back(formats::JsonValue{std::move(DepObj)});
             }
-            Root.emplace("dependencies", formats::JsonValue{std::move(DepsArr)});
+            Root.emplace(rs::KeyDependencies, formats::JsonValue{std::move(DepsArr)});
 
             formats::JsonObject VariantObj;
-            VariantObj.emplace("target_key", formats::JsonValue{Info.TargetKey});
-            VariantObj.emplace("is_default", formats::JsonValue{Info.MarkAsDefaultVariant});
-            VariantObj.emplace("meta", formats::JsonValue{Info.MetaLocator});
+            VariantObj.emplace(rs::KeyTargetKey, formats::JsonValue{Info.TargetKey});
+            VariantObj.emplace(rs::KeyIsDefault, formats::JsonValue{Info.MarkAsDefaultVariant});
+            VariantObj.emplace(rs::KeyMeta, formats::JsonValue{Info.MetaLocator});
             if (!Info.ArtifactLocator.empty())
             {
-                VariantObj.emplace("artifact", formats::JsonValue{Info.ArtifactLocator});
+                VariantObj.emplace(rs::KeyArtifact, formats::JsonValue{Info.ArtifactLocator});
             }
-            VariantObj.emplace("sha256", formats::JsonValue{Info.MetaShaHex});
+            VariantObj.emplace(rs::KeySha256, formats::JsonValue{Info.MetaShaHex});
             if (!Info.ArtifactShaHex.empty())
             {
-                VariantObj.emplace("artifact_sha256", formats::JsonValue{Info.ArtifactShaHex});
+                VariantObj.emplace(rs::KeyArtifactSha256, formats::JsonValue{Info.ArtifactShaHex});
             }
-            VariantObj.emplace("build_uuid", formats::JsonValue{Info.BuildUuidHex});
+            VariantObj.emplace(rs::KeyBuildUuid, formats::JsonValue{Info.BuildUuidHex});
 
             std::vector<std::pair<std::string, bool>> SortedFeats(Node.FeatureInputs.begin(), Node.FeatureInputs.end());
             std::ranges::sort(SortedFeats, {}, &std::pair<std::string, bool>::first);
@@ -143,7 +146,7 @@ namespace ink::toolchain::workspace
                 Pair.push_back(formats::JsonValue{FVal});
                 EffFeats.push_back(formats::JsonValue{std::move(Pair)});
             }
-            VariantObj.emplace("effective_features", formats::JsonValue{std::move(EffFeats)});
+            VariantObj.emplace(rs::KeyEffectiveFeatures, formats::JsonValue{std::move(EffFeats)});
 
             formats::JsonArray ReqDeps;
             for (const auto& DepSummary : Info.DependentPackages)
@@ -157,11 +160,11 @@ namespace ink::toolchain::workspace
                 Pair.push_back(formats::JsonValue{core::toLowerHex(DepSummary.BuildUuid)});
                 ReqDeps.push_back(formats::JsonValue{std::move(Pair)});
             }
-            VariantObj.emplace("required_dependency_builds", formats::JsonValue{std::move(ReqDeps)});
+            VariantObj.emplace(rs::KeyRequiredDependencyBuilds, formats::JsonValue{std::move(ReqDeps)});
 
             formats::JsonArray VariantsArr;
             VariantsArr.push_back(formats::JsonValue{std::move(VariantObj)});
-            Root.emplace("variants", formats::JsonValue{std::move(VariantsArr)});
+            Root.emplace(rs::KeyVariants, formats::JsonValue{std::move(VariantsArr)});
             return formats::serializeJson(formats::JsonValue{std::move(Root)}, true) + "\n";
         }
 
@@ -254,30 +257,14 @@ namespace ink::toolchain::workspace
             fs::create_directories(PkgStageDir, MkEc);
             INK_RETURN_UNEXPECTED_IF(MkEc, core::makeDiagnostic<core::DiagnosticKind::WorkspaceCacheIoFailed>({}, utf8Path(PkgStageDir), "failed to create package staging directory: " + MkEc.message()));
 
-            auto ResolvedReqCfg = core::resolveRequestConfig(Options.BuildOptions.Environment, Node.Manifest.LimitOverrides.rawOverrides(), Options.BuildOptions.LimitOverrides.rawOverrides(), Node.Manifest.ManifestPath);
-            if (!ResolvedReqCfg)
-            {
-                return std::unexpected(ResolvedReqCfg.error().toDiagnostic());
-            }
-
-            codegen::PackageBuildOptions BuildOpts;
-            BuildOpts.PackageName = Node.Manifest.Name;
-            BuildOpts.PackageSemVer = Node.Manifest.Version.toString();
-            INK_TRY_ASSIGN(const auto SourceRoot, packageSourceRoot(Node.Manifest.RootDir, Node.Manifest.SourceRootRelPath));
-            BuildOpts.PackageRootDir = utf8Path(SourceRoot);
-            BuildOpts.SourceFilePaths = Node.SourceFiles;
-            BuildOpts.NativeProviders = Node.Manifest.NativeProviders;
-            BuildOpts.Cancel = Options.BuildOptions.Cancel;
-            BuildOpts.Target = ResolvedTarget.Target;
-            BuildOpts.NormalizedTriple = ResolvedTarget.NormalizedTriple;
-            BuildOpts.Limits = ResolvedReqCfg->Sema;
-            BuildOpts.Lints = sema::LintRegistry::defaultInstance();
+            INK_TRY_ASSIGN(auto Prepared, prepareNodePackageBuildOptions(Graph, Node, Options.BuildOptions, false, false, ResolvedTarget, ActiveSysroot, [&](const PackageNode& DepNode) -> std::string
+                                                                         {
+                                                                             return StagedMetaByPkg.at(DepNode.Manifest.Name);
+                                                                         }));
+            auto& BuildOpts = Prepared.Package;
             BuildOpts.EnableIncremental = false;
             BuildOpts.PublishPackage = true;
-            BuildOpts.DebugInfo = Graph.EffectiveProfile.DebugInfo;
-            BuildOpts.OptLevel = Graph.EffectiveProfile.OptLevel;
             BuildOpts.RelocModel = Graph.EffectiveProfile.RelocModel == codegen::RelocModelKind::Default ? codegen::RelocModelKind::PIC : Graph.EffectiveProfile.RelocModel;
-            BuildOpts.CodeModel = Graph.EffectiveProfile.CodeModel;
             BuildOpts.OutputInkMetaPath = utf8Path(PkgStageDir / core::validatedPath(Node.Manifest.Name + ".inkmeta"));
             BuildOpts.OutputCodeArtifactPath = utf8Path(PkgStageDir / core::validatedPath(Node.Manifest.Name + ResolvedTarget.StaticLibExtension));
 
@@ -289,66 +276,11 @@ namespace ink::toolchain::workspace
                 return Archiver->createStaticArchive(ResolvedTarget.Target, {}, SingleObj, ArchivePath);
             };
 
-            BuildOpts.PreprocOptions = buildPreprocOptions(Node, Graph.EffectiveProfile, ResolvedTarget, ResolvedReqCfg->InkVersion);
-
-            BuildOpts.SessionOptions.Cancel = Options.BuildOptions.Cancel;
-            BuildOpts.SessionOptions.CurrentPackageName = Node.Manifest.Name;
-            BuildOpts.SessionOptions.PackageSemVer = Node.Manifest.Version.toString();
-            BuildOpts.SessionOptions.PackageRootDir = Node.Manifest.RootDir;
-            BuildOpts.SessionOptions.IsExecutableRoot = false;
-            BuildOpts.SessionOptions.IsUnitTestBuild = false;
-            BuildOpts.SessionOptions.Mode = toSemaBootstrapMode(Node.BootstrapMode);
-            BuildOpts.SessionOptions.ComptimeFileRequest = sema::PackageFilePermission{Node.Manifest.ComptimeFileRequest.AllowComptimeAbsIo, Node.Manifest.ComptimeFileRequest.AllowComptimeOutsideIo};
-            for (const auto& [Pkg, Grant] : Graph.BuildFileAccess)
-            {
-                BuildOpts.SessionOptions.PackageFileAccess.emplace(Pkg, sema::PackageFilePermission{Grant.AllowComptimeAbsIo, Grant.AllowComptimeOutsideIo});
-            }
-            BuildOpts.SessionOptions.LintOverrides = Options.BuildOptions.LintOverrides;
-            BuildOpts.SessionOptions.PackageResourceRoots.emplace(Node.Manifest.Name, Node.Manifest.RootDir);
-
-            const std::vector<std::uint32_t> Closure = Graph.transitiveClosure(NodeIdx);
-            const std::unordered_set<std::uint32_t> DirectSet(Node.DirectDepIndices.begin(), Node.DirectDepIndices.end());
-            std::unordered_set<std::string> DirectNames{Node.Manifest.Name};
-            for (const std::uint32_t DepIdx : Closure)
-            {
-                const auto& DepNode = Graph.Nodes[DepIdx];
-                const bool IsDir = DirectSet.contains(DepIdx);
-                if (IsDir)
-                {
-                    DirectNames.insert(DepNode.Manifest.Name);
-                }
-                BuildOpts.Dependencies.push_back(codegen::DependencyInput{DepNode.Manifest.Name, StagedMetaByPkg.at(DepNode.Manifest.Name), IsDir});
-                if (DepNode.ExplicitResourceRoot.has_value())
-                {
-                    BuildOpts.DependencyResourceRoots.PackageNameToDirectory.emplace(DepNode.Manifest.Name, *DepNode.ExplicitResourceRoot);
-                    BuildOpts.SessionOptions.PackageResourceRoots.emplace(DepNode.Manifest.Name, *DepNode.ExplicitResourceRoot);
-                }
-                else if (!DepNode.isPrebuilt())
-                {
-                    BuildOpts.DependencyResourceRoots.PackageNameToDirectory.emplace(DepNode.Manifest.Name, DepNode.Manifest.RootDir);
-                    BuildOpts.SessionOptions.PackageResourceRoots.emplace(DepNode.Manifest.Name, DepNode.Manifest.RootDir);
-                }
-            }
-            if (ActiveSysroot.has_value())
-            {
-                if ((Node.BootstrapMode == driver::DriverBootstrapMode::Normal || Node.BootstrapMode == driver::DriverBootstrapMode::NoCore) && !Graph.findNode(core::BuiltinModulePath).has_value() && ActiveSysroot->BuiltinInkMetaPath.has_value())
-                {
-                    BuildOpts.Dependencies.push_back(codegen::DependencyInput{std::string(core::BuiltinModulePath), utf8Path(*ActiveSysroot->BuiltinInkMetaPath), true});
-                    DirectNames.insert(std::string(core::BuiltinModulePath));
-                }
-                if (Node.BootstrapMode == driver::DriverBootstrapMode::Normal && !Graph.findNode(core::CoreModulePath).has_value() && ActiveSysroot->CoreInkMetaPath.has_value())
-                {
-                    BuildOpts.Dependencies.push_back(codegen::DependencyInput{std::string(core::CoreModulePath), utf8Path(*ActiveSysroot->CoreInkMetaPath), true});
-                    DirectNames.insert(std::string(core::CoreModulePath));
-                }
-            }
-            BuildOpts.SessionOptions.DirectDependencyPackages = std::move(DirectNames);
-
             core::SourceManager LocalSources;
             core::CollectingDiagnosticConsumer LocalCollector;
             core::DiagnosticEngine LocalDiag(LocalSources);
             core::ScopedDiagnosticConsumer LocalSub(LocalDiag, LocalCollector);
-            frontend::FrontendContext LocalFrontend(LocalSources, LocalDiag, ResolvedReqCfg->Frontend);
+            frontend::FrontendContext LocalFrontend(LocalSources, LocalDiag, Prepared.Frontend);
             codegen::PackageCompiler Compiler(LocalFrontend);
 
             const codegen::PackageBuildResult BuildRes = Compiler.compilePackage(BuildOpts);
@@ -383,21 +315,22 @@ namespace ink::toolchain::workspace
 
             // Emit manifest.json and index.json describing this prebuilt variant and feature declarations.
             const std::string MetaShaHex = core::toLowerHex(MetaSha);
+            const std::string LocalArchShaHex = CompanionRelPath.empty() ? std::string{} : core::toLowerHex(ArchiveSha);
             const std::string BuildUuidHex = core::toLowerHex(BuildUuid);
-            const std::string LocalManifestBody = serializePrebuiltManifestJson(Node, PrebuiltManifestVariantInfo{TargetKey, Options.MarkAsDefaultVariant, Node.Manifest.Name + ".inkmeta", CompanionRelPath, MetaShaHex, {}, BuildUuidHex, std::nullopt, &StagedMetaByPkg, utf8Path(PkgStageDir), BuildRes.PublishedPackage->dependentPackages()});
+            const std::string LocalManifestBody = serializePrebuiltManifestJson(Node, PrebuiltManifestVariantInfo{TargetKey, Options.MarkAsDefaultVariant, Node.Manifest.Name + ".inkmeta", CompanionRelPath, MetaShaHex, LocalArchShaHex, BuildUuidHex, std::nullopt, &StagedMetaByPkg, utf8Path(PkgStageDir), BuildRes.PublishedPackage->dependentPackages()});
 
-            const fs::path ManifestJsonPath = PkgStageDir / "manifest.json";
+            const fs::path ManifestJsonPath = PkgStageDir / registry_schema::ManifestFileName;
             INK_TRY(writeTextFile(ManifestJsonPath, LocalManifestBody));
 
-            const fs::path IndexJsonPath = StageGuard.Path / PackageDir / "index.json";
+            const fs::path IndexJsonPath = StageGuard.Path / PackageDir / registry_schema::IndexFileName;
             formats::JsonObject VersionObj;
-            VersionObj.emplace("version", formats::JsonValue{Node.Manifest.Version.toString()});
-            VersionObj.emplace("manifest", formats::JsonValue{Node.Manifest.Version.toString() + "/manifest.json"});
+            VersionObj.emplace(registry_schema::KeyVersion, formats::JsonValue{Node.Manifest.Version.toString()});
+            VersionObj.emplace(registry_schema::KeyManifest, formats::JsonValue{Node.Manifest.Version.toString() + "/" + std::string(registry_schema::ManifestFileName)});
             formats::JsonArray VersionsArr;
             VersionsArr.push_back(formats::JsonValue{std::move(VersionObj)});
             formats::JsonObject IndexObj;
-            IndexObj.emplace("package", formats::JsonValue{Node.Manifest.Name});
-            IndexObj.emplace("versions", formats::JsonValue{std::move(VersionsArr)});
+            IndexObj.emplace(registry_schema::KeyPackage, formats::JsonValue{Node.Manifest.Name});
+            IndexObj.emplace(registry_schema::KeyVersions, formats::JsonValue{std::move(VersionsArr)});
             INK_TRY(writeTextFile(IndexJsonPath, formats::serializeJson(formats::JsonValue{std::move(IndexObj)}, true) + "\n"));
 
             PublishedPackageArtifact Published;
@@ -419,11 +352,7 @@ namespace ink::toolchain::workspace
                     return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceDependencyResolutionFailed>({}, Node.Manifest.Name, "cannot publish to remote registry in --offline/--frozen mode"));
                 }
                 const RegistryTransport* Transport = Options.RemoteRegistry != nullptr ? Options.RemoteRegistry : &HttpRegistryTransport::defaultInstance();
-                std::string BaseUrl = *Options.RemoteRegistryUrl;
-                while (!BaseUrl.empty() && BaseUrl.back() == '/')
-                {
-                    BaseUrl.pop_back();
-                }
+                const std::string BaseUrl = registry_schema::trimTrailingSlashes(*Options.RemoteRegistryUrl);
 
                 auto UploadArtifact = [&](const fs::path& LocalFile, std::string_view HexDigest) -> std::expected<void, core::Diagnostic>
                 {
@@ -432,7 +361,7 @@ namespace ink::toolchain::workspace
                     {
                         return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceCacheIoFailed>({}, utf8Path(LocalFile), "unable to read staged artifact for remote upload: " + Bytes.error().message()));
                     }
-                    const std::string Url = BaseUrl + "/v1/artifacts/" + std::string(HexDigest);
+                    const std::string Url = registry_schema::artifactUrl(BaseUrl, HexDigest);
                     INK_TRY_ASSIGN(const auto Resp, Transport->httpPut(Url, *Bytes, "application/octet-stream"));
                     if (Resp.StatusCode == 409)
                     {
@@ -454,8 +383,8 @@ namespace ink::toolchain::workspace
                     INK_TRY(UploadArtifact(PkgStageDir / core::validatedPath(CompanionRelPath), ArchShaHex));
                 }
 
-                const std::string RemoteManifestBody = serializePrebuiltManifestJson(Node, PrebuiltManifestVariantInfo{TargetKey, Options.MarkAsDefaultVariant, BaseUrl + "/v1/artifacts/" + MetaShaHex, ArchShaHex.empty() ? std::string{} : (BaseUrl + "/v1/artifacts/" + ArchShaHex), MetaShaHex, ArchShaHex, BuildUuidHex, BaseUrl, nullptr, {}, BuildRes.PublishedPackage->dependentPackages()});
-                const std::string ManifestUrl = BaseUrl + "/v1/packages/" + Node.Manifest.Name + "/" + Node.Manifest.Version.toString() + "/manifest.json";
+                const std::string RemoteManifestBody = serializePrebuiltManifestJson(Node, PrebuiltManifestVariantInfo{TargetKey, Options.MarkAsDefaultVariant, registry_schema::artifactUrl(BaseUrl, MetaShaHex), ArchShaHex.empty() ? std::string{} : registry_schema::artifactUrl(BaseUrl, ArchShaHex), MetaShaHex, ArchShaHex, BuildUuidHex, BaseUrl, nullptr, {}, BuildRes.PublishedPackage->dependentPackages()});
+                const std::string ManifestUrl = registry_schema::packageManifestUrl(BaseUrl, Node.Manifest.Name, Node.Manifest.Version.toString());
                 INK_TRY_ASSIGN(const auto PutResp, Transport->httpPut(ManifestUrl, std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(RemoteManifestBody.data()), RemoteManifestBody.size()), "application/json"));
                 if (PutResp.StatusCode == 409)
                 {

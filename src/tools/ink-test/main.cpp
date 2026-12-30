@@ -16,6 +16,7 @@
 #include "ink/toolchain/workspace/workspace_graph.h"
 
 #include <spdlog/logger.h>
+#include <spdlog/sinks/ostream_sink.h>
 #include <spdlog/sinks/stdout_sinks.h>
 
 #include <charconv>
@@ -217,12 +218,37 @@ int main(int Argc, char** Argv)
     }
     const auto& Graph = *GraphRes;
 
-    std::string TargetDir = Parsed.BuildOptions.TargetDir;
-    if (TargetDir.empty())
+    const std::optional<std::string> ExplicitTargetDir = Parsed.BuildOptions.TargetDir.empty() ? std::nullopt : std::optional<std::string>(Parsed.BuildOptions.TargetDir);
+    auto TargetDirRes = ws::resolveWorkspaceTargetDir(ExplicitTargetDir, Parsed.BuildOptions.ExplicitManifestPath, Cwd, Graph.RootSpec.WorkspaceRootDir);
+    if (!TargetDirRes)
     {
-        TargetDir = ink::toolchain::driver::pathToUtf8(ink::core::validatedPath(Graph.RootSpec.WorkspaceRootDir) / "target");
+        std::vector<Diagnostic> Diags{std::move(TargetDirRes.error())};
+        emitDiagnostics(ErrLog, Sources, Diags, Parsed.ErrorStyle, Common.Color);
+        return ToolExitCode::InvocationFailed;
     }
+    const std::string& TargetDir = *TargetDirRes;
     ws::ArtifactCacheStore Cache(TargetDir);
+
+    std::ofstream TraceFile;
+    std::shared_ptr<spdlog::logger> TraceLog;
+    if (Common.Verbose && Common.LogFile.has_value())
+    {
+        TraceFile.open(ink::core::validatedPath(*Common.LogFile), std::ios::app | std::ios::binary);
+        if (!TraceFile)
+        {
+            std::vector<Diagnostic> Diags{ink::toolchain::cli::invalidOption("--log-file", "could not open log file")};
+            emitDiagnostics(ErrLog, Sources, Diags, Parsed.ErrorStyle, Common.Color);
+            return ToolExitCode::InvocationFailed;
+        }
+        auto FileSink = std::make_shared<spdlog::sinks::ostream_sink_mt>(TraceFile);
+        TraceLog = std::make_shared<spdlog::logger>("ink_test_trace", FileSink);
+        TraceLog->set_pattern("%v");
+    }
+    if (Common.Verbose)
+    {
+        auto& VerboseLog = TraceLog != nullptr ? *TraceLog : ErrLog;
+        VerboseLog.info("ink-test: {} workspace package(s), target-dir={}", Graph.Nodes.size(), TargetDir);
+    }
 
     if (Parsed.RunCompileFailUi)
     {

@@ -342,20 +342,7 @@ namespace ink::toolchain::manager
         {
             return std::unexpected(makeMgrErr(ToolchainName, "toolchain '" + std::string(ToolchainName) + "' is not installed"));
         }
-        std::vector<std::string> Out;
-        const fs::path SysrootRoot = TcDir / "lib" / "ink" / "sysroot";
-        if (fs::is_directory(SysrootRoot, Ec))
-        {
-            for (const auto& Entry : fs::directory_iterator(SysrootRoot, Ec))
-            {
-                if (Entry.is_directory() && fs::is_regular_file(Entry.path() / "current.generation", Ec))
-                {
-                    Out.push_back(toUtf8Path(Entry.path().filename()));
-                }
-            }
-        }
-        std::sort(Out.begin(), Out.end());
-        return Out;
+        return collectInstalledTargetTriples(TcDir, false);
     }
 
     std::expected<std::size_t, core::Diagnostic> SysrootInstaller::gcUnreferencedGenerations(std::string_view ToolchainName, std::string_view TargetTriple)

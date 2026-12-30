@@ -1,4 +1,5 @@
 #include "ink/toolchain/inspect/abi_differ.h"
+#include "metadata_surface_walker.h"
 
 #include "ink/core/diagnostic/diagnostic_engine.h"
 #include "ink/core/name/name_pool.h"
@@ -110,7 +111,7 @@ namespace ink::toolchain::inspect
         struct ExportSymbolSurface
         {
                 std::string FinalName;
-                std::string SymbolKind;
+                inkmeta::RuntimeSymbolKind SymbolKind = inkmeta::RuntimeSymbolKind::Function;
                 std::string TypeKeyHex;
                 std::optional<bool> IsReadonly;
                 std::uint64_t ByteSize = 0;
@@ -176,7 +177,7 @@ namespace ink::toolchain::inspect
 
             for (const auto& Sym : *RuntimeSyms)
             {
-                if (Sym.FfiDirection == "Export")
+                if (Sym.FfiDirection == inkmeta::RuntimeFfiDirection::Export)
                 {
                     ExportSymbolSurface Exp;
                     Exp.FinalName = Sym.MangledSymbolName;
@@ -202,203 +203,180 @@ namespace ink::toolchain::inspect
                 }
             }
 
-            for (std::size_t I = 0U; I < Session.moduleCount(); ++I)
-            {
-                sema::ModuleInterface* Mod = Session.getModule(sema::ModuleId{static_cast<std::uint32_t>(I)});
-                if (Mod == nullptr || Mod->packageName() != Store.packageName())
-                {
-                    continue;
-                }
-                auto Exported = Mod->allExportedDecls();
-                if (!Exported)
-                {
-                    return std::unexpected(inkmeta::MetaError{inkmeta::MetaErrorKind::InvalidRecordPayload, Exported.error().Message, std::string(Store.artifactPath())});
-                }
-                for (const hir::DefId Def : *Exported)
-                {
-                    auto HdrRes = Mod->loadDeclHeader(Def);
-                    if (!HdrRes || *HdrRes == nullptr)
-                    {
-                        continue;
-                    }
-                    const auto* Hdr = *HdrRes;
-                    if (Hdr->Visibility != frontend::ast::VisibilityKind::Public)
-                    {
-                        continue;
-                    }
-                    const std::string Name = Hdr->Name != core::NAME_None ? std::string(core::NamePool::instance().text(Hdr->Name)) : "<anon>";
-                    const std::string Key = std::string(Mod->canonicalPath()) + "." + Name;
+            auto WalkRes = detail::forEachPackageExportedDecl(Session, Store, std::nullopt, false, [&](sema::ModuleInterface& Mod, hir::DefId Def, const sema::SemDeclHeader* Hdr) -> std::expected<void, inkmeta::MetaError>
+                                                              {
+                                                                  if (Hdr == nullptr || Hdr->Visibility != frontend::ast::VisibilityKind::Public)
+                                                                  {
+                                                                      return {};
+                                                                  }
+                                                                  const std::string Name = Hdr->Name != core::NAME_None ? std::string(core::NamePool::instance().text(Hdr->Name)) : "<anon>";
+                                                                  const std::string Key = std::string(Mod.canonicalPath()) + "." + Name;
 
-                    if (Hdr->Kind == sema::SemDeclKind::Function)
-                    {
-                        auto FnRes = Mod->loadFunctionDetail(Def);
-                        if (!FnRes || *FnRes == nullptr)
-                        {
-                            continue;
-                        }
-                        const auto* Fn = *FnRes;
-                        FuncSurface Fs;
-                        Fs.ModulePath = std::string(Mod->canonicalPath());
-                        Fs.Name = Name;
-                        Fs.ReceiverTypeKey = EncodeTypeHex(Fn->Signature.CanonicalSig.ReceiverType);
-                        Fs.ReturnTypeKey = EncodeTypeHex(Fn->Signature.CanonicalSig.ReturnType);
-                        Fs.Abi = Fn->Signature.CanonicalSig.Abi;
-                        Fs.IsCVariadic = Fn->Signature.CanonicalSig.IsCVariadic;
-                        Fs.IsNoReturn = Fn->IsNoReturn;
-                        Fs.IsAsync = Hdr->IsAsync;
-                        Fs.IsGenerator = Hdr->IsGenerator;
-                        Fs.ComptimeCallable = Hdr->supportsComptimeCall(Fs.Abi, false);
-                        if (Hdr->DecodedAttrs != nullptr && Hdr->DecodedAttrs->IsLinkExport && Hdr->DecodedAttrs->ExplicitLinkSymbol.has_value())
-                        {
-                            Fs.LinkExportName = *Hdr->DecodedAttrs->ExplicitLinkSymbol;
-                            if (const auto It = ContractByMangled.find(Fs.LinkExportName); It != ContractByMangled.end())
-                            {
-                                Fs.PhysicalContract = It->second;
-                            }
-                        }
-                        for (const auto& P : Fn->Signature.Params)
-                        {
-                            Fs.ParamTypeKeys.push_back(EncodeTypeHex(P.Type));
-                            Fs.ParamNames.push_back(P.Name != core::NAME_None ? std::string(core::NamePool::instance().text(P.Name)) : "");
-                            Fs.ParamAnonymous.push_back(P.IsAnonymous);
-                            Fs.ParamDefaults.push_back(P.DefaultAst != nullptr);
-                            Fs.ParamForward.push_back(P.IsForward);
-                        }
-                        if (Fs.ParamTypeKeys.empty() && !Fn->Signature.CanonicalSig.Params.empty())
-                        {
-                            for (const auto& P : Fn->Signature.CanonicalSig.Params)
-                            {
-                                Fs.ParamTypeKeys.push_back(EncodeTypeHex(P.Type));
-                                Fs.ParamNames.emplace_back();
-                                Fs.ParamAnonymous.push_back(true);
-                                Fs.ParamDefaults.push_back(false);
-                                Fs.ParamForward.push_back(false);
-                            }
-                        }
-                        Surface.PublicFunctions[Key].push_back(std::move(Fs));
-                    }
-                    else if (Hdr->Kind == sema::SemDeclKind::GlobalVar)
-                    {
-                        auto VarRes = Mod->loadVarDetail(Def);
-                        if (!VarRes || *VarRes == nullptr)
-                        {
-                            continue;
-                        }
-                        const auto* Var = *VarRes;
-                        VarSurface Vs;
-                        Vs.ModulePath = std::string(Mod->canonicalPath());
-                        Vs.Name = Name;
-                        Vs.TypeKey = EncodeTypeHex(Var->Type);
-                        Vs.IsConst = (Var->Mutability == frontend::ast::MutabilityKind::Const);
-                        Surface.PublicVars[Key] = std::move(Vs);
-                    }
-                    else if (Hdr->Kind == sema::SemDeclKind::Struct || Hdr->Kind == sema::SemDeclKind::Class || Hdr->Kind == sema::SemDeclKind::Union || Hdr->Kind == sema::SemDeclKind::Enum || Hdr->Kind == sema::SemDeclKind::Interface)
-                    {
-                        NominalSurface Ns;
-                        Ns.ModulePath = std::string(Mod->canonicalPath());
-                        Ns.Name = Name;
-                        Ns.Kind = Hdr->Kind;
-                        if (!Hdr->IsTemplate)
-                        {
-                            hir::TypeFlags InitFlags = hir::TypeFlags::None;
-                            if (Hdr->Kind == sema::SemDeclKind::Class)
-                            {
-                                InitFlags = hir::TypeFlags::IsClass;
-                            }
-                            else if (Hdr->Kind == sema::SemDeclKind::Interface)
-                            {
-                                InitFlags = hir::TypeFlags::IsInterface;
-                            }
-                            const hir::TypeId NomTy = Session.typeTable().findNominal(Def).value_or(Session.typeTable().internNominal(Def, InitFlags));
-                            if (auto LayoutRes = Mod->loadTypeLayout(NomTy); LayoutRes && *LayoutRes != nullptr)
-                            {
-                                const auto* Layout = *LayoutRes;
-                                Ns.ByteSize = Layout->ByteSize;
-                                Ns.ByteAlign = Layout->ByteAlign;
-                                Ns.RequiredAlign = Layout->RequiredAlign;
-                                Ns.IsPacked = Layout->IsPacked;
-                                Ns.IsReprC = Layout->IsReprC;
-                                Ns.IsUnion = Layout->IsUnion;
-                                Ns.EnumStorageKey = EncodeTypeHex(Layout->EnumStorageType);
-                                for (const auto& F : Layout->Fields)
-                                {
-                                    FieldSurface Fl;
-                                    Fl.Name = F.Name != core::NAME_None ? std::string(core::NamePool::instance().text(F.Name)) : "";
-                                    Fl.TypeKey = EncodeTypeHex(F.FieldType);
-                                    Fl.ByteOffset = F.ByteOffset;
-                                    Fl.ByteSize = F.ByteSize;
-                                    Fl.EffectiveAlign = F.EffectiveAlign;
-                                    Fl.IsConst = F.IsConst;
-                                    Fl.IsRef = F.IsRef;
-                                    Fl.IsMutable = F.IsMutableAttr;
-                                    if (auto FHdrRes = Mod->loadDeclHeader(F.FieldDef); FHdrRes && *FHdrRes != nullptr)
-                                    {
-                                        Fl.IsPublic = ((*FHdrRes)->Visibility == frontend::ast::VisibilityKind::Public);
-                                    }
-                                    Ns.Fields.push_back(std::move(Fl));
-                                }
-                            }
-                            const hir::NominalTypeInfo* NomInfo = nullptr;
-                            if (auto InfoRes = Mod->loadNominalTypeInfo(NomTy); InfoRes && *InfoRes != nullptr)
-                            {
-                                NomInfo = *InfoRes;
-                                Ns.BaseClassKey = EncodeTypeHex(NomInfo->DirectBaseType);
-                                for (const hir::TypeId Iface : NomInfo->DirectParentInterfaces)
-                                {
-                                    Ns.DirectParentInterfaceKeys.push_back(EncodeTypeHex(Iface));
-                                }
-                                for (const auto& V : NomInfo->EnumVariants)
-                                {
-                                    Ns.EnumVariants.emplace_back(V.Name != core::NAME_None ? std::string(core::NamePool::instance().text(V.Name)) : "", V.DiscriminantBits);
-                                }
-                                if (Ns.Fields.empty())
-                                {
-                                    for (const auto& F : NomInfo->Fields)
-                                    {
-                                        FieldSurface Fl;
-                                        Fl.Name = F.Name != core::NAME_None ? std::string(core::NamePool::instance().text(F.Name)) : "";
-                                        Fl.TypeKey = EncodeTypeHex(F.FieldType);
-                                        Fl.EffectiveAlign = F.ExplicitAlign;
-                                        Fl.IsConst = F.IsConst;
-                                        Fl.IsRef = F.IsRef;
-                                        Fl.IsMutable = F.IsMutableAttr;
-                                        if (auto FHdrRes = Mod->loadDeclHeader(F.FieldDef); FHdrRes && *FHdrRes != nullptr)
-                                        {
-                                            Fl.IsPublic = ((*FHdrRes)->Visibility == frontend::ast::VisibilityKind::Public);
-                                        }
-                                        Ns.Fields.push_back(std::move(Fl));
-                                    }
-                                }
-                            }
-                            if (Hdr->Kind == sema::SemDeclKind::Class)
-                            {
-                                if (auto VtRes = Mod->loadClassVTable(NomTy); VtRes && *VtRes != nullptr)
-                                {
-                                    for (const auto& Slot : (*VtRes)->MethodSlots)
-                                    {
-                                        Ns.VTableSlotKeys.push_back(core::toLowerHex(KeyEnc.encodeStableDeclKey(Slot.MethodDef)));
-                                    }
-                                }
-                            }
-                            if (NomInfo != nullptr)
-                            {
-                                for (const hir::TypeId Iface : NomInfo->DirectParentInterfaces)
-                                {
-                                    if (auto ItRes = Mod->loadInterfaceTable(NomTy, Iface); ItRes && *ItRes != nullptr)
-                                    {
-                                        std::vector<std::string> Slots;
-                                        for (const auto& Entry : (*ItRes)->MethodImplSlots)
-                                        {
-                                            Slots.push_back(core::toLowerHex(KeyEnc.encodeStableDeclKey(Entry.ImplMethod.MethodDef)));
-                                        }
-                                        Ns.ITableSlotKeys[EncodeTypeHex(Iface)] = std::move(Slots);
-                                    }
-                                }
-                            }
-                        }
-                        Surface.PublicNominals[Key] = std::move(Ns);
-                    }
-                }
+                                                                  if (Hdr->Kind == sema::SemDeclKind::Function)
+                                                                  {
+                                                                      auto FnRes = Mod.loadFunctionDetail(Def);
+                                                                      if (!FnRes || *FnRes == nullptr)
+                                                                      {
+                                                                          return {};
+                                                                      }
+                                                                      const auto* Fn = *FnRes;
+                                                                      FuncSurface Fs;
+                                                                      Fs.ModulePath = std::string(Mod.canonicalPath());
+                                                                      Fs.Name = Name;
+                                                                      Fs.ReceiverTypeKey = EncodeTypeHex(Fn->Signature.CanonicalSig.ReceiverType);
+                                                                      Fs.ReturnTypeKey = EncodeTypeHex(Fn->Signature.CanonicalSig.ReturnType);
+                                                                      Fs.Abi = Fn->Signature.CanonicalSig.Abi;
+                                                                      Fs.IsCVariadic = Fn->Signature.CanonicalSig.IsCVariadic;
+                                                                      Fs.IsNoReturn = Fn->IsNoReturn;
+                                                                      Fs.IsAsync = Hdr->IsAsync;
+                                                                      Fs.IsGenerator = Hdr->IsGenerator;
+                                                                      Fs.ComptimeCallable = Hdr->supportsComptimeCall(Fs.Abi, false);
+                                                                      if (Hdr->DecodedAttrs != nullptr && Hdr->DecodedAttrs->IsLinkExport && Hdr->DecodedAttrs->ExplicitLinkSymbol.has_value())
+                                                                      {
+                                                                          Fs.LinkExportName = *Hdr->DecodedAttrs->ExplicitLinkSymbol;
+                                                                          if (const auto It = ContractByMangled.find(Fs.LinkExportName); It != ContractByMangled.end())
+                                                                          {
+                                                                              Fs.PhysicalContract = It->second;
+                                                                          }
+                                                                      }
+                                                                      for (const auto& P : Fn->Signature.Params)
+                                                                      {
+                                                                          Fs.ParamTypeKeys.push_back(EncodeTypeHex(P.Type));
+                                                                          Fs.ParamNames.push_back(P.Name != core::NAME_None ? std::string(core::NamePool::instance().text(P.Name)) : "");
+                                                                          Fs.ParamAnonymous.push_back(P.IsAnonymous);
+                                                                          Fs.ParamDefaults.push_back(P.DefaultAst != nullptr);
+                                                                          Fs.ParamForward.push_back(P.IsForward);
+                                                                      }
+                                                                      if (Fs.ParamTypeKeys.empty() && !Fn->Signature.CanonicalSig.Params.empty())
+                                                                      {
+                                                                          for (const auto& P : Fn->Signature.CanonicalSig.Params)
+                                                                          {
+                                                                              Fs.ParamTypeKeys.push_back(EncodeTypeHex(P.Type));
+                                                                              Fs.ParamNames.emplace_back();
+                                                                              Fs.ParamAnonymous.push_back(true);
+                                                                              Fs.ParamDefaults.push_back(false);
+                                                                              Fs.ParamForward.push_back(false);
+                                                                          }
+                                                                      }
+                                                                      Surface.PublicFunctions[Key].push_back(std::move(Fs));
+                                                                  }
+                                                                  else if (Hdr->Kind == sema::SemDeclKind::GlobalVar)
+                                                                  {
+                                                                      auto VarRes = Mod.loadVarDetail(Def);
+                                                                      if (!VarRes || *VarRes == nullptr)
+                                                                      {
+                                                                          return {};
+                                                                      }
+                                                                      const auto* Var = *VarRes;
+                                                                      VarSurface Vs;
+                                                                      Vs.ModulePath = std::string(Mod.canonicalPath());
+                                                                      Vs.Name = Name;
+                                                                      Vs.TypeKey = EncodeTypeHex(Var->Type);
+                                                                      Vs.IsConst = (Var->Mutability == frontend::ast::MutabilityKind::Const);
+                                                                      Surface.PublicVars[Key] = std::move(Vs);
+                                                                  }
+                                                                  else if (detail::isInspectableNominalKind(Hdr->Kind))
+                                                                  {
+                                                                      NominalSurface Ns;
+                                                                      Ns.ModulePath = std::string(Mod.canonicalPath());
+                                                                      Ns.Name = Name;
+                                                                      Ns.Kind = Hdr->Kind;
+                                                                      if (!Hdr->IsTemplate)
+                                                                      {
+                                                                          const hir::TypeId NomTy = detail::internNominalForInspection(Session, Def, Hdr->Kind);
+                                                                          if (auto LayoutRes = Mod.loadTypeLayout(NomTy); LayoutRes && *LayoutRes != nullptr)
+                                                                          {
+                                                                              const auto* Layout = *LayoutRes;
+                                                                              Ns.ByteSize = Layout->ByteSize;
+                                                                              Ns.ByteAlign = Layout->ByteAlign;
+                                                                              Ns.RequiredAlign = Layout->RequiredAlign;
+                                                                              Ns.IsPacked = Layout->IsPacked;
+                                                                              Ns.IsReprC = Layout->IsReprC;
+                                                                              Ns.IsUnion = Layout->IsUnion;
+                                                                              Ns.EnumStorageKey = EncodeTypeHex(Layout->EnumStorageType);
+                                                                              for (const auto& F : Layout->Fields)
+                                                                              {
+                                                                                  FieldSurface Fl;
+                                                                                  Fl.Name = F.Name != core::NAME_None ? std::string(core::NamePool::instance().text(F.Name)) : "";
+                                                                                  Fl.TypeKey = EncodeTypeHex(F.FieldType);
+                                                                                  Fl.ByteOffset = F.ByteOffset;
+                                                                                  Fl.ByteSize = F.ByteSize;
+                                                                                  Fl.EffectiveAlign = F.EffectiveAlign;
+                                                                                  Fl.IsConst = F.IsConst;
+                                                                                  Fl.IsRef = F.IsRef;
+                                                                                  Fl.IsMutable = F.IsMutableAttr;
+                                                                                  if (auto FHdrRes = Mod.loadDeclHeader(F.FieldDef); FHdrRes && *FHdrRes != nullptr)
+                                                                                  {
+                                                                                      Fl.IsPublic = ((*FHdrRes)->Visibility == frontend::ast::VisibilityKind::Public);
+                                                                                  }
+                                                                                  Ns.Fields.push_back(std::move(Fl));
+                                                                              }
+                                                                          }
+                                                                          const hir::NominalTypeInfo* NomInfo = nullptr;
+                                                                          if (auto InfoRes = Mod.loadNominalTypeInfo(NomTy); InfoRes && *InfoRes != nullptr)
+                                                                          {
+                                                                              NomInfo = *InfoRes;
+                                                                              Ns.BaseClassKey = EncodeTypeHex(NomInfo->DirectBaseType);
+                                                                              for (const hir::TypeId Iface : NomInfo->DirectParentInterfaces)
+                                                                              {
+                                                                                  Ns.DirectParentInterfaceKeys.push_back(EncodeTypeHex(Iface));
+                                                                              }
+                                                                              for (const auto& V : NomInfo->EnumVariants)
+                                                                              {
+                                                                                  Ns.EnumVariants.emplace_back(V.Name != core::NAME_None ? std::string(core::NamePool::instance().text(V.Name)) : "", V.DiscriminantBits);
+                                                                              }
+                                                                              if (Ns.Fields.empty())
+                                                                              {
+                                                                                  for (const auto& F : NomInfo->Fields)
+                                                                                  {
+                                                                                      FieldSurface Fl;
+                                                                                      Fl.Name = F.Name != core::NAME_None ? std::string(core::NamePool::instance().text(F.Name)) : "";
+                                                                                      Fl.TypeKey = EncodeTypeHex(F.FieldType);
+                                                                                      Fl.EffectiveAlign = F.ExplicitAlign;
+                                                                                      Fl.IsConst = F.IsConst;
+                                                                                      Fl.IsRef = F.IsRef;
+                                                                                      Fl.IsMutable = F.IsMutableAttr;
+                                                                                      if (auto FHdrRes = Mod.loadDeclHeader(F.FieldDef); FHdrRes && *FHdrRes != nullptr)
+                                                                                      {
+                                                                                          Fl.IsPublic = ((*FHdrRes)->Visibility == frontend::ast::VisibilityKind::Public);
+                                                                                      }
+                                                                                      Ns.Fields.push_back(std::move(Fl));
+                                                                                  }
+                                                                              }
+                                                                          }
+                                                                          if (Hdr->Kind == sema::SemDeclKind::Class)
+                                                                          {
+                                                                              if (auto VtRes = Mod.loadClassVTable(NomTy); VtRes && *VtRes != nullptr)
+                                                                              {
+                                                                                  for (const auto& Slot : (*VtRes)->MethodSlots)
+                                                                                  {
+                                                                                      Ns.VTableSlotKeys.push_back(core::toLowerHex(KeyEnc.encodeStableDeclKey(Slot.MethodDef)));
+                                                                                  }
+                                                                              }
+                                                                          }
+                                                                          if (NomInfo != nullptr)
+                                                                          {
+                                                                              for (const hir::TypeId Iface : NomInfo->DirectParentInterfaces)
+                                                                              {
+                                                                                  if (auto ItRes = Mod.loadInterfaceTable(NomTy, Iface); ItRes && *ItRes != nullptr)
+                                                                                  {
+                                                                                      std::vector<std::string> Slots;
+                                                                                      for (const auto& Entry : (*ItRes)->MethodImplSlots)
+                                                                                      {
+                                                                                          Slots.push_back(core::toLowerHex(KeyEnc.encodeStableDeclKey(Entry.ImplMethod.MethodDef)));
+                                                                                      }
+                                                                                      Ns.ITableSlotKeys[EncodeTypeHex(Iface)] = std::move(Slots);
+                                                                                  }
+                                                                              }
+                                                                          }
+                                                                      }
+                                                                      Surface.PublicNominals[Key] = std::move(Ns);
+                                                                  }
+                                                                  return {};
+                                                              });
+            if (!WalkRes)
+            {
+                return std::unexpected(std::move(WalkRes.error()));
             }
 
             return Surface;
@@ -449,7 +427,7 @@ namespace ink::toolchain::inspect
             const auto& NewExp = It->second;
             if (OldExp.SymbolKind != NewExp.SymbolKind)
             {
-                Diffs.push_back({Impact::None, Impact::Breaking, "", SymName, "exported symbol kind changed from " + OldExp.SymbolKind + " to " + NewExp.SymbolKind});
+                Diffs.push_back({Impact::None, Impact::Breaking, "", SymName, "exported symbol kind changed from " + std::string(inkmeta::runtimeSymbolKindName(OldExp.SymbolKind)) + " to " + std::string(inkmeta::runtimeSymbolKindName(NewExp.SymbolKind))});
             }
             else if (OldExp.TypeKeyHex != NewExp.TypeKeyHex || OldExp.IsReadonly != NewExp.IsReadonly || OldExp.ByteSize != NewExp.ByteSize || OldExp.ByteAlign != NewExp.ByteAlign || OldExp.PhysicalContract != NewExp.PhysicalContract)
             {

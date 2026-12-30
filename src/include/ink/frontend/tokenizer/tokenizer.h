@@ -235,6 +235,8 @@ namespace ink::frontend::tokenizer
 
     std::expected<TokenizedBuffer, core::SourceRegistrationError> tryTokenize(FrontendContext& Context, std::string Source, const TokenizeOptions& Options = {});
     TokenizedBuffer tokenizeSource(FrontendContext& Context, core::SourceId Source, const TokenizeOptions& Options = {});
+    // Tokenizes an in-memory source string using an isolated ephemeral frontend context (discarding diagnostics).
+    std::expected<TokenizedBuffer, core::SourceRegistrationError> tokenizeInMemory(std::string VirtualName, std::string SourceText, const TokenizeOptions& Options = {});
 } // namespace ink::frontend::tokenizer
 
 #endif

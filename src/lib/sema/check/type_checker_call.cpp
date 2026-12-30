@@ -89,6 +89,94 @@ namespace ink::sema
             INK_RETURN_IF(!Table.contains(Type), errorExpr<core::DiagnosticKind::SemaInvalidTypeofOperand>(Arg.Span, "no static type"));
             return buildConstantRvalue(Session.constValPool().intern(ComptimeValue::makeMetaType(Table.builtinMetaType(), Type)), Span);
         }
+        const auto ResolveMetaTypeOperand = [&](const frontend::ast::Argument& OperandArg, bool NeedHirExpr) -> std::pair<std::optional<hir::TypeId>, const hir::HirExpr*>
+        {
+            // Check whether argument is a runtime/comptime MetaType value expression first
+            // (e.g. `comptime func f(t: type)`, `ty.resolvedType.value()`, `typeof(x)`, `s.tyField`).
+            const auto IsValueExprNotTypeSyntax = [&](const frontend::ast::Expr* E) -> bool
+            {
+                while (E != nullptr && E->getKind() == frontend::ast::ExprKind::Paren)
+                {
+                    E = frontend::ast::cast<frontend::ast::ParenExpr>(E)->Inner;
+                }
+                INK_RETURN_IF(E == nullptr, false);
+                if (E->getKind() == frontend::ast::ExprKind::Call)
+                {
+                    return true;
+                }
+                const frontend::ast::Expr* Root = E;
+                while (Root != nullptr && Root->getKind() == frontend::ast::ExprKind::MemberAccess)
+                {
+                    Root = frontend::ast::cast<frontend::ast::MemberAccessExpr>(Root)->Base;
+                    while (Root != nullptr && Root->getKind() == frontend::ast::ExprKind::Paren)
+                    {
+                        Root = frontend::ast::cast<frontend::ast::ParenExpr>(Root)->Inner;
+                    }
+                }
+                INK_RETURN_IF(Root == nullptr, false);
+                if (Root->getKind() == frontend::ast::ExprKind::Call)
+                {
+                    return true;
+                }
+                if (const auto* Id = frontend::ast::dynCast<frontend::ast::IdentifierExpr>(Root))
+                {
+                    const auto Lookup = Session.unwrapModuleLoad(Session.nameResolver().lookupUnqualified(CurrentScope, Id->Name, Active->CurrentHygiene, Session.nameResolver().scope(CurrentScope).CurrentOrder));
+                    if (Lookup && Lookup->Kind == LookupOutcomeKind::DependsOnPendingExpansion)
+                    {
+                        Session.queryEngine().recordExpansionWait(Lookup->PendingProducers, CurrentScope, Id->Name, Active->CurrentHygiene, Active->Source, Id->getSourceRange());
+                        return true;
+                    }
+                    if (Lookup && Lookup->Kind == LookupOutcomeKind::Decls && Lookup->Decls.size() == 1U)
+                    {
+                        const auto* Hdr = Session.findLoadedDeclHeader(Lookup->Decls.front());
+                        if (Hdr && (Hdr->Kind == SemDeclKind::LocalVar || Hdr->Kind == SemDeclKind::Param || Hdr->Kind == SemDeclKind::GlobalVar || Hdr->Kind == SemDeclKind::StaticField))
+                        {
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            };
+
+            std::optional<hir::TypeId> KnownType;
+            const hir::HirExpr* HirNode = nullptr;
+            if (IsValueExprNotTypeSyntax(OperandArg.Value))
+            {
+                INK_RETURN_IF(Session.queryEngine().hasPendingExpansionWait(), (std::pair<std::optional<hir::TypeId>, const hir::HirExpr*>{std::nullopt, nullptr}));
+                auto CheckedArg = checkExpr(OperandArg.Value, CurrentScope, Session.typeTable().builtinMetaType(), ExprUse::TypeOperand);
+                if (CheckedArg.isError() || (NeedHirExpr && !CheckedArg.expression()))
+                {
+                    return {std::nullopt, nullptr};
+                }
+                if (CheckedArg.Type != Session.typeTable().builtinMetaType())
+                {
+                    errorExpr<core::DiagnosticKind::SemaTypeMismatch>(OperandArg.Span, "type", formatTypeName(Session, CheckedArg.Type));
+                    return {std::nullopt, nullptr};
+                }
+                HirNode = CheckedArg.expression();
+                if (CheckedArg.ConstValue)
+                {
+                    KnownType = Session.constValPool().get(*CheckedArg.ConstValue).metaTypeValue();
+                }
+                if (NeedHirExpr || KnownType.has_value())
+                {
+                    return {KnownType, HirNode};
+                }
+            }
+            const hir::TypeId Resolved = Types.resolveTypeExpr(OperandArg.Value, CurrentScope, {}, TypePositionKind::GeneralTypeExpr, Active->InstanceKey, true);
+            if (!Resolved.valid() || Resolved == Err.Type)
+            {
+                return {std::nullopt, nullptr};
+            }
+            KnownType = Resolved;
+            if (NeedHirExpr)
+            {
+                const hir::ConstValId MetaVal = Session.constValPool().intern(ComptimeValue::makeMetaType(Session.typeTable().builtinMetaType(), Resolved));
+                HirNode = Active->Builder->buildConstVal(MetaVal, Session.typeTable().builtinMetaType(), hir::PlaceCategory::Rvalue, OperandArg.Span);
+            }
+            return {KnownType, HirNode};
+        };
+
         if (Form.Kind == WellKnownItemKind::TypeInfoSpecialForm || Form.Kind == WellKnownItemKind::DeclShapeSpecialForm || Form.Kind == WellKnownItemKind::RuntimeTypeInfoSpecialForm)
         {
             const bool IsRuntimeHandle = Form.Kind == WellKnownItemKind::RuntimeTypeInfoSpecialForm;
@@ -97,94 +185,6 @@ namespace ink::sema
                 INK_RETURN_IF(!Active->IsComptimeOnly, errorExpr<core::DiagnosticKind::SemaComptimeFuncCalledInRuntime>(Span, std::string(Name)));
             }
             const auto& Arg = CallArgs.front();
-            const auto ResolveMetaTypeOperand = [&](const frontend::ast::Argument& OperandArg, bool NeedHirExpr) -> std::pair<std::optional<hir::TypeId>, const hir::HirExpr*>
-            {
-                // Check whether argument is a runtime/comptime MetaType value expression first
-                // (e.g. `comptime func f(t: type)`, `ty.resolvedType.value()`, `typeof(x)`, `s.tyField`).
-                const auto IsValueExprNotTypeSyntax = [&](const frontend::ast::Expr* E) -> bool
-                {
-                    while (E != nullptr && E->getKind() == frontend::ast::ExprKind::Paren)
-                    {
-                        E = frontend::ast::cast<frontend::ast::ParenExpr>(E)->Inner;
-                    }
-                    INK_RETURN_IF(E == nullptr, false);
-                    if (E->getKind() == frontend::ast::ExprKind::Call)
-                    {
-                        return true;
-                    }
-                    const frontend::ast::Expr* Root = E;
-                    while (Root != nullptr && Root->getKind() == frontend::ast::ExprKind::MemberAccess)
-                    {
-                        Root = frontend::ast::cast<frontend::ast::MemberAccessExpr>(Root)->Base;
-                        while (Root != nullptr && Root->getKind() == frontend::ast::ExprKind::Paren)
-                        {
-                            Root = frontend::ast::cast<frontend::ast::ParenExpr>(Root)->Inner;
-                        }
-                    }
-                    INK_RETURN_IF(Root == nullptr, false);
-                    if (Root->getKind() == frontend::ast::ExprKind::Call)
-                    {
-                        return true;
-                    }
-                    if (const auto* Id = frontend::ast::dynCast<frontend::ast::IdentifierExpr>(Root))
-                    {
-                        const auto Lookup = Session.unwrapModuleLoad(Session.nameResolver().lookupUnqualified(CurrentScope, Id->Name, Active->CurrentHygiene, Session.nameResolver().scope(CurrentScope).CurrentOrder));
-                        if (Lookup && Lookup->Kind == LookupOutcomeKind::DependsOnPendingExpansion)
-                        {
-                            Session.queryEngine().recordExpansionWait(Lookup->PendingProducers, CurrentScope, Id->Name, Active->CurrentHygiene, Active->Source, Id->getSourceRange());
-                            return true;
-                        }
-                        if (Lookup && Lookup->Kind == LookupOutcomeKind::Decls && Lookup->Decls.size() == 1U)
-                        {
-                            const auto* Hdr = Session.findLoadedDeclHeader(Lookup->Decls.front());
-                            if (Hdr && (Hdr->Kind == SemDeclKind::LocalVar || Hdr->Kind == SemDeclKind::Param || Hdr->Kind == SemDeclKind::GlobalVar || Hdr->Kind == SemDeclKind::StaticField))
-                            {
-                                return true;
-                            }
-                        }
-                    }
-                    return false;
-                };
-
-                std::optional<hir::TypeId> KnownType;
-                const hir::HirExpr* HirNode = nullptr;
-                if (IsValueExprNotTypeSyntax(OperandArg.Value))
-                {
-                    INK_RETURN_IF(Session.queryEngine().hasPendingExpansionWait(), (std::pair<std::optional<hir::TypeId>, const hir::HirExpr*>{std::nullopt, nullptr}));
-                    auto CheckedArg = checkExpr(OperandArg.Value, CurrentScope, Session.typeTable().builtinMetaType(), ExprUse::TypeOperand);
-                    if (CheckedArg.isError() || (NeedHirExpr && !CheckedArg.expression()))
-                    {
-                        return {std::nullopt, nullptr};
-                    }
-                    if (CheckedArg.Type != Session.typeTable().builtinMetaType())
-                    {
-                        errorExpr<core::DiagnosticKind::SemaTypeMismatch>(OperandArg.Span, "type", formatTypeName(Session, CheckedArg.Type));
-                        return {std::nullopt, nullptr};
-                    }
-                    HirNode = CheckedArg.expression();
-                    if (CheckedArg.ConstValue)
-                    {
-                        KnownType = Session.constValPool().get(*CheckedArg.ConstValue).metaTypeValue();
-                    }
-                    if (NeedHirExpr || KnownType.has_value())
-                    {
-                        return {KnownType, HirNode};
-                    }
-                }
-                const hir::TypeId Resolved = Types.resolveTypeExpr(OperandArg.Value, CurrentScope, {}, TypePositionKind::GeneralTypeExpr, Active->InstanceKey, true);
-                if (!Resolved.valid() || Resolved == Err.Type)
-                {
-                    return {std::nullopt, nullptr};
-                }
-                KnownType = Resolved;
-                if (NeedHirExpr)
-                {
-                    const hir::ConstValId MetaVal = Session.constValPool().intern(ComptimeValue::makeMetaType(Session.typeTable().builtinMetaType(), Resolved));
-                    HirNode = Active->Builder->buildConstVal(MetaVal, Session.typeTable().builtinMetaType(), hir::PlaceCategory::Rvalue, OperandArg.Span);
-                }
-                return {KnownType, HirNode};
-            };
-
             const auto [KnownTargetType, TypeExprHir] = ResolveMetaTypeOperand(Arg, true);
             INK_RETURN_IF(TypeExprHir == nullptr, Err);
 
@@ -198,9 +198,8 @@ namespace ink::sema
                 {
                     return errorExpr<core::DiagnosticKind::SemaRuntimeTypeInfoMissingReflect>(Span, formatTypeName(Session, *KnownTargetType));
                 }
-                const auto RttiStructDef = Session.wellKnownItems().tryGet(WellKnownItemKind::RuntimeTypeInfoStruct);
-                INK_RETURN_IF(!RttiStructDef, errorExpr<core::DiagnosticKind::SemaUndefinedSymbol>(Span, "std.builtin.RuntimeTypeInfo"));
-                const hir::TypeId RttiTy = Session.typeTable().findNominal(*RttiStructDef).value_or(Session.typeTable().internNominal(*RttiStructDef, hir::TypeFlags::None));
+                const hir::TypeId RttiTy = Session.wellKnownNominalType(WellKnownItemKind::RuntimeTypeInfoStruct);
+                INK_RETURN_IF(!RttiTy.valid(), errorExpr<core::DiagnosticKind::SemaUndefinedSymbol>(Span, "std.builtin.RuntimeTypeInfo"));
                 CheckedExprResult Out;
                 Out.Type = RttiTy;
                 Out.Payload = Active->Builder->buildComptimeTypeQuery(hir::ComptimeTypeQueryKind::RuntimeTypeInfo, TypeExprHir, RttiTy, Active->OwnerModule.Index, std::nullopt, Span);
@@ -209,9 +208,8 @@ namespace ink::sema
             }
 
             const WellKnownItemKind ResultKind = Form.Kind == WellKnownItemKind::TypeInfoSpecialForm ? WellKnownItemKind::TypeInfoStruct : WellKnownItemKind::TypeDeclInfoStruct;
-            const auto ResultDef = Session.wellKnownItems().tryGet(ResultKind);
-            INK_RETURN_IF(!ResultDef, errorExpr<core::DiagnosticKind::SemaUndefinedSymbol>(Span, Form.Kind == WellKnownItemKind::TypeInfoSpecialForm ? "std.builtin.TypeInfo" : "std.builtin.TypeDeclInfo"));
-            const hir::TypeId ResultTy = Session.typeTable().findNominal(*ResultDef).value_or(Session.typeTable().internNominal(*ResultDef, hir::TypeFlags::None));
+            const hir::TypeId ResultTy = Session.wellKnownNominalType(ResultKind);
+            INK_RETURN_IF(!ResultTy.valid(), errorExpr<core::DiagnosticKind::SemaUndefinedSymbol>(Span, Form.Kind == WellKnownItemKind::TypeInfoSpecialForm ? "std.builtin.TypeInfo" : "std.builtin.TypeDeclInfo"));
             const auto QueryKind = Form.Kind == WellKnownItemKind::TypeInfoSpecialForm ? hir::ComptimeTypeQueryKind::TypeInfo : hir::ComptimeTypeQueryKind::DeclShape;
             CheckedExprResult Out;
             Out.Type = ResultTy;
@@ -241,9 +239,8 @@ namespace ink::sema
             if (Form.Kind == WellKnownItemKind::RuntimeTypeOfSpecialForm)
             {
                 const auto OptDef = Session.wellKnownItems().tryGet(WellKnownItemKind::OptionalType);
-                const auto RttiDef = Session.wellKnownItems().tryGet(WellKnownItemKind::RuntimeTypeInfoStruct);
-                INK_RETURN_IF(!OptDef || !RttiDef, errorExpr<core::DiagnosticKind::SemaUndefinedSymbol>(Span, "std.builtin.RuntimeTypeInfo"));
-                const hir::TypeId RttiTy = Session.typeTable().findNominal(*RttiDef).value_or(Session.typeTable().internNominal(*RttiDef, hir::TypeFlags::None));
+                const hir::TypeId RttiTy = Session.wellKnownNominalType(WellKnownItemKind::RuntimeTypeInfoStruct);
+                INK_RETURN_IF(!OptDef || !RttiTy.valid(), errorExpr<core::DiagnosticKind::SemaUndefinedSymbol>(Span, "std.builtin.RuntimeTypeInfo"));
                 hir::TypeId OptRttiTy;
                 const std::array<hir::GenericArg, 1U> OptArgs = {hir::GenericArg::makeType(RttiTy)};
                 const hir::MonomorphKey* OptKey = Session.internMonomorphKey(hir::MonomorphKey{.ParentInstance = nullptr, .TemplateDef = *OptDef, .CanonicalArgs = OptArgs});
@@ -377,66 +374,10 @@ namespace ink::sema
         const auto Protocol = protocolForForm(Form.Kind);
         if (Protocol || Form.Kind == WellKnownItemKind::IsMovableSpecialForm || Form.Kind == WellKnownItemKind::IsUnmanagedSpecialForm)
         {
-            const auto& TraitArg = CallArgs.front();
-            // Probe whether operand is a MetaType value expression (including Paren/MemberAccess/Call) before falling back to type syntax.
-            const auto IsMetaValueExpr = [&](const frontend::ast::Expr* E) -> bool
-            {
-                while (E != nullptr && E->getKind() == frontend::ast::ExprKind::Paren)
-                {
-                    E = frontend::ast::cast<frontend::ast::ParenExpr>(E)->Inner;
-                }
-                INK_RETURN_IF(E == nullptr, false);
-                if (E->getKind() == frontend::ast::ExprKind::Call)
-                {
-                    return true;
-                }
-                const frontend::ast::Expr* Root = E;
-                while (Root != nullptr && Root->getKind() == frontend::ast::ExprKind::MemberAccess)
-                {
-                    Root = frontend::ast::cast<frontend::ast::MemberAccessExpr>(Root)->Base;
-                    while (Root != nullptr && Root->getKind() == frontend::ast::ExprKind::Paren)
-                    {
-                        Root = frontend::ast::cast<frontend::ast::ParenExpr>(Root)->Inner;
-                    }
-                }
-                INK_RETURN_IF(Root == nullptr, false);
-                if (Root->getKind() == frontend::ast::ExprKind::Call)
-                {
-                    return true;
-                }
-                if (const auto* Id = frontend::ast::dynCast<frontend::ast::IdentifierExpr>(Root))
-                {
-                    const auto Lookup = Session.unwrapModuleLoad(Session.nameResolver().lookupUnqualified(CurrentScope, Id->Name, Active->CurrentHygiene, Session.nameResolver().scope(CurrentScope).CurrentOrder));
-                    if (Lookup && Lookup->Kind == LookupOutcomeKind::DependsOnPendingExpansion)
-                    {
-                        Session.queryEngine().recordExpansionWait(Lookup->PendingProducers, CurrentScope, Id->Name, Active->CurrentHygiene, Active->Source, Id->getSourceRange());
-                        return true;
-                    }
-                    if (Lookup && Lookup->Kind == LookupOutcomeKind::Decls && Lookup->Decls.size() == 1U)
-                    {
-                        const auto* Hdr = Session.findLoadedDeclHeader(Lookup->Decls.front());
-                        return Hdr != nullptr && (Hdr->Kind == SemDeclKind::LocalVar || Hdr->Kind == SemDeclKind::Param || Hdr->Kind == SemDeclKind::GlobalVar || Hdr->Kind == SemDeclKind::StaticField);
-                    }
-                }
-                return false;
-            };
-            hir::TypeId Type;
-            if (IsMetaValueExpr(TraitArg.Value))
-            {
-                INK_RETURN_IF(Session.queryEngine().hasPendingExpansionWait(), Err);
-                auto CheckedArg = checkExpr(TraitArg.Value, CurrentScope, Session.typeTable().builtinMetaType(), ExprUse::TypeOperand);
-                INK_RETURN_IF(CheckedArg.isError(), Err);
-                INK_RETURN_IF(CheckedArg.Type != Session.typeTable().builtinMetaType(), errorExpr<core::DiagnosticKind::SemaTypeMismatch>(TraitArg.Span, "type", formatTypeName(Session, CheckedArg.Type)));
-                if (CheckedArg.ConstValue)
-                {
-                    Type = Session.constValPool().get(*CheckedArg.ConstValue).metaTypeValue();
-                }
-            }
-            if (!Type.valid())
-            {
-                Type = Types.resolveTypeExpr(TraitArg.Value, CurrentScope, {}, TypePositionKind::GeneralTypeExpr, Active->InstanceKey, true);
-            }
-            INK_RETURN_IF(!Type.valid() || Type == Err.Type, Err);
+            const auto [KnownType, IgnoredHir] = ResolveMetaTypeOperand(CallArgs.front(), false);
+            static_cast<void>(IgnoredHir);
+            INK_RETURN_IF(!KnownType.has_value() || !KnownType->valid() || *KnownType == Err.Type, Err);
+            const hir::TypeId Type = *KnownType;
             const auto& T = Session.typeTable().get(Type);
             bool Answer = false;
             if (Protocol)
@@ -487,7 +428,7 @@ namespace ink::sema
             INK_RETURN_IF(Operand.isError(), Err);
             INK_RETURN_IF(!Operand.expression(), errorExpr<core::DiagnosticKind::SemaMoveNonMovablePlace>(Span, "untyped expression"));
             const auto& Type = Session.typeTable().get(Operand.Type);
-            INK_RETURN_IF(hir::hasTypeFlag(Type.Flags, hir::TypeFlags::IsNonMovable) || Type.Kind == hir::SemTypeKind::Void || Type.Kind == hir::SemTypeKind::Reference, errorExpr<core::DiagnosticKind::SemaMoveNonMovableType>(Span, sema::formatTypeName(Session, Operand.Type)));
+            INK_RETURN_IF(!hir::isMovableType(Type), errorExpr<core::DiagnosticKind::SemaMoveNonMovableType>(Span, sema::formatTypeName(Session, Operand.Type)));
             if (Operand.Category == hir::PlaceCategory::Rvalue)
             {
                 const auto* Owner = Session.findLoadedDeclHeader(Active->OwnerDef);

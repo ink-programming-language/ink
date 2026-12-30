@@ -2,10 +2,12 @@
 #define INK_CODEGEN_RUNTIME_LAYOUTS_H
 
 #include "ink/codegen/abi_lowering.h"
+#include "ink/hir/layout.h"
 #include "ink/hir/target_helpers.h"
 #include "ink/target/target_context.h"
 
 #include <llvm/IR/DerivedTypes.h>
+#include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Module.h>
 
 #include <algorithm>
@@ -25,10 +27,7 @@ namespace ink::codegen
         return std::uint64_t{1U} << (PointerBits - 1U);
     }
 
-    inline std::uint64_t funcValueStorageBytes(const target::TargetContext& Target) noexcept
-    {
-        return std::max<std::uint64_t>(Target.pointerByteWidth(), Target.functionPointerByteWidth());
-    }
+    using hir::funcValueStorageBytes;
 
     enum class TagStorageSignedState : std::uint8_t
     {
@@ -130,12 +129,11 @@ namespace ink::codegen
         inline constexpr unsigned Len = 1U;
     } // namespace SliceField
 
-    namespace FuncDispatchTableField
-    {
-        inline constexpr unsigned Invoke = 0U;
-        inline constexpr unsigned Destroy = 1U;
-        inline constexpr unsigned TakeInvoke = 2U;
-    } // namespace FuncDispatchTableField
+#define INK_FUNC_DISPATCH_TABLE_FIELDS(F) \
+    F(Invoke, Ptr)                        \
+    F(Destroy, Ptr)                       \
+    F(TakeInvoke, Ptr)
+    INK_DEFINE_RUNTIME_LAYOUT(FuncDispatchTableField, INK_FUNC_DISPATCH_TABLE_FIELDS)
 
 #define INK_TYPE_DESC_FIELDS(F) \
     F(Kind, I32)                \
@@ -258,10 +256,26 @@ namespace ink::codegen
 #undef INK_LAYOUT_ENUM_ITEM
 #undef INK_DEFINE_RUNTIME_LAYOUT
 
-    inline llvm::FunctionCallee getOrDeclareMemcmp(llvm::Module& Mod, llvm::Type* SizeTy)
+    inline llvm::FunctionCallee getOrDeclareMemcmp(llvm::Module& Mod, const target::TargetContext& Target)
     {
-        auto* Sig = AbiLowering::nativeFunctionType(Mod.getContext(), hir::MemoryCompare.Signature, SizeTy->getIntegerBitWidth());
-        return Mod.getOrInsertFunction(hir::MemoryCompare.SymbolName, Sig);
+        const unsigned PointerBits = static_cast<unsigned>(Target.pointerWidth());
+        auto* Sig = AbiLowering::nativeFunctionType(Mod.getContext(), hir::MemoryCompare.Signature, PointerBits);
+        auto Callee = Mod.getOrInsertFunction(hir::MemoryCompare.SymbolName, Sig);
+        if (auto* Fn = llvm::dyn_cast<llvm::Function>(Callee.getCallee()))
+        {
+            Fn->setCallingConv(AbiLowering::toLlvmCallingConv(hir::MemoryCompare.Signature.Abi));
+            AbiLowering::applyNativeExtensions(*Fn, hir::MemoryCompare.Signature, Target);
+        }
+        return Callee;
+    }
+
+    inline llvm::CallInst* emitMemcmpCall(llvm::IRBuilder<>& Builder, llvm::Module& Mod, const target::TargetContext& Target, llvm::Value* Lhs, llvm::Value* Rhs, llvm::Value* Len)
+    {
+        auto Memcmp = getOrDeclareMemcmp(Mod, Target);
+        auto* Call = Builder.CreateCall(Memcmp, {Lhs, Rhs, Len});
+        Call->setCallingConv(AbiLowering::toLlvmCallingConv(hir::MemoryCompare.Signature.Abi));
+        AbiLowering::applyNativeExtensions(*Call, hir::MemoryCompare.Signature, Target);
+        return Call;
     }
 } // namespace ink::codegen
 

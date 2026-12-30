@@ -237,7 +237,7 @@ namespace ink::codegen
                     // The MSVC data marker is emitted by the target printer at end of file on MSVC targets using floating point.
                     if (Context != nullptr && Mod.getTargetTriple().isWindowsMSVCEnvironment())
                     {
-                        const auto Name = Tracker.Target.decorateExternalSymbol("_fltused", target::CallingConvention::DefaultC, false);
+                        const auto Name = Tracker.Target.decorateExternalSymbol(hir::MsvcFloatUsedSymbol, target::CallingConvention::DefaultC, false);
                         if (Context->lookupSymbol(Name) != nullptr)
                         {
                             for (const auto& Fn : Mod)
@@ -249,7 +249,7 @@ namespace ink::codegen
                                                                                                    return containsFloatingPointType(Op->getType());
                                                                                                }))
                                     {
-                                        Tracker.record("_fltused");
+                                        Tracker.record(hir::MsvcFloatUsedSymbol);
                                         return false;
                                     }
                                 }

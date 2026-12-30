@@ -43,7 +43,7 @@ namespace ink::target
 
     enum class TargetArch : std::uint8_t
     {
-#define INK_TARGET_ARCH(Name, Spelling, DefaultPointerWidth, DefaultCpu) Name,
+#define INK_TARGET_ARCH(Name, Spelling, DefaultPointerWidth, DefaultCpu, TripleName) Name,
 #include "ink/target/target.def"
 #undef INK_TARGET_ARCH
     };
@@ -92,7 +92,7 @@ namespace ink::target
     constexpr auto allTargetArches() noexcept
     {
         return std::array{
-#define INK_TARGET_ARCH(Name, Spelling, DefaultPointerWidth, DefaultCpu) TargetArch::Name,
+#define INK_TARGET_ARCH(Name, Spelling, DefaultPointerWidth, DefaultCpu, TripleName) TargetArch::Name,
 #include "ink/target/target.def"
 #undef INK_TARGET_ARCH
         };
@@ -143,8 +143,8 @@ namespace ink::target
     {
         switch (Arch)
         {
-#define INK_TARGET_ARCH(Name, Spelling, DefaultPointerWidth, DefaultCpu) \
-    case TargetArch::Name:                                               \
+#define INK_TARGET_ARCH(Name, Spelling, DefaultPointerWidth, DefaultCpu, TripleName) \
+    case TargetArch::Name:                                                           \
         return Spelling;
 #include "ink/target/target.def"
 #undef INK_TARGET_ARCH
@@ -195,8 +195,8 @@ namespace ink::target
     {
         switch (Arch)
         {
-#define INK_TARGET_ARCH(Name, Spelling, DefaultPointerWidth, DefaultCpu) \
-    case TargetArch::Name:                                               \
+#define INK_TARGET_ARCH(Name, Spelling, DefaultPointerWidth, DefaultCpu, TripleName) \
+    case TargetArch::Name:                                                           \
         return DefaultPointerWidth;
 #include "ink/target/target.def"
 #undef INK_TARGET_ARCH
@@ -208,9 +208,26 @@ namespace ink::target
     {
         switch (Arch)
         {
-#define INK_TARGET_ARCH(Name, Spelling, DefaultPointerWidth, DefaultCpu) \
-    case TargetArch::Name:                                               \
+#define INK_TARGET_ARCH(Name, Spelling, DefaultPointerWidth, DefaultCpu, TripleName) \
+    case TargetArch::Name:                                                           \
         return DefaultCpu;
+#include "ink/target/target.def"
+#undef INK_TARGET_ARCH
+        }
+        return {};
+    }
+
+    constexpr std::string_view targetArchTripleName(TargetArch Arch, ByteOrder Order = ByteOrder::LittleEndian) noexcept
+    {
+        if (Arch == TargetArch::AArch64 && Order == ByteOrder::BigEndian)
+        {
+            return "aarch64_be";
+        }
+        switch (Arch)
+        {
+#define INK_TARGET_ARCH(Name, Spelling, DefaultPointerWidth, DefaultCpu, TripleName) \
+    case TargetArch::Name:                                                           \
+        return TripleName;
 #include "ink/target/target.def"
 #undef INK_TARGET_ARCH
         }
@@ -263,6 +280,7 @@ namespace ink::target
     };
 
     bool isSupportedRiscVAbiForArch(TargetArch Arch, std::string_view Flag) noexcept;
+    bool isRiscVHardFloatDoubleAbiName(std::string_view Flag) noexcept;
     RiscVAbiValidation validateRiscVAbiFlags(TargetArch Arch, std::span<const std::string> AbiFlags) noexcept;
 
     struct TargetContextMetadata

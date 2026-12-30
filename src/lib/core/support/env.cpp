@@ -1,6 +1,7 @@
 #include "ink/core/support/env.h"
 
 #include "ink/core/config.h"
+#include "ink/core/support/expected.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/core/support/native_path.h"
 
@@ -55,5 +56,28 @@ namespace ink::core
         auto Raw = readEnvUtf8Raw(Name);
         INK_RETURN_IF(!Raw || Raw->empty(), std::nullopt);
         return Raw;
+    }
+
+    std::expected<std::optional<std::filesystem::path>, std::string> resolveDefaultInkHomeDir()
+    {
+        if (const auto InkHome = readEnvUtf8("INK_HOME"); InkHome.has_value())
+        {
+            auto Home = pathFromUtf8(*InkHome);
+            INK_RETURN_UNEXPECTED_IF(!Home || Home->empty(), "invalid INK_HOME");
+            return std::move(*Home);
+        }
+#if INK_PLATFORM_WINDOWS
+        const auto UserHome = readEnvUtf8("USERPROFILE");
+#else
+        const auto UserHome = readEnvUtf8("HOME");
+#endif
+        if (UserHome.has_value())
+        {
+            if (auto Home = pathFromUtf8(*UserHome); Home && !Home->empty())
+            {
+                return *Home / ".ink";
+            }
+        }
+        return std::nullopt;
     }
 } // namespace ink::core

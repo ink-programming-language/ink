@@ -8,6 +8,7 @@
 #include "ink/toolchain/fmt/doc_ir.h"
 #include "ink/toolchain/fmt/source_formatter.h"
 
+#include "ink/core/support/file_update.h"
 #include "ink/core/support/native_path.h"
 
 #include <fstream>

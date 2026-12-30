@@ -2,6 +2,7 @@
 #define INK_SEMA_SESSION_SEMA_SESSION_H
 
 #include "ink/core/diagnostic/lint_overrides.h"
+#include "ink/core/name/module_names.h"
 #include "ink/core/support/cancellation.h"
 #include "ink/core/support/hash.h"
 #include "ink/frontend/ast/ast_context.h"
@@ -89,7 +90,7 @@ namespace ink::sema
     {
             core::CancellationToken Cancel;
             std::string CurrentPackageName;
-            std::string PackageSemVer = "0.1.0";
+            std::string PackageSemVer = std::string(core::DefaultPackageSemVer);
             std::string PackageRootDir;
             bool IsExecutableRoot = false;
             bool IsUnitTestBuild = false;
@@ -275,6 +276,8 @@ namespace ink::sema
             bool isDerivedOrSameClass(hir::TypeId Candidate, hir::TypeId Base) const noexcept;
             bool implementsInterface(hir::TypeId Type, hir::TypeId Iface) const noexcept;
             hir::TypeId wellKnownNominalType(WellKnownItemKind Kind);
+            hir::TypeId requireWellKnownNominalType(WellKnownItemKind Kind);
+            const hir::NominalTypeInfo* ensureSliceNominalInfo(hir::TypeId SliceType);
             void recordUnitTest(UnitTestEntry Entry);
             std::span<const UnitTestEntry> unitTests() const noexcept;
             void storeInstantiatedAttrs(hir::DefId Def, const hir::MonomorphKey* Instance, std::span<const AppliedAttribute> AppliedAttrs, const DeclAttrSummary* DecodedAttrs);
@@ -326,6 +329,8 @@ namespace ink::sema
             using BorrowedQuoteLoader = std::function<std::expected<CodeFragmentId, ModuleLoadError>(const frontend::ast::QuoteSubstitution&, bool)>;
             void bindBorrowedQuoteContext(const frontend::ast::ASTContext& Owner, BorrowedQuoteLoader Load);
             const CodeSubstitutionSlot* findCodeSubstitution(const frontend::ast::QuoteSubstitution& Substitution, bool IsDynamicIdent);
+            std::optional<hir::ConstValId> findBoundSplicePayload(const frontend::ast::QuoteSubstitution& Substitution, bool IsDynamicIdent);
+            std::optional<ComptimeValue> findBoundSpliceValue(const frontend::ast::QuoteSubstitution& Substitution, bool IsDynamicIdent);
 
             void setOnDemandTemplateSkeletonBuilder(std::function<const TemplateSkeleton*(hir::DefId)> Builder);
             void storeTemplateSkeleton(hir::DefId TemplateDef, TemplateSkeleton Skeleton);

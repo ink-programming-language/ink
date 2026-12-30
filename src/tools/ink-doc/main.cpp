@@ -7,6 +7,7 @@
 #include "ink/core/diagnostic/tool_exit_code.h"
 #include "ink/core/source/source_manager.h"
 #include "ink/core/support/native_path.h"
+#include "ink/core/support/subprocess.h"
 #include "ink/core/support/version.h"
 #include "ink/frontend/context.h"
 #include "ink/frontend/tokenizer/tokenizer.h"
@@ -19,6 +20,7 @@
 #include "ink/toolchain/workspace/workspace_graph.h"
 
 #include <spdlog/logger.h>
+#include <spdlog/sinks/ostream_sink.h>
 #include <spdlog/sinks/stdout_sinks.h>
 
 #include <algorithm>
@@ -443,13 +445,38 @@ int main(int Argc, char** Argv)
     {
         OutDir = *Opts.OutDir;
     }
-    else if (!Opts.Plan.TargetDir.empty())
-    {
-        OutDir = ink::toolchain::driver::pathToUtf8(ink::core::validatedPath(Opts.Plan.TargetDir) / "doc");
-    }
     else
     {
-        OutDir = ink::toolchain::driver::pathToUtf8(ink::core::validatedPath(Graph.RootSpec.WorkspaceRootDir) / "target" / "doc");
+        const std::optional<std::string> ExplicitTargetDir = Opts.Plan.TargetDir.empty() ? std::nullopt : std::optional<std::string>(Opts.Plan.TargetDir);
+        auto TargetDirRes = ws::resolveWorkspaceTargetDir(ExplicitTargetDir, Opts.Plan.ExplicitManifestPath, Cwd, Graph.RootSpec.WorkspaceRootDir);
+        if (!TargetDirRes)
+        {
+            AllDiags.push_back(std::move(TargetDirRes.error()));
+            emitDiagnostics(ErrLog, DiagSources, AllDiags, Common.ErrorStyle, Common.Color);
+            return ink::core::mergeBatchExitCode(AllDiags, false);
+        }
+        OutDir = ink::toolchain::driver::pathToUtf8(ink::core::validatedPath(*TargetDirRes) / "doc");
+    }
+
+    std::ofstream TraceFile;
+    std::shared_ptr<spdlog::logger> TraceLog;
+    if (Common.Verbose && Common.LogFile.has_value())
+    {
+        TraceFile.open(ink::core::validatedPath(*Common.LogFile), std::ios::app | std::ios::binary);
+        if (!TraceFile)
+        {
+            AllDiags.push_back(ink::toolchain::cli::invalidOption("--log-file", "could not open log file"));
+            emitDiagnostics(ErrLog, DiagSources, AllDiags, Common.ErrorStyle, Common.Color);
+            return ToolExitCode::InvocationFailed;
+        }
+        auto FileSink = std::make_shared<spdlog::sinks::ostream_sink_mt>(TraceFile);
+        TraceLog = std::make_shared<spdlog::logger>("ink_doc_trace", FileSink);
+        TraceLog->set_pattern("%v");
+    }
+    if (Common.Verbose)
+    {
+        auto& VerboseLog = TraceLog != nullptr ? *TraceLog : ErrLog;
+        VerboseLog.info("ink-doc: rendering {} package(s) into {}", RenderPackages.size(), OutDir);
     }
 
     auto Renderer = dg::createDocRenderer(Opts.Format, Opts.ExternHtmlRootUrls);
@@ -472,6 +499,18 @@ int main(int Argc, char** Argv)
         const fs::path IndexPath = ink::core::validatedPath(OutDir) / "index.html";
 #if defined(_WIN32)
         ShellExecuteW(nullptr, L"open", IndexPath.wstring().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+#elif defined(__APPLE__)
+        ink::core::SubprocessOptions OpenOpts;
+        OpenOpts.Executable = fs::path("open");
+        OpenOpts.Args = {drv::pathToUtf8(IndexPath)};
+        OpenOpts.ResolveInPath = true;
+        static_cast<void>(ink::core::runSubprocess(OpenOpts));
+#else
+        ink::core::SubprocessOptions OpenOpts;
+        OpenOpts.Executable = fs::path("xdg-open");
+        OpenOpts.Args = {drv::pathToUtf8(IndexPath)};
+        OpenOpts.ResolveInPath = true;
+        static_cast<void>(ink::core::runSubprocess(OpenOpts));
 #endif
     }
 

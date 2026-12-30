@@ -425,7 +425,6 @@ namespace
             {
                 return reportSingleError(ErrLog, Common, cli::invalidOption(Parsed->Positionals.front(), "unexpected positional argument"));
             }
-            static_cast<void>(AllowDirty);
             if (PubOpts.DryRun)
             {
                 PubOpts.BuildOptions.WriteLockfile = false;
@@ -436,9 +435,19 @@ namespace
             {
                 return reportSingleError(ErrLog, Common, std::move(GraphRes.error()));
             }
+            if (!AllowDirty && !PubOpts.DryRun && ink::core::isPathInDirtyGitWorktree(ink::core::validatedPath(GraphRes->RootSpec.WorkspaceRootDir)))
+            {
+                return reportSingleError(ErrLog, Common, ink::core::makeDiagnostic<DiagnosticKind::WorkspaceCacheIoFailed>({}, GraphRes->RootSpec.WorkspaceRootDir, "refusing to publish from a dirty VCS worktree (pass --allow-dirty to override)"));
+            }
             if (PubOpts.OutputDir.empty() && !PubOpts.DryRun)
             {
-                PubOpts.OutputDir = utf8Path(ink::core::validatedPath(GraphRes->RootSpec.WorkspaceRootDir) / "target" / "publish");
+                const std::optional<std::string> ExplicitTargetDir = PubOpts.BuildOptions.TargetDir.empty() ? std::nullopt : std::optional<std::string>(PubOpts.BuildOptions.TargetDir);
+                auto TargetDirRes = ws::resolveWorkspaceTargetDir(ExplicitTargetDir, PubOpts.BuildOptions.ExplicitManifestPath, Common.WorkingDirectory, GraphRes->RootSpec.WorkspaceRootDir);
+                if (!TargetDirRes)
+                {
+                    return reportSingleError(ErrLog, Common, std::move(TargetDirRes.error()));
+                }
+                PubOpts.OutputDir = utf8Path(ink::core::validatedPath(*TargetDirRes) / "publish");
             }
             ink::core::SourceManager Sources;
             ink::core::CollectingDiagnosticConsumer Collector;
@@ -711,46 +720,11 @@ namespace
         std::vector<std::string> ForwardArgs;
         ForwardArgs.reserve(SubArgs.size());
 
-        auto ForwardFlag = [&ForwardArgs](std::string_view Name, bool* MarkPassThrough = nullptr)
-        {
-            return [&ForwardArgs, Flag = std::string(Name), MarkPassThrough]() -> std::expected<void, Diagnostic>
-            {
-                if (MarkPassThrough != nullptr)
-                {
-                    *MarkPassThrough = true;
-                }
-                ForwardArgs.push_back(Flag);
-                return {};
-            };
-        };
-        auto ForwardValue = [&ForwardArgs](std::string_view Name)
-        {
-            return [&ForwardArgs, Flag = std::string(Name)](std::string_view Val) -> std::expected<void, Diagnostic>
-            {
-                ForwardArgs.push_back(Flag);
-                ForwardArgs.emplace_back(Val);
-                return {};
-            };
-        };
-
         bool IgnoredWorkspace = false;
         cli::OptionParser FmtDispatch("Usage: ink fmt [OPTIONS] [FILES_OR_DIRS...]");
         FmtDispatch.repeatableString("-p,--package", "<PKG>", SelectedPackages, "Format selected workspace package");
         FmtDispatch.flag("--workspace,--all", IgnoredWorkspace, "Format all workspace members");
-        FmtDispatch.flag("--stdin", ForwardFlag("--stdin", &PassThrough));
-        FmtDispatch.flag("-h,--help", ForwardFlag("--help", &PassThrough));
-        FmtDispatch.flag("-V,--version", ForwardFlag("--version", &PassThrough));
-        FmtDispatch.flag("-v,--verbose", ForwardFlag("--verbose"));
-        FmtDispatch.flag("--check", ForwardFlag("--check"));
-        FmtDispatch.flag("--diff", ForwardFlag("--diff"));
-        FmtDispatch.value("--error-format", "<FMT>", ForwardValue("--error-format"));
-        FmtDispatch.value("--color", "<POLICY>", ForwardValue("--color"));
-        FmtDispatch.value("--log-file", "<PATH>", ForwardValue("--log-file"));
-        FmtDispatch.value("--config", "<PATH>", ForwardValue("--config"));
-        FmtDispatch.value("--range", "<RANGE>", ForwardValue("--range"));
-        FmtDispatch.value("--indent-width", "<N>", ForwardValue("--indent-width"));
-        FmtDispatch.value("--max-width", "<N>", ForwardValue("--max-width"));
-        FmtDispatch.value("--brace-style", "<STYLE>", ForwardValue("--brace-style"));
+        cli::registerFmtForwardOptions(FmtDispatch, ForwardArgs, PassThrough);
 
         auto Parsed = FmtDispatch.parse(SubArgs, cli::OptionParseOptions{.CaptureDoubleDashTail = true, .AllowUnknownOptions = true});
         if (!Parsed)

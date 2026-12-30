@@ -1,5 +1,6 @@
 #include "ink/inkmeta/package_metadata_store.h"
 
+#include "ink/core/config.h"
 #include "ink/core/diagnostic/diagnostic_consumer.h"
 #include "ink/core/diagnostic/diagnostic_engine.h"
 #include "ink/core/name/name_pool.h"
@@ -36,7 +37,7 @@
 #include <set>
 #include <unordered_set>
 
-#if defined(_WIN32)
+#if INK_PLATFORM_WINDOWS
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -80,20 +81,6 @@ namespace ink::inkmeta
             return Uuid;
         }
 
-        std::filesystem::path toFsPath(std::string_view Text)
-        {
-            if (auto Parsed = core::pathFromUtf8(Text))
-            {
-                return std::move(*Parsed);
-            }
-            return std::filesystem::path(std::string(Text));
-        }
-
-        std::string pathToUtf8(const std::filesystem::path& Path)
-        {
-            return core::pathToUtf8(Path).value_or(Path.string());
-        }
-
         MetaError makeIoStoreError(MetaIoStage Stage, std::string_view ArtifactPath, std::string Message, std::error_code NativeError = {})
         {
             MetaError Err;
@@ -103,6 +90,21 @@ namespace ink::inkmeta
             Err.Message = std::move(Message);
             Err.NativeError = NativeError;
             return Err;
+        }
+
+        std::expected<std::filesystem::path, MetaError> toFsPath(std::string_view Text, MetaIoStage Stage)
+        {
+            auto Parsed = core::pathFromUtf8(Text);
+            if (!Parsed)
+            {
+                return std::unexpected(makeIoStoreError(Stage, Text, "invalid UTF-8 file path"));
+            }
+            return std::move(*Parsed);
+        }
+
+        std::string pathToUtf8(const std::filesystem::path& Path)
+        {
+            return core::pathToUtf8(Path).value_or("<invalid path>");
         }
 
         // Cross-process advisory lock file scoped to a manifest path.
@@ -118,7 +120,12 @@ namespace ink::inkmeta
 
                 static std::expected<PublicationFileLock, MetaError> acquire(std::string_view ManifestPath)
                 {
-                    const std::filesystem::path Path = toFsPath(ManifestPath);
+                    auto PathRes = toFsPath(ManifestPath, MetaIoStage::AcquirePublicationLock);
+                    if (!PathRes)
+                    {
+                        return std::unexpected(std::move(PathRes.error()));
+                    }
+                    const std::filesystem::path& Path = *PathRes;
                     const std::filesystem::path Parent = Path.has_parent_path() ? Path.parent_path() : std::filesystem::path(".");
                     std::error_code Ec;
                     std::filesystem::create_directories(Parent, Ec);
@@ -126,7 +133,12 @@ namespace ink::inkmeta
                     {
                         return std::unexpected(makeIoStoreError(MetaIoStage::AcquirePublicationLock, ManifestPath, "failed to create manifest directory: " + Ec.message(), Ec));
                     }
-                    const std::filesystem::path LockPath = Parent / toFsPath(pathToUtf8(Path.filename()) + ".publock");
+                    auto LockLeaf = toFsPath(pathToUtf8(Path.filename()) + ".publock", MetaIoStage::AcquirePublicationLock);
+                    if (!LockLeaf)
+                    {
+                        return std::unexpected(std::move(LockLeaf.error()));
+                    }
+                    const std::filesystem::path LockPath = Parent / *LockLeaf;
                     auto Acquired = core::ScopedFileLock::acquireExclusive(LockPath);
                     if (!Acquired)
                     {
@@ -258,7 +270,7 @@ namespace ink::inkmeta
     {
             std::string Path;
             std::filesystem::path NativePath;
-#if defined(_WIN32)
+#if INK_PLATFORM_WINDOWS
             HANDLE Handle = INVALID_HANDLE_VALUE;
 #else
             int Fd = -1;
@@ -283,9 +295,14 @@ namespace ink::inkmeta
             Lease->Impl->Active = true;
             return Lease;
         }
-        const std::filesystem::path Manifest = toFsPath(ManifestPath);
+        auto ManifestRes = toFsPath(ManifestPath, MetaIoStage::AcquireReadLease);
+        if (!ManifestRes)
+        {
+            return std::unexpected(std::move(ManifestRes.error()));
+        }
+        const std::filesystem::path& Manifest = *ManifestRes;
         const std::filesystem::path Parent = Manifest.has_parent_path() ? Manifest.parent_path() : std::filesystem::path(".");
-        const std::filesystem::path LeaseDir = Parent / ".inkmeta.leases";
+        const std::filesystem::path LeaseDir = Parent / LeaseDirName;
         std::error_code Ec;
         std::filesystem::create_directories(LeaseDir, Ec);
         if (Ec)
@@ -302,7 +319,7 @@ namespace ink::inkmeta
         Lease->Impl->Path = LeaseUtf8;
         Lease->Impl->NativePath = LeaseFile;
 
-#if defined(_WIN32)
+#if INK_PLATFORM_WINDOWS
         HANDLE Handle = CreateFileW(LeaseFile.native().c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
         if (Handle == INVALID_HANDLE_VALUE)
         {
@@ -322,6 +339,57 @@ namespace ink::inkmeta
         return Lease;
     }
 
+    std::unordered_set<std::string> GenerationLease::collectActiveLeasedUuids(const std::filesystem::path& ManifestDir)
+    {
+        std::unordered_set<std::string> Active;
+        const std::filesystem::path LeaseDir = ManifestDir / LeaseDirName;
+        std::error_code Ec;
+        if (!std::filesystem::is_directory(LeaseDir, Ec) || Ec)
+        {
+            return Active;
+        }
+        for (const auto& Entry : std::filesystem::directory_iterator(LeaseDir, Ec))
+        {
+            if (Ec)
+            {
+                break;
+            }
+            if (!Entry.is_regular_file(Ec) || Ec)
+            {
+                Ec.clear();
+                continue;
+            }
+            const auto NameRes = core::pathToUtf8(Entry.path().filename());
+            if (!NameRes)
+            {
+                continue;
+            }
+            const std::string& Name = *NameRes;
+            if (Name.size() >= 32U && (Name.ends_with(".lease") || Name.ends_with(".writing")))
+            {
+                const std::string_view Prefix = std::string_view(Name).substr(0U, 32U);
+                if (core::parseFixedHex<16U>(Prefix, false).has_value())
+                {
+#if INK_PLATFORM_WINDOWS
+                    // GenerationLease opens with FILE_FLAG_DELETE_ON_CLOSE without FILE_SHARE_WRITE.
+                    // If a stale crash-left file can be opened exclusively for write, it is no longer held.
+                    if (Name.ends_with(".lease"))
+                    {
+                        HANDLE Probe = CreateFileW(Entry.path().c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                        if (Probe != INVALID_HANDLE_VALUE)
+                        {
+                            CloseHandle(Probe);
+                            continue;
+                        }
+                    }
+#endif
+                    Active.emplace(Prefix);
+                }
+            }
+        }
+        return Active;
+    }
+
     std::string_view GenerationLease::leasePath() const noexcept
     {
         return Impl ? std::string_view(Impl->Path) : std::string_view{};
@@ -338,7 +406,7 @@ namespace ink::inkmeta
         {
             return;
         }
-#if defined(_WIN32)
+#if INK_PLATFORM_WINDOWS
         if (Impl->Handle != INVALID_HANDLE_VALUE)
         {
             CloseHandle(Impl->Handle);
@@ -379,9 +447,14 @@ namespace ink::inkmeta
             return std::unexpected(std::move(Lock.error()));
         }
 
-        const std::filesystem::path ManifestFs = toFsPath(OutputInkMetaPath);
+        auto ManifestFsRes = toFsPath(OutputInkMetaPath, MetaIoStage::ReserveOutput);
+        if (!ManifestFsRes)
+        {
+            return std::unexpected(std::move(ManifestFsRes.error()));
+        }
+        const std::filesystem::path& ManifestFs = *ManifestFsRes;
         const std::filesystem::path ManifestDir = ManifestFs.has_parent_path() ? ManifestFs.parent_path() : std::filesystem::path(".");
-        const std::filesystem::path LeaseDir = ManifestDir / ".inkmeta.leases";
+        const std::filesystem::path LeaseDir = ManifestDir / GenerationLease::LeaseDirName;
         std::error_code Ec;
         std::filesystem::create_directories(LeaseDir, Ec);
         if (Ec)
@@ -389,7 +462,12 @@ namespace ink::inkmeta
             return std::unexpected(makeIoStoreError(MetaIoStage::ReserveOutput, OutputInkMetaPath, "failed to create publication lease directory: " + Ec.message(), Ec));
         }
 
-        const std::filesystem::path CodeBase = toFsPath(OutputCodeArtifactPath);
+        auto CodeBaseRes = toFsPath(OutputCodeArtifactPath, MetaIoStage::ReserveOutput);
+        if (!CodeBaseRes)
+        {
+            return std::unexpected(std::move(CodeBaseRes.error()));
+        }
+        const std::filesystem::path& CodeBase = *CodeBaseRes;
         if (!OutputCodeArtifactPath.empty() && CodeBase.has_parent_path())
         {
             std::filesystem::create_directories(CodeBase.parent_path(), Ec);
@@ -408,7 +486,12 @@ namespace ink::inkmeta
             {
                 const std::string Stem = pathToUtf8(CodeBase.stem());
                 const std::string Ext = pathToUtf8(CodeBase.extension());
-                ReservedCode = (CodeBase.has_parent_path() ? CodeBase.parent_path() : std::filesystem::path(".")) / toFsPath(Stem + "." + UuidHex + Ext);
+                auto ReservedLeaf = toFsPath(Stem + "." + UuidHex + Ext, MetaIoStage::ReserveOutput);
+                if (!ReservedLeaf)
+                {
+                    return std::unexpected(std::move(ReservedLeaf.error()));
+                }
+                ReservedCode = (CodeBase.has_parent_path() ? CodeBase.parent_path() : std::filesystem::path(".")) / *ReservedLeaf;
                 if (std::filesystem::exists(ReservedCode, Ec))
                 {
                     continue;
@@ -463,7 +546,10 @@ namespace ink::inkmeta
         }
         if (!Data->Committed && !Data->ReservedCodeArtifactPath.empty())
         {
-            std::filesystem::remove(toFsPath(Data->ReservedCodeArtifactPath), Ignored);
+            if (const auto ReservedPath = core::pathFromUtf8(Data->ReservedCodeArtifactPath))
+            {
+                std::filesystem::remove(*ReservedPath, Ignored);
+            }
         }
     }
 

@@ -243,6 +243,17 @@ namespace ink::inkmeta
         {
             return Session.findExpandedContainer(TargetDef, nullptr);
         }
+        struct ScopedHydrationGuard final
+        {
+                std::unordered_set<std::uint32_t>& Set;
+                std::uint32_t Key;
+
+                ~ScopedHydrationGuard()
+                {
+                    Set.erase(Key);
+                }
+        };
+        const ScopedHydrationGuard HydrationGuard{ActiveShapeHydration, Local->RecordIndex};
 
         const sema::ModuleId OwnerMod{TargetDef.ModuleIndex};
         sema::ScopeId ParentScope = getOrCreateModuleRootScope(Session, OwnerMod);
@@ -261,7 +272,6 @@ namespace ink::inkmeta
                 auto SkelRes = decodeOrGetTemplateSkeleton(Session, *TplRef, TargetDef);
                 if (!SkelRes)
                 {
-                    ActiveShapeHydration.erase(Local->RecordIndex);
                     return std::unexpected(std::move(SkelRes.error()));
                 }
                 Skel = *SkelRes;
@@ -301,7 +311,6 @@ namespace ink::inkmeta
                 auto ChildDef = resolveWireEntityRef(Session, W);
                 if (!ChildDef)
                 {
-                    ActiveShapeHydration.erase(Local->RecordIndex);
                     return std::unexpected(std::move(ChildDef.error()));
                 }
                 Children.push_back(*ChildDef);
@@ -554,7 +563,6 @@ namespace ink::inkmeta
             sema::SemaSession::MetadataHydrationGuard Guard(Session);
             Session.storeExpandedContainer(TargetDef, nullptr, std::move(Cont));
         }
-        ActiveShapeHydration.erase(Local->RecordIndex);
         return Session.findExpandedContainer(TargetDef, nullptr);
     }
 

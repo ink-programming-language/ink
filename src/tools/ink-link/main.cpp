@@ -11,9 +11,11 @@
 #include "ink/toolchain/driver/program_linker.h"
 
 #include <spdlog/logger.h>
+#include <spdlog/sinks/ostream_sink.h>
 #include <spdlog/sinks/stdout_sinks.h>
 
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <optional>
 #include <string>
@@ -91,16 +93,41 @@ int main(int Argc, char** Argv)
         }
         else
         {
-            ProgramLinker Linker(Diagnostics);
-            auto Linked = Linker.linkProgram(*Parsed);
-            if (!Linked)
+            std::ofstream TraceFile;
+            std::shared_ptr<spdlog::logger> TraceLog;
+            if (Parsed->Verbose && Parsed->LogFile.has_value())
             {
-                ExitCode = classifyDiagnosticExitCode(Linked.error());
-                Diagnostics.report(std::move(Linked.error()));
+                TraceFile.open(validatedPath(*Parsed->LogFile), std::ios::app | std::ios::binary);
+                if (!TraceFile)
+                {
+                    Diagnostics.report(ink::toolchain::cli::invalidOption("--log-file", "could not open log file"));
+                    ExitCode = ToolExitCode::InvocationFailed;
+                }
+                else
+                {
+                    auto FileSink = std::make_shared<spdlog::sinks::ostream_sink_mt>(TraceFile);
+                    TraceLog = std::make_shared<spdlog::logger>("ink_link_trace", FileSink);
+                    TraceLog->set_pattern("%v");
+                }
             }
-            else if (Linked->Status == LinkStatus::Cancelled)
+            if (ExitCode == ToolExitCode::Success)
             {
-                ExitCode = ToolExitCode::Cancelled;
+                if (Parsed->Verbose)
+                {
+                    auto& VerboseLog = TraceLog != nullptr ? *TraceLog : *StderrLog;
+                    VerboseLog.info("ink-link: linking {} package(s) -> {}", Parsed->ParticipatingPackages.size(), Parsed->OutputPath);
+                }
+                ProgramLinker Linker(Diagnostics);
+                auto Linked = Linker.linkProgram(*Parsed);
+                if (!Linked)
+                {
+                    ExitCode = classifyDiagnosticExitCode(Linked.error());
+                    Diagnostics.report(std::move(Linked.error()));
+                }
+                else if (Linked->Status == LinkStatus::Cancelled)
+                {
+                    ExitCode = ToolExitCode::Cancelled;
+                }
             }
         }
     }

@@ -3,6 +3,7 @@
 
 #include <cstdio>
 #include <iomanip>
+#include <locale>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -104,6 +105,7 @@ namespace ink::toolchain::testing
                 {
                     const auto C = countOutcomes(Result);
                     std::ostringstream Os;
+                    Os.imbue(std::locale::classic());
                     Os << "running " << Result.Outcomes.size() << " test(s)\n";
                     for (const auto& O : Result.Outcomes)
                     {
@@ -224,6 +226,7 @@ namespace ink::toolchain::testing
                 {
                     const auto C = countOutcomes(Result);
                     std::ostringstream Os;
+                    Os.imbue(std::locale::classic());
                     Os << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
                     Os << "<testsuite name=\"ink-test\" tests=\"" << Result.Outcomes.size() << "\" failures=\"" << C.Failed << "\" skipped=\"" << C.Skipped << "\" complete=\"" << (Result.Cancelled ? "false" : "true") << "\" cancelled=\"" << (Result.Cancelled ? "true" : "false") << "\" time=\"" << std::fixed << std::setprecision(6) << (static_cast<double>(C.TotalMicros) / 1'000'000.0) << "\">\n";
                     for (const auto& O : Result.Outcomes)

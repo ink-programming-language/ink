@@ -225,10 +225,26 @@ namespace ink::toolchain::driver
             INK_TRY_ASSIGN(auto Target, TargetSpecResolver::resolve(Request.TargetInput));
             const std::optional<std::string_view> ExplicitVer = Request.ExplicitInkVersion ? std::optional<std::string_view>(*Request.ExplicitInkVersion) : std::nullopt;
             INK_TRY_ASSIGN(auto Limits, Request.LimitOverrides.resolve(Request.Environment, ExplicitVer));
+            const auto HasExplicitDep = [&](std::string_view PkgName) -> bool
+            {
+                return std::ranges::any_of(Request.ExternDeps, [&](const DriverExternDep& D)
+                                           {
+                                               return D.PackageName == PkgName;
+                                           });
+            };
             std::optional<ResolvedSysroot> Sysroot;
             if (Emits.stage() >= EmitStage::Sema && (Request.ExplicitSysroot || Request.ExecutablePath || (Request.EnvInkSysroot && !Request.EnvInkSysroot->empty())))
             {
-                INK_TRY_ASSIGN(Sysroot, SysrootLocator::locate({Request.ExplicitSysroot, Request.EnvInkSysroot, Request.ExecutablePath, Target.NormalizedTriple}));
+                SysrootLocateOptions LocateOpts;
+                LocateOpts.ExplicitSysroot = Request.ExplicitSysroot;
+                LocateOpts.EnvInkSysroot = Request.EnvInkSysroot;
+                LocateOpts.ExecutablePath = Request.ExecutablePath;
+                LocateOpts.NormalizedTriple = Target.NormalizedTriple;
+                if (Request.BootstrapMode == DriverBootstrapMode::NoCore && Request.ExplicitSysroot.has_value() && !HasExplicitDep(core::BuiltinModulePath))
+                {
+                    LocateOpts.BootstrapMode = Request.BootstrapMode;
+                }
+                INK_TRY_ASSIGN(Sysroot, SysrootLocator::locate(LocateOpts));
             }
 
             frontend::preprocessor::PreprocessorStandardOptions PreprocOpts;
@@ -255,31 +271,17 @@ namespace ink::toolchain::driver
 
             // Assemble dependency closure: auto-mounted bootstrap packages + explicit --extern / --extern-transitive.
             std::vector<codegen::DependencyInput> Dependencies;
-            const auto HasExplicitDep = [&](std::string_view PkgName) -> bool
-            {
-                return std::ranges::any_of(Request.ExternDeps, [&](const DriverExternDep& D)
-                                           {
-                                               return D.PackageName == PkgName;
-                                           });
-            };
             if (Emits.stage() >= EmitStage::Sema)
             {
                 const bool NeedBuiltin = (Request.BootstrapMode != DriverBootstrapMode::BuildingBuiltin);
                 const bool NeedCore = (Request.BootstrapMode == DriverBootstrapMode::Normal || Request.BootstrapMode == DriverBootstrapMode::BuildingStdConcurrency);
-                if (NeedBuiltin && !HasExplicitDep("std.builtin"))
+                if (NeedBuiltin && !HasExplicitDep(core::BuiltinModulePath) && Sysroot && Sysroot->BuiltinInkMetaPath)
                 {
-                    if (Sysroot && Sysroot->BuiltinInkMetaPath)
-                    {
-                        Dependencies.push_back({"std.builtin", pathToUtf8(*Sysroot->BuiltinInkMetaPath), true});
-                    }
-                    else if (Request.BootstrapMode == DriverBootstrapMode::NoCore && Request.ExplicitSysroot.has_value())
-                    {
-                        return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverSysrootNotFound>({}, pathToUtf8(Sysroot->TargetLibDir / "meta" / "std.builtin.inkmeta"), "required bootstrap package 'std.builtin.inkmeta' not found in sysroot"));
-                    }
+                    Dependencies.push_back({std::string(core::BuiltinModulePath), pathToUtf8(*Sysroot->BuiltinInkMetaPath), true});
                 }
-                if (NeedCore && !HasExplicitDep("std.core") && Sysroot && Sysroot->CoreInkMetaPath)
+                if (NeedCore && !HasExplicitDep(core::CoreModulePath) && Sysroot && Sysroot->CoreInkMetaPath)
                 {
-                    Dependencies.push_back({"std.core", pathToUtf8(*Sysroot->CoreInkMetaPath), true});
+                    Dependencies.push_back({std::string(core::CoreModulePath), pathToUtf8(*Sysroot->CoreInkMetaPath), true});
                 }
                 for (const auto& Ext : Request.ExternDeps)
                 {

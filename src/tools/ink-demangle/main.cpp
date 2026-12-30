@@ -15,8 +15,10 @@
 #include "ink/toolchain/inspect/meta_inspector.h"
 
 #include <spdlog/logger.h>
+#include <spdlog/sinks/ostream_sink.h>
 #include <spdlog/sinks/stdout_sinks.h>
 
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -212,8 +214,30 @@ int main(int Argc, char** Argv)
         }
         else
         {
+            std::ofstream TraceFile;
+            std::shared_ptr<spdlog::logger> TraceLog;
+            if (Common.Verbose && Common.LogFile.has_value())
+            {
+                TraceFile.open(validatedPath(*Common.LogFile), std::ios::app | std::ios::binary);
+                if (!TraceFile)
+                {
+                    Diagnostics.report(cli::invalidOption("--log-file", "could not open log file"));
+                    ExitCode = ToolExitCode::InvocationFailed;
+                }
+                else
+                {
+                    auto FileSink = std::make_shared<spdlog::sinks::ostream_sink_mt>(TraceFile);
+                    TraceLog = std::make_shared<spdlog::logger>("ink_demangle_trace", FileSink);
+                    TraceLog->set_pattern("%v");
+                }
+            }
+            if (ExitCode == ToolExitCode::Success && Common.Verbose)
+            {
+                auto& VerboseLog = TraceLog != nullptr ? *TraceLog : *StderrLog;
+                VerboseLog.info("ink-demangle: symbols={} metadata={}", Parsed->Positionals.size(), MetaPaths.size());
+            }
             std::unique_ptr<InkMetaSymbolLookup> Lookup;
-            if (!MetaPaths.empty())
+            if (ExitCode == ToolExitCode::Success && !MetaPaths.empty())
             {
                 auto Built = buildDetailedSymbolLookup(MetaPaths);
                 if (!Built)

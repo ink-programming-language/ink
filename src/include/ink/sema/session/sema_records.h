@@ -62,30 +62,9 @@ namespace ink::sema
 
     namespace MetaTargetBit
     {
-        inline constexpr std::uint64_t Struct = std::uint64_t{1U} << 0U;
-        inline constexpr std::uint64_t Class = std::uint64_t{1U} << 1U;
-        inline constexpr std::uint64_t Union = std::uint64_t{1U} << 2U;
-        inline constexpr std::uint64_t Enum = std::uint64_t{1U} << 3U;
-        inline constexpr std::uint64_t Interface = std::uint64_t{1U} << 4U;
-        inline constexpr std::uint64_t TypeAlias = std::uint64_t{1U} << 5U;
-        inline constexpr std::uint64_t Extend = std::uint64_t{1U} << 6U;
-        inline constexpr std::uint64_t Attribute = std::uint64_t{1U} << 7U;
-        inline constexpr std::uint64_t Decorator = std::uint64_t{1U} << 8U;
-        inline constexpr std::uint64_t TopLevelVar = std::uint64_t{1U} << 9U;
-        inline constexpr std::uint64_t TopLevelFunc = std::uint64_t{1U} << 10U;
-        inline constexpr std::uint64_t Field = std::uint64_t{1U} << 11U;
-        inline constexpr std::uint64_t MemberFunc = std::uint64_t{1U} << 12U;
-        inline constexpr std::uint64_t InterfaceFunc = std::uint64_t{1U} << 13U;
-        inline constexpr std::uint64_t LocalFunc = std::uint64_t{1U} << 14U;
-        inline constexpr std::uint64_t EnumCase = std::uint64_t{1U} << 15U;
-        inline constexpr std::uint64_t MemberType = std::uint64_t{1U} << 16U;
-        inline constexpr std::uint64_t MemberTypeAlias = std::uint64_t{1U} << 17U;
-        inline constexpr std::uint64_t LocalType = std::uint64_t{1U} << 18U;
-        inline constexpr std::uint64_t LocalTypeAlias = std::uint64_t{1U} << 19U;
-        inline constexpr std::uint64_t Import = std::uint64_t{1U} << 20U;
-        inline constexpr std::uint64_t FuncType = std::uint64_t{1U} << 21U;
-        inline constexpr std::uint64_t Lambda = std::uint64_t{1U} << 22U;
-        inline constexpr std::uint64_t FuncBody = std::uint64_t{1U} << 23U;
+#define INK_META_TARGET_SINGLE_ENUM(Name, Ordinal) inline constexpr std::uint64_t Name = std::uint64_t{1U} << Ordinal;
+#include "ink/sema/session/builtin_meta_enums.def"
+#undef INK_META_TARGET_SINGLE_ENUM
         inline constexpr std::uint64_t LocalVar = std::uint64_t{1U} << 24U;
         inline constexpr std::uint64_t ControlSyntax = std::uint64_t{1U} << 32U;
 

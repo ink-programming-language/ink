@@ -125,14 +125,9 @@ namespace ink::toolchain::workspace
 
         std::expected<void, core::Diagnostic> checkAllowedLockKeys(const formats::TomlTable& Tab, std::initializer_list<std::string_view> Allowed, std::string_view LockfilePath, std::string_view Context)
         {
-            for (const auto& [K, V] : Tab)
+            if (const auto Unexpected = formats::findUnexpectedTomlKey(Tab, std::span<const std::string_view>(Allowed.begin(), Allowed.size())))
             {
-                (void)V;
-                const bool Ok = std::ranges::any_of(Allowed, [&](std::string_view A)
-                                                    {
-                                                        return A == K;
-                                                    });
-                INK_RETURN_UNEXPECTED_IF(!Ok, lockError(LockfilePath, "unrecognized field '" + K + "' in " + std::string(Context)));
+                return std::unexpected(lockError(LockfilePath, "unrecognized field '" + std::string(*Unexpected) + "' in " + std::string(Context)));
             }
             return {};
         }

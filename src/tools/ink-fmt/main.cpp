@@ -6,6 +6,7 @@
 #include "ink/core/diagnostic/tool_exit_code.h"
 #include "ink/core/source/source_manager.h"
 #include "ink/core/support/file_io.h"
+#include "ink/core/support/file_update.h"
 #include "ink/core/support/native_path.h"
 #include "ink/core/support/version.h"
 #include "ink/toolchain/cli/arguments.h"
@@ -13,11 +14,13 @@
 #include "ink/toolchain/fmt/source_formatter.h"
 
 #include <spdlog/logger.h>
+#include <spdlog/sinks/ostream_sink.h>
 #include <spdlog/sinks/stdout_sinks.h>
 
 #include <algorithm>
 #include <charconv>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -96,11 +99,11 @@ int main(int Argc, char** Argv)
 
     cli::OptionParser Parser("Usage: ink-fmt [OPTIONS] [FILES_OR_DIRS...]");
     cli::registerCommonOptions(Parser, Common);
-    Parser.flag("--check", CheckOnly, "Check formatting without modifying files (INK-L0001 on diff)");
-    Parser.flag("--diff", PrintDiff, "Print unified diff to stdout without modifying files");
-    Parser.flag("--stdin", ReadStdin, "Read source from stdin and write formatted output to stdout");
-    Parser.optionalString("--config", "<PATH>", ConfigPath, "Load explicit .inkfmt.toml configuration file");
-    Parser.value("--range", "<START_LINE:END_LINE>", [&LineRange](std::string_view V) -> std::expected<void, ink::core::Diagnostic>
+    Parser.flag(cli::FmtCliOptionNames::Check, CheckOnly, "Check formatting without modifying files (INK-L0001 on diff)");
+    Parser.flag(cli::FmtCliOptionNames::Diff, PrintDiff, "Print unified diff to stdout without modifying files");
+    Parser.flag(cli::FmtCliOptionNames::Stdin, ReadStdin, "Read source from stdin and write formatted output to stdout");
+    Parser.optionalString(cli::FmtCliOptionNames::Config, "<PATH>", ConfigPath, "Load explicit .inkfmt.toml configuration file");
+    Parser.value(cli::FmtCliOptionNames::Range, "<START_LINE:END_LINE>", [&LineRange](std::string_view V) -> std::expected<void, ink::core::Diagnostic>
                  {
                      const auto Colon = V.find(':');
                      std::size_t S = 0U;
@@ -122,9 +125,9 @@ int main(int Argc, char** Argv)
                      return {};
                  },
                  "Format only the inclusive 1-based line range");
-    Parser.optionalUint32("--indent-width", "<N>", OverrideIndent, "Override indent width", 1U, 16U);
-    Parser.optionalUint32("--max-width", "<N>", OverrideMaxWidth, "Override max line width", 20U);
-    Parser.value("--brace-style", "<same-line|allman>", [&OverrideBrace](std::string_view V) -> std::expected<void, ink::core::Diagnostic>
+    Parser.optionalUint32(cli::FmtCliOptionNames::IndentWidth, "<N>", OverrideIndent, "Override indent width", 1U, 16U);
+    Parser.optionalUint32(cli::FmtCliOptionNames::MaxWidth, "<N>", OverrideMaxWidth, "Override max line width", 20U);
+    Parser.value(cli::FmtCliOptionNames::BraceStyle, "<same-line|allman>", [&OverrideBrace](std::string_view V) -> std::expected<void, ink::core::Diagnostic>
                  {
                      const auto Parsed = fmtlib::parseBraceStyle(V);
                      if (!Parsed)
@@ -166,7 +169,29 @@ int main(int Argc, char** Argv)
         return ToolExitCode::Success;
     }
 
+    std::ofstream TraceFile;
+    std::shared_ptr<spdlog::logger> TraceLog;
+    if (Common.Verbose && Common.LogFile.has_value())
+    {
+        TraceFile.open(ink::core::validatedPath(*Common.LogFile), std::ios::app | std::ios::binary);
+        if (!TraceFile)
+        {
+            DiagEngine.report(cli::invalidOption("--log-file", "could not open log file"));
+            auto Diags = Collector.takeDiagnostics();
+            emitDiagnostics(ErrLog, Sources, Diags, Common.ErrorStyle, Common.Color);
+            return ToolExitCode::InvocationFailed;
+        }
+        auto FileSink = std::make_shared<spdlog::sinks::ostream_sink_mt>(TraceFile);
+        TraceLog = std::make_shared<spdlog::logger>("ink_fmt_trace", FileSink);
+        TraceLog->set_pattern("%v");
+    }
+    auto& VerboseLog = TraceLog != nullptr ? *TraceLog : ErrLog;
+
     const auto& InputPaths = ParseRes->Positionals;
+    if (Common.Verbose)
+    {
+        VerboseLog.info("ink-fmt: mode={} inputs={}", ReadStdin ? "stdin" : "files", InputPaths.size());
+    }
 
     fmtlib::FormatConfig BaseConfig;
     if (ConfigPath.has_value())
@@ -240,7 +265,12 @@ int main(int Argc, char** Argv)
         {
             if (Res.Changed)
             {
-                OutLog.info("{}", fmtlib::SourceFormatter::buildUnifiedDiff("<stdin>", Text, Res.FormattedUtf8));
+                std::string Diff = fmtlib::SourceFormatter::buildUnifiedDiff("<stdin>", Text, Res.FormattedUtf8);
+                if (!Diff.empty() && Diff.back() == '\n')
+                {
+                    Diff.pop_back();
+                }
+                OutLog.info("{}", Diff);
             }
         }
         else

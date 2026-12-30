@@ -3,6 +3,7 @@
 
 #include "ink/codegen/backend_emitter.h"
 #include "ink/codegen/codegen_options.h"
+#include "ink/core/name/module_names.h"
 #include "ink/core/config/request_config.h"
 #include "ink/core/diagnostic/diagnostic.h"
 #include "ink/core/support/cancellation.h"
@@ -74,7 +75,7 @@ namespace ink::codegen
     struct PackageBuildOptions
     {
             std::string PackageName;
-            std::string PackageSemVer = "0.1.0";
+            std::string PackageSemVer = std::string(core::DefaultPackageSemVer);
             std::string PackageRootDir;
             std::vector<std::string> SourceFilePaths;
             // Optional explicit source mapping; when empty, derived from SourceFilePaths + PackageRootDir.

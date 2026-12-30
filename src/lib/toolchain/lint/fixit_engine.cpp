@@ -4,6 +4,7 @@
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/support/file_io.h"
+#include "ink/core/support/file_update.h"
 #include "ink/core/support/native_path.h"
 #include "ink/core/support/sha256.h"
 #include "ink/core/support/subprocess.h"
@@ -12,7 +13,9 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <span>
 #include <sstream>
+#include <unordered_set>
 
 namespace ink::toolchain::lint
 {
@@ -56,54 +59,6 @@ namespace ink::toolchain::lint
             std::error_code Ec;
             return core::atomicReplaceFile(Staged, Target, Ec);
         }
-
-        // Check if target directory sits inside a dirty Git worktree (only when AllowDirtyWorkspace == false).
-        bool isInsideDirtyGitRepo(const fs::path& TargetFile)
-        {
-            std::error_code Ec;
-            fs::path Cur = TargetFile.has_parent_path() ? TargetFile.parent_path() : fs::current_path(Ec);
-            bool FoundGit = false;
-            while (!Cur.empty())
-            {
-                if (fs::exists(Cur / ".git", Ec) && !Ec)
-                {
-                    FoundGit = true;
-                    break;
-                }
-                if (Ec)
-                {
-                    return true;
-                }
-                const fs::path Parent = Cur.parent_path();
-                if (Parent == Cur)
-                {
-                    break;
-                }
-                Cur = Parent;
-            }
-            if (!FoundGit)
-            {
-                return false;
-            }
-
-            const auto RepoUtf8 = core::pathToUtf8(Cur);
-            const auto TargetUtf8 = core::pathToUtf8(TargetFile);
-            if (!RepoUtf8 || !TargetUtf8)
-            {
-                return true;
-            }
-            core::SubprocessOptions Opts;
-            Opts.Executable = fs::path("git");
-            Opts.Args = {"-C", *RepoUtf8, "status", "--porcelain", "--", *TargetUtf8};
-            Opts.ResolveInPath = true;
-            Opts.CaptureStdout = true;
-            Opts.MergeStderrIntoStdout = true;
-            Opts.NoWindow = true;
-            Opts.TimeoutMillis = 5000U;
-            const auto Res = core::runSubprocess(Opts);
-            return Res.SpawnFailed || Res.TimedOut || Res.ExitCode != 0 || !Res.Stdout.empty();
-        }
-
     } // namespace
 
     std::expected<std::string, core::Diagnostic> FixItEngine::computeFileDigestHex(std::string_view CanonicalPath)
@@ -158,6 +113,8 @@ namespace ink::toolchain::lint
         // 2. Verify baseline digests, VCS clean status (unless --allow-dirty), non-overlapping sorted spans, and build proposed new contents!
         std::map<std::string, std::string> OriginalContents;
         std::map<std::string, fs::path> Targets;
+        std::vector<fs::path> TargetPathsForVcs;
+        std::map<fs::path, std::string> DisplayPathByFs;
         core::PhysicalFileSet Identities;
         std::map<std::string, std::string> NewContents;
         std::map<std::string, std::string> NewDigests;
@@ -172,10 +129,23 @@ namespace ink::toolchain::lint
                 return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolLintFixConflict>({}, FilePath, "invalid or aliased fix target"));
             }
             Targets.emplace(FilePath, TargetFs);
-            if (!AllowDirtyWorkspace && isInsideDirtyGitRepo(TargetFs))
+            TargetPathsForVcs.push_back(TargetFs);
+            DisplayPathByFs.try_emplace(TargetFs, FilePath);
+        }
+
+        if (!AllowDirtyWorkspace)
+        {
+            if (const auto Dirty = core::findDirtyPathInGitWorktrees(TargetPathsForVcs))
             {
-                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolLintFixConflict>({}, FilePath, "refusing to apply fixes in dirty VCS worktree (pass --allow-dirty to override VCS check)"));
+                const auto It = DisplayPathByFs.find(*Dirty);
+                const std::string Display = It != DisplayPathByFs.end() ? It->second : core::pathToUtf8(*Dirty).value_or("<unavailable>");
+                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolLintFixConflict>({}, Display, "refusing to apply fixes in dirty VCS worktree (pass --allow-dirty to override VCS check)"));
             }
+        }
+
+        for (auto& [FilePath, Edits] : EditsByFile)
+        {
+            const fs::path& TargetFs = Targets.at(FilePath);
 
             auto BytesRes = readFileBytes(TargetFs, FilePath);
             if (!BytesRes)
@@ -231,10 +201,14 @@ namespace ink::toolchain::lint
 
         // Validate the whole snapshot, including dependencies and configuration with no proposed edits.
         auto CurrentExpectedDigests = Batch.FileDigests;
-        const auto ValidateSnapshot = [&]() -> std::expected<void, core::Diagnostic>
+        const auto ValidateSnapshot = [&](bool SkipAlreadyVerifiedTargets) -> std::expected<void, core::Diagnostic>
         {
             for (const auto& [Path, Expected] : CurrentExpectedDigests)
             {
+                if (SkipAlreadyVerifiedTargets && EditsByFile.contains(Path))
+                {
+                    continue;
+                }
                 auto Actual = computeFileDigestHex(Path);
                 if (!Actual)
                 {
@@ -259,7 +233,7 @@ namespace ink::toolchain::lint
             }
             return {};
         };
-        if (auto Valid = ValidateSnapshot(); !Valid)
+        if (auto Valid = ValidateSnapshot(true); !Valid)
         {
             return std::unexpected(std::move(Valid.error()));
         }
@@ -366,7 +340,7 @@ namespace ink::toolchain::lint
             {
                 return std::unexpected(RollbackCommitted("injected replacement failure at '" + St.TargetPath + "'"));
             }
-            if (!ValidateSnapshot())
+            if (!ValidateSnapshot(false))
             {
                 return std::unexpected(RollbackCommitted("batch inputs changed before replacing '" + St.TargetPath + "'"));
             }
@@ -392,7 +366,7 @@ namespace ink::toolchain::lint
             }
         }
 
-        if (!ValidateSnapshot())
+        if (!ValidateSnapshot(false))
         {
             return std::unexpected(RollbackCommitted("batch inputs changed during final validation"));
         }
@@ -472,12 +446,54 @@ namespace ink::toolchain::lint
         class VerificationObserver final : public sema::MemberBindingObserver
         {
             public:
-                void onCommittedAccess(const sema::SemaSession&, core::SourceId, const frontend::ast::MemberAccessExpr&, core::Name, const hir::MonomorphKey*, const sema::CheckedExprResult&, const sema::CheckedExprResult&, std::optional<hir::DefId>, const sema::DirectCallPlan*, std::optional<hir::HirIntrinsicKind>) override
+                explicit VerificationObserver(std::span<const ChainEntry> ExpectedItems)
+                    : Expected(ExpectedItems)
                 {
-                    ++ObservedCount;
                 }
 
-                std::size_t ObservedCount = 0U;
+                void onCommittedAccess(const sema::SemaSession& Session, core::SourceId Source, const frontend::ast::MemberAccessExpr& Access, core::Name MemberName, const hir::MonomorphKey*, const sema::CheckedExprResult&, const sema::CheckedExprResult&, std::optional<hir::DefId>, const sema::DirectCallPlan*, std::optional<hir::HirIntrinsicKind>) override
+                {
+                    const std::string_view ObservedName = MemberName != core::NAME_None ? core::NamePool::instance().text(MemberName) : std::string_view{};
+                    std::optional<std::string> SourcePath;
+                    if (Source.valid())
+                    {
+                        if (const auto Buf = Session.context().sourceManager().findSource(Source); Buf != nullptr)
+                        {
+                            SourcePath = core::normalizeForwardSlashes(std::string(Buf->name()));
+                        }
+                    }
+                    for (std::size_t I = 0U; I < Expected.size(); ++I)
+                    {
+                        const auto& Item = Expected[I];
+                        if (!Item.MemberName.empty() && ObservedName != Item.MemberName)
+                        {
+                            continue;
+                        }
+                        if (SourcePath.has_value() && !Item.FilePath.empty() && *SourcePath != core::normalizeForwardSlashes(Item.FilePath))
+                        {
+                            continue;
+                        }
+                        if (Access.getSourceRange().isValid())
+                        {
+                            const std::size_t Begin = Access.getSourceRange().getBegin().getByteOffset();
+                            const std::size_t End = Access.getSourceRange().getEnd().getByteOffset();
+                            if (Item.DotOffset < Begin || Item.DotOffset >= End)
+                            {
+                                continue;
+                            }
+                        }
+                        MatchedIndices.insert(I);
+                    }
+                }
+
+                bool allMatched() const noexcept
+                {
+                    return !Expected.empty() && MatchedIndices.size() == Expected.size();
+                }
+
+            private:
+                std::span<const ChainEntry> Expected;
+                std::unordered_set<std::size_t> MatchedIndices;
         };
 
         std::vector<LintFinding> Findings;
@@ -502,13 +518,13 @@ namespace ink::toolchain::lint
             bool VerifiedMachineApplicable = false;
             if (!HasOptionalOrGenerated && !Trial.FileEdits.empty() && Recheck)
             {
-                VerificationObserver Observer;
+                VerificationObserver Observer(Items);
                 auto CheckRes = Recheck(Trial, Observer);
                 if (!CheckRes)
                 {
                     return std::unexpected(std::move(CheckRes.error()));
                 }
-                VerifiedMachineApplicable = *CheckRes && Observer.ObservedCount > 0U;
+                VerifiedMachineApplicable = *CheckRes && Observer.allMatched();
             }
 
             Trial.MachineApplicable = VerifiedMachineApplicable;

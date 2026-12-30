@@ -487,7 +487,16 @@ namespace ink::toolchain::ffigen
                         return {};
                     }
                     const int NumArgs = clang_getNumArgTypes(FnTy);
-                    std::string Out = "func_ptr(";
+                    std::string Out;
+                    const CXCallingConv Cc = clang_getFunctionTypeCallingConv(FnTy);
+                    if (Cc == CXCallingConv_X86StdCall || Cc == CXCallingConv_X86FastCall || Cc == CXCallingConv_X86VectorCall)
+                    {
+                        const hir::AbiKind Kind = Cc == CXCallingConv_X86StdCall ? hir::AbiKind::StdCall : (Cc == CXCallingConv_X86FastCall ? hir::AbiKind::FastCall : hir::AbiKind::VectorCall);
+                        Out.append("#[abi(\"");
+                        Out.append(hir::describeAbi(Kind).DisplayName);
+                        Out.append("\")] ");
+                    }
+                    Out.append("func_ptr(");
                     for (int I = 0; I < NumArgs; ++I)
                     {
                         if (I > 0)

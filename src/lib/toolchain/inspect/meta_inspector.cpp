@@ -1,4 +1,5 @@
 #include "ink/toolchain/inspect/meta_inspector.h"
+#include "metadata_surface_walker.h"
 
 #include "ink/core/diagnostic/diagnostic_engine.h"
 #include "ink/core/name/name_pool.h"
@@ -18,6 +19,7 @@
 
 #include <algorithm>
 #include <iomanip>
+#include <locale>
 #include <map>
 #include <sstream>
 #include <unordered_map>
@@ -273,6 +275,7 @@ namespace ink::toolchain::inspect
         }
 
         std::ostringstream Out;
+        Out.imbue(std::locale::classic());
 
         Out << "InkMeta v" << H.FormatMajor << "." << H.FormatMinor << " (" << H.FileSize << " bytes)\n";
         Out << "Package: " << M.PackageName << " " << M.PackageSemVer << " [" << core::toLowerHex(M.BuildUuid) << "]\n";
@@ -344,29 +347,10 @@ namespace ink::toolchain::inspect
             return std::unexpected(std::move(GenSyms.error()));
         }
 
-        for (std::size_t I = 0U; I < Session.moduleCount(); ++I)
-        {
-            sema::ModuleInterface* Mod = Session.getModule(sema::ModuleId{static_cast<std::uint32_t>(I)});
-            if (Mod == nullptr || Mod->packageName() != TargetStore.packageName())
-            {
-                continue;
-            }
-            auto Exported = Mod->allExportedDecls();
-            if (!Exported)
-            {
-                return std::unexpected(inkmeta::MetaError{inkmeta::MetaErrorKind::InvalidRecordPayload, Exported.error().Message, std::string(TargetStore.artifactPath())});
-            }
-            for (const hir::DefId Def : *Exported)
-            {
-                auto Hdr = Mod->loadDeclHeader(Def);
-                if (!Hdr)
-                {
-                    return std::unexpected(inkmeta::MetaError{inkmeta::MetaErrorKind::InvalidRecordPayload, Hdr.error().Message, std::string(TargetStore.artifactPath())});
-                }
-            }
-        }
-
-        return {};
+        return detail::forEachPackageExportedDecl(Session, TargetStore, std::nullopt, true, [](sema::ModuleInterface&, hir::DefId, const sema::SemDeclHeader*) -> std::expected<void, inkmeta::MetaError>
+                                                  {
+                                                      return {};
+                                                  });
     }
 
     std::expected<std::string, inkmeta::MetaError> InkMetaInspector::dumpStore(inkmeta::PackageStoreRegistry& Registry, inkmeta::PackageMetadataStore& TargetStore, const MetaDumpOptions& Options)
@@ -398,114 +382,91 @@ namespace ink::toolchain::inspect
         std::vector<std::string> ITableLines;
         std::vector<std::string> HirBlocks;
 
-        for (std::size_t I = 0U; I < Session.moduleCount(); ++I)
+        auto WalkRes = detail::forEachPackageExportedDecl(Session, TargetStore, Options.FilterModulePath, false, [&](sema::ModuleInterface& Mod, hir::DefId Def, const sema::SemDeclHeader* Hdr) -> std::expected<void, inkmeta::MetaError>
+                                                          {
+                                                              if (Hdr == nullptr)
+                                                              {
+                                                                  return {};
+                                                              }
+                                                              const std::string DeclName = Hdr->Name != core::NAME_None ? std::string(core::NamePool::instance().text(Hdr->Name)) : "<anon>";
+                                                              if (!matchesFilter(DeclName, Options.FilterSymbolPattern))
+                                                              {
+                                                                  return {};
+                                                              }
+                                                              std::string KindStr = "decl";
+                                                              std::string DetailStr;
+                                                              if (Hdr->Kind == sema::SemDeclKind::Function)
+                                                              {
+                                                                  KindStr = "func";
+                                                                  if (auto FnRes = Mod.loadFunctionDetail(Def); FnRes && *FnRes != nullptr)
+                                                                  {
+                                                                      DetailStr = formatFunctionSignatureOnly(Session, (*FnRes)->Signature.CanonicalSig);
+                                                                  }
+                                                                  if (Options.IncludeHirBodies)
+                                                                  {
+                                                                      const sema::BodyLookupKey Key{Def, nullptr, 0U, hir::SynthLifecycleTag::None};
+                                                                      if (auto BodyRes = Mod.loadEvaluatableBody(Key); BodyRes && *BodyRes != nullptr)
+                                                                      {
+                                                                          HirBlocks.push_back(HirTextPrinter::printFunctionBody(Session, **BodyRes));
+                                                                      }
+                                                                  }
+                                                              }
+                                                              else if (Hdr->Kind == sema::SemDeclKind::GlobalVar)
+                                                              {
+                                                                  KindStr = "var";
+                                                                  if (auto VarRes = Mod.loadVarDetail(Def); VarRes && *VarRes != nullptr)
+                                                                  {
+                                                                      DetailStr = HirTextPrinter::formatType(Session, (*VarRes)->Type);
+                                                                  }
+                                                              }
+                                                              else if (detail::isInspectableNominalKind(Hdr->Kind))
+                                                              {
+                                                                  KindStr = Hdr->Kind == sema::SemDeclKind::Struct ? "struct" : (Hdr->Kind == sema::SemDeclKind::Class ? "class" : (Hdr->Kind == sema::SemDeclKind::Union ? "union" : (Hdr->Kind == sema::SemDeclKind::Enum ? "enum" : "interface")));
+                                                                  if (!Hdr->IsTemplate)
+                                                                  {
+                                                                      const hir::TypeId NomType = detail::internNominalForInspection(Session, Def, Hdr->Kind);
+                                                                      if (Options.IncludeLayouts || WantAll)
+                                                                      {
+                                                                          if (auto LayoutRes = Mod.loadTypeLayout(NomType); LayoutRes && *LayoutRes != nullptr)
+                                                                          {
+                                                                              const auto* Layout = *LayoutRes;
+                                                                              std::ostringstream L;
+                                                                              L << Mod.canonicalPath() << "." << DeclName << ": size=" << Layout->ByteSize << " align=" << Layout->ByteAlign << " fields=" << Layout->Fields.size();
+                                                                              for (const auto& F : Layout->Fields)
+                                                                              {
+                                                                                  L << " [" << (F.Name != core::NAME_None ? core::NamePool::instance().text(F.Name) : "_") << "@" << F.ByteOffset << ":" << F.ByteSize << "]";
+                                                                              }
+                                                                              LayoutLines.push_back(std::move(L).str());
+                                                                          }
+                                                                      }
+                                                                      if (Options.IncludeVTables && Hdr->Kind == sema::SemDeclKind::Class)
+                                                                      {
+                                                                          if (auto VtRes = Mod.loadClassVTable(NomType); VtRes && *VtRes != nullptr)
+                                                                          {
+                                                                              VTableLines.push_back(std::string(Mod.canonicalPath()) + "." + DeclName + ": vtable slots=" + std::to_string((*VtRes)->MethodSlots.size()));
+                                                                          }
+                                                                      }
+                                                                      if (Options.IncludeInterfaceTables)
+                                                                      {
+                                                                          if (auto InfoRes = Mod.loadNominalTypeInfo(NomType); InfoRes && *InfoRes != nullptr)
+                                                                          {
+                                                                              for (const hir::TypeId Iface : (*InfoRes)->DirectParentInterfaces)
+                                                                              {
+                                                                                  if (auto ItRes = Mod.loadInterfaceTable(NomType, Iface); ItRes && *ItRes != nullptr)
+                                                                                  {
+                                                                                      ITableLines.push_back(std::string(Mod.canonicalPath()) + "." + DeclName + " -> " + HirTextPrinter::formatType(Session, Iface) + ": slots=" + std::to_string((*ItRes)->MethodImplSlots.size()));
+                                                                                  }
+                                                                              }
+                                                                          }
+                                                                      }
+                                                                  }
+                                                              }
+                                                              Decls.push_back({std::string(Mod.canonicalPath()), DeclName, KindStr, DetailStr});
+                                                              return {};
+                                                          });
+        if (!WalkRes)
         {
-            sema::ModuleInterface* Mod = Session.getModule(sema::ModuleId{static_cast<std::uint32_t>(I)});
-            if (Mod == nullptr || Mod->packageName() != TargetStore.packageName())
-            {
-                continue;
-            }
-            if (Options.FilterModulePath.has_value() && Mod->canonicalPath() != *Options.FilterModulePath)
-            {
-                continue;
-            }
-            auto Exported = Mod->allExportedDecls();
-            if (!Exported)
-            {
-                return std::unexpected(inkmeta::MetaError{inkmeta::MetaErrorKind::InvalidRecordPayload, Exported.error().Message, std::string(TargetStore.artifactPath())});
-            }
-            for (const hir::DefId Def : *Exported)
-            {
-                auto HdrRes = Mod->loadDeclHeader(Def);
-                if (!HdrRes || *HdrRes == nullptr)
-                {
-                    continue;
-                }
-                const auto* Hdr = *HdrRes;
-                const std::string DeclName = Hdr->Name != core::NAME_None ? std::string(core::NamePool::instance().text(Hdr->Name)) : "<anon>";
-                if (!matchesFilter(DeclName, Options.FilterSymbolPattern))
-                {
-                    continue;
-                }
-                std::string KindStr = "decl";
-                std::string DetailStr;
-                if (Hdr->Kind == sema::SemDeclKind::Function)
-                {
-                    KindStr = "func";
-                    if (auto FnRes = Mod->loadFunctionDetail(Def); FnRes && *FnRes != nullptr)
-                    {
-                        DetailStr = formatFunctionSignatureOnly(Session, (*FnRes)->Signature.CanonicalSig);
-                    }
-                    if (Options.IncludeHirBodies)
-                    {
-                        const sema::BodyLookupKey Key{Def, nullptr, 0U, hir::SynthLifecycleTag::None};
-                        if (auto BodyRes = Mod->loadEvaluatableBody(Key); BodyRes && *BodyRes != nullptr)
-                        {
-                            HirBlocks.push_back(HirTextPrinter::printFunctionBody(Session, **BodyRes));
-                        }
-                    }
-                }
-                else if (Hdr->Kind == sema::SemDeclKind::GlobalVar)
-                {
-                    KindStr = "var";
-                    if (auto VarRes = Mod->loadVarDetail(Def); VarRes && *VarRes != nullptr)
-                    {
-                        DetailStr = HirTextPrinter::formatType(Session, (*VarRes)->Type);
-                    }
-                }
-                else if (Hdr->Kind == sema::SemDeclKind::Struct || Hdr->Kind == sema::SemDeclKind::Class || Hdr->Kind == sema::SemDeclKind::Union || Hdr->Kind == sema::SemDeclKind::Enum || Hdr->Kind == sema::SemDeclKind::Interface)
-                {
-                    KindStr = Hdr->Kind == sema::SemDeclKind::Struct ? "struct" : (Hdr->Kind == sema::SemDeclKind::Class ? "class" : (Hdr->Kind == sema::SemDeclKind::Union ? "union" : (Hdr->Kind == sema::SemDeclKind::Enum ? "enum" : "interface")));
-                    if (!Hdr->IsTemplate)
-                    {
-                        hir::TypeFlags InitFlags = hir::TypeFlags::None;
-                        if (Hdr->Kind == sema::SemDeclKind::Class)
-                        {
-                            InitFlags = hir::TypeFlags::IsClass;
-                        }
-                        else if (Hdr->Kind == sema::SemDeclKind::Interface)
-                        {
-                            InitFlags = hir::TypeFlags::IsInterface;
-                        }
-                        const hir::TypeId NomType = Session.typeTable().findNominal(Def).value_or(Session.typeTable().internNominal(Def, InitFlags));
-                        if (Options.IncludeLayouts || WantAll)
-                        {
-                            if (auto LayoutRes = Mod->loadTypeLayout(NomType); LayoutRes && *LayoutRes != nullptr)
-                            {
-                                const auto* Layout = *LayoutRes;
-                                std::ostringstream L;
-                                L << Mod->canonicalPath() << "." << DeclName << ": size=" << Layout->ByteSize << " align=" << Layout->ByteAlign << " fields=" << Layout->Fields.size();
-                                for (const auto& F : Layout->Fields)
-                                {
-                                    L << " [" << (F.Name != core::NAME_None ? core::NamePool::instance().text(F.Name) : "_") << "@" << F.ByteOffset << ":" << F.ByteSize << "]";
-                                }
-                                LayoutLines.push_back(std::move(L).str());
-                            }
-                        }
-                        if (Options.IncludeVTables && Hdr->Kind == sema::SemDeclKind::Class)
-                        {
-                            if (auto VtRes = Mod->loadClassVTable(NomType); VtRes && *VtRes != nullptr)
-                            {
-                                VTableLines.push_back(std::string(Mod->canonicalPath()) + "." + DeclName + ": vtable slots=" + std::to_string((*VtRes)->MethodSlots.size()));
-                            }
-                        }
-                        if (Options.IncludeInterfaceTables)
-                        {
-                            if (auto InfoRes = Mod->loadNominalTypeInfo(NomType); InfoRes && *InfoRes != nullptr)
-                            {
-                                for (const hir::TypeId Iface : (*InfoRes)->DirectParentInterfaces)
-                                {
-                                    if (auto ItRes = Mod->loadInterfaceTable(NomType, Iface); ItRes && *ItRes != nullptr)
-                                    {
-                                        ITableLines.push_back(std::string(Mod->canonicalPath()) + "." + DeclName + " -> " + HirTextPrinter::formatType(Session, Iface) + ": slots=" + std::to_string((*ItRes)->MethodImplSlots.size()));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                Decls.push_back({std::string(Mod->canonicalPath()), DeclName, KindStr, DetailStr});
-            }
+            return std::unexpected(std::move(WalkRes.error()));
         }
 
         auto StartupRes = TargetStore.readStartupManifest();
@@ -535,12 +496,48 @@ namespace ink::toolchain::inspect
             }
             Root.emplace("layouts", formats::JsonValue{std::move(LayoutArr)});
 
+            formats::JsonArray VTableArr;
+            for (const auto& V : VTableLines)
+            {
+                VTableArr.push_back(formats::JsonValue{V});
+            }
+            Root.emplace("vtables", formats::JsonValue{std::move(VTableArr)});
+
+            formats::JsonArray ITableArr;
+            for (const auto& It : ITableLines)
+            {
+                ITableArr.push_back(formats::JsonValue{It});
+            }
+            Root.emplace("interfaceTables", formats::JsonValue{std::move(ITableArr)});
+
+            if (StartupRes)
+            {
+                formats::JsonObject StartupObj;
+                StartupObj.emplace("initHooks", formats::JsonValue{static_cast<std::int64_t>(StartupRes->InitHooks.size())});
+                StartupObj.emplace("moduleDynamicInits", formats::JsonValue{static_cast<std::int64_t>(StartupRes->ModuleDynamicInits.size())});
+                StartupObj.emplace("staticExits", formats::JsonValue{static_cast<std::int64_t>(StartupRes->StaticExits.size())});
+                StartupObj.emplace("instanceStartups", formats::JsonValue{static_cast<std::int64_t>(StartupRes->InstanceStartups.size())});
+                Root.emplace("startupManifest", formats::JsonValue{std::move(StartupObj)});
+            }
+
             formats::JsonArray HirArr;
             for (const auto& H : HirBlocks)
             {
                 HirArr.push_back(formats::JsonValue{H});
             }
             Root.emplace("hirBodies", formats::JsonValue{std::move(HirArr)});
+
+            formats::JsonArray DepArr;
+            for (const auto& Dep : TargetStore.dependentPackages())
+            {
+                formats::JsonObject DepObj;
+                DepObj.emplace("package", formats::JsonValue{Dep.PackageName});
+                DepObj.emplace("version", formats::JsonValue{Dep.PackageSemVer});
+                DepObj.emplace("buildUuid", formats::JsonValue{core::toLowerHex(Dep.BuildUuid)});
+                DepObj.emplace("direct", formats::JsonValue{Dep.IsDirect});
+                DepArr.push_back(formats::JsonValue{std::move(DepObj)});
+            }
+            Root.emplace("dependencies", formats::JsonValue{std::move(DepArr)});
 
             formats::JsonArray SymArr;
             if (SymsRes)
@@ -555,8 +552,8 @@ namespace ink::toolchain::inspect
                     formats::JsonObject Obj;
                     Obj.emplace("mangled", formats::JsonValue{S.MangledSymbolName});
                     Obj.emplace("display", formats::JsonValue{Disp});
-                    Obj.emplace("kind", formats::JsonValue{S.SymbolKind});
-                    Obj.emplace("ffi", formats::JsonValue{S.FfiDirection});
+                    Obj.emplace("kind", formats::JsonValue{std::string(inkmeta::runtimeSymbolKindName(S.SymbolKind))});
+                    Obj.emplace("ffi", formats::JsonValue{std::string(inkmeta::runtimeFfiDirectionName(S.FfiDirection))});
                     SymArr.push_back(formats::JsonValue{std::move(Obj)});
                 }
             }
@@ -634,7 +631,7 @@ namespace ink::toolchain::inspect
                 {
                     continue;
                 }
-                Out << "  " << Disp << " (" << S.SymbolKind << ", ffi=" << S.FfiDirection << ")\n";
+                Out << "  " << Disp << " (" << inkmeta::runtimeSymbolKindName(S.SymbolKind) << ", ffi=" << inkmeta::runtimeFfiDirectionName(S.FfiDirection) << ")\n";
             }
         }
         return std::move(Out).str();
@@ -695,7 +692,7 @@ namespace ink::toolchain::inspect
                 sema::SemaSession& Session = InspRes->session();
                 for (const auto& Sym : *RuntimeSyms)
                 {
-                    if (Sym.FfiDirection != "None" || !Sym.SymbolTypeRef.isValid() || !Sym.MangledSymbolName.starts_with(core::symbol::Prefix))
+                    if (Sym.FfiDirection != inkmeta::RuntimeFfiDirection::None || !Sym.SymbolTypeRef.isValid() || !Sym.MangledSymbolName.starts_with(core::symbol::Prefix))
                     {
                         continue;
                     }

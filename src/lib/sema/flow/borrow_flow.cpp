@@ -1,4 +1,5 @@
 #include "ink/sema/flow/flow_analyzer.h"
+#include "place_walk.h"
 
 #include "ink/core/name/name_pool.h"
 #include "ink/core/support/macro_utils.h"
@@ -25,21 +26,14 @@ namespace ink::sema
             }
             else if (IsPlace)
             {
-                if (const auto* Deref = hir::dynCast<hir::HirDerefExpr>(Expr))
+                const hir::HirExpr* Root = detail::stripPlaceProjections(Expr);
+                if (const auto* Deref = hir::dynCast<hir::HirDerefExpr>(Root))
                 {
                     addressSources(Deref->PtrExpr, Sources);
                 }
-                else if (const auto* Field = hir::dynCast<hir::HirFieldAccessExpr>(Expr))
+                else if (Root != Expr)
                 {
-                    addressSources(Field->Base, Sources, true);
-                }
-                else if (const auto* Element = hir::dynCast<hir::HirTupleElementExpr>(Expr))
-                {
-                    addressSources(Element->Base, Sources, true);
-                }
-                else if (const auto* Index = hir::dynCast<hir::HirArrayOrSliceIndexExpr>(Expr))
-                {
-                    addressSources(Index->Base, Sources, true);
+                    addressSources(Root, Sources, true);
                 }
             }
             else if (const auto* Slot = hir::dynCast<hir::HirSlotRefExpr>(Expr))
@@ -60,11 +54,7 @@ namespace ink::sema
             }
             else
             {
-                const auto* Address = hir::dynCast<hir::HirAddressOfExpr>(Expr);
-                const auto* Bind = hir::dynCast<hir::HirBindRefExpr>(Expr);
-                const auto* Place = Address ? Address->PlaceExpr : Bind ? Bind->TargetPlace
-                                                                        : nullptr;
-                addressSources(Place, Sources, true);
+                addressSources(detail::addressPlaceOperand(Expr), Sources, true);
             }
         }
     } // namespace
@@ -426,27 +416,7 @@ namespace ink::sema
     void FlowAnalyzer::checkAliasUse(const hir::HirExpr* Access, const FlowState& State, bool EmitDiags)
     {
         INK_RETURN_IF(!Access || (!EmitDiags && !CheckingExitBorrows) || (!DeferBoundaries.empty() && !CheckingExitBorrows));
-        const auto* Place = Access;
-        while (Place)
-        {
-            if (const auto* Field = hir::dynCast<hir::HirFieldAccessExpr>(Place))
-            {
-                Place = Field->Base;
-            }
-            else if (const auto* Element = hir::dynCast<hir::HirTupleElementExpr>(Place))
-            {
-                Place = Element->Base;
-            }
-            else if (const auto* Index = hir::dynCast<hir::HirArrayOrSliceIndexExpr>(Place))
-            {
-                Place = Index->Base;
-            }
-            else
-            {
-                break;
-            }
-        }
-        const auto* Deref = hir::dynCast<hir::HirDerefExpr>(Place);
+        const auto* Deref = hir::dynCast<hir::HirDerefExpr>(detail::stripPlaceProjections(Access));
         INK_RETURN_IF(!Deref);
         const auto Check = RequiredFactsByCheck.find(Deref);
         INK_RETURN_IF(Check == RequiredFactsByCheck.end() || ReportedAliasUses.contains(Deref));

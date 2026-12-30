@@ -218,6 +218,13 @@ namespace
             "    return Mode.Alpha;\n"
             "}\n"
             "\n"
+            "#[abi(\"C\")]\n"
+            "#[linkExport(\"read_ptr_const_ptr\")]\n"
+            "public func readPtrConstPtr(pp: *const *i32) -> i32\n"
+            "{\n"
+            "    return 0;\n"
+            "}\n"
+            "\n"
             "public func normalInkOnly(x: i32) -> i32\n"
             "{\n"
             "    return x + 1;\n"
@@ -253,6 +260,7 @@ namespace
         EXPECT_NE(C11.find("_Static_assert(offsetof(struct Wrapper, tag) =="), std::string::npos);
         EXPECT_NE(C11.find("extern FFILIB_API int32_t gCounter;"), std::string::npos);
         EXPECT_NE(C11.find("FFILIB_API Mode compute_mode(struct Wrapper arg0, struct Node *arg1);"), std::string::npos);
+        EXPECT_NE(C11.find("FFILIB_API int32_t read_ptr_const_ptr(int32_t *const *arg0);"), std::string::npos) << C11;
         // Normal public Ink function must NOT be exported as a C entry.
         EXPECT_EQ(C11.find("normalInkOnly"), std::string::npos);
 

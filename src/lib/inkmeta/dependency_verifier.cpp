@@ -29,13 +29,10 @@ namespace ink::inkmeta
             return Err;
         }
 
-        std::filesystem::path toFsPath(std::string_view Text)
+        std::optional<std::filesystem::path> toFsPath(std::string_view Text)
         {
-            if (auto Parsed = core::pathFromUtf8(Text))
-            {
-                return std::move(*Parsed);
-            }
-            return std::filesystem::path(std::string(Text));
+            auto Parsed = core::pathFromUtf8(Text);
+            return Parsed ? std::optional<std::filesystem::path>(std::move(*Parsed)) : std::nullopt;
         }
 
         std::optional<core::DiagnosticKind> findDiagnosticKindByName(std::string_view Name) noexcept
@@ -620,8 +617,12 @@ namespace ink::inkmeta
             return false;
         }
 
-        const std::filesystem::path ManifestFs = toFsPath(Store.artifactPath());
-        const std::filesystem::path BaseDir = ManifestFs.has_parent_path() ? ManifestFs.parent_path() : std::filesystem::path(".");
+        const auto ManifestFs = toFsPath(Store.artifactPath());
+        if (!ManifestFs)
+        {
+            return false;
+        }
+        const std::filesystem::path BaseDir = ManifestFs->has_parent_path() ? ManifestFs->parent_path() : std::filesystem::path(".");
         const auto& TargetFeatures = Session.target().enabledFeatures();
         std::unordered_set<std::string_view> TargetFeatSet(TargetFeatures.begin(), TargetFeatures.end());
 
@@ -638,10 +639,18 @@ namespace ink::inkmeta
                     return false;
                 }
             }
-            const std::filesystem::path CodeFs = BaseDir / toFsPath(Art.RelativePath);
-            const auto U8 = CodeFs.u8string();
-            const std::string CodeUtf8(reinterpret_cast<const char*>(U8.data()), U8.size());
-            auto Frozen = openFileFrozenBytes(CodeUtf8);
+            const auto RelFs = toFsPath(Art.RelativePath);
+            if (!RelFs)
+            {
+                return false;
+            }
+            const std::filesystem::path CodeFs = BaseDir / *RelFs;
+            const auto CodeUtf8 = core::pathToUtf8(CodeFs);
+            if (!CodeUtf8)
+            {
+                return false;
+            }
+            auto Frozen = openFileFrozenBytes(*CodeUtf8);
             if (!Frozen)
             {
                 return false;

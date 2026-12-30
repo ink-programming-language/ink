@@ -18,9 +18,11 @@
 #include "ink/toolchain/formats/json_mini.h"
 
 #include <spdlog/logger.h>
+#include <spdlog/sinks/ostream_sink.h>
 #include <spdlog/sinks/stdout_sinks.h>
 
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <optional>
@@ -116,20 +118,7 @@ int main(int Argc, char** Argv)
         cli::OptionParser Parser("Usage: ink-std-build --manifest <std_build_manifest.json> --sysroot-out <DIR> [OPTIONS]");
         cli::registerCommonOptions(Parser, Common);
         registerTargetSpecOptions(Parser, TargetIn, false);
-        CodegenOptionBindings CodegenBindings;
-        CodegenBindings.SetOptLevel = [&OptLevel](ink::codegen::CodeGenOptLevel Level)
-        {
-            OptLevel = Level;
-        };
-        CodegenBindings.SetDebugInfo = [&DebugInfo](ink::codegen::DebugInfoLevel Level)
-        {
-            DebugInfo = Level;
-        };
-        CodegenBindings.SetRelocModel = [&RelocModel](ink::codegen::RelocModelKind Model)
-        {
-            RelocModel = Model;
-        };
-        registerCodegenOptions(Parser, std::move(CodegenBindings));
+        registerCodegenOptions(Parser, CodegenOptionTargets{&OptLevel, &DebugInfo, &RelocModel, nullptr, false});
         Parser.flag("--only-base", OnlyBase, "Build only std.builtin and std.core");
         Parser.optionalPath("--manifest", "<PATH>", ManifestPath, "Path to std_build_manifest.json");
         Parser.optionalPath("--sysroot-out", "<DIR>", SysrootOut, "Output sysroot root directory");
@@ -246,7 +235,7 @@ int main(int Argc, char** Argv)
                                         }
                                     }
                                 }
-                                if (OnlyBase && Spec.Name != "std.builtin" && Spec.Name != "std.core")
+                                if (OnlyBase && Spec.Name != BuiltinModulePath && Spec.Name != CoreModulePath)
                                 {
                                     continue;
                                 }
@@ -296,45 +285,31 @@ int main(int Argc, char** Argv)
                             }
                             if (GraphOk)
                             {
-                                const auto Condensation = computeCondensationGraph(Specs.size(), DepToDependents);
-                                for (const auto& Comp : Condensation.Components)
+                                auto Sorted = topologicalSortAcyclic(Specs.size(), DepToDependents, [&](std::size_t Idx) -> const auto&
+                                                                     {
+                                                                         return DirectDepIndices[Idx];
+                                                                     },
+                                                                     [&](std::size_t A, std::size_t B)
+                                                                     {
+                                                                         return Specs[A].Name < Specs[B].Name;
+                                                                     },
+                                                                     [&](std::size_t Idx) -> std::string_view
+                                                                     {
+                                                                         return Specs[Idx].Name;
+                                                                     });
+                                if (!Sorted)
                                 {
-                                    if (Comp.size() > 1U)
-                                    {
-                                        const auto Cycle = findShortestCycleInComponent(Specs.size(), Comp, [&](std::size_t Idx) -> const auto&
-                                                                                        {
-                                                                                            return DirectDepIndices[Idx];
-                                                                                        },
-                                                                                        [&](std::size_t A, std::size_t B)
-                                                                                        {
-                                                                                            return Specs[A].Name < Specs[B].Name;
-                                                                                        });
-                                        std::string CycleText;
-                                        for (std::size_t C = 0U; C < Cycle.size(); ++C)
-                                        {
-                                            if (C > 0U)
-                                            {
-                                                CycleText.append(" -> ");
-                                            }
-                                            CycleText.append(Specs[Cycle[C]].Name);
-                                        }
-                                        Diagnostics.report<DiagnosticKind::DriverSourceReadFailed>({}, pathToUtf8(*ManifestPath), "std package dependency cycle: " + CycleText);
-                                        ExitCode = ToolExitCode::InvocationFailed;
-                                        GraphOk = false;
-                                        break;
-                                    }
+                                    Diagnostics.report<DiagnosticKind::DriverSourceReadFailed>({}, pathToUtf8(*ManifestPath), "std package dependency cycle: " + Sorted.error());
+                                    ExitCode = ToolExitCode::InvocationFailed;
+                                    GraphOk = false;
                                 }
-                                if (GraphOk)
+                                else
                                 {
-                                    const auto Order = topologicalOrderCondensation(Condensation, [&](std::size_t Left, std::size_t Right)
-                                                                                    {
-                                                                                        return Specs[Condensation.Components[Left].front()].Name < Specs[Condensation.Components[Right].front()].Name;
-                                                                                    });
                                     std::vector<StdPkgSpec> SortedSpecs;
                                     SortedSpecs.reserve(Specs.size());
-                                    for (const std::size_t CompId : Order)
+                                    for (const std::uint32_t Idx : *Sorted)
                                     {
-                                        SortedSpecs.push_back(std::move(Specs[Condensation.Components[CompId].front()]));
+                                        SortedSpecs.push_back(std::move(Specs[Idx]));
                                     }
                                     Specs = std::move(SortedSpecs);
                                 }
@@ -401,10 +376,22 @@ int main(int Argc, char** Argv)
                                 {
                                     Req.BootstrapMode = DriverBootstrapMode::BuildingStdConcurrency;
                                 }
-                                else
+                                else if (Spec.BootstrapMode == "no-core")
+                                {
+                                    Req.BootstrapMode = DriverBootstrapMode::NoCore;
+                                    Req.StdPackageName = Spec.Name;
+                                }
+                                else if (Spec.BootstrapMode == "normal")
                                 {
                                     Req.BootstrapMode = DriverBootstrapMode::Normal;
                                     Req.StdPackageName = Spec.Name;
+                                }
+                                else
+                                {
+                                    Diagnostics.report<DiagnosticKind::DriverInvalidArgument>({}, Spec.Name, "unknown bootstrapMode '" + Spec.BootstrapMode + "'");
+                                    ExitCode = ToolExitCode::InvocationFailed;
+                                    AllOk = false;
+                                    break;
                                 }
 
                                 if (Spec.RootMode == "directory" && !Spec.PackageRoot.empty())

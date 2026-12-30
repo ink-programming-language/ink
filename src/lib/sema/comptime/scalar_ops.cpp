@@ -70,27 +70,6 @@ namespace ink::sema
         return !BothImported && !ImportAndExport;
     }
 
-    std::optional<bool> evalHirOrdering(hir::HirBinaryOpKind Op, std::partial_ordering Ordering) noexcept
-    {
-        switch (Op)
-        {
-        case hir::HirBinaryOpKind::Eq:
-            return Ordering == std::partial_ordering::equivalent;
-        case hir::HirBinaryOpKind::Ne:
-            return Ordering != std::partial_ordering::equivalent;
-        case hir::HirBinaryOpKind::Lt:
-            return Ordering == std::partial_ordering::less;
-        case hir::HirBinaryOpKind::Le:
-            return Ordering == std::partial_ordering::less || Ordering == std::partial_ordering::equivalent;
-        case hir::HirBinaryOpKind::Gt:
-            return Ordering == std::partial_ordering::greater;
-        case hir::HirBinaryOpKind::Ge:
-            return Ordering == std::partial_ordering::greater || Ordering == std::partial_ordering::equivalent;
-        default:
-            return std::nullopt;
-        }
-    }
-
     std::optional<ComptimeValue> applyUnaryScalarOp(const hir::TypeTable& Types, hir::HirUnaryOpKind Op, hir::TypeId ResultType, const ComptimeValue& Operand)
     {
         const hir::SemType& Info = Types.get(ResultType);

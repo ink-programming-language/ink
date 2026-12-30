@@ -127,6 +127,24 @@ namespace ink::sema
 #undef INK_SPECIAL_FORM
     };
 
+    constexpr std::string_view specialFormName(WellKnownItemKind Kind) noexcept
+    {
+        for (const auto& Form : SpecialForms)
+        {
+            INK_RETURN_IF(Form.Kind == Kind, Form.Name);
+        }
+        return {};
+    }
+
+    constexpr const SpecialFormDescriptor* findSpecialForm(std::string_view Name) noexcept
+    {
+        for (const auto& Form : SpecialForms)
+        {
+            INK_RETURN_IF(Form.Name == Name, &Form);
+        }
+        return nullptr;
+    }
+
     struct BootstrapSignature
     {
             std::size_t TemplateArity;

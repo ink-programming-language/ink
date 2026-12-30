@@ -87,8 +87,7 @@ namespace ink::codegen
         B.SetInsertPoint(MemcmpBB);
         llvm::Value* DataA = B.CreateLoad(PtrTy, B.CreateStructGEP(KeyTy, A, RttiKeySliceField::Data));
         llvm::Value* DataB = B.CreateLoad(PtrTy, B.CreateStructGEP(KeyTy, BP, RttiKeySliceField::Data));
-        auto Memcmp = getOrDeclareMemcmp(LlvmMod, USizeTy);
-        llvm::Value* Cmp = B.CreateCall(Memcmp, {DataA, DataB, LA});
+        llvm::Value* Cmp = emitMemcmpCall(B, LlvmMod, Session.target(), DataA, DataB, LA);
         B.CreateRet(B.CreateICmpEQ(Cmp, B.getInt32(0)));
 
         B.SetInsertPoint(RetTrueBB);
@@ -136,8 +135,7 @@ namespace ink::codegen
         B.SetInsertPoint(MemcmpBB);
         llvm::Value* DataA = B.CreateLoad(PtrTy, B.CreateStructGEP(StrTy, A, StringField::Data));
         llvm::Value* DataB = B.CreateLoad(PtrTy, B.CreateStructGEP(StrTy, BP, StringField::Data));
-        auto Memcmp = getOrDeclareMemcmp(LlvmMod, USizeTy);
-        llvm::Value* Cmp = B.CreateCall(Memcmp, {DataA, DataB, LenA});
+        llvm::Value* Cmp = emitMemcmpCall(B, LlvmMod, Session.target(), DataA, DataB, LenA);
         B.CreateRet(B.CreateICmpEQ(Cmp, B.getInt32(0)));
 
         B.SetInsertPoint(RetTrueBB);

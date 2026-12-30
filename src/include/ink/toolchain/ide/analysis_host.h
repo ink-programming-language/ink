@@ -30,6 +30,8 @@ namespace ink::toolchain::ide
 
             void configureWorkspace(workspace::WorkspaceGraph Graph, workspace::BuildPlanOptions EnvOptions, bool AllowComptimeIoInIde, std::optional<TestAnalysisTarget> TestTarget = std::nullopt);
             void configureStandalone(std::string CanonicalPath, workspace::BuildPlanOptions EnvOptions, bool AllowComptimeIoInIde);
+            void openStandaloneFile(std::string CanonicalPath, workspace::BuildPlanOptions EnvOptions, bool AllowComptimeIoInIde);
+            void closeStandaloneFile(std::string_view CanonicalPath);
             void setExtraCodeActionProvider(ExtraCodeActionProvider Provider);
             void setValidatedLints(std::shared_ptr<const sema::LintRegistry> Lints);
             void applyFileChanges(std::span<const std::string> ChangedCanonicalPaths);

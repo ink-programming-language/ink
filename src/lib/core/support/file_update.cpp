@@ -141,9 +141,13 @@ namespace ink::core
             }
             Original.remove_prefix(Chunk.size());
         }
-        if (!Original.empty() || Current.bad() || !Current.eof())
+        if (Current.bad() || !Current.eof())
         {
             return std::unexpected(std::make_error_code(std::errc::io_error));
+        }
+        if (!Original.empty())
+        {
+            return std::unexpected(std::make_error_code(std::errc::state_not_recoverable));
         }
         Current.close();
         if (!atomicReplaceFile(Temp, Target, Ec))

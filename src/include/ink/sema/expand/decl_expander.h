@@ -16,6 +16,7 @@
 
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <map>
 #include <span>
 #include <tuple>
@@ -99,6 +100,22 @@ namespace ink::sema
                     bool Failed = false;
             };
 
+            struct OrdinaryDeclRegistrationContext
+            {
+                    ExpandedContainer& Record;
+                    ModuleId OwnerMod;
+                    core::SourceId Source;
+                    ScopeId EvalScope;
+                    HygieneId BaseHygiene;
+                    HygieneId CallSiteHygiene;
+                    std::span<const ExpansionPoint> Chain;
+                    bool SelectTests = false;
+                    const BuiltinImportAliases* Aliases = nullptr;
+                    bool DeferDynamicNames = false;
+                    std::function<std::optional<core::Name>(const frontend::ast::DynamicIdentExpr*)> ResolveDynamicName;
+            };
+
+            ExpandControlFlow registerOrdinaryDecl(const OrdinaryDeclRegistrationContext& Context, const frontend::ast::Decl* DeclNode);
             const DeclAttrSummary* decodeSourceAttributes(const SemDeclHeader& Header, SemDeclHeader* Initial) const;
             bool evaluateDeclarationAttributes(const ExpandedContainer& Record, std::size_t StartIndex = 0U);
             bool expandBaseItems(ExpandedContainer& Record, ScopeId EvalScope, std::span<const frontend::ast::BaseItem> RawBases, HygieneId BaseHygiene, std::span<const ExpansionPoint> Chain, core::SourceId Source);

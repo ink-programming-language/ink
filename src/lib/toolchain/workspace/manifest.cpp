@@ -1,6 +1,7 @@
 #include "ink/toolchain/workspace/manifest.h"
 #include "ink/toolchain/workspace/workspace_path.h"
 
+#include "ink/core/name/module_names.h"
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/name/module_names.h"
 #include "ink/core/support/file_io.h"
@@ -88,17 +89,9 @@ namespace ink::toolchain::workspace
 
         std::expected<void, core::Diagnostic> checkAllowedKeys(const formats::TomlTable& Table, std::span<const std::string_view> Allowed, std::string_view ManifestPath, std::string_view SectionName)
         {
-            for (const auto& [Key, Val] : Table)
+            if (const auto Unexpected = formats::findUnexpectedTomlKey(Table, Allowed))
             {
-                (void)Val;
-                const bool Found = std::ranges::any_of(Allowed, [&](std::string_view Item)
-                                                       {
-                                                           return Item == Key;
-                                                       });
-                if (!Found)
-                {
-                    return std::unexpected(manifestError(ManifestPath, "unknown key '" + Key + "' in section [" + std::string(SectionName) + "]"));
-                }
+                return std::unexpected(manifestError(ManifestPath, "unknown key '" + std::string(*Unexpected) + "' in section [" + std::string(SectionName) + "]"));
             }
             return {};
         }
@@ -940,7 +933,7 @@ namespace ink::toolchain::workspace
                     Ec.clear();
                     continue;
                 }
-                if (!fs::is_regular_file(DirEntry.path() / "ink.toml", Ec) || Ec)
+                if (!fs::is_regular_file(DirEntry.path() / core::ManifestFileName, Ec) || Ec)
                 {
                     Ec.clear();
                     continue;
@@ -1327,7 +1320,7 @@ namespace ink::toolchain::workspace
         fs::path Probe = Current;
         while (true)
         {
-            const fs::path Candidate = Probe / "ink.toml";
+            const fs::path Candidate = Probe / core::ManifestFileName;
             Ec.clear();
             if (fs::is_regular_file(Candidate, Ec) && !Ec)
             {
@@ -1382,6 +1375,11 @@ namespace ink::toolchain::workspace
     std::expected<WorkspaceManifestSpec, core::Diagnostic> ManifestLoader::loadWorkspaceManifest(std::string_view ManifestPath)
     {
         INK_TRY_ASSIGN(const std::string Bytes, readManifestBytes(ManifestPath));
+        return parseWorkspaceManifestText(Bytes, ManifestPath);
+    }
+
+    std::expected<WorkspaceManifestSpec, core::Diagnostic> ManifestLoader::parseWorkspaceManifestText(std::string_view Bytes, std::string_view ManifestPath)
+    {
         auto Parsed = formats::parseToml(Bytes);
         if (!Parsed)
         {
@@ -1420,6 +1418,7 @@ namespace ink::toolchain::workspace
                 }
                 else if (const auto* SubTab = RegVal.asTable())
                 {
+                    INK_TRY(checkAllowedKeys(*SubTab, {"index"}, ManifestPath, "registries." + RegName));
                     const auto UIt = SubTab->find("index");
                     const auto* Url = UIt != SubTab->end() ? UIt->second.asString() : nullptr;
                     INK_RETURN_UNEXPECTED_IF(Url == nullptr || Url->empty(), manifestError(ManifestPath, "[registries." + RegName + "] must provide string 'index' URL"));
@@ -1546,6 +1545,11 @@ namespace ink::toolchain::workspace
     std::expected<PackageManifestSpec, core::Diagnostic> ManifestLoader::loadPackageManifest(std::string_view ManifestPath, const WorkspaceManifestSpec* Workspace)
     {
         INK_TRY_ASSIGN(const std::string Bytes, readManifestBytes(ManifestPath));
+        return parsePackageManifestText(Bytes, ManifestPath, Workspace);
+    }
+
+    std::expected<PackageManifestSpec, core::Diagnostic> ManifestLoader::parsePackageManifestText(std::string_view Bytes, std::string_view ManifestPath, const WorkspaceManifestSpec* Workspace)
+    {
         auto Parsed = formats::parseToml(Bytes);
         if (!Parsed)
         {

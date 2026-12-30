@@ -63,7 +63,50 @@ namespace ink::core
             return Names;
         }();
 
-        constexpr bool validateDiagnosticDomains() noexcept
+        constexpr std::string_view diagnosticDomainCodePrefix(DiagnosticDomain Domain) noexcept
+        {
+            switch (Domain)
+            {
+            case DiagnosticDomain::Unknown:
+                return {};
+            case DiagnosticDomain::Tokenizer:
+                return "INK-T";
+            case DiagnosticDomain::Parser:
+                return "INK-P";
+            case DiagnosticDomain::Semantic:
+                return "INK-S";
+            case DiagnosticDomain::Preprocessor:
+                return "INK-PP";
+            case DiagnosticDomain::InkMeta:
+                return "INK-M";
+            case DiagnosticDomain::CodeGen:
+                return "INK-G";
+            case DiagnosticDomain::Core:
+                return "INK-C";
+            case DiagnosticDomain::Driver:
+                return "INK-D";
+            case DiagnosticDomain::Workspace:
+                return "INK-W";
+            case DiagnosticDomain::Tooling:
+                return "INK-L";
+            }
+            return {};
+        }
+
+        constexpr const char* argumentNameText(DiagnosticArgumentName Name) noexcept
+        {
+            switch (Name)
+            {
+#define INK_DIAGNOSTIC_ARGUMENT_NAME(Item) \
+    case DiagnosticArgumentName::Item:     \
+        return #Item;
+#include "ink/core/diagnostic/diagnostic_argument_name.def"
+#undef INK_DIAGNOSTIC_ARGUMENT_NAME
+            }
+            return "Unknown";
+        }
+
+        consteval bool validateDiagnosticDomainsAndCodes() noexcept
         {
             for (const auto& Entry : SortedDiagnosticTable)
             {
@@ -75,6 +118,99 @@ namespace ink::core
                 {
                     return false;
                 }
+                const std::string_view Prefix = diagnosticDomainCodePrefix(Entry.Domain);
+                const std::string_view Code(Entry.Code);
+                if (Prefix.empty() || !Code.starts_with(Prefix) || Code.size() != Prefix.size() + 4U)
+                {
+                    return false;
+                }
+                std::uint32_t ParsedNumber = 0U;
+                for (std::size_t I = Prefix.size(); I < Code.size(); ++I)
+                {
+                    const char Ch = Code[I];
+                    if (Ch < '0' || Ch > '9')
+                    {
+                        return false;
+                    }
+                    ParsedNumber = ParsedNumber * 10U + static_cast<std::uint32_t>(Ch - '0');
+                }
+                if (ParsedNumber != (Entry.Number & 0x00FFFFFFU))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        consteval bool validateDiagnosticFormatPatterns() noexcept
+        {
+            for (const auto& Entry : SortedDiagnosticTable)
+            {
+                if (Entry.Kind == DiagnosticKind::Unknown)
+                {
+                    continue;
+                }
+                // Check for duplicate argument names in the schema.
+                for (std::size_t I = 0U; I < Entry.Arguments.size(); ++I)
+                {
+                    for (std::size_t J = I + 1U; J < Entry.Arguments.size(); ++J)
+                    {
+                        if (Entry.Arguments[I].Name == Entry.Arguments[J].Name)
+                        {
+                            return false;
+                        }
+                    }
+                }
+                // Validate balanced braces and verify every named placeholder matches the argument schema.
+                const std::string_view Pattern(Entry.FormatPattern);
+                for (std::size_t I = 0U; I < Pattern.size(); ++I)
+                {
+                    if (Pattern[I] == '{')
+                    {
+                        if (I + 1U < Pattern.size() && Pattern[I + 1U] == '{')
+                        {
+                            ++I;
+                            continue;
+                        }
+                        const std::size_t Close = Pattern.find('}', I + 1U);
+                        if (Close == std::string_view::npos)
+                        {
+                            return false;
+                        }
+                        std::string_view Placeholder = Pattern.substr(I + 1U, Close - I - 1U);
+                        if (const std::size_t Colon = Placeholder.find(':'); Colon != std::string_view::npos)
+                        {
+                            Placeholder = Placeholder.substr(0U, Colon);
+                        }
+                        if (Placeholder.empty())
+                        {
+                            return false;
+                        }
+                        bool Found = false;
+                        for (const auto& Spec : Entry.Arguments)
+                        {
+                            if (std::string_view(argumentNameText(Spec.Name)) == Placeholder)
+                            {
+                                Found = true;
+                                break;
+                            }
+                        }
+                        if (!Found)
+                        {
+                            return false;
+                        }
+                        I = Close;
+                    }
+                    else if (Pattern[I] == '}')
+                    {
+                        if (I + 1U < Pattern.size() && Pattern[I + 1U] == '}')
+                        {
+                            ++I;
+                            continue;
+                        }
+                        return false;
+                    }
+                }
             }
             return true;
         }
@@ -82,7 +218,8 @@ namespace ink::core
         static_assert(!SortedDiagnosticTable.empty() && SortedDiagnosticTable[0].Kind == DiagnosticKind::Unknown);
         static_assert(std::ranges::adjacent_find(SortedDiagnosticTable, {}, &DiagnosticMetadata::Number) == SortedDiagnosticTable.end(), "diagnostic.def diagnostic numbers must be unique");
         static_assert(std::ranges::adjacent_find(SortedCodeTable, {}, &CodeEntry::Code) == SortedCodeTable.end(), "diagnostic.def diagnostic codes must be unique");
-        static_assert(validateDiagnosticDomains(), "diagnostic.def number top byte must match DiagnosticDomain");
+        static_assert(validateDiagnosticDomainsAndCodes(), "diagnostic.def codes and domain numbers must match");
+        static_assert(validateDiagnosticFormatPatterns(), "diagnostic.def format patterns must reference valid schema argument names");
     } // namespace
 
     const DiagnosticMetadata& diagnosticMetadata(DiagnosticKind Kind) noexcept
@@ -178,15 +315,7 @@ namespace ink::core
 
     const char* diagnosticArgumentName(DiagnosticArgumentName Name) noexcept
     {
-        switch (Name)
-        {
-#define INK_DIAGNOSTIC_ARGUMENT_NAME(Name) \
-    case DiagnosticArgumentName::Name:     \
-        return #Name;
-#include "ink/core/diagnostic/diagnostic_argument_name.def"
-#undef INK_DIAGNOSTIC_ARGUMENT_NAME
-        }
-        return "Unknown";
+        return argumentNameText(Name);
     }
 
     std::string_view diagnosticRelatedKindName(DiagnosticRelatedKind Kind) noexcept

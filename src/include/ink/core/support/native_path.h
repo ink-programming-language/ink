@@ -2,7 +2,6 @@
 #define INK_CORE_SUPPORT_NATIVE_PATH_H
 
 #include "ink/core/config.h"
-#include "ink/core/support/file_update.h"
 
 #include <cstdint>
 #include <expected>

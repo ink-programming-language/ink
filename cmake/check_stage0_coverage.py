@@ -31,7 +31,16 @@ REQUIRED_STAGE0_CHECKS = frozenset({"DocsAndGrammarAlignmentTest", "FrontendDepe
 STAGE0_DOMAINS = frozenset({"Core", "Tokenizer", "Preprocessor", "Parser"})
 # Stages after the legacy Stage 1 diagnostic-only manifest have rule/task ownership.
 STAGE_TASK_COUNTS = {2: 5, 3: 6, 4: 7, 5: 5, 6: 7, 7: 5, 8: 8}
-LATER_STAGE_CODE = re.compile(r"INK-[SGDMWL]\d{4}")
+
+
+def build_later_stage_code_pattern(repository: Path) -> re.Pattern[str]:
+    prefixes = sorted({prefix for domain, (_domain_id, prefix) in parse_diagnostic_domains(repository).items() if domain not in STAGE0_DOMAINS})
+    if not prefixes:
+        raise ValueError("no later-stage diagnostic domains registered in diagnostic.h")
+    return re.compile(rf"INK-(?:{'|'.join(re.escape(p) for p in prefixes)})\d{{4}}")
+
+
+LATER_STAGE_CODE = build_later_stage_code_pattern(Path(__file__).resolve().parent.parent)
 
 
 @dataclass(frozen=True)
@@ -250,6 +259,17 @@ def collect_owned_test_files(repository: Path) -> list[Path]:
     return sorted([p for p in (repository / "src/testcase").rglob("*_test.cpp") if not any(part.startswith("cmake-build-") or part == "build" for part in p.parts)], key=lambda p: p.as_posix())
 
 
+@dataclass(frozen=True)
+class BuildInfo:
+    is_windows: bool
+    enable_assertions: bool
+    has_llvm_x86: bool
+    has_llvm_aarch64: bool
+    has_clang_import: bool
+    has_lld: bool
+    can_run_host: bool
+
+
 def read_build_info_json(build_dir: Path) -> dict[str, object] | None:
     info_path = build_dir / "ink_test_build_info.json"
     if not info_path.is_file():
@@ -260,25 +280,25 @@ def read_build_info_json(build_dir: Path) -> dict[str, object] | None:
     return data
 
 
-def read_build_target_flags(build_dir: Path) -> tuple[bool, bool, bool]:
-    info = read_build_info_json(build_dir)
-    if info is not None and all(key in info for key in ("is_windows", "enable_assertions", "llvm_targets")):
-        targets = info["llvm_targets"]
-        if isinstance(info["is_windows"], bool) and isinstance(info["enable_assertions"], bool) and isinstance(targets, list):
-            target_set = {str(item) for item in targets}
-            return info["is_windows"], info["enable_assertions"], ("X86" in target_set or "all" in target_set)
-    is_windows = os.name == "nt"
-    enable_assertions = True
-    has_llvm_x86 = True
-    config_header = build_dir / "include/ink/core/config.h"
-    if config_header.is_file():
-        text = config_header.read_text(encoding="utf-8-sig")
-        win_match = re.search(r"^\s*#define\s+INK_PLATFORM_WINDOWS\s+(\d+)", text, re.M)
-        if win_match:
-            is_windows = int(win_match.group(1)) != 0
-        ship_match = re.search(r"^\s*#define\s+INK_BUILD_SHIPPING\s+(\d+)", text, re.M)
-        if ship_match:
-            enable_assertions = int(ship_match.group(1)) == 0
+def _read_cmake_cache_text(build_dir: Path) -> str | None:
+    cache_file = build_dir / "CMakeCache.txt"
+    if not cache_file.is_file():
+        return None
+    return cache_file.read_text(encoding="utf-8-sig", errors="replace")
+
+
+def _read_cmake_cache_bool(cache_text: str | None, var_name: str, default: bool = False) -> bool:
+    if cache_text is None:
+        return default
+    match = re.search(rf"^{re.escape(var_name)}:[^=]*=(.*)$", cache_text, re.M)
+    if match:
+        return match.group(1).strip().upper() in {"ON", "TRUE", "1"}
+    return default
+
+
+def _read_llvm_targets(build_dir: Path, info: dict[str, object] | None, cache_text: str | None) -> set[str] | None:
+    if info is not None and isinstance(info.get("llvm_targets"), list):
+        return {str(item) for item in info["llvm_targets"]}
     llvm_config = build_dir / "third_party/llvm/lib/cmake/llvm/LLVMConfig.cmake"
     if llvm_config.is_file():
         llvm_text = llvm_config.read_text(encoding="utf-8-sig", errors="replace")
@@ -286,11 +306,8 @@ def read_build_target_flags(build_dir: Path) -> tuple[bool, bool, bool]:
         if targets_match:
             targets = {item.strip().strip('"') for item in re.split(r"[\s;]+", targets_match.group(1)) if item.strip()}
             if targets:
-                has_llvm_x86 = "X86" in targets or "all" in targets
-                return is_windows, enable_assertions, has_llvm_x86
-    cache_file = build_dir / "CMakeCache.txt"
-    if cache_file.is_file():
-        cache_text = cache_file.read_text(encoding="utf-8-sig", errors="replace")
+                return targets
+    if cache_text is not None:
         targets_match = re.search(r"^LLVM_TARGETS_TO_BUILD:[^=]*=(.*)$", cache_text, re.M)
         if targets_match:
             targets = {item.strip() for item in targets_match.group(1).split(";") if item.strip()}
@@ -305,26 +322,18 @@ def read_build_target_flags(build_dir: Path) -> tuple[bool, bool, bool]:
                     elif machine in {"aarch64", "arm64"}:
                         targets.add("AArch64")
             if targets:
-                has_llvm_x86 = "X86" in targets or "all" in targets
-    return is_windows, enable_assertions, has_llvm_x86
+                return targets
+    return None
 
 
-@dataclass
-class PreprocFrame:
-    # Current branch state: True (active), False (inactive), None (unknown macro -> treated conservatively as active).
-    active: bool | None
-    # True once any branch in this #if/#elif chain was known True.
-    branch_taken: bool
-
-
-def read_host_execution_flag(build_dir: Path) -> bool:
-    info = read_build_info_json(build_dir)
+def _read_host_execution_flag_from(build_dir: Path, info: dict[str, object] | None, cache_text: str | None) -> bool:
     if info is not None and isinstance(info.get("can_run_host"), bool):
         return bool(info["can_run_host"])
     # Mirrors INK_TEST_CAN_RUN_HOST on ink_codegen_tests. Missing build
     # information cannot establish that the target can execute on this host.
     cache = build_dir / "CMakeCache.txt"
-    parts = dict(re.findall(r"^CMAKE_CACHE_(MAJOR|MINOR|PATCH)_VERSION:[^=]*=(\d+)", cache.read_text(encoding="utf-8-sig"), re.M))
+    text = cache_text if cache_text is not None else cache.read_text(encoding="utf-8-sig")
+    parts = dict(re.findall(r"^CMAKE_CACHE_(MAJOR|MINOR|PATCH)_VERSION:[^=]*=(\d+)", text, re.M))
     if len(parts) != 3:
         raise ValueError(f"missing CMake version in {cache}")
     version = ".".join(parts[part] for part in ("MAJOR", "MINOR", "PATCH"))
@@ -339,45 +348,90 @@ def read_host_execution_flag(build_dir: Path) -> bool:
     return value in {"FALSE", "OFF", "0"}
 
 
+def read_build_info(build_dir: Path) -> BuildInfo:
+    info = read_build_info_json(build_dir)
+    cache_text = None if (info is not None and all(k in info for k in ("is_windows", "enable_assertions", "llvm_targets", "enable_clang_import", "enable_lld", "can_run_host"))) else _read_cmake_cache_text(build_dir)
+
+    if info is not None and isinstance(info.get("is_windows"), bool) and isinstance(info.get("enable_assertions"), bool):
+        is_windows = bool(info["is_windows"])
+        enable_assertions = bool(info["enable_assertions"])
+    else:
+        is_windows = os.name == "nt"
+        enable_assertions = True
+        config_header = build_dir / "include/ink/core/config.h"
+        if config_header.is_file():
+            text = config_header.read_text(encoding="utf-8-sig")
+            win_match = re.search(r"^\s*#define\s+INK_PLATFORM_WINDOWS\s+(\d+)", text, re.M)
+            if win_match:
+                is_windows = int(win_match.group(1)) != 0
+            ship_match = re.search(r"^\s*#define\s+INK_BUILD_SHIPPING\s+(\d+)", text, re.M)
+            if ship_match:
+                enable_assertions = int(ship_match.group(1)) == 0
+
+    targets = _read_llvm_targets(build_dir, info, cache_text)
+    has_llvm_x86 = True if targets is None else ("X86" in targets or "all" in targets)
+    has_llvm_aarch64 = False if targets is None else ("AArch64" in targets or "all" in targets)
+    has_clang_import = bool(info["enable_clang_import"]) if (info is not None and isinstance(info.get("enable_clang_import"), bool)) else _read_cmake_cache_bool(cache_text, "INK_ENABLE_CLANG_IMPORT")
+    has_lld = bool(info["enable_lld"]) if (info is not None and isinstance(info.get("enable_lld"), bool)) else _read_cmake_cache_bool(cache_text, "INK_ENABLE_LLD")
+    can_run_host = _read_host_execution_flag_from(build_dir, info, cache_text)
+    return BuildInfo(is_windows=is_windows, enable_assertions=enable_assertions, has_llvm_x86=has_llvm_x86, has_llvm_aarch64=has_llvm_aarch64, has_clang_import=has_clang_import, has_lld=has_lld, can_run_host=can_run_host)
+
+
+def read_build_target_flags(build_dir: Path) -> tuple[bool, bool, bool]:
+    info = read_build_info_json(build_dir)
+    if info is not None and all(key in info for key in ("is_windows", "enable_assertions", "llvm_targets")):
+        targets = info["llvm_targets"]
+        if isinstance(info["is_windows"], bool) and isinstance(info["enable_assertions"], bool) and isinstance(targets, list):
+            target_set = {str(item) for item in targets}
+            return info["is_windows"], info["enable_assertions"], ("X86" in target_set or "all" in target_set)
+    cache_text = _read_cmake_cache_text(build_dir)
+    is_windows = os.name == "nt"
+    enable_assertions = True
+    config_header = build_dir / "include/ink/core/config.h"
+    if config_header.is_file():
+        text = config_header.read_text(encoding="utf-8-sig")
+        win_match = re.search(r"^\s*#define\s+INK_PLATFORM_WINDOWS\s+(\d+)", text, re.M)
+        if win_match:
+            is_windows = int(win_match.group(1)) != 0
+        ship_match = re.search(r"^\s*#define\s+INK_BUILD_SHIPPING\s+(\d+)", text, re.M)
+        if ship_match:
+            enable_assertions = int(ship_match.group(1)) == 0
+    targets = _read_llvm_targets(build_dir, info, cache_text)
+    has_llvm_x86 = True if targets is None else ("X86" in targets or "all" in targets)
+    return is_windows, enable_assertions, has_llvm_x86
+
+
+@dataclass
+class PreprocFrame:
+    # Current branch state: True (active), False (inactive), None (unknown macro -> treated conservatively as active).
+    active: bool | None
+    # True once any branch in this #if/#elif chain was known True.
+    branch_taken: bool
+
+
+def read_host_execution_flag(build_dir: Path) -> bool:
+    info = read_build_info_json(build_dir)
+    return _read_host_execution_flag_from(build_dir, info, None)
+
+
 def read_clang_import_flag(build_dir: Path) -> bool:
     info = read_build_info_json(build_dir)
     if info is not None and isinstance(info.get("enable_clang_import"), bool):
         return bool(info["enable_clang_import"])
-    cache_file = build_dir / "CMakeCache.txt"
-    if cache_file.is_file():
-        cache_text = cache_file.read_text(encoding="utf-8-sig", errors="replace")
-        match = re.search(r"^INK_ENABLE_CLANG_IMPORT:[^=]*=(.*)$", cache_text, re.M)
-        if match:
-            return match.group(1).strip().upper() in {"ON", "TRUE", "1"}
-    return False
+    return _read_cmake_cache_bool(_read_cmake_cache_text(build_dir), "INK_ENABLE_CLANG_IMPORT")
 
 
 def read_lld_flag(build_dir: Path) -> bool:
     info = read_build_info_json(build_dir)
     if info is not None and isinstance(info.get("enable_lld"), bool):
         return bool(info["enable_lld"])
-    cache_file = build_dir / "CMakeCache.txt"
-    if cache_file.is_file():
-        cache_text = cache_file.read_text(encoding="utf-8-sig", errors="replace")
-        match = re.search(r"^INK_ENABLE_LLD:[^=]*=(.*)$", cache_text, re.M)
-        if match:
-            return match.group(1).strip().upper() in {"ON", "TRUE", "1"}
-    return False
+    return _read_cmake_cache_bool(_read_cmake_cache_text(build_dir), "INK_ENABLE_LLD")
 
 
 def read_llvm_aarch64_flag(build_dir: Path) -> bool:
     info = read_build_info_json(build_dir)
-    if info is not None and isinstance(info.get("llvm_targets"), list):
-        target_set = {str(item) for item in info["llvm_targets"]}
-        return "AArch64" in target_set or "all" in target_set
-    cache_file = build_dir / "CMakeCache.txt"
-    if cache_file.is_file():
-        cache_text = cache_file.read_text(encoding="utf-8-sig", errors="replace")
-        match = re.search(r"^LLVM_TARGETS_TO_BUILD:[^=]*=(.*)$", cache_text, re.M)
-        if match:
-            targets = {item.strip() for item in match.group(1).split(";") if item.strip()}
-            return "AArch64" in targets or "all" in targets
-    return False
+    targets = _read_llvm_targets(build_dir, info, _read_cmake_cache_text(build_dir) if info is None else None)
+    return False if targets is None else ("AArch64" in targets or "all" in targets)
 
 
 _PREPROC_TOKEN_RE = re.compile(r"\s*(?:(&&|\|\||==|!=|[!()])|([A-Za-z_][A-Za-z0-9_]*)|([0-9]+))")
@@ -950,14 +1004,11 @@ def main() -> int:
     test_files = collect_owned_test_files(repository)
     required = {entry.code for entry in def_entries if entry.domain in STAGE0_DOMAINS}
     all_defined = set(def_by_code)
-    is_windows, enable_assertions, has_llvm_x86 = read_build_target_flags(build_dir)
-    has_clang_import = read_clang_import_flag(build_dir)
-    has_lld = read_lld_flag(build_dir)
-    has_llvm_aarch64 = read_llvm_aarch64_flag(build_dir)
     try:
-        can_run_host = read_host_execution_flag(build_dir)
+        build_info = read_build_info(build_dir)
+        can_run_host = build_info.can_run_host
         rule_markers = {}
-        declared, excluded, comment_errors = collect_declared_tests(repository, test_files, is_windows, enable_assertions, has_llvm_x86, can_run_host, rule_markers=rule_markers, has_clang_import=has_clang_import, has_lld=has_lld, has_llvm_aarch64=has_llvm_aarch64)
+        declared, excluded, comment_errors = collect_declared_tests(repository, test_files, build_info.is_windows, build_info.enable_assertions, build_info.has_llvm_x86, can_run_host, rule_markers=rule_markers, has_clang_import=build_info.has_clang_import, has_lld=build_info.has_lld, has_llvm_aarch64=build_info.has_llvm_aarch64)
         errors.extend(comment_errors)
         manifests = {
             stage: parse_coverage_manifest((repository / f"cmake/stage{stage}_diagnostic_checks.json").read_text(encoding="utf-8"))

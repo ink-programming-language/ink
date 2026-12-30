@@ -198,7 +198,7 @@ function(ink_check_phase1_library_dependencies)
 
     # ink_loader must never depend on ink_codegen, and no AOT/runtime/analysis tool may pull in ink_loader or LLVMJITLink.
     ink_check_target_graph_from(ink_loader "^ink_codegen$")
-    foreach(NonLoaderTarget IN ITEMS ink_runtime ink_cli inkc ink-link ink-std-build ink-meta ink-demangle ink-fmt ink-doc ink-test ink-lsp ink-lint ink-ffi inkup)
+    foreach(NonLoaderTarget IN ITEMS ink_runtime ${INK_TOOL_TARGETS})
         if(TARGET "${NonLoaderTarget}")
             ink_check_target_graph_from("${NonLoaderTarget}" "^(ink_loader$|LLVMJITLink)")
         endif()
@@ -278,6 +278,9 @@ function(ink_check_phase1_test_dependencies)
     if(TARGET ink_workspace_check_client_tests)
         ink_check_without_backend(ink_workspace_check_client_tests)
         ink_check_target_graph_from(ink_workspace_check_client_tests "^ink_(driver|codegen)$")
+    endif()
+    if(TARGET ink_driver_client_tests)
+        ink_check_target_graph_from(ink_driver_client_tests "^(ink_loader$|LLVMJITLink)")
     endif()
 endfunction()
 

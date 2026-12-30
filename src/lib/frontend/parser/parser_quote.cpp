@@ -63,6 +63,14 @@ namespace ink::frontend::parser::detail
         INK_RETURN_IF(!Guard, {});
         const CloseDelimiterMask ChildEnclosingCloses = EnclosingCloses | closeDelimiterMask(StopKind);
         std::vector<ast::QuoteToken> Items;
+        const auto ParseGroup = [&](ast::QuoteTokenKind GroupKind, TokenKind CloseKind, SourceRange GroupOpen, std::uint32_t OpenOrdinal, std::uint32_t DollarCount, ast::QuoteDelimiterKind Delimiter, bool IsDynamicIdent)
+        {
+            const std::span<const ast::QuoteToken> Children = parseQuoteTokenSequence(CloseKind, ChildEnclosingCloses);
+            const bool Closed = expectClosing(CloseKind, GroupOpen);
+            const SourceRange CloseSpan = Closed ? previous().Span : SourceRange{};
+            const std::uint32_t CloseOrdinal = Closed ? previous().PrePruneOrdinal : Token::InvalidPrePruneOrdinal;
+            Items.push_back(ast::QuoteToken::makeGroup(GroupKind, spanFrom(GroupOpen.getBegin()), ast::QuoteGroupPayload{Children, GroupOpen, CloseSpan, OpenOrdinal, CloseOrdinal, DollarCount, Delimiter, IsDynamicIdent}));
+        };
         while (!atEnd() && !check(StopKind))
         {
             if (Cursor.isPreparsedPlaceholder())
@@ -88,12 +96,7 @@ namespace ink::frontend::parser::detail
                 {
                     checkAdjacent(FirstDollar, peek(), "'$' and '{' must be adjacent in quote splice block");
                     const Token& BraceToken = advance();
-                    const SourceRange GroupOpen(FirstDollar.Span.getBegin(), BraceToken.Span.getEnd());
-                    const std::span<const ast::QuoteToken> Children = parseQuoteTokenSequence(TokenKind::RBrace, ChildEnclosingCloses);
-                    const bool Closed = expectClosing(TokenKind::RBrace, GroupOpen);
-                    const SourceRange CloseSpan = Closed ? previous().Span : SourceRange{};
-                    const std::uint32_t CloseOrdinal = Closed ? previous().PrePruneOrdinal : Token::InvalidPrePruneOrdinal;
-                    Items.push_back(ast::QuoteToken::makeGroup(ast::QuoteTokenKind::SpliceBraceGroup, spanFrom(FirstDollar.Span.getBegin()), ast::QuoteGroupPayload{Children, GroupOpen, CloseSpan, FirstDollar.PrePruneOrdinal, CloseOrdinal, 0, ast::QuoteDelimiterKind::Brace, false}));
+                    ParseGroup(ast::QuoteTokenKind::SpliceBraceGroup, TokenKind::RBrace, SourceRange(FirstDollar.Span.getBegin(), BraceToken.Span.getEnd()), FirstDollar.PrePruneOrdinal, 0, ast::QuoteDelimiterKind::Brace, false);
                 }
                 else if (Cursor.isRawToken(TokenKind::Dollar))
                 {
@@ -114,12 +117,7 @@ namespace ink::frontend::parser::detail
                     {
                         checkAdjacent(previous(), peek(), IsEscapedDynamicIdent ? "'#' and '(' must be adjacent in escaped dynamic identifier" : "'$' escape sequence and '(' must be adjacent");
                         const Token& ParenToken = advance();
-                        const SourceRange GroupOpen(FirstDollar.Span.getBegin(), ParenToken.Span.getEnd());
-                        const std::span<const ast::QuoteToken> Children = parseQuoteTokenSequence(TokenKind::RParen, ChildEnclosingCloses);
-                        const bool Closed = expectClosing(TokenKind::RParen, GroupOpen);
-                        const SourceRange CloseSpan = Closed ? previous().Span : SourceRange{};
-                        const std::uint32_t CloseOrdinal = Closed ? previous().PrePruneOrdinal : Token::InvalidPrePruneOrdinal;
-                        Items.push_back(ast::QuoteToken::makeGroup(ast::QuoteTokenKind::EscapedSpliceGroup, spanFrom(FirstDollar.Span.getBegin()), ast::QuoteGroupPayload{Children, GroupOpen, CloseSpan, FirstDollar.PrePruneOrdinal, CloseOrdinal, DollarCount, ast::QuoteDelimiterKind::Paren, IsEscapedDynamicIdent}));
+                        ParseGroup(ast::QuoteTokenKind::EscapedSpliceGroup, TokenKind::RParen, SourceRange(FirstDollar.Span.getBegin(), ParenToken.Span.getEnd()), FirstDollar.PrePruneOrdinal, DollarCount, ast::QuoteDelimiterKind::Paren, IsEscapedDynamicIdent);
                     }
                     else
                     {
@@ -135,11 +133,7 @@ namespace ink::frontend::parser::detail
             if (const auto OpenSpec = ast::describeQuoteOpenToken(Current.Kind))
             {
                 const Token& OpenToken = advance();
-                const std::span<const ast::QuoteToken> Children = parseQuoteTokenSequence(OpenSpec->CloseToken, ChildEnclosingCloses);
-                const bool Closed = expectClosing(OpenSpec->CloseToken, OpenToken.Span);
-                const SourceRange CloseSpan = Closed ? previous().Span : SourceRange{};
-                const std::uint32_t CloseOrdinal = Closed ? previous().PrePruneOrdinal : Token::InvalidPrePruneOrdinal;
-                Items.push_back(ast::QuoteToken::makeGroup(ast::QuoteTokenKind::DelimitedGroup, spanFrom(OpenToken.Span.getBegin()), ast::QuoteGroupPayload{Children, OpenToken.Span, CloseSpan, OpenToken.PrePruneOrdinal, CloseOrdinal, 0, OpenSpec->Kind, false}));
+                ParseGroup(ast::QuoteTokenKind::DelimitedGroup, OpenSpec->CloseToken, OpenToken.Span, OpenToken.PrePruneOrdinal, 0, OpenSpec->Kind, false);
                 continue;
             }
             if (Current.isOneOf(TokenKind::RBrace, TokenKind::RParen, TokenKind::RBracket))

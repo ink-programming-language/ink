@@ -223,12 +223,9 @@ namespace ink::sema
     {
         if (Splice.Substitution.isBound())
         {
-            if (const CodeSubstitutionSlot* Slot = Session.findCodeSubstitution(Splice.Substitution, false))
+            if (auto Value = Session.findBoundSpliceValue(Splice.Substitution, false))
             {
-                if (Slot->CapturedPayload.valid())
-                {
-                    return Session.constValPool().get(Slot->CapturedPayload);
-                }
+                return Value;
             }
             Session.diagEmitter().reportError<core::DiagnosticKind::SemaSpliceInvalidFragment>(Active->Source, Splice.getSourceRange(), "splice", "substitution payload not found");
             return std::nullopt;
@@ -243,13 +240,7 @@ namespace ink::sema
         std::optional<ComptimeValue> Val;
         if (Dyn.Substitution.isBound())
         {
-            if (const CodeSubstitutionSlot* Slot = Session.findCodeSubstitution(Dyn.Substitution, true))
-            {
-                if (Slot->CapturedPayload.valid())
-                {
-                    Val = Session.constValPool().get(Slot->CapturedPayload);
-                }
-            }
+            Val = Session.findBoundSpliceValue(Dyn.Substitution, true);
         }
         else
         {

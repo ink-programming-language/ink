@@ -422,12 +422,13 @@ namespace
         ink::sema::SemaSession DummySession(DummyCtx, Target, ink::sema::SemaSessionOptions{});
         ink::frontend::ast::MemberAccessExpr DummyAccess(nullptr, ink::frontend::ast::DeclName{}, ink::frontend::ast::MemberAccessKind::Dot, {}, {});
 
+        const ink::core::Name ValName = ink::core::NamePool::instance().intern("val");
         auto PlanRes = lnt::MemberMigration::plan(SnapshotJson, Inputs, [&](const lnt::FixSuggestion& Trial, ink::sema::MemberBindingObserver& Observer) -> std::expected<bool, ink::core::Diagnostic>
                                                   {
                                                       if (!Trial.FileEdits.empty())
                                                       {
                                                           ink::sema::CheckedExprResult DummyExpr;
-                                                          Observer.onCommittedAccess(DummySession, ink::core::SourceId{}, DummyAccess, ink::core::NAME_None, nullptr, DummyExpr, DummyExpr, std::nullopt, nullptr, std::nullopt);
+                                                          Observer.onCommittedAccess(DummySession, ink::core::SourceId{}, DummyAccess, ValName, nullptr, DummyExpr, DummyExpr, std::nullopt, nullptr, std::nullopt);
                                                       }
                                                       return true;
                                                   });
@@ -459,5 +460,23 @@ namespace
         EXPECT_TRUE(SawVerified);
         EXPECT_TRUE(SawOptionalManual);
         EXPECT_TRUE(SawGeneratedManual);
+
+        // Unrelated member name observed during recheck must NOT mark the migration chain MachineApplicable.
+        const ink::core::Name OtherName = ink::core::NamePool::instance().intern("other");
+        auto WrongMemberRes = lnt::MemberMigration::plan(SnapshotJson, Inputs, [&](const lnt::FixSuggestion& Trial, ink::sema::MemberBindingObserver& Observer) -> std::expected<bool, ink::core::Diagnostic>
+                                                         {
+                                                             if (!Trial.FileEdits.empty())
+                                                             {
+                                                                 ink::sema::CheckedExprResult DummyExpr;
+                                                                 Observer.onCommittedAccess(DummySession, ink::core::SourceId{}, DummyAccess, OtherName, nullptr, DummyExpr, DummyExpr, std::nullopt, nullptr, std::nullopt);
+                                                             }
+                                                             return true;
+                                                         });
+        ASSERT_TRUE(WrongMemberRes.has_value());
+        for (const auto& F : *WrongMemberRes)
+        {
+            ASSERT_EQ(F.Fixes.size(), 1U);
+            EXPECT_FALSE(F.Fixes[0].MachineApplicable);
+        }
     }
 } // namespace

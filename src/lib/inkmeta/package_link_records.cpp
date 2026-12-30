@@ -405,13 +405,15 @@ namespace ink::inkmeta
             }
             Sym.Entity = std::move(*Ent);
             LocalRef InstRef;
+            std::string SymbolKindStr;
             std::string LinkageStr;
+            std::string FfiDirectionStr;
             LocalRef RawNameRef;
             LocalRef MangledNameRef;
             LocalRef ClosureTypeRef;
             bool HasReadonly = false;
             bool ReadonlyVal = false;
-            if (!Rec->readLocalRef(InstRef) || !InstRef.isWellFormed() || !Rec->readFramedString(Sym.SymbolKind) || !Rec->readFramedString(LinkageStr) || !Rec->readFramedString(Sym.FfiDirection) || !Rec->readLocalRef(RawNameRef) || !RawNameRef.isWellFormed() || !Rec->readLocalRef(MangledNameRef) || !MangledNameRef.isValid() || !Rec->readLocalRef(Sym.SymbolTypeRef) || !Sym.SymbolTypeRef.isValid() || !Rec->readLocalRef(ClosureTypeRef) || !ClosureTypeRef.isWellFormed() || !Rec->readBool(HasReadonly))
+            if (!Rec->readLocalRef(InstRef) || !InstRef.isWellFormed() || !Rec->readFramedString(SymbolKindStr) || !Rec->readFramedString(LinkageStr) || !Rec->readFramedString(FfiDirectionStr) || !Rec->readLocalRef(RawNameRef) || !RawNameRef.isWellFormed() || !Rec->readLocalRef(MangledNameRef) || !MangledNameRef.isValid() || !Rec->readLocalRef(Sym.SymbolTypeRef) || !Sym.SymbolTypeRef.isValid() || !Rec->readLocalRef(ClosureTypeRef) || !ClosureTypeRef.isWellFormed() || !Rec->readBool(HasReadonly))
             {
                 return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed RuntimeSymbol record", Ref.SectionKind, Ref.RecordIndex));
             }
@@ -423,12 +425,16 @@ namespace ink::inkmeta
             {
                 return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed RuntimeSymbol tail", Ref.SectionKind, Ref.RecordIndex));
             }
+            const auto SymbolKind = parseRuntimeSymbolKind(SymbolKindStr);
             const auto Linkage = wire::parseMachineLinkageKind(LinkageStr);
-            if (!Linkage || (Sym.FfiDirection != "None" && Sym.FfiDirection != "Import" && Sym.FfiDirection != "Export"))
+            const auto FfiDirection = parseRuntimeFfiDirection(FfiDirectionStr);
+            if (!SymbolKind || !Linkage || !FfiDirection)
             {
-                return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "invalid Linkage or FfiDirection in RuntimeSymbol", Ref.SectionKind, Ref.RecordIndex));
+                return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "invalid SymbolKind, Linkage, or FfiDirection in RuntimeSymbol", Ref.SectionKind, Ref.RecordIndex));
             }
+            Sym.SymbolKind = *SymbolKind;
             Sym.Linkage = *Linkage;
+            Sym.FfiDirection = *FfiDirection;
             if (!InstRef.isNull())
             {
                 Sym.InstanceRef = InstRef;

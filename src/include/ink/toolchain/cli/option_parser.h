@@ -2,8 +2,11 @@
 #define INK_TOOLCHAIN_CLI_OPTION_PARSER_H
 
 #include "ink/core/diagnostic/diagnostic.h"
+#include "ink/core/diagnostic/lint_overrides.h"
+#include "ink/core/support/hex.h"
 #include "ink/toolchain/cli/arguments.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -56,9 +59,31 @@ namespace ink::toolchain::cli
             OptionParser& value(std::string_view Names, std::string_view MetaVar, std::function<std::expected<void, core::Diagnostic>(std::string_view)> OnValue, std::string_view Help = {}, bool AllowJoinedShort = false);
 
             OptionParser& string(std::string_view Names, std::string_view MetaVar, std::string& Out, std::string_view Help = {}, bool AllowJoinedShort = false);
+            OptionParser& nonEmptyString(std::string_view Names, std::string_view MetaVar, std::string& Out, std::string_view Help = {}, bool AllowJoinedShort = false);
             OptionParser& optionalString(std::string_view Names, std::string_view MetaVar, std::optional<std::string>& Out, std::string_view Help = {}, bool AllowJoinedShort = false);
+            OptionParser& optionalNonEmptyString(std::string_view Names, std::string_view MetaVar, std::optional<std::string>& Out, std::string_view Help = {}, bool AllowJoinedShort = false);
             OptionParser& optionalPath(std::string_view Names, std::string_view MetaVar, std::optional<std::filesystem::path>& Out, std::string_view Help = {});
+            OptionParser& requiredPath(std::string_view Names, std::string_view MetaVar, std::optional<std::filesystem::path>& Out, std::string_view Help = {});
+            OptionParser& optionalBoolFlag(std::string_view Names, std::string_view MetaVar, bool& Out, std::string_view Help = {});
+            OptionParser& optionalBoolFlag(std::string_view Names, std::string_view MetaVar, std::optional<bool>& Out, std::string_view Help = {});
             OptionParser& repeatableString(std::string_view Names, std::string_view MetaVar, std::vector<std::string>& Out, std::string_view Help = {}, bool AllowJoinedShort = false);
+
+            template <std::size_t ByteCount>
+            OptionParser& hexBytes(std::string_view Names, std::string_view MetaVar, std::optional<std::array<std::uint8_t, ByteCount>>& Out, std::string_view Help = {})
+            {
+                std::string Primary = primarySpelling(Names);
+                return value(Names, MetaVar, [&Out, Primary = std::move(Primary)](std::string_view Raw) -> std::expected<void, core::Diagnostic>
+                             {
+                                 auto Parsed = core::parseFixedHex<ByteCount>(Raw);
+                                 if (!Parsed)
+                                 {
+                                     return std::unexpected(invalidOption(Primary, "expected " + std::to_string(ByteCount * 2U) + "-character hex digest"));
+                                 }
+                                 Out = *Parsed;
+                                 return {};
+                             },
+                             Help);
+            }
             OptionParser& commaList(std::string_view Names, std::string_view MetaVar, std::vector<std::string>& Out, std::string_view Help = {}, bool RejectEmpty = false);
             OptionParser& keyValue(std::string_view Names, std::string_view MetaVar, std::vector<std::pair<std::string, std::string>>& Out, std::string_view Help = {});
             OptionParser& keyValueMap(std::string_view Names, std::string_view MetaVar, std::unordered_map<std::string, std::string>& Out, std::string_view Help = {});
@@ -147,6 +172,40 @@ namespace ink::toolchain::cli
     };
 
     void registerCommonOptions(OptionParser& Parser, CommonOptions& Common);
+    void registerLintOverrideOptions(OptionParser& Parser, std::vector<core::LintOverrideEntry>& Out, bool IncludeLongAliases = true);
+
+    enum class CommonOptionAction : std::uint8_t
+    {
+        Continue,
+        ShowHelp,
+        ShowVersion,
+    };
+
+    std::expected<CommonOptionAction, core::Diagnostic> evaluateCommonOptions(const CommonOptions& Common, bool Timings = false);
+    std::expected<void, core::Diagnostic> validatePositionalCount(std::span<const std::string> Positionals, std::size_t Min, std::size_t Max, std::string_view CommandName, std::string_view MissingMessage);
+
+    struct SubcommandDispatch
+    {
+            std::string_view Name;
+            std::span<const std::string> Args;
+    };
+
+    std::expected<std::optional<SubcommandDispatch>, core::Diagnostic> parseSubcommandHead(const OptionParser& HeadParser, const CommonOptions& Common, std::span<const std::string> Args, CommonOptionAction& OutAction);
+
+    // SSOT flag descriptors for ink-fmt shared between standalone `ink-fmt` and `ink fmt` dispatch.
+    struct FmtCliOptionNames
+    {
+            static constexpr std::string_view Check = "--check";
+            static constexpr std::string_view Diff = "--diff";
+            static constexpr std::string_view Stdin = "--stdin";
+            static constexpr std::string_view Config = "--config";
+            static constexpr std::string_view Range = "--range";
+            static constexpr std::string_view IndentWidth = "--indent-width";
+            static constexpr std::string_view MaxWidth = "--max-width";
+            static constexpr std::string_view BraceStyle = "--brace-style";
+    };
+
+    void registerFmtForwardOptions(OptionParser& Parser, std::vector<std::string>& ForwardArgs, bool& OutPassThrough);
 
     // Pre-scan raw arguments (before response file expansion) for --error-format / --color so early errors honor them.
     // SkipValueFlags lists exact flags (such as "--link-arg") whose separate next argument is an opaque passthrough value.

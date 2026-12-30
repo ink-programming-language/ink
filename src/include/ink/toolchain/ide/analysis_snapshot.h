@@ -37,6 +37,7 @@ namespace ink::toolchain::ide
             std::expected<std::vector<core::TextEdit>, QueryCancelStatus> formatFile(std::string_view CanonicalPath, std::optional<core::SourceRange> Range, CancellationToken Cancel) const;
 
             std::uint64_t generation() const noexcept;
+            bool isWorkspaceMode() const noexcept;
 
         private:
             friend class AnalysisHost;

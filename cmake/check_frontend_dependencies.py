@@ -173,7 +173,7 @@ def header_layer(path: str) -> str:
 # Implementation-only dependencies never leak through a public header.
 STAGE1_IMPLEMENTATION_IMPORTS = {
     "sema/check": {"sema/comptime", "sema/diagnostics", "sema/expand", "sema/flow", "sema/generics", "sema/query", "sema/reflect", "sema/types"},
-    "sema/comptime": {"sema/diagnostics", "sema/query", "sema/session", "sema/types"},
+    "sema/comptime": {"sema/diagnostics", "sema/query", "sema/resolve", "sema/session", "sema/types"},
     "sema/driver": {"sema/check", "sema/comptime", "sema/diagnostics", "sema/emission", "sema/expand", "sema/generics", "sema/query", "sema/reflect", "sema/resolve", "sema/types"},
     "sema/emission": {"sema/comptime/comptime_value.h", "sema/diagnostics", "sema/resolve", "sema/types"},
     "sema/expand": {"sema/comptime/comptime_value.h", "sema/diagnostics", "sema/query"},

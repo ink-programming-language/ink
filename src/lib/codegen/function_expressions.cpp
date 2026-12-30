@@ -65,14 +65,7 @@ namespace ink::codegen
         case hir::HirExprKind::GlobalRef:
             {
                 const auto* G = hir::cast<hir::HirGlobalRefExpr>(PlaceExpr);
-                llvm::GlobalVariable* GV = Globals.findDeclaredGlobal(G->GlobalDef, G->HostInstance);
-                if (GV == nullptr)
-                {
-                    const sema::SemVarDetail* Detail = Session.findVarDetail(G->GlobalDef, G->HostInstance);
-                    const std::uint32_t FieldOrd = Detail != nullptr ? Detail->DirectFieldOrdinal : hir::HirGlobalVar::InvalidFieldOrdinal;
-                    const sema::MangledSymbol Mangled = Mangler.mangleGlobalVarSymbol(G->GlobalDef, G->HostInstance, FieldOrd);
-                    GV = !Mangled.empty() ? LlvmMod.getNamedGlobal(formatAotLlvmGlobalName(Mangled.Name, Mangled.IsExplicitFfi)) : nullptr;
-                }
+                llvm::GlobalVariable* GV = Globals.resolveDeclaredGlobal(G->GlobalDef, G->HostInstance);
                 if (GV == nullptr)
                 {
                     fail(*PlaceExpr, "undeclared global variable reference");
@@ -731,8 +724,7 @@ namespace ink::codegen
             auto* RightSize = Builder.CreateAnd(Builder.CreateExtractValue(Rhs, StringField::TaggedLen), Mask);
             auto* Shorter = Builder.CreateICmpULT(LeftSize, RightSize);
             auto* Common = Builder.CreateSelect(Shorter, LeftSize, RightSize);
-            auto Compare = getOrDeclareMemcmp(LlvmMod, Size);
-            auto* Bytes = Builder.CreateCall(Compare, {Builder.CreateExtractValue(Lhs, StringField::Data), Builder.CreateExtractValue(Rhs, StringField::Data), Common});
+            auto* Bytes = emitMemcmpCall(Builder, LlvmMod, Session.target(), Builder.CreateExtractValue(Lhs, StringField::Data), Builder.CreateExtractValue(Rhs, StringField::Data), Common);
             auto* BySize = Builder.CreateSelect(Shorter, llvm::ConstantInt::getSigned(Builder.getInt32Ty(), -1), Builder.CreateZExt(Builder.CreateICmpUGT(LeftSize, RightSize), Builder.getInt32Ty()));
             auto* Order = Builder.CreateSelect(Builder.CreateIsNull(Bytes), BySize, Bytes);
             const auto I32 = Session.typeTable().builtinInt(32U, hir::Signedness::Signed);

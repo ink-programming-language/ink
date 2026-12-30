@@ -5,6 +5,7 @@
 #include "ink/core/syntax/syntax_kinds.h"
 #include "ink/hir/hir_module.h"
 
+#include <compare>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -62,6 +63,27 @@ namespace ink::hir
 #undef INK_HIR_BINARY_OP
         }
         return "?";
+    }
+
+    constexpr std::optional<bool> evalHirOrdering(HirBinaryOpKind Op, std::partial_ordering Ordering) noexcept
+    {
+        switch (Op)
+        {
+        case HirBinaryOpKind::Eq:
+            return Ordering == std::partial_ordering::equivalent;
+        case HirBinaryOpKind::Ne:
+            return Ordering != std::partial_ordering::equivalent;
+        case HirBinaryOpKind::Lt:
+            return Ordering == std::partial_ordering::less;
+        case HirBinaryOpKind::Le:
+            return Ordering == std::partial_ordering::less || Ordering == std::partial_ordering::equivalent;
+        case HirBinaryOpKind::Gt:
+            return Ordering == std::partial_ordering::greater;
+        case HirBinaryOpKind::Ge:
+            return Ordering == std::partial_ordering::greater || Ordering == std::partial_ordering::equivalent;
+        default:
+            return std::nullopt;
+        }
     }
 
     enum class DynamicReflectQueryKind : std::uint8_t

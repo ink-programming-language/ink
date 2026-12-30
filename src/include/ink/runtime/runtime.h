@@ -78,6 +78,23 @@ extern "C"
             void (*set_active)(void* frame, uint8_t active);
     } InkGeneratorDispatch;
 
+    typedef struct InkRaceResult
+    {
+            size_t index;
+            void* state;
+    } InkRaceResult;
+
+#ifndef __cplusplus
+    _Static_assert(offsetof(InkPollContext, wake_token) == 0U, "InkPollContext.wake_token offset");
+    _Static_assert(offsetof(InkPollContext, owner) == sizeof(void*), "InkPollContext.owner offset");
+    _Static_assert(offsetof(InkPollContext, cancel) == sizeof(void*) * 2U, "InkPollContext.cancel offset");
+    _Static_assert(offsetof(InkTaskDispatch, poll) == 0U, "InkTaskDispatch.poll offset");
+    _Static_assert(offsetof(InkTaskDispatch, destroy) == sizeof(void*), "InkTaskDispatch.destroy offset");
+    _Static_assert(offsetof(InkGeneratorDispatch, resume) == 0U, "InkGeneratorDispatch.resume offset");
+    _Static_assert(offsetof(InkGeneratorDispatch, destroy) == sizeof(void*), "InkGeneratorDispatch.destroy offset");
+    _Static_assert(offsetof(InkGeneratorDispatch, set_active) == sizeof(void*) * 2U, "InkGeneratorDispatch.set_active offset");
+#endif
+
     // Heap allocation bridge (defined in dedicated heap.c archive member for #[globalAllocator] override).
     void* __ink_heap_alloc(size_t size, size_t align);
     void __ink_heap_free(void* ptr, size_t size, size_t align);

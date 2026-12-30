@@ -46,69 +46,35 @@ namespace ink::toolchain::workspace
                 }
         };
 
-        struct TypeCacheKey
+        template <typename ValueT>
+        struct SnapshotScopedKey
         {
                 std::uint64_t SnapshotId = 0;
-                hir::TypeId UpstreamType;
+                ValueT Value{};
 
-                bool operator==(const TypeCacheKey&) const noexcept = default;
+                bool operator==(const SnapshotScopedKey&) const noexcept = default;
         };
 
-        struct TypeCacheKeyHash
+        struct SnapshotScopedKeyHash
         {
-                std::size_t operator()(const TypeCacheKey& Key) const noexcept
+                template <typename ValueT>
+                std::size_t operator()(const SnapshotScopedKey<ValueT>& Key) const noexcept
                 {
-                    return core::hashCombine(std::hash<std::uint64_t>{}(Key.SnapshotId), std::hash<std::uint32_t>{}(Key.UpstreamType.Index));
+                    if constexpr (requires(ValueT V) { V.Index; })
+                    {
+                        return core::hashCombine(std::hash<std::uint64_t>{}(Key.SnapshotId), std::hash<decltype(Key.Value.Index)>{}(Key.Value.Index));
+                    }
+                    else
+                    {
+                        return core::hashCombine(std::hash<std::uint64_t>{}(Key.SnapshotId), std::hash<ValueT>{}(Key.Value));
+                    }
                 }
         };
 
-        struct ConstCacheKey
-        {
-                std::uint64_t SnapshotId = 0;
-                hir::ConstValId UpstreamConst;
-
-                bool operator==(const ConstCacheKey&) const noexcept = default;
-        };
-
-        struct ConstCacheKeyHash
-        {
-                std::size_t operator()(const ConstCacheKey& Key) const noexcept
-                {
-                    return core::hashCombine(std::hash<std::uint64_t>{}(Key.SnapshotId), std::hash<std::uint32_t>{}(Key.UpstreamConst.Index));
-                }
-        };
-
-        struct BodyCacheKey
-        {
-                std::uint64_t SnapshotId = 0;
-                const hir::HirFuncBody* UpstreamBody = nullptr;
-
-                bool operator==(const BodyCacheKey&) const noexcept = default;
-        };
-
-        struct BodyCacheKeyHash
-        {
-                std::size_t operator()(const BodyCacheKey& Key) const noexcept
-                {
-                    return core::hashCombine(std::hash<std::uint64_t>{}(Key.SnapshotId), std::hash<const hir::HirFuncBody*>{}(Key.UpstreamBody));
-                }
-        };
-
-        struct MonomorphCacheKey
-        {
-                std::uint64_t SnapshotId = 0;
-                const hir::MonomorphKey* UpstreamKey = nullptr;
-
-                bool operator==(const MonomorphCacheKey&) const noexcept = default;
-        };
-
-        struct MonomorphCacheKeyHash
-        {
-                std::size_t operator()(const MonomorphCacheKey& Key) const noexcept
-                {
-                    return core::hashCombine(std::hash<std::uint64_t>{}(Key.SnapshotId), std::hash<const hir::MonomorphKey*>{}(Key.UpstreamKey));
-                }
-        };
+        using TypeCacheKey = SnapshotScopedKey<hir::TypeId>;
+        using ConstCacheKey = SnapshotScopedKey<hir::ConstValId>;
+        using BodyCacheKey = SnapshotScopedKey<const hir::HirFuncBody*>;
+        using MonomorphCacheKey = SnapshotScopedKey<const hir::MonomorphKey*>;
     } // namespace
 
     struct CrossSessionIdentityMap::ImplState
@@ -134,10 +100,10 @@ namespace ink::toolchain::workspace
             std::unordered_set<hir::DefId, hir::DefIdHash> HydratedDecls;
             std::unordered_set<hir::TypeId> HydratedNominalTypes;
 
-            std::unordered_map<TypeCacheKey, hir::TypeId, TypeCacheKeyHash> TypeForward;
-            std::unordered_map<MonomorphCacheKey, const hir::MonomorphKey*, MonomorphCacheKeyHash> MonomorphForward;
-            std::unordered_map<ConstCacheKey, hir::ConstValId, ConstCacheKeyHash> ConstValForward;
-            std::unordered_map<BodyCacheKey, const hir::HirFuncBody*, BodyCacheKeyHash> FuncBodyForward;
+            std::unordered_map<TypeCacheKey, hir::TypeId, SnapshotScopedKeyHash> TypeForward;
+            std::unordered_map<MonomorphCacheKey, const hir::MonomorphKey*, SnapshotScopedKeyHash> MonomorphForward;
+            std::unordered_map<ConstCacheKey, hir::ConstValId, SnapshotScopedKeyHash> ConstValForward;
+            std::unordered_map<BodyCacheKey, const hir::HirFuncBody*, SnapshotScopedKeyHash> FuncBodyForward;
 
             std::unordered_map<SnapshotOriginRef, std::uint32_t, SnapshotOriginRefHash> ReadonlySlotForward;
             std::unordered_map<std::uint32_t, SnapshotOriginRef> ReadonlySlotReverse;
@@ -3247,7 +3213,7 @@ namespace ink::toolchain::workspace
                     }
                 }
                 // For std.builtin, ensure built-in attributes and primitives are hydrated into consumer session.
-                if (CanonicalPath == "std.builtin")
+                if (CanonicalPath == core::BuiltinModulePath)
                 {
                     for (const auto& Hdr : Snapshot->session().declHeadersInModule(*UpstreamModId))
                     {

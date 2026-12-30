@@ -634,10 +634,8 @@ namespace ink::sema
 
     ComptimeValue ComptimeReflectBuilder::buildAttrInfo(const AppliedAttribute& Attr) const
     {
-        const auto AttrInfoDef = Session.wellKnownItems().require(WellKnownItemKind::AttrInfoStruct);
-        const auto AttrRetDef = Session.wellKnownItems().require(WellKnownItemKind::AttrRetentionEnum);
-        const hir::TypeId AttrInfoTy = Session.typeTable().findNominal(AttrInfoDef).value_or(Session.typeTable().internNominal(AttrInfoDef, hir::TypeFlags::None));
-        const hir::TypeId AttrRetTy = Session.typeTable().findNominal(AttrRetDef).value_or(Session.typeTable().internNominal(AttrRetDef, hir::TypeFlags::None));
+        const hir::TypeId AttrInfoTy = Session.requireWellKnownNominalType(WellKnownItemKind::AttrInfoStruct);
+        const hir::TypeId AttrRetTy = Session.requireWellKnownNominalType(WellKnownItemKind::AttrRetentionEnum);
         const hir::TypeId MetaTy = Session.typeTable().builtinMetaType();
         const hir::TypeId StrTy = Session.typeTable().builtinString();
 
@@ -672,8 +670,7 @@ namespace ink::sema
 
     ComptimeValue ComptimeReflectBuilder::buildTemplateParamInfo(const TemplateParamDesc& Param) const
     {
-        const auto Def = Session.wellKnownItems().require(WellKnownItemKind::TemplateParamInfoStruct);
-        const hir::TypeId Ty = Session.typeTable().findNominal(Def).value_or(Session.typeTable().internNominal(Def, hir::TypeFlags::None));
+        const hir::TypeId Ty = Session.requireWellKnownNominalType(WellKnownItemKind::TemplateParamInfoStruct);
         const hir::TypeId MetaTy = Session.typeTable().builtinMetaType();
         std::optional<ComptimeValue> ValueTypeOpt;
         if (!Param.IsTypeParam && !Param.TypeIsDependent && Param.ResolvedValueParamType.valid())
@@ -691,8 +688,7 @@ namespace ink::sema
 
     ComptimeValue ComptimeReflectBuilder::buildParamInfo(const SemParamDetail& Param) const
     {
-        const auto Def = Session.wellKnownItems().require(WellKnownItemKind::ParamInfoStruct);
-        const hir::TypeId Ty = Session.typeTable().findNominal(Def).value_or(Session.typeTable().internNominal(Def, hir::TypeFlags::None));
+        const hir::TypeId Ty = Session.requireWellKnownNominalType(WellKnownItemKind::ParamInfoStruct);
         const hir::TypeId MetaTy = Session.typeTable().builtinMetaType();
         std::optional<ComptimeValue> ParamTyOpt;
         if (Param.Type.valid() && Param.Type != Session.typeTable().builtinError())
@@ -715,10 +711,8 @@ namespace ink::sema
 
     ComptimeValue ComptimeReflectBuilder::buildFieldInfo(hir::DefId FieldDef, hir::TypeId QueryHostType, hir::TypeId DeclaringOwnerType, std::optional<std::uint64_t> FieldOffset) const
     {
-        const auto Def = Session.wellKnownItems().require(WellKnownItemKind::FieldInfoStruct);
-        const auto AttrDef = Session.wellKnownItems().require(WellKnownItemKind::AttrInfoStruct);
-        const hir::TypeId FieldInfoTy = Session.typeTable().findNominal(Def).value_or(Session.typeTable().internNominal(Def, hir::TypeFlags::None));
-        const hir::TypeId AttrInfoTy = Session.typeTable().findNominal(AttrDef).value_or(Session.typeTable().internNominal(AttrDef, hir::TypeFlags::None));
+        const hir::TypeId FieldInfoTy = Session.requireWellKnownNominalType(WellKnownItemKind::FieldInfoStruct);
+        const hir::TypeId AttrInfoTy = Session.requireWellKnownNominalType(WellKnownItemKind::AttrInfoStruct);
         const hir::TypeId MetaTy = Session.typeTable().builtinMetaType();
         const hir::TypeId USizeTy = Session.typeTable().builtinSizeInt(hir::Signedness::Unsigned);
 
@@ -729,18 +723,7 @@ namespace ink::sema
         {
             VarDet = Session.findVarDetail(FieldDef, nullptr);
         }
-        const DeclAttrSummary* Attrs = nullptr;
-        if (OwnerInst != nullptr)
-        {
-            if (const auto* InstAttrs = Session.findInstantiatedAttrs(FieldDef, OwnerInst))
-            {
-                Attrs = InstAttrs->DecodedAttrs;
-            }
-        }
-        if (Attrs == nullptr)
-        {
-            Attrs = Session.findDecodedHeaderAttrs(FieldDef);
-        }
+        const DeclAttrSummary* Attrs = Session.effectiveDecodedAttrs(FieldDef, OwnerInst);
         const bool IsStatic = Hdr != nullptr && (Hdr->IsStatic || Hdr->Kind == SemDeclKind::StaticField);
         const bool IsPublic = Hdr != nullptr && Hdr->Visibility == frontend::ast::VisibilityKind::Public;
         const bool IsConst = VarDet != nullptr && VarDet->Mutability == frontend::ast::MutabilityKind::Const;
@@ -757,15 +740,7 @@ namespace ink::sema
         std::vector<ComptimeValue> AttrVals;
         if (Hdr != nullptr)
         {
-            std::span<const AppliedAttribute> EffectiveAttrs = Hdr->AppliedAttrs;
-            if (OwnerInst != nullptr)
-            {
-                if (const auto* InstAttrs = Session.findInstantiatedAttrs(FieldDef, OwnerInst); InstAttrs != nullptr && !InstAttrs->AppliedAttrs.empty())
-                {
-                    EffectiveAttrs = InstAttrs->AppliedAttrs;
-                }
-            }
-            for (const AppliedAttribute& A : EffectiveAttrs)
+            for (const AppliedAttribute& A : Session.effectiveAppliedAttrs(FieldDef, OwnerInst))
             {
                 AttrVals.push_back(buildAttrInfo(A));
             }
@@ -791,14 +766,10 @@ namespace ink::sema
 
     ComptimeValue ComptimeReflectBuilder::buildMethodInfo(const ReflectMethodEntry& Entry, hir::TypeId QueryHostType) const
     {
-        const auto Def = Session.wellKnownItems().require(WellKnownItemKind::MethodInfoStruct);
-        const auto ParamDef = Session.wellKnownItems().require(WellKnownItemKind::ParamInfoStruct);
-        const auto TParamDef = Session.wellKnownItems().require(WellKnownItemKind::TemplateParamInfoStruct);
-        const auto AttrDef = Session.wellKnownItems().require(WellKnownItemKind::AttrInfoStruct);
-        const hir::TypeId MethodInfoTy = Session.typeTable().findNominal(Def).value_or(Session.typeTable().internNominal(Def, hir::TypeFlags::None));
-        const hir::TypeId ParamInfoTy = Session.typeTable().findNominal(ParamDef).value_or(Session.typeTable().internNominal(ParamDef, hir::TypeFlags::None));
-        const hir::TypeId TParamInfoTy = Session.typeTable().findNominal(TParamDef).value_or(Session.typeTable().internNominal(TParamDef, hir::TypeFlags::None));
-        const hir::TypeId AttrInfoTy = Session.typeTable().findNominal(AttrDef).value_or(Session.typeTable().internNominal(AttrDef, hir::TypeFlags::None));
+        const hir::TypeId MethodInfoTy = Session.requireWellKnownNominalType(WellKnownItemKind::MethodInfoStruct);
+        const hir::TypeId ParamInfoTy = Session.requireWellKnownNominalType(WellKnownItemKind::ParamInfoStruct);
+        const hir::TypeId TParamInfoTy = Session.requireWellKnownNominalType(WellKnownItemKind::TemplateParamInfoStruct);
+        const hir::TypeId AttrInfoTy = Session.requireWellKnownNominalType(WellKnownItemKind::AttrInfoStruct);
         const hir::TypeId MetaTy = Session.typeTable().builtinMetaType();
         const hir::TypeId StrTy = Session.typeTable().builtinString();
 
@@ -816,18 +787,7 @@ namespace ink::sema
         {
             FnDet = Session.findFunctionDetail(MethodDef, nullptr);
         }
-        const DeclAttrSummary* Attrs = nullptr;
-        if (InstKey != nullptr)
-        {
-            if (const auto* InstAttrs = Session.findInstantiatedAttrs(MethodDef, InstKey))
-            {
-                Attrs = InstAttrs->DecodedAttrs;
-            }
-        }
-        if (Attrs == nullptr)
-        {
-            Attrs = Session.findDecodedHeaderAttrs(MethodDef);
-        }
+        const DeclAttrSummary* Attrs = Session.effectiveDecodedAttrs(MethodDef, InstKey);
         const auto* FnAst = Hdr && Hdr->AstDecl && Hdr->AstDecl->getKind() == frontend::ast::DeclKind::Func ? frontend::ast::cast<frontend::ast::FuncDecl>(Hdr->AstDecl) : nullptr;
 
         std::optional<ComptimeValue> SourceIfaceOpt;
@@ -901,15 +861,7 @@ namespace ink::sema
         std::vector<ComptimeValue> AttrVals;
         if (Hdr != nullptr)
         {
-            std::span<const AppliedAttribute> EffectiveAttrs = Hdr->AppliedAttrs;
-            if (InstKey != nullptr)
-            {
-                if (const auto* InstAttrs = Session.findInstantiatedAttrs(MethodDef, InstKey); InstAttrs != nullptr && !InstAttrs->AppliedAttrs.empty())
-                {
-                    EffectiveAttrs = InstAttrs->AppliedAttrs;
-                }
-            }
-            for (const AppliedAttribute& A : EffectiveAttrs)
+            for (const AppliedAttribute& A : Session.effectiveAppliedAttrs(MethodDef, InstKey))
             {
                 AttrVals.push_back(buildAttrInfo(A));
             }
@@ -943,12 +895,9 @@ namespace ink::sema
 
     ComptimeValue ComptimeReflectBuilder::buildVariantInfo(hir::DefId VariantDef, hir::TypeId EnumType) const
     {
-        const auto VarDef = Session.wellKnownItems().require(WellKnownItemKind::VariantInfoStruct);
-        const auto DiscDef = Session.wellKnownItems().require(WellKnownItemKind::DiscriminantValueStruct);
-        const auto AttrDef = Session.wellKnownItems().require(WellKnownItemKind::AttrInfoStruct);
-        const hir::TypeId VariantInfoTy = Session.typeTable().findNominal(VarDef).value_or(Session.typeTable().internNominal(VarDef, hir::TypeFlags::None));
-        const hir::TypeId DiscTy = Session.typeTable().findNominal(DiscDef).value_or(Session.typeTable().internNominal(DiscDef, hir::TypeFlags::None));
-        const hir::TypeId AttrInfoTy = Session.typeTable().findNominal(AttrDef).value_or(Session.typeTable().internNominal(AttrDef, hir::TypeFlags::None));
+        const hir::TypeId VariantInfoTy = Session.requireWellKnownNominalType(WellKnownItemKind::VariantInfoStruct);
+        const hir::TypeId DiscTy = Session.requireWellKnownNominalType(WellKnownItemKind::DiscriminantValueStruct);
+        const hir::TypeId AttrInfoTy = Session.requireWellKnownNominalType(WellKnownItemKind::AttrInfoStruct);
         const hir::TypeId I64Ty = Session.typeTable().builtinInt(64U, hir::Signedness::Signed);
         const hir::TypeId U64Ty = Session.typeTable().builtinInt(64U, hir::Signedness::Unsigned);
 
@@ -982,15 +931,7 @@ namespace ink::sema
         std::vector<ComptimeValue> AttrVals;
         if (Hdr != nullptr)
         {
-            std::span<const AppliedAttribute> EffectiveAttrs = Hdr->AppliedAttrs;
-            if (const auto* EnumInst = Session.typeTable().get(EnumType).InstanceKey; EnumInst != nullptr)
-            {
-                if (const auto* InstAttrs = Session.findInstantiatedAttrs(VariantDef, EnumInst); InstAttrs != nullptr && !InstAttrs->AppliedAttrs.empty())
-                {
-                    EffectiveAttrs = InstAttrs->AppliedAttrs;
-                }
-            }
-            for (const AppliedAttribute& A : EffectiveAttrs)
+            for (const AppliedAttribute& A : Session.effectiveAppliedAttrs(VariantDef, Session.typeTable().get(EnumType).InstanceKey))
             {
                 AttrVals.push_back(buildAttrInfo(A));
             }
@@ -1034,24 +975,15 @@ namespace ink::sema
         }
 
         auto& Types = Session.typeTable();
-        const auto& Items = Session.wellKnownItems();
         const hir::SemType& T = Types.get(TargetType);
 
-        const auto TypeInfoDef = Items.require(WellKnownItemKind::TypeInfoStruct);
-        const auto TypeKindDef = Items.require(WellKnownItemKind::TypeKindEnum);
-        const auto CodeKindDef = Items.require(WellKnownItemKind::CodeKindEnum);
-        const auto FieldInfoDef = Items.require(WellKnownItemKind::FieldInfoStruct);
-        const auto MethodInfoDef = Items.require(WellKnownItemKind::MethodInfoStruct);
-        const auto VariantInfoDef = Items.require(WellKnownItemKind::VariantInfoStruct);
-        const auto AttrInfoDef = Items.require(WellKnownItemKind::AttrInfoStruct);
-
-        const hir::TypeId TypeInfoTy = Types.findNominal(TypeInfoDef).value_or(Types.internNominal(TypeInfoDef, hir::TypeFlags::None));
-        const hir::TypeId TypeKindTy = Types.findNominal(TypeKindDef).value_or(Types.internNominal(TypeKindDef, hir::TypeFlags::None));
-        const hir::TypeId CodeKindTy = Types.findNominal(CodeKindDef).value_or(Types.internNominal(CodeKindDef, hir::TypeFlags::None));
-        const hir::TypeId FieldInfoTy = Types.findNominal(FieldInfoDef).value_or(Types.internNominal(FieldInfoDef, hir::TypeFlags::None));
-        const hir::TypeId MethodInfoTy = Types.findNominal(MethodInfoDef).value_or(Types.internNominal(MethodInfoDef, hir::TypeFlags::None));
-        const hir::TypeId VariantInfoTy = Types.findNominal(VariantInfoDef).value_or(Types.internNominal(VariantInfoDef, hir::TypeFlags::None));
-        const hir::TypeId AttrInfoTy = Types.findNominal(AttrInfoDef).value_or(Types.internNominal(AttrInfoDef, hir::TypeFlags::None));
+        const hir::TypeId TypeInfoTy = Session.requireWellKnownNominalType(WellKnownItemKind::TypeInfoStruct);
+        const hir::TypeId TypeKindTy = Session.requireWellKnownNominalType(WellKnownItemKind::TypeKindEnum);
+        const hir::TypeId CodeKindTy = Session.requireWellKnownNominalType(WellKnownItemKind::CodeKindEnum);
+        const hir::TypeId FieldInfoTy = Session.requireWellKnownNominalType(WellKnownItemKind::FieldInfoStruct);
+        const hir::TypeId MethodInfoTy = Session.requireWellKnownNominalType(WellKnownItemKind::MethodInfoStruct);
+        const hir::TypeId VariantInfoTy = Session.requireWellKnownNominalType(WellKnownItemKind::VariantInfoStruct);
+        const hir::TypeId AttrInfoTy = Session.requireWellKnownNominalType(WellKnownItemKind::AttrInfoStruct);
         const hir::TypeId MetaTy = Types.builtinMetaType();
         const hir::TypeId USizeTy = Types.builtinSizeInt(hir::Signedness::Unsigned);
         const hir::TypeId StrTy = Types.builtinString();
@@ -1063,21 +995,7 @@ namespace ink::sema
         const bool HasInteriorMut = hir::hasTypeFlag(T.Flags, hir::TypeFlags::HasInteriorMutability);
 
         const SemDeclHeader* NomHdr = T.NominalDef.valid() ? Session.findLoadedDeclHeader(T.NominalDef) : nullptr;
-        const DeclAttrSummary* NomAttrs = nullptr;
-        if (T.NominalDef.valid())
-        {
-            if (T.InstanceKey != nullptr)
-            {
-                if (const auto* InstAttrs = Session.findInstantiatedAttrs(T.NominalDef, T.InstanceKey))
-                {
-                    NomAttrs = InstAttrs->DecodedAttrs;
-                }
-            }
-            if (NomAttrs == nullptr)
-            {
-                NomAttrs = Session.findDecodedHeaderAttrs(T.NominalDef);
-            }
-        }
+        const DeclAttrSummary* NomAttrs = T.NominalDef.valid() ? Session.effectiveDecodedAttrs(T.NominalDef, T.InstanceKey) : nullptr;
         const bool IsFinal = hir::hasTypeFlag(T.Flags, hir::TypeFlags::IsClass) && NomAttrs != nullptr && NomAttrs->IsFinal;
         const bool IsPacked = (KindOrd == ReflectTypeKind::Struct || KindOrd == ReflectTypeKind::Union) && NomAttrs != nullptr && NomAttrs->IsPacked;
 
@@ -1236,15 +1154,7 @@ namespace ink::sema
         std::vector<ComptimeValue> AttrVals;
         if (NomHdr != nullptr && !IsBuiltinView)
         {
-            std::span<const AppliedAttribute> EffectiveAttrs = NomHdr->AppliedAttrs;
-            if (T.InstanceKey != nullptr)
-            {
-                if (const auto* InstAttrs = Session.findInstantiatedAttrs(T.NominalDef, T.InstanceKey); InstAttrs != nullptr && !InstAttrs->AppliedAttrs.empty())
-                {
-                    EffectiveAttrs = InstAttrs->AppliedAttrs;
-                }
-            }
-            for (const AppliedAttribute& A : EffectiveAttrs)
+            for (const AppliedAttribute& A : Session.effectiveAppliedAttrs(T.NominalDef, T.InstanceKey))
             {
                 AttrVals.push_back(buildAttrInfo(A));
             }
@@ -1450,11 +1360,8 @@ namespace ink::sema
     ComptimeValue ComptimeReflectBuilder::buildFieldDeclInfo(hir::DefId FieldDef, const hir::MonomorphKey* InstKey, StageViewId ViewId) const
     {
         auto& Types = Session.typeTable();
-        const auto& Items = Session.wellKnownItems();
-        const auto FieldDeclDef = Items.require(WellKnownItemKind::FieldDeclInfoStruct);
-        const auto AttrDef = Items.require(WellKnownItemKind::AttrInfoStruct);
-        const hir::TypeId FieldDeclTy = Types.findNominal(FieldDeclDef).value_or(Types.internNominal(FieldDeclDef, hir::TypeFlags::None));
-        const hir::TypeId AttrInfoTy = Types.findNominal(AttrDef).value_or(Types.internNominal(AttrDef, hir::TypeFlags::None));
+        const hir::TypeId FieldDeclTy = Session.requireWellKnownNominalType(WellKnownItemKind::FieldDeclInfoStruct);
+        const hir::TypeId AttrInfoTy = Session.requireWellKnownNominalType(WellKnownItemKind::AttrInfoStruct);
         const hir::TypeId MetaTy = Types.builtinMetaType();
         const hir::TypeId StrTy = Types.builtinString();
         const hir::TypeId TypeCodeTy = Types.builtinCodeFragment(frontend::ast::CodeSlotKind::Type);
@@ -1466,18 +1373,7 @@ namespace ink::sema
         {
             VarDet = Session.findVarDetail(FieldDef, nullptr);
         }
-        const DeclAttrSummary* DecAttrs = nullptr;
-        if (InstKey != nullptr)
-        {
-            if (const auto* IA = Session.findInstantiatedAttrs(FieldDef, InstKey))
-            {
-                DecAttrs = IA->DecodedAttrs;
-            }
-        }
-        if (DecAttrs == nullptr)
-        {
-            DecAttrs = Session.findDecodedHeaderAttrs(FieldDef);
-        }
+        const DeclAttrSummary* DecAttrs = Session.effectiveDecodedAttrs(FieldDef, InstKey);
 
         const ModuleId Mod{FieldDef.ModuleIndex};
         const core::SourceId Src = Hdr ? Hdr->Origin.Source : core::SourceId{};
@@ -1529,15 +1425,7 @@ namespace ink::sema
         std::vector<ComptimeValue> AttrVals;
         if (Hdr != nullptr)
         {
-            std::span<const AppliedAttribute> Effective = Hdr->AppliedAttrs;
-            if (InstKey != nullptr)
-            {
-                if (const auto* IA = Session.findInstantiatedAttrs(FieldDef, InstKey); IA != nullptr && !IA->AppliedAttrs.empty())
-                {
-                    Effective = IA->AppliedAttrs;
-                }
-            }
-            for (const AppliedAttribute& A : Effective)
+            for (const AppliedAttribute& A : Session.effectiveAppliedAttrs(FieldDef, InstKey))
             {
                 AttrVals.push_back(buildAttrInfo(A));
             }
@@ -1573,19 +1461,12 @@ namespace ink::sema
     ComptimeValue ComptimeReflectBuilder::buildFuncDeclInfo(hir::DefId FuncDef, const hir::MonomorphKey* InstKey, StageViewId ViewId) const
     {
         auto& Types = Session.typeTable();
-        const auto& Items = Session.wellKnownItems();
-        const auto FuncDeclDef = Items.require(WellKnownItemKind::FuncDeclInfoStruct);
-        const auto ParamDeclDef = Items.require(WellKnownItemKind::ParamDeclInfoStruct);
-        const auto MetaTargetDef = Items.require(WellKnownItemKind::MetaTargetEnum);
-        const auto DeclScopeDef = Items.require(WellKnownItemKind::DeclScopeEnum);
-        const auto TParamDef = Items.require(WellKnownItemKind::TemplateParamInfoStruct);
-        const auto AttrDef = Items.require(WellKnownItemKind::AttrInfoStruct);
-        const hir::TypeId FuncDeclTy = Types.findNominal(FuncDeclDef).value_or(Types.internNominal(FuncDeclDef, hir::TypeFlags::None));
-        const hir::TypeId ParamDeclTy = Types.findNominal(ParamDeclDef).value_or(Types.internNominal(ParamDeclDef, hir::TypeFlags::None));
-        const hir::TypeId MetaTargetTy = Types.findNominal(MetaTargetDef).value_or(Types.internNominal(MetaTargetDef, hir::TypeFlags::None));
-        const hir::TypeId DeclScopeTy = Types.findNominal(DeclScopeDef).value_or(Types.internNominal(DeclScopeDef, hir::TypeFlags::None));
-        const hir::TypeId TParamTy = Types.findNominal(TParamDef).value_or(Types.internNominal(TParamDef, hir::TypeFlags::None));
-        const hir::TypeId AttrInfoTy = Types.findNominal(AttrDef).value_or(Types.internNominal(AttrDef, hir::TypeFlags::None));
+        const hir::TypeId FuncDeclTy = Session.requireWellKnownNominalType(WellKnownItemKind::FuncDeclInfoStruct);
+        const hir::TypeId ParamDeclTy = Session.requireWellKnownNominalType(WellKnownItemKind::ParamDeclInfoStruct);
+        const hir::TypeId MetaTargetTy = Session.requireWellKnownNominalType(WellKnownItemKind::MetaTargetEnum);
+        const hir::TypeId DeclScopeTy = Session.requireWellKnownNominalType(WellKnownItemKind::DeclScopeEnum);
+        const hir::TypeId TParamTy = Session.requireWellKnownNominalType(WellKnownItemKind::TemplateParamInfoStruct);
+        const hir::TypeId AttrInfoTy = Session.requireWellKnownNominalType(WellKnownItemKind::AttrInfoStruct);
         const hir::TypeId MetaTy = Types.builtinMetaType();
         const hir::TypeId StrTy = Types.builtinString();
         const hir::TypeId ParamCodeTy = Types.builtinCodeFragment(frontend::ast::CodeSlotKind::Param);
@@ -1598,18 +1479,7 @@ namespace ink::sema
         {
             FnDet = Session.findFunctionDetail(FuncDef, nullptr);
         }
-        const DeclAttrSummary* DecAttrs = nullptr;
-        if (InstKey != nullptr)
-        {
-            if (const auto* IA = Session.findInstantiatedAttrs(FuncDef, InstKey))
-            {
-                DecAttrs = IA->DecodedAttrs;
-            }
-        }
-        if (DecAttrs == nullptr)
-        {
-            DecAttrs = Session.findDecodedHeaderAttrs(FuncDef);
-        }
+        const DeclAttrSummary* DecAttrs = Session.effectiveDecodedAttrs(FuncDef, InstKey);
         const auto* FnAst = Hdr && Hdr->AstDecl ? frontend::ast::dynCast<frontend::ast::FuncDecl>(Hdr->AstDecl) : nullptr;
         const ModuleId Mod{FuncDef.ModuleIndex};
         const core::SourceId Src = Hdr ? Hdr->Origin.Source : core::SourceId{};
@@ -1747,15 +1617,7 @@ namespace ink::sema
         std::vector<ComptimeValue> AttrVals;
         if (Hdr != nullptr)
         {
-            std::span<const AppliedAttribute> Effective = Hdr->AppliedAttrs;
-            if (InstKey != nullptr)
-            {
-                if (const auto* IA = Session.findInstantiatedAttrs(FuncDef, InstKey); IA != nullptr && !IA->AppliedAttrs.empty())
-                {
-                    Effective = IA->AppliedAttrs;
-                }
-            }
-            for (const AppliedAttribute& A : Effective)
+            for (const AppliedAttribute& A : Session.effectiveAppliedAttrs(FuncDef, InstKey))
             {
                 AttrVals.push_back(buildAttrInfo(A));
             }
@@ -1806,11 +1668,8 @@ namespace ink::sema
     ComptimeValue ComptimeReflectBuilder::buildVariantDeclInfo(hir::DefId VariantDef, const hir::MonomorphKey* InstKey, StageViewId ViewId) const
     {
         auto& Types = Session.typeTable();
-        const auto& Items = Session.wellKnownItems();
-        const auto VariantDeclDef = Items.require(WellKnownItemKind::VariantDeclInfoStruct);
-        const auto AttrDef = Items.require(WellKnownItemKind::AttrInfoStruct);
-        const hir::TypeId VariantDeclTy = Types.findNominal(VariantDeclDef).value_or(Types.internNominal(VariantDeclDef, hir::TypeFlags::None));
-        const hir::TypeId AttrInfoTy = Types.findNominal(AttrDef).value_or(Types.internNominal(AttrDef, hir::TypeFlags::None));
+        const hir::TypeId VariantDeclTy = Session.requireWellKnownNominalType(WellKnownItemKind::VariantDeclInfoStruct);
+        const hir::TypeId AttrInfoTy = Session.requireWellKnownNominalType(WellKnownItemKind::AttrInfoStruct);
         const hir::TypeId ExprCodeTy = Types.builtinCodeFragment(frontend::ast::CodeSlotKind::Expr);
 
         const SemDeclHeader* Hdr = Session.findLoadedDeclHeader(VariantDef);
@@ -1849,11 +1708,8 @@ namespace ink::sema
     ComptimeValue ComptimeReflectBuilder::buildVarDeclInfo(hir::DefId VarDef, const hir::MonomorphKey* InstKey, StageViewId ViewId) const
     {
         auto& Types = Session.typeTable();
-        const auto& Items = Session.wellKnownItems();
-        const auto VarDeclDef = Items.require(WellKnownItemKind::VarDeclInfoStruct);
-        const auto AttrDef = Items.require(WellKnownItemKind::AttrInfoStruct);
-        const hir::TypeId VarDeclTy = Types.findNominal(VarDeclDef).value_or(Types.internNominal(VarDeclDef, hir::TypeFlags::None));
-        const hir::TypeId AttrInfoTy = Types.findNominal(AttrDef).value_or(Types.internNominal(AttrDef, hir::TypeFlags::None));
+        const hir::TypeId VarDeclTy = Session.requireWellKnownNominalType(WellKnownItemKind::VarDeclInfoStruct);
+        const hir::TypeId AttrInfoTy = Session.requireWellKnownNominalType(WellKnownItemKind::AttrInfoStruct);
         const hir::TypeId MetaTy = Types.builtinMetaType();
         const hir::TypeId TypeCodeTy = Types.builtinCodeFragment(frontend::ast::CodeSlotKind::Type);
         const hir::TypeId ExprCodeTy = Types.builtinCodeFragment(frontend::ast::CodeSlotKind::Expr);
@@ -1911,15 +1767,10 @@ namespace ink::sema
     ComptimeValue ComptimeReflectBuilder::buildFuncInfo(hir::DefId FuncDef, const hir::MonomorphKey* InstKey) const
     {
         auto& Types = Session.typeTable();
-        const auto& Items = Session.wellKnownItems();
-        const auto FuncInfoDef = Items.require(WellKnownItemKind::FuncInfoStruct);
-        const auto ParamDef = Items.require(WellKnownItemKind::ParamInfoStruct);
-        const auto TParamDef = Items.require(WellKnownItemKind::TemplateParamInfoStruct);
-        const auto AttrDef = Items.require(WellKnownItemKind::AttrInfoStruct);
-        const hir::TypeId FuncInfoTy = Types.findNominal(FuncInfoDef).value_or(Types.internNominal(FuncInfoDef, hir::TypeFlags::None));
-        const hir::TypeId ParamInfoTy = Types.findNominal(ParamDef).value_or(Types.internNominal(ParamDef, hir::TypeFlags::None));
-        const hir::TypeId TParamInfoTy = Types.findNominal(TParamDef).value_or(Types.internNominal(TParamDef, hir::TypeFlags::None));
-        const hir::TypeId AttrInfoTy = Types.findNominal(AttrDef).value_or(Types.internNominal(AttrDef, hir::TypeFlags::None));
+        const hir::TypeId FuncInfoTy = Session.requireWellKnownNominalType(WellKnownItemKind::FuncInfoStruct);
+        const hir::TypeId ParamInfoTy = Session.requireWellKnownNominalType(WellKnownItemKind::ParamInfoStruct);
+        const hir::TypeId TParamInfoTy = Session.requireWellKnownNominalType(WellKnownItemKind::TemplateParamInfoStruct);
+        const hir::TypeId AttrInfoTy = Session.requireWellKnownNominalType(WellKnownItemKind::AttrInfoStruct);
         const hir::TypeId MetaTy = Types.builtinMetaType();
         const hir::TypeId StrTy = Types.builtinString();
 
@@ -1929,18 +1780,7 @@ namespace ink::sema
         {
             FnDet = Session.findFunctionDetail(FuncDef, nullptr);
         }
-        const DeclAttrSummary* DecAttrs = nullptr;
-        if (InstKey != nullptr)
-        {
-            if (const auto* IA = Session.findInstantiatedAttrs(FuncDef, InstKey))
-            {
-                DecAttrs = IA->DecodedAttrs;
-            }
-        }
-        if (DecAttrs == nullptr)
-        {
-            DecAttrs = Session.findDecodedHeaderAttrs(FuncDef);
-        }
+        const DeclAttrSummary* DecAttrs = Session.effectiveDecodedAttrs(FuncDef, InstKey);
 
         std::optional<ComptimeValue> SelfParamOpt;
         std::vector<ComptimeValue> ParamVals;
@@ -1979,15 +1819,7 @@ namespace ink::sema
         std::vector<ComptimeValue> AttrVals;
         if (Hdr != nullptr)
         {
-            std::span<const AppliedAttribute> Effective = Hdr->AppliedAttrs;
-            if (InstKey != nullptr)
-            {
-                if (const auto* IA = Session.findInstantiatedAttrs(FuncDef, InstKey); IA != nullptr && !IA->AppliedAttrs.empty())
-                {
-                    Effective = IA->AppliedAttrs;
-                }
-            }
-            for (const AppliedAttribute& A : Effective)
+            for (const AppliedAttribute& A : Session.effectiveAppliedAttrs(FuncDef, InstKey))
             {
                 AttrVals.push_back(buildAttrInfo(A));
             }
@@ -2017,24 +1849,15 @@ namespace ink::sema
     ComptimeValue ComptimeReflectBuilder::buildTypeDeclInfoFromView(const StageViewRecord& View, std::optional<hir::TypeId> ResolvedType) const
     {
         auto& Types = Session.typeTable();
-        const auto& Items = Session.wellKnownItems();
-        const auto TypeDeclDef = Items.require(WellKnownItemKind::TypeDeclInfoStruct);
-        const auto MetaTargetDef = Items.require(WellKnownItemKind::MetaTargetEnum);
-        const auto DeclScopeDef = Items.require(WellKnownItemKind::DeclScopeEnum);
-        const auto TParamDef = Items.require(WellKnownItemKind::TemplateParamInfoStruct);
-        const auto FieldDeclDef = Items.require(WellKnownItemKind::FieldDeclInfoStruct);
-        const auto FuncDeclDef = Items.require(WellKnownItemKind::FuncDeclInfoStruct);
-        const auto VariantDeclDef = Items.require(WellKnownItemKind::VariantDeclInfoStruct);
-        const auto AttrDef = Items.require(WellKnownItemKind::AttrInfoStruct);
 
-        const hir::TypeId TypeDeclTy = Types.findNominal(TypeDeclDef).value_or(Types.internNominal(TypeDeclDef, hir::TypeFlags::None));
-        const hir::TypeId MetaTargetTy = Types.findNominal(MetaTargetDef).value_or(Types.internNominal(MetaTargetDef, hir::TypeFlags::None));
-        const hir::TypeId DeclScopeTy = Types.findNominal(DeclScopeDef).value_or(Types.internNominal(DeclScopeDef, hir::TypeFlags::None));
-        const hir::TypeId TParamTy = Types.findNominal(TParamDef).value_or(Types.internNominal(TParamDef, hir::TypeFlags::None));
-        const hir::TypeId FieldDeclTy = Types.findNominal(FieldDeclDef).value_or(Types.internNominal(FieldDeclDef, hir::TypeFlags::None));
-        const hir::TypeId FuncDeclTy = Types.findNominal(FuncDeclDef).value_or(Types.internNominal(FuncDeclDef, hir::TypeFlags::None));
-        const hir::TypeId VariantDeclTy = Types.findNominal(VariantDeclDef).value_or(Types.internNominal(VariantDeclDef, hir::TypeFlags::None));
-        const hir::TypeId AttrInfoTy = Types.findNominal(AttrDef).value_or(Types.internNominal(AttrDef, hir::TypeFlags::None));
+        const hir::TypeId TypeDeclTy = Session.requireWellKnownNominalType(WellKnownItemKind::TypeDeclInfoStruct);
+        const hir::TypeId MetaTargetTy = Session.requireWellKnownNominalType(WellKnownItemKind::MetaTargetEnum);
+        const hir::TypeId DeclScopeTy = Session.requireWellKnownNominalType(WellKnownItemKind::DeclScopeEnum);
+        const hir::TypeId TParamTy = Session.requireWellKnownNominalType(WellKnownItemKind::TemplateParamInfoStruct);
+        const hir::TypeId FieldDeclTy = Session.requireWellKnownNominalType(WellKnownItemKind::FieldDeclInfoStruct);
+        const hir::TypeId FuncDeclTy = Session.requireWellKnownNominalType(WellKnownItemKind::FuncDeclInfoStruct);
+        const hir::TypeId VariantDeclTy = Session.requireWellKnownNominalType(WellKnownItemKind::VariantDeclInfoStruct);
+        const hir::TypeId AttrInfoTy = Session.requireWellKnownNominalType(WellKnownItemKind::AttrInfoStruct);
         const hir::TypeId MetaTy = Types.builtinMetaType();
         const hir::TypeId ExprCodeTy = Types.builtinCodeFragment(frontend::ast::CodeSlotKind::Expr);
         const hir::TypeId TypeCodeTy = Types.builtinCodeFragment(frontend::ast::CodeSlotKind::Type);
@@ -2044,18 +1867,7 @@ namespace ink::sema
         const ModuleId Mod{View.TargetDecl.ModuleIndex};
         const core::SourceId Src = Hdr ? Hdr->Origin.Source : core::SourceId{};
         const HygieneId Hyg = Hdr && Hdr->Hygiene.valid() ? Hdr->Hygiene : Session.hygieneTable().rootHygieneForModule(Mod);
-        const DeclAttrSummary* DecAttrs = nullptr;
-        if (View.InstanceKey != nullptr)
-        {
-            if (const auto* IA = Session.findInstantiatedAttrs(View.TargetDecl, View.InstanceKey))
-            {
-                DecAttrs = IA->DecodedAttrs;
-            }
-        }
-        if (DecAttrs == nullptr)
-        {
-            DecAttrs = Session.findDecodedHeaderAttrs(View.TargetDecl);
-        }
+        const DeclAttrSummary* DecAttrs = Session.effectiveDecodedAttrs(View.TargetDecl, View.InstanceKey);
 
         std::vector<ComptimeValue> TParams;
         if (const TemplateSkeleton* Skel = Session.findTemplateSkeleton(View.TargetDecl))
@@ -2167,32 +1979,19 @@ namespace ink::sema
     ExpansionResult<ComptimeValue> ComptimeReflectBuilder::buildDeclInfo(hir::DefId TargetDecl, const hir::MonomorphKey* InstKey, const StageViewRecord* TypeView, bool IncludePhase4Semantics, core::SourceId QuerySource, core::SourceRange QuerySpan)
     {
         auto& Types = Session.typeTable();
-        const auto& Items = Session.wellKnownItems();
-        const auto DeclInfoDef = Items.require(WellKnownItemKind::DeclInfoStruct);
-        const auto MetaTargetDef = Items.require(WellKnownItemKind::MetaTargetEnum);
-        const auto DeclScopeDef = Items.require(WellKnownItemKind::DeclScopeEnum);
-        const auto AttrDef = Items.require(WellKnownItemKind::AttrInfoStruct);
-        const auto TParamDef = Items.require(WellKnownItemKind::TemplateParamInfoStruct);
-        const auto TypeDeclDef = Items.require(WellKnownItemKind::TypeDeclInfoStruct);
-        const auto FuncDeclDef = Items.require(WellKnownItemKind::FuncDeclInfoStruct);
-        const auto FieldDeclDef = Items.require(WellKnownItemKind::FieldDeclInfoStruct);
-        const auto VarDeclDef = Items.require(WellKnownItemKind::VarDeclInfoStruct);
-        const auto TypeInfoDef = Items.require(WellKnownItemKind::TypeInfoStruct);
-        const auto FuncInfoDef = Items.require(WellKnownItemKind::FuncInfoStruct);
-        const auto FieldInfoDef = Items.require(WellKnownItemKind::FieldInfoStruct);
 
-        const hir::TypeId DeclInfoTy = Types.findNominal(DeclInfoDef).value_or(Types.internNominal(DeclInfoDef, hir::TypeFlags::None));
-        const hir::TypeId MetaTargetTy = Types.findNominal(MetaTargetDef).value_or(Types.internNominal(MetaTargetDef, hir::TypeFlags::None));
-        const hir::TypeId DeclScopeTy = Types.findNominal(DeclScopeDef).value_or(Types.internNominal(DeclScopeDef, hir::TypeFlags::None));
-        const hir::TypeId AttrInfoTy = Types.findNominal(AttrDef).value_or(Types.internNominal(AttrDef, hir::TypeFlags::None));
-        const hir::TypeId TParamTy = Types.findNominal(TParamDef).value_or(Types.internNominal(TParamDef, hir::TypeFlags::None));
-        const hir::TypeId TypeDeclTy = Types.findNominal(TypeDeclDef).value_or(Types.internNominal(TypeDeclDef, hir::TypeFlags::None));
-        const hir::TypeId FuncDeclTy = Types.findNominal(FuncDeclDef).value_or(Types.internNominal(FuncDeclDef, hir::TypeFlags::None));
-        const hir::TypeId FieldDeclTy = Types.findNominal(FieldDeclDef).value_or(Types.internNominal(FieldDeclDef, hir::TypeFlags::None));
-        const hir::TypeId VarDeclTy = Types.findNominal(VarDeclDef).value_or(Types.internNominal(VarDeclDef, hir::TypeFlags::None));
-        const hir::TypeId TypeInfoTy = Types.findNominal(TypeInfoDef).value_or(Types.internNominal(TypeInfoDef, hir::TypeFlags::None));
-        const hir::TypeId FuncInfoTy = Types.findNominal(FuncInfoDef).value_or(Types.internNominal(FuncInfoDef, hir::TypeFlags::None));
-        const hir::TypeId FieldInfoTy = Types.findNominal(FieldInfoDef).value_or(Types.internNominal(FieldInfoDef, hir::TypeFlags::None));
+        const hir::TypeId DeclInfoTy = Session.requireWellKnownNominalType(WellKnownItemKind::DeclInfoStruct);
+        const hir::TypeId MetaTargetTy = Session.requireWellKnownNominalType(WellKnownItemKind::MetaTargetEnum);
+        const hir::TypeId DeclScopeTy = Session.requireWellKnownNominalType(WellKnownItemKind::DeclScopeEnum);
+        const hir::TypeId AttrInfoTy = Session.requireWellKnownNominalType(WellKnownItemKind::AttrInfoStruct);
+        const hir::TypeId TParamTy = Session.requireWellKnownNominalType(WellKnownItemKind::TemplateParamInfoStruct);
+        const hir::TypeId TypeDeclTy = Session.requireWellKnownNominalType(WellKnownItemKind::TypeDeclInfoStruct);
+        const hir::TypeId FuncDeclTy = Session.requireWellKnownNominalType(WellKnownItemKind::FuncDeclInfoStruct);
+        const hir::TypeId FieldDeclTy = Session.requireWellKnownNominalType(WellKnownItemKind::FieldDeclInfoStruct);
+        const hir::TypeId VarDeclTy = Session.requireWellKnownNominalType(WellKnownItemKind::VarDeclInfoStruct);
+        const hir::TypeId TypeInfoTy = Session.requireWellKnownNominalType(WellKnownItemKind::TypeInfoStruct);
+        const hir::TypeId FuncInfoTy = Session.requireWellKnownNominalType(WellKnownItemKind::FuncInfoStruct);
+        const hir::TypeId FieldInfoTy = Session.requireWellKnownNominalType(WellKnownItemKind::FieldInfoStruct);
         const hir::TypeId MetaTy = Types.builtinMetaType();
 
         const SemDeclHeader* Hdr = Session.findLoadedDeclHeader(TargetDecl);
@@ -2369,9 +2168,7 @@ namespace ink::sema
     ComptimeValue ComptimeReflectBuilder::buildWrapFuncInfo(hir::DefId WrapperDef, hir::DefId OriginalImplDef, const hir::MonomorphKey* InstKey, const frontend::ast::FuncDecl& WrapperAst) const
     {
         auto& Types = Session.typeTable();
-        const auto& Items = Session.wellKnownItems();
-        const auto WrapDef = Items.require(WellKnownItemKind::WrapFuncInfoStruct);
-        const hir::TypeId WrapTy = Types.findNominal(WrapDef).value_or(Types.internNominal(WrapDef, hir::TypeFlags::None));
+        const hir::TypeId WrapTy = Session.requireWellKnownNominalType(WellKnownItemKind::WrapFuncInfoStruct);
         const hir::TypeId ExprCodeTy = Types.builtinCodeFragment(frontend::ast::CodeSlotKind::Expr);
 
         const SemDeclHeader* Hdr = Session.findLoadedDeclHeader(WrapperDef);
@@ -2465,17 +2262,8 @@ namespace ink::sema
                 }
             }
         }
-        if (T.InstanceKey != nullptr)
-        {
-            if (const auto* IA = Session.findInstantiatedAttrs(T.NominalDef, T.InstanceKey); IA != nullptr && !IA->AppliedAttrs.empty())
-            {
-                View.SnapshotAttrs.assign(IA->AppliedAttrs.begin(), IA->AppliedAttrs.end());
-            }
-        }
-        if (View.SnapshotAttrs.empty())
-        {
-            View.SnapshotAttrs.assign(Hdr->AppliedAttrs.begin(), Hdr->AppliedAttrs.end());
-        }
+        const auto EffectiveSnapshotAttrs = Session.effectiveAppliedAttrs(T.NominalDef, T.InstanceKey);
+        View.SnapshotAttrs.assign(EffectiveSnapshotAttrs.begin(), EffectiveSnapshotAttrs.end());
         const StageViewId ViewId = Session.registerStageView(View);
         const StageViewRecord* Stored = Session.findStageView(ViewId);
         return buildTypeDeclInfoFromView(Stored != nullptr ? *Stored : View, TargetType);

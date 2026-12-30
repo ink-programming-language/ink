@@ -3,6 +3,7 @@
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/diagnostic/diagnostic_consumer.h"
+#include "ink/core/name/module_names.h"
 #include "ink/core/support/file_io.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/core/support/native_path.h"
@@ -675,8 +676,43 @@ namespace ink::toolchain::fmt
                     {
                         continue;
                     }
-                    // Skip function declarations: `func name(...)`.
-                    if (I >= 2U && Tokens[I - 2U].is(TokenKind::KwFunc))
+                    // Skip function declarations, including generic and interface-qualified ones:
+                    // `func name(...)`, `func name[T, ...](...)`, `func Iface.method[T](...)`.
+                    const auto IsFuncDeclParen = [&](std::size_t ParenIdx) -> bool
+                    {
+                        std::size_t Cursor = ParenIdx;
+                        if (Cursor >= 2U && Tokens[Cursor - 1U].is(TokenKind::RBracket))
+                        {
+                            int BracketDepth = 0;
+                            bool Matched = false;
+                            for (std::size_t K = Cursor; K-- > 0U;)
+                            {
+                                if (Tokens[K].is(TokenKind::RBracket))
+                                {
+                                    ++BracketDepth;
+                                }
+                                else if (Tokens[K].is(TokenKind::LBracket))
+                                {
+                                    if (--BracketDepth == 0)
+                                    {
+                                        Cursor = K;
+                                        Matched = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!Matched)
+                            {
+                                return false;
+                            }
+                        }
+                        while (Cursor > 0U && Tokens[Cursor - 1U].isOneOf(TokenKind::Identifier, TokenKind::Dot))
+                        {
+                            --Cursor;
+                        }
+                        return Cursor > 0U && Tokens[Cursor - 1U].is(TokenKind::KwFunc);
+                    };
+                    if (IsFuncDeclParen(I))
                     {
                         continue;
                     }
@@ -1310,7 +1346,7 @@ namespace ink::toolchain::fmt
         }
         while (true)
         {
-            const fs::path Candidate = Dir / ".inkfmt.toml";
+            const fs::path Candidate = Dir / core::FormatConfigFileName;
             Ec.clear();
             if (fs::is_regular_file(Candidate, Ec) && !Ec)
             {

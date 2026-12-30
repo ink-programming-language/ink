@@ -263,15 +263,7 @@ namespace ink::sema
                 if (FHdr != nullptr)
                 {
                     const auto FIdBytes = buildFieldIdentityKey(HostKey.Bytes, OwnerKey.Bytes, FRec.Name);
-                    std::span<const AppliedAttribute> FieldAttrs = FHdr->AppliedAttrs;
-                    if (T.InstanceKey != nullptr)
-                    {
-                        if (const auto* InstA = Session.findInstantiatedAttrs(F.FieldDef, T.InstanceKey); InstA != nullptr && !InstA->AppliedAttrs.empty())
-                        {
-                            FieldAttrs = InstA->AppliedAttrs;
-                        }
-                    }
-                    FRec.Tags = collectRuntimeTags(FieldAttrs, RuntimeTagTargetKind::Field, FIdBytes, ReflectTypeSet);
+                    FRec.Tags = collectRuntimeTags(Session.effectiveAppliedAttrs(F.FieldDef, T.InstanceKey), RuntimeTagTargetKind::Field, FIdBytes, ReflectTypeSet);
                 }
                 Meta.Fields.push_back(std::move(FRec));
             }
@@ -318,15 +310,7 @@ namespace ink::sema
             std::vector<std::uint8_t> MethodTagTargetBytes;
             core::appendFramed(MethodTagTargetBytes, HostKey.Bytes);
             core::appendFramed(MethodTagTargetBytes, MRec.DeclIdentityKey);
-            std::span<const AppliedAttribute> MethodAttrs = MHdr->AppliedAttrs;
-            if (Entry.SelectedMethod.InstanceKey != nullptr)
-            {
-                if (const auto* InstA = Session.findInstantiatedAttrs(Entry.SelectedMethod.MethodDef, Entry.SelectedMethod.InstanceKey); InstA != nullptr && !InstA->AppliedAttrs.empty())
-                {
-                    MethodAttrs = InstA->AppliedAttrs;
-                }
-            }
-            MRec.Tags = collectRuntimeTags(MethodAttrs, RuntimeTagTargetKind::Method, MethodTagTargetBytes, ReflectTypeSet);
+            MRec.Tags = collectRuntimeTags(Session.effectiveAppliedAttrs(Entry.SelectedMethod.MethodDef, Entry.SelectedMethod.InstanceKey), RuntimeTagTargetKind::Method, MethodTagTargetBytes, ReflectTypeSet);
             Meta.Methods.push_back(std::move(MRec));
         }
 
@@ -369,15 +353,7 @@ namespace ink::sema
                         }
                     }
                     const auto VIdBytes = buildVariantIdentityKey(HostKey.Bytes, VRec.IsSigned, VRec.SignedVal, VRec.UnsignedVal);
-                    std::span<const AppliedAttribute> VarAttrs = VHdr->AppliedAttrs;
-                    if (T.InstanceKey != nullptr)
-                    {
-                        if (const auto* InstA = Session.findInstantiatedAttrs(MDef, T.InstanceKey); InstA != nullptr && !InstA->AppliedAttrs.empty())
-                        {
-                            VarAttrs = InstA->AppliedAttrs;
-                        }
-                    }
-                    VRec.Tags = collectRuntimeTags(VarAttrs, RuntimeTagTargetKind::Variant, VIdBytes, ReflectTypeSet);
+                    VRec.Tags = collectRuntimeTags(Session.effectiveAppliedAttrs(MDef, T.InstanceKey), RuntimeTagTargetKind::Variant, VIdBytes, ReflectTypeSet);
                     Meta.Variants.push_back(std::move(VRec));
                 }
             }
@@ -386,15 +362,7 @@ namespace ink::sema
         // Type-level runtime tags.
         if (NomHdr != nullptr)
         {
-            std::span<const AppliedAttribute> TypeAttrs = NomHdr->AppliedAttrs;
-            if (T.InstanceKey != nullptr)
-            {
-                if (const auto* InstA = Session.findInstantiatedAttrs(T.NominalDef, T.InstanceKey); InstA != nullptr && !InstA->AppliedAttrs.empty())
-                {
-                    TypeAttrs = InstA->AppliedAttrs;
-                }
-            }
-            Meta.Tags = collectRuntimeTags(TypeAttrs, RuntimeTagTargetKind::Type, HostKey.Bytes, ReflectTypeSet);
+            Meta.Tags = collectRuntimeTags(Session.effectiveAppliedAttrs(T.NominalDef, T.InstanceKey), RuntimeTagTargetKind::Type, HostKey.Bytes, ReflectTypeSet);
         }
 
         return Meta;

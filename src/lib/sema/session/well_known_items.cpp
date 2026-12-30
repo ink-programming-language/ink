@@ -824,31 +824,9 @@ namespace ink::sema
 #undef INK_CODE_SLOT
         };
         static constexpr std::string_view ExpectedTypeKindVariants[] = {
-            "Int",
-            "UInt",
-            "Float",
-            "Bool",
-            "Char",
-            "String",
-            "Struct",
-            "Class",
-            "Union",
-            "Enum",
-            "Interface",
-            "Array",
-            "Slice",
-            "MutSlice",
-            "Tuple",
-            "Ptr",
-            "ConstPtr",
-            "Ref",
-            "ConstRef",
-            "Func",
-            "Closure",
-            "Opaque",
-            "Void",
-            "MetaType",
-            "Code",
+#define INK_REFLECT_TYPE_KIND(Name, Ordinal) #Name,
+#include "ink/sema/session/reflect_type_kind.def"
+#undef INK_REFLECT_TYPE_KIND
         };
         VerifyEnumVariants(WellKnownItemKind::CodeKindEnum, "CodeKind", ExpectedCodeKindVariants);
         VerifyEnumVariants(WellKnownItemKind::TypeKindEnum, "TypeKind", ExpectedTypeKindVariants);

@@ -1,5 +1,6 @@
 #include "ink/toolchain/cli/option_parser.h"
 
+#include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/support/expected.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/core/support/native_path.h"
@@ -162,10 +163,40 @@ namespace ink::toolchain::cli
                      Help, AllowJoinedShort);
     }
 
+    OptionParser& OptionParser::nonEmptyString(std::string_view Names, std::string_view MetaVar, std::string& Out, std::string_view Help, bool AllowJoinedShort)
+    {
+        std::string Primary = primarySpelling(Names);
+        return value(Names, MetaVar, [&Out, Primary = std::move(Primary)](std::string_view Raw) -> std::expected<void, core::Diagnostic>
+                     {
+                         if (Raw.empty())
+                         {
+                             return std::unexpected(invalidOption(Primary, "option requires a value"));
+                         }
+                         Out = std::string(Raw);
+                         return {};
+                     },
+                     Help, AllowJoinedShort);
+    }
+
     OptionParser& OptionParser::optionalString(std::string_view Names, std::string_view MetaVar, std::optional<std::string>& Out, std::string_view Help, bool AllowJoinedShort)
     {
         return value(Names, MetaVar, [&Out](std::string_view Raw) -> std::expected<void, core::Diagnostic>
                      {
+                         Out = std::string(Raw);
+                         return {};
+                     },
+                     Help, AllowJoinedShort);
+    }
+
+    OptionParser& OptionParser::optionalNonEmptyString(std::string_view Names, std::string_view MetaVar, std::optional<std::string>& Out, std::string_view Help, bool AllowJoinedShort)
+    {
+        std::string Primary = primarySpelling(Names);
+        return value(Names, MetaVar, [&Out, Primary = std::move(Primary)](std::string_view Raw) -> std::expected<void, core::Diagnostic>
+                     {
+                         if (Raw.empty())
+                         {
+                             return std::unexpected(invalidOption(Primary, "option requires a value"));
+                         }
                          Out = std::string(Raw);
                          return {};
                      },
@@ -182,6 +213,62 @@ namespace ink::toolchain::cli
                          return {};
                      },
                      Help);
+    }
+
+    OptionParser& OptionParser::requiredPath(std::string_view Names, std::string_view MetaVar, std::optional<std::filesystem::path>& Out, std::string_view Help)
+    {
+        std::string Primary = primarySpelling(Names);
+        return value(Names, MetaVar, [&Out, Primary = std::move(Primary)](std::string_view Raw) -> std::expected<void, core::Diagnostic>
+                     {
+                         if (Raw.empty())
+                         {
+                             return std::unexpected(invalidOption(Primary, "option requires a value"));
+                         }
+                         INK_TRY_ASSIGN(auto Parsed, parsePath(Raw, Primary));
+                         Out = std::move(Parsed);
+                         return {};
+                     },
+                     Help);
+    }
+
+    OptionParser& OptionParser::optionalBoolFlag(std::string_view Names, std::string_view MetaVar, bool& Out, std::string_view Help)
+    {
+        std::string Primary = primarySpelling(Names);
+        return optionalValueFlag(Names, MetaVar, [&Out, Primary = std::move(Primary)](std::optional<std::string_view> Value) -> std::expected<void, core::Diagnostic>
+                                 {
+                                     if (!Value.has_value() || *Value == "true")
+                                     {
+                                         Out = true;
+                                         return {};
+                                     }
+                                     if (*Value == "false")
+                                     {
+                                         Out = false;
+                                         return {};
+                                     }
+                                     return std::unexpected(invalidOption(Primary, "expected true or false"));
+                                 },
+                                 Help);
+    }
+
+    OptionParser& OptionParser::optionalBoolFlag(std::string_view Names, std::string_view MetaVar, std::optional<bool>& Out, std::string_view Help)
+    {
+        std::string Primary = primarySpelling(Names);
+        return optionalValueFlag(Names, MetaVar, [&Out, Primary = std::move(Primary)](std::optional<std::string_view> Value) -> std::expected<void, core::Diagnostic>
+                                 {
+                                     if (!Value.has_value() || *Value == "true")
+                                     {
+                                         Out = true;
+                                         return {};
+                                     }
+                                     if (*Value == "false")
+                                     {
+                                         Out = false;
+                                         return {};
+                                     }
+                                     return std::unexpected(invalidOption(Primary, "expected true or false"));
+                                 },
+                                 Help);
     }
 
     OptionParser& OptionParser::repeatableString(std::string_view Names, std::string_view MetaVar, std::vector<std::string>& Out, std::string_view Help, bool AllowJoinedShort)
@@ -569,6 +656,105 @@ namespace ink::toolchain::cli
         Parser.flag("-v,--verbose", Common.Verbose, "Enable verbose logging");
         Parser.flag("-h,--help", Common.ShowHelp, "Show help");
         Parser.flag("-V,--version", Common.ShowVersion, "Show version");
+    }
+
+    void registerLintOverrideOptions(OptionParser& Parser, std::vector<core::LintOverrideEntry>& Out, bool IncludeLongAliases)
+    {
+        auto RegisterLevel = [&](std::string_view Names, std::string_view PrimaryFlag, core::LintOverrideLevel Level, std::string_view Help)
+        {
+            Parser.value(Names, "<RULE>", [&Out, Flag = std::string(PrimaryFlag), Level](std::string_view Value) -> std::expected<void, core::Diagnostic>
+                         {
+                             if (Value.empty())
+                             {
+                                 return std::unexpected(invalidOption(Flag, "option requires a value"));
+                             }
+                             Out.push_back(core::LintOverrideEntry{std::string(Value), Level});
+                             return {};
+                         },
+                         Help);
+        };
+        RegisterLevel(IncludeLongAliases ? "-A,--allow" : "-A", "-A", core::LintOverrideLevel::Allow, "Allow (suppress) lint rule (repeatable)");
+        RegisterLevel(IncludeLongAliases ? "-W,--warn" : "-W", "-W", core::LintOverrideLevel::Warn, "Warn on lint rule (repeatable)");
+        RegisterLevel(IncludeLongAliases ? "-D,--deny" : "-D", "-D", core::LintOverrideLevel::Deny, "Deny lint rule (error, repeatable)");
+    }
+
+    std::expected<CommonOptionAction, core::Diagnostic> evaluateCommonOptions(const CommonOptions& Common, bool Timings)
+    {
+        INK_TRY(Common.validate(Timings));
+        if (Common.ShowHelp)
+        {
+            return CommonOptionAction::ShowHelp;
+        }
+        if (Common.ShowVersion)
+        {
+            return CommonOptionAction::ShowVersion;
+        }
+        return CommonOptionAction::Continue;
+    }
+
+    std::expected<void, core::Diagnostic> validatePositionalCount(std::span<const std::string> Positionals, std::size_t Min, std::size_t Max, std::string_view CommandName, std::string_view MissingMessage)
+    {
+        if (Positionals.size() < Min)
+        {
+            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverMissingInput>({}, std::string(CommandName), std::string(MissingMessage)));
+        }
+        if (Positionals.size() > Max)
+        {
+            return std::unexpected(invalidOption(Positionals[Max], "unexpected positional argument"));
+        }
+        return {};
+    }
+
+    std::expected<std::optional<SubcommandDispatch>, core::Diagnostic> parseSubcommandHead(const OptionParser& HeadParser, const CommonOptions& Common, std::span<const std::string> Args, CommonOptionAction& OutAction)
+    {
+        OutAction = CommonOptionAction::Continue;
+        INK_TRY_ASSIGN(const auto HeadRes, HeadParser.parse(Args, OptionParseOptions{.StopAtFirstPositional = true, .CaptureDoubleDashTail = false}));
+        INK_TRY_ASSIGN(OutAction, evaluateCommonOptions(Common));
+        if (OutAction != CommonOptionAction::Continue || HeadRes.NextIndex >= Args.size())
+        {
+            return std::nullopt;
+        }
+        return SubcommandDispatch{Args[HeadRes.NextIndex], Args.subspan(HeadRes.NextIndex + 1U)};
+    }
+
+    void registerFmtForwardOptions(OptionParser& Parser, std::vector<std::string>& ForwardArgs, bool& OutPassThrough)
+    {
+        auto ForwardFlag = [&ForwardArgs](std::string_view Name, bool* MarkPassThrough = nullptr)
+        {
+            return [&ForwardArgs, Flag = std::string(Name), MarkPassThrough]() -> std::expected<void, core::Diagnostic>
+            {
+                if (MarkPassThrough != nullptr)
+                {
+                    *MarkPassThrough = true;
+                }
+                ForwardArgs.push_back(Flag);
+                return {};
+            };
+        };
+        auto ForwardValue = [&ForwardArgs](std::string_view Name)
+        {
+            return [&ForwardArgs, Flag = std::string(Name)](std::string_view Val) -> std::expected<void, core::Diagnostic>
+            {
+                ForwardArgs.push_back(Flag);
+                ForwardArgs.emplace_back(Val);
+                return {};
+            };
+        };
+
+        Parser.flag("-h,--help", ForwardFlag("--help", &OutPassThrough));
+        Parser.flag("-V,--version", ForwardFlag("--version", &OutPassThrough));
+        Parser.flag("-v,--verbose", ForwardFlag("--verbose"));
+        Parser.value("--error-format", "<FMT>", ForwardValue("--error-format"));
+        Parser.value("--color", "<POLICY>", ForwardValue("--color"));
+        Parser.value("--log-file", "<PATH>", ForwardValue("--log-file"));
+        Parser.flag(FmtCliOptionNames::Stdin, ForwardFlag(FmtCliOptionNames::Stdin, &OutPassThrough));
+        Parser.flag(FmtCliOptionNames::Check, ForwardFlag(FmtCliOptionNames::Check));
+        Parser.flag(FmtCliOptionNames::Diff, ForwardFlag(FmtCliOptionNames::Diff));
+        Parser.value(FmtCliOptionNames::Config, "<PATH>", ForwardValue(FmtCliOptionNames::Config));
+        Parser.value(FmtCliOptionNames::Range, "<RANGE>", ForwardValue(FmtCliOptionNames::Range));
+        Parser.value(FmtCliOptionNames::IndentWidth, "<N>", ForwardValue(FmtCliOptionNames::IndentWidth));
+        Parser.value(FmtCliOptionNames::MaxWidth, "<N>", ForwardValue(FmtCliOptionNames::MaxWidth));
+        Parser.value(FmtCliOptionNames::BraceStyle, "<STYLE>", ForwardValue(FmtCliOptionNames::BraceStyle));
     }
 
     namespace

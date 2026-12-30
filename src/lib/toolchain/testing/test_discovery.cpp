@@ -34,21 +34,14 @@ namespace ink::toolchain::testing
         // Lexically scan a snippet to find standalone `// ink-body` line comments outside strings and block comments.
         std::expected<std::optional<std::size_t>, std::string> findInkBodyDividerLine(std::string_view SnippetText, const std::vector<std::pair<std::size_t, std::size_t>>& LineOffsets)
         {
-            core::SourceManager TempSources;
-            core::CollectingDiagnosticConsumer Collector;
-            core::DiagnosticEngine Diag(TempSources);
-            core::ScopedDiagnosticConsumer Sub(Diag, Collector);
-            frontend::FrontendContext Frontend(TempSources, Diag);
-
-            auto SrcId = TempSources.tryAddSource("<doctest-scan>", std::string(SnippetText));
-            if (!SrcId)
-            {
-                return std::unexpected("failed to register doc test snippet for lexical scan");
-            }
             frontend::tokenizer::CollectingLineCommentReceiver Rec;
             frontend::tokenizer::TokenizeOptions Opts;
             Opts.LineComments = &Rec;
-            static_cast<void>(frontend::tokenizer::tokenizeSource(Frontend, *SrcId, Opts));
+            auto TokBuf = frontend::tokenizer::tokenizeInMemory("<doctest-scan>", std::string(SnippetText), Opts);
+            if (!TokBuf)
+            {
+                return std::unexpected("failed to register doc test snippet for lexical scan");
+            }
 
             std::optional<std::size_t> DividerLine;
             for (const auto& Comment : Rec.comments())
