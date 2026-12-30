@@ -2,6 +2,7 @@
 #define INK_HIR_TYPES_H
 
 #include "ink/core/name/name.h"
+#include "ink/core/support/enum_codec.h"
 #include "ink/core/support/index_id.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/core/syntax/syntax_kinds.h"
@@ -126,11 +127,8 @@ namespace ink::hir
 
     constexpr std::optional<AbiKind> parseAbi(std::string_view Name) noexcept
     {
-        for (const auto& Entry : Abis)
-        {
-            INK_RETURN_IF(!Entry.Key.empty() && Entry.Key == Name, Entry.Kind);
-        }
-        return std::nullopt;
+        INK_RETURN_IF(Name.empty(), std::nullopt);
+        return core::parseEnumFromTable(Abis, Name, &AbiDescriptor::Kind, &AbiDescriptor::Key);
     }
 
     constexpr target::CallingConvention toCallingConvention(AbiKind Abi) noexcept

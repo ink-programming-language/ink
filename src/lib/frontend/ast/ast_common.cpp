@@ -1,3 +1,4 @@
+#include "ink/core/support/enum_codec.h"
 #include "ink/frontend/ast/ast_common.h"
 #include "ink/frontend/ast/ast_decl.h"
 #include "ink/frontend/ast/ast_expr.h"
@@ -10,6 +11,53 @@ namespace ink::frontend::ast
 {
     using tokenizer::TokenKind;
     using tokenizer::tokenSpelling;
+
+    namespace
+    {
+        constexpr core::EnumEntry<RefModifierKind> RefModifierKindTable[] = {
+            {RefModifierKind::None, "value"},
+            {RefModifierKind::Ref, "ref"},
+            {RefModifierKind::ConstRef, "const ref"},
+        };
+
+        constexpr core::EnumEntry<DeclSlotKind> DeclSlotKindTable[] = {
+            {DeclSlotKind::TopLevel, "top-level"},
+            {DeclSlotKind::TypeMember, "type-member"},
+            {DeclSlotKind::InterfaceMember, "interface-member"},
+            {DeclSlotKind::Local, "local"},
+        };
+
+        constexpr core::EnumEntry<TypeKind> TypeKindTable[] = {
+#define INK_AST_TYPE(KindValue, ClassName) {TypeKind::KindValue, #ClassName},
+#include "ink/frontend/ast/ast_type.def"
+#undef INK_AST_TYPE
+        };
+
+        constexpr core::EnumEntry<ExprKind> ExprKindTable[] = {
+#define INK_AST_EXPR(KindValue, ClassName) {ExprKind::KindValue, #ClassName},
+#include "ink/frontend/ast/ast_expr.def"
+#undef INK_AST_EXPR
+        };
+
+        constexpr core::EnumEntry<StmtKind> StmtKindTable[] = {
+#define INK_AST_STMT(KindValue, ClassName) {StmtKind::KindValue, #ClassName},
+#include "ink/frontend/ast/ast_stmt.def"
+#undef INK_AST_STMT
+        };
+
+        constexpr core::EnumEntry<DeclKind> DeclKindTable[] = {
+#define INK_AST_DECL(KindValue, ClassName) {DeclKind::KindValue, #ClassName},
+#include "ink/frontend/ast/ast_decl.def"
+#undef INK_AST_DECL
+        };
+
+        static_assert(core::hasUniqueEnumNames(RefModifierKindTable));
+        static_assert(core::hasUniqueEnumNames(DeclSlotKindTable));
+        static_assert(core::hasUniqueEnumNames(TypeKindTable));
+        static_assert(core::hasUniqueEnumNames(ExprKindTable));
+        static_assert(core::hasUniqueEnumNames(StmtKindTable));
+        static_assert(core::hasUniqueEnumNames(DeclKindTable));
+    } // namespace
 
     std::string_view visibilityKindName(VisibilityKind Kind) noexcept
     {
@@ -39,16 +87,7 @@ namespace ink::frontend::ast
 
     std::string_view refModifierKindName(RefModifierKind Kind) noexcept
     {
-        switch (Kind)
-        {
-        case RefModifierKind::None:
-            return "value";
-        case RefModifierKind::Ref:
-            return "ref";
-        case RefModifierKind::ConstRef:
-            return "const ref";
-        }
-        return "unknown";
+        return core::lookupEnumName(RefModifierKindTable, Kind, "unknown");
     }
 
     std::string_view forInBindingModeName(ForInBindingMode Mode) noexcept
@@ -101,18 +140,7 @@ namespace ink::frontend::ast
 
     std::string_view declSlotKindName(DeclSlotKind Kind) noexcept
     {
-        switch (Kind)
-        {
-        case DeclSlotKind::TopLevel:
-            return "top-level";
-        case DeclSlotKind::TypeMember:
-            return "type-member";
-        case DeclSlotKind::InterfaceMember:
-            return "interface-member";
-        case DeclSlotKind::Local:
-            return "local";
-        }
-        return "unknown";
+        return core::lookupEnumName(DeclSlotKindTable, Kind, "unknown");
     }
 
     std::string_view unaryOpKindName(UnaryOpKind Kind) noexcept
@@ -166,53 +194,21 @@ namespace ink::frontend::ast
 
     std::string_view typeKindName(TypeKind Kind) noexcept
     {
-        switch (Kind)
-        {
-#define INK_AST_TYPE(KindValue, ClassName) \
-    case TypeKind::KindValue:              \
-        return #ClassName;
-#include "ink/frontend/ast/ast_type.def"
-#undef INK_AST_TYPE
-        }
-        return "UnknownType";
+        return core::lookupEnumName(TypeKindTable, Kind, "UnknownType");
     }
 
     std::string_view exprKindName(ExprKind Kind) noexcept
     {
-        switch (Kind)
-        {
-#define INK_AST_EXPR(KindValue, ClassName) \
-    case ExprKind::KindValue:              \
-        return #ClassName;
-#include "ink/frontend/ast/ast_expr.def"
-#undef INK_AST_EXPR
-        }
-        return "UnknownExpr";
+        return core::lookupEnumName(ExprKindTable, Kind, "UnknownExpr");
     }
 
     std::string_view stmtKindName(StmtKind Kind) noexcept
     {
-        switch (Kind)
-        {
-#define INK_AST_STMT(KindValue, ClassName) \
-    case StmtKind::KindValue:              \
-        return #ClassName;
-#include "ink/frontend/ast/ast_stmt.def"
-#undef INK_AST_STMT
-        }
-        return "UnknownStmt";
+        return core::lookupEnumName(StmtKindTable, Kind, "UnknownStmt");
     }
 
     std::string_view declKindName(DeclKind Kind) noexcept
     {
-        switch (Kind)
-        {
-#define INK_AST_DECL(KindValue, ClassName) \
-    case DeclKind::KindValue:              \
-        return #ClassName;
-#include "ink/frontend/ast/ast_decl.def"
-#undef INK_AST_DECL
-        }
-        return "UnknownDecl";
+        return core::lookupEnumName(DeclKindTable, Kind, "UnknownDecl");
     }
 } // namespace ink::frontend::ast

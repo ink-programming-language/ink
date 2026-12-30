@@ -1,6 +1,7 @@
 #include "ink/toolchain/inspect/hir_printer.h"
 
 #include "ink/core/name/name_pool.h"
+#include "ink/core/support/enum_codec.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/hir/hir_visitor.h"
 #include "ink/sema/session/sem_decl.h"
@@ -24,18 +25,15 @@ namespace ink::toolchain::inspect
             return "def#" + std::to_string(Def.ModuleIndex) + ":" + std::to_string(Def.LocalDefIndex);
         }
 
+        constexpr core::EnumEntry<hir::CoroutineKind> CoroutineKindTable[] = {
+            {hir::CoroutineKind::Async, "async"},
+            {hir::CoroutineKind::Generator, "generator"},
+            {hir::CoroutineKind::AsyncGenerator, "async_generator"},
+        };
+
         std::string_view coroutineKindName(hir::CoroutineKind Kind) noexcept
         {
-            switch (Kind)
-            {
-            case hir::CoroutineKind::Async:
-                return "async";
-            case hir::CoroutineKind::Generator:
-                return "generator";
-            case hir::CoroutineKind::AsyncGenerator:
-                return "async_generator";
-            }
-            return "coroutine";
+            return core::lookupEnumName(CoroutineKindTable, Kind, "coroutine");
         }
 
         class PrinterImpl final

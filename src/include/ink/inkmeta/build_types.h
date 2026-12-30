@@ -2,6 +2,7 @@
 #define INK_INKMETA_BUILD_TYPES_H
 
 #include "ink/codegen/codegen_options.h"
+#include "ink/core/support/enum_codec.h"
 #include "ink/core/support/program_startup.h"
 #include "ink/core/support/sha256.h"
 #include "ink/target/native_provider.h"
@@ -70,71 +71,48 @@ namespace ink::inkmeta
         HirText = 5,
     };
 
+    inline constexpr core::EnumEntry<CompanionArtifactKind> CompanionArtifactKindEntries[] = {
+        {CompanionArtifactKind::ObjectFile, "ObjectFile"},
+        {CompanionArtifactKind::StaticArchive, "StaticArchive"},
+        {CompanionArtifactKind::StaticArchive, "StaticLibrary"},
+        {CompanionArtifactKind::DynamicLibrary, "DynamicLibrary"},
+        {CompanionArtifactKind::DebugInfo, "DebugInfo"},
+        {CompanionArtifactKind::LlvmIr, "LlvmIr"},
+        {CompanionArtifactKind::HirText, "HirText"},
+    };
+
+    consteval auto inkEnumSpec(std::type_identity<CompanionArtifactKind>, core::DefaultEnumTag) noexcept
+    {
+        return core::makeEnumSpec(CompanionArtifactKindEntries, "ObjectFile");
+    }
+
     constexpr std::string_view companionArtifactKindName(CompanionArtifactKind Kind) noexcept
     {
-        switch (Kind)
-        {
-        case CompanionArtifactKind::ObjectFile:
-            return "ObjectFile";
-        case CompanionArtifactKind::StaticArchive:
-            return "StaticArchive";
-        case CompanionArtifactKind::DynamicLibrary:
-            return "DynamicLibrary";
-        case CompanionArtifactKind::DebugInfo:
-            return "DebugInfo";
-        case CompanionArtifactKind::LlvmIr:
-            return "LlvmIr";
-        case CompanionArtifactKind::HirText:
-            return "HirText";
-        }
-        return "ObjectFile";
+        return core::enumName(Kind);
     }
 
     constexpr std::optional<CompanionArtifactKind> parseCompanionArtifactKind(std::string_view Name) noexcept
     {
-        if (Name == "ObjectFile")
-        {
-            return CompanionArtifactKind::ObjectFile;
-        }
-        if (Name == "StaticArchive" || Name == "StaticLibrary")
-        {
-            return CompanionArtifactKind::StaticArchive;
-        }
-        if (Name == "DynamicLibrary")
-        {
-            return CompanionArtifactKind::DynamicLibrary;
-        }
-        if (Name == "DebugInfo")
-        {
-            return CompanionArtifactKind::DebugInfo;
-        }
-        if (Name == "LlvmIr")
-        {
-            return CompanionArtifactKind::LlvmIr;
-        }
-        if (Name == "HirText")
-        {
-            return CompanionArtifactKind::HirText;
-        }
-        return std::nullopt;
+        return core::parseEnum<CompanionArtifactKind>(Name);
     }
+
+    inline constexpr core::EnumEntry<target::NativeProviderKind> NativeProviderKindWireEntries[] = {
+        {target::NativeProviderKind::Static, "Static"},
+        {target::NativeProviderKind::Static, "static"},
+        {target::NativeProviderKind::Dylib, "Dylib"},
+        {target::NativeProviderKind::Dylib, "dylib"},
+    };
+
+    static_assert(core::hasUniqueEnumNames(NativeProviderKindWireEntries));
 
     constexpr std::string_view nativeProviderKindWireName(target::NativeProviderKind Kind) noexcept
     {
-        return Kind == target::NativeProviderKind::Dylib ? "Dylib" : "Static";
+        return core::lookupEnumName(NativeProviderKindWireEntries, Kind, "Static");
     }
 
     constexpr std::optional<target::NativeProviderKind> parseNativeProviderKindWire(std::string_view Name) noexcept
     {
-        if (Name == "Static" || Name == "static")
-        {
-            return target::NativeProviderKind::Static;
-        }
-        if (Name == "Dylib" || Name == "dylib")
-        {
-            return target::NativeProviderKind::Dylib;
-        }
-        return std::nullopt;
+        return core::parseEnumFromTable(NativeProviderKindWireEntries, Name);
     }
 
     constexpr bool isKnownBootstrapModeWireName(std::string_view Name) noexcept
@@ -183,5 +161,15 @@ namespace ink::inkmeta
             bool operator==(const PackageStartupManifest& Other) const noexcept = default;
     };
 } // namespace ink::inkmeta
+
+namespace ink::core
+{
+    template <>
+    struct EnumTraits<target::NativeProviderKind, WireEnumTag>
+    {
+            static constexpr auto Entries = std::to_array(inkmeta::NativeProviderKindWireEntries);
+            static constexpr std::string_view Fallback = "Static";
+    };
+} // namespace ink::core
 
 #endif

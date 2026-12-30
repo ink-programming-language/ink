@@ -1,6 +1,7 @@
 #ifndef INK_HIR_TARGET_HELPERS_H
 #define INK_HIR_TARGET_HELPERS_H
 
+#include "ink/core/support/enum_codec.h"
 #include "ink/hir/target_abi.h"
 #include "ink/target/target_context.h"
 
@@ -21,18 +22,20 @@ namespace ink::hir
         CrtRuntime,
     };
 
+    inline constexpr core::EnumEntry<CompilerSupportLibraryKind> CompilerSupportLibraryEntries[] = {
+        {CompilerSupportLibraryKind::CompilerBuiltins, "compiler_builtins"},
+        {CompilerSupportLibraryKind::LibAtomic, "libatomic"},
+        {CompilerSupportLibraryKind::CrtRuntime, "crt"},
+    };
+
+    consteval auto inkEnumSpec(std::type_identity<CompilerSupportLibraryKind>, core::DefaultEnumTag) noexcept
+    {
+        return core::makeEnumSpec(CompilerSupportLibraryEntries, "compiler_builtins");
+    }
+
     constexpr std::string_view compilerSupportLibraryName(CompilerSupportLibraryKind Kind) noexcept
     {
-        switch (Kind)
-        {
-        case CompilerSupportLibraryKind::CompilerBuiltins:
-            return "compiler_builtins";
-        case CompilerSupportLibraryKind::LibAtomic:
-            return "libatomic";
-        case CompilerSupportLibraryKind::CrtRuntime:
-            return "crt";
-        }
-        return "compiler_builtins";
+        return core::enumName(Kind);
     }
 
     enum class TargetHelperCategory : std::uint8_t

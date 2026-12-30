@@ -4,6 +4,7 @@
 #include "ink/core/diagnostic/diagnostic_engine.h"
 #include "ink/core/name/name_pool.h"
 #include "ink/core/source/source_manager.h"
+#include "ink/core/support/enum_codec.h"
 #include "ink/core/support/hex.h"
 #include "ink/frontend/context.h"
 #include "ink/hir/layout.h"
@@ -381,22 +382,19 @@ namespace ink::toolchain::inspect
 
             return Surface;
         }
+        constexpr core::EnumEntry<AbiDiffEntry::Impact> ImpactTable[] = {
+            {AbiDiffEntry::Impact::None, "none"},
+            {AbiDiffEntry::Impact::Addition, "addition"},
+            {AbiDiffEntry::Impact::Changed, "changed"},
+            {AbiDiffEntry::Impact::Breaking, "breaking"},
+        };
+
+        static_assert(core::hasUniqueEnumNames(ImpactTable));
     } // namespace
 
     std::string_view impactName(AbiDiffEntry::Impact Value) noexcept
     {
-        switch (Value)
-        {
-        case AbiDiffEntry::Impact::None:
-            return "none";
-        case AbiDiffEntry::Impact::Addition:
-            return "addition";
-        case AbiDiffEntry::Impact::Changed:
-            return "changed";
-        case AbiDiffEntry::Impact::Breaking:
-            return "breaking";
-        }
-        return "none";
+        return core::lookupEnumName(ImpactTable, Value, "none");
     }
 
     std::expected<std::vector<AbiDiffEntry>, inkmeta::MetaError> AbiSurfaceDiffer::compare(inkmeta::PackageStoreRegistry& BaselineRegistry, inkmeta::PackageMetadataStore& Baseline, inkmeta::PackageStoreRegistry& CandidateRegistry, inkmeta::PackageMetadataStore& Candidate)

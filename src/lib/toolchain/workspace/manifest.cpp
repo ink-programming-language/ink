@@ -4,6 +4,7 @@
 #include "ink/core/name/module_names.h"
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/name/module_names.h"
+#include "ink/core/support/enum_codec.h"
 #include "ink/core/support/file_io.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/core/support/native_path.h"
@@ -944,92 +945,44 @@ namespace ink::toolchain::workspace
             std::ranges::sort(Matched);
             return Matched;
         }
+        constexpr core::EnumEntry<PackageOriginKind> PackageOriginKindTable[] = {
+            {PackageOriginKind::LocalPath, "LocalPath"},
+            {PackageOriginKind::GitRepository, "GitRepository"},
+            {PackageOriginKind::RegistryPackage, "RegistryPackage"},
+            {PackageOriginKind::PrebuiltMetadata, "PrebuiltMetadata"},
+            {PackageOriginKind::PrebuiltIndex, "PrebuiltIndex"},
+            {PackageOriginKind::Sysroot, "Sysroot"},
+        };
+
+        constexpr core::EnumEntry<TestGraphKind> TestGraphKindTable[] = {
+            {TestGraphKind::Unit, "Unit"},
+            {TestGraphKind::Integration, "Integration"},
+            {TestGraphKind::DocTest, "DocTest"},
+            {TestGraphKind::CompileFailUi, "CompileFailUi"},
+        };
+
+        static_assert(core::hasUniqueEnumNames(PackageOriginKindTable));
+        static_assert(core::hasUniqueEnumNames(TestGraphKindTable));
     } // namespace
 
     std::string_view packageOriginKindName(PackageOriginKind Kind) noexcept
     {
-        switch (Kind)
-        {
-        case PackageOriginKind::LocalPath:
-            return "LocalPath";
-        case PackageOriginKind::GitRepository:
-            return "GitRepository";
-        case PackageOriginKind::RegistryPackage:
-            return "RegistryPackage";
-        case PackageOriginKind::PrebuiltMetadata:
-            return "PrebuiltMetadata";
-        case PackageOriginKind::PrebuiltIndex:
-            return "PrebuiltIndex";
-        case PackageOriginKind::Sysroot:
-            return "Sysroot";
-        }
-        return "Unknown";
+        return core::lookupEnumName(PackageOriginKindTable, Kind, "Unknown");
     }
 
     std::optional<PackageOriginKind> parsePackageOriginKind(std::string_view Name) noexcept
     {
-        if (Name == "LocalPath")
-        {
-            return PackageOriginKind::LocalPath;
-        }
-        if (Name == "GitRepository")
-        {
-            return PackageOriginKind::GitRepository;
-        }
-        if (Name == "RegistryPackage")
-        {
-            return PackageOriginKind::RegistryPackage;
-        }
-        if (Name == "PrebuiltMetadata")
-        {
-            return PackageOriginKind::PrebuiltMetadata;
-        }
-        if (Name == "PrebuiltIndex")
-        {
-            return PackageOriginKind::PrebuiltIndex;
-        }
-        if (Name == "Sysroot")
-        {
-            return PackageOriginKind::Sysroot;
-        }
-        return std::nullopt;
+        return core::parseEnumFromTable(PackageOriginKindTable, Name);
     }
 
     std::string_view testGraphKindName(TestGraphKind Kind) noexcept
     {
-        switch (Kind)
-        {
-        case TestGraphKind::Unit:
-            return "Unit";
-        case TestGraphKind::Integration:
-            return "Integration";
-        case TestGraphKind::DocTest:
-            return "DocTest";
-        case TestGraphKind::CompileFailUi:
-            return "CompileFailUi";
-        }
-        return "Unit";
+        return core::lookupEnumName(TestGraphKindTable, Kind, "Unit");
     }
 
     std::optional<TestGraphKind> parseTestGraphKind(std::string_view Name) noexcept
     {
-        if (Name == "Unit")
-        {
-            return TestGraphKind::Unit;
-        }
-        if (Name == "Integration")
-        {
-            return TestGraphKind::Integration;
-        }
-        if (Name == "DocTest")
-        {
-            return TestGraphKind::DocTest;
-        }
-        if (Name == "CompileFailUi")
-        {
-            return TestGraphKind::CompileFailUi;
-        }
-        return std::nullopt;
+        return core::parseEnumFromTable(TestGraphKindTable, Name);
     }
 
     std::expected<VersionRequirement, std::string> VersionRequirement::parse(std::string_view Text)

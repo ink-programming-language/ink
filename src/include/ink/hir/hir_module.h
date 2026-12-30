@@ -1,6 +1,7 @@
 #ifndef INK_HIR_HIR_MODULE_H
 #define INK_HIR_HIR_MODULE_H
 
+#include "ink/core/support/enum_codec.h"
 #include "ink/core/support/index_id.h"
 #include "ink/core/name/name.h"
 #include "ink/core/source/source_id.h"
@@ -55,30 +56,26 @@ namespace ink::hir
         OuterComptimeVar,
     };
 
+    inline constexpr core::EnumEntry<LocalSlotKind> LocalSlotKindEntries[] = {
+        {LocalSlotKind::Param, "param"},
+        {LocalSlotKind::ReceiverSelf, "self"},
+        {LocalSlotKind::ClosureEnv, "closure_env"},
+        {LocalSlotKind::SretTarget, "sret"},
+        {LocalSlotKind::LocalVar, "local"},
+        {LocalSlotKind::StmtTemporary, "stmt_temp"},
+        {LocalSlotKind::ScopeTemporary, "scope_temp"},
+        {LocalSlotKind::AwaitTask, "await_task"},
+        {LocalSlotKind::OuterComptimeVar, "outer_comptime"},
+    };
+
+    consteval auto inkEnumSpec(std::type_identity<LocalSlotKind>, core::DefaultEnumTag) noexcept
+    {
+        return core::makeEnumSpec(LocalSlotKindEntries, "slot");
+    }
+
     constexpr std::string_view slotKindName(LocalSlotKind Kind) noexcept
     {
-        switch (Kind)
-        {
-        case LocalSlotKind::Param:
-            return "param";
-        case LocalSlotKind::ReceiverSelf:
-            return "self";
-        case LocalSlotKind::ClosureEnv:
-            return "closure_env";
-        case LocalSlotKind::SretTarget:
-            return "sret";
-        case LocalSlotKind::LocalVar:
-            return "local";
-        case LocalSlotKind::StmtTemporary:
-            return "stmt_temp";
-        case LocalSlotKind::ScopeTemporary:
-            return "scope_temp";
-        case LocalSlotKind::AwaitTask:
-            return "await_task";
-        case LocalSlotKind::OuterComptimeVar:
-            return "outer_comptime";
-        }
-        return "slot";
+        return core::enumName(Kind);
     }
 
     struct HirLocalSlot
@@ -189,20 +186,21 @@ namespace ink::hir
         Never,
     };
 
+    inline constexpr core::EnumEntry<InlineHintKind> InlineHintKindEntries[] = {
+        {InlineHintKind::None, {}},
+        {InlineHintKind::Hint, "inline"},
+        {InlineHintKind::Always, "inline_always"},
+        {InlineHintKind::Never, "inline_never"},
+    };
+
+    consteval auto inkEnumSpec(std::type_identity<InlineHintKind>, core::DefaultEnumTag) noexcept
+    {
+        return core::makeEnumSpec(InlineHintKindEntries);
+    }
+
     constexpr std::string_view inlineHintName(InlineHintKind Hint) noexcept
     {
-        switch (Hint)
-        {
-        case InlineHintKind::None:
-            return {};
-        case InlineHintKind::Hint:
-            return "inline";
-        case InlineHintKind::Always:
-            return "inline_always";
-        case InlineHintKind::Never:
-            return "inline_never";
-        }
-        return {};
+        return core::enumName(Hint);
     }
 
     enum class SynthLifecycleTag : std::uint8_t

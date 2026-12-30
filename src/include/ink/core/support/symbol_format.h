@@ -2,6 +2,7 @@
 #define INK_CORE_SUPPORT_SYMBOL_FORMAT_H
 
 #include "ink/core/support/byte_io.h"
+#include "ink/core/support/enum_codec.h"
 #include "ink/core/support/macro_utils.h"
 
 #include <cstddef>
@@ -101,24 +102,23 @@ namespace ink::core::symbol
         return Byte <= static_cast<std::uint8_t>(SynthTag::MemberwiseMoveAssign);
     }
 
+    inline constexpr EnumEntry<SynthTag> SynthTagEntries[] = {
+        {SynthTag::None, ""},
+        {SynthTag::DefaultCtor, "default_ctor"},
+        {SynthTag::MemberwiseCopyCtor, "memberwise_copy_ctor"},
+        {SynthTag::MemberwiseCopyAssign, "memberwise_copy_assign"},
+        {SynthTag::DynamicGlobalInit, "dynamic_global_init"},
+        {SynthTag::MemberwiseMoveAssign, "memberwise_move_assign"},
+    };
+
+    consteval auto inkEnumSpec(std::type_identity<SynthTag>, DefaultEnumTag) noexcept
+    {
+        return makeEnumSpec(SynthTagEntries);
+    }
+
     constexpr std::string_view synthTagName(SynthTag Tag) noexcept
     {
-        switch (Tag)
-        {
-        case SynthTag::None:
-            return "";
-        case SynthTag::DefaultCtor:
-            return "default_ctor";
-        case SynthTag::MemberwiseCopyCtor:
-            return "memberwise_copy_ctor";
-        case SynthTag::MemberwiseCopyAssign:
-            return "memberwise_copy_assign";
-        case SynthTag::DynamicGlobalInit:
-            return "dynamic_global_init";
-        case SynthTag::MemberwiseMoveAssign:
-            return "memberwise_move_assign";
-        }
-        return {};
+        return enumName(Tag);
     }
 
     enum class DispatchMode : std::uint8_t
@@ -160,11 +160,7 @@ namespace ink::core::symbol
 
     constexpr const FixedInteger* findFixedInteger(TypeTag Tag) noexcept
     {
-        for (const auto& Integer : FixedIntegers)
-        {
-            INK_RETURN_IF(Integer.Tag == Tag, &Integer);
-        }
-        return nullptr;
+        return findEnumEntry(FixedIntegers, Tag, &FixedInteger::Tag);
     }
 
     constexpr const FixedInteger* findFixedInteger(std::uint16_t BitWidth, bool IsSigned) noexcept
@@ -231,11 +227,7 @@ namespace ink::core::symbol
 
     constexpr std::optional<EntityKind> parseKindTag(std::string_view Tag) noexcept
     {
-        for (const auto& Entry : Entities)
-        {
-            INK_RETURN_IF(Tag == Entry.Tag, Entry.Kind);
-        }
-        return std::nullopt;
+        return parseEnumFromTable(Entities, Tag, &Entity::Kind, &Entity::Tag);
     }
 } // namespace ink::core::symbol
 

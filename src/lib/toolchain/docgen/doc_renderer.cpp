@@ -1,6 +1,7 @@
 #include "ink/toolchain/docgen/doc_renderer.h"
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
+#include "ink/core/support/enum_codec.h"
 #include "ink/core/support/expected.h"
 #include "ink/core/support/file_io.h"
 #include "ink/core/support/hex.h"
@@ -58,18 +59,15 @@ namespace ink::toolchain::docgen
             return core::toLowerHex(Bytes);
         }
 
+        constexpr core::EnumEntry<DocBodyStatus> DocBodyStatusTable[] = {
+            {DocBodyStatus::Present, "present"},
+            {DocBodyStatus::Absent, "absent"},
+            {DocBodyStatus::Unavailable, "unavailable"},
+        };
+
         std::string_view docStatusName(DocBodyStatus Status) noexcept
         {
-            switch (Status)
-            {
-            case DocBodyStatus::Present:
-                return "present";
-            case DocBodyStatus::Absent:
-                return "absent";
-            case DocBodyStatus::Unavailable:
-                return "unavailable";
-            }
-            return "unavailable";
+            return core::lookupEnumName(DocBodyStatusTable, Status, "unavailable");
         }
 
         std::expected<void, core::Diagnostic> writeUtf8File(const fs::path& Path, std::string_view Content)

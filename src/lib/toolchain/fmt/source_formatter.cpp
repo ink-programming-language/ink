@@ -4,6 +4,7 @@
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/diagnostic/diagnostic_consumer.h"
 #include "ink/core/name/module_names.h"
+#include "ink/core/support/enum_codec.h"
 #include "ink/core/support/file_io.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/core/support/native_path.h"
@@ -1214,55 +1215,44 @@ namespace ink::toolchain::fmt
             }
             return {core::TextEdit{core::SourceRange::fromByteOffsets(Prefix, OrigEnd), std::string(Formatted.substr(Prefix, FmtEnd - Prefix))}};
         }
+        constexpr core::EnumEntry<BraceStyle> BraceStyleTable[] = {
+            {BraceStyle::SameLine, "same-line"},
+            {BraceStyle::SameLine, "SameLine"},
+            {BraceStyle::Allman, "allman"},
+            {BraceStyle::Allman, "Allman"},
+        };
+
+        constexpr core::EnumEntry<NewlineStyle> NewlineStyleTable[] = {
+            {NewlineStyle::Preserve, "preserve"},
+            {NewlineStyle::Preserve, "Preserve"},
+            {NewlineStyle::Lf, "lf"},
+            {NewlineStyle::Lf, "Lf"},
+            {NewlineStyle::Crlf, "crlf"},
+            {NewlineStyle::Crlf, "Crlf"},
+        };
+
+        static_assert(core::hasUniqueEnumNames(BraceStyleTable));
+        static_assert(core::hasUniqueEnumNames(NewlineStyleTable));
     } // namespace
 
     std::optional<BraceStyle> parseBraceStyle(std::string_view Text) noexcept
     {
-        if (Text == "same-line" || Text == "SameLine")
-        {
-            return BraceStyle::SameLine;
-        }
-        if (Text == "allman" || Text == "Allman")
-        {
-            return BraceStyle::Allman;
-        }
-        return std::nullopt;
+        return core::parseEnumFromTable(BraceStyleTable, Text);
     }
 
     std::string_view braceStyleName(BraceStyle Style) noexcept
     {
-        return Style == BraceStyle::Allman ? "allman" : "same-line";
+        return core::lookupEnumName(BraceStyleTable, Style, "same-line");
     }
 
     std::optional<NewlineStyle> parseNewlineStyle(std::string_view Text) noexcept
     {
-        if (Text == "preserve" || Text == "Preserve")
-        {
-            return NewlineStyle::Preserve;
-        }
-        if (Text == "lf" || Text == "Lf")
-        {
-            return NewlineStyle::Lf;
-        }
-        if (Text == "crlf" || Text == "Crlf")
-        {
-            return NewlineStyle::Crlf;
-        }
-        return std::nullopt;
+        return core::parseEnumFromTable(NewlineStyleTable, Text);
     }
 
     std::string_view newlineStyleName(NewlineStyle Style) noexcept
     {
-        switch (Style)
-        {
-        case NewlineStyle::Preserve:
-            return "preserve";
-        case NewlineStyle::Lf:
-            return "lf";
-        case NewlineStyle::Crlf:
-            return "crlf";
-        }
-        return "lf";
+        return core::lookupEnumName(NewlineStyleTable, Style, "lf");
     }
 
     SourceFormatter::SourceFormatter(FormatConfig Config)

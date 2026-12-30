@@ -4,6 +4,7 @@
 #include "meta_option_util.h"
 
 #include "ink/core/name/name_pool.h"
+#include "ink/core/support/enum_codec.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/frontend/ast/ast_expr.h"
 #include "ink/sema/session/sema_services.h"
@@ -67,20 +68,7 @@ namespace ink::sema
 
         std::string_view roleName(DecoratorRoleKind Role) noexcept
         {
-            switch (Role)
-            {
-            case DecoratorRoleKind::StaticValidate:
-                return "StaticValidate";
-            case DecoratorRoleKind::Member:
-                return "Member";
-            case DecoratorRoleKind::Augment:
-                return "Augment";
-            case DecoratorRoleKind::TopLevel:
-                return "TopLevel";
-            case DecoratorRoleKind::Wrap:
-                return "Wrap";
-            }
-            return "StaticValidate";
+            return core::reflectEnumName(Role, "StaticValidate");
         }
 
         bool isLifecycleForbiddenForWrap(core::Name Name) noexcept

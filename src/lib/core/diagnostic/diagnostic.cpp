@@ -1,5 +1,6 @@
 #include "ink/core/diagnostic/diagnostic_traits.h"
 #include "ink/core/diagnostic/tool_exit_code.h"
+#include "ink/core/support/enum_codec.h"
 #include "ink/core/support/macro_utils.h"
 
 #include <algorithm>
@@ -45,65 +46,63 @@ namespace ink::core
             return Codes;
         }();
 
-        struct NameEntry
+        constexpr auto SortedNameTable = makeSortedEnumNameTable(SortedDiagnosticTable, &DiagnosticMetadata::Kind, &DiagnosticMetadata::KindName);
+
+        template <typename Enum>
+        struct CStringEnumEntry
         {
-                std::string_view Name;
-                DiagnosticKind Kind;
+                Enum Value;
+                const char* Name;
         };
 
-        constexpr auto SortedNameTable = []()
-        {
-            std::array<NameEntry, std::size(UnsortedDiagnosticTable)> Names{};
-            std::size_t Out = 0U;
-            for (const auto& Entry : SortedDiagnosticTable)
-            {
-                Names[Out++] = {Entry.KindName, Entry.Kind};
-            }
-            std::ranges::sort(Names, {}, &NameEntry::Name);
-            return Names;
-        }();
+        constexpr CStringEnumEntry<DiagnosticClass> DiagnosticClassTable[] = {
+            {DiagnosticClass::Unknown, "unknown"},
+            {DiagnosticClass::User, "user"},
+            {DiagnosticClass::InternalCompilerError, "internal compiler error"},
+        };
+
+        constexpr CStringEnumEntry<DiagnosticSeverity> DiagnosticSeverityTable[] = {
+            {DiagnosticSeverity::Unknown, "unknown"},
+            {DiagnosticSeverity::Error, "error"},
+            {DiagnosticSeverity::Warning, "warning"},
+            {DiagnosticSeverity::Note, "note"},
+        };
+
+        constexpr CStringEnumEntry<DiagnosticArgumentName> DiagnosticArgumentNameTable[] = {
+#define INK_DIAGNOSTIC_ARGUMENT_NAME(Item) {DiagnosticArgumentName::Item, #Item},
+#include "ink/core/diagnostic/diagnostic_argument_name.def"
+#undef INK_DIAGNOSTIC_ARGUMENT_NAME
+        };
+
+        constexpr EnumEntry<DiagnosticRelatedKind> DiagnosticRelatedKindTable[] = {
+#define INK_DIAGNOSTIC_RELATED_KIND(Item) {DiagnosticRelatedKind::Item, #Item},
+#include "ink/core/diagnostic/diagnostic_related.def"
+#undef INK_DIAGNOSTIC_RELATED_KIND
+        };
+
+        constexpr EnumEntry<DiagnosticDomain> DiagnosticDomainCodePrefixTable[] = {
+            {DiagnosticDomain::Unknown, {}},
+            {DiagnosticDomain::Tokenizer, "INK-T"},
+            {DiagnosticDomain::Parser, "INK-P"},
+            {DiagnosticDomain::Semantic, "INK-S"},
+            {DiagnosticDomain::Preprocessor, "INK-PP"},
+            {DiagnosticDomain::InkMeta, "INK-M"},
+            {DiagnosticDomain::CodeGen, "INK-G"},
+            {DiagnosticDomain::Core, "INK-C"},
+            {DiagnosticDomain::Driver, "INK-D"},
+            {DiagnosticDomain::Workspace, "INK-W"},
+            {DiagnosticDomain::Tooling, "INK-L"},
+        };
 
         constexpr std::string_view diagnosticDomainCodePrefix(DiagnosticDomain Domain) noexcept
         {
-            switch (Domain)
-            {
-            case DiagnosticDomain::Unknown:
-                return {};
-            case DiagnosticDomain::Tokenizer:
-                return "INK-T";
-            case DiagnosticDomain::Parser:
-                return "INK-P";
-            case DiagnosticDomain::Semantic:
-                return "INK-S";
-            case DiagnosticDomain::Preprocessor:
-                return "INK-PP";
-            case DiagnosticDomain::InkMeta:
-                return "INK-M";
-            case DiagnosticDomain::CodeGen:
-                return "INK-G";
-            case DiagnosticDomain::Core:
-                return "INK-C";
-            case DiagnosticDomain::Driver:
-                return "INK-D";
-            case DiagnosticDomain::Workspace:
-                return "INK-W";
-            case DiagnosticDomain::Tooling:
-                return "INK-L";
-            }
-            return {};
+            return lookupEnumName(DiagnosticDomainCodePrefixTable, Domain);
         }
 
         constexpr const char* argumentNameText(DiagnosticArgumentName Name) noexcept
         {
-            switch (Name)
-            {
-#define INK_DIAGNOSTIC_ARGUMENT_NAME(Item) \
-    case DiagnosticArgumentName::Item:     \
-        return #Item;
-#include "ink/core/diagnostic/diagnostic_argument_name.def"
-#undef INK_DIAGNOSTIC_ARGUMENT_NAME
-            }
-            return "Unknown";
+            const auto* Entry = findEnumEntry(DiagnosticArgumentNameTable, Name);
+            return Entry != nullptr ? Entry->Name : "Unknown";
         }
 
         consteval bool validateDiagnosticDomainsAndCodes() noexcept
@@ -218,6 +217,8 @@ namespace ink::core
         static_assert(!SortedDiagnosticTable.empty() && SortedDiagnosticTable[0].Kind == DiagnosticKind::Unknown);
         static_assert(std::ranges::adjacent_find(SortedDiagnosticTable, {}, &DiagnosticMetadata::Number) == SortedDiagnosticTable.end(), "diagnostic.def diagnostic numbers must be unique");
         static_assert(std::ranges::adjacent_find(SortedCodeTable, {}, &CodeEntry::Code) == SortedCodeTable.end(), "diagnostic.def diagnostic codes must be unique");
+        static_assert(SortedNameTable.hasUniqueNames(), "diagnostic.def diagnostic names must be unique");
+        static_assert(hasUniqueEnumNames(DiagnosticRelatedKindTable), "diagnostic_related.def names must be unique");
         static_assert(validateDiagnosticDomainsAndCodes(), "diagnostic.def codes and domain numbers must match");
         static_assert(validateDiagnosticFormatPatterns(), "diagnostic.def format patterns must reference valid schema argument names");
     } // namespace
@@ -239,8 +240,7 @@ namespace ink::core
     std::optional<DiagnosticKind> findDiagnosticKindByName(std::string_view Name) noexcept
     {
         INK_RETURN_IF(Name.empty(), std::nullopt);
-        const auto Found = std::ranges::lower_bound(SortedNameTable, Name, {}, &NameEntry::Name);
-        return Found != SortedNameTable.end() && Found->Name == Name ? std::optional{Found->Kind} : std::nullopt;
+        return SortedNameTable.parse(Name);
     }
 
     std::uint32_t diagnosticNumber(DiagnosticKind Kind) noexcept
@@ -285,32 +285,14 @@ namespace ink::core
 
     const char* diagnosticClassName(DiagnosticClass Class) noexcept
     {
-        switch (Class)
-        {
-        case DiagnosticClass::Unknown:
-            return "unknown";
-        case DiagnosticClass::User:
-            return "user";
-        case DiagnosticClass::InternalCompilerError:
-            return "internal compiler error";
-        }
-        return "unknown";
+        const auto* Entry = findEnumEntry(DiagnosticClassTable, Class);
+        return Entry != nullptr ? Entry->Name : "unknown";
     }
 
     const char* diagnosticSeverityName(DiagnosticSeverity Severity) noexcept
     {
-        switch (Severity)
-        {
-        case DiagnosticSeverity::Unknown:
-            return "unknown";
-        case DiagnosticSeverity::Error:
-            return "error";
-        case DiagnosticSeverity::Warning:
-            return "warning";
-        case DiagnosticSeverity::Note:
-            return "note";
-        }
-        return "unknown";
+        const auto* Entry = findEnumEntry(DiagnosticSeverityTable, Severity);
+        return Entry != nullptr ? Entry->Name : "unknown";
     }
 
     const char* diagnosticArgumentName(DiagnosticArgumentName Name) noexcept
@@ -320,27 +302,12 @@ namespace ink::core
 
     std::string_view diagnosticRelatedKindName(DiagnosticRelatedKind Kind) noexcept
     {
-        switch (Kind)
-        {
-#define INK_DIAGNOSTIC_RELATED_KIND(Name) \
-    case DiagnosticRelatedKind::Name:     \
-        return #Name;
-#include "ink/core/diagnostic/diagnostic_related.def"
-#undef INK_DIAGNOSTIC_RELATED_KIND
-        }
-        return "Unknown";
+        return lookupEnumName(DiagnosticRelatedKindTable, Kind, "Unknown");
     }
 
     std::optional<DiagnosticRelatedKind> parseDiagnosticRelatedKind(std::string_view Name) noexcept
     {
-#define INK_DIAGNOSTIC_RELATED_KIND(Item)   \
-    if (Name == #Item)                      \
-    {                                       \
-        return DiagnosticRelatedKind::Item; \
-    }
-#include "ink/core/diagnostic/diagnostic_related.def"
-#undef INK_DIAGNOSTIC_RELATED_KIND
-        return std::nullopt;
+        return parseEnumFromTable(DiagnosticRelatedKindTable, Name);
     }
 
     int classifyDiagnosticExitCode(const Diagnostic& Entry) noexcept

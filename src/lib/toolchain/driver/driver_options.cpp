@@ -1,6 +1,7 @@
 #include "ink/toolchain/driver/driver_options.h"
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
+#include "ink/core/support/enum_codec.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/core/support/native_path.h"
 
@@ -12,13 +13,15 @@ namespace ink::toolchain::driver
 {
     namespace
     {
-        struct BootstrapModeDescriptor
-        {
-                DriverBootstrapMode Kind;
-                std::string_view Name;
+        constexpr core::EnumEntry<DriverBootstrapMode> BootstrapCliModes[] = {
+            {DriverBootstrapMode::BuildingBuiltin, "builtin"},
+            {DriverBootstrapMode::BuildingCore, "core"},
+            {DriverBootstrapMode::BuildingStdConcurrency, "std-concurrency"},
         };
 
-        constexpr BootstrapModeDescriptor BootstrapModes[] = {
+        constexpr core::EnumEntry<DriverBootstrapMode> BootstrapModeNames[] = {
+            {DriverBootstrapMode::Normal, "normal"},
+            {DriverBootstrapMode::NoCore, "no-core"},
             {DriverBootstrapMode::BuildingBuiltin, "builtin"},
             {DriverBootstrapMode::BuildingCore, "core"},
             {DriverBootstrapMode::BuildingStdConcurrency, "std-concurrency"},
@@ -51,42 +54,20 @@ namespace ink::toolchain::driver
             {EmitKind::Link, "link", EmitStage::Link, EmitScope::Package, 5, {}},
         };
 
-        template <typename Descriptor, std::size_t Size>
-        const Descriptor* findByKind(const Descriptor (&Table)[Size], decltype(Descriptor::Kind) Kind) noexcept
-        {
-            const auto* Entry = std::ranges::find(Table, Kind, &Descriptor::Kind);
-            return Entry == std::end(Table) ? nullptr : Entry;
-        }
-
-        template <typename Descriptor, std::size_t Size>
-        std::optional<decltype(Descriptor::Kind)> parseKind(const Descriptor (&Table)[Size], std::string_view Text) noexcept
-        {
-            const auto* Entry = std::ranges::find(Table, Text, &Descriptor::Name);
-            return Entry == std::end(Table) ? std::nullopt : std::optional{Entry->Kind};
-        }
+        static_assert(core::hasUniqueEnumNames(BootstrapCliModes));
+        static_assert(core::hasUniqueEnumNames(BootstrapModeNames));
+        static_assert(core::hasUniqueEnumNames(Crates, &CrateDescriptor::Name));
+        static_assert(core::hasUniqueEnumNames(Outputs, &EmitDescriptor::Name));
     } // namespace
 
     std::optional<DriverBootstrapMode> parseBootstrapMode(std::string_view Text) noexcept
     {
-        return parseKind(BootstrapModes, Text);
+        return core::parseEnumFromTable(BootstrapCliModes, Text);
     }
 
     std::string_view bootstrapModeName(DriverBootstrapMode Mode) noexcept
     {
-        switch (Mode)
-        {
-        case DriverBootstrapMode::Normal:
-            return "normal";
-        case DriverBootstrapMode::NoCore:
-            return "no-core";
-        case DriverBootstrapMode::BuildingBuiltin:
-            return "builtin";
-        case DriverBootstrapMode::BuildingCore:
-            return "core";
-        case DriverBootstrapMode::BuildingStdConcurrency:
-            return "std-concurrency";
-        }
-        return "unknown";
+        return core::lookupEnumName(BootstrapModeNames, Mode, "unknown");
     }
 
     std::optional<DriverBuildMode> parseDriverBuildMode(std::string_view Text) noexcept
@@ -106,19 +87,18 @@ namespace ink::toolchain::driver
 
     bool supportsCrateType(CrateType Kind) noexcept
     {
-        const auto* Crate = findByKind(Crates, Kind);
+        const auto* Crate = core::findEnumEntry(Crates, Kind, &CrateDescriptor::Kind);
         return Crate && Crate->Supported;
     }
 
     std::optional<CrateType> parseCrateType(std::string_view Text) noexcept
     {
-        return parseKind(Crates, Text);
+        return core::parseEnumFromTable(Crates, Text, &CrateDescriptor::Kind, &CrateDescriptor::Name);
     }
 
     std::string_view crateTypeName(CrateType Kind) noexcept
     {
-        const auto* Crate = findByKind(Crates, Kind);
-        return Crate ? Crate->Name : "unknown";
+        return core::lookupEnumName(Crates, Kind, "unknown", &CrateDescriptor::Kind, &CrateDescriptor::Name);
     }
 
     std::span<const EmitDescriptor> emitDescriptors() noexcept
@@ -128,18 +108,17 @@ namespace ink::toolchain::driver
 
     const EmitDescriptor* describeEmit(EmitKind Kind) noexcept
     {
-        return findByKind(Outputs, Kind);
+        return core::findEnumEntry(Outputs, Kind, &EmitDescriptor::Kind);
     }
 
     std::optional<EmitKind> parseEmitKind(std::string_view Text) noexcept
     {
-        return parseKind(Outputs, Text);
+        return core::parseEnumFromTable(Outputs, Text, &EmitDescriptor::Kind, &EmitDescriptor::Name);
     }
 
     std::string_view emitKindName(EmitKind Kind) noexcept
     {
-        const auto* Output = describeEmit(Kind);
-        return Output ? Output->Name : "unknown";
+        return core::lookupEnumName(Outputs, Kind, "unknown", &EmitDescriptor::Kind, &EmitDescriptor::Name);
     }
 
     std::string pathToUtf8(const std::filesystem::path& Path)

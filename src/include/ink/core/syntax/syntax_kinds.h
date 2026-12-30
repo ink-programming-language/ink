@@ -1,6 +1,8 @@
 #ifndef INK_CORE_SYNTAX_SYNTAX_KINDS_H
 #define INK_CORE_SYNTAX_SYNTAX_KINDS_H
 
+#include "ink/core/support/enum_codec.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
@@ -22,12 +24,22 @@ namespace ink::core
 #undef INK_CODE_SLOT
     };
 
+    inline constexpr EnumEntry<CodeSlotKind> CodeSlotKindEntries[] = {
+#define INK_CODE_SLOT(Name) {CodeSlotKind::Name, #Name},
+#include "ink/core/syntax/code_slot.def"
+#undef INK_CODE_SLOT
+    };
+
     inline constexpr std::size_t CodeSlotKindCount = std::size(CodeSlotKindNames);
+
+    consteval auto inkEnumSpec(std::type_identity<CodeSlotKind>, DefaultEnumTag) noexcept
+    {
+        return makeEnumSpec(CodeSlotKindEntries, "unknown");
+    }
 
     constexpr std::string_view codeSlotKindName(CodeSlotKind Kind) noexcept
     {
-        const auto Index = static_cast<std::size_t>(Kind);
-        return Index < CodeSlotKindCount ? CodeSlotKindNames[Index] : "unknown";
+        return enumName(Kind);
     }
 
     enum class FuncTypeSpelling : std::uint8_t
@@ -42,36 +54,41 @@ namespace ink::core
         Release = 1,
     };
 
+    inline constexpr EnumEntry<BuildMode> BuildModeEntries[] = {
+        {BuildMode::Debug, "Debug"},
+        {BuildMode::Release, "Release"},
+    };
+
+    inline constexpr EnumEntry<BuildMode> BuildModeCliEntries[] = {
+        {BuildMode::Debug, "debug"},
+        {BuildMode::Release, "release"},
+    };
+
+    consteval auto inkEnumSpec(std::type_identity<BuildMode>, DefaultEnumTag) noexcept
+    {
+        return makeEnumSpec(BuildModeEntries, "Debug");
+    }
+
+    consteval auto inkEnumSpec(std::type_identity<BuildMode>, CliEnumTag) noexcept
+    {
+        return makeEnumSpec(BuildModeCliEntries, "debug");
+    }
+
     // Canonical enum spelling used by the preprocessor grammar (`BuildMode.Debug` / `BuildMode.Release`).
     constexpr std::string_view buildModeName(BuildMode Mode) noexcept
     {
-        switch (Mode)
-        {
-        case BuildMode::Debug:
-            return "Debug";
-        case BuildMode::Release:
-            return "Release";
-        }
-        return "Debug";
+        return enumName(Mode);
     }
 
     // Lowercase CLI and manifest spelling (`debug` / `release`).
     constexpr std::string_view buildModeCliName(BuildMode Mode) noexcept
     {
-        return Mode == BuildMode::Release ? "release" : "debug";
+        return enumName<CliEnumTag>(Mode);
     }
 
     constexpr std::optional<BuildMode> parseBuildMode(std::string_view Text) noexcept
     {
-        if (Text == "debug")
-        {
-            return BuildMode::Debug;
-        }
-        if (Text == "release")
-        {
-            return BuildMode::Release;
-        }
-        return std::nullopt;
+        return parseEnum<BuildMode, CliEnumTag>(Text);
     }
 } // namespace ink::core
 
