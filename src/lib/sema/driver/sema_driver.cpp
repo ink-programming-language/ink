@@ -1441,6 +1441,10 @@ namespace ink::sema
         };
         const auto EnsureLayoutForPlannedType = [&](hir::TypeId Type)
         {
+            if (!Type.valid())
+            {
+                return;
+            }
             const bool IsIface = hir::hasTypeFlag(Session.typeTable().get(Type).Flags, hir::TypeFlags::IsInterface);
             if (!IsIface && Session.typeTable().requiresTargetLayout(Type) && !Session.findComputedLayout(Type))
             {
@@ -1462,6 +1466,21 @@ namespace ink::sema
                     {
                         EnsureLayoutForPlannedType(*NomType);
                     }
+                }
+            }
+        }
+        for (const EmittedSymbolPlan& Plan : Output.Reachability->symbolPlans())
+        {
+            const auto* Body = Output.Reachability->findBody({Plan.Def, Plan.InstanceKey, Plan.WrapLayerDepth, Plan.SynthTag});
+            const auto* Detail = Body ? nullptr : Session.findFunctionDetail(Plan.Def, Plan.InstanceKey);
+            const hir::SemFuncSig* Sig = Body ? &Body->Signature : (Detail ? &Detail->Signature.CanonicalSig : nullptr);
+            if (Sig != nullptr)
+            {
+                EnsureLayoutForPlannedType(Sig->ReturnType);
+                EnsureLayoutForPlannedType(Sig->ReceiverType);
+                for (const hir::SemFuncParam& Param : Sig->Params)
+                {
+                    EnsureLayoutForPlannedType(Param.Type);
                 }
             }
         }

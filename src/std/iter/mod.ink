@@ -8,6 +8,8 @@ private func rtGeneratorSyncNext(frame: *u8, dispatch: *const u8, out: *u8) -> u
 #[abi("C"), linkImport("__ink_generator_destroy")]
 private func rtGeneratorDestroy(frame: *u8, dispatch: *const u8) -> void;
 
+private comptime const GenYielded: u8 = 1;
+
 template[T: type]
 private union GeneratorSlot {
     var empty: u8 = 0;
@@ -25,15 +27,19 @@ public struct Generator {
         self.dispatch = dispatch;
     }
 
+    public func __move_assign__(&self, other: &Self) -> void {
+        swap(self.frame, other.frame);
+        swap(self.dispatch, other.dispatch);
+    }
+
     public func next(&self) -> optional[T] {
         if (self.frame == nullptr || self.dispatch == nullptr) {
             return optional[T]();
         }
         var slot = GeneratorSlot[T]();
         const status = rtGeneratorSyncNext(self.frame, self.dispatch, ptrCast[*u8](addrOf(slot.item)));
-        if (status == 1) {
-            var val = move(slot).item;
-            return optional[T](move(val));
+        if (status == GenYielded) {
+            return optional[T](move(slot).item);
         }
         return optional[T]();
     }
@@ -94,6 +100,11 @@ public struct AsyncGenerator {
     private func __construct__(&self, frame: *u8, dispatch: *const u8) -> void {
         self.frame = frame;
         self.dispatch = dispatch;
+    }
+
+    public func __move_assign__(&self, other: &Self) -> void {
+        swap(self.frame, other.frame);
+        swap(self.dispatch, other.dispatch);
     }
 
     public func next(&self) -> Task[optional[T]] {}

@@ -425,25 +425,46 @@ namespace ink::sema
                     {
                         Target.TargetType = InstanceKey->CanonicalArgs[0].typeArg();
                     }
-                    if (*CoreOp == hir::HirIntrinsicKind::AtomicOp || *CoreOp == hir::HirIntrinsicKind::MutexOp)
+                    if (*CoreOp == hir::HirIntrinsicKind::AtomicOp)
                     {
-                        const bool Atomic = *CoreOp == hir::HirIntrinsicKind::AtomicOp;
-                        const auto OpIndex = Atomic ? 1U : 0U;
-                        const auto OpType = Session.typeTable().builtinInt(16U, hir::Signedness::Unsigned);
-                        const auto* Op = InstanceKey && InstanceKey->CanonicalArgs.size() == OpIndex + 1U ? &InstanceKey->CanonicalArgs[OpIndex] : nullptr;
-                        if (!Op || !Op->isValue() || Op->valueType() != OpType || !Op->valueArg().valid() || (Atomic && !Target.TargetType.valid()) || IntrArgs.size() != (Atomic ? 5U : 1U))
+                        const auto WK = Session.wellKnownItems().identify(FuncDef);
+                        std::optional<hir::HirAtomicOpKind> SubOp;
+                        std::size_t ExpectedArgs = 0U;
+                        bool NeedsTypeArg = true;
+                        if (WK == WellKnownItemKind::AtomicLoadIntrinsic)
                         {
-                            Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapMethodSignatureMismatch>(State.Source, Header->Origin.Span, hir::intrinsicKindName(*CoreOp), core::ConcurrencyModulePath, "expected a u16 operation template argument and the intrinsic runtime arguments");
+                            SubOp = hir::HirAtomicOpKind::Load;
+                            ExpectedArgs = 2U;
+                        }
+                        else if (WK == WellKnownItemKind::AtomicStoreIntrinsic)
+                        {
+                            SubOp = hir::HirAtomicOpKind::Store;
+                            ExpectedArgs = 3U;
+                        }
+                        else if (WK == WellKnownItemKind::AtomicExchangeIntrinsic)
+                        {
+                            SubOp = hir::HirAtomicOpKind::Swap;
+                            ExpectedArgs = 3U;
+                        }
+                        else if (WK == WellKnownItemKind::AtomicCompareExchangeIntrinsic)
+                        {
+                            SubOp = hir::HirAtomicOpKind::CompareExchange;
+                            ExpectedArgs = 5U;
+                        }
+                        else if (WK == WellKnownItemKind::AtomicFenceIntrinsic)
+                        {
+                            SubOp = hir::HirAtomicOpKind::Fence;
+                            ExpectedArgs = 1U;
+                            NeedsTypeArg = false;
+                        }
+                        const std::size_t ExpectedTypeArgs = NeedsTypeArg ? 1U : 0U;
+                        const std::size_t ActualTypeArgs = InstanceKey ? InstanceKey->CanonicalArgs.size() : 0U;
+                        if (!SubOp || ActualTypeArgs != ExpectedTypeArgs || (NeedsTypeArg && !Target.TargetType.valid()) || IntrArgs.size() != ExpectedArgs)
+                        {
+                            Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapMethodSignatureMismatch>(State.Source, Header->Origin.Span, hir::intrinsicKindName(*CoreOp), core::ConcurrencyModulePath, "atomic intrinsic signature mismatch");
                             return nullptr;
                         }
-                        // Preserve the operation as a HIR discriminant across metadata round-trips.
-                        const auto& Value = Session.constValPool().get(Op->valueArg());
-                        const auto Code = Value.Kind == ComptimeValueKind::UnsignedInt ? Value.intValue().tryGetUInt64() : std::nullopt;
-                        if (!Code || *Code > std::numeric_limits<std::uint16_t>::max() || !Target.setSubOpFromRaw(*CoreOp, static_cast<std::uint16_t>(*Code)))
-                        {
-                            Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapMethodSignatureMismatch>(State.Source, Header->Origin.Span, hir::intrinsicKindName(*CoreOp), core::ConcurrencyModulePath, "invalid operation code");
-                            return nullptr;
-                        }
+                        Target.SubOp = *SubOp;
                     }
                     if (*CoreOp == hir::HirIntrinsicKind::Swap && Target.TargetType.valid())
                     {

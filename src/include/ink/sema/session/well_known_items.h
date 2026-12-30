@@ -192,6 +192,7 @@ namespace ink::sema
         {WellKnownItemKind::RawFreeArrayIntrinsic, SemDeclKind::Function, "__ink_raw_free_array", {1U, "void", "mut_slice[$0]"}},
         {WellKnownItemKind::PtrByteOffsetIntrinsic, SemDeclKind::Function, "__ink_ptr_byte_offset", {1U, "$0", "$0", "isize"}},
         {WellKnownItemKind::PtrAlignUpIntrinsic, SemDeclKind::Function, "__ink_ptr_align_up", {1U, "$0", "$0", "usize"}},
+        {WellKnownItemKind::StringFromUtf8Intrinsic, SemDeclKind::Function, "__ink_string_from_utf8", {0U, "string", "slice[u8]"}},
     };
 
     struct WellKnownItems final

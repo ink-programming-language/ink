@@ -37,17 +37,24 @@ namespace ink::toolchain::workspace::test
         const auto VerbatimOut = checkSourcePackage(VerbatimReq);
         ASSERT_TRUE(VerbatimOut.Succeeded) << formatOutcomes(VerbatimOut);
         ASSERT_NE(VerbatimOut.Snapshot, nullptr);
-        expectLibraryWarnings(VerbatimOut, 5U, 2U);
+        expectLibraryWarnings(VerbatimOut, 0U, 2U);
 
+        // std.builtin's optional.take() allows its own internal manual move, so denying manual_move succeeds cleanly.
+        auto StrictManualMove = VerbatimReq;
+        StrictManualMove.LintOverrides = {{"manual_move", core::LintOverrideLevel::Deny}};
+        const auto AllowedManualMove = checkSourcePackage(StrictManualMove);
+        ASSERT_TRUE(AllowedManualMove.Succeeded) << formatOutcomes(AllowedManualMove);
+
+        // Denying unused_variable still upgrades the two user unused-variable warnings in optional.ink into errors.
         auto Strict = VerbatimReq;
-        Strict.LintOverrides = {{"manual_move", core::LintOverrideLevel::Deny}};
+        Strict.LintOverrides = {{"unused_variable", core::LintOverrideLevel::Deny}};
         const auto Rejected = checkSourcePackage(Strict);
         ASSERT_FALSE(Rejected.Succeeded);
         EXPECT_EQ(Rejected.Snapshot, nullptr);
-        EXPECT_TRUE(hasDiag(Rejected, core::DiagnosticKind::SemaWarnManualMove)) << formatOutcomes(Rejected);
+        EXPECT_TRUE(hasDiag(Rejected, core::DiagnosticKind::SemaWarnUnusedVariable)) << formatOutcomes(Rejected);
         for (const auto& Diag : Rejected.Diagnostics)
         {
-            if (Diag.Kind == core::DiagnosticKind::SemaWarnManualMove)
+            if (Diag.Kind == core::DiagnosticKind::SemaWarnUnusedVariable)
             {
                 EXPECT_EQ(Diag.effectiveSeverity(), core::DiagnosticSeverity::Error);
             }
@@ -290,7 +297,7 @@ comptime {
         ASSERT_TRUE(Out.Succeeded) << formatOutcomes(Out);
         ASSERT_NE(Out.Snapshot, nullptr);
 
-        expectLibraryWarnings(Out, 4U);
+        expectLibraryWarnings(Out, 0U);
         const hir::HirModule* HirMod = Out.Snapshot->findHirModule("optional_runtime");
         ASSERT_NE(HirMod, nullptr);
 

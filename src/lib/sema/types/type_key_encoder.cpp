@@ -286,6 +286,10 @@ namespace ink::sema
     {
         const SemDeclHeader* Header = Session.findLoadedDeclHeader(DeclDef);
         INK_RETURN_IF(Header == nullptr, {});
+        if (!Header->ImportedStableDeclKey.empty())
+        {
+            return std::vector<std::uint8_t>(Header->ImportedStableDeclKey.begin(), Header->ImportedStableDeclKey.end());
+        }
         std::uint32_t Ordinal = Header->StableDeclOrdinal;
         if (Ordinal == SemDeclHeader::InvalidStableDeclOrdinal)
         {

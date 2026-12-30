@@ -137,6 +137,29 @@ void __ink_string_concat(InkString* Out, const InkString* Left, const InkString*
     Out->TaggedLen = Length;
 }
 
+void __ink_string_from_utf8(InkString* Out, const uint8_t* Ptr, size_t Length)
+{
+    if (Length == 0U)
+    {
+        static const uint8_t Empty[] = {0U};
+        Out->Ptr = Empty;
+        Out->TaggedLen = INK_STATIC_TAG;
+        return;
+    }
+    if (Ptr == NULL)
+    {
+        __ink_trap(InkTrapNullDeref);
+    }
+    if (Length > INK_STATIC_TAG - 1U)
+    {
+        __ink_trap(InkTrapOutOfMemory);
+    }
+    uint8_t* Bytes = allocateString(Length);
+    memcpy(Bytes, Ptr, Length);
+    Out->Ptr = Bytes;
+    Out->TaggedLen = Length;
+}
+
 void __ink_string_free(const InkString* Value)
 {
     if ((Value->TaggedLen & INK_STATIC_TAG) == 0U)

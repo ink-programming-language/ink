@@ -4,28 +4,34 @@ public enum MemoryOrder {
     case Relaxed, Consume, Acquire, Release, AcqRel, SeqCst;
 }
 
-// Kept in sync with the compiler intrinsic ABI by the standard library contract test.
-private comptime const MutexInit: u16 = 0;
-private comptime const MutexDestroy: u16 = 1;
-private comptime const MutexLock: u16 = 2;
-private comptime const MutexTryLock: u16 = 3;
-private comptime const MutexUnlock: u16 = 4;
-private comptime const AtomicLoad: u16 = 0;
-private comptime const AtomicStore: u16 = 1;
-private comptime const AtomicSwap: u16 = 2;
-private comptime const AtomicCompareExchange: u16 = 3;
-private comptime const AtomicFetchAdd: u16 = 4;
-private comptime const AtomicFetchSub: u16 = 5;
-private comptime const AtomicFetchAnd: u16 = 6;
-private comptime const AtomicFetchOr: u16 = 7;
-private comptime const AtomicFetchXor: u16 = 8;
-private comptime const AtomicFence: u16 = 9;
+#[abi("C"), linkImport("__ink_mutex_init")]
+private func rtMutexInit(raw: *u8) -> void;
 
-template[Op: u16]
-private func __ink_mutex_native(raw: *u8) -> bool {}
+#[abi("C"), linkImport("__ink_mutex_destroy")]
+private func rtMutexDestroy(raw: *u8) -> void;
 
-template[T: type, Op: u16]
-private func __ink_atomic_op(ptr: *u8, a: T, b: T, o1: MemoryOrder, o2: MemoryOrder) -> tuple[bool, T] {}
+#[abi("C"), linkImport("__ink_mutex_lock")]
+private func rtMutexLock(raw: *u8) -> void;
+
+#[abi("C"), linkImport("__ink_mutex_try_lock")]
+private func rtMutexTryLock(raw: *u8) -> bool;
+
+#[abi("C"), linkImport("__ink_mutex_unlock")]
+private func rtMutexUnlock(raw: *u8) -> void;
+
+template[T: type]
+private func __ink_atomic_load(ptr: *u8, order: MemoryOrder) -> T {}
+
+template[T: type]
+private func __ink_atomic_store(ptr: *u8, value: T, order: MemoryOrder) -> void {}
+
+template[T: type]
+private func __ink_atomic_exchange(ptr: *u8, value: T, order: MemoryOrder) -> T {}
+
+template[T: type]
+private func __ink_atomic_compare_exchange(ptr: *u8, expected: T, desired: T, success: MemoryOrder, failure: MemoryOrder) -> tuple[bool, T] {}
+
+private func __ink_atomic_fence(order: MemoryOrder) -> void {}
 
 #[noncopyable, nonmovable]
 public struct Mutex {
@@ -34,36 +40,32 @@ public struct Mutex {
     private var storage: array[u64, 20];
 
     public func __construct__(&self) -> void {
-        self.storage = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        _ = __ink_mutex_native[MutexInit](ptrCast[*u8](addrOf(self.storage)));
+        self.storage = [0; 20];
+        rtMutexInit(ptrCast[*u8](addrOf(self.storage)));
     }
 
     public func lock(&const self) -> MutexGuard {
         const raw = ptrCast[*u8](addrOf(self.storage));
-        _ = __ink_mutex_native[MutexLock](raw);
+        rtMutexLock(raw);
         return MutexGuard(raw);
     }
 
     public func tryLock(&const self) -> optional[MutexGuard] {
         const raw = ptrCast[*u8](addrOf(self.storage));
-        if (__ink_mutex_native[MutexTryLock](raw)) {
+        if (rtMutexTryLock(raw)) {
             return optional[MutexGuard](MutexGuard(raw));
         }
         return optional[MutexGuard]();
     }
 
     public func __deinit__(&self) -> void {
-        _ = __ink_mutex_native[MutexDestroy](ptrCast[*u8](addrOf(self.storage)));
+        rtMutexDestroy(ptrCast[*u8](addrOf(self.storage)));
     }
 }
 
 #[noncopyable]
 public struct MutexGuard {
     private var raw: *u8;
-
-    public func __construct__(&self) -> void {
-        self.raw = nullptr;
-    }
 
     private func __construct__(&self, raw: *u8) -> void {
         self.raw = raw;
@@ -74,7 +76,7 @@ public struct MutexGuard {
             return;
         }
         if (self.raw != nullptr) {
-            _ = __ink_mutex_native[MutexUnlock](self.raw);
+            rtMutexUnlock(self.raw);
         }
         self.raw = other.raw;
         other.raw = nullptr;
@@ -82,14 +84,14 @@ public struct MutexGuard {
 
     public func __deinit__(&self) -> void {
         if (self.raw != nullptr) {
-            _ = __ink_mutex_native[MutexUnlock](self.raw);
+            rtMutexUnlock(self.raw);
             self.raw = nullptr;
         }
     }
 }
 
 public func atomicThreadFence(order: MemoryOrder) -> void {
-    _ = __ink_atomic_op[u8, AtomicFence](nullptr, 0, 0, order, MemoryOrder.Relaxed);
+    __ink_atomic_fence(order);
 }
 
 private func defaultFailureOrder(success: MemoryOrder) -> MemoryOrder {
@@ -112,27 +114,16 @@ public struct Atomic {
         self.value = value;
     }
 
-    private static func zeroValue() -> T {
-        comptime if (T == bool) ${
-            return false;
-        } else ${
-            return cast[T](0);
-        }
-    }
-
     public func load(&const self, order: MemoryOrder = MemoryOrder.SeqCst) -> T {
-        const z = Self.zeroValue();
-        const (_, v) = __ink_atomic_op[T, AtomicLoad](ptrCast[*u8](addrOf(self.value)), z, z, order, MemoryOrder.Relaxed);
-        return v;
+        return __ink_atomic_load[T](ptrCast[*u8](addrOf(self.value)), order);
     }
 
     public func store(&const self, value: T, order: MemoryOrder = MemoryOrder.SeqCst) -> void {
-        _ = __ink_atomic_op[T, AtomicStore](ptrCast[*u8](addrOf(self.value)), value, value, order, MemoryOrder.Relaxed);
+        __ink_atomic_store[T](ptrCast[*u8](addrOf(self.value)), value, order);
     }
 
     public func exchange(&const self, value: T, order: MemoryOrder = MemoryOrder.SeqCst) -> T {
-        const (_, old) = __ink_atomic_op[T, AtomicSwap](ptrCast[*u8](addrOf(self.value)), value, value, order, MemoryOrder.Relaxed);
-        return old;
+        return __ink_atomic_exchange[T](ptrCast[*u8](addrOf(self.value)), value, order);
     }
 
     public func compareExchange(&const self, expected: T, desired: T, order: MemoryOrder = MemoryOrder.SeqCst) -> bool {
@@ -150,6 +141,6 @@ public struct Atomic {
     }
 
     public func compareExchangeObserved(&const self, expected: T, desired: T, success: MemoryOrder, failure: MemoryOrder) -> tuple[bool, T] {
-        return __ink_atomic_op[T, AtomicCompareExchange](ptrCast[*u8](addrOf(self.value)), expected, desired, success, failure);
+        return __ink_atomic_compare_exchange[T](ptrCast[*u8](addrOf(self.value)), expected, desired, success, failure);
     }
 }

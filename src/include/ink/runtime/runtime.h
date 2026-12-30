@@ -111,6 +111,7 @@ extern "C"
     // String and shortest round-trip floating-point formatting.
     void __ink_string_concat(InkString* out, const InkString* lhs, const InkString* rhs);
     void __ink_string_copy(InkString* out, const InkString* src);
+    void __ink_string_from_utf8(InkString* out, const uint8_t* ptr, size_t len);
     void __ink_string_free(const InkString* s);
     void __ink_f32_to_string(InkString* out, float value);
     void __ink_f64_to_string(InkString* out, double value);

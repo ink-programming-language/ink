@@ -1,13 +1,36 @@
 // std.math — IEEE-754 exact floating-point remainder fmod (docs/std/numeric.md).
 
-template[F: type, U: type]
-private func fmodBits(x: F, divisor: F, mantBits: u32, signMask: U, absMask: U, expMask: U, fracMask: U, implicitBit: U) -> F {
+template[U: type]
+private func normalizeSignificand(absBits: U, mantBits: U, fracMask: U, implicitBit: U) -> tuple[i32, U] {
+    var exp: i32 = cast[i32](absBits >> mantBits);
+    var mant: U = absBits & fracMask;
+    if (exp == 0) {
+        exp = 1;
+        while ((mant & implicitBit) == 0) {
+            mant = mant << 1;
+            exp -= 1;
+        }
+    } else {
+        mant = mant | implicitBit;
+    }
+    return (exp, mant);
+}
 
-    const ux = x.toBits();
-    const uy = divisor.toBits();
-    const sign = ux & signMask;
-    const ax = ux & absMask;
-    const ay = uy & absMask;
+template[F: type, U: type]
+private func fmodBits(x: F, divisor: F) -> F {
+    comptime const isF32: bool = F == f32;
+    comptime const mantBits: U = (comptime if (isF32) 23 else 52);
+    comptime const signMask: U = (comptime if (isF32) 0x80000000 else 0x8000000000000000);
+    comptime const absMask: U = ~signMask;
+    comptime const expMask: U = (comptime if (isF32) 0x7F800000 else 0x7FF0000000000000);
+    comptime const fracMask: U = (comptime if (isF32) 0x007FFFFF else 0x000FFFFFFFFFFFFF);
+    comptime const implicitBit: U = fracMask + 1;
+
+    const ux: U = x.toBits();
+    const uy: U = divisor.toBits();
+    const sign: U = ux & signMask;
+    const ax: U = ux & absMask;
+    const ay: U = uy & absMask;
 
     // NaN, x == inf, or y == 0 -> NaN.
     if (ay == 0 || ax >= expMask || ay > expMask) {
@@ -22,30 +45,9 @@ private func fmodBits(x: F, divisor: F, mantBits: u32, signMask: U, absMask: U, 
         return F.fromBits(sign);
     }
 
-    // Extract normalized significands and exponents.
-    var ex: i32 = cast[i32](ax >> cast[U](mantBits));
-    var mx: U = ax & fracMask;
-    if (ex == 0) {
-        ex = 1;
-        while ((mx & implicitBit) == 0) {
-            mx = mx << 1;
-            ex -= 1;
-        }
-    } else {
-        mx = mx | implicitBit;
-    }
-
-    var ey: i32 = cast[i32](ay >> cast[U](mantBits));
-    var my: U = ay & fracMask;
-    if (ey == 0) {
-        ey = 1;
-        while ((my & implicitBit) == 0) {
-            my = my << 1;
-            ey -= 1;
-        }
-    } else {
-        my = my | implicitBit;
-    }
+    const (ex, mx0) = normalizeSignificand[U](ax, mantBits, fracMask, implicitBit);
+    const (ey, my) = normalizeSignificand[U](ay, mantBits, fracMask, implicitBit);
+    var mx: U = mx0;
 
     // Exact binary long-division remainder.
     var n = ex - ey;
@@ -73,22 +75,20 @@ private func fmodBits(x: F, divisor: F, mantBits: u32, signMask: U, absMask: U, 
         re -= 1;
     }
     if (re > 0) {
-        const outBits = sign | (cast[U](re) << cast[U](mantBits)) | (mx & fracMask);
-        return F.fromBits(outBits);
+        return F.fromBits(sign | (cast[U](re) << mantBits) | (mx & fracMask));
     }
     const shift = cast[U](1 - re);
-    const subBits = sign | (mx >> shift);
-    return F.fromBits(subBits);
+    return F.fromBits(sign | (mx >> shift));
 }
 
 extend f32 {
     public func fmod(&const self, divisor: f32) -> f32 {
-        return fmodBits[f32, u32](self, divisor, 23, 0x80000000, 0x7FFFFFFF, 0x7F800000, 0x007FFFFF, 0x00800000);
+        return fmodBits[f32, u32](self, divisor);
     }
 }
 
 extend f64 {
     public func fmod(&const self, divisor: f64) -> f64 {
-        return fmodBits[f64, u64](self, divisor, 52, 0x8000000000000000, 0x7FFFFFFFFFFFFFFF, 0x7FF0000000000000, 0x000FFFFFFFFFFFFF, 0x0010000000000000);
+        return fmodBits[f64, u64](self, divisor);
     }
 }

@@ -132,7 +132,7 @@ namespace ink::toolchain::workspace::test
         BuiltinReq.Target = &Target;
         const auto BuiltinOut = WorkspaceChecker::checkPackage(BuiltinReq);
         EXPECT_TRUE(BuiltinOut.Succeeded) << formatOutcomes(BuiltinOut);
-        expectLibraryWarnings(BuiltinOut, 6U);
+        expectLibraryWarnings(BuiltinOut, 0U);
         Snaps.Builtin = BuiltinOut.Snapshot;
         if (!Snaps.Builtin)
         {
@@ -167,8 +167,7 @@ namespace ink::toolchain::workspace::test
         CoreReq.Target = &Target;
         const auto CoreOut = WorkspaceChecker::checkPackage(CoreReq);
         EXPECT_TRUE(CoreOut.Succeeded) << formatOutcomes(CoreOut);
-        // Core instantiates optional[char], optional[CString] and the byte-slice iterator's optional[u8].
-        expectLibraryWarnings(CoreOut, 3U);
+        expectLibraryWarnings(CoreOut, 0U);
         Snaps.Core = CoreOut.Snapshot;
         if (!Snaps.Core || !WithTaskAndIter)
         {

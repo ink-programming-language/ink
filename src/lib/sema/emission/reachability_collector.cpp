@@ -821,7 +821,7 @@ namespace ink::sema
                     {
                         Retain(Header.Def);
                     }
-                    if (Header.Origin.HostInstanceKey == nullptr && (Header.IsTemplate || Header.Kind == SemDeclKind::Function || Header.Kind == SemDeclKind::Method || Header.Kind == SemDeclKind::GlobalVar || Header.Kind == SemDeclKind::StaticField))
+                    if (Header.Origin.HostInstanceKey == nullptr && (Header.IsTemplate || Header.Kind == SemDeclKind::Function || Header.Kind == SemDeclKind::Method || Header.Kind == SemDeclKind::GlobalVar || Header.Kind == SemDeclKind::StaticField || Header.Kind == SemDeclKind::Struct || Header.Kind == SemDeclKind::Class || Header.Kind == SemDeclKind::Union || Header.Kind == SemDeclKind::Enum || Header.Kind == SemDeclKind::Interface || Header.Kind == SemDeclKind::TypeAlias))
                     {
                         ByName[Header.Name].push_back(Header.Def);
                     }

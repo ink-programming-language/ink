@@ -985,14 +985,10 @@ namespace ink::sema
         INK_RETURN_IF(Source.isError() || !Source.expression(), nullptr);
 
         // Save source once in Outer cleanup scope (rvalue owned temp with drop; lvalue borrowed ref).
+        // Let __iter_mut__ overload resolution enforce &self (requires MutablePlace) vs &const self (accepts const mut_slice and rvalues).
         std::vector<const hir::HirStmt*> OuterStmts;
         const bool IsRvalueSrc = Source.Category == hir::PlaceCategory::Rvalue;
-        const hir::PlaceCategory BaseCat = IsRvalueSrc ? (IsMutRef ? hir::PlaceCategory::MutablePlace : hir::PlaceCategory::ConstPlace) : Source.Category;
-        if (IsMutRef && !IsRvalueSrc && BaseCat != hir::PlaceCategory::MutablePlace)
-        {
-            Diags.reportError<core::DiagnosticKind::SemaInvalidPlaceWriteOrMutBorrow>(Active->Source, SourceSpan, "cannot mutably iterate an immutable source");
-            return nullptr;
-        }
+        const hir::PlaceCategory BaseCat = IsRvalueSrc ? hir::PlaceCategory::ConstPlace : Source.Category;
         const hir::TypeId SrcSlotTy = IsRvalueSrc ? Source.Type : Table.internReference(Source.Type, BaseCat == hir::PlaceCategory::MutablePlace ? hir::Qualifier::Mut : hir::Qualifier::Const);
         const hir::LocalSlotId SrcSlot = Builder.allocateSlot({.Kind = hir::LocalSlotKind::ScopeTemporary, .Type = SrcSlotTy, .Mutability = BaseCat == hir::PlaceCategory::MutablePlace ? hir::Qualifier::Mut : hir::Qualifier::Const, .BindingKind = IsRvalueSrc ? hir::SlotBindingKind::Value : hir::SlotBindingKind::Reference, .Span = SourceSpan, .DeclarationScope = Outer});
         if (IsRvalueSrc)

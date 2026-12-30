@@ -245,6 +245,10 @@ namespace ink::inkmeta
             Mutable->IsSynthesized = IsSynthesized;
             Mutable->ExpandedOrder = ExpandedOrder;
             Mutable->StableDeclOrdinal = StableOrd;
+            if (!StableKey.empty())
+            {
+                Mutable->ImportedStableDeclKey = Session.hirArena().copySlice<std::uint8_t>(StableKey);
+            }
             Mutable->Hygiene = HygId;
             Mutable->BodyHygiene = BodyHygId;
             Mutable->Origin = Origin;

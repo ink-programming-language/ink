@@ -78,6 +78,7 @@ namespace ink::sema
             hir::DefId DispatchDef;
             hir::DefId CtorDef;
             hir::DefId DeinitDef;
+            hir::DefId MoveAssignDef;
             hir::DefId NextDef;
             std::vector<hir::DefId> FieldDefs;
             for (const hir::DefId MemberDef : Members->OrderedDecls)
@@ -107,6 +108,10 @@ namespace ink::sema
                 else if (MHdr->Kind == SemDeclKind::DeinitMethod && !DeinitDef.valid())
                 {
                     DeinitDef = MemberDef;
+                }
+                else if (MHdr->Kind == SemDeclKind::Method && MHdr->Visibility == frontend::ast::VisibilityKind::Public && !MHdr->IsStatic && !MHdr->IsAsync && !MHdr->IsGenerator && MName == "__move_assign__" && !MoveAssignDef.valid())
+                {
+                    MoveAssignDef = MemberDef;
                 }
                 else if (NextKind.has_value() && MHdr->Kind == SemDeclKind::Method && MHdr->Visibility == frontend::ast::VisibilityKind::Public && !MHdr->IsStatic && !MHdr->IsAsync && !MHdr->IsGenerator && MName == "next" && !NextDef.valid())
                 {
@@ -161,7 +166,8 @@ namespace ink::sema
                 hir::FieldMeta{.FieldDef = FrameDef, .OwnerType = HandleNom, .Name = Pool.intern("frame"), .FieldType = Types.internPointer(U8, hir::Qualifier::Mut)},
                 hir::FieldMeta{.FieldDef = DispatchDef, .OwnerType = HandleNom, .Name = Pool.intern("dispatch"), .FieldType = Types.internPointer(U8, hir::Qualifier::Const)},
             };
-            Session.storeNominalInfo(HandleNom, {.Type = HandleNom, .Fields = Fields, .LayerDeinit = {DeinitDef, nullptr}, .HasUserConstructor = true, .HasUserDeinit = true});
+            const hir::ResolvedMethodRef MoveAssignRef = MoveAssignDef.valid() ? hir::ResolvedMethodRef{MoveAssignDef, nullptr} : hir::ResolvedMethodRef{};
+            Session.storeNominalInfo(HandleNom, {.Type = HandleNom, .Fields = Fields, .MoveAssign = MoveAssignRef, .LayerDeinit = {DeinitDef, nullptr}, .HasUserConstructor = true, .HasUserMoveAssign = MoveAssignDef.valid(), .HasUserDeinit = true});
             return true;
         }
     } // namespace
@@ -574,13 +580,25 @@ namespace ink::sema
                     }
                 }
             }
-            else if (Header.Kind == SemDeclKind::Function && Header.Visibility == frontend::ast::VisibilityKind::Private && Name == "__ink_atomic_op")
+            else if (Header.Kind == SemDeclKind::Function && Header.Visibility == frontend::ast::VisibilityKind::Private && Name == "__ink_atomic_load")
             {
-                (void)Items.bind(WellKnownItemKind::AtomicOpIntrinsic, Header.Def);
+                (void)Items.bind(WellKnownItemKind::AtomicLoadIntrinsic, Header.Def);
             }
-            else if (Header.Kind == SemDeclKind::Function && Header.Visibility == frontend::ast::VisibilityKind::Private && Name == "__ink_mutex_native")
+            else if (Header.Kind == SemDeclKind::Function && Header.Visibility == frontend::ast::VisibilityKind::Private && Name == "__ink_atomic_store")
             {
-                (void)Items.bind(WellKnownItemKind::MutexNativeIntrinsic, Header.Def);
+                (void)Items.bind(WellKnownItemKind::AtomicStoreIntrinsic, Header.Def);
+            }
+            else if (Header.Kind == SemDeclKind::Function && Header.Visibility == frontend::ast::VisibilityKind::Private && Name == "__ink_atomic_exchange")
+            {
+                (void)Items.bind(WellKnownItemKind::AtomicExchangeIntrinsic, Header.Def);
+            }
+            else if (Header.Kind == SemDeclKind::Function && Header.Visibility == frontend::ast::VisibilityKind::Private && Name == "__ink_atomic_compare_exchange")
+            {
+                (void)Items.bind(WellKnownItemKind::AtomicCompareExchangeIntrinsic, Header.Def);
+            }
+            else if (Header.Kind == SemDeclKind::Function && Header.Visibility == frontend::ast::VisibilityKind::Private && Name == "__ink_atomic_fence")
+            {
+                (void)Items.bind(WellKnownItemKind::AtomicFenceIntrinsic, Header.Def);
             }
         }
         return true;

@@ -235,6 +235,22 @@ namespace ink::codegen
                 INK_RETURN_IF(!emitCopy(Target->TargetType, {SrcPtr, Align}, {DstPtr, Align}, Builder), ExpressionStatus::Failed);
                 return ExpressionStatus::Void;
             }
+            if (Target->Kind == StringFromUtf8)
+            {
+                INK_RETURN_IF(Expr.OrderedEvalArgs.size() != 1U, failExpression(Expr, "stringFromUtf8 requires one slice[u8] argument"));
+                auto* SliceVal = emitRvalue(Expr.OrderedEvalArgs[0], Builder);
+                INK_RETURN_IF(!SliceVal, ExpressionStatus::Failed);
+                auto* DataPtr = Builder.CreateExtractValue(SliceVal, 0U, "str.utf8.data");
+                auto* LenVal = Builder.CreateExtractValue(SliceVal, 1U, "str.utf8.len");
+                const auto StrAlign = alignmentOfType(Expr.type());
+                auto* StrTy = Abi.lowerStorageType(Expr.type());
+                INK_RETURN_IF(!StrTy, failExpression(Expr, "failed to lower string storage type"));
+                const ResultAddress OutSlot = Dest.Address ? selectResultAddress(Dest, Builder) : temporaryStorage(Expr.type(), "str.utf8");
+                auto* Helper = getOrDeclareRuntime(hir::runtime::StringFromUtf8);
+                INK_RETURN_IF(!Helper, ExpressionStatus::Failed);
+                Builder.CreateCall(Helper, {OutSlot.Address, DataPtr, LenVal});
+                return Builder.CreateAlignedLoad(StrTy, OutSlot.Address, StrAlign, "str.utf8.val");
+            }
             if (Target->Kind == FloatToString)
             {
                 INK_RETURN_IF(Expr.OrderedEvalArgs.size() != 1U, failExpression(Expr, "floatToString requires one argument"));
@@ -251,71 +267,6 @@ namespace ink::codegen
                     auto* Helper = getOrDeclareRuntime(ArgInfo.Kind == hir::SemTypeKind::Float32 ? hir::runtime::F32ToString : hir::runtime::F64ToString);
                     INK_RETURN_IF(!Helper, ExpressionStatus::Failed);
                     Builder.CreateCall(Helper, {OutSlot.Address, Val});
-                }
-                else if (ArgInfo.Kind == hir::SemTypeKind::Char)
-                {
-                    auto& Ctx = Abi.llvmContext();
-                    auto* I8Ty = llvm::Type::getInt8Ty(Ctx);
-                    auto* I32Ty = llvm::Type::getInt32Ty(Ctx);
-                    auto* Width = Abi.pointerSizedIntType();
-                    auto* Alloc = getOrDeclareRuntime(hir::runtime::HeapAlloc);
-                    INK_RETURN_IF(!Alloc, ExpressionStatus::Failed);
-                    auto* Len1 = Builder.CreateICmpULE(Val, llvm::ConstantInt::get(I32Ty, 0x7FU));
-                    auto* Len2 = Builder.CreateICmpULE(Val, llvm::ConstantInt::get(I32Ty, 0x7FFU));
-                    auto* Len3 = Builder.CreateICmpULE(Val, llvm::ConstantInt::get(I32Ty, 0xFFFFU));
-                    auto* ByteLen = Builder.CreateSelect(Len1, llvm::ConstantInt::get(Width, 1U), Builder.CreateSelect(Len2, llvm::ConstantInt::get(Width, 2U), Builder.CreateSelect(Len3, llvm::ConstantInt::get(Width, 3U), llvm::ConstantInt::get(Width, 4U))));
-                    auto* AllocBytes = Builder.CreateAdd(ByteLen, llvm::ConstantInt::get(Width, 1U));
-                    auto* Buf = Builder.CreateCall(Alloc, {AllocBytes, llvm::ConstantInt::get(Width, 1U)}, "char.utf8");
-                    emitTrapIf(Builder.CreateIsNull(Buf), hir::HirTrapKind::OutOfMemory, "char.oom", "char.ready", Builder);
-                    auto* B1BB = llvm::BasicBlock::Create(Ctx, "utf8.1", ActiveFunction);
-                    auto* Check2BB = llvm::BasicBlock::Create(Ctx, "utf8.chk2", ActiveFunction);
-                    auto* B2BB = llvm::BasicBlock::Create(Ctx, "utf8.2", ActiveFunction);
-                    auto* Check3BB = llvm::BasicBlock::Create(Ctx, "utf8.chk3", ActiveFunction);
-                    auto* B3BB = llvm::BasicBlock::Create(Ctx, "utf8.3", ActiveFunction);
-                    auto* B4BB = llvm::BasicBlock::Create(Ctx, "utf8.4", ActiveFunction);
-                    auto* DoneBB = llvm::BasicBlock::Create(Ctx, "utf8.done", ActiveFunction);
-                    const auto StoreByte = [&](std::uint64_t Offset, llvm::Value* ByteVal)
-                    {
-                        auto* P = Offset == 0U ? Buf : Builder.CreateConstInBoundsGEP1_64(I8Ty, Buf, Offset);
-                        Builder.CreateAlignedStore(ByteVal, P, llvm::Align(1U));
-                    };
-                    const auto Low6 = [&](unsigned Shift, std::uint8_t Tag)
-                    {
-                        auto* Sh = Shift == 0U ? Val : Builder.CreateLShr(Val, llvm::ConstantInt::get(I32Ty, Shift));
-                        return Builder.CreateOr(Builder.CreateTrunc(Builder.CreateAnd(Sh, llvm::ConstantInt::get(I32Ty, 0x3FU)), I8Ty), llvm::ConstantInt::get(I8Ty, Tag));
-                    };
-                    Builder.CreateCondBr(Len1, B1BB, Check2BB);
-                    Builder.SetInsertPoint(B1BB);
-                    StoreByte(0U, Builder.CreateTrunc(Val, I8Ty));
-                    StoreByte(1U, llvm::ConstantInt::get(I8Ty, 0U));
-                    Builder.CreateBr(DoneBB);
-                    Builder.SetInsertPoint(Check2BB);
-                    Builder.CreateCondBr(Len2, B2BB, Check3BB);
-                    Builder.SetInsertPoint(B2BB);
-                    StoreByte(0U, Builder.CreateOr(Builder.CreateTrunc(Builder.CreateLShr(Val, llvm::ConstantInt::get(I32Ty, 6U)), I8Ty), llvm::ConstantInt::get(I8Ty, 0xC0U)));
-                    StoreByte(1U, Low6(0U, 0x80U));
-                    StoreByte(2U, llvm::ConstantInt::get(I8Ty, 0U));
-                    Builder.CreateBr(DoneBB);
-                    Builder.SetInsertPoint(Check3BB);
-                    Builder.CreateCondBr(Len3, B3BB, B4BB);
-                    Builder.SetInsertPoint(B3BB);
-                    StoreByte(0U, Builder.CreateOr(Builder.CreateTrunc(Builder.CreateLShr(Val, llvm::ConstantInt::get(I32Ty, 12U)), I8Ty), llvm::ConstantInt::get(I8Ty, 0xE0U)));
-                    StoreByte(1U, Low6(6U, 0x80U));
-                    StoreByte(2U, Low6(0U, 0x80U));
-                    StoreByte(3U, llvm::ConstantInt::get(I8Ty, 0U));
-                    Builder.CreateBr(DoneBB);
-                    Builder.SetInsertPoint(B4BB);
-                    StoreByte(0U, Builder.CreateOr(Builder.CreateTrunc(Builder.CreateLShr(Val, llvm::ConstantInt::get(I32Ty, 18U)), I8Ty), llvm::ConstantInt::get(I8Ty, 0xF0U)));
-                    StoreByte(1U, Low6(12U, 0x80U));
-                    StoreByte(2U, Low6(6U, 0x80U));
-                    StoreByte(3U, Low6(0U, 0x80U));
-                    StoreByte(4U, llvm::ConstantInt::get(I8Ty, 0U));
-                    Builder.CreateBr(DoneBB);
-                    Builder.SetInsertPoint(DoneBB);
-                    llvm::Value* StrVal = llvm::PoisonValue::get(StrTy);
-                    StrVal = Builder.CreateInsertValue(StrVal, Buf, 0U);
-                    StrVal = Builder.CreateInsertValue(StrVal, ByteLen, 1U);
-                    Builder.CreateAlignedStore(StrVal, OutSlot.Address, StrAlign);
                 }
                 else
                 {
@@ -390,23 +341,69 @@ namespace ink::codegen
             }
             if (Target->Kind == AtomicOp)
             {
-                INK_RETURN_IF(Expr.OrderedEvalArgs.size() != 5U, failExpression(Expr, "atomicOp requires 5 arguments"));
-                auto* RawPtr = emitRvalue(Expr.OrderedEvalArgs[0], Builder);
-                auto* ValA = emitRvalue(Expr.OrderedEvalArgs[1], Builder);
-                auto* ValB = emitRvalue(Expr.OrderedEvalArgs[2], Builder);
-                auto* Ord1Val = emitRvalue(Expr.OrderedEvalArgs[3], Builder);
-                auto* Ord2Val = emitRvalue(Expr.OrderedEvalArgs[4], Builder);
-                INK_RETURN_IF(!RawPtr || !ValA || !ValB || !Ord1Val || !Ord2Val, ExpressionStatus::Failed);
-                auto& Ctx = Abi.llvmContext();
-                auto* I8Ty = llvm::Type::getInt8Ty(Ctx);
-                auto* ElemTy = Abi.lowerStorageType(Target->TargetType);
-                auto* RetTy = Abi.lowerStorageType(Expr.type());
-                INK_RETURN_IF(!ElemTy || !ElemTy->isIntegerTy() || !RetTy, failExpression(Expr, "atomicOp requires integer or bool element type"));
-                const auto ElemAlign = alignmentOfType(Target->TargetType);
                 using Op = hir::HirAtomicOpKind;
                 const auto KindOpt = Target->atomicOp();
                 INK_RETURN_IF(!KindOpt, failExpression(Expr, "unsupported atomic operation"));
                 const auto Kind = *KindOpt;
+                const bool IsFence = Kind == Op::Fence;
+                const bool IsStore = Kind == Op::Store;
+                const bool IsVoid = IsFence || IsStore;
+                const bool IsCas = Kind == Op::CompareExchange;
+                const std::size_t ExpectedArgs = IsFence ? 1U : Kind == Op::Load ? 2U
+                                                            : IsCas              ? 5U
+                                                                                 : 3U;
+                INK_RETURN_IF(Expr.OrderedEvalArgs.size() != ExpectedArgs, failExpression(Expr, "atomicOp argument count mismatch"));
+
+                llvm::Value* RawPtr = nullptr;
+                llvm::Value* ValA = nullptr;
+                llvm::Value* ValB = nullptr;
+                llvm::Value* Ord1Val = nullptr;
+                llvm::Value* Ord2Val = nullptr;
+                if (IsFence)
+                {
+                    Ord1Val = emitRvalue(Expr.OrderedEvalArgs[0], Builder);
+                    INK_RETURN_IF(!Ord1Val, ExpressionStatus::Failed);
+                }
+                else if (Kind == Op::Load)
+                {
+                    RawPtr = emitRvalue(Expr.OrderedEvalArgs[0], Builder);
+                    Ord1Val = emitRvalue(Expr.OrderedEvalArgs[1], Builder);
+                    INK_RETURN_IF(!RawPtr || !Ord1Val, ExpressionStatus::Failed);
+                }
+                else if (IsCas)
+                {
+                    RawPtr = emitRvalue(Expr.OrderedEvalArgs[0], Builder);
+                    ValA = emitRvalue(Expr.OrderedEvalArgs[1], Builder);
+                    ValB = emitRvalue(Expr.OrderedEvalArgs[2], Builder);
+                    Ord1Val = emitRvalue(Expr.OrderedEvalArgs[3], Builder);
+                    Ord2Val = emitRvalue(Expr.OrderedEvalArgs[4], Builder);
+                    INK_RETURN_IF(!RawPtr || !ValA || !ValB || !Ord1Val || !Ord2Val, ExpressionStatus::Failed);
+                }
+                else
+                {
+                    RawPtr = emitRvalue(Expr.OrderedEvalArgs[0], Builder);
+                    ValA = emitRvalue(Expr.OrderedEvalArgs[1], Builder);
+                    Ord1Val = emitRvalue(Expr.OrderedEvalArgs[2], Builder);
+                    INK_RETURN_IF(!RawPtr || !ValA || !Ord1Val, ExpressionStatus::Failed);
+                }
+
+                auto& Ctx = Abi.llvmContext();
+                auto* I8Ty = llvm::Type::getInt8Ty(Ctx);
+                llvm::Type* ElemTy = nullptr;
+                llvm::Align ElemAlign(1U);
+                if (!IsFence)
+                {
+                    ElemTy = Abi.lowerStorageType(Target->TargetType);
+                    INK_RETURN_IF(!ElemTy || !ElemTy->isIntegerTy(), failExpression(Expr, "atomicOp requires integer or bool element type"));
+                    ElemAlign = alignmentOfType(Target->TargetType);
+                }
+                llvm::Type* RetTy = IsCas ? Abi.lowerStorageType(Expr.type()) : nullptr;
+                const auto* RetLayout = IsCas ? Session.layoutTable().findLayout(Expr.type()) : nullptr;
+                if (IsCas)
+                {
+                    INK_RETURN_IF(!RetTy || !RetLayout || RetLayout->Fields.size() != 2U, failExpression(Expr, "atomicOp compareExchange result must be tuple[bool, T]"));
+                }
+
                 // MemoryOrder discriminants are checked against std.concurrency. Consume is strengthened to acquire.
                 struct Order
                 {
@@ -422,22 +419,33 @@ namespace ink::codegen
                     {llvm::AtomicOrdering::AcquireRelease, false, false},
                     {llvm::AtomicOrdering::SequentiallyConsistent, true, true},
                 };
-                const auto* RetLayout = Session.layoutTable().findLayout(Expr.type());
-                INK_RETURN_IF(!RetLayout || RetLayout->Fields.size() != 2U, failExpression(Expr, "atomicOp result must be tuple[bool, T]"));
-                const auto StorePair = [&](llvm::Value* OkI8, llvm::Value* ElemVal, const ResultAddress& OutSlot)
+                const auto FinishResult = [&](llvm::Value* OkI8, llvm::Value* ElemVal) -> ExpressionResult
                 {
-                    const auto OkOff = RetLayout->Fields[0].ByteOffset;
-                    const auto ValOff = RetLayout->Fields[1].ByteOffset;
-                    auto* OkPtr = OkOff == 0U ? OutSlot.Address : Builder.CreateConstInBoundsGEP1_64(I8Ty, OutSlot.Address, OkOff);
-                    auto* ValPtr = ValOff == 0U ? OutSlot.Address : Builder.CreateConstInBoundsGEP1_64(I8Ty, OutSlot.Address, ValOff);
-                    Builder.CreateAlignedStore(OkI8, OkPtr, llvm::Align(1U));
-                    Builder.CreateAlignedStore(ElemVal, ValPtr, ElemAlign);
+                    if (IsVoid)
+                    {
+                        return ExpressionStatus::Void;
+                    }
+                    if (IsCas)
+                    {
+                        const ResultAddress OutSlot = Dest.Address ? selectResultAddress(Dest, Builder) : temporaryStorage(Expr.type(), "atomic.pair");
+                        const auto OkOff = RetLayout->Fields[0].ByteOffset;
+                        const auto ValOff = RetLayout->Fields[1].ByteOffset;
+                        auto* OkPtr = OkOff == 0U ? OutSlot.Address : Builder.CreateConstInBoundsGEP1_64(I8Ty, OutSlot.Address, OkOff);
+                        auto* ValPtr = ValOff == 0U ? OutSlot.Address : Builder.CreateConstInBoundsGEP1_64(I8Ty, OutSlot.Address, ValOff);
+                        Builder.CreateAlignedStore(OkI8, OkPtr, llvm::Align(1U));
+                        Builder.CreateAlignedStore(ElemVal, ValPtr, ElemAlign);
+                        return Builder.CreateAlignedLoad(RetTy, OutSlot.Address, OutSlot.GuaranteedAlign, "atomic.pair.val");
+                    }
+                    if (Dest.Address)
+                    {
+                        Dest = selectResultAddress(Dest, Builder);
+                        Builder.CreateAlignedStore(ElemVal, Dest.Address, Dest.GuaranteedAlign);
+                    }
+                    return ElemVal;
                 };
-                auto* ZeroOk = llvm::ConstantInt::get(I8Ty, 0U);
-                auto* ZeroElem = llvm::Constant::getNullValue(ElemTy);
                 const auto IsValidPrimaryOrder = [&](std::uint64_t Code) noexcept
                 {
-                    return Code < std::size(Orders) && !(Kind == Op::Load && !Orders[Code].CanLoad) && !(Kind == Op::Store && !Orders[Code].CanStore);
+                    return Code < std::size(Orders) && !(Kind == Op::Load && !Orders[Code].CanLoad) && !(IsStore && !Orders[Code].CanStore);
                 };
                 const auto EmitAtomicInst = [&](llvm::AtomicOrdering Primary, llvm::AtomicOrdering FailureOrd) -> std::optional<std::pair<llvm::Value*, llvm::Value*>>
                 {
@@ -447,23 +455,23 @@ namespace ink::codegen
                         {
                             auto* Inst = Builder.CreateAlignedLoad(ElemTy, RawPtr, ElemAlign, "atomic.ld");
                             Inst->setAtomic(Primary);
-                            return std::pair<llvm::Value*, llvm::Value*>{ZeroOk, Inst};
+                            return std::pair<llvm::Value*, llvm::Value*>{nullptr, Inst};
                         }
                     case Op::Store:
                         Builder.CreateAlignedStore(ValA, RawPtr, ElemAlign)->setAtomic(Primary);
-                        return std::pair<llvm::Value*, llvm::Value*>{ZeroOk, ZeroElem};
+                        return std::pair<llvm::Value*, llvm::Value*>{nullptr, nullptr};
                     case Op::Swap:
-                        return std::pair<llvm::Value*, llvm::Value*>{ZeroOk, Builder.CreateAtomicRMW(llvm::AtomicRMWInst::Xchg, RawPtr, ValA, ElemAlign, Primary)};
+                        return std::pair<llvm::Value*, llvm::Value*>{nullptr, Builder.CreateAtomicRMW(llvm::AtomicRMWInst::Xchg, RawPtr, ValA, ElemAlign, Primary)};
                     case Op::FetchAdd:
-                        return std::pair<llvm::Value*, llvm::Value*>{ZeroOk, Builder.CreateAtomicRMW(llvm::AtomicRMWInst::Add, RawPtr, ValA, ElemAlign, Primary)};
+                        return std::pair<llvm::Value*, llvm::Value*>{nullptr, Builder.CreateAtomicRMW(llvm::AtomicRMWInst::Add, RawPtr, ValA, ElemAlign, Primary)};
                     case Op::FetchSub:
-                        return std::pair<llvm::Value*, llvm::Value*>{ZeroOk, Builder.CreateAtomicRMW(llvm::AtomicRMWInst::Sub, RawPtr, ValA, ElemAlign, Primary)};
+                        return std::pair<llvm::Value*, llvm::Value*>{nullptr, Builder.CreateAtomicRMW(llvm::AtomicRMWInst::Sub, RawPtr, ValA, ElemAlign, Primary)};
                     case Op::FetchAnd:
-                        return std::pair<llvm::Value*, llvm::Value*>{ZeroOk, Builder.CreateAtomicRMW(llvm::AtomicRMWInst::And, RawPtr, ValA, ElemAlign, Primary)};
+                        return std::pair<llvm::Value*, llvm::Value*>{nullptr, Builder.CreateAtomicRMW(llvm::AtomicRMWInst::And, RawPtr, ValA, ElemAlign, Primary)};
                     case Op::FetchOr:
-                        return std::pair<llvm::Value*, llvm::Value*>{ZeroOk, Builder.CreateAtomicRMW(llvm::AtomicRMWInst::Or, RawPtr, ValA, ElemAlign, Primary)};
+                        return std::pair<llvm::Value*, llvm::Value*>{nullptr, Builder.CreateAtomicRMW(llvm::AtomicRMWInst::Or, RawPtr, ValA, ElemAlign, Primary)};
                     case Op::FetchXor:
-                        return std::pair<llvm::Value*, llvm::Value*>{ZeroOk, Builder.CreateAtomicRMW(llvm::AtomicRMWInst::Xor, RawPtr, ValA, ElemAlign, Primary)};
+                        return std::pair<llvm::Value*, llvm::Value*>{nullptr, Builder.CreateAtomicRMW(llvm::AtomicRMWInst::Xor, RawPtr, ValA, ElemAlign, Primary)};
                     case Op::CompareExchange:
                         {
                             auto* Cas = Builder.CreateAtomicCmpXchg(RawPtr, ValA, ValB, ElemAlign, Primary, FailureOrd);
@@ -474,7 +482,7 @@ namespace ink::codegen
                         {
                             Builder.CreateFence(Primary);
                         }
-                        return std::pair<llvm::Value*, llvm::Value*>{ZeroOk, ZeroElem};
+                        return std::pair<llvm::Value*, llvm::Value*>{nullptr, nullptr};
                     default:
                         return std::nullopt;
                     }
@@ -483,12 +491,12 @@ namespace ink::codegen
                 // Constant-fold compile-time-known memory orders directly into a single atomic instruction.
                 if (const auto* ConstOrd1 = llvm::dyn_cast<llvm::ConstantInt>(Ord1Val))
                 {
-                    const auto* ConstOrd2 = Kind == Op::CompareExchange ? llvm::dyn_cast<llvm::ConstantInt>(Ord2Val) : nullptr;
-                    if (Kind != Op::CompareExchange || ConstOrd2 != nullptr)
+                    const auto* ConstOrd2 = IsCas ? llvm::dyn_cast<llvm::ConstantInt>(Ord2Val) : nullptr;
+                    if (!IsCas || ConstOrd2 != nullptr)
                     {
                         const std::uint64_t C1 = ConstOrd1->getZExtValue();
                         const std::uint64_t C2 = ConstOrd2 ? ConstOrd2->getZExtValue() : 0U;
-                        const bool Ord2Ok = Kind != Op::CompareExchange || (C2 < std::size(Orders) && Orders[C2].CanLoad);
+                        const bool Ord2Ok = !IsCas || (C2 < std::size(Orders) && Orders[C2].CanLoad);
                         if (!IsValidPrimaryOrder(C1) || !Ord2Ok)
                         {
                             Builder.CreateUnreachable();
@@ -496,16 +504,14 @@ namespace ink::codegen
                         }
                         const auto Emitted = EmitAtomicInst(Orders[C1].Value, Orders[C2].Value);
                         INK_RETURN_IF(!Emitted, failExpression(Expr, "unsupported atomic operation"));
-                        const ResultAddress OutSlot = Dest.Address ? selectResultAddress(Dest, Builder) : temporaryStorage(Expr.type(), "atomic.pair");
-                        StorePair(Emitted->first, Emitted->second, OutSlot);
-                        return Builder.CreateAlignedLoad(RetTy, OutSlot.Address, OutSlot.GuaranteedAlign, "atomic.pair.val");
+                        return FinishResult(Emitted->first, Emitted->second);
                     }
                 }
 
                 auto* DoneBB = llvm::BasicBlock::Create(Ctx, "atomic.done", ActiveFunction);
                 auto* BadBB = llvm::BasicBlock::Create(Ctx, "atomic.bad", ActiveFunction);
-                auto* DoneOkPhi = llvm::PHINode::Create(I8Ty, std::size(Orders), "atomic.ok", DoneBB);
-                auto* DoneValPhi = llvm::PHINode::Create(ElemTy, std::size(Orders), "atomic.val", DoneBB);
+                llvm::PHINode* DoneOkPhi = IsCas ? llvm::PHINode::Create(I8Ty, std::size(Orders), "atomic.ok", DoneBB) : nullptr;
+                llvm::PHINode* DoneValPhi = !IsVoid ? llvm::PHINode::Create(ElemTy, std::size(Orders), "atomic.val", DoneBB) : nullptr;
                 auto* Dispatch = Builder.CreateSwitch(Ord1Val, BadBB, std::size(Orders));
                 Builder.SetInsertPoint(BadBB);
                 Builder.CreateUnreachable();
@@ -519,8 +525,14 @@ namespace ink::codegen
                 };
                 const auto Complete = [&](llvm::Value* Ok, llvm::Value* Value)
                 {
-                    DoneOkPhi->addIncoming(Ok, Builder.GetInsertBlock());
-                    DoneValPhi->addIncoming(Value, Builder.GetInsertBlock());
+                    if (DoneOkPhi)
+                    {
+                        DoneOkPhi->addIncoming(Ok, Builder.GetInsertBlock());
+                    }
+                    if (DoneValPhi)
+                    {
+                        DoneValPhi->addIncoming(Value, Builder.GetInsertBlock());
+                    }
                     Builder.CreateBr(DoneBB);
                 };
                 for (std::uint32_t Code = 0; Code < std::size(Orders); ++Code)
@@ -530,7 +542,7 @@ namespace ink::codegen
                         continue;
                     }
                     BeginOrder(Dispatch, Code);
-                    if (Kind == Op::CompareExchange)
+                    if (IsCas)
                     {
                         auto* Failure = Builder.CreateSwitch(Ord2Val, BadBB);
                         for (std::uint32_t F = 0; F < std::size(Orders); ++F)
@@ -553,9 +565,7 @@ namespace ink::codegen
                     }
                 }
                 Builder.SetInsertPoint(DoneBB);
-                const ResultAddress OutSlot = Dest.Address ? selectResultAddress(Dest, Builder) : temporaryStorage(Expr.type(), "atomic.pair");
-                StorePair(DoneOkPhi, DoneValPhi, OutSlot);
-                return Builder.CreateAlignedLoad(RetTy, OutSlot.Address, OutSlot.GuaranteedAlign, "atomic.pair.val");
+                return FinishResult(DoneOkPhi, DoneValPhi);
             }
         }
         return emitCallPayload(Expr, &Expr, {}, Dest, Builder);

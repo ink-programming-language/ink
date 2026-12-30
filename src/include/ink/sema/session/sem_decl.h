@@ -77,6 +77,7 @@ namespace ink::sema
             static constexpr std::uint32_t InvalidStableDeclOrdinal = UINT32_MAX;
             std::uint32_t ExpandedOrder = 0;
             std::uint32_t StableDeclOrdinal = InvalidStableDeclOrdinal;
+            std::span<const std::uint8_t> ImportedStableDeclKey;
             HygieneId Hygiene;
             HygieneId BodyHygiene;
             DeclOrigin Origin;

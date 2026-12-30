@@ -103,6 +103,23 @@ namespace ink::sema
                 break;
             }
             const auto* Detail = Session.findEnumVariantDetail(Cursor->Def);
+            if (!Detail && Session.getSourceModule(ModuleId{Cursor->Def.ModuleIndex}) == nullptr)
+            {
+                const auto Loaded = Session.getEnumVariantDetail(Cursor->Def);
+                Detail = Loaded.has_value() ? *Loaded : nullptr;
+            }
+            if (Session.getSourceModule(ModuleId{Cursor->Def.ModuleIndex}) == nullptr && Detail != nullptr && !Detail->PreviousVariant.valid() && Detail->DiscriminantExprAst == nullptr)
+            {
+                const auto* Owner = Session.findLoadedDeclHeader(Cursor->OwnerDef);
+                const auto Tag = Owner ? enumTagType(*Owner) : hir::TypeId{};
+                const auto& Storage = Tag.valid() ? Session.typeTable().get(Tag) : Session.typeTable().get(Session.typeTable().builtinError());
+                if (!Tag.valid() || !hir::isIntegerType(Storage) || Detail->Discriminant.bitWidth() == hir::integerBitWidth(Storage, Session.target()))
+                {
+                    Ok = Frame.Guard.finish(QueryOutcome::Success) == QueryStatus::Completed;
+                    Pending.pop_back();
+                    break;
+                }
+            }
             if (!Detail || Detail->HasExplicitValue || !Detail->PreviousVariant.valid())
             {
                 break;

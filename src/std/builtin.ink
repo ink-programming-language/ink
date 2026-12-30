@@ -58,15 +58,15 @@ public struct string {
 }
 
 template[T: type]
-union OptionalStorage {
+private union OptionalStorage {
     var empty: u8 = 0;
     var item: T;
 }
 
 template[T: type]
 public struct optional {
-    var storage: OptionalStorage[T];
-    var engaged: bool;
+    private var storage: OptionalStorage[T];
+    private var engaged: bool;
 
     public func __construct__(&self) -> void {
         self.storage = OptionalStorage[T]();
@@ -79,6 +79,7 @@ public struct optional {
             self.engaged = true;
         }
 
+        #[allow(manual_move)]
         public func take(&self) -> T {
             _ = checkCast[*T](self.asMutPtr());
             // Move the owned union so even a non-final class is taken as a complete field.
@@ -174,7 +175,7 @@ public struct optional {
         }
     }
 
-    func __deinit__(&self) -> void {
+    public func __deinit__(&self) -> void {
         self.reset();
     }
 }

@@ -1,4 +1,4 @@
-from std.core.util import decodeUtf8Scalar, formatSignedDecimal, formatUnsignedDecimal, nextUnicodeScalarCode;
+from std.core.util import decodeUtf8Scalar, encodeUtf8Scalar, formatSignedDecimalBytes, formatUnsignedDecimalBytes, nextUnicodeScalarCode;
 
 // ============================================================================
 // Private compiler intrinsics bound during BuildingCore (arch-sema-core-items)
@@ -32,6 +32,8 @@ func __ink_ptr_byte_offset(p: P, bytes: isize) -> P {}
 
 template[P: type]
 func __ink_ptr_align_up(p: P, align: usize) -> P {}
+
+func __ink_string_from_utf8(bytes: slice[u8]) -> string {}
 
 // ============================================================================
 // Numerics and char extensions (docs/std/numeric.md)
@@ -150,8 +152,10 @@ public func allocArray(len: usize, initVal: T) -> mut_slice[T] {
 
 template[T: type]
 public func freeArray(s: mut_slice[T]) -> void {
-    for (var i: usize = s.len(); i > 0; i -= 1) {
-        s[i - 1].__deinit__();
+    comptime if (!isUnmanaged(T)) ${
+        for (var i: usize = s.len(); i > 0; i -= 1) {
+            s.getUnchecked(i - 1).__deinit__();
+        }
     }
     __ink_raw_free_array[T](s);
 }
@@ -202,7 +206,7 @@ public struct SliceIterator {
         }
         const cur = self.index;
         self.index += 1;
-        return optional[T](self.view[cur]);
+        return optional[T](self.view.getUnchecked(cur));
     }
 }
 
@@ -222,7 +226,7 @@ public struct SliceRefIterator {
         }
         const cur = self.index;
         self.index += 1;
-        return &self.view[cur];
+        return &self.view.getUnchecked(cur);
     }
 }
 
@@ -242,7 +246,7 @@ public struct SliceMutIterator {
         }
         const cur = self.index;
         self.index += 1;
-        return &self.view[cur];
+        return &self.view.getUnchecked(cur);
     }
 }
 
@@ -333,7 +337,7 @@ extend slice[T] {
     public func __contains__(&const self, item: &const T) -> bool {
         const n = self.len();
         for (var i: usize = 0; i < n; i += 1) {
-            if (self[i] == item) {
+            if (self.getUnchecked(i) == item) {
                 return true;
             }
         }
@@ -367,6 +371,15 @@ public struct RangeIterator {
         self.done = done;
     }
 
+    private func advance(&self) -> void {
+        comptime if (T == char) ${
+            const nextCode = nextUnicodeScalarCode(cast[u32](self.current));
+            self.current = char.fromU32(nextCode).value();
+        } else ${
+            self.current += 1;
+        }
+    }
+
     public func __next__(&self) -> optional[T] {
         if (self.done) {
             return optional[T]();
@@ -376,20 +389,10 @@ public struct RangeIterator {
             if (self.current == self.end) {
                 self.done = true;
             } else {
-                comptime if (T == char) ${
-                    const nextCode = nextUnicodeScalarCode(cast[u32](self.current));
-                    self.current = char.fromU32(nextCode).value();
-                } else ${
-                    self.current += 1;
-                }
+                self.advance();
             }
         } else {
-            comptime if (T == char) ${
-                const nextCode = nextUnicodeScalarCode(cast[u32](self.current));
-                self.current = char.fromU32(nextCode).value();
-            } else ${
-                self.current += 1;
-            }
+            self.advance();
             if (self.current == self.end) {
                 self.done = true;
             }
@@ -508,10 +511,12 @@ public struct CharIterator {
     }
 
     public func __next__(&self) -> optional[char] {
-        if (self.offset >= self.view.len()) {
+        const decoded = decodeUtf8Scalar(self.view, self.offset);
+        if (!decoded.hasValue()) {
+            self.offset = self.view.len();
             return optional[char]();
         }
-        const (cp, step) = decodeUtf8Scalar(self.view, self.offset);
+        const (cp, step) = decoded.value();
         self.offset += step;
         return char.fromU32(cp);
     }
@@ -527,16 +532,12 @@ extend string {
     }
 
     public func __contains__(&const self, item: char) -> bool {
-        var it = self.chars();
-        while (true) {
-            const next = it.__next__();
-            if (!next.hasValue()) {
-                return false;
-            }
-            if (next.value() == item) {
+        for (ch in self.chars()) {
+            if (ch == item) {
                 return true;
             }
         }
+        return false;
     }
 
     public func __contains__(&const self, item: &const string) -> bool {
@@ -621,10 +622,16 @@ public func tryCString(s: &const string) -> optional[CString] {
 comptime for (T in (i8, i16, i32, i64, isize, u8, u16, u32, u64, usize)) ${
     extend T {
         public func toString(&const self) -> string {
+            var buf: array[u8, 21] = [0; 21];
+            const out: mut_slice[u8] = buf;
             comptime if (typeInfo(T).kind == TypeKind.Int) ${
-                return formatSignedDecimal(cast[i64](self));
+                const start = formatSignedDecimalBytes(cast[i64](self), out);
+                const view: slice[u8] = buf;
+                return __ink_string_from_utf8(view[start..21]);
             } else ${
-                return formatUnsignedDecimal(cast[u64](self));
+                const start = formatUnsignedDecimalBytes(cast[u64](self), out);
+                const view: slice[u8] = buf;
+                return __ink_string_from_utf8(view[start..21]);
             }
         }
     }
@@ -641,7 +648,11 @@ extend bool {
 
 extend char {
     public func toString(&const self) -> string {
-        return __ink_float_to_string[char](self);
+        var buf: array[u8, 4] = [0; 4];
+        const out: mut_slice[u8] = buf;
+        const len = encodeUtf8Scalar(self, out);
+        const view: slice[u8] = buf;
+        return __ink_string_from_utf8(view[0..len]);
     }
 }
 

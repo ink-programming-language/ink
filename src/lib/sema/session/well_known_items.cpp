@@ -410,10 +410,14 @@ namespace ink::sema
             return hir::HirIntrinsicKind::PtrAlignUp;
         case WellKnownItemKind::TakeBufferElementIntrinsic:
             return hir::HirIntrinsicKind::TakeBufferElement;
-        case WellKnownItemKind::AtomicOpIntrinsic:
+        case WellKnownItemKind::StringFromUtf8Intrinsic:
+            return hir::HirIntrinsicKind::StringFromUtf8;
+        case WellKnownItemKind::AtomicLoadIntrinsic:
+        case WellKnownItemKind::AtomicStoreIntrinsic:
+        case WellKnownItemKind::AtomicExchangeIntrinsic:
+        case WellKnownItemKind::AtomicCompareExchangeIntrinsic:
+        case WellKnownItemKind::AtomicFenceIntrinsic:
             return hir::HirIntrinsicKind::AtomicOp;
-        case WellKnownItemKind::MutexNativeIntrinsic:
-            return hir::HirIntrinsicKind::MutexOp;
         default:
             return std::nullopt;
         }

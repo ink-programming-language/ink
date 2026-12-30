@@ -96,9 +96,23 @@ private func rtThreadPoolCreate(workers: usize) -> *u8;
 private func rtThreadPoolDestroy(pool: *u8) -> void;
 
 private comptime const ContractAssertion: u32 = 11;
+private comptime const RunStateCompleted: u8 = 1;
+private comptime const RunStateCancelled: u8 = 2;
 
 #[abi("C"), linkImport("__ink_trap")]
 private func rtTrap(code: u32) -> void;
+
+template[T: type]
+private comptime func isRefType() -> bool {
+    comptime const kind = typeInfo(T).kind;
+    return kind == TypeKind.Ref || kind == TypeKind.ConstRef;
+}
+
+template[T: type]
+private union ResultSlot {
+    var empty: u8 = 0;
+    var value: T;
+}
 
 // Runtime slots contain one live value until it is moved out or dropped.
 private struct SlotLayout {
@@ -116,8 +130,7 @@ private struct SlotLayout {
 template[T: type]
 #[abi("C")]
 private func dropSlot(slot: *u8) -> void {
-    var value = move(*ptrCast[*T](slot));
-    _ = move(value);
+    (*ptrCast[*T](slot)).__deinit__();
 }
 
 // Task results are void, movable values, or references. A single-field
@@ -127,7 +140,7 @@ template[T: type]
 private func slotLayout() -> SlotLayout {
     comptime if (T == void) ${
         return SlotLayout(0, 1, nullptr);
-    } elif (!isMovable(T)) ${
+    } elif (isRefType[T]()) ${
         comptime const size: usize = typeInfo(tuple[T]).size.value();
         comptime const align: usize = typeInfo(tuple[T]).align.value();
         return SlotLayout(size, align, nullptr);
@@ -143,8 +156,9 @@ private func slotLayout() -> SlotLayout {
 }
 
 template[T: type]
+#[allow(manual_move)]
 private func takeSlot(slot: *u8) -> T {
-    comptime if (!isMovable(T)) ${
+    comptime if (isRefType[T]()) ${
         var binding = takeSlot[tuple[T]](slot);
         return binding[0];
     } else ${
@@ -164,6 +178,14 @@ public struct Task {
     private func __construct__(&self, frame: *u8, dispatch: *const u8) -> void {
         self.frame = frame;
         self.dispatch = dispatch;
+    }
+
+    private func intoRawParts(&self) -> tuple[*u8, *const u8] {
+        const f = self.frame;
+        const d = self.dispatch;
+        self.frame = nullptr;
+        self.dispatch = nullptr;
+        return (f, d);
     }
 
     public func __move_assign__(&self, other: &Self) -> void {
@@ -200,35 +222,32 @@ public struct LocalExecutor {
 
     template[T: type]
     public func run(&self, task: Task[T]) -> T {
-        const f = task.frame;
-        const d = task.dispatch;
-        task.frame = nullptr;
-        task.dispatch = nullptr;
+        const (f, d) = task.intoRawParts();
         comptime if (T == void) ${
             rtExecutorRun(self.state, f, d, nullptr);
             return;
+        } elif (isRefType[T]()) ${
+            var out = ResultSlot[tuple[T]]();
+            rtExecutorRun(self.state, f, d, ptrCast[*u8](addrOf(out.value)));
+            return out.value[0];
         } else ${
-            const buf = allocBuffer[(comptime if (!isMovable(T)) tuple[T] else T)](1);
-            const rawOut = ptrCast[*u8](buf.asMutPtr());
-            rtExecutorRun(self.state, f, d, rawOut);
-            return takeSlot[T](rawOut);
+            var out = ResultSlot[T]();
+            rtExecutorRun(self.state, f, d, ptrCast[*u8](addrOf(out.value)));
+            return move(out).value;
         }
     }
 
     public func start(&self, task: Task[void]) -> void {
-        const f = task.frame;
-        const d = task.dispatch;
-        task.frame = nullptr;
-        task.dispatch = nullptr;
+        const (f, d) = task.intoRawParts();
         rtExecutorStart(self.state, f, d);
     }
 
     public func tick(&self) -> RunState {
         const code = rtExecutorTick(self.state);
-        if (code == 1) {
+        if (code == RunStateCompleted) {
             return RunState.Completed;
         }
-        if (code == 2) {
+        if (code == RunStateCancelled) {
             return RunState.Cancelled;
         }
         return RunState.Pending;
@@ -262,10 +281,9 @@ public func sleep(milliseconds: u64) -> Task[void] {
 
 template[T: type]
 private func addBranch(state: *u8, task: Task[T]) -> void {
+    const (f, d) = task.intoRawParts();
     const layout = slotLayout[T]();
-    rtCombineAdd(state, task.frame, task.dispatch, layout.size, layout.align, layout.drop);
-    task.frame = nullptr;
-    task.dispatch = nullptr;
+    rtCombineAdd(state, f, d, layout.size, layout.align, layout.drop);
 }
 
 #[noncopyable, repr("C")]
@@ -316,10 +334,7 @@ public struct TaskGroup {
 
     template[T: type]
     public func spawn(&self, task: Task[T]) -> JoinHandle[T] {
-        const f = task.frame;
-        const d = task.dispatch;
-        task.frame = nullptr;
-        task.dispatch = nullptr;
+        const (f, d) = task.intoRawParts();
         const layout = slotLayout[T]();
         const h = rtGroupSpawn(self.state, f, d, layout.size, layout.align, layout.drop);
         return JoinHandle[T](h);
@@ -446,10 +461,7 @@ public struct TimeoutResult {
 
 template[T: type]
 public func timeout(task: Task[T], milliseconds: u64) -> Task[TimeoutResult[T]] {
-    const f = task.frame;
-    const d = task.dispatch;
-    task.frame = nullptr;
-    task.dispatch = nullptr;
+    const (f, d) = task.intoRawParts();
     var outF: *u8 = nullptr;
     var outD: *const u8 = nullptr;
     const layout = slotLayout[T]();
@@ -487,10 +499,10 @@ public struct CompletionSource {
         public func complete(&const self, value: T) -> void {
             var slot: *u8 = nullptr;
             if (rtCompletionTryAcquire(self.state, addrOf(slot)) != 0) {
-                comptime if (isMovable(T)) ${
-                    _ = new[ptrCast[*T](slot)] T(move(value));
-                } else ${
+                comptime if (isRefType[T]()) ${
                     _ = new[ptrCast[*tuple[T]](slot)] tuple[T]((value,));
+                } else ${
+                    _ = new[ptrCast[*T](slot)] T(move(value));
                 }
                 rtCompletionFinishPublish(self.state);
             }
@@ -541,22 +553,18 @@ public func fromCallback(start: func(CompletionSource[T]) -> func() -> void) -> 
 }
 
 template[A: type, R: type]
-#[abi("C")]
-private func dropJob(slot: *u8) -> void {
-    _ = takeSlot[tuple[func_ptr(A) -> R, A]](*ptrCast[**u8](slot));
-}
+private using JobPayload = tuple[func_ptr(A) -> R, A];
 
 template[A: type, R: type]
-#[abi("C")]
-private func invokeJob(context: *u8, slot: *u8, output: *u8) -> void {
-    _ = slot;
-    var (entry, input) = takeSlot[tuple[func_ptr(A) -> R, A]](context);
+#[abi("C"), allow(manual_move)]
+private func invokeJob(_: *u8, slot: *u8, output: *u8) -> void {
+    var (entry, input) = move(*ptrCast[*JobPayload[A, R]](slot));
     comptime if (R == void) ${
         entry(move(input));
-    } elif (isMovable(R)) ${
-        _ = new[ptrCast[*R](output)] R(entry(move(input)));
-    } else ${
+    } elif (isRefType[R]()) ${
         _ = new[ptrCast[*tuple[R]](output)] tuple[R]((entry(move(input)),));
+    } else ${
+        _ = new[ptrCast[*R](output)] R(entry(move(input)));
     }
 }
 
@@ -570,13 +578,16 @@ public struct ThreadPool {
 
     template[A: type, R: type] where (isMovable(A))
     public func submit(&self, entry: func_ptr(A) -> R, input: A) -> Task[R] {
-        // The worker owns the typed entry and input together. The C queue copies only their owning pointer.
-        var context = boxValue[tuple[func_ptr(A) -> R, A]]((entry, move(input)));
-        const pointer = slotLayout[*u8]();
-        const layout = slotLayout[R]();
+        if (entry == nullptr) {
+            rtTrap(ContractAssertion);
+        }
+        // Pass (entry, input) directly into the C job's owned input slot (single allocation, no double-boxing).
+        var payload = ResultSlot[JobPayload[A, R]](value = (entry, move(input)));
+        const inputLayout = slotLayout[JobPayload[A, R]]();
+        const resultLayout = slotLayout[R]();
         var f: *u8 = nullptr;
         var d: *const u8 = nullptr;
-        rtThreadPoolSubmit(self.state, context, ptrCast[*u8](addrOf(context)), pointer.size, pointer.align, dropJob[A, R], layout.size, layout.align, layout.drop, invokeJob[A, R], addrOf(f), addrOf(d));
+        rtThreadPoolSubmit(self.state, self.state, ptrCast[*u8](addrOf(payload.value)), inputLayout.size, inputLayout.align, inputLayout.drop, resultLayout.size, resultLayout.align, resultLayout.drop, invokeJob[A, R], addrOf(f), addrOf(d));
         return Task[R](f, d);
     }
 

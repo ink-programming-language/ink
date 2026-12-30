@@ -41,6 +41,7 @@ _Noreturn
     void __ink_register_global_dtor(void* Object, void (*Drop)(void*));
     void __ink_string_copy(InkString* Out, const InkString* Source);
     void __ink_string_concat(InkString* Out, const InkString* Left, const InkString* Right);
+    void __ink_string_from_utf8(InkString* Out, const uint8_t* Ptr, size_t Length);
     void __ink_string_free(const InkString* Value);
 
 #ifdef __cplusplus

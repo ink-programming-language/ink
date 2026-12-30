@@ -169,10 +169,13 @@ namespace ink::sema
         }
 
         INK_RETURN_IF(Op == HasEq && Table.isRuntimeReflectHandle(Key.TargetType), true);
-        INK_RETURN_IF(Table.isTaskInstance(Key.TargetType) || Table.isGeneratorInstance(Key.TargetType, hir::GeneratorKind::Sync) || Table.isGeneratorInstance(Key.TargetType, hir::GeneratorKind::Async), Move);
         const auto* Info = Session.layoutTable().findNominalInfo(Key.TargetType);
         const auto* Header = Session.findLoadedDeclHeader(T.NominalDef);
         Session.queryEngine().recordDependency(QueryKey::makeType(QueryKind::NominalInfoBuild, Key.TargetType), Source, Span, Info != nullptr);
+        if (!Info && (Table.isTaskInstance(Key.TargetType) || Table.isGeneratorInstance(Key.TargetType, hir::GeneratorKind::Sync) || Table.isGeneratorInstance(Key.TargetType, hir::GeneratorKind::Async)))
+        {
+            return Move;
+        }
         INK_RETURN_IF(!Info || !Header, std::nullopt);
         if (!Comparison && !Construct && hir::hasTypeFlag(T.Flags, TypeFlags::IsNonMovable))
         {

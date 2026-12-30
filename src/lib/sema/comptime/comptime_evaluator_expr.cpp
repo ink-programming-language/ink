@@ -3437,6 +3437,82 @@ namespace ink::sema
                 return Finish(ComptimeValue::makeOptional(Session, Call.type(), Valid ? std::optional{ComptimeValue::makeChar(Session.typeTable().builtinChar(), Raw)} : std::nullopt));
             }
 
+        case hir::HirIntrinsicKind::StringFromUtf8:
+            {
+                auto SliceVal = evalValueInFrame(FrameIdx, Call.OrderedEvalArgs[0]);
+                if (!SliceVal)
+                {
+                    return propagateError<EvalResult>(std::move(SliceVal.error()));
+                }
+                const hir::TypeId SliceTy = Call.OrderedEvalArgs[0]->type();
+                const hir::TypeId U8Ty = Session.typeTable().builtinInt(8U, hir::Signedness::Unsigned);
+                std::uint64_t Len = 0U;
+                ConstPtrVal BasePtr;
+                if (SliceVal->Kind == ComptimeValueKind::SliceView)
+                {
+                    BasePtr = SliceVal->PtrPayload;
+                    Len = SliceVal->SliceLen;
+                }
+                else if (SliceVal->Kind == ComptimeValueKind::StaticGlobalSlice)
+                {
+                    const auto S = SliceVal->globalSliceValue();
+                    BasePtr.Origin = PtrOriginKind::StaticGlobal;
+                    BasePtr.TargetSymbolDef = S.GlobalDef;
+                    BasePtr.TargetInstance = S.HostInstance;
+                    BasePtr.Position.SlotIndex = S.Offset;
+                    BasePtr.Position.ByteOffset = S.Offset;
+                    BasePtr.IsReadonly = true;
+                    Len = S.Length;
+                }
+                else
+                {
+                    return failDiag<EvalResult>(makeDiag<core::DiagnosticKind::SemaComptimeForbiddenOperation>(Src, Spn, "string_from_utf8"));
+                }
+                if (Len == 0U)
+                {
+                    return Finish(ComptimeValue::makeString(Call.type(), ""));
+                }
+                if (auto Err = stepAndCheckBudget(Src, Spn, Len))
+                {
+                    return failDiag<EvalResult>(*Err);
+                }
+                std::string Text;
+                Text.reserve(static_cast<std::size_t>(Len));
+                for (std::uint64_t I = 0U; I < Len; ++I)
+                {
+                    ConstPtrVal BytePtr;
+                    if (BasePtr.Origin == PtrOriginKind::StaticGlobal)
+                    {
+                        BytePtr = BasePtr;
+                        const std::uint64_t AbsIdx = BasePtr.Position.SlotIndex + I;
+                        BytePtr.Position.SlotIndex = 0U;
+                        BytePtr.Position.SubobjectPath.push_back(AbsIdx);
+                        BytePtr.Position.ByteOffset = AbsIdx;
+                    }
+                    else
+                    {
+                        auto ElemPtr = Ledger.projectIndex(BasePtr, SliceTy, I, Len, true, true, Src, Spn);
+                        if (!ElemPtr)
+                        {
+                            return failDiag<EvalResult>(ElemPtr.error());
+                        }
+                        BytePtr = std::move(*ElemPtr);
+                    }
+                    auto ByteVal = Ledger.readAt(BytePtr, U8Ty, Session.constValPool(), Src, Spn);
+                    if (!ByteVal)
+                    {
+                        return failDiag<EvalResult>(ByteVal.error());
+                    }
+                    Text.push_back(static_cast<char>(ByteVal->intValue().tryGetUInt64().value_or(0U)));
+                }
+                auto Alloc = Ledger.allocateDynamicString(Text, Src, Spn);
+                if (!Alloc)
+                {
+                    return failDiag<EvalResult>(Alloc.error());
+                }
+                return Finish(ComptimeValue::makeDynamicString(Call.type(), *Alloc));
+            }
+
         case hir::HirIntrinsicKind::FloatToString:
             {
                 auto FVal = evalValueInFrame(FrameIdx, Call.OrderedEvalArgs[0]);
@@ -3444,15 +3520,7 @@ namespace ink::sema
                 {
                     return propagateError<EvalResult>(std::move(FVal.error()));
                 }
-                std::string Text;
-                if (FVal->Kind == ComptimeValueKind::Char)
-                {
-                    core::appendUtf8(Text, FVal->charValue());
-                }
-                else
-                {
-                    Text = FVal->Kind == ComptimeValueKind::Float32 ? core::formatFloat(FVal->float32Value()) : core::formatFloat(FVal->float64Value());
-                }
+                const std::string Text = FVal->Kind == ComptimeValueKind::Float32 ? core::formatFloat(FVal->float32Value()) : core::formatFloat(FVal->float64Value());
                 auto Alloc = Ledger.allocateDynamicString(Text, Src, Spn);
                 if (!Alloc)
                 {
