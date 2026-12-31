@@ -1,68 +1,4 @@
-// Internal helper utilities for std.core (multi-module std.core.util).
-
-// Write ASCII decimal digits for `value` into the tail of `out` (len >= 20)
-// and return the starting offset within `out`.
-public func formatUnsignedDecimalBytes(value: u64, out: mut_slice[u8]) -> usize {
-    var pos: usize = out.len();
-    if (value == 0) {
-        pos -= 1;
-        out[pos] = 48;
-        return pos;
-    }
-    var cur: u64 = value;
-    while (cur > 0) {
-        pos -= 1;
-        out[pos] = cast[u8](48 + (cur % 10));
-        cur = cur / 10;
-    }
-    return pos;
-}
-
-// Write ASCII decimal digits (and leading '-' if negative) for `value` into
-// the tail of `out` (len >= 20) and return the starting offset within `out`.
-public func formatSignedDecimalBytes(value: i64, out: mut_slice[u8]) -> usize {
-    if (value >= 0) {
-        return formatUnsignedDecimalBytes(cast[u64](value), out);
-    }
-    // Avoid overflow on i64.MIN (-9223372036854775808) by peeling off the last digit first.
-    var pos: usize = out.len();
-    pos -= 1;
-    out[pos] = cast[u8](48 + cast[u64](-(value % 10)));
-    var cur: u64 = cast[u64](-(value / 10));
-    while (cur > 0) {
-        pos -= 1;
-        out[pos] = cast[u8](48 + (cur % 10));
-        cur = cur / 10;
-    }
-    pos -= 1;
-    out[pos] = 45;
-    return pos;
-}
-
-// Encode a Unicode scalar value as UTF-8 into `out` (len >= 4) and return byte length (1..=4).
-public func encodeUtf8Scalar(ch: char, out: mut_slice[u8]) -> usize {
-    const code: u32 = cast[u32](ch);
-    if (code <= 0x7F) {
-        out[0] = cast[u8](code);
-        return 1;
-    }
-    if (code <= 0x7FF) {
-        out[0] = cast[u8](0xC0 | (code >> 6));
-        out[1] = cast[u8](0x80 | (code & 0x3F));
-        return 2;
-    }
-    if (code <= 0xFFFF) {
-        out[0] = cast[u8](0xE0 | (code >> 12));
-        out[1] = cast[u8](0x80 | ((code >> 6) & 0x3F));
-        out[2] = cast[u8](0x80 | (code & 0x3F));
-        return 3;
-    }
-    out[0] = cast[u8](0xF0 | (code >> 18));
-    out[1] = cast[u8](0x80 | ((code >> 12) & 0x3F));
-    out[2] = cast[u8](0x80 | ((code >> 6) & 0x3F));
-    out[3] = cast[u8](0x80 | (code & 0x3F));
-    return 4;
-}
+// UTF-8 decoding utility submodule for std.core (multi-module std.core.util).
 
 private func isUtf8Cont(b: u8) -> bool {
     return (b & 0xC0) == 0x80;
@@ -122,11 +58,4 @@ public func decodeUtf8Scalar(bytes: slice[u8], offset: usize) -> optional[tuple[
         return optional[tuple[u32, usize]]((cp, cast[usize](4)));
     }
     return optional[tuple[u32, usize]]();
-}
-
-public func nextUnicodeScalarCode(code: u32) -> u32 {
-    if (code == 0xD7FF) {
-        return 0xE000;
-    }
-    return code + 1;
 }

@@ -244,10 +244,20 @@ namespace ink::toolchain::workspace
         }
         if (Options.IncludeCodegen)
         {
-            driver::registerCodegenOptions(Parser, driver::OptionalCodegenOptionTargets{&Plan.ProfileOptions.OptLevel, &Plan.ProfileOptions.DebugInfo, &Plan.ProfileOptions.RelocModel, &Plan.ProfileOptions.CodeModel, false});
+            driver::registerCodegenOptions(Parser, driver::OptionalCodegenOptionTargets{&Plan.ProfileOptions.OptLevel, &Plan.ProfileOptions.DebugInfo, &Plan.ProfileOptions.RelocModel, &Plan.ProfileOptions.CodeModel, true});
         }
         if (Options.IncludeConfigAndLimits)
         {
+            Parser.value("--ink-version", "<X.Y.Z>", [&Plan](std::string_view Value) -> std::expected<void, core::Diagnostic>
+                         {
+                             if (Value.empty())
+                             {
+                                 return std::unexpected(cli::invalidOption("--ink-version", "option requires a value"));
+                             }
+                             Plan.Environment.setRaw(core::ConfigKind::InkVersion, std::string(Value));
+                             return {};
+                         },
+                         "Override preprocessor ink.version");
             Parser.value("--config", "<KEY=VALUE>", [&Plan](std::string_view Raw) -> std::expected<void, core::Diagnostic>
                          {
                              INK_TRY_ASSIGN(auto Parsed, driver::parseConfigOverride(Raw));
@@ -280,6 +290,17 @@ namespace ink::toolchain::workspace
                              return Plan.LimitOverrides.parseAndAddOverride(Value);
                          },
                          "Override compiler resource limit");
+#define INK_CONFIG_LIMIT(Group, Kind, EnvironmentName, SnakeKey, CliFlag, TomlKey, Type, DefaultValue, Minimum)  \
+    Parser.value("--" CliFlag, "<N>", [&Plan](std::string_view Value) -> std::expected<void, core::Diagnostic> { \
+        if (Value.empty())                                                                                       \
+        {                                                                                                        \
+            return std::unexpected(cli::invalidOption("--" CliFlag, "option requires a value"));                 \
+        }                                                                                                        \
+        return Plan.LimitOverrides.set(core::ConfigKind::Kind, std::string(Value));                              \
+    },                                                                                                           \
+                 "Override " CliFlag " resource limit");
+#include "ink/core/config/config.def"
+#undef INK_CONFIG_LIMIT
         }
         if (Options.IncludeLintOverrides)
         {

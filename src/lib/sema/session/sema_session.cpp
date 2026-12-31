@@ -409,6 +409,11 @@ namespace ink::sema
         return *ActiveLintScopes;
     }
 
+    std::uint64_t SemaSession::allActiveLintBitsMask() const noexcept
+    {
+        return Context.lintRegistry().allActiveBitsMask();
+    }
+
     hir::HirArena& SemaSession::hirArena() noexcept
     {
         return Arena;
@@ -728,7 +733,8 @@ namespace ink::sema
         INK_RETURN_IF(!Types.contains(SliceType), nullptr);
         const auto& Value = Types.get(SliceType);
         INK_RETURN_IF(Value.Kind != hir::SemTypeKind::Slice || !Value.NominalDef.valid(), nullptr);
-        const auto* SliceCont = findExpandedContainer(Value.NominalDef, nullptr);
+        const auto SliceContRes = unwrapModuleLoad(getExpandedContainer(Value.NominalDef, nullptr));
+        const auto* SliceCont = SliceContRes ? *SliceContRes : nullptr;
         INK_RETURN_IF(SliceCont == nullptr, nullptr);
         hir::NominalTypeInfo SliceInfo;
         SliceInfo.Type = SliceType;
@@ -787,6 +793,17 @@ namespace ink::sema
         return core::hashCombine(std::hash<std::size_t>{}(Tag), Inner);
     }
 
+    void SemaSession::recordInstanceWrapState(hir::DefId TargetDecl, const hir::MonomorphKey* InstanceKey, InstanceWrapState State)
+    {
+        InstanceWrapStates[InstantiatedDeclKey{TargetDecl, InstanceKey}] = State;
+    }
+
+    const SemaSession::InstanceWrapState* SemaSession::findInstanceWrapState(hir::DefId TargetDecl, const hir::MonomorphKey* InstanceKey) const noexcept
+    {
+        const auto It = InstanceWrapStates.find(InstantiatedDeclKey{TargetDecl, InstanceKey});
+        return It != InstanceWrapStates.end() ? &It->second : nullptr;
+    }
+
     void SemaSession::recordExtensionLintScope(ExtensionLintSite Site, std::span<const core::Name> Names, bool AllowAll)
     {
         auto& Rec = ExtensionLintScopes[Site];
@@ -801,6 +818,19 @@ namespace ink::sema
                 Rec.Names.insert(Name);
             }
         }
+    }
+
+    ExtensionAllowState SemaSession::findExtensionLintScope(ExtensionLintSite Site) const
+    {
+        ExtensionAllowState Out;
+        const auto It = ExtensionLintScopes.find(Site);
+        if (It == ExtensionLintScopes.end())
+        {
+            return Out;
+        }
+        Out.AllowAll = It->second.AllowAll;
+        Out.Names.assign(It->second.Names.begin(), It->second.Names.end());
+        return Out;
     }
 
     std::optional<bool> SemaSession::isExtensionSuppressed(ExtensionLintSite Site, std::string_view RuleName) const
@@ -1683,6 +1713,21 @@ namespace ink::sema
     const std::optional<InstantiatedDeclKey>* SemaSession::findCtorDelegationTarget(const InstantiatedDeclKey& CtorKey) const noexcept
     {
         return Caches->CtorDelegationTargets.find(*this, CtorKey, {QueryKey::makeDecl(QueryKind::CtorDelegationTarget, CtorKey.Def, CtorKey.Instance)});
+    }
+
+    std::vector<InstantiatedDeclKey> SemaSession::allCtorDelegationKeys() const
+    {
+        std::vector<InstantiatedDeclKey> Result;
+        const auto& Map = Caches->CtorDelegationTargets.committed();
+        Result.reserve(Map.size());
+        for (const auto& [Key, TargetKey] : Map)
+        {
+            if (TargetKey.has_value())
+            {
+                Result.push_back(Key);
+            }
+        }
+        return Result;
     }
 
     const std::deque<SemDeclHeader>& SemaSession::allDeclHeaders(ModuleId Module) const noexcept

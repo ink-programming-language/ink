@@ -5,6 +5,7 @@
 #include "ink/core/diagnostic/diagnostic_engine.h"
 #include "ink/core/diagnostic/structured_diagnostic_formatter.h"
 #include "ink/core/diagnostic/tool_exit_code.h"
+#include "ink/core/source/line_index.h"
 #include "ink/core/source/source_manager.h"
 #include "ink/core/support/native_path.h"
 #include "ink/core/support/subprocess.h"
@@ -90,11 +91,7 @@ namespace
         ws::WorkspacePlanParseState PlanState;
 
         ws::WorkspacePlanRegisterOptions WsOpts;
-        WsOpts.IncludeProfile = false;
-        WsOpts.IncludeBuildControls = false;
-        WsOpts.IncludeTargetCpuAndFeatures = false;
         WsOpts.IncludeCodegen = false;
-        WsOpts.IncludeConfigAndLimits = false;
         WsOpts.IncludeLintOverrides = false;
         WsOpts.IncludeLinker = false;
         WsOpts.IncludeNativeToolchain = false;
@@ -285,6 +282,11 @@ int main(int Argc, char** Argv)
                     PrebuiltStores[NodeIdx] = *StoreRes;
                     PrebuiltRegistries[NodeIdx] = std::move(Reg);
                 }
+                else
+                {
+                    AnyCheckFailed = true;
+                    AllDiags.push_back(ink::inkmeta::metaErrorToDiagnostic(StoreRes.error()));
+                }
             }
             continue;
         }
@@ -416,20 +418,87 @@ int main(int Argc, char** Argv)
         }
     }
 
-    // Check links & coverage gaps when --check-links is enabled (INK-L0006 & INK-L0012).
+    // Check links & coverage gaps when --check-links is enabled (INK-L0006 & INK-L0012), mapping MarkdownSpan back to original source file spans.
     if (Opts.CheckLinks)
     {
+        std::unordered_map<std::string, const ws::CheckedPackage*> SnapshotByPkg;
+        for (const std::uint32_t NodeIdx : Graph.TopologicalOrder)
+        {
+            if (CheckedSnapshots[NodeIdx] != nullptr)
+            {
+                SnapshotByPkg.emplace(Graph.Nodes[NodeIdx].Manifest.Name, CheckedSnapshots[NodeIdx].get());
+            }
+        }
+        std::unordered_map<std::string, ink::core::SourceId> ImportedSourceIds;
+        const auto MapDocLinkSpan = [&](const std::string& PkgName, const dg::DocBody& Body, ink::core::SourceRange MdSpan) -> std::pair<ink::core::SourceId, ink::core::SourceRange>
+        {
+            if (!Body.OriginalSource.has_value() || Body.OriginalLines.empty())
+            {
+                return {};
+            }
+            const auto SnapIt = SnapshotByPkg.find(PkgName);
+            if (SnapIt == SnapshotByPkg.end() || SnapIt->second == nullptr)
+            {
+                return {};
+            }
+            const auto Buf = SnapIt->second->sourceManager().findSource(*Body.OriginalSource);
+            if (Buf == nullptr)
+            {
+                return {};
+            }
+            ink::core::SourceId DestSrc;
+            const std::string BufKey = PkgName + ":" + std::to_string(Body.OriginalSource->value());
+            if (const auto IdIt = ImportedSourceIds.find(BufKey); IdIt != ImportedSourceIds.end())
+            {
+                DestSrc = IdIt->second;
+            }
+            else
+            {
+                if (Buf->hasSourceText())
+                {
+                    DestSrc = DiagSources.tryAddSource(Buf->name(), Buf->text()).value_or(ink::core::SourceId{});
+                }
+                else
+                {
+                    DestSrc = DiagSources.addSourcelessLineTableBuffer(Buf->name(), Buf->byteLength(), Buf->lineStarts()).value_or(ink::core::SourceId{});
+                }
+                ImportedSourceIds.emplace(BufKey, DestSrc);
+            }
+            const auto LineStarts = ink::core::computeLineStarts(Body.Markdown);
+            const std::size_t BeginOff = MdSpan.getBegin().getByteOffset();
+            const std::size_t EndOff = MdSpan.getEnd().getByteOffset();
+            const auto It = std::upper_bound(LineStarts.begin(), LineStarts.end(), BeginOff);
+            const std::size_t LineIdx = It == LineStarts.begin() ? 0U : static_cast<std::size_t>((It - LineStarts.begin()) - 1);
+            if (LineIdx >= Body.OriginalLines.size())
+            {
+                return {DestSrc, Body.OriginalLines.back()};
+            }
+            const ink::core::SourceRange OrigLine = Body.OriginalLines[LineIdx];
+            const std::size_t OrigLen = OrigLine.getEnd().getByteOffset() - OrigLine.getBegin().getByteOffset();
+            const std::size_t ColBegin = BeginOff >= LineStarts[LineIdx] ? (BeginOff - LineStarts[LineIdx]) : 0U;
+            const std::size_t ColEnd = EndOff >= LineStarts[LineIdx] ? (EndOff - LineStarts[LineIdx]) : ColBegin;
+            const std::size_t MappedBegin = OrigLine.getBegin().getByteOffset() + std::min(ColBegin, OrigLen);
+            const std::size_t MappedEnd = OrigLine.getBegin().getByteOffset() + std::min(std::max(ColEnd, ColBegin), OrigLen);
+            return {DestSrc, ink::core::SourceRange(ink::core::SourceLocation::fromByteOffset(MappedBegin), ink::core::SourceLocation::fromByteOffset(MappedEnd))};
+        };
+
         for (const auto& Pkg : RenderPackages)
         {
             for (const auto& Item : Pkg.Items)
             {
                 for (const auto& Bad : Item.InvalidLinkDetails)
                 {
-                    AllDiags.push_back(ink::core::makeDiagnostic<DiagnosticKind::ToolDocBrokenLink>({}, Bad.TargetText, Item.CanonicalPath));
+                    const auto [SrcId, Span] = MapDocLinkSpan(Pkg.PackageName, Item.DocMarkdown, Bad.MarkdownSpan);
+                    auto Diag = ink::core::makeDiagnostic<DiagnosticKind::ToolDocBrokenLink>(Span, Bad.TargetText, Item.CanonicalPath);
+                    Diag.Source = SrcId;
+                    AllDiags.push_back(std::move(Diag));
                 }
                 for (const auto& Unv : Item.UnverifiedLinks)
                 {
-                    AllDiags.push_back(ink::core::makeDiagnostic<DiagnosticKind::ToolDocCheckIncomplete>({}, Item.CanonicalPath, Unv.Reason));
+                    const auto [SrcId, Span] = MapDocLinkSpan(Pkg.PackageName, Item.DocMarkdown, Unv.MarkdownSpan);
+                    auto Diag = ink::core::makeDiagnostic<DiagnosticKind::ToolDocCheckIncomplete>(Span, Item.CanonicalPath, Unv.Reason);
+                    Diag.Source = SrcId;
+                    AllDiags.push_back(std::move(Diag));
                 }
             }
             for (const auto& UnvItem : Pkg.UnverifiedItems)

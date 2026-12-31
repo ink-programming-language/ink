@@ -74,7 +74,6 @@ namespace ink::inkmeta
     inline constexpr core::EnumEntry<CompanionArtifactKind> CompanionArtifactKindEntries[] = {
         {CompanionArtifactKind::ObjectFile, "ObjectFile"},
         {CompanionArtifactKind::StaticArchive, "StaticArchive"},
-        {CompanionArtifactKind::StaticArchive, "StaticLibrary"},
         {CompanionArtifactKind::DynamicLibrary, "DynamicLibrary"},
         {CompanionArtifactKind::DebugInfo, "DebugInfo"},
         {CompanionArtifactKind::LlvmIr, "LlvmIr"},
@@ -98,9 +97,7 @@ namespace ink::inkmeta
 
     inline constexpr core::EnumEntry<target::NativeProviderKind> NativeProviderKindWireEntries[] = {
         {target::NativeProviderKind::Static, "Static"},
-        {target::NativeProviderKind::Static, "static"},
         {target::NativeProviderKind::Dylib, "Dylib"},
-        {target::NativeProviderKind::Dylib, "dylib"},
     };
 
     static_assert(core::hasUniqueEnumNames(NativeProviderKindWireEntries));

@@ -580,14 +580,25 @@ namespace ink::inkmeta
         return true;
     }
 
-    core::Diagnostic metaErrorToDiagnostic(const MetaError& Error, std::string_view PackageContext)
+    core::Diagnostic metaErrorToDiagnostic(const MetaError& Error, std::string_view PackageContext, MetaIoDeliveryContext IoContext)
     {
         const std::string Target = Error.ArtifactPath.empty() ? std::string(PackageContext) : Error.ArtifactPath;
         const std::string PkgOrTarget = PackageContext.empty() ? Target : std::string(PackageContext);
         switch (Error.Kind)
         {
         case MetaErrorKind::Io:
-            return core::makeDiagnostic<core::DiagnosticKind::DriverSourceReadFailed>({}, Target, Error.Message);
+            {
+                if (IoContext == MetaIoDeliveryContext::WorkspaceCache)
+                {
+                    return core::makeDiagnostic<core::DiagnosticKind::WorkspaceCacheIoFailed>({}, Target, Error.Message);
+                }
+                const bool IsWriteStage = Error.IoStage.has_value() && (*Error.IoStage == MetaIoStage::Write || *Error.IoStage == MetaIoStage::Flush || *Error.IoStage == MetaIoStage::Replace || *Error.IoStage == MetaIoStage::ReserveOutput || *Error.IoStage == MetaIoStage::AcquirePublicationLock || *Error.IoStage == MetaIoStage::Reclaim);
+                if (IoContext == MetaIoDeliveryContext::Publication || IsWriteStage)
+                {
+                    return core::makeDiagnostic<core::DiagnosticKind::DriverArtifactWriteFailed>({}, Target, Error.Message);
+                }
+                return core::makeDiagnostic<core::DiagnosticKind::DriverSourceReadFailed>({}, Target, Error.Message);
+            }
         case MetaErrorKind::ContainerCorrupted:
             return core::makeDiagnostic<core::DiagnosticKind::InkMetaContainerCorrupted>({}, Target, Error.Message);
         case MetaErrorKind::InvalidRecordPayload:

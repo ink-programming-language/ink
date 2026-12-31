@@ -872,6 +872,7 @@ namespace ink::hir
 
     const HirGeneratorNextExpr* HirBuilder::buildGeneratorNext(LocalSlotId SelfSlot, ResolvedMethodRef TaskCtor, ResolvedMethodRef EmptyCtor, ResolvedMethodRef ValueCtor, TypeId ResultType, core::SourceRange Span)
     {
+        requireBuildingPhase();
         auto* Node = createExpr<HirExprKind::GeneratorNext>(ResultType, Span);
         Node->SelfSlot = SelfSlot;
         Node->TaskCtor = TaskCtor;

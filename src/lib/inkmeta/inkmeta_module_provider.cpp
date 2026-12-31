@@ -143,9 +143,9 @@ namespace ink::inkmeta
         return {};
     }
 
-    std::expected<void, sema::ModuleLoadError> InkMetaModuleProvider::ensureNameIndexLoaded()
+    std::expected<void, sema::ModuleLoadError> InkMetaModuleProvider::ensureNameDirectoryLoaded()
     {
-        if (NameIndexDecoded)
+        if (NameDirectoryDecoded)
         {
             return {};
         }
@@ -153,12 +153,12 @@ namespace ink::inkmeta
         {
             return Status;
         }
-        NameIndexDecoded = true;
-        auto RollbackNameIndex = [&]()
+        NameDirectoryDecoded = true;
+        auto Rollback = [&]()
         {
-            NameIndexDecoded = false;
-            ExportBuckets.clear();
-            AllExportedList.clear();
+            NameDirectoryDecoded = false;
+            ExportBucketRefsByName.clear();
+            OrderedExportBucketNames.clear();
             HiddenDeclFlags.clear();
             ChildModulesBySegment.clear();
         };
@@ -167,7 +167,7 @@ namespace ink::inkmeta
             auto Rec = Store.container().readRecord(BucketRef, MetaRecordKind::NameBucket);
             if (!Rec)
             {
-                RollbackNameIndex();
+                Rollback();
                 return std::unexpected(toModuleLoadError(Rec.error(), Store.artifactPath()));
             }
             LocalRef ScopeRef;
@@ -175,40 +175,33 @@ namespace ink::inkmeta
             std::uint32_t CandCount = 0U;
             if (!Rec->readLocalRef(ScopeRef) || !Rec->readLocalRef(NameStrRef) || !Rec->readULEB32(CandCount))
             {
-                RollbackNameIndex();
+                Rollback();
                 return std::unexpected(toModuleLoadError({MetaErrorKind::InvalidRecordPayload, "malformed NameBucket", std::string(Store.artifactPath()), std::nullopt, {}, BucketRef.SectionKind, BucketRef.RecordIndex, Rec->cursor()}, Store.artifactPath()));
             }
             auto NameStr = Store.readUtf8String(NameStrRef);
             if (!NameStr)
             {
-                RollbackNameIndex();
+                Rollback();
                 return std::unexpected(toModuleLoadError(NameStr.error(), Store.artifactPath()));
             }
             const core::Name SymName = core::NamePool::instance().intern(*NameStr);
-            auto& Bucket = ExportBuckets[SymName];
             for (std::uint32_t I = 0U; I < CandCount; ++I)
             {
                 auto Ent = wire::readWireEntityRef(*Rec, Store.container(), Store.artifactPath(), BucketRef.SectionKind, BucketRef.RecordIndex);
                 if (!Ent)
                 {
-                    RollbackNameIndex();
+                    Rollback();
                     return std::unexpected(toModuleLoadError(Ent.error(), Store.artifactPath()));
                 }
-                auto Def = Store.resolveWireEntityRef(Session, *Ent);
-                if (!Def)
-                {
-                    RollbackNameIndex();
-                    return std::unexpected(toModuleLoadError(Def.error(), Store.artifactPath()));
-                }
-                Bucket.push_back(*Def);
-                AllExportedList.push_back(*Def);
             }
             std::uint8_t HiddenFlags = 0U;
             if (!Rec->readU8(HiddenFlags) || (HiddenFlags & ~0x03U) != 0U || !Rec->atEnd())
             {
-                RollbackNameIndex();
+                Rollback();
                 return std::unexpected(toModuleLoadError({MetaErrorKind::InvalidRecordPayload, "malformed HiddenDeclPresenceFlags in NameBucket", std::string(Store.artifactPath()), std::nullopt, {}, BucketRef.SectionKind, BucketRef.RecordIndex, Rec->cursor()}, Store.artifactPath()));
             }
+            ExportBucketRefsByName[SymName] = BucketRef;
+            OrderedExportBucketNames.push_back(SymName);
             HiddenDeclFlags[SymName] = static_cast<sema::HiddenDeclPresence>(HiddenFlags);
         }
 
@@ -218,19 +211,19 @@ namespace ink::inkmeta
             auto CRec = Store.container().readRecord(ChildRef, MetaRecordKind::ModuleHeader);
             if (!CRec)
             {
-                RollbackNameIndex();
+                Rollback();
                 return std::unexpected(toModuleLoadError(CRec.error(), Store.artifactPath()));
             }
             LocalRef CPathRef;
             if (!CRec->readLocalRef(CPathRef))
             {
-                RollbackNameIndex();
+                Rollback();
                 return std::unexpected(toModuleLoadError({MetaErrorKind::InvalidRecordPayload, "malformed child ModuleHeader", std::string(Store.artifactPath()), std::nullopt, {}, ChildRef.SectionKind, ChildRef.RecordIndex, 0ULL}, Store.artifactPath()));
             }
             auto CPath = Store.readUtf8String(CPathRef);
             if (!CPath)
             {
-                RollbackNameIndex();
+                Rollback();
                 return std::unexpected(toModuleLoadError(CPath.error(), Store.artifactPath()));
             }
             const std::size_t DotPos = CPath->rfind('.');
@@ -243,13 +236,93 @@ namespace ink::inkmeta
         return {};
     }
 
+    std::expected<void, sema::ModuleLoadError> InkMetaModuleProvider::ensureBucketResolved(core::Name SymbolName)
+    {
+        if (auto Status = ensureNameDirectoryLoaded(); !Status)
+        {
+            return Status;
+        }
+        if (ExportBuckets.contains(SymbolName))
+        {
+            return {};
+        }
+        const auto RefIt = ExportBucketRefsByName.find(SymbolName);
+        if (RefIt == ExportBucketRefsByName.end())
+        {
+            return {};
+        }
+        const LocalRef BucketRef = RefIt->second;
+        auto Rec = Store.container().readRecord(BucketRef, MetaRecordKind::NameBucket);
+        if (!Rec)
+        {
+            return std::unexpected(toModuleLoadError(Rec.error(), Store.artifactPath()));
+        }
+        LocalRef ScopeRef;
+        LocalRef NameStrRef;
+        std::uint32_t CandCount = 0U;
+        if (!Rec->readLocalRef(ScopeRef) || !Rec->readLocalRef(NameStrRef) || !Rec->readULEB32(CandCount))
+        {
+            return std::unexpected(toModuleLoadError({MetaErrorKind::InvalidRecordPayload, "malformed NameBucket", std::string(Store.artifactPath()), std::nullopt, {}, BucketRef.SectionKind, BucketRef.RecordIndex, Rec->cursor()}, Store.artifactPath()));
+        }
+        std::vector<hir::DefId> Resolved;
+        Resolved.reserve(CandCount);
+        for (std::uint32_t I = 0U; I < CandCount; ++I)
+        {
+            auto Ent = wire::readWireEntityRef(*Rec, Store.container(), Store.artifactPath(), BucketRef.SectionKind, BucketRef.RecordIndex);
+            if (!Ent)
+            {
+                return std::unexpected(toModuleLoadError(Ent.error(), Store.artifactPath()));
+            }
+            auto Def = Store.resolveWireEntityRef(Session, *Ent);
+            if (!Def)
+            {
+                return std::unexpected(toModuleLoadError(Def.error(), Store.artifactPath()));
+            }
+            Resolved.push_back(*Def);
+        }
+        std::uint8_t HiddenFlags = 0U;
+        if (!Rec->readU8(HiddenFlags) || (HiddenFlags & ~0x03U) != 0U || !Rec->atEnd())
+        {
+            return std::unexpected(toModuleLoadError({MetaErrorKind::InvalidRecordPayload, "malformed NameBucket tail", std::string(Store.artifactPath()), std::nullopt, {}, BucketRef.SectionKind, BucketRef.RecordIndex, Rec->cursor()}, Store.artifactPath()));
+        }
+        ExportBuckets.emplace(SymbolName, std::move(Resolved));
+        return {};
+    }
+
+    std::expected<void, sema::ModuleLoadError> InkMetaModuleProvider::ensureAllExportBucketsLoaded()
+    {
+        if (AllExportsDecoded)
+        {
+            return {};
+        }
+        if (auto Status = ensureNameDirectoryLoaded(); !Status)
+        {
+            return Status;
+        }
+        std::vector<hir::DefId> Combined;
+        for (const core::Name SymName : OrderedExportBucketNames)
+        {
+            if (auto Status = ensureBucketResolved(SymName); !Status)
+            {
+                return Status;
+            }
+            if (const auto It = ExportBuckets.find(SymName); It != ExportBuckets.end())
+            {
+                Combined.insert(Combined.end(), It->second.begin(), It->second.end());
+            }
+        }
+        AllExportedList = std::move(Combined);
+        AllExportsDecoded = true;
+        return {};
+    }
+
     std::expected<void, sema::ModuleLoadError> InkMetaModuleProvider::ensureRootScopeNamespaceLoaded()
     {
         if (RootNamespaceDecoded)
         {
             return {};
         }
-        if (auto Status = ensureNameIndexLoaded(); !Status)
+        if (auto Status = ensureNameDirectoryLoaded(); !Status)
         {
             return Status;
         }
@@ -375,6 +448,39 @@ namespace ink::inkmeta
             Node.IsAlias = IsAlias;
             NsNodes.push_back(Node);
         }
+        // Explicit 3-state cycle and bounds verification on NamespaceTreeNodes parent edges.
+        std::vector<std::uint8_t> NsVisitState(NsNodes.size(), 0U);
+        for (std::size_t I = 0U; I < NsNodes.size(); ++I)
+        {
+            if (NsVisitState[I] == 2U)
+            {
+                continue;
+            }
+            std::vector<std::size_t> Chain;
+            std::optional<std::uint32_t> Cur = static_cast<std::uint32_t>(I);
+            while (Cur.has_value())
+            {
+                if (*Cur >= NsNodes.size())
+                {
+                    return std::unexpected(toModuleLoadError({MetaErrorKind::InvalidRecordPayload, "NamespaceTreeNode parent index out of range", std::string(Store.artifactPath()), std::nullopt, {}, RootScopeRef->SectionKind, RootScopeRef->RecordIndex, Rec->cursor()}, Store.artifactPath()));
+                }
+                if (NsVisitState[*Cur] == 1U)
+                {
+                    return std::unexpected(toModuleLoadError({MetaErrorKind::InvalidRecordPayload, "cyclic NamespaceTreeNode parent chain in LexicalScope", std::string(Store.artifactPath()), std::nullopt, {}, RootScopeRef->SectionKind, RootScopeRef->RecordIndex, Rec->cursor()}, Store.artifactPath()));
+                }
+                if (NsVisitState[*Cur] == 2U)
+                {
+                    break;
+                }
+                NsVisitState[*Cur] = 1U;
+                Chain.push_back(*Cur);
+                Cur = NsNodes[*Cur].ParentIdx;
+            }
+            for (const std::size_t NodeIdx : Chain)
+            {
+                NsVisitState[NodeIdx] = 2U;
+            }
+        }
         for (std::size_t I = 0U; I < NsNodes.size(); ++I)
         {
             if (!NsNodes[I].TargetMod || NsNodes[I].Segment == core::NAME_None)
@@ -388,8 +494,7 @@ namespace ink::inkmeta
             }
             std::vector<core::Name> PathSegs;
             std::optional<std::uint32_t> Cur = static_cast<std::uint32_t>(I);
-            std::size_t GuardCount = 0U;
-            while (Cur && *Cur < NsNodes.size() && GuardCount++ <= NsNodes.size())
+            while (Cur)
             {
                 PathSegs.push_back(NsNodes[*Cur].Segment);
                 Cur = NsNodes[*Cur].ParentIdx;
@@ -420,6 +525,10 @@ namespace ink::inkmeta
             {
                 return std::unexpected(toModuleLoadError({MetaErrorKind::InvalidRecordPayload, "malformed SymbolEntry body", std::string(Store.artifactPath()), std::nullopt, {}, RootScopeRef->SectionKind, RootScopeRef->RecordIndex, Rec->cursor()}, Store.artifactPath()));
             }
+            if ((BindFlags & ~0x1FU) != 0U)
+            {
+                return std::unexpected(toModuleLoadError({MetaErrorKind::InvalidRecordPayload, "invalid reserved bits in LexicalScope SymbolEntry flags", std::string(Store.artifactPath()), std::nullopt, {}, RootScopeRef->SectionKind, RootScopeRef->RecordIndex, Rec->cursor()}, Store.artifactPath()));
+            }
             auto NStr = Store.readUtf8String(NRef);
             auto Def = Store.resolveWireEntityRef(Session, *Ent);
             if (!NStr || !Def)
@@ -428,6 +537,26 @@ namespace ink::inkmeta
             }
             RootScopeSymbols[core::NamePool::instance().intern(*NStr)].push_back(*Def);
         }
+        if (!Rec->atEnd())
+        {
+            std::uint32_t PendingCount = 0U;
+            if (!Rec->readULEB32(PendingCount))
+            {
+                return std::unexpected(toModuleLoadError({MetaErrorKind::InvalidRecordPayload, "malformed PendingExpansionRefs in LexicalScope", std::string(Store.artifactPath()), std::nullopt, {}, RootScopeRef->SectionKind, RootScopeRef->RecordIndex, Rec->cursor()}, Store.artifactPath()));
+            }
+            for (std::uint32_t I = 0U; I < PendingCount; ++I)
+            {
+                LocalRef PendingRef;
+                if (!Rec->readLocalRef(PendingRef) || !PendingRef.isValid())
+                {
+                    return std::unexpected(toModuleLoadError({MetaErrorKind::InvalidRecordPayload, "invalid PendingExpansionRef in LexicalScope", std::string(Store.artifactPath()), std::nullopt, {}, RootScopeRef->SectionKind, RootScopeRef->RecordIndex, Rec->cursor()}, Store.artifactPath()));
+                }
+            }
+            if (!Rec->atEnd())
+            {
+                return std::unexpected(toModuleLoadError({MetaErrorKind::InvalidRecordPayload, "trailing bytes in LexicalScope", std::string(Store.artifactPath()), std::nullopt, {}, RootScopeRef->SectionKind, RootScopeRef->RecordIndex, Rec->cursor()}, Store.artifactPath()));
+            }
+        }
 
         RootNamespaceDecoded = true;
         return {};
@@ -435,7 +564,7 @@ namespace ink::inkmeta
 
     std::expected<std::vector<hir::DefId>, sema::ModuleLoadError> InkMetaModuleProvider::lookupExportedDecls(core::Name SymbolName)
     {
-        if (auto Status = ensureNameIndexLoaded(); !Status)
+        if (auto Status = ensureBucketResolved(SymbolName); !Status)
         {
             return std::unexpected(std::move(Status.error()));
         }
@@ -454,9 +583,16 @@ namespace ink::inkmeta
         {
             Result.Decls = It->second;
         }
-        else if (const auto ExpIt = ExportBuckets.find(SymbolName); ExpIt != ExportBuckets.end())
+        else
         {
-            Result.Decls = ExpIt->second;
+            if (auto BStatus = ensureBucketResolved(SymbolName); !BStatus)
+            {
+                return std::unexpected(std::move(BStatus.error()));
+            }
+            if (const auto ExpIt = ExportBuckets.find(SymbolName); ExpIt != ExportBuckets.end())
+            {
+                Result.Decls = ExpIt->second;
+            }
         }
         if (Mode == sema::ModuleRootLookupMode::Lexical)
         {
@@ -470,7 +606,7 @@ namespace ink::inkmeta
 
     std::expected<std::vector<hir::DefId>, sema::ModuleLoadError> InkMetaModuleProvider::allExportedDecls()
     {
-        if (auto Status = ensureNameIndexLoaded(); !Status)
+        if (auto Status = ensureAllExportBucketsLoaded(); !Status)
         {
             return std::unexpected(std::move(Status.error()));
         }
@@ -479,7 +615,7 @@ namespace ink::inkmeta
 
     std::expected<sema::HiddenDeclPresence, sema::ModuleLoadError> InkMetaModuleProvider::probeHiddenDeclPresence(core::Name SymbolName)
     {
-        if (auto Status = ensureNameIndexLoaded(); !Status)
+        if (auto Status = ensureNameDirectoryLoaded(); !Status)
         {
             return std::unexpected(std::move(Status.error()));
         }
@@ -489,7 +625,7 @@ namespace ink::inkmeta
 
     std::expected<std::optional<sema::ModuleId>, sema::ModuleLoadError> InkMetaModuleProvider::probeChildModule(core::Name Segment)
     {
-        if (auto Status = ensureNameIndexLoaded(); !Status)
+        if (auto Status = ensureNameDirectoryLoaded(); !Status)
         {
             return std::unexpected(std::move(Status.error()));
         }
@@ -533,6 +669,10 @@ namespace ink::inkmeta
                 return std::unexpected(toModuleLoadError(Def.error(), Store.artifactPath()));
             }
             Out.push_back(*Def);
+        }
+        if (!Rec->atEnd())
+        {
+            return std::unexpected(toModuleLoadError({MetaErrorKind::InvalidRecordPayload, "trailing bytes in ModuleExtensionIndex", std::string(Store.artifactPath()), std::nullopt, {}, ExtensionIndexRef->SectionKind, ExtensionIndexRef->RecordIndex, Rec->cursor()}, Store.artifactPath()));
         }
         return Out;
     }
@@ -624,7 +764,7 @@ namespace ink::inkmeta
             LocalRef SymStrRef;
             std::int64_t Prio = 0;
             std::uint32_t Order = 0U;
-            if (!HookEnt || !Rec->readLocalRef(SymStrRef) || !Rec->readSLEB128(Prio) || !Rec->readULEB32(Order))
+            if (!HookEnt || !Rec->readLocalRef(SymStrRef) || !Rec->readSLEB128(Prio) || !Rec->readULEB32(Order) || !Rec->atEnd())
             {
                 return std::unexpected(toModuleLoadError({MetaErrorKind::InvalidRecordPayload, "malformed StartupInitHook fields", std::string(Store.artifactPath()), std::nullopt, {}, HookRef.SectionKind, HookRef.RecordIndex, Rec->cursor()}, Store.artifactPath()));
             }
@@ -909,7 +1049,87 @@ namespace ink::inkmeta
             return nullptr;
         }
         auto Kind = Store.container().recordKind(*DetailRef);
-        if (!Kind || *Kind != MetaRecordKind::FunctionDetail)
+        if (!Kind)
+        {
+            return std::unexpected(toModuleLoadError(Kind.error(), Store.artifactPath()));
+        }
+        if (*Kind == MetaRecordKind::DecoratorDefRecord)
+        {
+            auto Rec = Store.container().readRecord(*DetailRef, MetaRecordKind::DecoratorDefRecord);
+            if (!Rec)
+            {
+                return std::unexpected(toModuleLoadError(Rec.error(), Store.artifactPath()));
+            }
+            auto OwnerEnt = wire::readWireEntityRef(*Rec, Store.container(), Store.artifactPath(), DetailRef->SectionKind, DetailRef->RecordIndex);
+            std::string RoleStr;
+            bool IsTpl = false;
+            std::uint64_t M0 = 0ULL;
+            std::uint64_t M1 = 0ULL;
+            std::uint64_t M2 = 0ULL;
+            LocalRef TplRef;
+            LocalRef FirstRef;
+            LocalRef RetRef;
+            LocalRef SigRef;
+            LocalRef EvalBodyRef;
+            if (!OwnerEnt || !Rec->readFramedString(RoleStr) || !Rec->readBool(IsTpl) || !Rec->readU64LE(M0) || !Rec->readU64LE(M1) || !Rec->readU64LE(M2) || !Rec->readLocalRef(TplRef) || !Rec->readLocalRef(FirstRef) || !Rec->readLocalRef(RetRef) || !Rec->readLocalRef(SigRef) || !Rec->readLocalRef(EvalBodyRef))
+            {
+                return std::unexpected(toModuleLoadError({MetaErrorKind::InvalidRecordPayload, "malformed DecoratorDefRecord while locating EvalBodyRef", std::string(Store.artifactPath()), std::nullopt, {}, DetailRef->SectionKind, DetailRef->RecordIndex, Rec->cursor()}, Store.artifactPath()));
+            }
+            if (EvalBodyRef.isNull())
+            {
+                return nullptr;
+            }
+            auto Body = Store.decodeOrGetHirEvalBody(Session, EvalBodyRef, Key);
+            if (!Body)
+            {
+                return std::unexpected(toModuleLoadError(Body.error(), Store.artifactPath()));
+            }
+            return *Body;
+        }
+        if (*Kind == MetaRecordKind::VarDetail && Key.SynthTag == hir::SynthLifecycleTag::DynamicGlobalInit)
+        {
+            auto Rec = Store.container().readRecord(*DetailRef, MetaRecordKind::VarDetail);
+            if (!Rec)
+            {
+                return std::unexpected(toModuleLoadError(Rec.error(), Store.artifactPath()));
+            }
+            LocalRef TypeRef;
+            LocalRef TypeSynRef;
+            bool HasFieldOrd = false;
+            std::uint32_t FieldOrd = 0U;
+            std::uint64_t ExplicitAlign = 0ULL;
+            bool B1 = false;
+            bool B2 = false;
+            bool B3 = false;
+            bool B4 = false;
+            bool B5 = false;
+            bool B6 = false;
+            bool HasInitKind = false;
+            std::string InitKindStr;
+            bool HasExitDtor = false;
+            bool NeedsExitDtor = false;
+            LocalRef R1;
+            LocalRef R2;
+            LocalRef R3;
+            LocalRef R4;
+            LocalRef R5;
+            LocalRef DynBodyRef;
+            if (!Rec->readLocalRef(TypeRef) || !Rec->readLocalRef(TypeSynRef) || !Rec->readBool(HasFieldOrd) || (HasFieldOrd && !Rec->readULEB32(FieldOrd)) || !Rec->readULEB128(ExplicitAlign) || !Rec->readBool(B1) || !Rec->readBool(B2) || !Rec->readBool(B3) || !Rec->readBool(B4) || !Rec->readBool(B5) || !Rec->readBool(B6) || !Rec->readBool(HasInitKind) || (HasInitKind && !Rec->readFramedString(InitKindStr)) || !Rec->readBool(HasExitDtor) || (HasExitDtor && !Rec->readBool(NeedsExitDtor)) || !Rec->readLocalRef(R1) || !Rec->readLocalRef(R2) || !Rec->readLocalRef(R3) || !Rec->readLocalRef(R4) || !Rec->readLocalRef(R5) || !Rec->readLocalRef(DynBodyRef) || !Rec->atEnd())
+            {
+                return std::unexpected(toModuleLoadError({MetaErrorKind::InvalidRecordPayload, "malformed VarDetail while locating DynamicInitBodyRef", std::string(Store.artifactPath()), std::nullopt, {}, DetailRef->SectionKind, DetailRef->RecordIndex, Rec->cursor()}, Store.artifactPath()));
+            }
+            if (DynBodyRef.isNull())
+            {
+                return nullptr;
+            }
+            auto Body = Store.decodeOrGetHirEvalBody(Session, DynBodyRef, Key);
+            if (!Body)
+            {
+                return std::unexpected(toModuleLoadError(Body.error(), Store.artifactPath()));
+            }
+            return *Body;
+        }
+        if (*Kind != MetaRecordKind::FunctionDetail)
         {
             return nullptr;
         }
@@ -932,15 +1152,82 @@ namespace ink::inkmeta
         std::uint32_t Depth = 0U;
         std::string SynthStr;
         LocalRef EvalBodyRef;
-        if (!Rec->readLocalRef(SigRef) || !Rec->readLocalRef(Ign1) || !Rec->readLocalRef(Ign2) || !Rec->readBool(B1) || !Rec->readBool(B2) || !Rec->readBool(B3) || !Rec->readBool(B4) || !Rec->readBool(B5) || !Rec->readBool(B6) || !Rec->readBool(B7) || !Rec->readBool(B8) || !Rec->readULEB32(Depth) || !Rec->readFramedString(SynthStr) || !Rec->readLocalRef(EvalBodyRef))
+        bool HasWrapOrig = false;
+        if (!Rec->readLocalRef(SigRef) || !Rec->readLocalRef(Ign1) || !Rec->readLocalRef(Ign2) || !Rec->readBool(B1) || !Rec->readBool(B2) || !Rec->readBool(B3) || !Rec->readBool(B4) || !Rec->readBool(B5) || !Rec->readBool(B6) || !Rec->readBool(B7) || !Rec->readBool(B8) || !Rec->readULEB32(Depth) || !Rec->readFramedString(SynthStr) || !Rec->readLocalRef(EvalBodyRef) || !Rec->readBool(HasWrapOrig))
         {
             return std::unexpected(toModuleLoadError({MetaErrorKind::InvalidRecordPayload, "malformed FunctionDetail while locating EvalBodyRef", std::string(Store.artifactPath()), std::nullopt, {}, DetailRef->SectionKind, DetailRef->RecordIndex, Rec->cursor()}, Store.artifactPath()));
         }
-        if (EvalBodyRef.isNull())
+        const auto RecSynth = wire::parseSynthLifecycleTagWire(SynthStr);
+        if (!RecSynth)
+        {
+            return std::unexpected(toModuleLoadError({MetaErrorKind::InvalidRecordPayload, "unknown SynthLifecycleTag in FunctionDetail", std::string(Store.artifactPath()), std::nullopt, {}, DetailRef->SectionKind, DetailRef->RecordIndex, Rec->cursor()}, Store.artifactPath()));
+        }
+        if (HasWrapOrig)
+        {
+            auto WEnt = wire::readWireEntityRef(*Rec, Store.container(), Store.artifactPath(), DetailRef->SectionKind, DetailRef->RecordIndex);
+            if (!WEnt)
+            {
+                return std::unexpected(toModuleLoadError(WEnt.error(), Store.artifactPath()));
+            }
+        }
+        std::uint32_t NestedCount = 0U;
+        if (!Rec->readULEB32(NestedCount))
+        {
+            return std::unexpected(toModuleLoadError({MetaErrorKind::InvalidRecordPayload, "malformed NestedLocalEvalBodyRefs count", std::string(Store.artifactPath()), std::nullopt, {}, DetailRef->SectionKind, DetailRef->RecordIndex, Rec->cursor()}, Store.artifactPath()));
+        }
+        LocalRef MatchedBodyRef = LocalRef::null();
+        if (Key.InstanceKey == nullptr && Key.WrapLayerDepth == Depth && Key.SynthTag == *RecSynth && !EvalBodyRef.isNull())
+        {
+            MatchedBodyRef = EvalBodyRef;
+        }
+        for (std::uint32_t I = 0U; I < NestedCount; ++I)
+        {
+            auto NEnt = wire::readWireEntityRef(*Rec, Store.container(), Store.artifactPath(), DetailRef->SectionKind, DetailRef->RecordIndex);
+            LocalRef NInst;
+            std::uint32_t NDepth = 0U;
+            std::string NSynthStr;
+            LocalRef NBody;
+            if (!NEnt || !Rec->readLocalRef(NInst) || !NInst.isWellFormed() || !Rec->readULEB32(NDepth) || !Rec->readFramedString(NSynthStr) || !Rec->readLocalRef(NBody) || !NBody.isWellFormed())
+            {
+                return std::unexpected(toModuleLoadError({MetaErrorKind::InvalidRecordPayload, "malformed NestedLocalEvalBodyRef", std::string(Store.artifactPath()), std::nullopt, {}, DetailRef->SectionKind, DetailRef->RecordIndex, Rec->cursor()}, Store.artifactPath()));
+            }
+            const auto NSynth = wire::parseSynthLifecycleTagWire(NSynthStr);
+            if (!NSynth)
+            {
+                return std::unexpected(toModuleLoadError({MetaErrorKind::InvalidRecordPayload, "unknown NestedLocalEvalBodyRef SynthLifecycleTag", std::string(Store.artifactPath()), std::nullopt, {}, DetailRef->SectionKind, DetailRef->RecordIndex, Rec->cursor()}, Store.artifactPath()));
+            }
+            if (MatchedBodyRef.isNull() && NDepth == Key.WrapLayerDepth && *NSynth == Key.SynthTag && !NBody.isNull())
+            {
+                auto NDef = Store.resolveWireEntityRef(Session, *NEnt);
+                if (!NDef)
+                {
+                    return std::unexpected(toModuleLoadError(NDef.error(), Store.artifactPath()));
+                }
+                const hir::MonomorphKey* NInstPtr = nullptr;
+                if (!NInst.isNull())
+                {
+                    auto IRes = Store.decodeOrGetMonomorphKey(Session, NInst);
+                    if (!IRes)
+                    {
+                        return std::unexpected(toModuleLoadError(IRes.error(), Store.artifactPath()));
+                    }
+                    NInstPtr = *IRes;
+                }
+                if (*NDef == Key.OwnerDef && NInstPtr == Key.InstanceKey)
+                {
+                    MatchedBodyRef = NBody;
+                }
+            }
+        }
+        if (!Rec->atEnd())
+        {
+            return std::unexpected(toModuleLoadError({MetaErrorKind::InvalidRecordPayload, "trailing bytes in FunctionDetail", std::string(Store.artifactPath()), std::nullopt, {}, DetailRef->SectionKind, DetailRef->RecordIndex, Rec->cursor()}, Store.artifactPath()));
+        }
+        if (MatchedBodyRef.isNull())
         {
             return nullptr;
         }
-        auto Body = Store.decodeOrGetHirEvalBody(Session, EvalBodyRef, Key);
+        auto Body = Store.decodeOrGetHirEvalBody(Session, MatchedBodyRef, Key);
         if (!Body)
         {
             return std::unexpected(toModuleLoadError(Body.error(), Store.artifactPath()));

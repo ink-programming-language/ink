@@ -422,9 +422,9 @@ namespace ink::hir
             {
                 return Layout->ByteSize;
             }
-            if (const auto Primitive = primitiveByteSize(Entry, Target))
+            if (const auto Primitive = primitiveLayout(Types, Entry, Target))
             {
-                return *Primitive;
+                return Primitive->first;
             }
             return std::unexpected(ParamStackBytesError::MissingLayout);
         };

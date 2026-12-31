@@ -2,11 +2,14 @@
 #include "ink/toolchain/manager/sysroot_installer.h"
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
+#include "ink/core/support/ascii.h"
 #include "ink/core/support/file_io.h"
 #include "ink/core/support/file_lock.h"
 #include "ink/core/support/hex.h"
 #include "ink/core/support/native_path.h"
 #include "ink/core/support/sha256.h"
+#include "ink/core/support/subprocess.h"
+#include "ink/toolchain/formats/json_mini.h"
 
 #include <algorithm>
 #include <atomic>
@@ -110,32 +113,174 @@ namespace ink::toolchain::manager
             }
             return false;
         }
+
+        std::expected<fs::path, core::Diagnostic> resolveManifestSafeRelPath(const fs::path& GenDir, std::string_view Rel, std::string_view Context)
+        {
+            if (Rel.empty() || Rel.front() == '/' || Rel.front() == '\\' || Rel.find(':') != std::string_view::npos)
+            {
+                return std::unexpected(makeMgrErr(Context, "invalid delivery_manifest.json relative path '" + std::string(Rel) + "'"));
+            }
+            INK_TRY_ASSIGN(const auto ParsedRel, managerPath(Rel));
+            if (ParsedRel.is_absolute())
+            {
+                return std::unexpected(makeMgrErr(Context, "absolute path forbidden in delivery_manifest.json: '" + std::string(Rel) + "'"));
+            }
+            for (const auto& Part : ParsedRel)
+            {
+                if (Part == "..")
+                {
+                    return std::unexpected(makeMgrErr(Context, "path traversal forbidden in delivery_manifest.json: '" + std::string(Rel) + "'"));
+                }
+            }
+            return GenDir / ParsedRel;
+        }
+
+        std::expected<void, core::Diagnostic> verifyManifestFileEntry(const fs::path& GenDir, std::string_view RelPath, std::string_view ExpectedShaHex, std::string_view Context)
+        {
+            INK_TRY_ASSIGN(const auto FullPath, resolveManifestSafeRelPath(GenDir, RelPath, Context));
+            std::error_code Ec;
+            if (!fs::is_regular_file(FullPath, Ec) || Ec)
+            {
+                return std::unexpected(makeMgrErr(Context, "delivery_manifest.json entry missing file '" + std::string(RelPath) + "'"));
+            }
+            if (ExpectedShaHex.size() != 64U)
+            {
+                return std::unexpected(makeMgrErr(Context, "delivery_manifest.json entry '" + std::string(RelPath) + "' has invalid SHA-256 hex"));
+            }
+            const auto Actual = core::sha256File(FullPath);
+            if (!Actual)
+            {
+                return std::unexpected(makeMgrErr(Context, "unable to hash sysroot file '" + std::string(RelPath) + "': " + Actual.error().message()));
+            }
+            const std::string ActualHex = core::toLowerHex(*Actual);
+            if (ActualHex != core::asciiToLower(ExpectedShaHex))
+            {
+                return std::unexpected(makeMgrErr(Context, "delivery_manifest.json SHA-256 mismatch for '" + std::string(RelPath) + "'"));
+            }
+            return {};
+        }
+
+        std::expected<void, core::Diagnostic> verifyUnpackedDeliveryManifest(const fs::path& GenDir, std::string_view TargetTriple)
+        {
+            const fs::path ManifestPath = GenDir / "delivery_manifest.json";
+            std::error_code Ec;
+            if (!fs::exists(ManifestPath, Ec))
+            {
+                return {};
+            }
+            auto RawText = core::readFileText(ManifestPath);
+            if (!RawText)
+            {
+                return std::unexpected(makeMgrErr(TargetTriple, "unable to read delivery_manifest.json: " + RawText.error().message()));
+            }
+            auto Parsed = formats::parseJson(*RawText);
+            if (!Parsed || !Parsed->isObject())
+            {
+                return std::unexpected(makeMgrErr(TargetTriple, "invalid JSON in delivery_manifest.json"));
+            }
+            const auto& Root = *Parsed->asObject();
+            const auto* SchemaVerVal = formats::findKey(Root, "schemaVersion");
+            const auto* SchemaVer = SchemaVerVal != nullptr ? SchemaVerVal->asInt() : nullptr;
+            if (SchemaVer == nullptr || *SchemaVer != 1)
+            {
+                return std::unexpected(makeMgrErr(TargetTriple, "unsupported schemaVersion in delivery_manifest.json"));
+            }
+            const std::string ManifestTarget = formats::getStringOr(Root, "target");
+            if (!ManifestTarget.empty() && ManifestTarget != TargetTriple)
+            {
+                return std::unexpected(makeMgrErr(TargetTriple, "delivery_manifest.json target '" + ManifestTarget + "' does not match requested target '" + std::string(TargetTriple) + "'"));
+            }
+            if (const auto* RtVal = formats::findKey(Root, "runtime"); RtVal != nullptr)
+            {
+                const auto* RtObj = RtVal->asObject();
+                if (RtObj == nullptr)
+                {
+                    return std::unexpected(makeMgrErr(TargetTriple, "invalid runtime entry in delivery_manifest.json"));
+                }
+                INK_TRY(verifyManifestFileEntry(GenDir, formats::getStringOr(*RtObj, "path"), formats::getStringOr(*RtObj, "sha256"), TargetTriple));
+            }
+            if (const auto* SupVal = formats::findKey(Root, "supportLibraries"); SupVal != nullptr)
+            {
+                const auto* SupArr = SupVal->asArray();
+                if (SupArr == nullptr)
+                {
+                    return std::unexpected(makeMgrErr(TargetTriple, "invalid supportLibraries array in delivery_manifest.json"));
+                }
+                for (const auto& Elem : *SupArr)
+                {
+                    const auto* Obj = Elem.asObject();
+                    if (Obj == nullptr)
+                    {
+                        return std::unexpected(makeMgrErr(TargetTriple, "invalid supportLibraries item in delivery_manifest.json"));
+                    }
+                    INK_TRY(verifyManifestFileEntry(GenDir, formats::getStringOr(*Obj, "path"), formats::getStringOr(*Obj, "sha256"), TargetTriple));
+                }
+            }
+            if (const auto* PkgsVal = formats::findKey(Root, "packages"); PkgsVal != nullptr)
+            {
+                const auto* PkgsArr = PkgsVal->asArray();
+                if (PkgsArr == nullptr)
+                {
+                    return std::unexpected(makeMgrErr(TargetTriple, "invalid packages array in delivery_manifest.json"));
+                }
+                for (const auto& Elem : *PkgsArr)
+                {
+                    const auto* Obj = Elem.asObject();
+                    if (Obj == nullptr)
+                    {
+                        return std::unexpected(makeMgrErr(TargetTriple, "invalid package item in delivery_manifest.json"));
+                    }
+                    INK_TRY(verifyManifestFileEntry(GenDir, formats::getStringOr(*Obj, "metaPath"), formats::getStringOr(*Obj, "metaSha256"), TargetTriple));
+                    if (const auto* CompsVal = formats::findKey(*Obj, "companions"); CompsVal != nullptr)
+                    {
+                        const auto* CompsArr = CompsVal->asArray();
+                        if (CompsArr == nullptr)
+                        {
+                            return std::unexpected(makeMgrErr(TargetTriple, "invalid companions array in delivery_manifest.json"));
+                        }
+                        for (const auto& CompElem : *CompsArr)
+                        {
+                            const auto* CompObj = CompElem.asObject();
+                            if (CompObj == nullptr)
+                            {
+                                return std::unexpected(makeMgrErr(TargetTriple, "invalid companion item in delivery_manifest.json"));
+                            }
+                            INK_TRY(verifyManifestFileEntry(GenDir, formats::getStringOr(*CompObj, "path"), formats::getStringOr(*CompObj, "sha256"), TargetTriple));
+                        }
+                    }
+                }
+            }
+            return {};
+        }
+
+        std::expected<void, core::Diagnostic> unpackArchiveToDirectory(const fs::path& ArchivePath, const fs::path& DestDir, std::string_view TargetTriple)
+        {
+            core::SubprocessOptions Opts;
+            Opts.Executable = core::validatedPath("tar");
+            Opts.Args = {"-xf", toUtf8Path(ArchivePath), "-C", toUtf8Path(DestDir)};
+            Opts.ResolveInPath = true;
+            Opts.CaptureStdout = true;
+            Opts.MergeStderrIntoStdout = true;
+            Opts.NoWindow = true;
+            const auto Res = core::runSubprocess(Opts);
+            if (Res.SpawnFailed || Res.ExitCode != 0)
+            {
+                std::string Detail = Res.ErrorMessage.empty() ? Res.Stdout : Res.ErrorMessage;
+                return std::unexpected(makeMgrErr(TargetTriple, "failed unpacking sysroot archive '" + toUtf8Path(ArchivePath) + "'" + (Detail.empty() ? "" : ": " + Detail)));
+            }
+            return {};
+        }
     } // namespace
 
-    struct SysrootGenerationLease::State
+    SysrootGenerationLease::SysrootGenerationLease(core::SysrootGenerationLease Inner) noexcept
+        : Inner(std::move(Inner))
     {
-            std::string GenDir;
-            std::string GenId;
-            fs::path LeaseFile;
-            core::ScopedFileLock LeaseLock;
-            bool Active = false;
-    };
-
-    SysrootGenerationLease::~SysrootGenerationLease()
-    {
-        release();
     }
+
+    SysrootGenerationLease::~SysrootGenerationLease() = default;
 
     SysrootGenerationLease::SysrootGenerationLease(SysrootGenerationLease&& Other) noexcept = default;
-    SysrootGenerationLease& SysrootGenerationLease::operator=(SysrootGenerationLease&& Other) noexcept
-    {
-        if (this != &Other)
-        {
-            release();
-            Impl = std::move(Other.Impl);
-        }
-        return *this;
-    }
+    SysrootGenerationLease& SysrootGenerationLease::operator=(SysrootGenerationLease&& Other) noexcept = default;
 
     std::expected<SysrootGenerationLease, core::Diagnostic> SysrootGenerationLease::acquire(const ToolchainRegistry& Registry, std::string_view ToolchainName, std::string_view TargetTriple)
     {
@@ -145,75 +290,32 @@ namespace ink::toolchain::manager
 
     std::expected<SysrootGenerationLease, core::Diagnostic> SysrootGenerationLease::acquireForDirectory(const fs::path& TargetDir)
     {
-        const std::string TargetTriple = toUtf8Path(TargetDir.filename());
-        auto Lock = core::ScopedFileLock::acquireExclusive(TargetDir / ".sysroot.lock");
-        if (!Lock)
+        auto Acquired = core::SysrootGenerationLease::acquireForDirectory(TargetDir);
+        if (!Acquired)
         {
-            return std::unexpected(makeMgrErr(TargetTriple, "failed acquiring sysroot lock"));
+            return std::unexpected(std::move(Acquired.error()));
         }
-        const fs::path CurPtr = TargetDir / "current.generation";
-        auto CurText = core::readFileText(CurPtr);
-        if (!CurText)
-        {
-            return std::unexpected(makeMgrErr(TargetTriple, "no active target sysroot generation"));
-        }
-        std::string GenId = *CurText;
-        if (const auto Nl = GenId.find('\n'); Nl != std::string::npos)
-        {
-            GenId.resize(Nl);
-        }
-        while (!GenId.empty() && (GenId.back() == '\r' || GenId.back() == '\n' || GenId.back() == ' '))
-        {
-            GenId.pop_back();
-        }
-        if (!GenId.starts_with("gen_") || GenId.find_first_not_of("0123456789abcdefgn_") != std::string::npos)
-        {
-            return std::unexpected(makeMgrErr(TargetTriple, "invalid active sysroot generation selector"));
-        }
-        const fs::path GenDir = TargetDir / ".generations" / core::validatedPath(GenId);
-        std::error_code Ec;
-        if (GenId.empty() || !fs::is_directory(GenDir, Ec))
-        {
-            return std::unexpected(makeMgrErr(TargetTriple, "active sysroot generation directory '" + GenId + "' is missing"));
-        }
-        const fs::path LeasesDir = GenDir / ".leases";
-        fs::create_directories(LeasesDir, Ec);
-        const auto Stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-        const fs::path LeaseFile = LeasesDir / ("lease_" + std::to_string(core::currentProcessId()) + "_" + std::to_string(Stamp) + "_" + std::to_string(GenNonce.fetch_add(1U)) + ".lock");
-        auto LeaseLock = core::ScopedFileLock::acquireExclusive(LeaseFile);
-        if (!LeaseLock)
-        {
-            return std::unexpected(makeMgrErr(TargetTriple, "cannot acquire sysroot lease lock"));
-        }
-        SysrootGenerationLease Lease;
-        Lease.Impl = std::make_unique<State>(State{toUtf8Path(GenDir), std::move(GenId), LeaseFile, std::move(*LeaseLock), true});
-        return Lease;
+        return SysrootGenerationLease(std::move(*Acquired));
     }
 
     std::string_view SysrootGenerationLease::generationDir() const noexcept
     {
-        return Impl != nullptr ? std::string_view(Impl->GenDir) : std::string_view{};
+        return Inner.generationDir();
     }
 
     std::string_view SysrootGenerationLease::generationId() const noexcept
     {
-        return Impl != nullptr ? std::string_view(Impl->GenId) : std::string_view{};
+        return Inner.generationId();
     }
 
     bool SysrootGenerationLease::isActive() const noexcept
     {
-        return Impl != nullptr && Impl->Active;
+        return Inner.isActive();
     }
 
     void SysrootGenerationLease::release() noexcept
     {
-        if (Impl != nullptr && Impl->Active)
-        {
-            Impl->LeaseLock.release();
-            std::error_code Ec;
-            fs::remove(Impl->LeaseFile, Ec);
-            Impl->Active = false;
-        }
+        Inner.release();
     }
 
     SysrootInstaller::SysrootInstaller(ToolchainRegistry& Registry)
@@ -279,12 +381,17 @@ namespace ink::toolchain::manager
         }
         else
         {
-            fs::copy_file(SrcPath, GenDir / SrcPath.filename(), fs::copy_options::overwrite_existing, Ec);
-            if (Ec)
+            if (auto Unpacked = unpackArchiveToDirectory(SrcPath, GenDir, TargetTriple); !Unpacked)
             {
                 fs::remove_all(GenDir, Ec);
-                return std::unexpected(makeMgrErr(TargetTriple, "failed copying sysroot archive: " + Ec.message()));
+                return std::unexpected(std::move(Unpacked.error()));
             }
+        }
+
+        if (auto ManifestOk = verifyUnpackedDeliveryManifest(GenDir, TargetTriple); !ManifestOk)
+        {
+            fs::remove_all(GenDir, Ec);
+            return std::unexpected(std::move(ManifestOk.error()));
         }
 
         if (const auto Published = atomicWriteText(TargetDir / "current.generation", GenId + "\n", TargetTriple); !Published)

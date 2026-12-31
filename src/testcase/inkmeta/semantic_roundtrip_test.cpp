@@ -72,7 +72,7 @@ namespace ink::inkmeta::test
                 std::array<std::uint8_t, 16> BuildUuid{};
         };
 
-        std::expected<PublishedPackageResult, std::string> compileAndPublishPackage(const std::filesystem::path& OutDir, std::string_view PackageName, std::string_view ModulePath, std::string SourceCode, const target::TargetContext& Target, PackageStoreRegistry* ExistingDeps = nullptr, std::span<const core::Diagnostic> WarningsToSave = {}, const BuildInputSummary* Inputs = nullptr, const BackendBuildKey* BackendOverride = nullptr, std::span<const GeneratedLinkSymbol> GenSymbols = {})
+        std::expected<PublishedPackageResult, std::string> compileAndPublishPackage(const std::filesystem::path& OutDir, std::string_view PackageName, std::string_view ModulePath, std::string SourceCode, const target::TargetContext& Target, PackageStoreRegistry* ExistingDeps = nullptr, std::span<const core::Diagnostic> WarningsToSave = {}, const BuildInputSummary* Inputs = nullptr, const BackendBuildKey* BackendOverride = nullptr, std::span<const GeneratedLinkSymbol> GenSymbols = {}, std::optional<frontend::preprocessor::PreprocessorEnvDigest> PreprocDigest = std::nullopt)
         {
             core::SourceManager Sources;
             core::DiagnosticEngine Diags(Sources);
@@ -92,6 +92,7 @@ namespace ink::inkmeta::test
             Opts.Mode = sema::BootstrapMode::NoCore;
             Opts.PackageRootDir = ink::test::pathString(OutDir);
             sema::SemaSession Session(SemaCtx, Target, Opts);
+            Session.setPreprocEnvDigest(PreprocDigest);
             sema::bindTestBuiltins(Session);
 
             PackageStoreRegistry LocalRegistry;
@@ -324,7 +325,10 @@ public func useLib(p: libpkg.Pair) -> i32
         SavedWarn.Arguments.push_back({core::DiagnosticArgumentName::SymbolName, std::string("unused_x")});
         const std::array<core::Diagnostic, 1> Warnings = {SavedWarn};
 
-        auto Published = compileAndPublishPackage(Temp.path(), "cachepkg", "cachepkg", SrcText, Target, nullptr, Warnings, &Inputs, &Backend);
+        frontend::preprocessor::PreprocessorEnvDigest EnvDigest;
+        EnvDigest.Sha256 = core::sha256(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>("preproc-env-v1"), 14U));
+
+        auto Published = compileAndPublishPackage(Temp.path(), "cachepkg", "cachepkg", SrcText, Target, nullptr, Warnings, &Inputs, &Backend, {}, EnvDigest);
         ASSERT_TRUE(Published.has_value()) << Published.error();
 
         PackageStoreRegistry Reg;
@@ -339,6 +343,7 @@ public func useLib(p: libpkg.Pair) -> i32
         SOpts.CurrentPackageName = "cachepkg";
         SOpts.Mode = sema::BootstrapMode::NoCore;
         sema::SemaSession Session(Sc, Target, SOpts);
+        Session.setPreprocEnvDigest(EnvDigest);
 
         const PackageResourceRootMap RootMap;
         const PackageStoreRegistry EmptyDeps;
@@ -348,6 +353,13 @@ public func useLib(p: libpkg.Pair) -> i32
         auto Hit = Verifier.verifyBuildInputs(**Store, Inputs, EmptyFeats);
         ASSERT_TRUE(Hit.has_value());
         EXPECT_TRUE(*Hit);
+
+        // Dual-nullopt or missing PreprocEnvDigest must reject incremental reuse (schema.md#arch-inkmeta-reuse).
+        Session.setPreprocEnvDigest(std::nullopt);
+        auto MissNoDigest = Verifier.verifyTargetAndPreprocCompatibility(**Store, true);
+        ASSERT_TRUE(MissNoDigest.has_value());
+        EXPECT_FALSE(*MissNoDigest);
+        Session.setPreprocEnvDigest(EnvDigest);
 
         auto CanReuse = Verifier.canReuseCodeArtifact(**Store, Backend, CompanionArtifactKind::ObjectFile);
         ASSERT_TRUE(CanReuse.has_value());
@@ -417,14 +429,15 @@ public func exported_fn(x: i32) -> i32
         auto PubB = compileAndPublishPackage(Temp.path(), "pkgb", "pkgb", ExportSrc, Target);
         ASSERT_TRUE(PubB.has_value()) << PubB.error();
 
-        // Single package with Static RelocModel fails when RequirePic = true.
+        // Single package with Static RelocModel fails with INK-M0003 (IncompatibleDependency) when RequirePic = true.
         {
             PackageStoreRegistry RegStatic;
             ASSERT_TRUE(RegStatic.loadAndRegisterPackage("pkga", PubA->MetaPath, true).has_value());
             auto PicCheck = ProgramLinkVerifier::verify(RegStatic, Target, {}, true);
             ASSERT_FALSE(PicCheck.has_value());
-            ASSERT_TRUE(std::holds_alternative<ProgramLinkConflict>(PicCheck.error()));
-            EXPECT_NE(std::get<ProgramLinkConflict>(PicCheck.error()).Description.find("non-PIC"), std::string::npos);
+            ASSERT_TRUE(std::holds_alternative<MetaError>(PicCheck.error()));
+            EXPECT_EQ(std::get<MetaError>(PicCheck.error()).Kind, MetaErrorKind::IncompatibleDependency);
+            EXPECT_NE(std::get<MetaError>(PicCheck.error()).Message.find("non-PIC"), std::string::npos);
         }
 
         // Two packages exporting the same C link symbol must report ProgramLinkConflict.
@@ -608,5 +621,75 @@ public func exported_fn(x: i32) -> i32
             ASSERT_FALSE(Dec.has_value());
             EXPECT_EQ(Dec.error().Kind, MetaErrorKind::InvalidRecordPayload);
         }
+    }
+
+    // Verify true lazy loading skips CheckedHirEvalBody and TemplateAstBody on runtime-only calls, and verify BackendBuildKey canonicalizes MachineFeatures.
+    TEST(InkMetaSemanticRoundTripTest, LazyLoadingSkipsUnusedEvalBodiesAndCanonicalizesFeatures)
+    {
+        BackendBuildKey KeyA;
+        KeyA.OptLevel = codegen::CodeGenOptLevel::O2;
+        KeyA.MachineFeatures = {"sse4.2", "avx2", "sse4.2"};
+        BackendBuildKey KeyB;
+        KeyB.OptLevel = codegen::CodeGenOptLevel::O2;
+        KeyB.MachineFeatures = {"avx2", "sse4.2"};
+        EXPECT_EQ(KeyA, KeyB);
+        EXPECT_EQ(KeyA.canonicalDigest(), KeyB.canonicalDigest());
+
+        ink::test::TemporaryDirectory Temp;
+        ASSERT_FALSE(Temp.path().empty());
+        const target::TargetContext Target = target::TargetContext::native();
+
+        const std::string LibCode = R"(
+public func add(a: i32, b: i32) -> i32
+{
+    return a + b;
+}
+
+public comptime func unusedComptime(x: i32) -> i32
+{
+    return x * 2;
+}
+)";
+        auto Published = compileAndPublishPackage(Temp.path(), "lazypkg", "lazypkg", LibCode, Target);
+        ASSERT_TRUE(Published.has_value()) << Published.error();
+
+        PackageStoreRegistry Reg;
+        auto Store = Reg.loadAndRegisterPackage("lazypkg", Published->MetaPath, true);
+        ASSERT_TRUE(Store.has_value()) << Store.error().Message;
+
+        core::SourceManager Sm;
+        core::DiagnosticEngine De(Sm);
+        core::CollectingDiagnosticConsumer Collector;
+        core::ScopedDiagnosticConsumer Scope(De, Collector);
+        frontend::FrontendContext Fe(Sm, De);
+        sema::SemaContext Sc(Fe, core::SemaConfigLimits{});
+        sema::SemaSessionOptions Opts;
+        Opts.CurrentPackageName = "caller";
+        Opts.Mode = sema::BootstrapMode::NoCore;
+        sema::SemaSession Session(Sc, Target, Opts);
+        sema::bindTestBuiltins(Session);
+        ASSERT_TRUE((*Store)->attachModulesToSession(Session).has_value());
+
+        const std::string CallerCode = R"(
+import lazypkg;
+
+public func run(x: i32) -> i32
+{
+    return lazypkg.add(x, 1);
+}
+)";
+        auto Parsed = parseSourceModule(Fe, Target, "caller.ink", CallerCode);
+        ASSERT_TRUE(Parsed.has_value());
+        auto Mod = Session.registerSourceModule("caller", "caller", "caller.ink", false, Parsed->Source, Parsed->Root);
+        ASSERT_TRUE(Mod.has_value());
+
+        sema::SemaDriver Driver(Session);
+        const std::array<sema::ModuleId, 1> Mods = {*Mod};
+        auto Out = Driver.compilePackage(Mods);
+        ASSERT_TRUE(Out.Succeeded);
+        EXPECT_FALSE(Collector.hasErrors());
+        // Calling runtime-only lazypkg.add must not eagerly decode unusedComptime's CheckedHirEvalBody.
+        EXPECT_EQ((*Store)->decodedHirBodyCount(), 0U);
+        EXPECT_EQ((*Store)->decodedTemplateCount(), 0U);
     }
 } // namespace ink::inkmeta::test

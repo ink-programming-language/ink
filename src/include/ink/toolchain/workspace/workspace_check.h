@@ -28,6 +28,16 @@
 #include <unordered_map>
 #include <vector>
 
+namespace ink::inkmeta
+{
+    class PackageStoreRegistry;
+} // namespace ink::inkmeta
+
+namespace ink::sema
+{
+    class MemberBindingObserver;
+} // namespace ink::sema
+
 namespace ink::toolchain::workspace
 {
     struct SnapshotIdentity
@@ -80,6 +90,33 @@ namespace ink::toolchain::workspace
             }
     };
 
+    struct PublishedRecordOrigin
+    {
+            std::array<std::uint8_t, 16> BuildUuid{};
+            std::uint8_t SectionKind = 0U;
+            std::uint32_t RecordIndex = 0U;
+
+            bool operator==(const PublishedRecordOrigin&) const noexcept = default;
+    };
+
+    struct PublishedDeclOrigin
+    {
+            std::array<std::uint8_t, 16> BuildUuid{};
+            std::string ModulePath;
+            std::vector<std::uint8_t> StableDeclKey;
+
+            bool operator==(const PublishedDeclOrigin&) const noexcept = default;
+    };
+
+    struct PublishedHygieneMarkOrigin
+    {
+            std::array<std::uint8_t, 16> BuildUuid{};
+            bool IsExpansionMark = false;
+            std::uint32_t OriginMarkValue = 0U;
+
+            bool operator==(const PublishedHygieneMarkOrigin&) const noexcept = default;
+    };
+
     // Frozen reverse origin table recorded when sealing a CheckedPackage so forwarded items retain original snapshot identity.
     struct FrozenOriginTable
     {
@@ -91,6 +128,12 @@ namespace ink::toolchain::workspace
             std::unordered_map<sema::CodeFragmentId, SnapshotOriginRef> CodeFragmentOrigins;
             std::unordered_map<sema::StageViewId, SnapshotOriginRef> StageViewOrigins;
             std::unordered_map<sema::HygieneId, SnapshotOriginRef> HygieneOrigins;
+            std::unordered_map<hir::DefId, PublishedDeclOrigin, hir::DefIdHash> PublishedDeclOrigins;
+            std::unordered_map<std::uint32_t, PublishedRecordOrigin> PublishedReadonlySlotOrigins;
+            std::unordered_map<std::uint32_t, PublishedRecordOrigin> PublishedAttrRecordSlotOrigins;
+            std::unordered_map<sema::CodeFragmentId, PublishedRecordOrigin> PublishedCodeFragmentOrigins;
+            std::unordered_map<std::uint32_t, PublishedHygieneMarkOrigin> PublishedScopeMarkOrigins;
+            std::unordered_map<std::uint32_t, PublishedHygieneMarkOrigin> PublishedExpansionMarkOrigins;
 
             SnapshotOriginRef originOfDecl(hir::DefId Def) const noexcept;
             SnapshotOriginRef originOfReadonlySlot(std::uint32_t SlotId) const noexcept;
@@ -167,6 +210,7 @@ namespace ink::toolchain::workspace
             std::expected<sema::StageViewId, sema::ModuleLoadError> importStageView(const CheckedPackage& SourceSnapshot, sema::StageViewId UpstreamViewId);
             std::expected<const hir::HirFuncBody*, sema::ModuleLoadError> importFuncBody(const CheckedPackage& SourceSnapshot, const hir::HirFuncBody* UpstreamBody);
 
+            void bindPublishedRegistry(inkmeta::PackageStoreRegistry* Registry) noexcept;
             FrozenOriginTable freezeOrigins(std::uint64_t NewSnapshotId) const;
 
         private:
@@ -195,6 +239,7 @@ namespace ink::toolchain::workspace
             std::shared_ptr<const sema::LintRegistry> ValidatedLints;
             std::unordered_map<std::string, PackageFileGrant> BuildFileAccess;
             std::optional<frontend::preprocessor::PreprocessorStandardOptions> Preprocessor;
+            sema::MemberBindingObserver* MemberObserver = nullptr;
     };
 
     using CheckedPackages = std::unordered_map<std::uint32_t, std::shared_ptr<const CheckedPackage>>;

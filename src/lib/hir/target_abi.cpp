@@ -144,6 +144,7 @@ namespace ink::hir
         else
         {
             Out.ReturnType.Form = PhysicalType::Kind::Aggregate;
+            Out.ReturnType.IsPacked = Agg.ReturnIsPacked;
             Out.ReturnType.Elements = std::move(Agg.Components);
         }
         return true;

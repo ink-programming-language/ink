@@ -49,6 +49,7 @@ namespace ink::sema
             std::function<hir::TypeId(const frontend::ast::TypeNode*, ScopeId)> ResolveParameterType;
             std::function<std::optional<std::pair<hir::TypeId, const hir::MonomorphKey*>>(hir::DefId, const frontend::ast::AttrItem&, ScopeId, core::SourceId, bool)> ResolveGenericAttrRecord;
             std::function<std::optional<hir::ConstValId>(const ComptimeValue&, hir::TypeId, core::SourceId, core::SourceRange)> MaterializeRuntimeTag;
+            std::function<bool(hir::TypeId, core::SourceId, core::SourceRange)> CheckReadonlySharedTypeAdmissible;
     };
 
     class AttributeResolver final
@@ -67,7 +68,10 @@ namespace ink::sema
 
             // Compute effective allow lint mask from evaluated #[allow(...)] items while diagnosing unknown lints under outer mask.
             std::uint64_t collectAllowLintMask(std::span<const AppliedAttribute> Attrs) const;
-            // Record extension lint suppression rules (e.g. #[allow(all)] or #[allow(ext_rule)]) for a given site.
+            // Collect extension lint names and explicit `all` flag from evaluated #[allow(...)] items.
+            ExtensionAllowState collectExtensionAllows(std::span<const AppliedAttribute> Attrs) const;
+            // Record extension lint suppression rules (e.g. #[allow(all)] or #[allow(ext_rule)]) for a given site,
+            // merging any active enclosing lexical extension allow scopes.
             void recordAllowScopes(ExtensionLintSite Site, std::span<const AppliedAttribute> Attrs) const;
 
         private:

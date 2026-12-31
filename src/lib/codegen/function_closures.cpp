@@ -225,7 +225,8 @@ namespace ink::codegen
             ResultAddress ParamSlot;
             if (SrcMap.Role == hir::LoweredParamRole::IndirectOwnedParamPtr || SrcMap.Role == hir::LoweredParamRole::IndirectCallerCopyPtr || SrcMap.Role == hir::LoweredParamRole::IndirectByValPtr || SrcMap.Role == hir::LoweredParamRole::IndirectTransferParamPtr)
             {
-                ParamSlot = {WrapperFn.getArg(SrcMap.FirstLlvmArgIndex), alignmentOfType(ParamTy)};
+                const std::uint64_t SrcAlign = WrapperAbi.Physical.Params[SrcMap.FirstLlvmArgIndex].ExplicitAlign;
+                ParamSlot = {WrapperFn.getArg(SrcMap.FirstLlvmArgIndex), SrcAlign > 0U ? llvm::Align(SrcAlign) : alignmentOfType(ParamTy)};
             }
             else
             {
@@ -443,12 +444,19 @@ namespace ink::codegen
                             const auto* ClosureHdr = Session.findLoadedDeclHeader(Item.TargetDef);
                             if (ClosureHdr && ClosureHdr->IsAsync && Item.StorageMode != ClosureStorageMode::ZeroCapture)
                             {
-                                // For an async capturing closure called normally (non-move), copy the environment into a temporary slot
-                                // before passing to the coroutine factory (which copies/transfers into the coroutine frame).
-                                const auto TempEnv = temporaryStorage(Item.ClosureOrFuncType, "async.env_copy");
-                                if (TempEnv.Address && emitCopy(Item.ClosureOrFuncType, {EnvPtr, alignmentOfType(Item.ClosureOrFuncType)}, TempEnv, Builder))
+                                // For an async capturing closure called normally (non-move), allocate a heap transfer slot
+                                // and copy the environment into it; the coroutine factory adopts ownership and frees it at terminal state.
+                                const auto* Layout = Session.layoutTable().findLayout(Item.ClosureOrFuncType);
+                                auto* Allocate = getOrDeclareRuntime(hir::runtime::HeapAlloc);
+                                if (Layout && Allocate)
                                 {
-                                    Ok = emitForwardingCall(*Item.InvokeFn, *InvokeAbi, ClosureBodyFn, *ClosureInfo.FuncSig, true, TempEnv.Address, Builder);
+                                    auto* HeapEnv = allocateHeapStorage(Allocate, Abi.pointerSizedIntType(), *Layout, Builder);
+                                    emitTrapIf(Builder.CreateIsNull(HeapEnv), hir::HirTrapKind::OutOfMemory, "async.env_copy.oom", "async.env_copy.ready", Builder);
+                                    const ResultAddress HeapDest{HeapEnv, llvm::Align(Layout->ByteAlign)};
+                                    if (emitCopy(Item.ClosureOrFuncType, {EnvPtr, alignmentOfType(Item.ClosureOrFuncType)}, HeapDest, Builder))
+                                    {
+                                        Ok = emitForwardingCall(*Item.InvokeFn, *InvokeAbi, ClosureBodyFn, *ClosureInfo.FuncSig, true, HeapEnv, Builder);
+                                    }
                                 }
                             }
                             else
@@ -503,17 +511,23 @@ namespace ink::codegen
                     llvm::Value* StoragePtr = Item.TakeInvokeFn->getArg(InvokeAbi->ClosureEnvArgIndex);
                     const auto& ClosureInfo = Session.typeTable().get(Item.ClosureOrFuncType);
                     auto* ClosureBodyFn = ClosureInfo.FuncSig ? getOrDeclareFunction(Item.TargetDef, Item.InstanceKey, *ClosureInfo.FuncSig, sema::MachineLinkageKind::ExternalDecl, 0U, hir::SynthLifecycleTag::None, true) : nullptr;
-                    llvm::Value* EnvPtr = Item.StorageMode == ClosureStorageMode::Heap ? static_cast<llvm::Value*>(Builder.CreateAlignedLoad(Builder.getPtrTy(), StoragePtr, llvm::Align(Session.target().pointerAlignment()), "closure.take_env")) : StoragePtr;
                     const auto* Layout = Session.layoutTable().findLayout(Item.ClosureOrFuncType);
-                    auto* FreeFn = Item.StorageMode == ClosureStorageMode::Heap ? getOrDeclareRuntime(hir::runtime::HeapFree) : nullptr;
-                    auto FreeHeapShell = [&](llvm::IRBuilder<>& CleanupBuilder)
+                    llvm::Value* TransferEnvPtr = nullptr;
+                    if (Item.StorageMode == ClosureStorageMode::Heap)
                     {
-                        if (Item.StorageMode == ClosureStorageMode::Heap && Layout && FreeFn)
+                        // Heap-backed closure storage is transferred directly to the coroutine factory without freeing here.
+                        TransferEnvPtr = Builder.CreateAlignedLoad(Builder.getPtrTy(), StoragePtr, llvm::Align(Session.target().pointerAlignment()), "closure.take_env");
+                    }
+                    else if (Item.StorageMode == ClosureStorageMode::Inline && Layout)
+                    {
+                        if (auto* Allocate = getOrDeclareRuntime(hir::runtime::HeapAlloc))
                         {
-                            freeHeapStorage(FreeFn, Abi.pointerSizedIntType(), *Layout, EnvPtr, CleanupBuilder);
+                            TransferEnvPtr = allocateHeapStorage(Allocate, Abi.pointerSizedIntType(), *Layout, Builder);
+                            emitTrapIf(Builder.CreateIsNull(TransferEnvPtr), hir::HirTrapKind::OutOfMemory, "closure.take_env.oom", "closure.take_env.ready", Builder);
+                            Builder.CreateMemCpy(TransferEnvPtr, llvm::Align(Layout->ByteAlign), StoragePtr, llvm::Align(Layout->ByteAlign), Layout->ByteSize);
                         }
-                    };
-                    const bool Ok = ClosureBodyFn != nullptr && emitForwardingCall(*Item.TakeInvokeFn, *InvokeAbi, ClosureBodyFn, *ClosureInfo.FuncSig, true, EnvPtr, Builder, FreeHeapShell);
+                    }
+                    const bool Ok = ClosureBodyFn != nullptr && TransferEnvPtr != nullptr && emitForwardingCall(*Item.TakeInvokeFn, *InvokeAbi, ClosureBodyFn, *ClosureInfo.FuncSig, true, TransferEnvPtr, Builder);
                     ActiveFunction = nullptr;
                     INK_RETURN_IF(!Ok || Failed, false);
                 }

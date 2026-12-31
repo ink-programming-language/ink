@@ -83,6 +83,7 @@ namespace ink::toolchain::workspace
     {
             std::size_t PackageCount = 0U;
             std::string OutputDir;
+            std::string OfflineConfigSnippet;
     };
 
     std::expected<VendorResult, core::Diagnostic> vendorWorkspacePackages(const WorkspaceGraph& Graph, const VendorOptions& Options);

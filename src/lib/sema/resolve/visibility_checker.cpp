@@ -54,7 +54,17 @@ namespace ink::sema
         const SemDeclHeader* Header = Session.findLoadedDeclHeader(TargetDecl);
         INK_RETURN_IF(Header == nullptr, false);
         const ModuleId TargetModule{TargetDecl.ModuleIndex};
-        INK_RETURN_IF(Access.IsComptimeDefinitionSiteAccess && Access.DefinitionSiteOriginModule == TargetModule && Header->IsComptime, true);
+        if (Access.IsComptimeDefinitionSiteAccess && Access.DefinitionSiteOriginModule == TargetModule)
+        {
+            if (Header->IsComptime || Header->Kind == SemDeclKind::Attribute || Header->Kind == SemDeclKind::Decorator)
+            {
+                return true;
+            }
+            if (const auto NomTy = Session.typeTable().findNominal(TargetDecl, nullptr); NomTy.has_value() && hir::hasTypeFlag(Session.typeTable().get(*NomTy).Flags, hir::TypeFlags::IsComptimeOnly))
+            {
+                return true;
+            }
+        }
         INK_RETURN_IF(Access.FromModule == TargetModule, true);
         return Header->Visibility == frontend::ast::VisibilityKind::Public || (Access.IsAdoptedInterfaceDefault && isPublicMethod(Session, TargetDecl, Access));
     }

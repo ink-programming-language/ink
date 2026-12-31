@@ -562,7 +562,7 @@ namespace ink::toolchain::workspace
             return utf8Path(CachedFile);
         }
 
-        std::string computePackageFingerprint(const PackageNode& Node, bool IsExecutableRoot, const ProfileSpec& Profile, const driver::ResolvedTargetSpec& Target, const core::SemaConfigLimits& Limits, const PackageFileGrant& EffectiveGrant, const BuildPlanOptions& Options, const std::vector<std::pair<std::string, std::string>>& DirectDepFingerprints)
+        std::string computePackageFingerprint(const PackageNode& Node, bool IsExecutableRoot, const ProfileSpec& Profile, const driver::ResolvedTargetSpec& Target, const core::FrontendConfigLimits& FrontendLimits, const core::SemaConfigLimits& Limits, const core::Version& InkVersion, const PackageFileGrant& EffectiveGrant, const BuildPlanOptions& Options, const std::vector<std::pair<std::string, std::string>>& DirectDepFingerprints)
         {
             core::Sha256Hasher Hasher;
             const auto HashStr = [&](std::string_view S)
@@ -576,26 +576,38 @@ namespace ink::toolchain::workspace
                 Hasher.update(core::littleEndianBytes(V));
             };
 
+            const driver::CrateType EffectiveCrate = IsExecutableRoot ? driver::CrateType::Bin : (Node.Manifest.Kind == driver::CrateType::Bin ? driver::CrateType::Lib : Node.Manifest.Kind);
+            const codegen::RelocModelKind ConcreteReloc = Profile.RelocModel != codegen::RelocModelKind::Default ? Profile.RelocModel : (EffectiveCrate == driver::CrateType::Dylib ? codegen::RelocModelKind::PIC : codegen::resolveDefaultRelocModel(Profile.RelocModel, Target.Target));
+
             HashStr(Node.Manifest.Name);
             HashStr(Node.Manifest.Version.toString());
+            HashStr(core::DefaultInkVersion.toString());
+            HashStr(InkVersion.toString());
             HashU64(IsExecutableRoot ? 1ULL : 0ULL);
             HashU64(Node.IsUnitTestBuild ? 1ULL : 0ULL);
             HashStr(driver::driverBuildModeName(Profile.BuildModeValue));
             HashStr(codegen::codeGenOptLevelName(Profile.OptLevel));
             HashStr(codegen::debugInfoLevelName(Profile.DebugInfo));
-            HashStr(codegen::relocModelKindName(Profile.RelocModel));
+            HashStr(codegen::relocModelKindName(ConcreteReloc));
             HashStr(codegen::codeModelKindName(Profile.CodeModel));
             HashU64(Profile.StripSymbols ? 1ULL : 0ULL);
 
             HashStr(Target.NormalizedTriple);
             HashStr(LockfileManager::formatTargetKey(Target.Target));
-            HashStr(Options.TargetSpec.Cpu);
-            HashU64(Options.TargetSpec.MachineFeatures.size());
-            for (const auto& F : Options.TargetSpec.MachineFeatures)
+            HashStr(Target.Target.cpu());
+            HashU64(Target.Target.machineFeatures().size());
+            for (const auto& F : Target.Target.machineFeatures())
+            {
+                HashStr(F);
+            }
+            HashU64(Target.Target.enabledFeatures().size());
+            for (const auto& F : Target.Target.enabledFeatures())
             {
                 HashStr(F);
             }
 
+            HashU64(FrontendLimits.PreprocessorMaxNestingDepth);
+            HashU64(FrontendLimits.ParserMaxRecursionDepth);
             HashU64(Limits.ComptimeMaxSteps);
             HashU64(Limits.ComptimeMaxCallDepth);
             HashU64(Limits.ComptimeMaxHeapBytes);
@@ -2204,7 +2216,7 @@ namespace ink::toolchain::workspace
                     DepFps.emplace_back(Graph.Nodes[DepIdx].Manifest.Name, FingerprintsByNode[DepIdx]);
                 }
                 const bool IsExecRoot = Node.IsSelectedRoot && !Node.IsUnitTestBuild && Node.Manifest.Kind == driver::CrateType::Bin;
-                Node.FingerprintHex = computePackageFingerprint(Node, IsExecRoot, Graph.EffectiveProfile, Graph.EffectiveTarget, ResolvedLimits->Sema, Graph.BuildFileAccess[Node.Manifest.Name], In.Options, DepFps);
+                Node.FingerprintHex = computePackageFingerprint(Node, IsExecRoot, Graph.EffectiveProfile, Graph.EffectiveTarget, ResolvedLimits->Frontend, ResolvedLimits->Sema, ResolvedLimits->InkVersion, Graph.BuildFileAccess[Node.Manifest.Name], In.Options, DepFps);
                 FingerprintsByNode.emplace(NodeIdx, Node.FingerprintHex);
 
                 // Build lockfile entry for this package in this scope.
@@ -2680,9 +2692,9 @@ namespace ink::toolchain::workspace
                     }
                 }
             }
-            else if (Options.WriteLockfile || !Options.ManifestContentOverrides.empty())
+            else if (Options.WriteLockfile || (Options.CommitManifestOverrides && !Options.ManifestContentOverrides.empty()))
             {
-                const bool NeedsWrite = !ExistingLock.has_value() || (*ExistingLock != ProposedLock) || !Options.ManifestContentOverrides.empty();
+                const bool NeedsWrite = !ExistingLock.has_value() || (*ExistingLock != ProposedLock) || (Options.CommitManifestOverrides && !Options.ManifestContentOverrides.empty());
                 if (NeedsWrite)
                 {
                     INK_TRY_ASSIGN(const auto CommitStatus, LockfileManager::commit(LockfilePath, Baseline, ProposedLock, ReadScopes, Options.ManifestContentOverrides));

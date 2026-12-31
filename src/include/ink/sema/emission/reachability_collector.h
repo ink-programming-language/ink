@@ -162,7 +162,7 @@ namespace ink::sema
             std::optional<ResolvedGlobalAllocator> BoundGlobalAllocator;
     };
 
-    std::vector<CompactSymbol> collectCompactSymbols(const SemaSession& Session, const SymbolMangler& Mangler, std::span<const EmittedSymbolPlan> Plans);
+    std::vector<CompactSymbol> collectCompactSymbols(const SemaSession& Session, const SymbolMangler& Mangler, std::span<const EmittedSymbolPlan> Plans, const ReachabilityCollector* Reachability = nullptr, std::span<const ModuleId> PackageModules = {});
 } // namespace ink::sema
 
 #endif

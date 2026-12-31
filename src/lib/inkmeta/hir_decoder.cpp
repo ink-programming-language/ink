@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <limits>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace ink::inkmeta::wire
 {
@@ -445,11 +446,89 @@ namespace ink::inkmeta::wire
             return std::nullopt;
         }
 
+        bool isReflectionIdentityRecordType(const sema::SemaSession& Session, hir::TypeId Type) noexcept
+        {
+            if (!Type.valid() || !Session.typeTable().contains(Type))
+            {
+                return false;
+            }
+            const auto& Entry = Session.typeTable().get(Type);
+            if (!Entry.NominalDef.valid())
+            {
+                return false;
+            }
+            static constexpr sema::WellKnownItemKind IdentityRecords[] = {
+                sema::WellKnownItemKind::AttrInfoStruct,
+                sema::WellKnownItemKind::FieldInfoStruct,
+                sema::WellKnownItemKind::MethodInfoStruct,
+                sema::WellKnownItemKind::VariantInfoStruct,
+                sema::WellKnownItemKind::TypeInfoStruct,
+                sema::WellKnownItemKind::FuncInfoStruct,
+                sema::WellKnownItemKind::FieldDeclInfoStruct,
+                sema::WellKnownItemKind::VariantDeclInfoStruct,
+                sema::WellKnownItemKind::FuncDeclInfoStruct,
+                sema::WellKnownItemKind::VarDeclInfoStruct,
+                sema::WellKnownItemKind::TypeDeclInfoStruct,
+                sema::WellKnownItemKind::WrapFuncInfoStruct,
+                sema::WellKnownItemKind::DeclInfoStruct,
+                sema::WellKnownItemKind::RuntimeTypeInfoStruct,
+                sema::WellKnownItemKind::RuntimeFieldInfoStruct,
+                sema::WellKnownItemKind::RuntimeMethodInfoStruct,
+                sema::WellKnownItemKind::RuntimeVariantInfoStruct,
+                sema::WellKnownItemKind::RuntimeTagInfoStruct,
+            };
+            for (const auto Kind : IdentityRecords)
+            {
+                if (const auto Wk = Session.wellKnownItems().tryGet(Kind); Wk && *Wk == Entry.NominalDef)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        std::vector<bool> collectQuotePlaceholderKinds(std::span<const frontend::ast::QuoteToken> RootTokens)
+        {
+            std::vector<bool> Kinds;
+            std::vector<std::pair<std::span<const frontend::ast::QuoteToken>, std::size_t>> Stack;
+            Stack.emplace_back(RootTokens, 0U);
+            while (!Stack.empty())
+            {
+                auto& [Span, Index] = Stack.back();
+                if (Index >= Span.size())
+                {
+                    Stack.pop_back();
+                    continue;
+                }
+                const auto& Tok = Span[Index++];
+                switch (Tok.kind())
+                {
+                case frontend::ast::QuoteTokenKind::Splice:
+                    Kinds.push_back(false);
+                    break;
+                case frontend::ast::QuoteTokenKind::DynamicIdent:
+                    Kinds.push_back(true);
+                    break;
+                case frontend::ast::QuoteTokenKind::SpliceBraceGroup:
+                case frontend::ast::QuoteTokenKind::EscapedSpliceGroup:
+                case frontend::ast::QuoteTokenKind::DelimitedGroup:
+                    if (const auto* Group = Tok.group())
+                    {
+                        Stack.emplace_back(Group->Children, 0U);
+                    }
+                    break;
+                default:
+                    break;
+                }
+            }
+            return Kinds;
+        }
+
         std::expected<hir::PartialMoveStep, MetaError> decodePartialMoveStep(const WireAtom& Atom, std::uint32_t SlotCount, std::string_view Path, MetaSectionKind Sec, std::uint32_t Rec)
         {
-            if (Atom.Tag != AtomTag::Record)
+            if (Atom.Tag != AtomTag::Record || Atom.asRecord().size() != 4U)
             {
-                return std::unexpected(makeWireError(Path, "PartialMoveStep must be a record", Sec, Rec));
+                return std::unexpected(makeWireError(Path, "PartialMoveStep must be a 4-field record", Sec, Rec));
             }
             const auto* KindF = findField(Atom.asRecord(), "Kind");
             const auto* OrdF = findField(Atom.asRecord(), "FieldOrTupleOrdinal");
@@ -523,9 +602,9 @@ namespace ink::inkmeta::wire
             Out.reserve(Atom.asSequence().size());
             for (const auto& Item : Atom.asSequence())
             {
-                if (Item.Tag != AtomTag::Record)
+                if (Item.Tag != AtomTag::Record || Item.asRecord().size() != 3U)
                 {
-                    return std::unexpected(makeWireError(Path, "StmtTemporaryCleanup entry must be a record", Sec, Rec));
+                    return std::unexpected(makeWireError(Path, "StmtTemporaryCleanup entry must be a 3-field record", Sec, Rec));
                 }
                 const auto* SlotF = findField(Item.asRecord(), "Slot");
                 const auto* FlagF = findField(Item.asRecord(), "ConditionFlag");
@@ -565,9 +644,9 @@ namespace ink::inkmeta::wire
             {
                 return hir::ResolvedMethodRef{};
             }
-            if (Atom.Tag != AtomTag::Record)
+            if (Atom.Tag != AtomTag::Record || Atom.asRecord().size() != 2U)
             {
-                return std::unexpected(makeWireError(Cb.ArtifactPath, "ResolvedMethodRef must be a record or null", Cb.Section, Cb.RecordIndex));
+                return std::unexpected(makeWireError(Cb.ArtifactPath, "ResolvedMethodRef must be a 2-field record or null", Cb.Section, Cb.RecordIndex));
             }
             const auto* DefF = findField(Atom.asRecord(), "MethodDef");
             const auto* InstF = findField(Atom.asRecord(), "InstanceKey");
@@ -609,9 +688,9 @@ namespace ink::inkmeta::wire
             };
             const auto ParseHeader = [&](const WireAtom& Atom) -> std::expected<Frame, MetaError>
             {
-                if (Atom.Tag != AtomTag::Record)
+                if (Atom.Tag != AtomTag::Record || Atom.asRecord().size() != 3U)
                 {
-                    return std::unexpected(makeWireError(Cb.ArtifactPath, "AssignmentUpdate must be a record", Cb.Section, Cb.RecordIndex));
+                    return std::unexpected(makeWireError(Cb.ArtifactPath, "AssignmentUpdate must be a 3-field record", Cb.Section, Cb.RecordIndex));
                 }
                 const auto* KindF = findField(Atom.asRecord(), "Kind");
                 const auto* MethodF = findField(Atom.asRecord(), "Method");
@@ -675,9 +754,9 @@ namespace ink::inkmeta::wire
 
         std::expected<hir::ConstructPlan, MetaError> decodeConstructPlan(const WireAtom& Atom, hir::HirArena& Arena, const HirDecodeCallbacks& Cb)
         {
-            if (Atom.Tag != AtomTag::Record)
+            if (Atom.Tag != AtomTag::Record || Atom.asRecord().size() != 7U)
             {
-                return std::unexpected(makeWireError(Cb.ArtifactPath, "ConstructPlan must be a record", Cb.Section, Cb.RecordIndex));
+                return std::unexpected(makeWireError(Cb.ArtifactPath, "ConstructPlan must be a 7-field record", Cb.Section, Cb.RecordIndex));
             }
             const auto* TargetF = findField(Atom.asRecord(), "TargetKind");
             const auto* InitF = findField(Atom.asRecord(), "InitKind");
@@ -844,6 +923,11 @@ namespace ink::inkmeta::wire
         {
             return std::unexpected(makeWireError(Cb.ArtifactPath, "unknown SynthTag or InlineHint in CheckedHirEvalBody", Cb.Section, Cb.RecordIndex, In.cursor()));
         }
+        const std::uint64_t ActiveLintMask = Session.allActiveLintBitsMask();
+        if ((AllowLintMask & ~ActiveLintMask) != 0ULL)
+        {
+            return std::unexpected(makeWireError(Cb.ArtifactPath, "CheckedHirEvalBody InheritedAllowLintMask sets unallocated lint bits", Cb.Section, Cb.RecordIndex));
+        }
 
         // Cross-check BodyLookupKey identity when requested.
         if (ExpectedKey.OwnerDef.valid() && (*OwnerDef != ExpectedKey.OwnerDef || InstanceKey != ExpectedKey.InstanceKey || WrapLayerDepth != ExpectedKey.WrapLayerDepth || *SynthTag != ExpectedKey.SynthTag))
@@ -970,6 +1054,10 @@ namespace ink::inkmeta::wire
         for (std::uint32_t I = 0U; I < SlotCount; ++I)
         {
             const auto& Fields = RawSlots[I];
+            if (Fields.size() != 11U)
+            {
+                return std::unexpected(makeWireError(Cb.ArtifactPath, "unexpected field count in HirLocalSlot", Cb.Section, Cb.RecordIndex));
+            }
             const auto* IdF = findField(Fields, "Id");
             const auto* KindF = findField(Fields, "Kind");
             const auto* NameF = findField(Fields, "Name");
@@ -985,6 +1073,10 @@ namespace ink::inkmeta::wire
             if (!IdF || !KindF || !NameF || !TypeF || !MutF || !RefF || !FlagF || !ScopeF || !LintF || !OuterF || !OrigTagOk || IdF->Value.Tag != AtomTag::Unsigned || IdF->Value.asUnsigned() != I || KindF->Value.Tag != AtomTag::Enum || TypeF->Value.Tag != AtomTag::CanonicalType || MutF->Value.Tag != AtomTag::Bool || RefF->Value.Tag != AtomTag::Bool || LintF->Value.Tag != AtomTag::Unsigned || OuterF->Value.Tag != AtomTag::Unsigned)
             {
                 return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirLocalSlot fields", Cb.Section, Cb.RecordIndex));
+            }
+            if ((LintF->Value.asUnsigned() & ~ActiveLintMask) != 0ULL)
+            {
+                return std::unexpected(makeWireError(Cb.ArtifactPath, "HirLocalSlot AllowLintMask sets unallocated lint bits", Cb.Section, Cb.RecordIndex));
             }
             const auto SlotKind = parseLocalSlotKind(KindF->Value.asEnum());
             if (!SlotKind)
@@ -1057,6 +1149,11 @@ namespace ink::inkmeta::wire
         // Decode post-order Nodes.
         std::vector<const hir::HirExpr*> Exprs(NodeCount, nullptr);
         std::vector<const hir::HirStmt*> Stmts(NodeCount, nullptr);
+        std::unordered_set<std::uint32_t> ValidBreakTargets;
+        std::unordered_set<std::uint32_t> ValidContinueTargets;
+        std::vector<const hir::HirJumpStmt*> PendingJumps;
+        std::vector<const hir::HirDeferRegStmt*> PendingDeferRegs;
+        const std::optional<hir::DefId> TakeBufferElementDef = Session.wellKnownItems().tryGet(sema::WellKnownItemKind::TakeBufferElementIntrinsic);
 
         auto GetExpr = [&](const WireAtom& A, std::uint32_t CurrentIdx, bool Optional) -> std::expected<const hir::HirExpr*, MetaError>
         {
@@ -1150,7 +1247,7 @@ namespace ink::inkmeta::wire
                 if (Node.KindName == "HirConstValExpr")
                 {
                     const auto* ValF = findField(F, "Value");
-                    if (!ValF || ValF->Value.Tag != AtomTag::Value)
+                    if (F.size() != 4U || !ValF || ValF->Value.Tag != AtomTag::Value)
                     {
                         return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirConstValExpr", Cb.Section, Cb.RecordIndex));
                     }
@@ -1164,7 +1261,7 @@ namespace ink::inkmeta::wire
                 else if (Node.KindName == "HirSlotRefExpr")
                 {
                     const auto* SlotF = findField(F, "Slot");
-                    if (!SlotF || SlotF->Value.Tag != AtomTag::Unsigned || SlotF->Value.asUnsigned() >= SlotCount)
+                    if (F.size() != 4U || !SlotF || SlotF->Value.Tag != AtomTag::Unsigned || SlotF->Value.asUnsigned() >= SlotCount)
                     {
                         return std::unexpected(makeWireError(Cb.ArtifactPath, "invalid HirSlotRefExpr Slot", Cb.Section, Cb.RecordIndex));
                     }
@@ -1174,7 +1271,7 @@ namespace ink::inkmeta::wire
                 {
                     const auto* DefF = findField(F, "GlobalDef");
                     const auto* InstF = findField(F, "HostInstance");
-                    if (!DefF || !InstF || DefF->Value.Tag != AtomTag::EntityRef)
+                    if (F.size() != 5U || !DefF || !InstF || DefF->Value.Tag != AtomTag::EntityRef || (InstF->Value.Tag != AtomTag::InstanceTypeRef && InstF->Value.Tag != AtomTag::Null))
                     {
                         return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirGlobalRefExpr", Cb.Section, Cb.RecordIndex));
                     }
@@ -1199,7 +1296,7 @@ namespace ink::inkmeta::wire
                 {
                     const auto* DefF = findField(F, "FuncDef");
                     const auto* InstF = findField(F, "InstanceKey");
-                    if (!DefF || !InstF || DefF->Value.Tag != AtomTag::EntityRef)
+                    if (F.size() != 5U || !DefF || !InstF || DefF->Value.Tag != AtomTag::EntityRef || (InstF->Value.Tag != AtomTag::InstanceTypeRef && InstF->Value.Tag != AtomTag::Null))
                     {
                         return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirFuncRefExpr", Cb.Section, Cb.RecordIndex));
                     }
@@ -1207,6 +1304,10 @@ namespace ink::inkmeta::wire
                     if (!Def)
                     {
                         return std::unexpected(std::move(Def.error()));
+                    }
+                    if (TakeBufferElementDef.has_value() && *Def == *TakeBufferElementDef)
+                    {
+                        return std::unexpected(makeWireError(Cb.ArtifactPath, "TakeBufferElementIntrinsic cannot be referenced as a first-class HirFuncRefExpr", Cb.Section, Cb.RecordIndex));
                     }
                     const hir::MonomorphKey* Inst = nullptr;
                     if (InstF->Value.Tag == AtomTag::InstanceTypeRef)
@@ -1224,7 +1325,7 @@ namespace ink::inkmeta::wire
                 {
                     const auto* BaseF = findField(F, "Base");
                     const auto* IdxF = findField(F, "FieldIndex");
-                    if (!BaseF || !IdxF || IdxF->Value.Tag != AtomTag::Unsigned)
+                    if (F.size() != 5U || !BaseF || !IdxF || IdxF->Value.Tag != AtomTag::Unsigned)
                     {
                         return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirFieldAccessExpr", Cb.Section, Cb.RecordIndex));
                     }
@@ -1239,7 +1340,7 @@ namespace ink::inkmeta::wire
                 {
                     const auto* BaseF = findField(F, "Base");
                     const auto* IdxF = findField(F, "ElementIndex");
-                    if (!BaseF || !IdxF || IdxF->Value.Tag != AtomTag::Unsigned)
+                    if (F.size() != 5U || !BaseF || !IdxF || IdxF->Value.Tag != AtomTag::Unsigned)
                     {
                         return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirTupleElementExpr", Cb.Section, Cb.RecordIndex));
                     }
@@ -1255,7 +1356,7 @@ namespace ink::inkmeta::wire
                     const auto* BaseF = findField(F, "Base");
                     const auto* IdxF = findField(F, "IndexExpr");
                     const auto* UnchkF = findField(F, "Unchecked");
-                    if (!BaseF || !IdxF || !UnchkF || UnchkF->Value.Tag != AtomTag::Bool)
+                    if (F.size() != 6U || !BaseF || !IdxF || !UnchkF || UnchkF->Value.Tag != AtomTag::Bool)
                     {
                         return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirArrayOrSliceIndexExpr", Cb.Section, Cb.RecordIndex));
                     }
@@ -1273,7 +1374,7 @@ namespace ink::inkmeta::wire
                     const auto* StartF = findField(F, "StartExpr");
                     const auto* EndF = findField(F, "EndExpr");
                     const auto* IncF = findField(F, "Inclusive");
-                    if (!BaseF || !StartF || !EndF || !IncF || IncF->Value.Tag != AtomTag::Bool)
+                    if (F.size() != 7U || !BaseF || !StartF || !EndF || !IncF || IncF->Value.Tag != AtomTag::Bool)
                     {
                         return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirSliceRangeExpr", Cb.Section, Cb.RecordIndex));
                     }
@@ -1289,7 +1390,7 @@ namespace ink::inkmeta::wire
                 else if (Node.KindName == "HirDerefExpr")
                 {
                     const auto* PtrF = findField(F, "PtrExpr");
-                    if (!PtrF)
+                    if (F.size() != 4U || !PtrF)
                     {
                         return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirDerefExpr", Cb.Section, Cb.RecordIndex));
                     }
@@ -1304,7 +1405,7 @@ namespace ink::inkmeta::wire
                 {
                     const auto* TargetF = findField(F, "TargetPlace");
                     const auto* ConstF = findField(F, "IsConstRef");
-                    if (!TargetF || !ConstF || ConstF->Value.Tag != AtomTag::Bool)
+                    if (F.size() != 5U || !TargetF || !ConstF || ConstF->Value.Tag != AtomTag::Bool)
                     {
                         return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirBindRefExpr", Cb.Section, Cb.RecordIndex));
                     }
@@ -1319,7 +1420,7 @@ namespace ink::inkmeta::wire
                 {
                     const auto* PlaceF = findField(F, "PlaceExpr");
                     const auto* UnionF = findField(F, "IsDirectUnionFieldAddr");
-                    if (!PlaceF || !UnionF || UnionF->Value.Tag != AtomTag::Bool)
+                    if (F.size() != 5U || !PlaceF || !UnionF || UnionF->Value.Tag != AtomTag::Bool)
                     {
                         return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirAddressOfExpr", Cb.Section, Cb.RecordIndex));
                     }
@@ -1334,7 +1435,7 @@ namespace ink::inkmeta::wire
                 {
                     const auto* SlotF = findField(F, "Slot");
                     const auto* PathF = findField(F, "PartialMovePath");
-                    if (!SlotF || !PathF || SlotF->Value.Tag != AtomTag::Unsigned || SlotF->Value.asUnsigned() >= SlotCount || PathF->Value.Tag != AtomTag::Sequence)
+                    if (F.size() != 5U || !SlotF || !PathF || SlotF->Value.Tag != AtomTag::Unsigned || SlotF->Value.asUnsigned() >= SlotCount || PathF->Value.Tag != AtomTag::Sequence)
                     {
                         return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirMoveSlotExpr", Cb.Section, Cb.RecordIndex));
                     }
@@ -1354,7 +1455,7 @@ namespace ink::inkmeta::wire
                 {
                     const auto* OpF = findField(F, "Op");
                     const auto* OperandF = findField(F, "Operand");
-                    if (!OpF || !OperandF || OpF->Value.Tag != AtomTag::Enum)
+                    if (F.size() != 5U || !OpF || !OperandF || OpF->Value.Tag != AtomTag::Enum)
                     {
                         return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirUnaryArithExpr", Cb.Section, Cb.RecordIndex));
                     }
@@ -1371,7 +1472,7 @@ namespace ink::inkmeta::wire
                     const auto* OpF = findField(F, "Op");
                     const auto* LhsF = findField(F, "Lhs");
                     const auto* RhsF = findField(F, "Rhs");
-                    if (!OpF || !LhsF || !RhsF || OpF->Value.Tag != AtomTag::Enum)
+                    if (F.size() != 6U || !OpF || !LhsF || !RhsF || OpF->Value.Tag != AtomTag::Enum)
                     {
                         return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirBinaryArithExpr", Cb.Section, Cb.RecordIndex));
                     }
@@ -1394,7 +1495,7 @@ namespace ink::inkmeta::wire
                     const auto* OpF = findField(F, "Op");
                     const auto* LhsF = findField(F, "Lhs");
                     const auto* RhsF = findField(F, "Rhs");
-                    if (!OpF || !LhsF || !RhsF || OpF->Value.Tag != AtomTag::Enum)
+                    if (F.size() != 6U || !OpF || !LhsF || !RhsF || OpF->Value.Tag != AtomTag::Enum)
                     {
                         return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirShortCircuitLogicalExpr", Cb.Section, Cb.RecordIndex));
                     }
@@ -1420,7 +1521,7 @@ namespace ink::inkmeta::wire
                     const auto* CastF = findField(F, "CastKind");
                     const auto* OpF = findField(F, "Operand");
                     const auto* TestF = findField(F, "TestedTargetType");
-                    if (!CastF || !OpF || !TestF || CastF->Value.Tag != AtomTag::Enum)
+                    if (F.size() != 6U || !CastF || !OpF || !TestF || CastF->Value.Tag != AtomTag::Enum || (TestF->Value.Tag != AtomTag::CanonicalType && TestF->Value.Tag != AtomTag::Null))
                     {
                         return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirCastExpr", Cb.Section, Cb.RecordIndex));
                     }
@@ -1445,7 +1546,7 @@ namespace ink::inkmeta::wire
                 else if (Node.KindName == "HirCheckCastExpr")
                 {
                     const auto* OpF = findField(F, "Operand");
-                    if (!OpF)
+                    if (F.size() != 4U || !OpF)
                     {
                         return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirCheckCastExpr", Cb.Section, Cb.RecordIndex));
                     }
@@ -1467,7 +1568,7 @@ namespace ink::inkmeta::wire
                     const auto* SretKindF = findField(F, "SretTargetKind");
                     const auto* NoRetF = findField(F, "IsNoReturn");
                     const auto* ExplMoveF = findField(F, "IsExplicitCalleeMove");
-                    if (!KindF || !ArgsF || !MapF || !VarF || !SretSlotF || !SretPlaceF || !SretKindF || !NoRetF || !ExplMoveF || KindF->Value.Tag != AtomTag::Enum || ArgsF->Value.Tag != AtomTag::Sequence || MapF->Value.Tag != AtomTag::Sequence || VarF->Value.Tag != AtomTag::Sequence || SretKindF->Value.Tag != AtomTag::Enum || NoRetF->Value.Tag != AtomTag::Bool || ExplMoveF->Value.Tag != AtomTag::Bool)
+                    if (!KindF || !ArgsF || !MapF || !VarF || !SretSlotF || !SretPlaceF || !SretKindF || !NoRetF || !ExplMoveF || KindF->Value.Tag != AtomTag::Enum || ArgsF->Value.Tag != AtomTag::Sequence || MapF->Value.Tag != AtomTag::Sequence || VarF->Value.Tag != AtomTag::Sequence || SretKindF->Value.Tag != AtomTag::Enum || NoRetF->Value.Tag != AtomTag::Bool || ExplMoveF->Value.Tag != AtomTag::Bool || (SretSlotF->Value.Tag != AtomTag::Unsigned && SretSlotF->Value.Tag != AtomTag::Null) || (SretPlaceF->Value.Tag != AtomTag::NodeOrdinal && SretPlaceF->Value.Tag != AtomTag::Null) || (SretSlotF->Value.Tag != AtomTag::Null && SretPlaceF->Value.Tag != AtomTag::Null))
                     {
                         return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirCallExpr", Cb.Section, Cb.RecordIndex));
                     }
@@ -1539,7 +1640,7 @@ namespace ink::inkmeta::wire
                         const auto* DefF = findField(F, "CalleeDef");
                         const auto* InstF = findField(F, "CalleeInstance");
                         const auto* RecvF = findField(F, "ReceiverOrCalleeExpr");
-                        if (!DefF || !InstF || !RecvF || DefF->Value.Tag != AtomTag::EntityRef || ExplMoveF->Value.asBool())
+                        if (F.size() != 15U || !DefF || !InstF || !RecvF || DefF->Value.Tag != AtomTag::EntityRef || (InstF->Value.Tag != AtomTag::InstanceTypeRef && InstF->Value.Tag != AtomTag::Null) || ExplMoveF->Value.asBool())
                         {
                             return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed Direct HirCallExpr", Cb.Section, Cb.RecordIndex));
                         }
@@ -1547,6 +1648,10 @@ namespace ink::inkmeta::wire
                         if (!Def)
                         {
                             return std::unexpected(std::move(Def.error()));
+                        }
+                        if (TakeBufferElementDef.has_value() && *Def == *TakeBufferElementDef)
+                        {
+                            return std::unexpected(makeWireError(Cb.ArtifactPath, "TakeBufferElementIntrinsic cannot be invoked as a Direct HirCallExpr", Cb.Section, Cb.RecordIndex));
                         }
                         const hir::MonomorphKey* Inst = nullptr;
                         if (InstF->Value.Tag == AtomTag::InstanceTypeRef)
@@ -1568,7 +1673,7 @@ namespace ink::inkmeta::wire
                     else if (TKind == "IndirectTwoSlot" || TKind == "IndirectSingleSlot")
                     {
                         const auto* CalleeF = findField(F, "ReceiverOrCalleeExpr");
-                        if (!CalleeF || (TKind == "IndirectSingleSlot" && ExplMoveF->Value.asBool()))
+                        if (F.size() != 13U || !CalleeF || (TKind == "IndirectSingleSlot" && ExplMoveF->Value.asBool()))
                         {
                             return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed Indirect HirCallExpr", Cb.Section, Cb.RecordIndex));
                         }
@@ -1585,7 +1690,7 @@ namespace ink::inkmeta::wire
                         const auto* RecvF = findField(F, "ReceiverOrCalleeExpr");
                         const auto* SlotIdxF = findField(F, "VirtualSlotIndex");
                         const auto* IfaceF = findField(F, "VirtualInterfaceType");
-                        if (!RecvF || !SlotIdxF || !IfaceF || SlotIdxF->Value.Tag != AtomTag::Unsigned || ExplMoveF->Value.asBool())
+                        if (F.size() != 15U || !RecvF || !SlotIdxF || !IfaceF || SlotIdxF->Value.Tag != AtomTag::Unsigned || (IfaceF->Value.Tag != AtomTag::CanonicalType && IfaceF->Value.Tag != AtomTag::Null) || (TKind == "InterfaceVirtual" && IfaceF->Value.Tag != AtomTag::CanonicalType) || (TKind == "ClassVirtual" && IfaceF->Value.Tag != AtomTag::Null) || ExplMoveF->Value.asBool())
                         {
                             return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed Virtual HirCallExpr", Cb.Section, Cb.RecordIndex));
                         }
@@ -1614,7 +1719,7 @@ namespace ink::inkmeta::wire
                         const auto* ElemF = findField(F, "IntrinsicElementInit");
                         const auto* DirectF = findField(F, "IntrinsicDirectCallee");
                         const auto* DirectInstF = findField(F, "IntrinsicCalleeInstance");
-                        if (!IntrKindF || !SubOpF || !TTypeF || !ElemF || !DirectF || !DirectInstF || IntrKindF->Value.Tag != AtomTag::Enum || SubOpF->Value.Tag != AtomTag::Unsigned)
+                        if (F.size() != 18U || !IntrKindF || !SubOpF || !TTypeF || !ElemF || !DirectF || !DirectInstF || IntrKindF->Value.Tag != AtomTag::Enum || SubOpF->Value.Tag != AtomTag::Unsigned || (TTypeF->Value.Tag != AtomTag::CanonicalType && TTypeF->Value.Tag != AtomTag::Null) || (DirectF->Value.Tag != AtomTag::EntityRef && DirectF->Value.Tag != AtomTag::Null) || (DirectInstF->Value.Tag != AtomTag::InstanceTypeRef && DirectInstF->Value.Tag != AtomTag::Null) || ExplMoveF->Value.asBool())
                         {
                             return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed Intrinsic HirCallExpr", Cb.Section, Cb.RecordIndex));
                         }
@@ -1664,10 +1769,9 @@ namespace ink::inkmeta::wire
                         }
                         if (Target.Kind == hir::HirIntrinsicKind::TakeBufferElement)
                         {
-                            const auto ExpectedTake = Session.wellKnownItems().tryGet(sema::WellKnownItemKind::TakeBufferElementIntrinsic);
-                            if (!ExpectedTake || !Target.DirectCallee.valid() || Target.DirectCallee != *ExpectedTake)
+                            if (!TakeBufferElementDef || !Target.DirectCallee.valid() || Target.DirectCallee != *TakeBufferElementDef || !Target.TargetType.valid() || EvalArgs.size() != 2U)
                             {
-                                return std::unexpected(makeWireError(Cb.ArtifactPath, "unauthorized or mismatched TakeBufferElement intrinsic binding", Cb.Section, Cb.RecordIndex));
+                                return std::unexpected(makeWireError(Cb.ArtifactPath, "unauthorized or malformed TakeBufferElement intrinsic binding", Cb.Section, Cb.RecordIndex));
                             }
                         }
                         Desc.Target = Target;
@@ -1691,7 +1795,7 @@ namespace ink::inkmeta::wire
                     const auto* ProjsF = findField(F, "ArrayProjections");
                     const auto* ArgsF = findField(F, "OrderedEvalArgs");
                     const auto* MapF = findField(F, "ParamToEvalOrderMap");
-                    if (!PlanF || !SlotF || !PlaceF || !ModeF || !ProjsF || !ArgsF || !MapF || ModeF->Value.Tag != AtomTag::Enum || ProjsF->Value.Tag != AtomTag::Sequence || ArgsF->Value.Tag != AtomTag::Sequence || MapF->Value.Tag != AtomTag::Sequence)
+                    if (F.size() != 10U || !PlanF || !SlotF || !PlaceF || !ModeF || !ProjsF || !ArgsF || !MapF || ModeF->Value.Tag != AtomTag::Enum || ProjsF->Value.Tag != AtomTag::Sequence || ArgsF->Value.Tag != AtomTag::Sequence || MapF->Value.Tag != AtomTag::Sequence || (SlotF->Value.Tag != AtomTag::Unsigned && SlotF->Value.Tag != AtomTag::Null) || (PlaceF->Value.Tag != AtomTag::NodeOrdinal && PlaceF->Value.Tag != AtomTag::Null) || (SlotF->Value.Tag != AtomTag::Null && PlaceF->Value.Tag != AtomTag::Null))
                     {
                         return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirConstructExpr", Cb.Section, Cb.RecordIndex));
                     }
@@ -1700,6 +1804,10 @@ namespace ink::inkmeta::wire
                     if (!Plan || !ArrayMode)
                     {
                         return std::unexpected(!Plan ? std::move(Plan.error()) : makeWireError(Cb.ArtifactPath, "unknown ConstructArrayMode", Cb.Section, Cb.RecordIndex));
+                    }
+                    if (Plan->InitKind == hir::ConstructInitKind::AggregateFieldList && isReflectionIdentityRecordType(Session, Plan->ConstructedType))
+                    {
+                        return std::unexpected(makeWireError(Cb.ArtifactPath, "HirConstructExpr forbids AggregateFieldList on reflection record with declaration identity", Cb.Section, Cb.RecordIndex));
                     }
                     hir::HirDestination Dest;
                     if (SlotF->Value.Tag == AtomTag::Unsigned)
@@ -1722,7 +1830,7 @@ namespace ink::inkmeta::wire
                     std::vector<hir::HirArrayProjection> Projs;
                     for (const auto& PAtom : ProjsF->Value.asSequence())
                     {
-                        if (PAtom.Tag != AtomTag::Record)
+                        if (PAtom.Tag != AtomTag::Record || PAtom.asRecord().size() != 4U)
                         {
                             return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirArrayProjection", Cb.Section, Cb.RecordIndex));
                         }
@@ -1730,7 +1838,7 @@ namespace ink::inkmeta::wire
                         const auto* LenF = findField(PAtom.asRecord(), "Length");
                         const auto* SpreadF = findField(PAtom.asRecord(), "IsSpread");
                         const auto* CastF = findField(PAtom.asRecord(), "ElementCast");
-                        if (!FirstF || !LenF || !SpreadF || !CastF || FirstF->Value.Tag != AtomTag::Unsigned || LenF->Value.Tag != AtomTag::Unsigned || SpreadF->Value.Tag != AtomTag::Bool)
+                        if (!FirstF || !LenF || !SpreadF || !CastF || FirstF->Value.Tag != AtomTag::Unsigned || LenF->Value.Tag != AtomTag::Unsigned || SpreadF->Value.Tag != AtomTag::Bool || (CastF->Value.Tag != AtomTag::Enum && CastF->Value.Tag != AtomTag::Null))
                         {
                             return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirArrayProjection fields", Cb.Section, Cb.RecordIndex));
                         }
@@ -1827,7 +1935,7 @@ namespace ink::inkmeta::wire
                     const auto* PlanF = findField(F, "Plan");
                     const auto* ArgsF = findField(F, "OrderedEvalArgs");
                     const auto* MapF = findField(F, "ParamToEvalOrderMap");
-                    if (!PlanF || !ArgsF || !MapF || ArgsF->Value.Tag != AtomTag::Sequence || MapF->Value.Tag != AtomTag::Sequence)
+                    if (F.size() != 6U || !PlanF || !ArgsF || !MapF || ArgsF->Value.Tag != AtomTag::Sequence || MapF->Value.Tag != AtomTag::Sequence)
                     {
                         return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirHeapNewExpr", Cb.Section, Cb.RecordIndex));
                     }
@@ -1864,7 +1972,7 @@ namespace ink::inkmeta::wire
                     const auto* UnionF = findField(F, "IsDirectUnionFieldAddr");
                     const auto* ArgsF = findField(F, "OrderedEvalArgs");
                     const auto* MapF = findField(F, "ParamToEvalOrderMap");
-                    if (!PlanF || !AddrF || !UnionF || !ArgsF || !MapF || UnionF->Value.Tag != AtomTag::Bool || ArgsF->Value.Tag != AtomTag::Sequence || MapF->Value.Tag != AtomTag::Sequence)
+                    if (F.size() != 8U || !PlanF || !AddrF || !UnionF || !ArgsF || !MapF || UnionF->Value.Tag != AtomTag::Bool || ArgsF->Value.Tag != AtomTag::Sequence || MapF->Value.Tag != AtomTag::Sequence)
                     {
                         return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirPlacementNewExpr", Cb.Section, Cb.RecordIndex));
                     }
@@ -1898,7 +2006,7 @@ namespace ink::inkmeta::wire
                 else if (Node.KindName == "HirHeapDeleteExpr")
                 {
                     const auto* PtrF = findField(F, "PtrExpr");
-                    auto Ptr = PtrF ? GetExpr(PtrF->Value, I, false) : std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirHeapDeleteExpr", Cb.Section, Cb.RecordIndex));
+                    auto Ptr = (F.size() == 4U && PtrF) ? GetExpr(PtrF->Value, I, false) : std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirHeapDeleteExpr", Cb.Section, Cb.RecordIndex));
                     if (!Ptr)
                     {
                         return std::unexpected(std::move(Ptr.error()));
@@ -1908,7 +2016,7 @@ namespace ink::inkmeta::wire
                 else if (Node.KindName == "HirMovePlaceExpr")
                 {
                     const auto* PlaceF = findField(F, "PlaceExpr");
-                    auto Place = PlaceF ? GetExpr(PlaceF->Value, I, false) : std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirMovePlaceExpr", Cb.Section, Cb.RecordIndex));
+                    auto Place = (F.size() == 4U && PlaceF) ? GetExpr(PlaceF->Value, I, false) : std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirMovePlaceExpr", Cb.Section, Cb.RecordIndex));
                     if (!Place)
                     {
                         return std::unexpected(std::move(Place.error()));
@@ -1918,7 +2026,7 @@ namespace ink::inkmeta::wire
                 else if (Node.KindName == "HirExplicitDeinitExpr")
                 {
                     const auto* PlaceF = findField(F, "PlaceExpr");
-                    auto Place = PlaceF ? GetExpr(PlaceF->Value, I, false) : std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirExplicitDeinitExpr", Cb.Section, Cb.RecordIndex));
+                    auto Place = (F.size() == 4U && PlaceF) ? GetExpr(PlaceF->Value, I, false) : std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirExplicitDeinitExpr", Cb.Section, Cb.RecordIndex));
                     if (!Place)
                     {
                         return std::unexpected(std::move(Place.error()));
@@ -1930,7 +2038,7 @@ namespace ink::inkmeta::wire
                     const auto* SlotF = findField(F, "DestSlot");
                     const auto* PlaceF = findField(F, "DestPlace");
                     const auto* CapsF = findField(F, "CaptureInits");
-                    if (!SlotF || !PlaceF || !CapsF || CapsF->Value.Tag != AtomTag::Sequence)
+                    if (F.size() != 6U || !SlotF || !PlaceF || !CapsF || CapsF->Value.Tag != AtomTag::Sequence || (SlotF->Value.Tag != AtomTag::Unsigned && SlotF->Value.Tag != AtomTag::Null) || (PlaceF->Value.Tag != AtomTag::NodeOrdinal && PlaceF->Value.Tag != AtomTag::Null) || (SlotF->Value.Tag != AtomTag::Null && PlaceF->Value.Tag != AtomTag::Null))
                     {
                         return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirMakeClosureExpr", Cb.Section, Cb.RecordIndex));
                     }
@@ -1968,7 +2076,7 @@ namespace ink::inkmeta::wire
                 {
                     const auto* QKF = findField(F, "QueryKind");
                     const auto* OpF = findField(F, "Operand");
-                    if (!QKF || !OpF || QKF->Value.Tag != AtomTag::Enum)
+                    if (F.size() != 5U || !QKF || !OpF || QKF->Value.Tag != AtomTag::Enum)
                     {
                         return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirDynamicReflectQueryExpr", Cb.Section, Cb.RecordIndex));
                     }
@@ -1985,7 +2093,7 @@ namespace ink::inkmeta::wire
                     const auto* QTF = findField(F, "QuoteTemplate");
                     const auto* SKF = findField(F, "SlotKind");
                     const auto* ArgsF = findField(F, "OrderedArgs");
-                    if (!QTF || !SKF || !ArgsF || QTF->Value.Tag != AtomTag::QuoteTemplate || SKF->Value.Tag != AtomTag::Enum || ArgsF->Value.Tag != AtomTag::Sequence)
+                    if (F.size() != 6U || !QTF || !SKF || !ArgsF || QTF->Value.Tag != AtomTag::QuoteTemplate || SKF->Value.Tag != AtomTag::Enum || ArgsF->Value.Tag != AtomTag::Sequence)
                     {
                         return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirEvalQuoteExpr", Cb.Section, Cb.RecordIndex));
                     }
@@ -1998,7 +2106,7 @@ namespace ink::inkmeta::wire
                     std::vector<hir::HirQuoteArg> QArgs;
                     for (const auto& QA : ArgsF->Value.asSequence())
                     {
-                        if (QA.Tag != AtomTag::Record)
+                        if (QA.Tag != AtomTag::Record || QA.asRecord().size() != 2U)
                         {
                             return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirQuoteArg", Cb.Section, Cb.RecordIndex));
                         }
@@ -2015,6 +2123,25 @@ namespace ink::inkmeta::wire
                         }
                         QArgs.push_back({DF->Value.asBool(), *E});
                     }
+                    if (const auto* Qt = Session.findQuoteTemplate(*QtId))
+                    {
+                        if (Qt->SlotKind != *SK)
+                        {
+                            return std::unexpected(makeWireError(Cb.ArtifactPath, "HirEvalQuoteExpr SlotKind does not match QuoteTemplate", Cb.Section, Cb.RecordIndex));
+                        }
+                        const std::vector<bool> ExpectedSlots = collectQuotePlaceholderKinds(Qt->Tokens);
+                        if (ExpectedSlots.size() != QArgs.size())
+                        {
+                            return std::unexpected(makeWireError(Cb.ArtifactPath, "HirEvalQuoteExpr OrderedArgs arity does not match QuoteTemplate placeholders", Cb.Section, Cb.RecordIndex));
+                        }
+                        for (std::size_t P = 0U; P < ExpectedSlots.size(); ++P)
+                        {
+                            if (ExpectedSlots[P] != QArgs[P].IsDynamicIdent)
+                            {
+                                return std::unexpected(makeWireError(Cb.ArtifactPath, "HirEvalQuoteExpr placeholder kind mismatch against QuoteTemplate", Cb.Section, Cb.RecordIndex));
+                            }
+                        }
+                    }
                     Exprs[I] = Builder.buildEvalQuote(*SK, *QtId, QArgs, *ExprType, NodeSpan);
                 }
                 else if (Node.KindName == "HirConstructMetaTypeExpr")
@@ -2028,14 +2155,14 @@ namespace ink::inkmeta::wire
                     const auto* ParF = findField(F, "ParentMetaTypeExpr");
                     const auto* OpsF = findField(F, "TypeOrValueOperands");
                     const auto* MapF = findField(F, "ParamIndexMap");
-                    if (!CKF || !AbiF || !SpellF || !VarF || !QualF || !TplF || !ParF || !OpsF || !MapF || CKF->Value.Tag != AtomTag::Enum || AbiF->Value.Tag != AtomTag::Enum || SpellF->Value.Tag != AtomTag::Enum || VarF->Value.Tag != AtomTag::Bool || QualF->Value.Tag != AtomTag::Enum || OpsF->Value.Tag != AtomTag::Sequence || MapF->Value.Tag != AtomTag::Sequence)
+                    if (F.size() != 12U || !CKF || !AbiF || !SpellF || !VarF || !QualF || !TplF || !ParF || !OpsF || !MapF || CKF->Value.Tag != AtomTag::Enum || AbiF->Value.Tag != AtomTag::Enum || SpellF->Value.Tag != AtomTag::Enum || VarF->Value.Tag != AtomTag::Bool || QualF->Value.Tag != AtomTag::Enum || (TplF->Value.Tag != AtomTag::EntityRef && TplF->Value.Tag != AtomTag::Null) || OpsF->Value.Tag != AtomTag::Sequence || MapF->Value.Tag != AtomTag::Sequence)
                     {
                         return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirConstructMetaTypeExpr", Cb.Section, Cb.RecordIndex));
                     }
                     const auto CK = parseMetaTypeConstructKind(CKF->Value.asEnum());
                     const auto FA = parseAbiKindWire(AbiF->Value.asEnum());
                     const auto FS = parseFuncTypeSpelling(SpellF->Value.asEnum());
-                    if (!CK || !FA || !FS)
+                    if (!CK || !FA || !FS || (QualF->Value.asEnum() != "Const" && QualF->Value.asEnum() != "Mut"))
                     {
                         return std::unexpected(makeWireError(Cb.ArtifactPath, "unknown enum in HirConstructMetaTypeExpr", Cb.Section, Cb.RecordIndex));
                     }
@@ -2088,8 +2215,8 @@ namespace ink::inkmeta::wire
                 {
                     const auto* LhsF = findField(F, "LhsTypeExpr");
                     const auto* RhsF = findField(F, "RhsTypeExpr");
-                    auto Lhs = LhsF ? GetExpr(LhsF->Value, I, false) : std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirMetaTypeIsExpr", Cb.Section, Cb.RecordIndex));
-                    auto Rhs = RhsF ? GetExpr(RhsF->Value, I, false) : std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirMetaTypeIsExpr", Cb.Section, Cb.RecordIndex));
+                    auto Lhs = (F.size() == 5U && LhsF) ? GetExpr(LhsF->Value, I, false) : std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirMetaTypeIsExpr", Cb.Section, Cb.RecordIndex));
+                    auto Rhs = (F.size() == 5U && RhsF) ? GetExpr(RhsF->Value, I, false) : std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirMetaTypeIsExpr", Cb.Section, Cb.RecordIndex));
                     if (!Lhs || !Rhs)
                     {
                         return std::unexpected(!Lhs ? std::move(Lhs.error()) : std::move(Rhs.error()));
@@ -2102,7 +2229,7 @@ namespace ink::inkmeta::wire
                     const auto* QModF = findField(F, "QueryingModuleIndex");
                     const auto* TModF = findField(F, "TemplateDefModuleIndex");
                     const auto* TypeEF = findField(F, "TypeExpr");
-                    if (!QKF || !QModF || !TModF || !TypeEF || QKF->Value.Tag != AtomTag::Enum || QModF->Value.Tag != AtomTag::Name)
+                    if (F.size() != 7U || !QKF || !QModF || !TModF || !TypeEF || QKF->Value.Tag != AtomTag::Enum || QModF->Value.Tag != AtomTag::Name)
                     {
                         return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirComptimeTypeQueryExpr (missing required fields or invalid tag)", Cb.Section, Cb.RecordIndex));
                     }
@@ -2143,7 +2270,7 @@ namespace ink::inkmeta::wire
                 {
                     const auto* WarnF = findField(F, "IsWarning");
                     const auto* MsgF = findField(F, "MessageExpr");
-                    if (!WarnF || !MsgF || WarnF->Value.Tag != AtomTag::Bool)
+                    if (F.size() != 5U || !WarnF || !MsgF || WarnF->Value.Tag != AtomTag::Bool)
                     {
                         return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirCompileDiagExpr", Cb.Section, Cb.RecordIndex));
                     }
@@ -2159,9 +2286,9 @@ namespace ink::inkmeta::wire
                     const auto* CondF = findField(F, "Cond");
                     const auto* ThenF = findField(F, "ThenExpr");
                     const auto* ElseF = findField(F, "ElseExpr");
-                    auto Cond = CondF ? GetExpr(CondF->Value, I, false) : std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirConditionalExpr", Cb.Section, Cb.RecordIndex));
-                    auto Then = ThenF ? GetExpr(ThenF->Value, I, false) : std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirConditionalExpr", Cb.Section, Cb.RecordIndex));
-                    auto Else = ElseF ? GetExpr(ElseF->Value, I, false) : std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirConditionalExpr", Cb.Section, Cb.RecordIndex));
+                    auto Cond = (F.size() == 6U && CondF) ? GetExpr(CondF->Value, I, false) : std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirConditionalExpr", Cb.Section, Cb.RecordIndex));
+                    auto Then = (F.size() == 6U && ThenF) ? GetExpr(ThenF->Value, I, false) : std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirConditionalExpr", Cb.Section, Cb.RecordIndex));
+                    auto Else = (F.size() == 6U && ElseF) ? GetExpr(ElseF->Value, I, false) : std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirConditionalExpr", Cb.Section, Cb.RecordIndex));
                     if (!Cond || !Then || !Else)
                     {
                         return std::unexpected(makeWireError(Cb.ArtifactPath, "invalid HirConditionalExpr operand", Cb.Section, Cb.RecordIndex));
@@ -2172,8 +2299,8 @@ namespace ink::inkmeta::wire
                 {
                     const auto* BlkF = findField(F, "Block");
                     const auto* ResF = findField(F, "ResultExpr");
-                    auto Blk = BlkF ? GetBlock(BlkF->Value, I, false) : std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirStmtExpr", Cb.Section, Cb.RecordIndex));
-                    auto Res = ResF ? GetExpr(ResF->Value, I, true) : std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirStmtExpr", Cb.Section, Cb.RecordIndex));
+                    auto Blk = (F.size() == 5U && BlkF) ? GetBlock(BlkF->Value, I, false) : std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirStmtExpr", Cb.Section, Cb.RecordIndex));
+                    auto Res = (F.size() == 5U && ResF) ? GetExpr(ResF->Value, I, true) : std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirStmtExpr", Cb.Section, Cb.RecordIndex));
                     if (!Blk || !Res)
                     {
                         return std::unexpected(!Blk ? std::move(Blk.error()) : std::move(Res.error()));
@@ -2183,7 +2310,7 @@ namespace ink::inkmeta::wire
                 else if (Node.KindName == "HirTrapExpr")
                 {
                     const auto* TrapF = findField(F, "TrapKind");
-                    if (!TrapF || TrapF->Value.Tag != AtomTag::Enum)
+                    if (F.size() != 4U || !TrapF || TrapF->Value.Tag != AtomTag::Enum)
                     {
                         return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirTrapExpr", Cb.Section, Cb.RecordIndex));
                     }
@@ -2204,7 +2331,7 @@ namespace ink::inkmeta::wire
                 const auto* ScopeF = findField(F, "Scope");
                 const auto* BreakF = findField(F, "BreakTargetId");
                 const auto* StmtsF = findField(F, "Statements");
-                if (!ScopeF || !BreakF || !StmtsF || ScopeF->Value.Tag != AtomTag::Unsigned || ScopeF->Value.asUnsigned() >= ScopeCount || BreakF->Value.Tag != AtomTag::Unsigned || StmtsF->Value.Tag != AtomTag::Sequence)
+                if (F.size() != 3U || !ScopeF || !BreakF || !StmtsF || ScopeF->Value.Tag != AtomTag::Unsigned || ScopeF->Value.asUnsigned() >= ScopeCount || BreakF->Value.Tag != AtomTag::Unsigned || StmtsF->Value.Tag != AtomTag::Sequence)
                 {
                     return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirBlockStmt", Cb.Section, Cb.RecordIndex));
                 }
@@ -2218,7 +2345,12 @@ namespace ink::inkmeta::wire
                     }
                     Children.push_back(*S);
                 }
-                Stmts[I] = Builder.buildBlock(hir::CleanupScopeId{static_cast<std::uint32_t>(ScopeF->Value.asUnsigned())}, Children, NodeSpan, static_cast<std::uint32_t>(BreakF->Value.asUnsigned()));
+                const std::uint32_t BreakId = static_cast<std::uint32_t>(BreakF->Value.asUnsigned());
+                if (BreakId != 0U)
+                {
+                    ValidBreakTargets.insert(BreakId);
+                }
+                Stmts[I] = Builder.buildBlock(hir::CleanupScopeId{static_cast<std::uint32_t>(ScopeF->Value.asUnsigned())}, Children, NodeSpan, BreakId);
             }
             else if (Node.KindName == "HirSlotInitStmt")
             {
@@ -2226,7 +2358,7 @@ namespace ink::inkmeta::wire
                 const auto* InitF = findField(F, "InitValue");
                 const auto* TempsF = findField(F, "StmtTemporaries");
                 const auto* BorrowF = findField(F, "RetainDirectBorrow");
-                if (!SlotF || !InitF || !TempsF || !BorrowF || SlotF->Value.Tag != AtomTag::Unsigned || SlotF->Value.asUnsigned() >= SlotCount || BorrowF->Value.Tag != AtomTag::Bool)
+                if (F.size() != 4U || !SlotF || !InitF || !TempsF || !BorrowF || SlotF->Value.Tag != AtomTag::Unsigned || SlotF->Value.asUnsigned() >= SlotCount || BorrowF->Value.Tag != AtomTag::Bool)
                 {
                     return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirSlotInitStmt", Cb.Section, Cb.RecordIndex));
                 }
@@ -2249,7 +2381,7 @@ namespace ink::inkmeta::wire
                 const auto* CompF = findField(F, "CompoundOp");
                 const auto* PlanF = findField(F, "Plan");
                 const auto* TempsF = findField(F, "StmtTemporaries");
-                if (!ModeF || !TargetF || !ValF || !SrcTypeF || !SrcCatF || !BorrowF || !CompF || !PlanF || !TempsF || ModeF->Value.Tag != AtomTag::Enum || SrcCatF->Value.Tag != AtomTag::Enum || BorrowF->Value.Tag != AtomTag::Bool || PlanF->Value.Tag != AtomTag::Record)
+                if (F.size() != 9U || !ModeF || !TargetF || !ValF || !SrcTypeF || !SrcCatF || !BorrowF || !CompF || !PlanF || !TempsF || ModeF->Value.Tag != AtomTag::Enum || SrcCatF->Value.Tag != AtomTag::Enum || BorrowF->Value.Tag != AtomTag::Bool || (SrcTypeF->Value.Tag != AtomTag::CanonicalType && SrcTypeF->Value.Tag != AtomTag::Null) || (CompF->Value.Tag != AtomTag::Enum && CompF->Value.Tag != AtomTag::Null) || PlanF->Value.Tag != AtomTag::Record || PlanF->Value.asRecord().size() != 5U)
                 {
                     return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirAssignStmt", Cb.Section, Cb.RecordIndex));
                 }
@@ -2261,6 +2393,10 @@ namespace ink::inkmeta::wire
                 if (!Mode || *Mode == hir::AssignmentMode::Undetermined || !SrcCat || !Target || !Val || !Temps)
                 {
                     return std::unexpected(makeWireError(Cb.ArtifactPath, "invalid HirAssignStmt fields", Cb.Section, Cb.RecordIndex));
+                }
+                if (BorrowF->Value.asBool() && *SynthTag != hir::SynthLifecycleTag::MemberwiseMoveAssign)
+                {
+                    return std::unexpected(makeWireError(Cb.ArtifactPath, "HirAssignStmt BorrowsOwnedSubobject is only legal inside MemberwiseMoveAssign", Cb.Section, Cb.RecordIndex));
                 }
                 hir::TypeId OrigSrcType;
                 if (SrcTypeF->Value.Tag == AtomTag::CanonicalType)
@@ -2286,7 +2422,7 @@ namespace ink::inkmeta::wire
                 const auto* PUpdF = findField(PlanF->Value.asRecord(), "Update");
                 const auto* POwnF = findField(PlanF->Value.asRecord(), "OwnedSourceSlot");
                 const auto* PFlagF = findField(PlanF->Value.asRecord(), "TargetDropFlag");
-                if (!PInitF || !PCopyF || !PUpdF || !POwnF || !PFlagF || PInitF->Value.Tag != AtomTag::Enum)
+                if (!PInitF || !PCopyF || !PUpdF || !POwnF || !PFlagF || PInitF->Value.Tag != AtomTag::Enum || (POwnF->Value.Tag != AtomTag::Unsigned && POwnF->Value.Tag != AtomTag::Null) || (PFlagF->Value.Tag != AtomTag::Unsigned && PFlagF->Value.Tag != AtomTag::Null))
                 {
                     return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirAssignStmt Plan", Cb.Section, Cb.RecordIndex));
                 }
@@ -2297,10 +2433,22 @@ namespace ink::inkmeta::wire
                 {
                     return std::unexpected(makeWireError(Cb.ArtifactPath, "invalid HirAssignStmt Plan subfields", Cb.Section, Cb.RecordIndex));
                 }
-                // Structural constraint for AssignmentReachability (bit 13): Unreachable mode must have None init/update ops.
+                // Structural constraints across AssignmentMode and AssignmentPlan.
                 if (*Mode == hir::AssignmentMode::Unreachable && (*PInit != hir::AssignmentInitKind::None || PUpd->Kind != hir::AssignmentUpdateKind::None))
                 {
                     return std::unexpected(makeWireError(Cb.ArtifactPath, "HirAssignStmt with Mode=Unreachable must not carry Init or Update operations", Cb.Section, Cb.RecordIndex));
+                }
+                if (*Mode == hir::AssignmentMode::FirstOrRebuildInit && (*PInit == hir::AssignmentInitKind::None || PUpd->Kind != hir::AssignmentUpdateKind::None))
+                {
+                    return std::unexpected(makeWireError(Cb.ArtifactPath, "HirAssignStmt with Mode=FirstOrRebuildInit requires Init and Update=None", Cb.Section, Cb.RecordIndex));
+                }
+                if (*Mode == hir::AssignmentMode::Update && (*PInit != hir::AssignmentInitKind::None || PUpd->Kind == hir::AssignmentUpdateKind::None))
+                {
+                    return std::unexpected(makeWireError(Cb.ArtifactPath, "HirAssignStmt with Mode=Update requires Init=None and non-None Update", Cb.Section, Cb.RecordIndex));
+                }
+                if (*Mode == hir::AssignmentMode::ConditionalInitOrUpdate && (*PInit == hir::AssignmentInitKind::None || PUpd->Kind == hir::AssignmentUpdateKind::None || PFlagF->Value.Tag != AtomTag::Unsigned))
+                {
+                    return std::unexpected(makeWireError(Cb.ArtifactPath, "HirAssignStmt with Mode=ConditionalInitOrUpdate requires Init, Update, and TargetDropFlag", Cb.Section, Cb.RecordIndex));
                 }
                 hir::AssignmentPlan Plan;
                 Plan.Init = *PInit;
@@ -2332,8 +2480,8 @@ namespace ink::inkmeta::wire
             {
                 const auto* ExprF = findField(F, "Expr");
                 const auto* TempsF = findField(F, "StmtTemporaries");
-                auto E = ExprF ? GetExpr(ExprF->Value, I, false) : std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirExprStmt", Cb.Section, Cb.RecordIndex));
-                auto Temps = TempsF ? decodeStmtTemporaries(TempsF->Value, Arena, SlotCount, DropFlagCount, Cb.ArtifactPath, Cb.Section, Cb.RecordIndex) : std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirExprStmt", Cb.Section, Cb.RecordIndex));
+                auto E = (F.size() == 2U && ExprF) ? GetExpr(ExprF->Value, I, false) : std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirExprStmt", Cb.Section, Cb.RecordIndex));
+                auto Temps = (F.size() == 2U && TempsF) ? decodeStmtTemporaries(TempsF->Value, Arena, SlotCount, DropFlagCount, Cb.ArtifactPath, Cb.Section, Cb.RecordIndex) : std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirExprStmt", Cb.Section, Cb.RecordIndex));
                 if (!E || !Temps)
                 {
                     return std::unexpected(!E ? std::move(E.error()) : std::move(Temps.error()));
@@ -2344,7 +2492,7 @@ namespace ink::inkmeta::wire
             {
                 const auto* FlagF = findField(F, "Flag");
                 const auto* ValF = findField(F, "Value");
-                if (!FlagF || !ValF || FlagF->Value.Tag != AtomTag::Unsigned || FlagF->Value.asUnsigned() >= DropFlagCount || ValF->Value.Tag != AtomTag::Bool)
+                if (F.size() != 2U || !FlagF || !ValF || FlagF->Value.Tag != AtomTag::Unsigned || FlagF->Value.asUnsigned() >= DropFlagCount || ValF->Value.Tag != AtomTag::Bool)
                 {
                     return std::unexpected(makeWireError(Cb.ArtifactPath, "invalid HirSetDropFlagStmt Flag out of range", Cb.Section, Cb.RecordIndex));
                 }
@@ -2356,7 +2504,7 @@ namespace ink::inkmeta::wire
                 const auto* TempsF = findField(F, "CondTemporaries");
                 const auto* ThenF = findField(F, "ThenBlock");
                 const auto* ElseF = findField(F, "ElseBlock");
-                if (!CondF || !TempsF || !ThenF || !ElseF)
+                if (F.size() != 4U || !CondF || !TempsF || !ThenF || !ElseF)
                 {
                     return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirIfStmt", Cb.Section, Cb.RecordIndex));
                 }
@@ -2381,18 +2529,26 @@ namespace ink::inkmeta::wire
                 const auto* ArmsF = findField(F, "Arms");
                 const auto* DefF = findField(F, "DefaultBlock");
                 const auto* TargetIdF = findField(F, "SwitchTargetId");
-                if (!InitScopeF || !InitStmtsF || !ScrutScopeF || !ScrutF || !StrF || !FullF || !ArmsF || !DefF || !TargetIdF || InitStmtsF->Value.Tag != AtomTag::Sequence || StrF->Value.Tag != AtomTag::Bool || FullF->Value.Tag != AtomTag::Bool || ArmsF->Value.Tag != AtomTag::Sequence || TargetIdF->Value.Tag != AtomTag::Unsigned)
+                if (F.size() != 9U || !InitScopeF || !InitStmtsF || !ScrutScopeF || !ScrutF || !StrF || !FullF || !ArmsF || !DefF || !TargetIdF || (InitScopeF->Value.Tag != AtomTag::Unsigned && InitScopeF->Value.Tag != AtomTag::Null) || (ScrutScopeF->Value.Tag != AtomTag::Unsigned && ScrutScopeF->Value.Tag != AtomTag::Null) || InitStmtsF->Value.Tag != AtomTag::Sequence || StrF->Value.Tag != AtomTag::Bool || FullF->Value.Tag != AtomTag::Bool || ArmsF->Value.Tag != AtomTag::Sequence || TargetIdF->Value.Tag != AtomTag::Unsigned)
                 {
                     return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirSwitchStmt", Cb.Section, Cb.RecordIndex));
                 }
                 hir::CleanupScopeId InitScope;
-                if (InitScopeF->Value.Tag == AtomTag::Unsigned && InitScopeF->Value.asUnsigned() < ScopeCount)
+                if (InitScopeF->Value.Tag == AtomTag::Unsigned)
                 {
+                    if (InitScopeF->Value.asUnsigned() >= ScopeCount)
+                    {
+                        return std::unexpected(makeWireError(Cb.ArtifactPath, "HirSwitchStmt InitScope out of range", Cb.Section, Cb.RecordIndex));
+                    }
                     InitScope = hir::CleanupScopeId{static_cast<std::uint32_t>(InitScopeF->Value.asUnsigned())};
                 }
                 hir::CleanupScopeId ScrutScope;
-                if (ScrutScopeF->Value.Tag == AtomTag::Unsigned && ScrutScopeF->Value.asUnsigned() < ScopeCount)
+                if (ScrutScopeF->Value.Tag == AtomTag::Unsigned)
                 {
+                    if (ScrutScopeF->Value.asUnsigned() >= ScopeCount)
+                    {
+                        return std::unexpected(makeWireError(Cb.ArtifactPath, "HirSwitchStmt ScrutineeScope out of range", Cb.Section, Cb.RecordIndex));
+                    }
                     ScrutScope = hir::CleanupScopeId{static_cast<std::uint32_t>(ScrutScopeF->Value.asUnsigned())};
                 }
                 std::vector<const hir::HirStmt*> InitStmts;
@@ -2414,7 +2570,7 @@ namespace ink::inkmeta::wire
                 std::vector<hir::HirSwitchArm> Arms;
                 for (const auto& ArmAtom : ArmsF->Value.asSequence())
                 {
-                    if (ArmAtom.Tag != AtomTag::Record)
+                    if (ArmAtom.Tag != AtomTag::Record || ArmAtom.asRecord().size() != 2U)
                     {
                         return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirSwitchArm", Cb.Section, Cb.RecordIndex));
                     }
@@ -2432,16 +2588,20 @@ namespace ink::inkmeta::wire
                     std::vector<hir::HirSwitchPattern> Pats;
                     for (const auto& PAtom : PatsF->Value.asSequence())
                     {
-                        if (PAtom.Tag != AtomTag::Record)
+                        if (PAtom.Tag != AtomTag::Record || PAtom.asRecord().size() != 3U)
                         {
                             return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirSwitchPattern", Cb.Section, Cb.RecordIndex));
                         }
                         const auto* PKF = findField(PAtom.asRecord(), "Kind");
                         const auto* LowF = findField(PAtom.asRecord(), "LowOrSingle");
                         const auto* HighF = findField(PAtom.asRecord(), "HighBound");
-                        if (!PKF || !LowF || !HighF || PKF->Value.Tag != AtomTag::Enum || LowF->Value.Tag != AtomTag::Value)
+                        if (!PKF || !LowF || !HighF || PKF->Value.Tag != AtomTag::Enum || LowF->Value.Tag != AtomTag::Value || (HighF->Value.Tag != AtomTag::Value && HighF->Value.Tag != AtomTag::Null))
                         {
                             return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirSwitchPattern fields", Cb.Section, Cb.RecordIndex));
+                        }
+                        if (PKF->Value.asEnum() != "ClosedRange" && PKF->Value.asEnum() != "SingleValue")
+                        {
+                            return std::unexpected(makeWireError(Cb.ArtifactPath, "unknown SwitchPatternKind", Cb.Section, Cb.RecordIndex));
                         }
                         auto LowVal = Cb.DecodeConstVal(LowF->Value.asRef());
                         if (!LowVal)
@@ -2459,11 +2619,17 @@ namespace ink::inkmeta::wire
                             HighVal = *HV;
                         }
                         const auto PK = (PKF->Value.asEnum() == "ClosedRange") ? hir::SwitchPatternKind::ClosedRange : hir::SwitchPatternKind::SingleValue;
+                        if ((PK == hir::SwitchPatternKind::ClosedRange) != HighVal.valid())
+                        {
+                            return std::unexpected(makeWireError(Cb.ArtifactPath, "HirSwitchPattern HighBound presence does not match Kind", Cb.Section, Cb.RecordIndex));
+                        }
                         Pats.push_back({PK, *LowVal, HighVal});
                     }
                     Arms.push_back({Arena.copySlice<hir::HirSwitchPattern>(Pats), *BodyBlk});
                 }
-                Stmts[I] = Builder.buildSwitch(InitScope, InitStmts, ScrutScope, *Scrut, StrF->Value.asBool() ? hir::SwitchDomainKind::String : hir::SwitchDomainKind::Scalar, FullF->Value.asBool() ? hir::SwitchExhaustiveness::FullDomain : hir::SwitchExhaustiveness::Partial, Arms, *DefBlk, static_cast<std::uint32_t>(TargetIdF->Value.asUnsigned()), NodeSpan);
+                const std::uint32_t SwitchTargetId = static_cast<std::uint32_t>(TargetIdF->Value.asUnsigned());
+                ValidBreakTargets.insert(SwitchTargetId);
+                Stmts[I] = Builder.buildSwitch(InitScope, InitStmts, ScrutScope, *Scrut, StrF->Value.asBool() ? hir::SwitchDomainKind::String : hir::SwitchDomainKind::Scalar, FullF->Value.asBool() ? hir::SwitchExhaustiveness::FullDomain : hir::SwitchExhaustiveness::Partial, Arms, *DefBlk, SwitchTargetId, NodeSpan);
             }
             else if (Node.KindName == "HirWhileStmt" || Node.KindName == "HirDoWhileStmt")
             {
@@ -2473,7 +2639,7 @@ namespace ink::inkmeta::wire
                 const auto* LitF = findField(F, "CondIsLiteralTrue");
                 const auto* BodyF = findField(F, "BodyBlock");
                 const auto* IdF = findField(F, "LoopTargetId");
-                if (!ScopeF || !CondF || !TempsF || !LitF || !BodyF || !IdF || ScopeF->Value.Tag != AtomTag::Unsigned || ScopeF->Value.asUnsigned() >= ScopeCount || LitF->Value.Tag != AtomTag::Bool || IdF->Value.Tag != AtomTag::Unsigned)
+                if (F.size() != 6U || !ScopeF || !CondF || !TempsF || !LitF || !BodyF || !IdF || ScopeF->Value.Tag != AtomTag::Unsigned || ScopeF->Value.asUnsigned() >= ScopeCount || LitF->Value.Tag != AtomTag::Bool || IdF->Value.Tag != AtomTag::Unsigned)
                 {
                     return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirWhile/DoWhileStmt", Cb.Section, Cb.RecordIndex));
                 }
@@ -2486,6 +2652,8 @@ namespace ink::inkmeta::wire
                 }
                 const hir::CleanupScopeId Outer{static_cast<std::uint32_t>(ScopeF->Value.asUnsigned())};
                 const std::uint32_t LoopId = static_cast<std::uint32_t>(IdF->Value.asUnsigned());
+                ValidBreakTargets.insert(LoopId);
+                ValidContinueTargets.insert(LoopId);
                 Stmts[I] = (Node.KindName == "HirWhileStmt") ? Builder.buildWhile(Outer, *Cond, *Temps, LitF->Value.asBool(), *BodyBlk, LoopId, NodeSpan) : Builder.buildDoWhile(Outer, *BodyBlk, *Cond, *Temps, LitF->Value.asBool(), LoopId, NodeSpan);
             }
             else if (Node.KindName == "HirForClassicStmt")
@@ -2498,7 +2666,7 @@ namespace ink::inkmeta::wire
                 const auto* BodyF = findField(F, "BodyBlock");
                 const auto* StepF = findField(F, "StepBlock");
                 const auto* IdF = findField(F, "LoopTargetId");
-                if (!InitScopeF || !InitStmtsF || !CondF || !TempsF || !LitF || !BodyF || !StepF || !IdF || InitScopeF->Value.Tag != AtomTag::Unsigned || InitScopeF->Value.asUnsigned() >= ScopeCount || InitStmtsF->Value.Tag != AtomTag::Sequence || LitF->Value.Tag != AtomTag::Bool || IdF->Value.Tag != AtomTag::Unsigned)
+                if (F.size() != 8U || !InitScopeF || !InitStmtsF || !CondF || !TempsF || !LitF || !BodyF || !StepF || !IdF || InitScopeF->Value.Tag != AtomTag::Unsigned || InitScopeF->Value.asUnsigned() >= ScopeCount || InitStmtsF->Value.Tag != AtomTag::Sequence || LitF->Value.Tag != AtomTag::Bool || IdF->Value.Tag != AtomTag::Unsigned)
                 {
                     return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirForClassicStmt", Cb.Section, Cb.RecordIndex));
                 }
@@ -2520,7 +2688,10 @@ namespace ink::inkmeta::wire
                 {
                     return std::unexpected(makeWireError(Cb.ArtifactPath, "invalid HirForClassicStmt subnode", Cb.Section, Cb.RecordIndex));
                 }
-                Stmts[I] = Builder.buildForClassic(hir::CleanupScopeId{static_cast<std::uint32_t>(InitScopeF->Value.asUnsigned())}, Inits, *Cond, *Temps, LitF->Value.asBool(), *BodyBlk, *StepBlk, static_cast<std::uint32_t>(IdF->Value.asUnsigned()), NodeSpan);
+                const std::uint32_t LoopId = static_cast<std::uint32_t>(IdF->Value.asUnsigned());
+                ValidBreakTargets.insert(LoopId);
+                ValidContinueTargets.insert(LoopId);
+                Stmts[I] = Builder.buildForClassic(hir::CleanupScopeId{static_cast<std::uint32_t>(InitScopeF->Value.asUnsigned())}, Inits, *Cond, *Temps, LitF->Value.asBool(), *BodyBlk, *StepBlk, LoopId, NodeSpan);
             }
             else if (Node.KindName == "HirReturnStmt")
             {
@@ -2529,7 +2700,7 @@ namespace ink::inkmeta::wire
                 const auto* TransF = findField(F, "TransferKind");
                 const auto* CopyF = findField(F, "CopyCtorMethod");
                 const auto* TempsF = findField(F, "StmtTemporaries");
-                if (!FromF || !ValF || !TransF || !CopyF || !TempsF || FromF->Value.Tag != AtomTag::Unsigned || FromF->Value.asUnsigned() >= ScopeCount || TransF->Value.Tag != AtomTag::Enum)
+                if (F.size() != 5U || !FromF || !ValF || !TransF || !CopyF || !TempsF || FromF->Value.Tag != AtomTag::Unsigned || FromF->Value.asUnsigned() >= ScopeCount || TransF->Value.Tag != AtomTag::Enum)
                 {
                     return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirReturnStmt", Cb.Section, Cb.RecordIndex));
                 }
@@ -2552,27 +2723,31 @@ namespace ink::inkmeta::wire
                 const auto* FromF = findField(F, "FromScope");
                 const auto* TargetF = findField(F, "TargetScope");
                 const auto* LoopF = findField(F, "TargetLoopOrSwitchId");
-                if (!FromF || !TargetF || !LoopF || FromF->Value.Tag != AtomTag::Unsigned || FromF->Value.asUnsigned() >= ScopeCount || TargetF->Value.Tag != AtomTag::Unsigned || TargetF->Value.asUnsigned() >= ScopeCount || LoopF->Value.Tag != AtomTag::Unsigned)
+                if (F.size() != 3U || !FromF || !TargetF || !LoopF || FromF->Value.Tag != AtomTag::Unsigned || FromF->Value.asUnsigned() >= ScopeCount || TargetF->Value.Tag != AtomTag::Unsigned || TargetF->Value.asUnsigned() >= ScopeCount || LoopF->Value.Tag != AtomTag::Unsigned)
                 {
                     return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirJumpStmt", Cb.Section, Cb.RecordIndex));
                 }
-                Stmts[I] = Builder.buildJump(Node.KindName == "HirBreakStmt" ? hir::JumpKind::Break : hir::JumpKind::Continue, hir::CleanupScopeId{static_cast<std::uint32_t>(FromF->Value.asUnsigned())}, hir::CleanupScopeId{static_cast<std::uint32_t>(TargetF->Value.asUnsigned())}, static_cast<std::uint32_t>(LoopF->Value.asUnsigned()), NodeSpan);
+                const auto* Jump = static_cast<const hir::HirJumpStmt*>(Builder.buildJump(Node.KindName == "HirBreakStmt" ? hir::JumpKind::Break : hir::JumpKind::Continue, hir::CleanupScopeId{static_cast<std::uint32_t>(FromF->Value.asUnsigned())}, hir::CleanupScopeId{static_cast<std::uint32_t>(TargetF->Value.asUnsigned())}, static_cast<std::uint32_t>(LoopF->Value.asUnsigned()), NodeSpan));
+                PendingJumps.push_back(Jump);
+                Stmts[I] = Jump;
             }
             else if (Node.KindName == "HirDeferRegStmt")
             {
                 const auto* ScopeF = findField(F, "Scope");
                 const auto* ActF = findField(F, "ActionIndex");
-                if (!ScopeF || !ActF || ScopeF->Value.Tag != AtomTag::Unsigned || ScopeF->Value.asUnsigned() >= ScopeCount || ActF->Value.Tag != AtomTag::Unsigned)
+                if (F.size() != 2U || !ScopeF || !ActF || ScopeF->Value.Tag != AtomTag::Unsigned || ScopeF->Value.asUnsigned() >= ScopeCount || ActF->Value.Tag != AtomTag::Unsigned)
                 {
                     return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirDeferRegStmt", Cb.Section, Cb.RecordIndex));
                 }
-                Stmts[I] = Builder.buildDeferReg(hir::CleanupScopeId{static_cast<std::uint32_t>(ScopeF->Value.asUnsigned())}, static_cast<std::uint32_t>(ActF->Value.asUnsigned()), NodeSpan);
+                const auto* DeferReg = static_cast<const hir::HirDeferRegStmt*>(Builder.buildDeferReg(hir::CleanupScopeId{static_cast<std::uint32_t>(ScopeF->Value.asUnsigned())}, static_cast<std::uint32_t>(ActF->Value.asUnsigned()), NodeSpan));
+                PendingDeferRegs.push_back(DeferReg);
+                Stmts[I] = DeferReg;
             }
             else if (Node.KindName == "HirRollbackClassVptrStmt")
             {
                 const auto* SlotF = findField(F, "SelfSlot");
                 const auto* BaseF = findField(F, "TargetBaseClass");
-                if (!SlotF || !BaseF || SlotF->Value.Tag != AtomTag::Unsigned || SlotF->Value.asUnsigned() >= SlotCount || BaseF->Value.Tag != AtomTag::CanonicalType)
+                if (F.size() != 2U || !SlotF || !BaseF || SlotF->Value.Tag != AtomTag::Unsigned || SlotF->Value.asUnsigned() >= SlotCount || BaseF->Value.Tag != AtomTag::CanonicalType)
                 {
                     return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirRollbackClassVptrStmt", Cb.Section, Cb.RecordIndex));
                 }
@@ -2585,6 +2760,10 @@ namespace ink::inkmeta::wire
             }
             else if (Node.KindName == "HirUnreachableStmt")
             {
+                if (!F.empty())
+                {
+                    return std::unexpected(makeWireError(Cb.ArtifactPath, "unexpected fields in HirUnreachableStmt", Cb.Section, Cb.RecordIndex));
+                }
                 Stmts[I] = Builder.buildUnreachable(NodeSpan);
             }
             else
@@ -2595,9 +2774,14 @@ namespace ink::inkmeta::wire
 
         // Populate CleanupScopes and validate acyclicity of scope parent chain.
         std::vector<std::optional<std::uint32_t>> ScopeParents(ScopeCount, std::nullopt);
+        std::vector<std::vector<hir::CleanupActionKind>> ScopeActionKinds(ScopeCount);
         for (std::uint32_t S = 0U; S < ScopeCount; ++S)
         {
             const auto& Fields = RawScopes[S];
+            if (Fields.size() != 5U)
+            {
+                return std::unexpected(makeWireError(Cb.ArtifactPath, "unexpected field count in CleanupScope", Cb.Section, Cb.RecordIndex));
+            }
             const auto* IdF = findField(Fields, "Id");
             const auto* ParentF = findField(Fields, "Parent");
             const auto* LoopF = findField(Fields, "IsLoopBodyScope");
@@ -2633,7 +2817,7 @@ namespace ink::inkmeta::wire
             std::vector<hir::HirCleanupAction> Actions;
             for (const auto& ActAtom : ActionsF->Value.asSequence())
             {
-                if (ActAtom.Tag != AtomTag::Record)
+                if (ActAtom.Tag != AtomTag::Record || ActAtom.asRecord().size() != 6U)
                 {
                     return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirCleanupAction", Cb.Section, Cb.RecordIndex));
                 }
@@ -2644,7 +2828,7 @@ namespace ink::inkmeta::wire
                 const auto* DeferBodyF = findField(ActAtom.asRecord(), "DeferBody");
                 const auto* OrigF = findField(ActAtom.asRecord(), "Origin");
                 const bool ActOrigOk = OrigF != nullptr && (OrigF->Value.Tag == AtomTag::TokenOrigin || OrigF->Value.Tag == AtomTag::Null);
-                if (!KindF || !TargetF || !FlagF || !ExclF || !DeferBodyF || !ActOrigOk || KindF->Value.Tag != AtomTag::Enum)
+                if (!KindF || !TargetF || !FlagF || !ExclF || !DeferBodyF || !ActOrigOk || KindF->Value.Tag != AtomTag::Enum || (TargetF->Value.Tag != AtomTag::Unsigned && TargetF->Value.Tag != AtomTag::Null) || (FlagF->Value.Tag != AtomTag::Unsigned && FlagF->Value.Tag != AtomTag::Null) || (DeferBodyF->Value.Tag != AtomTag::NodeOrdinal && DeferBodyF->Value.Tag != AtomTag::Null))
                 {
                     return std::unexpected(makeWireError(Cb.ArtifactPath, "malformed HirCleanupAction fields", Cb.Section, Cb.RecordIndex));
                 }
@@ -2686,6 +2870,7 @@ namespace ink::inkmeta::wire
                     Action.DeferBody = static_cast<const hir::HirBlockStmt*>(Stmts[DeferBodyF->Value.asNodeOrdinal()]);
                 }
                 Actions.push_back(Action);
+                ScopeActionKinds[S].push_back(Action.Kind);
             }
             Builder.defineDeserializedCleanupScope(hir::CleanupScopeId{S}, ParentId, Flags, Actions);
         }
@@ -2725,6 +2910,44 @@ namespace ink::inkmeta::wire
             for (const std::uint32_t Visited : Chain)
             {
                 VisitState[Visited] = 2U;
+            }
+        }
+
+        // Validate every HirDeferRegStmt references an existing DeferStmtBlock action in its target CleanupScope.
+        for (const auto* DeferReg : PendingDeferRegs)
+        {
+            if (DeferReg == nullptr || DeferReg->Scope.Index >= ScopeActionKinds.size() || DeferReg->ActionIndex >= ScopeActionKinds[DeferReg->Scope.Index].size() || ScopeActionKinds[DeferReg->Scope.Index][DeferReg->ActionIndex] != hir::CleanupActionKind::DeferStmtBlock)
+            {
+                return std::unexpected(makeWireError(Cb.ArtifactPath, "HirDeferRegStmt ActionIndex out of range or does not point to DeferStmtBlock", Cb.Section, Cb.RecordIndex));
+            }
+        }
+
+        // Validate every HirBreakStmt / HirContinueStmt unwinds to an ancestor scope and a valid loop/switch/block target.
+        for (const auto* Jump : PendingJumps)
+        {
+            if (Jump == nullptr)
+            {
+                continue;
+            }
+            const bool ValidTargetId = (Jump->kind() == hir::HirStmtKind::Break) ? ValidBreakTargets.contains(Jump->TargetLoopOrSwitchId) : ValidContinueTargets.contains(Jump->TargetLoopOrSwitchId);
+            if (!ValidTargetId)
+            {
+                return std::unexpected(makeWireError(Cb.ArtifactPath, "HirJumpStmt TargetLoopOrSwitchId does not refer to any enclosing target", Cb.Section, Cb.RecordIndex));
+            }
+            bool ReachedTargetScope = false;
+            std::optional<std::uint32_t> Cur = Jump->FromScope.Index;
+            while (Cur.has_value())
+            {
+                if (*Cur == Jump->TargetScope.Index)
+                {
+                    ReachedTargetScope = true;
+                    break;
+                }
+                Cur = ScopeParents[*Cur];
+            }
+            if (!ReachedTargetScope)
+            {
+                return std::unexpected(makeWireError(Cb.ArtifactPath, "HirJumpStmt TargetScope is not an ancestor of FromScope", Cb.Section, Cb.RecordIndex));
             }
         }
 

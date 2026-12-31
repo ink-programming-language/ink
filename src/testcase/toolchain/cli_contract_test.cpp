@@ -29,14 +29,19 @@ namespace ink::toolchain::test
             INK_TEST_INKUP_EXE,
         };
 
-        void expectJsonArgumentError(const ink::test::ProcessResult& Result)
+        void expectJsonErrorCode(const ink::test::ProcessResult& Result, std::string_view ExpectedCode)
         {
             ASSERT_TRUE(Result.Exited);
             EXPECT_EQ(Result.ExitCode, ToolExitCode::InvocationFailed) << Result.Stderr;
             EXPECT_TRUE(Result.Stdout.empty()) << Result.Stdout;
             EXPECT_TRUE(Result.Stderr.starts_with('{')) << Result.Stderr;
-            EXPECT_TRUE(Result.Stderr.contains("INK-D0001")) << Result.Stderr;
+            EXPECT_TRUE(Result.Stderr.contains(ExpectedCode)) << Result.Stderr;
             EXPECT_FALSE(Result.Stderr.contains('\x1b'));
+        }
+
+        void expectJsonArgumentError(const ink::test::ProcessResult& Result)
+        {
+            expectJsonErrorCode(Result, "INK-D0001");
         }
     } // namespace
 
@@ -95,8 +100,8 @@ namespace ink::toolchain::test
             Output << "ffi import-header --error-format=json \"@unreadable-quoted-path\" --";
             ASSERT_TRUE(Output.good());
         }
-        expectJsonArgumentError(runProcess(INK_TEST_INK_EXE, {"@" + ink::test::pathString(Response), Missing, "", "--"}));
-        expectJsonArgumentError(runProcess(INK_TEST_INK_FFI_EXE, {"import-header", "--error-format=json", "--", Missing, ""}));
+        expectJsonErrorCode(runProcess(INK_TEST_INK_EXE, {"@" + ink::test::pathString(Response), Missing, "", "--"}), "INK-D0002");
+        expectJsonErrorCode(runProcess(INK_TEST_INK_FFI_EXE, {"import-header", "--error-format=json", "--", Missing, ""}), "INK-D0002");
     }
 
     // Logs and compiler timings cannot share the structured diagnostic stream.

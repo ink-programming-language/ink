@@ -137,6 +137,12 @@ namespace ink::sema
                                 Result = *Failure;
                                 return;
                             }
+                            const hir::TargetAbiClassifier Classifier(Session.typeTable(), Session.layoutTable());
+                            if (const auto Unmapped = Classifier.findUnmappedUnionTail(*Sig))
+                            {
+                                Result = FfiSafetyResult{false, FfiUnsafeReason::NotCAbiCompatible, Unmapped->Type, Sig->Abi};
+                                return;
+                            }
                             Result.OffendingAbi = Sig->Abi;
                             for (const auto& Param : Sig->Params)
                             {

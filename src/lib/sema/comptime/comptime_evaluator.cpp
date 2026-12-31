@@ -651,7 +651,9 @@ namespace ink::sema
             }
             else if (!EvalFailure)
             {
-                // Seal any dynamic strings inside the comptime value so the constant pool owns detached bytes.
+                // Seal any dynamic strings inside the comptime value (including inline closure environments)
+                // and migrate surviving byte-slice/pointer views to RetainedStringBytes before freeing dynamic allocations.
+                std::unordered_map<std::uint32_t, std::uint32_t> SealedToRetainedSlot;
                 std::function<std::optional<core::Diagnostic>(ComptimeValue&)> SealStrings = [&](ComptimeValue& Node) -> std::optional<core::Diagnostic>
                 {
                     if (Node.Kind == ComptimeValueKind::String && Node.IsDynamicStringHeap)
@@ -662,10 +664,22 @@ namespace ink::sema
                             return Err;
                         }
                         const auto OldAlloc = Node.DynamicStringAllocId;
-                        Node = ComptimeValue::makeString(Node.Type, std::move(Bytes));
-                        if (OldAlloc != ComptimeValue::InvalidIndex)
+                        if (OldAlloc != ComptimeValue::InvalidIndex && !SealedToRetainedSlot.contains(OldAlloc))
                         {
-                            static_cast<void>(Ledger.freeHeapBlock(OldAlloc, ComptimeAllocKind::DynamicString, Source, Span));
+                            ComptimeReadonlySlot Retained;
+                            Retained.ElementType = Session.typeTable().builtinInt(8U, hir::Signedness::Unsigned);
+                            Retained.PackedElements = std::make_shared<const std::vector<std::uint8_t>>(Bytes.begin(), Bytes.end());
+                            Retained.LogicalLength = Bytes.size();
+                            const auto RetainedSlotId = Session.constValPool().retainStringBytes(OldAlloc, std::move(Retained));
+                            SealedToRetainedSlot.emplace(OldAlloc, RetainedSlotId);
+                        }
+                        Node = ComptimeValue::makeString(Node.Type, std::move(Bytes));
+                    }
+                    if (Node.InlineClosureEnv)
+                    {
+                        if (auto Err = SealStrings(*Node.InlineClosureEnv))
+                        {
+                            return Err;
                         }
                     }
                     for (auto& Child : Node.Elements)
@@ -677,12 +691,42 @@ namespace ink::sema
                     }
                     return std::nullopt;
                 };
+                std::function<void(ComptimeValue&)> MigrateSealedViews = [&](ComptimeValue& Node)
+                {
+                    if ((Node.Kind == ComptimeValueKind::SliceView || Node.Kind == ComptimeValueKind::Pointer) && Node.PtrPayload.Origin == PtrOriginKind::ComptimeHeap)
+                    {
+                        if (const auto It = SealedToRetainedSlot.find(Node.PtrPayload.AllocOrBlobId); It != SealedToRetainedSlot.end())
+                        {
+                            Node.PtrPayload.Origin = PtrOriginKind::RetainedStringBytes;
+                            Node.PtrPayload.AllocOrBlobId = It->second;
+                            Node.PtrPayload.BorrowChain.clear();
+                            Node.PtrPayload.IsReadonly = true;
+                        }
+                    }
+                    if (Node.InlineClosureEnv)
+                    {
+                        MigrateSealedViews(*Node.InlineClosureEnv);
+                    }
+                    for (auto& Child : Node.Elements)
+                    {
+                        MigrateSealedViews(Child);
+                    }
+                };
                 if (auto SealErr = SealStrings(FinalVal))
                 {
                     EvalFailure = std::move(SealErr);
                 }
                 else
                 {
+                    if (!SealedToRetainedSlot.empty())
+                    {
+                        MigrateSealedViews(FinalVal);
+                        for (const auto& [OldAlloc, RetainedSlotId] : SealedToRetainedSlot)
+                        {
+                            static_cast<void>(RetainedSlotId);
+                            static_cast<void>(Ledger.freeHeapBlock(OldAlloc, ComptimeAllocKind::DynamicString, Source, Span));
+                        }
+                    }
                     OutputId = Session.constValPool().intern(std::move(FinalVal));
                 }
             }

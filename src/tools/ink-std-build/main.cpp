@@ -15,6 +15,7 @@
 #include "ink/toolchain/cli/arguments.h"
 #include "ink/toolchain/cli/option_parser.h"
 #include "ink/toolchain/driver/compiler_driver.h"
+#include "ink/toolchain/driver/program_linker.h"
 #include "ink/toolchain/formats/json_mini.h"
 
 #include <spdlog/logger.h>
@@ -109,6 +110,7 @@ int main(int Argc, char** Argv)
         std::optional<fs::path> ManifestPath;
         std::optional<fs::path> SysrootOut;
         std::optional<fs::path> RuntimeLibIn;
+        std::vector<std::pair<std::string, fs::path>> SupportLibsIn;
         TargetSpecInput TargetIn;
         ink::codegen::CodeGenOptLevel OptLevel = ink::codegen::CodeGenOptLevel::O0;
         ink::codegen::DebugInfoLevel DebugInfo = ink::codegen::DebugInfoLevel::None;
@@ -123,6 +125,14 @@ int main(int Argc, char** Argv)
         Parser.optionalPath("--manifest", "<PATH>", ManifestPath, "Path to std_build_manifest.json");
         Parser.optionalPath("--sysroot-out", "<DIR>", SysrootOut, "Output sysroot root directory");
         Parser.optionalPath("--runtime-lib", "<PATH>", RuntimeLibIn, "Prebuilt target ink_runtime static library");
+        Parser.value("--support-lib", "<KIND=PATH>", [&SupportLibsIn](std::string_view Val) -> std::expected<void, Diagnostic>
+                     {
+                         INK_TRY_ASSIGN(auto Kv, cli::splitKeyValue(Val, "--support-lib", "KIND=PATH"));
+                         INK_TRY_ASSIGN(auto LibPath, cli::parsePath(Kv.second, "--support-lib"));
+                         SupportLibsIn.emplace_back(std::move(Kv.first), std::move(LibPath));
+                         return {};
+                     },
+                     "Prebuilt target compiler support library (repeatable)");
 
         auto ParsedArgs = Parser.parse(CliArgs, cli::OptionParseOptions{.CaptureDoubleDashTail = false});
         bool ArgOk = ParsedArgs.has_value();
@@ -139,6 +149,24 @@ int main(int Argc, char** Argv)
         {
             Diagnostics.report(std::move(Valid.error()));
             ArgOk = false;
+        }
+
+        std::ofstream TraceFile;
+        std::shared_ptr<spdlog::logger> TraceLog;
+        if (ArgOk && !Common.ShowHelp && !Common.ShowVersion && Common.Verbose && Common.LogFile.has_value())
+        {
+            TraceFile.open(validatedPath(*Common.LogFile), std::ios::app | std::ios::binary);
+            if (!TraceFile)
+            {
+                Diagnostics.report(cli::invalidOption("--log-file", "could not open log file"));
+                ArgOk = false;
+            }
+            else
+            {
+                auto FileSink = std::make_shared<spdlog::sinks::ostream_sink_mt>(TraceFile);
+                TraceLog = std::make_shared<spdlog::logger>("ink_std_build_trace", FileSink);
+                TraceLog->set_pattern("%v");
+            }
         }
 
         if (ArgOk && Common.ShowHelp)
@@ -348,10 +376,11 @@ int main(int Argc, char** Argv)
                                 {
                                     break;
                                 }
-                                SourceManager PkgSources;
-                                DiagnosticEngine PkgDiags(PkgSources);
-                                ScopedDiagnosticConsumer PkgSub(PkgDiags, Collector);
-                                CompilerDriver Driver(PkgSources, PkgDiags);
+                                if (TraceLog != nullptr)
+                                {
+                                    TraceLog->info("ink-std-build: compiling {} for {}", Spec.Name, ResolvedTarget->NormalizedTriple);
+                                }
+                                CompilerDriver Driver(Sources, Diagnostics);
 
                                 DriverCompileRequest Req;
                                 Req.PackageSemVer = Spec.Version;
@@ -501,19 +530,69 @@ int main(int Argc, char** Argv)
                                 std::optional<std::pair<std::string, std::string>> RuntimeEntry;
                                 if (RuntimeLibIn.has_value())
                                 {
-                                    const std::string LibName = ResolvedTarget->Target.os() == ink::target::TargetOS::Windows ? "ink_runtime.lib" : "libink_runtime.a";
-                                    const fs::path DstRuntime = LibDir / LibName;
-                                    std::error_code CopyEc;
-                                    fs::copy_file(*RuntimeLibIn, DstRuntime, fs::copy_options::overwrite_existing, CopyEc);
-                                    if (CopyEc)
+                                    if (auto Verified = verifyStaticArchiveForTarget(pathToUtf8(*RuntimeLibIn), ResolvedTarget->Target, {}, true, DiagnosticKind::DriverInvalidArgument); !Verified)
                                     {
-                                        Diagnostics.report<DiagnosticKind::DriverArtifactWriteFailed>({}, pathToUtf8(DstRuntime), CopyEc.message());
+                                        Diagnostics.report(std::move(Verified.error()));
                                         ExitCode = ToolExitCode::InvocationFailed;
                                         AllOk = false;
                                     }
                                     else
                                     {
-                                        RuntimeEntry = {"lib/" + LibName, sha256FileHex(DstRuntime).value_or("")};
+                                        const std::string LibName = ResolvedTarget->Target.os() == ink::target::TargetOS::Windows ? "ink_runtime.lib" : "libink_runtime.a";
+                                        const fs::path DstRuntime = LibDir / LibName;
+                                        std::error_code CopyEc;
+                                        fs::copy_file(*RuntimeLibIn, DstRuntime, fs::copy_options::overwrite_existing, CopyEc);
+                                        if (CopyEc)
+                                        {
+                                            Diagnostics.report<DiagnosticKind::DriverArtifactWriteFailed>({}, pathToUtf8(DstRuntime), CopyEc.message());
+                                            ExitCode = ToolExitCode::InvocationFailed;
+                                            AllOk = false;
+                                        }
+                                        else
+                                        {
+                                            RuntimeEntry = {"lib/" + LibName, sha256FileHex(DstRuntime).value_or("")};
+                                        }
+                                    }
+                                }
+
+                                struct DeliveredSupportLib
+                                {
+                                        std::string Kind;
+                                        std::string RelPath;
+                                        std::string Sha256;
+                                };
+                                std::vector<DeliveredSupportLib> SupportEntries;
+                                if (AllOk)
+                                {
+                                    for (const auto& [Kind, SrcLib] : SupportLibsIn)
+                                    {
+                                        if (auto Verified = verifyStaticArchiveForTarget(pathToUtf8(SrcLib), ResolvedTarget->Target, {}, false, DiagnosticKind::DriverInvalidArgument); !Verified)
+                                        {
+                                            Diagnostics.report(std::move(Verified.error()));
+                                            ExitCode = ToolExitCode::InvocationFailed;
+                                            AllOk = false;
+                                            break;
+                                        }
+                                        const std::string FileName = ResolvedTarget->Target.os() == ink::target::TargetOS::Windows ? (Kind + ".lib") : ("lib" + Kind + ".a");
+                                        auto ParsedFile = cli::parsePath(FileName, "--support-lib");
+                                        if (!ParsedFile)
+                                        {
+                                            Diagnostics.report(std::move(ParsedFile.error()));
+                                            ExitCode = ToolExitCode::InvocationFailed;
+                                            AllOk = false;
+                                            break;
+                                        }
+                                        const fs::path DstLib = LibDir / *ParsedFile;
+                                        std::error_code CopyEc;
+                                        fs::copy_file(SrcLib, DstLib, fs::copy_options::overwrite_existing, CopyEc);
+                                        if (CopyEc)
+                                        {
+                                            Diagnostics.report<DiagnosticKind::DriverArtifactWriteFailed>({}, pathToUtf8(DstLib), CopyEc.message());
+                                            ExitCode = ToolExitCode::InvocationFailed;
+                                            AllOk = false;
+                                            break;
+                                        }
+                                        SupportEntries.push_back({Kind, "lib/" + FileName, sha256FileHex(DstLib).value_or("")});
                                     }
                                 }
 
@@ -557,6 +636,19 @@ int main(int Argc, char** Argv)
                                         RtObj.emplace("path", formats::JsonValue{RuntimeEntry->first});
                                         RtObj.emplace("sha256", formats::JsonValue{RuntimeEntry->second});
                                         ManifestRoot.emplace("runtime", formats::JsonValue{std::move(RtObj)});
+                                    }
+                                    if (!SupportEntries.empty())
+                                    {
+                                        formats::JsonArray SupArr;
+                                        for (const auto& S : SupportEntries)
+                                        {
+                                            formats::JsonObject SupObj;
+                                            SupObj.emplace("kind", formats::JsonValue{S.Kind});
+                                            SupObj.emplace("path", formats::JsonValue{S.RelPath});
+                                            SupObj.emplace("sha256", formats::JsonValue{S.Sha256});
+                                            SupArr.push_back(formats::JsonValue{std::move(SupObj)});
+                                        }
+                                        ManifestRoot.emplace("supportLibraries", formats::JsonValue{std::move(SupArr)});
                                     }
                                     ManifestRoot.emplace("packages", formats::JsonValue{std::move(PkgEntries)});
 

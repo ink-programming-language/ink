@@ -170,17 +170,19 @@ typedef struct InkGeneratorDispatch
 
 **静态反射记录的目标布局**
 
-[句柄](../../semantic/09-layout-and-ffi.md#layout-pointer-abi)中的指针指向下表对应的只读记录。[语义计划](../sema/reflect.md#arch-sema-reflect-runtime)决定内容与顺序。发射器、查询方法和[跨包核验](../inkmeta/schema.md#arch-inkmeta-reflection)共用无后端依赖的目标布局计算器，按字段顺序对齐各项至其目标自然对齐，记录对齐取各项最大值，尾部补齐至该对齐。按目标端序存取，逐项校验尺寸和偏移可表示。表中相同表示的连续字段按列出顺序各占一项。
+[句柄](../../semantic/09-layout-and-ffi.md#layout-pointer-abi)中的指针指向下表对应的只读记录。[语义计划](../sema/reflect.md#arch-sema-reflect-runtime)决定内容与顺序。发射器、查询方法和[跨包核验](../inkmeta/schema.md#arch-inkmeta-reflection)共用位于 `src/include/ink/hir/reflection_layout.h`、无后端依赖的目标布局计算器（`computeRttiRecordLayout` / `computeRuntimeStructLayout`），按字段顺序对齐各项至其目标自然对齐，记录对齐取各项最大值，尾部补齐至该对齐。按目标端序存取，逐项校验尺寸和偏移可表示。
+
+键切片（`RttiKeySlice`）采用 `{ data: *const u8, len: usize, hash: u64 }` 三槽紧凑布局以加速运行期等值快路径；布尔标志组分别压缩至单字节位图 `Flags: u8`（`RttiFieldFlagBit`：`IsPublic`/`IsConst`/`IsMutable`/`IsPacked`/`IsRef`；`RttiMethodFlagBit`：`IsPublic`/`IsStatic`/`IsVirtual`）；枚举存储符号性使用单字节三态 `TagStorageSignedState`（`0=None`、`1=Unsigned`、`2=Signed`）。
 
 | 实体 | 目标字段顺序 |
 | --- | --- |
-| 类型 | 完整类型键、规范名、种类、尺寸、对齐、可空直属基类、直接接口列表、全部接口列表、枚举存储符号性是否存在、符号性、字段列表、方法列表、变体列表、Tag 列表 |
-| 字段 | 查询宿主键、声明宿主键、名称、字段类型键、可空字段类型、偏移、尺寸、有效对齐、公开、只读、可变、打包、引用、Tag 列表 |
-| 方法 | 查询宿主键、声明身份键、名称、来源接口键、可空来源接口、公开、静态、虚方法、形参项数、Tag 列表 |
-| 变体 | 枚举类型键、名称、符号性、`i64` 判别值、`u64` 判别值、Tag 列表 |
-| Tag | 挂载目标种类、目标完整身份键、记录类型键、同型挂载序号、名称、可空记录类型、只读数据指针 |
+| 类型（`RttiTypeMeta`） | 规范名（`string`）、种类（`i32`）、尺寸（`usize`）、对齐（`usize`）、可空直属基类（`*const RttiTypeMeta`）、直接接口列表（`ptr` + `usize`）、全部接口列表（`ptr` + `usize`）、字段列表（`ptr` + `usize`）、方法列表（`ptr` + `usize`）、枚举存储符号性三态（`u8`）、变体列表（`ptr` + `usize`）、Tag 列表（`ptr` + `usize`）、完整类型键（`RttiKeySlice`） |
+| 字段（`RttiFieldMeta`） | 名称（`string`）、偏移（`usize`）、尺寸（`usize`）、有效对齐（`usize`）、可空字段类型（`*const RttiTypeMeta`）、位图标志（`u8`）、Tag 列表（`ptr` + `usize`）、查询宿主键（`RttiKeySlice`）、声明宿主键（`RttiKeySlice`）、字段类型键（`RttiKeySlice`） |
+| 方法（`RttiMethodMeta`） | 可空来源接口（`*const RttiTypeMeta`）、名称（`string`）、位图标志（`u8`）、形参项数（`usize`）、Tag 列表（`ptr` + `usize`）、查询宿主键（`RttiKeySlice`）、声明身份键（`RttiKeySlice`）、来源接口键（`RttiKeySlice`） |
+| 变体（`RttiVariantMeta`） | 名称（`string`）、符号性（`u8`）、`i64` 判别值、`u64` 判别值、Tag 列表（`ptr` + `usize`）、枚举类型键（`RttiKeySlice`） |
+| Tag（`RttiTagMeta`） | 名称（`string`）、可空记录类型（`*const RttiTypeMeta`）、只读数据指针（`*const u8`）、目标完整身份键（`RttiKeySlice`）、挂载目标种类（`u8`）、记录类型键（`RttiKeySlice`）、同型挂载序号（`i32`） |
 
-名称用静态 `string`，各键用 `slice[u8]` 保存完整字节，未指定来源接口时键为空。种类用计划中的单字节枚举，布尔值用存储型 `bool`，未提供的符号性填假。尺寸、偏移、对齐和形参项数与[查询签名](../../semantic/10-reflection.md#reflect-runtime)同宽。同型挂载序号取 `TypeOccurrence`，与计划同宽。可空类型用指向类型记录的数据指针，无反射记录时写空。Tag 数据按实际属性记录类型对齐并由重定位指向。
+名称用静态 `string`，各键用 `RttiKeySlice` 保存完整字节及 64 位摘要，未指定来源接口时键为空。尺寸、偏移、对齐和形参项数与[查询签名](../../semantic/10-reflection.md#reflect-runtime)同宽。同型挂载序号取 `TypeOccurrence`，与计划同宽。可空类型用指向类型记录的数据指针，无反射记录时写空。Tag 数据按实际属性记录类型对齐并由重定位指向。
 
 先为所有实体建立地址稳定的记录壳，再填引用。各列表另建连续的对应句柄数组，以该数组构造只读切片。禁止将可变长度的记录序列解释为句柄数组。按 [`reflect-identity`](../../semantic/10-reflection.md#reflect-identity) 比较完整身份。跨编译单元测试同一宿主的不同地址、两个同型 Tag、基类未开放反射及空列表。这些字段是编译器内部的目标投影，不向源程序开放 C++ 容器、会话编号或目标偏移。跨包读取前须通过[表 ABI 兼容检查](../inkmeta/schema.md#arch-inkmeta-reuse)。本节的记录布局与字段解释受[表头 ABI 版本](../../semantic/09-layout-and-ffi.md#layout-pointer-abi)约束。调整此投影时一并核对版本，即使句柄大小与函数调用分类不变。
 

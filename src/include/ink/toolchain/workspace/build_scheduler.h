@@ -58,6 +58,8 @@ namespace ink::toolchain::workspace
 
     std::expected<PreparedNodeCompileOptions, core::Diagnostic> prepareNodePackageBuildOptions(const WorkspaceGraph& Graph, const PackageNode& Node, const BuildPlanOptions& Options, bool IsExecutableRoot, bool IsUnitTestBuild, const driver::ResolvedTargetSpec& Target, const std::optional<driver::ResolvedSysroot>& ActiveSysroot, std::function<std::string(const PackageNode&)> ResolveDepMetaPath);
 
+    std::string formatBuildSummaryJson(std::string_view Command, const WorkspaceGraph& Graph, std::string_view TargetDir, const BuildExecutionResult& ExecResult, bool Succeeded);
+
     class ParallelBuildScheduler final
     {
         public:

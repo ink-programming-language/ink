@@ -173,6 +173,8 @@ namespace ink::inkmeta
     {
         Function = 0U,
         GlobalVar = 1U,
+        Data = 2U,
+        ClosureEntry = 3U,
     };
 
     enum class RuntimeFfiDirection : std::uint8_t
@@ -190,6 +192,10 @@ namespace ink::inkmeta
             return "Function";
         case RuntimeSymbolKind::GlobalVar:
             return "GlobalVar";
+        case RuntimeSymbolKind::Data:
+            return "Data";
+        case RuntimeSymbolKind::ClosureEntry:
+            return "ClosureEntry";
         }
         return "Function";
     }
@@ -203,6 +209,14 @@ namespace ink::inkmeta
         if (Name == "GlobalVar")
         {
             return RuntimeSymbolKind::GlobalVar;
+        }
+        if (Name == "Data")
+        {
+            return RuntimeSymbolKind::Data;
+        }
+        if (Name == "ClosureEntry")
+        {
+            return RuntimeSymbolKind::ClosureEntry;
         }
         return std::nullopt;
     }
@@ -351,6 +365,8 @@ namespace ink::inkmeta
             std::expected<const hir::HirFuncBody*, MetaError> decodeOrGetHirEvalBody(sema::SemaSession& Session, LocalRef BodyRecordRef, const sema::BodyLookupKey& Key);
             std::expected<std::uint32_t, MetaError> decodeOrGetQuoteTemplateId(sema::SemaSession& Session, LocalRef QuoteTemplateRef);
             std::expected<sema::CodeFragmentId, MetaError> decodeOrGetCodeFragmentId(sema::SemaSession& Session, LocalRef FragmentRef);
+            std::expected<frontend::ast::QuoteSubstitution, MetaError> decodeOrGetFragmentSubstitution(sema::SemaSession& Session, std::span<const std::uint8_t, 16> OriginBuildUuid, LocalRef SubRef, bool ExpectedIsDynamicIdent);
+            std::expected<sema::StageViewId, MetaError> decodeOrGetStageViewId(sema::SemaSession& Session, LocalRef StageViewRef);
             std::expected<std::uint32_t, MetaError> decodeOrGetComptimeReadonlySlotId(sema::SemaSession& Session, LocalRef SlotRef);
             std::expected<std::uint32_t, MetaError> decodeOrGetAttrRecordSlotId(sema::SemaSession& Session, std::span<const std::uint8_t, 16> OriginBuildUuid, LocalRef OriginSlotRef);
             std::expected<const sema::AttributeDef*, MetaError> decodeOrGetAttributeDef(sema::SemaSession& Session, LocalRef AttrDefRef);
@@ -359,6 +375,22 @@ namespace ink::inkmeta
             std::expected<core::SourceId, MetaError> decodeOrGetSourceFile(sema::SemaSession& Session, LocalRef SourceLineTableRef);
             std::expected<sema::HygieneId, MetaError> decodeOrGetHygieneContext(sema::SemaSession& Session, LocalRef HygieneRef);
             std::expected<const sema::SemDeclHeader*, MetaError> decodeOrGetDeclHeader(sema::SemaSession& Session, LocalRef DeclHeaderRef, hir::DefId Def);
+            std::expected<const frontend::ast::AttrItem*, MetaError> decodeOrGetStandaloneAttrItem(sema::SemaSession& Session, LocalRef AttrItemRecordRef);
+            std::expected<const frontend::ast::TypeNode*, MetaError> decodeOrGetStandaloneTypeNode(sema::SemaSession& Session, LocalRef TypeRecordRef);
+
+            std::size_t decodedHirBodyCount() const noexcept
+            {
+                return DecodedHirBodies.size();
+            }
+
+            std::size_t decodedTemplateCount() const noexcept
+            {
+                return DecodedTemplates.size();
+            }
+
+            PackageMetadataStore* findInDependencyClosureByBuildUuid(std::span<const std::uint8_t, 16> BuildUuid) const noexcept;
+            std::expected<std::optional<std::uint64_t>, MetaError> findDeclContentVersion(LocalRef DeclHeaderRef) const;
+            std::expected<std::unordered_map<std::uint32_t, std::uint64_t>, MetaError> readAllItemContentVersions() const;
 
             std::optional<LocalRef> findLocalDeclRef(hir::DefId Def) const noexcept;
             std::optional<std::span<const std::uint8_t>> findStableDeclKey(hir::DefId Def) const noexcept;
@@ -390,13 +422,36 @@ namespace ink::inkmeta
             PackageMetadataStore(PackageStoreRegistry& Owner, const PackageMetadataStore& Fixed);
             struct DecodedTokenOrigin
             {
+                    std::uint16_t OriginPackageOrdinal = 0U;
                     LocalRef ModStrRef;
                     LocalRef KwModStrRef;
                     LocalRef SrcFileRef;
                     core::SourceRange Span;
                     std::uint32_t PrePruneOrdinal = frontend::tokenizer::Token::InvalidPrePruneOrdinal;
+                    std::optional<std::string> ExpansionPointKind;
+                    std::uint32_t OutputOrdinal = 0U;
+                    LocalRef HygieneRef;
+                    LocalRef ParentExpansionOriginRef;
+            };
+            struct CachedInstanceRefs
+            {
+                    std::optional<std::vector<WireEntityRef>> OutputDecls;
+                    LocalRef NominalDetailRef = LocalRef::null();
+                    LocalRef LayoutRef = LocalRef::null();
+                    LocalRef VTableRef = LocalRef::null();
+                    std::vector<LocalRef> InterfaceTableRefs;
+                    LocalRef InterfaceIndexRef = LocalRef::null();
+                    std::vector<LocalRef> MemberSymbolRefs;
+                    std::vector<std::tuple<WireEntityRef, LocalRef, std::uint32_t, hir::SynthLifecycleTag, LocalRef>> EvalBodyRefs;
+                    std::vector<std::pair<WireEntityRef, LocalRef>> StaticMaterializedRefs;
+                    std::vector<std::pair<WireEntityRef, LocalRef>> StaticComptimeConstRefs;
+                    std::vector<std::pair<WireEntityRef, LocalRef>> InstantiatedDetailRefs;
+                    std::vector<std::pair<WireEntityRef, std::vector<LocalRef>>> InstantiatedAttrRefs;
+                    LocalRef QueryDepRef = LocalRef::null();
             };
             std::expected<DecodedTokenOrigin, MetaError> readTokenOriginRecord(LocalRef OriginRef, std::string_view ContextLabel) const;
+            std::expected<void, MetaError> validateTokenOriginChain(LocalRef OriginRef, std::string_view ContextLabel) const;
+            std::expected<std::vector<sema::AppliedAttribute>, MetaError> decodeAppliedAttrList(sema::SemaSession& Session, hir::DefId TargetDef, const hir::MonomorphKey* Instance, std::span<const LocalRef> AttrRefs, core::SourceId FallbackSource, core::SourceRange FallbackSpan);
             std::expected<void, MetaError> buildNominalTypeRefIndex() const;
             std::expected<void, MetaError> initFromManifestLite(const struct PackageManifestLite& Lite);
             std::expected<void, MetaError> loadManifestSummary(std::optional<std::string_view> ExpectedPackageName);
@@ -434,16 +489,24 @@ namespace ink::inkmeta
             std::unordered_map<std::uint32_t, std::uint32_t> DecodedReadonlySlotIds;
             std::unordered_map<std::uint32_t, const sema::TemplateSkeleton*> DecodedTemplates;
             std::unordered_map<std::uint32_t, const frontend::ast::Expr*> DecodedStandaloneExprs;
+            std::unordered_map<std::uint32_t, const frontend::ast::AttrItem*> DecodedStandaloneAttrItems;
+            std::unordered_map<std::uint32_t, const frontend::ast::TypeNode*> DecodedStandaloneTypeNodes;
+            std::unordered_map<std::uint32_t, CachedInstanceRefs> DecodedInstanceCaches;
             std::unordered_map<std::uint32_t, LocalRef> NominalVTableRefs;
             std::unordered_map<std::uint64_t, LocalRef> NominalITableRefs;
             std::unordered_map<std::uint32_t, const hir::HirFuncBody*> DecodedHirBodies;
             std::unordered_map<std::uint32_t, const sema::AttributeDef*> DecodedAttrDefs;
             std::unordered_map<std::uint32_t, const sema::DecoratorDef*> DecodedDecoratorDefs;
             std::unordered_map<std::uint32_t, core::SourceId> DecodedSourceFiles;
+            std::unordered_map<std::string, std::tuple<std::uint64_t, core::Sha256Digest, std::vector<std::size_t>>> VerifiedSourceSignatures;
             std::unordered_map<std::uint32_t, sema::HygieneId> DecodedHygieneContexts;
             std::unordered_map<std::uint32_t, sema::StageViewId> DecodedStageViews;
+            std::unordered_map<std::uint32_t, std::vector<LocalRef>> FragmentSubstitutionRefs;
             std::unordered_set<std::uint32_t> ActiveTypeDecoding;
             std::unordered_set<std::uint32_t> ActiveConstDecoding;
+            std::unordered_set<std::uint32_t> ActiveDeclResolving;
+            std::unordered_set<std::uint32_t> ActiveNominalDecoding;
+            std::unordered_set<std::uint32_t> ActiveInstanceDecoding;
             std::unordered_set<std::uint32_t> ActiveDetailHydration;
             std::unordered_set<std::uint32_t> ActiveShapeHydration;
             std::unordered_set<std::uint32_t> HydratedDeclDetails;
@@ -473,7 +536,7 @@ namespace ink::inkmeta
 
             void bindSessionHygieneMark(std::span<const std::uint8_t, 16> OriginBuildUuid, bool IsExpansionMark, std::uint32_t OriginMarkValue, std::uint32_t SessionMarkValue);
             std::expected<std::uint32_t, MetaError> mapOrAllocateSessionHygieneMark(sema::SemaSession& Session, std::span<const std::uint8_t, 16> OriginBuildUuid, bool IsExpansionMark, std::uint32_t OriginMarkValue);
-            std::expected<std::uint32_t, MetaError> resolveOrDecodeAttrRecordSlot(sema::SemaSession& Session, std::span<const std::uint8_t, 16> OriginBuildUuid, LocalRef OriginSlotRef);
+            std::expected<std::uint32_t, MetaError> resolveOrDecodeAttrRecordSlot(sema::SemaSession& Session, std::span<const std::uint8_t, 16> OriginBuildUuid, LocalRef OriginSlotRef, const PackageMetadataStore* ScopeStore = nullptr);
             std::optional<AttrRecordSlotOrigin> findAttrRecordSlotOrigin(std::uint32_t ReadonlyRecordSlotId) const noexcept;
             void visitSessionOrigins(const std::function<void(std::span<const std::uint8_t, 16>, MetaRecordKind, LocalRef, std::uint32_t)>& VisitRecord, const std::function<void(std::span<const std::uint8_t, 16>, bool, std::uint32_t, std::uint32_t)>& VisitMark) const;
             void clearAllSessionBindings() noexcept;
@@ -501,6 +564,7 @@ namespace ink::inkmeta
             PackageResourceRootMap ResourceRoots;
             std::vector<std::unique_ptr<PackageMetadataStore>> OwnedStores;
             std::unordered_map<std::string, PackageMetadataStore*> StoresByPackageName;
+            std::unordered_map<std::string, PackageMetadataStore*> StagedPriorStores;
             std::unordered_set<std::string> DirectDependencyNames;
             std::unordered_map<OriginHygieneMarkKey, std::uint32_t, OriginKeyHash> SessionHygieneMarkMap;
             std::unordered_map<std::uint32_t, OriginHygieneMarkKey> SessionScopeMarkOrigins;

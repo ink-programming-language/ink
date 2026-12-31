@@ -450,7 +450,7 @@ namespace ink::sema
         return Plan;
     }
 
-    std::optional<CheckedCastAction> ConversionChecker::checkCheckedCast(hir::TypeId TargetType, const CheckedExprResult& Input, core::SourceId Source, core::SourceRange Span) const
+    std::optional<CheckedCastAction> ConversionChecker::checkCheckedCast(hir::TypeId TargetType, const CheckedExprResult& Input, core::SourceId Source, core::SourceRange Span, bool InGenericInstantiation) const
     {
         constexpr auto FormName = std::ranges::find(SpecialForms, WellKnownItemKind::CheckCastSpecialForm, &SpecialFormDescriptor::Kind)->Name;
         const auto& Target = Session.typeTable().get(TargetType);
@@ -476,7 +476,7 @@ namespace ink::sema
                     Session.diagEmitter().reportError<core::DiagnosticKind::SemaUnreachableDynCastOrIs>(Source, Span, formatTypeName(Session, Input.Type), formatTypeName(Session, TargetType));
                     return std::nullopt;
                 }
-                if (Reach == DynamicReachability::AlwaysTrue)
+                if (Reach == DynamicReachability::AlwaysTrue && !InGenericInstantiation)
                 {
                     Session.diagEmitter().reportWarning<core::DiagnosticKind::SemaWarnAlwaysTrueDynCast>(Source, Span, formatTypeName(Session, Input.Type), formatTypeName(Session, TargetType));
                 }
@@ -489,7 +489,7 @@ namespace ink::sema
         return Target.Kind == hir::SemTypeKind::Pointer || FunctionPointer ? CheckedCastAction::RequireNonNull : CheckedCastAction::Identity;
     }
 
-    std::optional<ConversionAction> ConversionChecker::checkExplicitCast(const SpecialFormDescriptor& Form, hir::TypeId TargetType, const CheckedExprResult& Input, core::SourceId Source, core::SourceRange Span) const
+    std::optional<ConversionAction> ConversionChecker::checkExplicitCast(const SpecialFormDescriptor& Form, hir::TypeId TargetType, const CheckedExprResult& Input, core::SourceId Source, core::SourceRange Span, bool InGenericInstantiation) const
     {
         INK_RETURN_IF(!TargetType.valid() || TargetType == Session.typeTable().builtinError() || (!Input.IsDivergent && (!Input.Type.valid() || Input.Type == Session.typeTable().builtinError())), std::nullopt);
 
@@ -577,7 +577,7 @@ namespace ink::sema
                 Session.diagEmitter().reportError<core::DiagnosticKind::SemaUnreachableDynCastOrIs>(Source, Span, formatTypeName(Session, Input.Type), formatTypeName(Session, TargetType));
                 return std::nullopt;
             }
-            if (Reach == DynamicReachability::AlwaysTrue)
+            if (Reach == DynamicReachability::AlwaysTrue && !InGenericInstantiation)
             {
                 Session.diagEmitter().reportWarning<core::DiagnosticKind::SemaWarnAlwaysTrueDynCast>(Source, Span, formatTypeName(Session, Input.Type), formatTypeName(Session, TargetType));
             }

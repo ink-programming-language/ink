@@ -39,6 +39,7 @@ namespace ink::core
             std::uint32_t ExpandedOrder = 0;
             std::string MangledActionSymbol;
             std::optional<std::int64_t> Priority;
+            std::vector<std::uint8_t> TargetDeclKey;
 
             bool operator==(const ProgramInstanceActionDesc& Other) const = default;
     };

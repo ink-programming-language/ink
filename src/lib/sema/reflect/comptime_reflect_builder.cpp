@@ -407,6 +407,19 @@ namespace ink::sema
 
         if (IsInterface)
         {
+            // Deduplicate inherited parent interface methods by (Name, Receiver, Params) first appearance.
+            std::vector<const SemFunctionDetail*> SeenSigs;
+            std::vector<core::Name> SeenNames;
+            for (const auto& Existing : Result)
+            {
+                const auto* EHdr = Session.findLoadedDeclHeader(Existing.SelectedMethod.MethodDef);
+                const auto* EDet = Session.findFunctionDetail(Existing.SelectedMethod.MethodDef, Existing.SelectedMethod.InstanceKey);
+                if (EHdr != nullptr && EDet != nullptr)
+                {
+                    SeenNames.push_back(EHdr->Name);
+                    SeenSigs.push_back(EDet);
+                }
+            }
             // AllIfaces is unique by concrete interface. Distinct instances can share the method DefId.
             for (const hir::TypeId ParentIface : AllIfaces)
             {
@@ -422,6 +435,31 @@ namespace ink::sema
                     if (!MHdr || MHdr->IsSynthesized || MHdr->Kind != SemDeclKind::Method)
                     {
                         continue;
+                    }
+                    const SemFunctionDetail* MDet = Session.findFunctionDetail(MDef, PT.InstanceKey);
+                    bool Duplicate = false;
+                    if (MDet != nullptr)
+                    {
+                        for (std::size_t S = 0U; S < SeenSigs.size(); ++S)
+                        {
+                            if (SeenNames[S] == MHdr->Name && SeenSigs[S]->Signature.ReceiverIsMutRef == MDet->Signature.ReceiverIsMutRef && SeenSigs[S]->Signature.ReceiverIsConstRef == MDet->Signature.ReceiverIsConstRef && std::ranges::equal(SeenSigs[S]->Signature.CanonicalSig.Params, MDet->Signature.CanonicalSig.Params, [](const hir::SemFuncParam& A, const hir::SemFuncParam& B)
+                                                                                                                                                                                                                                                   {
+                                                                                                                                                                                                                                                       return A.Type == B.Type;
+                                                                                                                                                                                                                                                   }))
+                            {
+                                Duplicate = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (Duplicate)
+                    {
+                        continue;
+                    }
+                    if (MDet != nullptr)
+                    {
+                        SeenNames.push_back(MHdr->Name);
+                        SeenSigs.push_back(MDet);
                     }
                     ReflectMethodEntry Entry;
                     Entry.SelectedMethod = hir::ResolvedMethodRef{MDef, PT.InstanceKey};
@@ -1625,6 +1663,8 @@ namespace ink::sema
 
         const bool HasBody = FnDet ? FnDet->HasBody : (FnAst != nullptr && (FnAst->Body != nullptr || (Hdr && Hdr->ReplacedWrapBody != nullptr)));
         const bool IsAbstract = FnDet ? FnDet->IsAbstract : (!HasBody && Hdr && Hdr->LexicalScope.valid() && Session.nameResolver().scope(Hdr->LexicalScope).Kind == ScopeKind::InterfaceBody);
+        const SemDeclHeader* OwnerHdrForVirt = (Hdr != nullptr && Hdr->OwnerDef.valid()) ? Session.findLoadedDeclHeader(Hdr->OwnerDef) : nullptr;
+        const bool DeclIsVirtual = (DecAttrs != nullptr && DecAttrs->IsVirtual) || (OwnerHdrForVirt != nullptr && OwnerHdrForVirt->Kind == SemDeclKind::Interface && Hdr->Kind == SemDeclKind::Method) || (OwnerHdrForVirt != nullptr && OwnerHdrForVirt->Kind == SemDeclKind::Class && Hdr->Kind == SemDeclKind::DeinitMethod);
         ComptimeValue Val = ComptimeValue::makeAggregate(FuncDeclTy, {
                                                                          buildEnumOrdinalValue(MetaTargetTy, Hdr ? metaTargetOrdinalForDecl(Session, *Hdr) : 10U),
                                                                          buildEnumOrdinalValue(DeclScopeTy, Hdr ? declScopeOrdinalForScope(Session, Hdr->LexicalScope) : 0U),
@@ -1639,7 +1679,7 @@ namespace ink::sema
                                                                          buildBoolValue(Hdr != nullptr && Hdr->IsComptime),
                                                                          buildBoolValue(Hdr != nullptr && Hdr->IsTemplate),
                                                                          buildBoolValue(IsAbstract),
-                                                                         buildBoolValue(DecAttrs != nullptr && DecAttrs->IsVirtual),
+                                                                         buildBoolValue(DeclIsVirtual),
                                                                          buildBoolValue(DecAttrs != nullptr && DecAttrs->IsOverride),
                                                                          buildBoolValue(DecAttrs != nullptr && DecAttrs->IsFinal),
                                                                          buildBoolValue(DecAttrs != nullptr && DecAttrs->IsNoReturn),
@@ -1690,7 +1730,7 @@ namespace ink::sema
         std::vector<ComptimeValue> AttrVals;
         if (Hdr != nullptr)
         {
-            for (const AppliedAttribute& A : Hdr->AppliedAttrs)
+            for (const AppliedAttribute& A : Session.effectiveAppliedAttrs(VariantDef, InstKey))
             {
                 AttrVals.push_back(buildAttrInfo(A));
             }
@@ -1745,7 +1785,7 @@ namespace ink::sema
         std::vector<ComptimeValue> AttrVals;
         if (Hdr != nullptr)
         {
-            for (const AppliedAttribute& A : Hdr->AppliedAttrs)
+            for (const AppliedAttribute& A : Session.effectiveAppliedAttrs(VarDef, InstKey))
             {
                 AttrVals.push_back(buildAttrInfo(A));
             }
@@ -1824,6 +1864,36 @@ namespace ink::sema
                 AttrVals.push_back(buildAttrInfo(A));
             }
         }
+        bool InfoIsVirtual = DecAttrs != nullptr && DecAttrs->IsVirtual;
+        if (!InfoIsVirtual && Hdr != nullptr && Hdr->OwnerDef.valid())
+        {
+            const SemDeclHeader* OwnerHdr = Session.findLoadedDeclHeader(Hdr->OwnerDef);
+            if (OwnerHdr != nullptr && OwnerHdr->Kind == SemDeclKind::Interface && Hdr->Kind == SemDeclKind::Method)
+            {
+                InfoIsVirtual = true;
+            }
+            else if (OwnerHdr != nullptr && OwnerHdr->Kind == SemDeclKind::Class)
+            {
+                if (Hdr->Kind == SemDeclKind::DeinitMethod)
+                {
+                    InfoIsVirtual = true;
+                }
+                else if (const auto OwnerTy = Types.findNominal(Hdr->OwnerDef, InstKey))
+                {
+                    if (const auto* Hier = Session.findNominalHierarchy(*OwnerTy))
+                    {
+                        for (const auto& SlotM : Hier->MethodSlots)
+                        {
+                            if (SlotM.MethodDef == FuncDef)
+                            {
+                                InfoIsVirtual = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         return ComptimeValue::makeAggregate(FuncInfoTy, {
                                                             buildStringValue(Hdr && Hdr->Name != core::NAME_None ? std::string(core::NamePool::instance().text(Hdr->Name)) : std::string{}),
                                                             buildOptionalValue(ParamInfoTy, std::move(SelfParamOpt)),
@@ -1834,7 +1904,7 @@ namespace ink::sema
                                                             buildBoolValue(Hdr != nullptr && Hdr->IsComptime),
                                                             buildBoolValue(Hdr != nullptr && Hdr->IsTemplate),
                                                             buildBoolValue(FnDet != nullptr && FnDet->IsAbstract),
-                                                            buildBoolValue(DecAttrs != nullptr && DecAttrs->IsVirtual),
+                                                            buildBoolValue(InfoIsVirtual),
                                                             buildBoolValue(DecAttrs != nullptr && DecAttrs->IsOverride),
                                                             buildBoolValue(DecAttrs != nullptr && DecAttrs->IsFinal),
                                                             buildBoolValue(DecAttrs != nullptr && DecAttrs->IsNoReturn),
@@ -1941,7 +2011,7 @@ namespace ink::sema
             VariantVals.push_back(buildVariantDeclInfo(VDef, View.InstanceKey, View.Id));
         }
         std::vector<ComptimeValue> AttrVals;
-        const std::span<const AppliedAttribute> EffectiveAttrs = !View.SnapshotAttrs.empty() ? std::span<const AppliedAttribute>(View.SnapshotAttrs) : (Hdr ? Hdr->AppliedAttrs : std::span<const AppliedAttribute>{});
+        const std::span<const AppliedAttribute> EffectiveAttrs = !View.SnapshotAttrs.empty() ? std::span<const AppliedAttribute>(View.SnapshotAttrs) : (Hdr ? Session.effectiveAppliedAttrs(View.TargetDecl, View.InstanceKey) : std::span<const AppliedAttribute>{});
         for (const AppliedAttribute& A : EffectiveAttrs)
         {
             AttrVals.push_back(buildAttrInfo(A));
@@ -2259,6 +2329,28 @@ namespace ink::sema
                 else if (MHdr->Kind == SemDeclKind::Method || MHdr->Kind == SemDeclKind::Constructor || MHdr->Kind == SemDeclKind::InitHookMethod || MHdr->Kind == SemDeclKind::DeinitMethod || MHdr->Kind == SemDeclKind::ExplicitInterfaceImplMethod)
                 {
                     View.SnapshotMethods.push_back(MDef);
+                }
+            }
+        }
+        // For interfaces, also include expanded parent interface methods per meta-expand-order / reflect.md.
+        if (Hdr->Kind == SemDeclKind::Interface)
+        {
+            std::vector<hir::TypeId> DirectIfaces;
+            std::vector<hir::TypeId> AllIfaces;
+            computeReflectInterfaceLists(Session, TargetType, DirectIfaces, AllIfaces);
+            for (const hir::TypeId ParentIface : AllIfaces)
+            {
+                const auto& PT = Types.get(ParentIface);
+                if (const ExpandedContainer* PCont = Session.findExpandedContainer(PT.NominalDef, PT.InstanceKey))
+                {
+                    for (const hir::DefId MDef : PCont->OrderedDecls)
+                    {
+                        const SemDeclHeader* MHdr = Session.findLoadedDeclHeader(MDef);
+                        if (MHdr != nullptr && !MHdr->IsWrapOriginalImpl && MHdr->Kind == SemDeclKind::Method && !std::ranges::contains(View.SnapshotMethods, MDef))
+                        {
+                            View.SnapshotMethods.push_back(MDef);
+                        }
+                    }
                 }
             }
         }

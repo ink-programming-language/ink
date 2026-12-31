@@ -410,9 +410,9 @@ func localValues() -> i32 {
 | 编译期查询 | `std.builtin.packLen(pack)` | 是 | 查询参数包长度 `usize`（[`gen-packs-and-value-params`](07-generics.md#gen-packs-and-value-params)） |
 | 编译期查询 | `std.builtin.typeof(expr)` | 是 | 分层不求值上下文提取静态 `type`（[`ct-typeof`](08-comptime-and-metaprog.md#ct-typeof)） |
 | 编译期诊断与 IO | `std.builtin.compileError(msg)`、`compileWarning(msg)` | 是 | 自定义编译期错误与告警（[`ct-limits-io`](08-comptime-and-metaprog.md#ct-limits-io)） |
-| 编译期诊断与 IO | `std.builtin.readFile(path)`、`readFileBytes(path)` | 否（`comptime func`） | 编译期受控只读文件 IO（[`ct-limits-io`](08-comptime-and-metaprog.md#ct-limits-io)） |
+| 编译期诊断与 IO | `std.builtin.readFile(path)`、`readFileBytes(path)` | 是 | 编译期受控只读文件 IO（[`ct-limits-io`](08-comptime-and-metaprog.md#ct-limits-io)） |
 | 所有权 / 底层内存 | `std.builtin.move(expr)`、`addrOf(expr)` | 是 | 破坏性移动（[`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move)）与无视 `type` 构造优先级的强制取址（[`type-builtin-compound`](02-types-and-conversions.md#type-builtin-compound)） |
-| 所有权 / 底层内存 | `std.builtin.allocBuffer[T](cap)`、`freeBuffer[T](buf)` | 否 | 原始未初始化缓冲区管理（[`mem-new-delete`](03-memory-and-ownership.md#mem-new-delete)） |
+| 所有权 / 底层内存 | `std.builtin.allocBuffer[T](cap)`、`freeBuffer[T](buf)` | 是 | 原始未初始化缓冲区管理（[`mem-new-delete`](03-memory-and-ownership.md#mem-new-delete)） |
 | 所有权 / 底层内存 | `std.builtin.ptrAddr(p)`、`ptrData(p)` | 是 | [地址提取](02-types-and-conversions.md#type-builtin-compound)与[编译期限制](08-comptime-and-metaprog.md#ct-materialize) |
 | 显式转换 | `std.builtin.cast[T](expr)`、`dynCast[T](expr)`、`checkCast[T](expr)`、`constCast[T](expr)`、`ptrCast[T](expr)`、`bitCast[T](expr)` | 是 | 六类显式转换原语（[`conv-explicit-cast`](02-types-and-conversions.md#conv-explicit-cast)） |
 | 运行期反射 / 布局 | `std.builtin.runtimeTypeInfo(T)`、`runtimeTypeOf(obj)`、`runtimeSizeOf(obj)`、`runtimeAlignOf(obj)` | 是 | 静态/动态运行期反射与布局查询（[`reflect-runtime`](10-reflection.md#reflect-runtime)） |

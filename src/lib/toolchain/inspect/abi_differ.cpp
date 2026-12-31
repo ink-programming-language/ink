@@ -29,10 +29,23 @@ namespace ink::toolchain::inspect
 {
     namespace
     {
+        struct TemplateParamSurface
+        {
+                std::string Name;
+                bool IsTypeParam = true;
+                bool IsPack = false;
+                bool HasDefault = false;
+                std::string ValueParamTypeKey;
+
+                bool operator==(const TemplateParamSurface&) const = default;
+        };
+
         struct FuncSurface
         {
                 std::string ModulePath;
                 std::string Name;
+                bool IsTemplate = false;
+                std::vector<TemplateParamSurface> TemplateParams;
                 std::string ReceiverTypeKey;
                 std::vector<std::string> ParamTypeKeys;
                 std::vector<std::string> ParamNames;
@@ -52,6 +65,10 @@ namespace ink::toolchain::inspect
                 std::string signatureIdentity() const
                 {
                     std::ostringstream S;
+                    if (IsTemplate)
+                    {
+                        S << "<" << TemplateParams.size() << ">";
+                    }
                     S << ReceiverTypeKey << "(";
                     for (std::size_t I = 0U; I < ParamTypeKeys.size(); ++I)
                     {
@@ -94,6 +111,8 @@ namespace ink::toolchain::inspect
                 std::string ModulePath;
                 std::string Name;
                 sema::SemDeclKind Kind = sema::SemDeclKind::Struct;
+                bool IsTemplate = false;
+                std::vector<TemplateParamSurface> TemplateParams;
                 std::uint64_t ByteSize = 0;
                 std::uint64_t ByteAlign = 1;
                 std::uint64_t RequiredAlign = 1;
@@ -106,6 +125,7 @@ namespace ink::toolchain::inspect
                 std::vector<std::pair<std::string, std::uint64_t>> EnumVariants;
                 std::vector<FieldSurface> Fields;
                 std::vector<std::string> VTableSlotKeys;
+                std::vector<std::string> InterfaceMethodSlotKeys;
                 std::map<std::string, std::vector<std::string>> ITableSlotKeys;
         };
 
@@ -176,8 +196,112 @@ namespace ink::toolchain::inspect
                 return core::toLowerHex(KeyEnc.encodeType(T).Bytes);
             };
 
+            const auto EnsureHydratedLayout = [&](hir::TypeId T) -> const hir::TypeLayout*
+            {
+                if (!T.valid())
+                {
+                    return nullptr;
+                }
+                if (const auto* Existing = Session.findComputedLayout(T); Existing != nullptr)
+                {
+                    return Existing;
+                }
+                if (auto Dec = Store.decodeOrGetLayoutForType(Session, T); Dec.has_value() && *Dec != nullptr)
+                {
+                    return *Dec;
+                }
+                for (const auto& DepStore : Registry.stores())
+                {
+                    if (DepStore.get() == &Store)
+                    {
+                        continue;
+                    }
+                    if (auto Dec = DepStore->decodeOrGetLayoutForType(Session, T); Dec.has_value() && *Dec != nullptr)
+                    {
+                        return *Dec;
+                    }
+                }
+                return Session.findComputedLayout(T);
+            };
+
+            const auto ExtractTemplateParams = [&](sema::ModuleInterface& Mod, hir::DefId Def) -> std::vector<TemplateParamSurface>
+            {
+                std::vector<TemplateParamSurface> Params;
+                if (auto SkelRes = Mod.loadTemplateSkeleton(Def); SkelRes.has_value() && *SkelRes != nullptr)
+                {
+                    for (const auto& P : (*SkelRes)->Params)
+                    {
+                        TemplateParamSurface Ps;
+                        Ps.Name = P.Name != core::NAME_None ? std::string(core::NamePool::instance().text(P.Name)) : "";
+                        Ps.IsTypeParam = P.IsTypeParam;
+                        Ps.IsPack = P.IsPack;
+                        Ps.HasDefault = P.HasDefault;
+                        if (!P.IsTypeParam && P.ResolvedValueParamType.valid())
+                        {
+                            Ps.ValueParamTypeKey = EncodeTypeHex(P.ResolvedValueParamType);
+                        }
+                        Params.push_back(std::move(Ps));
+                    }
+                }
+                return Params;
+            };
+
+            const auto EncodeLogicalMethodSlot = [&](hir::DefId MethodDef, const hir::MonomorphKey* Instance) -> std::string
+            {
+                if (!MethodDef.valid())
+                {
+                    return "<invalid>";
+                }
+                auto* MethodMod = Session.getModule(sema::ModuleId{MethodDef.ModuleIndex});
+                const sema::SemDeclHeader* MethodHdr = Session.findLoadedDeclHeader(MethodDef);
+                if (MethodHdr == nullptr && MethodMod != nullptr)
+                {
+                    if (auto Loaded = MethodMod->loadDeclHeader(MethodDef); Loaded.has_value())
+                    {
+                        MethodHdr = *Loaded;
+                    }
+                }
+                const std::string MethodName = (MethodHdr != nullptr && MethodHdr->Name != core::NAME_None) ? std::string(core::NamePool::instance().text(MethodHdr->Name)) : "<anon>";
+                const sema::SemFunctionDetail* FnDetail = Session.findFunctionDetail(MethodDef, Instance);
+                if (FnDetail == nullptr && MethodMod != nullptr)
+                {
+                    if (auto Loaded = MethodMod->loadFunctionDetail(MethodDef, Instance); Loaded.has_value())
+                    {
+                        FnDetail = *Loaded;
+                    }
+                }
+                std::ostringstream Out;
+                Out << MethodName;
+                if (MethodHdr != nullptr)
+                {
+                    Out << "[async=" << (MethodHdr->IsAsync ? 1 : 0) << ",gen=" << (MethodHdr->IsGenerator ? 1 : 0) << "]";
+                }
+                if (FnDetail != nullptr)
+                {
+                    Out << "(";
+                    for (std::size_t I = 0U; I < FnDetail->Signature.CanonicalSig.Params.size(); ++I)
+                    {
+                        if (I > 0U)
+                        {
+                            Out << ",";
+                        }
+                        Out << EncodeTypeHex(FnDetail->Signature.CanonicalSig.Params[I].Type);
+                    }
+                    Out << ")->" << EncodeTypeHex(FnDetail->Signature.CanonicalSig.ReturnType) << "|abi=" << static_cast<int>(FnDetail->Signature.CanonicalSig.Abi) << "|var=" << (FnDetail->Signature.CanonicalSig.IsCVariadic ? 1 : 0) << "|nr=" << (FnDetail->IsNoReturn ? 1 : 0);
+                }
+                return std::move(Out).str();
+            };
+
+            std::unordered_map<hir::DefId, std::vector<std::uint8_t>, hir::DefIdHash> ContractByDef;
             for (const auto& Sym : *RuntimeSyms)
             {
+                if (const auto CIt = ContractByMangled.find(Sym.MangledSymbolName); CIt != ContractByMangled.end() && (!Sym.InstanceRef.has_value() || !Sym.InstanceRef->isValid()))
+                {
+                    if (auto ResolvedDef = Store.resolveWireEntityRef(Session, Sym.Entity); ResolvedDef.has_value() && ResolvedDef->valid())
+                    {
+                        ContractByDef.try_emplace(*ResolvedDef, CIt->second);
+                    }
+                }
                 if (Sym.FfiDirection == inkmeta::RuntimeFfiDirection::Export)
                 {
                     ExportSymbolSurface Exp;
@@ -193,10 +317,15 @@ namespace ink::toolchain::inspect
                         if (auto Ty = Store.decodeOrGetType(Session, Sym.SymbolTypeRef); Ty.has_value())
                         {
                             Exp.TypeKeyHex = EncodeTypeHex(*Ty);
-                            if (const auto* Layout = Session.findComputedLayout(*Ty))
+                            if (const auto* Layout = EnsureHydratedLayout(*Ty); Layout != nullptr)
                             {
                                 Exp.ByteSize = Layout->ByteSize;
                                 Exp.ByteAlign = Layout->ByteAlign;
+                            }
+                            else if (const auto Prim = hir::primitiveLayout(Session.typeTable(), Session.typeTable().get(*Ty), Target); Prim.has_value())
+                            {
+                                Exp.ByteSize = Prim->first;
+                                Exp.ByteAlign = Prim->second;
                             }
                         }
                     }
@@ -215,27 +344,43 @@ namespace ink::toolchain::inspect
 
                                                                   if (Hdr->Kind == sema::SemDeclKind::Function)
                                                                   {
-                                                                      auto FnRes = Mod.loadFunctionDetail(Def);
-                                                                      if (!FnRes || *FnRes == nullptr)
-                                                                      {
-                                                                          return {};
-                                                                      }
-                                                                      const auto* Fn = *FnRes;
                                                                       FuncSurface Fs;
                                                                       Fs.ModulePath = std::string(Mod.canonicalPath());
                                                                       Fs.Name = Name;
+                                                                      Fs.IsTemplate = Hdr->IsTemplate;
+                                                                      Fs.IsAsync = Hdr->IsAsync;
+                                                                      Fs.IsGenerator = Hdr->IsGenerator;
+                                                                      if (Hdr->IsTemplate)
+                                                                      {
+                                                                          Fs.TemplateParams = ExtractTemplateParams(Mod, Def);
+                                                                      }
+                                                                      auto FnRes = Mod.loadFunctionDetail(Def);
+                                                                      if (!FnRes || *FnRes == nullptr)
+                                                                      {
+                                                                          if (Hdr->IsTemplate)
+                                                                          {
+                                                                              Surface.PublicFunctions[Key].push_back(std::move(Fs));
+                                                                          }
+                                                                          return {};
+                                                                      }
+                                                                      const auto* Fn = *FnRes;
                                                                       Fs.ReceiverTypeKey = EncodeTypeHex(Fn->Signature.CanonicalSig.ReceiverType);
                                                                       Fs.ReturnTypeKey = EncodeTypeHex(Fn->Signature.CanonicalSig.ReturnType);
                                                                       Fs.Abi = Fn->Signature.CanonicalSig.Abi;
                                                                       Fs.IsCVariadic = Fn->Signature.CanonicalSig.IsCVariadic;
                                                                       Fs.IsNoReturn = Fn->IsNoReturn;
-                                                                      Fs.IsAsync = Hdr->IsAsync;
-                                                                      Fs.IsGenerator = Hdr->IsGenerator;
                                                                       Fs.ComptimeCallable = Hdr->supportsComptimeCall(Fs.Abi, false);
                                                                       if (Hdr->DecodedAttrs != nullptr && Hdr->DecodedAttrs->IsLinkExport && Hdr->DecodedAttrs->ExplicitLinkSymbol.has_value())
                                                                       {
                                                                           Fs.LinkExportName = *Hdr->DecodedAttrs->ExplicitLinkSymbol;
                                                                           if (const auto It = ContractByMangled.find(Fs.LinkExportName); It != ContractByMangled.end())
+                                                                          {
+                                                                              Fs.PhysicalContract = It->second;
+                                                                          }
+                                                                      }
+                                                                      if (Fs.PhysicalContract.empty())
+                                                                      {
+                                                                          if (const auto It = ContractByDef.find(Def); It != ContractByDef.end())
                                                                           {
                                                                               Fs.PhysicalContract = It->second;
                                                                           }
@@ -282,6 +427,11 @@ namespace ink::toolchain::inspect
                                                                       Ns.ModulePath = std::string(Mod.canonicalPath());
                                                                       Ns.Name = Name;
                                                                       Ns.Kind = Hdr->Kind;
+                                                                      Ns.IsTemplate = Hdr->IsTemplate;
+                                                                      if (Hdr->IsTemplate)
+                                                                      {
+                                                                          Ns.TemplateParams = ExtractTemplateParams(Mod, Def);
+                                                                      }
                                                                       if (!Hdr->IsTemplate)
                                                                       {
                                                                           const hir::TypeId NomTy = detail::internNominalForInspection(Session, Def, Hdr->Kind);
@@ -351,7 +501,20 @@ namespace ink::toolchain::inspect
                                                                               {
                                                                                   for (const auto& Slot : (*VtRes)->MethodSlots)
                                                                                   {
-                                                                                      Ns.VTableSlotKeys.push_back(core::toLowerHex(KeyEnc.encodeStableDeclKey(Slot.MethodDef)));
+                                                                                      Ns.VTableSlotKeys.push_back(EncodeLogicalMethodSlot(Slot.MethodDef, Slot.InstanceKey));
+                                                                                  }
+                                                                              }
+                                                                          }
+                                                                          if (Hdr->Kind == sema::SemDeclKind::Interface)
+                                                                          {
+                                                                              if (auto ShapeRes = Mod.loadDeclShape(Def, nullptr); ShapeRes && *ShapeRes != nullptr)
+                                                                              {
+                                                                                  for (const hir::DefId MemberDef : (*ShapeRes)->OrderedDecls)
+                                                                                  {
+                                                                                      if (auto MHdr = Mod.loadDeclHeader(MemberDef); MHdr && *MHdr != nullptr && (*MHdr)->Kind == sema::SemDeclKind::Function)
+                                                                                      {
+                                                                                          Ns.InterfaceMethodSlotKeys.push_back(EncodeLogicalMethodSlot(MemberDef, nullptr));
+                                                                                      }
                                                                                   }
                                                                               }
                                                                           }
@@ -364,7 +527,7 @@ namespace ink::toolchain::inspect
                                                                                       std::vector<std::string> Slots;
                                                                                       for (const auto& Entry : (*ItRes)->MethodImplSlots)
                                                                                       {
-                                                                                          Slots.push_back(core::toLowerHex(KeyEnc.encodeStableDeclKey(Entry.ImplMethod.MethodDef)));
+                                                                                          Slots.push_back(EncodeLogicalMethodSlot(Entry.ImplMethod.MethodDef, Entry.ImplMethod.InstanceKey));
                                                                                       }
                                                                                       Ns.ITableSlotKeys[EncodeTypeHex(Iface)] = std::move(Slots);
                                                                                   }
@@ -507,12 +670,29 @@ namespace ink::toolchain::inspect
                 }
                 MatchedNew[BestIdx] = true;
                 const auto& NewFn = NewList[BestIdx];
-                const bool SigChanged = (OldFn.ReceiverTypeKey != NewFn.ReceiverTypeKey || OldFn.ParamTypeKeys != NewFn.ParamTypeKeys || OldFn.ReturnTypeKey != NewFn.ReturnTypeKey || OldFn.Abi != NewFn.Abi || OldFn.IsCVariadic != NewFn.IsCVariadic || OldFn.IsNoReturn != NewFn.IsNoReturn || OldFn.ParamForward != NewFn.ParamForward);
+                const bool SigChanged = (OldFn.IsTemplate != NewFn.IsTemplate || OldFn.ReceiverTypeKey != NewFn.ReceiverTypeKey || OldFn.ParamTypeKeys != NewFn.ParamTypeKeys || OldFn.ReturnTypeKey != NewFn.ReturnTypeKey || OldFn.Abi != NewFn.Abi || OldFn.IsCVariadic != NewFn.IsCVariadic || OldFn.IsNoReturn != NewFn.IsNoReturn || OldFn.IsAsync != NewFn.IsAsync || OldFn.IsGenerator != NewFn.IsGenerator || OldFn.ParamForward != NewFn.ParamForward);
                 const bool LinkChanged = (OldFn.LinkExportName != NewFn.LinkExportName || (!OldFn.PhysicalContract.empty() && OldFn.PhysicalContract != NewFn.PhysicalContract));
                 if (SigChanged || LinkChanged)
                 {
-                    Diffs.push_back({SigChanged ? Impact::Breaking : Impact::None, Impact::Breaking, OldFn.ModulePath, OldFn.Name, "function signature or physical ABI contract changed"});
+                    Diffs.push_back({SigChanged ? Impact::Breaking : Impact::None, Impact::Breaking, OldFn.ModulePath, OldFn.Name, (OldFn.IsAsync != NewFn.IsAsync || OldFn.IsGenerator != NewFn.IsGenerator) ? "function coroutine ABI (async/generator) changed" : "function signature or physical ABI contract changed"});
                     continue;
+                }
+                if (OldFn.TemplateParams != NewFn.TemplateParams)
+                {
+                    const bool BreakingTemplate = (OldFn.TemplateParams.size() != NewFn.TemplateParams.size()) || [&]()
+                    {
+                        for (std::size_t T = 0U; T < OldFn.TemplateParams.size(); ++T)
+                        {
+                            const auto& O = OldFn.TemplateParams[T];
+                            const auto& N = NewFn.TemplateParams[T];
+                            if (O.IsTypeParam != N.IsTypeParam || O.IsPack != N.IsPack || O.ValueParamTypeKey != N.ValueParamTypeKey || O.Name != N.Name || (O.HasDefault && !N.HasDefault))
+                            {
+                                return true;
+                            }
+                        }
+                        return false;
+                    }();
+                    Diffs.push_back({BreakingTemplate ? Impact::Breaking : Impact::Changed, Impact::None, OldFn.ModulePath, OldFn.Name, "function template parameter list or defaults changed"});
                 }
                 bool SourceOnlyBreak = false;
                 std::string Reason;
@@ -570,10 +750,27 @@ namespace ink::toolchain::inspect
                 continue;
             }
             const auto& NewNom = It->second;
-            if (OldNom.Kind != NewNom.Kind)
+            if (OldNom.Kind != NewNom.Kind || OldNom.IsTemplate != NewNom.IsTemplate)
             {
-                Diffs.push_back({Impact::Breaking, Impact::Breaking, OldNom.ModulePath, OldNom.Name, "type kind changed"});
+                Diffs.push_back({Impact::Breaking, Impact::Breaking, OldNom.ModulePath, OldNom.Name, "type kind or template status changed"});
                 continue;
+            }
+            if (OldNom.TemplateParams != NewNom.TemplateParams)
+            {
+                const bool BreakingTemplate = (OldNom.TemplateParams.size() != NewNom.TemplateParams.size()) || [&]()
+                {
+                    for (std::size_t T = 0U; T < OldNom.TemplateParams.size(); ++T)
+                    {
+                        const auto& O = OldNom.TemplateParams[T];
+                        const auto& N = NewNom.TemplateParams[T];
+                        if (O.IsTypeParam != N.IsTypeParam || O.IsPack != N.IsPack || O.ValueParamTypeKey != N.ValueParamTypeKey || O.Name != N.Name || (O.HasDefault && !N.HasDefault))
+                        {
+                            return true;
+                        }
+                    }
+                    return false;
+                }();
+                Diffs.push_back({BreakingTemplate ? Impact::Breaking : Impact::Changed, Impact::None, OldNom.ModulePath, OldNom.Name, "type template parameter list or defaults changed"});
             }
             if (OldNom.ByteSize != NewNom.ByteSize || OldNom.ByteAlign != NewNom.ByteAlign || OldNom.RequiredAlign != NewNom.RequiredAlign || OldNom.IsPacked != NewNom.IsPacked || OldNom.IsReprC != NewNom.IsReprC)
             {
@@ -585,7 +782,20 @@ namespace ink::toolchain::inspect
             }
             if (OldNom.DirectParentInterfaceKeys != NewNom.DirectParentInterfaceKeys)
             {
-                Diffs.push_back({Impact::Changed, Impact::Breaking, OldNom.ModulePath, OldNom.Name, "ordered direct parent interface list changed"});
+                bool LostParent = false;
+                for (const std::string& OldParent : OldNom.DirectParentInterfaceKeys)
+                {
+                    if (!std::ranges::contains(NewNom.DirectParentInterfaceKeys, OldParent))
+                    {
+                        LostParent = true;
+                        break;
+                    }
+                }
+                Diffs.push_back({LostParent ? Impact::Breaking : Impact::Changed, Impact::Breaking, OldNom.ModulePath, OldNom.Name, LostParent ? "direct parent interface removed" : "ordered direct parent interface list changed"});
+            }
+            if (OldNom.InterfaceMethodSlotKeys != NewNom.InterfaceMethodSlotKeys)
+            {
+                Diffs.push_back({Impact::Breaking, Impact::Breaking, OldNom.ModulePath, OldNom.Name, "interface method table slots changed"});
             }
             if (OldNom.EnumStorageKey != NewNom.EnumStorageKey || OldNom.EnumVariants != NewNom.EnumVariants)
             {

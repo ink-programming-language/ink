@@ -245,8 +245,10 @@ namespace ink::sema
                         if (Base.Origin == PtrOriginKind::StaticGlobal || Base.Origin == PtrOriginKind::ComptimeReadonlyCopy)
                         {
                             INK_RETURN_IF(!Base.TargetSymbolDef.valid(), invalidSource());
-                            INK_RETURN_IF(!validateStaticGlobalSlice(Base.TargetSymbolDef, Base.TargetInstance, Base.Position.SlotIndex, Value.SliceLen, T), false);
-                            Value = ComptimeValue::makeGlobalSlice(Value.Type, Base.TargetSymbolDef, Base.TargetInstance, Value.SliceLen, Base.Position.SlotIndex);
+                            INK_RETURN_IF(Base.Position.SubobjectPath.size() > 1U, invalidSource());
+                            const std::uint64_t ElemOffset = Base.Position.SubobjectPath.empty() ? Base.Position.SlotIndex : Base.Position.SubobjectPath.front();
+                            INK_RETURN_IF(!validateStaticGlobalSlice(Base.TargetSymbolDef, Base.TargetInstance, ElemOffset, Value.SliceLen, T), false);
+                            Value = ComptimeValue::makeGlobalSlice(Value.Type, Base.TargetSymbolDef, Base.TargetInstance, Value.SliceLen, ElemOffset);
                             return true;
                         }
                         if (Base.Origin == PtrOriginKind::StaticReadonlyBytes)
@@ -257,26 +259,13 @@ namespace ink::sema
                             Value.PtrPayload.IsReadonly = true;
                             return true;
                         }
-                        // A slice viewing a DynamicString that was sealed in the same graph is allowed via StaticReadonlyBytes.
+                        // Pre-seal dynamic string slices keep their ComptimeHeap identity and are forbidden from cross-stage materialization.
                         if (Base.Origin == PtrOriginKind::ComptimeHeap && Ledger)
                         {
                             if (const auto Err = Ledger->validateBorrowChain(Base, Source, Span))
                             {
                                 static_cast<void>(Session.diagEmitter().emitErrorDiagnostic(*Err));
                                 return false;
-                            }
-                            if (const auto SealedIt = SealedStrings.find(Base.AllocOrBlobId); SealedIt != SealedStrings.end())
-                            {
-                                const auto Bytes = Session.constValPool().getReadonlyBytes(SealedIt->second);
-                                INK_RETURN_IF(T.ElementType != Session.typeTable().builtinInt(8U, hir::Signedness::Unsigned) || Base.Position.ByteOffset > Bytes.size() || Value.SliceLen > Bytes.size() - Base.Position.ByteOffset, invalidSource());
-                                ConstPtrVal SealedPtr;
-                                SealedPtr.Origin = PtrOriginKind::StaticReadonlyBytes;
-                                SealedPtr.AllocOrBlobId = SealedIt->second;
-                                SealedPtr.Position.ByteOffset = Base.Position.ByteOffset;
-                                SealedPtr.Position.SlotIndex = Base.Position.SlotIndex;
-                                SealedPtr.IsReadonly = true;
-                                Value = ComptimeValue::makeSliceView(Value.Type, std::move(SealedPtr), Value.SliceLen);
-                                return true;
                             }
                         }
                         return invalidSource();
@@ -447,8 +436,6 @@ namespace ink::sema
                     case SemTypeKind::Nominal:
                     case SemTypeKind::NominalInstance:
                         return nominal(Value, T);
-                    case SemTypeKind::Closure:
-                        return (Value.Kind == Kind::Aggregate && Value.Elements.empty() && T.ClosureCaptures.empty() && !T.IsComptimeLambda) || invalidValue(Type);
                     default:
                         return invalidValue(Type);
                     }

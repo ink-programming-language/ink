@@ -55,6 +55,7 @@ namespace ink::sema
                     INK_RETURN_IF(!Value.FuncSig || Value.FuncSig->Abi == hir::AbiKind::Ink, false);
                     break;
                 case SemTypeKind::Nominal:
+                case SemTypeKind::NominalInstance:
                     {
                         const auto* Info = Session.layoutTable().findNominalInfo(Id);
                         INK_RETURN_IF(!Info || Info->EnumTagType.valid(), false);
@@ -122,7 +123,7 @@ namespace ink::sema
                 }
                 const auto& Info = *InfoPtr;
                 const auto* Header = Session.findLoadedDeclHeader(Value.NominalDef);
-                const auto* Attrs = Header->DecodedAttrs;
+                const auto* Attrs = Session.effectiveDecodedAttrs(Value.NominalDef, Value.InstanceKey);
                 auto Flags = Attrs && Attrs->IsNonMovable ? TypeFlags::IsNonMovable : TypeFlags::None;
                 if (const auto WK = Session.wellKnownItems().identify(Value.NominalDef); WK.has_value() && WellKnownItems::isComptimeOnlyBuiltinKind(*WK))
                 {

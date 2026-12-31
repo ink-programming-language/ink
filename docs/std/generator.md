@@ -11,6 +11,7 @@ public struct Generator {
     private func __construct__(&self, frame: *u8, dispatch: *const u8) -> void { /* ... */ }
     public func next(&self) -> optional[T] { /* ... */ }
     public func items(&self) -> GeneratorItems[T] { /* ... */ }
+    public func __move_assign__(&self, other: &Self) -> void { /* ... */ }
     public func __deinit__(&self) -> void { /* ... */ }
 }
 ```
@@ -78,6 +79,7 @@ public struct AsyncGenerator {
     private var dispatch: *const u8;
     private func __construct__(&self, frame: *u8, dispatch: *const u8) -> void { /* ... */ }
     public func next(&self) -> Task[optional[T]] { /* ... */ }
+    public func __move_assign__(&self, other: &Self) -> void { /* ... */ }
     public func __deinit__(&self) -> void { /* ... */ }
 }
 ```

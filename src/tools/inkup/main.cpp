@@ -20,6 +20,7 @@
 #include <fstream>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -72,6 +73,12 @@ int main(int Argc, char** Argv)
     {
         emitDiagnostics(ErrLog, std::span(&Diag, 1U), Common.ErrorStyle, Common.Color);
         return ink::core::classifyDiagnosticExitCode(Diag);
+    };
+
+    auto Succeed = [&]()
+    {
+        emitDiagnostics(ErrLog, {}, Common.ErrorStyle, Common.Color);
+        return ToolExitCode::Success;
     };
 
     auto AddGlobalOpts = [&](cli::OptionParser& Parser)
@@ -177,6 +184,10 @@ int main(int Argc, char** Argv)
         {
             return Fail(Active.error());
         }
+        if (TraceLog != nullptr)
+        {
+            TraceLog->info("inkup show: active={} ({})", Active->ActiveToolchainName, Active->Reason);
+        }
         OutLog.info("Default host: {}", mgr::ToolchainRegistry::hostDefaultTriple());
         OutLog.info("INK_HOME: {}", Registry.inkHomeDir());
         OutLog.info("Active toolchain: {} ({})", Active->ActiveToolchainName, Active->Reason);
@@ -189,7 +200,7 @@ int main(int Argc, char** Argv)
                 OutLog.info("  {}", T);
             }
         }
-        return ToolExitCode::Success;
+        return Succeed();
     }
 
     if (Cmd == "which")
@@ -215,8 +226,12 @@ int main(int Argc, char** Argv)
         {
             return Fail(Bin.error());
         }
+        if (TraceLog != nullptr)
+        {
+            TraceLog->info("inkup which: {} -> {}", Parsed->Positionals[0U], *Bin);
+        }
         OutLog.info("{}", *Bin);
-        return ToolExitCode::Success;
+        return Succeed();
     }
 
     if (Cmd == "default")
@@ -241,8 +256,12 @@ int main(int Argc, char** Argv)
         {
             return Fail(Res.error());
         }
+        if (TraceLog != nullptr)
+        {
+            TraceLog->info("inkup default: {}", Parsed->Positionals[0U]);
+        }
         OutLog.info("default toolchain set to '{}'", Parsed->Positionals[0U]);
-        return ToolExitCode::Success;
+        return Succeed();
     }
 
     auto ParseSubcommand = [&](std::string_view ParentCmd, std::span<const std::string> SubSpan) -> std::expected<std::pair<std::string_view, std::span<const std::string>>, int>
@@ -300,7 +319,7 @@ int main(int Argc, char** Argv)
             {
                 OutLog.info("{} -> {}", Dir, Tc);
             }
-            return ToolExitCode::Success;
+            return Succeed();
         }
         if (Sub == "set")
         {
@@ -326,8 +345,12 @@ int main(int Argc, char** Argv)
             {
                 return Fail(Res.error());
             }
+            if (TraceLog != nullptr)
+            {
+                TraceLog->info("inkup override set: {} -> {}", TargetDir, Parsed->Positionals[0U]);
+            }
             OutLog.info("override set for '{}' -> '{}'", TargetDir, Parsed->Positionals[0U]);
-            return ToolExitCode::Success;
+            return Succeed();
         }
         if (Sub == "unset")
         {
@@ -353,8 +376,12 @@ int main(int Argc, char** Argv)
             {
                 return Fail(Res.error());
             }
+            if (TraceLog != nullptr)
+            {
+                TraceLog->info("inkup override unset: {}", TargetDir);
+            }
             OutLog.info("override removed for '{}'", TargetDir);
-            return ToolExitCode::Success;
+            return Succeed();
         }
         return Fail(cli::invalidOption(Sub, "unknown 'inkup override' subcommand"));
     }
@@ -394,7 +421,7 @@ int main(int Argc, char** Argv)
             {
                 OutLog.info("{}", Tc.Name);
             }
-            return ToolExitCode::Success;
+            return Succeed();
         }
         if (Sub == "install")
         {
@@ -403,11 +430,11 @@ int main(int Argc, char** Argv)
             std::optional<std::array<std::uint8_t, 32>> Sha;
             bool NoSelfUpdate = false;
 
-            cli::OptionParser Parser("Usage: inkup toolchain install <VER> [OPTIONS]");
+            cli::OptionParser Parser("Usage: inkup toolchain install <VER> --from <DIR> --sha256 <HEX> [OPTIONS]");
             AddGlobalOpts(Parser);
             Parser.string("--from", "<DIR>", FromDir, "Source toolchain directory");
             Parser.string("--profile", "<minimal|default|complete>", Profile, "Install profile");
-            Parser.hexBytes<32U>("--sha256", "<HEX>", Sha, "Expected SHA-256 digest");
+            Parser.hexBytes<32U>("--sha256", "<HEX>", Sha, "Expected manifest SHA-256 digest (required)");
             Parser.flag("--no-self-update", NoSelfUpdate, "Skip inkup self-update");
 
             auto Parsed = Parser.parse(SubArgs, cli::OptionParseOptions{.CaptureDoubleDashTail = false});
@@ -423,20 +450,24 @@ int main(int Argc, char** Argv)
             {
                 return Fail(ink::core::makeDiagnostic<DiagnosticKind::DriverMissingInput>({}, "inkup toolchain install", "requires <VER>"));
             }
+            if (!Sha.has_value())
+            {
+                return Fail(cli::invalidOption("--sha256", "valid 64-hex --sha256 manifest digest is required"));
+            }
             static_cast<void>(NoSelfUpdate);
 
-            std::optional<std::span<const std::uint8_t, 32>> ShaSpan;
-            if (Sha.has_value())
-            {
-                ShaSpan = *Sha;
-            }
+            const std::optional<std::span<const std::uint8_t, 32>> ShaSpan = std::span<const std::uint8_t, 32>(*Sha);
             mgr::ToolchainRegistry Registry = MakeRegistry();
             if (auto Res = Registry.installToolchainFromDir(Parsed->Positionals[0U], FromDir, ShaSpan, Profile); !Res)
             {
                 return Fail(Res.error());
             }
+            if (TraceLog != nullptr)
+            {
+                TraceLog->info("inkup toolchain install: {} profile={}", Parsed->Positionals[0U], Profile);
+            }
             OutLog.info("installed toolchain '{}'", Parsed->Positionals[0U]);
-            return ToolExitCode::Success;
+            return Succeed();
         }
         if (Sub == "uninstall")
         {
@@ -460,8 +491,12 @@ int main(int Argc, char** Argv)
             {
                 return Fail(Res.error());
             }
+            if (TraceLog != nullptr)
+            {
+                TraceLog->info("inkup toolchain uninstall: {}", Parsed->Positionals[0U]);
+            }
             OutLog.info("uninstalled toolchain '{}'", Parsed->Positionals[0U]);
-            return ToolExitCode::Success;
+            return Succeed();
         }
         return Fail(cli::invalidOption(Sub, "unknown 'inkup toolchain' subcommand"));
     }
@@ -523,18 +558,41 @@ int main(int Argc, char** Argv)
             {
                 return Fail(Targets.error());
             }
-            for (const std::string& T : *Targets)
+            const std::set<std::string> InstalledSet(Targets->begin(), Targets->end());
+            if (InstalledOnly)
             {
-                if (InstalledOnly)
-                {
-                    OutLog.info("{} (installed)", T);
-                }
-                else
+                for (const std::string& T : *Targets)
                 {
                     OutLog.info("{}", T);
                 }
             }
-            return ToolExitCode::Success;
+            else
+            {
+                std::set<std::string> AllTargets = {
+                    "aarch64-apple-darwin",
+                    "aarch64-unknown-linux-gnu",
+                    "i686-pc-windows-msvc",
+                    "riscv32-unknown-linux-gnu",
+                    "riscv64-unknown-linux-gnu",
+                    "x86_64-pc-windows-msvc",
+                    "x86_64-unknown-linux-gnu",
+                    "x86_64-unknown-linux-musl",
+                };
+                AllTargets.insert(mgr::ToolchainRegistry::hostDefaultTriple());
+                AllTargets.insert(InstalledSet.begin(), InstalledSet.end());
+                for (const std::string& T : AllTargets)
+                {
+                    if (InstalledSet.contains(T))
+                    {
+                        OutLog.info("{} (installed)", T);
+                    }
+                    else
+                    {
+                        OutLog.info("{}", T);
+                    }
+                }
+            }
+            return Succeed();
         }
         if (Sub == "add")
         {
@@ -575,8 +633,12 @@ int main(int Argc, char** Argv)
             {
                 return Fail(Res.error());
             }
+            if (TraceLog != nullptr)
+            {
+                TraceLog->info("inkup target add: {} toolchain={}", Parsed->Positionals[0U], *Tc);
+            }
             OutLog.info("installed target '{}' for toolchain '{}'", Parsed->Positionals[0U], *Tc);
-            return ToolExitCode::Success;
+            return Succeed();
         }
         if (Sub == "remove")
         {
@@ -608,8 +670,12 @@ int main(int Argc, char** Argv)
             {
                 return Fail(Res.error());
             }
+            if (TraceLog != nullptr)
+            {
+                TraceLog->info("inkup target remove: {} toolchain={}", Parsed->Positionals[0U], *Tc);
+            }
             OutLog.info("removed target '{}' from toolchain '{}'", Parsed->Positionals[0U], *Tc);
-            return ToolExitCode::Success;
+            return Succeed();
         }
         return Fail(cli::invalidOption(Sub, "unknown 'inkup target' subcommand"));
     }
@@ -657,7 +723,7 @@ int main(int Argc, char** Argv)
             {
                 OutLog.info("{}", C);
             }
-            return ToolExitCode::Success;
+            return Succeed();
         }
         if (Sub == "add" || Sub == "remove")
         {
@@ -694,8 +760,12 @@ int main(int Argc, char** Argv)
             {
                 return Fail(Res.error());
             }
+            if (TraceLog != nullptr)
+            {
+                TraceLog->info("inkup component {}: {} toolchain={}", Sub, Parsed->Positionals[0U], *Tc);
+            }
             OutLog.info("{} component '{}' for toolchain '{}'", Sub == "add" ? "added" : "removed", Parsed->Positionals[0U], *Tc);
-            return ToolExitCode::Success;
+            return Succeed();
         }
         return Fail(cli::invalidOption(Sub, "unknown 'inkup component' subcommand"));
     }

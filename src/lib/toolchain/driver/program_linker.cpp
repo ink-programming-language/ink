@@ -22,9 +22,12 @@
 #include <llvm/Object/Archive.h>
 #include <llvm/Object/ArchiveWriter.h>
 #include <llvm/Object/COFF.h>
+#include <llvm/Object/MachO.h>
+#include <llvm/Object/MachOUniversal.h>
 #include <llvm/Object/ObjectFile.h>
 #include <llvm/Support/Error.h>
 #include <llvm/Support/MemoryBuffer.h>
+#include <llvm/TargetParser/Triple.h>
 
 #include <algorithm>
 #include <atomic>
@@ -322,6 +325,479 @@ namespace ink::toolchain::driver
             return false;
         }
 
+        core::Diagnostic makeArchiveVerificationError(core::DiagnosticKind FailureKind, std::string_view ArchivePath, std::string Message)
+        {
+            switch (FailureKind)
+            {
+            case core::DiagnosticKind::DriverInvalidArgument:
+                return core::makeDiagnostic<core::DiagnosticKind::DriverInvalidArgument>({}, std::string(ArchivePath), std::move(Message));
+            case core::DiagnosticKind::DriverLinkerInvocationFailed:
+                return core::makeDiagnostic<core::DiagnosticKind::DriverLinkerInvocationFailed>({}, 1, std::move(Message));
+            case core::DiagnosticKind::DriverSysrootNotFound:
+            default:
+                return core::makeDiagnostic<core::DiagnosticKind::DriverSysrootNotFound>({}, std::string(ArchivePath), std::move(Message));
+            }
+        }
+
+        bool objectArchMatchesTarget(llvm::Triple::ArchType ObjArch, const target::TargetContext& Target) noexcept
+        {
+            switch (Target.arch())
+            {
+            case target::TargetArch::X86_64:
+                return ObjArch == llvm::Triple::x86_64;
+            case target::TargetArch::X86:
+                return ObjArch == llvm::Triple::x86;
+            case target::TargetArch::AArch64:
+                return ObjArch == llvm::Triple::aarch64 || ObjArch == llvm::Triple::aarch64_be;
+            case target::TargetArch::RiscV64:
+                return ObjArch == llvm::Triple::riscv64;
+            case target::TargetArch::RiscV32:
+                return ObjArch == llvm::Triple::riscv32;
+            default:
+                return true;
+            }
+        }
+
+        bool objectFormatMatchesTarget(const llvm::object::ObjectFile& Obj, const target::TargetContext& Target) noexcept
+        {
+            switch (Target.os())
+            {
+            case target::TargetOS::Windows:
+                return Obj.isCOFF();
+            case target::TargetOS::MacOS:
+                return Obj.isMachO();
+            case target::TargetOS::Linux:
+            case target::TargetOS::None:
+                return Obj.isELF();
+            default:
+                return true;
+            }
+        }
+
+        void collectObjectDefinedSymbols(const llvm::object::ObjectFile& Obj, bool StripLeadingUnderscore, std::unordered_set<std::string>& DefinedSymbols)
+        {
+            for (const auto& Sym : Obj.symbols())
+            {
+                auto NameOrErr = Sym.getName();
+                auto FlagsOrErr = Sym.getFlags();
+                if (!NameOrErr || !FlagsOrErr)
+                {
+                    if (!NameOrErr)
+                    {
+                        llvm::consumeError(NameOrErr.takeError());
+                    }
+                    if (!FlagsOrErr)
+                    {
+                        llvm::consumeError(FlagsOrErr.takeError());
+                    }
+                    continue;
+                }
+                if ((*FlagsOrErr & llvm::object::BasicSymbolRef::SF_Undefined) != 0U)
+                {
+                    continue;
+                }
+                if ((*FlagsOrErr & llvm::object::BasicSymbolRef::SF_Global) == 0U && (*FlagsOrErr & llvm::object::BasicSymbolRef::SF_Weak) == 0U)
+                {
+                    continue;
+                }
+                std::string SymName = NameOrErr->str();
+                DefinedSymbols.insert(SymName);
+                if (StripLeadingUnderscore && SymName.size() > 1U && SymName.front() == '_')
+                {
+                    DefinedSymbols.insert(SymName.substr(1U));
+                }
+            }
+        }
+
+        std::expected<std::map<std::string, std::array<std::uint8_t, 16>>, core::Diagnostic> readMachOUuidsByArch(std::string_view BinaryPath, std::string_view RoleLabel)
+        {
+            auto BufOrErr = llvm::MemoryBuffer::getFile(BinaryPath);
+            if (!BufOrErr)
+            {
+                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverLinkerInvocationFailed>({}, 1, "unable to read " + std::string(RoleLabel) + " '" + std::string(BinaryPath) + "': " + BufOrErr.getError().message()));
+            }
+            const llvm::MemoryBufferRef Ref = (*BufOrErr)->getMemBufferRef();
+            const llvm::StringRef Raw = Ref.getBuffer();
+            const bool IsUniversalMachO = Raw.size() >= 4U && ((static_cast<unsigned char>(Raw[0]) == 0xCAU && static_cast<unsigned char>(Raw[1]) == 0xFEU && static_cast<unsigned char>(Raw[2]) == 0xBAU && (static_cast<unsigned char>(Raw[3]) == 0xBEU || static_cast<unsigned char>(Raw[3]) == 0xBFU)) || ((static_cast<unsigned char>(Raw[0]) == 0xBEU || static_cast<unsigned char>(Raw[0]) == 0xBFU) && static_cast<unsigned char>(Raw[1]) == 0xBAU && static_cast<unsigned char>(Raw[2]) == 0xFEU && static_cast<unsigned char>(Raw[3]) == 0xCAU));
+            std::map<std::string, std::array<std::uint8_t, 16>> Uuids;
+
+            const auto ExtractFromMachO = [&](const llvm::object::MachOObjectFile& MachO, std::string ArchKey) -> std::expected<void, core::Diagnostic>
+            {
+                const llvm::ArrayRef<std::uint8_t> RawUuid = MachO.getUuid();
+                if (RawUuid.size() != 16U)
+                {
+                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverLinkerInvocationFailed>({}, 1, std::string(RoleLabel) + " '" + std::string(BinaryPath) + "' (arch " + ArchKey + ") is missing a valid 16-byte LC_UUID load command"));
+                }
+                std::array<std::uint8_t, 16> Copy{};
+                std::copy_n(RawUuid.begin(), 16U, Copy.begin());
+                Uuids.emplace(std::move(ArchKey), Copy);
+                return {};
+            };
+
+            if (IsUniversalMachO)
+            {
+                auto FatOrErr = llvm::object::MachOUniversalBinary::create(Ref);
+                if (!FatOrErr)
+                {
+                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverLinkerInvocationFailed>({}, 1, "unable to parse universal Mach-O " + std::string(RoleLabel) + ": " + llvm::toString(FatOrErr.takeError())));
+                }
+                for (const auto& Slice : (*FatOrErr)->objects())
+                {
+                    auto ObjOrErr = Slice.getAsObjectFile();
+                    if (!ObjOrErr)
+                    {
+                        return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverLinkerInvocationFailed>({}, 1, "unable to parse universal Mach-O slice in " + std::string(RoleLabel) + ": " + llvm::toString(ObjOrErr.takeError())));
+                    }
+                    std::string ArchKey = Slice.getArchFlagName();
+                    if (ArchKey.empty())
+                    {
+                        ArchKey = Slice.getTriple().getArchName().str();
+                    }
+                    INK_TRY(ExtractFromMachO(**ObjOrErr, std::move(ArchKey)));
+                }
+            }
+            else
+            {
+                auto ObjOrErr = llvm::object::ObjectFile::createMachOObjectFile(Ref);
+                if (!ObjOrErr)
+                {
+                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverLinkerInvocationFailed>({}, 1, "unable to parse Mach-O " + std::string(RoleLabel) + " '" + std::string(BinaryPath) + "': " + llvm::toString(ObjOrErr.takeError())));
+                }
+                std::string ArchKey = (*ObjOrErr)->getArchTriple().getArchName().str();
+                if (ArchKey.empty())
+                {
+                    ArchKey = "single";
+                }
+                INK_TRY(ExtractFromMachO(**ObjOrErr, std::move(ArchKey)));
+            }
+
+            if (Uuids.empty())
+            {
+                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverLinkerInvocationFailed>({}, 1, std::string(RoleLabel) + " '" + std::string(BinaryPath) + "' contained no Mach-O architecture slices"));
+            }
+            return Uuids;
+        }
+
+        struct BackwardArchiveRef
+        {
+                std::string ConsumerArchive;
+                std::string UnresolvedSymbol;
+                std::string ProviderArchive;
+        };
+
+        struct RescanAnalysisResult
+        {
+                std::vector<std::vector<std::size_t>> Groups;
+                std::vector<BackwardArchiveRef> BackwardRefs;
+        };
+
+        RescanAnalysisResult analyzeNativeStaticLibraryRescanDetailed(const NativeLinkCommand& Command)
+        {
+            RescanAnalysisResult Result;
+            if (Command.NativeLibraries.size() < 2U)
+            {
+                return Result;
+            }
+            struct ArchiveInfo
+            {
+                    bool IsUserStatic = false;
+                    std::unordered_set<std::string> DefinedSymbols;
+                    std::unordered_map<std::string, std::unordered_set<std::string>> MemberUndefined;
+            };
+
+            std::vector<std::string> SearchDirs = Command.NativeSearchDirs;
+            SearchDirs.insert(SearchDirs.end(), Command.Toolchain.LibrarySearchDirs.begin(), Command.Toolchain.LibrarySearchDirs.end());
+
+            std::vector<ArchiveInfo> Infos(Command.NativeLibraries.size());
+            for (std::size_t I = 0U; I < Command.NativeLibraries.size(); ++I)
+            {
+                const auto Resolved = resolveExistingLibraryPath(Command.NativeLibraries[I], SearchDirs, Command.Target);
+                if (!Resolved)
+                {
+                    continue;
+                }
+                auto Buf = llvm::MemoryBuffer::getFile(pathToUtf8(*Resolved));
+                if (!Buf)
+                {
+                    continue;
+                }
+                auto Ar = llvm::object::Archive::create((*Buf)->getMemBufferRef());
+                if (!Ar)
+                {
+                    llvm::consumeError(Ar.takeError());
+                    continue;
+                }
+                if (Command.Target.os() == target::TargetOS::Windows && isCoffImportLibrary(**Ar))
+                {
+                    continue;
+                }
+                Infos[I].IsUserStatic = true;
+                llvm::Error Err = llvm::Error::success();
+                for (const auto& Child : (*Ar)->children(Err))
+                {
+                    auto ChildBuf = Child.getBuffer();
+                    if (!ChildBuf)
+                    {
+                        llvm::consumeError(ChildBuf.takeError());
+                        continue;
+                    }
+                    auto Obj = llvm::object::ObjectFile::createObjectFile(llvm::MemoryBufferRef(*ChildBuf, "member"));
+                    if (!Obj)
+                    {
+                        llvm::consumeError(Obj.takeError());
+                        continue;
+                    }
+                    std::vector<std::string> Defs;
+                    std::unordered_set<std::string> Undefs;
+                    for (const auto& Sym : (*Obj)->symbols())
+                    {
+                        auto Name = Sym.getName();
+                        auto Flags = Sym.getFlags();
+                        if (!Name || !Flags)
+                        {
+                            if (!Name)
+                            {
+                                llvm::consumeError(Name.takeError());
+                            }
+                            if (!Flags)
+                            {
+                                llvm::consumeError(Flags.takeError());
+                            }
+                            continue;
+                        }
+                        if ((*Flags & llvm::object::BasicSymbolRef::SF_Undefined) != 0U)
+                        {
+                            Undefs.insert(Name->str());
+                        }
+                        else if ((*Flags & llvm::object::BasicSymbolRef::SF_Global) != 0U)
+                        {
+                            Defs.push_back(Name->str());
+                        }
+                    }
+                    for (const std::string& D : Defs)
+                    {
+                        Infos[I].DefinedSymbols.insert(D);
+                        Infos[I].MemberUndefined[D].insert(Undefs.begin(), Undefs.end());
+                    }
+                }
+                if (Err)
+                {
+                    llvm::consumeError(std::move(Err));
+                }
+            }
+
+            std::unordered_set<std::string> Defined;
+            std::unordered_set<std::string> Undefined;
+            const auto ScanObject = [&](std::string_view ObjPath)
+            {
+                auto Buf = llvm::MemoryBuffer::getFile(ObjPath);
+                if (!Buf)
+                {
+                    return;
+                }
+                auto Obj = llvm::object::ObjectFile::createObjectFile((*Buf)->getMemBufferRef());
+                if (!Obj)
+                {
+                    llvm::consumeError(Obj.takeError());
+                    return;
+                }
+                for (const auto& Sym : (*Obj)->symbols())
+                {
+                    auto Name = Sym.getName();
+                    auto Flags = Sym.getFlags();
+                    if (!Name || !Flags)
+                    {
+                        if (!Name)
+                        {
+                            llvm::consumeError(Name.takeError());
+                        }
+                        if (!Flags)
+                        {
+                            llvm::consumeError(Flags.takeError());
+                        }
+                        continue;
+                    }
+                    if ((*Flags & llvm::object::BasicSymbolRef::SF_Undefined) != 0U)
+                    {
+                        if (!Defined.contains(Name->str()))
+                        {
+                            Undefined.insert(Name->str());
+                        }
+                    }
+                    else if ((*Flags & llvm::object::BasicSymbolRef::SF_Global) != 0U)
+                    {
+                        Defined.insert(Name->str());
+                        Undefined.erase(Name->str());
+                    }
+                }
+            };
+            if (!Command.InitStubObjectFile.empty())
+            {
+                ScanObject(Command.InitStubObjectFile);
+            }
+            for (const auto& Art : Command.PackageArtifacts)
+            {
+                if (Art.Artifact.Kind == inkmeta::CompanionArtifactKind::ObjectFile)
+                {
+                    ScanObject(Art.AbsolutePath);
+                }
+            }
+            for (const auto& Extra : Command.ExtraObjectFiles)
+            {
+                ScanObject(Extra);
+            }
+
+            for (std::size_t I = 0U; I < Infos.size(); ++I)
+            {
+                if (!Infos[I].IsUserStatic)
+                {
+                    continue;
+                }
+                bool Changed = true;
+                while (Changed)
+                {
+                    Changed = false;
+                    for (const std::string& Def : Infos[I].DefinedSymbols)
+                    {
+                        if (Undefined.contains(Def))
+                        {
+                            Defined.insert(Def);
+                            Undefined.erase(Def);
+                            Changed = true;
+                            for (const std::string& U : Infos[I].MemberUndefined[Def])
+                            {
+                                if (!Defined.contains(U))
+                                {
+                                    Undefined.insert(U);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            std::vector<std::pair<std::size_t, std::size_t>> Ranges;
+            for (const std::string& Sym : Undefined)
+            {
+                std::optional<std::size_t> FirstProvider;
+                for (std::size_t I = 0U; I < Infos.size(); ++I)
+                {
+                    if (Infos[I].IsUserStatic && Infos[I].DefinedSymbols.contains(Sym))
+                    {
+                        FirstProvider = I;
+                        break;
+                    }
+                }
+                if (!FirstProvider)
+                {
+                    continue;
+                }
+                std::size_t LastConsumer = *FirstProvider;
+                for (std::size_t J = *FirstProvider + 1U; J < Infos.size(); ++J)
+                {
+                    if (!Infos[J].IsUserStatic)
+                    {
+                        continue;
+                    }
+                    for (const auto& [D, Us] : Infos[J].MemberUndefined)
+                    {
+                        if (Defined.contains(D) && Us.contains(Sym))
+                        {
+                            LastConsumer = std::max(LastConsumer, J);
+                        }
+                    }
+                }
+                if (LastConsumer > *FirstProvider)
+                {
+                    Ranges.emplace_back(*FirstProvider, LastConsumer);
+                    Result.BackwardRefs.push_back({Command.NativeLibraries[LastConsumer], Sym, Command.NativeLibraries[*FirstProvider]});
+                }
+            }
+            if (Ranges.empty())
+            {
+                return Result;
+            }
+            std::ranges::sort(Ranges);
+            std::vector<std::pair<std::size_t, std::size_t>> Merged;
+            for (const auto& [Lo, Hi] : Ranges)
+            {
+                if (Merged.empty() || Lo > Merged.back().second)
+                {
+                    Merged.emplace_back(Lo, Hi);
+                }
+                else
+                {
+                    Merged.back().second = std::max(Merged.back().second, Hi);
+                }
+            }
+            for (const auto& [Lo, Hi] : Merged)
+            {
+                std::vector<std::size_t> Group;
+                for (std::size_t K = Lo; K <= Hi; ++K)
+                {
+                    if (Infos[K].IsUserStatic)
+                    {
+                        Group.push_back(K);
+                    }
+                }
+                if (Group.size() >= 2U)
+                {
+                    Result.Groups.push_back(std::move(Group));
+                }
+            }
+            return Result;
+        }
+
+        std::string formatBackwardArchiveNotes(std::span<const BackwardArchiveRef> Refs)
+        {
+            if (Refs.empty())
+            {
+                return {};
+            }
+            std::ostringstream Out;
+            std::set<std::string> Seen;
+            for (const BackwardArchiveRef& Ref : Refs)
+            {
+                const std::string Line = "archive '" + Ref.ConsumerArchive + "' references symbol '" + Ref.UnresolvedSymbol + "' defined earlier in '" + Ref.ProviderArchive + "'; repeat '-l " + Ref.ProviderArchive + "' after '" + Ref.ConsumerArchive + "'";
+                if (Seen.insert(Line).second)
+                {
+                    Out << "\n  note: " << Line;
+                }
+            }
+            return std::move(Out).str();
+        }
+
+        std::expected<void, core::Diagnostic> validatePreparedToolchain(const ResolvedNativeToolchain& Prepared, const ProgramLinkRequest& Request, NativeToolchainUse ExpectedUse)
+        {
+            if (Prepared.Target.NormalizedTriple != Request.Target.NormalizedTriple)
+            {
+                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverInvalidArgument>({}, "PreparedToolchain", "prepared toolchain target '" + Prepared.Target.NormalizedTriple + "' does not match requested target '" + Request.Target.NormalizedTriple + "'"));
+            }
+            if (Prepared.Use != ExpectedUse)
+            {
+                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverInvalidArgument>({}, "PreparedToolchain", "prepared toolchain use does not match requested link output kind"));
+            }
+            if (Prepared.Linker.empty())
+            {
+                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverNativeToolchainUnavailable>({}, Request.Target.NormalizedTriple, "prepared toolchain has no linker executable"));
+            }
+            if (Request.LinkerChoice == "lld")
+            {
+                if (Prepared.LinkerFlavor == "cc")
+                {
+                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverInvalidArgument>({}, "PreparedToolchain", "prepared toolchain uses cc driver flavor, incompatible with --linker=lld"));
+                }
+            }
+            else if (!Request.LinkerChoice.empty() && Request.LinkerChoice != "system")
+            {
+                if (Prepared.Linker != Request.LinkerChoice)
+                {
+                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverInvalidArgument>({}, "PreparedToolchain", "prepared toolchain linker '" + Prepared.Linker + "' does not match requested --linker='" + Request.LinkerChoice + "'"));
+                }
+            }
+            return {};
+        }
+
         std::expected<void, core::Diagnostic> checkPassthroughFlagConflicts(const ProgramLinkRequest& Request)
         {
             if (Request.StripSymbols && Request.DebugInfo != codegen::DebugInfoLevel::None)
@@ -409,21 +885,6 @@ namespace ink::toolchain::driver
                     if (Res.ExitCode != 0)
                     {
                         return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverLinkerInvocationFailed>({}, static_cast<std::int64_t>(Res.ExitCode), appendDemangledNotes(Res.CombinedOutput.empty() ? "native linker returned non-zero exit status" : Res.CombinedOutput)));
-                    }
-
-                    // On Mach-O with debug info enabled, run dsymutil while object leases are still alive.
-                    if (Command.Target.os() == target::TargetOS::MacOS && Command.DebugInfo != codegen::DebugInfoLevel::None && Command.StagedSymbolPath.has_value())
-                    {
-                        const std::string DsymBin = Command.Toolchain.Dsymutil.value_or("dsymutil");
-                        const auto DsRes = runSubprocessWithCancel(DsymBin, {Command.OutputPath, "-o", *Command.StagedSymbolPath}, Cancel);
-                        if (DsRes.Cancelled)
-                        {
-                            return LinkStatus::Cancelled;
-                        }
-                        if (!DsRes.Launched || DsRes.ExitCode != 0)
-                        {
-                            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverLinkerInvocationFailed>({}, static_cast<std::int64_t>(DsRes.ExitCode), "dsymutil failed: " + DsRes.CombinedOutput));
-                        }
                     }
                     return LinkStatus::Succeeded;
                 }
@@ -548,262 +1009,7 @@ namespace ink::toolchain::driver
 
     std::vector<std::vector<std::size_t>> analyzeNativeStaticLibraryRescan(const NativeLinkCommand& Command)
     {
-        if (Command.NativeLibraries.size() < 2U)
-        {
-            return {};
-        }
-        struct ArchiveInfo
-        {
-                bool IsUserStatic = false;
-                std::unordered_set<std::string> DefinedSymbols;
-                std::unordered_map<std::string, std::unordered_set<std::string>> MemberUndefined; // sym -> undefineds of defining member
-        };
-
-        std::vector<std::string> SearchDirs = Command.NativeSearchDirs;
-        SearchDirs.insert(SearchDirs.end(), Command.Toolchain.LibrarySearchDirs.begin(), Command.Toolchain.LibrarySearchDirs.end());
-
-        std::vector<ArchiveInfo> Infos(Command.NativeLibraries.size());
-        for (std::size_t I = 0U; I < Command.NativeLibraries.size(); ++I)
-        {
-            const auto Resolved = resolveExistingLibraryPath(Command.NativeLibraries[I], SearchDirs, Command.Target);
-            if (!Resolved)
-            {
-                continue;
-            }
-            auto Buf = llvm::MemoryBuffer::getFile(pathToUtf8(*Resolved));
-            if (!Buf)
-            {
-                continue;
-            }
-            auto Ar = llvm::object::Archive::create((*Buf)->getMemBufferRef());
-            if (!Ar)
-            {
-                llvm::consumeError(Ar.takeError());
-                continue;
-            }
-            if (Command.Target.os() == target::TargetOS::Windows && isCoffImportLibrary(**Ar))
-            {
-                continue;
-            }
-            Infos[I].IsUserStatic = true;
-            llvm::Error Err = llvm::Error::success();
-            for (const auto& Child : (*Ar)->children(Err))
-            {
-                auto ChildBuf = Child.getBuffer();
-                if (!ChildBuf)
-                {
-                    llvm::consumeError(ChildBuf.takeError());
-                    continue;
-                }
-                auto Obj = llvm::object::ObjectFile::createObjectFile(llvm::MemoryBufferRef(*ChildBuf, "member"));
-                if (!Obj)
-                {
-                    llvm::consumeError(Obj.takeError());
-                    continue;
-                }
-                std::vector<std::string> Defs;
-                std::unordered_set<std::string> Undefs;
-                for (const auto& Sym : (*Obj)->symbols())
-                {
-                    auto Name = Sym.getName();
-                    auto Flags = Sym.getFlags();
-                    if (!Name || !Flags)
-                    {
-                        if (!Name)
-                        {
-                            llvm::consumeError(Name.takeError());
-                        }
-                        if (!Flags)
-                        {
-                            llvm::consumeError(Flags.takeError());
-                        }
-                        continue;
-                    }
-                    if ((*Flags & llvm::object::BasicSymbolRef::SF_Undefined) != 0U)
-                    {
-                        Undefs.insert(Name->str());
-                    }
-                    else if ((*Flags & llvm::object::BasicSymbolRef::SF_Global) != 0U)
-                    {
-                        Defs.push_back(Name->str());
-                    }
-                }
-                for (const std::string& D : Defs)
-                {
-                    Infos[I].DefinedSymbols.insert(D);
-                    Infos[I].MemberUndefined[D].insert(Undefs.begin(), Undefs.end());
-                }
-            }
-            if (Err)
-            {
-                llvm::consumeError(std::move(Err));
-            }
-        }
-
-        // Collect initial defined & undefined symbols from top-level objects (init stub + package objects + extra objects).
-        std::unordered_set<std::string> Defined;
-        std::unordered_set<std::string> Undefined;
-        const auto ScanObject = [&](std::string_view ObjPath)
-        {
-            auto Buf = llvm::MemoryBuffer::getFile(ObjPath);
-            if (!Buf)
-            {
-                return;
-            }
-            auto Obj = llvm::object::ObjectFile::createObjectFile((*Buf)->getMemBufferRef());
-            if (!Obj)
-            {
-                llvm::consumeError(Obj.takeError());
-                return;
-            }
-            for (const auto& Sym : (*Obj)->symbols())
-            {
-                auto Name = Sym.getName();
-                auto Flags = Sym.getFlags();
-                if (!Name || !Flags)
-                {
-                    if (!Name)
-                    {
-                        llvm::consumeError(Name.takeError());
-                    }
-                    if (!Flags)
-                    {
-                        llvm::consumeError(Flags.takeError());
-                    }
-                    continue;
-                }
-                if ((*Flags & llvm::object::BasicSymbolRef::SF_Undefined) != 0U)
-                {
-                    if (!Defined.contains(Name->str()))
-                    {
-                        Undefined.insert(Name->str());
-                    }
-                }
-                else if ((*Flags & llvm::object::BasicSymbolRef::SF_Global) != 0U)
-                {
-                    Defined.insert(Name->str());
-                    Undefined.erase(Name->str());
-                }
-            }
-        };
-        if (!Command.InitStubObjectFile.empty())
-        {
-            ScanObject(Command.InitStubObjectFile);
-        }
-        for (const auto& Art : Command.PackageArtifacts)
-        {
-            if (Art.Artifact.Kind == inkmeta::CompanionArtifactKind::ObjectFile)
-            {
-                ScanObject(Art.AbsolutePath);
-            }
-        }
-        for (const auto& Extra : Command.ExtraObjectFiles)
-        {
-            ScanObject(Extra);
-        }
-
-        // First forward pass over NativeLibraries: simulate single-pass on-demand extraction.
-        for (std::size_t I = 0U; I < Infos.size(); ++I)
-        {
-            if (!Infos[I].IsUserStatic)
-            {
-                continue;
-            }
-            bool Changed = true;
-            while (Changed)
-            {
-                Changed = false;
-                for (const std::string& Def : Infos[I].DefinedSymbols)
-                {
-                    if (Undefined.contains(Def))
-                    {
-                        Defined.insert(Def);
-                        Undefined.erase(Def);
-                        Changed = true;
-                        for (const std::string& U : Infos[I].MemberUndefined[Def])
-                        {
-                            if (!Defined.contains(U))
-                            {
-                                Undefined.insert(U);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Check if any remaining unresolved symbol is provided by an earlier user static archive (backward reference).
-        std::vector<std::pair<std::size_t, std::size_t>> Ranges;
-        for (const std::string& Sym : Undefined)
-        {
-            std::optional<std::size_t> FirstProvider;
-            for (std::size_t I = 0U; I < Infos.size(); ++I)
-            {
-                if (Infos[I].IsUserStatic && Infos[I].DefinedSymbols.contains(Sym))
-                {
-                    FirstProvider = I;
-                    break;
-                }
-            }
-            if (!FirstProvider)
-            {
-                continue;
-            }
-            // Find the latest archive after FirstProvider that might have introduced the reference.
-            std::size_t LastConsumer = *FirstProvider;
-            for (std::size_t J = *FirstProvider + 1U; J < Infos.size(); ++J)
-            {
-                if (!Infos[J].IsUserStatic)
-                {
-                    continue;
-                }
-                for (const auto& [D, Us] : Infos[J].MemberUndefined)
-                {
-                    if (Defined.contains(D) && Us.contains(Sym))
-                    {
-                        LastConsumer = std::max(LastConsumer, J);
-                    }
-                }
-            }
-            if (LastConsumer > *FirstProvider)
-            {
-                Ranges.emplace_back(*FirstProvider, LastConsumer);
-            }
-        }
-        if (Ranges.empty())
-        {
-            return {};
-        }
-        std::ranges::sort(Ranges);
-        std::vector<std::pair<std::size_t, std::size_t>> Merged;
-        for (const auto& [Lo, Hi] : Ranges)
-        {
-            if (Merged.empty() || Lo > Merged.back().second)
-            {
-                Merged.emplace_back(Lo, Hi);
-            }
-            else
-            {
-                Merged.back().second = std::max(Merged.back().second, Hi);
-            }
-        }
-        std::vector<std::vector<std::size_t>> Groups;
-        for (const auto& [Lo, Hi] : Merged)
-        {
-            std::vector<std::size_t> Group;
-            for (std::size_t K = Lo; K <= Hi; ++K)
-            {
-                if (Infos[K].IsUserStatic)
-                {
-                    Group.push_back(K);
-                }
-            }
-            if (Group.size() >= 2U)
-            {
-                Groups.push_back(std::move(Group));
-            }
-        }
-        return Groups;
+        return analyzeNativeStaticLibraryRescanDetailed(Command).Groups;
     }
 
     std::expected<std::vector<std::string>, core::Diagnostic> buildNativeLinkerArguments(const NativeLinkCommand& Command, bool ForLldWorker)
@@ -997,23 +1203,9 @@ namespace ink::toolchain::driver
             Args.push_back(Command.RuntimeStaticLibPath);
         }
 
-        // Emit NativeLibraries respecting RescanGroups (--start-group / --end-group on ELF).
-        std::unordered_map<std::size_t, std::size_t> GroupStartToEnd;
-        for (const auto& G : Command.RescanGroups)
+        // Emit NativeLibraries respecting RescanGroups without sweeping intervening non-static libraries.
+        const auto EmitNativeLibArg = [&](const std::string& Lib)
         {
-            if (G.size() >= 2U)
-            {
-                GroupStartToEnd[G.front()] = G.back();
-            }
-        }
-        for (std::size_t I = 0U; I < Command.NativeLibraries.size(); ++I)
-        {
-            const bool StartsGroup = (!IsDarwin && GroupStartToEnd.contains(I));
-            if (StartsGroup)
-            {
-                AddLinkerFlag("--start-group");
-            }
-            const std::string& Lib = Command.NativeLibraries[I];
             if (Lib.starts_with("framework=") && IsDarwin)
             {
                 Args.push_back("-framework");
@@ -1027,12 +1219,57 @@ namespace ink::toolchain::driver
             {
                 Args.push_back("-l" + normalizeNativeLibSpec(Lib, Command.Target));
             }
-            for (const auto& [Start, End] : GroupStartToEnd)
+        };
+
+        std::unordered_map<std::size_t, std::size_t> ContiguousGroupStartToEnd;
+        std::unordered_map<std::size_t, std::vector<std::size_t>> NonContiguousRepeatsAfter;
+        for (const auto& G : Command.RescanGroups)
+        {
+            if (G.size() < 2U)
+            {
+                continue;
+            }
+            const bool IsContiguous = (G.back() - G.front() + 1U == G.size());
+            if (!IsDarwin && IsContiguous)
+            {
+                ContiguousGroupStartToEnd[G.front()] = G.back();
+            }
+            else if (!IsDarwin)
+            {
+                // Preserve original positions of intervening non-static libraries by repeating only the group's static archives in a trailing group.
+                auto& Dest = NonContiguousRepeatsAfter[G.back()];
+                for (const std::size_t MemberIdx : G)
+                {
+                    if (MemberIdx < Command.NativeLibraries.size())
+                    {
+                        Dest.push_back(MemberIdx);
+                    }
+                }
+            }
+        }
+        for (std::size_t I = 0U; I < Command.NativeLibraries.size(); ++I)
+        {
+            const bool StartsGroup = (!IsDarwin && ContiguousGroupStartToEnd.contains(I));
+            if (StartsGroup)
+            {
+                AddLinkerFlag("--start-group");
+            }
+            EmitNativeLibArg(Command.NativeLibraries[I]);
+            for (const auto& [Start, End] : ContiguousGroupStartToEnd)
             {
                 if (!IsDarwin && End == I)
                 {
                     AddLinkerFlag("--end-group");
                 }
+            }
+            if (const auto RepeatIt = NonContiguousRepeatsAfter.find(I); RepeatIt != NonContiguousRepeatsAfter.end() && RepeatIt->second.size() >= 2U)
+            {
+                AddLinkerFlag("--start-group");
+                for (const std::size_t MemberIdx : RepeatIt->second)
+                {
+                    EmitNativeLibArg(Command.NativeLibraries[MemberIdx]);
+                }
+                AddLinkerFlag("--end-group");
             }
         }
         for (const std::string& Sup : Command.CompilerSupportLibraries)
@@ -1153,6 +1390,143 @@ namespace ink::toolchain::driver
         if (!GuidMatch || !AgeMatch)
         {
             return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverLinkerInvocationFailed>({}, 1, "PDB GUID/Age mismatch between PE image '" + std::string(PeImagePath) + "' and PDB '" + std::string(PdbPath) + "'"));
+        }
+        return {};
+    }
+
+    std::expected<void, core::Diagnostic> verifyMachODsymUuidMatch(std::string_view MachOImagePath, std::string_view DsymBundlePath)
+    {
+        INK_TRY_ASSIGN(const auto ImagePath, cli::parsePath(MachOImagePath, "Mach-O image"));
+        INK_TRY_ASSIGN(const auto BundlePath, cli::parsePath(DsymBundlePath, "dSYM bundle"));
+        INK_TRY_ASSIGN(const auto ImageUuids, readMachOUuidsByArch(MachOImagePath, "Mach-O image"));
+
+        const fs::path DwarfDir = BundlePath / "Contents" / "Resources" / "DWARF";
+        fs::path DwarfBinary = DwarfDir / ImagePath.filename();
+        std::error_code Ec;
+        if (!fs::is_regular_file(DwarfBinary, Ec) || Ec)
+        {
+            Ec.clear();
+            std::vector<fs::path> Candidates;
+            if (fs::is_directory(DwarfDir, Ec) && !Ec)
+            {
+                for (const auto& Entry : fs::directory_iterator(DwarfDir, Ec))
+                {
+                    if (!Ec && Entry.is_regular_file(Ec))
+                    {
+                        Candidates.push_back(Entry.path());
+                    }
+                }
+            }
+            if (Candidates.size() != 1U)
+            {
+                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverLinkerInvocationFailed>({}, 1, "companion dSYM DWARF binary missing under '" + pathToUtf8(DwarfDir) + "'"));
+            }
+            DwarfBinary = std::move(Candidates.front());
+        }
+
+        INK_TRY_ASSIGN(const auto DsymUuids, readMachOUuidsByArch(pathToUtf8(DwarfBinary), "dSYM DWARF binary"));
+        if (ImageUuids != DsymUuids)
+        {
+            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverLinkerInvocationFailed>({}, 1, "Mach-O LC_UUID mismatch between image '" + std::string(MachOImagePath) + "' and dSYM bundle '" + std::string(DsymBundlePath) + "'"));
+        }
+        return {};
+    }
+
+    std::expected<void, core::Diagnostic> verifyStaticArchiveForTarget(std::string_view ArchivePath, const target::TargetContext& Target, std::span<const std::string> RequiredSymbols, bool RequireSymtab, core::DiagnosticKind FailureKind)
+    {
+        auto BufOrErr = llvm::MemoryBuffer::getFile(ArchivePath);
+        if (!BufOrErr)
+        {
+            return std::unexpected(makeArchiveVerificationError(FailureKind, ArchivePath, "unable to read archive '" + std::string(ArchivePath) + "': " + BufOrErr.getError().message()));
+        }
+        const llvm::MemoryBufferRef Ref = (*BufOrErr)->getMemBufferRef();
+        const bool IsArchive = Ref.getBuffer().starts_with("!<arch>\n") || Ref.getBuffer().starts_with("!<thin>\n");
+        const bool ExpectLittleEndian = (Target.byteOrder() == target::ByteOrder::LittleEndian);
+        const bool StripLeadingUnderscore = (Target.os() == target::TargetOS::MacOS || (Target.os() == target::TargetOS::Windows && Target.arch() == target::TargetArch::X86));
+        std::unordered_set<std::string> DefinedSymbols;
+
+        const auto VerifyObject = [&](const llvm::object::ObjectFile& Obj, std::string_view MemberLabel) -> std::expected<void, core::Diagnostic>
+        {
+            if (!objectFormatMatchesTarget(Obj, Target))
+            {
+                return std::unexpected(makeArchiveVerificationError(FailureKind, ArchivePath, "archive member '" + std::string(MemberLabel) + "' object format '" + Obj.getFileFormatName().str() + "' does not match target '" + Target.formatTriple() + "'"));
+            }
+            if (!objectArchMatchesTarget(Obj.getArch(), Target))
+            {
+                return std::unexpected(makeArchiveVerificationError(FailureKind, ArchivePath, "archive member '" + std::string(MemberLabel) + "' architecture '" + std::string(llvm::Triple::getArchTypeName(Obj.getArch())) + "' does not match target '" + Target.formatTriple() + "'"));
+            }
+            if (Obj.isLittleEndian() != ExpectLittleEndian)
+            {
+                return std::unexpected(makeArchiveVerificationError(FailureKind, ArchivePath, "archive member '" + std::string(MemberLabel) + "' endianness does not match target '" + Target.formatTriple() + "'"));
+            }
+            collectObjectDefinedSymbols(Obj, StripLeadingUnderscore, DefinedSymbols);
+            return {};
+        };
+
+        if (IsArchive)
+        {
+            auto ArOrErr = llvm::object::Archive::create(Ref);
+            if (!ArOrErr)
+            {
+                return std::unexpected(makeArchiveVerificationError(FailureKind, ArchivePath, "invalid static archive '" + std::string(ArchivePath) + "': " + llvm::toString(ArOrErr.takeError())));
+            }
+            if (RequireSymtab && !(*ArOrErr)->isEmpty() && !(*ArOrErr)->hasSymbolTable())
+            {
+                return std::unexpected(makeArchiveVerificationError(FailureKind, ArchivePath, "static archive '" + std::string(ArchivePath) + "' is missing its symbol table index"));
+            }
+            llvm::Error ChildErr = llvm::Error::success();
+            std::size_t ObjectMembers = 0U;
+            for (const auto& Child : (*ArOrErr)->children(ChildErr))
+            {
+                auto NameOrErr = Child.getName();
+                std::string MemberName = NameOrErr ? NameOrErr->str() : "<member>";
+                if (!NameOrErr)
+                {
+                    llvm::consumeError(NameOrErr.takeError());
+                }
+                auto ChildBufOrErr = Child.getMemoryBufferRef();
+                if (!ChildBufOrErr)
+                {
+                    return std::unexpected(makeArchiveVerificationError(FailureKind, ArchivePath, "failed reading member '" + MemberName + "' in archive '" + std::string(ArchivePath) + "': " + llvm::toString(ChildBufOrErr.takeError())));
+                }
+                auto ObjOrErr = llvm::object::ObjectFile::createObjectFile(*ChildBufOrErr);
+                if (!ObjOrErr)
+                {
+                    llvm::consumeError(ObjOrErr.takeError());
+                    continue;
+                }
+                ++ObjectMembers;
+                INK_TRY(VerifyObject(**ObjOrErr, MemberName));
+            }
+            if (ChildErr)
+            {
+                return std::unexpected(makeArchiveVerificationError(FailureKind, ArchivePath, "failed iterating static archive '" + std::string(ArchivePath) + "': " + llvm::toString(std::move(ChildErr))));
+            }
+            if (RequireSymtab && ObjectMembers == 0U)
+            {
+                return std::unexpected(makeArchiveVerificationError(FailureKind, ArchivePath, "static archive '" + std::string(ArchivePath) + "' contains no valid target object members"));
+            }
+        }
+        else
+        {
+            auto ObjOrErr = llvm::object::ObjectFile::createObjectFile(Ref);
+            if (!ObjOrErr)
+            {
+                return std::unexpected(makeArchiveVerificationError(FailureKind, ArchivePath, "file '" + std::string(ArchivePath) + "' is neither a valid static archive nor an object file: " + llvm::toString(ObjOrErr.takeError())));
+            }
+            INK_TRY(VerifyObject(**ObjOrErr, ArchivePath));
+        }
+
+        for (const std::string& Required : RequiredSymbols)
+        {
+            if (Required.empty())
+            {
+                continue;
+            }
+            if (!DefinedSymbols.contains(Required) && !(StripLeadingUnderscore && DefinedSymbols.contains("_" + Required)))
+            {
+                return std::unexpected(makeArchiveVerificationError(FailureKind, ArchivePath, "required compiler support symbol '" + Required + "' is not defined in '" + std::string(ArchivePath) + "'"));
+            }
         }
         return {};
     }
@@ -1555,6 +1929,7 @@ namespace ink::toolchain::driver
         ResolvedNativeToolchain Toolchain;
         if (Request.PreparedToolchain.has_value())
         {
+            INK_TRY(validatePreparedToolchain(*Request.PreparedToolchain, Request, Use));
             Toolchain = *Request.PreparedToolchain;
         }
         else
@@ -1671,15 +2046,19 @@ namespace ink::toolchain::driver
         Cmd.StripSymbols = Request.StripSymbols;
         Cmd.GcSections = Request.GcSections;
 
-        // Collect CompilerSupportLibraries from companion artifacts + init stub.
-        std::set<std::string> RequiredSupportLibs;
+        // Collect CompilerSupportLibraries and required helper symbols from companion artifacts + init stub.
+        std::map<std::string, std::set<std::string>> RequiredSupportSymbols;
         for (const auto& Art : PackageArtifacts)
         {
             for (const auto& Sup : Art.Artifact.RequiredCompilerSupport)
             {
                 if (!Sup.LibraryName.empty())
                 {
-                    RequiredSupportLibs.insert(Sup.LibraryName);
+                    auto& Syms = RequiredSupportSymbols[Sup.LibraryName];
+                    if (!Sup.HelperName.empty())
+                    {
+                        Syms.insert(Sup.HelperName);
+                    }
                 }
             }
         }
@@ -1687,22 +2066,56 @@ namespace ink::toolchain::driver
         {
             if (!Sup.LibraryName.empty())
             {
-                RequiredSupportLibs.insert(Sup.LibraryName);
+                auto& Syms = RequiredSupportSymbols[Sup.LibraryName];
+                if (!Sup.HelperName.empty())
+                {
+                    Syms.insert(Sup.HelperName);
+                }
             }
         }
-        if (!RequiredSupportLibs.empty())
+        if (!RequiredSupportSymbols.empty())
         {
-            const fs::path SupportLibDir = Sysroot.has_value() ? (Sysroot->TargetLibDir / "lib") : NativeRuntimePath.parent_path();
-            for (const std::string& Kind : RequiredSupportLibs)
+            if (!Sysroot.has_value())
             {
-                const std::string FileName = Request.Target.Target.os() == target::TargetOS::Windows ? (Kind + ".lib") : ("lib" + Kind + ".a");
-                INK_TRY_ASSIGN(const auto SupportLibrary, cli::parsePath(FileName, "compiler support library"));
-                const fs::path SupPath = SupportLibDir / SupportLibrary;
+                SysrootLocateOptions LocOpts;
+                if (!Request.ExplicitSysroot.empty())
+                {
+                    INK_TRY_ASSIGN(LocOpts.ExplicitSysroot, cli::parsePath(Request.ExplicitSysroot, "--sysroot"));
+                }
+                LocOpts.EnvInkSysroot = readSysrootEnvironment();
+                LocOpts.ExecutablePath = Request.ExecutablePath;
+                LocOpts.NormalizedTriple = Request.Target.NormalizedTriple;
+                LocOpts.RequireRuntimeLib = false;
+                auto Located = SysrootLocator::locate(LocOpts);
+                if (Located)
+                {
+                    Sysroot = std::move(*Located);
+                }
+            }
+            const fs::path SupportLibDir = Sysroot.has_value() ? (Sysroot->TargetLibDir / "lib") : NativeRuntimePath.parent_path();
+            for (const auto& [Kind, RequiredSyms] : RequiredSupportSymbols)
+            {
+                fs::path SupPath;
+                if (Sysroot.has_value())
+                {
+                    if (const auto Found = Sysroot->findSupportLib(Kind); Found.has_value())
+                    {
+                        SupPath = *Found;
+                    }
+                }
+                if (SupPath.empty())
+                {
+                    const std::string FileName = Request.Target.Target.os() == target::TargetOS::Windows ? (Kind + ".lib") : ("lib" + Kind + ".a");
+                    INK_TRY_ASSIGN(const auto SupportLibrary, cli::parsePath(FileName, "compiler support library"));
+                    SupPath = SupportLibDir / SupportLibrary;
+                }
                 std::error_code ExistEc;
                 if (!fs::exists(SupPath, ExistEc) || ExistEc)
                 {
                     return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverSysrootNotFound>({}, pathToUtf8(SupPath), "required compiler support library '" + Kind + "' not found in target sysroot"));
                 }
+                const std::vector<std::string> SymbolList(RequiredSyms.begin(), RequiredSyms.end());
+                INK_TRY(verifyStaticArchiveForTarget(pathToUtf8(SupPath), Request.Target.Target, SymbolList, false, core::DiagnosticKind::DriverSysrootNotFound));
                 Cmd.CompilerSupportLibraries.push_back(pathToUtf8(SupPath));
                 Delivery.addInput(pathToUtf8(SupPath));
             }
@@ -1760,7 +2173,8 @@ namespace ink::toolchain::driver
             Cmd.FinalSymbolFileName = pathToUtf8(SymbolFileName);
             Delivery.addOutput(pathToUtf8(*FinalSymbolPath));
         }
-        Cmd.RescanGroups = analyzeNativeStaticLibraryRescan(Cmd);
+        const RescanAnalysisResult RescanAnalysis = analyzeNativeStaticLibraryRescanDetailed(Cmd);
+        Cmd.RescanGroups = RescanAnalysis.Groups;
         if (auto Valid = Delivery.validate(); !Valid)
         {
             return std::unexpected(std::move(Valid.error()));
@@ -1786,11 +2200,35 @@ namespace ink::toolchain::driver
         auto InvokeStatus = Invoker->invokeLink(Cmd, Request.Cancel);
         if (!InvokeStatus)
         {
-            return std::unexpected(std::move(InvokeStatus.error()));
+            core::Diagnostic LinkErr = std::move(InvokeStatus.error());
+            const bool LacksElfRescan = (TargetOS == target::TargetOS::MacOS || TargetOS == target::TargetOS::Windows);
+            if (LacksElfRescan && !RescanAnalysis.BackwardRefs.empty() && LinkErr.Kind == core::DiagnosticKind::DriverLinkerInvocationFailed && LinkErr.Arguments.size() >= 2U)
+            {
+                if (auto* Desc = std::get_if<std::string>(&LinkErr.Arguments[1U].Value); Desc != nullptr)
+                {
+                    *Desc += formatBackwardArchiveNotes(RescanAnalysis.BackwardRefs);
+                }
+            }
+            return std::unexpected(std::move(LinkErr));
         }
         if (*InvokeStatus == LinkStatus::Cancelled || Request.Cancel.isCancelled())
         {
             return ProgramLinkResult{LinkStatus::Cancelled, {}};
+        }
+
+        // On Mach-O with debug info enabled, run dsymutil while object leases are still alive (unified for both LldWorkerInvoker and SubprocessLinkerInvoker).
+        if (CustomInvoker == nullptr && TargetOS == target::TargetOS::MacOS && Request.DebugInfo != codegen::DebugInfoLevel::None && Cmd.StagedSymbolPath.has_value())
+        {
+            const std::string DsymBin = Toolchain.Dsymutil.value_or("dsymutil");
+            const auto DsRes = runSubprocessWithCancel(DsymBin, {Cmd.OutputPath, "-o", *Cmd.StagedSymbolPath}, Request.Cancel);
+            if (DsRes.Cancelled)
+            {
+                return ProgramLinkResult{LinkStatus::Cancelled, {}};
+            }
+            if (!DsRes.Launched || DsRes.ExitCode != 0)
+            {
+                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverLinkerInvocationFailed>({}, static_cast<std::int64_t>(DsRes.ExitCode), "dsymutil failed: " + DsRes.CombinedOutput));
+            }
         }
 
         // Step 9: Verify artifact integrity & debug identity match, then atomically deliver.
@@ -1799,11 +2237,18 @@ namespace ink::toolchain::driver
         {
             return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverLinkerInvocationFailed>({}, 1, "linker succeeded but produced no output image at '" + pathToUtf8(StagedImage) + "'"));
         }
-        if (Request.Target.Target.os() == target::TargetOS::Windows && Request.DebugInfo != codegen::DebugInfoLevel::None && Cmd.StagedSymbolPath.has_value())
+        if (TargetOS == target::TargetOS::Windows && Request.DebugInfo != codegen::DebugInfoLevel::None && Cmd.StagedSymbolPath.has_value())
         {
             if (auto PdbOk = verifyPePdbDebugIdentityMatch(pathToUtf8(StagedImage), *Cmd.StagedSymbolPath); !PdbOk)
             {
                 return std::unexpected(std::move(PdbOk.error()));
+            }
+        }
+        if (TargetOS == target::TargetOS::MacOS && Request.DebugInfo != codegen::DebugInfoLevel::None && Cmd.StagedSymbolPath.has_value())
+        {
+            if (auto DsymOk = verifyMachODsymUuidMatch(pathToUtf8(StagedImage), *Cmd.StagedSymbolPath); !DsymOk)
+            {
+                return std::unexpected(std::move(DsymOk.error()));
             }
         }
         if (Request.Cancel.isCancelled())

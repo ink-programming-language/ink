@@ -450,9 +450,14 @@ namespace ink::toolchain::lint
     std::vector<LintFinding> LintPassManager::runOnModules(const sema::SemaSession& Session, std::span<const hir::HirModule* const> Modules) const
     {
         std::unordered_map<std::string, LintLevel> DefaultLevels;
+        std::unordered_set<std::string> RegisteredRules;
         for (const auto& Meta : allRuleMetadata())
         {
             DefaultLevels[std::string(Meta.RuleName)] = Meta.DefaultLevel;
+            if (Session.context().isKnownLintRule(Meta.RuleName))
+            {
+                RegisteredRules.emplace(Meta.RuleName);
+            }
         }
 
         std::vector<LintFinding> Committed;
@@ -465,10 +470,28 @@ namespace ink::toolchain::lint
             std::vector<PendingLintFinding> Pending;
             for (const auto& Pass : Passes)
             {
+                // Only run passes whose declaredRules() are registered in the session's extension manifest (lint.md#arch-quality-lint).
+                bool AllDeclaredRegistered = true;
+                for (const auto& Meta : Pass->declaredRules())
+                {
+                    if (!RegisteredRules.contains(std::string(Meta.RuleName)))
+                    {
+                        AllDeclaredRegistered = false;
+                        break;
+                    }
+                }
+                if (!AllDeclaredRegistered)
+                {
+                    continue;
+                }
                 Pass->analyze(Session, *Mod, Pending);
             }
             for (auto& Item : Pending)
             {
+                if (!RegisteredRules.contains(Item.RuleName))
+                {
+                    continue;
+                }
                 if (isSuppressedBySession(Session, Item, *Mod))
                 {
                     continue;

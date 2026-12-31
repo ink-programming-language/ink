@@ -13,6 +13,7 @@
 #include "ink/sema/comptime/comptime_value.h"
 #include "ink/sema/diagnostics/lint_registry.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
+#include "ink/sema/expand/attribute_resolver.h"
 #include "ink/sema/flow/flow_analyzer.h"
 #include "ink/sema/generics/template_instantiator.h"
 #include "ink/sema/query/query_engine.h"
@@ -152,13 +153,51 @@ namespace ink::sema
         const BodyLookupKey LookupKey = Session.functionBodyKey(FuncDef, InstanceKey);
 
         const SemDeclHeader* Header = Session.findLoadedDeclHeader(FuncDef);
+        if (Header != nullptr && Header->AstDecl == nullptr && InstanceKey != nullptr)
+        {
+            if (Header->IsTemplate)
+            {
+                static_cast<void>(Session.unwrapModuleLoad(Session.getTemplateSkeleton(FuncDef)));
+            }
+            for (hir::DefId CurOwner = Header->OwnerDef; Header->AstDecl == nullptr && CurOwner.valid();)
+            {
+                const SemDeclHeader* OwnerHdr = Session.findLoadedDeclHeader(CurOwner);
+                if (OwnerHdr == nullptr)
+                {
+                    break;
+                }
+                if (OwnerHdr->IsTemplate)
+                {
+                    static_cast<void>(Session.unwrapModuleLoad(Session.getTemplateSkeleton(CurOwner)));
+                    static_cast<void>(Session.unwrapModuleLoad(Session.getExpandedContainer(CurOwner, nullptr)));
+                }
+                if (OwnerHdr->OwnerDef == CurOwner)
+                {
+                    break;
+                }
+                CurOwner = OwnerHdr->OwnerDef;
+            }
+            Header = Session.findLoadedDeclHeader(FuncDef);
+        }
         const bool IsFuncDecl = Header != nullptr && Header->AstDecl != nullptr && Header->AstDecl->getKind() == frontend::ast::DeclKind::Func;
         const bool IsDecoratorDecl = Header != nullptr && Header->AstDecl != nullptr && Header->AstDecl->getKind() == frontend::ast::DeclKind::Decorator;
-        INK_RETURN_IF(!IsFuncDecl && !IsDecoratorDecl, nullptr);
+        if (!IsFuncDecl && !IsDecoratorDecl)
+        {
+            if (const auto Loaded = Session.unwrapModuleLoad(Session.getLoweredBody(LookupKey)); Loaded && *Loaded != nullptr)
+            {
+                return *Loaded;
+            }
+            return nullptr;
+        }
 
         const auto* FnAst = IsFuncDecl ? frontend::ast::cast<frontend::ast::FuncDecl>(Header->AstDecl) : nullptr;
         const auto* DecoAst = IsDecoratorDecl ? frontend::ast::cast<frontend::ast::DecoratorDecl>(Header->AstDecl) : nullptr;
-        const frontend::ast::BlockStmt* EffectiveBody = Header->ReplacedWrapBody != nullptr ? Header->ReplacedWrapBody : (FnAst != nullptr ? FnAst->Body : DecoAst->Body);
+        const SemaSession::InstanceWrapState* InstWrap = InstanceKey != nullptr ? Session.findInstanceWrapState(FuncDef, InstanceKey) : nullptr;
+        const frontend::ast::BlockStmt* WrapBody = InstWrap != nullptr ? InstWrap->ReplacedWrapBody : Header->ReplacedWrapBody;
+        const bool EffectiveIsAsync = (InstWrap != nullptr && InstWrap->ClearedGenerator) ? false : Header->IsAsync;
+        const bool EffectiveIsGenerator = (InstWrap != nullptr && InstWrap->ClearedGenerator) ? false : Header->IsGenerator;
+        const HygieneId EffectiveBodyHygiene = (InstWrap != nullptr && InstWrap->BodyHygiene.valid()) ? InstWrap->BodyHygiene : Header->BodyHygiene;
+        const frontend::ast::BlockStmt* EffectiveBody = WrapBody != nullptr ? WrapBody : (FnAst != nullptr ? FnAst->Body : DecoAst->Body);
         INK_RETURN_IF(EffectiveBody == nullptr, nullptr);
 
         const QueryKey QKey = QueryKey::makeBody(LookupKey);
@@ -181,7 +220,7 @@ namespace ink::sema
         }
         const std::uint64_t ErrorsBefore = Session.diagEmitter().hardErrorCount();
 
-        LintSnapshotGuard LintGuard(Session.lintScopes(), Header->InheritedAllowLintMask);
+        LintSnapshotGuard LintGuard(Session.lintScopes(), Header->InheritedAllowLintMask, Session.findExtensionLintScope(InstantiatedDeclKey{FuncDef, InstanceKey}));
         hir::HirBuilder Builder(Session.hirArena(), Session.typeTable(), originRegistrar(Session));
 
         const auto OriginId = registerDeclOrigin(*Header);
@@ -195,50 +234,142 @@ namespace ink::sema
         const frontend::ast::SuperCallExpr* SuperCall = nullptr;
         if (Header->Kind == SemDeclKind::Constructor && FnAst != nullptr)
         {
-            for (const auto* Statement : EffectiveBody->Statements)
+            ScopeId ProbeScope = Header->LexicalScope;
+            if (InstanceKey != nullptr)
             {
-                if (const auto* Decl = frontend::ast::dynCast<frontend::ast::DeclStmt>(Statement))
+                if (const auto* OwnerCont = Header->OwnerDef.valid() ? Session.findExpandedContainer(Header->OwnerDef, InstanceKey) : nullptr)
                 {
-                    const auto* Var = frontend::ast::dynCast<frontend::ast::VarDecl>(Decl->Declaration);
-                    if (!Var || Var->modifiers().IsComptime)
+                    ProbeScope = OwnerCont->ContainerScope;
+                }
+                else if (const auto* Skel = Session.findTemplateSkeleton(FuncDef); Skel != nullptr && Instantiator != nullptr)
+                {
+                    ProbeScope = Instantiator->createSubstitutionScope(*Skel, *InstanceKey);
+                }
+            }
+            const auto ScanLeading = [&](this auto&& Self, std::span<const frontend::ast::Stmt* const> Stmts) -> bool
+            {
+                for (const auto* Statement : Stmts)
+                {
+                    if (Statement == nullptr)
                     {
                         continue;
                     }
+                    if (const auto* Decl = frontend::ast::dynCast<frontend::ast::DeclStmt>(Statement))
+                    {
+                        const auto* Var = frontend::ast::dynCast<frontend::ast::VarDecl>(Decl->Declaration);
+                        if (!Var || Var->modifiers().IsComptime)
+                        {
+                            continue;
+                        }
+                    }
+                    if (const auto* CIf = frontend::ast::dynCast<frontend::ast::ComptimeIfStmt>(Statement))
+                    {
+                        const auto TryBranch = [&](const frontend::ast::Expr* Cond, const frontend::ast::ComptimeStmtBranch& Branch) -> std::optional<bool>
+                        {
+                            const auto CondVal = evalConstantExpr(Cond, Session.typeTable().builtinBool(), ProbeScope, Header->Origin.Source, false);
+                            INK_RETURN_IF(!CondVal.has_value(), std::nullopt);
+                            if (!Session.constValPool().get(*CondVal).boolValue())
+                            {
+                                return false;
+                            }
+                            if (const auto* Blk = Branch.block())
+                            {
+                                return Self(Blk->Statements);
+                            }
+                            if (const auto* SBlk = Branch.spliceBlock())
+                            {
+                                return Self(SBlk->Statements);
+                            }
+                            return true;
+                        };
+                        bool Matched = false;
+                        if (const auto Taken = TryBranch(CIf->Condition, CIf->ThenBranch); Taken.has_value())
+                        {
+                            if (*Taken)
+                            {
+                                return true;
+                            }
+                            const auto Val = evalConstantExpr(CIf->Condition, Session.typeTable().builtinBool(), ProbeScope, Header->Origin.Source, false);
+                            if (Val && Session.constValPool().get(*Val).boolValue())
+                            {
+                                Matched = true;
+                            }
+                        }
+                        for (const auto& Elif : CIf->ElifBranches)
+                        {
+                            if (Matched)
+                            {
+                                break;
+                            }
+                            if (const auto Taken = TryBranch(Elif.Condition, Elif.Branch); Taken.has_value())
+                            {
+                                if (*Taken)
+                                {
+                                    return true;
+                                }
+                                const auto Val = evalConstantExpr(Elif.Condition, Session.typeTable().builtinBool(), ProbeScope, Header->Origin.Source, false);
+                                if (Val && Session.constValPool().get(*Val).boolValue())
+                                {
+                                    Matched = true;
+                                }
+                            }
+                        }
+                        if (!Matched && CIf->ElseBranch.has_value())
+                        {
+                            if (const auto* Blk = CIf->ElseBranch->block())
+                            {
+                                if (Self(Blk->Statements))
+                                {
+                                    return true;
+                                }
+                            }
+                            else if (const auto* SBlk = CIf->ElseBranch->spliceBlock())
+                            {
+                                if (Self(SBlk->Statements))
+                                {
+                                    return true;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    const auto* Expression = frontend::ast::dynCast<frontend::ast::ExprStmt>(Statement);
+                    if (const auto* Super = Expression ? frontend::ast::dynCast<frontend::ast::SuperCallExpr>(Expression->Expression) : nullptr)
+                    {
+                        SuperCall = Super;
+                        return true;
+                    }
+                    const auto* Call = Expression ? frontend::ast::dynCast<frontend::ast::CallExpr>(Expression->Expression) : nullptr;
+                    const auto* Member = Call ? frontend::ast::dynCast<frontend::ast::MemberAccessExpr>(Call->Callee) : nullptr;
+                    if (Member && Member->Base->getKind() == frontend::ast::ExprKind::Self && Member->Member.isIdentifier() && Member->Member.identifier() == Header->Name)
+                    {
+                        Delegation = Call;
+                    }
+                    return true;
                 }
-                const auto* Expression = frontend::ast::dynCast<frontend::ast::ExprStmt>(Statement);
-                if (const auto* Super = Expression ? frontend::ast::dynCast<frontend::ast::SuperCallExpr>(Expression->Expression) : nullptr)
-                {
-                    SuperCall = Super;
-                    break;
-                }
-                const auto* Call = Expression ? frontend::ast::dynCast<frontend::ast::CallExpr>(Expression->Expression) : nullptr;
-                const auto* Member = Call ? frontend::ast::dynCast<frontend::ast::MemberAccessExpr>(Call->Callee) : nullptr;
-                if (Member && Member->Base->getKind() == frontend::ast::ExprKind::Self && Member->Member.isIdentifier() && Member->Member.identifier() == Header->Name)
-                {
-                    Delegation = Call;
-                }
-                break;
-            }
+                return false;
+            };
+            static_cast<void>(ScanLeading(EffectiveBody->Statements));
         }
         std::optional<hir::HirCoroutineInfo> Coroutine;
         hir::ResolvedMethodRef HandleCtor;
-        if (Header->IsAsync || Header->IsGenerator)
+        if (EffectiveIsAsync || EffectiveIsGenerator)
         {
             const auto& Table = Session.typeTable();
             const auto* Key = Table.get(Detail->Signature.CanonicalSig.ReturnType).InstanceKey;
             INK_CHECK(Key && Key->CanonicalArgs.size() == 1U && Key->CanonicalArgs.front().isType());
             const auto Item = Key->CanonicalArgs.front().typeArg();
-            const auto Kind = Header->IsGenerator ? Header->IsAsync ? hir::CoroutineKind::AsyncGenerator : hir::CoroutineKind::Generator : hir::CoroutineKind::Async;
-            const auto Entry = Header->IsGenerator ? Header->IsAsync ? WellKnownItemKind::AsyncGeneratorCtor : WellKnownItemKind::GeneratorCtor : WellKnownItemKind::TaskCtor;
+            const auto Kind = EffectiveIsGenerator ? EffectiveIsAsync ? hir::CoroutineKind::AsyncGenerator : hir::CoroutineKind::Generator : hir::CoroutineKind::Async;
+            const auto Entry = EffectiveIsGenerator ? EffectiveIsAsync ? WellKnownItemKind::AsyncGeneratorCtor : WellKnownItemKind::GeneratorCtor : WellKnownItemKind::TaskCtor;
             const auto Ctor = Session.wellKnownItems().tryGet(Entry);
             if (!Ctor)
             {
-                Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapItemMissing>(Header->Origin.Source, Header->Origin.Span, protocolName(ProtocolMethod::Construct), Header->IsGenerator ? core::IterModulePath : core::TaskModulePath);
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapItemMissing>(Header->Origin.Source, Header->Origin.Span, protocolName(ProtocolMethod::Construct), EffectiveIsGenerator ? core::IterModulePath : core::TaskModulePath);
                 return nullptr;
             }
             HandleCtor = {*Ctor, Key};
             INK_RETURN_IF(!ensureCoroutineConstructor(HandleCtor, Detail->Signature.CanonicalSig.ReturnType, *Header), nullptr);
-            Coroutine = hir::HirCoroutineInfo{.Kind = Kind, .BodyResultType = Header->IsGenerator ? Table.builtinVoid() : Item, .ElementType = Header->IsGenerator ? Item : hir::TypeId{}};
+            Coroutine = hir::HirCoroutineInfo{.Kind = Kind, .BodyResultType = EffectiveIsGenerator ? Table.builtinVoid() : Item, .ElementType = EffectiveIsGenerator ? Item : hir::TypeId{}};
         }
         auto State = ActiveFuncState::beginFunction(Builder, hir::HirFunctionHeader{.OwnerDef = FuncDef, .InstanceKey = InstanceKey, .Signature = Detail->Signature.CanonicalSig, .IsComptimeOnly = Detail->IsComptimeOnly, .IsNoReturn = Detail->IsNoReturn, .IsDelegatingConstructor = Delegation != nullptr, .InheritedAllowLintMask = Header->InheritedAllowLintMask, .Source = Header->Origin.Source, .Span = Header->Origin.Span, .Origin = OriginId, .WrapLayerDepth = Detail->WrapLayerDepth, .SynthTag = Detail->SynthTag, .InlineHint = InlineHint, .IsCold = IsCold}, Coroutine);
         if (Coroutine)
@@ -249,8 +380,8 @@ namespace ink::sema
         State.Delegation = Delegation;
         State.SuperCall = SuperCall;
         const ModuleId OwnerMod{FuncDef.ModuleIndex};
-        State.CurrentHygiene = Header->BodyHygiene.valid() ? Header->BodyHygiene : Session.hygieneTable().rootHygieneForModule(OwnerMod);
-        State.IsMoveAssignWrapper = Header->ReplacedWrapBody != nullptr && Header->Name != core::NAME_None && core::NamePool::instance().text(Header->Name) == protocolName(ProtocolMethod::MoveAssign);
+        State.CurrentHygiene = EffectiveBodyHygiene.valid() ? EffectiveBodyHygiene : Session.hygieneTable().rootHygieneForModule(OwnerMod);
+        State.IsMoveAssignWrapper = WrapBody != nullptr && Header->Name != core::NAME_None && core::NamePool::instance().text(Header->Name) == protocolName(ProtocolMethod::MoveAssign);
         const hir::HirBlockStmt* RootBlock = nullptr;
         {
             const ScopedValue ActiveGuard(Active, &State);
@@ -261,9 +392,9 @@ namespace ink::sema
             {
                 if (Header->IsTemplate && Instantiator != nullptr)
                 {
-                    if (const auto* Skel = Session.findTemplateSkeleton(FuncDef))
+                    if (const auto SkelRes = Session.unwrapModuleLoad(Session.getTemplateSkeleton(FuncDef)); SkelRes && *SkelRes != nullptr)
                     {
-                        ParamParentScope = Instantiator->createSubstitutionScope(*Skel, *InstanceKey);
+                        ParamParentScope = Instantiator->createSubstitutionScope(**SkelRes, *InstanceKey);
                     }
                 }
                 else if (Header->OwnerDef.valid() && Session.nameResolver().scope(Header->LexicalScope).Kind != ScopeKind::InstanceAuxiliary)
@@ -274,9 +405,9 @@ namespace ink::sema
                     }
                     else if (Instantiator != nullptr)
                     {
-                        if (const auto* OwnerSkel = Session.findTemplateSkeleton(Header->OwnerDef))
+                        if (const auto OwnerSkelRes = Session.unwrapModuleLoad(Session.getTemplateSkeleton(Header->OwnerDef)); OwnerSkelRes && *OwnerSkelRes != nullptr)
                         {
-                            ParamParentScope = Instantiator->createSubstitutionScope(*OwnerSkel, *InstanceKey);
+                            ParamParentScope = Instantiator->createSubstitutionScope(**OwnerSkelRes, *InstanceKey);
                         }
                     }
                 }
@@ -671,6 +802,7 @@ namespace ink::sema
             return nullptr;
         }
         const hir::HirFuncBody* FinalBody = Builder.finalizeAfterFlow(std::move(MutableBody));
+        AttrResolver.recordAllowScopes(FinalBody, {});
         Session.registerLoweredBody(LookupKey, FinalBody);
         return Guard.finish(QueryOutcome::Success) == QueryStatus::Completed ? FinalBody : nullptr;
     }

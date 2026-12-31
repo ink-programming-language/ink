@@ -21,6 +21,14 @@ namespace ink::codegen
         const hir::SemFuncSig* Sig = nullptr;
         if (const auto* Direct = Call->directTarget())
         {
+            if (Reservation.Kind == hir::ReservationKind::Receiver)
+            {
+                const auto* CalleeHdr = Session.findLoadedDeclHeader(Direct->Callee);
+                if (CalleeHdr && CalleeHdr->Kind == sema::SemDeclKind::Closure && CalleeHdr->IsAsync && Direct->Receiver && !Session.typeTable().get(Direct->Receiver->type()).ClosureCaptures.empty())
+                {
+                    return true;
+                }
+            }
             const auto* Detail = Session.findFunctionDetail(Direct->Callee, Direct->Instance);
             INK_RETURN_IF(!Detail, false);
             Sig = &Detail->Signature.CanonicalSig;
@@ -112,14 +120,42 @@ namespace ink::codegen
             if (Target->Kind == SliceFromRawParts || Target->Kind == MutSliceFromRawParts)
             {
                 INK_RETURN_IF(Expr.OrderedEvalArgs.size() != 2U, failExpression(Expr, "fromRawParts requires data pointer and count"));
-                auto* DataPtr = emitRvalue(Expr.OrderedEvalArgs[0], Builder);
-                auto* Count = emitRvalue(Expr.OrderedEvalArgs[1], Builder);
-                INK_RETURN_IF(!DataPtr || !Count, ExpressionStatus::Failed);
+                std::array<llvm::Value*, 2> EvalVals{
+                    emitRvalue(Expr.OrderedEvalArgs[0], Builder),
+                    emitRvalue(Expr.OrderedEvalArgs[1], Builder),
+                };
+                INK_RETURN_IF(!EvalVals[0] || !EvalVals[1], ExpressionStatus::Failed);
+                const std::uint32_t PtrEvalIdx = Expr.ParamToEvalOrderMap.size() == 2U ? Expr.ParamToEvalOrderMap[0] : 0U;
+                const std::uint32_t LenEvalIdx = Expr.ParamToEvalOrderMap.size() == 2U ? Expr.ParamToEvalOrderMap[1] : 1U;
+                INK_RETURN_IF(PtrEvalIdx >= 2U || LenEvalIdx >= 2U || PtrEvalIdx == LenEvalIdx, failExpression(Expr, "invalid fromRawParts argument mapping"));
+                auto* DataPtr = EvalVals[PtrEvalIdx];
+                auto* Count = EvalVals[LenEvalIdx];
                 auto* SliceTy = Abi.lowerStorageType(Expr.type());
                 INK_RETURN_IF(!SliceTy, failExpression(Expr, "failed to lower slice storage type"));
-                llvm::Value* SliceVal = llvm::PoisonValue::get(SliceTy);
-                SliceVal = Builder.CreateInsertValue(SliceVal, DataPtr, 0U, "slice.data");
-                SliceVal = Builder.CreateInsertValue(SliceVal, Count, 1U, "slice.count");
+                auto& Ctx = Abi.llvmContext();
+                auto* USizeTy = Abi.pointerSizedIntType();
+                auto* IsEmpty = Builder.CreateICmpEQ(Count, llvm::ConstantInt::get(USizeTy, 0U), "from_raw.empty");
+                auto* EmptyBB = llvm::BasicBlock::Create(Ctx, "from_raw.zero", ActiveFunction);
+                auto* NonEmptyBB = llvm::BasicBlock::Create(Ctx, "from_raw.nonempty", ActiveFunction);
+                auto* DoneBB = llvm::BasicBlock::Create(Ctx, "from_raw.done", ActiveFunction);
+                Builder.CreateCondBr(IsEmpty, EmptyBB, NonEmptyBB);
+
+                Builder.SetInsertPoint(EmptyBB);
+                auto* EmptySlice = llvm::Constant::getNullValue(SliceTy);
+                Builder.CreateBr(DoneBB);
+
+                Builder.SetInsertPoint(NonEmptyBB);
+                emitTrapIf(Builder.CreateIsNull(DataPtr), hir::HirTrapKind::FromRawPartsNull, "from_raw.null", "from_raw.ok", Builder);
+                llvm::Value* NonEmptySlice = llvm::PoisonValue::get(SliceTy);
+                NonEmptySlice = Builder.CreateInsertValue(NonEmptySlice, DataPtr, 0U, "slice.data");
+                NonEmptySlice = Builder.CreateInsertValue(NonEmptySlice, Count, 1U, "slice.count");
+                auto* NonEmptyEndBB = Builder.GetInsertBlock();
+                Builder.CreateBr(DoneBB);
+
+                Builder.SetInsertPoint(DoneBB);
+                auto* SliceVal = Builder.CreatePHI(SliceTy, 2U, "from_raw.slice");
+                SliceVal->addIncoming(EmptySlice, EmptyBB);
+                SliceVal->addIncoming(NonEmptySlice, NonEmptyEndBB);
                 if (Dest.Address)
                 {
                     Dest = selectResultAddress(Dest, Builder);
@@ -404,20 +440,78 @@ namespace ink::codegen
                     INK_RETURN_IF(!RetTy || !RetLayout || RetLayout->Fields.size() != 2U, failExpression(Expr, "atomicOp compareExchange result must be tuple[bool, T]"));
                 }
 
-                // MemoryOrder discriminants are checked against std.concurrency. Consume is strengthened to acquire.
+                // Resolve MemoryOrder discriminants by variant identity from std.concurrency.MemoryOrder
+                // rather than assuming fixed 0..5 ordinals. Consume is strengthened to acquire.
                 struct Order
                 {
+                        std::uint64_t Discriminant;
                         llvm::AtomicOrdering Value;
                         bool CanLoad;
                         bool CanStore;
                 };
-                constexpr Order Orders[] = {
-                    {llvm::AtomicOrdering::Monotonic, true, true},
-                    {llvm::AtomicOrdering::Acquire, true, false},
-                    {llvm::AtomicOrdering::Acquire, true, false},
-                    {llvm::AtomicOrdering::Release, false, true},
-                    {llvm::AtomicOrdering::AcquireRelease, false, false},
-                    {llvm::AtomicOrdering::SequentiallyConsistent, true, true},
+                std::array<Order, 6> Orders = {{
+                    {0U, llvm::AtomicOrdering::Monotonic, true, true},
+                    {1U, llvm::AtomicOrdering::Acquire, true, false},
+                    {2U, llvm::AtomicOrdering::Acquire, true, false},
+                    {3U, llvm::AtomicOrdering::Release, false, true},
+                    {4U, llvm::AtomicOrdering::AcquireRelease, false, false},
+                    {5U, llvm::AtomicOrdering::SequentiallyConsistent, true, true},
+                }};
+                if (const auto MemOrdDef = Session.wellKnownItems().tryGet(sema::WellKnownItemKind::MemoryOrderEnum))
+                {
+                    if (const auto* Cont = Session.findExpandedContainer(*MemOrdDef, nullptr))
+                    {
+                        for (const hir::DefId MDef : Cont->OrderedDecls)
+                        {
+                            const auto* MHdr = Session.findLoadedDeclHeader(MDef);
+                            const auto* VDet = Session.findEnumVariantDetail(MDef);
+                            if (!MHdr || !VDet || MHdr->Kind != sema::SemDeclKind::EnumVariant || MHdr->Name == core::NAME_None)
+                            {
+                                continue;
+                            }
+                            const auto Disc = VDet->Discriminant.tryGetUInt64();
+                            if (!Disc.has_value())
+                            {
+                                continue;
+                            }
+                            const std::string_view VName = core::NamePool::instance().text(MHdr->Name);
+                            if (VName == "Relaxed")
+                            {
+                                Orders[0].Discriminant = *Disc;
+                            }
+                            else if (VName == "Consume")
+                            {
+                                Orders[1].Discriminant = *Disc;
+                            }
+                            else if (VName == "Acquire")
+                            {
+                                Orders[2].Discriminant = *Disc;
+                            }
+                            else if (VName == "Release")
+                            {
+                                Orders[3].Discriminant = *Disc;
+                            }
+                            else if (VName == "AcqRel")
+                            {
+                                Orders[4].Discriminant = *Disc;
+                            }
+                            else if (VName == "SeqCst")
+                            {
+                                Orders[5].Discriminant = *Disc;
+                            }
+                        }
+                    }
+                }
+                const auto FindOrderIndex = [&](std::uint64_t Disc) noexcept -> std::optional<std::size_t>
+                {
+                    for (std::size_t I = 0U; I < Orders.size(); ++I)
+                    {
+                        if (Orders[I].Discriminant == Disc)
+                        {
+                            return I;
+                        }
+                    }
+                    return std::nullopt;
                 };
                 const auto FinishResult = [&](llvm::Value* OkI8, llvm::Value* ElemVal) -> ExpressionResult
                 {
@@ -443,9 +537,9 @@ namespace ink::codegen
                     }
                     return ElemVal;
                 };
-                const auto IsValidPrimaryOrder = [&](std::uint64_t Code) noexcept
+                const auto IsValidPrimaryOrderIdx = [&](std::size_t Idx) noexcept
                 {
-                    return Code < std::size(Orders) && !(Kind == Op::Load && !Orders[Code].CanLoad) && !(IsStore && !Orders[Code].CanStore);
+                    return Idx < Orders.size() && !(Kind == Op::Load && !Orders[Idx].CanLoad) && !(IsStore && !Orders[Idx].CanStore);
                 };
                 const auto EmitAtomicInst = [&](llvm::AtomicOrdering Primary, llvm::AtomicOrdering FailureOrd) -> std::optional<std::pair<llvm::Value*, llvm::Value*>>
                 {
@@ -494,15 +588,15 @@ namespace ink::codegen
                     const auto* ConstOrd2 = IsCas ? llvm::dyn_cast<llvm::ConstantInt>(Ord2Val) : nullptr;
                     if (!IsCas || ConstOrd2 != nullptr)
                     {
-                        const std::uint64_t C1 = ConstOrd1->getZExtValue();
-                        const std::uint64_t C2 = ConstOrd2 ? ConstOrd2->getZExtValue() : 0U;
-                        const bool Ord2Ok = !IsCas || (C2 < std::size(Orders) && Orders[C2].CanLoad);
-                        if (!IsValidPrimaryOrder(C1) || !Ord2Ok)
+                        const auto C1Idx = FindOrderIndex(ConstOrd1->getZExtValue());
+                        const auto C2Idx = ConstOrd2 ? FindOrderIndex(ConstOrd2->getZExtValue()) : std::optional<std::size_t>{0U};
+                        const bool Ord2Ok = !IsCas || (C2Idx.has_value() && Orders[*C2Idx].CanLoad);
+                        if (!C1Idx.has_value() || !IsValidPrimaryOrderIdx(*C1Idx) || !Ord2Ok)
                         {
                             Builder.CreateUnreachable();
                             return ExpressionStatus::Terminated;
                         }
-                        const auto Emitted = EmitAtomicInst(Orders[C1].Value, Orders[C2].Value);
+                        const auto Emitted = EmitAtomicInst(Orders[*C1Idx].Value, Orders[*C2Idx].Value);
                         INK_RETURN_IF(!Emitted, failExpression(Expr, "unsupported atomic operation"));
                         return FinishResult(Emitted->first, Emitted->second);
                     }
@@ -516,11 +610,11 @@ namespace ink::codegen
                 Builder.SetInsertPoint(BadBB);
                 Builder.CreateUnreachable();
 
-                const auto BeginOrder = [&](llvm::SwitchInst* Branch, std::uint32_t Code)
+                const auto BeginOrder = [&](llvm::SwitchInst* Branch, std::uint64_t Discriminant)
                 {
                     auto* Block = llvm::BasicBlock::Create(Ctx, "atomic.order", ActiveFunction);
                     auto* OrderTy = llvm::cast<llvm::IntegerType>(Branch->getCondition()->getType());
-                    Branch->addCase(llvm::ConstantInt::get(OrderTy, Code), Block);
+                    Branch->addCase(llvm::ConstantInt::get(OrderTy, Discriminant), Block);
                     Builder.SetInsertPoint(Block);
                 };
                 const auto Complete = [&](llvm::Value* Ok, llvm::Value* Value)
@@ -535,23 +629,23 @@ namespace ink::codegen
                     }
                     Builder.CreateBr(DoneBB);
                 };
-                for (std::uint32_t Code = 0; Code < std::size(Orders); ++Code)
+                for (std::size_t Code = 0; Code < Orders.size(); ++Code)
                 {
-                    if (!IsValidPrimaryOrder(Code))
+                    if (!IsValidPrimaryOrderIdx(Code))
                     {
                         continue;
                     }
-                    BeginOrder(Dispatch, Code);
+                    BeginOrder(Dispatch, Orders[Code].Discriminant);
                     if (IsCas)
                     {
                         auto* Failure = Builder.CreateSwitch(Ord2Val, BadBB);
-                        for (std::uint32_t F = 0; F < std::size(Orders); ++F)
+                        for (std::size_t F = 0; F < Orders.size(); ++F)
                         {
                             if (!Orders[F].CanLoad)
                             {
                                 continue;
                             }
-                            BeginOrder(Failure, F);
+                            BeginOrder(Failure, Orders[F].Discriminant);
                             const auto Emitted = EmitAtomicInst(Orders[Code].Value, Orders[F].Value);
                             INK_RETURN_IF(!Emitted, failExpression(Expr, "unsupported atomic operation"));
                             Complete(Emitted->first, Emitted->second);
@@ -825,25 +919,46 @@ namespace ink::codegen
             const auto* CalleeHdr = Session.findLoadedDeclHeader(Direct->Callee);
             if (CalleeHdr && CalleeHdr->IsAsync)
             {
+                const hir::TypeId EnvType = Direct->Receiver->type();
+                const bool HasCaptures = !Session.typeTable().get(EnvType).ClosureCaptures.empty();
                 const auto* Reservation = ActiveBody ? findReservation(ActiveBody->CoroutinePlan, Site, hir::ReservationKind::Receiver, {}) : nullptr;
-                ResultAddress EnvStorage = Reservation ? slotAddress(Reservation->Slot) : temporaryStorage(Direct->Receiver->type(), "async.closure_env");
-                INK_RETURN_IF(!EnvStorage.Address, Invalid("cannot reserve async closure environment storage"));
-                if (Reservation && Reservation->Slot.Index < ActiveBody->LocalSlots.size())
+                if (HasCaptures)
                 {
-                    const auto Live = ActiveBody->LocalSlots[Reservation->Slot.Index].DropFlag;
-                    if (Live.valid())
+                    // Capturing async closure environments follow IndirectTransferParamPtr:
+                    // caller allocates heap storage and transfers ownership into the coroutine frame.
+                    const auto* EnvLayout = Session.layoutTable().findLayout(EnvType);
+                    auto* Allocate = getOrDeclareRuntime(hir::runtime::HeapAlloc);
+                    INK_RETURN_IF(!EnvLayout || !Allocate, Invalid("missing layout or runtime for async closure environment"));
+                    auto* HeapEnv = allocateHeapStorage(Allocate, Abi.pointerSizedIntType(), *EnvLayout, Builder);
+                    emitTrapIf(Builder.CreateIsNull(HeapEnv), hir::HirTrapKind::OutOfMemory, "async.closure_env.oom", "async.closure_env.ready", Builder);
+                    ResultAddress TargetSlot{HeapEnv, llvm::Align(EnvLayout->ByteAlign)};
+                    if (Reservation && Reservation->Slot.Index < ActiveBody->LocalSlots.size())
                     {
-                        emitDropFlagStore(Live, false, Builder);
-                        HandoffFlags.push_back(Live);
+                        const ResultAddress Reserved = slotAddress(Reservation->Slot);
+                        INK_RETURN_IF(!Reserved.Address, Invalid("cannot resolve async closure environment reservation"));
+                        Builder.CreateAlignedStore(HeapEnv, Reserved.Address, Reserved.GuaranteedAlign);
+                        const auto Live = ActiveBody->LocalSlots[Reservation->Slot.Index].DropFlag;
+                        if (Live.valid())
+                        {
+                            emitDropFlagStore(Live, false, Builder);
+                            HandoffFlags.push_back(Live);
+                        }
+                        INK_RETURN_IF(!emitInto(Direct->Receiver, TargetSlot, Builder), Invalid("cannot materialize async closure environment"));
+                        emitDropFlagStore(Live, true, Builder);
                     }
-                    INK_RETURN_IF(!emitInto(Direct->Receiver, EnvStorage, Builder), Invalid("cannot materialize async closure environment"));
-                    emitDropFlagStore(Live, true, Builder);
+                    else
+                    {
+                        INK_RETURN_IF(!emitInto(Direct->Receiver, TargetSlot, Builder), Invalid("cannot materialize async closure environment"));
+                    }
+                    SavedDirectClosureEnvPtr = HeapEnv;
                 }
                 else
                 {
+                    ResultAddress EnvStorage = Reservation ? slotAddress(Reservation->Slot) : temporaryStorage(EnvType, "async.closure_env");
+                    INK_RETURN_IF(!EnvStorage.Address, Invalid("cannot reserve async closure environment storage"));
                     INK_RETURN_IF(!emitInto(Direct->Receiver, EnvStorage, Builder), Invalid("cannot materialize async closure environment"));
+                    SavedDirectClosureEnvPtr = EnvStorage.Address;
                 }
-                SavedDirectClosureEnvPtr = EnvStorage.Address;
             }
             else
             {

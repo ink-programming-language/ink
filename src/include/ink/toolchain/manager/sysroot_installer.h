@@ -2,6 +2,7 @@
 #define INK_TOOLCHAIN_MANAGER_SYSROOT_INSTALLER_H
 
 #include "ink/core/diagnostic/diagnostic.h"
+#include "ink/core/support/generation_lease.h"
 #include "ink/toolchain/manager/toolchain_registry.h"
 
 #include <cstdint>
@@ -36,8 +37,9 @@ namespace ink::toolchain::manager
             void release() noexcept;
 
         private:
-            struct State;
-            std::unique_ptr<State> Impl;
+            explicit SysrootGenerationLease(core::SysrootGenerationLease Inner) noexcept;
+
+            core::SysrootGenerationLease Inner;
     };
 
     class SysrootInstaller final

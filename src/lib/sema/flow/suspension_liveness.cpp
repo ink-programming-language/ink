@@ -245,6 +245,14 @@ namespace ink::sema
                 {
                     retainPlace(Cast->Operand, Saved);
                 }
+                else if (const auto* Bind = hir::dynCast<hir::HirBindRefExpr>(Expr))
+                {
+                    retainPlace(Bind->TargetPlace, Saved);
+                }
+                else if (const auto* Deref = hir::dynCast<hir::HirDerefExpr>(Expr))
+                {
+                    retainPlace(Deref->PtrExpr, Saved);
+                }
             }
 
             const SuspensionPrefix& prefix(std::uint32_t Id) const

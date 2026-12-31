@@ -156,6 +156,8 @@ namespace
         {
             return reportSingleError(ErrLog, Common, std::move(Created.error()));
         }
+        ink::core::SourceManager EmptySources;
+        emitDiagnostics(ErrLog, EmptySources, {}, Common.ErrorStyle, Common.Color, false);
         OutLog.info("Created {} package '{}' at {}", Created->IsBin ? "binary" : "library", Created->PackageName, Created->Directory);
         return ToolExitCode::Success;
     }
@@ -234,6 +236,8 @@ namespace
             {
                 return reportSingleError(ErrLog, Common, std::move(Formatted.error()));
             }
+            ink::core::SourceManager EmptySources;
+            emitDiagnostics(ErrLog, EmptySources, {}, Common.ErrorStyle, Common.Color, false);
             OutLog.info("{}", *Formatted);
             return ToolExitCode::Success;
         }
@@ -245,19 +249,22 @@ namespace
             EditOpts.WorkingDirectory = Common.WorkingDirectory;
             EditOpts.ExecutablePath = ExePath;
 
-            cli::OptionParser Parser("Usage: ink pkg " + std::string(Sub) + " [OPTIONS] <PKG[@VER]>");
+            cli::OptionParser Parser(Sub == "add" ? "Usage: ink pkg add [OPTIONS] <PKG[@VER]>" : "Usage: ink pkg remove [OPTIONS] <PKG>");
             cli::registerCommonOptions(Parser, Common);
             Parser.flag("--dev", EditOpts.IsDev, "Modify [dev-dependencies]");
             Parser.flag("--dry-run", EditOpts.DryRun, "Validate without modifying ink.toml");
-            Parser.flag("--sysroot", EditOpts.Sysroot, "Mark dependency as sysroot package");
-            Parser.flag("--no-default-features", EditOpts.NoDefaultFeatures, "Disable default features");
-            Parser.optionalString("--path", "<DIR>", EditOpts.LocalPath, "Local path dependency");
-            Parser.optionalString("--git", "<URL>", EditOpts.GitUrl, "Git repository URL");
-            Parser.optionalString("--rev", "<REV>", EditOpts.GitRev, "Git revision");
-            Parser.optionalString("--meta", "<PATH>", EditOpts.MetaPath, "Prebuilt .inkmeta path");
-            Parser.optionalString("--index", "<PATH>", EditOpts.IndexPath, "Prebuilt index path");
             Parser.optionalString("--manifest-path", "<PATH>", EditOpts.ExplicitManifestPath, "Explicit ink.toml path");
-            Parser.commaList("--features", "<LIST>", EditOpts.Features, "Comma-separated features");
+            if (Sub == "add")
+            {
+                Parser.flag("--sysroot", EditOpts.Sysroot, "Mark dependency as sysroot package");
+                Parser.flag("--no-default-features", EditOpts.NoDefaultFeatures, "Disable default features");
+                Parser.optionalString("--path", "<DIR>", EditOpts.LocalPath, "Local path dependency");
+                Parser.optionalString("--git", "<URL>", EditOpts.GitUrl, "Git repository URL");
+                Parser.optionalString("--rev", "<REV>", EditOpts.GitRev, "Git revision");
+                Parser.optionalString("--meta", "<PATH>", EditOpts.MetaPath, "Prebuilt .inkmeta path");
+                Parser.optionalString("--index", "<PATH>", EditOpts.IndexPath, "Prebuilt index path");
+                Parser.commaList("--features", "<LIST>", EditOpts.Features, "Comma-separated features");
+            }
 
             auto Parsed = Parser.parse(SubArgs, cli::OptionParseOptions{.CaptureDoubleDashTail = false});
             if (!Parsed)
@@ -277,7 +284,7 @@ namespace
                 return reportSingleError(ErrLog, Common, cli::invalidOption(Parsed->Positionals[1U], "unexpected argument to ink pkg " + std::string(Sub)));
             }
             const std::string_view Spec = Parsed->Positionals[0U];
-            if (const auto At = Spec.find('@'); At != std::string_view::npos)
+            if (const auto At = Spec.find('@'); At != std::string_view::npos && Sub == "add")
             {
                 EditOpts.PackageName = std::string(Spec.substr(0U, At));
                 EditOpts.VersionReq = std::string(Spec.substr(At + 1U));
@@ -292,6 +299,8 @@ namespace
             {
                 return reportSingleError(ErrLog, Common, std::move(Edited.error()));
             }
+            ink::core::SourceManager EmptySources;
+            emitDiagnostics(ErrLog, EmptySources, {}, Common.ErrorStyle, Common.Color, false);
             if (Edited->DryRun)
             {
                 OutLog.info("Dry run: would update {}", Edited->ManifestPath);
@@ -341,6 +350,8 @@ namespace
             {
                 return reportSingleError(ErrLog, Common, std::move(Res.error()));
             }
+            ink::core::SourceManager EmptySources;
+            emitDiagnostics(ErrLog, EmptySources, {}, Common.ErrorStyle, Common.Color, false);
             OutLog.info("{} lockfile for {} package(s)", DryRun ? "Would update" : "Updated", Res->Nodes.size());
             return ToolExitCode::Success;
         }
@@ -386,7 +397,9 @@ namespace
             {
                 return reportSingleError(ErrLog, Common, std::move(Vendored.error()));
             }
-            OutLog.info("Vendored {} external package(s) into {}", Vendored->PackageCount, Vendored->OutputDir);
+            ink::core::SourceManager EmptySources;
+            emitDiagnostics(ErrLog, EmptySources, {}, Common.ErrorStyle, Common.Color, false);
+            OutLog.info("Vendored {} external package(s) into {}\n{}", Vendored->PackageCount, Vendored->OutputDir, Vendored->OfflineConfigSnippet);
             return ToolExitCode::Success;
         }
 
@@ -396,13 +409,14 @@ namespace
             PubOpts.BuildOptions.ExecutablePath = ExePath;
             ws::WorkspacePlanParseState PlanState;
             bool AllowDirty = false;
+            std::optional<std::string> RegistrySpec;
 
             cli::OptionParser Parser("Usage: ink pkg publish [OPTIONS]");
             cli::registerCommonOptions(Parser, Common);
             ws::registerWorkspacePlanOptions(Parser, PubOpts.BuildOptions, PlanState);
             Parser.flag("--dry-run", PubOpts.DryRun, "Validate package publication without publishing");
             Parser.flag("--allow-dirty", AllowDirty, "Allow publishing with uncommitted VCS changes");
-            Parser.optionalString("--registry", "<URL>", PubOpts.RemoteRegistryUrl, "Target remote registry URL");
+            Parser.optionalString("--registry", "<NAME|URL>", RegistrySpec, "Target registry name from [workspace.registries] or direct URL");
             Parser.value("--prebuilt-target", "<TRIPLE>", [&PubOpts](std::string_view Triple) -> std::expected<void, Diagnostic>
                          {
                              PubOpts.PrebuiltTargetTriple = std::string(Triple);
@@ -435,6 +449,26 @@ namespace
             {
                 return reportSingleError(ErrLog, Common, std::move(GraphRes.error()));
             }
+            if (RegistrySpec.has_value() && !RegistrySpec->empty())
+            {
+                if (RegistrySpec->starts_with("http://") || RegistrySpec->starts_with("https://"))
+                {
+                    PubOpts.RemoteRegistryUrl = *RegistrySpec;
+                }
+                else if (const auto It = GraphRes->RootSpec.Registries.find(*RegistrySpec); It != GraphRes->RootSpec.Registries.end())
+                {
+                    PubOpts.RemoteRegistryUrl = It->second;
+                }
+                else if (const auto OptIt = PubOpts.BuildOptions.RegistryUrls.find(*RegistrySpec); OptIt != PubOpts.BuildOptions.RegistryUrls.end())
+                {
+                    PubOpts.RemoteRegistryUrl = OptIt->second;
+                }
+                else
+                {
+                    return reportSingleError(ErrLog, Common, ink::core::makeDiagnostic<DiagnosticKind::WorkspaceDependencyResolutionFailed>({}, *RegistrySpec, "unknown registry name '" + *RegistrySpec + "' (not declared in [workspace.registries])"));
+                }
+            }
+            PubOpts.SourceOnly = !PubOpts.PrebuiltTargetTriple.has_value();
             if (!AllowDirty && !PubOpts.DryRun && ink::core::isPathInDirtyGitWorktree(ink::core::validatedPath(GraphRes->RootSpec.WorkspaceRootDir)))
             {
                 return reportSingleError(ErrLog, Common, ink::core::makeDiagnostic<DiagnosticKind::WorkspaceCacheIoFailed>({}, GraphRes->RootSpec.WorkspaceRootDir, "refusing to publish from a dirty VCS worktree (pass --allow-dirty to override)"));
@@ -453,7 +487,7 @@ namespace
             ink::core::CollectingDiagnosticConsumer Collector;
             ink::core::DiagnosticEngine DiagEngine(Sources);
             ink::core::ScopedDiagnosticConsumer SubDiag(DiagEngine, Collector);
-            auto PubRes = ws::PrebuiltPackager::publish(*GraphRes, PubOpts, DiagEngine);
+            auto PubRes = ws::PrebuiltPackager::publish(*GraphRes, PubOpts, Sources, DiagEngine);
             auto Diags = Collector.takeDiagnostics();
             if (!PubRes)
             {
@@ -520,6 +554,8 @@ namespace
             {
                 return reportSingleError(ErrLog, Common, ink::core::makeDiagnostic<DiagnosticKind::WorkspaceCacheIoFailed>({}, TargetDir, Ec.message()));
             }
+            ink::core::SourceManager EmptySources;
+            emitDiagnostics(ErrLog, EmptySources, {}, Common.ErrorStyle, Common.Color, false);
             return ToolExitCode::Success;
         }
 
@@ -531,6 +567,8 @@ namespace
             {
                 return reportSingleError(ErrLog, Common, std::move(Reclaimed.error()));
             }
+            ink::core::SourceManager EmptySources;
+            emitDiagnostics(ErrLog, EmptySources, {}, Common.ErrorStyle, Common.Color, false);
             OutLog.info("Reclaimed {} unreferenced generation artifact(s)", *Reclaimed);
             return ToolExitCode::Success;
         }
@@ -539,6 +577,8 @@ namespace
         {
             return reportSingleError(ErrLog, Common, std::move(Cleaned.error()));
         }
+        ink::core::SourceManager EmptySources;
+        emitDiagnostics(ErrLog, EmptySources, {}, Common.ErrorStyle, Common.Color, false);
         return ToolExitCode::Success;
     }
 
@@ -549,13 +589,23 @@ namespace
         Plan.CheckOnly = (Cmd == "check");
         ws::WorkspacePlanParseState PlanState;
         std::optional<std::string> RunBinPkg;
+        bool EmitBuildSummaryJson = false;
 
         ws::WorkspacePlanRegisterOptions RegOpts;
         RegOpts.OutBinPackage = (Cmd == "run") ? &RunBinPkg : nullptr;
 
+        static constexpr cli::Choice<bool> MessageFormats[] = {
+            {"none", false},
+            {"json", true},
+        };
+
         cli::OptionParser Parser("Usage: ink " + std::string(Cmd) + " [OPTIONS]" + (Cmd == "run" ? " [-- <APP_ARGS...>]" : ""));
         cli::registerCommonOptions(Parser, Common);
         ws::registerWorkspacePlanOptions(Parser, Plan, PlanState, RegOpts);
+        if (Cmd == "build" || Cmd == "check")
+        {
+            Parser.choice("--message-format", "<none|json>", MessageFormats, EmitBuildSummaryJson, "Machine-readable build artifact output format");
+        }
 
         auto Parsed = Parser.parse(Args, cli::OptionParseOptions{.CaptureDoubleDashTail = (Cmd == "run")});
         if (!Parsed)
@@ -657,6 +707,10 @@ namespace
         }
         emitDiagnostics(ErrLog, DeliverySources, Diags, Common.ErrorStyle, Common.Color, ExecRes->Cancelled);
         const int BuildExit = mergeBatchExitCode(Diags, ExecRes->Cancelled, AnyFailed);
+        if (EmitBuildSummaryJson)
+        {
+            OutLog.info("{}", ws::formatBuildSummaryJson(Cmd, Graph, TargetDir, *ExecRes, BuildExit == ToolExitCode::Success));
+        }
         if (BuildExit != ToolExitCode::Success || Cmd != "run")
         {
             return BuildExit;
@@ -814,6 +868,13 @@ int main(int Argc, char** Argv)
         return reportSingleError(ErrLog, Common, std::move(TopRes.error()));
     }
     const std::size_t SubIdx = TopRes->NextIndex;
+    if (SubIdx >= Expanded->size() || Common.ShowHelp || Common.ShowVersion)
+    {
+        if (auto Valid = Common.validate(); !Valid)
+        {
+            return reportSingleError(ErrLog, Common, std::move(Valid.error()));
+        }
+    }
     if (Common.ShowVersion && SubIdx >= Expanded->size())
     {
         OutLog.info("ink {}", ink::core::DefaultInkVersion.toString());

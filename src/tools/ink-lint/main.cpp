@@ -6,6 +6,7 @@
 #include "ink/core/diagnostic/tool_exit_code.h"
 #include "ink/core/name/module_names.h"
 #include "ink/core/support/file_io.h"
+#include "ink/core/support/json_string.h"
 #include "ink/core/support/native_path.h"
 #include "ink/core/support/sha256.h"
 #include "ink/core/support/version.h"
@@ -27,9 +28,11 @@
 #include <expected>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -57,6 +60,132 @@ namespace
         {
             ErrLog.info("{}", Line);
         }
+    }
+
+    std::string buildFixUnifiedDiff(const lnt::FixBatch& Batch)
+    {
+        std::map<std::string, std::vector<ink::core::TextEdit>> ByFile;
+        for (const auto& Sug : Batch.Suggestions)
+        {
+            if (!Sug.MachineApplicable)
+            {
+                continue;
+            }
+            for (const auto& [Path, Edits] : Sug.FileEdits)
+            {
+                auto& Dst = ByFile[Path];
+                Dst.insert(Dst.end(), Edits.begin(), Edits.end());
+            }
+        }
+        auto SplitLines = [](std::string_view Text)
+        {
+            std::vector<std::string> Lines;
+            std::size_t Pos = 0U;
+            while (Pos < Text.size())
+            {
+                const std::size_t Nl = Text.find('\n', Pos);
+                if (Nl == std::string_view::npos)
+                {
+                    Lines.emplace_back(Text.substr(Pos));
+                    break;
+                }
+                std::string_view Line = Text.substr(Pos, Nl - Pos);
+                if (!Line.empty() && Line.back() == '\r')
+                {
+                    Line.remove_suffix(1U);
+                }
+                Lines.emplace_back(Line);
+                Pos = Nl + 1U;
+            }
+            return Lines;
+        };
+        std::ostringstream Out;
+        for (auto& [FilePath, Edits] : ByFile)
+        {
+            auto OrigRes = ink::core::readFileText(ink::core::validatedPath(FilePath));
+            if (!OrigRes)
+            {
+                continue;
+            }
+            const std::string& Orig = *OrigRes;
+            std::sort(Edits.begin(), Edits.end(), [](const ink::core::TextEdit& A, const ink::core::TextEdit& B)
+                      {
+                          return A.Span.getBegin().getByteOffset() < B.Span.getBegin().getByteOffset();
+                      });
+            std::string Patched;
+            std::size_t Cursor = 0U;
+            for (const auto& E : Edits)
+            {
+                const std::size_t B = E.Span.getBegin().getByteOffset();
+                const std::size_t End = E.Span.getEnd().getByteOffset();
+                if (B < Cursor || End < B || End > Orig.size())
+                {
+                    continue;
+                }
+                Patched.append(Orig.substr(Cursor, B - Cursor));
+                Patched.append(E.Replacement);
+                Cursor = End;
+            }
+            Patched.append(Orig.substr(Cursor));
+            if (Patched == Orig)
+            {
+                continue;
+            }
+            const auto OrigLines = SplitLines(Orig);
+            const auto NewLines = SplitLines(Patched);
+            Out << "--- " << FilePath << "\n";
+            Out << "+++ " << FilePath << " (fixed)\n";
+            Out << "@@ -1," << OrigLines.size() << " +1," << NewLines.size() << " @@\n";
+            for (const auto& L : OrigLines)
+            {
+                Out << "-" << L << "\n";
+            }
+            for (const auto& L : NewLines)
+            {
+                Out << "+" << L << "\n";
+            }
+        }
+        return Out.str();
+    }
+
+    std::string applyInMemoryEdits(std::string_view Original, std::vector<ink::core::TextEdit> Edits)
+    {
+        std::sort(Edits.begin(), Edits.end(), [](const ink::core::TextEdit& A, const ink::core::TextEdit& B)
+                  {
+                      return A.Span.getBegin().getByteOffset() < B.Span.getBegin().getByteOffset();
+                  });
+        std::string Out;
+        std::size_t Cursor = 0U;
+        for (const auto& E : Edits)
+        {
+            const std::size_t B = E.Span.getBegin().getByteOffset();
+            const std::size_t End = E.Span.getEnd().getByteOffset();
+            if (B < Cursor || End < B || End > Original.size())
+            {
+                continue;
+            }
+            Out.append(Original.substr(Cursor, B - Cursor));
+            Out.append(E.Replacement);
+            Cursor = End;
+        }
+        Out.append(Original.substr(Cursor));
+        return Out;
+    }
+
+    std::string_view lintCategoryName(lnt::LintCategory Cat) noexcept
+    {
+        switch (Cat)
+        {
+        case lnt::LintCategory::Correctness:
+            return "correctness";
+        case lnt::LintCategory::OwnershipAndPerf:
+            return "ownership_and_perf";
+        case lnt::LintCategory::FfiBoundary:
+            return "ffi_boundary";
+        case lnt::LintCategory::StyleAndComplexity:
+            return "style_and_complexity";
+        }
+        return "correctness";
     }
 } // namespace
 
@@ -99,17 +228,13 @@ int main(int Argc, char** Argv)
     };
 
     ws::WorkspacePlanRegisterOptions WsOpts;
-    WsOpts.IncludeProfile = false;
-    WsOpts.IncludeFeatures = false;
-    WsOpts.IncludeBuildControls = false;
-    WsOpts.IncludeTargetCpuAndFeatures = false;
     WsOpts.IncludeCodegen = false;
-    WsOpts.IncludeConfigAndLimits = false;
     WsOpts.IncludeLintOverrides = false;
     WsOpts.IncludeLinker = false;
     WsOpts.IncludeTargetDir = false;
     WsOpts.IncludeNativeToolchain = false;
 
+    std::string ListRulesFormat = "text";
     cli::OptionParser Parser("Usage: ink-lint [OPTIONS]");
     cli::registerCommonOptions(Parser, Common);
     ws::registerWorkspacePlanOptions(Parser, PlanOpts, PlanState, WsOpts);
@@ -120,6 +245,7 @@ int main(int Argc, char** Argv)
     Parser.flag("--allow-dirty", AllowDirty, "Allow --fix in a dirty VCS working tree");
     Parser.optionalString("--migrate-member-access,--migrate-pointer-member", "<JSON>", MigrateSnapshotPath, "Plan pointer member migration from snapshot JSON");
     Parser.flag("--list-rules", ListRules, "List all registered extension lint rules");
+    Parser.string("--format", "<text|json>", ListRulesFormat, "Output format for --list-rules (text or json)");
 
     auto ParseRes = Parser.parse(CliArgs, cli::OptionParseOptions{.CaptureDoubleDashTail = false});
     if (!ParseRes)
@@ -168,10 +294,36 @@ int main(int Argc, char** Argv)
     lnt::registerBuiltinLintPasses(Manager);
     if (ListRules)
     {
-        for (const auto& Meta : Manager.allRuleMetadata())
+        const bool EmitJson = (ListRulesFormat == "json") || (Common.ErrorStyle == DiagnosticOutputStyle::JsonLines);
+        if (ListRulesFormat != "text" && ListRulesFormat != "json")
         {
-            const std::string_view Lv = (Meta.DefaultLevel == lnt::LintLevel::Allow) ? "allow" : (Meta.DefaultLevel == lnt::LintLevel::Deny ? "deny" : "warn");
-            OutLog.info("{} [{}]: {}", Meta.RuleName, Lv, Meta.Summary);
+            return Fail(cli::invalidOption("--format", "expected 'text' or 'json'"));
+        }
+        const auto Rules = Manager.allRuleMetadata();
+        if (EmitJson)
+        {
+            std::ostringstream Js;
+            Js << "[";
+            for (std::size_t I = 0U; I < Rules.size(); ++I)
+            {
+                if (I > 0U)
+                {
+                    Js << ",";
+                }
+                const auto& Meta = Rules[I];
+                const std::string_view Lv = (Meta.DefaultLevel == lnt::LintLevel::Allow) ? "allow" : (Meta.DefaultLevel == lnt::LintLevel::Deny ? "deny" : "warn");
+                Js << "{\"name\":" << ink::core::quoteJsonString(Meta.RuleName) << ",\"category\":" << ink::core::quoteJsonString(lintCategoryName(Meta.Category)) << ",\"default_level\":" << ink::core::quoteJsonString(Lv) << ",\"summary\":" << ink::core::quoteJsonString(Meta.Summary) << "}";
+            }
+            Js << "]";
+            OutLog.info("{}", Js.str());
+        }
+        else
+        {
+            for (const auto& Meta : Rules)
+            {
+                const std::string_view Lv = (Meta.DefaultLevel == lnt::LintLevel::Allow) ? "allow" : (Meta.DefaultLevel == lnt::LintLevel::Deny ? "deny" : "warn");
+                OutLog.info("{} [{}]: {}", Meta.RuleName, Lv, Meta.Summary);
+            }
         }
         return ToolExitCode::Success;
     }
@@ -179,40 +331,31 @@ int main(int Argc, char** Argv)
     {
         return Fail(cli::invalidOption("--lint-profile", "unknown lint profile '" + LintProfile + "'"));
     }
-    for (const auto& Entry : RuleOverrides)
-    {
-        Manager.setRuleLevel(Entry.LintName, Entry.Level);
-    }
 
     auto ValidatedLints = std::make_shared<ink::sema::LintRegistry>();
     const auto ExtRegs = lnt::builtinExtensionLintRegistrations();
     std::string LintRegErr;
     if (!ValidatedLints->registerExtensions(ExtRegs, LintRegErr))
     {
-        return Fail(cli::invalidOption("ink-lint", "failed to register extension lints: " + LintRegErr));
+        return Fail(ink::core::makeDiagnostic<DiagnosticKind::DriverInvalidConfigOverride>({}, "lint-extensions", "failed to register extension lints: " + LintRegErr));
     }
 
-    if (MigrateSnapshotPath.has_value())
+    const auto ExtRuleNames = Manager.allRuleNames();
+    const std::unordered_set<std::string> ExtRuleSet(ExtRuleNames.begin(), ExtRuleNames.end());
+    for (const auto& Entry : RuleOverrides)
     {
-        auto JsonRes = ink::core::readFileText(ink::core::validatedPath(*MigrateSnapshotPath));
-        if (!JsonRes)
+        if (ExtRuleSet.contains(Entry.LintName))
         {
-            return Fail(ink::core::makeDiagnostic<DiagnosticKind::DriverSourceReadFailed>({}, *MigrateSnapshotPath, "failed to open migration snapshot"));
+            Manager.setRuleLevel(Entry.LintName, Entry.Level);
         }
-        lnt::MigrationInputs Inputs;
-        Inputs.PackageName = *MigrateSnapshotPath;
-        auto PlanRes = lnt::MemberMigration::plan(*JsonRes, Inputs, {});
-        if (!PlanRes)
+        else if (ValidatedLints->resolveLintMask(Entry.LintName).has_value() || Entry.LintName == "all")
         {
-            return Fail(std::move(PlanRes.error()));
+            PlanOpts.LintOverrides.push_back(Entry);
         }
-        std::vector<Diagnostic> AllDiags;
-        for (const auto& F : *PlanRes)
+        else
         {
-            AllDiags.push_back(F.Diag);
+            return Fail(ink::core::makeDiagnostic<DiagnosticKind::DriverInvalidConfigOverride>({}, Entry.LintName, "unknown lint rule name"));
         }
-        emitDiagnostics(ErrLog, AllSources, AllDiags, Common.ErrorStyle, Common.Color);
-        return ink::core::mergeBatchExitCode(AllDiags, false);
     }
 
     auto WorkingDirectory = cli::currentDirectory();
@@ -226,6 +369,141 @@ int main(int Argc, char** Argv)
         return Fail(std::move(GraphRes.error()));
     }
     const auto& Graph = *GraphRes;
+
+    if (MigrateSnapshotPath.has_value())
+    {
+        auto JsonRes = ink::core::readFileText(ink::core::validatedPath(*MigrateSnapshotPath));
+        if (!JsonRes)
+        {
+            return Fail(ink::core::makeDiagnostic<DiagnosticKind::DriverSourceReadFailed>({}, *MigrateSnapshotPath, "failed to open migration snapshot"));
+        }
+        lnt::FixBatch MigBatch;
+        MigBatch.Inputs.PackageName = Graph.RootSpec.WorkspaceRootDir;
+        ink::core::Sha256Hasher SrcHasher;
+        ink::core::Sha256Hasher DepHasher;
+        ink::core::Sha256Hasher CfgHasher;
+        for (const auto& [Path, Digest] : Graph.Baseline.ManifestRevisions)
+        {
+            const std::string Hex = ink::core::toLowerHex(Digest);
+            MigBatch.FileDigests.emplace(Path, Hex);
+            CfgHasher.update(Path);
+            CfgHasher.update(Digest);
+        }
+        for (const auto& Node : Graph.Nodes)
+        {
+            if (Node.isPrebuilt())
+            {
+                if (Node.PrebuiltInkMetaPath.has_value())
+                {
+                    if (auto D = lnt::FixItEngine::computeFileDigestHex(*Node.PrebuiltInkMetaPath); D.has_value())
+                    {
+                        MigBatch.FileDigests.emplace(*Node.PrebuiltInkMetaPath, *D);
+                        DepHasher.update(*D);
+                    }
+                }
+                continue;
+            }
+            for (const std::string& SrcPath : Node.SourceFiles)
+            {
+                const std::string Norm = ink::core::normalizeForwardSlashes(SrcPath);
+                if (auto D = lnt::FixItEngine::computeFileDigestHex(Norm); D.has_value())
+                {
+                    MigBatch.FileDigests.emplace(Norm, *D);
+                    SrcHasher.update(Norm);
+                    SrcHasher.update(*D);
+                }
+            }
+        }
+        MigBatch.Inputs.SourceDigest = ink::core::toLowerHex(SrcHasher.finalize());
+        MigBatch.Inputs.DependencyDigest = ink::core::toLowerHex(DepHasher.finalize());
+        MigBatch.Inputs.ConfigDigest = ink::core::toLowerHex(CfgHasher.finalize());
+
+        // Real in-memory Recheck callback applying Trial.FileEdits without writing to disk (lint.md#arch-quality-member-migration).
+        auto RecheckCb = [&](const lnt::FixSuggestion& Trial, ink::sema::MemberBindingObserver& Observer) -> std::expected<bool, Diagnostic>
+        {
+            std::unordered_map<std::string, std::string> InMemEdits;
+            for (const auto& [Path, Edits] : Trial.FileEdits)
+            {
+                const std::string Norm = ink::core::normalizeForwardSlashes(Path);
+                auto Orig = ink::core::readFileText(ink::core::validatedPath(Path));
+                if (!Orig)
+                {
+                    return false;
+                }
+                InMemEdits.emplace(Norm, applyInMemoryEdits(*Orig, Edits));
+            }
+            std::unordered_map<std::uint32_t, std::shared_ptr<const ws::CheckedPackage>> TrialChecked;
+            for (const std::uint32_t NodeIdx : Graph.TopologicalOrder)
+            {
+                const auto& Node = Graph.Nodes[NodeIdx];
+                if (Node.isPrebuilt())
+                {
+                    continue;
+                }
+                auto Req = ws::makeCheckRequest(Graph, Node, PlanOpts, TrialChecked, Node.Manifest.Kind == drv::CrateType::Bin, Graph.Sysroot);
+                if (!Req)
+                {
+                    return std::unexpected(std::move(Req.error()));
+                }
+                Req->ValidatedLints = ValidatedLints;
+                Req->MemberObserver = &Observer;
+                for (auto& Src : Req->Node.SourceFiles)
+                {
+                    const std::string Norm = ink::core::normalizeForwardSlashes(drv::pathToUtf8(Src.PhysicalPath));
+                    if (const auto It = InMemEdits.find(Norm); It != InMemEdits.end())
+                    {
+                        Src.InMemoryContent = It->second;
+                    }
+                }
+                auto Out = ws::WorkspaceChecker::checkPackage(*Req);
+                if (!Out.Succeeded || Out.Snapshot == nullptr)
+                {
+                    return false;
+                }
+                TrialChecked[NodeIdx] = Out.Snapshot;
+            }
+            return true;
+        };
+
+        auto PlanRes = lnt::MemberMigration::plan(*JsonRes, MigBatch.Inputs, RecheckCb);
+        if (!PlanRes)
+        {
+            return Fail(std::move(PlanRes.error()));
+        }
+        std::vector<Diagnostic> AllDiags;
+        for (auto& F : *PlanRes)
+        {
+            AllDiags.push_back(F.Diag);
+            for (auto& Sug : F.Fixes)
+            {
+                if (Sug.MachineApplicable)
+                {
+                    MigBatch.Suggestions.push_back(std::move(Sug));
+                }
+            }
+        }
+        if ((ApplyFix || FixDryRun) && !MigBatch.Suggestions.empty())
+        {
+            auto FixRes = lnt::FixItEngine::applyFixes(MigBatch, FixDryRun, AllowDirty);
+            if (!FixRes)
+            {
+                AllDiags.push_back(std::move(FixRes.error()));
+                emitDiagnostics(ErrLog, AllSources, AllDiags, Common.ErrorStyle, Common.Color);
+                return ink::core::mergeBatchExitCode(AllDiags, false, true);
+            }
+            if (FixDryRun)
+            {
+                const std::string Diff = buildFixUnifiedDiff(MigBatch);
+                if (!Diff.empty())
+                {
+                    OutLog.info("{}", Diff);
+                }
+            }
+            OutLog.info("ink-lint: {} {} edit(s)", FixDryRun ? "validated (dry-run)" : "applied", *FixRes);
+        }
+        emitDiagnostics(ErrLog, AllSources, AllDiags, Common.ErrorStyle, Common.Color);
+        return ink::core::mergeBatchExitCode(AllDiags, false);
+    }
 
     std::unordered_map<std::uint32_t, std::shared_ptr<const ws::CheckedPackage>> CheckedByNode;
     std::unordered_set<std::uint32_t> SelectedSet(Graph.SelectedRootIndices.begin(), Graph.SelectedRootIndices.end());
@@ -387,6 +665,14 @@ int main(int Argc, char** Argv)
             AllDiags.push_back(std::move(FixRes.error()));
             emitDiagnostics(ErrLog, AllSources, AllDiags, Common.ErrorStyle, Common.Color);
             return ink::core::mergeBatchExitCode(AllDiags, false, true);
+        }
+        if (FixDryRun)
+        {
+            const std::string Diff = buildFixUnifiedDiff(PendingFixes);
+            if (!Diff.empty())
+            {
+                OutLog.info("{}", Diff);
+            }
         }
         OutLog.info("ink-lint: {} {} edit(s)", FixDryRun ? "validated (dry-run)" : "applied", *FixRes);
     }

@@ -174,7 +174,23 @@ namespace ink::sema
                     scanExprForPacks(Kv->Key, KnownPacks, OutNames);
                     scanExprForPacks(Kv->Value, KnownPacks, OutNames);
                 }
+                else if (const auto* Spread = Entry.spread())
+                {
+                    scanExprForPacks(Spread->Value, KnownPacks, OutNames);
+                }
             }
+            break;
+        case ast::ExprKind::UnresolvedSpreadCollection:
+            for (const auto& Spread : ast::cast<ast::UnresolvedSpreadCollectionExpr>(Expr)->Spreads)
+            {
+                scanExprForPacks(Spread.Value, KnownPacks, OutNames);
+            }
+            break;
+        case ast::ExprKind::Splice:
+            scanExprForPacks(ast::cast<ast::SpliceExpr>(Expr)->Inner, KnownPacks, OutNames);
+            break;
+        case ast::ExprKind::DynamicIdent:
+            scanExprForPacks(ast::cast<ast::DynamicIdentExpr>(Expr)->NameExpr, KnownPacks, OutNames);
             break;
         case ast::ExprKind::If:
             {
@@ -253,6 +269,205 @@ namespace ink::sema
                 if (Lam->exprBody() != nullptr)
                 {
                     scanExprForPacks(Lam->exprBody(), KnownPacks, OutNames);
+                }
+                else if (const auto* Block = Lam->blockBody())
+                {
+                    const auto ScanStmt = [&](this auto&& Self, const ast::Stmt* Stmt) -> void
+                    {
+                        INK_RETURN_IF(Stmt == nullptr, );
+                        switch (Stmt->getKind())
+                        {
+                        case ast::StmtKind::Block:
+                            for (const ast::Stmt* S : ast::cast<ast::BlockStmt>(Stmt)->Statements)
+                            {
+                                Self(S);
+                            }
+                            break;
+                        case ast::StmtKind::SpliceBlock:
+                            for (const ast::Stmt* S : ast::cast<ast::SpliceBlockStmt>(Stmt)->Statements)
+                            {
+                                Self(S);
+                            }
+                            break;
+                        case ast::StmtKind::Expr:
+                            scanExprForPacks(ast::cast<ast::ExprStmt>(Stmt)->Expression, KnownPacks, OutNames);
+                            break;
+                        case ast::StmtKind::Assign:
+                            {
+                                const auto* Asg = ast::cast<ast::AssignStmt>(Stmt);
+                                scanExprForPacks(Asg->Target, KnownPacks, OutNames);
+                                scanExprForPacks(Asg->Value, KnownPacks, OutNames);
+                                break;
+                            }
+                        case ast::StmtKind::Decl:
+                            if (const auto* Var = ast::dynCast<ast::VarDecl>(ast::cast<ast::DeclStmt>(Stmt)->Declaration))
+                            {
+                                for (const auto& B : Var->Bindings)
+                                {
+                                    scanTypeForPacks(B.Type, KnownPacks, OutNames);
+                                    scanExprForPacks(B.Init, KnownPacks, OutNames);
+                                }
+                            }
+                            break;
+                        case ast::StmtKind::If:
+                            {
+                                const auto* IfS = ast::cast<ast::IfStmt>(Stmt);
+                                for (const ast::Stmt* IS : IfS->Header.Init.stmts())
+                                {
+                                    Self(IS);
+                                }
+                                if (const auto* Var = ast::dynCast<ast::VarDecl>(IfS->Header.Init.decl()))
+                                {
+                                    for (const auto& B : Var->Bindings)
+                                    {
+                                        scanTypeForPacks(B.Type, KnownPacks, OutNames);
+                                        scanExprForPacks(B.Init, KnownPacks, OutNames);
+                                    }
+                                }
+                                scanExprForPacks(IfS->Header.Condition, KnownPacks, OutNames);
+                                Self(IfS->ThenBlock);
+                                for (const auto& Elif : IfS->ElifBranches)
+                                {
+                                    for (const ast::Stmt* IS : Elif.Header.Init.stmts())
+                                    {
+                                        Self(IS);
+                                    }
+                                    if (const auto* Var = ast::dynCast<ast::VarDecl>(Elif.Header.Init.decl()))
+                                    {
+                                        for (const auto& B : Var->Bindings)
+                                        {
+                                            scanTypeForPacks(B.Type, KnownPacks, OutNames);
+                                            scanExprForPacks(B.Init, KnownPacks, OutNames);
+                                        }
+                                    }
+                                    scanExprForPacks(Elif.Header.Condition, KnownPacks, OutNames);
+                                    Self(Elif.ThenBlock);
+                                }
+                                Self(IfS->ElseBlock);
+                                break;
+                            }
+                        case ast::StmtKind::ComptimeIf:
+                            {
+                                const auto* CIf = ast::cast<ast::ComptimeIfStmt>(Stmt);
+                                scanExprForPacks(CIf->Condition, KnownPacks, OutNames);
+                                Self(CIf->ThenBranch.block());
+                                Self(CIf->ThenBranch.spliceBlock());
+                                for (const auto& Elif : CIf->ElifBranches)
+                                {
+                                    scanExprForPacks(Elif.Condition, KnownPacks, OutNames);
+                                    Self(Elif.Branch.block());
+                                    Self(Elif.Branch.spliceBlock());
+                                }
+                                if (CIf->ElseBranch)
+                                {
+                                    Self(CIf->ElseBranch->block());
+                                    Self(CIf->ElseBranch->spliceBlock());
+                                }
+                                break;
+                            }
+                        case ast::StmtKind::Switch:
+                            {
+                                const auto* Sw = ast::cast<ast::SwitchStmt>(Stmt);
+                                for (const ast::Stmt* IS : Sw->Header.Init.stmts())
+                                {
+                                    Self(IS);
+                                }
+                                if (const auto* Var = ast::dynCast<ast::VarDecl>(Sw->Header.Init.decl()))
+                                {
+                                    for (const auto& B : Var->Bindings)
+                                    {
+                                        scanTypeForPacks(B.Type, KnownPacks, OutNames);
+                                        scanExprForPacks(B.Init, KnownPacks, OutNames);
+                                    }
+                                }
+                                scanExprForPacks(Sw->Header.Condition, KnownPacks, OutNames);
+                                for (const auto& Arm : Sw->Arms)
+                                {
+                                    for (const ast::Expr* Item : Arm.CaseItems)
+                                    {
+                                        scanExprForPacks(Item, KnownPacks, OutNames);
+                                    }
+                                    Self(Arm.Body);
+                                }
+                                break;
+                            }
+                        case ast::StmtKind::While:
+                            {
+                                const auto* W = ast::cast<ast::WhileStmt>(Stmt);
+                                scanExprForPacks(W->Condition, KnownPacks, OutNames);
+                                Self(W->Body);
+                                break;
+                            }
+                        case ast::StmtKind::DoWhile:
+                            {
+                                const auto* DW = ast::cast<ast::DoWhileStmt>(Stmt);
+                                Self(DW->Body);
+                                scanExprForPacks(DW->Condition, KnownPacks, OutNames);
+                                break;
+                            }
+                        case ast::StmtKind::For:
+                            {
+                                const auto* F = ast::cast<ast::ForStmt>(Stmt);
+                                if (const auto* In = F->Header.forIn())
+                                {
+                                    scanTypeForPacks(In->Type, KnownPacks, OutNames);
+                                    scanExprForPacks(In->Iterable, KnownPacks, OutNames);
+                                }
+                                else if (const auto* Cl = F->Header.classic())
+                                {
+                                    for (const ast::Stmt* IS : Cl->Init.stmts())
+                                    {
+                                        Self(IS);
+                                    }
+                                    if (const auto* Var = ast::dynCast<ast::VarDecl>(Cl->Init.decl()))
+                                    {
+                                        for (const auto& B : Var->Bindings)
+                                        {
+                                            scanTypeForPacks(B.Type, KnownPacks, OutNames);
+                                            scanExprForPacks(B.Init, KnownPacks, OutNames);
+                                        }
+                                    }
+                                    scanExprForPacks(Cl->Condition, KnownPacks, OutNames);
+                                    for (const ast::Stmt* SS : Cl->StepStmts)
+                                    {
+                                        Self(SS);
+                                    }
+                                }
+                                Self(F->Body);
+                                break;
+                            }
+                        case ast::StmtKind::ComptimeFor:
+                            {
+                                const auto* CF = ast::cast<ast::ComptimeForStmt>(Stmt);
+                                if (const auto* In = CF->Header.forIn())
+                                {
+                                    scanTypeForPacks(In->Type, KnownPacks, OutNames);
+                                    scanExprForPacks(In->Iterable, KnownPacks, OutNames);
+                                }
+                                Self(CF->Body.block());
+                                Self(CF->Body.spliceBlock());
+                                break;
+                            }
+                        case ast::StmtKind::Labeled:
+                            Self(ast::cast<ast::LabeledStmt>(Stmt)->Body);
+                            break;
+                        case ast::StmtKind::ComptimeBlock:
+                            Self(ast::cast<ast::ComptimeBlockStmt>(Stmt)->Body);
+                            break;
+                        case ast::StmtKind::Return:
+                            scanExprForPacks(ast::cast<ast::ReturnStmt>(Stmt)->Value, KnownPacks, OutNames);
+                            break;
+                        case ast::StmtKind::Defer:
+                            Self(ast::cast<ast::DeferStmt>(Stmt)->Body);
+                            break;
+                        case ast::StmtKind::Yield:
+                            scanExprForPacks(ast::cast<ast::YieldStmt>(Stmt)->Value, KnownPacks, OutNames);
+                            break;
+                        default:
+                            break;
+                        }
+                    };
+                    ScanStmt(Block);
                 }
                 break;
             }

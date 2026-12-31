@@ -161,7 +161,14 @@ namespace ink::inkmeta
             std::uint64_t ByteOffset = 0;
     };
 
-    core::Diagnostic metaErrorToDiagnostic(const MetaError& Error, std::string_view PackageContext = {});
+    enum class MetaIoDeliveryContext : std::uint8_t
+    {
+        DriverInput,
+        Publication,
+        WorkspaceCache,
+    };
+
+    core::Diagnostic metaErrorToDiagnostic(const MetaError& Error, std::string_view PackageContext = {}, MetaIoDeliveryContext IoContext = MetaIoDeliveryContext::DriverInput);
 
     class FrozenBytes
     {

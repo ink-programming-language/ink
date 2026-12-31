@@ -946,7 +946,7 @@ struct Box : Reader
 
 interface AsyncProducer
 {
-    async func produce(&const self) -> Task[i32];
+    func produce(&const self) -> Task[i32];
 }
 
 template[T: type]

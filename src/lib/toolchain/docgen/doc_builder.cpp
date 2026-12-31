@@ -335,19 +335,33 @@ namespace ink::toolchain::docgen
             return true;
         }
 
-        void validateCrossLinksForModel(DocPackageModel& Model, const DocBuildOptions& Options, const std::unordered_map<std::string, std::string>& KnownExternalPackages)
+        void validateCrossLinksForModel(DocPackageModel& Model, const DocBuildOptions& Options, const std::unordered_map<std::string, std::string>& KnownExternalPackages, const std::unordered_map<std::string, std::array<std::uint8_t, 16>>& KnownExternalUuids, const sema::SemaSession* Session, const std::unordered_map<std::string, const sema::SemDeclHeader*>& HeadersByStableKey)
         {
-            // Build combined lookup index across local package + TargetIndexes.
-            std::unordered_map<std::string, std::vector<const DocItemEntry*>> ByCanonicalPath;
+            // Build combined lookup index across local package + TargetIndexes (verifying BuildUuid when known).
+            struct IndexedItem
+            {
+                    std::string PackageName;
+                    const DocItemEntry* Entry = nullptr;
+            };
+            std::unordered_map<std::string, std::vector<IndexedItem>> ByCanonicalPath;
             std::unordered_set<std::string> IndexedPackageNames;
+            std::unordered_set<std::string> MismatchedExternalPkgs;
             IndexedPackageNames.insert(Model.PackageName);
 
             auto IndexPackage = [&](const DocPackageModel& Pkg)
             {
+                if (Pkg.PackageName != Model.PackageName && Pkg.BuildUuid.has_value())
+                {
+                    if (const auto It = KnownExternalUuids.find(Pkg.PackageName); It != KnownExternalUuids.end() && It->second != *Pkg.BuildUuid)
+                    {
+                        MismatchedExternalPkgs.insert(Pkg.PackageName);
+                        return;
+                    }
+                }
                 IndexedPackageNames.insert(Pkg.PackageName);
                 for (const auto& Entry : Pkg.Items)
                 {
-                    ByCanonicalPath[Entry.CanonicalPath].push_back(&Entry);
+                    ByCanonicalPath[Entry.CanonicalPath].push_back(IndexedItem{Pkg.PackageName, &Entry});
                 }
             };
             IndexPackage(Model);
@@ -355,6 +369,157 @@ namespace ink::toolchain::docgen
             {
                 IndexPackage(ExternalPkg);
             }
+
+            const auto isCandidateVisibleFrom = [&](const IndexedItem& Cand, const DocItemEntry& SourceItem) -> bool
+            {
+                if (Cand.PackageName != Model.PackageName)
+                {
+                    // Cross-package visibility requires explicit `public` (rejecting both `private` and package-internal `default`).
+                    if (Cand.Entry->Visibility != frontend::ast::VisibilityKind::Public)
+                    {
+                        return false;
+                    }
+                    // When checking against a SemaSession or metadata dependency set, ensure target package is an allowed dependency or explicit external root.
+                    if (!KnownExternalPackages.contains(Cand.PackageName) && !Options.ExternHtmlRootUrls.contains(Cand.PackageName))
+                    {
+                        return false;
+                    }
+                    return true;
+                }
+                // Same-package cross-module visibility: `private` items are only visible within the same module.
+                if (Cand.Entry->Visibility == frontend::ast::VisibilityKind::Private && Cand.Entry->ModulePath != SourceItem.ModulePath)
+                {
+                    return false;
+                }
+                return true;
+            };
+
+            const auto resolveViaDefiningScope = [&](const DocItemEntry& SourceItem, std::string_view PathPart) -> std::vector<const DocItemEntry*>
+            {
+                std::vector<const DocItemEntry*> Found;
+                if (Session == nullptr)
+                {
+                    return Found;
+                }
+                const auto HIt = HeadersByStableKey.find(SourceItem.StableDeclKeyBytes);
+                if (HIt == HeadersByStableKey.end() || HIt->second == nullptr)
+                {
+                    return Found;
+                }
+                const sema::SemDeclHeader* SourceHeader = HIt->second;
+                std::vector<core::Name> Segments;
+                std::size_t SegStart = 0U;
+                while (SegStart <= PathPart.size())
+                {
+                    const std::size_t Dot = PathPart.find('.', SegStart);
+                    const std::string_view Seg = Dot == std::string_view::npos ? PathPart.substr(SegStart) : PathPart.substr(SegStart, Dot - SegStart);
+                    if (!Seg.empty())
+                    {
+                        Segments.push_back(core::NamePool::instance().intern(Seg));
+                    }
+                    if (Dot == std::string_view::npos)
+                    {
+                        break;
+                    }
+                    SegStart = Dot + 1U;
+                }
+                if (Segments.empty())
+                {
+                    return Found;
+                }
+
+                std::unordered_set<std::string> SeenCanonical;
+                auto CollectFromPath = [&](const std::string& CanonPath)
+                {
+                    if (!SeenCanonical.insert(CanonPath).second)
+                    {
+                        return;
+                    }
+                    if (const auto It = ByCanonicalPath.find(CanonPath); It != ByCanonicalPath.end())
+                    {
+                        for (const auto& Cand : It->second)
+                        {
+                            if (isCandidateVisibleFrom(Cand, SourceItem))
+                            {
+                                Found.push_back(Cand.Entry);
+                            }
+                        }
+                    }
+                };
+
+                // 1) Resolve single-segment or leading-symbol paths in the defining lexical scope chain (honoring imports & aliases).
+                if (SourceHeader->LexicalScope.valid())
+                {
+                    sema::ScopeId Cur = SourceHeader->LexicalScope;
+                    std::unordered_set<std::uint32_t> VisitedScopes;
+                    while (Cur.valid() && VisitedScopes.insert(Cur.Index).second)
+                    {
+                        const auto& ScopeNode = Session->nameResolver().scope(Cur);
+                        if (const auto SymIt = ScopeNode.Symbols.find(Segments.front()); SymIt != ScopeNode.Symbols.end() && !SymIt->second.empty())
+                        {
+                            for (const auto& Binding : SymIt->second)
+                            {
+                                if (!Binding.Def.valid())
+                                {
+                                    continue;
+                                }
+                                if (const auto* TargetHdr = Session->findLoadedDeclHeader(Binding.Def); TargetHdr != nullptr)
+                                {
+                                    std::string BasePath = buildCanonicalDeclPath(*Session, *TargetHdr);
+                                    for (std::size_t I = 1U; I < Segments.size(); ++I)
+                                    {
+                                        BasePath.push_back('.');
+                                        BasePath.append(core::NamePool::instance().text(Segments[I]));
+                                    }
+                                    CollectFromPath(BasePath);
+                                }
+                            }
+                            if (!Found.empty())
+                            {
+                                return Found;
+                            }
+                        }
+                        Cur = ScopeNode.Parent;
+                    }
+                }
+
+                // 2) Resolve module namespace imports / aliases from the defining module's NamespaceTreeNode.
+                const sema::ModuleId OwnerMod{SourceHeader->Def.ModuleIndex};
+                if (const auto* Tree = Session->nameResolver().moduleNamespaceTree(OwnerMod); Tree != nullptr)
+                {
+                    const sema::NamespaceTreeNode* Node = Tree;
+                    std::optional<sema::ModuleId> BestMod;
+                    std::size_t BestDepth = 0U;
+                    for (std::size_t I = 0U; I < Segments.size(); ++I)
+                    {
+                        const auto CIt = Node->Children.find(Segments[I]);
+                        if (CIt == Node->Children.end() || CIt->second == nullptr)
+                        {
+                            break;
+                        }
+                        Node = CIt->second.get();
+                        if (Node->BoundModule.has_value())
+                        {
+                            BestMod = Node->BoundModule;
+                            BestDepth = I + 1U;
+                        }
+                    }
+                    if (BestMod.has_value())
+                    {
+                        if (const auto* ModIface = Session->getModule(*BestMod); ModIface != nullptr)
+                        {
+                            std::string Path(ModIface->canonicalPath());
+                            for (std::size_t I = BestDepth; I < Segments.size(); ++I)
+                            {
+                                Path.push_back('.');
+                                Path.append(core::NamePool::instance().text(Segments[I]));
+                            }
+                            CollectFromPath(Path);
+                        }
+                    }
+                }
+                return Found;
+            };
 
             for (auto& Item : Model.Items)
             {
@@ -405,41 +570,58 @@ namespace ink::toolchain::docgen
                         continue;
                     }
 
+                    const std::size_t FirstDot = PathPart.find('.');
+                    const std::string RootSeg(FirstDot == std::string_view::npos ? PathPart : PathPart.substr(0U, FirstDot));
+                    if (MismatchedExternalPkgs.contains(RootSeg))
+                    {
+                        Item.UnverifiedLinks.push_back(UnverifiedDocLink{Link.Span, "target index BuildUuid mismatch for external package '" + RootSeg + "'"});
+                        continue;
+                    }
+
                     // Candidate lookup:
-                    // 1) Try resolving relative to defining module (`Item.ModulePath + "." + PathPart`) if same package.
-                    // 2) Try exact canonical path (`PathPart`).
-                    std::vector<const DocItemEntry*> Candidates;
-                    if (!Item.ModulePath.empty())
+                    // 1) Defining lexical scope / module imports & aliases (when Session is available).
+                    // 2) Relative to defining module (`Item.ModulePath + "." + PathPart`) within the same package.
+                    // 3) Exact canonical path (`PathPart`) with full package/module visibility check.
+                    std::vector<const DocItemEntry*> Candidates = resolveViaDefiningScope(Item, PathPart);
+                    if (Candidates.empty() && !Item.ModulePath.empty())
                     {
                         const std::string LocalQualified = Item.ModulePath + "." + std::string(PathPart);
                         if (const auto It = ByCanonicalPath.find(LocalQualified); It != ByCanonicalPath.end())
                         {
-                            Candidates.insert(Candidates.end(), It->second.begin(), It->second.end());
+                            for (const auto& Cand : It->second)
+                            {
+                                if (isCandidateVisibleFrom(Cand, Item))
+                                {
+                                    Candidates.push_back(Cand.Entry);
+                                }
+                            }
                         }
                     }
                     if (Candidates.empty())
                     {
                         if (const auto It = ByCanonicalPath.find(std::string(PathPart)); It != ByCanonicalPath.end())
                         {
-                            for (const DocItemEntry* Cand : It->second)
+                            for (const auto& Cand : It->second)
                             {
-                                // Cross-module visibility check: private items are only visible within the same module.
-                                if (Cand->Visibility == frontend::ast::VisibilityKind::Private && Cand->ModulePath != Item.ModulePath)
+                                if (isCandidateVisibleFrom(Cand, Item))
                                 {
-                                    continue;
+                                    Candidates.push_back(Cand.Entry);
                                 }
-                                Candidates.push_back(Cand);
                             }
                         }
                     }
 
-                    // Determine root package segment of PathPart.
-                    const std::size_t FirstDot = PathPart.find('.');
-                    const std::string RootSeg(FirstDot == std::string_view::npos ? PathPart : PathPart.substr(0U, FirstDot));
                     const bool IsUnindexedExternal = Candidates.empty() && !IndexedPackageNames.contains(RootSeg) && (Options.ExternHtmlRootUrls.contains(RootSeg) || KnownExternalPackages.contains(RootSeg));
                     if (IsUnindexedExternal)
                     {
                         Item.UnverifiedLinks.push_back(UnverifiedDocLink{Link.Span, "missing target index for external package '" + RootSeg + "'"});
+                        continue;
+                    }
+
+                    // In metadata-only mode (Session == nullptr), relative/imported paths without a known package root cannot be resolved without the defining lexical scope.
+                    if (Candidates.empty() && Session == nullptr && !IndexedPackageNames.contains(RootSeg) && !KnownExternalPackages.contains(RootSeg))
+                    {
+                        Item.UnverifiedLinks.push_back(UnverifiedDocLink{Link.Span, "defining scope unavailable in metadata-only mode for '" + std::string(PathPart) + "'"});
                         continue;
                     }
 
@@ -470,6 +652,148 @@ namespace ink::toolchain::docgen
                 }
             }
         }
+
+        void populateDocItemSemanticFields(const sema::SemaSession& Session, sema::ModuleId ModId, const sema::SemDeclHeader& H, DocItemEntry& Entry)
+        {
+            Entry.IsComptimeOnly = H.IsComptime;
+            if (H.DecodedAttrs != nullptr)
+            {
+                Entry.IsDeprecated = H.DecodedAttrs->IsDeprecated;
+            }
+            if (const auto* FnDetail = Session.findFunctionDetail(H.Def); FnDetail != nullptr)
+            {
+                Entry.IsComptimeOnly = Entry.IsComptimeOnly || FnDetail->IsComptimeOnly;
+            }
+            if (H.Kind == sema::SemDeclKind::Struct || H.Kind == sema::SemDeclKind::Class || H.Kind == sema::SemDeclKind::Union || H.Kind == sema::SemDeclKind::Enum || H.Kind == sema::SemDeclKind::Interface)
+            {
+                if (const auto NomTy = Session.typeTable().findNominal(H.Def); NomTy.has_value())
+                {
+                    if (const auto* Layout = Session.findComputedLayout(*NomTy); Layout != nullptr)
+                    {
+                        Entry.ByteSize = Layout->ByteSize;
+                        Entry.ByteAlign = Layout->ByteAlign;
+                    }
+                    if (const auto* Hier = Session.findNominalHierarchy(*NomTy); Hier != nullptr)
+                    {
+                        for (const hir::TypeId Iface : Hier->AllInterfaces)
+                        {
+                            Entry.ImplementedInterfaces.push_back(sema::formatTypeName(Session, Iface));
+                        }
+                        std::sort(Entry.ImplementedInterfaces.begin(), Entry.ImplementedInterfaces.end());
+                    }
+                    for (const hir::DefId ExtDef : Session.extendRegistry().loadedVisibleExtensionsFor(ModId, std::nullopt))
+                    {
+                        const auto* ValExt = Session.findValidatedExtend(ExtDef);
+                        if (ValExt == nullptr || ValExt->ConcreteTargetType != *NomTy)
+                        {
+                            continue;
+                        }
+                        if (const auto* ExtCont = Session.findExpandedContainer(ExtDef, nullptr); ExtCont != nullptr)
+                        {
+                            for (const hir::DefId MDef : ExtCont->OrderedDecls)
+                            {
+                                if (const auto* MHdr = Session.findLoadedDeclHeader(MDef); MHdr != nullptr)
+                                {
+                                    Entry.VisibleExtendMethods.push_back(renderItemSignature(Session, *MHdr));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (H.Kind == sema::SemDeclKind::GlobalVar || H.Kind == sema::SemDeclKind::StaticField)
+            {
+                if (const auto Val = Session.findComptimeConstVal(H.Def, nullptr); Val.has_value())
+                {
+                    Entry.ComptimeValueText = sema::formatComptimeValue(Session, *Val);
+                }
+            }
+        }
+
+        std::string normalizeSingleLineWhitespace(std::string_view Text)
+        {
+            std::string Out;
+            Out.reserve(Text.size());
+            bool PrevSpace = false;
+            for (const unsigned char Ch : Text)
+            {
+                if (Ch == ' ' || Ch == '\t' || Ch == '\r' || Ch == '\n')
+                {
+                    if (!Out.empty() && !PrevSpace)
+                    {
+                        Out.push_back(' ');
+                        PrevSpace = true;
+                    }
+                }
+                else
+                {
+                    Out.push_back(static_cast<char>(Ch));
+                    PrevSpace = false;
+                }
+            }
+            while (!Out.empty() && Out.back() == ' ')
+            {
+                Out.pop_back();
+            }
+            return Out;
+        }
+
+        void appendTemplateParamsSignature(const sema::SemaSession& Session, const sema::TemplateSkeleton* Skel, std::ostringstream& Os)
+        {
+            if (Skel == nullptr || Skel->Params.empty())
+            {
+                return;
+            }
+            Os << "template[";
+            for (std::size_t I = 0U; I < Skel->Params.size(); ++I)
+            {
+                if (I > 0U)
+                {
+                    Os << ", ";
+                }
+                const auto& P = Skel->Params[I];
+                if (P.IsPack)
+                {
+                    Os << "...";
+                }
+                Os << core::NamePool::instance().text(P.Name) << ": ";
+                if (P.IsTypeParam)
+                {
+                    Os << "type";
+                }
+                else if (P.ResolvedValueParamType.valid())
+                {
+                    Os << sema::formatTypeName(Session, P.ResolvedValueParamType);
+                }
+                else
+                {
+                    Os << "const";
+                }
+            }
+            Os << "]";
+        }
+
+        void appendWhereClauseSignature(const sema::SemaSession& Session, const sema::SemDeclHeader& Header, const sema::TemplateSkeleton* Skel, std::ostringstream& Os)
+        {
+            if (Skel == nullptr || Skel->WhereAst == nullptr)
+            {
+                return;
+            }
+            if (Header.Origin.Source.valid())
+            {
+                if (const auto Buf = Session.context().sourceManager().findSource(Header.Origin.Source); Buf != nullptr && Buf->hasSourceText())
+                {
+                    const auto Text = core::sourceTextInRange(Buf->text(), Skel->WhereAst->Span);
+                    const std::string Norm = normalizeSingleLineWhitespace(Text);
+                    if (!Norm.empty())
+                    {
+                        Os << " " << Norm;
+                        return;
+                    }
+                }
+            }
+            Os << " where (...)";
+        }
         std::string targetSummaryString(const target::TargetContext& Target)
         {
             const std::string Triple = Target.formatTriple();
@@ -484,7 +808,23 @@ namespace ink::toolchain::docgen
     std::string renderDeclSignature(const sema::SemaSession& Session, const sema::SemDeclHeader& Header, DeclSignatureStyle Style)
     {
         const bool IsIde = Style == DeclSignatureStyle::Ide;
+        const sema::TemplateSkeleton* Skel = Header.IsTemplate ? Session.findTemplateSkeleton(Header.Def) : nullptr;
         std::ostringstream Os;
+        if (!IsIde && Header.DecodedAttrs != nullptr)
+        {
+            if (Header.DecodedAttrs->IsReprC)
+            {
+                Os << "#[repr(\"C\")] ";
+            }
+            if (Header.DecodedAttrs->IsPacked)
+            {
+                Os << "#[packed] ";
+            }
+            if (Header.DecodedAttrs->ExplicitAlign > 0U)
+            {
+                Os << "#[align(" << Header.DecodedAttrs->ExplicitAlign << ")] ";
+            }
+        }
         Os << visibilityPrefix(Header.Visibility);
         if (Header.IsComptime)
         {
@@ -523,7 +863,13 @@ namespace ink::toolchain::docgen
                 {
                     Os << "func ";
                 }
-                Os << NameStr << "(";
+                Os << NameStr;
+                if (Skel != nullptr && !Skel->Params.empty())
+                {
+                    Os << " ";
+                    appendTemplateParamsSignature(Session, Skel, Os);
+                }
+                Os << "(";
                 const sema::SemFunctionDetail* Detail = Session.findFunctionDetail(Header.Def);
                 if (Detail != nullptr)
                 {
@@ -589,30 +935,67 @@ namespace ink::toolchain::docgen
                 {
                     Os << ")";
                 }
+                appendWhereClauseSignature(Session, Header, Skel, Os);
                 break;
             }
         case sema::SemDeclKind::Struct:
             Os << "struct " << NameStr;
+            if (Skel != nullptr && !Skel->Params.empty())
+            {
+                Os << " ";
+                appendTemplateParamsSignature(Session, Skel, Os);
+            }
+            appendWhereClauseSignature(Session, Header, Skel, Os);
             break;
         case sema::SemDeclKind::Class:
             Os << "class " << NameStr;
+            if (Skel != nullptr && !Skel->Params.empty())
+            {
+                Os << " ";
+                appendTemplateParamsSignature(Session, Skel, Os);
+            }
+            appendWhereClauseSignature(Session, Header, Skel, Os);
             break;
         case sema::SemDeclKind::Union:
             Os << "union " << NameStr;
+            if (Skel != nullptr && !Skel->Params.empty())
+            {
+                Os << " ";
+                appendTemplateParamsSignature(Session, Skel, Os);
+            }
+            appendWhereClauseSignature(Session, Header, Skel, Os);
             break;
         case sema::SemDeclKind::Enum:
             Os << "enum " << NameStr;
+            if (Skel != nullptr && !Skel->Params.empty())
+            {
+                Os << " ";
+                appendTemplateParamsSignature(Session, Skel, Os);
+            }
+            appendWhereClauseSignature(Session, Header, Skel, Os);
             break;
         case sema::SemDeclKind::Interface:
             Os << "interface " << NameStr;
+            if (Skel != nullptr && !Skel->Params.empty())
+            {
+                Os << " ";
+                appendTemplateParamsSignature(Session, Skel, Os);
+            }
+            appendWhereClauseSignature(Session, Header, Skel, Os);
             break;
         case sema::SemDeclKind::TypeAlias:
             {
                 Os << "using " << NameStr;
+                if (Skel != nullptr && !Skel->Params.empty())
+                {
+                    Os << " ";
+                    appendTemplateParamsSignature(Session, Skel, Os);
+                }
                 if (const auto* Alias = Session.findTypeAliasDetail(Header.Def); Alias != nullptr && Alias->ResolvedTargetType.valid())
                 {
                     Os << " = " << sema::formatTypeName(Session, Alias->ResolvedTargetType);
                 }
+                appendWhereClauseSignature(Session, Header, Skel, Os);
                 break;
             }
         case sema::SemDeclKind::GlobalVar:
@@ -693,6 +1076,7 @@ namespace ink::toolchain::docgen
                       return PA < PB;
                   });
 
+        std::unordered_map<std::string, const sema::SemDeclHeader*> HeadersByStableKey;
         for (const sema::ModuleId ModId : SortedModules)
         {
             const sema::ModuleInterface* Mod = Session.getModule(ModId);
@@ -728,64 +1112,24 @@ namespace ink::toolchain::docgen
                 Entry.Visibility = H->Visibility;
                 Entry.RenderedSignature = renderItemSignature(Session, *H);
                 Entry.DocMarkdown = Extractor->extractDocBody(Session, H->Def);
-                Entry.IsComptimeOnly = H->IsComptime;
-                if (H->DecodedAttrs != nullptr)
-                {
-                    Entry.IsDeprecated = H->DecodedAttrs->IsDeprecated;
-                }
-                if (const auto* FnDetail = Session.findFunctionDetail(H->Def); FnDetail != nullptr)
-                {
-                    Entry.IsComptimeOnly = Entry.IsComptimeOnly || FnDetail->IsComptimeOnly;
-                }
-                if (H->Kind == sema::SemDeclKind::Struct || H->Kind == sema::SemDeclKind::Class || H->Kind == sema::SemDeclKind::Union || H->Kind == sema::SemDeclKind::Enum || H->Kind == sema::SemDeclKind::Interface)
-                {
-                    if (const auto NomTy = Session.typeTable().findNominal(H->Def); NomTy.has_value())
-                    {
-                        if (const auto* Layout = Session.findComputedLayout(*NomTy); Layout != nullptr)
-                        {
-                            Entry.ByteSize = Layout->ByteSize;
-                            Entry.ByteAlign = Layout->ByteAlign;
-                        }
-                        if (const auto* Hier = Session.findNominalHierarchy(*NomTy); Hier != nullptr)
-                        {
-                            for (const hir::TypeId Iface : Hier->AllInterfaces)
-                            {
-                                Entry.ImplementedInterfaces.push_back(sema::formatTypeName(Session, Iface));
-                            }
-                            std::sort(Entry.ImplementedInterfaces.begin(), Entry.ImplementedInterfaces.end());
-                        }
-                        for (const hir::DefId ExtDef : Session.extendRegistry().loadedVisibleExtensionsFor(ModId, std::nullopt))
-                        {
-                            const auto* ValExt = Session.findValidatedExtend(ExtDef);
-                            if (ValExt == nullptr || ValExt->ConcreteTargetType != *NomTy)
-                            {
-                                continue;
-                            }
-                            if (const auto* ExtCont = Session.findExpandedContainer(ExtDef, nullptr); ExtCont != nullptr)
-                            {
-                                for (const hir::DefId MDef : ExtCont->OrderedDecls)
-                                {
-                                    if (const auto* MHdr = Session.findLoadedDeclHeader(MDef); MHdr != nullptr)
-                                    {
-                                        Entry.VisibleExtendMethods.push_back(renderItemSignature(Session, *MHdr));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if (H->Kind == sema::SemDeclKind::GlobalVar || H->Kind == sema::SemDeclKind::StaticField)
-                {
-                    if (const auto Val = Session.findComptimeConstVal(H->Def, nullptr); Val.has_value())
-                    {
-                        Entry.ComptimeValueText = sema::formatComptimeValue(Session, *Val);
-                    }
-                }
+                populateDocItemSemanticFields(Session, ModId, *H, Entry);
+                HeadersByStableKey.emplace(Entry.StableDeclKeyBytes, H);
                 Model.Items.push_back(std::move(Entry));
             }
         }
 
         std::unordered_map<std::string, std::string> KnownExtern;
+        std::unordered_map<std::string, std::array<std::uint8_t, 16>> KnownExternUuids;
+        if (Session.options().DirectDependencyPackages.has_value())
+        {
+            for (const std::string& DirectPkg : *Session.options().DirectDependencyPackages)
+            {
+                if (DirectPkg != Model.PackageName)
+                {
+                    KnownExtern.emplace(DirectPkg, DirectPkg);
+                }
+            }
+        }
         for (const sema::ModuleId DepMod : Session.loadedDependencyModules())
         {
             if (const auto* M = Session.getModule(DepMod); M != nullptr)
@@ -793,7 +1137,7 @@ namespace ink::toolchain::docgen
                 KnownExtern.emplace(std::string(M->packageName()), std::string(M->canonicalPath()));
             }
         }
-        validateCrossLinksForModel(Model, Options, KnownExtern);
+        validateCrossLinksForModel(Model, Options, KnownExtern, KnownExternUuids, &Session, HeadersByStableKey);
         return Model;
     }
 
@@ -816,11 +1160,18 @@ namespace ink::toolchain::docgen
         sema::SemaSession& Session = InspRes->session();
 
         std::unordered_map<std::string, std::string> KnownExtern;
+        std::unordered_map<std::string, std::array<std::uint8_t, 16>> KnownExternUuids;
+        for (const auto& Dep : Store.dependentPackages())
+        {
+            KnownExtern.emplace(Dep.PackageName, Dep.PackageName);
+            KnownExternUuids.emplace(Dep.PackageName, Dep.BuildUuid);
+        }
         for (inkmeta::PackageMetadataStore* Dep : Store.resolvedDependencies())
         {
             if (Dep != nullptr)
             {
                 KnownExtern.emplace(std::string(Dep->packageName()), std::string(Dep->packageName()));
+                KnownExternUuids.emplace(std::string(Dep->packageName()), Dep->manifest().BuildUuid);
             }
         }
 
@@ -841,10 +1192,12 @@ namespace ink::toolchain::docgen
                       return (MA != nullptr ? MA->canonicalPath() : std::string_view{}) < (MB != nullptr ? MB->canonicalPath() : std::string_view{});
                   });
 
+        std::unordered_map<std::string, const sema::SemDeclHeader*> EmptyHeaders;
         for (const sema::ModuleId ModId : SortedModules)
         {
             const sema::ModuleInterface* Mod = Session.getModule(ModId);
             const std::string ModPath = Mod != nullptr ? std::string(Mod->canonicalPath()) : std::string();
+            std::vector<const sema::SemDeclHeader*> Headers;
             for (const sema::SemDeclHeader& H : Session.declHeadersInModule(ModId))
             {
                 if (H.IsSynthesized || !isDocumentableDeclKind(H.Kind))
@@ -855,36 +1208,56 @@ namespace ink::toolchain::docgen
                 {
                     continue;
                 }
-                // Hydrate details lazily for signature rendering.
-                if (H.Kind == sema::SemDeclKind::Function || H.Kind == sema::SemDeclKind::Method || H.Kind == sema::SemDeclKind::Constructor)
+                Headers.push_back(&H);
+            }
+            std::sort(Headers.begin(), Headers.end(), [](const sema::SemDeclHeader* A, const sema::SemDeclHeader* B)
+                      {
+                          return A->ExpandedOrder != B->ExpandedOrder ? A->ExpandedOrder < B->ExpandedOrder : A->Def.LocalDefIndex < B->Def.LocalDefIndex;
+                      });
+
+            for (const sema::SemDeclHeader* H : Headers)
+            {
+                // Hydrate details lazily for signature, layout, hierarchy, and comptime value parity with buildFromSession.
+                if (H->IsTemplate)
                 {
-                    static_cast<void>(Session.getFunctionDetail(H.Def));
+                    static_cast<void>(Session.getTemplateSkeleton(H->Def));
                 }
-                else if (H.Kind == sema::SemDeclKind::GlobalVar || H.Kind == sema::SemDeclKind::StaticField || H.Kind == sema::SemDeclKind::Field)
+                if (H->Kind == sema::SemDeclKind::Function || H->Kind == sema::SemDeclKind::Method || H->Kind == sema::SemDeclKind::Constructor)
                 {
-                    static_cast<void>(Session.getVarDetail(H.Def));
+                    static_cast<void>(Session.getFunctionDetail(H->Def));
                 }
-                else if (H.Kind == sema::SemDeclKind::TypeAlias)
+                else if (H->Kind == sema::SemDeclKind::GlobalVar || H->Kind == sema::SemDeclKind::StaticField || H->Kind == sema::SemDeclKind::Field)
                 {
-                    static_cast<void>(Session.getTypeAliasDetail(H.Def));
+                    static_cast<void>(Session.getVarDetail(H->Def));
+                    if (H->Kind == sema::SemDeclKind::GlobalVar || H->Kind == sema::SemDeclKind::StaticField)
+                    {
+                        static_cast<void>(Session.getComptimeConstVal(H->Def, nullptr));
+                    }
+                }
+                else if (H->Kind == sema::SemDeclKind::TypeAlias)
+                {
+                    static_cast<void>(Session.getTypeAliasDetail(H->Def));
+                }
+                else if (H->Kind == sema::SemDeclKind::Struct || H->Kind == sema::SemDeclKind::Class || H->Kind == sema::SemDeclKind::Union || H->Kind == sema::SemDeclKind::Enum || H->Kind == sema::SemDeclKind::Interface)
+                {
+                    if (const auto NomTy = Session.typeTable().findNominal(H->Def); NomTy.has_value())
+                    {
+                        static_cast<void>(Store.decodeOrGetLayoutForType(Session, *NomTy));
+                    }
                 }
 
                 DocItemEntry Entry;
-                if (const auto KeySpan = Store.findStableDeclKey(H.Def); KeySpan.has_value())
+                if (const auto KeySpan = Store.findStableDeclKey(H->Def); KeySpan.has_value())
                 {
                     Entry.StableDeclKeyBytes.assign(reinterpret_cast<const char*>(KeySpan->data()), KeySpan->size());
                 }
                 Entry.ModulePath = ModPath;
-                Entry.CanonicalPath = buildCanonicalDeclPath(Session, H);
-                Entry.DisplayName = std::string(core::NamePool::instance().text(H.Name));
-                Entry.Kind = H.Kind;
-                Entry.Visibility = H.Visibility;
-                Entry.RenderedSignature = renderItemSignature(Session, H);
-                Entry.IsComptimeOnly = H.IsComptime;
-                if (H.DecodedAttrs != nullptr)
-                {
-                    Entry.IsDeprecated = H.DecodedAttrs->IsDeprecated;
-                }
+                Entry.CanonicalPath = buildCanonicalDeclPath(Session, *H);
+                Entry.DisplayName = std::string(core::NamePool::instance().text(H->Name));
+                Entry.Kind = H->Kind;
+                Entry.Visibility = H->Visibility;
+                Entry.RenderedSignature = renderItemSignature(Session, *H);
+                populateDocItemSemanticFields(Session, ModId, *H, Entry);
 
                 if (const auto It = PublishedByKey.find(Entry.StableDeclKeyBytes); It != PublishedByKey.end() && It->second != nullptr)
                 {
@@ -901,7 +1274,7 @@ namespace ink::toolchain::docgen
             }
         }
 
-        validateCrossLinksForModel(Model, Options, KnownExtern);
+        validateCrossLinksForModel(Model, Options, KnownExtern, KnownExternUuids, nullptr, EmptyHeaders);
         return Model;
     }
 } // namespace ink::toolchain::docgen

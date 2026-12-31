@@ -65,12 +65,6 @@ namespace
         bool WantUi = false;
 
         ws::WorkspacePlanRegisterOptions WsOpts;
-        WsOpts.IncludeBuildControls = false;
-        WsOpts.IncludeTargetCpuAndFeatures = false;
-        WsOpts.IncludeCodegen = false;
-        WsOpts.IncludeConfigAndLimits = false;
-        WsOpts.IncludeLintOverrides = false;
-        WsOpts.IncludeNativeToolchain = false;
 
         static constexpr cli::Choice<tst::TestReportFormat> ReportFormats[] = {
             {"pretty", tst::TestReportFormat::Pretty},
@@ -267,7 +261,7 @@ int main(int Argc, char** Argv)
     ink::core::ScopedDiagnosticConsumer Sub(DiagEngine, DiagSink);
 
     tst::TestDiscoveryHook Discovery;
-    tst::TestRunner Runner(Graph, Cache, DiagEngine, Discovery, nullptr);
+    tst::TestRunner Runner(Graph, Cache, DiagEngine, Discovery, nullptr, &Sources);
     auto RunRes = Runner.execute(Parsed);
     auto Diags = DiagSink.takeDiagnostics();
 
@@ -278,11 +272,60 @@ int main(int Argc, char** Argv)
         return ink::core::mergeBatchExitCode(Diags, false, true);
     }
 
+    auto emitReport = [&](const std::string& Report, bool Cancelled) -> bool
+    {
+        if (Parsed.ReportOutputPath.has_value())
+        {
+            const fs::path RepPath = ink::core::validatedPath(*Parsed.ReportOutputPath);
+            if (RepPath.has_parent_path())
+            {
+                std::error_code Ec;
+                fs::create_directories(RepPath.parent_path(), Ec);
+                if (Ec)
+                {
+                    Diags.push_back(ink::core::makeDiagnostic<DiagnosticKind::DriverArtifactWriteFailed>({}, *Parsed.ReportOutputPath, "could not create test report directory: " + Ec.message()));
+                    emitDiagnostics(ErrLog, Sources, Diags, Parsed.ErrorStyle, Common.Color, Cancelled);
+                    return false;
+                }
+            }
+            if (auto Written = ink::core::writeFileText(RepPath, Report); !Written)
+            {
+                Diags.push_back(ink::core::makeDiagnostic<DiagnosticKind::DriverArtifactWriteFailed>({}, *Parsed.ReportOutputPath, "could not write test report"));
+                emitDiagnostics(ErrLog, Sources, Diags, Parsed.ErrorStyle, Common.Color, Cancelled);
+                return false;
+            }
+            return true;
+        }
+        std::string_view View = Report;
+        if (View.ends_with("\r\n"))
+        {
+            View.remove_suffix(2U);
+        }
+        else if (View.ends_with('\n'))
+        {
+            View.remove_suffix(1U);
+        }
+        OutLog.info("{}", View);
+        return true;
+    };
+
     if (Parsed.ListOnly)
     {
-        for (const auto& O : RunRes->Outcomes)
+        if (Parsed.ReportFormat == tst::TestReportFormat::Json)
         {
-            OutLog.info("{}", O.Descriptor.CanonicalTestName);
+            auto Reporter = tst::createTestReporter(tst::TestReportFormat::Json);
+            const std::string Report = Reporter->formatSummary(*RunRes);
+            if (!emitReport(Report, false))
+            {
+                return ink::core::mergeBatchExitCode(Diags, false, true);
+            }
+        }
+        else
+        {
+            for (const auto& O : RunRes->Outcomes)
+            {
+                OutLog.info("{}", O.Descriptor.CanonicalTestName);
+            }
         }
         emitDiagnostics(ErrLog, Sources, Diags, Parsed.ErrorStyle, Common.Color);
         return ink::core::mergeBatchExitCode(Diags, false);
@@ -290,30 +333,15 @@ int main(int Argc, char** Argv)
 
     auto Reporter = tst::createTestReporter(Parsed.ReportFormat);
     const std::string Report = Reporter->formatSummary(*RunRes);
-    if (Parsed.ReportOutputPath.has_value())
+    if (!emitReport(Report, RunRes->Cancelled))
     {
-        const fs::path RepPath = ink::core::validatedPath(*Parsed.ReportOutputPath);
-        if (RepPath.has_parent_path())
-        {
-            std::error_code Ec;
-            fs::create_directories(RepPath.parent_path(), Ec);
-        }
-        if (auto Written = ink::core::writeFileText(RepPath, Report); !Written)
-        {
-            Diags.push_back(ink::core::makeDiagnostic<DiagnosticKind::DriverArtifactWriteFailed>({}, *Parsed.ReportOutputPath, "could not write test report"));
-            emitDiagnostics(ErrLog, Sources, Diags, Parsed.ErrorStyle, Common.Color, RunRes->Cancelled);
-            return ink::core::mergeBatchExitCode(Diags, RunRes->Cancelled, true);
-        }
-    }
-    else
-    {
-        OutLog.info("{}", Report);
+        return ink::core::mergeBatchExitCode(Diags, RunRes->Cancelled, true);
     }
 
     std::size_t FailedCount = 0U;
     for (const auto& O : RunRes->Outcomes)
     {
-        if (O.Status != tst::TestStatus::Passed && O.Status != tst::TestStatus::Skipped)
+        if (O.Status == tst::TestStatus::Failed || O.Status == tst::TestStatus::TimedOut || O.Status == tst::TestStatus::Crashed)
         {
             ++FailedCount;
         }

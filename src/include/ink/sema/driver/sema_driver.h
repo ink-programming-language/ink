@@ -29,6 +29,7 @@ namespace ink::sema
     class TypeResolver;
     class ComptimeEvaluator;
     class TypeChecker;
+    class MemberBindingObserver;
     struct SemaServices;
     struct PhaseServices;
     struct CompactSymbol;
@@ -114,6 +115,7 @@ namespace ink::sema
             const SymbolMangler& mangler() const noexcept;
             SemaPhase currentPhase() const noexcept;
             SemaPasses passes() noexcept;
+            void setMemberBindingObserver(MemberBindingObserver* Observer) noexcept;
 
         private:
             using HirModuleMap = std::unordered_map<ModuleId, std::unique_ptr<hir::HirModule>>;

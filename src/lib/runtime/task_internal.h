@@ -47,6 +47,8 @@ struct InkDriverRecord
         InkLocalExecutor* Executor;
         InkDriverRecord* Parent;
         InkDriverRecord* ChildSlot;
+        InkDriverRecord* FirstChild;
+        InkDriverRecord* NextSibling;
         InkWakeRecord* Wake;
         InkGroupMember* GroupMember;
         InkTaskGroup* RegisteredGroups;
@@ -71,6 +73,7 @@ struct InkGroupMember
         void (*ResultDrop)(void*);
         size_t RefCount;
         uint8_t ResultInitialized;
+        uint8_t ReceiverAbandoned;
         uint8_t Finished;
         uint8_t Succeeded;
         uint8_t CancelRequested;
@@ -172,6 +175,7 @@ void inkEnqueueMemberNextRound(InkLocalExecutor* Exec, InkGroupMember* Member);
 void inkScheduleRootNextRound(InkLocalExecutor* Exec);
 uint8_t inkTaskPollChildSlot(InkDriverRecord* Parent, InkDriverRecord** Slot, void* Frame, const InkTaskDispatch* Dispatch, uint8_t Cancel, void* Out);
 
+void inkPropagateDriverCancel(InkDriverRecord* Driver);
 void inkGroupCancelInternal(InkTaskGroup* Group);
 void inkGroupUnlinkFromOwner(InkTaskGroup* Group);
 void inkDriveGroupMember(InkLocalExecutor* Exec, InkGroupMember* M);

@@ -1,6 +1,7 @@
 #include "ink/codegen/function_emitter.h"
 
 #include "function_storage.h"
+#include "runtime_layouts.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/hir/hir_visitor.h"
 #include "ink/sema/session/sem_decl.h"
@@ -93,11 +94,45 @@ namespace ink::codegen
                 {
                     emitDrop(Type, Dest, Builder);
                     INK_RETURN_IF(!canEmit(Builder), false);
-                    if (Update.Kind == BuiltinMove && Type == Session.typeTable().builtinString())
+                    if (Update.Kind == BuiltinMove)
                     {
                         // A moved subobject may still be visited by the
-                        // enclosing aggregate's statement cleanup.
-                        Builder.CreateAlignedStore(Globals.emitStaticStringConstant(""), Src.Address, Src.GuaranteedAlign);
+                        // enclosing aggregate's statement cleanup. Neutralize
+                        // string, two-slot func, and non-trivial closure state.
+                        const auto NeutralizeMoved = [&](auto&& Self, hir::TypeId MovedTy, ResultAddress MovedAddr) -> void
+                        {
+                            const auto& MovedInfo = Session.typeTable().get(MovedTy);
+                            if (hir::hasTypeFlag(MovedInfo.Flags, hir::TypeFlags::HasTrivialDrop))
+                            {
+                                return;
+                            }
+                            if (MovedTy == Session.typeTable().builtinString())
+                            {
+                                Builder.CreateAlignedStore(Globals.emitStaticStringConstant(""), MovedAddr.Address, MovedAddr.GuaranteedAlign);
+                                return;
+                            }
+                            if (MovedInfo.Kind == hir::SemTypeKind::Function && MovedInfo.FuncSig != nullptr && !hir::isSingleSlotFunction(*MovedInfo.FuncSig))
+                            {
+                                const std::uint64_t StorageBytes = funcValueStorageBytes(Session.target());
+                                auto* VTableSlot = Builder.CreateConstInBoundsGEP1_64(Builder.getInt8Ty(), MovedAddr.Address, StorageBytes);
+                                Builder.CreateAlignedStore(llvm::ConstantPointerNull::get(Builder.getPtrTy()), VTableSlot, llvm::Align(Session.target().pointerAlignment()));
+                                return;
+                            }
+                            if (MovedInfo.Kind == hir::SemTypeKind::Closure)
+                            {
+                                if (const auto* MovedLayout = Session.layoutTable().findLayout(MovedTy))
+                                {
+                                    for (std::size_t F = 0U; F < MovedLayout->Fields.size(); ++F)
+                                    {
+                                        if (!MovedLayout->Fields[F].IsRef)
+                                        {
+                                            Self(Self, MovedLayout->Fields[F].FieldType, fieldAddress(MovedTy, MovedAddr, F, Builder));
+                                        }
+                                    }
+                                }
+                            }
+                        };
+                        NeutralizeMoved(NeutralizeMoved, Type, Src);
                     }
                 }
                 Builder.CreateAlignedStore(New, Dest.Address, Dest.GuaranteedAlign);

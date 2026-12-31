@@ -46,10 +46,20 @@ namespace ink::sema
             return false;
         }
 
-        bool isValidValueGenericParamTypeImpl(const SemaSession& Session, hir::TypeId Type, std::unordered_set<std::uint32_t>& Visited)
+        bool isValidValueGenericParamTypeImpl(const SemaSession& Session, hir::TypeId Type, std::unordered_map<std::uint32_t, std::uint8_t>& VisitState)
         {
             INK_RETURN_IF(!Type.valid() || !Session.typeTable().contains(Type), false);
-            INK_RETURN_IF(!Visited.insert(Type.Index).second, false);
+            if (const auto It = VisitState.find(Type.Index); It != VisitState.end())
+            {
+                return It->second == 2U;
+            }
+            VisitState.emplace(Type.Index, std::uint8_t{1U});
+
+            const auto Finish = [&](bool Result) noexcept -> bool
+            {
+                VisitState[Type.Index] = Result ? std::uint8_t{2U} : std::uint8_t{3U};
+                return Result;
+            };
 
             const auto& Info = Session.typeTable().get(Type);
             switch (Info.Kind)
@@ -62,59 +72,59 @@ namespace ink::sema
             case hir::SemTypeKind::USize:
             case hir::SemTypeKind::String:
             case hir::SemTypeKind::MetaType:
-                return true;
+                return Finish(true);
             case hir::SemTypeKind::Array:
-                return isValidValueGenericParamTypeImpl(Session, Info.ElementType, Visited);
+                return Finish(isValidValueGenericParamTypeImpl(Session, Info.ElementType, VisitState));
             case hir::SemTypeKind::Tuple:
                 for (const hir::TypeId Elem : Info.TupleElements)
                 {
-                    INK_RETURN_IF(!isValidValueGenericParamTypeImpl(Session, Elem, Visited), false);
+                    INK_RETURN_IF(!isValidValueGenericParamTypeImpl(Session, Elem, VisitState), Finish(false));
                 }
-                return true;
+                return Finish(true);
             case hir::SemTypeKind::Nominal:
             case hir::SemTypeKind::NominalInstance:
                 {
                     if (hir::hasTypeFlag(Info.Flags, hir::TypeFlags::IsInterface | hir::TypeFlags::IsClass | hir::TypeFlags::IsOpaqueFfi | hir::TypeFlags::IsNonMovable | hir::TypeFlags::HasInteriorMutability))
                     {
-                        return false;
+                        return Finish(false);
                     }
                     const SemDeclHeader* Header = Info.NominalDef.valid() ? Session.findLoadedDeclHeader(Info.NominalDef) : nullptr;
-                    INK_RETURN_IF(Header == nullptr, false);
+                    INK_RETURN_IF(Header == nullptr, Finish(false));
                     if (Header->Kind == SemDeclKind::Enum)
                     {
-                        return true;
+                        return Finish(true);
                     }
-                    INK_RETURN_IF(Header->Kind != SemDeclKind::Struct, false);
+                    INK_RETURN_IF(Header->Kind != SemDeclKind::Struct, Finish(false));
                     if (const auto Wk = Session.wellKnownItems().identify(Info.NominalDef); Wk.has_value() && WellKnownItems::isRuntimeReflectHandleKind(*Wk))
                     {
-                        return false;
+                        return Finish(false);
                     }
                     if (Header->Name != core::NAME_None && isRuntimeReflectHandleName(core::NamePool::instance().text(Header->Name)))
                     {
                         const ModuleInterface* Mod = Session.getModule(ModuleId{Header->Def.ModuleIndex});
                         if (Mod != nullptr && Mod->canonicalPath() == BuiltinModulePath)
                         {
-                            return false;
+                            return Finish(false);
                         }
                     }
                     const hir::NominalTypeInfo* NomInfo = Session.layoutTable().findNominalInfo(Type);
                     if (NomInfo == nullptr)
                     {
-                        return false;
+                        return Finish(false);
                     }
                     if (NomInfo->HasUserCopyCtor || NomInfo->HasUserDeinit)
                     {
-                        return false;
+                        return Finish(false);
                     }
                     for (const auto& Field : NomInfo->Fields)
                     {
-                        INK_RETURN_IF(Field.IsRef || Field.IsMutableAttr, false);
-                        INK_RETURN_IF(!isValidValueGenericParamTypeImpl(Session, Field.FieldType, Visited), false);
+                        INK_RETURN_IF(Field.IsRef || Field.IsMutableAttr, Finish(false));
+                        INK_RETURN_IF(!isValidValueGenericParamTypeImpl(Session, Field.FieldType, VisitState), Finish(false));
                     }
-                    return true;
+                    return Finish(true);
                 }
             default:
-                return false;
+                return Finish(false);
             }
         }
 
@@ -432,8 +442,8 @@ namespace ink::sema
 
     bool TemplatePhase1Checker::isValidValueGenericParamType(const SemaSession& Session, hir::TypeId Type)
     {
-        std::unordered_set<std::uint32_t> Visited;
-        return isValidValueGenericParamTypeImpl(Session, Type, Visited);
+        std::unordered_map<std::uint32_t, std::uint8_t> VisitState;
+        return isValidValueGenericParamTypeImpl(Session, Type, VisitState);
     }
 
     bool TemplatePhase1Checker::checkParamListForTemplate(SemaSession& Session, const ast::ParamList& Params, bool IsGenericFunc, bool IsMethodOfGenericType, core::SourceId Source, core::SourceRange DeclSpan)
@@ -1638,12 +1648,20 @@ namespace ink::sema
                     if (const auto* CIf = ast::dynCast<ast::ComptimeDeclIf>(M))
                     {
                         walkExprForPhase1Bindings(CIf->Condition, MemberScope, SyntaxRoot, DependentNames, Source, OutBindings, NextOrdinal, false);
+                        if (CIf->Condition != nullptr && !exprMentionsAnyName(CIf->Condition, DependentNames))
+                        {
+                            static_cast<void>(Services.Evaluate(CIf->Condition, Session.typeTable().builtinBool(), MemberScope, Source, nullptr));
+                        }
                         PendingExpansionMask Mask;
                         Mask.WaitForInstantiation = true;
                         collectFlatBlockDeclaredNames(CIf->ThenBranch, Mask.KnownStaticNames, Mask.HasWildcardSpliceOrDynamic);
                         for (const auto& Elif : CIf->ElifBranches)
                         {
                             walkExprForPhase1Bindings(Elif.Condition, MemberScope, SyntaxRoot, DependentNames, Source, OutBindings, NextOrdinal, false);
+                            if (Elif.Condition != nullptr && !exprMentionsAnyName(Elif.Condition, DependentNames))
+                            {
+                                static_cast<void>(Services.Evaluate(Elif.Condition, Session.typeTable().builtinBool(), MemberScope, Source, nullptr));
+                            }
                             collectFlatBlockDeclaredNames(Elif.Branch, Mask.KnownStaticNames, Mask.HasWildcardSpliceOrDynamic);
                         }
                         if (CIf->ElseBranch)
@@ -1657,6 +1675,30 @@ namespace ink::sema
                     }
                     else if (const auto* CFor = ast::dynCast<ast::ComptimeDeclFor>(M))
                     {
+                        if (const auto* InHdr = CFor->Header.forIn())
+                        {
+                            walkTypeForPhase1Bindings(InHdr->Type, MemberScope, SyntaxRoot, DependentNames, Source, OutBindings, NextOrdinal);
+                            walkExprForPhase1Bindings(InHdr->Iterable, MemberScope, SyntaxRoot, DependentNames, Source, OutBindings, NextOrdinal, false);
+                        }
+                        else if (const auto* Classic = CFor->Header.classic())
+                        {
+                            if (const auto* InitDecl = Classic->Init.decl())
+                            {
+                                if (const auto* InitVar = ast::dynCast<ast::VarDecl>(InitDecl))
+                                {
+                                    for (const auto& B : InitVar->Bindings)
+                                    {
+                                        walkTypeForPhase1Bindings(B.Type, MemberScope, SyntaxRoot, DependentNames, Source, OutBindings, NextOrdinal);
+                                        walkExprForPhase1Bindings(B.Init, MemberScope, SyntaxRoot, DependentNames, Source, OutBindings, NextOrdinal, false);
+                                    }
+                                }
+                            }
+                            walkExprForPhase1Bindings(Classic->Condition, MemberScope, SyntaxRoot, DependentNames, Source, OutBindings, NextOrdinal, false);
+                            for (const ast::Stmt* StepStmt : Classic->StepStmts)
+                            {
+                                walkStmtForPhase1Bindings(StepStmt, MemberScope, SyntaxRoot, DependentNames, Source, OutBindings, NextOrdinal);
+                            }
+                        }
                         PendingExpansionMask Mask;
                         Mask.WaitForInstantiation = true;
                         collectFlatBlockDeclaredNames(CFor->Body, Mask.KnownStaticNames, Mask.HasWildcardSpliceOrDynamic);
@@ -1754,9 +1796,105 @@ namespace ink::sema
             walkTypeForPhase1Bindings(Ext->TargetType, BodyScope, SyntaxRoot, DependentNames, Source, OutBindings, NextOrdinal);
             for (const ast::Decl* M : Ext->Members)
             {
+                if (M == nullptr)
+                {
+                    continue;
+                }
+                if (const auto* CIf = ast::dynCast<ast::ComptimeDeclIf>(M))
+                {
+                    walkExprForPhase1Bindings(CIf->Condition, MemberScope, SyntaxRoot, DependentNames, Source, OutBindings, NextOrdinal, false);
+                    if (CIf->Condition != nullptr && !exprMentionsAnyName(CIf->Condition, DependentNames))
+                    {
+                        static_cast<void>(Services.Evaluate(CIf->Condition, Session.typeTable().builtinBool(), MemberScope, Source, nullptr));
+                    }
+                    PendingExpansionMask Mask;
+                    Mask.WaitForInstantiation = true;
+                    collectFlatBlockDeclaredNames(CIf->ThenBranch, Mask.KnownStaticNames, Mask.HasWildcardSpliceOrDynamic);
+                    for (const auto& Elif : CIf->ElifBranches)
+                    {
+                        walkExprForPhase1Bindings(Elif.Condition, MemberScope, SyntaxRoot, DependentNames, Source, OutBindings, NextOrdinal, false);
+                        if (Elif.Condition != nullptr && !exprMentionsAnyName(Elif.Condition, DependentNames))
+                        {
+                            static_cast<void>(Services.Evaluate(Elif.Condition, Session.typeTable().builtinBool(), MemberScope, Source, nullptr));
+                        }
+                        collectFlatBlockDeclaredNames(Elif.Branch, Mask.KnownStaticNames, Mask.HasWildcardSpliceOrDynamic);
+                    }
+                    if (CIf->ElseBranch)
+                    {
+                        collectFlatBlockDeclaredNames(*CIf->ElseBranch, Mask.KnownStaticNames, Mask.HasWildcardSpliceOrDynamic);
+                    }
+                    if (!Mask.KnownStaticNames.empty() || Mask.HasWildcardSpliceOrDynamic)
+                    {
+                        Session.nameResolver().registerPendingExpansion(MemberScope, std::move(Mask));
+                    }
+                }
+                else if (const auto* CFor = ast::dynCast<ast::ComptimeDeclFor>(M))
+                {
+                    if (const auto* InHdr = CFor->Header.forIn())
+                    {
+                        walkTypeForPhase1Bindings(InHdr->Type, MemberScope, SyntaxRoot, DependentNames, Source, OutBindings, NextOrdinal);
+                        walkExprForPhase1Bindings(InHdr->Iterable, MemberScope, SyntaxRoot, DependentNames, Source, OutBindings, NextOrdinal, false);
+                    }
+                    PendingExpansionMask Mask;
+                    Mask.WaitForInstantiation = true;
+                    collectFlatBlockDeclaredNames(CFor->Body, Mask.KnownStaticNames, Mask.HasWildcardSpliceOrDynamic);
+                    if (!Mask.KnownStaticNames.empty() || Mask.HasWildcardSpliceOrDynamic)
+                    {
+                        Session.nameResolver().registerPendingExpansion(MemberScope, std::move(Mask));
+                    }
+                }
+                else if (const auto* Var = ast::dynCast<ast::VarDecl>(M))
+                {
+                    for (const auto& B : Var->Bindings)
+                    {
+                        if (B.Target != nullptr && B.Target->name() != nullptr && B.Target->name()->isIdentifier())
+                        {
+                            Session.nameResolver().scope(MemberScope).Symbols[B.Target->name()->identifier()].push_back(ScopeBindingEntry{.IsValueBinding = true});
+                        }
+                    }
+                }
+                else if (const auto* ExtFn = ast::dynCast<ast::FuncDecl>(M))
+                {
+                    if (ExtFn->Name.isIdentifier())
+                    {
+                        Session.nameResolver().scope(MemberScope).Symbols[ExtFn->Name.identifier()].push_back(ScopeBindingEntry{});
+                    }
+                }
+                else if (const auto* NestedAlias = ast::dynCast<ast::TypeAliasDecl>(M))
+                {
+                    if (NestedAlias->Name.isIdentifier())
+                    {
+                        Session.nameResolver().scope(MemberScope).Symbols[NestedAlias->Name.identifier()].push_back(ScopeBindingEntry{});
+                    }
+                }
+            }
+            for (const ast::Decl* M : Ext->Members)
+            {
                 if (const auto* ExtFn = ast::dynCast<ast::FuncDecl>(M); ExtFn != nullptr && ExtFn->modifiers().Template == nullptr)
                 {
                     walkAstForPhase1Bindings(ExtFn->modifiers().Visibility == ast::VisibilityKind::Public ? SignatureOwner : hir::DefId{}, ExtFn, MemberScope, SyntaxRoot, DependentNames, Source, OutBindings, NextOrdinal);
+                }
+                else if (const auto* Var = ast::dynCast<ast::VarDecl>(M))
+                {
+                    for (const auto& B : Var->Bindings)
+                    {
+                        const auto First = OutBindings.Entries.size();
+                        walkTypeForPhase1Bindings(B.Type, MemberScope, SyntaxRoot, DependentNames, Source, OutBindings, NextOrdinal);
+                        if (Var->modifiers().Visibility == ast::VisibilityKind::Public)
+                        {
+                            CheckBindings(First);
+                        }
+                        walkExprForPhase1Bindings(B.Init, MemberScope, SyntaxRoot, DependentNames, Source, OutBindings, NextOrdinal, false);
+                    }
+                }
+                else if (const auto* NestedAlias = ast::dynCast<ast::TypeAliasDecl>(M); NestedAlias != nullptr && NestedAlias->modifiers().Template == nullptr)
+                {
+                    const auto First = OutBindings.Entries.size();
+                    walkExprForPhase1Bindings(NestedAlias->AliasedExpr, MemberScope, SyntaxRoot, DependentNames, Source, OutBindings, NextOrdinal, true);
+                    if (NestedAlias->modifiers().Visibility == ast::VisibilityKind::Public)
+                    {
+                        CheckBindings(First);
+                    }
                 }
             }
         }

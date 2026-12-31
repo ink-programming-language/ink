@@ -10,9 +10,11 @@
 #include "ink/target/native_provider.h"
 #include "ink/toolchain/driver/driver_options.h"
 
+#include <array>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -20,6 +22,11 @@
 #include <utility>
 #include <variant>
 #include <vector>
+
+namespace ink::sema
+{
+    class LintRegistry;
+} // namespace ink::sema
 
 namespace ink::toolchain::driver
 {
@@ -96,6 +103,9 @@ namespace ink::toolchain::driver
             core::ConfigEnvironmentSnapshot Environment;
             core::CancellationToken Cancel;
             bool CaptureLlvmIr = false;
+            bool SingleTextEmitToStdout = false;
+            std::vector<std::pair<std::string, std::array<std::uint8_t, 16>>> ExpectedDependencyBuilds;
+            std::shared_ptr<const sema::LintRegistry> Lints;
             std::vector<core::LintOverrideEntry> LintOverrides;
             core::DiagnosticOutputStyle DiagStyle = core::DiagnosticOutputStyle::Human;
             core::ColorPolicy Color = core::ColorPolicy::Auto;

@@ -4,11 +4,15 @@
 #include "ink/core/source/source_manager.h"
 #include "ink/core/support/native_path.h"
 #include "ink/core/support/sha256.h"
+#include "ink/core/support/symbol_format.h"
 #include "ink/frontend/context.h"
+#include "ink/hir/layout.h"
 #include "ink/hir/target_abi.h"
+#include "ink/hir/target_helpers.h"
 #include "ink/sema/emission/reachability_collector.h"
 #include "ink/sema/session/sema_context.h"
 #include "ink/sema/session/sema_session.h"
+#include "ink/sema/types/symbol_mangler.h"
 #include "ink/sema/types/type_key_encoder.h"
 #include "wire_codec.h"
 
@@ -65,6 +69,16 @@ namespace ink::inkmeta
             return false;
         }
 
+        struct GlobalAllocatorIdentity
+        {
+                std::string OwnerPackage;
+                std::string ModulePath;
+                std::vector<std::uint8_t> StableDeclKey;
+                std::vector<std::uint8_t> InstanceKey;
+
+                bool operator==(const GlobalAllocatorIdentity&) const = default;
+        };
+
         struct LinkSymbolClaim
         {
                 enum class Origin : std::uint8_t
@@ -81,9 +95,17 @@ namespace ink::inkmeta
                 bool IsFunction = true;
                 std::vector<std::uint8_t> DefinitionKey;
                 std::vector<std::uint8_t> PhysicalContract;
+                std::vector<std::uint8_t> TypeKeyBytes;
+                std::optional<bool> IsReadonly;
         };
 
-        std::expected<std::vector<std::uint8_t>, MetaError> recoverPhysicalContractInSession(sema::SemaSession& Session, PackageMetadataStore& Store, const DecodedRuntimeSymbol& TargetSym)
+        struct RecoveredSymbolContract
+        {
+                std::vector<std::uint8_t> PhysicalContract;
+                std::vector<std::uint8_t> TypeKeyBytes;
+        };
+
+        std::expected<RecoveredSymbolContract, MetaError> recoverPhysicalContractInSession(sema::SemaSession& Session, PackageMetadataStore& Store, const DecodedRuntimeSymbol& TargetSym)
         {
             auto SymType = Store.decodeOrGetType(Session, TargetSym.SymbolTypeRef);
             if (!SymType)
@@ -91,9 +113,32 @@ namespace ink::inkmeta
                 return std::unexpected(std::move(SymType.error()));
             }
             sema::TypeKeyEncoder KeyEncoder(Session);
+            const auto EncKey = KeyEncoder.encodeType(*SymType);
             const auto& Entry = Session.typeTable().get(*SymType);
             if (Entry.Kind == hir::SemTypeKind::Function && Entry.FuncSig != nullptr)
             {
+                if (TargetSym.FfiDirection != RuntimeFfiDirection::None)
+                {
+                    const target::CallingConvention Conv = hir::toCallingConvention(Entry.FuncSig->Abi);
+                    std::uint64_t StackBytes = 0U;
+                    if (Session.target().needsParamStackBytes(Conv))
+                    {
+                        auto StackRes = hir::computeWin32ParamStackBytes(Session.typeTable(), Session.layoutTable(), *Entry.FuncSig);
+                        if (!StackRes)
+                        {
+                            return std::unexpected(makeLinkMetaError(MetaErrorKind::InvalidRecordPayload, Store.artifactPath(), "failed to compute Win32 parameter stack bytes for RuntimeSymbol '" + TargetSym.MangledSymbolName + "'"));
+                        }
+                        StackBytes = *StackRes;
+                    }
+                    if (TargetSym.RawSymbolName.has_value() && !TargetSym.RawSymbolName->empty())
+                    {
+                        const std::string ExpectedDecorated = Session.target().decorateExternalSymbol(*TargetSym.RawSymbolName, Conv, true, StackBytes);
+                        if (TargetSym.MangledSymbolName != ExpectedDecorated)
+                        {
+                            return std::unexpected(makeLinkMetaError(MetaErrorKind::InvalidRecordPayload, Store.artifactPath(), "mangled FFI function symbol '" + TargetSym.MangledSymbolName + "' does not match expected target decoration '" + ExpectedDecorated + "'"));
+                        }
+                    }
+                }
                 hir::TargetAbiClassifier Classifier(Session.typeTable(), Session.layoutTable());
                 const bool HasClosureEnv = TargetSym.ClosureTypeRef.has_value();
                 auto Classified = Classifier.classifyFunctionSignature(*Entry.FuncSig, HasClosureEnv);
@@ -101,11 +146,100 @@ namespace ink::inkmeta
                 {
                     return std::unexpected(makeLinkMetaError(MetaErrorKind::InvalidRecordPayload, Store.artifactPath(), "failed to classify physical ABI for RuntimeSymbol '" + TargetSym.MangledSymbolName + "'"));
                 }
-                return ProgramLinkVerifier::encodeFunctionPhysicalContract(*Classified, Session.typeTable(), Session.layoutTable(), &KeyEncoder);
+                return RecoveredSymbolContract{ProgramLinkVerifier::encodeFunctionPhysicalContract(*Classified, Session.typeTable(), Session.layoutTable(), &KeyEncoder), EncKey.Bytes};
             }
-            const auto EncKey = KeyEncoder.encodeType(*SymType);
             const auto* Layout = Session.findComputedLayout(*SymType);
-            return ProgramLinkVerifier::encodeDataPhysicalContract(EncKey.Bytes, Layout, TargetSym.IsReadonly.value_or(TargetSym.IsReadonlySection), &KeyEncoder);
+            return RecoveredSymbolContract{ProgramLinkVerifier::encodeDataPhysicalContract(EncKey.Bytes, Layout, TargetSym.IsReadonly.value_or(TargetSym.IsReadonlySection), &KeyEncoder), EncKey.Bytes};
+        }
+
+        std::expected<void, std::variant<MetaError, ProgramLinkConflict>> validateCompilerSupportEntry(const target::TargetContext& Target, const CompilerSupportRef& Support, std::string_view ArtifactPath)
+        {
+            if (auto Valid = wire::validatePhysicalContractBytes(Support.PhysicalContract, true, ArtifactPath); !Valid)
+            {
+                return std::unexpected(std::move(Valid.error()));
+            }
+            const auto Helper = hir::TargetHelperTable::findHelper(Target, Support.HelperName);
+            if (!Helper)
+            {
+                return std::unexpected(ProgramLinkConflict{Support.HelperName, "unknown compiler support helper '" + Support.HelperName + "' for link target"});
+            }
+            if (Support.PhysicalContract != hir::TargetHelperTable::encodeHelperPhysicalContract(Target, *Helper) && !wire::helperMatchesFunctionPhysicalContract(Target, *Helper, Support.PhysicalContract))
+            {
+                return std::unexpected(ProgramLinkConflict{Support.HelperName, "compiler support helper '" + Support.HelperName + "' physical contract does not match target specification"});
+            }
+            return {};
+        }
+
+        std::expected<GlobalAllocatorIdentity, MetaError> resolveGlobalAllocatorIdentity(PackageMetadataStore& Store, std::optional<MetadataInspectionSession>& ContractSession, PackageStoreRegistry& ParticipatingPackages, const target::TargetContext& Target)
+        {
+            const auto& M = Store.manifest();
+            const auto& DeclRef = *M.GlobalAllocatorDecl;
+            GlobalAllocatorIdentity Id;
+            if (DeclRef.isLocal())
+            {
+                Id.OwnerPackage = M.PackageName;
+                if (M.GlobalAllocatorModuleRef.has_value() && M.GlobalAllocatorModuleRef->isValid())
+                {
+                    auto ModRec = Store.container().readRecord(*M.GlobalAllocatorModuleRef, MetaRecordKind::ModuleHeader);
+                    if (!ModRec)
+                    {
+                        return std::unexpected(std::move(ModRec.error()));
+                    }
+                    LocalRef PathRef;
+                    if (!ModRec->readLocalRef(PathRef))
+                    {
+                        return std::unexpected(makeLinkMetaError(MetaErrorKind::InvalidRecordPayload, Store.artifactPath(), "malformed GlobalAllocatorModuleRef"));
+                    }
+                    auto ModPath = Store.readUtf8String(PathRef);
+                    if (!ModPath)
+                    {
+                        return std::unexpected(std::move(ModPath.error()));
+                    }
+                    Id.ModulePath = std::move(*ModPath);
+                }
+                auto DeclRec = Store.container().readRecord(DeclRef.LocalDeclRef, MetaRecordKind::DeclHeader);
+                if (!DeclRec)
+                {
+                    return std::unexpected(std::move(DeclRec.error()));
+                }
+                std::span<const std::uint8_t> KeySpan;
+                if (!DeclRec->readFramedBytes(KeySpan))
+                {
+                    return std::unexpected(makeLinkMetaError(MetaErrorKind::InvalidRecordPayload, Store.artifactPath(), "malformed GlobalAllocatorDecl DeclHeader"));
+                }
+                Id.StableDeclKey.assign(KeySpan.begin(), KeySpan.end());
+            }
+            else
+            {
+                const std::size_t DepIdx = static_cast<std::size_t>(DeclRef.DepPackageOrdinal - 1U);
+                if (DepIdx >= Store.dependentPackages().size())
+                {
+                    return std::unexpected(makeLinkMetaError(MetaErrorKind::InvalidRecordPayload, Store.artifactPath(), "GlobalAllocatorDecl dependency ordinal out of range"));
+                }
+                Id.OwnerPackage = Store.dependentPackages()[DepIdx].PackageName;
+                Id.ModulePath = DeclRef.ModulePath;
+                Id.StableDeclKey = DeclRef.StableDeclKey;
+            }
+            if (M.GlobalAllocatorInstanceRef.has_value() && M.GlobalAllocatorInstanceRef->isValid())
+            {
+                if (!ContractSession.has_value())
+                {
+                    auto Opened = MetadataInspectionSession::open(ParticipatingPackages, Store, Target);
+                    if (!Opened)
+                    {
+                        return std::unexpected(std::move(Opened.error()));
+                    }
+                    ContractSession.emplace(std::move(*Opened));
+                }
+                auto Inst = Store.decodeOrGetMonomorphKey(ContractSession->session(), *M.GlobalAllocatorInstanceRef);
+                if (!Inst)
+                {
+                    return std::unexpected(std::move(Inst.error()));
+                }
+                sema::TypeKeyEncoder KeyEnc(ContractSession->session());
+                Id.InstanceKey = KeyEnc.encodeInstanceKey(*Inst);
+            }
+            return Id;
         }
     } // namespace
 
@@ -145,7 +279,12 @@ namespace ink::inkmeta
         {
             return std::unexpected(std::move(ContractSession.error()));
         }
-        return recoverPhysicalContractInSession(ContractSession->session(), Store, *TargetSym);
+        auto Recovered = recoverPhysicalContractInSession(ContractSession->session(), Store, *TargetSym);
+        if (!Recovered)
+        {
+            return std::unexpected(std::move(Recovered.error()));
+        }
+        return std::move(Recovered->PhysicalContract);
     }
 
     std::expected<void, std::variant<MetaError, ProgramLinkConflict>> ProgramLinkVerifier::verify(PackageStoreRegistry& ParticipatingPackages, const target::TargetContext& Target, std::span<const CompilerSupportRef> AdditionalSupport, bool RequirePic)
@@ -166,16 +305,16 @@ namespace ink::inkmeta
         std::unordered_map<std::string, std::pair<std::string, NativeProviderBinding>> NativeImportBySymbol;
         std::unordered_map<std::string, std::vector<LinkSymbolClaim>> LinkClaimsByName;
         std::map<std::vector<std::uint8_t>, std::pair<std::string, core::ProgramInstanceStartupDesc>> StartupByHost;
-        std::optional<std::string> GlobalAllocatorOwner;
+        std::optional<std::pair<std::string, GlobalAllocatorIdentity>> GlobalAllocatorOwner;
         std::optional<MetadataInspectionSession> ContractSession;
 
         for (const auto& Support : AdditionalSupport)
         {
-            if (auto Valid = wire::validatePhysicalContractBytes(Support.PhysicalContract, true, "<compiler-support>"); !Valid)
+            if (auto Valid = validateCompilerSupportEntry(Target, Support, "<compiler-support>"); !Valid)
             {
                 return std::unexpected(std::move(Valid.error()));
             }
-            LinkClaimsByName[Support.HelperName].push_back({"<compiler-support>", LinkSymbolClaim::Origin::CompilerSupport, true, {}, Support.PhysicalContract});
+            LinkClaimsByName[Support.HelperName].push_back({"<compiler-support>", LinkSymbolClaim::Origin::CompilerSupport, true, {}, Support.PhysicalContract, {}, std::nullopt});
         }
 
         for (const auto& StorePtr : ParticipatingPackages.stores())
@@ -195,14 +334,19 @@ namespace ink::inkmeta
                 return std::unexpected(makeLinkMetaError(MetaErrorKind::IncompatibleDependency, Store.artifactPath(), "package '" + M.PackageName + "' target metadata does not match link target"));
             }
 
-            // 3. Global allocator uniqueness check.
+            // 3. Global allocator uniqueness check deduplicated by full (Decl, Instance) identity.
             if (M.GlobalAllocatorDecl.has_value())
             {
-                if (GlobalAllocatorOwner.has_value() && *GlobalAllocatorOwner != M.PackageName)
+                auto AllocId = resolveGlobalAllocatorIdentity(Store, ContractSession, ParticipatingPackages, Target);
+                if (!AllocId)
                 {
-                    return std::unexpected(ProgramLinkConflict{"globalAllocator", "multiple packages define @globalAllocator: '" + *GlobalAllocatorOwner + "' and '" + M.PackageName + "'"});
+                    return std::unexpected(std::move(AllocId.error()));
                 }
-                GlobalAllocatorOwner = M.PackageName;
+                if (GlobalAllocatorOwner.has_value() && GlobalAllocatorOwner->second != *AllocId)
+                {
+                    return std::unexpected(ProgramLinkConflict{"globalAllocator", "multiple packages define distinct @globalAllocator declarations: '" + GlobalAllocatorOwner->first + "' and '" + M.PackageName + "'"});
+                }
+                GlobalAllocatorOwner = std::make_pair(M.PackageName, std::move(*AllocId));
             }
 
             // 4. Companion artifact SHA-256, machine feature subset, PIC check, native imports, and compiler support.
@@ -212,14 +356,14 @@ namespace ink::inkmeta
                 {
                     if (!TargetFeats.contains(ReqFeat))
                     {
-                        return std::unexpected(ProgramLinkConflict{M.PackageName, "companion artifact '" + Art.RelativePath + "' requires machine feature '" + ReqFeat + "' not enabled on target"});
+                        return std::unexpected(makeLinkMetaError(MetaErrorKind::IncompatibleDependency, Store.artifactPath(), "companion artifact '" + Art.RelativePath + "' in package '" + M.PackageName + "' requires machine feature '" + ReqFeat + "' not enabled on target"));
                     }
                 }
                 if (RequirePic && (Art.Kind == CompanionArtifactKind::ObjectFile || Art.Kind == CompanionArtifactKind::StaticArchive))
                 {
                     if (!isPicCompatibleRelocModel(Art.RelocModel, Target))
                     {
-                        return std::unexpected(ProgramLinkConflict{M.PackageName, "companion artifact '" + Art.RelativePath + "' has non-PIC relocation model '" + Art.RelocModel + "' but PIC is required"});
+                        return std::unexpected(makeLinkMetaError(MetaErrorKind::IncompatibleDependency, Store.artifactPath(), "companion artifact '" + Art.RelativePath + "' in package '" + M.PackageName + "' has non-PIC relocation model '" + Art.RelocModel + "' but PIC is required"));
                     }
                 }
                 if (!Store.artifactPath().empty() && Store.artifactPath() != "<memory>")
@@ -247,21 +391,35 @@ namespace ink::inkmeta
 
                 for (const auto& Support : Art.RequiredCompilerSupport)
                 {
-                    if (auto Valid = wire::validatePhysicalContractBytes(Support.PhysicalContract, true, Store.artifactPath()); !Valid)
+                    if (auto Valid = validateCompilerSupportEntry(Target, Support, Store.artifactPath()); !Valid)
                     {
                         return std::unexpected(std::move(Valid.error()));
                     }
-                    LinkClaimsByName[Support.HelperName].push_back({M.PackageName, LinkSymbolClaim::Origin::CompilerSupport, true, {}, Support.PhysicalContract});
+                    LinkClaimsByName[Support.HelperName].push_back({M.PackageName, LinkSymbolClaim::Origin::CompilerSupport, true, {}, Support.PhysicalContract, {}, std::nullopt});
                 }
 
                 for (const auto& Native : Art.NativeImports)
                 {
                     if (const auto It = NativeImportBySymbol.find(Native.SymbolName); It != NativeImportBySymbol.end())
                     {
-                        const auto& Prev = It->second.second;
-                        if (Prev.ProviderKind != Native.ProviderKind || Prev.LibraryName != Native.LibraryName)
+                        auto& Prev = It->second.second;
+                        if (Prev.ProviderKind != Native.ProviderKind)
                         {
                             return std::unexpected(ProgramLinkConflict{Native.SymbolName, "conflicting native provider binding for '" + Native.SymbolName + "' between packages '" + It->second.first + "' and '" + M.PackageName + "'"});
+                        }
+                        if (Prev.LibraryName != Native.LibraryName)
+                        {
+                            if (Prev.ProviderKind == target::NativeProviderKind::Static && (Prev.LibraryName.empty() || Native.LibraryName.empty()))
+                            {
+                                if (Prev.LibraryName.empty())
+                                {
+                                    Prev.LibraryName = Native.LibraryName;
+                                }
+                            }
+                            else
+                            {
+                                return std::unexpected(ProgramLinkConflict{Native.SymbolName, "conflicting native provider library for '" + Native.SymbolName + "' between packages '" + It->second.first + "' and '" + M.PackageName + "'"});
+                            }
                         }
                     }
                     else
@@ -293,7 +451,7 @@ namespace ink::inkmeta
                 }
             }
 
-            // 6. Cross-package CompactSymbol collision check.
+            // 6. Cross-package CompactSymbol name recomputation and collision check.
             auto Compacts = Store.readAllCompactSymbols();
             if (!Compacts)
             {
@@ -301,6 +459,21 @@ namespace ink::inkmeta
             }
             for (const auto& C : *Compacts)
             {
+                if (!C.MangledSymbolName.starts_with(core::symbol::Prefix))
+                {
+                    return std::unexpected(makeLinkMetaError(MetaErrorKind::InvalidRecordPayload, Store.artifactPath(), "CompactSymbol '" + C.MangledSymbolName + "' lacks _INKv2_ prefix"));
+                }
+                const std::string_view AfterPrefix = std::string_view(C.MangledSymbolName).substr(core::symbol::Prefix.size());
+                const std::size_t SepPos = AfterPrefix.find('_');
+                if (SepPos == std::string_view::npos)
+                {
+                    return std::unexpected(makeLinkMetaError(MetaErrorKind::InvalidRecordPayload, Store.artifactPath(), "malformed CompactSymbol name '" + C.MangledSymbolName + "'"));
+                }
+                const std::string_view KindTag = AfterPrefix.substr(0U, SepPos);
+                if (!core::symbol::parseKindTag(KindTag).has_value() || C.CanonicalPayload.size() <= core::symbol::InlineLimit || sema::SymbolMangler::formatInkInternalSymbol(KindTag, C.CanonicalPayload) != C.MangledSymbolName)
+                {
+                    return std::unexpected(makeLinkMetaError(MetaErrorKind::InvalidRecordPayload, Store.artifactPath(), "CompactSymbol '" + C.MangledSymbolName + "' does not match recomputed symbol from CanonicalPayload"));
+                }
                 if (const auto It = CompactByMangled.find(C.MangledSymbolName); It != CompactByMangled.end())
                 {
                     if (It->second.second != C.CanonicalPayload)
@@ -314,7 +487,7 @@ namespace ink::inkmeta
                 }
             }
 
-            // 7. InstanceStartup consistency across packages.
+            // 7. InstanceStartup consistency across packages (including TargetDeclKey).
             auto Startup = Store.readStartupManifest();
             if (!Startup)
             {
@@ -328,7 +501,7 @@ namespace ink::inkmeta
                     bool Equal = (Prev.CanonicalModulePath == Plan.CanonicalModulePath && Prev.Actions.size() == Plan.Actions.size());
                     for (std::size_t I = 0U; Equal && I < Plan.Actions.size(); ++I)
                     {
-                        Equal = (Prev.Actions[I].ExpandedOrder == Plan.Actions[I].ExpandedOrder && Prev.Actions[I].MangledActionSymbol == Plan.Actions[I].MangledActionSymbol && Prev.Actions[I].Priority == Plan.Actions[I].Priority);
+                        Equal = (Prev.Actions[I].TargetDeclKey == Plan.Actions[I].TargetDeclKey && Prev.Actions[I].ExpandedOrder == Plan.Actions[I].ExpandedOrder && Prev.Actions[I].MangledActionSymbol == Plan.Actions[I].MangledActionSymbol && Prev.Actions[I].Priority == Plan.Actions[I].Priority);
                     }
                     if (!Equal)
                     {
@@ -362,14 +535,14 @@ namespace ink::inkmeta
                     }
                     ContractSession.emplace(std::move(*Opened));
                 }
-                auto Contract = recoverPhysicalContractInSession(ContractSession->session(), Store, Sym);
-                if (!Contract)
+                auto Recovered = recoverPhysicalContractInSession(ContractSession->session(), Store, Sym);
+                if (!Recovered)
                 {
-                    return std::unexpected(std::move(Contract.error()));
+                    return std::unexpected(std::move(Recovered.error()));
                 }
-                const bool IsFunc = (Sym.SymbolKind == RuntimeSymbolKind::Function);
+                const bool IsFunc = (Sym.SymbolKind == RuntimeSymbolKind::Function || Sym.SymbolKind == RuntimeSymbolKind::ClosureEntry);
                 const auto Origin = Sym.FfiDirection == RuntimeFfiDirection::Export ? LinkSymbolClaim::Origin::Export : LinkSymbolClaim::Origin::Import;
-                LinkClaimsByName[Sym.MangledSymbolName].push_back({M.PackageName, Origin, IsFunc, {}, std::move(*Contract)});
+                LinkClaimsByName[Sym.MangledSymbolName].push_back({M.PackageName, Origin, IsFunc, {}, std::move(Recovered->PhysicalContract), std::move(Recovered->TypeKeyBytes), Sym.IsReadonly});
             }
 
             auto GenSyms = Store.readAllGeneratedLinkSymbols();
@@ -384,7 +557,7 @@ namespace ink::inkmeta
                 {
                     return std::unexpected(std::move(Valid.error()));
                 }
-                LinkClaimsByName[Gen.FinalSymbolName].push_back({M.PackageName, Gen.ProviderRole == GeneratedLinkSymbol::Role::AllocatorBridge ? LinkSymbolClaim::Origin::AllocatorBridge : LinkSymbolClaim::Origin::Generated, IsFunc, Gen.DefinitionKey, Gen.PhysicalContract});
+                LinkClaimsByName[Gen.FinalSymbolName].push_back({M.PackageName, Gen.ProviderRole == GeneratedLinkSymbol::Role::AllocatorBridge ? LinkSymbolClaim::Origin::AllocatorBridge : LinkSymbolClaim::Origin::Generated, IsFunc, Gen.DefinitionKey, Gen.PhysicalContract, {}, std::nullopt});
             }
         }
 
@@ -399,8 +572,11 @@ namespace ink::inkmeta
             const LinkSymbolClaim* FirstHelper = nullptr;
             const LinkSymbolClaim* FirstRegular = nullptr;
             std::optional<std::size_t> ExportIndex;
+            std::optional<std::size_t> ImportIndex;
             std::optional<std::size_t> GeneratedIndex;
             std::optional<std::size_t> AllocBridgeIndex;
+            std::vector<sema::FfiSymbolSignature> ExplicitFfiSigs;
+            std::vector<std::size_t> ExplicitFfiClaimIndices;
             for (std::size_t I = 0U; I < Claims.size(); ++I)
             {
                 const auto& C = Claims[I];
@@ -430,6 +606,11 @@ namespace ink::inkmeta
                         return std::unexpected(ProgramLinkConflict{SymName, "incompatible physical ABI contract for link symbol '" + SymName + "' between packages '" + FirstRegular->PackageName + "' and '" + C.PackageName + "'"});
                     }
                 }
+                if (C.OriginKind == LinkSymbolClaim::Origin::Export || C.OriginKind == LinkSymbolClaim::Origin::Import)
+                {
+                    ExplicitFfiSigs.push_back({C.OriginKind == LinkSymbolClaim::Origin::Export, C.TypeKeyBytes, C.IsReadonly});
+                    ExplicitFfiClaimIndices.push_back(I);
+                }
                 if (C.OriginKind == LinkSymbolClaim::Origin::Export)
                 {
                     if (ExportIndex.has_value())
@@ -437,6 +618,13 @@ namespace ink::inkmeta
                         return std::unexpected(ProgramLinkConflict{SymName, "duplicate exported link symbol '" + SymName + "' defined by packages '" + Claims[*ExportIndex].PackageName + "' and '" + C.PackageName + "'"});
                     }
                     ExportIndex = I;
+                }
+                else if (C.OriginKind == LinkSymbolClaim::Origin::Import)
+                {
+                    if (!ImportIndex.has_value())
+                    {
+                        ImportIndex = I;
+                    }
                 }
                 else if (C.OriginKind == LinkSymbolClaim::Origin::Generated)
                 {
@@ -455,6 +643,23 @@ namespace ink::inkmeta
                     AllocBridgeIndex = I;
                 }
             }
+            if (ExplicitFfiSigs.size() > 1U)
+            {
+                if (const auto Conflict = sema::FfiSymbolConflictChecker::checkGroup(ExplicitFfiSigs))
+                {
+                    const std::string& PkgA = Claims[ExplicitFfiClaimIndices.front()].PackageName;
+                    const std::string& PkgB = Claims[ExplicitFfiClaimIndices[Conflict->second]].PackageName;
+                    switch (Conflict->first)
+                    {
+                    case sema::FfiConflictKind::ImportExport:
+                        return std::unexpected(ProgramLinkConflict{SymName, "explicit FFI import collides with export for link symbol '" + SymName + "' between packages '" + PkgA + "' and '" + PkgB + "'"});
+                    case sema::FfiConflictKind::DuplicateExport:
+                        return std::unexpected(ProgramLinkConflict{SymName, "duplicate exported link symbol '" + SymName + "' defined by packages '" + PkgA + "' and '" + PkgB + "'"});
+                    case sema::FfiConflictKind::IncompatibleImports:
+                        return std::unexpected(ProgramLinkConflict{SymName, "incompatible FFI imports for link symbol '" + SymName + "' between packages '" + PkgA + "' and '" + PkgB + "'"});
+                    }
+                }
+            }
             if (FirstHelper != nullptr && FirstRegular != nullptr)
             {
                 const auto Helper = hir::TargetHelperTable::findHelper(Target, SymName);
@@ -463,13 +668,30 @@ namespace ink::inkmeta
                     return std::unexpected(ProgramLinkConflict{SymName, "incompatible physical ABI contract between compiler support helper and link symbol '" + SymName + "' in package '" + FirstRegular->PackageName + "'"});
                 }
             }
-            if (ExportIndex.has_value() && (GeneratedIndex.has_value() || AllocBridgeIndex.has_value()))
+            if ((ExportIndex.has_value() || ImportIndex.has_value()) && (GeneratedIndex.has_value() || AllocBridgeIndex.has_value()))
             {
-                return std::unexpected(ProgramLinkConflict{SymName, "explicitly exported symbol '" + SymName + "' collides with compiler-generated link symbol"});
+                return std::unexpected(ProgramLinkConflict{SymName, "explicit FFI symbol '" + SymName + "' collides with compiler-generated link symbol"});
             }
             if (GeneratedIndex.has_value() && AllocBridgeIndex.has_value())
             {
                 return std::unexpected(ProgramLinkConflict{SymName, "generated symbol '" + SymName + "' collides with allocator bridge symbol"});
+            }
+        }
+
+        // 10. Windows COFF DLL import slot (__imp_<name>) collision check (driver.md#arch-codegen-link-symbols).
+        if (Target.os() == target::TargetOS::Windows)
+        {
+            for (const auto& [SymName, NativeEntry] : NativeImportBySymbol)
+            {
+                if (NativeEntry.second.ProviderKind != target::NativeProviderKind::Dylib)
+                {
+                    continue;
+                }
+                const std::string ImpSlotName = "__imp_" + SymName;
+                if (const auto It = LinkClaimsByName.find(ImpSlotName); It != LinkClaimsByName.end() && !It->second.empty())
+                {
+                    return std::unexpected(ProgramLinkConflict{ImpSlotName, "COFF DLL import slot '" + ImpSlotName + "' for package '" + NativeEntry.first + "' collides with link symbol in package '" + It->second.front().PackageName + "'"});
+                }
             }
         }
 

@@ -13,6 +13,7 @@
 #include "ink/inkmeta/container_reader.h"
 #include "ink/inkmeta/manifest_lite.h"
 #include "ink/sema/diagnostics/lint_registry.h"
+#include "ink/toolchain/formats/json_mini.h"
 
 #include <algorithm>
 #include <atomic>
@@ -168,7 +169,7 @@ namespace ink::toolchain::workspace
         Opts.SessionOptions.Cancel = Options.Cancel;
         Opts.SessionOptions.CurrentPackageName = Node.Manifest.Name;
         Opts.SessionOptions.PackageSemVer = Node.Manifest.Version.toString();
-        Opts.SessionOptions.PackageRootDir = Node.Manifest.RootDir;
+        Opts.SessionOptions.PackageRootDir = Opts.PackageRootDir;
         Opts.SessionOptions.IsExecutableRoot = IsExecutableRoot;
         Opts.SessionOptions.IsUnitTestBuild = IsUnitTestBuild;
         Opts.SessionOptions.Mode = toSemaBootstrapMode(Node.BootstrapMode);
@@ -178,7 +179,7 @@ namespace ink::toolchain::workspace
             Opts.SessionOptions.PackageFileAccess.emplace(Pkg, sema::PackageFilePermission{Grant.AllowComptimeAbsIo, Grant.AllowComptimeOutsideIo});
         }
         Opts.SessionOptions.LintOverrides = Options.LintOverrides;
-        Opts.SessionOptions.PackageResourceRoots.emplace(Node.Manifest.Name, Node.Manifest.RootDir);
+        Opts.SessionOptions.PackageResourceRoots.emplace(Node.Manifest.Name, Opts.PackageRootDir);
 
         const std::vector<std::uint32_t> Closure = Graph.transitiveClosure(Node.NodeIndex);
         const std::unordered_set<std::uint32_t> DirectSet(Node.DirectDepIndices.begin(), Node.DirectDepIndices.end());
@@ -207,8 +208,10 @@ namespace ink::toolchain::workspace
             }
             else if (!DepNode.isPrebuilt())
             {
-                Opts.DependencyResourceRoots.PackageNameToDirectory.emplace(DepNode.Manifest.Name, DepNode.Manifest.RootDir);
-                Opts.SessionOptions.PackageResourceRoots.emplace(DepNode.Manifest.Name, DepNode.Manifest.RootDir);
+                INK_TRY_ASSIGN(const auto DepSourceRoot, packageSourceRoot(DepNode.Manifest.RootDir, DepNode.Manifest.SourceRootRelPath));
+                const std::string DepRootUtf8 = utf8Path(DepSourceRoot);
+                Opts.DependencyResourceRoots.PackageNameToDirectory.emplace(DepNode.Manifest.Name, DepRootUtf8);
+                Opts.SessionOptions.PackageResourceRoots.emplace(DepNode.Manifest.Name, DepRootUtf8);
             }
         }
         if (ActiveSysroot.has_value())
@@ -1333,5 +1336,82 @@ namespace ink::toolchain::workspace
             FinalResult.Outcomes.push_back(std::move(Rec.Outcome));
         }
         return FinalResult;
+    }
+
+    std::string formatBuildSummaryJson(std::string_view Command, const WorkspaceGraph& Graph, std::string_view TargetDir, const BuildExecutionResult& ExecResult, bool Succeeded)
+    {
+        using formats::JsonArray;
+        using formats::JsonObject;
+        using formats::JsonValue;
+
+        JsonArray Artifacts;
+        Artifacts.reserve(ExecResult.Outcomes.size());
+        for (const auto& Outcome : ExecResult.Outcomes)
+        {
+            JsonObject Item;
+            Item["package"] = JsonValue{Outcome.PackageName};
+            std::string KindLabel = Outcome.IsExecutableRoot ? "bin" : "lib";
+            if (Outcome.NodeIndex < Graph.Nodes.size())
+            {
+                switch (Graph.Nodes[Outcome.NodeIndex].Manifest.Kind)
+                {
+                case driver::CrateType::Bin:
+                    KindLabel = "bin";
+                    break;
+                case driver::CrateType::Lib:
+                    KindLabel = "lib";
+                    break;
+                case driver::CrateType::StaticLib:
+                    KindLabel = "staticlib";
+                    break;
+                case driver::CrateType::Dylib:
+                    KindLabel = "dylib";
+                    break;
+                case driver::CrateType::Obj:
+                    KindLabel = "obj";
+                    break;
+                }
+            }
+            Item["kind"] = JsonValue{KindLabel};
+            Item["executable_root"] = JsonValue{Outcome.IsExecutableRoot};
+            Item["succeeded"] = JsonValue{Outcome.Succeeded};
+            Item["reused_from_cache"] = JsonValue{Outcome.ReusedFromCache};
+            Item["duration_us"] = JsonValue{static_cast<std::int64_t>(Outcome.DurationMicros)};
+            if (!Outcome.OutputInkMetaPath.empty())
+            {
+                Item["inkmeta"] = JsonValue{Outcome.OutputInkMetaPath};
+            }
+            if (!Outcome.OutputCodeArtifactPath.empty())
+            {
+                Item["object"] = JsonValue{Outcome.OutputCodeArtifactPath};
+            }
+            if (Outcome.FinalLinkedArtifactPath.has_value() && !Outcome.FinalLinkedArtifactPath->empty())
+            {
+                Item["artifact"] = JsonValue{*Outcome.FinalLinkedArtifactPath};
+            }
+            if (!Outcome.LinkedArtifacts.empty())
+            {
+                JsonArray Linked;
+                Linked.reserve(Outcome.LinkedArtifacts.size());
+                for (const auto& Path : Outcome.LinkedArtifacts)
+                {
+                    Linked.push_back(JsonValue{Path});
+                }
+                Item["linked_artifacts"] = JsonValue{std::move(Linked)};
+            }
+            Artifacts.push_back(JsonValue{std::move(Item)});
+        }
+
+        JsonObject Root;
+        Root["kind"] = JsonValue{std::string("build_summary")};
+        Root["command"] = JsonValue{std::string(Command)};
+        Root["workspace_root"] = JsonValue{Graph.RootSpec.WorkspaceRootDir};
+        Root["target_dir"] = JsonValue{std::string(TargetDir)};
+        Root["target_triple"] = JsonValue{Graph.EffectiveTarget.NormalizedTriple};
+        Root["profile"] = JsonValue{Graph.EffectiveProfile.Name};
+        Root["cancelled"] = JsonValue{ExecResult.Cancelled};
+        Root["succeeded"] = JsonValue{Succeeded};
+        Root["artifacts"] = JsonValue{std::move(Artifacts)};
+        return formats::serializeJson(JsonValue{std::move(Root)}, false);
     }
 } // namespace ink::toolchain::workspace

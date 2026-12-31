@@ -266,7 +266,7 @@ public struct ThreadPool {
 }
 ```
 
-`ThreadPool` 使用指定数量的工作线程，零线程触发运行期陷阱。`submit` 接管输入并保留池的使用权，首次驱动才排队。池句柄释放不使已交付的任务失效。工作线程取出输入，按值调用同步入口一次，将结果交回[所属执行器](../semantic/11-coroutines-and-async.md#async-execution)。多项输入可用元组。等待期间所属执行器仍可推进其他任务。
+`ThreadPool` 使用指定数量的工作线程，零线程触发运行期陷阱。`submit` 校验 `entry != nullptr`（传入空函数指针立即触发运行期陷阱），接管输入并保留池的使用权，首次驱动才排队。池句柄释放不使已交付的任务失效。工作线程取出输入，按值调用同步入口一次，将结果交回[所属执行器](../semantic/11-coroutines-and-async.md#async-execution)。多项输入可用元组。等待期间所属执行器仍可推进其他任务。
 
 - **取消**。尚未开始调用时可撤回，已经进入同步入口则等待它返回，按[取消清理](../semantic/11-coroutines-and-async.md#async-cleanup)处理未交付结果。没有强制中断线程的操作。
 - **跨线程交付**。调用者负责保证入口、输入、结果及其间接依赖允许在相应线程访问、转移和清理。跨线程通知端同样适用。移出成功不能证明线程安全。违反[线程归属](../semantic/11-coroutines-and-async.md#async-execution)、[借用寿命](../semantic/03-memory-and-ownership.md#escape-ub-contract)和[并发内存模型](../semantic/01-basic-concepts.md#basic-memory-model)的行为由对应规则判定。不对普通类型递归推导跨线程能力。

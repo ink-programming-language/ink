@@ -6,6 +6,7 @@
 #include "ink/core/support/macro_utils.h"
 #include "ink/core/support/native_path.h"
 #include "ink/hir/types.h"
+#include "ink/sema/comptime/comptime_value.h"
 #include "ink/sema/session/module_interface.h"
 #include "ink/sema/session/sem_decl.h"
 
@@ -44,6 +45,136 @@ namespace ink::codegen
             std::string Dir(DisplayPath.substr(0U, Slash));
             std::string File(DisplayPath.substr(Slash + 1U));
             return {File.empty() ? std::string("<unknown>") : std::move(File), Dir.empty() ? std::string(".") : std::move(Dir)};
+        }
+
+        std::string_view stripLlvmLiteralPrefix(std::string_view Name) noexcept
+        {
+            if (!Name.empty() && Name.front() == '\x01')
+            {
+                return Name.substr(1U);
+            }
+            return Name;
+        }
+
+        std::string formatDebugTypeName(const sema::SemaSession& Session, hir::TypeId Type, unsigned Depth = 0U);
+
+        std::string formatDebugGenericArg(const sema::SemaSession& Session, const hir::GenericArg& Arg, unsigned Depth)
+        {
+            if (Depth >= 8U)
+            {
+                return "...";
+            }
+            switch (Arg.kind())
+            {
+            case hir::GenericArgKind::Type:
+                return formatDebugTypeName(Session, Arg.typeArg(), Depth + 1U);
+            case hir::GenericArgKind::Value:
+                {
+                    const auto Id = Arg.valueArg();
+                    if (Id.valid() && Id.Index < Session.constValPool().size())
+                    {
+                        const auto& Entry = Session.constValPool().get(Id);
+                        if (Entry.Kind == sema::ComptimeValueKind::SignedInt)
+                        {
+                            if (const auto SignedVal = Entry.intValue().tryGetInt64(); SignedVal.has_value())
+                            {
+                                return std::to_string(*SignedVal);
+                            }
+                        }
+                        if (Entry.Kind == sema::ComptimeValueKind::UnsignedInt)
+                        {
+                            if (const auto UnsignedVal = Entry.intValue().tryGetUInt64(); UnsignedVal.has_value())
+                            {
+                                return std::to_string(*UnsignedVal);
+                            }
+                        }
+                        if (Entry.Kind == sema::ComptimeValueKind::Bool)
+                        {
+                            return Entry.boolValue() ? "true" : "false";
+                        }
+                    }
+                    return "val#" + std::to_string(Id.Index);
+                }
+            case hir::GenericArgKind::Pack:
+                {
+                    std::string Out;
+                    const auto Elems = Arg.packElements();
+                    for (std::size_t I = 0U; I < Elems.size(); ++I)
+                    {
+                        if (I > 0U)
+                        {
+                            Out.append(", ");
+                        }
+                        Out.append(formatDebugGenericArg(Session, Elems[I], Depth + 1U));
+                    }
+                    return Out;
+                }
+            }
+            return "?";
+        }
+
+        std::string formatDebugTypeName(const sema::SemaSession& Session, hir::TypeId Type, unsigned Depth)
+        {
+            if (!Type.valid() || !Session.typeTable().contains(Type))
+            {
+                return "unknown";
+            }
+            if (Depth >= 8U)
+            {
+                return "...";
+            }
+            const auto& Info = Session.typeTable().get(Type);
+            if (const std::string_view Builtin = hir::TypeTable::builtinName(Info); !Builtin.empty())
+            {
+                return std::string(Builtin);
+            }
+            switch (Info.Kind)
+            {
+            case hir::SemTypeKind::Pointer:
+                return std::string(Info.IsConstQual ? "*const " : "*") + formatDebugTypeName(Session, Info.ElementType, Depth + 1U);
+            case hir::SemTypeKind::Reference:
+                return std::string(Info.IsConstQual ? "&const " : "&") + formatDebugTypeName(Session, Info.ElementType, Depth + 1U);
+            case hir::SemTypeKind::Slice:
+                return std::string(Info.IsConstQual ? "slice<" : "mut_slice<") + formatDebugTypeName(Session, Info.ElementType, Depth + 1U) + ">";
+            case hir::SemTypeKind::Array:
+                return "array<" + formatDebugTypeName(Session, Info.ElementType, Depth + 1U) + ", " + std::to_string(Info.ArrayCount) + ">";
+            case hir::SemTypeKind::Tuple:
+                {
+                    std::string Out = "tuple<";
+                    for (std::size_t I = 0U; I < Info.TupleElements.size(); ++I)
+                    {
+                        if (I > 0U)
+                        {
+                            Out.append(", ");
+                        }
+                        Out.append(formatDebugTypeName(Session, Info.TupleElements[I], Depth + 1U));
+                    }
+                    Out.push_back('>');
+                    return Out;
+                }
+            case hir::SemTypeKind::Nominal:
+            case hir::SemTypeKind::NominalInstance:
+                {
+                    const auto* Header = Info.NominalDef.valid() ? Session.findLoadedDeclHeader(Info.NominalDef) : nullptr;
+                    std::string Name = (Header != nullptr && Header->Name != core::NAME_None) ? std::string(core::NamePool::instance().text(Header->Name)) : ("nominal." + std::to_string(Type.Index));
+                    if (Info.Kind == hir::SemTypeKind::NominalInstance && Info.InstanceKey != nullptr && !Info.InstanceKey->CanonicalArgs.empty())
+                    {
+                        Name.push_back('<');
+                        for (std::size_t I = 0U; I < Info.InstanceKey->CanonicalArgs.size(); ++I)
+                        {
+                            if (I > 0U)
+                            {
+                                Name.append(", ");
+                            }
+                            Name.append(formatDebugGenericArg(Session, Info.InstanceKey->CanonicalArgs[I], Depth + 1U));
+                        }
+                        Name.push_back('>');
+                    }
+                    return Name;
+                }
+            default:
+                return "type#" + std::to_string(Type.Index);
+            }
         }
 
         unsigned dwarfEncodingForBuiltin(hir::SemTypeKind Kind) noexcept
@@ -260,7 +391,7 @@ namespace ink::codegen
         {
             SpFlags |= llvm::DISubprogram::SPFlagOptimized;
         }
-        llvm::DISubprogram* Sp = Builder->createFunction(Scope, DisplayName, Fn.getName(), File, Pos.Line, FnType, Pos.Line, llvm::DINode::FlagPrototyped, SpFlags);
+        llvm::DISubprogram* Sp = Builder->createFunction(Scope, DisplayName, stripLlvmLiteralPrefix(Fn.getName()), File, Pos.Line, FnType, Pos.Line, llvm::DINode::FlagPrototyped, SpFlags);
         Fn.setSubprogram(Sp);
         return Sp;
     }
@@ -287,7 +418,7 @@ namespace ink::codegen
         {
             SpFlags |= llvm::DISubprogram::SPFlagOptimized;
         }
-        llvm::DISubprogram* Sp = Builder->createFunction(File, Name, Fn.getName(), File, Pos.Line, FnType, Pos.Line, llvm::DINode::FlagArtificial, SpFlags);
+        llvm::DISubprogram* Sp = Builder->createFunction(File, Name, stripLlvmLiteralPrefix(Fn.getName()), File, Pos.Line, FnType, Pos.Line, llvm::DINode::FlagArtificial, SpFlags);
         Fn.setSubprogram(Sp);
         return Sp;
     }
@@ -308,7 +439,7 @@ namespace ink::codegen
                 const auto* Parent = Session.findHirOrigin(*Orig->Parent);
                 if (Parent != nullptr && Parent->Source.valid())
                 {
-                    InlinedAt = locationFor(Scope, Parent->Source, Parent->Span, Parent->Parent.value_or(hir::HirOriginId{}));
+                    InlinedAt = locationFor(Scope, Parent->Source, Parent->Span, *Orig->Parent);
                 }
             }
         }
@@ -400,7 +531,7 @@ namespace ink::codegen
             {
                 llvm::DIType* U8PtrTy = Builder->createPointerType(u8DebugType(), PtrBits, PtrAlignBits);
                 auto* DataMember = Builder->createMemberType(CompileUnit, "data", FallbackFile, 0U, PtrBits, PtrAlignBits, 0U, llvm::DINode::FlagZero, U8PtrTy);
-                auto* LenMember = Builder->createMemberType(CompileUnit, "tagged_len", FallbackFile, 0U, PtrBits, PtrAlignBits, PtrBits, llvm::DINode::FlagZero, usizeDebugType());
+                auto* LenMember = Builder->createMemberType(CompileUnit, "taggedLen", FallbackFile, 0U, PtrBits, PtrAlignBits, PtrBits, llvm::DINode::FlagZero, usizeDebugType());
                 return Builder->createStructType(CompileUnit, "string", FallbackFile, 0U, PtrBits * 2U, PtrAlignBits, llvm::DINode::FlagZero, nullptr, Builder->getOrCreateArray({DataMember, LenMember}));
             }
         case hir::SemTypeKind::Pointer:
@@ -483,12 +614,7 @@ namespace ink::codegen
         case hir::SemTypeKind::NominalInstance:
             {
                 const auto* Header = Info.NominalDef.valid() ? Session.findLoadedDeclHeader(Info.NominalDef) : nullptr;
-                std::string Name = (Header != nullptr && Header->Name != core::NAME_None) ? std::string(core::NamePool::instance().text(Header->Name)) : ("nominal." + std::to_string(Type.Index));
-                if (Info.Kind == hir::SemTypeKind::NominalInstance && Header != nullptr && Header->Name != core::NAME_None)
-                {
-                    Name.push_back('#');
-                    Name.append(std::to_string(Type.Index));
-                }
+                std::string Name = formatDebugTypeName(Session, Type);
                 llvm::DIFile* File = Header != nullptr ? getOrCreateFile(Header->Origin.Source) : FallbackFile;
                 const LineCol Pos = Header != nullptr ? resolveLineColumn(Header->Origin.Source, Header->Origin.Span) : LineCol{};
                 llvm::DIScope* Scope = Header != nullptr ? getOrCreateModuleScope(sema::ModuleId{Header->Def.ModuleIndex}) : static_cast<llvm::DIScope*>(CompileUnit);
@@ -555,6 +681,33 @@ namespace ink::codegen
             return;
         }
         Builder->insertDeclare(Storage, Var, Builder->createExpression(), Loc, IrBuilder.GetInsertBlock());
+    }
+
+    void DebugInfoEmitter::attachGlobalVariable(llvm::GlobalVariable& GV, const hir::HirGlobalVar& Global)
+    {
+        if (!isFull() || GV.isDeclaration())
+        {
+            return;
+        }
+        const auto* Header = Global.GlobalDef.valid() ? Session.findLoadedDeclHeader(Global.GlobalDef) : nullptr;
+        const std::string Name = (Header != nullptr && Header->Name != core::NAME_None) ? std::string(core::NamePool::instance().text(Header->Name)) : std::string(stripLlvmLiteralPrefix(GV.getName()));
+        if (Name.empty())
+        {
+            return;
+        }
+        llvm::DIType* DiType = getOrCreateType(Global.Type);
+        if (DiType == nullptr)
+        {
+            return;
+        }
+        const core::SourceId Src = Header != nullptr ? Header->Origin.Source : core::SourceId{};
+        const core::SourceRange Span = Header != nullptr ? Header->Origin.Span : core::SourceRange{};
+        llvm::DIFile* File = getOrCreateFile(Src);
+        const LineCol Pos = resolveLineColumn(Src, Span);
+        llvm::DIScope* Scope = Header != nullptr ? getOrCreateModuleScope(sema::ModuleId{Header->Def.ModuleIndex}) : static_cast<llvm::DIScope*>(CompileUnit);
+        const std::string_view LinkageName = stripLlvmLiteralPrefix(GV.getName());
+        auto* Expr = Builder->createGlobalVariableExpression(Scope, Name, LinkageName, File, Pos.Line, DiType, GV.hasLocalLinkage());
+        GV.addDebugInfo(Expr);
     }
 
     void DebugInfoEmitter::finalize()

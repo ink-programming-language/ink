@@ -4,6 +4,7 @@
 #include "ink/codegen/codegen_options.h"
 #include "ink/core/config/request_config.h"
 #include "ink/core/diagnostic/diagnostic.h"
+#include "ink/core/support/generation_lease.h"
 #include "ink/core/support/native_path.h"
 #include "ink/core/syntax/syntax_kinds.h"
 #include "ink/target/target_context.h"
@@ -22,11 +23,6 @@
 #include <string_view>
 #include <variant>
 #include <vector>
-
-namespace ink::toolchain::manager
-{
-    class SysrootGenerationLease;
-}
 
 namespace ink::toolchain::driver
 {
@@ -202,6 +198,8 @@ namespace ink::toolchain::driver
             std::string NormalizedTriple;
             bool RequireTargetLibDir = false;
             std::optional<DriverBootstrapMode> BootstrapMode;
+            bool HasExplicitBuiltin = false;
+            bool HasExplicitCore = false;
             bool RequireRuntimeLib = false;
     };
 
@@ -214,7 +212,20 @@ namespace ink::toolchain::driver
             std::optional<std::filesystem::path> CoreInkMetaPath;
             std::optional<std::filesystem::path> RuntimeStaticLibPath;
             std::vector<std::pair<std::string, std::filesystem::path>> StdPackages;
-            std::shared_ptr<const manager::SysrootGenerationLease> Generation;
+            std::vector<std::pair<std::string, std::filesystem::path>> CompilerSupportLibs;
+            std::shared_ptr<const core::SysrootGenerationLease> Generation;
+
+            std::optional<std::filesystem::path> findSupportLib(std::string_view Kind) const
+            {
+                for (const auto& [LibKind, Path] : CompilerSupportLibs)
+                {
+                    if (LibKind == Kind)
+                    {
+                        return Path;
+                    }
+                }
+                return std::nullopt;
+            }
     };
 
     class SysrootLocator final

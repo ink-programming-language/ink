@@ -67,22 +67,42 @@ int main(int Argc, char** Argv)
     ws::WorkspacePlanRegisterOptions WsOpts;
     WsOpts.IncludePackageSelection = false;
     WsOpts.IncludeProfile = false;
-    WsOpts.IncludeFeatures = false;
+    WsOpts.IncludeFeatures = true;
     WsOpts.IncludeBuildControls = false;
     WsOpts.IncludeTargetCpuAndFeatures = false;
     WsOpts.IncludeCodegen = false;
-    WsOpts.IncludeConfigAndLimits = false;
+    WsOpts.IncludeConfigAndLimits = true;
     WsOpts.IncludeLintOverrides = false;
     WsOpts.IncludeLinker = false;
     WsOpts.IncludeTargetDir = false;
     WsOpts.IncludeNativeToolchain = false;
 
-    bool StdioMode = true;
+    bool ExplicitStdio = false;
+    std::optional<std::string> SocketAddr;
+    std::optional<std::string> PipeName;
+    std::uint64_t MemoryLimitMb = 0U;
+    spdlog::level::level_enum LogLevel = spdlog::level::info;
+    bool ExplicitLogLevel = false;
+
+    static constexpr ink::toolchain::cli::Choice<spdlog::level::level_enum> LogLevels[] = {
+        {"trace", spdlog::level::trace},
+        {"debug", spdlog::level::debug},
+        {"info", spdlog::level::info},
+        {"warn", spdlog::level::warn},
+        {"error", spdlog::level::err},
+    };
+
     ink::toolchain::cli::OptionParser Parser("Usage: ink-lsp [OPTIONS]");
     ink::toolchain::cli::registerCommonOptions(Parser, Common);
     ws::registerWorkspacePlanOptions(Parser, ServerOpts.EnvOptions, PlanState, WsOpts);
-    Parser.flag("--stdio", StdioMode, "Communicate using LSP JSON-RPC over stdin/stdout (default)");
-    Parser.flag("--allow-comptime-io", ServerOpts.AllowComptimeIo, "Allow comptime file I/O permitted by package manifest");
+    Parser.flag("--stdio", ExplicitStdio, "Communicate using LSP JSON-RPC over stdin/stdout (default)");
+    Parser.optionalString("--socket", "<HOST:PORT>", SocketAddr, "Communicate using LSP JSON-RPC over TCP socket");
+    Parser.optionalString("--pipe", "<NAME>", PipeName, "Communicate using LSP JSON-RPC over platform named pipe / Unix socket");
+    Parser.optionalString("--workspace", "<DIR>", ServerOpts.InitialWorkspaceDir, "Initial workspace root directory");
+    Parser.choice("--log-level", "<trace|debug|info|warn|error>", LogLevels, LogLevel, "Set diagnostic log verbosity");
+    Parser.uint32("--worker-threads", "<N>", ServerOpts.WorkerThreads, "Background query worker pool thread count");
+    Parser.uint64("--memory-limit-mb", "<N>", MemoryLimitMb, "Cache memory limit in MiB");
+    Parser.flag("--allow-ide-comptime-io,--allow-comptime-io", ServerOpts.AllowComptimeIo, "Allow comptime file I/O permitted by package manifest");
 
     auto ParseRes = Parser.parse(CliArgs, ink::toolchain::cli::OptionParseOptions{.CaptureDoubleDashTail = false});
     if (!ParseRes)
@@ -93,7 +113,23 @@ int main(int Argc, char** Argv)
     {
         return Fail(ink::toolchain::cli::invalidOption(ParseRes->Positionals.front(), "unexpected positional argument"));
     }
-    static_cast<void>(StdioMode);
+    const int TransportCount = (ExplicitStdio ? 1 : 0) + (SocketAddr.has_value() ? 1 : 0) + (PipeName.has_value() ? 1 : 0);
+    if (TransportCount > 1)
+    {
+        return Fail(ink::toolchain::cli::invalidOption("--stdio/--socket/--pipe", "transport options are mutually exclusive"));
+    }
+    for (const std::string& Arg : CliArgs)
+    {
+        if (Arg == "--log-level" || Arg.starts_with("--log-level="))
+        {
+            ExplicitLogLevel = true;
+            break;
+        }
+    }
+    if (MemoryLimitMb > 0U)
+    {
+        ServerOpts.MemoryLimitBytes = MemoryLimitMb * 1024ULL * 1024ULL;
+    }
 
     if (auto Valid = Common.validate(); !Valid)
     {
@@ -129,11 +165,42 @@ int main(int Argc, char** Argv)
         Log.set_pattern("[%H:%M:%S] %v");
     }
 
-    if (Common.Verbose)
+    if (ExplicitLogLevel)
+    {
+        Log.set_level(LogLevel);
+    }
+    else if (Common.Verbose)
     {
         Log.set_level(spdlog::level::debug);
+    }
+
+    std::unique_ptr<lsp::JsonRpcTransport> Transport;
+    if (SocketAddr.has_value())
+    {
+        auto Res = lsp::createSocketJsonRpcTransport(*SocketAddr);
+        if (!Res)
+        {
+            return Fail(ink::toolchain::cli::invalidOption("--socket", Res.error()));
+        }
+        Transport = std::move(*Res);
+        Log.debug("ink-lsp: connected TCP socket transport {}", *SocketAddr);
+    }
+    else if (PipeName.has_value())
+    {
+        auto Res = lsp::createPipeJsonRpcTransport(*PipeName);
+        if (!Res)
+        {
+            return Fail(ink::toolchain::cli::invalidOption("--pipe", Res.error()));
+        }
+        Transport = std::move(*Res);
+        Log.debug("ink-lsp: connected pipe transport {}", *PipeName);
+    }
+    else
+    {
+        Transport = lsp::createStdioJsonRpcTransport();
         Log.debug("ink-lsp: starting stdio transport");
     }
+
     ide::VirtualFileSystem Vfs;
     ide::AnalysisHost Host(Vfs);
 
@@ -147,10 +214,8 @@ int main(int Argc, char** Argv)
 
     auto LintManager = std::make_shared<ink::toolchain::lint::LintPassManager>();
     ink::toolchain::lint::registerBuiltinLintPasses(*LintManager);
-    Host.setExtraCodeActionProvider([LintManager](const ws::CheckedPackage& Package, std::string_view CanonicalPath, ink::core::SourceRange Range, const ide::DocumentSnapshot& Doc, std::span<const ink::core::Diagnostic> BaseDiagnostics) -> std::vector<ide::CodeAction>
+    Host.setExtraCodeActionProvider([LintManager, &Vfs](const ws::CheckedPackage& Package, std::string_view CanonicalPath, ink::core::SourceRange Range, const ide::DocumentSnapshot& Doc, std::span<const ink::core::Diagnostic> BaseDiagnostics) -> std::vector<ide::CodeAction>
                                     {
-                                        static_cast<void>(Doc);
-                                        static_cast<void>(BaseDiagnostics);
                                         std::vector<const ink::hir::HirModule*> HirMods;
                                         for (const std::string& ModPath : Package.modulePaths())
                                         {
@@ -161,6 +226,7 @@ int main(int Argc, char** Argv)
                                         }
                                         const auto Findings = LintManager->runOnModules(Package.session(), HirMods);
                                         std::vector<ide::CodeAction> Actions;
+                                        const std::string NormCanon = ide::VirtualFileSystem::normalizePath(CanonicalPath);
                                         for (const auto& F : Findings)
                                         {
                                             const std::size_t FB = F.Diag.Span.isValid() ? F.Diag.Span.getBegin().getByteOffset() : 0U;
@@ -171,40 +237,71 @@ int main(int Argc, char** Argv)
                                             {
                                                 continue;
                                             }
+                                            std::optional<std::uint32_t> MatchedDiagIdx;
+                                            for (std::uint32_t I = 0U; I < static_cast<std::uint32_t>(BaseDiagnostics.size()); ++I)
+                                            {
+                                                if (BaseDiagnostics[I].Kind == F.Diag.Kind && BaseDiagnostics[I].Span == F.Diag.Span)
+                                                {
+                                                    MatchedDiagIdx = I;
+                                                    break;
+                                                }
+                                            }
                                             for (const auto& Fix : F.Fixes)
                                             {
-                                                if (!Fix.FileEdits.contains(std::string(CanonicalPath)))
+                                                if (!Fix.FileEdits.contains(std::string(CanonicalPath)) && !Fix.FileEdits.contains(NormCanon))
                                                 {
                                                     continue;
                                                 }
                                                 ide::CodeAction Act;
                                                 Act.Title = Fix.Message + " (" + F.RuleName + ")";
+                                                Act.DiagnosticIndex = MatchedDiagIdx;
                                                 Act.MachineApplicable = Fix.MachineApplicable;
-                                                Act.Edit.FileEdits = Fix.FileEdits;
-                                                Act.Edit.OriginalDocuments.emplace(std::string(CanonicalPath), Doc);
-                                                Actions.push_back(std::move(Act));
+                                                bool AllOriginalsCaptured = true;
+                                                for (const auto& [EditPath, Edits] : Fix.FileEdits)
+                                                {
+                                                    const std::string NormEdit = ide::VirtualFileSystem::normalizePath(EditPath);
+                                                    Act.Edit.FileEdits[NormEdit] = Edits;
+                                                    if (NormEdit == NormCanon)
+                                                    {
+                                                        Act.Edit.OriginalDocuments.emplace(NormEdit, Doc);
+                                                    }
+                                                    else if (auto Cap = Vfs.capture(NormEdit); Cap.has_value())
+                                                    {
+                                                        Act.Edit.OriginalDocuments.emplace(NormEdit, std::move(*Cap));
+                                                    }
+                                                    else
+                                                    {
+                                                        AllOriginalsCaptured = false;
+                                                        break;
+                                                    }
+                                                }
+                                                if (AllOriginalsCaptured)
+                                                {
+                                                    Actions.push_back(std::move(Act));
+                                                }
                                             }
                                         }
                                         return Actions;
                                     });
 
-    // Attempt to resolve workspace upfront if --manifest-path or a nearby ink.toml exists.
+    // Attempt to resolve workspace upfront if --workspace, --manifest-path, or a nearby ink.toml exists.
     auto Cwd = ink::toolchain::cli::currentDirectory();
     if (!Cwd)
     {
         return Fail(Cwd.error());
     }
-    auto GraphRes = ws::WorkspaceResolver::resolve(*Cwd, ServerOpts.EnvOptions);
+    const std::string StartDir = ServerOpts.InitialWorkspaceDir.has_value() ? *ServerOpts.InitialWorkspaceDir : *Cwd;
+    auto GraphRes = ws::WorkspaceResolver::resolve(StartDir, ServerOpts.EnvOptions);
     if (GraphRes)
     {
         Host.configureWorkspace(std::move(*GraphRes), ServerOpts.EnvOptions, ServerOpts.AllowComptimeIo);
-        Log.debug("ink-lsp: workspace configured");
+        Log.debug("ink-lsp: workspace configured from {}", StartDir);
     }
-    else if (ServerOpts.EnvOptions.ExplicitManifestPath)
+    else if (ServerOpts.EnvOptions.ExplicitManifestPath || ServerOpts.InitialWorkspaceDir.has_value())
     {
         return Fail(GraphRes.error());
     }
 
-    lsp::LspServer Server(lsp::createStdioJsonRpcTransport(), Host, Vfs, std::move(ServerOpts));
+    lsp::LspServer Server(std::move(Transport), Host, Vfs, std::move(ServerOpts));
     return Server.run();
 }

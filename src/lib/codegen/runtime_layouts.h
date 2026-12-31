@@ -3,6 +3,7 @@
 
 #include "ink/codegen/abi_lowering.h"
 #include "ink/hir/layout.h"
+#include "ink/hir/reflection_layout.h"
 #include "ink/hir/target_helpers.h"
 #include "ink/target/target_context.h"
 
@@ -28,34 +29,17 @@ namespace ink::codegen
     }
 
     using hir::funcValueStorageBytes;
-
-    enum class TagStorageSignedState : std::uint8_t
-    {
-        None = 0U,
-        Unsigned = 1U,
-        Signed = 2U,
-    };
-
-    enum class RttiHandleKind : std::uint8_t
-    {
-        Type = 0U,
-        Field = 1U,
-        Method = 2U,
-        Variant = 3U,
-        Tag = 4U,
-    };
-
-    enum class RuntimeStructSlotType : std::uint8_t
-    {
-        Ptr,
-        USize,
-        I8,
-        I32,
-        I64,
-        Str,
-        KeySlice,
-        ByteSlice,
-    };
+    namespace RttiFieldFlagBit = hir::RttiFieldFlagBit;
+    namespace RttiFieldMetaField = hir::RttiFieldMetaField;
+    using hir::RttiHandleKind;
+    namespace RttiKeySliceField = hir::RttiKeySliceField;
+    namespace RttiMethodFlagBit = hir::RttiMethodFlagBit;
+    namespace RttiMethodMetaField = hir::RttiMethodMetaField;
+    namespace RttiTagMetaField = hir::RttiTagMetaField;
+    namespace RttiTypeMetaField = hir::RttiTypeMetaField;
+    namespace RttiVariantMetaField = hir::RttiVariantMetaField;
+    using hir::RuntimeStructSlotType;
+    using hir::TagStorageSignedState;
 
     struct RuntimeStructTypes
     {
@@ -161,96 +145,6 @@ namespace ink::codegen
     F(DropInPlace, Ptr)             \
     F(DeleteThunk, Ptr)
     INK_DEFINE_RUNTIME_LAYOUT(VTableHeaderField, INK_VTABLE_HEADER_FIELDS)
-
-#define INK_RTTI_KEY_SLICE_FIELDS(F) \
-    F(Data, Ptr)                     \
-    F(Len, USize)                    \
-    F(Hash, I64)
-    INK_DEFINE_RUNTIME_LAYOUT(RttiKeySliceField, INK_RTTI_KEY_SLICE_FIELDS)
-
-#define INK_RTTI_TYPE_META_FIELDS(F) \
-    F(Name, Str)                     \
-    F(TypeKind, I32)                 \
-    F(Size, USize)                   \
-    F(Align, USize)                  \
-    F(BaseTypeRtti, Ptr)             \
-    F(DirectIfacesPtr, Ptr)          \
-    F(DirectIfacesLen, USize)        \
-    F(AllIfacesPtr, Ptr)             \
-    F(AllIfacesLen, USize)           \
-    F(FieldsPtr, Ptr)                \
-    F(FieldsLen, USize)              \
-    F(MethodsPtr, Ptr)               \
-    F(MethodsLen, USize)             \
-    F(TagStorageSignedState, I8)     \
-    F(VariantsPtr, Ptr)              \
-    F(VariantsLen, USize)            \
-    F(TagsPtr, Ptr)                  \
-    F(TagsLen, USize)                \
-    F(SelfTypeKey, KeySlice)
-    INK_DEFINE_RUNTIME_LAYOUT(RttiTypeMetaField, INK_RTTI_TYPE_META_FIELDS)
-
-#define INK_RTTI_FIELD_META_FIELDS(F) \
-    F(Name, Str)                      \
-    F(Offset, USize)                  \
-    F(Size, USize)                    \
-    F(EffectiveAlign, USize)          \
-    F(FieldTypeRtti, Ptr)             \
-    F(Flags, I8)                      \
-    F(TagsPtr, Ptr)                   \
-    F(TagsLen, USize)                 \
-    F(QueryHostKey, KeySlice)         \
-    F(OwnerKey, KeySlice)             \
-    F(FieldTypeKey, KeySlice)
-    INK_DEFINE_RUNTIME_LAYOUT(RttiFieldMetaField, INK_RTTI_FIELD_META_FIELDS)
-
-    namespace RttiFieldFlagBit
-    {
-        inline constexpr unsigned IsPublic = 0U;
-        inline constexpr unsigned IsConst = 1U;
-        inline constexpr unsigned IsMutable = 2U;
-        inline constexpr unsigned IsPacked = 3U;
-        inline constexpr unsigned IsRef = 4U;
-    } // namespace RttiFieldFlagBit
-
-#define INK_RTTI_METHOD_META_FIELDS(F) \
-    F(SourceIfaceRtti, Ptr)            \
-    F(Name, Str)                       \
-    F(Flags, I8)                       \
-    F(ParamCount, USize)               \
-    F(TagsPtr, Ptr)                    \
-    F(TagsLen, USize)                  \
-    F(QueryHostKey, KeySlice)          \
-    F(DeclIdentityKey, KeySlice)       \
-    F(SourceIfaceKey, KeySlice)
-    INK_DEFINE_RUNTIME_LAYOUT(RttiMethodMetaField, INK_RTTI_METHOD_META_FIELDS)
-
-    namespace RttiMethodFlagBit
-    {
-        inline constexpr unsigned IsPublic = 0U;
-        inline constexpr unsigned IsStatic = 1U;
-        inline constexpr unsigned IsVirtual = 2U;
-    } // namespace RttiMethodFlagBit
-
-#define INK_RTTI_VARIANT_META_FIELDS(F) \
-    F(Name, Str)                        \
-    F(IsSigned, I8)                     \
-    F(SignedVal, I64)                   \
-    F(UnsignedVal, I64)                 \
-    F(TagsPtr, Ptr)                     \
-    F(TagsLen, USize)                   \
-    F(EnumKey, KeySlice)
-    INK_DEFINE_RUNTIME_LAYOUT(RttiVariantMetaField, INK_RTTI_VARIANT_META_FIELDS)
-
-#define INK_RTTI_TAG_META_FIELDS(F) \
-    F(Name, Str)                    \
-    F(TagTypeRtti, Ptr)             \
-    F(RawDataPtr, Ptr)              \
-    F(TargetKey, KeySlice)          \
-    F(TargetKind, I8)               \
-    F(RecordTypeKey, KeySlice)      \
-    F(TypeOccurrence, I32)
-    INK_DEFINE_RUNTIME_LAYOUT(RttiTagMetaField, INK_RTTI_TAG_META_FIELDS)
 
 #undef INK_LAYOUT_SLOT_ITEM
 #undef INK_LAYOUT_ENUM_ITEM

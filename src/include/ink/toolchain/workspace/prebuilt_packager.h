@@ -3,6 +3,7 @@
 
 #include "ink/core/diagnostic/diagnostic.h"
 #include "ink/core/diagnostic/diagnostic_engine.h"
+#include "ink/core/source/source_manager.h"
 #include "ink/toolchain/workspace/workspace_graph.h"
 
 #include <array>
@@ -22,6 +23,7 @@ namespace ink::toolchain::workspace
             const RegistryTransport* RemoteRegistry = nullptr;
             bool DryRun = false;
             bool MarkAsDefaultVariant = true;
+            bool SourceOnly = false;
     };
 
     struct PublishedPackageArtifact
@@ -30,11 +32,13 @@ namespace ink::toolchain::workspace
             std::string Version;
             std::string InkMetaPath;
             std::string CompanionArchivePath;
+            std::string SourceArchivePath;
             std::string ManifestJsonPath;
             std::string IndexJsonPath;
             std::array<std::uint8_t, 16> BuildUuid{};
             std::array<std::uint8_t, 32> MetaSha256{};
             std::array<std::uint8_t, 32> ArchiveSha256{};
+            std::array<std::uint8_t, 32> SourceArchiveSha256{};
     };
 
     struct PrebuiltPublishResult
@@ -46,6 +50,7 @@ namespace ink::toolchain::workspace
     class PrebuiltPackager final
     {
         public:
+            static std::expected<PrebuiltPublishResult, core::Diagnostic> publish(const WorkspaceGraph& Graph, const PrebuiltPublishOptions& Options, core::SourceManager& Sources, core::DiagnosticEngine& Diagnostics);
             static std::expected<PrebuiltPublishResult, core::Diagnostic> publish(const WorkspaceGraph& Graph, const PrebuiltPublishOptions& Options, core::DiagnosticEngine& Diagnostics);
     };
 } // namespace ink::toolchain::workspace

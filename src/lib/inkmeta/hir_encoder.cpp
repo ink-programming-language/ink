@@ -1774,6 +1774,17 @@ namespace ink::inkmeta::wire
             Out.writeFramedBytes(KeyEncoder.encodeType(P.Type).Bytes);
         }
         Out.writeFramedBytes(KeyEncoder.encodeType(Body.Signature.ReturnType).Bytes);
+        // Project target PhysicalContract into ODR summary (schema.md#arch-inkmeta-link).
+        {
+            hir::TargetAbiClassifier Classifier(Session.typeTable(), Session.layoutTable());
+            const auto PhysAbi = Classifier.classifyFunctionSignature(Body.Signature, Body.HasClosureEnvParam);
+            Out.writeBool(PhysAbi.has_value());
+            if (PhysAbi.has_value())
+            {
+                const auto ContractBytes = encodeFunctionPhysicalContractBytes(*PhysAbi, Session.typeTable(), Session.layoutTable(), &KeyEncoder);
+                Out.writeFramedBytes(ContractBytes);
+            }
+        }
         Out.writeBool(Body.IsComptimeOnly);
         Out.writeBool(Body.IsNoReturn);
         Out.writeBool(Body.IsDelegatingConstructor);
@@ -2130,6 +2141,65 @@ namespace ink::inkmeta::wire
         {
             (void)BodyEnc.encodeStmt(Body.RootBlock);
         }
+        auto EncodePartialMovePath = [&](const hir::PartialMovePath& Path)
+        {
+            Out.writeULEB32(static_cast<std::uint32_t>(Path.Steps.size()));
+            for (const auto& Step : Path.Steps)
+            {
+                Out.writeU8(static_cast<std::uint8_t>(Step.Kind));
+                Out.writeULEB32(Step.FieldOrTupleOrdinal);
+                Out.writeULEB128(Step.ConstArrayIndex);
+                Out.writeBool(Step.DynamicIndexSlot.valid());
+                if (Step.DynamicIndexSlot.valid())
+                {
+                    Out.writeULEB32(Step.DynamicIndexSlot.Index);
+                }
+            }
+        };
+        // Project CleanupScopes and DeferBody statements into ODR summary (schema.md#arch-inkmeta-link).
+        Out.writeBool(Body.ParamCleanupScope.valid());
+        if (Body.ParamCleanupScope.valid())
+        {
+            Out.writeULEB32(Body.ParamCleanupScope.Index);
+        }
+        Out.writeULEB32(static_cast<std::uint32_t>(Body.CleanupScopes.size()));
+        for (const auto& Scope : Body.CleanupScopes)
+        {
+            Out.writeULEB32(Scope.Id.Index);
+            Out.writeBool(Scope.Parent.valid());
+            if (Scope.Parent.valid())
+            {
+                Out.writeULEB32(Scope.Parent.Index);
+            }
+            Out.writeBool(Scope.IsLoopBodyScope);
+            Out.writeBool(Scope.IsDeferBoundary);
+            Out.writeULEB32(static_cast<std::uint32_t>(Scope.Actions.size()));
+            for (const auto& Act : Scope.Actions)
+            {
+                Out.writeU8(static_cast<std::uint8_t>(Act.Kind));
+                Out.writeBool(Act.TargetSlot.valid());
+                if (Act.TargetSlot.valid())
+                {
+                    Out.writeULEB32(Act.TargetSlot.Index);
+                }
+                Out.writeBool(Act.ConditionFlag.valid());
+                if (Act.ConditionFlag.valid())
+                {
+                    Out.writeULEB32(Act.ConditionFlag.Index);
+                }
+                Out.writeULEB32(static_cast<std::uint32_t>(Act.PartialMoveExclusions.size()));
+                for (const auto& Excl : Act.PartialMoveExclusions)
+                {
+                    EncodePartialMovePath(Excl);
+                }
+                Out.writeBool(Act.DeferBody != nullptr);
+                if (Act.DeferBody != nullptr)
+                {
+                    const auto DeferOrd = BodyEnc.encodeStmt(Act.DeferBody);
+                    Out.writeULEB32(DeferOrd.value_or(0U));
+                }
+            }
+        }
         // Encode coroutine plan (logical result, element type, handle ctor, sorted reservations, suspend points) when present.
         Out.writeBool(Body.CoroutinePlan != nullptr);
         if (Body.CoroutinePlan != nullptr)
@@ -2249,7 +2319,22 @@ namespace ink::inkmeta::wire
                     Out.writeU8(static_cast<std::uint8_t>(C.Kind));
                     Out.writeULEB32(C.Scope.Index);
                     Out.writeULEB32(C.DeferEnd);
-                    Out.writeULEB32(C.Value.Slot.Index);
+                    Out.writeBool(C.Value.Slot.valid());
+                    if (C.Value.Slot.valid())
+                    {
+                        Out.writeULEB32(C.Value.Slot.Index);
+                    }
+                    Out.writeBool(C.Value.ConditionFlag.valid());
+                    if (C.Value.ConditionFlag.valid())
+                    {
+                        Out.writeULEB32(C.Value.ConditionFlag.Index);
+                    }
+                    Out.writeULEB32(static_cast<std::uint32_t>(C.Value.PartialMoveExclusions.size()));
+                    for (const auto& Excl : C.Value.PartialMoveExclusions)
+                    {
+                        EncodePartialMovePath(Excl);
+                    }
+                    EncodePartialMovePath(C.Part);
                 }
             }
         }

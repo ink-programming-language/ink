@@ -527,6 +527,13 @@ namespace ink::sema
                     Session.diagEmitter().reportError<core::DiagnosticKind::SemaAttributeParamInvalid>(Source, Normal->Type->getSourceRange(), PName, AttrName, "attribute parameter cannot have a reference type");
                     Ok = false;
                 }
+                else if (Retention == AttrRetentionKind::Runtime && !AttrHdr->IsTemplate && Resolved.valid() && Resolved != Session.typeTable().builtinError() && CustomHelpers.CheckReadonlySharedTypeAdmissible)
+                {
+                    if (!CustomHelpers.CheckReadonlySharedTypeAdmissible(Resolved, Source, Normal->Type->getSourceRange()))
+                    {
+                        Ok = false;
+                    }
+                }
             }
         }
 
@@ -817,10 +824,9 @@ namespace ink::sema
         return Mask;
     }
 
-    void AttributeResolver::recordAllowScopes(ExtensionLintSite Site, std::span<const AppliedAttribute> Attrs) const
+    ExtensionAllowState AttributeResolver::collectExtensionAllows(std::span<const AppliedAttribute> Attrs) const
     {
-        std::vector<core::Name> ExtNames;
-        bool AllowAll = false;
+        ExtensionAllowState State;
         const LintRegistry& Registry = Session.context().lintRegistry();
         for (const AppliedAttribute& Attr : Attrs)
         {
@@ -833,17 +839,32 @@ namespace ink::sema
                 const std::string_view NameText = core::NamePool::instance().text(LintIdent.Name);
                 if (NameText == "all")
                 {
-                    AllowAll = true;
+                    State.AllowAll = true;
                 }
-                else if (Registry.isExtension(NameText))
+                else if (Registry.isExtension(NameText) && std::ranges::find(State.Names, LintIdent.Name) == State.Names.end())
                 {
-                    ExtNames.push_back(LintIdent.Name);
+                    State.Names.push_back(LintIdent.Name);
                 }
             }
         }
-        if (AllowAll || !ExtNames.empty())
+        return State;
+    }
+
+    void AttributeResolver::recordAllowScopes(ExtensionLintSite Site, std::span<const AppliedAttribute> Attrs) const
+    {
+        ExtensionAllowState Merged = Session.lintScopes().currentExtensionAllowState();
+        const ExtensionAllowState Local = collectExtensionAllows(Attrs);
+        Merged.AllowAll = Merged.AllowAll || Local.AllowAll;
+        for (const core::Name Name : Local.Names)
         {
-            Session.recordExtensionLintScope(Site, ExtNames, AllowAll);
+            if (std::ranges::find(Merged.Names, Name) == Merged.Names.end())
+            {
+                Merged.Names.push_back(Name);
+            }
+        }
+        if (Merged.AllowAll || !Merged.Names.empty())
+        {
+            Session.recordExtensionLintScope(Site, Merged.Names, Merged.AllowAll);
         }
     }
 
@@ -1586,6 +1607,13 @@ namespace ink::sema
             else if (Summary.IsLinkImport)
             {
                 InvalidLinkTarget("a type marked #[linkImport] must be opaque");
+            }
+        }
+        if (Summary.IsReflect && !Header->IsTemplate && (Header->Kind == SemDeclKind::Struct || Header->Kind == SemDeclKind::Class || Header->Kind == SemDeclKind::Union || Header->Kind == SemDeclKind::Enum || Header->Kind == SemDeclKind::Interface))
+        {
+            if (const auto NomTy = Session.typeTable().findNominal(TargetDecl, InstanceKey); NomTy.has_value() && hir::hasTypeFlag(Session.typeTable().get(*NomTy).Flags, hir::TypeFlags::IsComptimeOnly))
+            {
+                InvalidAttr(BuiltinAttrKind::Reflect, "cannot annotate a compile-time-only type with #[reflect]");
             }
         }
         else if (Header->Kind == SemDeclKind::Field || Header->Kind == SemDeclKind::StaticField)

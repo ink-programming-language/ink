@@ -4,6 +4,7 @@
 #include "wire_codec.h"
 #include "ink/core/support/sha256.h"
 
+#include <map>
 #include <set>
 
 namespace ink::inkmeta
@@ -15,6 +16,10 @@ namespace ink::inkmeta
         {
             return std::unexpected(std::move(Syms.error()));
         }
+        const target::TargetContext Target = targetFromManifest(Manifest);
+        const std::string ExpectedMain = Target.decorateExternalSymbol("main", target::CallingConvention::DefaultC, true);
+        const bool AllowsWideMain = (Manifest.OS == target::TargetOS::Windows && Manifest.AbiEnvironment == "msvc");
+        const std::string ExpectedWideMain = AllowsWideMain ? Target.decorateExternalSymbol("wmain", target::CallingConvention::DefaultC, true) : std::string{};
         std::size_t EntryCount = 0U;
         for (const auto& Sym : *Syms)
         {
@@ -26,6 +31,15 @@ namespace ink::inkmeta
                 if (!KeyReader.readFramedBytes(DeclKey) || !KeyReader.atEnd() || DeclKey.empty() || Sym.ProviderRole != GeneratedLinkSymbol::Role::Generated || Sym.SymbolKind != GeneratedLinkSymbol::Kind::Function)
                 {
                     return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed ProgramEntry GeneratedLinkSymbol", Sym.RecordRef.SectionKind, Sym.RecordRef.RecordIndex));
+                }
+                const bool NameMatches = (Sym.FinalSymbolName == ExpectedMain) || (AllowsWideMain && Sym.FinalSymbolName == ExpectedWideMain);
+                if (!NameMatches)
+                {
+                    return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "ProgramEntry adapter has unexpected CRT symbol name '" + Sym.FinalSymbolName + "'", Sym.RecordRef.SectionKind, Sym.RecordRef.RecordIndex));
+                }
+                if (auto FoundDecl = findLocalDeclByStableKey(Manifest.PackageName, DeclKey); !FoundDecl)
+                {
+                    return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "ProgramEntry DefinitionKey declaration not found in package root module '" + Manifest.PackageName + "'", Sym.RecordRef.SectionKind, Sym.RecordRef.RecordIndex));
                 }
                 if (auto Valid = wire::validatePhysicalContractBytes(Sym.PhysicalContract, true, ArtifactPath); !Valid)
                 {
@@ -175,6 +189,28 @@ namespace ink::inkmeta
                 {
                     return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed ModuleDynamicGlobalInit", DynInitRef.SectionKind, DynInitRef.RecordIndex));
                 }
+                if (!DynRec->atEnd())
+                {
+                    std::uint32_t EntryCount = 0U;
+                    if (!DynRec->readULEB32(EntryCount))
+                    {
+                        return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed ModuleDynamicGlobalInit Entries count", DynInitRef.SectionKind, DynInitRef.RecordIndex));
+                    }
+                    for (std::uint32_t E = 0U; E < EntryCount; ++E)
+                    {
+                        auto GEnt = wire::readWireEntityRef(*DynRec, *Reader, ArtifactPath, DynInitRef.SectionKind, DynInitRef.RecordIndex);
+                        LocalRef InitBodyRef;
+                        std::uint32_t InitOrder = 0U;
+                        if (!GEnt || !DynRec->readLocalRef(InitBodyRef) || !InitBodyRef.isWellFormed() || !DynRec->readULEB32(InitOrder))
+                        {
+                            return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed DynamicInitEntry in ModuleDynamicGlobalInit", DynInitRef.SectionKind, DynInitRef.RecordIndex));
+                        }
+                    }
+                    if (!DynRec->atEnd())
+                    {
+                        return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "trailing bytes in ModuleDynamicGlobalInit", DynInitRef.SectionKind, DynInitRef.RecordIndex));
+                    }
+                }
                 auto DynMod = readUtf8String(DynModStrRef);
                 auto DynSym = readUtf8String(DynSymStrRef);
                 if (!DynMod || !DynSym)
@@ -187,7 +223,7 @@ namespace ink::inkmeta
 
         // Scan Symbols section for StartupInitHook, InstanceStartup, StaticExitRegistration.
         const std::uint32_t SymCount = Reader->recordCount(MetaSectionKind::Symbols);
-        std::set<std::vector<std::uint8_t>> SeenStartupHosts;
+        std::map<std::vector<std::uint8_t>, std::uint32_t> SeenStartupHostCounts;
         for (std::uint32_t I = 0U; I < SymCount; ++I)
         {
             const LocalRef Ref{MetaSectionKind::Symbols, I};
@@ -250,7 +286,7 @@ namespace ink::inkmeta
                 core::ProgramInstanceStartupDesc Plan;
                 Plan.CanonicalModulePath = std::move(*ModStr);
                 Plan.HostPathBytes.assign(HostPath.begin(), HostPath.end());
-                if (!SeenStartupHosts.insert(Plan.HostPathBytes).second)
+                if (!SeenStartupHostCounts.emplace(Plan.HostPathBytes, ActionCount).second)
                 {
                     return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "duplicate InstanceStartup host in single package", Ref.SectionKind, Ref.RecordIndex));
                 }
@@ -260,6 +296,21 @@ namespace ink::inkmeta
                     if (!Ent)
                     {
                         return std::unexpected(std::move(Ent.error()));
+                    }
+                    std::vector<std::uint8_t> TargetKeyBytes;
+                    if (Ent->isLocal())
+                    {
+                        auto DeclRec = Reader->readRecord(Ent->LocalDeclRef, MetaRecordKind::DeclHeader);
+                        std::span<const std::uint8_t> KeySlice;
+                        if (!DeclRec || !DeclRec->readFramedBytes(KeySlice))
+                        {
+                            return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "invalid local TargetDecl in InstanceStartup", Ref.SectionKind, Ref.RecordIndex));
+                        }
+                        TargetKeyBytes.assign(KeySlice.begin(), KeySlice.end());
+                    }
+                    else
+                    {
+                        TargetKeyBytes = Ent->StableDeclKey;
                     }
                     std::uint32_t Order = 0U;
                     LocalRef ActSymRef;
@@ -278,7 +329,7 @@ namespace ink::inkmeta
                     {
                         return std::unexpected(std::move(ActSym.error()));
                     }
-                    Plan.Actions.push_back({Order, std::move(*ActSym), HasPriority ? std::optional<std::int64_t>{Prio} : std::nullopt});
+                    Plan.Actions.push_back({Order, std::move(*ActSym), HasPriority ? std::optional<std::int64_t>{Prio} : std::nullopt, std::move(TargetKeyBytes)});
                 }
                 if (!Rec->atEnd())
                 {
@@ -324,7 +375,7 @@ namespace ink::inkmeta
                 Exit.Ordinal = Ordinal;
                 Exit.StorageSymbol = std::move(*StorageSym);
                 Exit.DropSymbol = std::move(*DropSym);
-                // StorageKey: Field(OwnerPath, Ordinal) for StaticField, Global(TargetKey) otherwise.
+                // StorageKey: Field(OwnerPath, Ordinal) for StaticField, Global(StableDeclKeyBytes) otherwise.
                 RecordPayloadWriter KeyW;
                 if (Exit.OrderGroup == core::ProgramStaticExitDesc::Group::StaticField)
                 {
@@ -335,23 +386,46 @@ namespace ink::inkmeta
                 else
                 {
                     KeyW.writeFramedString("Global");
-                    KeyW.writeFramedString(Exit.StorageSymbol);
+                    std::vector<std::uint8_t> TargetDeclKeyBytes;
+                    if (TargetEnt->isLocal())
+                    {
+                        auto DeclRec = Reader->readRecord(TargetEnt->LocalDeclRef, MetaRecordKind::DeclHeader);
+                        std::span<const std::uint8_t> KeySlice;
+                        if (DeclRec && DeclRec->readFramedBytes(KeySlice))
+                        {
+                            TargetDeclKeyBytes.assign(KeySlice.begin(), KeySlice.end());
+                        }
+                    }
+                    else
+                    {
+                        TargetDeclKeyBytes = TargetEnt->StableDeclKey;
+                    }
+                    if (!TargetDeclKeyBytes.empty())
+                    {
+                        KeyW.writeFramedBytes(TargetDeclKeyBytes);
+                    }
+                    else
+                    {
+                        KeyW.writeFramedString(Exit.StorageSymbol);
+                    }
                 }
                 Exit.StorageKey = KeyW.takeBytes();
                 Out.StaticExits.push_back(std::move(Exit));
             }
         }
 
-        // Verify DefinitionCoverage.StartupHosts matches InstanceStartup set 1-to-1.
-        std::set<std::vector<std::uint8_t>> ExpectedHosts;
+        // Verify DefinitionCoverage.StartupHosts matches InstanceStartup set and action counts 1-to-1.
+        std::map<std::vector<std::uint8_t>, std::uint32_t> ExpectedHostCounts;
         for (const auto& [HostBytes, OutputCount] : Manifest.Coverage.StartupHosts)
         {
-            (void)OutputCount;
-            ExpectedHosts.insert(HostBytes);
+            if (!ExpectedHostCounts.emplace(HostBytes, OutputCount).second)
+            {
+                return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "duplicate StartupHosts entry in DefinitionCoverage", MetaSectionKind::Manifest));
+            }
         }
-        if (ExpectedHosts != SeenStartupHosts)
+        if (ExpectedHostCounts != SeenStartupHostCounts)
         {
-            return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "DefinitionCoverage.StartupHosts does not match InstanceStartup records", MetaSectionKind::Symbols));
+            return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "DefinitionCoverage.StartupHosts does not match InstanceStartup records or output counts", MetaSectionKind::Symbols));
         }
         return Out;
     }
@@ -495,6 +569,10 @@ namespace ink::inkmeta
             if (!Rec->readFramedString(Digest.EntityKind) || !Rec->readFramedBytes(KeySlice) || !Rec->readSha256(Digest.ContentDigest) || !Rec->readFramedBytes(SummarySlice) || !Rec->readLocalRef(Digest.OriginRef) || !Digest.OriginRef.isWellFormed() || !Rec->atEnd())
             {
                 return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed OdrVerificationDigest record", Ref.SectionKind, Ref.RecordIndex));
+            }
+            if (Digest.EntityKind != "Type" && Digest.EntityKind != "Function" && Digest.EntityKind != "StaticField" && Digest.EntityKind != "InstanceGlobal" && Digest.EntityKind != "VTable" && Digest.EntityKind != "InterfaceTable")
+            {
+                return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "unknown OdrVerificationDigest EntityKind '" + Digest.EntityKind + "'", Ref.SectionKind, Ref.RecordIndex));
             }
             Digest.CanonicalTargetKeyBytes.assign(KeySlice.begin(), KeySlice.end());
             Digest.StructuralSummaryBytes.assign(SummarySlice.begin(), SummarySlice.end());

@@ -59,7 +59,9 @@ namespace ink::inkmeta
         private:
             static sema::ModuleLoadError toModuleLoadError(const MetaError& Error, std::string_view FallbackArtifactPath);
             std::expected<void, sema::ModuleLoadError> ensureModuleHeaderLoaded();
-            std::expected<void, sema::ModuleLoadError> ensureNameIndexLoaded();
+            std::expected<void, sema::ModuleLoadError> ensureNameDirectoryLoaded();
+            std::expected<void, sema::ModuleLoadError> ensureBucketResolved(core::Name SymbolName);
+            std::expected<void, sema::ModuleLoadError> ensureAllExportBucketsLoaded();
             std::expected<void, sema::ModuleLoadError> ensureRootScopeNamespaceLoaded();
 
             sema::SemaSession& Session;
@@ -70,7 +72,8 @@ namespace ink::inkmeta
             bool ConcreteModule = true;
             bool DirectoryModule = false;
             bool HeaderDecoded = false;
-            bool NameIndexDecoded = false;
+            bool NameDirectoryDecoded = false;
+            bool AllExportsDecoded = false;
             bool RootNamespaceDecoded = false;
             std::optional<LocalRef> RootScopeRef;
             std::optional<LocalRef> ExtensionIndexRef;
@@ -78,6 +81,8 @@ namespace ink::inkmeta
             std::vector<LocalRef> ImportEdgeRefs;
             std::vector<LocalRef> ExportBucketRefs;
             std::vector<LocalRef> StartupHookRefs;
+            std::unordered_map<core::Name, LocalRef> ExportBucketRefsByName;
+            std::vector<core::Name> OrderedExportBucketNames;
             std::unordered_map<core::Name, std::vector<hir::DefId>> ExportBuckets;
             std::vector<hir::DefId> AllExportedList;
             std::unordered_map<core::Name, sema::HiddenDeclPresence> HiddenDeclFlags;

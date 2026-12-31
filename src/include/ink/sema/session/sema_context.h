@@ -5,6 +5,7 @@
 #include "ink/frontend/context.h"
 
 #include <memory>
+#include <string_view>
 
 namespace ink::sema
 {
@@ -26,6 +27,7 @@ namespace ink::sema
             core::DiagnosticEngine& diagnostics() noexcept;
             const core::SemaConfigLimits& limits() const noexcept;
             const LintRegistry& lintRegistry() const noexcept;
+            bool isKnownLintRule(std::string_view Name) const noexcept;
 
         private:
             frontend::FrontendContext& Frontend;

@@ -56,9 +56,9 @@ namespace ink::codegen::test
 
 public interface IWorker
 {
-    async func compute(&const self, x: i32) -> Task[i32];
-    generator func seq(&const self, base: i32) -> Generator[i32];
-    async generator func stream(&const self, base: i32) -> AsyncGenerator[i32];
+    func compute(&const self, x: i32) -> Task[i32];
+    func seq(&const self, base: i32) -> Generator[i32];
+    func stream(&const self, base: i32) -> AsyncGenerator[i32];
     async func defaultAsync(&const self, x: i32) -> Task[i32]
     {
         const r = await self.compute(x);
@@ -206,7 +206,7 @@ public struct PinnedFile
 
 public interface ISender
 {
-    async func sendPinned(&const self, file: PinnedFile, port: i32) -> Task[i32];
+    func sendPinned(&const self, file: PinnedFile, port: i32) -> Task[i32];
 }
 
 public class BaseSender : ISender

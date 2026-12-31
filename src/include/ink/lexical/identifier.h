@@ -38,14 +38,9 @@ namespace ink::lexical
         return Raw.starts_with("///") && !Raw.starts_with("////");
     }
 
-    inline constexpr bool isBlockDocComment(std::string_view Raw) noexcept
-    {
-        return Raw.starts_with("/**") && !Raw.starts_with("/***") && Raw != "/**/";
-    }
-
     inline constexpr bool isDocCommentText(std::string_view Raw) noexcept
     {
-        return isLineDocComment(Raw) || isBlockDocComment(Raw);
+        return isLineDocComment(Raw);
     }
 } // namespace ink::lexical
 

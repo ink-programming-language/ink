@@ -42,9 +42,9 @@ namespace ink::sema
             std::expected<std::size_t, core::Diagnostic> checkPackIndex(std::size_t Length, std::uint64_t Index, core::SourceId Source, core::SourceRange Span) const;
             const ValuePackElement& valuePackElement(const ValuePackBinding& Binding, std::size_t CheckedIndex) const noexcept;
             static PackLengthMap buildPackLengthMap(const SemaSession& Session, ScopeId Scope, const std::unordered_map<core::Name, ValuePackBinding>* ValuePacks = nullptr);
+            void scanExprForPacks(const frontend::ast::Expr* Expr, const PackLengthMap& KnownPacks, std::vector<core::Name>& OutNames) const;
 
         private:
-            void scanExprForPacks(const frontend::ast::Expr* Expr, const PackLengthMap& KnownPacks, std::vector<core::Name>& OutNames) const;
             void scanTypeForPacks(const frontend::ast::TypeNode* Node, const PackLengthMap& KnownPacks, std::vector<core::Name>& OutNames) const;
             bool finalizePackMatch(const PackLengthMap& KnownPacks, const std::vector<core::Name>& Found, std::vector<core::Name>& OutPackNames, std::size_t& OutExpandedLen, core::SourceId Source, core::SourceRange Span, bool AllowZeroPacks) const;
 

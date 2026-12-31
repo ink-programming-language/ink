@@ -240,9 +240,11 @@ namespace ink::toolchain::driver
                 LocateOpts.EnvInkSysroot = Request.EnvInkSysroot;
                 LocateOpts.ExecutablePath = Request.ExecutablePath;
                 LocateOpts.NormalizedTriple = Target.NormalizedTriple;
-                if (Request.BootstrapMode == DriverBootstrapMode::NoCore && Request.ExplicitSysroot.has_value() && !HasExplicitDep(core::BuiltinModulePath))
+                if (Request.ExplicitSysroot.has_value() || (Request.EnvInkSysroot.has_value() && !Request.EnvInkSysroot->empty()))
                 {
                     LocateOpts.BootstrapMode = Request.BootstrapMode;
+                    LocateOpts.HasExplicitBuiltin = HasExplicitDep(core::BuiltinModulePath);
+                    LocateOpts.HasExplicitCore = HasExplicitDep(core::CoreModulePath);
                 }
                 INK_TRY_ASSIGN(Sysroot, SysrootLocator::locate(LocateOpts));
             }
@@ -283,9 +285,38 @@ namespace ink::toolchain::driver
                 {
                     Dependencies.push_back({std::string(core::CoreModulePath), pathToUtf8(*Sysroot->CoreInkMetaPath), true});
                 }
+                auto ResolveMetaPath = [&](const DriverExternDep& Ext) -> fs::path
+                {
+                    std::error_code ExistEc;
+                    if (!Ext.InkMetaPath.empty() && fs::exists(Ext.InkMetaPath, ExistEc) && !ExistEc)
+                    {
+                        return Ext.InkMetaPath;
+                    }
+                    const fs::path CandidateRel = Ext.InkMetaPath.empty() ? fs::path(Ext.PackageName + ".inkmeta") : Ext.InkMetaPath;
+                    for (const auto& Dir : Request.SearchDirs)
+                    {
+                        if (Dir.Kind != "meta" && Dir.Kind != "all")
+                        {
+                            continue;
+                        }
+                        ExistEc.clear();
+                        const fs::path Direct = Dir.Directory / CandidateRel;
+                        if (fs::exists(Direct, ExistEc) && !ExistEc)
+                        {
+                            return Direct;
+                        }
+                        ExistEc.clear();
+                        const fs::path Named = Dir.Directory / (Ext.PackageName + ".inkmeta");
+                        if (fs::exists(Named, ExistEc) && !ExistEc)
+                        {
+                            return Named;
+                        }
+                    }
+                    return Ext.InkMetaPath;
+                };
                 for (const auto& Ext : Request.ExternDeps)
                 {
-                    Dependencies.push_back({Ext.PackageName, pathToUtf8(Ext.InkMetaPath), Ext.IsDirect});
+                    Dependencies.push_back({Ext.PackageName, pathToUtf8(ResolveMetaPath(Ext)), Ext.IsDirect});
                 }
             }
 
@@ -407,7 +438,7 @@ namespace ink::toolchain::driver
         {
                 SemanticPackage(frontend::FrontendContext& Frontend, const CompilationPlan& Plan, const DriverCompileRequest& Request)
                     : Registry(Plan.ResourceRoots),
-                      Context(Frontend, Plan.Limits.Sema),
+                      Context(Frontend, Plan.Limits.Sema, Request.Lints),
                       Session(Context, Plan.Target.Target, sessionOptions(Request, Plan))
                 {
                     Session.setPreprocEnvDigest(Plan.Environment.computeDigest());
@@ -503,6 +534,7 @@ namespace ink::toolchain::driver
                     PreprocIdx = 0U;
                     AstIdx = 0U;
                     EmittedHirText.clear();
+                    Writer.discardStdoutBuffer();
                 }
         };
 
@@ -582,6 +614,7 @@ namespace ink::toolchain::driver
                     Opts.NormalizedTriple = Plan->Target.NormalizedTriple;
                     Opts.PreprocOptions = Plan->PreprocOptions;
                     Opts.SessionOptions = sessionOptions(Request, *Plan);
+                    Opts.Lints = Request.Lints;
                     Opts.Limits = Plan->Limits.Sema;
                     Opts.EnableIncremental = Request.EnableIncremental;
                     Opts.PublishPackage = Plan->Emits.publishesPackage();
@@ -622,6 +655,18 @@ namespace ink::toolchain::driver
 
                     if (Built.PinnedPackages)
                     {
+                        for (const auto& [ExpectedPkg, ExpectedUuid] : Request.ExpectedDependencyBuilds)
+                        {
+                            const auto* Mounted = Built.PinnedPackages->findPackage(ExpectedPkg);
+                            if (Mounted == nullptr || !std::ranges::equal(Mounted->buildUuid(), ExpectedUuid))
+                            {
+                                inkmeta::MetaError Mismatch;
+                                Mismatch.Kind = inkmeta::MetaErrorKind::IncompatibleDependency;
+                                Mismatch.ArtifactPath = Mounted != nullptr ? std::string(Mounted->artifactPath()) : ExpectedPkg;
+                                Mismatch.Message = "mounted dependency '" + ExpectedPkg + "' does not match pinned ExpectedDependencyBuilds UUID";
+                                return finish(reportMetaError(Diagnostics, Mismatch));
+                            }
+                        }
                         for (const auto& Store : Built.PinnedPackages->stores())
                         {
                             const auto Manifest = pathFromUtf8(Store->artifactPath());
@@ -804,6 +849,18 @@ namespace ink::toolchain::driver
                         {
                             return finish(reportMetaError(Diagnostics, Wired.error()));
                         }
+                        for (const auto& [ExpectedPkg, ExpectedUuid] : Request.ExpectedDependencyBuilds)
+                        {
+                            const auto* Mounted = Sema.Registry.findPackage(ExpectedPkg);
+                            if (Mounted == nullptr || !std::ranges::equal(Mounted->buildUuid(), ExpectedUuid))
+                            {
+                                inkmeta::MetaError Mismatch;
+                                Mismatch.Kind = inkmeta::MetaErrorKind::IncompatibleDependency;
+                                Mismatch.ArtifactPath = Mounted != nullptr ? std::string(Mounted->artifactPath()) : ExpectedPkg;
+                                Mismatch.Message = "mounted dependency '" + ExpectedPkg + "' does not match pinned ExpectedDependencyBuilds UUID";
+                                return finish(reportMetaError(Diagnostics, Mismatch));
+                            }
+                        }
                         for (const auto& Store : Sema.Registry.stores())
                         {
                             if (auto Attached = Store->attachModulesToSession(Sema.Session); !Attached)
@@ -837,7 +894,7 @@ namespace ink::toolchain::driver
                 DriverExecutionResult publish()
                 {
                     INK_RETURN_IF(Request.Cancel.isCancelled(), cancel());
-                    const bool Ok = Writer.publish(Result.EmittedFiles);
+                    const bool Ok = Writer.publish(Result.EmittedFiles, &Result.StdoutText);
                     return finish(Ok ? ToolExitCode::Success : ToolExitCode::InvocationFailed);
                 }
 

@@ -59,10 +59,11 @@ namespace ink::sema
             const bool Setter = Method == ProtocolMethod::SetItem;
             const bool Deref = Method == ProtocolMethod::Deref;
             const bool Cast = Method == ProtocolMethod::CastFrom;
+            const bool Iter = Method == ProtocolMethod::Iter || Method == ProtocolMethod::IterRef || Method == ProtocolMethod::IterMut || Method == ProtocolMethod::Next;
             const bool Unary = Family == ProtocolFamily::Unary;
             const bool InPlace = Family == ProtocolFamily::InPlace;
             const bool Operator = Family == ProtocolFamily::Binary || Family == ProtocolFamily::Predicate || InPlace;
-            INK_RETURN_IF(!Construct && !Init && !Deinit && !Copy && !Assign && !MoveAssign && !Getter && !Setter && !Unary && !Operator && !Deref && !Cast && !CollectionArity, true);
+            INK_RETURN_IF(!Construct && !Init && !Deinit && !Copy && !Assign && !MoveAssign && !Getter && !Setter && !Unary && !Operator && !Deref && !Cast && !Iter && !CollectionArity, true);
 
             const auto* Fn = frontend::ast::cast<frontend::ast::FuncDecl>(Header.AstDecl);
             const auto OwnerWK = Session.wellKnownItems().identify(Owner.Def);
@@ -113,6 +114,13 @@ namespace ink::sema
                 INK_RETURN_IF(Arg.Kind == SemTypeKind::Reference && !Arg.IsConstQual, BadCast("a conversion cannot require a mutable reference"));
                 return true;
             }
+            if (Iter)
+            {
+                const bool NeedMut = Method == ProtocolMethod::Next;
+                const bool OkReceiver = Fn->Receiver && (Fn->Receiver->Modifier == frontend::ast::RefModifierKind::Ref || (!NeedMut && Fn->Receiver->Modifier == frontend::ast::RefModifierKind::ConstRef));
+                INK_RETURN_IF(Header.IsStatic || !OkReceiver || !Fn->Params.Params.empty() || Fn->Params.HasCVariadic || Header.IsAsync || Header.IsGenerator || Return == Void, Invalid("invalid iteration protocol signature"));
+                return true;
+            }
             if (Operator || Unary || Deref)
             {
                 const auto Required = InPlace ? frontend::ast::RefModifierKind::Ref : frontend::ast::RefModifierKind::ConstRef;
@@ -152,7 +160,8 @@ namespace ink::sema
             INK_RETURN_IF((Owner.Kind != SemDeclKind::Struct && Owner.Kind != SemDeclKind::Class) || !Fn->Body || Header.IsStatic || !Fn->Receiver || Fn->Receiver->Modifier != RequiredReceiver || Fn->Params.HasCVariadic || Header.IsAsync || Header.IsGenerator || Return != (Copy ? Info.Type : Void), Invalid("invalid owner, receiver, body or return type"));
             const auto Params = Fn->Params.Params;
             INK_RETURN_IF(!Construct && Params.size() != static_cast<std::size_t>(Assign || MoveAssign), Invalid("invalid parameter count"));
-            if ((Copy || Assign) && Owner.DecodedAttrs && Owner.DecodedAttrs->IsNonCopyable)
+            const auto* EffectiveOwnerAttrs = Session.effectiveDecodedAttrs(Owner.Def, InstanceKey);
+            if ((Copy || Assign) && EffectiveOwnerAttrs && EffectiveOwnerAttrs->IsNonCopyable)
             {
                 Session.diagEmitter().reportError<core::DiagnosticKind::SemaNonCopyableWithCopyProtocol>(Header.Origin.Source, Header.Origin.Span, Names.text(Owner.Name));
                 return false;
@@ -215,6 +224,19 @@ namespace ink::sema
         {
             const auto& Header = *Entry.Header;
             const auto OwnerName = core::NamePool::instance().text(Header.Name);
+            const ModuleId OwnerMod{Header.Def.ModuleIndex};
+            // Resolve base clause in a dedicated BaseClause scope (excluding the host's own members,
+            // binding Self for composite types and forbidding Self for interfaces).
+            ScopeId ParentForBase = Scope;
+            if (InstanceKey != nullptr && Session.nameResolver().scope(Scope).Kind == ScopeKind::NominalBody)
+            {
+                ParentForBase = Session.nameResolver().scope(Scope).Parent;
+            }
+            const ScopeId BaseScope = Session.nameResolver().createScope(ParentForBase, OwnerMod, ScopeKind::BaseClause, Header.Def);
+            if (Header.Kind != SemDeclKind::Interface)
+            {
+                Session.nameResolver().scope(BaseScope).BoundSelfType = Entry.Type;
+            }
             std::unordered_map<TypeId, std::vector<std::vector<core::Name>>> InterfacePatterns;
             for (const auto& Item : Container.ExpandedBases)
             {
@@ -223,7 +245,7 @@ namespace ink::sema
                     continue;
                 }
                 const auto Span = Item.BaseAst->Span;
-                const auto Base = Types.resolveTypeNode(Item.BaseAst->Type, Scope, Item.Hygiene, TypePositionKind::GeneralTypeExpr, InstanceKey, false);
+                const auto Base = Types.resolveTypeNode(Item.BaseAst->Type, BaseScope, Item.Hygiene, TypePositionKind::BaseClauseItem, InstanceKey, false);
                 if (!Base.valid() || Base == Session.typeTable().builtinError())
                 {
                     Entry.Valid = false;

@@ -43,6 +43,48 @@ namespace ink::toolchain::driver
 #endif
         }
 
+        bool isTextInspectionEmit(EmitKind Kind) noexcept
+        {
+            switch (Kind)
+            {
+            case EmitKind::Tokens:
+            case EmitKind::Preproc:
+            case EmitKind::Ast:
+            case EmitKind::ExpandedAst:
+            case EmitKind::Hir:
+            case EmitKind::DepInfo:
+            case EmitKind::LlvmIr:
+            case EmitKind::Asm:
+                return true;
+            default:
+                return false;
+            }
+        }
+
+        bool isBundleDirectoryPath(const fs::path& Path)
+        {
+            return pathToUtf8(Path).ends_with(".dSYM");
+        }
+
+        bool atomicReplaceArtifact(const fs::path& Source, const fs::path& Destination)
+        {
+            std::error_code Ec;
+            if (fs::is_directory(Source, Ec) && !Ec)
+            {
+                if (fs::exists(Destination, Ec) && !Ec)
+                {
+                    fs::remove_all(Destination, Ec);
+                    if (Ec)
+                    {
+                        return false;
+                    }
+                }
+                fs::rename(Source, Destination, Ec);
+                return !Ec;
+            }
+            return atomicReplaceFile(Source, Destination);
+        }
+
         fs::path normalizedPath(const fs::path& Path, std::error_code& Ec)
         {
             const auto Absolute = fs::absolute(Path, Ec);
@@ -149,6 +191,10 @@ namespace ink::toolchain::driver
         }
         for (const auto& E : Entries)
         {
+            if (E.ToStdout)
+            {
+                continue;
+            }
             if (PackagePublished && E.Kind == EmitKind::InkMeta)
             {
                 Plan.addInput(pathToUtf8(E.Output));
@@ -187,7 +233,8 @@ namespace ink::toolchain::driver
             INK_RETURN_IF(Ec && LinkStatus.type() != fs::file_type::not_found, Fail("unable to inspect output path"));
             Ec.clear();
             const bool Exists = LinkStatus.type() != fs::file_type::not_found;
-            INK_RETURN_IF(Exists && (fs::is_symlink(LinkStatus) || !fs::is_regular_file(LinkStatus)), Fail("output is not a regular file"));
+            const bool AllowDirBundle = isBundleDirectoryPath(Path);
+            INK_RETURN_IF(Exists && (fs::is_symlink(LinkStatus) || (AllowDirBundle ? (!fs::is_directory(LinkStatus) && !fs::is_regular_file(LinkStatus)) : !fs::is_regular_file(LinkStatus))), Fail("output is not a regular file"));
             for (const auto& Other : Occupied)
             {
                 INK_RETURN_IF(samePath(Path, Other) || (Exists && fs::exists(Other, Ec) && !Ec && fs::equivalent(Path, Other, Ec)), Fail("output would overwrite a source or another output"));
@@ -210,6 +257,10 @@ namespace ink::toolchain::driver
 
     bool ArtifactWriter::prepare(const EmitPlan& Plan, const PackageInputs& Package, const ResolvedTargetSpec& Target)
     {
+        const bool ExplicitDashStdout = Request.OutputFile.has_value() && pathToUtf8(*Request.OutputFile) == "-";
+        const bool SingleTextCandidate = (Plan.Outputs.size() == 1U && isTextInspectionEmit(Plan.Outputs.front()->Kind) && (Plan.Outputs.front()->Scope == EmitScope::Package || Package.Files.size() == 1U));
+        StdoutOnly = SingleTextCandidate && ((Request.SingleTextEmitToStdout && !Request.OutputFile.has_value() && !Request.OutDir.has_value()) || ExplicitDashStdout);
+
         const auto Directory = Request.OutDir.value_or(Request.PackageRoot.value_or(Request.InputFiles.front().parent_path()));
         auto Outputs = Plan.Outputs;
         // Reserve the cache manifest even when only a user object or link image is requested.
@@ -223,6 +274,11 @@ namespace ink::toolchain::driver
             const auto Count = PerFile ? Package.Files.size() : 1U;
             for (std::size_t I = 0; I < Count; ++I)
             {
+                if (StdoutOnly)
+                {
+                    Entries.push_back(Entry{Desc->Kind, I, {}, {}, true, true});
+                    continue;
+                }
                 // Qualified module names distinguish a/x.ink and b/x.ink in the same output directory.
                 auto Stem = pathFromUtf8(PerFile ? Package.Files[I].ModuleName : Package.PackageName);
                 INK_RETURN_IF(!Stem || Stem->has_parent_path() || Stem->empty(), fail({}, "invalid artifact file name"));
@@ -262,13 +318,25 @@ namespace ink::toolchain::driver
                 {
                     Output = *Request.OutputFile;
                 }
-                Entries.push_back(Entry{Desc->Kind, I, Output, {}, Plan.selects(Desc->Kind)});
+                Entries.push_back(Entry{Desc->Kind, I, Output, {}, Plan.selects(Desc->Kind), false});
             }
         }
         INK_RETURN_IF(!validate(false), false);
         std::error_code Ec;
         for (auto& E : Entries)
         {
+            if (E.ToStdout)
+            {
+                // Backend text emits (LLVM IR / ASM) write into a temp file that publish() reads into stdout.
+                if (E.Kind == EmitKind::LlvmIr || E.Kind == EmitKind::Asm)
+                {
+                    const auto TmpParent = fs::temp_directory_path(Ec);
+                    INK_RETURN_IF(Ec || TmpParent.empty(), fail({}, "could not locate temporary directory for stdout staging"));
+                    E.Directory = reserveArtifactDirectory(TmpParent);
+                    INK_RETURN_IF(E.Directory.empty(), fail({}, "could not reserve temporary stdout staging directory"));
+                }
+                continue;
+            }
             const auto Parent = E.Output.parent_path();
             if (!Parent.empty())
             {
@@ -363,10 +431,21 @@ namespace ink::toolchain::driver
         }
     }
 
+    void ArtifactWriter::discardStdoutBuffer() noexcept
+    {
+        StdoutBuffer.clear();
+    }
+
     bool ArtifactWriter::write(EmitKind Kind, std::size_t Index, std::string_view Content)
     {
         const auto* Target = findEntry(Kind, Index);
-        INK_RETURN_IF(Target == nullptr || Target->Directory.empty(), fail({}, "unprepared artifact output"));
+        INK_RETURN_IF(Target == nullptr, fail({}, "unprepared artifact output"));
+        if (Target->ToStdout)
+        {
+            StdoutBuffer.assign(Content.data(), Content.size());
+            return true;
+        }
+        INK_RETURN_IF(Target->Directory.empty(), fail({}, "unprepared artifact output"));
         std::ofstream Out(Target->stagedPath(), std::ios::binary | std::ios::trunc);
         Out.write(Content.data(), static_cast<std::streamsize>(Content.size()));
         Out.close();
@@ -378,7 +457,7 @@ namespace ink::toolchain::driver
         const auto Native = pathFromUtf8(Path);
         const auto* Link = findEntry(EmitKind::Link, 0);
         INK_RETURN_IF(!Native || !Link || Native->parent_path() != Link->Directory || !Native->has_filename() || Native->filename() == "." || Native->filename() == "..", fail({}, "invalid staged link companion"));
-        Entries.push_back({EmitKind::Link, Entries.size(), Link->Output.parent_path() / Native->filename(), Link->Directory});
+        Entries.push_back({EmitKind::Link, Entries.size(), Link->Output.parent_path() / Native->filename(), Link->Directory, true, false});
         return true;
     }
 
@@ -402,10 +481,10 @@ namespace ink::toolchain::driver
             {
                 // Store backups outside the producer's temporary directory so a failed restore can be recovered.
                 Change.BackupDir = reserveArtifactDirectory(Art.Output.parent_path());
-                Change.BackedUp = !Change.BackupDir.empty() && atomicReplaceFile(Art.Output, Change.BackupDir / "previous");
+                Change.BackedUp = !Change.BackupDir.empty() && atomicReplaceArtifact(Art.Output, Change.BackupDir / "previous");
                 Ready = Change.BackedUp;
             }
-            Change.Published = Ready && !Ec && atomicReplaceFile(Art.Staged, Art.Output);
+            Change.Published = Ready && !Ec && atomicReplaceArtifact(Art.Staged, Art.Output);
             if (!Change.Published)
             {
                 std::string Reason = "could not publish output";
@@ -416,18 +495,18 @@ namespace ink::toolchain::driver
                     if (Previous.BackedUp)
                     {
                         const auto Backup = Previous.BackupDir / "previous";
-                        if (!atomicReplaceFile(Backup, Output))
+                        if (!atomicReplaceArtifact(Backup, Output))
                         {
                             Reason += ", could not restore previous output, backup retained at " + pathToUtf8(Backup);
                         }
                     }
                     else if (Previous.Published)
                     {
-                        fs::remove(Output, Ec);
+                        fs::remove_all(Output, Ec);
                     }
                     if (!Previous.BackupDir.empty())
                     {
-                        fs::remove(Previous.BackupDir, Ec);
+                        fs::remove_all(Previous.BackupDir, Ec);
                     }
                 }
                 return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverArtifactWriteFailed>({}, pathToUtf8(Art.Output), Reason));
@@ -437,15 +516,35 @@ namespace ink::toolchain::driver
         {
             if (Change.BackedUp)
             {
-                fs::remove(Change.BackupDir / "previous", Ec);
-                fs::remove(Change.BackupDir, Ec);
+                fs::remove_all(Change.BackupDir, Ec);
             }
         }
         return {};
     }
 
-    bool ArtifactWriter::publish(std::vector<fs::path>& Files)
+    bool ArtifactWriter::publish(std::vector<fs::path>& Files, std::string* OutStdoutText)
     {
+        if (StdoutOnly)
+        {
+            if (Entries.size() == 1U && Entries.front().ToStdout && (Entries.front().Kind == EmitKind::LlvmIr || Entries.front().Kind == EmitKind::Asm))
+            {
+                auto Text = core::readFileText(Entries.front().stagedPath());
+                if (!Text)
+                {
+                    return fail(Entries.front().stagedPath(), "unable to read staged text artifact for stdout");
+                }
+                if (OutStdoutText != nullptr)
+                {
+                    *OutStdoutText = std::move(*Text);
+                }
+                return true;
+            }
+            if (OutStdoutText != nullptr)
+            {
+                *OutStdoutText = std::move(StdoutBuffer);
+            }
+            return true;
+        }
         INK_RETURN_IF(!validate(true), false);
         std::vector<PendingArtifact> Pending;
         for (const auto& E : Entries)

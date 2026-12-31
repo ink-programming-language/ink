@@ -315,9 +315,26 @@ namespace ink::inkmeta::test
         Chunked.writeULEB32(2);
         Chunked.writeLocalRef(*Leaf);
         Chunked.writeLocalRef(*Leaf);
+        auto UngatedWriter = buildHistoricalV10Writer();
+        const auto UngatedLeaf = UngatedWriter.appendRecord(MetaSectionKind::Names, MetaRecordKind::RawByteBlob, Raw.bytes());
+        ASSERT_TRUE(UngatedLeaf);
+        RecordPayloadWriter UngatedChunked;
+        UngatedChunked.writeULEB128(MaxRawByteBlobSize + Boundary.size());
+        UngatedChunked.writeULEB32(2);
+        UngatedChunked.writeLocalRef(*UngatedLeaf);
+        UngatedChunked.writeLocalRef(*UngatedLeaf);
+        ASSERT_TRUE(UngatedWriter.appendRecord(MetaSectionKind::Names, MetaRecordKind::ChunkedByteBlob, UngatedChunked.bytes()));
+        const auto Ungated = UngatedWriter.seal(0, 0);
+        ASSERT_TRUE(Ungated);
+        const auto UngatedReader = InkMetaContainerReader::openMemory(*Ungated);
+        ASSERT_TRUE(UngatedReader);
+        const auto GateErr = (*UngatedReader)->validateAllSectionIndices();
+        ASSERT_FALSE(GateErr);
+        EXPECT_EQ(GateErr.error().Kind, MetaErrorKind::ContainerCorrupted);
+
         const auto Root = Writer.appendRecord(MetaSectionKind::Names, MetaRecordKind::ChunkedByteBlob, Chunked.bytes());
         ASSERT_TRUE(Root);
-        const auto Sealed = Writer.seal(0, 0);
+        const auto Sealed = Writer.seal(std::uint64_t{1U} << 2U, 0);
         ASSERT_TRUE(Sealed);
         const auto Reader = InkMetaContainerReader::openMemory(*Sealed);
         ASSERT_TRUE(Reader);

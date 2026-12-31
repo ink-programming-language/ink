@@ -9,10 +9,13 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 namespace ink::toolchain::formats
 {
@@ -23,7 +26,10 @@ namespace ink::toolchain::lsp
 {
     struct LspServerOptions
     {
+            std::optional<std::string> InitialWorkspaceDir;
             std::optional<std::string> LogFilePath;
+            std::uint32_t WorkerThreads = 0;
+            std::uint64_t MemoryLimitBytes = 0;
             bool AllowComptimeIo = false;
             PositionEncoding PreferredEncoding = PositionEncoding::Utf16;
             workspace::BuildPlanOptions EnvOptions;
@@ -44,29 +50,31 @@ namespace ink::toolchain::lsp
             static std::optional<std::string> uriToFilePath(std::string_view Uri);
 
         private:
-            void handleRequest(std::string_view RequestIdJson, std::string_view Method, const formats::JsonValue* ParamsNode);
+            static bool isReadOnlyQueryMethod(std::string_view Method) noexcept;
+            void handleRequest(std::string_view RequestIdJson, std::string_view Method, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, core::CancellationToken Cancel);
             void handleNotification(std::string_view Method, const formats::JsonValue* ParamsNode);
-            void handleInitialize(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode);
-            void handleSignaturePreview(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap);
-            void handleInactiveRanges(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap);
-            void handleHover(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap);
-            void handleDefinition(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap);
-            void handleReferences(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap);
-            void handlePrepareRename(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap);
-            void handleRename(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap);
-            void handleCompletion(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap);
-            void handleSignatureHelp(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap);
-            void handleSemanticTokensFull(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap);
-            void handleInlayHint(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap);
-            void handleFormatting(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, bool RangeOnly);
-            void handleDocumentFormatting(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap);
-            void handleRangeFormatting(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap);
-            void handleCodeAction(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap);
-            void handleExpandMeta(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap);
-            void handleViewLayout(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap);
-            void handleViewHir(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap);
+            void handleInitialize(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, core::CancellationToken Cancel);
+            void handleSignaturePreview(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, core::CancellationToken Cancel);
+            void handleInactiveRanges(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, core::CancellationToken Cancel);
+            void handleHover(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, core::CancellationToken Cancel);
+            void handleDefinition(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, core::CancellationToken Cancel);
+            void handleReferences(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, core::CancellationToken Cancel);
+            void handlePrepareRename(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, core::CancellationToken Cancel);
+            void handleRename(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, core::CancellationToken Cancel);
+            void handleCompletion(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, core::CancellationToken Cancel);
+            void handleSignatureHelp(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, core::CancellationToken Cancel);
+            void handleSemanticTokensFull(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, core::CancellationToken Cancel);
+            void handleInlayHint(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, core::CancellationToken Cancel);
+            void handleFormatting(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, bool RangeOnly, core::CancellationToken Cancel);
+            void handleDocumentFormatting(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, core::CancellationToken Cancel);
+            void handleRangeFormatting(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, core::CancellationToken Cancel);
+            void handleCodeAction(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, core::CancellationToken Cancel);
+            void handleExpandMeta(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, core::CancellationToken Cancel);
+            void handleViewLayout(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, core::CancellationToken Cancel);
+            void handleViewHir(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, core::CancellationToken Cancel);
+            bool isDocDesynced(std::string_view CanonicalPath) const;
             void publishDiagnosticsFor(std::string_view CanonicalPath, const ide::AnalysisSnapshot& Snap);
-            void sendResponse(std::string_view RequestIdJson, std::string_view ResultJson);
+            void sendResponse(std::string_view RequestIdJson, std::string_view ResultJson, core::CancellationToken Cancel);
             void sendError(std::string_view RequestIdJson, std::int64_t Code, std::string_view Message);
             void sendNotification(std::string_view Method, std::string_view ParamsJson);
 
@@ -74,12 +82,16 @@ namespace ink::toolchain::lsp
             ide::AnalysisHost& Host;
             ide::VirtualFileSystem& Vfs;
             LspServerOptions Options;
+            mutable std::mutex WriteMutex;
+            mutable std::mutex StateMutex;
             std::unordered_map<std::string, std::string> SignaturePreviews;
             std::unordered_map<std::string, std::int64_t> OpenDocVersions;
+            std::unordered_set<std::string> DesyncedDocs;
+            std::unordered_map<std::string, std::vector<core::Diagnostic>> LastPublishedDiags;
             PositionEncoding NegotiatedEncoding = PositionEncoding::Utf16;
+            bool ClientSupportsDocumentChanges = false;
             bool Initialized = false;
             bool ShutdownRequested = false;
-            core::CancellationToken ActiveRequest;
             int ExitCode = 0;
     };
 } // namespace ink::toolchain::lsp

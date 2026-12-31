@@ -68,11 +68,53 @@ namespace ink::toolchain::ide
         {
             return std::unexpected(TextRes.error());
         }
+        const auto Digest = core::sha256(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(TextRes->data()), TextRes->size()));
+        std::uint64_t FileRev = 0U;
+        {
+            std::shared_lock<std::shared_mutex> Lock(Mutex);
+            if (const auto It = DiskRevisions.find(Key); It != DiskRevisions.end() && It->second.Digest == Digest)
+            {
+                FileRev = It->second.Revision;
+            }
+        }
+        if (FileRev == 0U)
+        {
+            std::unique_lock<std::shared_mutex> Lock(Mutex);
+            auto& Entry = DiskRevisions[Key];
+            if (Entry.Revision == 0U || Entry.Digest != Digest)
+            {
+                Entry.Digest = Digest;
+                Entry.Revision = ++RevisionCounter;
+            }
+            FileRev = Entry.Revision;
+        }
         DocumentSnapshot Snap;
         Snap.Utf8Text = std::make_shared<const std::string>(std::move(*TextRes));
-        Snap.FileRevision = 0U;
+        Snap.FileRevision = FileRev;
         Snap.DocumentVersion = std::nullopt;
         return Snap;
+    }
+
+    std::optional<std::uint64_t> VirtualFileSystem::currentFileRevision(std::string_view CanonicalPath) const
+    {
+        const std::string Key = normalizePath(CanonicalPath);
+        if (Key.empty())
+        {
+            return std::nullopt;
+        }
+        {
+            std::shared_lock<std::shared_mutex> Lock(Mutex);
+            if (const auto It = Overlays.find(Key); It != Overlays.end())
+            {
+                return It->second.Revision;
+            }
+        }
+        auto Snap = capture(Key);
+        if (!Snap)
+        {
+            return std::nullopt;
+        }
+        return Snap->FileRevision;
     }
 
     void VirtualFileSystem::setOverlay(std::string CanonicalPath, std::int64_t DocumentVersion, std::string Utf8Text)

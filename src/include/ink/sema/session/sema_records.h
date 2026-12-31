@@ -2,6 +2,7 @@
 #define INK_SEMA_SESSION_SEMA_RECORDS_H
 
 #include "ink/core/diagnostic/diagnostic.h"
+#include "ink/core/diagnostic/lint_overrides.h"
 #include "ink/core/name/name.h"
 #include "ink/core/source/source_id.h"
 #include "ink/core/source/source_range.h"
@@ -95,6 +96,8 @@ namespace ink::sema
         LintNames,
         Tag,
     };
+
+    using core::ExtensionAllowState;
 
     struct DeclAttrSummary
     {

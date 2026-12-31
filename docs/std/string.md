@@ -64,11 +64,14 @@ public struct CharIterator {
 
 到达末尾后，`__next__()` 每次都返回[无值结果](optional.md#可选值)。循环使用[按值迭代](../semantic/05-expressions-and-flow.md#iter-for-in)。
 
+`std.core.util` 另提供单标量 UTF-8 解码辅助函数 `public func decodeUtf8Scalar(bytes: slice[u8], offset: usize) -> optional[tuple[u32, usize]]`，按 RFC 3629 校验边界、过长编码、代理码点和超过 `U+10FFFF` 的序列，合法时返回 `(标量值, 消耗字节数)`，否则返回无值结果。
+
 ## C 字符串
 
 `std.core` 提供以下公开接口。短名通过[显式导入](../semantic/01-basic-concepts.md#basic-prelude-reserved)取得。
 
 ```ink
+#[noncopyable]
 public struct CString {
     private var buffer: mut_slice[u8];
 

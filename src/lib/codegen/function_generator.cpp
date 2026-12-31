@@ -2,6 +2,8 @@
 
 #include "function_dispatch.h"
 #include "function_storage.h"
+#include "local_name_allocator.h"
+#include "ink/codegen/debug_info_emitter.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/sema/session/sem_decl.h"
 
@@ -74,16 +76,22 @@ namespace ink::codegen
         const auto Outstanding = Width * 2U;
         const auto Started = Outstanding + 1U;
         const hir::TypeLayout TaskFrame{.ByteSize = llvm::alignTo(Started + 1U, Align), .ByteAlign = Align.value()};
-        const auto Make = [&](llvm::StringRef Name, const LoweredFuncAbi& Signature)
+        const std::string_view RawHostName = ActiveFunction->getName();
+        const std::string BaseName(!RawHostName.empty() && RawHostName.front() == '\x01' ? RawHostName.substr(1U) : RawHostName);
+        const auto AllocLocal = [&](std::string_view Suffix) -> std::string
         {
-            auto* Fn = llvm::Function::Create(Signature.LlvmFuncType, llvm::GlobalValue::InternalLinkage, ActiveFunction->getName() + Name, &LlvmMod);
+            return Globals.localNames().allocate(BaseName + std::string(Suffix));
+        };
+        const auto Make = [&](std::string_view Suffix, const LoweredFuncAbi& Signature)
+        {
+            auto* Fn = llvm::Function::Create(Signature.LlvmFuncType, llvm::GlobalValue::InternalLinkage, AllocLocal(Suffix), &LlvmMod);
             Abi.applyFunctionAttributes(*Fn, Signature);
             return Fn;
         };
         auto* PollFn = Make(".next.poll", Poll->Fixed);
         auto* DestroyFn = Make(".next.destroy", Destroy->Fixed);
         auto* Table = dispatch::makeTable(PollFn, DestroyFn);
-        auto* Dispatch = new llvm::GlobalVariable(LlvmMod, Table->getType(), true, llvm::GlobalValue::InternalLinkage, Table, ActiveFunction->getName() + ".next.dispatch");
+        auto* Dispatch = new llvm::GlobalVariable(LlvmMod, Table->getType(), true, llvm::GlobalValue::InternalLinkage, Table, AllocLocal(".next.dispatch"));
         const auto SetActive = [&](llvm::IRBuilder<>& Ir, llvm::Value* Frame, llvm::Value* Vtable, bool Acquire)
         {
             auto* Entry = dispatch::loadSlot(Vtable, dispatch::SetActive, Ir);
@@ -107,6 +115,14 @@ namespace ink::codegen
         // Destruction after a terminal poll must not dereference the generator,
         // which is permitted to have been destroyed in the meantime.
         llvm::IRBuilder<> Ir(newBlock(DestroyFn, "entry"));
+        if (DebugInfo != nullptr && DebugInfo->enabled())
+        {
+            auto* DestroySub = DebugInfo->attachSyntheticFunction(*DestroyFn, DestroyFn->getName(), Next.source(), Next.span());
+            if (DestroySub != nullptr)
+            {
+                Ir.SetCurrentDebugLocation(DebugInfo->locationFor(DestroySub, Next.source(), Next.span()));
+            }
+        }
         auto* DropState = DestroyFn->getArg(0);
         auto* Release = newBlock(DestroyFn, "release");
         auto* Dispose = newBlock(DestroyFn, "dispose");
@@ -119,7 +135,17 @@ namespace ink::codegen
         Ir.CreateRetVoid();
 
         llvm::SaveAndRestore Active(ActiveFunction, PollFn);
+        llvm::DISubprogram* PollSub = (DebugInfo != nullptr && DebugInfo->enabled()) ? DebugInfo->attachSyntheticFunction(*PollFn, PollFn->getName(), Next.source(), Next.span()) : nullptr;
+        llvm::SaveAndRestore SavedSub(CurrentSubprogram, PollSub);
         Ir.SetInsertPoint(newBlock(PollFn, "entry"));
+        if (PollSub != nullptr)
+        {
+            Ir.SetCurrentDebugLocation(DebugInfo->locationFor(PollSub, Next.source(), Next.span()));
+        }
+        else
+        {
+            Ir.SetCurrentDebugLocation(llvm::DebugLoc());
+        }
         auto* Current = PollFn->getArg(0);
         auto* Context = PollFn->getArg(1);
         auto* Out = PollFn->getArg(2);

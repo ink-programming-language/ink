@@ -109,6 +109,11 @@ namespace ink::sema
 
         const auto DemandLoweredBody = [this](hir::DefId FuncDef, const hir::MonomorphKey* InstanceKey, core::SourceId Source, core::SourceRange Span) -> const hir::HirFuncBody*
         {
+            const BodyLookupKey LookupKey = this->Session.functionBodyKey(FuncDef, InstanceKey);
+            if (const auto Loaded = this->Session.unwrapModuleLoad(this->Session.getLoweredBody(LookupKey)); Loaded && *Loaded != nullptr)
+            {
+                return *Loaded;
+            }
             CandidateSuspendGuard SuspendCandidate(this->Session.diagEmitter());
             if (InstanceKey != nullptr)
             {
@@ -454,6 +459,71 @@ namespace ink::sema
                                             }
                                             return true;
                                         });
+        Checker.setLocalDeclHandler([this](hir::DefId Owner, const frontend::ast::Decl& Decl, ScopeId Scope, HygieneId Hygiene, const hir::MonomorphKey* HostInstance) -> bool
+                                    {
+                                        ExpandedContainer Local;
+                                        Local.ContainerDef = Owner;
+                                        Local.ContainerScope = Scope;
+                                        Local.InstanceKey = HostInstance;
+                                        INK_RETURN_IF(!Expander.expandLocalDecl(Local, Decl, Hygiene, HostInstance) || Local.OrderedDecls.empty(), false);
+                                        const auto Def = Local.OrderedDecls.front();
+                                        const auto* Header = this->Session.findLoadedDeclHeader(Def);
+                                        INK_RETURN_IF(!Header, false);
+                                        if (Header->IsTemplate)
+                                        {
+                                            return true;
+                                        }
+                                        if (Header->Kind == SemDeclKind::TypeAlias)
+                                        {
+                                            const hir::TypeId Resolved = Types.resolveTypeAlias(Def, HostInstance, Header->Origin.Source, Header->Origin.Span);
+                                            return Resolved != this->Session.typeTable().builtinError();
+                                        }
+                                        if (Header->Kind == SemDeclKind::Struct || Header->Kind == SemDeclKind::Class || Header->Kind == SemDeclKind::Union || Header->Kind == SemDeclKind::Enum || Header->Kind == SemDeclKind::Interface)
+                                        {
+                                            NominalChecker Nominals(this->Session, Types);
+                                            const std::array<const SemDeclHeader*, 1> Single{Header};
+                                            INK_RETURN_IF(!Nominals.checkDeclarations(Single), false);
+                                            const auto NomTy = this->Session.typeTable().findNominal(Def, HostInstance);
+                                            INK_RETURN_IF(!NomTy.has_value(), false);
+                                            if (Header->Kind == SemDeclKind::Class || Header->Kind == SemDeclKind::Struct || Header->Kind == SemDeclKind::Union || Header->Kind == SemDeclKind::Enum || Header->Kind == SemDeclKind::Interface)
+                                            {
+                                                if (const auto* Cont = this->Session.findExpandedContainer(Def, HostInstance))
+                                                {
+                                                    for (const hir::DefId MDef : Cont->OrderedDecls)
+                                                    {
+                                                        const auto* MHdr = this->Session.findLoadedDeclHeader(MDef);
+                                                        if (!MHdr || MHdr->IsTemplate)
+                                                        {
+                                                            continue;
+                                                        }
+                                                        if (MHdr->Kind == SemDeclKind::Method || MHdr->Kind == SemDeclKind::Constructor || MHdr->Kind == SemDeclKind::InitHookMethod || MHdr->Kind == SemDeclKind::DeinitMethod || MHdr->Kind == SemDeclKind::ExplicitInterfaceImplMethod)
+                                                        {
+                                                            INK_RETURN_IF(!Types.resolveFuncSignature(MDef, HostInstance, Cont->ContainerScope), false);
+                                                            if (const auto* FnDet = this->Session.findFunctionDetail(MDef, HostInstance); FnDet && FnDet->HasBody)
+                                                            {
+                                                                FunctionWorklist.push_back({MDef, HostInstance, 0U, nullptr, MHdr->Origin.Source, MHdr->Origin.Span});
+                                                            }
+                                                        }
+                                                        else if (MHdr->Kind == SemDeclKind::StaticField)
+                                                        {
+                                                            INK_RETURN_IF(!Types.resolveGlobalDeclType(MDef, HostInstance, Cont->ContainerScope), false);
+                                                            if (!MHdr->IsComptime)
+                                                            {
+                                                                StaticFieldWorklist.push_back({MDef, HostInstance, MHdr->Origin.Source, MHdr->Origin.Span});
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            INK_RETURN_IF(!Nominals.checkHierarchies(Single), false);
+                                            if (this->Session.typeTable().requiresTargetLayout(*NomTy))
+                                            {
+                                                INK_RETURN_IF(Layouts.computeLayout(*NomTy, Header->Origin.Source, Header->Origin.Span) == nullptr, false);
+                                            }
+                                            return true;
+                                        }
+                                        return false;
+                                    });
         Checker.setInstantiator(&Instantiator, [this](hir::DefId FuncDef, const hir::MonomorphKey* InstanceKey, core::SourceId Source, core::SourceRange Span)
                                 {
                                     enqueueFunction(FuncDef, InstanceKey, Instantiator.currentDepth(), Instantiator.currentTraceNode(), Source, Span);
@@ -552,6 +622,10 @@ namespace ink::sema
             }
             return Materializer.materializeToRuntimeConst(RecordVal, RecordType, MaterializeTargetKind::ReadonlyShared, Src, Spn);
         };
+        CustomAttrHelpers.CheckReadonlySharedTypeAdmissible = [this](hir::TypeId Type, core::SourceId Src, core::SourceRange Spn) -> bool
+        {
+            return ValueMaterializer(this->Session).checkTypeAdmissible(Type, MaterializeTargetKind::ReadonlyShared, Src, Spn);
+        };
         AttrResolver.setCustomAttrHelpers(std::move(CustomAttrHelpers));
 
         this->Session.setOnDemandTemplateSkeletonBuilder([this](hir::DefId TemplateDef) -> const TemplateSkeleton*
@@ -584,6 +658,10 @@ namespace ink::sema
                                                                {
                                                                    Instantiator.invalidateInstanceCaches(Root);
                                                                });
+        this->Session.queryEngine().setCandidateTasksHandler([this](const CandidateDiagnostics* Candidate, bool Selected)
+                                                             {
+                                                                 finishCandidateTasks(Candidate, Selected);
+                                                             });
 
         ComptimeEvalHooks Hooks;
         Hooks.DemandFunctionBody = DemandLoweredBody;
@@ -647,6 +725,163 @@ namespace ink::sema
                 return std::unexpected(std::move(FragId.error()));
             }
             return ComptimeValue::makeCodeFragment(Quote.type(), FragId->Index);
+        };
+        Hooks.ConstructMetaType = [this](const hir::HirConstructMetaTypeExpr& Meta, std::span<const ComptimeValue> Operands, core::SourceId Src, core::SourceRange Spn) -> ExpansionResult<hir::TypeId>
+        {
+            auto& Table = this->Session.typeTable();
+            const auto FailOp = [&](std::string_view Msg) -> ExpansionResult<hir::TypeId>
+            {
+                return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaComptimeForbiddenOperation>(Spn, std::string(Msg)).source(Src).build());
+            };
+            switch (Meta.ConstructKind)
+            {
+            case hir::MetaTypeConstructKind::Pointer:
+                {
+                    if (Operands.size() != 1U || Operands[0].Kind != ComptimeValueKind::MetaType)
+                    {
+                        return FailOp("pointer meta-type requires one type operand");
+                    }
+                    const hir::TypeId Elem = Operands[0].metaTypeValue();
+                    if (Table.get(Elem).Kind == hir::SemTypeKind::Reference || Table.get(Elem).Kind == hir::SemTypeKind::Void)
+                    {
+                        return FailOp("cannot form pointer to void or reference type");
+                    }
+                    return Table.internPointer(Elem, Meta.Qual);
+                }
+            case hir::MetaTypeConstructKind::Reference:
+                {
+                    if (Operands.size() != 1U || Operands[0].Kind != ComptimeValueKind::MetaType)
+                    {
+                        return FailOp("reference meta-type requires one type operand");
+                    }
+                    const hir::TypeId Elem = Operands[0].metaTypeValue();
+                    if (Table.get(Elem).Kind == hir::SemTypeKind::Reference || Table.get(Elem).Kind == hir::SemTypeKind::Void)
+                    {
+                        return FailOp("cannot form reference to void or reference type");
+                    }
+                    return Table.internReference(Elem, Meta.Qual);
+                }
+            case hir::MetaTypeConstructKind::Slice:
+                {
+                    if (Operands.size() != 1U || Operands[0].Kind != ComptimeValueKind::MetaType)
+                    {
+                        return FailOp("slice meta-type requires one type operand");
+                    }
+                    const hir::TypeId Elem = Operands[0].metaTypeValue();
+                    if (Table.get(Elem).Kind == hir::SemTypeKind::Reference || Table.get(Elem).Kind == hir::SemTypeKind::Void || hir::hasTypeFlag(Table.get(Elem).Flags, hir::TypeFlags::IsInterface | hir::TypeFlags::IsOpaqueFfi))
+                    {
+                        return FailOp("invalid slice element type");
+                    }
+                    return Table.internSlice(Elem, Meta.Qual);
+                }
+            case hir::MetaTypeConstructKind::Array:
+                {
+                    if (Operands.size() != 2U || Operands[0].Kind != ComptimeValueKind::MetaType || (Operands[1].Kind != ComptimeValueKind::UnsignedInt && Operands[1].Kind != ComptimeValueKind::SignedInt))
+                    {
+                        return FailOp("array meta-type requires (type, length)");
+                    }
+                    const hir::TypeId Elem = Operands[0].metaTypeValue();
+                    if (Table.get(Elem).Kind == hir::SemTypeKind::Reference || Table.get(Elem).Kind == hir::SemTypeKind::Void || hir::hasTypeFlag(Table.get(Elem).Flags, hir::TypeFlags::IsInterface | hir::TypeFlags::IsOpaqueFfi))
+                    {
+                        return FailOp("invalid array element type");
+                    }
+                    if (Operands[1].Kind == ComptimeValueKind::SignedInt && Operands[1].intValue().isNegative())
+                    {
+                        return FailOp("array length cannot be negative");
+                    }
+                    const auto Count = Operands[1].intValue().tryGetUInt64();
+                    if (!Count.has_value())
+                    {
+                        return FailOp("array length exceeds host limit");
+                    }
+                    return Table.internArray(Elem, *Count);
+                }
+            case hir::MetaTypeConstructKind::Tuple:
+                {
+                    std::vector<hir::TypeId> Elems;
+                    Elems.reserve(Operands.size());
+                    for (const auto& Op : Operands)
+                    {
+                        if (Op.Kind != ComptimeValueKind::MetaType)
+                        {
+                            return FailOp("tuple meta-type operands must be types");
+                        }
+                        const hir::TypeId Elem = Op.metaTypeValue();
+                        if (Table.get(Elem).Kind == hir::SemTypeKind::Void || hir::hasTypeFlag(Table.get(Elem).Flags, hir::TypeFlags::IsInterface | hir::TypeFlags::IsOpaqueFfi))
+                        {
+                            return FailOp("invalid tuple element type");
+                        }
+                        Elems.push_back(Elem);
+                    }
+                    return Table.internTuple(Elems);
+                }
+            case hir::MetaTypeConstructKind::Function:
+                {
+                    if (Operands.empty())
+                    {
+                        return FailOp("function meta-type requires return type operand");
+                    }
+                    std::vector<hir::SemFuncParam> Params;
+                    Params.reserve(Operands.size() - 1U);
+                    for (std::size_t I = 0U; I + 1U < Operands.size(); ++I)
+                    {
+                        if (Operands[I].Kind != ComptimeValueKind::MetaType)
+                        {
+                            return FailOp("function parameter meta-type must be a type");
+                        }
+                        Params.push_back(hir::SemFuncParam{Operands[I].metaTypeValue()});
+                    }
+                    if (Operands.back().Kind != ComptimeValueKind::MetaType)
+                    {
+                        return FailOp("function return meta-type must be a type");
+                    }
+                    hir::SemFuncSig Sig;
+                    Sig.Abi = Meta.FuncAbi;
+                    Sig.Spelling = Meta.FuncSpelling;
+                    Sig.IsCVariadic = Meta.IsCVariadic;
+                    Sig.Params = Params;
+                    Sig.ReturnType = Operands.back().metaTypeValue();
+                    return Table.internFunc(Sig);
+                }
+            case hir::MetaTypeConstructKind::CodeFragment:
+                return Table.builtinCodeFragment(frontend::ast::CodeSlotKind::Expr);
+            case hir::MetaTypeConstructKind::NominalOrAliasInstance:
+                {
+                    const SemDeclHeader* Hdr = this->Session.findLoadedDeclHeader(Meta.TemplateDef);
+                    const auto LoadedSkel = this->Session.unwrapModuleLoad(this->Session.getTemplateSkeleton(Meta.TemplateDef));
+                    if (!Hdr || !LoadedSkel || !*LoadedSkel)
+                    {
+                        return FailOp("missing template declaration for meta-type construction");
+                    }
+                    std::vector<hir::GenericArg> CanonArgs;
+                    CanonArgs.reserve(Operands.size());
+                    for (const auto& Op : Operands)
+                    {
+                        if (Op.Kind == ComptimeValueKind::MetaType)
+                        {
+                            CanonArgs.push_back(hir::GenericArg::makeType(Op.metaTypeValue()));
+                        }
+                        else
+                        {
+                            const auto Interned = this->Session.constValPool().internValueArgument(Table, Op);
+                            if (!Interned.has_value())
+                            {
+                                return FailOp("invalid generic value argument for meta-type construction");
+                            }
+                            CanonArgs.push_back(*Interned);
+                        }
+                    }
+                    const auto* Key = Instantiator.internMonomorphKey(nullptr, Meta.TemplateDef, CanonArgs);
+                    const ModuleId ReqMod{Meta.TemplateDef.ModuleIndex};
+                    auto Inst = Hdr->Kind == SemDeclKind::TypeAlias ? Instantiator.instantiateTypeAlias(Meta.TemplateDef, *Key, ReqMod, Src, Spn, false) : Instantiator.instantiateNominalType(Meta.TemplateDef, *Key, ReqMod, Src, Spn, false);
+                    if (!Inst.has_value())
+                    {
+                        return std::unexpected(std::move(Inst.error()));
+                    }
+                    return *Inst;
+                }
+            }
+            return FailOp("unsupported meta-type construction");
         };
         Evaluator.setHooks(std::move(Hooks));
     }
@@ -731,6 +966,11 @@ namespace ink::sema
         {
             return;
         }
+        if (const auto* Cand = Session.diagEmitter().currentCandidate())
+        {
+            CandidateTasks[Cand].Functions.push_back({FuncDef, InstanceKey, BaseDepth, BaseTrace, Source, Span});
+            return;
+        }
         const InstantiatedDeclKey Key{FuncDef, InstanceKey};
         if (QueuedFunctions.insert(Key).second)
         {
@@ -743,6 +983,11 @@ namespace ink::sema
     {
         if (InstanceKey == nullptr)
         {
+            return;
+        }
+        if (const auto* Cand = Session.diagEmitter().currentCandidate())
+        {
+            CandidateTasks[Cand].StaticFields.push_back({FieldDef, InstanceKey, Source, Span});
             return;
         }
         const InstantiatedDeclKey Key{FieldDef, InstanceKey};
@@ -769,6 +1014,11 @@ namespace ink::sema
         {
             return;
         }
+        if (const auto* Cand = Session.diagEmitter().currentCandidate())
+        {
+            CandidateTasks[Cand].Validations.push_back({Item, InstanceKey});
+            return;
+        }
         const Phase4ValidationKey Key{Item, InstanceKey};
         if (QueuedValidations.insert(Key).second)
         {
@@ -782,10 +1032,41 @@ namespace ink::sema
         {
             return;
         }
+        if (const auto* Cand = Session.diagEmitter().currentCandidate())
+        {
+            CandidateTasks[Cand].InstanceOutputs.push_back({HostKey, Generation, RequestorModule});
+            return;
+        }
         const InstanceOutputWorkKey Key{HostKey, Generation};
         if (QueuedInstanceOutputs.insert(Key).second)
         {
             InstanceOutputWorklist.push_back({HostKey, Generation, RequestorModule});
+        }
+    }
+
+    void PhaseServices::finishCandidateTasks(const CandidateDiagnostics* Candidate, bool Selected)
+    {
+        const auto Node = CandidateTasks.extract(Candidate);
+        if (Node.empty() || !Selected)
+        {
+            return;
+        }
+        const auto& Staged = Node.mapped();
+        for (const auto& Item : Staged.Functions)
+        {
+            enqueueFunction(Item.FuncDef, Item.InstanceKey, Item.BaseDepth, Item.BaseTrace, Item.UseSource, Item.UseSpan);
+        }
+        for (const auto& Item : Staged.StaticFields)
+        {
+            enqueueStaticField(Item.FieldDef, Item.InstanceKey, Item.UseSource, Item.UseSpan);
+        }
+        for (const auto& Item : Staged.Validations)
+        {
+            enqueueValidation(Item.Item, Item.InstanceKey);
+        }
+        for (const auto& Item : Staged.InstanceOutputs)
+        {
+            enqueueInstanceOutput(Item.HostKey, Item.Generation, Item.RequestorModule);
         }
     }
 

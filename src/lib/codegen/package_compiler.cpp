@@ -372,6 +372,20 @@ namespace ink::codegen
                 return Result;
             }
 
+            // Ensure any failed, cancelled, or rescheduled attempt discards partial intermediate outputs.
+            struct AttemptOutputGuard
+            {
+                    PackageOutputSink* Sink = nullptr;
+                    bool Committed = false;
+                    ~AttemptOutputGuard()
+                    {
+                        if (Sink != nullptr && !Committed)
+                        {
+                            Sink->discardAttempt();
+                        }
+                    }
+            } OutputGuard{Options.IntermediateOutputs, false};
+
             // Capture diagnostics for this attempt in a private buffer; flush only when committed or terminal.
             core::CollectingDiagnosticConsumer AttemptDiags;
             core::DiagnosticEngine AttemptDiagEngine(Frontend.sourceManager());
@@ -585,6 +599,7 @@ namespace ink::codegen
                                     Result.BuildKey = ProbeBackendKey;
                                     Result.ReusedIncrementalCache = true;
                                     Result.Succeeded = true;
+                                    OutputGuard.Committed = true;
                                     return Result;
                                 }
                             }
@@ -804,6 +819,7 @@ namespace ink::codegen
                 Result.RequiredCompilerSupport = std::move(BackRes->RequiredCompilerSupport);
                 Result.AssemblyCompilerSupport = std::move(BackRes->AssemblyCompilerSupport);
                 Result.Succeeded = true;
+                OutputGuard.Committed = true;
                 return Result;
             }
 
@@ -939,6 +955,7 @@ namespace ink::codegen
             Result.RequiredCompilerSupport = std::move(BackRes->RequiredCompilerSupport);
             Result.AssemblyCompilerSupport = std::move(BackRes->AssemblyCompilerSupport);
             Result.Succeeded = true;
+            OutputGuard.Committed = true;
             return Result;
         }
     }

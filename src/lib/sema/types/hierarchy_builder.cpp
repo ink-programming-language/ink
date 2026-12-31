@@ -394,6 +394,19 @@ namespace ink::sema
             return Guard.finish(TypeOk ? QueryOutcome::Success : QueryOutcome::Failure) == QueryStatus::Completed;
         }
 
+        std::unordered_set<hir::DefId, hir::DefIdHash> ReportedMissingOverride;
+        const auto ReportMissingOverrideOnce = [&](const SemDeclHeader& Decl)
+        {
+            if (ReportedMissingOverride.insert(Decl.Def).second)
+            {
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaMissingOverrideAttr>(Decl.Origin.Source, Decl.Origin.Span, core::NamePool::instance().text(Decl.Name));
+            }
+            TypeOk = false;
+        };
+        const auto IsExemptBaseConflictProtocol = [](std::string_view MethodName) noexcept
+        {
+            return MethodName == "__copy__" || MethodName == "__assign__" || MethodName == "__move_assign__" || MethodName == "__cast_from__";
+        };
         // Explicit implementations and lifecycle methods do not introduce ordinary names.
         struct VisibleMember
         {
@@ -477,7 +490,7 @@ namespace ink::sema
                             }
                         }
                         Members.push_back({MHdr, MFn});
-                        if (MHdr->Kind == SemDeclKind::Method && MFn && !BaseVirtualDefs.contains(MDef))
+                        if (MHdr->Kind == SemDeclKind::Method && MFn && !BaseVirtualDefs.contains(MDef) && !IsExemptBaseConflictProtocol(core::NamePool::instance().text(MHdr->Name)))
                         {
                             BaseVisibleNonVirtual.push_back({Anc, MHdr, MFn, false});
                         }
@@ -546,8 +559,7 @@ namespace ink::sema
                     }
                     else if (!Fn->IsOverride)
                     {
-                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaMissingOverrideAttr>(Hdr->Origin.Source, Hdr->Origin.Span, MethodName);
-                        TypeOk = false;
+                        ReportMissingOverrideOnce(*Hdr);
                     }
                     else
                     {
@@ -781,13 +793,13 @@ namespace ink::sema
             {
                 if (ReplacesDefault)
                 {
-                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaMissingOverrideAttr>(Hdr->Origin.Source, Hdr->Origin.Span, MethodName);
+                    ReportMissingOverrideOnce(*Hdr);
                 }
                 else
                 {
                     Session.diagEmitter().reportError<core::DiagnosticKind::SemaSpuriousOverrideAttr>(Hdr->Origin.Source, Hdr->Origin.Span, MethodName);
+                    TypeOk = false;
                 }
-                TypeOk = false;
             }
             RegisterExplicit(Set, TargetIface, {{Def, TypeInst}, Hdr, Fn});
         }
@@ -892,8 +904,7 @@ namespace ink::sema
                     {
                         if (HasEffectiveDefault && !Ordinary->Detail->IsOverride && !UsedOverrideDecls.contains(Ordinary->Method.MethodDef))
                         {
-                            Session.diagEmitter().reportError<core::DiagnosticKind::SemaMissingOverrideAttr>(Ordinary->Header->Origin.Source, Ordinary->Header->Origin.Span, core::NamePool::instance().text(Ordinary->Header->Name));
-                            TypeOk = false;
+                            ReportMissingOverrideOnce(*Ordinary->Header);
                         }
                         if (HasEffectiveDefault && Ordinary->Detail->IsOverride)
                         {
@@ -909,9 +920,18 @@ namespace ink::sema
                     continue;
                 }
 
-                // Priority 3: Interface default adoption (must have a unique non-dominated default and no competing
-                // non-dominated default or abstract across ALL implemented interfaces!).
-                const auto& MostSpecificAll = Set.MostSpecific;
+                // Priority 3: Interface default adoption (exclude equivalence classes already bound via Priority 1 explicit impls!).
+                std::vector<InterfaceMethodSlotMeta> UnboundMostSpecific;
+                UnboundMostSpecific.reserve(Set.MostSpecific.size());
+                for (const auto& M : Set.MostSpecific)
+                {
+                    const auto FamIt = Set.Family.find(M.Identity.DeclaringInterface);
+                    if (FamIt == Set.Family.end() || !Set.ExplicitImpls.contains(FamIt->second))
+                    {
+                        UnboundMostSpecific.push_back(M);
+                    }
+                }
+                const auto& MostSpecificAll = UnboundMostSpecific;
                 const bool AnyEffectiveDefault = std::ranges::any_of(MostSpecificAll, [](const InterfaceMethodSlotMeta& M)
                                                                      {
                                                                          return M.Detail->HasBody;
@@ -928,7 +948,8 @@ namespace ink::sema
                             {
                                 if (Member.Header->Kind != SemDeclKind::Method || (Member.Detail && OverloadCoexistenceChecker::parametersConflict(Member.Detail->Signature, Chosen.Detail->Signature, Session.typeTable())))
                                 {
-                                    ReportConflict(*Member.Header, *Chosen.Header);
+                                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaDuplicateDeclaration>(Member.Header->Origin.Source, Member.Header->Origin.Span, core::NamePool::instance().text(Chosen.Header->Name));
+                                    TypeOk = false;
                                     break;
                                 }
                             }

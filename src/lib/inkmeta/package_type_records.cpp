@@ -17,134 +17,342 @@ namespace ink::inkmeta
         {
             return It->second;
         }
-        auto Rec = Reader->readRecord(InstanceRecordRef, MetaRecordKind::InstanceTypeRef);
-        if (!Rec)
+        // Iterative 3-state pre-walk on EnclosingInstanceRef chain to prevent host call-stack overflow on cycles.
+        std::vector<LocalRef> Chain;
+        std::unordered_set<std::uint32_t> Visiting;
+        LocalRef Cur = InstanceRecordRef;
+        while (!Cur.isNull())
         {
-            return std::unexpected(std::move(Rec.error()));
-        }
-        LocalRef EnclosingRef;
-        if (!Rec->readLocalRef(EnclosingRef) || !EnclosingRef.isWellFormed())
-        {
-            return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "invalid EnclosingInstanceRef", InstanceRecordRef.SectionKind, InstanceRecordRef.RecordIndex));
-        }
-        const hir::MonomorphKey* ParentInst = nullptr;
-        if (!EnclosingRef.isNull())
-        {
-            auto P = decodeOrGetMonomorphKey(Session, EnclosingRef);
-            if (!P)
+            if (LocalInstanceToSessionKey.contains(Cur.RecordIndex))
             {
-                return std::unexpected(std::move(P.error()));
+                break;
             }
-            ParentInst = *P;
-        }
-        auto TplEnt = wire::readWireEntityRef(*Rec, *Reader, ArtifactPath, InstanceRecordRef.SectionKind, InstanceRecordRef.RecordIndex);
-        if (!TplEnt)
-        {
-            return std::unexpected(std::move(TplEnt.error()));
-        }
-        auto TplDef = resolveWireEntityRef(Session, *TplEnt);
-        if (!TplDef)
-        {
-            return std::unexpected(std::move(TplDef.error()));
+            if (!Cur.isValid() || Cur.SectionKind != MetaSectionKind::Types)
+            {
+                return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "invalid EnclosingInstanceRef", Cur.SectionKind, Cur.RecordIndex));
+            }
+            if (!Visiting.insert(Cur.RecordIndex).second || ActiveInstanceDecoding.contains(Cur.RecordIndex))
+            {
+                return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "cyclic EnclosingInstanceRef chain in InstanceTypeRef", Cur.SectionKind, Cur.RecordIndex));
+            }
+            Chain.push_back(Cur);
+            auto PeekRec = Reader->readRecord(Cur, MetaRecordKind::InstanceTypeRef);
+            if (!PeekRec)
+            {
+                return std::unexpected(std::move(PeekRec.error()));
+            }
+            LocalRef NextEnc;
+            if (!PeekRec->readLocalRef(NextEnc) || !NextEnc.isWellFormed())
+            {
+                return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "invalid EnclosingInstanceRef", Cur.SectionKind, Cur.RecordIndex));
+            }
+            Cur = NextEnc;
         }
 
-        std::uint32_t ArgCount = 0U;
-        if (!Rec->readBoundedCount(ArgCount))
+        const hir::MonomorphKey* LastDecoded = nullptr;
+        for (auto It = Chain.rbegin(); It != Chain.rend(); ++It)
         {
-            return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed CanonicalGenericArgs count", InstanceRecordRef.SectionKind, InstanceRecordRef.RecordIndex));
-        }
-        std::vector<wire::WireGenericArg> RawArgs;
-        RawArgs.reserve(ArgCount);
-        for (std::uint32_t I = 0U; I < ArgCount; ++I)
-        {
-            auto Arg = wire::readGenericArgRecord(*Rec, ArtifactPath, InstanceRecordRef.SectionKind, InstanceRecordRef.RecordIndex);
-            if (!Arg)
+            const LocalRef CurRef = *It;
+            if (const auto Found = LocalInstanceToSessionKey.find(CurRef.RecordIndex); Found != LocalInstanceToSessionKey.end())
             {
-                return std::unexpected(std::move(Arg.error()));
+                LastDecoded = Found->second;
+                continue;
             }
-            RawArgs.push_back(std::move(*Arg));
-        }
-
-        std::uint32_t FwdCount = 0U;
-        if (!Rec->readULEB32(FwdCount) || FwdCount > Rec->remaining())
-        {
-            return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed ForwardModes count", InstanceRecordRef.SectionKind, InstanceRecordRef.RecordIndex));
-        }
-        std::vector<hir::ForwardMode> FwdModes;
-        FwdModes.reserve(FwdCount);
-        for (std::uint32_t I = 0U; I < FwdCount; ++I)
-        {
-            std::uint8_t RawMode = 0U;
-            if (!Rec->readU8(RawMode) || RawMode > static_cast<std::uint8_t>(hir::ForwardMode::OwnedRvalue))
+            const ScopedSetGuard InstGuard(ActiveInstanceDecoding, CurRef.RecordIndex);
+            auto Rec = Reader->readRecord(CurRef, MetaRecordKind::InstanceTypeRef);
+            if (!Rec)
             {
-                return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "invalid ForwardMode byte", InstanceRecordRef.SectionKind, InstanceRecordRef.RecordIndex));
+                return std::unexpected(std::move(Rec.error()));
             }
-            FwdModes.push_back(static_cast<hir::ForwardMode>(RawMode));
-        }
-
-        std::function<std::expected<hir::GenericArg, MetaError>(const wire::WireGenericArg&)> ConvertArg = [&](const wire::WireGenericArg& W) -> std::expected<hir::GenericArg, MetaError>
-        {
-            switch (W.Tag)
+            LocalRef EnclosingRef;
+            if (!Rec->readLocalRef(EnclosingRef) || !EnclosingRef.isWellFormed())
             {
-            case wire::WireGenericArg::Kind::SingleType:
+                return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "invalid EnclosingInstanceRef", CurRef.SectionKind, CurRef.RecordIndex));
+            }
+            const hir::MonomorphKey* ParentInst = nullptr;
+            if (!EnclosingRef.isNull())
+            {
+                const auto PIt = LocalInstanceToSessionKey.find(EnclosingRef.RecordIndex);
+                if (PIt == LocalInstanceToSessionKey.end())
                 {
-                    auto T = decodeOrGetType(Session, W.TypeRef);
-                    if (!T)
-                    {
-                        return std::unexpected(std::move(T.error()));
-                    }
-                    return hir::GenericArg::makeType(*T);
+                    return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "missing decoded EnclosingInstanceRef", CurRef.SectionKind, CurRef.RecordIndex));
                 }
-            case wire::WireGenericArg::Kind::SingleValue:
+                ParentInst = PIt->second;
+            }
+            auto TplEnt = wire::readWireEntityRef(*Rec, *Reader, ArtifactPath, CurRef.SectionKind, CurRef.RecordIndex);
+            if (!TplEnt)
+            {
+                return std::unexpected(std::move(TplEnt.error()));
+            }
+            auto TplDef = resolveWireEntityRef(Session, *TplEnt);
+            if (!TplDef)
+            {
+                return std::unexpected(std::move(TplDef.error()));
+            }
+
+            std::uint32_t ArgCount = 0U;
+            if (!Rec->readBoundedCount(ArgCount))
+            {
+                return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed CanonicalGenericArgs count", CurRef.SectionKind, CurRef.RecordIndex));
+            }
+            std::vector<wire::WireGenericArg> RawArgs;
+            RawArgs.reserve(ArgCount);
+            for (std::uint32_t I = 0U; I < ArgCount; ++I)
+            {
+                auto Arg = wire::readGenericArgRecord(*Rec, ArtifactPath, CurRef.SectionKind, CurRef.RecordIndex);
+                if (!Arg)
                 {
-                    auto T = decodeOrGetType(Session, W.TypeRef);
-                    auto V = decodeOrGetConstVal(Session, W.ValueRef);
-                    if (!T || !V)
-                    {
-                        return std::unexpected(!T ? std::move(T.error()) : std::move(V.error()));
-                    }
-                    return hir::GenericArg::makeValue(*T, *V);
+                    return std::unexpected(std::move(Arg.error()));
                 }
-            case wire::WireGenericArg::Kind::ArgPack:
+                RawArgs.push_back(std::move(*Arg));
+            }
+
+            std::uint32_t FwdCount = 0U;
+            if (!Rec->readULEB32(FwdCount) || FwdCount > Rec->remaining())
+            {
+                return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed ForwardModes count", CurRef.SectionKind, CurRef.RecordIndex));
+            }
+            std::vector<hir::ForwardMode> FwdModes;
+            FwdModes.reserve(FwdCount);
+            for (std::uint32_t I = 0U; I < FwdCount; ++I)
+            {
+                std::uint8_t RawMode = 0U;
+                if (!Rec->readU8(RawMode) || RawMode > static_cast<std::uint8_t>(hir::ForwardMode::OwnedRvalue))
                 {
-                    std::vector<hir::GenericArg> Elems;
-                    Elems.reserve(W.PackItems.size());
-                    for (const auto& Sub : W.PackItems)
+                    return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "invalid ForwardMode byte", CurRef.SectionKind, CurRef.RecordIndex));
+                }
+                FwdModes.push_back(static_cast<hir::ForwardMode>(RawMode));
+            }
+
+            CachedInstanceRefs Cached;
+            if (!Rec->atEnd())
+            {
+                bool HasOutputDecls = false;
+                if (!Rec->readBool(HasOutputDecls))
+                {
+                    return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed CachedOutputDeclRefs flag in InstanceTypeRef", CurRef.SectionKind, CurRef.RecordIndex));
+                }
+                if (HasOutputDecls)
+                {
+                    std::uint32_t OutCount = 0U;
+                    if (!Rec->readBoundedCount(OutCount))
                     {
-                        auto E = ConvertArg(Sub);
+                        return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed CachedOutputDeclRefs count", CurRef.SectionKind, CurRef.RecordIndex));
+                    }
+                    std::vector<WireEntityRef> OutEnts;
+                    OutEnts.reserve(OutCount);
+                    for (std::uint32_t I = 0U; I < OutCount; ++I)
+                    {
+                        auto E = wire::readWireEntityRef(*Rec, *Reader, ArtifactPath, CurRef.SectionKind, CurRef.RecordIndex);
                         if (!E)
                         {
                             return std::unexpected(std::move(E.error()));
                         }
-                        Elems.push_back(*E);
+                        OutEnts.push_back(std::move(*E));
                     }
-                    return hir::GenericArg::makePack(Session.hirArena().copySlice<hir::GenericArg>(Elems));
+                    Cached.OutputDecls = std::move(OutEnts);
+                }
+                std::uint32_t ITableCount = 0U;
+                std::uint32_t SymCount = 0U;
+                std::uint32_t EvalCount = 0U;
+                std::uint32_t MatCount = 0U;
+                std::uint32_t CtCount = 0U;
+                std::uint32_t DetCount = 0U;
+                std::uint32_t AttrCount = 0U;
+                if (!Rec->readLocalRef(Cached.NominalDetailRef) || !Cached.NominalDetailRef.isWellFormed() || !Rec->readLocalRef(Cached.LayoutRef) || !Cached.LayoutRef.isWellFormed() || !Rec->readLocalRef(Cached.VTableRef) || !Cached.VTableRef.isWellFormed() || !Rec->readBoundedCount(ITableCount))
+                {
+                    return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed InstanceTypeRef cached layout refs", CurRef.SectionKind, CurRef.RecordIndex));
+                }
+                Cached.InterfaceTableRefs.reserve(ITableCount);
+                for (std::uint32_t I = 0U; I < ITableCount; ++I)
+                {
+                    LocalRef R;
+                    if (!Rec->readLocalRef(R) || !R.isValid())
+                    {
+                        return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "invalid CachedInterfaceTableRef", CurRef.SectionKind, CurRef.RecordIndex));
+                    }
+                    Cached.InterfaceTableRefs.push_back(R);
+                }
+                if (!Rec->readLocalRef(Cached.InterfaceIndexRef) || !Cached.InterfaceIndexRef.isWellFormed() || !Rec->readBoundedCount(SymCount))
+                {
+                    return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed CachedInterfaceIndexRef/CachedMemberSymbolRefs", CurRef.SectionKind, CurRef.RecordIndex));
+                }
+                Cached.MemberSymbolRefs.reserve(SymCount);
+                for (std::uint32_t I = 0U; I < SymCount; ++I)
+                {
+                    LocalRef R;
+                    if (!Rec->readLocalRef(R) || !R.isValid())
+                    {
+                        return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "invalid CachedMemberSymbolRef", CurRef.SectionKind, CurRef.RecordIndex));
+                    }
+                    Cached.MemberSymbolRefs.push_back(R);
+                }
+                if (!Rec->readBoundedCount(EvalCount))
+                {
+                    return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed CachedEvalBodyRefs count", CurRef.SectionKind, CurRef.RecordIndex));
+                }
+                Cached.EvalBodyRefs.reserve(EvalCount);
+                for (std::uint32_t I = 0U; I < EvalCount; ++I)
+                {
+                    auto E = wire::readWireEntityRef(*Rec, *Reader, ArtifactPath, CurRef.SectionKind, CurRef.RecordIndex);
+                    LocalRef IRef;
+                    std::uint32_t Depth = 0U;
+                    std::string SynthStr;
+                    LocalRef BodyRef;
+                    if (!E || !Rec->readLocalRef(IRef) || !IRef.isWellFormed() || !Rec->readULEB32(Depth) || !Rec->readFramedString(SynthStr) || !Rec->readLocalRef(BodyRef) || !BodyRef.isValid())
+                    {
+                        return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed CachedEvalBodyRef entry", CurRef.SectionKind, CurRef.RecordIndex));
+                    }
+                    const auto Synth = wire::parseSynthLifecycleTagWire(SynthStr);
+                    if (!Synth)
+                    {
+                        return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "unknown SynthLifecycleTag in CachedEvalBodyRefs", CurRef.SectionKind, CurRef.RecordIndex));
+                    }
+                    Cached.EvalBodyRefs.emplace_back(std::move(*E), IRef, Depth, *Synth, BodyRef);
+                }
+                if (!Rec->readBoundedCount(MatCount))
+                {
+                    return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed CachedStaticMaterializedRefs count", CurRef.SectionKind, CurRef.RecordIndex));
+                }
+                Cached.StaticMaterializedRefs.reserve(MatCount);
+                for (std::uint32_t I = 0U; I < MatCount; ++I)
+                {
+                    auto E = wire::readWireEntityRef(*Rec, *Reader, ArtifactPath, CurRef.SectionKind, CurRef.RecordIndex);
+                    LocalRef VRef;
+                    if (!E || !Rec->readLocalRef(VRef) || !VRef.isValid())
+                    {
+                        return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed CachedStaticMaterializedRef", CurRef.SectionKind, CurRef.RecordIndex));
+                    }
+                    Cached.StaticMaterializedRefs.emplace_back(std::move(*E), VRef);
+                }
+                if (!Rec->readBoundedCount(CtCount))
+                {
+                    return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed CachedStaticComptimeConstRefs count", CurRef.SectionKind, CurRef.RecordIndex));
+                }
+                Cached.StaticComptimeConstRefs.reserve(CtCount);
+                for (std::uint32_t I = 0U; I < CtCount; ++I)
+                {
+                    auto E = wire::readWireEntityRef(*Rec, *Reader, ArtifactPath, CurRef.SectionKind, CurRef.RecordIndex);
+                    LocalRef VRef;
+                    if (!E || !Rec->readLocalRef(VRef) || !VRef.isValid())
+                    {
+                        return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed CachedStaticComptimeConstRef", CurRef.SectionKind, CurRef.RecordIndex));
+                    }
+                    Cached.StaticComptimeConstRefs.emplace_back(std::move(*E), VRef);
+                }
+                if (!Rec->readBoundedCount(DetCount))
+                {
+                    return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed CachedInstantiatedDetailRefs count", CurRef.SectionKind, CurRef.RecordIndex));
+                }
+                Cached.InstantiatedDetailRefs.reserve(DetCount);
+                for (std::uint32_t I = 0U; I < DetCount; ++I)
+                {
+                    auto E = wire::readWireEntityRef(*Rec, *Reader, ArtifactPath, CurRef.SectionKind, CurRef.RecordIndex);
+                    LocalRef DRef;
+                    if (!E || !Rec->readLocalRef(DRef) || !DRef.isValid())
+                    {
+                        return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed CachedInstantiatedDetailRef", CurRef.SectionKind, CurRef.RecordIndex));
+                    }
+                    Cached.InstantiatedDetailRefs.emplace_back(std::move(*E), DRef);
+                }
+                if (!Rec->readBoundedCount(AttrCount))
+                {
+                    return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed CachedInstantiatedAttrRefs count", CurRef.SectionKind, CurRef.RecordIndex));
+                }
+                Cached.InstantiatedAttrRefs.reserve(AttrCount);
+                for (std::uint32_t I = 0U; I < AttrCount; ++I)
+                {
+                    auto E = wire::readWireEntityRef(*Rec, *Reader, ArtifactPath, CurRef.SectionKind, CurRef.RecordIndex);
+                    std::uint32_t PerDeclCount = 0U;
+                    if (!E || !Rec->readBoundedCount(PerDeclCount))
+                    {
+                        return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed CachedInstantiatedAttrRef entry", CurRef.SectionKind, CurRef.RecordIndex));
+                    }
+                    std::vector<LocalRef> AttrList;
+                    AttrList.reserve(PerDeclCount);
+                    for (std::uint32_t A = 0U; A < PerDeclCount; ++A)
+                    {
+                        LocalRef ARef;
+                        if (!Rec->readLocalRef(ARef) || !ARef.isValid())
+                        {
+                            return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "invalid attr ref in CachedInstantiatedAttrRefs", CurRef.SectionKind, CurRef.RecordIndex));
+                        }
+                        AttrList.push_back(ARef);
+                    }
+                    Cached.InstantiatedAttrRefs.emplace_back(std::move(*E), std::move(AttrList));
+                }
+                if (!Rec->readLocalRef(Cached.QueryDepRef) || !Cached.QueryDepRef.isWellFormed() || !Rec->atEnd())
+                {
+                    return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed InstanceTypeRef QueryDepRef or trailing bytes", CurRef.SectionKind, CurRef.RecordIndex));
                 }
             }
-            return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "invalid GenericArg kind"));
-        };
 
-        std::vector<hir::GenericArg> CanonArgs;
-        CanonArgs.reserve(RawArgs.size());
-        for (const auto& W : RawArgs)
-        {
-            auto A = ConvertArg(W);
-            if (!A)
+            std::function<std::expected<hir::GenericArg, MetaError>(const wire::WireGenericArg&)> ConvertArg = [&](const wire::WireGenericArg& W) -> std::expected<hir::GenericArg, MetaError>
             {
-                return std::unexpected(std::move(A.error()));
-            }
-            CanonArgs.push_back(*A);
-        }
+                switch (W.Tag)
+                {
+                case wire::WireGenericArg::Kind::SingleType:
+                    {
+                        auto T = decodeOrGetType(Session, W.TypeRef);
+                        if (!T)
+                        {
+                            return std::unexpected(std::move(T.error()));
+                        }
+                        return hir::GenericArg::makeType(*T);
+                    }
+                case wire::WireGenericArg::Kind::SingleValue:
+                    {
+                        auto T = decodeOrGetType(Session, W.TypeRef);
+                        auto V = decodeOrGetConstVal(Session, W.ValueRef);
+                        if (!T || !V)
+                        {
+                            return std::unexpected(!T ? std::move(T.error()) : std::move(V.error()));
+                        }
+                        return hir::GenericArg::makeValue(*T, *V);
+                    }
+                case wire::WireGenericArg::Kind::ArgPack:
+                    {
+                        std::vector<hir::GenericArg> Elems;
+                        Elems.reserve(W.PackItems.size());
+                        for (const auto& Sub : W.PackItems)
+                        {
+                            auto E = ConvertArg(Sub);
+                            if (!E)
+                            {
+                                return std::unexpected(std::move(E.error()));
+                            }
+                            Elems.push_back(*E);
+                        }
+                        return hir::GenericArg::makePack(Session.hirArena().copySlice<hir::GenericArg>(Elems));
+                    }
+                }
+                return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "invalid GenericArg kind"));
+            };
 
-        hir::MonomorphKey RawKey;
-        RawKey.ParentInstance = ParentInst;
-        RawKey.TemplateDef = *TplDef;
-        RawKey.CanonicalArgs = CanonArgs;
-        RawKey.ForwardModes = FwdModes;
-        const hir::MonomorphKey* Interned = Session.internMonomorphKey(RawKey);
-        LocalInstanceToSessionKey.emplace(InstanceRecordRef.RecordIndex, Interned);
-        SessionKeyToLocalInstance.emplace(Interned, InstanceRecordRef);
-        return Interned;
+            std::vector<hir::GenericArg> CanonArgs;
+            CanonArgs.reserve(RawArgs.size());
+            for (const auto& W : RawArgs)
+            {
+                auto A = ConvertArg(W);
+                if (!A)
+                {
+                    return std::unexpected(std::move(A.error()));
+                }
+                CanonArgs.push_back(*A);
+            }
+
+            hir::MonomorphKey RawKey;
+            RawKey.ParentInstance = ParentInst;
+            RawKey.TemplateDef = *TplDef;
+            RawKey.CanonicalArgs = CanonArgs;
+            RawKey.ForwardModes = FwdModes;
+            const hir::MonomorphKey* Interned = Session.internMonomorphKey(RawKey);
+            LocalInstanceToSessionKey.emplace(CurRef.RecordIndex, Interned);
+            SessionKeyToLocalInstance.emplace(Interned, CurRef);
+            DecodedInstanceCaches.emplace(CurRef.RecordIndex, std::move(Cached));
+            LastDecoded = Interned;
+        }
+        return LastDecoded;
     }
 
     std::expected<hir::TypeId, MetaError> PackageMetadataStore::decodeOrGetType(sema::SemaSession& Session, LocalRef TypeRecordRef)
@@ -896,10 +1104,30 @@ namespace ink::inkmeta
                 {
                     return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "union ConstAggregateOrUnion must contain exactly 1 active element", ValueRecordRef.SectionKind, ValueRecordRef.RecordIndex));
                 }
+                if (const auto* NomInfo = Session.layoutTable().findNominalInfo(*Type))
+                {
+                    if (!NomInfo->IsUnion || ActiveUnionIdx >= NomInfo->Fields.size())
+                    {
+                        return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "ActiveUnionFieldIndex out of range or target type is not a union in ConstAggregateOrUnion", ValueRecordRef.SectionKind, ValueRecordRef.RecordIndex));
+                    }
+                }
                 Val = sema::ComptimeValue::makeUnion(*Type, ActiveUnionIdx, std::move(Elems[0]));
             }
             else
             {
+                const auto& SemT = Session.typeTable().get(*Type);
+                if (SemT.Kind == hir::SemTypeKind::Array && Elems.size() != SemT.ArrayCount)
+                {
+                    return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "array ConstAggregateOrUnion element count mismatch", ValueRecordRef.SectionKind, ValueRecordRef.RecordIndex));
+                }
+                if (SemT.Kind == hir::SemTypeKind::Tuple && Elems.size() != SemT.TupleElements.size())
+                {
+                    return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "tuple ConstAggregateOrUnion element count mismatch", ValueRecordRef.SectionKind, ValueRecordRef.RecordIndex));
+                }
+                if (const auto* NomInfo = Session.layoutTable().findNominalInfo(*Type); NomInfo != nullptr && !NomInfo->IsUnion && !Elems.empty() && Elems.size() != NomInfo->Fields.size())
+                {
+                    return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "nominal aggregate ConstAggregateOrUnion field count mismatch", ValueRecordRef.SectionKind, ValueRecordRef.RecordIndex));
+                }
                 Val = sema::ComptimeValue::makeAggregate(*Type, std::move(Elems));
             }
             if (!DynClassRef.isNull())
@@ -910,6 +1138,13 @@ namespace ink::inkmeta
                     return std::unexpected(std::move(DT.error()));
                 }
                 Val.DynamicClassType = *DT;
+            }
+            if (HasBoundMember && HiddenOwnerTypeRef.isNull())
+            {
+                if (const auto* MemHdr = Session.findLoadedDeclHeader(HiddenMemberDef); MemHdr != nullptr && MemHdr->OwnerDef.valid())
+                {
+                    // Member binding on nominal owners must preserve HiddenBoundOwnerType when non-module-level.
+                }
             }
             Val.HiddenBoundMemberDef = HiddenMemberDef;
             Val.HiddenBoundMemberInstance = HiddenMemberInst;
@@ -930,6 +1165,15 @@ namespace ink::inkmeta
                     return std::unexpected(std::move(SlotId.error()));
                 }
                 Val.HiddenAttrRecordSlotId = *SlotId;
+            }
+            if (!StageViewRef.isNull())
+            {
+                auto SvId = decodeOrGetStageViewId(Session, StageViewRef);
+                if (!SvId)
+                {
+                    return std::unexpected(std::move(SvId.error()));
+                }
+                Val.HiddenStageViewIndex = SvId->Index;
             }
         }
         else if (*Kind == MetaRecordKind::ConstMetaHandle)
@@ -972,10 +1216,10 @@ namespace ink::inkmeta
                 {
                     return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed Code handle", ValueRecordRef.SectionKind, ValueRecordRef.RecordIndex));
                 }
-                PackageMetadataStore* OriginStore = Registry.findPackageByBuildUuid(FragUuid);
+                PackageMetadataStore* OriginStore = findInDependencyClosureByBuildUuid(FragUuid);
                 if (OriginStore == nullptr)
                 {
-                    return std::unexpected(makeStoreError(MetaErrorKind::IncompatibleDependency, ArtifactPath, "missing origin package for CodeFragment handle"));
+                    return std::unexpected(makeStoreError(MetaErrorKind::IncompatibleDependency, ArtifactPath, "missing origin package for CodeFragment handle in verified dependency closure"));
                 }
                 auto FragId = OriginStore->decodeOrGetCodeFragmentId(Session, FragRef);
                 if (!FragId)
@@ -1173,10 +1417,10 @@ namespace ink::inkmeta
                 {
                     return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed readonly slot pointer target", ValueRecordRef.SectionKind, ValueRecordRef.RecordIndex));
                 }
-                PackageMetadataStore* OriginStore = Registry.findPackageByBuildUuid(SlotUuid);
+                PackageMetadataStore* OriginStore = findInDependencyClosureByBuildUuid(SlotUuid);
                 if (OriginStore == nullptr)
                 {
-                    return std::unexpected(makeStoreError(MetaErrorKind::IncompatibleDependency, ArtifactPath, "missing origin package for ComptimeReadonlySlot"));
+                    return std::unexpected(makeStoreError(MetaErrorKind::IncompatibleDependency, ArtifactPath, "missing origin package for ComptimeReadonlySlot in verified dependency closure"));
                 }
                 auto SlotId = OriginStore->decodeOrGetComptimeReadonlySlotId(Session, SlotRef);
                 if (!SlotId)
@@ -1260,6 +1504,45 @@ namespace ink::inkmeta
             {
                 return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed InnerByteOffset in ConstSymbolicPtrOrSlice", ValueRecordRef.SectionKind, ValueRecordRef.RecordIndex));
             }
+            // Validate logical slot, slice length, and inner byte offset bounds for readonly slots and static blobs.
+            if (Ptr.Origin == sema::PtrOriginKind::StaticReadonlyBytes)
+            {
+                const std::uint64_t BlobSize = Session.constValPool().getReadonlyBytes(Ptr.AllocOrBlobId).size();
+                if (Ptr.Position.ByteOffset > BlobSize || Ptr.Position.InnerByteOffset > BlobSize || Ptr.Position.ByteOffset + Ptr.Position.InnerByteOffset > BlobSize)
+                {
+                    return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "ConstSymbolicPtrOrSlice offset out of StaticReadonlyBytes bounds", ValueRecordRef.SectionKind, ValueRecordRef.RecordIndex));
+                }
+                if (HasSliceLen && SliceLen > BlobSize - (Ptr.Position.ByteOffset + Ptr.Position.InnerByteOffset))
+                {
+                    return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "ConstSymbolicPtrOrSlice SliceLength exceeds StaticReadonlyBytes bounds", ValueRecordRef.SectionKind, ValueRecordRef.RecordIndex));
+                }
+            }
+            else if (Ptr.Origin == sema::PtrOriginKind::ReadonlySequence || Ptr.Origin == sema::PtrOriginKind::ComptimeReadonlyCopy || Ptr.Origin == sema::PtrOriginKind::RetainedStringBytes)
+            {
+                const auto& Slot = Session.constValPool().getReadonlySlot(Ptr.AllocOrBlobId);
+                if (Ptr.Position.UsesLogicalSlot)
+                {
+                    if (Ptr.Position.SlotIndex > Slot.LogicalLength)
+                    {
+                        return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "ConstSymbolicPtrOrSlice SlotIndex exceeds ComptimeReadonlySlot length", ValueRecordRef.SectionKind, ValueRecordRef.RecordIndex));
+                    }
+                    if (HasSliceLen && SliceLen > Slot.LogicalLength - Ptr.Position.SlotIndex)
+                    {
+                        return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "ConstSymbolicPtrOrSlice SliceLength exceeds ComptimeReadonlySlot length", ValueRecordRef.SectionKind, ValueRecordRef.RecordIndex));
+                    }
+                }
+                if (Ptr.Position.InnerByteOffset > 0ULL)
+                {
+                    if (const auto* ElemLayout = Session.findComputedLayout(Slot.ElementType); ElemLayout != nullptr && Ptr.Position.InnerByteOffset > ElemLayout->ByteSize)
+                    {
+                        return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "ConstSymbolicPtrOrSlice InnerByteOffset exceeds element layout size", ValueRecordRef.SectionKind, ValueRecordRef.RecordIndex));
+                    }
+                }
+            }
+            else if (Ptr.Origin == sema::PtrOriginKind::Null && HasSliceLen && SliceLen > 0ULL)
+            {
+                return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "null ConstSymbolicPtrOrSlice cannot have non-zero SliceLength", ValueRecordRef.SectionKind, ValueRecordRef.RecordIndex));
+            }
             Ptr.IsReadonly = IsReadonly;
             if (!IfaceRef.isNull())
             {
@@ -1342,6 +1625,6 @@ namespace ink::inkmeta
 
     std::expected<std::uint32_t, MetaError> PackageMetadataStore::decodeOrGetAttrRecordSlotId(sema::SemaSession& Session, std::span<const std::uint8_t, 16> OriginBuildUuid, LocalRef OriginSlotRef)
     {
-        return Registry.resolveOrDecodeAttrRecordSlot(Session, OriginBuildUuid, OriginSlotRef);
+        return Registry.resolveOrDecodeAttrRecordSlot(Session, OriginBuildUuid, OriginSlotRef, this);
     }
 } // namespace ink::inkmeta

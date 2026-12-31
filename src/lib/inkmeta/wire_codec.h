@@ -449,6 +449,31 @@ namespace ink::inkmeta::wire
 
     std::expected<DecodedAstTable, MetaError> decodeAstNodeTable(std::span<const WireNode> Nodes, frontend::ast::ASTContext& AstCtx, const AstDecodeCallbacks& Cb);
 
+    struct QuoteTokenEncodeCallbacks
+    {
+            std::function<LocalRef(std::string_view)> InternString;
+            std::function<LocalRef(std::span<const std::uint8_t>)> InternBlob;
+            std::function<LocalRef(core::SourceId, core::SourceRange, std::uint32_t)> InternTokenOrigin;
+            std::function<std::optional<WireOriginQualifiedRef>(const frontend::ast::QuoteSubstitution&)> ResolveSubstitution;
+            std::function<std::uint32_t(const frontend::ast::Expr*)> RegisterInterpolationExpr;
+    };
+
+    struct QuoteTokenDecodeCallbacks
+    {
+            const InkMetaContainerReader* Container = nullptr;
+            std::string_view ArtifactPath;
+            MetaSectionKind Section = MetaSectionKind::Fragments;
+            std::uint32_t RecordIndex = 0U;
+            std::function<std::expected<std::string, MetaError>(LocalRef)> ReadString;
+            std::function<std::expected<std::vector<std::uint8_t>, MetaError>(LocalRef)> ReadBlob;
+            std::function<std::expected<frontend::ast::TokenOrigin, MetaError>(LocalRef)> DecodeTokenOrigin;
+            std::function<std::expected<frontend::ast::QuoteSubstitution, MetaError>(std::span<const std::uint8_t, 16>, LocalRef, bool)> DecodeSubstitution;
+            std::function<const frontend::ast::Expr*(std::uint32_t)> ResolveInterpolationExpr;
+    };
+
+    void writeQuoteTokenTree(RecordPayloadWriter& Out, std::span<const frontend::ast::QuoteToken> Tokens, core::SourceId DefaultSource, const QuoteTokenEncodeCallbacks& Cb);
+    std::expected<std::vector<frontend::ast::QuoteToken>, MetaError> readQuoteTokenTree(RecordPayloadReader& In, frontend::ast::ASTContext& AstCtx, const QuoteTokenDecodeCallbacks& Cb, bool AllowPlaceholders);
+
     // HIR flat node serialization/deserialization callbacks.
     struct HirEncodeCallbacks
     {

@@ -8,6 +8,7 @@
 #include "ink/sema/query/query_engine.h"
 #include "ink/sema/resolve/extend_registry.h"
 #include "ink/sema/resolve/name_resolver.h"
+#include "ink/sema/resolve/operator_protocol.h"
 #include "ink/sema/resolve/visibility_checker.h"
 #include "ink/sema/session/module_interface.h"
 #include "ink/sema/session/sem_decl.h"
@@ -225,6 +226,20 @@ namespace ink::sema
             {
                 continue;
             }
+            if (Member->Kind == SemDeclKind::Method && !Member->IsTemplate)
+            {
+                const auto NameText = core::NamePool::instance().text(Member->Name);
+                const auto ProtoMethod = findProtocolMethod(NameText);
+                if (TargetInfo.NominalDef.valid())
+                {
+                    if (const auto* OwnerHdr = Session.findLoadedDeclHeader(TargetInfo.NominalDef); OwnerHdr && OwnerHdr->Kind == SemDeclKind::Enum && ProtoMethod == ProtocolMethod::Equal)
+                    {
+                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaEnumEqProtocolForbidden>(Member->Origin.Source, Member->Origin.Span, core::NamePool::instance().text(OwnerHdr->Name));
+                        AllOk = false;
+                        continue;
+                    }
+                }
+            }
             const SemFunctionDetail* MemberFn = Member->Kind == SemDeclKind::Method ? Session.findFunctionDetail(MemberDef, Members.InstanceKey) : nullptr;
             if (Member->Kind == SemDeclKind::Method && (MemberFn == nullptr || hasErrorParam(*MemberFn, ErrorType)))
             {
@@ -383,6 +398,101 @@ namespace ink::sema
                         }
                     }
                     Earlier.push_back(Header);
+                }
+            }
+        }
+        // Also reject conflicting generic extensions targeting the same canonical target pattern in a module.
+        for (const auto Mod : Modules)
+        {
+            struct GenericExtendKey
+            {
+                    std::string PatternKey;
+                    const SemDeclHeader* Header = nullptr;
+                    const ValidatedExtend* Valid = nullptr;
+            };
+            std::vector<GenericExtendKey> GenericExtends;
+            for (const auto Def : Session.extendRegistry().ownedExtensionsOf(Mod))
+            {
+                const auto* Ext = Session.findValidatedExtend(Def);
+                if (!Ext || !Ext->IsGenericExtend || !Ext->Template || !Ext->TargetPattern)
+                {
+                    continue;
+                }
+                const auto* ExtHdr = Session.findLoadedDeclHeader(Def);
+                if (!ExtHdr)
+                {
+                    continue;
+                }
+                std::string KeyStr;
+                if (Ext->TargetPattern->getKind() == frontend::ast::TypeKind::Pointer)
+                {
+                    const auto* Ptr = frontend::ast::cast<frontend::ast::PointerType>(Ext->TargetPattern);
+                    KeyStr = Ptr->IsConst ? "*const <T>" : "*<T>";
+                }
+                else if (Ext->TargetPattern->getKind() == frontend::ast::TypeKind::Named)
+                {
+                    const auto* Named = frontend::ast::cast<frontend::ast::NamedType>(Ext->TargetPattern);
+                    for (const auto& Seg : Named->Segments)
+                    {
+                        if (!KeyStr.empty())
+                        {
+                            KeyStr += ".";
+                        }
+                        if (Seg.name() && Seg.name()->isIdentifier())
+                        {
+                            KeyStr += core::NamePool::instance().text(Seg.name()->identifier());
+                        }
+                        if (!Seg.Suffixes.empty() && Seg.Suffixes[0].genericArgs())
+                        {
+                            KeyStr += "[" + std::to_string(Seg.Suffixes[0].genericArgs()->size()) + "]";
+                        }
+                    }
+                }
+                if (!KeyStr.empty())
+                {
+                    GenericExtends.push_back({std::move(KeyStr), ExtHdr, Ext});
+                }
+            }
+            for (std::size_t I = 0U; I < GenericExtends.size(); ++I)
+            {
+                for (std::size_t J = I + 1U; J < GenericExtends.size(); ++J)
+                {
+                    if (GenericExtends[I].PatternKey != GenericExtends[J].PatternKey)
+                    {
+                        continue;
+                    }
+                    if (GenericExtends[I].Valid->Template->WhereAst != nullptr && GenericExtends[J].Valid->Template->WhereAst != nullptr)
+                    {
+                        continue;
+                    }
+                    const auto* AstA = frontend::ast::dynCast<frontend::ast::ExtendDecl>(GenericExtends[I].Header->AstDecl);
+                    const auto* AstB = frontend::ast::dynCast<frontend::ast::ExtendDecl>(GenericExtends[J].Header->AstDecl);
+                    if (!AstA || !AstB)
+                    {
+                        continue;
+                    }
+                    for (const auto* MA : AstA->Members)
+                    {
+                        const auto* FA = frontend::ast::dynCast<frontend::ast::FuncDecl>(MA);
+                        if (!FA || !FA->Name.isIdentifier())
+                        {
+                            continue;
+                        }
+                        for (const auto* MB : AstB->Members)
+                        {
+                            const auto* FB = frontend::ast::dynCast<frontend::ast::FuncDecl>(MB);
+                            if (!FB || !FB->Name.isIdentifier() || FA->Name.identifier() != FB->Name.identifier())
+                            {
+                                continue;
+                            }
+                            if (FA->Params.Params.size() == FB->Params.Params.size() && FA->Receiver.has_value() == FB->Receiver.has_value())
+                            {
+                                const std::array<core::DiagnosticRelatedInformation, 1> Notes = {core::DiagnosticRelatedInformation{core::DiagnosticRelatedKind::PreviousDeclaration, GenericExtends[I].Header->Origin.Source, FA->getSourceRange(), {}}};
+                                Session.diagEmitter().emitError<core::DiagnosticKind::SemaExtendMemberConflict>(GenericExtends[J].Header->Origin.Source, FB->getSourceRange(), Notes, core::NamePool::instance().text(FB->Name.identifier()), GenericExtends[J].PatternKey);
+                                AllOk = false;
+                            }
+                        }
+                    }
                 }
             }
         }

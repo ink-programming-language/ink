@@ -1226,6 +1226,10 @@ namespace ink::inkmeta::wire
                 {
                     return std::unexpected(makeAstError(Cb, "invalid LambdaExpr subfields"));
                 }
+                if (!AsyncF->Value.asBool() && ASpF->Value.Tag != AtomTag::Null)
+                {
+                    return std::unexpected(makeAstError(Cb, "non-null AsyncSpan on non-async LambdaExpr"));
+                }
                 std::optional<std::span<const frontend::ast::CaptureItem>> Captures;
                 if (CapsF->Value.Tag == AtomTag::Sequence)
                 {

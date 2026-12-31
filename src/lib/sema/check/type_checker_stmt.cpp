@@ -433,6 +433,14 @@ namespace ink::sema
         }
         if (IsComptime)
         {
+            if (IsRefType && ComptimeVal.has_value())
+            {
+                ComptimeLocal Local;
+                Local.ControlDepth = Active->ControlDepth;
+                Local.BorrowedAddress = *ComptimeVal;
+                Active->ComptimeLocals.insert_or_assign(LocalDef, Local);
+                return true;
+            }
             return bindComptimeLocal(LocalDef, FinalType, IsMutable, ComptimeVal, Span);
         }
         const hir::LocalSlotId Slot = Active->Builder->allocateSlot(hir::HirSlotDesc{.Kind = hir::LocalSlotKind::LocalVar, .Name = VarName, .Type = FinalType, .Mutability = IsMutable ? hir::Qualifier::Mut : hir::Qualifier::Const, .BindingKind = IsRefType ? hir::SlotBindingKind::Reference : hir::SlotBindingKind::Value, .Span = Span, .DeclarationScope = CurrentCleanup, .AllowLintMask = EffectiveAllowMask});
@@ -479,7 +487,7 @@ namespace ink::sema
             }
             LocalAllowMask = AttrResolver.collectAllowLintMask(EvalAttrs);
         }
-        const AllowScopeGuard LocalLintGuard(Session.lintScopes(), LocalAllowMask);
+        const AllowScopeGuard LocalLintGuard(Session.lintScopes(), LocalAllowMask, AttrResolver.collectExtensionAllows(EvalAttrs));
         for (const frontend::ast::VarBinding& Binding : Decl.Bindings)
         {
             if (Binding.Target && Binding.Target->isTuple())
@@ -530,18 +538,46 @@ namespace ink::sema
                 continue;
             }
 
-            if (IsComptime && IsRefType)
-            {
-                unsupportedSyntax(Binding.Span, "compile-time reference binding");
-                Failed = true;
-                continue;
-            }
-
             hir::TypeId FinalType = ExplicitType.value_or(hir::TypeId{});
             const hir::HirExpr* InitHir = nullptr;
             std::optional<hir::ConstValId> ComptimeVal;
 
-            if (IsRefType)
+            if (IsComptime && IsRefType)
+            {
+                const hir::SemType& RefInfo = Session.typeTable().get(*ExplicitType);
+                if (Active->IsComptimeOnly && !Active->IsScratchComptimeBuilder)
+                {
+                    CheckedExprResult InitRes = checkExpr(Binding.Init, CurrentScope, RefInfo.ElementType);
+                    InitHir = bindReference(std::move(InitRes), *ExplicitType, ReferenceUse::Local, Binding.Init->getSourceRange());
+                    if (InitHir != nullptr && Evaluator != nullptr)
+                    {
+                        const CheckedExprResult RefExpr{.Type = *ExplicitType, .Category = hir::PlaceCategory::Rvalue, .Payload = InitHir};
+                        ComptimeVal = evaluateHirWithComptime(RefExpr, Binding.Init->getSourceRange(), true, false, MaterializeTargetKind::OwnedTargetSlot);
+                    }
+                }
+                else
+                {
+                    hir::HirArena ScratchArena;
+                    hir::HirBuilder ScratchBuilder(ScratchArena, Session.typeTable(), originRegistrar(Session));
+                    const auto ScratchParamScope = ScratchBuilder.beginFunction(hir::HirFunctionHeader{.OwnerDef = Active->OwnerDef, .Signature = hir::SemFuncSig{.ReturnType = Session.typeTable().builtinVoid()}, .IsComptimeOnly = true, .Source = Active->Source, .Span = Binding.Init->getSourceRange()});
+                    const auto ScratchScope = ScratchBuilder.pushCleanupScope(ScratchParamScope);
+                    ActiveFuncState ScratchState{.OwnerDef = Active->OwnerDef, .InstanceKey = Active->InstanceKey, .OwnerModule = Active->OwnerModule, .Source = Active->Source, .CurrentHygiene = Active->CurrentHygiene, .CurrentCallSiteHygiene = Active->CurrentCallSiteHygiene, .IsComptimeOnly = true, .IsScratchComptimeBuilder = true, .ComptimeLocals = Active->ComptimeLocals, .CurrentCleanup = ScratchScope, .Builder = &ScratchBuilder};
+                    ScratchState.ControlDepth = Active->ControlDepth;
+                    const ScopedValue ActiveGuard(Active, &ScratchState);
+                    CheckedExprResult InitRes = checkExpr(Binding.Init, CurrentScope, RefInfo.ElementType);
+                    const hir::HirExpr* RefBound = bindReference(std::move(InitRes), *ExplicitType, ReferenceUse::Local, Binding.Init->getSourceRange());
+                    if (RefBound != nullptr && Evaluator != nullptr)
+                    {
+                        const CheckedExprResult RefExpr{.Type = *ExplicitType, .Category = hir::PlaceCategory::Rvalue, .Payload = RefBound};
+                        ComptimeVal = evaluateHirWithComptime(RefExpr, Binding.Init->getSourceRange(), true, false, MaterializeTargetKind::OwnedTargetSlot);
+                        if (ComptimeVal)
+                        {
+                            InitHir = RefBound;
+                        }
+                    }
+                }
+            }
+            else if (IsRefType)
             {
                 const hir::SemType& RefInfo = Session.typeTable().get(*ExplicitType);
                 CheckedExprResult InitRes = checkExpr(Binding.Init, CurrentScope, RefInfo.ElementType);
@@ -863,6 +899,10 @@ namespace ink::sema
                 const auto& Function = *frontend::ast::cast<frontend::ast::FuncDecl>(Decl);
                 return HandleLocalFunction(Active->OwnerDef, Function, CurrentScope, Active->CurrentHygiene) ? StmtOutcome::NoRuntimeEffect : StmtOutcome::Failed;
             }
+            if (Decl && HandleLocalDecl && (Decl->getKind() == frontend::ast::DeclKind::CompositeType || Decl->getKind() == frontend::ast::DeclKind::Interface || Decl->getKind() == frontend::ast::DeclKind::TypeAlias))
+            {
+                return HandleLocalDecl(Active->OwnerDef, *Decl, CurrentScope, Active->CurrentHygiene, Active->InstanceKey) ? StmtOutcome::NoRuntimeEffect : StmtOutcome::Failed;
+            }
             unsupportedSyntax(Stmt->getSourceRange(), "local declaration");
             return StmtOutcome::Failed;
         }
@@ -984,6 +1024,14 @@ namespace ink::sema
         Source = landUntypedToDefault(std::move(Source), SourceSpan);
         INK_RETURN_IF(Source.isError() || !Source.expression(), nullptr);
 
+        // Keep source temporaries in Outer beneath the source/iterator slots so early exit destroys them in reverse order.
+        const auto SourceTemps = statementTemporaries(Source.expression());
+        for (const auto& Temp : std::views::reverse(SourceTemps))
+        {
+            const auto Kind = !Temp.PartialMoveExclusions.empty() ? hir::CleanupActionKind::DropSlotWithPartialExclusion : Temp.ConditionFlag.valid() ? hir::CleanupActionKind::DropSlotIfFlagged
+                                                                                                                                                      : hir::CleanupActionKind::DropSlotUnconditional;
+            Builder.registerCleanupAction(Outer, {.Kind = Kind, .TargetSlot = Temp.Slot, .ConditionFlag = Temp.ConditionFlag, .PartialMoveExclusions = Temp.PartialMoveExclusions, .Source = Active->Source, .Span = SourceSpan, .Origin = Builder.currentOrigin()});
+        }
         // Save source once in Outer cleanup scope (rvalue owned temp with drop; lvalue borrowed ref).
         // Let __iter_mut__ overload resolution enforce &self (requires MutablePlace) vs &const self (accepts const mut_slice and rvalues).
         std::vector<const hir::HirStmt*> OuterStmts;
@@ -996,13 +1044,13 @@ namespace ink::sema
             registerSlotDrop(SrcSlot, Source.Type, Outer, SourceSpan);
             const auto* OwnedSrc = initializeOwnedValue(Source, SourceSpan);
             INK_RETURN_IF(!OwnedSrc, nullptr);
-            OuterStmts.push_back(Builder.buildSlotInit(SrcSlot, OwnedSrc, statementTemporaries(OwnedSrc), SourceSpan));
+            OuterStmts.push_back(Builder.buildSlotInit(SrcSlot, OwnedSrc, {}, SourceSpan));
         }
         else
         {
             const auto* RefSrc = bindReference(Source, SrcSlotTy, ReferenceUse::Local, SourceSpan);
             INK_RETURN_IF(!RefSrc, nullptr);
-            OuterStmts.push_back(Builder.buildSlotInit(SrcSlot, RefSrc, statementTemporaries(RefSrc), SourceSpan));
+            OuterStmts.push_back(Builder.buildSlotInit(SrcSlot, RefSrc, {}, SourceSpan));
         }
         const hir::HirExpr* SrcSlotRef = Builder.buildSlotRef(SrcSlot, SrcSlotTy, IsRvalueSrc ? BaseCat : hir::PlaceCategory::ConstPlace, SourceSpan);
         const hir::HirExpr* SrcPlace = IsRvalueSrc ? SrcSlotRef : Builder.buildDeref(SrcSlotRef, Source.Type, BaseCat, SourceSpan);
@@ -1108,27 +1156,35 @@ namespace ink::sema
             FetchStatements.push_back(Builder.buildIf(IsNull, {}, Builder.buildBlock(Exit, Break, HeaderSpan), nullptr, HeaderSpan));
 
             const hir::TypeId ElemTy = PtrTy.ElementType;
-            if (ExpectedElem.has_value() && *ExpectedElem != ElemTy)
-            {
-                Diags.reportError<core::DiagnosticKind::SemaTypeMismatch>(Active->Source, HeaderSpan, formatTypeName(Session, *ExpectedElem), formatTypeName(Session, ElemTy));
-                return nullptr;
-            }
             const auto DerefCat = IsMutRef ? hir::PlaceCategory::MutablePlace : hir::PlaceCategory::ConstPlace;
             const auto* ElemPlace = Builder.buildDeref(PtrRef, ElemTy, DerefCat, HeaderSpan);
-            const hir::TypeId RefBindTy = Table.internReference(ElemTy, IsMutRef ? hir::Qualifier::Mut : hir::Qualifier::Const);
+            const hir::TypeId BoundElemTy = ExpectedElem.value_or(ElemTy);
+            const hir::TypeId RefBindTy = Table.internReference(BoundElemTy, IsMutRef ? hir::Qualifier::Mut : hir::Qualifier::Const);
+            CheckedExprResult ElemRes;
+            ElemRes.Type = ElemTy;
+            ElemRes.Category = DerefCat;
+            ElemRes.Payload = ElemPlace;
+            const auto* BoundRef = bindReference(std::move(ElemRes), RefBindTy, ReferenceUse::Local, HeaderSpan);
+            INK_RETURN_IF(!BoundRef, nullptr);
             Item.Type = RefBindTy;
             Item.Category = hir::PlaceCategory::Rvalue;
-            Item.Payload = Builder.buildBindRef(ElemPlace, IsMutRef ? hir::Qualifier::Mut : hir::Qualifier::Const, RefBindTy, HeaderSpan);
+            Item.Payload = BoundRef;
         }
         else
         {
             const auto Methods = findIterationMethods(Session, NextRetType, Active->Source, HeaderSpan);
-            if (!Methods.HasValue.valid() || !Methods.Take.valid())
+            if (!Methods.HasValue.valid())
             {
                 Diags.reportError<core::DiagnosticKind::SemaIterOrCollectionProtocolInvalid>(Active->Source, HeaderSpan, NextName, "by-value iteration requires '__next__' returning 'optional[T]'");
                 return nullptr;
             }
             const hir::TypeId ElemTy = Table.get(NextRetType).InstanceKey->CanonicalArgs.front().typeArg();
+            const bool ElemMovable = hir::isMovableType(Table.get(ElemTy));
+            if (ElemMovable ? !Methods.Take.valid() : !Methods.Borrow.valid())
+            {
+                Diags.reportError<core::DiagnosticKind::SemaIterOrCollectionProtocolInvalid>(Active->Source, HeaderSpan, NextName, ElemMovable ? "by-value iteration requires '__next__' returning 'optional[T]'" : "by-value iteration over non-movable elements requires 'optional[T].value(&const self) -> &const T'");
+                return nullptr;
+            }
             const auto InvokeOpt = [&](hir::ResolvedMethodRef Method, hir::TypeId Return, hir::Qualifier Access)
             {
                 const auto* Place = Builder.buildSlotRef(ResultSlot, NextRetType, hir::PlaceCategory::MutablePlace, HeaderSpan);
@@ -1144,7 +1200,20 @@ namespace ink::sema
             const auto Exit = Builder.pushCleanupScope(Fetch);
             const std::array Break{Builder.buildJump(hir::JumpKind::Break, Exit, Outer, LoopId, HeaderSpan)};
             FetchStatements.push_back(Builder.buildIf(Empty, {}, Builder.buildBlock(Exit, Break, HeaderSpan), nullptr, HeaderSpan));
-            Item = InvokeOpt(Methods.Take, ElemTy, hir::Qualifier::Mut);
+            if (ElemMovable)
+            {
+                Item = InvokeOpt(Methods.Take, ElemTy, hir::Qualifier::Mut);
+            }
+            else
+            {
+                const hir::TypeId ConstElemRef = Table.internReference(ElemTy, hir::Qualifier::Const);
+                auto Borrowed = InvokeOpt(Methods.Borrow, ConstElemRef, hir::Qualifier::Const);
+                const auto* Copied = initializeOwnedValue(Borrowed, HeaderSpan);
+                INK_RETURN_IF(!Copied, nullptr);
+                Item.Type = ElemTy;
+                Item.Category = hir::PlaceCategory::Rvalue;
+                Item.Payload = Copied;
+            }
         }
 
         const auto MutKind = Header.BindingMode == ast::ForInBindingMode::Var ? ast::MutabilityKind::Var : ast::MutabilityKind::Const;
@@ -1161,6 +1230,14 @@ namespace ink::sema
             const auto* Name = Header.Target->name();
             if (!IsRefMode && ExpectedElem.has_value())
             {
+                if (Item.Category == hir::PlaceCategory::Rvalue && Table.get(Item.Type).Kind == hir::SemTypeKind::Array && Table.get(*ExpectedElem).Kind == hir::SemTypeKind::Slice && Item.expression() != nullptr)
+                {
+                    const auto HostSlot = Builder.allocateSlot({.Kind = hir::LocalSlotKind::ScopeTemporary, .Type = Item.Type, .Mutability = Table.get(*ExpectedElem).IsConstQual ? hir::Qualifier::Const : hir::Qualifier::Mut, .Span = HeaderSpan, .DeclarationScope = Iteration});
+                    registerSlotDrop(HostSlot, Item.Type, Iteration, HeaderSpan);
+                    FetchStatements.push_back(Builder.buildSlotInit(HostSlot, Item.expression(), statementTemporaries(Item.expression()), HeaderSpan));
+                    Item.Category = Table.get(*ExpectedElem).IsConstQual ? hir::PlaceCategory::ConstPlace : hir::PlaceCategory::MutablePlace;
+                    Item.Payload = Builder.buildSlotRef(HostSlot, Item.Type, Item.Category, HeaderSpan);
+                }
                 Item = finalizeUntypedOrConvert(std::move(Item), ExpectedElem, HeaderSpan);
                 INK_RETURN_IF(Item.isError() || !Item.expression(), nullptr);
             }
@@ -1170,7 +1247,16 @@ namespace ink::sema
             }
             else if (Item.expression() != nullptr)
             {
-                FetchStatements.push_back(Builder.buildExprStmt(Item.expression(), statementTemporaries(Item.expression()), HeaderSpan));
+                if (!IsRefMode && Item.Type != Table.builtinVoid())
+                {
+                    const auto DiscardSlot = Builder.allocateSlot({.Kind = hir::LocalSlotKind::ScopeTemporary, .Type = Item.Type, .Mutability = hir::Qualifier::Const, .Span = HeaderSpan, .DeclarationScope = Fetch});
+                    registerSlotDrop(DiscardSlot, Item.Type, Fetch, HeaderSpan);
+                    FetchStatements.push_back(Builder.buildSlotInit(DiscardSlot, Item.expression(), statementTemporaries(Item.expression()), HeaderSpan));
+                }
+                else
+                {
+                    FetchStatements.push_back(Builder.buildExprStmt(Item.expression(), statementTemporaries(Item.expression()), HeaderSpan));
+                }
             }
         }
 

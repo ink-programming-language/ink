@@ -84,11 +84,15 @@ namespace ink::sema
             const fs::path NormRoot = Root.lexically_normal();
             auto CandIt = NormCand.begin();
             auto RootIt = NormRoot.begin();
-            for (; RootIt != NormRoot.end(); ++RootIt, ++CandIt)
+            for (; RootIt != NormRoot.end(); ++RootIt)
             {
                 if (RootIt->empty())
                 {
                     continue;
+                }
+                while (CandIt != NormCand.end() && CandIt->empty())
+                {
+                    ++CandIt;
                 }
                 if (CandIt == NormCand.end())
                 {
@@ -115,6 +119,7 @@ namespace ink::sema
                     return false;
                 }
 #endif
+                ++CandIt;
             }
             return true;
         }

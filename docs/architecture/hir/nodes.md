@@ -597,6 +597,7 @@ namespace ink::hir
             LocalSlotId Slot;
             const class HirExpr* InitValue = nullptr;
             std::span<const StmtTemporaryCleanup> StmtTemporaries;
+            bool RetainDirectBorrow = false;
 
         private:
             friend class HirArena;
@@ -1061,6 +1062,8 @@ namespace ink::hir
         AtomicOp,
         MutexOp,
         TakeBufferElement,
+        SliceLength,
+        StringFromUtf8,
     };
 
     // 显式整数编码即运行期 __ink_trap(kind_code) 的单一事实来源映射。
@@ -1488,12 +1491,21 @@ namespace ink::hir
             ResolvedMethodRef ValueCtor;
     };
 
+    struct HirArrayProjection
+    {
+            std::uint64_t FirstElement = 0;
+            std::uint64_t Length = 1;
+            bool IsSpread = false;
+            std::optional<HirCastKind> ElementCast;
+    };
+
     class HirConstructExpr final : public HirExpr
     {
         public:
             ConstructPlan Plan;
             HirDestination Destination;
             ConstructArrayMode ArrayMode = ConstructArrayMode::Elements;
+            std::span<const HirArrayProjection> ArrayProjections;
             std::span<const HirExpr* const> OrderedEvalArgs;
             std::span<const std::uint32_t> ParamToEvalOrderMap;
 

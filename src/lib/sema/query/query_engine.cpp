@@ -184,13 +184,24 @@ namespace ink::sema
                 }
                 break;
             }
-            INK_RETURN_IF(TentIt->second.State == QueryStatus::Completed, QueryEnterResult::CacheHitCompleted);
+            if (TentIt->second.State == QueryStatus::Completed)
+            {
+                if (!ActiveStack.empty())
+                {
+                    ActiveStack.back().ReadTentativeState = true;
+                }
+                if (CallerReads != nullptr && !CallerReads->Edges.empty() && CallerReads->Edges.back().Callee == Key)
+                {
+                    CallerReads->Edges.back().Version = TentIt->second.Version;
+                }
+                return QueryEnterResult::CacheHitCompleted;
+            }
             break;
         }
 
         if (const auto StateIt = States.find(Key); StateIt != States.end())
         {
-            const bool PayloadAvailable = Key.Kind != QueryKind::ProtocolCapability || Session.findProtocolCapability(Key).has_value();
+            const bool PayloadAvailable = (Key.Kind != QueryKind::ProtocolCapability || Session.findProtocolCapability(Key).has_value()) && (Key.Kind != QueryKind::NominalInfoBuild || Session.layoutTable().findNominalInfo(Key.TargetType) != nullptr);
             INK_RETURN_IF(StateIt->second == QueryStatus::Completed && localInputsComplete(Key) && PayloadAvailable, QueryEnterResult::CacheHitCompleted);
             INK_RETURN_IF(StateIt->second == QueryStatus::Failed, QueryEnterResult::CacheHitFailed);
             // Only invalidate global caches outside speculative candidate probes.
@@ -550,6 +561,10 @@ namespace ink::sema
         InvalidatedCandidates.erase(&Candidate);
         CandidateReads.erase(&Candidate);
         finishCandidateResults(Candidate, false);
+        if (CandidateTasksHandler)
+        {
+            CandidateTasksHandler(&Candidate, false);
+        }
         Candidate.Warnings.clear();
         Candidate.Failures.clear();
     }
@@ -563,6 +578,10 @@ namespace ink::sema
         }
         finishCandidateReads(Candidate, Selected);
         finishCandidateResults(Candidate, Selected);
+        if (CandidateTasksHandler)
+        {
+            CandidateTasksHandler(&Candidate, Selected);
+        }
         if (Selected)
         {
             DiagEmitter.commitCandidateWarnings(Candidate);
@@ -727,6 +746,11 @@ namespace ink::sema
     void QueryEngine::setInstantiatorInvalidator(std::function<void(const QueryKey&)> Callback)
     {
         Session.driverCallbacks().InstantiatorInvalidator = std::move(Callback);
+    }
+
+    void QueryEngine::setCandidateTasksHandler(std::function<void(const CandidateDiagnostics*, bool)> Callback)
+    {
+        CandidateTasksHandler = std::move(Callback);
     }
 
     void QueryEngine::invalidateSessionCacheForKey(const QueryKey& Key)

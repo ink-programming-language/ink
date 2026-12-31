@@ -5,14 +5,18 @@
 #include "ink/codegen/package_compiler.h"
 #include "ink/core/diagnostic/diagnostic_consumer.h"
 #include "ink/core/diagnostic/diagnostic_formatter.h"
+#include "ink/core/diagnostic/structured_diagnostic_formatter.h"
 #include "ink/core/name/module_names.h"
 #include "ink/core/name/name_pool.h"
+#include "ink/core/source/line_index.h"
 #include "ink/core/source/source_manager.h"
 #include "ink/core/support/expected.h"
+#include "ink/core/support/file_io.h"
 #include "ink/core/support/hex.h"
 #include "ink/core/support/native_path.h"
 #include "ink/core/support/sha256.h"
 #include "ink/core/support/subprocess.h"
+#include "ink/toolchain/formats/json_mini.h"
 #include "ink/frontend/context.h"
 #include "ink/frontend/tokenizer/tokenizer.h"
 #include "ink/hir/hir_builder.h"
@@ -213,7 +217,7 @@ namespace ink::toolchain::testing
             return Tokens;
         }
 
-        core::SubprocessResult runTestChildProcess(const std::vector<std::string>& Argv, std::uint64_t TimeoutMillis, bool InheritStdout, bool InheritStderr)
+        core::SubprocessResult runTestChildProcess(const std::vector<std::string>& Argv, std::uint64_t TimeoutMillis, bool InheritStdout, bool InheritStderr, core::CancellationToken Cancel)
         {
             core::SubprocessResult Out;
             if (Argv.empty())
@@ -244,6 +248,7 @@ namespace ink::toolchain::testing
             Opts.EnvOverrides.emplace_back(INK_TEST_EVENT_ENV_WIN, std::nullopt);
 #endif
             Opts.TimeoutMillis = TimeoutMillis;
+            Opts.Cancel = Cancel;
             return core::runSubprocess(Opts);
         }
 
@@ -253,6 +258,12 @@ namespace ink::toolchain::testing
             Out.CapturedStdout = Child.Stdout;
             Out.CapturedStderr = Child.Stderr;
 
+            if (Child.Cancelled)
+            {
+                Out.Status = TestStatus::Skipped;
+                Out.FailureSummary = "test process cancelled";
+                return;
+            }
             if (Child.SpawnFailed)
             {
                 Out.Status = TestStatus::Crashed;
@@ -318,6 +329,20 @@ namespace ink::toolchain::testing
                 return;
             }
 
+            if (Child.TerminatedBySignal)
+            {
+                Out.Status = TestStatus::Crashed;
+                if (Child.TerminationSignal > 0)
+                {
+                    Out.FailureSummary = "test process crashed with signal " + std::to_string(Child.TerminationSignal);
+                }
+                else
+                {
+                    Out.FailureSummary = "test process crashed abnormally with code " + std::to_string(Child.ExitCode);
+                }
+                return;
+            }
+
             if (Child.ExitCode == 0)
             {
                 if (Desc.ExpectTrap)
@@ -344,6 +369,304 @@ namespace ink::toolchain::testing
             }
         }
 
+        std::string computeOrderedCasesDigest(std::span<const TestCaseDescriptor> Cases)
+        {
+            std::ostringstream Os;
+            Os << "unit-cases-v1\n";
+            for (const auto& Case : Cases)
+            {
+                Os << Case.PackageName << '\0' << Case.CanonicalTestName << '\0' << core::toLowerHex(Case.UnitDeclKeyBytes) << '\0' << Case.UnitDispatchSymbol << '\0' << Case.UnitOrdinal << '\n';
+            }
+            const std::string Payload = Os.str();
+            const auto Digest = core::sha256(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(Payload.data()), Payload.size()));
+            return core::toLowerHex(Digest);
+        }
+
+        std::string computeUnitInputDigest(const workspace::PackageNode& Owner, const codegen::PackageBuildOptions& BuildOpts)
+        {
+            std::ostringstream Os;
+            Os << "unit-input-v1\n";
+            Os << Owner.Manifest.Name << '\0' << Owner.Manifest.Version.toString() << '\0' << Owner.FingerprintHex << '\0';
+            Os << BuildOpts.NormalizedTriple << '\0' << static_cast<unsigned>(BuildOpts.OptLevel) << '\0' << static_cast<unsigned>(BuildOpts.DebugInfo) << '\n';
+            for (const auto& [FeatName, FeatVal] : BuildOpts.PreprocOptions.FeatureEntries)
+            {
+                Os << "F:" << FeatName << '=' << (FeatVal ? '1' : '0') << '\n';
+            }
+            for (const auto& [CfgKey, CfgVal] : BuildOpts.PreprocOptions.ConfigEntries)
+            {
+                Os << "C:" << CfgKey << '=';
+                if (const auto* B = std::get_if<bool>(&CfgVal.Storage))
+                {
+                    Os << (*B ? "true" : "false");
+                }
+                else if (const auto* I = std::get_if<std::int64_t>(&CfgVal.Storage))
+                {
+                    Os << *I;
+                }
+                else if (const auto* S = std::get_if<std::string>(&CfgVal.Storage))
+                {
+                    Os << *S;
+                }
+                Os << '\n';
+            }
+            for (const auto& Src : BuildOpts.SourceInputs)
+            {
+                Os << "S:" << Src.FilePath << '\0' << Src.CanonicalModulePath << '\0' << (Src.IsDirectoryMod ? '1' : '0') << '\0';
+                if (const auto PathRes = core::pathFromUtf8(Src.FilePath); PathRes.has_value())
+                {
+                    if (const auto Text = core::readFileText(*PathRes); Text.has_value())
+                    {
+                        const auto Hash = core::sha256(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(Text->data()), Text->size()));
+                        Os << core::toLowerHex(Hash);
+                    }
+                    else
+                    {
+                        Os << "<missing>";
+                    }
+                }
+                Os << '\n';
+            }
+            for (const auto& Dep : BuildOpts.Dependencies)
+            {
+                Os << "D:" << Dep.ExpectedPackageName << '\0' << Dep.InkMetaPath << '\0' << (Dep.IsDirect ? '1' : '0') << '\0';
+                inkmeta::PackageStoreRegistry Probe;
+                if (auto StoreRes = Probe.loadAndRegisterPackage(Dep.ExpectedPackageName, Dep.InkMetaPath); StoreRes.has_value() && *StoreRes != nullptr)
+                {
+                    Os << core::toLowerHex((*StoreRes)->manifest().BuildUuid);
+                }
+                else
+                {
+                    Os << "<unloaded>";
+                }
+                Os << '\n';
+            }
+            const std::string Payload = Os.str();
+            const auto Digest = core::sha256(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(Payload.data()), Payload.size()));
+            return core::toLowerHex(Digest);
+        }
+
+        std::optional<UnitDiscovery> loadUnitDiscoveryCache(const fs::path& CachePath)
+        {
+            const auto TextRes = core::readFileText(CachePath);
+            if (!TextRes)
+            {
+                return std::nullopt;
+            }
+            const auto Parsed = formats::parseJson(*TextRes);
+            if (!Parsed || !Parsed->isObject())
+            {
+                return std::nullopt;
+            }
+            const auto& Root = *Parsed->asObject();
+            const std::string* UuidStr = formats::findString(Root, "build_uuid");
+            const std::string* InputDigest = formats::findString(Root, "input_digest");
+            const std::string* CasesDigest = formats::findString(Root, "ordered_cases_digest");
+            const formats::JsonValue* DepsVal = formats::findKey(Root, "dependency_builds");
+            const formats::JsonValue* CasesVal = formats::findKey(Root, "cases");
+            if (UuidStr == nullptr || InputDigest == nullptr || CasesDigest == nullptr || DepsVal == nullptr || !DepsVal->isObject() || CasesVal == nullptr || !CasesVal->isArray())
+            {
+                return std::nullopt;
+            }
+            const auto Uuid = core::parseFixedHex<16>(*UuidStr, true);
+            if (!Uuid)
+            {
+                return std::nullopt;
+            }
+            UnitDiscovery Disc;
+            Disc.BuildUuid = *Uuid;
+            Disc.InputDigest = *InputDigest;
+            Disc.OrderedCasesDigest = *CasesDigest;
+            for (const auto& [DepName, DepVal] : *DepsVal->asObject())
+            {
+                if (!DepVal.isString())
+                {
+                    return std::nullopt;
+                }
+                const auto DepUuid = core::parseFixedHex<16>(*DepVal.asString(), true);
+                if (!DepUuid)
+                {
+                    return std::nullopt;
+                }
+                Disc.DependencyBuilds.emplace(DepName, *DepUuid);
+            }
+            for (const auto& Item : *CasesVal->asArray())
+            {
+                if (!Item.isObject())
+                {
+                    return std::nullopt;
+                }
+                const auto& Obj = *Item.asObject();
+                const std::string* PkgName = formats::findString(Obj, "package_name");
+                const std::string* CanonName = formats::findString(Obj, "canonical_test_name");
+                const std::string* DeclKeyHex = formats::findString(Obj, "unit_decl_key_hex");
+                const std::string* DispatchSym = formats::findString(Obj, "unit_dispatch_symbol");
+                const formats::JsonValue* OrdVal = formats::findKey(Obj, "unit_ordinal");
+                const std::string* SrcPath = formats::findString(Obj, "source_path");
+                const formats::JsonValue* SpanBeginVal = formats::findKey(Obj, "span_begin");
+                const formats::JsonValue* SpanEndVal = formats::findKey(Obj, "span_end");
+                if (PkgName == nullptr || CanonName == nullptr || DeclKeyHex == nullptr || DispatchSym == nullptr || OrdVal == nullptr || !OrdVal->isInt())
+                {
+                    return std::nullopt;
+                }
+                const auto KeyBytes = core::fromLowerHex(*DeclKeyHex);
+                if (!KeyBytes)
+                {
+                    return std::nullopt;
+                }
+                TestCaseDescriptor Desc;
+                Desc.PackageName = *PkgName;
+                Desc.CanonicalTestName = *CanonName;
+                Desc.Kind = TestSuiteKind::Unit;
+                Desc.UnitDeclKeyBytes.assign(reinterpret_cast<const char*>(KeyBytes->data()), KeyBytes->size());
+                Desc.UnitDispatchSymbol = *DispatchSym;
+                Desc.UnitOrdinal = static_cast<std::uint32_t>(*OrdVal->asInt());
+                if (SrcPath != nullptr)
+                {
+                    Desc.SourcePath = *SrcPath;
+                }
+                if (SpanBeginVal != nullptr && SpanBeginVal->isInt() && SpanEndVal != nullptr && SpanEndVal->isInt())
+                {
+                    Desc.Span = core::SourceRange(core::SourceLocation::fromByteOffset(static_cast<std::uint32_t>(*SpanBeginVal->asInt())), core::SourceLocation::fromByteOffset(static_cast<std::uint32_t>(*SpanEndVal->asInt())));
+                }
+                Disc.Cases.push_back(std::move(Desc));
+            }
+            return Disc;
+        }
+
+        void saveUnitDiscoveryCache(const fs::path& CachePath, const UnitDiscovery& Disc)
+        {
+            formats::JsonObject Root;
+            Root.emplace("build_uuid", formats::JsonValue{core::toLowerHex(Disc.BuildUuid)});
+            Root.emplace("input_digest", formats::JsonValue{Disc.InputDigest});
+            Root.emplace("ordered_cases_digest", formats::JsonValue{Disc.OrderedCasesDigest});
+
+            formats::JsonObject DepsObj;
+            for (const auto& [DepName, DepUuid] : Disc.DependencyBuilds)
+            {
+                DepsObj.emplace(DepName, formats::JsonValue{core::toLowerHex(DepUuid)});
+            }
+            Root.emplace("dependency_builds", formats::JsonValue{std::move(DepsObj)});
+
+            formats::JsonArray CasesArr;
+            CasesArr.reserve(Disc.Cases.size());
+            for (const auto& Case : Disc.Cases)
+            {
+                formats::JsonObject Obj;
+                Obj.emplace("package_name", formats::JsonValue{Case.PackageName});
+                Obj.emplace("canonical_test_name", formats::JsonValue{Case.CanonicalTestName});
+                Obj.emplace("unit_decl_key_hex", formats::JsonValue{core::toLowerHex(Case.UnitDeclKeyBytes)});
+                Obj.emplace("unit_dispatch_symbol", formats::JsonValue{Case.UnitDispatchSymbol});
+                Obj.emplace("unit_ordinal", formats::JsonValue{static_cast<std::int64_t>(Case.UnitOrdinal)});
+                Obj.emplace("source_path", formats::JsonValue{Case.SourcePath});
+                Obj.emplace("span_begin", formats::JsonValue{static_cast<std::int64_t>(Case.Span.getBegin().getByteOffset())});
+                Obj.emplace("span_end", formats::JsonValue{static_cast<std::int64_t>(Case.Span.getEnd().getByteOffset())});
+                CasesArr.push_back(formats::JsonValue{std::move(Obj)});
+            }
+            Root.emplace("cases", formats::JsonValue{std::move(CasesArr)});
+            static_cast<void>(core::writeFileText(CachePath, formats::serializeJson(formats::JsonValue{std::move(Root)}, false) + "\n"));
+        }
+
+        bool verifyUnitDiscoveryMatchesMeta(const UnitDiscovery& Disc, const std::string& OwnerPkgName, const std::string& UnitMetaPath)
+        {
+            if (computeOrderedCasesDigest(Disc.Cases) != Disc.OrderedCasesDigest)
+            {
+                return false;
+            }
+            inkmeta::PackageStoreRegistry Probe;
+            auto StoreRes = Probe.loadAndRegisterPackage(OwnerPkgName, UnitMetaPath);
+            if (!StoreRes || *StoreRes == nullptr)
+            {
+                return false;
+            }
+            const auto* Store = *StoreRes;
+            if (Store->manifest().BuildUuid != Disc.BuildUuid)
+            {
+                return false;
+            }
+            const auto Deps = Store->dependentPackages();
+            if (Deps.size() != Disc.DependencyBuilds.size())
+            {
+                return false;
+            }
+            for (const auto& Dep : Deps)
+            {
+                const auto It = Disc.DependencyBuilds.find(Dep.PackageName);
+                if (It == Disc.DependencyBuilds.end() || It->second != Dep.BuildUuid)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        core::SourceId ensureSourceRegistered(core::SourceManager& Dest, const std::string& PathStr)
+        {
+            if (PathStr.empty())
+            {
+                return core::SourceId{};
+            }
+            if (const auto PathRes = core::pathFromUtf8(PathStr); PathRes.has_value())
+            {
+                if (const auto TextRes = core::readFileText(*PathRes); TextRes.has_value())
+                {
+                    if (auto Added = Dest.tryAddSource(PathStr, *TextRes); Added.has_value())
+                    {
+                        return *Added;
+                    }
+                }
+            }
+            return core::SourceId{};
+        }
+
+        std::pair<core::SourceRange, bool> mapSynthesizedSpanToDocOriginal(core::SourceRange SynthSpan, const std::vector<std::size_t>& SynthLineStarts, const DocTestSnippet& Snippet)
+        {
+            const auto FallbackSpan = !Snippet.OriginalLines.empty() ? Snippet.OriginalLines.front() : core::SourceRange{};
+            if (SynthLineStarts.empty() || Snippet.SynthesizedLineToOriginal.empty())
+            {
+                return {FallbackSpan, true};
+            }
+            const std::size_t BeginOff = SynthSpan.getBegin().getByteOffset();
+            const std::size_t EndOff = SynthSpan.getEnd().getByteOffset();
+            const auto LineIndexFor = [&](std::size_t Off) -> std::size_t
+            {
+                const auto It = std::upper_bound(SynthLineStarts.begin(), SynthLineStarts.end(), Off);
+                return It == SynthLineStarts.begin() ? 0U : static_cast<std::size_t>((It - SynthLineStarts.begin()) - 1);
+            };
+            const std::size_t StartLine = LineIndexFor(BeginOff);
+            const std::size_t EndLine = EndOff > BeginOff ? LineIndexFor(EndOff - 1U) : StartLine;
+            if (StartLine >= Snippet.SynthesizedLineToOriginal.size() || !Snippet.SynthesizedLineToOriginal[StartLine].has_value())
+            {
+                return {FallbackSpan, true};
+            }
+            const core::SourceRange OrigStartLine = *Snippet.SynthesizedLineToOriginal[StartLine];
+            const std::size_t StartCol = BeginOff >= SynthLineStarts[StartLine] ? (BeginOff - SynthLineStarts[StartLine]) : 0U;
+            const std::size_t OrigStartLen = OrigStartLine.getEnd().getByteOffset() - OrigStartLine.getBegin().getByteOffset();
+            const std::size_t MappedBegin = OrigStartLine.getBegin().getByteOffset() + std::min(StartCol, OrigStartLen);
+
+            std::size_t MappedEnd = MappedBegin;
+            if (EndLine == StartLine)
+            {
+                const std::size_t EndCol = EndOff >= SynthLineStarts[StartLine] ? (EndOff - SynthLineStarts[StartLine]) : StartCol;
+                MappedEnd = OrigStartLine.getBegin().getByteOffset() + std::min(EndCol, OrigStartLen);
+            }
+            else if (EndLine < Snippet.SynthesizedLineToOriginal.size() && Snippet.SynthesizedLineToOriginal[EndLine].has_value())
+            {
+                const core::SourceRange OrigEndLine = *Snippet.SynthesizedLineToOriginal[EndLine];
+                const std::size_t EndCol = EndOff >= SynthLineStarts[EndLine] ? (EndOff - SynthLineStarts[EndLine]) : 0U;
+                const std::size_t OrigEndLen = OrigEndLine.getEnd().getByteOffset() - OrigEndLine.getBegin().getByteOffset();
+                MappedEnd = OrigEndLine.getBegin().getByteOffset() + std::min(EndCol, OrigEndLen);
+            }
+            else
+            {
+                MappedEnd = OrigStartLine.getEnd().getByteOffset();
+            }
+            if (MappedEnd < MappedBegin)
+            {
+                MappedEnd = MappedBegin;
+            }
+            return {core::SourceRange(core::SourceLocation::fromByteOffset(MappedBegin), core::SourceLocation::fromByteOffset(MappedEnd)), false};
+        }
+
         core::Diagnostic metaErrToDiag(const inkmeta::MetaError& Err)
         {
             return inkmeta::metaErrorToDiagnostic(Err);
@@ -351,7 +674,7 @@ namespace ink::toolchain::testing
 
         // Synthesize and link an independent executable root harness package for a unit-test package.
         // Verifies every UnitDispatchSymbol against the pinned unit-test .inkmeta RuntimeSymbol table and resolves WireEntityRef directly.
-        std::expected<std::string, core::Diagnostic> buildUnitTestHarness(const workspace::WorkspaceGraph& Graph, const workspace::ArtifactCacheStore& Cache, const workspace::BuildPlanOptions& PlanOpts, const std::string& OwnerPackageName, const std::string& UnitMetaPath, const std::vector<std::pair<std::string, std::string>>& TransitiveDepMetas, std::span<const TestCaseDescriptor> AllUnitCases, core::DiagnosticEngine& Diagnostics)
+        std::expected<std::string, core::Diagnostic> buildUnitTestHarness(const workspace::WorkspaceGraph& Graph, const workspace::ArtifactCacheStore& Cache, const workspace::BuildPlanOptions& PlanOpts, const std::string& OwnerPackageName, const std::string& UnitMetaPath, const std::vector<std::pair<std::string, std::string>>& TransitiveDepMetas, std::span<const TestCaseDescriptor> AllUnitCases, const UnitDiscovery* ExpectedDiscovery, core::DiagnosticEngine& Diagnostics)
         {
             INK_TRY_ASSIGN(const auto CacheRoot, cli::parsePath(Cache.cacheRootDir()));
             const fs::path HarnessDir = CacheRoot / "test-harnesses" / sanitizePackageSegment(OwnerPackageName);
@@ -398,6 +721,13 @@ namespace ink::toolchain::testing
                 return std::unexpected(std::move(OwnerStoreRes.error()));
             }
             inkmeta::PackageMetadataStore* OwnerStore = *OwnerStoreRes;
+            if (ExpectedDiscovery != nullptr)
+            {
+                if (OwnerStore->manifest().BuildUuid != ExpectedDiscovery->BuildUuid || computeOrderedCasesDigest(AllUnitCases) != ExpectedDiscovery->OrderedCasesDigest)
+                {
+                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::InkMetaIncompatibleDependency>({}, OwnerPackageName, "unit-test discovery metadata does not match pinned unit-test .inkmeta generation"));
+                }
+            }
             if (auto WireRes = Registry->wireAndVerifyAllDependencies(); !WireRes)
             {
                 return std::unexpected(metaErrToDiag(WireRes.error()));
@@ -646,10 +976,10 @@ namespace ink::toolchain::testing
             codegen::BackendOptions BackOpts;
             BackOpts.Target = Graph.EffectiveTarget.Target;
             BackOpts.NormalizedTriple = Graph.EffectiveTarget.NormalizedTriple;
-            BackOpts.OptLevel = PlanOpts.ProfileOptions.OptLevel.value_or(codegen::CodeGenOptLevel::O0);
-            BackOpts.DebugInfo = PlanOpts.ProfileOptions.DebugInfo.value_or(codegen::DebugInfoLevel::None);
-            BackOpts.RelocModel = PlanOpts.ProfileOptions.RelocModel.value_or(codegen::RelocModelKind::Default);
-            BackOpts.CodeModel = PlanOpts.ProfileOptions.CodeModel.value_or(codegen::CodeModelKind::Small);
+            BackOpts.OptLevel = PlanOpts.ProfileOptions.OptLevel.value_or(Graph.EffectiveProfile.OptLevel);
+            BackOpts.DebugInfo = PlanOpts.ProfileOptions.DebugInfo.value_or(Graph.EffectiveProfile.DebugInfo);
+            BackOpts.RelocModel = PlanOpts.ProfileOptions.RelocModel.value_or(Graph.EffectiveProfile.RelocModel);
+            BackOpts.CodeModel = PlanOpts.ProfileOptions.CodeModel.value_or(Graph.EffectiveProfile.CodeModel);
 
             codegen::BackendOutputPaths BackPaths;
             INK_TRY_ASSIGN(BackPaths.ObjectFilePath, cli::parsePath((*PubRes)->codeArtifactPath()));
@@ -720,8 +1050,28 @@ namespace ink::toolchain::testing
             return HarnessExePath;
         }
 
+        void reportImportedDiagnostics(core::SourceManager* DestSources, core::DiagnosticEngine& Diagnostics, const core::SourceManager& SrcSources, std::span<const core::Diagnostic> Entries)
+        {
+            if (DestSources != nullptr)
+            {
+                std::vector<core::Diagnostic> Imported;
+                core::importDiagnosticsFromSourceManager(*DestSources, SrcSources, Entries, Imported);
+                for (auto& Imp : Imported)
+                {
+                    Diagnostics.report(std::move(Imp));
+                }
+            }
+            else
+            {
+                for (const auto& Entry : Entries)
+                {
+                    Diagnostics.report(Entry);
+                }
+            }
+        }
+
         // Compile & link a single standalone executable test file (integration test or doc test) against pinned dependency .inkmetas.
-        std::expected<std::string, core::Diagnostic> buildStandaloneTestExecutable(const workspace::WorkspaceGraph& Graph, const workspace::ArtifactCacheStore& Cache, const workspace::BuildPlanOptions& PlanOpts, const std::string& DerivedPkgName, const fs::path& SourceFilePath, const std::vector<std::pair<std::string, std::string>>& DepMetas, const std::vector<std::string>& DirectDepNames, bool NoCore, const frontend::preprocessor::PreprocessorStandardOptions& PreprocOpts, core::DiagnosticEngine& Diagnostics)
+        std::expected<std::string, core::Diagnostic> buildStandaloneTestExecutable(const workspace::WorkspaceGraph& Graph, const workspace::ArtifactCacheStore& Cache, const workspace::BuildPlanOptions& PlanOpts, const std::string& DerivedPkgName, const fs::path& SourceFilePath, const std::vector<std::pair<std::string, std::string>>& DepMetas, const std::vector<std::string>& DirectDepNames, bool NoCore, const frontend::preprocessor::PreprocessorStandardOptions& PreprocOpts, const DocTestSnippet* DocSnippet, core::SourceManager* DiagnosticSources, core::DiagnosticEngine& Diagnostics)
         {
             INK_TRY_ASSIGN(const auto CacheRoot, cli::parsePath(Cache.cacheRootDir()));
             const fs::path OutDir = CacheRoot / "test-bins" / sanitizePackageSegment(DerivedPkgName);
@@ -752,10 +1102,10 @@ namespace ink::toolchain::testing
                 Req.ExternDeps.push_back(std::move(Dep));
             }
             Req.TargetInput.Triple = Graph.EffectiveTarget.NormalizedTriple;
-            Req.OptLevel = PlanOpts.ProfileOptions.OptLevel.value_or(codegen::CodeGenOptLevel::O0);
-            Req.DebugInfo = PlanOpts.ProfileOptions.DebugInfo.value_or(codegen::DebugInfoLevel::None);
-            Req.RelocModel = PlanOpts.ProfileOptions.RelocModel.value_or(codegen::RelocModelKind::Default);
-            Req.CodeModel = PlanOpts.ProfileOptions.CodeModel.value_or(codegen::CodeModelKind::Small);
+            Req.OptLevel = PlanOpts.ProfileOptions.OptLevel.value_or(Graph.EffectiveProfile.OptLevel);
+            Req.DebugInfo = PlanOpts.ProfileOptions.DebugInfo.value_or(Graph.EffectiveProfile.DebugInfo);
+            Req.RelocModel = PlanOpts.ProfileOptions.RelocModel.value_or(Graph.EffectiveProfile.RelocModel);
+            Req.CodeModel = PlanOpts.ProfileOptions.CodeModel.value_or(Graph.EffectiveProfile.CodeModel);
             if (!PlanOpts.ExplicitSysroot.empty())
             {
                 INK_TRY_ASSIGN(Req.ExplicitSysroot, cli::parsePath(PlanOpts.ExplicitSysroot));
@@ -782,9 +1132,57 @@ namespace ink::toolchain::testing
             auto Exec = Driver.compile(Req);
             if (!Exec.Succeeded)
             {
-                for (const auto& D : Collector.takeDiagnostics())
+                const auto LocalDiags = Collector.takeDiagnostics();
+                if (DocSnippet != nullptr && !DocSnippet->SourcePath.empty())
                 {
-                    Diagnostics.report(D);
+                    const auto SynthPathStr = cli::formatPath(SourceFilePath).value_or(std::string{});
+                    const auto SynthLineStarts = core::computeLineStarts(DocSnippet->SynthesizedSource);
+                    const core::SourceId OrigSourceId = DiagnosticSources != nullptr ? ensureSourceRegistered(*DiagnosticSources, DocSnippet->SourcePath) : core::SourceId{};
+                    std::vector<core::Diagnostic> ForeignDiags;
+                    for (const auto& Entry : LocalDiags)
+                    {
+                        const auto Buf = Entry.Source.valid() ? LocalSources.findSource(Entry.Source) : nullptr;
+                        if (Buf != nullptr && Buf->name() == SynthPathStr)
+                        {
+                            core::Diagnostic Remapped = Entry;
+                            const auto [MappedSpan, IsWrapper] = mapSynthesizedSpanToDocOriginal(Entry.Span, SynthLineStarts, *DocSnippet);
+                            Remapped.Source = OrigSourceId;
+                            Remapped.Span = MappedSpan;
+                            for (auto& Rel : Remapped.Related)
+                            {
+                                const auto RelBuf = Rel.Source.valid() ? LocalSources.findSource(Rel.Source) : nullptr;
+                                if (RelBuf != nullptr && RelBuf->name() == SynthPathStr)
+                                {
+                                    const auto [RelSpan, RelWrap] = mapSynthesizedSpanToDocOriginal(Rel.Span, SynthLineStarts, *DocSnippet);
+                                    Rel.Source = OrigSourceId;
+                                    Rel.Span = RelSpan;
+                                    static_cast<void>(RelWrap);
+                                }
+                            }
+                            if (IsWrapper)
+                            {
+                                core::DiagnosticRelatedInformation Note;
+                                Note.Kind = core::DiagnosticRelatedKind::ExpansionOrigin;
+                                Note.Source = OrigSourceId;
+                                Note.Span = MappedSpan;
+                                Note.Arguments.push_back(core::DiagnosticArgument{core::DiagnosticArgumentName::Context, std::string("synthesized doc-test wrapper for '" + DocSnippet->CanonicalTestName + "'")});
+                                Remapped.Related.push_back(std::move(Note));
+                            }
+                            Diagnostics.report(std::move(Remapped));
+                        }
+                        else
+                        {
+                            ForeignDiags.push_back(Entry);
+                        }
+                    }
+                    if (!ForeignDiags.empty())
+                    {
+                        reportImportedDiagnostics(DiagnosticSources, Diagnostics, LocalSources, ForeignDiags);
+                    }
+                }
+                else
+                {
+                    reportImportedDiagnostics(DiagnosticSources, Diagnostics, LocalSources, LocalDiags);
                 }
                 return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverArtifactWriteFailed>({}, DerivedPkgName, "failed to compile standalone test executable"));
             }
@@ -881,12 +1279,13 @@ namespace ink::toolchain::testing
         return Out;
     }
 
-    TestRunner::TestRunner(const workspace::WorkspaceGraph& Graph, workspace::ArtifactCacheStore& Cache, core::DiagnosticEngine& Diagnostics, const TestDiscoveryHook& Discovery, const docgen::DocCommentExtractor* Extractor)
+    TestRunner::TestRunner(const workspace::WorkspaceGraph& Graph, workspace::ArtifactCacheStore& Cache, core::DiagnosticEngine& Diagnostics, const TestDiscoveryHook& Discovery, const docgen::DocCommentExtractor* Extractor, core::SourceManager* DiagnosticSources)
         : Graph(Graph),
           Cache(Cache),
           Diagnostics(Diagnostics),
           Discovery(Discovery),
-          Extractor(Extractor)
+          Extractor(Extractor),
+          DiagnosticSources(DiagnosticSources)
     {
     }
 
@@ -911,54 +1310,76 @@ namespace ink::toolchain::testing
                 bool IsDocTest = false;
                 std::optional<DocTestSnippet> DocSnippet;
                 std::uint32_t OwnerNodeIndex = 0U;
+                const workspace::TestGraphSpec* TestSpec = nullptr;
         };
 
         std::vector<PlannedExecution> Discovered;
-        std::unordered_map<std::string, std::string> BuiltLibMetas;
+        // Tracks already-built cache .inkmeta paths during this TestRunner::execute invocation so distinct TestGraphSpec feature/dev-dep closures never collide or rebuild unnecessarily.
+        std::unordered_set<std::string> BuiltMetaPaths;
 
-        // Build normal dependency/owner library closure once if Integration, DocTest, or CompileFailUi needs it.
-        const bool NeedsNormalLibs = Request.RunIntegration || Request.RunDocTests;
-        if (NeedsNormalLibs)
+        auto buildSubGraphLibraries = [&](const workspace::WorkspaceGraph& SubGraph, std::optional<std::uint32_t> SkipNodeIdx, std::unordered_map<std::string, std::string>& OutDepMetas) -> std::expected<void, core::Diagnostic>
         {
-            workspace::BuildPlanOptions LibPlan = Request.BuildOptions;
-            LibPlan.CheckOnly = false;
-            LibPlan.AllWorkspaceMembers = true;
-            core::SourceManager BuildSources;
-            core::CollectingDiagnosticConsumer BuildSink;
-            core::DiagnosticEngine BuildDiag(BuildSources);
-            core::ScopedDiagnosticConsumer SubBuild(BuildDiag, BuildSink);
+            const std::string Triple = SubGraph.EffectiveTarget.NormalizedTriple;
+            const std::string ProfileDir = SubGraph.EffectiveProfile.Name;
+            std::vector<std::string> NeedBuild;
+            for (const std::uint32_t PIdx : SubGraph.TopologicalOrder)
+            {
+                if (SkipNodeIdx.has_value() && PIdx == *SkipNodeIdx)
+                {
+                    continue;
+                }
+                const auto& DepNode = SubGraph.Nodes[PIdx];
+                if (DepNode.PrebuiltInkMetaPath.has_value())
+                {
+                    OutDepMetas[DepNode.Manifest.Name] = *DepNode.PrebuiltInkMetaPath;
+                    continue;
+                }
+                const std::string ExpectedMeta = Cache.packageInkMetaPath(DepNode, Triple, ProfileDir, false);
+                if (BuiltMetaPaths.contains(ExpectedMeta))
+                {
+                    OutDepMetas[DepNode.Manifest.Name] = ExpectedMeta;
+                }
+                else
+                {
+                    NeedBuild.push_back(DepNode.Manifest.Name);
+                }
+            }
+            if (NeedBuild.empty())
+            {
+                return {};
+            }
 
-            workspace::ParallelBuildScheduler Scheduler(Graph, Cache, BuildSources, BuildDiag);
-            Scheduler.setSkipFinalLink(true);
-            auto LibExec = Scheduler.execute(LibPlan);
-            if (!LibExec)
+            workspace::BuildPlanOptions DepPlan = Request.BuildOptions;
+            DepPlan.CheckOnly = false;
+            DepPlan.AllWorkspaceMembers = false;
+            DepPlan.SelectedPackages = std::move(NeedBuild);
+            core::SourceManager DepSources;
+            core::CollectingDiagnosticConsumer DepSink;
+            core::DiagnosticEngine DepDiag(DepSources);
+            core::ScopedDiagnosticConsumer SubDep(DepDiag, DepSink);
+
+            workspace::ParallelBuildScheduler DepSched(SubGraph, Cache, DepSources, DepDiag);
+            DepSched.setSkipFinalLink(true);
+            auto DepExec = DepSched.execute(DepPlan);
+            if (!DepExec)
             {
-                return std::unexpected(std::move(LibExec.error()));
+                return std::unexpected(std::move(DepExec.error()));
             }
-            for (const auto& Out : LibExec->Outcomes)
+            for (const auto& O : DepExec->Outcomes)
             {
-                if (!Out.Succeeded)
+                if (!O.Succeeded)
                 {
-                    for (const auto& D : BuildSink.takeDiagnostics())
-                    {
-                        Diagnostics.report(D);
-                    }
-                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverArtifactWriteFailed>({}, Out.PackageName, "failed to build library package for testing"));
+                    reportImportedDiagnostics(DiagnosticSources, Diagnostics, DepSources, DepSink.takeDiagnostics());
+                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverArtifactWriteFailed>({}, O.PackageName, "failed to build library package for testing"));
                 }
-                if (!Out.IsExecutableRoot && !Out.OutputInkMetaPath.empty())
+                if (!O.IsExecutableRoot && !O.OutputInkMetaPath.empty())
                 {
-                    BuiltLibMetas[Out.PackageName] = Out.OutputInkMetaPath;
+                    BuiltMetaPaths.insert(O.OutputInkMetaPath);
+                    OutDepMetas[O.PackageName] = O.OutputInkMetaPath;
                 }
             }
-            // Also include prebuilt-only nodes.
-            for (const auto& Node : Graph.Nodes)
-            {
-                if (Node.PrebuiltInkMetaPath.has_value())
-                {
-                    BuiltLibMetas.try_emplace(Node.Manifest.Name, *Node.PrebuiltInkMetaPath);
-                }
-            }
-        }
+            return {};
+        };
 
         // 1. UNIT TEST DISCOVERY & BUILD
         struct UnitPkgData
@@ -968,6 +1389,7 @@ namespace ink::toolchain::testing
                 std::string UnitMetaPath;
                 std::vector<std::pair<std::string, std::string>> TransitiveMetas;
                 std::vector<TestCaseDescriptor> AllCases;
+                std::optional<UnitDiscovery> DiscoveryRecord;
         };
         std::vector<UnitPkgData> UnitPackages;
 
@@ -993,81 +1415,19 @@ namespace ink::toolchain::testing
                 const std::uint32_t MainOwnerIdx = Graph.findNode(Spec.OwnerPackageName).value_or(0U);
 
                 // Build dependency packages in UnitSubGraph (including dev-deps!) as normal libraries.
+                std::unordered_map<std::string, std::string> DepMetaMap;
+                INK_TRY(buildSubGraphLibraries(UnitSubGraph, OwnerSubIdxOpt, DepMetaMap));
                 std::vector<std::pair<std::string, std::string>> DepMetas;
-                std::unordered_set<std::string> DirectDepNames;
-                for (const std::uint32_t DepIdx : Owner.DirectDepIndices)
-                {
-                    DirectDepNames.insert(UnitSubGraph.Nodes[DepIdx].Manifest.Name);
-                }
-                for (const std::uint32_t ExtraIdx : Spec.DirectDepIndices)
-                {
-                    DirectDepNames.insert(UnitSubGraph.Nodes[ExtraIdx].Manifest.Name);
-                }
-
-                std::vector<std::uint32_t> NeededDeps;
                 for (const std::uint32_t PIdx : UnitSubGraph.TopologicalOrder)
                 {
                     if (PIdx == *OwnerSubIdxOpt)
                     {
                         continue;
                     }
-                    const auto& DepNode = UnitSubGraph.Nodes[PIdx];
-                    if (DepNode.PrebuiltInkMetaPath.has_value())
+                    const auto& DepName = UnitSubGraph.Nodes[PIdx].Manifest.Name;
+                    if (const auto It = DepMetaMap.find(DepName); It != DepMetaMap.end())
                     {
-                        DepMetas.emplace_back(DepNode.Manifest.Name, *DepNode.PrebuiltInkMetaPath);
-                    }
-                    else if (const auto It = BuiltLibMetas.find(DepNode.Manifest.Name); It != BuiltLibMetas.end())
-                    {
-                        DepMetas.emplace_back(DepNode.Manifest.Name, It->second);
-                    }
-                    else
-                    {
-                        NeededDeps.push_back(PIdx);
-                    }
-                }
-                if (!NeededDeps.empty())
-                {
-                    workspace::BuildPlanOptions DepPlan = Request.BuildOptions;
-                    DepPlan.CheckOnly = false;
-                    DepPlan.AllWorkspaceMembers = false;
-                    DepPlan.SelectedPackages.clear();
-                    for (const std::uint32_t DIdx : NeededDeps)
-                    {
-                        DepPlan.SelectedPackages.push_back(UnitSubGraph.Nodes[DIdx].Manifest.Name);
-                    }
-                    core::SourceManager DepSources;
-                    core::CollectingDiagnosticConsumer DepSink;
-                    core::DiagnosticEngine DepDiag(DepSources);
-                    core::ScopedDiagnosticConsumer SubDep(DepDiag, DepSink);
-                    workspace::ParallelBuildScheduler DepSched(UnitSubGraph, Cache, DepSources, DepDiag);
-                    DepSched.setSkipFinalLink(true);
-                    auto DepExec = DepSched.execute(DepPlan);
-                    if (!DepExec)
-                    {
-                        return std::unexpected(std::move(DepExec.error()));
-                    }
-                    for (const auto& O : DepExec->Outcomes)
-                    {
-                        if (!O.Succeeded)
-                        {
-                            for (const auto& D : DepSink.takeDiagnostics())
-                            {
-                                Diagnostics.report(D);
-                            }
-                            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverArtifactWriteFailed>({}, O.PackageName, "failed to build unit-test dependency"));
-                        }
-                        if (!O.IsExecutableRoot && !O.OutputInkMetaPath.empty())
-                        {
-                            BuiltLibMetas[O.PackageName] = O.OutputInkMetaPath;
-                        }
-                    }
-                    for (const std::uint32_t DIdx : NeededDeps)
-                    {
-                        const auto& Name = UnitSubGraph.Nodes[DIdx].Manifest.Name;
-                        if (const auto It = BuiltLibMetas.find(Name); It != BuiltLibMetas.end())
-                        {
-                            DepMetas.emplace_back(Name, It->second);
-                        }
+                        DepMetas.emplace_back(DepName, It->second);
                     }
                 }
 
@@ -1121,8 +1481,6 @@ namespace ink::toolchain::testing
                         const TestDiscoveryHook& Hook;
                 };
 
-                const std::string Triple = UnitSubGraph.EffectiveTarget.NormalizedTriple;
-                const std::string ProfileName = UnitSubGraph.EffectiveProfile.Name;
                 INK_TRY_ASSIGN(const auto CacheRoot, cli::parsePath(Cache.cacheRootDir()));
                 const fs::path UnitCacheDir = CacheRoot / "unit-builds" / sanitizePackageSegment(Owner.Manifest.Name);
                 INK_TRY(ensureTestDirectory(UnitCacheDir));
@@ -1131,12 +1489,8 @@ namespace ink::toolchain::testing
                 INK_TRY_ASSIGN(const auto UnitMetaPath, cli::formatPath(UnitCacheDir / UnitMetaName));
                 const auto UnitObjFile = UnitCacheDir / UnitObjName;
                 INK_TRY_ASSIGN(const auto UnitObjPath, cli::formatPath(UnitObjFile));
+                const fs::path DiscoveryCachePath = UnitCacheDir / "unit_discovery.json";
 
-                std::unordered_map<std::string, std::string> DepMetaMap;
-                for (const auto& [DName, DPath] : DepMetas)
-                {
-                    DepMetaMap.emplace(DName, DPath);
-                }
                 INK_TRY_ASSIGN(auto Prepared, workspace::prepareNodePackageBuildOptions(UnitSubGraph, Owner, Request.BuildOptions, false, true, UnitSubGraph.EffectiveTarget, UnitSubGraph.Sysroot, [&](const workspace::PackageNode& DepNode) -> std::string
                                                                                         {
                                                                                             if (const auto It = DepMetaMap.find(DepNode.Manifest.Name); It != DepMetaMap.end())
@@ -1146,13 +1500,6 @@ namespace ink::toolchain::testing
                                                                                             return DepNode.PrebuiltInkMetaPath.value_or(std::string{});
                                                                                         }));
 
-                core::SourceManager UnitSources;
-                core::CollectingDiagnosticConsumer UnitDiagSink;
-                core::DiagnosticEngine UnitDiag(UnitSources);
-                core::ScopedDiagnosticConsumer SubUnitDiag(UnitDiag, UnitDiagSink);
-                frontend::FrontendContext Frontend(UnitSources, UnitDiag, Prepared.Frontend);
-
-                UnitSink Sink(Discovery);
                 auto& BuildOpts = Prepared.Package;
                 auto Check = workspace::makeCheckRequest(UnitSubGraph, Owner, Request.BuildOptions, {}, false, UnitSubGraph.Sysroot);
                 if (!Check)
@@ -1164,13 +1511,6 @@ namespace ink::toolchain::testing
                     INK_TRY_ASSIGN(auto PhysicalPath, cli::formatPath(SrcFile.PhysicalPath));
                     BuildOpts.SourceInputs.push_back({std::move(PhysicalPath), SrcFile.CanonicalModulePath, SrcFile.IsDirectoryMod});
                 }
-                BuildOpts.EnableIncremental = false;
-                BuildOpts.PublishPackage = !Request.ListOnly;
-                BuildOpts.IntermediateOutputs = &Sink;
-                BuildOpts.OutputInkMetaPath = UnitMetaPath;
-                BuildOpts.OutputCodeArtifactPath = UnitObjPath;
-                BuildOpts.BackendOutputs.ObjectFilePath = UnitObjFile;
-
                 if (UnitSubGraph.Sysroot.has_value())
                 {
                     std::unordered_set<std::string> ExistingDeps;
@@ -1188,23 +1528,67 @@ namespace ink::toolchain::testing
                     }
                 }
 
-                codegen::PackageCompiler Compiler(Frontend);
-                auto UnitBuildRes = Compiler.compilePackage(BuildOpts);
-                if (!UnitBuildRes.Succeeded)
-                {
-                    for (const auto& D : UnitDiagSink.takeDiagnostics())
-                    {
-                        Diagnostics.report(D);
-                    }
-                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverArtifactWriteFailed>({}, Owner.Manifest.Name, "failed to compile unit-test package"));
-                }
+                const std::string InputDigest = computeUnitInputDigest(Owner, BuildOpts);
+                std::optional<UnitDiscovery> CachedDiscovery = loadUnitDiscoveryCache(DiscoveryCachePath);
+                std::error_code ObjEc;
+                const bool ArtifactsPresent = Request.ListOnly || (fs::is_regular_file(UnitObjFile, ObjEc) && !ObjEc);
+                const bool CacheHit = CachedDiscovery.has_value() && ArtifactsPresent && CachedDiscovery->InputDigest == InputDigest && verifyUnitDiscoveryMatchesMeta(*CachedDiscovery, Owner.Manifest.Name, UnitMetaPath);
 
                 UnitPkgData PkgData;
                 PkgData.OwnerNodeIndex = MainOwnerIdx;
                 PkgData.OwnerPkgName = Owner.Manifest.Name;
                 PkgData.UnitMetaPath = UnitMetaPath;
                 PkgData.TransitiveMetas = std::move(DepMetas);
-                PkgData.AllCases = std::move(Sink.DiscoveredCases);
+
+                if (CacheHit)
+                {
+                    PkgData.AllCases = CachedDiscovery->Cases;
+                    PkgData.DiscoveryRecord = std::move(*CachedDiscovery);
+                }
+                else
+                {
+                    core::SourceManager UnitSources;
+                    core::CollectingDiagnosticConsumer UnitDiagSink;
+                    core::DiagnosticEngine UnitDiag(UnitSources);
+                    core::ScopedDiagnosticConsumer SubUnitDiag(UnitDiag, UnitDiagSink);
+                    frontend::FrontendContext Frontend(UnitSources, UnitDiag, Prepared.Frontend);
+
+                    UnitSink Sink(Discovery);
+                    BuildOpts.EnableIncremental = !Request.ListOnly;
+                    BuildOpts.PublishPackage = !Request.ListOnly;
+                    BuildOpts.IntermediateOutputs = &Sink;
+                    BuildOpts.OutputInkMetaPath = UnitMetaPath;
+                    BuildOpts.OutputCodeArtifactPath = UnitObjPath;
+                    BuildOpts.BackendOutputs.ObjectFilePath = UnitObjFile;
+
+                    codegen::PackageCompiler Compiler(Frontend);
+                    auto UnitBuildRes = Compiler.compilePackage(BuildOpts);
+                    if (!UnitBuildRes.Succeeded)
+                    {
+                        reportImportedDiagnostics(DiagnosticSources, Diagnostics, UnitSources, UnitDiagSink.takeDiagnostics());
+                        return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverArtifactWriteFailed>({}, Owner.Manifest.Name, "failed to compile unit-test package"));
+                    }
+
+                    PkgData.AllCases = std::move(Sink.DiscoveredCases);
+                    if (!Request.ListOnly)
+                    {
+                        inkmeta::PackageStoreRegistry Probe;
+                        if (auto StoreRes = Probe.loadAndRegisterPackage(Owner.Manifest.Name, UnitMetaPath); StoreRes.has_value() && *StoreRes != nullptr)
+                        {
+                            UnitDiscovery FreshDisc;
+                            FreshDisc.BuildUuid = (*StoreRes)->manifest().BuildUuid;
+                            for (const auto& Dep : (*StoreRes)->dependentPackages())
+                            {
+                                FreshDisc.DependencyBuilds.emplace(Dep.PackageName, Dep.BuildUuid);
+                            }
+                            FreshDisc.InputDigest = InputDigest;
+                            FreshDisc.OrderedCasesDigest = computeOrderedCasesDigest(PkgData.AllCases);
+                            FreshDisc.Cases = PkgData.AllCases;
+                            saveUnitDiscoveryCache(DiscoveryCachePath, FreshDisc);
+                            PkgData.DiscoveryRecord = std::move(FreshDisc);
+                        }
+                    }
+                }
 
                 for (std::size_t Idx = 0U; Idx < PkgData.AllCases.size(); ++Idx)
                 {
@@ -1212,6 +1596,7 @@ namespace ink::toolchain::testing
                     Exec.Descriptor = PkgData.AllCases[Idx];
                     Exec.UnitSelectorArg = std::to_string(Idx);
                     Exec.OwnerNodeIndex = MainOwnerIdx;
+                    Exec.TestSpec = &Spec;
                     Discovered.push_back(std::move(Exec));
                 }
                 UnitPackages.push_back(std::move(PkgData));
@@ -1252,12 +1637,14 @@ namespace ink::toolchain::testing
                     Exec.Descriptor.Kind = TestSuiteKind::Integration;
                     Exec.Descriptor.SourcePath = FilePath;
                     Exec.OwnerNodeIndex = *MainOwnerIdxOpt;
+                    Exec.TestSpec = &Spec;
                     Discovered.push_back(std::move(Exec));
                 }
             }
         }
 
         // 3. DOC TEST DISCOVERY
+        std::unordered_map<const workspace::TestGraphSpec*, std::unordered_map<std::string, std::string>> SpecBuiltMetas;
         if (Request.RunDocTests)
         {
             for (const auto& Spec : Graph.TestGraphs)
@@ -1277,13 +1664,16 @@ namespace ink::toolchain::testing
                     continue;
                 }
 
-                // Check owner package to get SemaSession + SourceManager, then call DocModelBuilder::buildFromSession.
+                // Build DocGraph dependencies (including dev-deps!) before checking owner package.
                 const auto& DocGraph = *Spec.Graph;
                 const auto DocOwner = DocGraph.findNode(Spec.OwnerPackageName);
                 if (!DocOwner)
                 {
                     return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverMissingInput>({}, Owner.Manifest.Name, "missing doc-test owner in test graph"));
                 }
+                auto& DocMetas = SpecBuiltMetas[&Spec];
+                INK_TRY(buildSubGraphLibraries(DocGraph, Request.ListOnly ? DocOwner : std::nullopt, DocMetas));
+
                 auto CheckReq = workspace::makeCheckRequest(DocGraph, DocGraph.Nodes[*DocOwner], Request.BuildOptions, {}, false, DocGraph.Sysroot);
                 if (!CheckReq)
                 {
@@ -1298,7 +1688,7 @@ namespace ink::toolchain::testing
                     {
                         continue;
                     }
-                    if (const auto It = BuiltLibMetas.find(Dep.Manifest.Name); It != BuiltLibMetas.end())
+                    if (const auto It = DocMetas.find(Dep.Manifest.Name); It != DocMetas.end())
                     {
                         CheckReq->ExternalMetadataDeps.push_back({Dep.Manifest.Name, It->second, std::ranges::contains(CheckReq->DirectDependencyNames, Dep.Manifest.Name), std::nullopt});
                     }
@@ -1306,9 +1696,16 @@ namespace ink::toolchain::testing
                 auto CheckOut = workspace::WorkspaceChecker::checkPackage(*CheckReq);
                 if (!CheckOut.Succeeded || CheckOut.Snapshot == nullptr)
                 {
-                    for (const auto& D : CheckOut.Diagnostics)
+                    if (CheckOut.DiagnosticSources != nullptr)
                     {
-                        Diagnostics.report(D);
+                        reportImportedDiagnostics(DiagnosticSources, Diagnostics, *CheckOut.DiagnosticSources, CheckOut.Diagnostics);
+                    }
+                    else
+                    {
+                        for (const auto& D : CheckOut.Diagnostics)
+                        {
+                            Diagnostics.report(D);
+                        }
                     }
                     return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverArtifactWriteFailed>({}, Owner.Manifest.Name, "failed to check package for doc test discovery"));
                 }
@@ -1380,9 +1777,14 @@ namespace ink::toolchain::testing
                     Exec.Descriptor.Kind = TestSuiteKind::DocTest;
                     Exec.Descriptor.SourcePath = Snip.SourcePath;
                     Exec.Descriptor.OriginalLines = Snip.OriginalLines;
+                    if (!Snip.OriginalLines.empty())
+                    {
+                        Exec.Descriptor.Span = core::SourceRange(Snip.OriginalLines.front().getBegin(), Snip.OriginalLines.back().getEnd());
+                    }
                     Exec.IsDocTest = true;
                     Exec.DocSnippet = std::move(Snip);
                     Exec.OwnerNodeIndex = *MainOwnerIdxOpt;
+                    Exec.TestSpec = &Spec;
                     Discovered.push_back(std::move(Exec));
                 }
             }
@@ -1474,7 +1876,7 @@ namespace ink::toolchain::testing
             {
                 TestCaseOutcome O;
                 O.Descriptor = Item.Descriptor;
-                O.Status = TestStatus::Passed;
+                O.Status = TestStatus::Listed;
                 Result.Outcomes.push_back(std::move(O));
             }
             return Result;
@@ -1493,12 +1895,34 @@ namespace ink::toolchain::testing
             {
                 continue;
             }
-            auto ExeRes = buildUnitTestHarness(Graph, Cache, Request.BuildOptions, UPkg.OwnerPkgName, UPkg.UnitMetaPath, UPkg.TransitiveMetas, UPkg.AllCases, Diagnostics);
+            const UnitDiscovery* ExpectedDisc = UPkg.DiscoveryRecord.has_value() ? &*UPkg.DiscoveryRecord : nullptr;
+            auto ExeRes = buildUnitTestHarness(Graph, Cache, Request.BuildOptions, UPkg.OwnerPkgName, UPkg.UnitMetaPath, UPkg.TransitiveMetas, UPkg.AllCases, ExpectedDisc, Diagnostics);
             if (!ExeRes)
             {
                 return std::unexpected(std::move(ExeRes.error()));
             }
             HarnessExeByOwnerPkg.emplace(UPkg.OwnerPkgName, std::move(*ExeRes));
+        }
+
+        // Build CompileFailUi dependency closures (including dev-dependencies and owner package) and refresh UiCompileReq->ExternDeps.
+        std::unordered_map<std::string, std::pair<const workspace::TestGraphSpec*, std::unordered_map<std::string, std::string>>> UiBuiltByOwner;
+        for (const auto& Spec : Graph.TestGraphs)
+        {
+            if (Spec.Kind != workspace::TestGraphKind::CompileFailUi || Spec.Graph == nullptr)
+            {
+                continue;
+            }
+            const bool HasSelectedUi = std::ranges::any_of(Selected, [&](const PlannedExecution& E)
+                                                           {
+                                                               return E.Descriptor.Kind == TestSuiteKind::CompileFailUi && E.Descriptor.PackageName == Spec.OwnerPackageName;
+                                                           });
+            if (!HasSelectedUi)
+            {
+                continue;
+            }
+            auto& BuiltUiMetas = SpecBuiltMetas[&Spec];
+            INK_TRY(buildSubGraphLibraries(*Spec.Graph, std::nullopt, BuiltUiMetas));
+            UiBuiltByOwner.emplace(Spec.OwnerPackageName, std::make_pair(&Spec, BuiltUiMetas));
         }
 
         // Reserve all existing package names so derived test package names never collide.
@@ -1508,34 +1932,70 @@ namespace ink::toolchain::testing
             ReservedPkgNames.insert(N.Manifest.Name);
         }
 
-        // Prepare executable paths for selected Unit, Integration, and DocTest cases.
+        // Prepare executable paths for selected Unit, Integration, and DocTest cases, and refresh UI ExternDeps.
         for (auto& Item : Selected)
         {
             if (Item.Descriptor.Kind == TestSuiteKind::Unit)
             {
                 Item.ExecutablePath = HarnessExeByOwnerPkg.at(Item.Descriptor.PackageName);
             }
+            else if (Item.Descriptor.Kind == TestSuiteKind::CompileFailUi && Item.UiCompileReq.has_value())
+            {
+                Item.UiCompileReq->Cancel = Request.BuildOptions.Cancel;
+                if (const auto It = UiBuiltByOwner.find(Item.Descriptor.PackageName); It != UiBuiltByOwner.end())
+                {
+                    const workspace::TestGraphSpec* Spec = It->second.first;
+                    const auto& SubGraph = *Spec->Graph;
+                    const auto& BuiltUiMetas = It->second.second;
+                    const auto OwnerSubIdx = SubGraph.findNode(Spec->OwnerPackageName);
+                    Item.UiCompileReq->ExternDeps.clear();
+                    for (const std::uint32_t DepIdx : SubGraph.TopologicalOrder)
+                    {
+                        const workspace::PackageNode& DepNode = SubGraph.Nodes[DepIdx];
+                        const auto MetaIt = BuiltUiMetas.find(DepNode.Manifest.Name);
+                        if (MetaIt == BuiltUiMetas.end() || MetaIt->second.empty())
+                        {
+                            continue;
+                        }
+                        driver::DriverExternDep Ext;
+                        Ext.PackageName = DepNode.Manifest.Name;
+                        INK_TRY_ASSIGN(Ext.InkMetaPath, cli::parsePath(MetaIt->second));
+                        Ext.IsDirect = (OwnerSubIdx.has_value() && DepIdx == *OwnerSubIdx) || std::ranges::contains(Spec->DirectDepIndices, DepIdx) || (OwnerSubIdx.has_value() && std::ranges::contains(SubGraph.Nodes[*OwnerSubIdx].DirectDepIndices, DepIdx));
+                        Item.UiCompileReq->ExternDeps.push_back(std::move(Ext));
+                    }
+                }
+            }
             else if (Item.Descriptor.Kind == TestSuiteKind::Integration || Item.Descriptor.Kind == TestSuiteKind::DocTest)
             {
-                const workspace::PackageNode& Owner = Graph.Nodes[Item.OwnerNodeIndex];
+                const workspace::TestGraphSpec* ActiveSpec = Item.TestSpec;
+                const workspace::WorkspaceGraph& ActiveGraph = (ActiveSpec != nullptr && ActiveSpec->Graph != nullptr) ? *ActiveSpec->Graph : Graph;
+                const auto SubOwnerIdx = ActiveGraph.findNode(Item.Descriptor.PackageName);
+                const workspace::PackageNode& Owner = SubOwnerIdx.has_value() ? ActiveGraph.Nodes[*SubOwnerIdx] : Graph.Nodes[Item.OwnerNodeIndex];
                 const auto NameHash = core::sha256(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(Item.Descriptor.CanonicalTestName.data()), Item.Descriptor.CanonicalTestName.size()));
                 const std::string DerivedPkg = deriveUniquePackageName("__ink_t_" + core::toLowerHex(std::span<const std::uint8_t>(NameHash.data(), 8U)), ReservedPkgNames);
 
+                auto& SubDepMap = SpecBuiltMetas[ActiveSpec];
+                if (ActiveSpec != nullptr && ActiveSpec->Graph != nullptr && SubDepMap.empty())
+                {
+                    INK_TRY(buildSubGraphLibraries(*ActiveSpec->Graph, std::nullopt, SubDepMap));
+                }
+
                 std::vector<std::pair<std::string, std::string>> DepMetas;
+                for (const std::uint32_t DepIdx : ActiveGraph.TopologicalOrder)
+                {
+                    const auto& DepName = ActiveGraph.Nodes[DepIdx].Manifest.Name;
+                    if (const auto It = SubDepMap.find(DepName); It != SubDepMap.end())
+                    {
+                        DepMetas.emplace_back(DepName, It->second);
+                    }
+                }
                 std::vector<std::string> DirectDeps;
                 DirectDeps.push_back(Owner.Manifest.Name);
-                for (const auto& [Name, Path] : BuiltLibMetas)
+                if (ActiveSpec != nullptr && ActiveSpec->Graph != nullptr)
                 {
-                    DepMetas.emplace_back(Name, Path);
-                }
-                for (const auto& Spec : Graph.TestGraphs)
-                {
-                    if (Spec.OwnerPackageName == Owner.Manifest.Name && Spec.Graph != nullptr && ((Item.Descriptor.Kind == TestSuiteKind::Integration && Spec.Kind == workspace::TestGraphKind::Integration) || (Item.Descriptor.Kind == TestSuiteKind::DocTest && Spec.Kind == workspace::TestGraphKind::DocTest)))
+                    for (const std::uint32_t ExtraIdx : ActiveSpec->DirectDepIndices)
                     {
-                        for (const std::uint32_t ExtraIdx : Spec.DirectDepIndices)
-                        {
-                            DirectDeps.push_back(Spec.Graph->Nodes[ExtraIdx].Manifest.Name);
-                        }
+                        DirectDeps.push_back(ActiveSpec->Graph->Nodes[ExtraIdx].Manifest.Name);
                     }
                 }
 
@@ -1560,12 +2020,13 @@ namespace ink::toolchain::testing
                     }
                 }
 
-                auto Check = workspace::makeCheckRequest(Graph, Owner, Request.BuildOptions, {}, false, Graph.Sysroot);
+                auto Check = workspace::makeCheckRequest(ActiveGraph, Owner, Request.BuildOptions, {}, false, ActiveGraph.Sysroot);
                 if (!Check)
                 {
                     return std::unexpected(std::move(Check.error()));
                 }
-                auto ExeRes = buildStandaloneTestExecutable(Graph, Cache, Request.BuildOptions, DerivedPkg, SourcePathFs, DepMetas, DirectDeps, Owner.Manifest.NoCore, *Check->Preprocessor, Diagnostics);
+                const DocTestSnippet* DocSnipPtr = (Item.IsDocTest && Item.DocSnippet.has_value()) ? &*Item.DocSnippet : nullptr;
+                auto ExeRes = buildStandaloneTestExecutable(ActiveGraph, Cache, Request.BuildOptions, DerivedPkg, SourcePathFs, DepMetas, DirectDeps, Owner.Manifest.NoCore, *Check->Preprocessor, DocSnipPtr, DiagnosticSources, Diagnostics);
                 if (!ExeRes)
                 {
                     return std::unexpected(std::move(ExeRes.error()));
@@ -1590,8 +2051,21 @@ namespace ink::toolchain::testing
             const auto& Item = Selected[Idx];
             TestCaseOutcome Out;
             Out.Descriptor = Item.Descriptor;
+            if (!Item.ExecutablePath.empty())
+            {
+                Out.ExecutablePath = Item.ExecutablePath;
+                if (Item.UnitSelectorArg.has_value())
+                {
+                    Out.ExecutionArgs.push_back(*Item.UnitSelectorArg);
+                }
+                for (const auto& HArg : Request.HarnessArgs)
+                {
+                    Out.ExecutionArgs.push_back(HArg);
+                }
+            }
             const auto Start = std::chrono::steady_clock::now();
 
+            bool CaseCancelled = false;
             if (Item.Descriptor.Kind == TestSuiteKind::CompileFailUi)
             {
                 core::SourceManager UiSources;
@@ -1600,7 +2074,11 @@ namespace ink::toolchain::testing
                 core::ScopedDiagnosticConsumer SubUi(UiDiag, UiSink);
                 driver::CompilerDriver Driver(UiSources, UiDiag);
                 auto Res = Driver.compile(*Item.UiCompileReq);
-                if (Res.Succeeded)
+                if (Res.Cancelled)
+                {
+                    CaseCancelled = true;
+                }
+                else if (Res.Succeeded)
                 {
                     Out.Status = TestStatus::Passed;
                 }
@@ -1621,7 +2099,7 @@ namespace ink::toolchain::testing
             }
             else if (Request.CompileOnly)
             {
-                Out.Status = TestStatus::Passed;
+                Out.Status = TestStatus::Compiled;
             }
             else
             {
@@ -1640,14 +2118,27 @@ namespace ink::toolchain::testing
                     Argv.push_back(HArg);
                 }
 
-                const auto Child = runTestChildProcess(Argv, Request.TimeoutMillis, InheritStdout, InheritStderr);
-                evaluateChildOutcome(Child, Item.Descriptor, Out);
+                const auto Child = runTestChildProcess(Argv, Request.TimeoutMillis, InheritStdout, InheritStderr, Request.BuildOptions.Cancel);
+                if (Child.Cancelled)
+                {
+                    CaseCancelled = true;
+                }
+                else
+                {
+                    evaluateChildOutcome(Child, Item.Descriptor, Out);
+                }
+            }
+
+            if (CaseCancelled)
+            {
+                CancelFlag.store(true, std::memory_order_release);
+                return;
             }
 
             const auto End = std::chrono::steady_clock::now();
             Out.DurationMicros = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(End - Start).count());
 
-            const bool Failed = (Out.Status != TestStatus::Passed && Out.Status != TestStatus::Skipped);
+            const bool Failed = (Out.Status == TestStatus::Failed || Out.Status == TestStatus::TimedOut || Out.Status == TestStatus::Crashed);
             Result.Outcomes[Idx] = std::move(Out);
             Committed[Idx] = 1U;
             if (Failed && Request.FailFast)

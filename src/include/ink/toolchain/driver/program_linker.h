@@ -163,6 +163,12 @@ namespace ink::toolchain::driver
     // Verifies PE RSDS CodeView GUID/Age matches the companion PDB stream 1 header GUID/Age on Windows COFF.
     std::expected<void, core::Diagnostic> verifyPePdbDebugIdentityMatch(std::string_view PeImagePath, std::string_view PdbPath);
 
+    // Verifies Mach-O LC_UUID load commands match between linked image and companion .dSYM DWARF binary.
+    std::expected<void, core::Diagnostic> verifyMachODsymUuidMatch(std::string_view MachOImagePath, std::string_view DsymBundlePath);
+
+    // Verifies a static archive or object file matches Target arch/format/endianness and optionally contains a symbol table and required global symbols.
+    std::expected<void, core::Diagnostic> verifyStaticArchiveForTarget(std::string_view ArchivePath, const target::TargetContext& Target, std::span<const std::string> RequiredSymbols = {}, bool RequireSymtab = false, core::DiagnosticKind FailureKind = core::DiagnosticKind::DriverSysrootNotFound);
+
     class ProgramLinker final
     {
         public:

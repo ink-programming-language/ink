@@ -52,6 +52,7 @@ namespace ink::hir
             bool InReg = false;
             bool AddPadding = false;
             bool HasUnmappedUnionTail = false;
+            bool ReturnIsPacked = false;
     };
 } // namespace ink::hir
 

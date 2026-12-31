@@ -10,7 +10,9 @@
 #include "ink/toolchain/formats/json_mini.h"
 
 #include <filesystem>
+#include <functional>
 #include <sstream>
+#include <unordered_map>
 #include <utility>
 
 namespace ink::toolchain::docgen
@@ -80,13 +82,367 @@ namespace ink::toolchain::docgen
             return {};
         }
 
+        std::string normalizeUrlPrefix(std::string_view Url)
+        {
+            if (Url.empty())
+            {
+                return {};
+            }
+            return Url.ends_with('/') ? std::string(Url) : (std::string(Url) + "/");
+        }
+
+        bool isSafeHref(std::string_view Url) noexcept
+        {
+            if (Url.empty())
+            {
+                return false;
+            }
+            if (Url.starts_with("javascript:") || Url.starts_with("vbscript:") || Url.starts_with("data:"))
+            {
+                return false;
+            }
+            return true;
+        }
+
+        std::string renderInlineMarkdownToHtml(std::string_view Line, std::size_t LineStartOffset, const std::unordered_map<std::uint64_t, std::string>& ResolvedHrefBySpan)
+        {
+            std::string Out;
+            std::size_t I = 0U;
+            while (I < Line.size())
+            {
+                if (Line[I] == '`')
+                {
+                    std::size_t Run = 0U;
+                    while (I + Run < Line.size() && Line[I + Run] == '`')
+                    {
+                        ++Run;
+                    }
+                    std::size_t Close = I + Run;
+                    bool Found = false;
+                    while (Close < Line.size())
+                    {
+                        if (Line[Close] == '`')
+                        {
+                            std::size_t CloseRun = 0U;
+                            while (Close + CloseRun < Line.size() && Line[Close + CloseRun] == '`')
+                            {
+                                ++CloseRun;
+                            }
+                            if (CloseRun == Run)
+                            {
+                                Found = true;
+                                break;
+                            }
+                            Close += CloseRun;
+                            continue;
+                        }
+                        ++Close;
+                    }
+                    if (Found)
+                    {
+                        Out.append("<code>");
+                        Out.append(escapeHtml(Line.substr(I + Run, Close - (I + Run))));
+                        Out.append("</code>");
+                        I = Close + Run;
+                        continue;
+                    }
+                }
+                if (Line[I] == '[')
+                {
+                    std::size_t J = I + 1U;
+                    std::size_t InnerBackticks = 0U;
+                    bool FoundClose = false;
+                    while (J < Line.size())
+                    {
+                        if (Line[J] == '`')
+                        {
+                            std::size_t Run = 0U;
+                            while (J + Run < Line.size() && Line[J + Run] == '`')
+                            {
+                                ++Run;
+                            }
+                            if (InnerBackticks == 0U)
+                            {
+                                InnerBackticks = Run;
+                            }
+                            else if (Run == InnerBackticks)
+                            {
+                                InnerBackticks = 0U;
+                            }
+                            J += Run;
+                            continue;
+                        }
+                        if (InnerBackticks == 0U && Line[J] == ']')
+                        {
+                            FoundClose = true;
+                            break;
+                        }
+                        ++J;
+                    }
+                    if (FoundClose && J + 1U < Line.size() && Line[J + 1U] == '(')
+                    {
+                        const std::size_t TargetStart = J + 2U;
+                        std::size_t K = TargetStart;
+                        int ParenDepth = 1;
+                        while (K < Line.size() && ParenDepth > 0)
+                        {
+                            if (Line[K] == '(')
+                            {
+                                ++ParenDepth;
+                            }
+                            else if (Line[K] == ')')
+                            {
+                                --ParenDepth;
+                                if (ParenDepth == 0)
+                                {
+                                    break;
+                                }
+                            }
+                            ++K;
+                        }
+                        if (ParenDepth == 0)
+                        {
+                            const std::string_view Label = Line.substr(I + 1U, J - (I + 1U));
+                            std::string_view RawTarget = Line.substr(TargetStart, K - TargetStart);
+                            while (!RawTarget.empty() && (RawTarget.front() == ' ' || RawTarget.front() == '\t'))
+                            {
+                                RawTarget.remove_prefix(1U);
+                            }
+                            while (!RawTarget.empty() && (RawTarget.back() == ' ' || RawTarget.back() == '\t'))
+                            {
+                                RawTarget.remove_suffix(1U);
+                            }
+                            const std::uint64_t SpanKey = (static_cast<std::uint64_t>(LineStartOffset + TargetStart) << 32U) | static_cast<std::uint64_t>(LineStartOffset + K);
+                            std::optional<std::string> Href;
+                            if (const auto It = ResolvedHrefBySpan.find(SpanKey); It != ResolvedHrefBySpan.end())
+                            {
+                                Href = It->second;
+                            }
+                            else if (!RawTarget.starts_with("ink:") && isSafeHref(RawTarget))
+                            {
+                                Href = std::string(RawTarget);
+                            }
+                            if (Href.has_value())
+                            {
+                                Out.append("<a href=\"");
+                                Out.append(escapeHtml(*Href));
+                                Out.append("\">");
+                                Out.append(renderInlineMarkdownToHtml(Label, LineStartOffset + I + 1U, ResolvedHrefBySpan));
+                                Out.append("</a>");
+                            }
+                            else
+                            {
+                                Out.append(renderInlineMarkdownToHtml(Label, LineStartOffset + I + 1U, ResolvedHrefBySpan));
+                            }
+                            I = K + 1U;
+                            continue;
+                        }
+                    }
+                }
+                Out.append(escapeHtml(Line.substr(I, 1U)));
+                ++I;
+            }
+            return Out;
+        }
+
+        std::string renderMarkdownToHtml(std::string_view Markdown, const std::unordered_map<std::uint64_t, std::string>& ResolvedHrefBySpan)
+        {
+            std::ostringstream Out;
+            bool InFence = false;
+            char FenceChar = '`';
+            std::size_t FenceLen = 0U;
+            bool InParagraph = false;
+            bool InList = false;
+
+            const auto CloseBlocks = [&]()
+            {
+                if (InParagraph)
+                {
+                    Out << "</p>\n";
+                    InParagraph = false;
+                }
+                if (InList)
+                {
+                    Out << "</ul>\n";
+                    InList = false;
+                }
+            };
+
+            std::size_t Pos = 0U;
+            while (Pos <= Markdown.size())
+            {
+                const std::size_t LineStart = Pos;
+                const std::size_t Nl = Markdown.find('\n', Pos);
+                const bool HasNl = (Nl != std::string_view::npos);
+                const std::size_t LineEnd = HasNl ? Nl : Markdown.size();
+                const std::string_view Line = Markdown.substr(LineStart, LineEnd - LineStart);
+
+                std::size_t Trim = 0U;
+                while (Trim < Line.size() && Trim < 3U && Line[Trim] == ' ')
+                {
+                    ++Trim;
+                }
+
+                // Fenced code blocks.
+                if (Trim < Line.size() && (Line[Trim] == '`' || Line[Trim] == '~'))
+                {
+                    const char Ch = Line[Trim];
+                    std::size_t Run = 0U;
+                    while (Trim + Run < Line.size() && Line[Trim + Run] == Ch)
+                    {
+                        ++Run;
+                    }
+                    if (Run >= 3U)
+                    {
+                        if (!InFence)
+                        {
+                            CloseBlocks();
+                            InFence = true;
+                            FenceChar = Ch;
+                            FenceLen = Run;
+                            Out << "<pre><code>";
+                            if (!HasNl)
+                            {
+                                break;
+                            }
+                            Pos = LineEnd + 1U;
+                            continue;
+                        }
+                        if (Ch == FenceChar && Run >= FenceLen)
+                        {
+                            InFence = false;
+                            Out << "</code></pre>\n";
+                            if (!HasNl)
+                            {
+                                break;
+                            }
+                            Pos = LineEnd + 1U;
+                            continue;
+                        }
+                    }
+                }
+
+                if (InFence)
+                {
+                    Out << escapeHtml(Line) << "\n";
+                }
+                else
+                {
+                    std::size_t FirstNonSpace = 0U;
+                    while (FirstNonSpace < Line.size() && (Line[FirstNonSpace] == ' ' || Line[FirstNonSpace] == '\t'))
+                    {
+                        ++FirstNonSpace;
+                    }
+                    if (FirstNonSpace == Line.size())
+                    {
+                        CloseBlocks();
+                    }
+                    else if (Line[FirstNonSpace] == '#')
+                    {
+                        std::size_t Level = 0U;
+                        while (FirstNonSpace + Level < Line.size() && Level < 6U && Line[FirstNonSpace + Level] == '#')
+                        {
+                            ++Level;
+                        }
+                        if (FirstNonSpace + Level < Line.size() && Line[FirstNonSpace + Level] == ' ')
+                        {
+                            CloseBlocks();
+                            const std::size_t HeadingStart = FirstNonSpace + Level + 1U;
+                            const std::size_t HtmlLevel = std::min<std::size_t>(6U, Level + 1U);
+                            Out << "<h" << HtmlLevel << ">" << renderInlineMarkdownToHtml(Line.substr(HeadingStart), LineStart + HeadingStart, ResolvedHrefBySpan) << "</h" << HtmlLevel << ">\n";
+                        }
+                        else
+                        {
+                            if (InList)
+                            {
+                                Out << "</ul>\n";
+                                InList = false;
+                            }
+                            if (!InParagraph)
+                            {
+                                Out << "<p>";
+                                InParagraph = true;
+                            }
+                            else
+                            {
+                                Out << "\n";
+                            }
+                            Out << renderInlineMarkdownToHtml(Line, LineStart, ResolvedHrefBySpan);
+                        }
+                    }
+                    else if ((Line[FirstNonSpace] == '-' || Line[FirstNonSpace] == '*') && FirstNonSpace + 1U < Line.size() && Line[FirstNonSpace + 1U] == ' ')
+                    {
+                        if (InParagraph)
+                        {
+                            Out << "</p>\n";
+                            InParagraph = false;
+                        }
+                        if (!InList)
+                        {
+                            Out << "<ul>\n";
+                            InList = true;
+                        }
+                        const std::size_t ItemStart = FirstNonSpace + 2U;
+                        Out << "<li>" << renderInlineMarkdownToHtml(Line.substr(ItemStart), LineStart + ItemStart, ResolvedHrefBySpan) << "</li>\n";
+                    }
+                    else
+                    {
+                        if (InList)
+                        {
+                            Out << "</ul>\n";
+                            InList = false;
+                        }
+                        if (!InParagraph)
+                        {
+                            Out << "<p>";
+                            InParagraph = true;
+                        }
+                        else
+                        {
+                            Out << "\n";
+                        }
+                        Out << renderInlineMarkdownToHtml(Line, LineStart, ResolvedHrefBySpan);
+                    }
+                }
+
+                if (!HasNl)
+                {
+                    break;
+                }
+                Pos = LineEnd + 1U;
+            }
+            if (InFence)
+            {
+                Out << "</code></pre>\n";
+            }
+            CloseBlocks();
+            return Out.str();
+        }
+
         class HtmlDocRenderer final : public DocRenderer
         {
             public:
+                explicit HtmlDocRenderer(std::unordered_map<std::string, std::string> ExternHtmlRootUrls)
+                    : ExternHtmlRootUrls(std::move(ExternHtmlRootUrls))
+                {
+                }
+
                 std::expected<void, core::Diagnostic> render(std::span<const DocPackageModel> Packages, std::string_view OutputDir, std::string_view BaseUrl) const override
                 {
                     INK_TRY_ASSIGN(const auto Root, outputRoot(OutputDir));
-                    const std::string Prefix = BaseUrl.empty() ? std::string() : (BaseUrl.ends_with('/') ? std::string(BaseUrl) : (std::string(BaseUrl) + "/"));
+                    const std::string Prefix = normalizeUrlPrefix(BaseUrl);
+
+                    // Index all rendered package declarations by StableDeclKeyBytes for ink: cross-link rewriting.
+                    std::unordered_map<std::string, std::pair<std::string, std::string>> TargetHrefByKey;
+                    for (const auto& Pkg : Packages)
+                    {
+                        const std::string PageName = Pkg.PackageName + ".html";
+                        for (const auto& Item : Pkg.Items)
+                        {
+                            const std::string Anchor = toLowerHexStr(Item.StableDeclKeyBytes);
+                            TargetHrefByKey.emplace(Item.StableDeclKeyBytes, std::make_pair(Pkg.PackageName, Prefix + PageName + "#decl-" + Anchor));
+                        }
+                    }
 
                     // Write stylesheet.
                     const std::string Css =
@@ -139,7 +495,36 @@ namespace ink::toolchain::docgen
                             PkgHtml << "</div>\n";
                             if (Item.DocMarkdown.Status == DocBodyStatus::Present && !Item.DocMarkdown.Markdown.empty())
                             {
-                                PkgHtml << "<div class=\"doc\"><pre>" << escapeHtml(Item.DocMarkdown.Markdown) << "</pre></div>\n";
+                                std::unordered_map<std::uint64_t, std::string> ResolvedHrefBySpan;
+                                for (const auto& Link : Item.ResolvedLinks)
+                                {
+                                    const std::uint32_t B = static_cast<std::uint32_t>(Link.MarkdownSpan.getBegin().getByteOffset());
+                                    const std::uint32_t E = static_cast<std::uint32_t>(Link.MarkdownSpan.getEnd().getByteOffset());
+                                    const std::uint64_t SpanKey = (static_cast<std::uint64_t>(B) << 32U) | static_cast<std::uint64_t>(E);
+                                    if (const auto It = TargetHrefByKey.find(Link.TargetDeclKeyBytes); It != TargetHrefByKey.end())
+                                    {
+                                        ResolvedHrefBySpan.emplace(SpanKey, It->second.second);
+                                    }
+                                    else if (B < E && E <= Item.DocMarkdown.Markdown.size())
+                                    {
+                                        std::string_view Raw = std::string_view(Item.DocMarkdown.Markdown).substr(B, E - B);
+                                        if (Raw.starts_with("ink:"))
+                                        {
+                                            Raw.remove_prefix(4U);
+                                            const std::size_t QPos = Raw.find('?');
+                                            const std::string_view PathOnly = QPos == std::string_view::npos ? Raw : Raw.substr(0U, QPos);
+                                            const std::size_t Dot = PathOnly.find('.');
+                                            const std::string TargetPkg(Dot == std::string_view::npos ? PathOnly : PathOnly.substr(0U, Dot));
+                                            if (const auto ExtIt = ExternHtmlRootUrls.find(TargetPkg); ExtIt != ExternHtmlRootUrls.end())
+                                            {
+                                                ResolvedHrefBySpan.emplace(SpanKey, normalizeUrlPrefix(ExtIt->second) + TargetPkg + ".html#decl-" + toLowerHexStr(Link.TargetDeclKeyBytes));
+                                            }
+                                        }
+                                    }
+                                }
+                                PkgHtml << "<div class=\"doc\">\n"
+                                        << renderMarkdownToHtml(Item.DocMarkdown.Markdown, ResolvedHrefBySpan)
+                                        << "</div>\n";
                             }
                             if (!Item.ImplementedInterfaces.empty())
                             {
@@ -189,6 +574,9 @@ namespace ink::toolchain::docgen
                     }
                     return writeUtf8File(Root / "search-index.json", formats::serializeJson(formats::JsonValue{std::move(SearchEntries)}, false) + "\n");
                 }
+
+            private:
+                std::unordered_map<std::string, std::string> ExternHtmlRootUrls;
         };
 
         class MarkdownDocRenderer final : public DocRenderer
@@ -324,16 +712,15 @@ namespace ink::toolchain::docgen
 
     std::unique_ptr<DocRenderer> createDocRenderer(DocOutputFormat Format, std::unordered_map<std::string, std::string> ExternHtmlRootUrls)
     {
-        static_cast<void>(ExternHtmlRootUrls);
         switch (Format)
         {
         case DocOutputFormat::Html:
-            return std::make_unique<HtmlDocRenderer>();
+            return std::make_unique<HtmlDocRenderer>(std::move(ExternHtmlRootUrls));
         case DocOutputFormat::Markdown:
             return std::make_unique<MarkdownDocRenderer>();
         case DocOutputFormat::Json:
             return std::make_unique<JsonDocRenderer>();
         }
-        return std::make_unique<HtmlDocRenderer>();
+        return std::make_unique<HtmlDocRenderer>(std::move(ExternHtmlRootUrls));
     }
 } // namespace ink::toolchain::docgen

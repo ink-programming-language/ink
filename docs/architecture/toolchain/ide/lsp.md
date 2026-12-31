@@ -1,6 +1,6 @@
 # `ink-lsp` 语言服务器协议适配与启动参数
 
-- **源码路径**：`src/include/ink/toolchain/lsp/`（`transport.h`、`protocol_codec.h`、`lsp_server.h`）、`src/lib/toolchain/lsp/`、`src/tools/ink-lsp/`
+- **源码路径**：`src/include/ink/toolchain/lsp/`（`transport.h`、`coordinate_mapper.h`、`lsp_server.h`）、`src/lib/toolchain/lsp/`、`src/tools/ink-lsp/`
 
 ---
 
@@ -63,7 +63,7 @@ ink-lsp [OPTIONS]
 ## 核心类与核心接口
 
 ```cpp
-namespace ink::lsp
+namespace ink::toolchain::lsp
 {
     enum class PositionEncoding : std::uint8_t
     {
@@ -74,14 +74,12 @@ namespace ink::lsp
     struct LspServerOptions
     {
             std::optional<std::string> InitialWorkspaceDir;
-            driver::TargetSpecRequest DefaultTargetSpec;
-            std::vector<std::pair<std::string, bool>> FeatureRequests;
-            std::string ExplicitSysroot;
-            std::unordered_map<std::string, frontend::preprocessor::PreprocessorConfigValue> ConfigOverrides;
-            std::uint32_t WorkerThreads = 4;
-            std::uint64_t MemoryLimitBytes = 1024ULL * 1024ULL * 1024ULL;
-            std::unordered_map<std::string, sema::PackageFilePermission> FileAccessGrants;
+            std::optional<std::string> LogFilePath;
+            std::uint32_t WorkerThreads = 0;
+            std::uint64_t MemoryLimitBytes = 0;
             bool AllowComptimeIo = false;
+            PositionEncoding PreferredEncoding = PositionEncoding::Utf16;
+            workspace::BuildPlanOptions EnvOptions;
     };
 
     class JsonRpcTransport
@@ -121,5 +119,5 @@ namespace ink::lsp
             PositionEncoding NegotiatedEncoding = PositionEncoding::Utf16;
             bool ShutdownRequested = false;
     };
-} // namespace ink::lsp
+} // namespace ink::toolchain::lsp
 ```

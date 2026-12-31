@@ -82,6 +82,7 @@ namespace ink::sema
             // Only a consumer that actually acquires a value can prove that
             // removing the move will not turn a temporary into a borrow.
             std::optional<core::SourceRange> RedundantMove;
+            bool IsExplicitMove = false;
             bool IsDivergent = false;
             bool BypassVirtualDispatch = false;
             hir::TypeId QualifiedReceiverType;

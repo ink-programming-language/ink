@@ -90,7 +90,7 @@ public struct optional {
     }
 
     // 析构时调用 reset()。
-    func __deinit__(&self) -> void { /* ... */ }
+    public func __deinit__(&self) -> void { /* ... */ }
 }
 ```
 

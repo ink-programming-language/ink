@@ -804,7 +804,44 @@ namespace ink::toolchain::ide
         {
             return std::nullopt;
         }
+        const auto AttachMetadataPreview = [&](const workspace::CheckedPackage* Pkg, FileLocation& Loc)
+        {
+            if (!Loc.IsFromMetadataWithoutSource || Pkg == nullptr)
+            {
+                return;
+            }
+            const auto& Session = Pkg->session();
+            const sema::SemDeclHeader* Best = nullptr;
+            for (std::size_t M = 0U; M < Session.moduleCount(); ++M)
+            {
+                const sema::ModuleId ModId{static_cast<std::uint32_t>(M)};
+                for (const auto& Hdr : Session.declHeadersInModule(ModId))
+                {
+                    if (Hdr.Origin.Source == Source && Hdr.Origin.Span == Span)
+                    {
+                        Best = &Hdr;
+                        break;
+                    }
+                    if (Best == nullptr && Hdr.Origin.Source == Source && Span.isValid() && spanContains(Hdr.Origin.Span, static_cast<std::uint32_t>(Span.getBegin().getByteOffset())))
+                    {
+                        Best = &Hdr;
+                    }
+                }
+                if (Best != nullptr && Best->Origin.Span == Span)
+                {
+                    break;
+                }
+            }
+            if (Best != nullptr)
+            {
+                Loc.Preview = synthesizeSignaturePreview(Session, *Best);
+                Loc.CanonicalPath = Loc.Preview->DocumentKey;
+                Loc.Span = Loc.Preview->NameSpan;
+            }
+        };
+
         const std::string Key = VirtualFileSystem::normalizePath(QueryPath);
+        const auto Ctx = lookupFileContext(Data.get(), Key);
         if (const auto It = Data->DiagSourcesByPath.find(Key); It != Data->DiagSourcesByPath.end() && It->second != nullptr)
         {
             if (const auto Buf = It->second->findSource(Source); Buf != nullptr)
@@ -813,6 +850,7 @@ namespace ink::toolchain::ide
                 Loc.CanonicalPath = VirtualFileSystem::normalizePath(Buf->name());
                 Loc.Span = Span;
                 Loc.IsFromMetadataWithoutSource = !Buf->hasSourceText();
+                AttachMetadataPreview(Ctx.Snapshot, Loc);
                 return Loc;
             }
         }
@@ -826,6 +864,7 @@ namespace ink::toolchain::ide
                     Loc.CanonicalPath = VirtualFileSystem::normalizePath(Buf->name());
                     Loc.Span = Span;
                     Loc.IsFromMetadataWithoutSource = !Buf->hasSourceText();
+                    AttachMetadataPreview(Entry.Outcome.Snapshot.get(), Loc);
                     return Loc;
                 }
             }
@@ -2169,7 +2208,6 @@ namespace ink::toolchain::ide
         }
 
         MetaExpansionView View;
-        View.ExpandedInkSource = renderDeclSignature(Session, *Hdr) + ";\n";
         if (auto Loc = resolveDeclFileLocation(Session, *Hdr))
         {
             View.Origin = std::move(*Loc);
@@ -2181,7 +2219,8 @@ namespace ink::toolchain::ide
                 View.AppliedDecorators.emplace_back(core::NamePool::instance().text(AttrHdr->Name));
             }
         }
-        // Build expansion chain frames!
+        // Build expansion chain frames with UseSite, DefinitionSite, OutputOrdinal, and HygieneModule!
+        const auto HostDefLoc = Hdr->Origin.HostDeclDef.valid() ? resolveOriginDeclLocation(Pkg, Hdr->Origin.HostDeclDef) : std::nullopt;
         for (std::size_t I = 0U; I < Hdr->Origin.ExpansionChain.size(); ++I)
         {
             const auto& Pt = Hdr->Origin.ExpansionChain[I];
@@ -2196,6 +2235,7 @@ namespace ink::toolchain::ide
                 break;
             case sema::ExpansionPointKind::DecoratorGen:
                 Frame.Kind = "decorator_gen";
+                Frame.IsCallSite = true;
                 break;
             case sema::ExpansionPointKind::PackExpansion:
                 Frame.Kind = "pack_expansion";
@@ -2209,6 +2249,21 @@ namespace ink::toolchain::ide
                 Frame.Parent = static_cast<std::uint32_t>(I - 1U);
             }
             Frame.OutputOrdinal = Pt.OutputOrdinal;
+            Frame.UseSite = View.Origin;
+            if (HostDefLoc.has_value())
+            {
+                Frame.DefinitionSite = *HostDefLoc;
+            }
+            else if (const auto* OriginSrcMod = Session.getSourceModule(Pt.OriginModule); OriginSrcMod != nullptr && OriginSrcMod->sourceId().valid())
+            {
+                if (const auto Buf = Session.context().sourceManager().findSource(OriginSrcMod->sourceId()); Buf != nullptr && Buf->hasSourceText())
+                {
+                    FileLocation DefLoc;
+                    DefLoc.CanonicalPath = VirtualFileSystem::normalizePath(Buf->name());
+                    DefLoc.Span = Hdr->Origin.Span;
+                    Frame.DefinitionSite = std::move(DefLoc);
+                }
+            }
             if (const auto* Mod = Session.getModule(Pt.OriginModule); Mod != nullptr)
             {
                 Frame.HygieneModule = std::string(Mod->canonicalPath());
@@ -2224,9 +2279,62 @@ namespace ink::toolchain::ide
                 RootFrame.HygieneModule = std::string(Mod->canonicalPath());
             }
             RootFrame.UseSite = View.Origin;
+            RootFrame.DefinitionSite = View.Origin;
             View.Frames.push_back(std::move(RootFrame));
         }
-        View.Mappings.push_back(ExpansionMapping{core::SourceRange(core::SourceLocation::fromByteOffset(0U), core::SourceLocation::fromByteOffset(static_cast<std::uint32_t>(View.ExpandedInkSource.size()))), static_cast<std::uint32_t>(View.Frames.size() - 1U)});
+
+        const std::uint32_t ActiveFrameIdx = static_cast<std::uint32_t>(View.Frames.size() - 1U);
+        std::ostringstream ExpandedOut;
+        const auto AppendMappedLine = [&](const std::string& Line, std::uint32_t FrameIndex)
+        {
+            const std::uint32_t StartOff = static_cast<std::uint32_t>(ExpandedOut.str().size());
+            ExpandedOut << Line << "\n";
+            const std::uint32_t EndOff = static_cast<std::uint32_t>(ExpandedOut.str().size());
+            View.Mappings.push_back(ExpansionMapping{core::SourceRange(core::SourceLocation::fromByteOffset(StartOff), core::SourceLocation::fromByteOffset(EndOff)), FrameIndex});
+        };
+
+        for (const std::string& DecName : View.AppliedDecorators)
+        {
+            AppendMappedLine("#[" + DecName + "]", ActiveFrameIdx);
+        }
+        if (const auto* ExpandedCont = Session.findExpandedContainer(Hdr->Def, nullptr); ExpandedCont != nullptr && !ExpandedCont->OrderedDecls.empty())
+        {
+            AppendMappedLine(renderDeclSignature(Session, *Hdr) + " {", ActiveFrameIdx);
+            for (const hir::DefId MemberDef : ExpandedCont->OrderedDecls)
+            {
+                if (const auto* MHdr = Session.findLoadedDeclHeader(MemberDef); MHdr != nullptr)
+                {
+                    std::uint32_t MemberFrameIdx = ActiveFrameIdx;
+                    if (!MHdr->Origin.ExpansionChain.empty())
+                    {
+                        const auto& MPt = MHdr->Origin.ExpansionChain.back();
+                        ExpansionFrame MFrame;
+                        MFrame.Kind = MPt.Kind == sema::ExpansionPointKind::DecoratorGen ? "decorator_gen" : (MPt.Kind == sema::ExpansionPointKind::ComptimeForIter ? "comptime_for" : (MPt.Kind == sema::ExpansionPointKind::Splice ? "quote_splice" : "expansion"));
+                        MFrame.Parent = ActiveFrameIdx;
+                        MFrame.OutputOrdinal = MPt.OutputOrdinal;
+                        MFrame.IsCallSite = (MPt.Kind == sema::ExpansionPointKind::DecoratorGen);
+                        if (auto MLoc = resolveDeclFileLocation(Session, *MHdr))
+                        {
+                            MFrame.UseSite = *MLoc;
+                            MFrame.DefinitionSite = *MLoc;
+                        }
+                        if (const auto* Mod = Session.getModule(MPt.OriginModule); Mod != nullptr)
+                        {
+                            MFrame.HygieneModule = std::string(Mod->canonicalPath());
+                        }
+                        MemberFrameIdx = static_cast<std::uint32_t>(View.Frames.size());
+                        View.Frames.push_back(std::move(MFrame));
+                    }
+                    AppendMappedLine("    " + renderDeclSignature(Session, *MHdr) + ";", MemberFrameIdx);
+                }
+            }
+            AppendMappedLine("}", ActiveFrameIdx);
+        }
+        else
+        {
+            AppendMappedLine(renderDeclSignature(Session, *Hdr) + ";", ActiveFrameIdx);
+        }
+        View.ExpandedInkSource = ExpandedOut.str();
         return View;
     }
 

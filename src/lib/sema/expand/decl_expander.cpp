@@ -587,7 +587,7 @@ namespace ink::sema
         const auto Key = QueryKey::makeDecl(QueryKind::BuiltinAttrDecode, Header.Def);
         if (Header.requiresAttributeDecode() && Session.queryEngine().statusOf(Key) == QueryStatus::NotStarted && Session.findDecodedHeaderAttrs(Header.Def) == nullptr)
         {
-            const LintSnapshotGuard Lint(Session.lintScopes(), Header.InheritedAllowLintMask);
+            const LintSnapshotGuard Lint(Session.lintScopes(), Header.InheritedAllowLintMask, Session.findExtensionLintScope(InstantiatedDeclKey{Header.Def, nullptr}));
             return decodeSourceAttributes(Header, nullptr);
         }
         return Session.readDecodedHeaderAttrs(Header.Def, Header.Origin.Source, Header.Origin.Span);
@@ -695,6 +695,37 @@ namespace ink::sema
             INK_RETURN_IF(!Skeleton || !*Skeleton, false);
         }
         return applyDeclDecorators(Def, Record.ContainerScope, Record.Kind, false, nullptr, Module, Record, nullptr, nullptr);
+    }
+
+    bool DeclExpander::expandLocalDecl(ExpandedContainer& Record, const frontend::ast::Decl& Decl, HygieneId Hygiene, const hir::MonomorphKey* HostInstance)
+    {
+        const frontend::ast::Decl* DeclPtr = &Decl;
+        Record.Kind = DeclContainerKind::LocalBlock;
+        Record.InstanceKey = HostInstance;
+        INK_RETURN_IF(!expandGeneratedDecls(Record, Record.ContainerScope, std::span(&DeclPtr, 1U), Hygiene, {}) || Record.OrderedDecls.empty(), false);
+        const auto Def = Record.OrderedDecls.front();
+        if (HostInstance != nullptr)
+        {
+            if (auto* MutHdr = Session.getMutableDeclHeader(Def))
+            {
+                MutHdr->Origin.HostInstanceKey = HostInstance;
+            }
+        }
+        INK_RETURN_IF(!validateDeclContextRules(Record.Kind, false, Def), false);
+        const auto* Header = Session.findLoadedDeclHeader(Def);
+        const ModuleId Module{Def.ModuleIndex};
+        if (Header->IsTemplate)
+        {
+            const auto Skeleton = Session.unwrapModuleLoad(Session.getTemplateSkeleton(Def));
+            INK_RETURN_IF(!Skeleton || !*Skeleton, false);
+            return applyDeclDecorators(Def, Record.ContainerScope, Record.Kind, false, HostInstance, Module, Record, nullptr, nullptr);
+        }
+        INK_RETURN_IF(!applyDeclDecorators(Def, Record.ContainerScope, Record.Kind, false, HostInstance, Module, Record, nullptr, nullptr), false);
+        if (Header->Kind == SemDeclKind::Struct || Header->Kind == SemDeclKind::Class || Header->Kind == SemDeclKind::Union || Header->Kind == SemDeclKind::Enum || Header->Kind == SemDeclKind::Interface)
+        {
+            return expandNominalBody(*Header, nullptr);
+        }
+        return true;
     }
 
     bool DeclExpander::expandInstanceAuxiliaryPlan(InstanceOutputPlan& Plan)
@@ -1538,7 +1569,8 @@ namespace ink::sema
             Ok &= EvaluateDependentAttributes(*Owner);
         }
 
-        if (const ExpandedContainer* TemplateStatic = Session.findExpandedContainer(ContainerDef, nullptr))
+        const auto TemplateStaticRes = Session.unwrapModuleLoad(Session.getExpandedContainer(ContainerDef, nullptr));
+        if (const ExpandedContainer* TemplateStatic = TemplateStaticRes ? *TemplateStaticRes : nullptr)
         {
             const auto& StaticSyms = Names.scope(TemplateStatic->ContainerScope).Symbols;
             for (const auto& [SymName, Entries] : StaticSyms)

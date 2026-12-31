@@ -65,7 +65,7 @@ namespace ink::codegen
 
     void GlobalDataEmitter::applyVisibilityAndComdat(llvm::Module& Mod, llvm::GlobalObject& Obj, sema::MachineLinkageKind Linkage, bool IsExplicitFfi, frontend::ast::VisibilityKind SourceVisibility)
     {
-        if (Linkage == sema::MachineLinkageKind::ExternalStrong && !IsExplicitFfi && SourceVisibility != frontend::ast::VisibilityKind::Public)
+        if ((Linkage == sema::MachineLinkageKind::ExternalStrong || Linkage == sema::MachineLinkageKind::LinkOnceOdr) && !IsExplicitFfi && SourceVisibility != frontend::ast::VisibilityKind::Public)
         {
             Obj.setVisibility(llvm::GlobalValue::HiddenVisibility);
         }
@@ -561,6 +561,10 @@ namespace ink::codegen
         GV->setAlignment(llvm::Align(Session.target().pointerAlignment()));
         applyVisibilityAndComdat(LlvmMod, *GV, Linkage, false, Vis);
         EmittedTypeDescs[Type] = GV;
+        if (Linkage == sema::MachineLinkageKind::ExternalDecl)
+        {
+            return GV;
+        }
 
         const auto& Rec = typeDescriptor(Type);
         const auto KindOrd = Rec.TypeKindOrdinal;
@@ -605,7 +609,10 @@ namespace ink::codegen
         auto* Fn = llvm::Function::Create(FnTy, toLlvmLinkage(Linkage), Name, &LlvmMod);
         Fn->addFnAttr(llvm::Attribute::NoUnwind);
         applyVisibilityAndComdat(LlvmMod, *Fn, Linkage, false, visibilityForRuntimeType(Type));
-        PendingDrops.push_back({Type, Fn});
+        if (Linkage != sema::MachineLinkageKind::ExternalDecl)
+        {
+            PendingDrops.push_back({Type, Fn});
+        }
         return Fn;
     }
 
@@ -623,7 +630,10 @@ namespace ink::codegen
         auto* Fn = llvm::Function::Create(FnTy, toLlvmLinkage(Linkage), Name, &LlvmMod);
         Fn->addFnAttr(llvm::Attribute::NoUnwind);
         applyVisibilityAndComdat(LlvmMod, *Fn, Linkage, false, visibilityForRuntimeType(Type));
-        PendingDeletes.push_back({Type, Fn});
+        if (Linkage != sema::MachineLinkageKind::ExternalDecl)
+        {
+            PendingDeletes.push_back({Type, Fn});
+        }
         return Fn;
     }
 
@@ -641,7 +651,10 @@ namespace ink::codegen
         auto* Fn = llvm::Function::Create(SlotAbi->LlvmFuncType, toLlvmLinkage(Linkage), Name, &LlvmMod);
         Abi.applyFunctionAttributes(*Fn, *SlotAbi);
         applyVisibilityAndComdat(LlvmMod, *Fn, Linkage, false, visibilityForRuntimeType(ImplType));
-        PendingDefaults.push_back({ImplType, InterfaceType, DefaultOriginInterface, Method, Fn, SlotSig});
+        if (Linkage != sema::MachineLinkageKind::ExternalDecl)
+        {
+            PendingDefaults.push_back({ImplType, InterfaceType, DefaultOriginInterface, Method, Fn, SlotSig});
+        }
         return Fn;
     }
 
@@ -659,7 +672,10 @@ namespace ink::codegen
         auto* Fn = llvm::Function::Create(SlotAbi->LlvmFuncType, toLlvmLinkage(Linkage), Name, &LlvmMod);
         Abi.applyFunctionAttributes(*Fn, *SlotAbi);
         applyVisibilityAndComdat(LlvmMod, *Fn, Linkage, false, visibilityForRuntimeType(ImplType));
-        PendingSlotAdapters.push_back({ImplType, InterfaceType, SlotIndex, ImplMethod, Fn, SlotSig});
+        if (Linkage != sema::MachineLinkageKind::ExternalDecl)
+        {
+            PendingSlotAdapters.push_back({ImplType, InterfaceType, SlotIndex, ImplMethod, Fn, SlotSig});
+        }
         return Fn;
     }
 
@@ -706,6 +722,10 @@ namespace ink::codegen
         GV->setAlignment(llvm::Align(Session.target().pointerAlignment()));
         applyVisibilityAndComdat(LlvmMod, *GV, Linkage, false, Vis);
         EmittedInterfaceIndices[ImplType] = GV;
+        if (Linkage == sema::MachineLinkageKind::ExternalDecl)
+        {
+            return GV;
+        }
 
         const auto& Interfaces = typeDescriptor(ImplType).InterfaceIndex;
         auto* PtrTy = llvm::PointerType::getUnqual(Abi.llvmContext());
@@ -768,6 +788,10 @@ namespace ink::codegen
         GV->setAlignment(llvm::Align(Session.target().pointerAlignment()));
         applyVisibilityAndComdat(LlvmMod, *GV, Linkage, false, Vis);
         EmittedInterfaceTables[CacheKey] = GV;
+        if (Linkage == sema::MachineLinkageKind::ExternalDecl)
+        {
+            return GV;
+        }
 
         auto* HeaderConst = buildVTableHeaderConstant(ImplType);
         INK_RETURN_IF(!HeaderConst, nullptr);
@@ -850,6 +874,10 @@ namespace ink::codegen
         GV->setAlignment(llvm::Align(Session.target().pointerAlignment()));
         applyVisibilityAndComdat(LlvmMod, *GV, Linkage, false, Vis);
         EmittedClassVTables[ClassType] = GV;
+        if (Linkage == sema::MachineLinkageKind::ExternalDecl)
+        {
+            return GV;
+        }
 
         auto* HeaderConst = buildVTableHeaderConstant(ClassType);
         INK_RETURN_IF(!HeaderConst, nullptr);
@@ -1133,6 +1161,10 @@ namespace ink::codegen
         applyVisibilityAndComdat(LlvmMod, *GV, Linkage, false, Vis);
         // Insert before recursive references (baseType, fields, interfaces, tags) to break self-referential cycles cleanly!
         EmittedRuntimeTypeMetas[Type] = GV;
+        if (Linkage == sema::MachineLinkageKind::ExternalDecl)
+        {
+            return GV;
+        }
 
         llvm::Constant* BaseRtti = llvm::ConstantPointerNull::get(PtrTy);
         if (Rec->DirectBaseReflectType.valid())

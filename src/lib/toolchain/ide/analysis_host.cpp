@@ -6,6 +6,7 @@
 #include "ink/core/diagnostic/diagnostic_consumer.h"
 #include "ink/core/diagnostic/diagnostic_engine.h"
 #include "ink/core/name/module_names.h"
+#include "ink/core/support/file_io.h"
 #include "ink/core/support/native_path.h"
 #include "ink/core/support/sha256.h"
 #include "ink/core/support/version.h"
@@ -33,6 +34,48 @@ namespace ink::toolchain::ide
             std::string Text = core::pathToUtf8(Path).value_or(std::string{});
             std::replace(Text.begin(), Text.end(), '\\', '/');
             return Text;
+        }
+
+        std::string deriveCanonicalModulePath(std::string_view PackageName, const fs::path& SourceRoot, const fs::path& FilePath, bool* OutIsDirMod)
+        {
+            std::error_code Ec;
+            const fs::path Rel = fs::relative(FilePath, SourceRoot, Ec);
+            const fs::path Effective = Ec ? FilePath.filename() : Rel;
+            std::vector<std::string> Parts;
+            for (const fs::path& Comp : Effective)
+            {
+                Parts.push_back(toSlashUtf8(Comp));
+            }
+            if (OutIsDirMod != nullptr)
+            {
+                *OutIsDirMod = false;
+            }
+            if (!Parts.empty())
+            {
+                std::string& Last = Parts.back();
+                if (Last.ends_with(".ink"))
+                {
+                    Last.resize(Last.size() - 4U);
+                }
+                if (Last == "mod")
+                {
+                    Parts.pop_back();
+                    if (OutIsDirMod != nullptr)
+                    {
+                        *OutIsDirMod = true;
+                    }
+                }
+            }
+            std::string Out(PackageName);
+            for (const std::string& Seg : Parts)
+            {
+                if (!Seg.empty() && Seg != ".")
+                {
+                    Out.push_back('.');
+                    Out.append(Seg);
+                }
+            }
+            return Out;
         }
 
         FilePreprocInfo analyzeFileLexicalAndPreproc(const std::string& CanonicalPath, const std::string& PackageName, const DocumentSnapshot& Doc, const frontend::preprocessor::PreprocessorStandardOptions& PreprocOpts)
@@ -116,6 +159,77 @@ namespace ink::toolchain::ide
                     }
                 }
             }
+        }
+
+        bool hasResourceChangedOnDisk(const ResourceObservation& Obs)
+        {
+            if (Obs.Dependency.ResolvedCanonicalPath.empty())
+            {
+                return false;
+            }
+            const auto PathRes = core::pathFromUtf8(Obs.Dependency.ResolvedCanonicalPath);
+            if (!PathRes)
+            {
+                return Obs.Dependency.ReadSucceeded;
+            }
+            const auto DiskRes = core::readFileText(*PathRes);
+            if (!DiskRes)
+            {
+                return Obs.Dependency.ReadSucceeded;
+            }
+            if (!Obs.Dependency.ReadSucceeded)
+            {
+                return true;
+            }
+            const auto Digest = core::sha256(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(DiskRes->data()), DiskRes->size()));
+            return Digest != Obs.Dependency.ContentSha256;
+        }
+
+        void populateStandalonePreprocOptions(const workspace::BuildPlanOptions& EnvOptions, const target::TargetContext& Target, const core::Version& InkVersion, frontend::preprocessor::PreprocessorStandardOptions& Out)
+        {
+            Out.Target = Target;
+            Out.Mode = EnvOptions.ProfileOptions.BuildModeValue.value_or(frontend::preprocessor::BuildMode::Debug);
+            Out.InkVersion = InkVersion;
+            std::unordered_map<std::string, bool> FeatureMap;
+            for (const std::string& Feat : EnvOptions.ExtraFeatures)
+            {
+                FeatureMap[Feat] = true;
+            }
+            for (const std::string& Feat : EnvOptions.RequiredDisabledFeatures)
+            {
+                FeatureMap[Feat] = false;
+            }
+            Out.FeatureEntries.clear();
+            for (const auto& [K, V] : FeatureMap)
+            {
+                Out.FeatureEntries.emplace_back(K, V);
+            }
+            std::sort(Out.FeatureEntries.begin(), Out.FeatureEntries.end(), [](const auto& A, const auto& B)
+                      {
+                          return A.first < B.first;
+                      });
+            Out.ConfigEntries.clear();
+            for (const auto& [K, V] : EnvOptions.ConfigOverrides)
+            {
+                frontend::preprocessor::PreprocessorConfigValue Val;
+                if (const auto* B = std::get_if<bool>(&V))
+                {
+                    Val.Storage = *B;
+                }
+                else if (const auto* I = std::get_if<std::int64_t>(&V))
+                {
+                    Val.Storage = *I;
+                }
+                else if (const auto* S = std::get_if<std::string>(&V))
+                {
+                    Val.Storage = *S;
+                }
+                Out.ConfigEntries.emplace_back(K, std::move(Val));
+            }
+            std::sort(Out.ConfigEntries.begin(), Out.ConfigEntries.end(), [](const auto& A, const auto& B)
+                      {
+                          return A.first < B.first;
+                      });
         }
 
         void collectResourceObservations(const VirtualFileSystem& Vfs, AnalyzedPackageEntry& Entry)
@@ -212,9 +326,24 @@ namespace ink::toolchain::ide
             }
 
             frontend::preprocessor::PreprocessorStandardOptions PreprocOpts;
-            PreprocOpts.Target = Target;
-            PreprocOpts.Mode = frontend::preprocessor::BuildMode::Debug;
-            PreprocOpts.InkVersion = core::DefaultInkVersion;
+            auto ResolvedCfg = core::resolveRequestConfig(EnvOptions.Environment, {}, EnvOptions.LimitOverrides.rawOverrides(), "standalone");
+            const core::Version InkVer = ResolvedCfg.has_value() ? ResolvedCfg->InkVersion : core::DefaultInkVersion;
+            const core::SemaConfigLimits StandaloneSemaLimits = ResolvedCfg.has_value() ? ResolvedCfg->Sema : core::SemaConfigLimits{};
+            populateStandalonePreprocOptions(EnvOptions, Target, InkVer, PreprocOpts);
+
+            std::unordered_map<std::string, workspace::PackageFileGrant> StandaloneFileAccess;
+            if (AllowComptimeIoInIde)
+            {
+                StandaloneFileAccess = EnvOptions.FileAccessGrants;
+            }
+            else
+            {
+                for (const auto& [Pkg, Grant] : EnvOptions.FileAccessGrants)
+                {
+                    static_cast<void>(Grant);
+                    StandaloneFileAccess.emplace(Pkg, workspace::PackageFileGrant{false, false});
+                }
+            }
 
             std::optional<driver::ResolvedSysroot> Sysroot;
             std::string SysrootErr;
@@ -243,8 +372,14 @@ namespace ink::toolchain::ide
                 }
             }
 
+            bool AnyCancelled = ActiveCancel.isCancelled();
             for (std::size_t FileIdx = 0U; FileIdx < StandaloneCanonicalPaths.size(); ++FileIdx)
             {
+                if (ActiveCancel.isCancelled())
+                {
+                    AnyCancelled = true;
+                    break;
+                }
                 const std::string CanPath = VirtualFileSystem::normalizePath(StandaloneCanonicalPaths[FileIdx]);
                 if (CanPath.empty())
                 {
@@ -256,27 +391,39 @@ namespace ink::toolchain::ide
                     NextData->DiagnosticsByPath[CanPath].push_back(core::makeDiagnostic<core::DiagnosticKind::WorkspaceCacheIoFailed>({}, EnvOptions.ExplicitSysroot, SysrootErr));
                     continue;
                 }
+                if (!ResolvedCfg)
+                {
+                    NextData->DiagnosticsByPath[CanPath].push_back(ResolvedCfg.error().toDiagnostic());
+                    continue;
+                }
 
-                // Reuse previous standalone analysis when this file is unaffected by DirtyPaths.
+                // Reuse previous standalone analysis when this file and its observed resources are unaffected.
                 if (PrevSnapshot != nullptr && !PrevSnapshot->IsWorkspaceMode && DirtyPaths != nullptr && !DirtyPaths->contains(CanPath))
                 {
                     if (const auto PrevPIt = PrevSnapshot->PathToPackage.find(CanPath); PrevPIt != PrevSnapshot->PathToPackage.end())
                     {
                         if (const auto PrevEIt = PrevSnapshot->PackagesByName.find(PrevPIt->second); PrevEIt != PrevSnapshot->PackagesByName.end())
                         {
-                            if (const auto DocIt = PrevSnapshot->Documents.find(CanPath); DocIt != PrevSnapshot->Documents.end())
+                            const bool ResourceDirty = std::ranges::any_of(PrevEIt->second.ResourceObservations, [&](const ResourceObservation& Obs)
+                                                                           {
+                                                                               return DirtyPaths->contains(VirtualFileSystem::normalizePath(Obs.Dependency.ResolvedCanonicalPath)) || hasResourceChangedOnDisk(Obs);
+                                                                           });
+                            if (!ResourceDirty)
                             {
-                                NextData->Documents[CanPath] = DocIt->second;
+                                if (const auto DocIt = PrevSnapshot->Documents.find(CanPath); DocIt != PrevSnapshot->Documents.end())
+                                {
+                                    NextData->Documents[CanPath] = DocIt->second;
+                                }
+                                if (const auto InfoIt = PrevSnapshot->FileInfo.find(CanPath); InfoIt != PrevSnapshot->FileInfo.end())
+                                {
+                                    NextData->FileInfo[CanPath] = InfoIt->second;
+                                }
+                                NextData->PathToPackage[CanPath] = PrevPIt->second;
+                                NextData->PackageOrder.push_back(PrevPIt->second);
+                                NextData->PackagesByName.emplace(PrevPIt->second, PrevEIt->second);
+                                collectDiagnosticsIntoMap(PrevEIt->second, NextData->DiagnosticsByPath, NextData->DiagSourcesByPath);
+                                continue;
                             }
-                            if (const auto InfoIt = PrevSnapshot->FileInfo.find(CanPath); InfoIt != PrevSnapshot->FileInfo.end())
-                            {
-                                NextData->FileInfo[CanPath] = InfoIt->second;
-                            }
-                            NextData->PathToPackage[CanPath] = PrevPIt->second;
-                            NextData->PackageOrder.push_back(PrevPIt->second);
-                            NextData->PackagesByName.emplace(PrevPIt->second, PrevEIt->second);
-                            collectDiagnosticsIntoMap(PrevEIt->second, NextData->DiagnosticsByPath, NextData->DiagSourcesByPath);
-                            continue;
                         }
                     }
                 }
@@ -313,6 +460,13 @@ namespace ink::toolchain::ide
                 Req.Node.BootstrapMode = driver::DriverBootstrapMode::Normal;
                 Req.Node.IsExecutableRoot = false;
                 Req.Node.PackageResourceRoots.emplace(PkgName, toSlashUtf8(RootDir));
+                if (AllowComptimeIoInIde)
+                {
+                    if (const auto GIt = StandaloneFileAccess.find(PkgName); GIt != StandaloneFileAccess.end())
+                    {
+                        Req.Node.ComptimeFileRequest = GIt->second;
+                    }
+                }
                 workspace::PackageSourceFile SrcFile;
                 SrcFile.PhysicalPath = FileFs;
                 SrcFile.CanonicalModulePath = PkgName;
@@ -325,6 +479,9 @@ namespace ink::toolchain::ide
                 Req.Target = &Target;
                 Req.NormalizedTriple = Triple;
                 Req.Preprocessor = PreprocOpts;
+                Req.SemaLimits = StandaloneSemaLimits;
+                Req.LintOverrides = EnvOptions.LintOverrides;
+                Req.BuildFileAccess = StandaloneFileAccess;
                 Req.ValidatedLints = ValidatedLints;
                 Req.Cancel = ActiveCancel;
 
@@ -348,7 +505,7 @@ namespace ink::toolchain::ide
                 }
                 else
                 {
-                    Req.Node.BootstrapMode = driver::DriverBootstrapMode::BuildingBuiltin;
+                    Req.Node.BootstrapMode = driver::DriverBootstrapMode::NoCore;
                 }
 
                 AnalyzedPackageEntry Entry;
@@ -358,6 +515,11 @@ namespace ink::toolchain::ide
                 Entry.OwnedTarget = Target;
                 Entry.OwnedCanonicalPaths.push_back(CanPath);
                 Entry.Outcome = workspace::WorkspaceChecker::checkPackage(Req);
+                if (Entry.Outcome.Cancelled || ActiveCancel.isCancelled())
+                {
+                    AnyCancelled = true;
+                    break;
+                }
                 Entry.CheckRequest = std::move(Req);
                 Entry.CheckRequest.Target = nullptr;
                 Entry.CheckRequest.Cancel = {};
@@ -368,19 +530,33 @@ namespace ink::toolchain::ide
                 NextData->PackageOrder.push_back(MapKey);
                 NextData->PackagesByName.emplace(MapKey, std::move(Entry));
             }
-            commitSnapshot(std::move(NextData));
+            if (!AnyCancelled && !ActiveCancel.isCancelled())
+            {
+                NextData->CapturedVfsRevision = Vfs.globalRevision();
+                commitSnapshot(std::move(NextData));
+            }
             return;
         }
 
         // Workspace mode: pick base graph or active TestAnalysisTarget sub-graph.
         const workspace::WorkspaceGraph* ActiveGraph = &*WorkspaceGraphValue;
+        const workspace::TestGraphSpec* ActiveTestSpec = nullptr;
         bool ForceUnitTestBuild = false;
         if (TestTarget.has_value())
         {
-            if (const auto* Spec = WorkspaceGraphValue->findTestGraph(TestTarget->OwnerPackageName, TestTarget->Kind); Spec != nullptr && Spec->Graph != nullptr)
+            ActiveTestSpec = WorkspaceGraphValue->findTestGraph(TestTarget->OwnerPackageName, TestTarget->Kind);
+            if (ActiveTestSpec == nullptr || ActiveTestSpec->Graph == nullptr)
             {
-                ActiveGraph = Spec->Graph.get();
+                const std::string RootKey = VirtualFileSystem::normalizePath(WorkspaceGraphValue->RootSpec.ManifestPath);
+                NextData->DiagnosticsByPath[RootKey].push_back(core::makeDiagnostic<core::DiagnosticKind::DriverInvalidConfigOverride>({}, TestTarget->OwnerPackageName, "requested TestAnalysisTarget has no matching test graph in workspace"));
+                if (!ActiveCancel.isCancelled())
+                {
+                    NextData->CapturedVfsRevision = Vfs.globalRevision();
+                    commitSnapshot(std::move(NextData));
+                }
+                return;
             }
+            ActiveGraph = ActiveTestSpec->Graph.get();
             ForceUnitTestBuild = (TestTarget->Kind == workspace::TestGraphKind::Unit);
         }
 
@@ -411,6 +587,22 @@ namespace ink::toolchain::ide
                         {
                             AffectedPackages.insert(PkgName);
                         }
+                    }
+                }
+            }
+            // Re-verify all recorded resource observations against disk even when not listed in DirtyPaths.
+            for (const auto& [PkgName, PrevEntry] : PrevSnapshot->PackagesByName)
+            {
+                if (AffectedPackages.contains(PkgName))
+                {
+                    continue;
+                }
+                for (const auto& Obs : PrevEntry.ResourceObservations)
+                {
+                    if (hasResourceChangedOnDisk(Obs))
+                    {
+                        AffectedPackages.insert(PkgName);
+                        break;
                     }
                 }
             }
@@ -449,9 +641,15 @@ namespace ink::toolchain::ide
         }
 
         std::unordered_map<std::uint32_t, std::shared_ptr<const workspace::CheckedPackage>> CheckedByNode;
+        bool AnyCancelled = ActiveCancel.isCancelled();
 
         for (const std::uint32_t NodeIdx : ActiveGraph->TopologicalOrder)
         {
+            if (ActiveCancel.isCancelled())
+            {
+                AnyCancelled = true;
+                break;
+            }
             const workspace::PackageNode& Node = ActiveGraph->Nodes[NodeIdx];
             if (Node.isPrebuilt())
             {
@@ -528,6 +726,11 @@ namespace ink::toolchain::ide
 
             Entry.OwnedTarget = ActiveGraph->EffectiveTarget.Target;
             Entry.Outcome = workspace::WorkspaceChecker::checkPackage(Req);
+            if (Entry.Outcome.Cancelled || ActiveCancel.isCancelled())
+            {
+                AnyCancelled = true;
+                break;
+            }
             Entry.CheckRequest = std::move(Req);
             Entry.CheckRequest.Target = nullptr;
             Entry.CheckRequest.Cancel = {};
@@ -542,7 +745,177 @@ namespace ink::toolchain::ide
             NextData->PackagesByName.emplace(Node.Manifest.Name, std::move(Entry));
         }
 
-        commitSnapshot(std::move(NextData));
+        // For Integration / CompileFailUi TestAnalysisTarget, also check the selected test case files against the test graph closure!
+        if (!AnyCancelled && !ActiveCancel.isCancelled() && TestTarget.has_value() && ActiveTestSpec != nullptr && (TestTarget->Kind == workspace::TestGraphKind::Integration || TestTarget->Kind == workspace::TestGraphKind::CompileFailUi))
+        {
+            if (const auto OwnerSubIdx = ActiveGraph->findNode(TestTarget->OwnerPackageName); OwnerSubIdx.has_value())
+            {
+                const auto& OwnerNode = ActiveGraph->Nodes[*OwnerSubIdx];
+                auto OwnerBaseReq = workspace::makeCheckRequest(*ActiveGraph, OwnerNode, EnvOptions, CheckedByNode, false, ActiveGraph->Sysroot);
+                if (OwnerBaseReq.has_value())
+                {
+                    const auto AttachTestDeps = [&](workspace::PackageCheckRequest& TestReq)
+                    {
+                        TestReq.Target = &ActiveGraph->EffectiveTarget.Target;
+                        TestReq.NormalizedTriple = ActiveGraph->EffectiveTarget.NormalizedTriple;
+                        TestReq.Preprocessor = OwnerBaseReq->Preprocessor;
+                        TestReq.SemaLimits = OwnerBaseReq->SemaLimits;
+                        TestReq.LintOverrides = OwnerBaseReq->LintOverrides;
+                        TestReq.BuildFileAccess = EffectiveFileAccess;
+                        TestReq.ValidatedLints = ValidatedLints;
+                        TestReq.Cancel = ActiveCancel;
+                        TestReq.ExternalMetadataDeps = OwnerBaseReq->ExternalMetadataDeps;
+                        TestReq.DependencyResourceRoots = OwnerBaseReq->DependencyResourceRoots;
+                        TestReq.DirectDependencyNames.push_back(OwnerNode.Manifest.Name);
+                        if (const auto CIt = CheckedByNode.find(*OwnerSubIdx); CIt != CheckedByNode.end() && CIt->second != nullptr)
+                        {
+                            TestReq.PinnedDependencies.push_back(CIt->second);
+                        }
+                        for (const std::uint32_t ExtraDep : ActiveTestSpec->DirectDepIndices)
+                        {
+                            const auto& DepNode = ActiveGraph->Nodes[ExtraDep];
+                            TestReq.DirectDependencyNames.push_back(DepNode.Manifest.Name);
+                            if (const auto CIt = CheckedByNode.find(ExtraDep); CIt != CheckedByNode.end() && CIt->second != nullptr)
+                            {
+                                TestReq.PinnedDependencies.push_back(CIt->second);
+                            }
+                        }
+                    };
+
+                    if (TestTarget->Kind == workspace::TestGraphKind::Integration)
+                    {
+                        for (std::size_t Idx = 0U; Idx < OwnerNode.IntegrationSourceFiles.size(); ++Idx)
+                        {
+                            if (ActiveCancel.isCancelled())
+                            {
+                                AnyCancelled = true;
+                                break;
+                            }
+                            const std::string CanPath = VirtualFileSystem::normalizePath(OwnerNode.IntegrationSourceFiles[Idx]);
+                            const std::string CaseStem = core::validatedPath(CanPath).stem().string();
+                            if (!TestTarget->CaseName.empty() && TestTarget->CaseName != CaseStem && CanPath.find(TestTarget->CaseName) == std::string::npos)
+                            {
+                                continue;
+                            }
+                            const std::string SynthPkg = "__ide_integ_" + std::to_string(Idx) + "_" + CaseStem;
+                            workspace::PackageCheckRequest TestReq;
+                            TestReq.Node.NodeIndex = static_cast<std::uint32_t>(ActiveGraph->Nodes.size() + Idx);
+                            TestReq.Node.PackageName = SynthPkg;
+                            TestReq.Node.PackageSemVer = "0.0.0";
+                            TestReq.Node.PackageRootDir = core::validatedPath(CanPath).parent_path();
+                            TestReq.Node.BootstrapMode = OwnerNode.BootstrapMode;
+                            TestReq.Node.IsExecutableRoot = true;
+                            workspace::PackageSourceFile Src;
+                            Src.PhysicalPath = core::validatedPath(CanPath);
+                            Src.CanonicalModulePath = SynthPkg;
+                            Src.IsDirectoryMod = true;
+                            if (auto Cap = Vfs.capture(CanPath); Cap && Cap->Utf8Text)
+                            {
+                                Src.InMemoryContent = *Cap->Utf8Text;
+                                NextData->Documents[CanPath] = *Cap;
+                            }
+                            TestReq.Node.SourceFiles.push_back(std::move(Src));
+                            AttachTestDeps(TestReq);
+
+                            AnalyzedPackageEntry TestEntry;
+                            TestEntry.NodeIndex = TestReq.Node.NodeIndex;
+                            TestEntry.PackageName = SynthPkg;
+                            TestEntry.PackageRootDir = toSlashUtf8(TestReq.Node.PackageRootDir);
+                            TestEntry.OwnedTarget = ActiveGraph->EffectiveTarget.Target;
+                            TestEntry.OwnedCanonicalPaths.push_back(CanPath);
+                            NextData->PathToPackage[CanPath] = SynthPkg;
+                            if (const auto DocIt = NextData->Documents.find(CanPath); DocIt != NextData->Documents.end())
+                            {
+                                NextData->FileInfo[CanPath] = analyzeFileLexicalAndPreproc(CanPath, SynthPkg, DocIt->second, *TestReq.Preprocessor);
+                            }
+                            TestEntry.Outcome = workspace::WorkspaceChecker::checkPackage(TestReq);
+                            if (TestEntry.Outcome.Cancelled || ActiveCancel.isCancelled())
+                            {
+                                AnyCancelled = true;
+                                break;
+                            }
+                            TestEntry.CheckRequest = std::move(TestReq);
+                            TestEntry.CheckRequest.Target = nullptr;
+                            TestEntry.CheckRequest.Cancel = {};
+                            collectResourceObservations(Vfs, TestEntry);
+                            collectDiagnosticsIntoMap(TestEntry, NextData->DiagnosticsByPath, NextData->DiagSourcesByPath);
+                            NextData->PackageOrder.push_back(SynthPkg);
+                            NextData->PackagesByName.emplace(SynthPkg, std::move(TestEntry));
+                        }
+                    }
+                    else if (TestTarget->Kind == workspace::TestGraphKind::CompileFailUi)
+                    {
+                        for (std::size_t Idx = 0U; Idx < OwnerNode.UiGroups.size(); ++Idx)
+                        {
+                            if (ActiveCancel.isCancelled())
+                            {
+                                AnyCancelled = true;
+                                break;
+                            }
+                            const auto& Group = OwnerNode.UiGroups[Idx];
+                            if (!TestTarget->CaseName.empty() && TestTarget->CaseName != Group.PackageName)
+                            {
+                                continue;
+                            }
+                            workspace::PackageCheckRequest TestReq;
+                            TestReq.Node.NodeIndex = static_cast<std::uint32_t>(ActiveGraph->Nodes.size() + Idx);
+                            TestReq.Node.PackageName = Group.PackageName;
+                            TestReq.Node.PackageSemVer = "0.0.0";
+                            TestReq.Node.PackageRootDir = core::validatedPath(Group.RootDir);
+                            TestReq.Node.BootstrapMode = OwnerNode.BootstrapMode;
+                            TestReq.Node.IsExecutableRoot = false;
+                            AnalyzedPackageEntry TestEntry;
+                            TestEntry.NodeIndex = TestReq.Node.NodeIndex;
+                            TestEntry.PackageName = Group.PackageName;
+                            TestEntry.PackageRootDir = Group.RootDir;
+                            TestEntry.OwnedTarget = ActiveGraph->EffectiveTarget.Target;
+                            for (const std::string& RawSrc : Group.SourceFiles)
+                            {
+                                const std::string CanPath = VirtualFileSystem::normalizePath(RawSrc);
+                                TestEntry.OwnedCanonicalPaths.push_back(CanPath);
+                                workspace::PackageSourceFile Src;
+                                Src.PhysicalPath = core::validatedPath(CanPath);
+                                Src.CanonicalModulePath = Group.SourceFiles.size() == 1U ? Group.PackageName : deriveCanonicalModulePath(Group.PackageName, TestReq.Node.PackageRootDir, Src.PhysicalPath, &Src.IsDirectoryMod);
+                                if (auto Cap = Vfs.capture(CanPath); Cap && Cap->Utf8Text)
+                                {
+                                    Src.InMemoryContent = *Cap->Utf8Text;
+                                    NextData->Documents[CanPath] = *Cap;
+                                }
+                                TestReq.Node.SourceFiles.push_back(std::move(Src));
+                            }
+                            AttachTestDeps(TestReq);
+                            for (const std::string& CanPath : TestEntry.OwnedCanonicalPaths)
+                            {
+                                NextData->PathToPackage[CanPath] = Group.PackageName;
+                                if (const auto DocIt = NextData->Documents.find(CanPath); DocIt != NextData->Documents.end())
+                                {
+                                    NextData->FileInfo[CanPath] = analyzeFileLexicalAndPreproc(CanPath, Group.PackageName, DocIt->second, *TestReq.Preprocessor);
+                                }
+                            }
+                            TestEntry.Outcome = workspace::WorkspaceChecker::checkPackage(TestReq);
+                            if (TestEntry.Outcome.Cancelled || ActiveCancel.isCancelled())
+                            {
+                                AnyCancelled = true;
+                                break;
+                            }
+                            TestEntry.CheckRequest = std::move(TestReq);
+                            TestEntry.CheckRequest.Target = nullptr;
+                            TestEntry.CheckRequest.Cancel = {};
+                            collectResourceObservations(Vfs, TestEntry);
+                            collectDiagnosticsIntoMap(TestEntry, NextData->DiagnosticsByPath, NextData->DiagSourcesByPath);
+                            NextData->PackageOrder.push_back(Group.PackageName);
+                            NextData->PackagesByName.emplace(Group.PackageName, std::move(TestEntry));
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!AnyCancelled && !ActiveCancel.isCancelled())
+        {
+            NextData->CapturedVfsRevision = Vfs.globalRevision();
+            commitSnapshot(std::move(NextData));
+        }
     }
 
     AnalysisHost::AnalysisHost(VirtualFileSystem& Vfs)
@@ -705,7 +1078,45 @@ namespace ink::toolchain::ide
 
     bool AnalysisHost::isCurrent(const AnalysisSnapshot& Snapshot) const
     {
-        std::lock_guard<std::mutex> SnapLock(State->SnapshotMutex);
-        return Snapshot.Data != nullptr && State->LatestSnapshot != nullptr && Snapshot.Data->Generation == State->LatestSnapshot->Generation && Snapshot.Data->Generation == State->CurrentGeneration.load(std::memory_order_acquire);
+        std::shared_ptr<const AnalysisSnapshot::SnapshotData> Data;
+        {
+            std::lock_guard<std::mutex> SnapLock(State->SnapshotMutex);
+            if (Snapshot.Data == nullptr || State->LatestSnapshot == nullptr || Snapshot.Data->Generation != State->LatestSnapshot->Generation || Snapshot.Data->Generation != State->CurrentGeneration.load(std::memory_order_acquire))
+            {
+                return false;
+            }
+            Data = Snapshot.Data;
+        }
+        if (Data->CapturedVfsRevision != Vfs.globalRevision())
+        {
+            return false;
+        }
+        for (const auto& [Path, DocSnap] : Data->Documents)
+        {
+            const auto CurRev = Vfs.currentFileRevision(Path);
+            if (DocSnap.FileRevision != 0U)
+            {
+                if (!CurRev.has_value() || *CurRev != DocSnap.FileRevision)
+                {
+                    return false;
+                }
+            }
+            else if (CurRev.has_value())
+            {
+                return false;
+            }
+        }
+        for (const auto& [PkgName, Entry] : Data->PackagesByName)
+        {
+            static_cast<void>(PkgName);
+            for (const auto& Obs : Entry.ResourceObservations)
+            {
+                if (hasResourceChangedOnDisk(Obs))
+                {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 } // namespace ink::toolchain::ide

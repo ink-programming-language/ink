@@ -2,6 +2,15 @@
 
 #include <string.h>
 
+static void memberMaybeDropAbandonedResult(InkGroupMember* M)
+{
+    if (M != NULL && M->Finished && M->ReceiverAbandoned && M->ResultInitialized)
+    {
+        inkOwnedSlotDropAndFree(&M->ResultSlot, M->ResultSize, M->ResultAlign, M->ResultDrop, M->ResultInitialized);
+        M->ResultInitialized = 0U;
+    }
+}
+
 static void memberRelease(InkGroupMember* M)
 {
     if (M == NULL)
@@ -16,6 +25,7 @@ static void memberRelease(InkGroupMember* M)
     if (M->RefCount == 0U)
     {
         inkOwnedSlotDropAndFree(&M->ResultSlot, M->ResultSize, M->ResultAlign, M->ResultDrop, M->ResultInitialized);
+        M->ResultInitialized = 0U;
         free(M);
     }
 }
@@ -37,6 +47,7 @@ void inkGroupCancelInternal(InkTaskGroup* Group)
             {
                 inkEnqueueMemberNextRound(Group->Owner->Executor, M);
             }
+            inkPropagateDriverCancel(&M->Driver);
         }
     }
 }
@@ -67,28 +78,40 @@ void inkDriveGroupMember(InkLocalExecutor* Exec, InkGroupMember* M)
     {
         return;
     }
-    if (M->Driver.Wake == NULL)
-    {
-        M->Driver.Generation = ++Exec->NextGeneration;
-        M->Driver.Wake = inkWakeCreate(Exec, &M->Driver);
-    }
     const uint8_t Cancel = (M->CancelRequested != 0U || (M->Group != NULL && M->Group->CancelRequested != 0U)) ? 1U : 0U;
-    M->Driver.Cancelling = Cancel;
-
-    InkDriverRecord* Saved = inkTaskGetCurrentDriver();
-    inkTaskSetCurrentDriver(&M->Driver);
-    const InkPollContext Ctx = {M->Driver.Wake, &M->Driver, Cancel};
-    const uint8_t Status = M->Dispatch->poll(M->Frame, &Ctx, M->ResultSlot);
-    inkTaskSetCurrentDriver(Saved);
-
-    if (Status == INK_POLL_PENDING)
+    uint8_t Status = INK_POLL_CANCELLED;
+    if (Cancel != 0U && M->Driver.Wake == NULL)
     {
-        return;
+        // Unstarted cold member cancelled before first poll: consume directly without entering poll().
+        M->Driver.Cancelling = 1U;
+    }
+    else
+    {
+        if (M->Driver.Wake == NULL)
+        {
+            M->Driver.Generation = ++Exec->NextGeneration;
+            M->Driver.Wake = inkWakeCreate(Exec, &M->Driver);
+        }
+        M->Driver.Cancelling = Cancel;
+
+        InkDriverRecord* Saved = inkTaskGetCurrentDriver();
+        inkTaskSetCurrentDriver(&M->Driver);
+        const InkPollContext Ctx = {M->Driver.Wake, &M->Driver, Cancel};
+        Status = M->Dispatch->poll(M->Frame, &Ctx, M->ResultSlot);
+        inkTaskSetCurrentDriver(Saved);
+
+        if (Status == INK_POLL_PENDING)
+        {
+            return;
+        }
     }
 
     // Terminal state: close wake record, destroy task frame, publish result, wake waiter & group.
-    inkWakeCloseAndRelease(M->Driver.Wake);
-    M->Driver.Wake = NULL;
+    if (M->Driver.Wake != NULL)
+    {
+        inkWakeCloseAndRelease(M->Driver.Wake);
+        M->Driver.Wake = NULL;
+    }
     __ink_task_destroy(M->Frame, M->Dispatch);
     M->Frame = NULL;
     M->Dispatch = NULL;
@@ -100,6 +123,7 @@ void inkDriveGroupMember(InkLocalExecutor* Exec, InkGroupMember* M)
         {
             M->ResultInitialized = 1U;
         }
+        memberMaybeDropAbandonedResult(M);
     }
     else
     {
@@ -210,16 +234,21 @@ static uint8_t groupFinishPoll(void* FrameRaw, const InkPollContext* Ctx, void* 
     InkTaskGroup* G = F->Group;
     if (Ctx->cancel)
     {
-        if (G->FinishWake != NULL)
+        if (F->Started && G->FinishWake != NULL)
         {
             __ink_wait_token_release(G->FinishWake);
             G->FinishWake = NULL;
         }
         return INK_POLL_CANCELLED;
     }
+    const InkDriverRecord* PollDriver = (const InkDriverRecord*)Ctx->owner;
+    if (G == NULL || G->Owner == NULL || PollDriver == NULL || PollDriver->Parent != G->Owner || G->Owner->Generation != G->OwnerGeneration || G->Owner->Exited)
+    {
+        __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
+    }
     if (!F->Started)
     {
-        if (G->FinishStarted)
+        if (G->FinishStarted || G->Owner->Cancelling)
         {
             __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
         }
@@ -306,7 +335,13 @@ void __ink_join_handle_request_cancel(void* HandleRaw)
 
 void __ink_join_handle_destroy(void* HandleRaw)
 {
-    memberRelease((InkGroupMember*)HandleRaw);
+    InkGroupMember* M = (InkGroupMember*)HandleRaw;
+    if (M != NULL)
+    {
+        M->ReceiverAbandoned = 1U;
+        memberMaybeDropAbandonedResult(M);
+        memberRelease(M);
+    }
 }
 
 typedef struct InkWaitHandleFrame
@@ -373,6 +408,8 @@ static void waitHandleDestroy(void* FrameRaw)
             __ink_wait_token_release(F->Member->WaiterWake);
             F->Member->WaiterWake = NULL;
         }
+        F->Member->ReceiverAbandoned = 1U;
+        memberMaybeDropAbandonedResult(F->Member);
         memberRelease(F->Member);
         F->Member = NULL;
     }

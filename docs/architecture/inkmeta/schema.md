@@ -88,17 +88,15 @@ AttributeDefRecord { OwnerDeclRef:Ent BuiltinKind:E TargetMaskByScope:[[E]] IsRe
 AppliedAttrRecord { AttrEntityRef:Ent OptionalAttrInstanceRef:?Inst BuiltinKind:E Retention:E IsEvaluated:B MountOrdinal:N RawAstItemRef:?Syn EvaluatedArgValueRefs:[Val] RawLintNameStrs:[Str] AttrRecordSlotRef:?AttrSlotRef MaterializedRuntimeTagValRef:?Val OriginRef:Src }
 DecoratorDefRecord { OwnerDeclRef:Ent Role:E IsTemplate:B TargetMaskByScope:[[E]] TemplateHeaderRef:?@TemplateHeaderRecord FirstParamTypeRef:?Ty ReturnTypeRef:?Ty SignatureRef:@SignatureDetail EvalBodyRef:?@CheckedHirEvalBody NestedLocalEvalBodyRefs:[(Ent,?Inst,N,E,@CheckedHirEvalBody)] }
 PendingExpansion { ContainerDeclRef:Ent ExpansionKind:E SyntaxBodyRef:@SyntaxBody AstNodeOrdinal:N VisibleFromOrder:N OriginRef:Src HygieneRef:?@HygieneContext }
-ItemContentVersion { TargetEntityRef:Ent HeaderHash64:F64 SignatureHash64:F64 BodyHash64:F64 TemplateHash64:F64 LayoutHash64:F64 }
-QueryResultDepRecord { ConsumerQueryKey:Key Edges:[(Key,F64)] Probes:[(Str,?Str,E,B,F64)] FileDeps:[@ExternalFileDepRecord] Complete:B }
-Key { Kind:E TargetDef:?Ent TargetType:?Ty InstanceKey:?Inst QueryingModule:?Str TemplateDefModule:?Str SubOpCode:?E Body:?(Ent,?Inst,N,E) }
+ItemContentVersion { TargetEntityRef:Ent ContentVersion:F64 }
+QueryResultDepRecord { ConsumerKind:E ConsumerTargetDef:?Ent ConsumerTargetType:?Ty ConsumerInstanceKey:?Inst Edges:[(Ent,F64)] Probes:[(Str,?Str,E,B,F64)] FileDeps:[@ExternalFileDepRecord] }
 ExternalFileDepRecord { BaseModulePathStr:Str ConsumingModulePathStr:Str SourcePackageStr:Str ExecutingPackageStr:Str RawPathStr:Str ReadKind:E BaseDirRelStr:Str ResolvedCanonicalPathStr:?Str ReadSucceeded:B ContentSize:U ContentSha256:?H }
-ArtifactSymbolDepRecord { TargetArtifactPathStr:Str MangledSymbolStr:Str ExpectedContentHash64:F64 }
-BuildInputs { SourceFiles:[(Str,H)] PackageRoots:[(Str,Str)] SessionOptions:[(S,S)] PackageFileAccess:[(S,B,B)] LintOverrides:[(S,E)] Limits:[(S,U)] Backend:BackendBuildKey Warnings:?[SemanticWarning] Complete:B }
-SemanticWarning { Kind:E Site:?WarningSite Arguments:[WarningArg] Related:[(E,?WarningSite,[WarningArg])] }
-WarningSite = (@SourceFileLineTable,U,U)
+ArtifactSymbolDepRecord { TargetArtifactRef:@CompanionArtifact DependentPackages:[(Str,Id)] EmittedSymbols:[Str] }
+BuildInputs { SourceFiles:[(Str,H)] PackageRoots:[(Str,Str)] SessionOptions:[(S,S)] PackageFileAccess:[(S,B,B)] LintOverrides:[(S,E)] Limits:[(S,U)] Backend:BackendBuildKey Warnings:[SemanticWarning] }
+SemanticWarning { Kind:E SourceRef:?@SourceFileLineTable Start:U End:U Arguments:[WarningArg] Related:[(E,?@SourceFileLineTable,U,U,[WarningArg])] }
 WarningArg = (E,WarningValue)
-WarningValue = Boolean(B) | Signed(I) | Unsigned(U) | Character(N) | Text(Blob) | Context(E)
-BackendBuildKey { OptLevel:S DebugInfo:E RelocModel:S CodeModel:S BackendVersion:S Cpu:S Features:[S] NativeProviders:[NativeProviderBinding] }
+WarningValue = Boolean(0,B) | Signed(1,I) | Unsigned(2,U) | Character(3,N) | Text(4,S)
+BackendBuildKey { OptLevel:S DebugInfo:S CodeModel:S RelocModel:S DisableFmaContraction:B Cpu:S Features:[S] BackendDigest:H }
 ```
 
 **内嵌字段约定**
@@ -196,7 +194,7 @@ BackendBuildKey { OptLevel:S DebugInfo:E RelocModel:S CodeModel:S BackendVersion
 ```text
 TemplateAstBody { OwnerModulePathStr:Str InheritedAllowLintMask:F64 Roots:[N] FlatAstNodes:[Node] OriginRef:Src }
 StandaloneSyntaxExpr { OwnerModulePathStr:Str InheritedAllowLintMask:F64 RootKind:E Root:N FlatAstNodes:[Node] OriginRef:Src }
-CheckedHirEvalBody { OwnerDef:Ent InstanceKey:?Inst CanonicalFuncSigRef:@CanonicalFuncSig SourceFileRef:@SourceFileLineTable OriginRef:Src WrapLayerDepth:N SynthLifecycleTag:E InlineHint:E IsCold:B IsComptimeOnly:B IsNoReturn:B IsDelegatingConstructor:B HasClosureEnvParam:B InheritedAllowLintMask:F64 DropFlagCount:N ParamCleanupScopeId:N LocalSlots:[[Field]] Nodes:[Node] RootBlock:N CleanupScopes:[[Field]] }
+CheckedHirEvalBody { OwnerDef:Ent InstanceKey:?Inst InlineSig:(E,E,B,?Ty,[Ty],Ty) OriginRef:Src WrapLayerDepth:N SynthLifecycleTag:E InlineHint:E IsCold:B IsComptimeOnly:B IsNoReturn:B IsDelegatingConstructor:B HasClosureEnvParam:B InheritedAllowLintMask:F64 DropFlagCount:N ParamCleanupScopeId:N LocalSlots:[[Field]] Nodes:[Node] RootBlock:N CleanupScopes:[[Field]] }
 ```
 
 语法根按源码顺序，`RootKind` 取 `Expr`、`TypeNode`、`BaseItem`、`Decl` 或 [`AttrItem`](#arch-inkmeta-attr-root)。HIR 按 `RootBlock`、随后各作用域动作引用的 `DeferBody` 的顺序遍历根。`LocalSlots` 与 `CleanupScopes` 分别采用 [`HirLocalSlot` 和 `HirCleanupScope`](../hir/nodes.md#arch-hir-containers) 的内嵌字段映射（其中 `HirLocalSlot` 保留 `uint64_t OuterComptimeVarKey`）。

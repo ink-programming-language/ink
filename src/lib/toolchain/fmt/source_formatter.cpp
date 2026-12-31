@@ -8,6 +8,7 @@
 #include "ink/core/support/file_io.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/core/support/native_path.h"
+#include "ink/frontend/ast/ast_dumper.h"
 #include "ink/frontend/context.h"
 #include "ink/lexical/identifier.h"
 #include "ink/frontend/parser/parser.h"
@@ -222,7 +223,7 @@ namespace ink::toolchain::fmt
             return Stack.empty();
         }
 
-        // Collect all `quote { ... }` / `quote (...)` byte ranges to protect verbatim.
+        // Collect all `quote { ... }` / `quote[Expr] { ... }` / `quote (...)` byte ranges to protect verbatim.
         std::vector<ByteSpan> collectQuoteRanges(const std::vector<Token>& Tokens)
         {
             std::vector<ByteSpan> Out;
@@ -232,18 +233,44 @@ namespace ink::toolchain::fmt
                 {
                     continue;
                 }
-                if (I + 1U >= Tokens.size())
+                std::size_t OpenIdx = I + 1U;
+                if (OpenIdx >= Tokens.size())
                 {
                     continue;
                 }
-                const TokenKind OpenK = Tokens[I + 1U].Kind;
+                // Skip optional `[ Expr ]` type slot on `quote[Kind] { ... }` (Ink-grammar-Rules.bnf QuoteExpr).
+                if (Tokens[OpenIdx].is(TokenKind::LBracket))
+                {
+                    int BracketDepth = 0;
+                    std::size_t K = OpenIdx;
+                    for (; K < Tokens.size() && !Tokens[K].is(TokenKind::EndOfFile); ++K)
+                    {
+                        if (Tokens[K].is(TokenKind::LBracket))
+                        {
+                            ++BracketDepth;
+                        }
+                        else if (Tokens[K].is(TokenKind::RBracket))
+                        {
+                            if (--BracketDepth == 0)
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    if (BracketDepth != 0 || K + 1U >= Tokens.size())
+                    {
+                        continue;
+                    }
+                    OpenIdx = K + 1U;
+                }
+                const TokenKind OpenK = Tokens[OpenIdx].Kind;
                 if (OpenK != TokenKind::LBrace && OpenK != TokenKind::LParen)
                 {
                     continue;
                 }
                 const TokenKind CloseK = (OpenK == TokenKind::LBrace) ? TokenKind::RBrace : TokenKind::RParen;
                 int Depth = 0;
-                std::size_t J = I + 1U;
+                std::size_t J = OpenIdx;
                 for (; J < Tokens.size() && !Tokens[J].is(TokenKind::EndOfFile); ++J)
                 {
                     if (Tokens[J].Kind == OpenK)
@@ -326,6 +353,11 @@ namespace ink::toolchain::fmt
             {
                 return !OriginallyAdjacent;
             }
+            // Preserve required spaces around relative dots in `from .. import foo;` and `from . import bar;`.
+            if ((Left.is(TokenKind::KwFrom) && Right.isOneOf(TokenKind::Dot, TokenKind::DotDot)) || (Left.isOneOf(TokenKind::Dot, TokenKind::DotDot) && Right.is(TokenKind::KwImport)))
+            {
+                return true;
+            }
             if (Left.isOneOf(TokenKind::LParen, TokenKind::LBracket, TokenKind::Dot, TokenKind::Bang, TokenKind::Tilde))
             {
                 return false;
@@ -386,12 +418,14 @@ namespace ink::toolchain::fmt
             return !OriginallyAdjacent;
         }
 
-        // Check if any token at or after AfterIdx could introduce a lambda expression (or quote template) whose PrePruneOrdinal determines type identity.
-        bool hasSubsequentLambdaToken(const std::vector<Token>& Tokens, std::size_t AfterIdx) noexcept
+        // Check if any token at or after AfterIdx could contribute a PrePruneOrdinal position item to ffi-type-key
+        // (docs/semantic/09-layout-and-ffi.md#ffi-type-key): expansion tokens ($, @, ..., for) and introducing keywords
+        // (lambda, quote, func, extend, decorator, using, struct, class, union, enum, interface, attribute).
+        bool hasSubsequentTypeKeyPositionToken(const std::vector<Token>& Tokens, std::size_t AfterIdx) noexcept
         {
             for (std::size_t I = AfterIdx; I < Tokens.size(); ++I)
             {
-                if (Tokens[I].isOneOf(TokenKind::KwLambda, TokenKind::KwQuote))
+                if (Tokens[I].isOneOf(TokenKind::KwLambda, TokenKind::KwQuote, TokenKind::Dollar, TokenKind::At, TokenKind::Ellipsis, TokenKind::KwFor, TokenKind::KwFunc, TokenKind::KwExtend, TokenKind::KwDecorator, TokenKind::KwUsing, TokenKind::KwStruct, TokenKind::KwClass, TokenKind::KwUnion, TokenKind::KwEnum, TokenKind::KwInterface, TokenKind::KwAttribute))
                 {
                     return true;
                 }
@@ -718,14 +752,19 @@ namespace ink::toolchain::fmt
                         continue;
                     }
                 }
-                else if (I > 0U && Tokens[I - 1U].is(TokenKind::Hash))
+                else
                 {
-                    // Skip attribute `#[...]`.
-                    continue;
+                    // Skip attribute `#[...]`, placement `new [...]`, pack-index `...[...]`, and subscript/generic `[...]`
+                    // where the grammar forbids a trailing comma or distinguishes array repeat `[v; n]`.
+                    if (I > 0U && Tokens[I - 1U].isOneOf(TokenKind::Hash, TokenKind::KwNew, TokenKind::Ellipsis, TokenKind::Identifier, TokenKind::RParen, TokenKind::RBracket, TokenKind::KwSelf, TokenKind::KwSuper, TokenKind::KwTemplate))
+                    {
+                        continue;
+                    }
                 }
 
                 const TokenKind CloseK = Open.is(TokenKind::LParen) ? TokenKind::RParen : TokenKind::RBracket;
                 int Depth = 0;
+                bool HasTopLevelSemicolon = false;
                 std::size_t J = I;
                 for (; J < Tokens.size() && !Tokens[J].is(TokenKind::EndOfFile); ++J)
                 {
@@ -740,9 +779,18 @@ namespace ink::toolchain::fmt
                             break;
                         }
                     }
+                    else if (Depth == 1 && Tokens[J].is(TokenKind::Semicolon))
+                    {
+                        HasTopLevelSemicolon = true;
+                    }
                 }
                 if (Depth != 0 || J <= I + 1U || J >= Tokens.size())
                 {
+                    continue;
+                }
+                if (Open.is(TokenKind::LBracket) && HasTopLevelSemicolon)
+                {
+                    // Repeat array literal `[expr; count]` does NOT allow a trailing comma.
                     continue;
                 }
                 const std::size_t OpenOff = Open.Span.getBegin().getByteOffset();
@@ -769,8 +817,8 @@ namespace ink::toolchain::fmt
                 {
                     continue;
                 }
-                // Guard PrePruneOrdinal stability for any subsequent lambda-introducing token!
-                if (hasSubsequentLambdaToken(Tokens, J))
+                // Guard PrePruneOrdinal stability for any subsequent position-sensitive token (ffi-type-key)!
+                if (hasSubsequentTypeKeyPositionToken(Tokens, J))
                 {
                     continue;
                 }
@@ -896,20 +944,29 @@ namespace ink::toolchain::fmt
                 }
                 if (HitProtected != nullptr)
                 {
-                    // Copy leading horizontal indentation on this line if at start of line, or exact verbatim text.
                     const std::size_t CopyBegin = HitProtected->Begin;
                     const std::size_t CopyEnd = HitProtected->End;
-                    if (!Out.empty() && !Out.ends_with('\n'))
+                    const bool MidLine = !Out.empty() && !Out.ends_with('\n');
+                    if (MidLine)
                     {
-                        Out.append(NewlineStr);
+                        // Inline protected block (e.g. `const q = quote { 1 };` or `foo(quote[Expr] { x })`):
+                        // emit a single separating space if needed and copy strictly from CopyBegin without duplicating prefix tokens.
+                        if (!Out.ends_with(' ') && !Out.ends_with('\t') && !Out.ends_with('(') && !Out.ends_with('[') && !Out.ends_with('{'))
+                        {
+                            Out.push_back(' ');
+                        }
+                        Out.append(SourceText.substr(CopyBegin, CopyEnd - CopyBegin));
                     }
-                    // Preserve original indentation of the first line of the protected block if inside non-zero indent.
-                    std::size_t LineStart = CopyBegin;
-                    while (LineStart > 0U && SourceText[LineStart - 1U] != '\n')
+                    else
                     {
-                        --LineStart;
+                        // Start-of-line protected block: preserve only horizontal leading indentation on this line.
+                        std::size_t LineStart = CopyBegin;
+                        while (LineStart > 0U && (SourceText[LineStart - 1U] == ' ' || SourceText[LineStart - 1U] == '\t'))
+                        {
+                            --LineStart;
+                        }
+                        Out.append(SourceText.substr(LineStart, CopyEnd - LineStart));
                     }
-                    Out.append(SourceText.substr(LineStart, CopyEnd - LineStart));
                     HasEmittedAnyContent = true;
                     ConsecutiveBlankLines = 0U;
                     // Advance past all items inside the protected span.
@@ -993,10 +1050,22 @@ namespace ink::toolchain::fmt
                 }
 
                 // Emit line content!
+                const bool ContinuingInline = !Out.empty() && !Out.ends_with('\n');
                 const bool StartsWithMultilineString = Items[Idx].Kind == ItemKind::Tok && isMultilineStringToken(Tokens[Items[Idx].TokenIdx], SourceText.substr(Items[Idx].Begin, Items[Idx].End - Items[Idx].Begin));
-                if (!StartsWithMultilineString)
+                if (!ContinuingInline && !StartsWithMultilineString)
                 {
                     Out.append(MakeIndent(LineIndent));
+                }
+                else if (ContinuingInline)
+                {
+                    if (Items[Idx].Kind == ItemKind::Comment)
+                    {
+                        Out.push_back(' ');
+                    }
+                    else if (Items[Idx].Kind == ItemKind::Tok && !Tokens[Items[Idx].TokenIdx].isOneOf(TokenKind::Semicolon, TokenKind::Comma, TokenKind::RParen, TokenKind::RBracket, TokenKind::Dot, TokenKind::Colon))
+                    {
+                        Out.push_back(' ');
+                    }
                 }
 
                 const std::size_t EmitLimit = SplitTrailingBraceToAllman ? (LineEndIdx - 1U) : LineEndIdx;
@@ -1069,8 +1138,8 @@ namespace ink::toolchain::fmt
             return Out;
         }
 
-        // Verify semantic/lexical equivalence of formatted output against original tokens + recorded transforms + doc comments.
-        bool verifyFormattedEquivalence(std::string_view OrigText, const std::vector<Token>& OrigTokens, const std::vector<TriviaToken>& OrigTrivia, std::string_view FormattedText, const std::vector<RecordedSortRun>& SortRuns, const std::vector<std::size_t>& InsertedCommaAfterToks)
+        // Verify semantic/lexical equivalence of formatted output against original tokens + recorded transforms + doc comments + AST.
+        bool verifyFormattedEquivalence(std::string_view OrigText, const std::vector<Token>& OrigTokens, const std::vector<TriviaToken>& OrigTrivia, std::string_view FormattedText, const std::vector<RecordedSortRun>& SortRuns, const std::vector<std::size_t>& InsertedCommaAfterToks, bool CheckFullAst)
         {
             core::SourceManager VerifySources;
             core::CollectingDiagnosticConsumer VerifyCollector;
@@ -1089,32 +1158,100 @@ namespace ink::toolchain::fmt
             const auto& FmtTokens = FmtBufRes->tokens();
             const auto& FmtTrivia = FmtTriviaRec.trivia();
 
-            // 1. Verify doc comment groups text & order are identical!
-            std::vector<std::string_view> OrigDocs;
-            for (const auto& T : OrigTrivia)
+            // 1. Verify doc comment groups text, group boundaries, and declaration attachment (fmt.md rule 1).
+            struct DocGroupInfo
             {
-                if (T.Kind == TriviaKind::LineComment || T.Kind == TriviaKind::BlockComment)
+                    std::vector<std::string_view> Lines;
+                    bool Attached = false;
+                    TokenKind NextTokenKind = TokenKind::EndOfFile;
+                    std::string_view NextTokenRaw;
+
+                    bool operator==(const DocGroupInfo&) const noexcept = default;
+            };
+            auto CollectDocGroups = [](std::string_view Text, const std::vector<Token>& Toks, const std::vector<TriviaToken>& Triv) -> std::vector<DocGroupInfo>
+            {
+                std::vector<DocGroupInfo> Groups;
+                auto IsCleanSingleBreak = [](std::string_view Gap) -> bool
                 {
-                    const std::string_view Raw = core::sourceTextInRange(OrigText, T.Span);
-                    if (isDocCommentText(Raw))
+                    std::size_t Breaks = 0U;
+                    for (std::size_t K = 0U; K < Gap.size(); ++K)
                     {
-                        OrigDocs.push_back(Raw);
+                        if (Gap[K] == ' ' || Gap[K] == '\t')
+                        {
+                            continue;
+                        }
+                        if (Gap[K] == '\r')
+                        {
+                            if (K + 1U < Gap.size() && Gap[K + 1U] == '\n')
+                            {
+                                ++K;
+                            }
+                            ++Breaks;
+                        }
+                        else if (Gap[K] == '\n')
+                        {
+                            ++Breaks;
+                        }
+                        else
+                        {
+                            return false;
+                        }
+                    }
+                    return Breaks == 1U;
+                };
+                std::vector<core::SourceRange> DocSpans;
+                for (const auto& T : Triv)
+                {
+                    if (T.Kind == TriviaKind::LineComment && isDocCommentText(core::sourceTextInRange(Text, T.Span)))
+                    {
+                        DocSpans.push_back(T.Span);
                     }
                 }
-            }
-            std::vector<std::string_view> FmtDocs;
-            for (const auto& T : FmtTrivia)
-            {
-                if (T.Kind == TriviaKind::LineComment || T.Kind == TriviaKind::BlockComment)
+                std::size_t I = 0U;
+                while (I < DocSpans.size())
                 {
-                    const std::string_view Raw = core::sourceTextInRange(FormattedText, T.Span);
-                    if (isDocCommentText(Raw))
+                    DocGroupInfo Group;
+                    Group.Lines.push_back(core::sourceTextInRange(Text, DocSpans[I]));
+                    std::size_t Last = I;
+                    while (Last + 1U < DocSpans.size())
                     {
-                        FmtDocs.push_back(Raw);
+                        const std::size_t E0 = DocSpans[Last].getEnd().getByteOffset();
+                        const std::size_t B1 = DocSpans[Last + 1U].getBegin().getByteOffset();
+                        if (E0 <= B1 && B1 <= Text.size() && IsCleanSingleBreak(Text.substr(E0, B1 - E0)))
+                        {
+                            ++Last;
+                            Group.Lines.push_back(core::sourceTextInRange(Text, DocSpans[Last]));
+                        }
+                        else
+                        {
+                            break;
+                        }
                     }
+                    const std::size_t GroupEnd = DocSpans[Last].getEnd().getByteOffset();
+                    for (const auto& Tok : Toks)
+                    {
+                        if (Tok.is(TokenKind::EndOfFile))
+                        {
+                            break;
+                        }
+                        const std::size_t TB = Tok.Span.getBegin().getByteOffset();
+                        if (TB >= GroupEnd)
+                        {
+                            Group.Attached = (TB <= Text.size() && IsCleanSingleBreak(Text.substr(GroupEnd, TB - GroupEnd)));
+                            if (Group.Attached)
+                            {
+                                Group.NextTokenKind = Tok.Kind;
+                                Group.NextTokenRaw = core::sourceTextInRange(Text, Tok.Span);
+                            }
+                            break;
+                        }
+                    }
+                    Groups.push_back(std::move(Group));
+                    I = Last + 1U;
                 }
-            }
-            if (OrigDocs != FmtDocs)
+                return Groups;
+            };
+            if (CollectDocGroups(OrigText, OrigTokens, OrigTrivia) != CollectDocGroups(FormattedText, FmtTokens, FmtTrivia))
             {
                 return false;
             }
@@ -1186,6 +1323,72 @@ namespace ink::toolchain::fmt
                 if (Expected[I].CheckAdjWithPrev && I > 0U)
                 {
                     if (areAdjacent(FmtTokens[I - 1U], FmtTokens[I]) != Expected[I].ExpectedAdjWithPrev)
+                    {
+                        return false;
+                    }
+                }
+            }
+
+            // 3. Re-parse AST when branch-independent (no #if sections) to prove syntax validity and identical AST structure
+            //    ignoring optional trailing commas and recorded SortImports reordering (fmt.md rule 5).
+            if (CheckFullAst)
+            {
+                frontend::preprocessor::PreprocessorEnvironment DefaultEnv;
+                auto OrigBufRes = frontend::tokenizer::tryTokenize(VerifyFrontend, std::string(OrigText));
+                if (!OrigBufRes || !OrigBufRes->succeeded())
+                {
+                    return false;
+                }
+                const auto OrigPre = frontend::preprocessor::preprocess(VerifyFrontend, *OrigBufRes, DefaultEnv);
+                const auto OrigParsed = frontend::parser::parse(VerifyFrontend, OrigPre);
+                const auto FmtPre = frontend::preprocessor::preprocess(VerifyFrontend, *FmtBufRes, DefaultEnv);
+                const auto FmtParsed = frontend::parser::parse(VerifyFrontend, FmtPre);
+                if (!OrigParsed.Succeeded || !FmtParsed.Succeeded || OrigParsed.Root == nullptr || FmtParsed.Root == nullptr)
+                {
+                    return false;
+                }
+                if (SortRuns.empty())
+                {
+                    if (frontend::ast::dumpAst(*OrigParsed.Root) != frontend::ast::dumpAst(*FmtParsed.Root))
+                    {
+                        return false;
+                    }
+                }
+                else
+                {
+                    if (OrigParsed.Root->Items.size() != FmtParsed.Root->Items.size())
+                    {
+                        return false;
+                    }
+                    std::vector<std::string> OrigImports;
+                    std::vector<std::string> FmtImports;
+                    std::vector<std::string> OrigOther;
+                    std::vector<std::string> FmtOther;
+                    for (const auto* D : OrigParsed.Root->Items)
+                    {
+                        if (D != nullptr && D->getKind() == frontend::ast::DeclKind::DirectImport)
+                        {
+                            OrigImports.push_back(frontend::ast::dumpDecl(*D));
+                        }
+                        else if (D != nullptr)
+                        {
+                            OrigOther.push_back(frontend::ast::dumpDecl(*D));
+                        }
+                    }
+                    for (const auto* D : FmtParsed.Root->Items)
+                    {
+                        if (D != nullptr && D->getKind() == frontend::ast::DeclKind::DirectImport)
+                        {
+                            FmtImports.push_back(frontend::ast::dumpDecl(*D));
+                        }
+                        else if (D != nullptr)
+                        {
+                            FmtOther.push_back(frontend::ast::dumpDecl(*D));
+                        }
+                    }
+                    std::ranges::sort(OrigImports);
+                    std::ranges::sort(FmtImports);
+                    if (OrigImports != FmtImports || OrigOther != FmtOther)
                     {
                         return false;
                     }
@@ -1310,6 +1513,17 @@ namespace ink::toolchain::fmt
             {
                 INK_RETURN_UNEXPECTED_IF(!Value.isBool(), core::makeDiagnostic<core::DiagnosticKind::DriverInvalidConfigOverride>({}, std::string(Key), "expected true or false"));
                 Cfg.TrailingCommaMultiline = *Value.asBool();
+            }
+            else if (Key == "exclude-globs" || Key == "exclude_globs")
+            {
+                const auto* Arr = Value.asArray();
+                INK_RETURN_UNEXPECTED_IF(!Arr, core::makeDiagnostic<core::DiagnosticKind::DriverInvalidConfigOverride>({}, std::string(Key), "expected array of glob strings"));
+                Cfg.ExcludeGlobs.clear();
+                for (const auto& Elem : *Arr)
+                {
+                    INK_RETURN_UNEXPECTED_IF(!Elem.isString(), core::makeDiagnostic<core::DiagnosticKind::DriverInvalidConfigOverride>({}, std::string(Key), "expected string element in exclude-globs"));
+                    Cfg.ExcludeGlobs.push_back(*Elem.asString());
+                }
             }
             else
             {
@@ -1629,7 +1843,7 @@ namespace ink::toolchain::fmt
         }
 
         // Step 7: Strict Equivalence & Safety Verifier (falls back to OrigText if ANY invariant fails!).
-        if (!verifyFormattedEquivalence(OrigText, TokBuf.tokens(), TriviaRec.trivia(), Candidate, RecordedSorts, RecordedCommas))
+        if (!verifyFormattedEquivalence(OrigText, TokBuf.tokens(), TriviaRec.trivia(), Candidate, RecordedSorts, RecordedCommas, CondSections.empty()))
         {
             Result.Succeeded = true;
             Result.Changed = false;

@@ -374,7 +374,7 @@ namespace ink::toolchain::workspace
             Out.append("[[Packages]]\n");
             if (Pkg.Scope.has_value())
             {
-                Out.append("Scope = { OwnerPackageName = ").append(formats::formatCanonicalTomlString(Pkg.Scope->OwnerPackageName)).append(", Kind = ").append(formats::formatCanonicalTomlString(testGraphKindName(Pkg.Scope->Kind))).append(" }\n");
+                Out.append("Scope = {OwnerPackageName = ").append(formats::formatCanonicalTomlString(Pkg.Scope->OwnerPackageName)).append(", Kind = ").append(formats::formatCanonicalTomlString(testGraphKindName(Pkg.Scope->Kind))).append("}\n");
             }
             Out.append("Name = ").append(formats::formatCanonicalTomlString(Pkg.Name)).push_back('\n');
             Out.append("Version = ").append(formats::formatCanonicalTomlString(Pkg.Version.toString())).push_back('\n');

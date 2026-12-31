@@ -115,7 +115,7 @@ ink-test [OPTIONS] [FILTER...] [-- HARNESS_ARGS...]
 回归用第一行 `// expected-error INK-T0005 @2:1..2:3` 和第二行 `0b` 匹配[缺失进制数字](../../frontend/tokenizer.md#诊断与词法规则的对应关系)。把标记挪到 `0b` 后方并保持错误位置不变，应因缺少期望而验证失败。另在字符串和块注释中各放一份相同文本，核对提取结果为空。[全局校验](../../../Ink-Lexical-Rules.md#1-源文本编码与全局校验)的非法字节用词法组件直接验证诊断及范围。
 
 ```cpp
-namespace ink::driver
+namespace ink::toolchain::driver
 {
     struct ExpectedDiagnosticSpec
     {
@@ -132,7 +132,7 @@ namespace ink::driver
             static std::expected<std::vector<ExpectedDiagnosticSpec>, core::Diagnostic> parseExpectations(core::SourceId Source, std::span<const core::SourceRange> LineComments, const core::SourceManager& Sources);
             static std::expected<void, core::Diagnostic> verify(std::span<const ExpectedDiagnosticSpec> Expected, std::span<const core::Diagnostic> Actual, const core::SourceManager& Sources);
     };
-} // namespace ink::driver
+} // namespace ink::toolchain::driver
 ```
 
 ## 文档测试与进程验收
@@ -160,12 +160,12 @@ namespace ink::driver
 
 按[公共通道契约](../diagnostics.md#arch-toolchain-cli-common)预检。机器报告 `json` 或 `junit` 在未指定 `--output-report` 时占用 stdout，落盘后只释放 stdout。结构化诊断仍占用 stderr。`--nocapture` 请求的每一路若未单独重定向，则检查同名通道能否透传。显式捕获文件与报告、日志及另一路捕获文件须相互独立。未请求透传也未重定向的输出由运行器按用例捕获。并行时按用例分别收集每一路，写入同一捕获文件的各例按发现次序整段写出。
 
-`TestRunner::execute` 将已开始批次的用例结果及取消标志写入 `TestRunResult`，不能用首项用例错误替换整个结果。`TestReporter` 根据 `TestRunResult` 中已提交的用例和取消标志封口。取消时 JSON 用 `cancelled`、`complete` 字段，JUnit 在套件属性中表达同一状态，未运行项不记作通过。`--fail-fast` 不能遮蔽已提交的失败。验证 `--nocapture --format json --error-format json` 在启动前拒绝，再加 `--output-report report.json` 仍有 stderr 冲突，补 `--capture-stderr test.err` 后可执行。换成 JUnit 和 SARIF，分别捕获两路并发多行文本，核对结构完整。
+`TestRunner::execute` 将已开始批次的用例结果及取消标志写入 `TestRunResult`，不能用首项用例错误替换整个结果。`TestReporter` 根据 `TestRunResult` 中已提交的用例和取消标志封口。取消时 JSON 用 `cancelled`、`complete` 字段，JUnit 在套件属性中表达同一状态，未运行项不记作通过。`--list` 与 `--no-run` 分别使用 `Listed`（`"listed"`）与 `Compiled`（`"compiled"`）非结论状态，不计入 `passed`/`failed`；JSON 报告同时附带 `kind`、`ignored`、`expect_trap`、源码定位（`source_path`/`byte_begin`/`byte_end`/`line`/`column`，行号基于 `core::computeLineStarts`）以及 `executable`/`args`（若已产出可执行测试桩）。`--fail-fast` 不能遮蔽已提交的失败。验证 `--nocapture --format json --error-format json` 在启动前拒绝，再加 `--output-report report.json` 仍有 stderr 冲突，补 `--capture-stderr test.err` 后可执行。换成 JUnit 和 SARIF，分别捕获两路并发多行文本，核对结构完整。
 
 ## 核心类与核心接口
 
 ```cpp
-namespace ink::testing
+namespace ink::toolchain::testing
 {
     enum class TestSuiteKind : std::uint8_t
     {
@@ -182,6 +182,8 @@ namespace ink::testing
         TimedOut,
         Skipped,
         Crashed,
+        Listed,
+        Compiled,
     };
 
     struct TestCaseDescriptor
@@ -223,6 +225,8 @@ namespace ink::testing
             std::string CapturedStderr;
             std::optional<std::string> FailureSummary;
             std::optional<std::uint32_t> TrapReason;
+            std::optional<std::string> ExecutablePath;
+            std::vector<std::string> ExecutionArgs;
     };
 
     struct TestRunResult
@@ -294,5 +298,5 @@ namespace ink::testing
             const TestDiscoveryHook& Discovery;
             const docgen::DocCommentExtractor* Extractor = nullptr;
     };
-} // namespace ink::testing
+} // namespace ink::toolchain::testing
 ```

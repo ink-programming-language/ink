@@ -144,6 +144,7 @@ namespace ink::codegen
                 llvm::GlobalVariable& Declaration;
                 const hir::HirGlobalVar& Global;
                 sema::MachineLinkageKind Linkage;
+                bool RetainForExternalUse = false;
         };
 
         struct PlannedFuncEmit
@@ -151,6 +152,7 @@ namespace ink::codegen
                 llvm::Function& Declaration;
                 const hir::HirFuncBody& Body;
                 sema::MachineLinkageKind Linkage;
+                bool RetainForExternalUse = false;
         };
 
         std::vector<PlannedGlobalEmit> Initializers;
@@ -287,7 +289,7 @@ namespace ink::codegen
                 }
                 if (Plan.EmitRuntimeMachineCode)
                 {
-                    Initializers.push_back({*Gv, *Global, Plan.Linkage});
+                    Initializers.push_back({*Gv, *Global, Plan.Linkage, Plan.RetainForExternalUse});
                 }
                 return {};
             }
@@ -311,7 +313,7 @@ namespace ink::codegen
             }
             if (Plan.EmitRuntimeMachineCode)
             {
-                Definitions.push_back({*Fn, *Body, Plan.Linkage});
+                Definitions.push_back({*Fn, *Body, Plan.Linkage, Plan.RetainForExternalUse});
             }
             return {};
         };
@@ -385,6 +387,14 @@ namespace ink::codegen
         for (const auto& Entry : Initializers)
         {
             INK_RETURN_UNEXPECTED_IF(!Globals.emitGlobalInitializer(Entry.Declaration, Entry.Global, Entry.Linkage), moduleDiagnostic(LlvmMod, "cannot lower planned global initializer"));
+            if (DebugInfo != nullptr && DebugInfo->isFull())
+            {
+                DebugInfo->attachGlobalVariable(Entry.Declaration, Entry.Global);
+            }
+            if (Entry.RetainForExternalUse && Entry.Declaration.isDiscardableIfUnused())
+            {
+                CompilerUsed.push_back(&Entry.Declaration);
+            }
             if (Entry.Global.InitKind == hir::GlobalInitKind::StaticMaterialized && Entry.Global.NeedsExitDestructor)
             {
                 CompilerUsed.push_back(&Entry.Declaration);
@@ -396,6 +406,10 @@ namespace ink::codegen
         for (const auto& Entry : Definitions)
         {
             INK_RETURN_UNEXPECTED_IF(!Functions.emitDeclaredBody(Entry.Declaration, Entry.Body, Entry.Linkage), FunctionFailure("cannot lower planned function body", Entry.Body.Source, Entry.Body.Span));
+            if (Entry.RetainForExternalUse && Entry.Declaration.isDiscardableIfUnused())
+            {
+                CompilerUsed.push_back(&Entry.Declaration);
+            }
             const auto* Header = Session.findLoadedDeclHeader(Entry.Body.OwnerDef);
             if (Header != nullptr && Header->isInitHook())
             {

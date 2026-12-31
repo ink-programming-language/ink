@@ -65,6 +65,12 @@ namespace ink::sema
                 HandleLocalFunction = std::move(Handler);
             }
 
+            using LocalDeclHandler = std::function<bool(hir::DefId, const frontend::ast::Decl&, ScopeId, HygieneId, const hir::MonomorphKey*)>;
+            void setLocalDeclHandler(LocalDeclHandler Handler)
+            {
+                HandleLocalDecl = std::move(Handler);
+            }
+
             void setMemberBindingObserver(MemberBindingObserver* Observer) noexcept
             {
                 MemberObserver = Observer;
@@ -526,6 +532,7 @@ namespace ink::sema
             AttributeResolver& AttrResolver;
             ComptimeEvaluator* Evaluator = nullptr;
             LocalFunctionHandler HandleLocalFunction;
+            LocalDeclHandler HandleLocalDecl;
             TemplateInstantiator* Instantiator = nullptr;
             std::function<void(hir::DefId, const hir::MonomorphKey*, core::SourceId, core::SourceRange)> EnqueueInstantiation;
             UntypedNumericEvaluator NumEval;

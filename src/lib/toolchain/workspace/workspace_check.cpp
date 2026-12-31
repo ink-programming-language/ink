@@ -189,16 +189,13 @@ namespace ink::toolchain::workspace
             return std::unexpected(ResolvedReqCfg.error().toDiagnostic());
         }
 
-        auto Root = core::pathFromUtf8(Node.Manifest.RootDir);
-        if (!Root)
-        {
-            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::WorkspaceManifestParseFailed>({}, Node.Manifest.ManifestPath, "invalid package root"));
-        }
+        INK_TRY_ASSIGN(const auto SourceRoot, packageSourceRoot(Node.Manifest.RootDir, Node.Manifest.SourceRootRelPath));
+        const std::string SourceRootUtf8 = utf8Path(SourceRoot);
         PackageCheckRequest Req;
         Req.Node.NodeIndex = Node.NodeIndex;
         Req.Node.PackageName = Node.Manifest.Name;
         Req.Node.PackageSemVer = Node.Manifest.Version.toString();
-        Req.Node.PackageRootDir = *Root;
+        Req.Node.PackageRootDir = SourceRoot;
         Req.Node.BootstrapMode = Node.BootstrapMode;
         Req.Node.IsExecutableRoot = IsExecutableRoot;
         Req.Node.IsUnitTestBuild = Node.IsUnitTestBuild;
@@ -210,7 +207,7 @@ namespace ink::toolchain::workspace
         Req.Node.SourceFiles = std::move(*Sources);
         Req.Node.DirectDepIndices = Node.DirectDepIndices;
         Req.Node.ComptimeFileRequest = Node.Manifest.ComptimeFileRequest;
-        Req.Node.PackageResourceRoots.emplace(Node.Manifest.Name, Node.Manifest.RootDir);
+        Req.Node.PackageResourceRoots.emplace(Node.Manifest.Name, SourceRootUtf8);
 
         // Collect transitive closure dependencies (both in-memory CheckedPackage and prebuilt .inkmeta).
         const std::vector<std::uint32_t> Closure = Graph.transitiveClosure(Node.NodeIndex);
@@ -229,7 +226,8 @@ namespace ink::toolchain::workspace
             }
             else if (!DepNode.isPrebuilt())
             {
-                Req.DependencyResourceRoots.emplace(DepNode.Manifest.Name, DepNode.Manifest.RootDir);
+                INK_TRY_ASSIGN(const auto DepSourceRoot, packageSourceRoot(DepNode.Manifest.RootDir, DepNode.Manifest.SourceRootRelPath));
+                Req.DependencyResourceRoots.emplace(DepNode.Manifest.Name, utf8Path(DepSourceRoot));
             }
             if (DepNode.isPrebuilt())
             {
@@ -709,6 +707,7 @@ namespace ink::toolchain::workspace
                     PinnedRec.ExpectedBuildUuid = Uuid;
                     Store->PinnedMetadataDeps.push_back(std::move(PinnedRec));
                 }
+                Store->IdentityMap->bindPublishedRegistry(Store->MountedMetadataRegistry.get());
             }
         }
 
@@ -736,6 +735,10 @@ namespace ink::toolchain::workspace
 
         // Run real SemaDriver::compilePackage (Phase 0..5 seal, zero codegen/publish/link).
         sema::SemaDriver Driver(*Store->Session);
+        if (Request.MemberObserver != nullptr)
+        {
+            Driver.setMemberBindingObserver(Request.MemberObserver);
+        }
         Store->SealedOutput = Driver.compilePackage(PackageModules);
 
         if (Store->SealedOutput.Cancelled || Request.Cancel.isCancelled())

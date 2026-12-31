@@ -463,6 +463,10 @@ namespace ink::core
             DWORD Code = 1U;
             GetExitCodeProcess(Pi.hProcess, &Code);
             Result.ExitCode = static_cast<int>(Code);
+            if (!Result.Cancelled && !Result.TimedOut && (Code >= 0xC0000000U || Code == 0x80000003U || Code == 0x80000004U))
+            {
+                Result.TerminatedBySignal = true;
+            }
             CloseHandle(Pi.hThread);
             CloseHandle(Pi.hProcess);
 
@@ -754,6 +758,11 @@ namespace ink::core
                 }
                 else if (WIFSIGNALED(Status))
                 {
+                    if (!Result.Cancelled && !Result.TimedOut)
+                    {
+                        Result.TerminatedBySignal = true;
+                        Result.TerminationSignal = WTERMSIG(Status);
+                    }
                     Result.ExitCode = 128 + WTERMSIG(Status);
                 }
                 else

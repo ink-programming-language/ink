@@ -375,6 +375,11 @@ namespace ink::inkmeta
                 {
                     return makeCorruptError(ArtifactPath, "disallowed record kind " + std::to_string(RawKind) + " in section '" + std::string(sectionName(Section)) + "'", Section, R);
                 }
+                const std::uint64_t GateMask = requiredFeatureMaskForRecordKind(Rec.RecordKind);
+                if ((Header.RequiredFeatures & GateMask) != GateMask)
+                {
+                    return makeCorruptError(ArtifactPath, "record kind '" + std::string(recordKindName(Rec.RecordKind)) + "' requires feature bits not enabled in header RequiredFeatures", Section, R);
+                }
                 const auto RecEnd = checkedAddU64(Rec.OffsetInSection, Rec.Size, "record end offset", ArtifactPath);
                 if (!RecEnd || *RecEnd > PayloadRegionLen)
                 {

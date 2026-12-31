@@ -85,6 +85,7 @@ namespace ink::toolchain::workspace
             }
 
             sema::SemaSession& Consumer;
+            inkmeta::PackageStoreRegistry* PublishedRegistry = nullptr;
             std::unordered_map<std::uint64_t, std::shared_ptr<const CheckedPackage>> MountedSnapshots;
             std::unordered_map<std::pair<std::uint64_t, std::uint64_t>, sema::ModuleId, PairU64U64Hash> ModuleMap;
             std::unordered_map<std::pair<std::uint64_t, std::uint64_t>, core::SourceId, PairU64U64Hash> SourceMap;
@@ -116,6 +117,12 @@ namespace ink::toolchain::workspace
             std::unordered_map<SnapshotOriginRef, sema::StageViewId, SnapshotOriginRefHash> StageViewForward;
             std::unordered_map<sema::StageViewId, SnapshotOriginRef> StageViewReverse;
             std::unordered_map<sema::HygieneId, SnapshotOriginRef> HygieneReverse;
+            std::unordered_map<hir::DefId, PublishedDeclOrigin, hir::DefIdHash> PublishedDeclReverse;
+            std::unordered_map<std::uint32_t, PublishedRecordOrigin> PublishedReadonlySlotReverse;
+            std::unordered_map<std::uint32_t, PublishedRecordOrigin> PublishedAttrRecordSlotReverse;
+            std::unordered_map<sema::CodeFragmentId, PublishedRecordOrigin> PublishedCodeFragmentReverse;
+            std::unordered_map<std::uint32_t, PublishedHygieneMarkOrigin> PublishedScopeMarkReverse;
+            std::unordered_map<std::uint32_t, PublishedHygieneMarkOrigin> PublishedExpansionMarkReverse;
 
             core::SourceId importSource(const CheckedPackage& OriginSnap, core::SourceId UpstreamSource)
             {
@@ -417,6 +424,11 @@ namespace ink::toolchain::workspace
 
     CrossSessionIdentityMap::~CrossSessionIdentityMap() = default;
 
+    void CrossSessionIdentityMap::bindPublishedRegistry(inkmeta::PackageStoreRegistry* Registry) noexcept
+    {
+        State->PublishedRegistry = Registry;
+    }
+
     std::shared_ptr<const CheckedPackage> CrossSessionIdentityMap::findMountedSnapshot(std::uint64_t SnapshotId) const noexcept
     {
         const auto It = State->MountedSnapshots.find(SnapshotId);
@@ -551,6 +563,18 @@ namespace ink::toolchain::workspace
 
         const auto MapScopeMark = [&](std::uint32_t Mark) -> std::uint32_t
         {
+            if (State->PublishedRegistry != nullptr)
+            {
+                const auto& PubMarks = SourceSnapshot.frozenOrigins().PublishedScopeMarkOrigins;
+                if (const auto PubIt = PubMarks.find(Mark); PubIt != PubMarks.end())
+                {
+                    if (auto Mapped = State->PublishedRegistry->mapOrAllocateSessionHygieneMark(State->Consumer, PubIt->second.BuildUuid, false, PubIt->second.OriginMarkValue); Mapped.has_value())
+                    {
+                        State->PublishedScopeMarkReverse.emplace(*Mapped, PubIt->second);
+                        return *Mapped;
+                    }
+                }
+            }
             if (UpRootScopeMark && ConsumerRootScopeMark && Mark == *UpRootScopeMark)
             {
                 return *ConsumerRootScopeMark;
@@ -570,6 +594,18 @@ namespace ink::toolchain::workspace
             if (Mark == 0U)
             {
                 return 0U;
+            }
+            if (State->PublishedRegistry != nullptr)
+            {
+                const auto& PubMarks = SourceSnapshot.frozenOrigins().PublishedExpansionMarkOrigins;
+                if (const auto PubIt = PubMarks.find(Mark); PubIt != PubMarks.end())
+                {
+                    if (auto Mapped = State->PublishedRegistry->mapOrAllocateSessionHygieneMark(State->Consumer, PubIt->second.BuildUuid, true, PubIt->second.OriginMarkValue); Mapped.has_value())
+                    {
+                        State->PublishedExpansionMarkReverse.emplace(*Mapped, PubIt->second);
+                        return *Mapped;
+                    }
+                }
             }
             const std::pair<std::uint64_t, std::uint64_t> MK{SnapId, Mark};
             if (const auto It = State->ExpansionMarkMap.find(MK); It != State->ExpansionMarkMap.end())
@@ -610,6 +646,24 @@ namespace ink::toolchain::workspace
 
     std::expected<std::uint32_t, sema::ModuleLoadError> CrossSessionIdentityMap::importReadonlySlot(const CheckedPackage& SourceSnapshot, std::uint32_t UpstreamSlotId)
     {
+        if (State->PublishedRegistry != nullptr)
+        {
+            const auto& PubMap = SourceSnapshot.frozenOrigins().PublishedReadonlySlotOrigins;
+            if (const auto PubIt = PubMap.find(UpstreamSlotId); PubIt != PubMap.end())
+            {
+                if (auto* PubStore = State->PublishedRegistry->findPackageByBuildUuid(PubIt->second.BuildUuid); PubStore != nullptr)
+                {
+                    const inkmeta::LocalRef Ref{static_cast<inkmeta::MetaSectionKind>(PubIt->second.SectionKind), PubIt->second.RecordIndex};
+                    auto Decoded = PubStore->decodeOrGetComptimeReadonlySlotId(State->Consumer, Ref);
+                    if (!Decoded)
+                    {
+                        return std::unexpected(sema::ModuleLoadError{sema::ModuleLoadErrorKind::InvalidRecordPayload, Decoded.error().Message});
+                    }
+                    State->PublishedReadonlySlotReverse.emplace(*Decoded, PubIt->second);
+                    return *Decoded;
+                }
+            }
+        }
         const SnapshotOriginRef OrigRef = SourceSnapshot.frozenOrigins().originOfReadonlySlot(UpstreamSlotId);
         if (const auto It = State->ReadonlySlotForward.find(OrigRef); It != State->ReadonlySlotForward.end())
         {
@@ -640,6 +694,20 @@ namespace ink::toolchain::workspace
 
     std::expected<std::uint32_t, sema::ModuleLoadError> CrossSessionIdentityMap::importAttrRecordSlot(const CheckedPackage& SourceSnapshot, std::uint32_t UpstreamSlotId)
     {
+        if (State->PublishedRegistry != nullptr)
+        {
+            const auto& PubMap = SourceSnapshot.frozenOrigins().PublishedAttrRecordSlotOrigins;
+            if (const auto PubIt = PubMap.find(UpstreamSlotId); PubIt != PubMap.end())
+            {
+                const inkmeta::LocalRef Ref{static_cast<inkmeta::MetaSectionKind>(PubIt->second.SectionKind), PubIt->second.RecordIndex};
+                auto Decoded = State->PublishedRegistry->resolveOrDecodeAttrRecordSlot(State->Consumer, PubIt->second.BuildUuid, Ref);
+                if (Decoded)
+                {
+                    State->PublishedAttrRecordSlotReverse.emplace(*Decoded, PubIt->second);
+                    return *Decoded;
+                }
+            }
+        }
         const SnapshotOriginRef OrigRef = SourceSnapshot.frozenOrigins().originOfAttrRecordSlot(UpstreamSlotId);
         if (const auto It = State->AttrRecordSlotForward.find(OrigRef); It != State->AttrRecordSlotForward.end())
         {
@@ -667,6 +735,24 @@ namespace ink::toolchain::workspace
         if (!UpstreamFragmentId.valid())
         {
             return sema::CodeFragmentId{};
+        }
+        if (State->PublishedRegistry != nullptr)
+        {
+            const auto& PubMap = SourceSnapshot.frozenOrigins().PublishedCodeFragmentOrigins;
+            if (const auto PubIt = PubMap.find(UpstreamFragmentId); PubIt != PubMap.end())
+            {
+                if (auto* PubStore = State->PublishedRegistry->findPackageByBuildUuid(PubIt->second.BuildUuid); PubStore != nullptr)
+                {
+                    const inkmeta::LocalRef Ref{static_cast<inkmeta::MetaSectionKind>(PubIt->second.SectionKind), PubIt->second.RecordIndex};
+                    auto Decoded = PubStore->decodeOrGetCodeFragmentId(State->Consumer, Ref);
+                    if (!Decoded)
+                    {
+                        return std::unexpected(sema::ModuleLoadError{sema::ModuleLoadErrorKind::InvalidRecordPayload, Decoded.error().Message});
+                    }
+                    State->PublishedCodeFragmentReverse.emplace(*Decoded, PubIt->second);
+                    return *Decoded;
+                }
+            }
         }
         const SnapshotOriginRef OrigRef = SourceSnapshot.frozenOrigins().originOfCodeFragment(UpstreamFragmentId);
         if (const auto It = State->CodeFragmentForward.find(OrigRef); It != State->CodeFragmentForward.end())
@@ -1654,6 +1740,23 @@ namespace ink::toolchain::workspace
         if (!UpstreamDef.valid())
         {
             return hir::DefId{};
+        }
+        if (State->PublishedRegistry != nullptr)
+        {
+            const auto& PubDecls = SourceSnapshot.frozenOrigins().PublishedDeclOrigins;
+            if (const auto PubIt = PubDecls.find(UpstreamDef); PubIt != PubDecls.end())
+            {
+                if (auto* PubStore = State->PublishedRegistry->findPackageByBuildUuid(PubIt->second.BuildUuid); PubStore != nullptr)
+                {
+                    auto Resolved = PubStore->resolveEntityRef(State->Consumer, inkmeta::EntityRef{PubIt->second.ModulePath, PubIt->second.StableDeclKey, {}});
+                    if (!Resolved)
+                    {
+                        return std::unexpected(sema::ModuleLoadError{sema::ModuleLoadErrorKind::InvalidRecordPayload, Resolved.error().Message});
+                    }
+                    State->PublishedDeclReverse.emplace(*Resolved, PubIt->second);
+                    return *Resolved;
+                }
+            }
         }
         const SnapshotOriginRef OrigRef = SourceSnapshot.frozenOrigins().originOfDecl(UpstreamDef);
         if (const auto It = State->DeclForward.find(OrigRef); It != State->DeclForward.end())
@@ -2931,6 +3034,83 @@ namespace ink::toolchain::workspace
         Table.CodeFragmentOrigins = State->CodeFragmentReverse;
         Table.StageViewOrigins = State->StageViewReverse;
         Table.HygieneOrigins = State->HygieneReverse;
+        Table.PublishedDeclOrigins = State->PublishedDeclReverse;
+        Table.PublishedReadonlySlotOrigins = State->PublishedReadonlySlotReverse;
+        Table.PublishedAttrRecordSlotOrigins = State->PublishedAttrRecordSlotReverse;
+        Table.PublishedCodeFragmentOrigins = State->PublishedCodeFragmentReverse;
+        Table.PublishedScopeMarkOrigins = State->PublishedScopeMarkReverse;
+        Table.PublishedExpansionMarkOrigins = State->PublishedExpansionMarkReverse;
+
+        if (State->PublishedRegistry != nullptr)
+        {
+            State->PublishedRegistry->visitSessionOrigins(
+                [&](std::span<const std::uint8_t, 16> OriginUuid, inkmeta::MetaRecordKind Kind, inkmeta::LocalRef Ref, std::uint32_t SessionId)
+                {
+                    PublishedRecordOrigin Origin;
+                    std::copy(OriginUuid.begin(), OriginUuid.end(), Origin.BuildUuid.begin());
+                    Origin.SectionKind = static_cast<std::uint8_t>(Ref.SectionKind);
+                    Origin.RecordIndex = Ref.RecordIndex;
+                    if (Kind == inkmeta::MetaRecordKind::ConstructedCodeFragment)
+                    {
+                        Table.PublishedCodeFragmentOrigins.emplace(sema::CodeFragmentId{SessionId}, Origin);
+                    }
+                    else if (Kind == inkmeta::MetaRecordKind::ComptimeReadonlySlot)
+                    {
+                        Table.PublishedReadonlySlotOrigins.emplace(SessionId, Origin);
+                    }
+                    else if (Kind == inkmeta::MetaRecordKind::AttrRecordSlot)
+                    {
+                        Table.PublishedAttrRecordSlotOrigins.emplace(SessionId, Origin);
+                    }
+                },
+                [&](std::span<const std::uint8_t, 16> OriginUuid, bool IsExpansionMark, std::uint32_t OriginMarkValue, std::uint32_t SessionMarkValue)
+                {
+                    PublishedHygieneMarkOrigin Origin;
+                    std::copy(OriginUuid.begin(), OriginUuid.end(), Origin.BuildUuid.begin());
+                    Origin.IsExpansionMark = IsExpansionMark;
+                    Origin.OriginMarkValue = OriginMarkValue;
+                    if (IsExpansionMark)
+                    {
+                        Table.PublishedExpansionMarkOrigins.emplace(SessionMarkValue, Origin);
+                    }
+                    else
+                    {
+                        Table.PublishedScopeMarkOrigins.emplace(SessionMarkValue, Origin);
+                    }
+                });
+
+            // Also record published declaration origins so downstream consumers rehydrate the same DefId from their own PackageStoreRegistry.
+            for (const auto& PubStore : State->PublishedRegistry->stores())
+            {
+                if (PubStore == nullptr)
+                {
+                    continue;
+                }
+                std::array<std::uint8_t, 16> Uuid{};
+                const auto UuidSpan = PubStore->buildUuid();
+                std::copy(UuidSpan.begin(), UuidSpan.end(), Uuid.begin());
+                for (std::uint32_t ModIdx = 0U; ModIdx < State->Consumer.moduleCount(); ++ModIdx)
+                {
+                    const sema::ModuleId ModId{ModIdx};
+                    const auto* Mod = State->Consumer.getModule(ModId);
+                    if (Mod == nullptr || !Mod->isLoadedFromMetadata() || Mod->packageName() != PubStore->packageName())
+                    {
+                        continue;
+                    }
+                    for (const auto& Hdr : State->Consumer.declHeadersInModule(ModId))
+                    {
+                        if (const auto StableKey = PubStore->findStableDeclKey(Hdr.Def); StableKey.has_value())
+                        {
+                            PublishedDeclOrigin DeclOrig;
+                            DeclOrig.BuildUuid = Uuid;
+                            DeclOrig.ModulePath = std::string(Mod->canonicalPath());
+                            DeclOrig.StableDeclKey.assign(StableKey->begin(), StableKey->end());
+                            Table.PublishedDeclOrigins.emplace(Hdr.Def, std::move(DeclOrig));
+                        }
+                    }
+                }
+            }
+        }
         return Table;
     }
 

@@ -48,11 +48,28 @@ namespace ink::inkmeta
             Sorted.erase(Duplicates.begin(), Duplicates.end());
             return Sorted;
         }
+        std::vector<std::string_view> canonicalizeMachineFeatures(const std::vector<std::string>& Features)
+        {
+            std::vector<std::string_view> Sorted;
+            Sorted.reserve(Features.size());
+            for (const std::string& Feat : Features)
+            {
+                Sorted.push_back(Feat);
+            }
+            std::ranges::sort(Sorted);
+            const auto Duplicates = std::ranges::unique(Sorted);
+            Sorted.erase(Duplicates.begin(), Duplicates.end());
+            return Sorted;
+        }
     } // namespace
 
     bool BackendBuildKey::operator==(const BackendBuildKey& Other) const
     {
-        INK_RETURN_IF(CompilerVersion != Other.CompilerVersion || LlvmVersion != Other.LlvmVersion || TargetTriple != Other.TargetTriple || Cpu != Other.Cpu || MachineFeatures != Other.MachineFeatures || OptLevel != Other.OptLevel || RelocModel != Other.RelocModel || CodeModel != Other.CodeModel || DebugInfo != Other.DebugInfo || DisableFmaContraction != Other.DisableFmaContraction, false);
+        INK_RETURN_IF(CompilerVersion != Other.CompilerVersion || LlvmVersion != Other.LlvmVersion || TargetTriple != Other.TargetTriple || Cpu != Other.Cpu || OptLevel != Other.OptLevel || RelocModel != Other.RelocModel || CodeModel != Other.CodeModel || DebugInfo != Other.DebugInfo || DisableFmaContraction != Other.DisableFmaContraction, false);
+        if (MachineFeatures != Other.MachineFeatures)
+        {
+            INK_RETURN_IF(canonicalizeMachineFeatures(MachineFeatures) != canonicalizeMachineFeatures(Other.MachineFeatures), false);
+        }
         INK_RETURN_IF(NativeProviders == Other.NativeProviders, true);
         return std::ranges::equal(canonicalizeProviders(NativeProviders), canonicalizeProviders(Other.NativeProviders), sameProvider);
     }
@@ -66,8 +83,9 @@ namespace ink::inkmeta
         appendLenPrefixed(Payload, TargetTriple);
         appendLenPrefixed(Payload, Cpu);
 
-        appendLength(Payload, MachineFeatures.size());
-        for (const std::string& Feat : MachineFeatures)
+        const auto SortedFeatures = canonicalizeMachineFeatures(MachineFeatures);
+        appendLength(Payload, SortedFeatures.size());
+        for (const std::string_view Feat : SortedFeatures)
         {
             appendLenPrefixed(Payload, Feat);
         }

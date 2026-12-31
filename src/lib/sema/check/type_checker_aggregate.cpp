@@ -551,7 +551,8 @@ namespace ink::sema
             }
             else
             {
-                INK_RETURN_IF(Ptr.Kind != hir::SemTypeKind::Pointer, Missing());
+                INK_RETURN_IF(Ptr.Kind != hir::SemTypeKind::Pointer, errorExpr<core::DiagnosticKind::SemaExprNotCallableIndexableOrDeref>(Expr.OpSpan, formatTypeName(Session, Base.Type), "dereferenced"));
+                INK_RETURN_IF(hir::hasTypeFlag(Table.get(Ptr.ElementType).Flags, hir::TypeFlags::IsOpaqueFfi), errorExpr<core::DiagnosticKind::SemaOpaqueTypeByValue>(Expr.OpSpan, formatTypeName(Session, Ptr.ElementType), "dereference"));
                 Base.Type = Ptr.ElementType;
                 Base.Category = Ptr.IsConstQual ? hir::PlaceCategory::ConstPlace : hir::PlaceCategory::MutablePlace;
                 Base.Payload = Active->Builder->buildDeref(Base.expression(), Base.Type, Base.Category, Expr.Base->getSourceRange());
@@ -590,7 +591,7 @@ namespace ink::sema
             {
                 return errorExpr<core::DiagnosticKind::SemaExplicitIfaceImplDirectCall>(Expr.Member.Span, Text, formatTypeName(Session, RecvObjTy));
             }
-            if (BoundHdr->Kind == SemDeclKind::Constructor || BoundHdr->Kind == SemDeclKind::InitHookMethod || BoundHdr->Kind == SemDeclKind::DeinitMethod || Text == protocolName(ProtocolMethod::Copy) || Text == protocolName(ProtocolMethod::Assign) || Text == protocolName(ProtocolMethod::MoveAssign))
+            if (BoundHdr->Kind == SemDeclKind::Constructor || BoundHdr->Kind == SemDeclKind::InitHookMethod || BoundHdr->Kind == SemDeclKind::DeinitMethod || Text == protocolName(ProtocolMethod::Copy) || Text == protocolName(ProtocolMethod::MoveAssign))
             {
                 return errorExpr<core::DiagnosticKind::SemaDynamicMemberIdentityMismatch>(Expr.Member.Span, Text, formatTypeName(Session, RecvObjTy));
             }
@@ -607,11 +608,23 @@ namespace ink::sema
                     return errorExpr<core::DiagnosticKind::SemaDynamicMemberIdentityMismatch>(Expr.Member.Span, Text, formatTypeName(Session, RecvObjTy));
                 }
                 const auto Index = static_cast<std::uint32_t>(FieldIt - Info->Fields.begin());
+                const bool NeedsLayout = Table.requiresTargetLayout(RecvObjTy);
+                const auto* Layout = NeedsLayout ? Layouts.computeLayout(RecvObjTy, Active->Source, Span) : nullptr;
+                INK_RETURN_IF(NeedsLayout && (!Layout || Index >= Layout->Fields.size()), Err);
+                const auto* Storage = NeedsLayout ? Session.findComputedLayout(FieldIt->FieldType) : nullptr;
+                const bool Packed = NeedsLayout && Storage && Storage->ByteAlign > 1U && (Base.expression()->isUnalignedPacked() || Layout->Fields[Index].EffectiveAlign < Storage->ByteAlign);
+                INK_RETURN_IF(Packed && !FieldIt->IsRef && Use == ExprUse::AddressOf, errorExpr<core::DiagnosticKind::SemaPackedUnalignedAccessForbidden>(Span, Text, "taking the address requires natural alignment"));
                 CheckedExprResult Out;
                 Out.Type = FieldIt->FieldType;
-                Out.Category = (FieldIt->IsConst || (Base.Category == hir::PlaceCategory::ConstPlace && !FieldIt->IsMutableAttr)) ? hir::PlaceCategory::ConstPlace : hir::PlaceCategory::MutablePlace;
-                const auto* OwnerHdr = Session.findLoadedDeclHeader(Table.get(FieldIt->OwnerType).NominalDef);
-                const bool Packed = OwnerHdr && OwnerHdr->DecodedAttrs && OwnerHdr->DecodedAttrs->IsPacked;
+                Out.Category = Base.Category;
+                if (FieldIt->IsConst || (Base.Category == hir::PlaceCategory::ConstPlace && !FieldIt->IsMutableAttr))
+                {
+                    Out.Category = hir::PlaceCategory::ConstPlace;
+                }
+                else if (FieldIt->IsMutableAttr)
+                {
+                    Out.Category = hir::PlaceCategory::MutablePlace;
+                }
                 Out.Payload = Active->Builder->buildFieldAccess(Base.expression(), Index, Out.Type, Out.Category, Packed ? hir::PackedAccess::UnalignedPacked : hir::PackedAccess::Aligned, Span);
                 if (FieldIt->IsRef)
                 {
@@ -619,6 +632,10 @@ namespace ink::sema
                     Out.Type = Ref.ElementType;
                     Out.Category = Ref.IsConstQual ? hir::PlaceCategory::ConstPlace : hir::PlaceCategory::MutablePlace;
                     Out.Payload = Active->Builder->buildDeref(Out.expression(), Out.Type, Out.Category, Span);
+                }
+                if (MemberObserver != nullptr && !Session.diagEmitter().inSfinaeTrap())
+                {
+                    MemberObserver->onCommittedAccess(Session, Active->Source, Expr, Name, Table.get(Base.Type).InstanceKey, Base, Base, FieldIt->FieldDef, nullptr, std::nullopt);
                 }
                 return Out;
             }
@@ -671,7 +688,8 @@ namespace ink::sema
         const auto& BaseTyInfo = Table.get(Base.Type);
         if (BaseTyInfo.Kind == hir::SemTypeKind::Slice && Use == ExprUse::Callee && BaseTyInfo.NominalDef.valid() && Instantiator != nullptr)
         {
-            const auto* SliceCont = Session.findExpandedContainer(BaseTyInfo.NominalDef, nullptr);
+            const auto SliceContRes = Session.unwrapModuleLoad(Session.getExpandedContainer(BaseTyInfo.NominalDef, nullptr));
+            const auto* SliceCont = SliceContRes ? *SliceContRes : nullptr;
             if (SliceCont != nullptr)
             {
                 const auto ElemArg = hir::GenericArg::makeType(BaseTyInfo.ElementType);
@@ -710,6 +728,10 @@ namespace ink::sema
             }
         }
         const auto* Info = Session.layoutTable().findNominalInfo(Base.Type);
+        if (!Info && BaseTyInfo.Kind == hir::SemTypeKind::Slice)
+        {
+            Info = Session.ensureSliceNominalInfo(Base.Type);
+        }
         if (!Info)
         {
             INK_RETURN_IF(Use != ExprUse::Callee, Missing());
@@ -778,7 +800,9 @@ namespace ink::sema
             if (Info->MoveAssign.valid())
             {
                 const auto* Method = Session.findLoadedDeclHeader(Info->MoveAssign.MethodDef);
-                INK_RETURN_IF(Method && Method->Name == Name, errorExpr<core::DiagnosticKind::SemaExplicitMoveAssignCall>(Expr.Member.Span));
+                const auto* CurrentOwner = Session.findLoadedDeclHeader(Active->OwnerDef);
+                const bool AllowSuperMoveAssign = IsSuper && CurrentOwner != nullptr && CurrentOwner->Kind == SemDeclKind::Method && !Active->ClosureEnvSlot.valid() && CurrentOwner->Name == core::NamePool::instance().intern(protocolName(ProtocolMethod::MoveAssign));
+                INK_RETURN_IF(Method && Method->Name == Name && !AllowSuperMoveAssign, errorExpr<core::DiagnosticKind::SemaExplicitMoveAssignCall>(Expr.Member.Span));
             }
             if (Info->CopyAssign.valid() && hir::hasTypeFlag(Table.get(Base.Type).Flags, hir::TypeFlags::IsNonMovable))
             {
@@ -1225,8 +1249,10 @@ namespace ink::sema
             }
             if (UserCtorAncestor.valid())
             {
-                const auto* AncOwner = Session.findLoadedDeclHeader(Session.typeTable().get(UserCtorAncestor).NominalDef);
-                const auto* AncBody = AncOwner ? Session.findExpandedContainer(AncOwner->Def, nullptr) : nullptr;
+                const auto& AncTypeInfo = Session.typeTable().get(UserCtorAncestor);
+                const auto* AncInst = AncTypeInfo.InstanceKey;
+                const auto* AncOwner = Session.findLoadedDeclHeader(AncTypeInfo.NominalDef);
+                const auto* AncBody = AncOwner ? Session.findExpandedContainer(AncOwner->Def, AncInst) : nullptr;
                 INK_RETURN_IF(!AncOwner || !AncBody, Err);
                 std::vector<hir::DefId> BaseCtors;
                 for (const auto Def : AncBody->OrderedDecls)
@@ -1237,9 +1263,10 @@ namespace ink::sema
                         BaseCtors.push_back(Def);
                     }
                 }
+                const GenericCallContext BaseGenCtx{.CallScope = Scope, .DefaultHostInstance = AncInst};
                 BoundCall BaseCall;
-                INK_RETURN_IF(!bindCallArguments(BaseCall, core::NamePool::instance().text(AncOwner->Name), BaseCtors, {}, Scope, Span, nullptr, nullptr, std::nullopt, true), Err);
-                Plan.SelectedCtorOrCopy = {BaseCall.Desc.directTarget()->Callee};
+                INK_RETURN_IF(!bindCallArguments(BaseCall, core::NamePool::instance().text(AncOwner->Name), BaseCtors, {}, Scope, Span, nullptr, nullptr, std::nullopt, true, false, {}, &BaseGenCtx), Err);
+                Plan.SelectedCtorOrCopy = {BaseCall.Desc.directTarget()->Callee, BaseCall.Desc.directTarget()->Instance};
                 for (const auto ArgIdx : BaseCall.ParamMap)
                 {
                     Values.push_back(BaseCall.Arguments[ArgIdx]);

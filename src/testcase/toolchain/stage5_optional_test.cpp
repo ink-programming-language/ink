@@ -39,11 +39,27 @@ namespace ink::toolchain::workspace::test
         ASSERT_NE(VerbatimOut.Snapshot, nullptr);
         expectLibraryWarnings(VerbatimOut, 0U, 2U);
 
-        // std.builtin's optional.take() allows its own internal manual move, so denying manual_move succeeds cleanly.
+        // std.builtin's optional.take() allows its own internal manual move, so denying manual_move succeeds cleanly on unmodified optional.ink.
         auto StrictManualMove = VerbatimReq;
         StrictManualMove.LintOverrides = {{"manual_move", core::LintOverrideLevel::Deny}};
         const auto AllowedManualMove = checkSourcePackage(StrictManualMove);
         ASSERT_TRUE(AllowedManualMove.Succeeded) << formatOutcomes(AllowedManualMove);
+
+        // User-level manual move of a dereferenced Resource pointer without #[allow(manual_move)] still triggers INK-S9019 (and fails under -D manual_move).
+        {
+            const std::string BaseText = readTextFile(OptionalPath);
+            std::string ManualMoveText = BaseText;
+            ManualMoveText += "\nfunc manualMoveTrigger(p: *Resource, drops: *i32) -> void {\n"
+                              "    const stolen = move(*p);\n"
+                              "    new[p] Resource(drops);\n"
+                              "    _ = move(stolen);\n"
+                              "}\n";
+            auto ManualReq = StrictManualMove;
+            ManualReq.Node.SourceFiles.front().InMemoryContent = std::move(ManualMoveText);
+            const auto ManualRes = checkSourcePackage(ManualReq);
+            EXPECT_FALSE(ManualRes.Succeeded);
+            EXPECT_TRUE(hasDiag(ManualRes, core::DiagnosticKind::SemaWarnManualMove)) << formatOutcomes(ManualRes);
+        }
 
         // Denying unused_variable still upgrades the two user unused-variable warnings in optional.ink into errors.
         auto Strict = VerbatimReq;

@@ -67,7 +67,8 @@ namespace ink::sema
                 return false;
             }
 
-            const ExpandedContainer* Members = Session.findExpandedContainer(HandleHdr->Def, nullptr);
+            const auto MembersRes = Session.unwrapModuleLoad(Session.getExpandedContainer(HandleHdr->Def, nullptr));
+            const ExpandedContainer* Members = MembersRes ? *MembersRes : nullptr;
             if (Members == nullptr)
             {
                 Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapLayoutMismatch>(HandleHdr->Origin.Source, HandleHdr->Origin.Span, HandleName, "missing handle member container");
@@ -124,6 +125,28 @@ namespace ink::sema
                 Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapLayoutMismatch>(HandleHdr->Origin.Source, HandleHdr->Origin.Span, HandleName, "expected private fields (frame: *u8, dispatch: *const u8), private __construct__, and __deinit__");
                 return false;
             }
+            const auto CheckRawBytePtrField = [&](hir::DefId FieldDef, bool ExpectConst) -> bool
+            {
+                const SemDeclHeader* FHdr = Session.findLoadedDeclHeader(FieldDef);
+                const auto* VarAst = (FHdr != nullptr && FHdr->AstDecl != nullptr && FHdr->AstDecl->getKind() == frontend::ast::DeclKind::Var) ? frontend::ast::cast<frontend::ast::VarDecl>(FHdr->AstDecl) : nullptr;
+                const auto* FieldType = (VarAst != nullptr && !VarAst->Bindings.empty()) ? VarAst->Bindings.front().Type : nullptr;
+                if (FieldType == nullptr || FieldType->getKind() != frontend::ast::TypeKind::Pointer)
+                {
+                    return false;
+                }
+                const auto* PtrTy = frontend::ast::cast<frontend::ast::PointerType>(FieldType);
+                if (PtrTy->IsConst != ExpectConst || PtrTy->Inner == nullptr || PtrTy->Inner->getKind() != frontend::ast::TypeKind::Named)
+                {
+                    return false;
+                }
+                const auto* Named = frontend::ast::cast<frontend::ast::NamedType>(PtrTy->Inner);
+                return Named->Segments.size() == 1U && Named->Segments[0].Suffixes.empty() && Named->Segments[0].name() != nullptr && Named->Segments[0].name()->isIdentifier() && Pool.text(Named->Segments[0].name()->identifier()) == "u8";
+            };
+            if (!CheckRawBytePtrField(FrameDef, false) || !CheckRawBytePtrField(DispatchDef, true))
+            {
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapLayoutMismatch>(HandleHdr->Origin.Source, HandleHdr->Origin.Span, HandleName, "expected private fields (frame: *u8, dispatch: *const u8)");
+                return false;
+            }
             if (NextKind.has_value())
             {
                 if (!NextDef.valid())
@@ -133,7 +156,16 @@ namespace ink::sema
                 }
                 const SemDeclHeader* NextHdr = Session.findLoadedDeclHeader(NextDef);
                 const auto* NextAst = NextHdr != nullptr && NextHdr->AstDecl != nullptr && NextHdr->AstDecl->getKind() == frontend::ast::DeclKind::Func ? frontend::ast::cast<frontend::ast::FuncDecl>(NextHdr->AstDecl) : nullptr;
-                if (NextAst == nullptr || !NextAst->Receiver || NextAst->Receiver->Modifier != frontend::ast::RefModifierKind::Ref || !NextAst->Params.Params.empty() || NextAst->Body == nullptr || !NextAst->Body->Statements.empty())
+                bool NextRetOk = false;
+                if (NextAst != nullptr && NextAst->ReturnType != nullptr && NextAst->ReturnType->getKind() == frontend::ast::TypeKind::Named)
+                {
+                    const auto* RetNamed = frontend::ast::cast<frontend::ast::NamedType>(NextAst->ReturnType);
+                    if (!RetNamed->Segments.empty() && RetNamed->Segments.back().name() != nullptr && RetNamed->Segments.back().name()->isIdentifier() && Pool.text(RetNamed->Segments.back().name()->identifier()) == "Task" && RetNamed->Segments.back().Suffixes.size() == 1U && RetNamed->Segments.back().Suffixes[0].genericArgs() != nullptr && RetNamed->Segments.back().Suffixes[0].genericArgs()->size() == 1U)
+                    {
+                        NextRetOk = true;
+                    }
+                }
+                if (NextAst == nullptr || !NextAst->Receiver || NextAst->Receiver->Modifier != frontend::ast::RefModifierKind::Ref || !NextAst->Params.Params.empty() || NextAst->Body == nullptr || !NextAst->Body->Statements.empty() || !NextRetOk)
                 {
                     Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapMethodSignatureMismatch>(NextHdr ? NextHdr->Origin.Source : ModSource, NextHdr ? NextHdr->Origin.Span : core::SourceRange{}, "next", HandleName, "expected public func next(&self) -> Task[optional[T]] {}");
                     return false;
@@ -320,7 +352,8 @@ namespace ink::sema
         const auto BindField = [&](std::optional<hir::DefId> HostDef, std::string_view FieldName, WellKnownItemKind FieldKind)
         {
             INK_RETURN_IF(!HostDef.has_value());
-            const ExpandedContainer* Cont = Session.findExpandedContainer(*HostDef, nullptr);
+            const auto ContRes = Session.unwrapModuleLoad(Session.getExpandedContainer(*HostDef, nullptr));
+            const ExpandedContainer* Cont = ContRes ? *ContRes : nullptr;
             INK_RETURN_IF(Cont == nullptr);
             for (const hir::DefId MDef : Cont->OrderedDecls)
             {
@@ -345,7 +378,8 @@ namespace ink::sema
             INK_RETURN_IF(!HostDef.has_value() || Items.isBound(IntrinsicKind));
             const auto* HostHdr = Session.findLoadedDeclHeader(*HostDef);
             INK_RETURN_IF(HostHdr == nullptr);
-            const auto* Cont = Session.findExpandedContainer(*HostDef, nullptr);
+            const auto ContRes = Session.unwrapModuleLoad(Session.getExpandedContainer(*HostDef, nullptr));
+            const auto* Cont = ContRes ? *ContRes : nullptr;
             const ScopeId MemberScope = Cont != nullptr ? Cont->ContainerScope : HostHdr->LexicalScope;
             const core::Name Name = Pool.intern("fromRawParts");
             SemDeclHeader Hdr;
@@ -370,7 +404,8 @@ namespace ink::sema
         // Bind AttrInfo.asRecord -> AttrInfoAsRecordIntrinsic.
         if (const auto AttrInfoDef = Items.tryGet(WellKnownItemKind::AttrInfoStruct))
         {
-            if (const ExpandedContainer* Cont = Session.findExpandedContainer(*AttrInfoDef, nullptr))
+            const auto ContRes = Session.unwrapModuleLoad(Session.getExpandedContainer(*AttrInfoDef, nullptr));
+            if (const ExpandedContainer* Cont = ContRes ? *ContRes : nullptr)
             {
                 for (const hir::DefId MDef : Cont->OrderedDecls)
                 {
@@ -502,14 +537,30 @@ namespace ink::sema
         const hir::DefId ModDef = SrcMod->moduleDef();
         auto& Items = Session.wellKnownItems();
         auto& Pool = core::NamePool::instance();
+        const SemDeclHeader* Found = nullptr;
         for (const SemDeclHeader& Header : Session.declHeadersInModule(CollectionsModule))
         {
-            if (Header.OwnerDef == ModDef && Header.Kind == SemDeclKind::Function && Header.IsTemplate && Header.Visibility == frontend::ast::VisibilityKind::Private && Header.Name != core::NAME_None && Pool.text(Header.Name) == "__ink_take_buffer_element")
+            if (Header.OwnerDef == ModDef && Header.Kind == SemDeclKind::Function && Header.IsTemplate && Header.Visibility == frontend::ast::VisibilityKind::Private && Header.Name != core::NAME_None && (Pool.text(Header.Name) == "__ink_take_buffer_element" || Pool.text(Header.Name) == "takeBufferElement"))
             {
-                return Items.bind(WellKnownItemKind::TakeBufferElementIntrinsic, Header.Def);
+                if (Found != nullptr)
+                {
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapItemDuplicate>(Header.Origin.Source, Header.Origin.Span, Pool.text(Header.Name), core::CollectionsModulePath);
+                    return false;
+                }
+                Found = &Header;
             }
         }
-        return true;
+        if (Found == nullptr)
+        {
+            return true;
+        }
+        const auto* FnAst = Found->AstDecl != nullptr && Found->AstDecl->getKind() == frontend::ast::DeclKind::Func ? frontend::ast::cast<frontend::ast::FuncDecl>(Found->AstDecl) : nullptr;
+        if (FnAst == nullptr || FnAst->Params.Params.size() != 2U || FnAst->Body == nullptr || !FnAst->Body->Statements.empty())
+        {
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapMethodSignatureMismatch>(Found->Origin.Source, Found->Origin.Span, Pool.text(Found->Name), core::CollectionsModulePath, "expected private template[T: type] func(buf: mut_slice[T], index: usize) -> T {}");
+            return false;
+        }
+        return Items.bind(WellKnownItemKind::TakeBufferElementIntrinsic, Found->Def);
     }
 
     bool DeclExpander::bindConcurrencyModuleDeclarations(SemaSession& Session, ModuleId ConcurrencyModule)
@@ -519,6 +570,7 @@ namespace ink::sema
         const hir::DefId ModDef = SrcMod->moduleDef();
         auto& Items = Session.wellKnownItems();
         auto& Pool = core::NamePool::instance();
+        const SemDeclHeader* MemoryOrderHdr = nullptr;
         for (const SemDeclHeader& Header : Session.declHeadersInModule(ConcurrencyModule))
         {
             if (Header.OwnerDef != ModDef || Header.Name == core::NAME_None)
@@ -528,12 +580,14 @@ namespace ink::sema
             const std::string_view Name = Pool.text(Header.Name);
             if (Header.Kind == SemDeclKind::Enum && Name == "MemoryOrder")
             {
+                MemoryOrderHdr = &Header;
                 (void)Items.bind(WellKnownItemKind::MemoryOrderEnum, Header.Def);
             }
             else if (Header.Kind == SemDeclKind::Struct && Name == "Mutex")
             {
                 (void)Items.bind(WellKnownItemKind::MutexType, Header.Def);
-                if (const auto* Members = Session.findExpandedContainer(Header.Def, nullptr))
+                const auto MembersRes = Session.unwrapModuleLoad(Session.getExpandedContainer(Header.Def, nullptr));
+                if (const auto* Members = MembersRes ? *MembersRes : nullptr)
                 {
                     for (const hir::DefId MDef : Members->OrderedDecls)
                     {
@@ -560,7 +614,8 @@ namespace ink::sema
             else if (Header.Kind == SemDeclKind::Struct && Header.IsTemplate && Name == "Atomic")
             {
                 (void)Items.bind(WellKnownItemKind::AtomicType, Header.Def);
-                if (const auto* Members = Session.findExpandedContainer(Header.Def, nullptr))
+                const auto MembersRes = Session.unwrapModuleLoad(Session.getExpandedContainer(Header.Def, nullptr));
+                if (const auto* Members = MembersRes ? *MembersRes : nullptr)
                 {
                     for (const hir::DefId MDef : Members->OrderedDecls)
                     {
@@ -599,6 +654,29 @@ namespace ink::sema
             else if (Header.Kind == SemDeclKind::Function && Header.Visibility == frontend::ast::VisibilityKind::Private && Name == "__ink_atomic_fence")
             {
                 (void)Items.bind(WellKnownItemKind::AtomicFenceIntrinsic, Header.Def);
+            }
+        }
+        if (MemoryOrderHdr != nullptr)
+        {
+            const auto MembersRes = Session.unwrapModuleLoad(Session.getExpandedContainer(MemoryOrderHdr->Def, nullptr));
+            if (const auto* Members = MembersRes ? *MembersRes : nullptr)
+            {
+                std::unordered_set<std::string_view> Variants;
+                for (const hir::DefId MDef : Members->OrderedDecls)
+                {
+                    if (const auto* MHdr = Session.findLoadedDeclHeader(MDef); MHdr && MHdr->Kind == SemDeclKind::EnumVariant && MHdr->Name != core::NAME_None)
+                    {
+                        Variants.insert(Pool.text(MHdr->Name));
+                    }
+                }
+                for (const std::string_view Req : {"Relaxed", "Consume", "Acquire", "Release", "AcqRel", "SeqCst"})
+                {
+                    if (!Variants.contains(Req))
+                    {
+                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapLayoutMismatch>(MemoryOrderHdr->Origin.Source, MemoryOrderHdr->Origin.Span, "MemoryOrder", "missing required variant '" + std::string(Req) + "'");
+                        return false;
+                    }
+                }
             }
         }
         return true;

@@ -331,6 +331,8 @@ uint8_t inkTaskPollChildSlot(InkDriverRecord* Parent, InkDriverRecord** Slot, vo
         Child->Dispatch = Dispatch;
         Child->Generation = Parent->Executor != NULL ? ++Parent->Executor->NextGeneration : 1ULL;
         Child->Wake = Parent->Executor != NULL ? inkWakeCreate(Parent->Executor, Child) : NULL;
+        Child->NextSibling = Parent->FirstChild;
+        Parent->FirstChild = Child;
         *Slot = Child;
     }
     else if (Child->Frame != Frame || Child->Dispatch != Dispatch || Child->Cancelling > Cancel)
@@ -348,6 +350,17 @@ uint8_t inkTaskPollChildSlot(InkDriverRecord* Parent, InkDriverRecord** Slot, vo
 
     if (Status != INK_POLL_PENDING)
     {
+        InkDriverRecord** Link = &Parent->FirstChild;
+        while (*Link != NULL)
+        {
+            if (*Link == Child)
+            {
+                *Link = Child->NextSibling;
+                break;
+            }
+            Link = &(*Link)->NextSibling;
+        }
+        Child->NextSibling = NULL;
         inkWakeCloseAndRelease(Child->Wake);
         *Slot = NULL;
         free(Child);
@@ -518,6 +531,22 @@ static void mergeReadyBatch(InkLocalExecutor* Exec, uint64_t NowNs)
     Exec->NextRoundMembersTail = NULL;
 }
 
+void inkPropagateDriverCancel(InkDriverRecord* Driver)
+{
+    if (Driver == NULL)
+    {
+        return;
+    }
+    for (InkDriverRecord* Child = Driver->FirstChild; Child != NULL; Child = Child->NextSibling)
+    {
+        inkPropagateDriverCancel(Child);
+    }
+    for (InkTaskGroup* G = Driver->RegisteredGroups; G != NULL; G = G->NextOnOwner)
+    {
+        inkGroupCancelInternal(G);
+    }
+}
+
 static void propagateRootCancelToSubtree(InkLocalExecutor* Exec)
 {
     if (!Exec->RootCancelRequested || Exec->RootDriver == NULL)
@@ -525,10 +554,7 @@ static void propagateRootCancelToSubtree(InkLocalExecutor* Exec)
         return;
     }
     Exec->RootReadyNow = 1U;
-    for (InkTaskGroup* G = Exec->RootDriver->RegisteredGroups; G != NULL; G = G->NextOnOwner)
-    {
-        inkGroupCancelInternal(G);
-    }
+    inkPropagateDriverCancel(Exec->RootDriver);
 }
 
 static uint8_t executeOneBatch(InkLocalExecutor* Exec, void* OutSlot, bool* OutProgressed)

@@ -37,6 +37,8 @@ namespace ink::core
             bool SpawnFailed = false;
             bool TimedOut = false;
             bool Cancelled = false;
+            bool TerminatedBySignal = false;
+            int TerminationSignal = 0;
             int ExitCode = -1;
             std::string Stdout;
             std::string Stderr;

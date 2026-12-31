@@ -10,6 +10,7 @@
 #include "ink/sema/comptime/comptime_value.h"
 #include "ink/sema/comptime/value_materializer.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
+#include "ink/sema/expand/attribute_resolver.h"
 #include "ink/sema/expand/quote_splice_engine.h"
 #include "ink/sema/generics/pack_expander.h"
 #include "ink/sema/generics/template_instantiator.h"
@@ -488,6 +489,79 @@ namespace ink::sema
         case frontend::ast::ExprKind::Range:
             return checkRangeExpr(*frontend::ast::cast<frontend::ast::RangeExpr>(Expr), CurrentScope, ExpectedType);
 
+        case frontend::ast::ExprKind::FuncType:
+            {
+                const auto* FuncTyExpr = frontend::ast::cast<frontend::ast::FuncTypeExpr>(Expr);
+                const auto* FuncAst = FuncTyExpr->Type;
+                INK_RETURN_IF(FuncAst == nullptr, Err);
+                auto& Table = Session.typeTable();
+                const auto Span = Expr->getSourceRange();
+                if (!Active->IsComptimeOnly)
+                {
+                    const hir::TypeId Resolved = Types.resolveTypeNode(FuncAst, CurrentScope, Active->CurrentHygiene, TypePositionKind::GeneralTypeExpr, Active->InstanceKey, true);
+                    INK_RETURN_IF(!Resolved.valid() || Resolved == Err.Type, Err);
+                    return buildConstantRvalue(Session.constValPool().intern(ComptimeValue::makeMetaType(Table.builtinMetaType(), Resolved)), Span);
+                }
+                // Inside comptime functions, check if any parameter or return type is a dynamic `type` expression.
+                hir::AbiKind Abi = hir::AbiKind::Ink;
+                bool HasExplicitAbi = false;
+                if (!FuncAst->Attributes.empty())
+                {
+                    const auto EvalAttrs = AttrResolver.evalSyntaxNodeAttributes({}, CurrentScope, FuncAst->Attributes, MetaTargetBit::FuncType, AttributeScope::TopLevel, false);
+                    INK_RETURN_IF(!BuiltinAttrDecoder(Session).decodeForFuncType(EvalAttrs, FuncAst->Spelling == frontend::ast::FuncTypeSpelling::FuncPtr, Abi, HasExplicitAbi, Active->Source, Span), Err);
+                }
+                std::vector<const hir::HirExpr*> DynamicOps;
+                bool AnyDynamic = false;
+                const auto CheckTypeNodeAsMeta = [&](const frontend::ast::TypeNode* TyNode) -> std::optional<std::pair<std::optional<hir::TypeId>, const hir::HirExpr*>>
+                {
+                    if (const auto* Named = frontend::ast::dynCast<frontend::ast::NamedType>(TyNode); Named != nullptr && Named->Segments.size() == 1U && Named->Segments[0].Suffixes.empty() && Named->Segments[0].name() != nullptr && Named->Segments[0].name()->isIdentifier())
+                    {
+                        const auto* IdExpr = Session.syntheticAstContext().make<frontend::ast::IdentifierExpr>(Named->Segments[0].name()->identifier(), Named->getSourceRange());
+                        auto Res = checkExpr(IdExpr, CurrentScope, std::nullopt, ExprUse::TypeOperand);
+                        if (!Res.isError() && Res.Type == Table.builtinMetaType())
+                        {
+                            if (Res.ConstValue)
+                            {
+                                return std::pair{Session.constValPool().get(*Res.ConstValue).metaTypeValue(), Res.expression()};
+                            }
+                            if (Res.expression() != nullptr)
+                            {
+                                AnyDynamic = true;
+                                return std::pair{std::optional<hir::TypeId>{}, Res.expression()};
+                            }
+                        }
+                    }
+                    const hir::TypeId StaticTy = Types.resolveTypeNode(TyNode, CurrentScope, Active->CurrentHygiene, TypePositionKind::GeneralTypeExpr, Active->InstanceKey, true);
+                    INK_RETURN_IF(!StaticTy.valid() || StaticTy == Err.Type, std::nullopt);
+                    const auto ValId = Session.constValPool().intern(ComptimeValue::makeMetaType(Table.builtinMetaType(), StaticTy));
+                    return std::pair{std::optional<hir::TypeId>{StaticTy}, Active->Builder->buildConstVal(ValId, Table.builtinMetaType(), hir::PlaceCategory::Rvalue, TyNode->getSourceRange())};
+                };
+                std::vector<hir::SemFuncParam> StaticParams;
+                for (const auto& P : FuncAst->Params)
+                {
+                    auto CheckedP = CheckTypeNodeAsMeta(P.Type);
+                    INK_RETURN_IF(!CheckedP.has_value(), Err);
+                    DynamicOps.push_back(CheckedP->second);
+                    if (CheckedP->first.has_value())
+                    {
+                        StaticParams.push_back(hir::SemFuncParam{*CheckedP->first});
+                    }
+                }
+                auto CheckedRet = CheckTypeNodeAsMeta(FuncAst->ReturnType);
+                INK_RETURN_IF(!CheckedRet.has_value(), Err);
+                DynamicOps.push_back(CheckedRet->second);
+                if (!AnyDynamic)
+                {
+                    const hir::TypeId Resolved = Types.resolveTypeNode(FuncAst, CurrentScope, Active->CurrentHygiene, TypePositionKind::GeneralTypeExpr, Active->InstanceKey, true);
+                    INK_RETURN_IF(!Resolved.valid() || Resolved == Err.Type, Err);
+                    return buildConstantRvalue(Session.constValPool().intern(ComptimeValue::makeMetaType(Table.builtinMetaType(), Resolved)), Span);
+                }
+                CheckedExprResult Out;
+                Out.Type = Table.builtinMetaType();
+                Out.Payload = Active->Builder->buildConstructMetaType(hir::HirConstructMetaTypeDesc{.ConstructKind = hir::MetaTypeConstructKind::Function, .IsCVariadic = FuncAst->HasCVariadic, .FuncAbi = Abi, .FuncSpelling = FuncAst->Spelling, .Operands = DynamicOps, .Span = Span});
+                return Out;
+            }
+
         case frontend::ast::ExprKind::Comptime:
             {
                 const auto* Inner = frontend::ast::cast<frontend::ast::ComptimeExpr>(Expr)->Inner;
@@ -507,7 +581,7 @@ namespace ink::sema
                 hir::HirBuilder ScratchBuilder(ScratchArena, Session.typeTable(), originRegistrar(Session));
                 const auto ScratchParamScope = ScratchBuilder.beginFunction(hir::HirFunctionHeader{.OwnerDef = Active->OwnerDef, .Signature = hir::SemFuncSig{.ReturnType = Session.typeTable().builtinVoid()}, .IsComptimeOnly = true, .Source = OuterSource, .Span = Inner->getSourceRange()});
                 const auto ScratchScope = ScratchBuilder.pushCleanupScope(ScratchParamScope);
-                ActiveFuncState ScratchState{.OwnerDef = Active->OwnerDef, .OwnerModule = OuterOwnerMod, .Source = OuterSource, .CurrentHygiene = Active->CurrentHygiene, .CurrentCallSiteHygiene = Active->CurrentCallSiteHygiene, .IsComptimeOnly = true, .IsScratchComptimeBuilder = true, .ComptimeLocals = OuterComptimeLocals, .CurrentCleanup = ScratchScope, .Builder = &ScratchBuilder, .Progress = OuterProgress, .SpreadSteps = OuterSpreadSteps, .RequiredSources = OuterRequiredSources};
+                ActiveFuncState ScratchState{.OwnerDef = Active->OwnerDef, .InstanceKey = Active->InstanceKey, .OwnerModule = OuterOwnerMod, .Source = OuterSource, .CurrentHygiene = Active->CurrentHygiene, .CurrentCallSiteHygiene = Active->CurrentCallSiteHygiene, .IsComptimeOnly = true, .IsExpansionConstant = OuterIsComptime, .ExpansionConstantContext = "comptime(...)", .IsScratchComptimeBuilder = true, .ComptimeLocals = OuterComptimeLocals, .CurrentCleanup = ScratchScope, .Builder = &ScratchBuilder, .Progress = OuterProgress, .SpreadSteps = OuterSpreadSteps, .RequiredSources = OuterRequiredSources};
                 ScratchState.ControlDepth = Active->ControlDepth;
                 CheckedExprResult Result;
                 std::optional<hir::ConstValId> EvaluatedConst;
@@ -608,7 +682,7 @@ namespace ink::sema
         INK_RETURN_IF(!Lookup, Err);
         if (Lookup->Kind == LookupOutcomeKind::DependsOnPendingExpansion)
         {
-            Session.queryEngine().recordExpansionWait(Lookup->PendingProducers, CurrentScope, Expr.Name, {}, Active->Source, Expr.getSourceRange());
+            Session.queryEngine().recordExpansionWait(Lookup->PendingProducers, CurrentScope, Expr.Name, Active->CurrentHygiene, Active->Source, Expr.getSourceRange());
             return Err;
         }
 
@@ -621,7 +695,7 @@ namespace ink::sema
         const bool AllowMetaTypeValue = TypeOperand || Use == ExprUse::EqualityOperand || Use == ExprUse::Value || Use == ExprUse::Argument;
         if (AllowMetaTypeValue && Lookup->Kind == LookupOutcomeKind::NotFound && Session.typeTable().lookupBuiltin(NameStr).valid())
         {
-            const auto Type = Types.resolveTypeExpr(&Expr, CurrentScope, {}, TypePositionKind::GeneralTypeExpr, nullptr, true);
+            const auto Type = Types.resolveTypeExpr(&Expr, CurrentScope, Active->CurrentHygiene, TypePositionKind::GeneralTypeExpr, Active->InstanceKey, true);
             INK_RETURN_IF(Type == Err.Type, Err);
             return buildConstantRvalue(Session.constValPool().intern(ComptimeValue::makeMetaType(Session.typeTable().builtinMetaType(), Type)), Expr.getSourceRange());
         }
@@ -1757,13 +1831,24 @@ namespace ink::sema
             auto& Table = Session.typeTable();
             CheckedExprResult Ptr = checkExpr(Expr.Operand, CurrentScope, std::nullopt, Expr.Op == Unary::AddressOf ? ExprUse::AddressOf : ExprUse::TypeOperand);
             INK_RETURN_IF(Ptr.isError(), Err);
-            if (Ptr.Type == Table.builtinMetaType() && Ptr.ConstValue)
+            if (Ptr.Type == Table.builtinMetaType())
             {
-                const auto Inner = Session.constValPool().get(*Ptr.ConstValue).metaTypeValue();
-                INK_RETURN_IF(!Types.validateTypeForPosition(Inner, Reference ? TypePositionKind::ReferenceReferent : TypePositionKind::PointerPointee, true, Active->Source, Expr.Operand->getSourceRange()), Err);
                 const auto Qualifier = Const ? hir::Qualifier::Const : hir::Qualifier::Mut;
-                const auto Result = Reference ? Table.internReference(Inner, Qualifier) : Table.internPointer(Inner, Qualifier);
-                return buildConstantRvalue(Session.constValPool().intern(ComptimeValue::makeMetaType(Table.builtinMetaType(), Result)), Expr.getSourceRange());
+                if (Ptr.ConstValue)
+                {
+                    const auto Inner = Session.constValPool().get(*Ptr.ConstValue).metaTypeValue();
+                    INK_RETURN_IF(!Types.validateTypeForPosition(Inner, Reference ? TypePositionKind::ReferenceReferent : TypePositionKind::PointerPointee, true, Active->Source, Expr.Operand->getSourceRange()), Err);
+                    const auto Result = Reference ? Table.internReference(Inner, Qualifier) : Table.internPointer(Inner, Qualifier);
+                    return buildConstantRvalue(Session.constValPool().intern(ComptimeValue::makeMetaType(Table.builtinMetaType(), Result)), Expr.getSourceRange());
+                }
+                if (Active->IsComptimeOnly && Ptr.expression() != nullptr)
+                {
+                    const std::array<const hir::HirExpr*, 1U> Ops{Ptr.expression()};
+                    CheckedExprResult Out;
+                    Out.Type = Table.builtinMetaType();
+                    Out.Payload = Active->Builder->buildConstructMetaType(hir::HirConstructMetaTypeDesc{.ConstructKind = Reference ? hir::MetaTypeConstructKind::Reference : hir::MetaTypeConstructKind::Pointer, .Qual = Qualifier, .Operands = Ops, .Span = Expr.getSourceRange()});
+                    return Out;
+                }
             }
             INK_RETURN_IF(Const, errorExpr<core::DiagnosticKind::SemaTypePrefixOpRequiresType>(Expr.OpSpan, formatTypeName(Session, Ptr.Type)));
             INK_RETURN_IF(Reference, buildAddressOfResult(std::move(Ptr), Expr.getSourceRange(), "cannot take address of an rvalue"));
@@ -2672,7 +2757,7 @@ namespace ink::sema
         auto Lhs = checkExpr(Expr.Value, CurrentScope, std::nullopt, ExprUse::TypeOperand);
         INK_RETURN_IF(Lhs.isError(), Err);
 
-        const auto TargetType = Types.resolveTypeNode(Expr.TargetType, CurrentScope, {}, TypePositionKind::GeneralTypeExpr, nullptr, Active->IsComptimeOnly || Lhs.Type == Table.builtinMetaType());
+        const auto TargetType = Types.resolveTypeNode(Expr.TargetType, CurrentScope, Active->CurrentHygiene, TypePositionKind::GeneralTypeExpr, Active->InstanceKey, Active->IsComptimeOnly || Lhs.Type == Table.builtinMetaType());
         INK_RETURN_IF(TargetType == Err.Type, Err);
 
         // Compile-time type value test: T is U / T !is U.
@@ -2752,7 +2837,7 @@ namespace ink::sema
         {
             return errorExpr<core::DiagnosticKind::SemaUnreachableDynCastOrIs>(Span, formatTypeName(Session, Lhs.Type), formatTypeName(Session, TargetType));
         }
-        if (Reach == DynamicReachability::AlwaysTrue)
+        if (Reach == DynamicReachability::AlwaysTrue && Active->InstanceKey == nullptr)
         {
             Session.diagEmitter().reportWarning<core::DiagnosticKind::SemaWarnAlwaysTrueDynCast>(Active->Source, Span, formatTypeName(Session, Lhs.Type), formatTypeName(Session, TargetType));
         }

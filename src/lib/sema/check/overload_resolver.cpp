@@ -602,9 +602,167 @@ namespace ink::sema
                 std::vector<CandidateMatch> Viable;
                 std::vector<CandidateFailure> LayerFailures;
                 std::unordered_map<std::size_t, CheckedExprResult> CheckedLambdaCache;
+                std::unordered_set<std::size_t> ConflictingLambdaArgs;
+                std::vector<std::optional<DeductionResult>> PreDeduced(BoundLayer.size());
+                std::vector<bool> PreHardError(BoundLayer.size(), false);
+                std::vector<bool> PreWait(BoundLayer.size(), false);
 
-                for (const auto [CandDef, HostInst] : BoundLayer)
+                // Cross-candidate contextual lambda consensus barrier:
+                // When deferred contextual lambdas are present alongside template candidates, gather expected
+                // lambda signatures across ALL surviving candidates in this layer before checking any lambda body once.
+                bool HasDeferredLambdaInLayer = false;
+                if (GenericCtx != nullptr && GenericCtx->CheckLambda)
                 {
+                    for (std::size_t A = 0U; A < AllArgs.size() && A < AllProbed.size(); ++A)
+                    {
+                        if (!AllProbed[A].Type.valid() && AllArgs[A].Value != nullptr && frontend::ast::isa<frontend::ast::LambdaExpr>(AllArgs[A].Value))
+                        {
+                            HasDeferredLambdaInLayer = true;
+                            break;
+                        }
+                    }
+                }
+                if (HasDeferredLambdaInLayer && Instantiator != nullptr)
+                {
+                    std::unordered_map<std::size_t, std::vector<hir::TypeId>> ExpectedTypesByArg;
+                    for (std::size_t CandIdx = 0U; CandIdx < BoundLayer.size(); ++CandIdx)
+                    {
+                        const auto [PreCandDef, PreHostInst] = BoundLayer[CandIdx];
+                        const SemDeclHeader* PreHdr = Session.findLoadedDeclHeader(PreCandDef);
+                        if (PreHdr == nullptr || (HasExplicitGen && !PreHdr->IsTemplate))
+                        {
+                            continue;
+                        }
+                        const bool PreQual = GenericCtx && GenericCtx->QualifiedReceiverType.valid() && !PreHdr->IsStatic;
+                        if (PreQual && (AllArgs.empty() || AllArgs.front().Label || AllProbed.empty() || !AllProbed.front().expression()))
+                        {
+                            continue;
+                        }
+                        const std::size_t PreOff = PreQual ? 1U : 0U;
+                        if (PreHdr->IsTemplate)
+                        {
+                            const auto LoadedSkel = Session.unwrapModuleLoad(Session.getTemplateSkeleton(PreCandDef));
+                            if (!LoadedSkel || *LoadedSkel == nullptr)
+                            {
+                                continue;
+                            }
+                            const auto PreRaw = AllArgs.subspan(PreOff);
+                            const auto PreProbed = AllProbed.subspan(PreOff);
+                            std::vector<CallArgCandidateView> PreViews;
+                            PreViews.reserve(PreRaw.size());
+                            for (std::size_t A = 0U; A < PreRaw.size(); ++A)
+                            {
+                                CallArgCandidateView V;
+                                if (PreRaw[A].Label && PreRaw[A].Label->isIdentifier())
+                                {
+                                    V.Label = PreRaw[A].Label->identifier();
+                                }
+                                V.RawExpr = PreRaw[A].Value;
+                                V.Span = PreRaw[A].Span;
+                                if (A < PreProbed.size())
+                                {
+                                    V.Type = PreProbed[A].Type;
+                                    V.Category = PreProbed[A].Category;
+                                    V.IsUntypedInt = PreProbed[A].isUntypedInt();
+                                    V.IsUntypedFloat = PreProbed[A].isUntypedFloat();
+                                    V.IsNullPtr = PreProbed[A].isNullPtr();
+                                    if (!PreProbed[A].Type.valid() && PreRaw[A].Value != nullptr && frontend::ast::isa<frontend::ast::LambdaExpr>(PreRaw[A].Value))
+                                    {
+                                        V.IsDeferredContextualLambda = true;
+                                        V.LambdaIndex = static_cast<std::uint32_t>(A);
+                                    }
+                                }
+                                PreViews.push_back(V);
+                            }
+                            CandidateDiagnostics& PreDiags = Batch.Pending.emplace_back();
+                            CandidateEffectScope PreEffect(Session.diagEmitter(), PreDiags);
+                            SfinaeDiagTrap PreTrap(Session.diagEmitter());
+                            auto PreDed = Instantiator->deducer().deduceForCall(**LoadedSkel, HasExplicitGen, HasExplicitGen ? GenericCtx->ExplicitGenericArgs : std::span<const frontend::ast::GenericArg>{}, PreViews, GenericCtx->CallScope, true, true, Source, CallSpan, PreHostInst);
+                            PreHardError[CandIdx] = PreTrap.encounteredHardError() || PreDed.Failure == DeductionFailureKind::HardError;
+                            PreWait[CandIdx] = Session.queryEngine().hasPendingExpansionWait();
+                            if (PreDed.Continuation && !PreHardError[CandIdx] && !PreWait[CandIdx])
+                            {
+                                for (const auto& LamPos : PreDed.Continuation->Arguments)
+                                {
+                                    if (LamPos.ExpectedType.has_value())
+                                    {
+                                        ExpectedTypesByArg[LamPos.ExpandedArgument + PreOff].push_back(*LamPos.ExpectedType);
+                                    }
+                                }
+                            }
+                            PreDeduced[CandIdx] = std::move(PreDed);
+                        }
+                        else if (const auto PrePlan = bindContextualCandidate({PreCandDef, PreHostInst}, AllArgs, AllProbed, GenericCtx, InComptimeContext, Source, CallSpan))
+                        {
+                            for (std::size_t A = 0U; A < PrePlan->Arguments.size(); ++A)
+                            {
+                                const std::size_t SrcIdx = A + PreOff;
+                                if (SrcIdx < AllProbed.size() && !AllProbed[SrcIdx].Type.valid() && PrePlan->Arguments[A].ParameterType.valid())
+                                {
+                                    const auto& PT = Session.typeTable().get(PrePlan->Arguments[A].ParameterType);
+                                    if (PT.Kind == hir::SemTypeKind::Function)
+                                    {
+                                        ExpectedTypesByArg[SrcIdx].push_back(PrePlan->Arguments[A].ParameterType);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for (const auto& [SrcIdx, ExpTypes] : ExpectedTypesByArg)
+                    {
+                        if (ExpTypes.empty())
+                        {
+                            continue;
+                        }
+                        const auto& FirstInfo = Session.typeTable().get(ExpTypes.front());
+                        if (FirstInfo.Kind != hir::SemTypeKind::Function || FirstInfo.FuncSig == nullptr)
+                        {
+                            continue;
+                        }
+                        hir::SemFuncSig Consensus = *FirstInfo.FuncSig;
+                        bool ParamsAgree = true;
+                        for (std::size_t E = 1U; E < ExpTypes.size(); ++E)
+                        {
+                            const auto& OtherInfo = Session.typeTable().get(ExpTypes[E]);
+                            if (OtherInfo.Kind != hir::SemTypeKind::Function || OtherInfo.FuncSig == nullptr || OtherInfo.FuncSig->Params.size() != Consensus.Params.size())
+                            {
+                                ParamsAgree = false;
+                                break;
+                            }
+                            for (std::size_t P = 0U; P < Consensus.Params.size(); ++P)
+                            {
+                                if (OtherInfo.FuncSig->Params[P].Type != Consensus.Params[P].Type)
+                                {
+                                    ParamsAgree = false;
+                                    break;
+                                }
+                            }
+                            if (!ParamsAgree)
+                            {
+                                break;
+                            }
+                            if (OtherInfo.FuncSig->ReturnType != Consensus.ReturnType)
+                            {
+                                Consensus.ReturnType = Session.typeTable().builtinError();
+                            }
+                        }
+                        if (!ParamsAgree)
+                        {
+                            ConflictingLambdaArgs.insert(SrcIdx);
+                            continue;
+                        }
+                        const hir::TypeId ConsensusTy = Session.typeTable().internFunc(Consensus);
+                        auto Checked = GenericCtx->CheckLambda(SrcIdx, ConsensusTy);
+                        if (Checked && !Checked->isError())
+                        {
+                            CheckedLambdaCache.emplace(SrcIdx, std::move(*Checked));
+                        }
+                    }
+                }
+
+                for (std::size_t CandIdx = 0U; CandIdx < BoundLayer.size(); ++CandIdx)
+                {
+                    const auto [CandDef, HostInst] = BoundLayer[CandIdx];
                     CandidateMatch Match;
                     INK_RETURN_IF(Session.options().Cancel.isCancelled(), std::nullopt);
                     const SemDeclHeader* Header = Session.findLoadedDeclHeader(CandDef);
@@ -677,20 +835,34 @@ namespace ink::sema
                         }
 
                         const ScopeId CallScope = GenericCtx != nullptr ? GenericCtx->CallScope : ScopeId{};
-                        auto Deduced = Instantiator->deducer().deduceForCall(Skel, HasExplicitGen, HasExplicitGen ? GenericCtx->ExplicitGenericArgs : std::span<const frontend::ast::GenericArg>{}, Views, CallScope, true, GenericCtx != nullptr && static_cast<bool>(GenericCtx->CheckLambda), Source, CallSpan, HostInst);
-                        INK_RETURN_IF(Trap.encounteredHardError() || Deduced.Failure == DeductionFailureKind::HardError || Session.queryEngine().hasPendingExpansionWait(), std::nullopt);
+                        DeductionResult Deduced;
+                        if (PreDeduced[CandIdx].has_value())
+                        {
+                            INK_RETURN_IF(PreHardError[CandIdx] || PreWait[CandIdx], std::nullopt);
+                            Deduced = std::move(*PreDeduced[CandIdx]);
+                        }
+                        else
+                        {
+                            Deduced = Instantiator->deducer().deduceForCall(Skel, HasExplicitGen, HasExplicitGen ? GenericCtx->ExplicitGenericArgs : std::span<const frontend::ast::GenericArg>{}, Views, CallScope, true, GenericCtx != nullptr && static_cast<bool>(GenericCtx->CheckLambda), Source, CallSpan, HostInst);
+                            INK_RETURN_IF(Trap.encounteredHardError() || Deduced.Failure == DeductionFailureKind::HardError || Session.queryEngine().hasPendingExpansionWait(), std::nullopt);
+                        }
                         if (Deduced.Continuation && GenericCtx != nullptr && GenericCtx->CheckLambda)
                         {
                             std::vector<CallArgCandidateView> CheckedViews = Views;
                             bool LambdaOk = true;
                             for (const auto& LamPos : Deduced.Continuation->Arguments)
                             {
+                                const auto SourceIndex = LamPos.ExpandedArgument + Offset;
+                                if (ConflictingLambdaArgs.contains(SourceIndex))
+                                {
+                                    LambdaOk = false;
+                                    break;
+                                }
                                 if (!LamPos.ExpectedType.has_value())
                                 {
                                     LambdaOk = false;
                                     break;
                                 }
-                                const auto SourceIndex = LamPos.ExpandedArgument + Offset;
                                 auto CacheIt = CheckedLambdaCache.find(SourceIndex);
                                 if (CacheIt == CheckedLambdaCache.end())
                                 {

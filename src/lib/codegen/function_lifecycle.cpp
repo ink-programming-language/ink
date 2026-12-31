@@ -112,6 +112,14 @@ namespace ink::codegen
                     const auto Field = fieldAddress(Plan.ConstructedType, Dest, Union ? Plan.ActiveUnionFieldIndex : Fields[I], Builder);
                     INK_RETURN_IF(!emitInto(Args[I], Field, Builder), false);
                 }
+                if (Union && hir::hasTypeFlag(Session.typeTable().get(Plan.ConstructedType).Flags, hir::TypeFlags::IsPlainUnion) && Layout->ByteSize > 0U)
+                {
+                    // Freeze any internal padding bytes left undef/poison by the active field write.
+                    auto* BytesTy = llvm::ArrayType::get(Builder.getInt8Ty(), Layout->ByteSize);
+                    auto* RawVal = Builder.CreateAlignedLoad(BytesTy, Dest.Address, Dest.GuaranteedAlign, "union.raw");
+                    auto* Frozen = Builder.CreateFreeze(RawVal, "union.frozen");
+                    Builder.CreateAlignedStore(Frozen, Dest.Address, Dest.GuaranteedAlign);
+                }
                 break;
             }
         }
@@ -258,11 +266,15 @@ namespace ink::codegen
             const std::uint64_t StorageBytes = funcValueStorageBytes(Session.target());
             auto* VTableSlot = Builder.CreateConstInBoundsGEP1_64(Builder.getInt8Ty(), Addr.Address, StorageBytes);
             auto* VTablePtr = Builder.CreateAlignedLoad(PtrTy, VTableSlot, PtrAlign, "fn.vtable");
+            auto* HasVTable = Builder.CreateIsNotNull(VTablePtr);
+            auto* CheckDestroy = llvm::BasicBlock::Create(Ctx, "fn.check_destroy", ActiveFunction);
+            auto* DoDrop = llvm::BasicBlock::Create(Ctx, "fn.drop", ActiveFunction);
+            auto* Done = llvm::BasicBlock::Create(Ctx, "fn.drop_done", ActiveFunction);
+            Builder.CreateCondBr(HasVTable, CheckDestroy, Done);
+            Builder.SetInsertPoint(CheckDestroy);
             auto* DestroySlot = Builder.CreateStructGEP(Globals.funcDispatchTableType(), VTablePtr, FuncDispatchTableField::Destroy);
             auto* DestroyFn = Builder.CreateAlignedLoad(PtrTy, DestroySlot, PtrAlign, "fn.destroy");
             auto* HasDestroy = Builder.CreateIsNotNull(DestroyFn);
-            auto* DoDrop = llvm::BasicBlock::Create(Ctx, "fn.drop", ActiveFunction);
-            auto* Done = llvm::BasicBlock::Create(Ctx, "fn.drop_done", ActiveFunction);
             Builder.CreateCondBr(HasDestroy, DoDrop, Done);
             Builder.SetInsertPoint(DoDrop);
             auto* DestroyTy = llvm::FunctionType::get(Builder.getVoidTy(), {PtrTy}, false);

@@ -155,15 +155,18 @@ bool __ink_decode_argv_utf8(const uint8_t* Raw, InkString* Out)
         }
         return false;
     }
+    if (Pos == 0U)
+    {
+        Out->ptr = EmptySentinel;
+        Out->tagged_len = INK_STRING_STATIC_TAG;
+        return true;
+    }
     if (Pos > INK_STRING_STATIC_TAG - 1U)
     {
         __ink_trap(INK_TRAP_OUT_OF_MEMORY);
     }
     uint8_t* Buf = allocateHeapStringBuffer(Pos);
-    if (Pos > 0U)
-    {
-        memcpy(Buf, Raw, Pos);
-    }
+    memcpy(Buf, Raw, Pos);
     Out->ptr = Buf;
     Out->tagged_len = Pos;
     return true;
@@ -216,6 +219,12 @@ bool __ink_decode_argv_utf16(const uint16_t* Raw, InkString* Out)
         OutLen += Add;
     }
 
+    if (OutLen == 0U)
+    {
+        Out->ptr = EmptySentinel;
+        Out->tagged_len = INK_STRING_STATIC_TAG;
+        return true;
+    }
     uint8_t* Buf = allocateHeapStringBuffer(OutLen);
     size_t Pos = 0U;
     for (size_t I = 0U; Raw[I] != 0U;)

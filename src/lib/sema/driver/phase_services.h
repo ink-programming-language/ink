@@ -20,6 +20,8 @@
 
 namespace ink::sema
 {
+    struct CandidateDiagnostics;
+
     struct MonomorphWorkItem
     {
             hir::DefId FuncDef;
@@ -94,6 +96,7 @@ namespace ink::sema
             void enqueueTemplateValidations(hir::DefId Def, const hir::MonomorphKey* InstanceKey);
             void enqueueValidation(const StaticValidationItem* Item, const hir::MonomorphKey* InstanceKey);
             void enqueueInstanceOutput(const hir::MonomorphKey* HostKey, std::size_t Generation, ModuleId RequestorModule);
+            void finishCandidateTasks(const CandidateDiagnostics* Candidate, bool Selected);
             hir::TypeId instantiateGenericTypeFromArgs(hir::DefId TargetDef, std::span<const frontend::ast::GenericArg> Args, ScopeId Scope, core::SourceId Source, core::SourceRange Span, bool IsSfinae);
 
             SemaSession& Session;
@@ -123,6 +126,15 @@ namespace ink::sema
             std::unordered_set<Phase4ValidationKey, Phase4ValidationKeyHash> ExecutedValidations;
             std::deque<InstanceOutputWorkItem> InstanceOutputWorklist;
             std::unordered_set<InstanceOutputWorkKey, InstanceOutputWorkKeyHash> QueuedInstanceOutputs;
+
+            struct StagedCandidateTasks
+            {
+                    std::vector<MonomorphWorkItem> Functions;
+                    std::vector<GenericStaticFieldWorkItem> StaticFields;
+                    std::vector<StaticValidationWorkItem> Validations;
+                    std::vector<InstanceOutputWorkItem> InstanceOutputs;
+            };
+            std::unordered_map<const CandidateDiagnostics*, StagedCandidateTasks> CandidateTasks;
     };
 } // namespace ink::sema
 

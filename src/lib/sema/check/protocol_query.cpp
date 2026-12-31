@@ -80,6 +80,7 @@ namespace ink::sema
         const auto Check = [&]()
         {
             const auto Answer = checkProtocol(Key, Source, Span);
+            INK_RETURN_IF(Session.queryEngine().hasPendingExpansionWait(), QueryOutcome::PendingExpansion);
             INK_RETURN_IF(!Answer, QueryOutcome::Failure);
             Session.storeProtocolCapability(Key, *Answer);
             return QueryOutcome::Success;
@@ -256,6 +257,10 @@ namespace ink::sema
         const auto* Module = Session.getSourceModule(Owner);
         const CheckedExprResult Operand{.Type = Key.TargetType, .Category = hir::PlaceCategory::ConstPlace, .Payload = static_cast<const hir::HirExpr*>(nullptr)};
         const auto Plan = resolveBinaryProtocol(Name, Operand, Operand, {.Span = Span}, Module ? Module->rootScope() : ScopeId{}, Span, false);
+        if (!Plan && Session.queryEngine().hasPendingExpansionWait())
+        {
+            return std::nullopt;
+        }
         INK_RETURN_IF(!Plan || Plan->Arguments.size() != 1U || !Plan->ProbedConstReceiver || Plan->ProbedReturnType != Table.builtinBool(), false);
         const auto Param = Plan->Arguments.front().ParameterType;
         INK_RETURN_IF(Table.get(Param).Kind == SemTypeKind::Reference, true);

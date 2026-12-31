@@ -56,7 +56,7 @@ ink-doc [OPTIONS]
 ## 核心类与核心接口
 
 ```cpp
-namespace ink::docgen
+namespace ink::toolchain::docgen
 {
     enum class DocOutputFormat : std::uint8_t
     {
@@ -167,5 +167,5 @@ namespace ink::docgen
             virtual ~DocRenderer() = default;
             virtual std::expected<void, core::Diagnostic> render(std::span<const DocPackageModel> Packages, std::string_view OutputDir, std::string_view BaseUrl) const = 0;
     };
-} // namespace ink::docgen
+} // namespace ink::toolchain::docgen
 ```

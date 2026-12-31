@@ -35,7 +35,7 @@
 | [toolchain/](toolchain/README.md) | `src/include/ink/toolchain/` | `src/lib/toolchain/` 及 `src/tools/` | 见[工具链目录映射](toolchain/README.md#arch-toolchain-overview) | 见[工具链目录映射](toolchain/README.md#arch-toolchain-overview) | 编译器驱动与链接器、[进程级装载](toolchain/driver/linker.md#arch-driver-managed-loader)、工作区与包管理、元数据内省与反修饰、IDE/LSP、格式化、静态检查、测试、文档、FFI 绑定与工具链管理 |
 
 > [!NOTE]
-> `core`（`src/include/ink/core/`）、`target`（`src/include/ink/target/`，纯头文件 CMake 接口目标 `ink::target`）与 [`runtime`](runtime/README.md#arch-runtime-task)（`src/include/ink/runtime/`、`src/lib/runtime/`）为既有基础层。
+> `core`（`src/include/ink/core/`、`src/lib/core/`，静态库 `ink::core`）、`target`（`src/include/ink/target/`、`src/lib/target/`，静态库 `ink::target`）、`lexical`（`src/include/ink/lexical/`、`src/lib/lexical/`，静态库 `ink::lexical`，隔离 Clang `UnicodeCharSets.h` 与 `utf8proc` 供前端与轻量工具链共用）、`llvm_target`（`src/include/ink/llvm_target/`，纯头文件接口目标 `ink::llvm_target`，供驱动与后端共享目标三元组适配）、以及 [`runtime`](runtime/README.md#arch-runtime-task)（`src/include/ink/runtime/`、`src/lib/runtime/`）为基础支撑层；此外 `ink::codegen_options` 与 `ink::inkmeta_container` 为按边界拆分出的轻量前置目标。
 
 [协程的分阶段验收](implementation-roadmap.md#协程的分阶段验收)串联跨层改动。目标程序调用的[运行库](runtime/README.md#arch-runtime-task)不进入编译器自身的模块依赖图。
 
@@ -45,17 +45,19 @@
 flowchart LR
     core["ink::core"]
     target["ink::target"]
+    lexical["ink::lexical"]
     frontend["ink::frontend"]
     hir["ink::hir"]
     sema["ink::sema"]
     inkmeta["ink::inkmeta"]
     codegen["ink::codegen"]
 
+    lexical --> core
     frontend --> core
     frontend --> target
+    frontend --> lexical
     hir --> core
     hir --> target
-    hir --> frontend
     sema --> core
     sema --> target
     sema --> frontend
@@ -84,6 +86,6 @@ flowchart LR
 所有 `docs/architecture/` 中的类与接口设计严格遵守[仓库协作规范](../../AGENTS.md)与以下底层约束：
 
 1. **零 C++ 异常**：全部自有模块在目标级关闭异常，禁止 `try`/`catch`/`throw`。可恢复错误统一通过 `std::expected<T, E>`、`std::optional<T>`、`bool` 或错误节点（如 `hir::SemTypeKind::Error`）配合 [`core::DiagnosticEngine`](../../src/include/ink/core/diagnostic/diagnostic_engine.h) 报告；内部不变量破坏及在 [`diagnostic_ice.def`](../../src/include/ink/core/diagnostic/diagnostic_ice.def) 登记的不可恢复错误通过 `reportICE` 触发终止（外部 `.inkmeta` 损坏、用户可配语义上限及代码生成 I/O 失败属 `DiagnosticClass::User`，绝不触发 ICE）。
-2. **统一诊断与日志**：所有源码错误与告警经 `core::DiagnosticEngine` 发射，诊断码按域划分（既有域：`Tokenizer` `0x01` / `INK-T`、`Parser` `0x02` / `INK-P`、`Preprocessor` `0x05` / `INK-PP`、`Core` `0x08` / `INK-C`；计划扩展域：`Semantic` `0x03` / `INK-S`、`InkMeta` `0x06` / `INK-M`、`CodeGen` `0x07` / `INK-G`，定义于 [`diagnostic.h`](../../src/include/ink/core/diagnostic/diagnostic.h)；工具链扩展域定义于[工具链诊断注册表](toolchain/diagnostics.md#arch-toolchain-diagnostics)）。进程文本输出统一经 `spdlog`。
+2. **统一诊断与日志**：所有源码错误与告警经 `core::DiagnosticEngine` 发射，诊断码按域划分（既有域：`Tokenizer` `0x01` / `INK-T`、`Parser` `0x02` / `INK-P`、`Preprocessor` `0x05` / `INK-PP`、`Core` `0x08` / `INK-C`；编译与语义域：`Semantic` `0x03` / `INK-S`、`InkMeta` `0x06` / `INK-M`、`CodeGen` `0x07` / `INK-G`，定义于 [`diagnostic.h`](../../src/include/ink/core/diagnostic/diagnostic.h)；工具链扩展域定义于[工具链诊断注册表](toolchain/diagnostics.md#arch-toolchain-diagnostics)）。进程文本输出统一经 `spdlog`。
 3. **Arena 平凡析构与确定性顺序**：`ASTArena` 与 `HirArena` 中的 AST/HIR 节点及切片均连续分配并满足 `std::is_trivially_destructible_v`；含 `std::string`/`std::vector` 等非平凡成员的语义详情表与常量池由 [`SemaSession`](sema/session.md#arch-sema-session) 容器统一持有与释放。跨模块顺序（重载、展开顺序、初始化钩子、接口索引、`.inkmeta` 写入）禁止依赖哈希表迭代顺序或指针地址，一律按展开序号、UTF-8 字节序或规范类型键排序。
 4. **未决语言规则的显式留白**：对规范中标为 `[OPEN]` 的议题（例如[动态类型](../semantic/10-reflection.md#reflect-dynamic-type)），架构只预留清晰接口钩子并标注 `[OPEN]`，绝不擅自定案。

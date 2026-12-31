@@ -402,6 +402,10 @@ public struct List {
         self.storage.takeFrom(other.storage);
     }
 
+    public func __deinit__(&self) -> void {
+        self.clear();
+    }
+
     public static func withCapacity(capacity: usize) -> Self {
         var out = Self();
         out.storage = BufferPrefix[T].withCapacity(capacity);
@@ -696,6 +700,10 @@ public struct Map {
         comptime if (isBuiltinHashable[K]()) ${
             self.index.clear();
         }
+    }
+
+    public func __deinit__(&self) -> void {
+        self.clear();
     }
 
     public func get(&const self, key: &const K) -> *const V {
@@ -1021,6 +1029,10 @@ public struct Set {
         comptime if (isBuiltinHashable[T]()) ${
             self.index.clear();
         }
+    }
+
+    public func __deinit__(&self) -> void {
+        self.clear();
     }
 
     private func prepareInsert(&self) -> void {

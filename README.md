@@ -45,7 +45,7 @@ ctest --test-dir build -C Release --output-on-failure
 
 配置阶段始终执行[前端依赖检查](docs/architecture/frontend/README.md#arch-frontend-boundary)覆盖编译目标和纯接口目标（不依赖 `BUILD_TESTING`），启用 `BUILD_TESTING` 时同步补充测试目标与源码级边界检查。可单独运行 `ctest --test-dir build -C Release -R FrontendDependencyBoundaryTest --output-on-failure`。
 
-LLVM/Clang 固定版本为 22.1.8。tokenizer 直接使用 Clang 的 `UnicodeCharSets.h` 和 LLVM 支持库的 Unicode 接口。NFC 校验使用 utf8proc 2.9.0 的 Unicode 15.1 实现。spdlog 1.17.0 负责所有自有 C++ 文本输出。所有自有 C++ 编译目标在目标级关闭异常。
+LLVM/Clang 固定版本为 22.1.8。`ink::lexical` 隔离封装 Clang 的 `UnicodeCharSets.h` 与 utf8proc 2.9.0（Unicode 15.1）的 NFC 校验，供 `ink::frontend`（连同 LLVM 支持库的 Unicode 名称接口）与轻量工具链共用。spdlog 1.17.0 负责所有自有 C++ 文本输出。所有自有 C++ 编译目标在目标级关闭异常。
 
 Core 的公共头文件按职责放在 `src/include/ink/core` 下的 `support`、`source`、`name`、`numeric`、`diagnostic` 和 `config` 子目录，实现和测试在各自的 Core 目录中按相同职责组织；构建仍使用单个 `ink::core` 库，公共命名空间仍为 `ink::core`。`diagnostic/diagnostic.h` 定义诊断数据和元数据接口，参数 schema 与 traits、构造器、消费接口、引擎和格式化器分别位于 `diagnostic_traits.h`、`diagnostic_builder.h`、`diagnostic_consumer.h`、`diagnostic_engine.h` 和 `diagnostic_formatter.h`，调用方按需包含。
 
@@ -59,7 +59,7 @@ Core 配置 `InkVersion` 的默认值为 `0.0.1`，可在请求级经 `resolveRe
 
 `frontend::FrontendContext` 直接借用 `core::SourceManager` 和 `core::DiagnosticEngine`，二者必须比上下文存活更久。
 
-Target 目录提供目标平台描述，头文件位于 `src/include/ink/target`。`target::TargetContext`、`target::PointerWidth` 和 `target::ByteOrder` 定义在 `ink/target/target_context.h` 中；`TargetContext` 保存指针宽度、字节序及标量对齐信息。`native()` 返回宿主目标。自定义目标用 `tryCreate()` 创建，校验失败时返回 `TargetValidationError`。已知架构可推导指针宽度，`TargetArch::Unknown` 必须显式提供宽度。
+Target 模块提供目标平台描述，头文件位于 `src/include/ink/target`，实现位于 `src/lib/target`（编译为静态库 `ink::target`）。`target::TargetContext`、`target::PointerWidth` 和 `target::ByteOrder` 定义在 `ink/target/target_context.h` 中；`TargetContext` 保存指针宽度、字节序及标量对齐信息。`native()` 返回宿主目标。自定义目标用 `tryCreate()` 创建，校验失败时返回 `TargetValidationError`。已知架构可推导指针宽度，`TargetArch::Unknown` 必须显式提供宽度。
 
 `NamePool::instance()` 提供进程共享的名称池，以不析构的进程级静态实例持有全部驻留拼写。`NAME_None` 与默认构造的 `Name{}` 相等，索引均为 `Name::InvalidIndex`，表示无效句柄；空字符串不会注册，查找未命中的名称返回该无效句柄。名称池不预注册字符串 `"None"`，该字符串可作为普通名称注册。并发访问与视图的有效期见[名称驻留与并发访问](docs/architecture/frontend/README.md#arch-frontend-name-pool)。
 
@@ -107,4 +107,4 @@ cmake --install build --config Release --component ink --prefix "$Prefix"
 
 也可直接调用 [打包脚本](scripts/package_release.py) 执行 `stage`、`package`、`verify` 与 `manifest`。可选工具按[工具目标清单](src/tools/CMakeLists.txt)安装。验证安装时使用空目录、清除当前进程中的 `INK_SYSROOT`，再通过安装目录的 `bin/ink` 或 `bin/inkc` 编译并执行消费程序。各目标的核验方式见[平台与交付](docs/architecture/toolchain/ecosystem/debug.md)。
 
-[TextMate 依赖检查](editors/textmate/package.json)使用同目录锁文件。在 `editors/textmate` 下运行 `npm ci --ignore-scripts` 和 `npm test`，验证正则引擎、Wasm 加载和最小分词流程。此项未覆盖 Ink 编辑器语法及扩展打包。
+[TextMate 依赖检查](editors/textmate/package.json)使用同目录锁文件。在 `editors/textmate` 下运行 `npm ci --ignore-scripts` 和 `npm test`，验证正则引擎、Wasm 加载与 `syntaxes/ink.tmLanguage.json` 词法高亮规则（此项未覆盖完整编辑器扩展打包）。

@@ -81,6 +81,7 @@ int main(int Argc, char** Argv)
         auto Request = Driver.parseArguments(RawArgViews, ExePath, &Style, &Color);
         if (Request)
         {
+            Request->SingleTextEmitToStdout = true;
             SuppressSarif = Request->ShowHelp || Request->ShowVersion;
             std::ofstream LogStream;
             std::shared_ptr<spdlog::logger> TraceLog = StderrLog;

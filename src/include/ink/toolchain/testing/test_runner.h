@@ -65,6 +65,8 @@ namespace ink::toolchain::testing
             std::string SynthesizedSource;
             std::string SourcePath;
             std::vector<core::SourceRange> OriginalLines;
+            // Maps each 0-based physical line in SynthesizedSource back to its original doc comment byte span (nullopt for synthesized wrapper lines).
+            std::vector<std::optional<core::SourceRange>> SynthesizedLineToOriginal;
     };
 
     // Extract executable doc test snippets (`ink program` / `ink statements` with optional standalone `// ink-body` divider) from a DocPackageModel.
@@ -79,7 +81,7 @@ namespace ink::toolchain::testing
     class TestRunner final
     {
         public:
-            TestRunner(const workspace::WorkspaceGraph& Graph, workspace::ArtifactCacheStore& Cache, core::DiagnosticEngine& Diagnostics, const TestDiscoveryHook& Discovery, const docgen::DocCommentExtractor* Extractor = nullptr);
+            TestRunner(const workspace::WorkspaceGraph& Graph, workspace::ArtifactCacheStore& Cache, core::DiagnosticEngine& Diagnostics, const TestDiscoveryHook& Discovery, const docgen::DocCommentExtractor* Extractor = nullptr, core::SourceManager* DiagnosticSources = nullptr);
 
             std::expected<TestRunResult, core::Diagnostic> execute(const TestRunRequest& Request);
 
@@ -89,6 +91,7 @@ namespace ink::toolchain::testing
             core::DiagnosticEngine& Diagnostics;
             const TestDiscoveryHook& Discovery;
             const docgen::DocCommentExtractor* Extractor = nullptr;
+            core::SourceManager* DiagnosticSources = nullptr;
     };
 } // namespace ink::toolchain::testing
 

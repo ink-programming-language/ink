@@ -147,6 +147,7 @@ namespace ink::toolchain::loader
                 std::vector<jl::JITLinkMemoryManager::FinalizedAlloc> Allocations;
                 std::unordered_map<std::string, std::uintptr_t> SymbolTable;
                 std::unordered_set<std::string> ExecutedInitHooks;
+                std::unordered_set<std::string> RegisteredStaticExits;
                 std::unordered_set<std::string> LoadedPackageKeys;
                 std::optional<std::string> GlobalAllocatorPackage;
                 std::optional<std::string> GlobalAllocatorSymbol;
@@ -334,18 +335,26 @@ namespace ink::toolchain::loader
             return Objects;
         }
 
+        struct DeferredBatchLookup
+        {
+                jl::JITLinkContext::LookupMap Symbols;
+                std::unique_ptr<jl::JITLinkAsyncLookupContinuation> Continuation;
+        };
+
         class StagingJITLinkContext final : public jl::JITLinkContext
         {
             public:
-                StagingJITLinkContext(jl::InProcessMemoryManager& MemMgr, const std::unordered_map<std::string, std::uintptr_t>& ExistingSymbols, const std::unordered_map<std::string, std::uintptr_t>& RuntimeSymbols, std::unordered_map<std::string, std::uintptr_t>& OutBatchSymbols, std::vector<jl::JITLinkMemoryManager::FinalizedAlloc>& OutAllocs, std::string& OutError, bool& OutSucceeded, target::TargetOS TargetOS)
+                StagingJITLinkContext(jl::InProcessMemoryManager& MemMgr, std::unordered_set<std::string> ExternalizeWeakNames, const std::unordered_map<std::string, std::uintptr_t>& ExistingSymbols, std::unordered_map<std::string, std::uintptr_t>& OutBatchSymbols, std::vector<DeferredBatchLookup>& PendingLookups, std::vector<jl::JITLinkMemoryManager::FinalizedAlloc>& OutAllocs, std::string& OutError, bool& OutSucceeded, bool& OutFailed, target::TargetOS TargetOS)
                     : jl::JITLinkContext(nullptr),
                       MemMgr(MemMgr),
+                      ExternalizeWeakNames(std::move(ExternalizeWeakNames)),
                       ExistingSymbols(ExistingSymbols),
-                      RuntimeSymbols(RuntimeSymbols),
                       OutBatchSymbols(OutBatchSymbols),
+                      PendingLookups(PendingLookups),
                       OutAllocs(OutAllocs),
                       OutError(OutError),
                       OutSucceeded(OutSucceeded),
+                      OutFailed(OutFailed),
                       TargetOSValue(TargetOS)
                 {
                 }
@@ -359,13 +368,14 @@ namespace ink::toolchain::loader
                 {
                     OutError = llvm::toString(std::move(Err));
                     OutSucceeded = false;
+                    OutFailed = true;
                 }
 
                 llvm::Error modifyPassConfig(jl::LinkGraph&, jl::PassConfiguration& Config) override
                 {
                     Config.PrePrunePasses.push_back([this](jl::LinkGraph& Graph) -> llvm::Error
                                                     {
-                                                        // Validate all relocations AND redirect duplicate shared/weak definitions to already-committed bindings!
+                                                        // Validate all relocations AND redirect duplicate shared/weak definitions to winning bindings!
                                                         for (jl::Block* B : Graph.blocks())
                                                         {
                                                             for (const jl::Edge& E : B->edges())
@@ -384,7 +394,7 @@ namespace ink::toolchain::loader
                                                                 continue;
                                                             }
                                                             const std::string Name = (*Sym->getName()).str();
-                                                            if (Sym->getLinkage() == jl::Linkage::Weak && (ExistingSymbols.contains(Name) || OutBatchSymbols.contains(Name)))
+                                                            if (Sym->getLinkage() == jl::Linkage::Weak && (ExistingSymbols.contains(Name) || ExternalizeWeakNames.contains(Name)))
                                                             {
                                                                 ToExternalize.push_back(Sym);
                                                             }
@@ -446,49 +456,7 @@ namespace ink::toolchain::loader
 
                 void lookup(const LookupMap& Symbols, std::unique_ptr<jl::JITLinkAsyncLookupContinuation> LC) override
                 {
-                    jl::AsyncLookupResult Result;
-                    for (const auto& [SymNamePtr, Flags] : Symbols)
-                    {
-                        const std::string Name = (*SymNamePtr).str();
-                        std::uintptr_t Addr = 0U;
-                        if (const auto It = ExistingSymbols.find(Name); It != ExistingSymbols.end())
-                        {
-                            Addr = It->second;
-                        }
-                        else if (const auto It2 = OutBatchSymbols.find(Name); It2 != OutBatchSymbols.end())
-                        {
-                            Addr = It2->second;
-                        }
-                        else if (const auto It3 = RuntimeSymbols.find(Name); It3 != RuntimeSymbols.end())
-                        {
-                            Addr = It3->second;
-                        }
-                        else if (void* HostPtr = llvm::sys::DynamicLibrary::SearchForAddressOfSymbol(Name); HostPtr != nullptr)
-                        {
-                            Addr = reinterpret_cast<std::uintptr_t>(HostPtr);
-                        }
-                        else if (Name.starts_with("__imp_"))
-                        {
-                            const std::string Stripped = Name.substr(6U);
-                            if (void* ImpPtr = llvm::sys::DynamicLibrary::SearchForAddressOfSymbol(Stripped); ImpPtr != nullptr)
-                            {
-                                Addr = reinterpret_cast<std::uintptr_t>(ImpPtr);
-                            }
-                        }
-
-                        if (Addr == 0U)
-                        {
-                            if (Flags == jl::SymbolLookupFlags::WeaklyReferencedSymbol)
-                            {
-                                Result[SymNamePtr] = orc::ExecutorSymbolDef();
-                                continue;
-                            }
-                            LC->run(llvm::make_error<jl::JITLinkError>("unresolved external symbol '" + Name + "' during ProcessLoader link"));
-                            return;
-                        }
-                        Result[SymNamePtr] = orc::ExecutorSymbolDef(orc::ExecutorAddr(Addr), llvm::JITSymbolFlags::Exported);
-                    }
-                    LC->run(std::move(Result));
+                    PendingLookups.push_back(DeferredBatchLookup{Symbols, std::move(LC)});
                 }
 
                 llvm::Error notifyResolved(jl::LinkGraph& G) override
@@ -516,14 +484,29 @@ namespace ink::toolchain::loader
 
             private:
                 jl::InProcessMemoryManager& MemMgr;
+                std::unordered_set<std::string> ExternalizeWeakNames;
                 const std::unordered_map<std::string, std::uintptr_t>& ExistingSymbols;
-                const std::unordered_map<std::string, std::uintptr_t>& RuntimeSymbols;
                 std::unordered_map<std::string, std::uintptr_t>& OutBatchSymbols;
+                std::vector<DeferredBatchLookup>& PendingLookups;
                 std::vector<jl::JITLinkMemoryManager::FinalizedAlloc>& OutAllocs;
                 std::string& OutError;
                 bool& OutSucceeded;
+                bool& OutFailed;
                 target::TargetOS TargetOSValue;
         };
+
+        struct LoadedNativeArchive
+        {
+                std::string Path;
+                std::unique_ptr<llvm::MemoryBuffer> Buffer;
+                std::unique_ptr<llvm::object::Archive> Archive;
+                std::unordered_set<std::uint64_t> LoadedMemberOffsets;
+        };
+
+        bool isAllocatorBridgeSymbolName(std::string_view Name) noexcept
+        {
+            return Name == "__ink_alloc" || Name == "__ink_free" || Name == "___ink_alloc" || Name == "___ink_free";
+        }
 
         struct PreparedBatch
         {
@@ -675,11 +658,27 @@ namespace ink::toolchain::loader
             }
             auto& [CandidateReg, CandidateAllocPkg, CandidateAllocSym, NewObjects, NextLoadedKeys] = *Prepared;
 
-            // 4. Load requested native libraries into the host symbol search space (for host execution).
+            // 4. Load requested native libraries (shared libraries via DynamicLibrary, static archives via LLVMObject demand-loading).
+            std::vector<LoadedNativeArchive> NativeArchives;
             {
                 llvm::sys::DynamicLibrary::LoadLibraryPermanently(nullptr);
                 for (const std::string& LibPath : Batch.NativeLibraries)
                 {
+                    auto BufOrErr = llvm::MemoryBuffer::getFile(LibPath);
+                    if (BufOrErr && ((*BufOrErr)->getBuffer().starts_with("!<arch>\n") || (*BufOrErr)->getBuffer().starts_with("!<thin>\n")))
+                    {
+                        auto ArchOrErr = llvm::object::Archive::create((*BufOrErr)->getMemBufferRef());
+                        if (!ArchOrErr)
+                        {
+                            return std::unexpected(makeLoaderErr(LibPath, "failed opening static native archive: " + llvm::toString(ArchOrErr.takeError())));
+                        }
+                        NativeArchives.push_back(LoadedNativeArchive{LibPath, std::move(*BufOrErr), std::move(*ArchOrErr), {}});
+                        continue;
+                    }
+                    if (!BufOrErr)
+                    {
+                        // Still try dynamic library search path (e.g. system shared library names).
+                    }
                     std::string ErrMsg;
                     if (llvm::sys::DynamicLibrary::LoadLibraryPermanently(LibPath.c_str(), &ErrMsg))
                     {
@@ -688,7 +687,8 @@ namespace ink::toolchain::loader
                 }
             }
 
-            // 6. Prepare LLVM JITLink memory manager & link or validate every new object's LinkGraph!
+            // 6. Prepare LLVM JITLink memory manager, build ALL LinkGraphs (including demand-loaded static archive members),
+            // and link them together so cross-object and mutual references resolve across the entire staged batch before finalization!
             std::shared_ptr<jl::InProcessMemoryManager> MemMgr = (Baseline != nullptr && Baseline->MemMgr != nullptr) ? Baseline->MemMgr : nullptr;
             if (MemMgr == nullptr)
             {
@@ -708,6 +708,145 @@ namespace ink::toolchain::loader
                 CommittedSyms = Baseline->SymbolTable;
             }
 
+            struct StagedGraphEntry
+            {
+                    std::string DisplayName;
+                    std::unique_ptr<jl::LinkGraph> Graph;
+                    std::unordered_set<std::string> ExternalizeWeakNames;
+            };
+            std::vector<StagedGraphEntry> BatchGraphs;
+            BatchGraphs.reserve(NewObjects.size());
+            std::unordered_set<std::string> BatchStrongDefined;
+            std::unordered_set<std::string> BatchWeakDefined;
+            std::vector<std::string> ExternalWorklist;
+            std::unordered_set<std::string> SeenExternalWork;
+
+            auto IngestGraph = [&](std::string DisplayName, std::unique_ptr<jl::LinkGraph> Graph, bool FromArchive) -> std::expected<void, core::Diagnostic>
+            {
+                std::unordered_set<std::string> ToExternalize;
+                for (jl::Symbol* Sym : Graph->defined_symbols())
+                {
+                    if (!Sym->hasName() || Sym->getScope() == jl::Scope::Local)
+                    {
+                        continue;
+                    }
+                    const std::string Name = (*Sym->getName()).str();
+                    if (FromArchive && CandidateAllocPkg.has_value() && isAllocatorBridgeSymbolName(Name))
+                    {
+                        return std::unexpected(makeLoaderErr(DisplayName, "static archive member conflicts with active #[globalAllocator] bridge symbol '" + Name + "'"));
+                    }
+                    if (Sym->getLinkage() == jl::Linkage::Weak)
+                    {
+                        if (CommittedSyms.contains(Name) || BatchStrongDefined.contains(Name) || BatchWeakDefined.contains(Name))
+                        {
+                            ToExternalize.insert(Name);
+                        }
+                        else
+                        {
+                            BatchWeakDefined.insert(Name);
+                        }
+                    }
+                    else
+                    {
+                        if (CommittedSyms.contains(Name) || BatchStrongDefined.contains(Name))
+                        {
+                            return std::unexpected(makeLoaderErr(DisplayName, "duplicate strong symbol definition '" + Name + "' across staged batch"));
+                        }
+                        BatchStrongDefined.insert(Name);
+                    }
+                }
+                for (jl::Symbol* Ext : Graph->external_symbols())
+                {
+                    if (Ext->hasName())
+                    {
+                        const std::string Name = (*Ext->getName()).str();
+                        if (SeenExternalWork.insert(Name).second)
+                        {
+                            ExternalWorklist.push_back(Name);
+                        }
+                    }
+                }
+                BatchGraphs.push_back(StagedGraphEntry{std::move(DisplayName), std::move(Graph), std::move(ToExternalize)});
+                return {};
+            };
+
+            for (const auto& Obj : NewObjects)
+            {
+                auto GraphOrErr = jl::createLinkGraphFromObject(Obj.Buffer->getMemBufferRef(), SSP);
+                if (!GraphOrErr)
+                {
+                    return std::unexpected(makeLoaderErr(Obj.DisplayName, "JITLink failed parsing object: " + llvm::toString(GraphOrErr.takeError())));
+                }
+                if (auto Ingested = IngestGraph(Obj.DisplayName, std::move(*GraphOrErr), false); !Ingested)
+                {
+                    return std::unexpected(std::move(Ingested.error()));
+                }
+            }
+
+            // Iteratively demand-load referenced members from static archives in Batch.NativeLibraries.
+            std::vector<std::unique_ptr<llvm::MemoryBuffer>> OwnedArchiveMemberBuffers;
+            for (std::size_t WorkIdx = 0U; WorkIdx < ExternalWorklist.size(); ++WorkIdx)
+            {
+                const std::string SymName = ExternalWorklist[WorkIdx];
+                if (CommittedSyms.contains(SymName) || BatchStrongDefined.contains(SymName) || BatchWeakDefined.contains(SymName))
+                {
+                    continue;
+                }
+                if (CandidateAllocPkg.has_value() && isAllocatorBridgeSymbolName(SymName))
+                {
+                    continue;
+                }
+                if (RuntimeSyms.contains(SymName) && !isAllocatorBridgeSymbolName(SymName))
+                {
+                    continue;
+                }
+                for (auto& Arch : NativeArchives)
+                {
+                    auto SymOrErr = Arch.Archive->findSym(SymName);
+                    if (!SymOrErr)
+                    {
+                        return std::unexpected(makeLoaderErr(Arch.Path, "failed searching static archive symbol table: " + llvm::toString(SymOrErr.takeError())));
+                    }
+                    if (!SymOrErr->has_value())
+                    {
+                        continue;
+                    }
+                    const auto& Child = **SymOrErr;
+                    const std::uint64_t Offset = Child.getChildOffset();
+                    if (!Arch.LoadedMemberOffsets.insert(Offset).second)
+                    {
+                        break;
+                    }
+                    auto MemberName = Child.getName();
+                    auto MemberBuf = Child.getBuffer();
+                    if (!MemberName || !MemberBuf)
+                    {
+                        if (!MemberName)
+                        {
+                            llvm::consumeError(MemberName.takeError());
+                        }
+                        if (!MemberBuf)
+                        {
+                            llvm::consumeError(MemberBuf.takeError());
+                        }
+                        return std::unexpected(makeLoaderErr(Arch.Path, "failed reading archive member bytes for '" + SymName + "'"));
+                    }
+                    const std::string MemberDisplay = Arch.Path + "(" + MemberName->str() + ")";
+                    auto CopyBuf = llvm::MemoryBuffer::getMemBufferCopy(*MemberBuf, MemberDisplay);
+                    auto GraphOrErr = jl::createLinkGraphFromObject(CopyBuf->getMemBufferRef(), SSP);
+                    if (!GraphOrErr)
+                    {
+                        return std::unexpected(makeLoaderErr(MemberDisplay, "JITLink failed parsing archive member: " + llvm::toString(GraphOrErr.takeError())));
+                    }
+                    OwnedArchiveMemberBuffers.push_back(std::move(CopyBuf));
+                    if (auto Ingested = IngestGraph(MemberDisplay, std::move(*GraphOrErr), true); !Ingested)
+                    {
+                        return std::unexpected(std::move(Ingested.error()));
+                    }
+                    break;
+                }
+            }
+
             std::unordered_map<std::string, std::uintptr_t> StagedSymbols;
             std::vector<jl::JITLinkMemoryManager::FinalizedAlloc> StagedAllocs;
             auto CleanupStagedAllocs = [&]()
@@ -720,28 +859,124 @@ namespace ink::toolchain::loader
                 }
             };
 
-            for (const auto& Obj : NewObjects)
+            struct GraphLinkStatus
             {
-                auto GraphOrErr = jl::createLinkGraphFromObject(Obj.Buffer->getMemBufferRef(), SSP);
-                if (!GraphOrErr)
-                {
-                    CleanupStagedAllocs();
-                    return std::unexpected(makeLoaderErr(Obj.DisplayName, "JITLink failed parsing object: " + llvm::toString(GraphOrErr.takeError())));
-                }
-                auto Graph = std::move(*GraphOrErr);
+                    std::string DisplayName;
+                    std::string Error;
+                    bool Succeeded = false;
+                    bool Failed = false;
+            };
+            std::vector<GraphLinkStatus> Statuses(BatchGraphs.size());
+            std::vector<DeferredBatchLookup> PendingLookups;
+            PendingLookups.reserve(BatchGraphs.size());
 
-                std::string LinkErr;
-                bool LinkOk = false;
-                auto Ctx = std::make_unique<StagingJITLinkContext>(*MemMgr, CommittedSyms, RuntimeSyms, StagedSymbols, StagedAllocs, LinkErr, LinkOk, Batch.Target.os());
-                jl::link(std::move(Graph), std::move(Ctx));
-                if (!LinkOk)
+            // Phase 1+2: prune, allocate, and collect ALL defined symbol addresses across the batch before resolving externals.
+            bool AnyPhase12Failed = false;
+            std::string FirstPhase12Name;
+            std::string FirstPhase12Err;
+            for (std::size_t Idx = 0U; Idx < BatchGraphs.size(); ++Idx)
+            {
+                Statuses[Idx].DisplayName = BatchGraphs[Idx].DisplayName;
+                auto Ctx = std::make_unique<StagingJITLinkContext>(*MemMgr, std::move(BatchGraphs[Idx].ExternalizeWeakNames), CommittedSyms, StagedSymbols, PendingLookups, StagedAllocs, Statuses[Idx].Error, Statuses[Idx].Succeeded, Statuses[Idx].Failed, Batch.Target.os());
+                jl::link(std::move(BatchGraphs[Idx].Graph), std::move(Ctx));
+                if (Statuses[Idx].Failed && !AnyPhase12Failed)
                 {
-                    CleanupStagedAllocs();
-                    return std::unexpected(makeLoaderErr(Obj.DisplayName, LinkErr.empty() ? "JITLink relocation failed" : LinkErr));
+                    AnyPhase12Failed = true;
+                    FirstPhase12Name = Statuses[Idx].DisplayName;
+                    FirstPhase12Err = Statuses[Idx].Error;
                 }
             }
 
-            // 7. Compute incremental InitHookScheduler projection across CandidateReg (skipping already-executed hooks!).
+            if (AnyPhase12Failed)
+            {
+                for (auto& Pending : PendingLookups)
+                {
+                    Pending.Continuation->run(llvm::make_error<jl::JITLinkError>("batch link aborted"));
+                }
+                CleanupStagedAllocs();
+                return std::unexpected(makeLoaderErr(FirstPhase12Name, FirstPhase12Err.empty() ? "JITLink phase 1/2 failed" : FirstPhase12Err));
+            }
+
+            // Phase 3+4: resolve every graph's external symbols against the complete batch symbol table + committed + runtime + host libs.
+            auto ResolveSymbolAddr = [&](const std::string& Name) -> std::uintptr_t
+            {
+                if (const auto It = CommittedSyms.find(Name); It != CommittedSyms.end())
+                {
+                    return It->second;
+                }
+                if (const auto It2 = StagedSymbols.find(Name); It2 != StagedSymbols.end())
+                {
+                    return It2->second;
+                }
+                if (!(CandidateAllocPkg.has_value() && isAllocatorBridgeSymbolName(Name)))
+                {
+                    if (const auto It3 = RuntimeSyms.find(Name); It3 != RuntimeSyms.end())
+                    {
+                        return It3->second;
+                    }
+                }
+                if (void* HostPtr = llvm::sys::DynamicLibrary::SearchForAddressOfSymbol(Name); HostPtr != nullptr)
+                {
+                    return reinterpret_cast<std::uintptr_t>(HostPtr);
+                }
+                if (Name.starts_with("__imp_"))
+                {
+                    const std::string Stripped = Name.substr(6U);
+                    if (void* ImpPtr = llvm::sys::DynamicLibrary::SearchForAddressOfSymbol(Stripped); ImpPtr != nullptr)
+                    {
+                        return reinterpret_cast<std::uintptr_t>(ImpPtr);
+                    }
+                }
+                return 0U;
+            };
+
+            bool LookupAborted = false;
+            for (auto& Pending : PendingLookups)
+            {
+                if (LookupAborted)
+                {
+                    Pending.Continuation->run(llvm::make_error<jl::JITLinkError>("batch link aborted"));
+                    continue;
+                }
+                jl::AsyncLookupResult Result;
+                std::string UnresolvedName;
+                for (const auto& [SymNamePtr, Flags] : Pending.Symbols)
+                {
+                    const std::string Name = (*SymNamePtr).str();
+                    const std::uintptr_t Addr = ResolveSymbolAddr(Name);
+                    if (Addr == 0U)
+                    {
+                        if (Flags == jl::SymbolLookupFlags::WeaklyReferencedSymbol)
+                        {
+                            Result[SymNamePtr] = orc::ExecutorSymbolDef();
+                            continue;
+                        }
+                        UnresolvedName = Name;
+                        break;
+                    }
+                    Result[SymNamePtr] = orc::ExecutorSymbolDef(orc::ExecutorAddr(Addr), llvm::JITSymbolFlags::Exported);
+                }
+                if (!UnresolvedName.empty())
+                {
+                    LookupAborted = true;
+                    Pending.Continuation->run(llvm::make_error<jl::JITLinkError>("unresolved external symbol '" + UnresolvedName + "' during ProcessLoader link"));
+                }
+                else
+                {
+                    Pending.Continuation->run(std::move(Result));
+                }
+            }
+
+            for (const auto& St : Statuses)
+            {
+                if (!St.Succeeded || St.Failed)
+                {
+                    CleanupStagedAllocs();
+                    return std::unexpected(makeLoaderErr(St.DisplayName, St.Error.empty() ? "JITLink relocation failed" : St.Error));
+                }
+            }
+
+            // 7. Compute incremental InitHookScheduler projection across CandidateReg (skipping already-executed hooks and already-registered static exits!).
             std::vector<inkmeta::PackageMetadataStore*> StorePtrs;
             StorePtrs.reserve(CandidateReg->stores().size());
             for (const auto& Store : CandidateReg->stores())
@@ -760,9 +995,51 @@ namespace ink::toolchain::loader
             }
 
             std::unordered_set<std::string> ExecutedHooks;
+            std::unordered_set<std::string> RegisteredStaticExits;
             if (Baseline != nullptr)
             {
                 ExecutedHooks = Baseline->ExecutedInitHooks;
+                RegisteredStaticExits = Baseline->RegisteredStaticExits;
+            }
+
+            // Resolve every new static exit (storage + destructor) before registering or running any hook.
+            using DropFnType = void (*)(void*);
+            struct ResolvedStaticExit
+            {
+                    std::string Key;
+                    void* StoragePtr = nullptr;
+                    DropFnType DropFn = nullptr;
+            };
+            std::vector<ResolvedStaticExit> StaticExitsToRegister;
+            auto LookupProgramSymbol = [&](const std::string& Name) -> std::uintptr_t
+            {
+                if (const auto Staged = StagedSymbols.find(Name); Staged != StagedSymbols.end())
+                {
+                    return Staged->second;
+                }
+                if (const auto Previous = CommittedSyms.find(Name); Previous != CommittedSyms.end())
+                {
+                    return Previous->second;
+                }
+                return 0U;
+            };
+            for (const auto& Exit : PlanRes->StaticExits)
+            {
+                std::string ExitKey = Exit.StorageSymbol;
+                ExitKey.push_back('\0');
+                ExitKey.append(Exit.DropSymbol);
+                if (RegisteredStaticExits.contains(ExitKey))
+                {
+                    continue;
+                }
+                const std::uintptr_t StorageAddr = LookupProgramSymbol(Exit.StorageSymbol);
+                const std::uintptr_t DropAddr = LookupProgramSymbol(Exit.DropSymbol);
+                if (StorageAddr == 0U || DropAddr == 0U)
+                {
+                    CleanupStagedAllocs();
+                    return std::unexpected(makeLoaderErr("ProcessLoader", "unresolved static exit symbol pair '" + Exit.StorageSymbol + "' / '" + Exit.DropSymbol + "'"));
+                }
+                StaticExitsToRegister.push_back(ResolvedStaticExit{std::move(ExitKey), reinterpret_cast<void*>(StorageAddr), reinterpret_cast<DropFnType>(DropAddr)});
             }
 
             std::vector<std::string> HooksToRun;
@@ -780,20 +1057,23 @@ namespace ink::toolchain::loader
             AppendNewHooks(PlanRes->ModuleDynamicGlobalInits);
             AppendNewHooks(PlanRes->NonNegativeInitHooks);
 
-            // Resolve the entire startup sequence before the first irreversible user call.
+            // Resolve the entire startup sequence before the first irreversible registration or user call.
             using InitFn = void (*)();
             std::vector<InitFn> Initializers;
             for (const std::string& HookSym : HooksToRun)
             {
-                const auto Staged = StagedSymbols.find(HookSym);
-                const auto Previous = CommittedSyms.find(HookSym);
-                const auto Addr = Staged != StagedSymbols.end() ? Staged->second : (Previous != CommittedSyms.end() ? Previous->second : 0U);
+                const std::uintptr_t Addr = LookupProgramSymbol(HookSym);
                 if (Addr == 0U)
                 {
                     CleanupStagedAllocs();
                     return std::unexpected(makeLoaderErr("ProcessLoader", "unresolved startup hook '" + HookSym + "'"));
                 }
                 Initializers.push_back(reinterpret_cast<InitFn>(Addr));
+            }
+            for (const auto& Exit : StaticExitsToRegister)
+            {
+                __ink_register_global_dtor(Exit.StoragePtr, Exit.DropFn);
+                RegisteredStaticExits.insert(Exit.Key);
             }
             for (InitFn Init : Initializers)
             {
@@ -817,6 +1097,7 @@ namespace ink::toolchain::loader
                 NextSnap->SymbolTable.emplace(K, V);
             }
             NextSnap->ExecutedInitHooks = std::move(ExecutedHooks);
+            NextSnap->RegisteredStaticExits = std::move(RegisteredStaticExits);
             NextSnap->LoadedPackageKeys = std::move(NextLoadedKeys);
             NextSnap->GlobalAllocatorPackage = std::move(CandidateAllocPkg);
             NextSnap->GlobalAllocatorSymbol = std::move(CandidateAllocSym);

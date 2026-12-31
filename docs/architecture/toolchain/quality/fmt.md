@@ -1,6 +1,6 @@
 # `ink-fmt` 保真源码格式化器
 
-- **源码路径**：`src/include/ink/toolchain/fmt/`（`format_config.h`、`cst_builder.h`、`doc_ir.h`、`source_formatter.h`）、`src/lib/toolchain/fmt/`、`src/tools/ink-fmt/`
+- **源码路径**：`src/include/ink/toolchain/fmt/`（`format_config.h`、`doc_ir.h`、`source_formatter.h`）、`src/lib/toolchain/fmt/`、`src/tools/ink-fmt/`
 
 ---
 
@@ -41,7 +41,7 @@ ink-fmt [OPTIONS] [FILES_OR_DIRS...]
 ## 核心类与核心接口
 
 ```cpp
-namespace ink::fmt
+namespace ink::toolchain::fmt
 {
     enum class BraceStyle : std::uint8_t
     {
@@ -94,5 +94,5 @@ namespace ink::fmt
         private:
             FormatConfig Config;
     };
-} // namespace ink::fmt
+} // namespace ink::toolchain::fmt
 ```

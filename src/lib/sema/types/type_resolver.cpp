@@ -2095,7 +2095,8 @@ namespace ink::sema
             ScopeId CurScope = Header.LexicalScope;
             for (const hir::MonomorphKey* Frame : Chain)
             {
-                const TemplateSkeleton* Skel = Session.findTemplateSkeleton(Frame->TemplateDef);
+                const auto SkelRes = Session.unwrapModuleLoad(Session.getTemplateSkeleton(Frame->TemplateDef));
+                const TemplateSkeleton* Skel = SkelRes ? *SkelRes : nullptr;
                 if (Skel != nullptr && Frame == Chain.front() && Skel->DefinitionScope.valid())
                 {
                     CurScope = Skel->DefinitionScope;
@@ -2151,7 +2152,8 @@ namespace ink::sema
     {
         // Method reflection substitutes the host without creating a function instance.
         std::unordered_set<core::Name> Unbound;
-        if (const auto* Skeleton = Session.findTemplateSkeleton(Header.Def))
+        const auto SkeletonRes = Session.unwrapModuleLoad(Session.getTemplateSkeleton(Header.Def));
+        if (const auto* Skeleton = SkeletonRes ? *SkeletonRes : nullptr)
         {
             for (const auto& Item : Skeleton->Params)
             {
@@ -2231,15 +2233,15 @@ namespace ink::sema
         const bool IsInterfaceMethod = OwnerHeader != nullptr && OwnerHeader->Kind == SemDeclKind::Interface;
         const bool Coroutine = Header.IsAsync || Header.IsGenerator;
         const bool ValidCoroutineKind = Header.Kind == SemDeclKind::Function || Header.Kind == SemDeclKind::Method || Header.Kind == SemDeclKind::ExplicitInterfaceImplMethod;
-        if (Coroutine && (Header.IsComptime || (!FnAst->Body && !IsInterfaceMethod) || !ValidCoroutineKind))
+        if (Coroutine && (Header.IsComptime || !FnAst->Body || !ValidCoroutineKind || FnAst->Params.HasCVariadic))
         {
             if (Header.IsGenerator)
             {
-                Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidGeneratorDeclaration>(Header.Origin.Source, FnAst->modifiers().GeneratorSpan, "expected a runtime function or method with a body");
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidGeneratorDeclaration>(Header.Origin.Source, FnAst->modifiers().GeneratorSpan, "expected a non-variadic runtime function or method with a body");
             }
             else
             {
-                Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidAsyncDeclaration>(Header.Origin.Source, FnAst->modifiers().AsyncSpan, "expected a runtime function or method with a body");
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidAsyncDeclaration>(Header.Origin.Source, FnAst->modifiers().AsyncSpan, "expected a non-variadic runtime function or method with a body");
             }
             return false;
         }
@@ -2255,11 +2257,12 @@ namespace ink::sema
                 OwnerIsComptimeOnly = hir::hasTypeFlag(Session.typeTable().get(*OwnerNom).Flags, hir::TypeFlags::IsComptimeOnly);
             }
         }
+        const bool IsGenericStaticMethod = Header.IsStatic && InstanceKey != nullptr;
         const bool AllowComptimeTypes = Header.IsComptime || InstanceKey != nullptr || OwnerIsComptimeOnly;
 
         SemFunctionDetail Detail;
         Detail.HasBody = FnAst->Body != nullptr;
-        Detail.IsComptimeOnly = Header.IsComptime || OwnerIsComptimeOnly;
+        Detail.IsComptimeOnly = Header.IsComptime || (!IsGenericStaticMethod && OwnerIsComptimeOnly);
         Detail.IsAbstract = IsInterfaceMethod && !Detail.HasBody;
         const auto* InstanceAttrs = InstanceKey ? Session.findInstantiatedAttrs(Header.Def, InstanceKey) : nullptr;
         const auto* Attrs = InstanceAttrs ? InstanceAttrs->DecodedAttrs : readDeclarationAttributes(Header);
@@ -2271,6 +2274,19 @@ namespace ink::sema
         Detail.IsFinal = Attrs != nullptr && Attrs->IsFinal;
         Detail.Signature.CanonicalSig.Abi = Attrs != nullptr && Attrs->HasExplicitAbi ? Attrs->ExplicitAbi : hir::AbiKind::Ink;
         Detail.Signature.CanonicalSig.IsCVariadic = FnAst->Params.HasCVariadic;
+
+        if (Coroutine && Attrs != nullptr && (Attrs->HasExplicitAbi || Attrs->IsLinkImport || Attrs->IsLinkExport || Attrs->IsNoReturn))
+        {
+            if (Header.IsGenerator)
+            {
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidGeneratorDeclaration>(Header.Origin.Source, FnAst->modifiers().GeneratorSpan, "generator cannot combine with explicit ABI, link import/export, or #[noreturn]");
+            }
+            else
+            {
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidAsyncDeclaration>(Header.Origin.Source, FnAst->modifiers().AsyncSpan, "async function cannot combine with explicit ABI, link import/export, or #[noreturn]");
+            }
+            return false;
+        }
 
         if (Header.Kind == SemDeclKind::ExplicitInterfaceImplMethod && FnAst->ExplicitInterfaceQualifier != nullptr)
         {
@@ -2429,7 +2445,14 @@ namespace ink::sema
                     {
                         if (Session.typeTable().get(ElemTy).Kind == hir::SemTypeKind::Reference)
                         {
-                            Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidForwardParam>(Header.Origin.Source, ParamNode.Span, Normal->Name.isIdentifier() ? core::NamePool::instance().text(Normal->Name.identifier()) : "_");
+                            if (InstanceKey != nullptr)
+                            {
+                                Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidReferenceTypePosition>(Header.Origin.Source, ParamNode.Span, formatTypeName(ElemTy), "forward parameter");
+                            }
+                            else
+                            {
+                                Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidForwardParam>(Header.Origin.Source, ParamNode.Span, Normal->Name.isIdentifier() ? core::NamePool::instance().text(Normal->Name.identifier()) : "_");
+                            }
                             SigOk = false;
                             continue;
                         }
@@ -2496,7 +2519,14 @@ namespace ink::sema
                 {
                     if (Session.typeTable().get(PDetail.Type).Kind == hir::SemTypeKind::Reference)
                     {
-                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidForwardParam>(Header.Origin.Source, ParamNode.Span, PDetail.Name != core::NAME_None ? core::NamePool::instance().text(PDetail.Name) : "_");
+                        if (InstanceKey != nullptr)
+                        {
+                            Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidReferenceTypePosition>(Header.Origin.Source, ParamNode.Span, formatTypeName(PDetail.Type), "forward parameter");
+                        }
+                        else
+                        {
+                            Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidForwardParam>(Header.Origin.Source, ParamNode.Span, PDetail.Name != core::NAME_None ? core::NamePool::instance().text(PDetail.Name) : "_");
+                        }
                         SigOk = false;
                     }
                     else
@@ -2658,6 +2688,18 @@ namespace ink::sema
         }
         else if (Coroutine)
         {
+            if (Detail.IsComptimeOnly)
+            {
+                if (Header.IsGenerator)
+                {
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidGeneratorDeclaration>(Header.Origin.Source, FnAst->modifiers().GeneratorSpan, "generator cannot have a compile-time-only signature or host");
+                }
+                else
+                {
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidAsyncDeclaration>(Header.Origin.Source, FnAst->modifiers().AsyncSpan, "async function cannot have a compile-time-only signature or host");
+                }
+                return false;
+            }
             const auto Result = Detail.Signature.CanonicalSig.ReturnType;
             const auto ReturnSpan = FnAst->ReturnType ? FnAst->ReturnType->getSourceRange() : Header.Origin.Span;
             const auto& Types = Session.typeTable();

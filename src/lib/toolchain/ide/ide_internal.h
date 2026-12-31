@@ -52,6 +52,7 @@ namespace ink::toolchain::ide
     struct AnalysisSnapshot::SnapshotData
     {
             std::uint64_t Generation = 0;
+            std::uint64_t CapturedVfsRevision = 0;
             bool IsWorkspaceMode = false;
             bool AllowComptimeIoInIde = false;
             std::optional<workspace::WorkspaceGraph> WorkspaceGraphCopy;

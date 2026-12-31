@@ -180,11 +180,43 @@ namespace ink::sema
     void LintScopeStack::pushAllowMask(std::uint64_t Mask)
     {
         ActiveMasks.push_back(currentEffectiveMask() | Mask);
+        ActiveExtensions.push_back(currentExtensionAllowState());
+    }
+
+    void LintScopeStack::pushAllowScope(std::uint64_t Mask, std::span<const core::Name> ExtensionNames, bool AllowAll)
+    {
+        ActiveMasks.push_back(currentEffectiveMask() | Mask);
+        ExtensionAllowState Merged = currentExtensionAllowState();
+        Merged.AllowAll = Merged.AllowAll || AllowAll;
+        for (const core::Name Name : ExtensionNames)
+        {
+            if (Name != core::NAME_None && std::ranges::find(Merged.Names, Name) == Merged.Names.end())
+            {
+                Merged.Names.push_back(Name);
+            }
+        }
+        ActiveExtensions.push_back(std::move(Merged));
     }
 
     void LintScopeStack::pushSnapshot(std::uint64_t EffectiveMask)
     {
         ActiveMasks.push_back(EffectiveMask);
+        ActiveExtensions.push_back({});
+    }
+
+    void LintScopeStack::pushSnapshot(std::uint64_t EffectiveMask, std::span<const core::Name> ExtensionNames, bool AllowAll)
+    {
+        ActiveMasks.push_back(EffectiveMask);
+        ExtensionAllowState State;
+        State.AllowAll = AllowAll;
+        for (const core::Name Name : ExtensionNames)
+        {
+            if (Name != core::NAME_None && std::ranges::find(State.Names, Name) == State.Names.end())
+            {
+                State.Names.push_back(Name);
+            }
+        }
+        ActiveExtensions.push_back(std::move(State));
     }
 
     void LintScopeStack::popAllowMask() noexcept
@@ -193,6 +225,10 @@ namespace ink::sema
         if (!ActiveMasks.empty())
         {
             ActiveMasks.pop_back();
+        }
+        if (!ActiveExtensions.empty())
+        {
+            ActiveExtensions.pop_back();
         }
     }
 
@@ -205,5 +241,11 @@ namespace ink::sema
     std::uint64_t LintScopeStack::currentEffectiveMask() const noexcept
     {
         return ActiveMasks.empty() ? 0U : ActiveMasks.back();
+    }
+
+    const ExtensionAllowState& LintScopeStack::currentExtensionAllowState() const noexcept
+    {
+        static const ExtensionAllowState Empty{};
+        return ActiveExtensions.empty() ? Empty : ActiveExtensions.back();
     }
 } // namespace ink::sema

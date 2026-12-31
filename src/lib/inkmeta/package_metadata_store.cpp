@@ -107,6 +107,48 @@ namespace ink::inkmeta
             return core::pathToUtf8(Path).value_or("<invalid path>");
         }
 
+        enum class ExclusiveCreateResult : std::uint8_t
+        {
+            Created,
+            AlreadyExists,
+            Failed,
+        };
+
+        ExclusiveCreateResult createExclusiveEmptyFile(const std::filesystem::path& Target, std::error_code& OutEc)
+        {
+            OutEc.clear();
+#if INK_PLATFORM_WINDOWS
+            const std::wstring Wide = Target.wstring();
+            HANDLE Handle = ::CreateFileW(Wide.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (Handle == INVALID_HANDLE_VALUE)
+            {
+                const DWORD Err = ::GetLastError();
+                if (Err == ERROR_FILE_EXISTS || Err == ERROR_ALREADY_EXISTS)
+                {
+                    return ExclusiveCreateResult::AlreadyExists;
+                }
+                OutEc = std::error_code(static_cast<int>(Err), std::system_category());
+                return ExclusiveCreateResult::Failed;
+            }
+            ::CloseHandle(Handle);
+            return ExclusiveCreateResult::Created;
+#else
+            const int Fd = ::open(Target.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0600);
+            if (Fd < 0)
+            {
+                const int SavedErr = errno;
+                if (SavedErr == EEXIST)
+                {
+                    return ExclusiveCreateResult::AlreadyExists;
+                }
+                OutEc = std::error_code(SavedErr, std::generic_category());
+                return ExclusiveCreateResult::Failed;
+            }
+            ::close(Fd);
+            return ExclusiveCreateResult::Created;
+#endif
+        }
+
         // Cross-process advisory lock file scoped to a manifest path.
         class PublicationFileLock final
         {
@@ -163,6 +205,7 @@ namespace ink::inkmeta
                 LocalRef PkgRef;
                 LocalRef RelRef;
                 std::uint64_t ByteLen = 0ULL;
+                core::Sha256Digest ContentSha256{};
                 std::vector<std::size_t> LineStarts;
         };
 
@@ -174,9 +217,8 @@ namespace ink::inkmeta
                 return std::unexpected(std::move(Rec.error()));
             }
             DecodedSourceLineTable Out;
-            core::Sha256Digest Sha{};
             std::uint32_t LineCount = 0U;
-            if (!Rec->readLocalRef(Out.PkgRef) || !Rec->readLocalRef(Out.RelRef) || !Rec->readULEB128(Out.ByteLen) || !Rec->readSha256(Sha) || !Rec->readULEB32(LineCount) || LineCount == 0U || LineCount > Rec->remaining())
+            if (!Rec->readLocalRef(Out.PkgRef) || !Rec->readLocalRef(Out.RelRef) || !Rec->readULEB128(Out.ByteLen) || !Rec->readSha256(Out.ContentSha256) || !Rec->readULEB32(LineCount) || LineCount == 0U || LineCount > Rec->remaining())
             {
                 return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed SourceFileLineTable header", Ref.SectionKind, Ref.RecordIndex));
             }
@@ -482,6 +524,7 @@ namespace ink::inkmeta
             const auto Uuid = generateRandomUuid();
             const std::string UuidHex = uuidToHex(Uuid);
             std::filesystem::path ReservedCode;
+            bool CreatedReservedCode = false;
             if (!OutputCodeArtifactPath.empty())
             {
                 const std::string Stem = pathToUtf8(CodeBase.stem());
@@ -492,18 +535,39 @@ namespace ink::inkmeta
                     return std::unexpected(std::move(ReservedLeaf.error()));
                 }
                 ReservedCode = (CodeBase.has_parent_path() ? CodeBase.parent_path() : std::filesystem::path(".")) / *ReservedLeaf;
-                if (std::filesystem::exists(ReservedCode, Ec))
+                std::error_code CreateEc;
+                const auto CodeCreate = createExclusiveEmptyFile(ReservedCode, CreateEc);
+                if (CodeCreate == ExclusiveCreateResult::AlreadyExists)
                 {
                     continue;
                 }
+                if (CodeCreate == ExclusiveCreateResult::Failed)
+                {
+                    return std::unexpected(makeIoStoreError(MetaIoStage::ReserveOutput, pathToUtf8(ReservedCode), "failed to reserve unique code artifact path: " + CreateEc.message(), CreateEc));
+                }
+                CreatedReservedCode = true;
             }
             const std::filesystem::path WriteLease = LeaseDir / (UuidHex + ".writing");
-            std::ofstream LeaseOut(WriteLease, std::ios::binary | std::ios::trunc);
-            if (!LeaseOut.is_open())
+            std::error_code LeaseEc;
+            const auto LeaseCreate = createExclusiveEmptyFile(WriteLease, LeaseEc);
+            if (LeaseCreate == ExclusiveCreateResult::AlreadyExists)
             {
-                return std::unexpected(makeIoStoreError(MetaIoStage::ReserveOutput, pathToUtf8(WriteLease), "failed to create write reservation marker"));
+                if (CreatedReservedCode)
+                {
+                    std::error_code Ignored;
+                    std::filesystem::remove(ReservedCode, Ignored);
+                }
+                continue;
             }
-            LeaseOut.close();
+            if (LeaseCreate == ExclusiveCreateResult::Failed)
+            {
+                if (CreatedReservedCode)
+                {
+                    std::error_code Ignored;
+                    std::filesystem::remove(ReservedCode, Ignored);
+                }
+                return std::unexpected(makeIoStoreError(MetaIoStage::ReserveOutput, pathToUtf8(WriteLease), "failed to create write reservation marker: " + LeaseEc.message(), LeaseEc));
+            }
 
             std::unique_ptr<PackagePublication> Pub(new PackagePublication());
             Pub->Data = std::make_unique<State>();
@@ -598,12 +662,57 @@ namespace ink::inkmeta
             return std::unexpected(std::move(WireStatus.error()));
         }
 
+        if (auto StructStatus = (*Staged)->verifyAllRecordsStructure(); !StructStatus)
+        {
+            Registry.cancelStagedPackage(**Staged);
+            return std::unexpected(std::move(StructStatus.error()));
+        }
+
+        if (!(*Staged)->companionArtifacts().empty())
+        {
+            auto ManifestFsRes = toFsPath(Data->OutputManifestPath, MetaIoStage::Read);
+            if (!ManifestFsRes)
+            {
+                Registry.cancelStagedPackage(**Staged);
+                return std::unexpected(std::move(ManifestFsRes.error()));
+            }
+            const std::filesystem::path BaseDir = ManifestFsRes->has_parent_path() ? ManifestFsRes->parent_path() : std::filesystem::path(".");
+            for (const auto& Art : (*Staged)->companionArtifacts())
+            {
+                auto RelFsRes = toFsPath(Art.RelativePath, MetaIoStage::Read);
+                if (!RelFsRes)
+                {
+                    Registry.cancelStagedPackage(**Staged);
+                    return std::unexpected(std::move(RelFsRes.error()));
+                }
+                const std::string FullArtPath = pathToUtf8(BaseDir / *RelFsRes);
+                auto FrozenArt = openFileFrozenBytes(FullArtPath);
+                if (!FrozenArt)
+                {
+                    Registry.cancelStagedPackage(**Staged);
+                    return std::unexpected(std::move(FrozenArt.error()));
+                }
+                auto ActualSha = hashFrozenBytes(**FrozenArt);
+                if (!ActualSha)
+                {
+                    Registry.cancelStagedPackage(**Staged);
+                    return std::unexpected(std::move(ActualSha.error()));
+                }
+                if (*ActualSha != Art.Sha256)
+                {
+                    Registry.cancelStagedPackage(**Staged);
+                    return std::unexpected(makeStoreError(MetaErrorKind::ContainerCorrupted, FullArtPath, "companion artifact SHA-256 changed before manifest publication"));
+                }
+            }
+        }
+
         if (auto WriteStatus = Writer.writeAtomicallyToFile(Data->OutputManifestPath); !WriteStatus)
         {
             Registry.cancelStagedPackage(**Staged);
             return std::unexpected(std::move(WriteStatus.error()));
         }
 
+        Registry.StagedPriorStores.erase(std::string((*Staged)->packageName()));
         Data->Committed = true;
         std::error_code Ignored;
         if (!Data->WriteLeasePath.empty())
@@ -755,16 +864,24 @@ namespace ink::inkmeta
         DecodedReadonlySlotIds.clear();
         DecodedTemplates.clear();
         DecodedStandaloneExprs.clear();
+        DecodedStandaloneAttrItems.clear();
+        DecodedStandaloneTypeNodes.clear();
+        DecodedInstanceCaches.clear();
         NominalVTableRefs.clear();
         NominalITableRefs.clear();
         DecodedHirBodies.clear();
         DecodedAttrDefs.clear();
         DecodedDecoratorDefs.clear();
         DecodedSourceFiles.clear();
+        VerifiedSourceSignatures.clear();
         DecodedHygieneContexts.clear();
         DecodedStageViews.clear();
+        FragmentSubstitutionRefs.clear();
         ActiveTypeDecoding.clear();
         ActiveConstDecoding.clear();
+        ActiveDeclResolving.clear();
+        ActiveNominalDecoding.clear();
+        ActiveInstanceDecoding.clear();
         ActiveDetailHydration.clear();
         ActiveShapeHydration.clear();
         HydratedDeclDetails.clear();
@@ -957,6 +1074,7 @@ namespace ink::inkmeta
         std::vector<sema::ModuleId> Attached;
         Attached.reserve(Manifest.ModuleHeaderRefs.size());
 
+        std::unordered_set<std::uint32_t> SeenRootScopeMarks;
         for (const LocalRef ModRef : Manifest.ModuleHeaderRefs)
         {
             if (const auto It = LocalModuleToSessionModule.find(ModRef.RecordIndex); It != LocalModuleToSessionModule.end())
@@ -1011,6 +1129,10 @@ namespace ink::inkmeta
                 {
                     return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "zero RootScopeMark on concrete module", ModRef.SectionKind, ModRef.RecordIndex));
                 }
+                if (!SeenRootScopeMarks.insert(RootMark).second)
+                {
+                    return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "duplicate RootScopeMark across concrete modules in package", ModRef.SectionKind, ModRef.RecordIndex));
+                }
                 const sema::HygieneId RootH = Session.hygieneTable().rootHygieneForModule(*Added);
                 const auto RootMarks = Session.hygieneTable().marksOf(RootH);
                 if (!RootMarks.empty())
@@ -1052,7 +1174,50 @@ namespace ink::inkmeta
             return std::unexpected(!PkgName ? std::move(PkgName.error()) : std::move(RelPath.error()));
         }
         const std::string DisplayPath = PkgName->empty() ? *RelPath : (*PkgName + "/" + *RelPath);
-        auto Added = Session.context().sourceManager().addSourcelessLineTableBuffer(DisplayPath, static_cast<std::size_t>(Table->ByteLen), std::move(Table->LineStarts));
+        const std::string SigKey = *PkgName + "\0" + *RelPath;
+        if (const auto SigIt = VerifiedSourceSignatures.find(SigKey); SigIt != VerifiedSourceSignatures.end())
+        {
+            const auto& [PrevLen, PrevSha, PrevLines] = SigIt->second;
+            if (PrevLen != Table->ByteLen || PrevSha != Table->ContentSha256 || PrevLines != Table->LineStarts)
+            {
+                return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "inconsistent SourceFileLineTable for '" + DisplayPath + "'", SourceLineTableRef.SectionKind, SourceLineTableRef.RecordIndex));
+            }
+        }
+        else
+        {
+            VerifiedSourceSignatures.emplace(SigKey, std::make_tuple(Table->ByteLen, Table->ContentSha256, Table->LineStarts));
+        }
+
+        // Prefer an existing live source buffer in SourceManager when path and ContentSha256 match (schema.md#arch-inkmeta-warnings).
+        auto& SrcMgr = Session.context().sourceManager();
+        for (std::size_t Idx = 0U; Idx < SrcMgr.sourceCount(); ++Idx)
+        {
+            const core::SourceId ExistingId{static_cast<std::uint32_t>(Idx + 1U)};
+            const auto ExistingBuf = SrcMgr.findSource(ExistingId);
+            if (!ExistingBuf || !ExistingBuf->hasSourceText() || ExistingBuf->byteLength() != Table->ByteLen)
+            {
+                continue;
+            }
+            std::string NormExisting = ExistingBuf->name();
+            std::replace(NormExisting.begin(), NormExisting.end(), '\\', '/');
+            if (NormExisting != *RelPath && NormExisting != DisplayPath)
+            {
+                continue;
+            }
+            const std::string& LiveText = ExistingBuf->text();
+            const core::Sha256Digest LiveSha = core::sha256(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(LiveText.data()), LiveText.size()));
+            if (LiveSha == Table->ContentSha256)
+            {
+                if (ExistingBuf->lineStarts() != Table->LineStarts)
+                {
+                    return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "SourceFileLineTable line starts disagree with live source buffer '" + DisplayPath + "'", SourceLineTableRef.SectionKind, SourceLineTableRef.RecordIndex));
+                }
+                DecodedSourceFiles.emplace(SourceLineTableRef.RecordIndex, ExistingId);
+                return ExistingId;
+            }
+        }
+
+        auto Added = SrcMgr.addSourcelessLineTableBuffer(DisplayPath, static_cast<std::size_t>(Table->ByteLen), std::move(Table->LineStarts));
         if (!Added)
         {
             return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "SourceManager rejected SourceFileLineTable: " + Added.error().Message, SourceLineTableRef.SectionKind, SourceLineTableRef.RecordIndex));
@@ -1258,6 +1423,94 @@ namespace ink::inkmeta
         return It != DeclDetailRefs.end() ? std::optional<LocalRef>{It->second} : std::nullopt;
     }
 
+    PackageMetadataStore* PackageMetadataStore::findInDependencyClosureByBuildUuid(std::span<const std::uint8_t, 16> BuildUuid) const noexcept
+    {
+        std::vector<const PackageMetadataStore*> Queue;
+        std::unordered_set<const PackageMetadataStore*> Visited;
+        Queue.push_back(this);
+        Visited.insert(this);
+        for (std::size_t Head = 0U; Head < Queue.size(); ++Head)
+        {
+            const PackageMetadataStore* Cur = Queue[Head];
+            if (std::memcmp(Cur->buildUuid().data(), BuildUuid.data(), 16U) == 0)
+            {
+                return const_cast<PackageMetadataStore*>(Cur);
+            }
+            for (PackageMetadataStore* Dep : Cur->ResolvedDependencies)
+            {
+                if (Dep != nullptr && Visited.insert(Dep).second)
+                {
+                    Queue.push_back(Dep);
+                }
+            }
+        }
+        return nullptr;
+    }
+
+    std::expected<std::optional<std::uint64_t>, MetaError> PackageMetadataStore::findDeclContentVersion(LocalRef DeclHeaderRef) const
+    {
+        auto Rec = Reader->readRecord(DeclHeaderRef, MetaRecordKind::DeclHeader);
+        if (!Rec)
+        {
+            return std::unexpected(std::move(Rec.error()));
+        }
+        if (Rec->remaining() < 8U)
+        {
+            return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "truncated DeclHeader while reading ContentVersion", DeclHeaderRef.SectionKind, DeclHeaderRef.RecordIndex));
+        }
+        std::span<const std::uint8_t> AllBytes;
+        const std::size_t Total = Rec->remaining();
+        if (!Rec->readBytes(Total, AllBytes) || AllBytes.size() < 8U)
+        {
+            return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "failed reading DeclHeader ContentVersion", DeclHeaderRef.SectionKind, DeclHeaderRef.RecordIndex));
+        }
+        std::uint64_t Ver = 0ULL;
+        for (std::size_t I = 0U; I < 8U; ++I)
+        {
+            Ver |= static_cast<std::uint64_t>(AllBytes[AllBytes.size() - 8U + I]) << (I * 8U);
+        }
+        return Ver;
+    }
+
+    std::expected<std::unordered_map<std::uint32_t, std::uint64_t>, MetaError> PackageMetadataStore::readAllItemContentVersions() const
+    {
+        std::unordered_map<std::uint32_t, std::uint64_t> Out;
+        if (!Reader->hasSection(MetaSectionKind::Dependencies))
+        {
+            return Out;
+        }
+        const std::uint32_t Count = Reader->recordCount(MetaSectionKind::Dependencies);
+        for (std::uint32_t I = 0U; I < Count; ++I)
+        {
+            const LocalRef Ref{MetaSectionKind::Dependencies, I};
+            auto Kind = Reader->recordKind(Ref);
+            if (!Kind)
+            {
+                return std::unexpected(std::move(Kind.error()));
+            }
+            if (*Kind != MetaRecordKind::ItemContentVersion)
+            {
+                continue;
+            }
+            auto Rec = Reader->readRecord(Ref, MetaRecordKind::ItemContentVersion);
+            if (!Rec)
+            {
+                return std::unexpected(std::move(Rec.error()));
+            }
+            auto Ent = wire::readWireEntityRef(*Rec, *Reader, ArtifactPath, Ref.SectionKind, Ref.RecordIndex);
+            std::uint64_t Version = 0ULL;
+            if (!Ent || !Rec->readU64LE(Version) || !Rec->atEnd())
+            {
+                return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed ItemContentVersion record", Ref.SectionKind, Ref.RecordIndex));
+            }
+            if (Ent->isLocal() && Ent->LocalDeclRef.isValid())
+            {
+                Out[Ent->LocalDeclRef.RecordIndex] = Version;
+            }
+        }
+        return Out;
+    }
+
     std::optional<LocalRef> PackageMetadataStore::findDeclTemplateRef(LocalRef DeclHeaderRef) const noexcept
     {
         const auto It = DeclTemplateRefs.find(DeclHeaderRef.RecordIndex);
@@ -1294,6 +1547,17 @@ namespace ink::inkmeta
 
     std::expected<PackageMetadataStore*, MetaError> PackageStoreRegistry::loadAndRegisterPackage(std::string_view ExpectedPackageName, std::string_view FilePath, bool IsDirect)
     {
+        auto PathRes = toFsPath(FilePath, MetaIoStage::OpenInput);
+        if (!PathRes)
+        {
+            return std::unexpected(std::move(PathRes.error()));
+        }
+        std::error_code ExistEc;
+        if (!std::filesystem::exists(*PathRes, ExistEc))
+        {
+            return std::unexpected(makeIoStoreError(MetaIoStage::OpenInput, FilePath, "file does not exist", ExistEc ? ExistEc : std::make_error_code(std::errc::no_such_file_or_directory)));
+        }
+
         auto Lock = PublicationFileLock::acquire(FilePath);
         if (!Lock)
         {
@@ -1348,6 +1612,17 @@ namespace ink::inkmeta
 
     std::expected<PackageMetadataStore*, MetaError> PackageStoreRegistry::loadInspectionRoot(std::string_view FilePath)
     {
+        auto PathRes = toFsPath(FilePath, MetaIoStage::OpenInput);
+        if (!PathRes)
+        {
+            return std::unexpected(std::move(PathRes.error()));
+        }
+        std::error_code ExistEc;
+        if (!std::filesystem::exists(*PathRes, ExistEc))
+        {
+            return std::unexpected(makeIoStoreError(MetaIoStage::OpenInput, FilePath, "file does not exist", ExistEc ? ExistEc : std::make_error_code(std::errc::no_such_file_or_directory)));
+        }
+
         auto Lock = PublicationFileLock::acquire(FilePath);
         if (!Lock)
         {
@@ -1525,7 +1800,7 @@ namespace ink::inkmeta
         return Allocated;
     }
 
-    std::expected<std::uint32_t, MetaError> PackageStoreRegistry::resolveOrDecodeAttrRecordSlot(sema::SemaSession& Session, std::span<const std::uint8_t, 16> OriginBuildUuid, LocalRef OriginSlotRef)
+    std::expected<std::uint32_t, MetaError> PackageStoreRegistry::resolveOrDecodeAttrRecordSlot(sema::SemaSession& Session, std::span<const std::uint8_t, 16> OriginBuildUuid, LocalRef OriginSlotRef, const PackageMetadataStore* ScopeStore)
     {
         AttrRecordSlotOrigin Key;
         std::memcpy(Key.OriginBuildUuid.data(), OriginBuildUuid.data(), 16U);
@@ -1534,10 +1809,10 @@ namespace ink::inkmeta
         {
             return It->second;
         }
-        PackageMetadataStore* OriginStore = findPackageByBuildUuid(OriginBuildUuid);
+        PackageMetadataStore* OriginStore = ScopeStore != nullptr ? ScopeStore->findInDependencyClosureByBuildUuid(OriginBuildUuid) : findPackageByBuildUuid(OriginBuildUuid);
         if (OriginStore == nullptr)
         {
-            return std::unexpected(makeStoreError(MetaErrorKind::IncompatibleDependency, {}, "missing origin package for AttrRecordSlot"));
+            return std::unexpected(makeStoreError(MetaErrorKind::IncompatibleDependency, {}, "missing origin package for AttrRecordSlot in verified dependency closure"));
         }
         auto Rec = OriginStore->container().readRecord(OriginSlotRef, MetaRecordKind::AttrRecordSlot);
         if (!Rec)
@@ -1621,7 +1896,12 @@ namespace ink::inkmeta
             return std::unexpected(std::move(Status.error()));
         }
         PackageMetadataStore* Raw = Store.get();
-        StoresByPackageName[std::string(Raw->packageName())] = Raw;
+        const std::string Key(Raw->packageName());
+        if (const auto PrevIt = StoresByPackageName.find(Key); PrevIt != StoresByPackageName.end())
+        {
+            StagedPriorStores[Key] = PrevIt->second;
+        }
+        StoresByPackageName[Key] = Raw;
         OwnedStores.push_back(std::move(Store));
         return Raw;
     }
@@ -1631,7 +1911,15 @@ namespace ink::inkmeta
         const std::string Name(Store.packageName());
         if (const auto It = StoresByPackageName.find(Name); It != StoresByPackageName.end() && It->second == &Store)
         {
-            StoresByPackageName.erase(It);
+            if (const auto PriorIt = StagedPriorStores.find(Name); PriorIt != StagedPriorStores.end())
+            {
+                It->second = PriorIt->second;
+                StagedPriorStores.erase(PriorIt);
+            }
+            else
+            {
+                StoresByPackageName.erase(It);
+            }
         }
         OwnedStores.erase(std::remove_if(OwnedStores.begin(), OwnedStores.end(), [&](const std::unique_ptr<PackageMetadataStore>& Item)
                                          {

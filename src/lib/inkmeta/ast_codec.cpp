@@ -1602,7 +1602,7 @@ namespace ink::inkmeta::wire
             }
             if (!Cb.DecodeSubstitution)
             {
-                return frontend::ast::QuoteSubstitution{};
+                return std::unexpected(makeAstError(Cb, "unexpected Substitution Atom without DecodeSubstitution callback"));
             }
             return Cb.DecodeSubstitution(A.asQualified().OriginBuildUuid, A.asQualified().Ref, IsDynamicIdent);
         }
@@ -1674,12 +1674,16 @@ namespace ink::inkmeta::wire
                 }
                 return frontend::ast::BindingName{frontend::ast::cast<frontend::ast::DynamicIdentExpr>(*E), *Sp};
             }
-            auto N = decName(IdF->Value);
-            if (!N)
+            if (KindF->Value.asEnum() == "Identifier")
             {
-                return std::unexpected(std::move(N.error()));
+                auto N = decName(IdF->Value);
+                if (!N)
+                {
+                    return std::unexpected(std::move(N.error()));
+                }
+                return frontend::ast::BindingName{*N, *Sp};
             }
-            return frontend::ast::BindingName{*N, *Sp};
+            return std::unexpected(makeAstError(Cb, "unknown BindingName Kind"));
         }
 
         std::expected<frontend::ast::Argument, MetaError> AstDecoderContext::decArg(const WireAtom& A) const
@@ -2028,6 +2032,14 @@ namespace ink::inkmeta::wire
             {
                 return std::unexpected(makeAstError(Cb, "invalid DeclModifiers subfields"));
             }
+            if (!AsyncF->Value.asBool() && ASpanF->Value.Tag != AtomTag::Null)
+            {
+                return std::unexpected(makeAstError(Cb, "non-null AsyncSpan when IsAsync is false"));
+            }
+            if (!GenF->Value.asBool() && GSpanF->Value.Tag != AtomTag::Null)
+            {
+                return std::unexpected(makeAstError(Cb, "non-null GeneratorSpan when IsGenerator is false"));
+            }
             const frontend::ast::TemplateHeader* TplPtr = nullptr;
             if (TplF->Value.Tag == AtomTag::Record)
             {
@@ -2273,6 +2285,10 @@ namespace ink::inkmeta::wire
                     return std::unexpected(std::move(D.error()));
                 }
                 return frontend::ast::StmtInit::makeDecl(*D);
+            }
+            if (KindF->Value.asEnum() != "Stmts")
+            {
+                return std::unexpected(makeAstError(Cb, "unknown StmtInit Kind"));
             }
             const auto* SF = findField(A.asRecord(), "Stmts");
             if (!SF || SF->Value.Tag != AtomTag::Sequence)
@@ -2726,6 +2742,10 @@ namespace ink::inkmeta::wire
                     }
                     Raw.Payload = frontend::ast::QuoteCharPayload{static_cast<char32_t>(VF->Value.asUnsigned()), RF->Value.asBool()};
                 }
+                else if (PK != "None")
+                {
+                    return std::unexpected(makeAstError(Cb, "unknown QuoteRawToken PayloadKind"));
+                }
                 return frontend::ast::QuoteToken::makeRaw(*Sp, Raw);
             }
             if (K == "Splice" || K == "DynamicIdent" || K == "Substitution")
@@ -2864,12 +2884,16 @@ namespace ink::inkmeta::wire
                 }
                 return frontend::ast::ComptimeStmtBranch{frontend::ast::cast<frontend::ast::SpliceBlockStmt>(*S), *Sp};
             }
-            auto D = getDecl(NodeF->Value, false);
-            if (!D || !frontend::ast::isa<frontend::ast::SpliceDecl>(*D))
+            if (KindF->Value.asEnum() == "SpliceDecl")
             {
-                return std::unexpected(makeAstError(Cb, "invalid SpliceDecl"));
+                auto D = getDecl(NodeF->Value, false);
+                if (!D || !frontend::ast::isa<frontend::ast::SpliceDecl>(*D))
+                {
+                    return std::unexpected(makeAstError(Cb, "invalid SpliceDecl"));
+                }
+                return frontend::ast::ComptimeStmtBranch{frontend::ast::cast<frontend::ast::SpliceDecl>(*D), *Sp};
             }
-            return frontend::ast::ComptimeStmtBranch{frontend::ast::cast<frontend::ast::SpliceDecl>(*D), *Sp};
+            return std::unexpected(makeAstError(Cb, "unknown ComptimeStmtBranch Kind"));
         }
     } // namespace ast_detail
 
@@ -3006,5 +3030,453 @@ namespace ink::inkmeta::wire
             }
         }
         return Out;
+    }
+
+    void writeQuoteTokenTree(RecordPayloadWriter& Out, std::span<const frontend::ast::QuoteToken> Tokens, core::SourceId DefaultSource, const QuoteTokenEncodeCallbacks& Cb)
+    {
+        struct WriteFrame
+        {
+                std::span<const frontend::ast::QuoteToken> Slice;
+                std::size_t Index = 0U;
+        };
+
+        Out.writeULEB32(static_cast<std::uint32_t>(Tokens.size()));
+        std::vector<WriteFrame> Stack;
+        if (!Tokens.empty())
+        {
+            Stack.push_back({Tokens, 0U});
+        }
+        while (!Stack.empty())
+        {
+            auto& Top = Stack.back();
+            if (Top.Index >= Top.Slice.size())
+            {
+                Stack.pop_back();
+                continue;
+            }
+            const frontend::ast::QuoteToken& Tok = Top.Slice[Top.Index++];
+            const std::uint32_t PreOrd = Tok.raw() ? Tok.raw()->PrePruneOrdinal : (Tok.placeholder() ? Tok.placeholder()->PrePruneOrdinal : frontend::tokenizer::Token::InvalidPrePruneOrdinal);
+            Out.writeLocalRef(Cb.InternTokenOrigin(DefaultSource, Tok.span(), PreOrd));
+            switch (Tok.kind())
+            {
+            case frontend::ast::QuoteTokenKind::RawToken:
+                {
+                    const auto& Raw = *Tok.raw();
+                    Out.writeFramedString("RawToken");
+                    Out.writeFramedString(tokenKindWireName(Raw.Kind));
+                    if (const auto* N = std::get_if<core::Name>(&Raw.Payload))
+                    {
+                        Out.writeFramedString("Ident");
+                        Out.writeLocalRef(Cb.InternString(core::NamePool::instance().text(*N)));
+                    }
+                    else if (const auto* Num = std::get_if<frontend::ast::QuoteNumericPayload>(&Raw.Payload))
+                    {
+                        Out.writeFramedString("Numeric");
+                        Out.writeFramedString(numericBaseName(Num->Base));
+                        Out.writeLocalRef(Cb.InternBlob(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(Num->Raw.data()), Num->Raw.size())));
+                    }
+                    else if (const auto* Str = std::get_if<frontend::ast::QuoteStringPayload>(&Raw.Payload))
+                    {
+                        Out.writeFramedString("String");
+                        Out.writeFramedString(stringModeName(Str->Mode));
+                        Out.writeLocalRef(Cb.InternBlob(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(Str->Decoded.data()), Str->Decoded.size())));
+                    }
+                    else if (const auto* Ch = std::get_if<frontend::ast::QuoteCharPayload>(&Raw.Payload))
+                    {
+                        Out.writeFramedString("Char");
+                        Out.writeULEB32(static_cast<std::uint32_t>(Ch->Value));
+                        Out.writeBool(Ch->Raw);
+                    }
+                    else
+                    {
+                        Out.writeFramedString("None");
+                    }
+                    break;
+                }
+            case frontend::ast::QuoteTokenKind::DelimitedGroup:
+                {
+                    const auto& Grp = *Tok.group();
+                    Out.writeFramedString("Group");
+                    Out.writeFramedString(quoteDelimWireName(Grp.Delimiter));
+                    Out.writeLocalRef(Cb.InternTokenOrigin(DefaultSource, Grp.OpenSpan, Grp.OpenPrePruneOrdinal));
+                    Out.writeLocalRef(Cb.InternTokenOrigin(DefaultSource, Grp.CloseSpan, Grp.ClosePrePruneOrdinal));
+                    Out.writeULEB32(static_cast<std::uint32_t>(Grp.Children.size()));
+                    if (!Grp.Children.empty())
+                    {
+                        Stack.push_back({Grp.Children, 0U});
+                    }
+                    break;
+                }
+            case frontend::ast::QuoteTokenKind::SpliceBraceGroup:
+                {
+                    const auto& Grp = *Tok.group();
+                    Out.writeFramedString("SpliceBraceGroup");
+                    Out.writeLocalRef(Cb.InternTokenOrigin(DefaultSource, Grp.OpenSpan, Grp.OpenPrePruneOrdinal));
+                    Out.writeLocalRef(Cb.InternTokenOrigin(DefaultSource, Grp.CloseSpan, Grp.ClosePrePruneOrdinal));
+                    Out.writeULEB32(static_cast<std::uint32_t>(Grp.Children.size()));
+                    if (!Grp.Children.empty())
+                    {
+                        Stack.push_back({Grp.Children, 0U});
+                    }
+                    break;
+                }
+            case frontend::ast::QuoteTokenKind::EscapedSpliceGroup:
+                {
+                    const auto& Grp = *Tok.group();
+                    Out.writeFramedString("EscapedSpliceGroup");
+                    Out.writeFramedString(quoteDelimWireName(Grp.Delimiter));
+                    Out.writeLocalRef(Cb.InternTokenOrigin(DefaultSource, Grp.OpenSpan, Grp.OpenPrePruneOrdinal));
+                    Out.writeLocalRef(Cb.InternTokenOrigin(DefaultSource, Grp.CloseSpan, Grp.ClosePrePruneOrdinal));
+                    Out.writeULEB32(Grp.DollarCount);
+                    Out.writeBool(Grp.IsDynamicIdent);
+                    Out.writeULEB32(static_cast<std::uint32_t>(Grp.Children.size()));
+                    if (!Grp.Children.empty())
+                    {
+                        Stack.push_back({Grp.Children, 0U});
+                    }
+                    break;
+                }
+            case frontend::ast::QuoteTokenKind::Splice:
+            case frontend::ast::QuoteTokenKind::DynamicIdent:
+                {
+                    const auto& Ph = *Tok.placeholder();
+                    Out.writeFramedString(Tok.kind() == frontend::ast::QuoteTokenKind::Splice ? "Splice" : "DynamicIdent");
+                    const std::uint32_t ExprIdx = Cb.RegisterInterpolationExpr ? Cb.RegisterInterpolationExpr(Ph.Inner) : 0U;
+                    Out.writeULEB32(ExprIdx);
+                    Out.writeLocalRef(Cb.InternTokenOrigin(DefaultSource, Ph.DollarSpan, Ph.PrePruneOrdinal));
+                    break;
+                }
+            case frontend::ast::QuoteTokenKind::Substitution:
+                {
+                    const auto& Ph = *Tok.placeholder();
+                    Out.writeFramedString("Substitution");
+                    const auto Resolved = Cb.ResolveSubstitution ? Cb.ResolveSubstitution(Ph.Substitution) : std::nullopt;
+                    const std::array<std::uint8_t, 16> ZeroUuid{};
+                    Out.writeUuid(Resolved ? Resolved->OriginBuildUuid : ZeroUuid);
+                    Out.writeLocalRef(Resolved ? Resolved->Ref : LocalRef::null());
+                    Out.writeBool(Ph.IsDynamicIdent);
+                    Out.writeLocalRef(Cb.InternTokenOrigin(DefaultSource, Ph.DollarSpan, Ph.PrePruneOrdinal));
+                    break;
+                }
+            }
+        }
+    }
+
+    std::expected<std::vector<frontend::ast::QuoteToken>, MetaError> readQuoteTokenTree(RecordPayloadReader& In, frontend::ast::ASTContext& AstCtx, const QuoteTokenDecodeCallbacks& Cb, bool AllowPlaceholders)
+    {
+        auto MakeErr = [&](std::string Msg)
+        {
+            return makeWireError(Cb.ArtifactPath, std::move(Msg), Cb.Section, Cb.RecordIndex, In.cursor());
+        };
+        auto DecodeOrig = [&](LocalRef R) -> std::expected<frontend::ast::TokenOrigin, MetaError>
+        {
+            if (R.isNull())
+            {
+                return frontend::ast::TokenOrigin{};
+            }
+            if (!R.isValid())
+            {
+                return std::unexpected(MakeErr("invalid TokenOrigin ref in QuotePart"));
+            }
+            return Cb.DecodeTokenOrigin(R);
+        };
+
+        std::uint32_t RootCount = 0U;
+        if (!In.readULEB32(RootCount) || static_cast<std::uint64_t>(RootCount) * 8ULL > In.remaining())
+        {
+            return std::unexpected(MakeErr("invalid root QuotePart count"));
+        }
+
+        struct GroupFrame
+        {
+                bool IsRoot = false;
+                frontend::ast::QuoteTokenKind Kind = frontend::ast::QuoteTokenKind::DelimitedGroup;
+                core::SourceRange Span;
+                frontend::ast::QuoteGroupPayload Payload;
+                std::uint32_t Remaining = 0U;
+                std::vector<frontend::ast::QuoteToken> Children;
+        };
+
+        std::vector<GroupFrame> Stack;
+        std::uint64_t ReservedTailBytes = 0ULL;
+        constexpr std::uint64_t MinBytesPerPart = 8ULL;
+
+        GroupFrame Root;
+        Root.IsRoot = true;
+        Root.Remaining = RootCount;
+        Root.Children.reserve(std::min<std::uint32_t>(RootCount, 4096U));
+        if (RootCount == 0U)
+        {
+            return Root.Children;
+        }
+        ReservedTailBytes = static_cast<std::uint64_t>(RootCount - 1U) * MinBytesPerPart;
+        Stack.push_back(std::move(Root));
+
+        auto CommitPart = [&](frontend::ast::QuoteToken Tok) -> std::optional<std::vector<frontend::ast::QuoteToken>>
+        {
+            for (;;)
+            {
+                auto& Top = Stack.back();
+                Top.Children.push_back(Tok);
+                --Top.Remaining;
+                if (Top.Remaining > 0U)
+                {
+                    ReservedTailBytes -= MinBytesPerPart;
+                    return std::nullopt;
+                }
+                if (Top.IsRoot)
+                {
+                    return std::move(Top.Children);
+                }
+                Top.Payload.Children = AstCtx.copySpan(Top.Children);
+                Tok = frontend::ast::QuoteToken::makeGroup(Top.Kind, Top.Span, Top.Payload);
+                Stack.pop_back();
+            }
+        };
+
+        for (;;)
+        {
+            LocalRef OrigRef;
+            std::string Branch;
+            if (!In.readLocalRef(OrigRef) || !OrigRef.isWellFormed() || !In.readFramedString(Branch))
+            {
+                return std::unexpected(MakeErr("malformed QuotePart header"));
+            }
+            auto Orig = DecodeOrig(OrigRef);
+            if (!Orig)
+            {
+                return std::unexpected(std::move(Orig.error()));
+            }
+            if (Branch == "RawToken")
+            {
+                std::string TokKindStr;
+                std::string PayloadKind;
+                if (!In.readFramedString(TokKindStr) || !In.readFramedString(PayloadKind))
+                {
+                    return std::unexpected(MakeErr("malformed RawToken QuotePart"));
+                }
+                const auto TokKind = parseTokenKindWire(TokKindStr);
+                if (!TokKind)
+                {
+                    return std::unexpected(MakeErr("unknown TokenKind '" + TokKindStr + "' in QuotePart"));
+                }
+                frontend::ast::QuoteRawToken Raw;
+                Raw.Kind = *TokKind;
+                Raw.PrePruneOrdinal = Orig->PrePruneOrdinal;
+                if (PayloadKind == "Ident")
+                {
+                    LocalRef NRef;
+                    if (!In.readLocalRef(NRef) || !NRef.isValid())
+                    {
+                        return std::unexpected(MakeErr("invalid Ident ref in RawToken QuotePart"));
+                    }
+                    auto NStr = Cb.ReadString(NRef);
+                    if (!NStr)
+                    {
+                        return std::unexpected(std::move(NStr.error()));
+                    }
+                    Raw.Payload = core::NamePool::instance().intern(*NStr);
+                }
+                else if (PayloadKind == "Numeric")
+                {
+                    std::string BaseStr;
+                    LocalRef BlobRef;
+                    if (!In.readFramedString(BaseStr) || !In.readLocalRef(BlobRef) || !BlobRef.isValid())
+                    {
+                        return std::unexpected(MakeErr("malformed Numeric payload in RawToken QuotePart"));
+                    }
+                    const auto Base = parseNumericBase(BaseStr);
+                    auto Bytes = Cb.ReadBlob(BlobRef);
+                    if (!Base || !Bytes)
+                    {
+                        return std::unexpected(!Bytes ? std::move(Bytes.error()) : MakeErr("unknown NumericBase in QuotePart"));
+                    }
+                    Raw.Payload = frontend::ast::QuoteNumericPayload{*Base, AstCtx.copyString(std::string_view(reinterpret_cast<const char*>(Bytes->data()), Bytes->size()))};
+                }
+                else if (PayloadKind == "String")
+                {
+                    std::string ModeStr;
+                    LocalRef BlobRef;
+                    if (!In.readFramedString(ModeStr) || !In.readLocalRef(BlobRef) || !BlobRef.isValid())
+                    {
+                        return std::unexpected(MakeErr("malformed String payload in RawToken QuotePart"));
+                    }
+                    const auto Mode = parseStringMode(ModeStr);
+                    auto Bytes = Cb.ReadBlob(BlobRef);
+                    if (!Mode || !Bytes)
+                    {
+                        return std::unexpected(!Bytes ? std::move(Bytes.error()) : MakeErr("unknown StringMode in QuotePart"));
+                    }
+                    Raw.Payload = frontend::ast::QuoteStringPayload{*Mode, AstCtx.copyString(std::string_view(reinterpret_cast<const char*>(Bytes->data()), Bytes->size()))};
+                }
+                else if (PayloadKind == "Char")
+                {
+                    std::uint32_t Cp = 0U;
+                    bool IsRaw = false;
+                    if (!In.readULEB32(Cp) || !In.readBool(IsRaw))
+                    {
+                        return std::unexpected(MakeErr("malformed Char payload in RawToken QuotePart"));
+                    }
+                    Raw.Payload = frontend::ast::QuoteCharPayload{static_cast<char32_t>(Cp), IsRaw};
+                }
+                else if (PayloadKind != "None")
+                {
+                    return std::unexpected(MakeErr("unknown RawToken payload kind '" + PayloadKind + "'"));
+                }
+                if (auto Done = CommitPart(frontend::ast::QuoteToken::makeRaw(Orig->Span, Raw)))
+                {
+                    return std::move(*Done);
+                }
+            }
+            else if (Branch == "Group" || Branch == "SpliceBraceGroup" || Branch == "EscapedSpliceGroup")
+            {
+                frontend::ast::QuoteGroupPayload Grp;
+                frontend::ast::QuoteTokenKind GrpKind = frontend::ast::QuoteTokenKind::DelimitedGroup;
+                if (Branch == "Group")
+                {
+                    std::string DelimStr;
+                    if (!In.readFramedString(DelimStr))
+                    {
+                        return std::unexpected(MakeErr("missing Delimiter in Group QuotePart"));
+                    }
+                    const auto D = parseQuoteDelimWire(DelimStr);
+                    if (!D)
+                    {
+                        return std::unexpected(MakeErr("unknown QuoteDelimiterKind '" + DelimStr + "'"));
+                    }
+                    Grp.Delimiter = *D;
+                    GrpKind = frontend::ast::QuoteTokenKind::DelimitedGroup;
+                }
+                else if (Branch == "SpliceBraceGroup")
+                {
+                    Grp.Delimiter = frontend::ast::QuoteDelimiterKind::Brace;
+                    GrpKind = frontend::ast::QuoteTokenKind::SpliceBraceGroup;
+                }
+                else
+                {
+                    std::string DelimStr;
+                    if (!In.readFramedString(DelimStr))
+                    {
+                        return std::unexpected(MakeErr("missing Delimiter in EscapedSpliceGroup QuotePart"));
+                    }
+                    const auto D = parseQuoteDelimWire(DelimStr);
+                    if (!D)
+                    {
+                        return std::unexpected(MakeErr("unknown QuoteDelimiterKind '" + DelimStr + "'"));
+                    }
+                    Grp.Delimiter = *D;
+                    GrpKind = frontend::ast::QuoteTokenKind::EscapedSpliceGroup;
+                }
+                LocalRef OpenRef;
+                LocalRef CloseRef;
+                if (!In.readLocalRef(OpenRef) || !OpenRef.isWellFormed() || !In.readLocalRef(CloseRef) || !CloseRef.isWellFormed())
+                {
+                    return std::unexpected(MakeErr("malformed open/close origins in Group QuotePart"));
+                }
+                auto OpenOrig = DecodeOrig(OpenRef);
+                auto CloseOrig = DecodeOrig(CloseRef);
+                if (!OpenOrig || !CloseOrig)
+                {
+                    return std::unexpected(!OpenOrig ? std::move(OpenOrig.error()) : std::move(CloseOrig.error()));
+                }
+                Grp.OpenSpan = OpenOrig->Span;
+                Grp.OpenPrePruneOrdinal = OpenOrig->PrePruneOrdinal;
+                Grp.CloseSpan = CloseOrig->Span;
+                Grp.ClosePrePruneOrdinal = CloseOrig->PrePruneOrdinal;
+                if (Branch == "EscapedSpliceGroup")
+                {
+                    if (!In.readULEB32(Grp.DollarCount) || !In.readBool(Grp.IsDynamicIdent))
+                    {
+                        return std::unexpected(MakeErr("malformed EscapedSpliceGroup metadata"));
+                    }
+                }
+                std::uint32_t ChildCount = 0U;
+                const bool CountOk = In.readULEB32(ChildCount);
+                const std::uint64_t Needed = static_cast<std::uint64_t>(ChildCount) * MinBytesPerPart;
+                if (!CountOk || Needed > In.remaining() || In.remaining() - Needed < ReservedTailBytes)
+                {
+                    return std::unexpected(MakeErr("QuotePart group child count exceeds remaining bytes"));
+                }
+                if (ChildCount == 0U)
+                {
+                    if (auto Done = CommitPart(frontend::ast::QuoteToken::makeGroup(GrpKind, Orig->Span, Grp)))
+                    {
+                        return std::move(*Done);
+                    }
+                    continue;
+                }
+                GroupFrame ChildFrame;
+                ChildFrame.IsRoot = false;
+                ChildFrame.Kind = GrpKind;
+                ChildFrame.Span = Orig->Span;
+                ChildFrame.Payload = Grp;
+                ChildFrame.Remaining = ChildCount;
+                ChildFrame.Children.reserve(std::min<std::uint32_t>(ChildCount, 4096U));
+                ReservedTailBytes += static_cast<std::uint64_t>(ChildCount - 1U) * MinBytesPerPart;
+                Stack.push_back(std::move(ChildFrame));
+            }
+            else if (Branch == "Splice" || Branch == "DynamicIdent")
+            {
+                if (!AllowPlaceholders)
+                {
+                    return std::unexpected(MakeErr("unescaped Splice/DynamicIdent placeholder is forbidden inside ConstructedCodeFragment"));
+                }
+                std::uint32_t ExprIdx = 0U;
+                LocalRef DollarOrigRef;
+                if (!In.readULEB32(ExprIdx) || !In.readLocalRef(DollarOrigRef) || !DollarOrigRef.isWellFormed())
+                {
+                    return std::unexpected(MakeErr("malformed Splice/DynamicIdent QuotePart"));
+                }
+                auto DollarOrig = DecodeOrig(DollarOrigRef);
+                if (!DollarOrig)
+                {
+                    return std::unexpected(std::move(DollarOrig.error()));
+                }
+                const frontend::ast::Expr* InnerExpr = Cb.ResolveInterpolationExpr ? Cb.ResolveInterpolationExpr(ExprIdx) : nullptr;
+                if (InnerExpr == nullptr)
+                {
+                    return std::unexpected(MakeErr("out-of-range interpolation expression index in QuoteTemplate"));
+                }
+                const bool IsDyn = (Branch == "DynamicIdent");
+                const auto QK = IsDyn ? frontend::ast::QuoteTokenKind::DynamicIdent : frontend::ast::QuoteTokenKind::Splice;
+                if (auto Done = CommitPart(frontend::ast::QuoteToken::makePlaceholder(QK, Orig->Span, {InnerExpr, DollarOrig->Span, DollarOrig->PrePruneOrdinal, {}, IsDyn})))
+                {
+                    return std::move(*Done);
+                }
+            }
+            else if (Branch == "Substitution")
+            {
+                std::array<std::uint8_t, 16> OrigUuid{};
+                LocalRef SubRef;
+                bool IsDyn = false;
+                LocalRef DollarOrigRef;
+                if (!In.readUuid(OrigUuid) || !In.readLocalRef(SubRef) || !SubRef.isValid() || !In.readBool(IsDyn) || !In.readLocalRef(DollarOrigRef) || !DollarOrigRef.isWellFormed())
+                {
+                    return std::unexpected(MakeErr("malformed Substitution QuotePart"));
+                }
+                auto DollarOrig = DecodeOrig(DollarOrigRef);
+                if (!DollarOrig)
+                {
+                    return std::unexpected(std::move(DollarOrig.error()));
+                }
+                if (!Cb.DecodeSubstitution)
+                {
+                    return std::unexpected(MakeErr("missing DecodeSubstitution callback for Substitution QuotePart"));
+                }
+                auto Sub = Cb.DecodeSubstitution(OrigUuid, SubRef, IsDyn);
+                if (!Sub)
+                {
+                    return std::unexpected(std::move(Sub.error()));
+                }
+                if (auto Done = CommitPart(frontend::ast::QuoteToken::makePlaceholder(frontend::ast::QuoteTokenKind::Substitution, Orig->Span, {nullptr, DollarOrig->Span, DollarOrig->PrePruneOrdinal, *Sub, IsDyn})))
+                {
+                    return std::move(*Done);
+                }
+            }
+            else
+            {
+                return std::unexpected(MakeErr("unknown QuotePart branch '" + Branch + "'"));
+            }
+        }
     }
 } // namespace ink::inkmeta::wire

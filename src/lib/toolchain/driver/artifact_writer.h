@@ -56,7 +56,12 @@ namespace ink::toolchain::driver
             std::vector<std::filesystem::path> allNonDepInfoOutputs() const;
             void consume(const core::Diagnostic& Entry) override;
             void remapDiagnosticPath(core::Diagnostic& Error) const;
-            bool publish(std::vector<std::filesystem::path>& Files);
+            void discardStdoutBuffer() noexcept;
+            bool deliversToStdout() const noexcept
+            {
+                return StdoutOnly;
+            }
+            bool publish(std::vector<std::filesystem::path>& Files, std::string* OutStdoutText = nullptr);
 
         private:
             struct Entry
@@ -66,6 +71,7 @@ namespace ink::toolchain::driver
                     std::filesystem::path Output;
                     std::filesystem::path Directory;
                     bool Requested = true;
+                    bool ToStdout = false;
 
                     std::filesystem::path stagedPath() const
                     {
@@ -84,6 +90,8 @@ namespace ink::toolchain::driver
             core::DiagnosticEngine& Diagnostics;
             DeliveryPlan ProtectedInputs;
             std::vector<Entry> Entries;
+            bool StdoutOnly = false;
+            std::string StdoutBuffer;
     };
 } // namespace ink::toolchain::driver
 #endif

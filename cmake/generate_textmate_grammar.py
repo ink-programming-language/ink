@@ -105,7 +105,7 @@ def build_grammar() -> dict:
         raise ValueError(f"Keyword category drift: missing={sorted(missing)}, extra={sorted(extra)}")
 
     operator_symbols = [
-        s for s in symbols if s not in {"(", ")", "[", "]", "{", "}", ",", ";", ":", "."}
+        s for s in symbols if s not in {"(", ")", "[", "]", "{", "}", ",", ";", ":", ".", "_", "!in", "!is"}
     ]
     operator_symbols.sort(key=lambda s: (-len(s), s))
     operator_regex = "|".join(re.escape(s) for s in operator_symbols)
@@ -130,7 +130,6 @@ def build_grammar() -> dict:
                 "patterns": [
                     {"name": "comment.line.documentation.ink", "match": r"///(?!/).*$"},
                     {"name": "comment.line.double-slash.ink", "match": r"//.*$"},
-                    {"name": "comment.block.documentation.ink", "begin": r"/\*\*(?!\*)", "end": r"\*/"},
                     {"name": "comment.block.ink", "begin": r"/\*", "end": r"\*/"},
                 ]
             },
@@ -141,14 +140,14 @@ def build_grammar() -> dict:
             },
             "strings": {
                 "patterns": [
-                    {"name": "string.quoted.triple.raw.ink", "begin": r'[rR]"""', "end": r'"""'},
+                    {"name": "string.quoted.triple.raw.ink", "begin": r'(?<![\p{XID_Continue}_])[rR]"""', "end": r'"""'},
                     {
                         "name": "string.quoted.triple.ink",
                         "begin": r'"""',
                         "end": r'"""',
                         "patterns": [{"name": "constant.character.escape.ink", "match": r"\\."}],
                     },
-                    {"name": "string.quoted.double.raw.ink", "begin": r'[rR]"', "end": r'"'},
+                    {"name": "string.quoted.double.raw.ink", "begin": r'(?<![\p{XID_Continue}_])[rR]"', "end": r'"'},
                     {
                         "name": "string.quoted.double.ink",
                         "begin": r'"',
@@ -160,25 +159,29 @@ def build_grammar() -> dict:
             "chars": {
                 "patterns": [
                     {
+                        "name": "string.quoted.single.raw.ink",
+                        "match": r"(?<![\p{XID_Continue}_])[rR]'[^'\r\n]*'",
+                    },
+                    {
                         "name": "string.quoted.single.ink",
                         "begin": r"'",
                         "end": r"'",
                         "patterns": [{"name": "constant.character.escape.ink", "match": r"\\."}],
-                    }
+                    },
                 ]
             },
             "numbers": {
                 "patterns": [
-                    {"name": "constant.numeric.hex.ink", "match": r"\b0[xX][0-9A-Fa-f_]+\b"},
-                    {"name": "constant.numeric.binary.ink", "match": r"\b0[bB][01_]+\b"},
-                    {"name": "constant.numeric.octal.ink", "match": r"\b0[oO][0-7_]+\b"},
+                    {"name": "constant.numeric.hex.ink", "match": r"(?<![\p{XID_Continue}_])0[xX][0-9A-Fa-f]+(?![\p{XID_Continue}_])"},
+                    {"name": "constant.numeric.binary.ink", "match": r"(?<![\p{XID_Continue}_])0[bB][01]+(?![\p{XID_Continue}_])"},
+                    {"name": "constant.numeric.octal.ink", "match": r"(?<![\p{XID_Continue}_])0[oO][0-7]+(?![\p{XID_Continue}_])"},
                     {
                         "name": "constant.numeric.float.ink",
-                        "match": r"\b[0-9][0-9_]*\.[0-9][0-9_]*(?:[eE][+-]?[0-9_]+)?(?:f32|f64)?\b",
+                        "match": r"(?<![\p{XID_Continue}_])(?:[0-9]+\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+[eE][+-]?[0-9]+)(?![\p{XID_Continue}_])",
                     },
                     {
                         "name": "constant.numeric.integer.ink",
-                        "match": r"\b[0-9][0-9_]*(?:(?:i|u)(?:8|16|32|64|size)|f32|f64)?\b",
+                        "match": r"(?<![\p{XID_Continue}_])[0-9]+(?!(?:\.[0-9]|[\p{XID_Continue}_]))",
                     },
                 ]
             },
@@ -194,6 +197,8 @@ def build_grammar() -> dict:
             },
             "operators": {
                 "patterns": [
+                    {"name": "keyword.operator.ink", "match": r"!(?:in|is)(?![\p{XID_Continue}_])"},
+                    {"name": "keyword.operator.ink", "match": r"(?<![\p{XID_Continue}_])_(?![\p{XID_Continue}_])"},
                     {"name": "keyword.operator.ink", "match": operator_regex},
                 ]
             },

@@ -111,6 +111,59 @@ namespace ink::inkmeta
             }
         }
 
+        bool diagnosticArgMatchesType(const core::DiagnosticArgumentValue& Value, core::DiagnosticArgumentType Type) noexcept
+        {
+            switch (Type)
+            {
+            case core::DiagnosticArgumentType::Boolean:
+                return std::holds_alternative<bool>(Value);
+            case core::DiagnosticArgumentType::SignedInteger:
+                return std::holds_alternative<std::int64_t>(Value);
+            case core::DiagnosticArgumentType::UnsignedInteger:
+                return std::holds_alternative<std::uint64_t>(Value);
+            case core::DiagnosticArgumentType::Character:
+                return std::holds_alternative<char32_t>(Value);
+            case core::DiagnosticArgumentType::String:
+                return std::holds_alternative<std::string>(Value);
+            }
+            return false;
+        }
+
+        bool validateWarningArgsAgainstSchema(const core::DiagnosticMetadata& Meta, std::span<const core::DiagnosticArgument> Args) noexcept
+        {
+            if (Args.size() != Meta.Arguments.size())
+            {
+                return false;
+            }
+            for (const auto& Spec : Meta.Arguments)
+            {
+                std::size_t MatchCount = 0U;
+                for (const auto& Arg : Args)
+                {
+                    if (Arg.Name == Spec.Name)
+                    {
+                        if (!diagnosticArgMatchesType(Arg.Value, Spec.Type))
+                        {
+                            return false;
+                        }
+                        ++MatchCount;
+                    }
+                }
+                if (MatchCount != 1U)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        std::vector<std::string> canonicalizeFeatures(std::span<const std::string> Features)
+        {
+            std::vector<std::string> Out(Features.begin(), Features.end());
+            std::sort(Out.begin(), Out.end());
+            Out.erase(std::unique(Out.begin(), Out.end()), Out.end());
+            return Out;
+        }
     } // namespace
 
     struct DecodedBuildInputs : BuildInputSummary
@@ -238,6 +291,10 @@ namespace ink::inkmeta
                 if (!Rec->readFramedString(Pkg) || !Rec->readBool(Abs) || !Rec->readBool(OutIo))
                 {
                     return std::unexpected(makeDepError(MetaErrorKind::InvalidRecordPayload, Store.artifactPath(), "malformed BuildInputs PackageFileAccess"));
+                }
+                if (I > 0U && Out.PackageFileAccess.back().first >= Pkg)
+                {
+                    return std::unexpected(makeDepError(MetaErrorKind::InvalidRecordPayload, Store.artifactPath(), "BuildInputs PackageFileAccess entries must be strictly sorted without duplicates"));
                 }
                 Out.PackageFileAccess.emplace_back(std::move(Pkg), sema::PackageFilePermission{Abs, OutIo});
             }
@@ -400,11 +457,11 @@ namespace ink::inkmeta
         {
             return HandleMismatch("ABI/semantics version mismatch for package '" + M.PackageName + "'");
         }
-        if (IsSamePackageIncrementalReuse && M.ToolchainVer != core::DefaultInkVersion.toString())
+        if (IsSamePackageIncrementalReuse && (M.ToolchainVer != core::DefaultInkVersion.toString() || M.PackageSemVer != Session.options().PackageSemVer || M.Backend != Target.backend()))
         {
             return false;
         }
-        if (M.Arch != Target.arch() || M.OS != Target.os() || M.Backend != Target.backend() || M.AbiEnvironment != Target.abiEnvironment() || M.PointerBits != static_cast<std::uint32_t>(Target.pointerWidth()) || M.CIntBitWidth != Target.cIntBitWidth() || M.SupportsCVariadic != Target.supportsCVariadic() || M.MaxAlignment != Target.maxAlignment() || M.Order != Target.byteOrder())
+        if (M.Arch != Target.arch() || M.OS != Target.os() || M.AbiEnvironment != Target.abiEnvironment() || M.PointerBits != static_cast<std::uint32_t>(Target.pointerWidth()) || M.CIntBitWidth != Target.cIntBitWidth() || M.SupportsCVariadic != Target.supportsCVariadic() || M.MaxAlignment != Target.maxAlignment() || M.Order != Target.byteOrder())
         {
             return HandleMismatch("target configuration mismatch for package '" + M.PackageName + "'");
         }
@@ -422,11 +479,7 @@ namespace ink::inkmeta
                 return false;
             }
             const auto& CurPreproc = Session.preprocEnvDigest();
-            if (CurPreproc.has_value() != M.PreprocEnvDigest.has_value())
-            {
-                return false;
-            }
-            if (CurPreproc.has_value() && CurPreproc->Sha256 != *M.PreprocEnvDigest)
+            if (!CurPreproc.has_value() || !M.PreprocEnvDigest.has_value() || CurPreproc->Sha256 != *M.PreprocEnvDigest)
             {
                 return false;
             }
@@ -445,13 +498,19 @@ namespace ink::inkmeta
         {
             return false;
         }
+        const auto CurReq = Session.options().ComptimeFileRequest;
+        const auto SavedReq = Store.comptimeFileRequest();
+        if (SavedReq.AllowComptimeAbsIo != CurReq.AllowComptimeAbsIo || SavedReq.AllowComptimeOutsideIo != CurReq.AllowComptimeOutsideIo)
+        {
+            return false;
+        }
         // Adding a package or changing an edge from direct to transitive can change name lookup even if every old UUID is present.
         const auto Mounted = CurrentDependencies.stores().size() - (CurrentDependencies.findPackage(Store.packageName()) ? 1U : 0U);
         INK_RETURN_IF(Mounted != Store.dependentPackages().size(), false);
         for (const auto& Dep : Store.dependentPackages())
         {
             const PackageMetadataStore* Cur = CurrentDependencies.findPackage(Dep.PackageName);
-            if (Cur == nullptr || !std::ranges::equal(Cur->buildUuid(), Dep.BuildUuid) || CurrentDependencies.isDirectDependency(Dep.PackageName) != Dep.IsDirect)
+            if (Cur == nullptr || !std::ranges::equal(Cur->buildUuid(), Dep.BuildUuid) || CurrentDependencies.isDirectDependency(Dep.PackageName) != Dep.IsDirect || Dep.PackageSemVer != Cur->manifest().PackageSemVer)
             {
                 return false;
             }
@@ -501,6 +560,22 @@ namespace ink::inkmeta
         for (std::size_t I = 0U; I < SortedAccess.size(); ++I)
         {
             if (Saved.PackageFileAccess[I].first != SortedAccess[I].first || Saved.PackageFileAccess[I].second.AllowComptimeAbsIo != SortedAccess[I].second.AllowComptimeAbsIo || Saved.PackageFileAccess[I].second.AllowComptimeOutsideIo != SortedAccess[I].second.AllowComptimeOutsideIo)
+            {
+                return false;
+            }
+            const sema::PackageFilePermission Ceiling = [&]()
+            {
+                if (Saved.PackageFileAccess[I].first == Store.packageName())
+                {
+                    return Store.comptimeFileRequest();
+                }
+                if (const PackageMetadataStore* DepStore = CurrentDependencies.findPackage(Saved.PackageFileAccess[I].first))
+                {
+                    return DepStore->comptimeFileRequest();
+                }
+                return sema::PackageFilePermission{};
+            }();
+            if ((Saved.PackageFileAccess[I].second.AllowComptimeAbsIo && !Ceiling.AllowComptimeAbsIo) || (Saved.PackageFileAccess[I].second.AllowComptimeOutsideIo && !Ceiling.AllowComptimeOutsideIo))
             {
                 return false;
             }
@@ -582,7 +657,10 @@ namespace ink::inkmeta
                 return std::unexpected(makeDepError(MetaErrorKind::InvalidRecordPayload, Store.artifactPath(), "malformed ExternalFileDepRecord", Ref.SectionKind, Ref.RecordIndex));
             }
             const auto Kind = wire::parseFileReadKind(ReadKindStr);
-            INK_RETURN_IF(!Kind || Old.ReadSucceeded != HasDigest || (!Old.ReadSucceeded && Old.ContentSize != 0U) || !ResolvedPathRef.isValid(), false);
+            if (!Kind || Old.ReadSucceeded != HasDigest || (!Old.ReadSucceeded && Old.ContentSize != 0U) || (Old.ReadSucceeded && !ResolvedPathRef.isValid()) || (!Old.ReadSucceeded && !ResolvedPathRef.isWellFormed()))
+            {
+                return std::unexpected(makeDepError(MetaErrorKind::InvalidRecordPayload, Store.artifactPath(), "inconsistent ExternalFileDepRecord fields", Ref.SectionKind, Ref.RecordIndex));
+            }
             Old.ReadKind = *Kind;
             INK_TRY_ASSIGN(const auto BaseModule, Store.readUtf8String(BaseModuleRef));
             INK_TRY_ASSIGN(const auto Consumer, Store.readUtf8String(ConsumerRef));
@@ -590,7 +668,10 @@ namespace ink::inkmeta
             INK_TRY_ASSIGN(Old.ExecutingPackage, Store.readUtf8String(ExecPkgRef));
             INK_TRY_ASSIGN(Old.RawPath, Store.readUtf8String(RawPathRef));
             INK_TRY_ASSIGN(Old.BaseDirectory, Store.readUtf8String(BaseDirRef));
-            INK_TRY_ASSIGN(Old.ResolvedCanonicalPath, Store.readUtf8String(ResolvedPathRef));
+            if (!ResolvedPathRef.isNull())
+            {
+                INK_TRY_ASSIGN(Old.ResolvedCanonicalPath, Store.readUtf8String(ResolvedPathRef));
+            }
             const auto* BaseOwner = Old.SourcePackage == Store.packageName() ? &Store : CurrentDependencies.findPackage(Old.SourcePackage);
             INK_RETURN_IF(!BaseOwner || Store.packageName() != Old.ExecutingPackage, false);
             INK_TRY_ASSIGN(const bool KnownSource, HasModule(*BaseOwner, BaseModule));
@@ -598,6 +679,286 @@ namespace ink::inkmeta
             INK_RETURN_IF(!KnownSource || !KnownConsumer || !Session.sandboxFileReader().replayDependency(Old), false);
         }
         return true;
+    }
+
+    std::expected<bool, MetaError> InkMetaDependencyVerifier::verifyCachedQueryDependencies(PackageMetadataStore& Store, const sema::QueryKey& Key) const
+    {
+        const auto& Container = Store.container();
+        if (!Container.hasSection(MetaSectionKind::Dependencies))
+        {
+            return false;
+        }
+        const std::uint32_t DepCount = Container.recordCount(MetaSectionKind::Dependencies);
+        for (std::uint32_t I = 0U; I < DepCount; ++I)
+        {
+            const LocalRef Ref{MetaSectionKind::Dependencies, I};
+            auto RecKind = Container.recordKind(Ref);
+            if (!RecKind)
+            {
+                return std::unexpected(std::move(RecKind.error()));
+            }
+            if (*RecKind != MetaRecordKind::QueryResultDepRecord)
+            {
+                continue;
+            }
+            auto Rec = Container.readRecord(Ref, MetaRecordKind::QueryResultDepRecord);
+            if (!Rec)
+            {
+                return std::unexpected(std::move(Rec.error()));
+            }
+            std::string KindStr;
+            bool HasTargetDef = false;
+            if (!Rec->readFramedString(KindStr) || !Rec->readBool(HasTargetDef))
+            {
+                return std::unexpected(makeDepError(MetaErrorKind::InvalidRecordPayload, Store.artifactPath(), "malformed QueryResultDepRecord header", Ref.SectionKind, Ref.RecordIndex));
+            }
+            const auto ParsedKind = wire::parseQueryKind(KindStr);
+            if (!ParsedKind)
+            {
+                return std::unexpected(makeDepError(MetaErrorKind::InvalidRecordPayload, Store.artifactPath(), "unknown QueryKind in QueryResultDepRecord", Ref.SectionKind, Ref.RecordIndex));
+            }
+            hir::DefId TargetDef;
+            if (HasTargetDef)
+            {
+                auto TargetEnt = wire::readWireEntityRef(*Rec, Container, Store.artifactPath(), Ref.SectionKind, Ref.RecordIndex);
+                if (!TargetEnt)
+                {
+                    return std::unexpected(std::move(TargetEnt.error()));
+                }
+                auto Resolved = Store.resolveWireEntityRef(Session, *TargetEnt);
+                if (!Resolved)
+                {
+                    return std::unexpected(std::move(Resolved.error()));
+                }
+                TargetDef = *Resolved;
+            }
+            LocalRef TargetTypeRef;
+            LocalRef InstRef;
+            if (!Rec->readLocalRef(TargetTypeRef) || !TargetTypeRef.isWellFormed() || !Rec->readLocalRef(InstRef) || !InstRef.isWellFormed())
+            {
+                return std::unexpected(makeDepError(MetaErrorKind::InvalidRecordPayload, Store.artifactPath(), "malformed QueryResultDepRecord target refs", Ref.SectionKind, Ref.RecordIndex));
+            }
+            hir::TypeId TargetType;
+            if (!TargetTypeRef.isNull())
+            {
+                auto Ty = Store.decodeOrGetType(Session, TargetTypeRef);
+                if (!Ty)
+                {
+                    return std::unexpected(std::move(Ty.error()));
+                }
+                TargetType = *Ty;
+            }
+            const hir::MonomorphKey* InstKey = nullptr;
+            if (!InstRef.isNull())
+            {
+                auto Inst = Store.decodeOrGetMonomorphKey(Session, InstRef);
+                if (!Inst)
+                {
+                    return std::unexpected(std::move(Inst.error()));
+                }
+                InstKey = *Inst;
+            }
+
+            std::uint32_t EdgeCount = 0U;
+            if (!Rec->readULEB32(EdgeCount) || EdgeCount > Rec->remaining())
+            {
+                return std::unexpected(makeDepError(MetaErrorKind::InvalidRecordPayload, Store.artifactPath(), "malformed QueryResultDepRecord edge count", Ref.SectionKind, Ref.RecordIndex));
+            }
+            std::vector<std::pair<WireEntityRef, std::uint64_t>> DepItems;
+            DepItems.reserve(EdgeCount);
+            for (std::uint32_t E = 0U; E < EdgeCount; ++E)
+            {
+                auto DepEnt = wire::readWireEntityRef(*Rec, Container, Store.artifactPath(), Ref.SectionKind, Ref.RecordIndex);
+                std::uint64_t ExpectedVer = 0ULL;
+                if (!DepEnt || !Rec->readU64LE(ExpectedVer))
+                {
+                    return std::unexpected(!DepEnt ? std::move(DepEnt.error()) : makeDepError(MetaErrorKind::InvalidRecordPayload, Store.artifactPath(), "malformed QueryResultDepRecord edge", Ref.SectionKind, Ref.RecordIndex));
+                }
+                DepItems.emplace_back(std::move(*DepEnt), ExpectedVer);
+            }
+
+            std::uint32_t ProbeCount = 0U;
+            if (!Rec->readULEB32(ProbeCount) || ProbeCount > Rec->remaining())
+            {
+                return std::unexpected(makeDepError(MetaErrorKind::InvalidRecordPayload, Store.artifactPath(), "malformed QueryResultDepRecord probe count", Ref.SectionKind, Ref.RecordIndex));
+            }
+            struct SavedProbe
+            {
+                    std::string TargetMod;
+                    std::optional<std::string> ProbedName;
+                    sema::LookupProbeKind Kind = sema::LookupProbeKind::Name;
+                    bool Found = false;
+                    std::uint64_t ResultHash = 0ULL;
+            };
+            std::vector<SavedProbe> Probes;
+            Probes.reserve(ProbeCount);
+            for (std::uint32_t P = 0U; P < ProbeCount; ++P)
+            {
+                LocalRef ModRef;
+                LocalRef NameRef;
+                std::string PKindStr;
+                bool Found = false;
+                std::uint64_t ResHash = 0ULL;
+                if (!Rec->readLocalRef(ModRef) || !ModRef.isValid() || !Rec->readLocalRef(NameRef) || !NameRef.isWellFormed() || !Rec->readFramedString(PKindStr) || !Rec->readBool(Found) || !Rec->readU64LE(ResHash))
+                {
+                    return std::unexpected(makeDepError(MetaErrorKind::InvalidRecordPayload, Store.artifactPath(), "malformed QueryResultDepRecord probe", Ref.SectionKind, Ref.RecordIndex));
+                }
+                const auto PKind = wire::parseLookupProbeKind(PKindStr);
+                if (!PKind)
+                {
+                    return std::unexpected(makeDepError(MetaErrorKind::InvalidRecordPayload, Store.artifactPath(), "unknown LookupProbeKind in QueryResultDepRecord", Ref.SectionKind, Ref.RecordIndex));
+                }
+                auto ModStr = Store.readUtf8String(ModRef);
+                if (!ModStr)
+                {
+                    return std::unexpected(std::move(ModStr.error()));
+                }
+                std::optional<std::string> NameStr;
+                if (!NameRef.isNull())
+                {
+                    auto N = Store.readUtf8String(NameRef);
+                    if (!N)
+                    {
+                        return std::unexpected(std::move(N.error()));
+                    }
+                    NameStr = std::move(*N);
+                }
+                Probes.push_back({std::move(*ModStr), std::move(NameStr), *PKind, Found, ResHash});
+            }
+
+            std::uint32_t FileCount = 0U;
+            if (!Rec->readULEB32(FileCount) || static_cast<std::uint64_t>(FileCount) * LocalRefByteSize > Rec->remaining())
+            {
+                return std::unexpected(makeDepError(MetaErrorKind::InvalidRecordPayload, Store.artifactPath(), "malformed QueryResultDepRecord file dep count", Ref.SectionKind, Ref.RecordIndex));
+            }
+            std::vector<LocalRef> FileRefs;
+            FileRefs.reserve(FileCount);
+            for (std::uint32_t F = 0U; F < FileCount; ++F)
+            {
+                LocalRef FRef;
+                if (!Rec->readLocalRef(FRef) || !FRef.isValid() || FRef.SectionKind != MetaSectionKind::Dependencies)
+                {
+                    return std::unexpected(makeDepError(MetaErrorKind::InvalidRecordPayload, Store.artifactPath(), "malformed QueryResultDepRecord file dep ref", Ref.SectionKind, Ref.RecordIndex));
+                }
+                FileRefs.push_back(FRef);
+            }
+            if (!Rec->atEnd())
+            {
+                return std::unexpected(makeDepError(MetaErrorKind::InvalidRecordPayload, Store.artifactPath(), "trailing bytes in QueryResultDepRecord", Ref.SectionKind, Ref.RecordIndex));
+            }
+
+            if (*ParsedKind != Key.Kind || TargetDef != Key.TargetDef || TargetType != Key.TargetType || InstKey != Key.InstanceKey)
+            {
+                continue;
+            }
+
+            // Verify every recorded ItemContentVersion edge against current stores.
+            for (const auto& [DepEnt, ExpectedVer] : DepItems)
+            {
+                if (ExpectedVer == 0ULL)
+                {
+                    return false;
+                }
+                const PackageMetadataStore* OwnerStore = nullptr;
+                LocalRef DeclRef = LocalRef::null();
+                if (DepEnt.isLocal())
+                {
+                    OwnerStore = &Store;
+                    DeclRef = DepEnt.LocalDeclRef;
+                }
+                else
+                {
+                    const std::size_t DepIdx = static_cast<std::size_t>(DepEnt.DepPackageOrdinal - 1U);
+                    if (DepIdx >= Store.dependentPackages().size())
+                    {
+                        return false;
+                    }
+                    OwnerStore = CurrentDependencies.findPackage(Store.dependentPackages()[DepIdx].PackageName);
+                    if (OwnerStore == nullptr)
+                    {
+                        return false;
+                    }
+                    auto FoundRef = OwnerStore->findLocalDeclByStableKey(DepEnt.ModulePath, DepEnt.StableDeclKey);
+                    if (!FoundRef)
+                    {
+                        return false;
+                    }
+                    DeclRef = *FoundRef;
+                }
+                auto ActualVer = OwnerStore->findDeclContentVersion(DeclRef);
+                if (!ActualVer)
+                {
+                    return std::unexpected(std::move(ActualVer.error()));
+                }
+                if (!ActualVer->has_value() || **ActualVer != ExpectedVer)
+                {
+                    return false;
+                }
+            }
+
+            // Verify lookup probes against current session modules.
+            for (const auto& Probe : Probes)
+            {
+                const auto ModId = Session.findModuleByPath(Probe.TargetMod);
+                if (!ModId)
+                {
+                    if (Probe.Found)
+                    {
+                        return false;
+                    }
+                    continue;
+                }
+                auto* Mod = Session.getModule(*ModId);
+                if (Mod == nullptr)
+                {
+                    return false;
+                }
+                if (Probe.Kind == sema::LookupProbeKind::ExportName || Probe.Kind == sema::LookupProbeKind::Name)
+                {
+                    if (!Probe.ProbedName.has_value())
+                    {
+                        return std::unexpected(makeDepError(MetaErrorKind::InvalidRecordPayload, Store.artifactPath(), "Name/ExportName lookup probe missing name", Ref.SectionKind, Ref.RecordIndex));
+                    }
+                    const core::Name SymName = core::NamePool::instance().intern(*Probe.ProbedName);
+                    if (Probe.Kind == sema::LookupProbeKind::ExportName)
+                    {
+                        auto Decls = Mod->lookupExportedDecls(SymName);
+                        if (!Decls || (!Decls->empty()) != Probe.Found)
+                        {
+                            return false;
+                        }
+                    }
+                    else
+                    {
+                        auto Looked = Mod->lookupInModuleRootScope(SymName);
+                        const bool NowFound = Looked.has_value() && (!Looked->Decls.empty() || Looked->NamespaceNode != nullptr || Looked->AliasTargetModule.has_value());
+                        if (!Looked || NowFound != Probe.Found)
+                        {
+                            return false;
+                        }
+                    }
+                }
+                else if (Probe.Kind == sema::LookupProbeKind::Directory && Probe.ProbedName.has_value())
+                {
+                    auto Child = Mod->probeChildModule(core::NamePool::instance().intern(*Probe.ProbedName));
+                    if (!Child || Child->has_value() != Probe.Found)
+                    {
+                        return false;
+                    }
+                }
+            }
+
+            if (!FileRefs.empty())
+            {
+                auto FileOk = verifyExternalFileDependencies(Store, FileRefs);
+                if (!FileOk || !*FileOk)
+                {
+                    return FileOk;
+                }
+            }
+            return true;
+        }
+        return false;
     }
 
     std::expected<bool, MetaError> InkMetaDependencyVerifier::canReuseCodeArtifact(const PackageMetadataStore& Store, const BackendBuildKey& Backend, CompanionArtifactKind ArtifactKind) const
@@ -612,9 +973,76 @@ namespace ink::inkmeta
             return false;
         }
         const auto& Saved = **InputsOpt;
-        if (Saved.BackendDigest != Backend.canonicalDigest() || Saved.OptLevel != wire::optLevelName(Backend.OptLevel) || Saved.DebugInfo != wire::debugInfoLevelName(Backend.DebugInfo) || Saved.CodeModel != wire::codeModelName(Backend.CodeModel) || Saved.RelocModel != wire::relocModelName(Backend.RelocModel, Session.target()) || Saved.DisableFmaContraction != Backend.DisableFmaContraction || Saved.Cpu != Backend.Cpu || Saved.MachineFeatures != Backend.MachineFeatures)
+        if (Saved.BackendDigest != Backend.canonicalDigest() || Saved.OptLevel != wire::optLevelName(Backend.OptLevel) || Saved.DebugInfo != wire::debugInfoLevelName(Backend.DebugInfo) || Saved.CodeModel != wire::codeModelName(Backend.CodeModel) || Saved.RelocModel != wire::relocModelName(Backend.RelocModel, Session.target()) || Saved.DisableFmaContraction != Backend.DisableFmaContraction || Saved.Cpu != Backend.Cpu || canonicalizeFeatures(Saved.MachineFeatures) != canonicalizeFeatures(Backend.MachineFeatures))
         {
             return false;
+        }
+
+        // Verify ArtifactSymbolDepRecord dependency UUID bindings when present in Dependencies section.
+        const auto& Container = Store.container();
+        if (Container.hasSection(MetaSectionKind::Dependencies))
+        {
+            const std::uint32_t DepCount = Container.recordCount(MetaSectionKind::Dependencies);
+            for (std::uint32_t I = 1U; I < DepCount; ++I)
+            {
+                const LocalRef Ref{MetaSectionKind::Dependencies, I};
+                auto RecKind = Container.recordKind(Ref);
+                if (!RecKind)
+                {
+                    return std::unexpected(std::move(RecKind.error()));
+                }
+                if (*RecKind != MetaRecordKind::ArtifactSymbolDepRecord)
+                {
+                    continue;
+                }
+                auto Rec = Container.readRecord(Ref, MetaRecordKind::ArtifactSymbolDepRecord);
+                if (!Rec)
+                {
+                    return std::unexpected(std::move(Rec.error()));
+                }
+                LocalRef ArtRef;
+                std::uint32_t PkgDepCount = 0U;
+                if (!Rec->readLocalRef(ArtRef) || !ArtRef.isValid() || !Rec->readULEB32(PkgDepCount) || static_cast<std::uint64_t>(PkgDepCount) * (LocalRefByteSize + 16ULL) > Rec->remaining())
+                {
+                    return std::unexpected(makeDepError(MetaErrorKind::InvalidRecordPayload, Store.artifactPath(), "malformed ArtifactSymbolDepRecord header", Ref.SectionKind, Ref.RecordIndex));
+                }
+                for (std::uint32_t P = 0U; P < PkgDepCount; ++P)
+                {
+                    LocalRef PkgNameRef;
+                    std::array<std::uint8_t, 16> ExpectedUuid{};
+                    if (!Rec->readLocalRef(PkgNameRef) || !Rec->readUuid(ExpectedUuid))
+                    {
+                        return std::unexpected(makeDepError(MetaErrorKind::InvalidRecordPayload, Store.artifactPath(), "malformed ArtifactSymbolDepRecord package entry", Ref.SectionKind, Ref.RecordIndex));
+                    }
+                    auto PkgName = Store.readUtf8String(PkgNameRef);
+                    if (!PkgName)
+                    {
+                        return std::unexpected(std::move(PkgName.error()));
+                    }
+                    const PackageMetadataStore* CurDep = CurrentDependencies.findPackage(*PkgName);
+                    if (CurDep == nullptr || !std::ranges::equal(CurDep->buildUuid(), ExpectedUuid))
+                    {
+                        return false;
+                    }
+                }
+                std::uint32_t SymCount = 0U;
+                if (!Rec->readULEB32(SymCount) || static_cast<std::uint64_t>(SymCount) * LocalRefByteSize > Rec->remaining())
+                {
+                    return std::unexpected(makeDepError(MetaErrorKind::InvalidRecordPayload, Store.artifactPath(), "malformed ArtifactSymbolDepRecord symbol count", Ref.SectionKind, Ref.RecordIndex));
+                }
+                for (std::uint32_t S = 0U; S < SymCount; ++S)
+                {
+                    LocalRef SymRef;
+                    if (!Rec->readLocalRef(SymRef) || !SymRef.isValid())
+                    {
+                        return std::unexpected(makeDepError(MetaErrorKind::InvalidRecordPayload, Store.artifactPath(), "malformed ArtifactSymbolDepRecord symbol ref", Ref.SectionKind, Ref.RecordIndex));
+                    }
+                }
+                if (!Rec->atEnd())
+                {
+                    return std::unexpected(makeDepError(MetaErrorKind::InvalidRecordPayload, Store.artifactPath(), "trailing bytes in ArtifactSymbolDepRecord", Ref.SectionKind, Ref.RecordIndex));
+                }
+            }
         }
 
         const auto ManifestFs = toFsPath(Store.artifactPath());
@@ -685,6 +1113,15 @@ namespace ink::inkmeta
             if (!Kind)
             {
                 return std::unexpected(makeDepError(MetaErrorKind::InvalidRecordPayload, Store.artifactPath(), "unknown DiagnosticKind '" + W.KindName + "' in saved warnings"));
+            }
+            const core::DiagnosticMetadata& Meta = core::diagnosticMetadata(*Kind);
+            if (Meta.Domain != core::DiagnosticDomain::Semantic || Meta.DefaultSeverity != core::DiagnosticSeverity::Warning)
+            {
+                return std::unexpected(makeDepError(MetaErrorKind::InvalidRecordPayload, Store.artifactPath(), "saved diagnostic '" + W.KindName + "' is not a semantic warning"));
+            }
+            if (!validateWarningArgsAgainstSchema(Meta, W.Arguments))
+            {
+                return std::unexpected(makeDepError(MetaErrorKind::InvalidRecordPayload, Store.artifactPath(), "saved warning '" + W.KindName + "' arguments do not match diagnostic schema"));
             }
             core::SourceId SrcId;
             if (!W.SourceRef.isNull())

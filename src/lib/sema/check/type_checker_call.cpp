@@ -52,15 +52,26 @@ namespace ink::sema
                 return Err;
             }
         }
-        for (const auto& Arg : CallArgs)
+        std::vector<frontend::ast::Argument> ExpandedCallArgs;
+        std::vector<CheckedExprResult> PrecheckedCallArgs;
+        std::vector<bool> IsPrecheckedCallArg;
+        const bool HasPackCallArg = std::ranges::any_of(CallArgs, [](const frontend::ast::Argument& A)
+                                                        {
+                                                            return A.IsPackExpansion;
+                                                        });
+        if (HasPackCallArg)
         {
-            if (Arg.IsPackExpansion)
-            {
-                unsupportedSyntax(Arg.Span, "argument pack expansion");
-                return Err;
-            }
+            INK_RETURN_IF(!expandPackArguments(CallArgs, CurrentScope, ExpandedCallArgs, PrecheckedCallArgs, IsPrecheckedCallArg), Err);
+            CallArgs = ExpandedCallArgs;
         }
-        INK_RETURN_IF(TypeArgs.size() != Form.TypeArity || CallArgs.size() != Form.Arity || (!Form.AllowLabels && ((!TypeArgs.empty() && TypeArgs.front().Label) || CallArgs.front().Label)), errorExpr<core::DiagnosticKind::SemaInvalidCastForm>(Span, std::string(Name), "<arguments>"));
+        if (TypeArgs.size() != Form.TypeArity || CallArgs.size() != Form.Arity || (!Form.AllowLabels && ((!TypeArgs.empty() && TypeArgs.front().Label) || CallArgs.front().Label)))
+        {
+            if (Form.Kind == WellKnownItemKind::TypeOfSpecialForm)
+            {
+                return errorExpr<core::DiagnosticKind::SemaInvalidTypeofOperand>(Span, "typeof requires a single unlabeled expression argument");
+            }
+            return errorExpr<core::DiagnosticKind::SemaInvalidCastForm>(Span, std::string(Name), "<arguments>");
+        }
         if (Form.Kind == WellKnownItemKind::TypeOfSpecialForm)
         {
             // Discard all expression storage and cleanup actions together.
@@ -71,15 +82,13 @@ namespace ink::sema
             const auto& Arg = CallArgs.front();
             hir::HirArena Arena;
             hir::HirBuilder Builder(Arena, Table);
-            const auto Scope = Builder.beginFunction({.Signature = {.ReturnType = Table.builtinVoid()}, .Source = Active->Source, .Span = Arg.Span});
+            const auto Scope = Builder.beginFunction({.Signature = {.ReturnType = Table.builtinVoid()}, .IsComptimeOnly = Active->IsComptimeOnly, .Source = Active->Source, .Span = Arg.Span}, Active->Coroutine);
             ConstProgress Progress{.TypeOnly = true};
-            ActiveFuncState State{.OwnerDef = Active->OwnerDef, .InstanceKey = Active->InstanceKey, .OwnerModule = Active->OwnerModule, .Source = Active->Source, .ReceiverSlot = Active->ReceiverSlot, .ReceiverType = Active->ReceiverType, .LocalSlotsByDef = Active->LocalSlotsByDef, .ComptimeLocals = Active->ComptimeLocals, .CurrentCleanup = Scope, .Builder = &Builder, .Progress = &Progress};
-            State.ValuePacks = Active->ValuePacks;
-            State.ForwardParamModes = Active->ForwardParamModes;
+            ActiveFuncState State{.OwnerDef = Active->OwnerDef, .InstanceKey = Active->InstanceKey, .OwnerModule = Active->OwnerModule, .ExtensionDefinitionModule = Active->ExtensionDefinitionModule, .Source = Active->Source, .CurrentHygiene = Active->CurrentHygiene, .CurrentCallSiteHygiene = Active->CurrentCallSiteHygiene, .ReturnType = Active->ReturnType, .Coroutine = Active->Coroutine, .ReceiverSlot = Active->ReceiverSlot, .ReceiverType = Active->ReceiverType, .DefaultCaptures = Active->DefaultCaptures, .ClosureEnvSlot = Active->ClosureEnvSlot, .ClosureEnvType = Active->ClosureEnvType, .ClosureFields = Active->ClosureFields, .ClosureSelfCaptureIndex = Active->ClosureSelfCaptureIndex, .ClosureCaptureFieldByDef = Active->ClosureCaptureFieldByDef, .IsSpeculative = true, .IsComptimeOnly = Active->IsComptimeOnly, .IsExpansionConstant = Active->IsExpansionConstant, .ExpansionConstantContext = Active->ExpansionConstantContext, .InDeferBody = Active->InDeferBody, .LocalSlotsByDef = Active->LocalSlotsByDef, .ForwardParamModes = Active->ForwardParamModes, .AllocatedParamSlots = Active->AllocatedParamSlots, .AllocatedParamTypes = Active->AllocatedParamTypes, .AllocatedParamForwardModes = Active->AllocatedParamForwardModes, .ValuePacks = Active->ValuePacks, .ControlDepth = Active->ControlDepth, .ComptimeLocals = Active->ComptimeLocals, .CurrentCleanup = Scope, .Builder = &Builder, .Progress = &Progress};
             hir::TypeId Type;
             {
                 const ScopedValue Guard(Active, &State);
-                auto Operand = checkExpr(Arg.Value, CurrentScope);
+                auto Operand = (HasPackCallArg && !IsPrecheckedCallArg.empty() && IsPrecheckedCallArg.front()) ? std::move(PrecheckedCallArgs.front()) : checkExpr(Arg.Value, CurrentScope);
                 INK_RETURN_IF(Operand.isError(), Err);
                 INK_RETURN_IF(!Operand.overloads().empty(), errorExpr<core::DiagnosticKind::SemaInvalidTypeofOperand>(Arg.Span, "unresolved overload set"));
                 Operand = landUntypedToDefault(std::move(Operand), Arg.Span);
@@ -190,16 +199,23 @@ namespace ink::sema
 
             if (IsRuntimeHandle)
             {
+                const hir::TypeId RttiTy = Session.wellKnownNominalType(WellKnownItemKind::RuntimeTypeInfoStruct);
+                INK_RETURN_IF(!RttiTy.valid(), errorExpr<core::DiagnosticKind::SemaUndefinedSymbol>(Span, "std.builtin.RuntimeTypeInfo"));
                 if (!KnownTargetType.has_value())
                 {
-                    return errorExpr<core::DiagnosticKind::SemaRuntimeTypeInfoMissingReflect>(Arg.Span, "<dynamic type>");
+                    if (!Active->IsComptimeOnly)
+                    {
+                        return errorExpr<core::DiagnosticKind::SemaRuntimeTypeInfoMissingReflect>(Arg.Span, "<dynamic type>");
+                    }
+                    CheckedExprResult Out;
+                    Out.Type = RttiTy;
+                    Out.Payload = Active->Builder->buildComptimeTypeQuery(hir::ComptimeTypeQueryKind::RuntimeTypeInfo, TypeExprHir, RttiTy, Active->OwnerModule.Index, std::nullopt, Span);
+                    return Out;
                 }
                 if (!Session.typeHasReflectMetadata(*KnownTargetType))
                 {
                     return errorExpr<core::DiagnosticKind::SemaRuntimeTypeInfoMissingReflect>(Span, formatTypeName(Session, *KnownTargetType));
                 }
-                const hir::TypeId RttiTy = Session.wellKnownNominalType(WellKnownItemKind::RuntimeTypeInfoStruct);
-                INK_RETURN_IF(!RttiTy.valid(), errorExpr<core::DiagnosticKind::SemaUndefinedSymbol>(Span, "std.builtin.RuntimeTypeInfo"));
                 CheckedExprResult Out;
                 Out.Type = RttiTy;
                 Out.Payload = Active->Builder->buildComptimeTypeQuery(hir::ComptimeTypeQueryKind::RuntimeTypeInfo, TypeExprHir, RttiTy, Active->OwnerModule.Index, std::nullopt, Span);
@@ -424,7 +440,7 @@ namespace ink::sema
 
         if (Form.Kind == WellKnownItemKind::MoveSpecialForm)
         {
-            CheckedExprResult Operand = checkExpr(CallArgs[0].Value, CurrentScope, std::nullopt);
+            CheckedExprResult Operand = (HasPackCallArg && !IsPrecheckedCallArg.empty() && IsPrecheckedCallArg.front()) ? std::move(PrecheckedCallArgs.front()) : checkExpr(CallArgs[0].Value, CurrentScope, std::nullopt);
             INK_RETURN_IF(Operand.isError(), Err);
             INK_RETURN_IF(!Operand.expression(), errorExpr<core::DiagnosticKind::SemaMoveNonMovablePlace>(Span, "untyped expression"));
             const auto& Type = Session.typeTable().get(Operand.Type);
@@ -440,6 +456,7 @@ namespace ink::sema
                 {
                     Operand.RedundantMove = Span;
                 }
+                Operand.IsExplicitMove = true;
                 return Operand;
             }
             if (Operand.expression()->kind() == hir::HirExprKind::SlotRef)
@@ -447,6 +464,7 @@ namespace ink::sema
                 const auto* Ref = hir::cast<hir::HirSlotRefExpr>(Operand.expression());
                 CheckedExprResult Out;
                 Out.Type = Operand.Type;
+                Out.IsExplicitMove = true;
                 Out.Payload = Active->Builder->buildMoveSlot(Ref->Slot, Operand.Type, Span);
                 return Out;
             }
@@ -461,9 +479,11 @@ namespace ink::sema
                     INK_RETURN_IF(Info && (Info->MoveAssign.MethodDef == Active->OwnerDef || Info->CopyAssign.MethodDef == Active->OwnerDef), errorExpr<core::DiagnosticKind::SemaAssignmentLifetimeViolation>(Span));
                 }
             }
-            INK_RETURN_IF(!Manual || Place->isUnalignedPacked() || Operand.Category != hir::PlaceCategory::MutablePlace, errorExpr<core::DiagnosticKind::SemaMoveNonMovablePlace>(Span, "a place without mutable storage"));
+            INK_RETURN_IF(Place->isUnalignedPacked(), errorExpr<core::DiagnosticKind::SemaPackedUnalignedAccessForbidden>(Span, formatTypeName(Session, Operand.Type), "moving from a packed unaligned field requires natural alignment"));
+            INK_RETURN_IF(!Manual || Operand.Category != hir::PlaceCategory::MutablePlace, errorExpr<core::DiagnosticKind::SemaMoveNonMovablePlace>(Span, "a place without mutable storage"));
             CheckedExprResult Out;
             Out.Type = Operand.Type;
+            Out.IsExplicitMove = true;
             Out.Payload = Active->Builder->buildMovePlace(Place, Operand.Type, Span);
             return Out;
         }
@@ -520,18 +540,31 @@ namespace ink::sema
         // Cross-class untyped scalar conversion: cast[f64](1) or cast[i32](3.7) lands untyped operand to default first.
         if (Form.Kind == WellKnownItemKind::CastSpecialForm)
         {
-            if (TargetInfo.Kind == hir::SemTypeKind::Nominal && TargetType != Operand.Type && !Operand.IsDivergent && !hir::hasTypeFlag(TargetInfo.Flags, hir::TypeFlags::IsOpaqueFfi | hir::TypeFlags::IsInterface))
+            if ((TargetInfo.Kind == hir::SemTypeKind::Nominal || TargetInfo.Kind == hir::SemTypeKind::NominalInstance) && TargetType != Operand.Type && !Operand.IsDivergent && !hir::hasTypeFlag(TargetInfo.Flags, hir::TypeFlags::IsOpaqueFfi | hir::TypeFlags::IsInterface))
             {
                 // Keep exact literals until overload resolution. The protocol
                 // is target-side only and never participates in implicit casts.
                 const CheckedExprResult Base{.Type = TargetType};
                 constexpr std::string_view Method = protocolName(ProtocolMethod::CastFrom);
-                const auto Methods = lookupMethods(Base, core::NamePool::instance().intern(Method), Span, true);
+                const core::Name CastMethodName = core::NamePool::instance().intern(Method);
+                CandidateHosts CastHosts;
+                const auto Methods = lookupMethods(Base, CastMethodName, Span, true);
+                auto ExtLayers = lookupExtendMethodLayers(TargetType, hir::PlaceCategory::MutablePlace, CastMethodName, Span, true, nullptr, &CastHosts);
+                std::vector<std::vector<hir::DefId>> CastLayers;
+                if (!Methods.empty())
+                {
+                    CastLayers.push_back(Methods);
+                }
+                for (auto& L : ExtLayers)
+                {
+                    CastLayers.push_back(std::move(L));
+                }
                 const auto Invalid = [&]()
                 {
                     Session.diagEmitter().reportError<core::DiagnosticKind::SemaIllegalCastConversion>(Active->Source, Span, formatTypeName(Session, Operand.Type), formatTypeName(Session, TargetType), Name);
                 };
-                const auto Plan = Overloads.resolveDirectCall(Method, Methods, CallArgs, {&Operand, 1U}, Active->IsComptimeOnly, Active->Source, Span, true, nullptr, {}, Invalid);
+                const GenericCallContext CastGenCtx{.CallScope = CurrentScope, .DefaultHostInstance = TargetInfo.InstanceKey, .HostInstances = &CastHosts};
+                const auto Plan = Overloads.resolveLayeredCall(Method, CastLayers, CallArgs, {&Operand, 1U}, Active->IsComptimeOnly, Active->Source, Span, true, nullptr, {}, Invalid, &CastGenCtx);
                 INK_RETURN_IF(!Plan || Plan->Detail->Signature.CanonicalSig.ReturnType != TargetType, Err);
                 return buildProtocolCall(*Plan, Base, CallArgs, {&Operand, 1U}, Span, false);
             }
@@ -546,9 +579,10 @@ namespace ink::sema
             INK_RETURN_IF(Operand.isError(), Err);
         }
 
+        const bool InGenericInst = Active->InstanceKey != nullptr;
         if (Form.Kind == WellKnownItemKind::CheckCastSpecialForm)
         {
-            const auto Action = Conv.checkCheckedCast(TargetType, Operand, Active->Source, Span);
+            const auto Action = Conv.checkCheckedCast(TargetType, Operand, Active->Source, Span, InGenericInst);
             INK_RETURN_IF(!Action.has_value(), Err);
             if (*Action == CheckedCastAction::Identity)
             {
@@ -560,7 +594,7 @@ namespace ink::sema
             Checked.Payload = Active->Builder->buildCheckCast(Operand.expression(), TargetType, Span);
             return Checked;
         }
-        const auto Action = Conv.checkExplicitCast(Form, TargetType, Operand, Active->Source, Span);
+        const auto Action = Conv.checkExplicitCast(Form, TargetType, Operand, Active->Source, Span, InGenericInst);
         INK_RETURN_IF(!Action, Err);
         if (Operand.Type == TargetType && std::holds_alternative<IdentityConversion>(*Action) && Operand.Category != hir::PlaceCategory::Rvalue)
         {
@@ -835,13 +869,26 @@ namespace ink::sema
                 const hir::DefId ClosureDef = ClosureInfo.NominalDef;
                 const auto* Detail = Session.findFunctionDetail(ClosureDef, ClosureInfo.InstanceKey);
                 INK_RETURN_IF(!Detail, Err);
-                const auto EnvRefType = Session.typeTable().internReference(ClosureVal.Type, hir::Qualifier::Const);
-                const auto* EnvRef = bindReference(std::move(ClosureVal), EnvRefType, ReferenceUse::Argument, Expr.Callee->getSourceRange());
-                INK_RETURN_IF(!EnvRef, Err);
+                const hir::HirExpr* EnvArg = nullptr;
+                if (Lambda->IsAsync)
+                {
+                    if (!isCopyConstructible(ClosureVal.Type, Expr.Callee->getSourceRange()))
+                    {
+                        return errorExpr<core::DiagnosticKind::SemaAsyncClosureNotCopyable>(Expr.Callee->getSourceRange(), "async lambda", "closure environment is not copyable");
+                    }
+                    EnvArg = initializeOwnedValue(ClosureVal, Expr.Callee->getSourceRange());
+                    INK_RETURN_IF(!EnvArg, Err);
+                }
+                else
+                {
+                    const auto EnvRefType = Session.typeTable().internReference(ClosureVal.Type, hir::Qualifier::Const);
+                    EnvArg = bindReference(std::move(ClosureVal), EnvRefType, ReferenceUse::Argument, Expr.Callee->getSourceRange());
+                    INK_RETURN_IF(!EnvArg, Err);
+                }
 
                 const auto Span = Expr.getSourceRange();
                 const GenericCallContext ClosureContext{.CallScope = CurrentScope, .DefaultHostInstance = ClosureInfo.InstanceKey};
-                const auto Plan = Overloads.resolveDirectCall("<lambda>", std::span(&ClosureDef, 1U), Arguments, IifeArgs, Active->IsComptimeOnly, Active->Source, Span, true, EnvRef, {}, {}, &ClosureContext);
+                const auto Plan = Overloads.resolveDirectCall("<lambda>", std::span(&ClosureDef, 1U), Arguments, IifeArgs, Active->IsComptimeOnly, Active->Source, Span, true, EnvArg, {}, {}, &ClosureContext);
                 INK_RETURN_IF(!Plan, Err);
                 std::vector<const hir::HirExpr*> OrderedArgs;
                 OrderedArgs.reserve(std::max(Plan->Arguments.size(), Plan->ParamToEvalOrderMap.size()));
@@ -857,16 +904,16 @@ namespace ink::sema
                     if (ParamMap[P] == DirectCallPlan::UseDefault)
                     {
                         const auto* ClosureHdr = Session.findLoadedDeclHeader(ClosureDef);
-                        INK_RETURN_IF(!ClosureHdr || !ensureDefaultChecked(*ClosureHdr, *Detail, P, EnvRef), Err);
+                        INK_RETURN_IF(!ClosureHdr || !ensureDefaultChecked(*ClosureHdr, *Detail, P, EnvArg), Err);
                         const LintSnapshotGuard Replay(Session.lintScopes(), Session.context().lintRegistry().allActiveBitsMask());
-                        const auto* Val = evaluateDefaultArgument(*ClosureHdr, Detail->Signature.Params[P], EnvRef);
+                        const auto* Val = evaluateDefaultArgument(*ClosureHdr, Detail->Signature.Params[P], EnvArg);
                         INK_RETURN_IF(!Val, Err);
                         ParamMap[P] = static_cast<std::uint32_t>(OrderedArgs.size());
                         OrderedArgs.push_back(Val);
                     }
                 }
                 hir::HirCallDesc Desc;
-                Desc.Target = hir::HirDirectCallTarget{ClosureDef, ClosureInfo.InstanceKey, EnvRef};
+                Desc.Target = hir::HirDirectCallTarget{ClosureDef, ClosureInfo.InstanceKey, EnvArg};
                 Desc.ResultType = Detail->Signature.CanonicalSig.ReturnType;
                 Desc.IsNoReturn = Detail->IsNoReturn;
                 Desc.OrderedEvalArgs = OrderedArgs;
@@ -1000,16 +1047,104 @@ namespace ink::sema
             }
             return checkAggregateConstruction(InstType, Expr.Args, CurrentScope, Span);
         }
+        const auto* MemberTarget = frontend::ast::dynCast<frontend::ast::MemberAccessExpr>(Target);
+        auto NotifyCommittedMember = [&](const CheckedExprResult& CallOut, const hir::HirCallDesc* CallDesc = nullptr)
+        {
+            if (MemberObserver == nullptr || MemberTarget == nullptr || CallOut.isError() || Session.diagEmitter().inSfinaeTrap())
+            {
+                return;
+            }
+            const core::Name MemberName = MemberTarget->Member.isIdentifier() ? MemberTarget->Member.identifier() : core::NAME_None;
+            const hir::MonomorphKey* HostInst = Callee.HostInstanceKey;
+            CheckedExprResult RecvVal;
+            if (Callee.Receiver != nullptr)
+            {
+                RecvVal.Type = Callee.Receiver->type();
+                RecvVal.Category = Callee.Receiver->category();
+                RecvVal.Payload = Callee.Receiver;
+            }
+            else if (Callee.QualifiedReceiverType.valid())
+            {
+                RecvVal.Type = Callee.QualifiedReceiverType;
+            }
+            else
+            {
+                RecvVal = Callee;
+            }
+            std::optional<hir::DefId> TargetDef;
+            std::optional<hir::HirIntrinsicKind> Intrinsic;
+            DirectCallPlan SynthesizedPlan;
+            const DirectCallPlan* PlanPtr = nullptr;
+            if (CallDesc != nullptr)
+            {
+                if (const auto* Direct = std::get_if<hir::HirDirectCallTarget>(&CallDesc->Target))
+                {
+                    TargetDef = Direct->Callee;
+                    if (Direct->Instance != nullptr)
+                    {
+                        HostInst = Direct->Instance;
+                    }
+                    SynthesizedPlan.Header = Session.findLoadedDeclHeader(Direct->Callee);
+                    SynthesizedPlan.Detail = Session.findFunctionDetail(Direct->Callee, Direct->Instance);
+                    SynthesizedPlan.ProbedReturnType = CallDesc->ResultType;
+                    PlanPtr = &SynthesizedPlan;
+                }
+                else if (const auto* Intr = std::get_if<hir::HirIntrinsicCallTarget>(&CallDesc->Target))
+                {
+                    Intrinsic = Intr->Kind;
+                    if (Intr->DirectCallee.valid())
+                    {
+                        TargetDef = Intr->DirectCallee;
+                    }
+                    if (Intr->CalleeInstance != nullptr)
+                    {
+                        HostInst = Intr->CalleeInstance;
+                    }
+                }
+            }
+            else if (CallOut.expression() != nullptr && CallOut.expression()->kind() == hir::HirExprKind::Call)
+            {
+                const auto* CallExprNode = hir::cast<hir::HirCallExpr>(CallOut.expression());
+                if (const auto* Direct = CallExprNode->directTarget())
+                {
+                    TargetDef = Direct->Callee;
+                    if (Direct->Instance != nullptr)
+                    {
+                        HostInst = Direct->Instance;
+                    }
+                    SynthesizedPlan.Header = Session.findLoadedDeclHeader(Direct->Callee);
+                    SynthesizedPlan.Detail = Session.findFunctionDetail(Direct->Callee, Direct->Instance);
+                    SynthesizedPlan.ProbedReturnType = CallExprNode->type();
+                    PlanPtr = &SynthesizedPlan;
+                }
+                else if (const auto* Intr = CallExprNode->intrinsicTarget())
+                {
+                    Intrinsic = Intr->Kind;
+                    if (Intr->DirectCallee.valid())
+                    {
+                        TargetDef = Intr->DirectCallee;
+                    }
+                    if (Intr->CalleeInstance != nullptr)
+                    {
+                        HostInst = Intr->CalleeInstance;
+                    }
+                }
+            }
+            MemberObserver->onCommittedAccess(Session, Active->Source, *MemberTarget, MemberName, HostInst, RecvVal, RecvVal, TargetDef, PlanPtr, Intrinsic);
+        };
         if (const auto* Method = std::get_if<CheckedExprResult::PointerMethod>(&Callee.Payload))
         {
             INK_RETURN_IF(Sub, errorExpr<core::DiagnosticKind::SemaNoMatchingOverload>(Span, "pointer method", "unexpected type arguments"));
-            return checkPointerMethod(Callee, *Method, Expr, CurrentScope);
+            auto PtrOut = checkPointerMethod(Callee, *Method, Expr, CurrentScope);
+            NotifyCommittedMember(PtrOut);
+            return PtrOut;
         }
         // Only the member selection denotes a pending explicit destructor.
         // Its completed call also carries ExplicitDeinit, but produces void.
-        if (frontend::ast::dynCast<frontend::ast::MemberAccessExpr>(Target) && Callee.expression() && Callee.expression()->kind() == hir::HirExprKind::ExplicitDeinit)
+        if (MemberTarget && Callee.expression() && Callee.expression()->kind() == hir::HirExprKind::ExplicitDeinit)
         {
             INK_RETURN_IF(Sub || !Expr.Args.empty(), errorExpr<core::DiagnosticKind::SemaNoMatchingOverload>(Span, protocolName(ProtocolMethod::Deinit), "explicit destruction takes no arguments"));
+            NotifyCommittedMember(Callee);
             return Callee;
         }
         if (Callee.ConstValue && Callee.Type == Session.typeTable().builtinMetaType())
@@ -1040,35 +1175,85 @@ namespace ink::sema
                     Call.ResultType = Sig.ReturnType;
                     Call.Span = Span;
                     enqueueIfInstantiated(Method, Key, Span);
-                    return callResult(Call);
+                    auto Out = callResult(Call);
+                    NotifyCommittedMember(Out, &Call);
+                    return Out;
                 }
             }
             if (const auto Kind = Session.wellKnownItems().identify(Callee.overloads().front()))
             {
                 if (*Kind == WellKnownItemKind::SliceFromRawParts || *Kind == WellKnownItemKind::MutSliceFromRawParts)
                 {
-                    INK_RETURN_IF(Sub || Expr.Args.size() != 2U || !Callee.QualifiedReceiverType.valid(), errorExpr<core::DiagnosticKind::SemaNoMatchingOverload>(Span, "fromRawParts", "expected (data, count) arguments"));
+                    INK_RETURN_IF(Sub || Expr.Args.size() != 2U || !Callee.QualifiedReceiverType.valid(), errorExpr<core::DiagnosticKind::SemaNoMatchingOverload>(Span, "fromRawParts", "expected (ptr, len) arguments"));
                     const hir::TypeId SliceTy = Callee.QualifiedReceiverType;
                     const auto& SliceInfo = Session.typeTable().get(SliceTy);
                     const hir::TypeId PtrTy = Session.typeTable().internPointer(SliceInfo.ElementType, SliceInfo.IsConstQual ? hir::Qualifier::Const : hir::Qualifier::Mut);
                     const hir::TypeId USizeTy = Session.typeTable().builtinSizeInt(hir::Signedness::Unsigned);
-                    auto PtrArg = finalizeUntypedOrConvert(checkExpr(Expr.Args[0].Value, CurrentScope, PtrTy, ExprUse::Argument), PtrTy, Expr.Args[0].Span);
-                    auto LenArg = finalizeUntypedOrConvert(checkExpr(Expr.Args[1].Value, CurrentScope, USizeTy, ExprUse::Argument), USizeTy, Expr.Args[1].Span);
-                    INK_RETURN_IF(PtrArg.isError() || LenArg.isError() || !PtrArg.expression() || !LenArg.expression(), Err);
-                    const std::array ArgsArr{PtrArg.expression(), LenArg.expression()};
-                    constexpr std::array MapArr{0U, 1U};
+                    // Support positional and named arguments (ptr=, len=) while preserving source evaluation order.
+                    std::optional<std::uint32_t> PtrEvalIdx;
+                    std::optional<std::uint32_t> LenEvalIdx;
+                    bool SawNamed = false;
+                    for (std::uint32_t I = 0U; I < 2U; ++I)
+                    {
+                        const auto& Arg = Expr.Args[I];
+                        if (Arg.Label.has_value())
+                        {
+                            SawNamed = true;
+                            const std::string_view LabelText = core::NamePool::instance().text(Arg.Label->identifier());
+                            if (LabelText == "ptr")
+                            {
+                                INK_RETURN_IF(PtrEvalIdx.has_value(), errorExpr<core::DiagnosticKind::SemaNoMatchingOverload>(Arg.Span, "fromRawParts", "duplicate named argument 'ptr'"));
+                                PtrEvalIdx = I;
+                            }
+                            else if (LabelText == "len")
+                            {
+                                INK_RETURN_IF(LenEvalIdx.has_value(), errorExpr<core::DiagnosticKind::SemaNoMatchingOverload>(Arg.Span, "fromRawParts", "duplicate named argument 'len'"));
+                                LenEvalIdx = I;
+                            }
+                            else
+                            {
+                                return errorExpr<core::DiagnosticKind::SemaNoMatchingOverload>(Arg.Span, "fromRawParts", "unknown named argument (expected 'ptr' or 'len')");
+                            }
+                        }
+                        else
+                        {
+                            INK_RETURN_IF(SawNamed, errorExpr<core::DiagnosticKind::SemaNoMatchingOverload>(Arg.Span, "fromRawParts", "positional argument cannot follow named argument"));
+                            if (I == 0U)
+                            {
+                                PtrEvalIdx = I;
+                            }
+                            else
+                            {
+                                LenEvalIdx = I;
+                            }
+                        }
+                    }
+                    INK_RETURN_IF(!PtrEvalIdx.has_value() || !LenEvalIdx.has_value(), errorExpr<core::DiagnosticKind::SemaNoMatchingOverload>(Span, "fromRawParts", "expected (ptr, len) arguments"));
+                    std::array<const hir::HirExpr*, 2> EvalArgs{nullptr, nullptr};
+                    for (std::uint32_t I = 0U; I < 2U; ++I)
+                    {
+                        const hir::TypeId ExpectedTy = (I == *PtrEvalIdx) ? PtrTy : USizeTy;
+                        auto Checked = finalizeUntypedOrConvert(checkExpr(Expr.Args[I].Value, CurrentScope, ExpectedTy, ExprUse::Argument), ExpectedTy, Expr.Args[I].Span);
+                        INK_RETURN_IF(Checked.isError() || !Checked.expression(), Err);
+                        EvalArgs[I] = Checked.expression();
+                    }
+                    const std::array<std::uint32_t, 2> MapArr{*PtrEvalIdx, *LenEvalIdx};
                     hir::HirCallDesc Call;
                     Call.Target = hir::HirIntrinsicCallTarget{.Kind = *Kind == WellKnownItemKind::SliceFromRawParts ? hir::HirIntrinsicKind::SliceFromRawParts : hir::HirIntrinsicKind::MutSliceFromRawParts, .TargetType = SliceInfo.ElementType};
-                    Call.OrderedEvalArgs = ArgsArr;
+                    Call.OrderedEvalArgs = EvalArgs;
                     Call.ParamToEvalOrderMap = MapArr;
                     Call.ResultType = SliceTy;
                     Call.Span = Span;
-                    return callResult(Call);
+                    auto Out = callResult(Call);
+                    NotifyCommittedMember(Out, &Call);
+                    return Out;
                 }
                 if (*Kind == WellKnownItemKind::AsyncGeneratorNext)
                 {
                     INK_RETURN_IF(Sub || !Expr.Args.empty(), errorExpr<core::DiagnosticKind::SemaNoMatchingOverload>(Span, "next", "expected no arguments"));
-                    return buildGeneratorNextCall(Callee.Receiver, Span);
+                    auto Out = buildGeneratorNextCall(Callee.Receiver, Span);
+                    NotifyCommittedMember(Out);
+                    return Out;
                 }
                 const auto* Form = std::ranges::find(SpecialForms, *Kind, &SpecialFormDescriptor::Kind);
                 INK_RETURN_IF(Form != std::end(SpecialForms), checkSpecialFormCall(*Form, Sub ? Sub->Args : std::span<const frontend::ast::GenericArg>{}, Expr.Args, CurrentScope, Span));
@@ -1096,6 +1281,10 @@ namespace ink::sema
                 const hir::HirExpr* EnvArg = nullptr;
                 if (ClosureHdr && ClosureHdr->IsAsync)
                 {
+                    if (!Callee.IsExplicitMove && !isCopyConstructible(Callee.Type, Expr.Callee->getSourceRange()))
+                    {
+                        return errorExpr<core::DiagnosticKind::SemaAsyncClosureNotCopyable>(Expr.Callee->getSourceRange(), "async closure", "closure environment is not copyable");
+                    }
                     EnvArg = initializeOwnedValue(Callee, Expr.Callee->getSourceRange());
                     INK_RETURN_IF(!EnvArg, Err);
                 }
@@ -1108,14 +1297,16 @@ namespace ink::sema
                 BoundCall Call;
                 const GenericCallContext ClosureContext{.CallScope = CurrentScope, .DefaultHostInstance = Info.InstanceKey};
                 INK_RETURN_IF(!bindCallArguments(Call, "<closure>", std::span(&ClosureDef, 1U), Expr.Args, CurrentScope, Span, EnvArg, nullptr, std::nullopt, true, false, {}, &ClosureContext), Err);
-                return callResult(Call.Desc);
+                auto Out = callResult(Call.Desc);
+                NotifyCommittedMember(Out, &Call.Desc);
+                return Out;
             }
             INK_RETURN_IF(Info.Kind != hir::SemTypeKind::Function || !Info.FuncSig, errorExpr<core::DiagnosticKind::SemaExprNotCallableIndexableOrDeref>(Expr.Callee->getSourceRange(), sema::formatTypeName(Session, Callee.Type), "called"));
             Indirect = Info.FuncSig;
             if (!hir::isSingleSlotFunction(*Indirect) && Callee.expression() != nullptr)
             {
                 const auto Kind = Callee.expression()->kind();
-                ExplicitCalleeMove = Kind == hir::HirExprKind::MoveSlot || Kind == hir::HirExprKind::MovePlace;
+                ExplicitCalleeMove = Callee.IsExplicitMove || Kind == hir::HirExprKind::MoveSlot || Kind == hir::HirExprKind::MovePlace;
             }
             for (const auto& Arg : Expr.Args)
             {
@@ -1129,7 +1320,9 @@ namespace ink::sema
         const GenericCallContext GenCtx{.HasExplicitGenericArgs = Callee.HasExplicitGenericArgs, .ExplicitGenericArgs = Callee.ExplicitGenericArgs, .CallScope = CurrentScope, .DefaultHostInstance = Callee.HostInstanceKey, .HostInstances = &Callee.CandidateHostInstances, .QualifiedReceiverType = Callee.QualifiedReceiverType};
         BoundCall Call;
         INK_RETURN_IF(!bindCallArguments(Call, Name, Callee.overloads(), Expr.Args, CurrentScope, Span, Indirect ? Callee.expression() : Callee.Receiver, Indirect, std::nullopt, Callee.BypassVirtualDispatch, ExplicitCalleeMove, Callee.FallbackLayers, &GenCtx), Err);
-        return callResult(Call.Desc);
+        auto Out = callResult(Call.Desc);
+        NotifyCommittedMember(Out, &Call.Desc);
+        return Out;
     }
 
     bool TypeChecker::isAggregateLiteral(const frontend::ast::Expr* Value)

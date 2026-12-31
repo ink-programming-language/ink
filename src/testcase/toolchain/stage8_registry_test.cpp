@@ -370,7 +370,7 @@ namespace
                             else if (Tail.ends_with("/manifest.json"))
                             {
                                 const std::string Ver = Tail.substr(0U, Tail.size() - 14U);
-                                if (Method == "PUT")
+                                if (Method == "POST" || Method == "PUT")
                                 {
                                     auto& VerMap = Manifests[PkgName];
                                     if (const auto VIt = VerMap.find(Ver); VIt != VerMap.end())
@@ -582,7 +582,7 @@ namespace
         const std::string HttplibManUrl = BaseUrl + "/v1/packages/httplib/1.2.3/manifest.json";
         auto PublishedMan = Http.httpGet(HttplibManUrl);
         ASSERT_TRUE(PublishedMan.has_value());
-        auto RetryMan = Http.httpPut(HttplibManUrl, std::span<const std::uint8_t>(PublishedMan->data(), PublishedMan->size()), "application/json");
+        auto RetryMan = Http.httpPost(HttplibManUrl, std::span<const std::uint8_t>(PublishedMan->data(), PublishedMan->size()), "application/json");
         ASSERT_TRUE(RetryMan.has_value());
         EXPECT_EQ(RetryMan->StatusCode, 200);
 

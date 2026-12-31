@@ -194,7 +194,7 @@ STAGE1_IMPLEMENTATION_IMPORTS = {
     "toolchain/manager": set(),
     "toolchain/loader": {"hir", "runtime", "sema/emission", "sema/session"},
     "toolchain/testing": {"runtime", "sema/comptime/comptime_value.h", "sema/diagnostics", "sema/driver", "sema/emission", "sema/reflect", "sema/resolve", "sema/types"},
-    "toolchain/driver_options": {"llvm_target", "toolchain/manager"},
+    "toolchain/driver_options": {"llvm_target"},
     "toolchain/workspace_model": {"inkmeta/build_types.h", "inkmeta_container"},
     "toolchain/workspace_check": {"inkmeta", "inkmeta/build_types.h", "inkmeta_container", "sema/comptime/comptime_value.h", "sema/driver", "sema/resolve"},
     "toolchain/workspace": {"frontend", "inkmeta", "inkmeta/build_types.h", "inkmeta_container", "sema/diagnostics", "sema/session"},

@@ -368,6 +368,16 @@ namespace ink::toolchain::inspect
         sema::SemaSession& Session = InspRes->session();
 
         const bool WantAll = !Options.OnlySection.has_value() && !Options.IncludeLayouts && !Options.IncludeVTables && !Options.IncludeInterfaceTables && !Options.IncludeStartupManifest && !Options.IncludeHirBodies && !Options.IncludeDependencies;
+        const bool WantDecls = WantAll || (!Options.OnlySection.has_value() && (Options.IncludeLayouts || Options.IncludeVTables || Options.IncludeInterfaceTables || Options.IncludeHirBodies)) || (Options.OnlySection == inkmeta::MetaSectionKind::Decls) || (Options.OnlySection == inkmeta::MetaSectionKind::Templates);
+        const bool WantLayouts = WantAll || Options.IncludeLayouts || (Options.OnlySection == inkmeta::MetaSectionKind::Layouts);
+        const bool WantVTables = Options.IncludeVTables || (Options.OnlySection == inkmeta::MetaSectionKind::Layouts);
+        const bool WantITables = Options.IncludeInterfaceTables || (Options.OnlySection == inkmeta::MetaSectionKind::Layouts);
+        const bool WantStartup = WantAll || Options.IncludeStartupManifest || (Options.OnlySection == inkmeta::MetaSectionKind::Manifest);
+        const bool WantHirBodies = Options.IncludeHirBodies || (Options.OnlySection == inkmeta::MetaSectionKind::Bodies);
+        const bool WantDependencies = WantAll || Options.IncludeDependencies || (Options.OnlySection == inkmeta::MetaSectionKind::Dependencies);
+        const bool WantSymbols = WantAll || (Options.OnlySection == inkmeta::MetaSectionKind::Symbols);
+        const bool WantModules = (Options.OnlySection == inkmeta::MetaSectionKind::Modules);
+        const bool WantManifest = (Options.OnlySection == inkmeta::MetaSectionKind::Manifest);
 
         struct DumpedDecl
         {
@@ -393,6 +403,10 @@ namespace ink::toolchain::inspect
                                                               {
                                                                   return {};
                                                               }
+                                                              if (Options.OnlySection == inkmeta::MetaSectionKind::Templates && !Hdr->IsTemplate)
+                                                              {
+                                                                  return {};
+                                                              }
                                                               std::string KindStr = "decl";
                                                               std::string DetailStr;
                                                               if (Hdr->Kind == sema::SemDeclKind::Function)
@@ -402,7 +416,7 @@ namespace ink::toolchain::inspect
                                                                   {
                                                                       DetailStr = formatFunctionSignatureOnly(Session, (*FnRes)->Signature.CanonicalSig);
                                                                   }
-                                                                  if (Options.IncludeHirBodies)
+                                                                  if (WantHirBodies)
                                                                   {
                                                                       const sema::BodyLookupKey Key{Def, nullptr, 0U, hir::SynthLifecycleTag::None};
                                                                       if (auto BodyRes = Mod.loadEvaluatableBody(Key); BodyRes && *BodyRes != nullptr)
@@ -425,7 +439,7 @@ namespace ink::toolchain::inspect
                                                                   if (!Hdr->IsTemplate)
                                                                   {
                                                                       const hir::TypeId NomType = detail::internNominalForInspection(Session, Def, Hdr->Kind);
-                                                                      if (Options.IncludeLayouts || WantAll)
+                                                                      if (WantLayouts)
                                                                       {
                                                                           if (auto LayoutRes = Mod.loadTypeLayout(NomType); LayoutRes && *LayoutRes != nullptr)
                                                                           {
@@ -439,14 +453,14 @@ namespace ink::toolchain::inspect
                                                                               LayoutLines.push_back(std::move(L).str());
                                                                           }
                                                                       }
-                                                                      if (Options.IncludeVTables && Hdr->Kind == sema::SemDeclKind::Class)
+                                                                      if (WantVTables && Hdr->Kind == sema::SemDeclKind::Class)
                                                                       {
                                                                           if (auto VtRes = Mod.loadClassVTable(NomType); VtRes && *VtRes != nullptr)
                                                                           {
                                                                               VTableLines.push_back(std::string(Mod.canonicalPath()) + "." + DeclName + ": vtable slots=" + std::to_string((*VtRes)->MethodSlots.size()));
                                                                           }
                                                                       }
-                                                                      if (Options.IncludeInterfaceTables)
+                                                                      if (WantITables)
                                                                       {
                                                                           if (auto InfoRes = Mod.loadNominalTypeInfo(NomType); InfoRes && *InfoRes != nullptr)
                                                                           {
@@ -469,6 +483,31 @@ namespace ink::toolchain::inspect
             return std::unexpected(std::move(WalkRes.error()));
         }
 
+        std::vector<std::string> ModuleNames;
+        for (std::size_t I = 0U; I < Session.moduleCount(); ++I)
+        {
+            if (const auto* Mod = Session.getModule(sema::ModuleId{static_cast<std::uint32_t>(I)}); Mod != nullptr && Mod->packageName() == TargetStore.packageName())
+            {
+                if (!Options.FilterModulePath.has_value() || Mod->canonicalPath() == *Options.FilterModulePath)
+                {
+                    ModuleNames.emplace_back(Mod->canonicalPath());
+                }
+            }
+        }
+        std::ranges::sort(ModuleNames);
+
+        const auto FindSectionSummary = [&](inkmeta::MetaSectionKind Kind) -> std::optional<inkmeta::SectionEntry>
+        {
+            for (const auto& Sec : TargetStore.container().sections())
+            {
+                if (Sec.Kind == Kind)
+                {
+                    return Sec;
+                }
+            }
+            return std::nullopt;
+        };
+
         auto StartupRes = TargetStore.readStartupManifest();
         auto SymsRes = TargetStore.readAllRuntimeSymbols();
 
@@ -476,41 +515,72 @@ namespace ink::toolchain::inspect
         {
             formats::JsonObject Root;
             Root.emplace("package", formats::JsonValue{std::string(TargetStore.packageName())});
-
-            formats::JsonArray DeclArr;
-            for (const auto& D : Decls)
+            if (Options.OnlySection.has_value())
             {
-                formats::JsonObject Obj;
-                Obj.emplace("module", formats::JsonValue{D.ModulePath});
-                Obj.emplace("kind", formats::JsonValue{D.Kind});
-                Obj.emplace("name", formats::JsonValue{D.Name});
-                Obj.emplace("detail", formats::JsonValue{D.Detail});
-                DeclArr.push_back(formats::JsonValue{std::move(Obj)});
+                Root.emplace("section", formats::JsonValue{sectionNameOrRaw(*Options.OnlySection)});
+                if (const auto Sec = FindSectionSummary(*Options.OnlySection); Sec.has_value())
+                {
+                    Root.emplace("sectionRecords", formats::JsonValue{static_cast<std::int64_t>(Sec->RecordCount)});
+                    Root.emplace("sectionBytes", formats::JsonValue{static_cast<std::int64_t>(Sec->Size)});
+                }
             }
-            Root.emplace("declarations", formats::JsonValue{std::move(DeclArr)});
 
-            formats::JsonArray LayoutArr;
-            for (const auto& L : LayoutLines)
+            if (WantModules)
             {
-                LayoutArr.push_back(formats::JsonValue{L});
+                formats::JsonArray ModArr;
+                for (const auto& M : ModuleNames)
+                {
+                    ModArr.push_back(formats::JsonValue{M});
+                }
+                Root.emplace("modules", formats::JsonValue{std::move(ModArr)});
             }
-            Root.emplace("layouts", formats::JsonValue{std::move(LayoutArr)});
 
-            formats::JsonArray VTableArr;
-            for (const auto& V : VTableLines)
+            if (WantDecls)
             {
-                VTableArr.push_back(formats::JsonValue{V});
+                formats::JsonArray DeclArr;
+                for (const auto& D : Decls)
+                {
+                    formats::JsonObject Obj;
+                    Obj.emplace("module", formats::JsonValue{D.ModulePath});
+                    Obj.emplace("kind", formats::JsonValue{D.Kind});
+                    Obj.emplace("name", formats::JsonValue{D.Name});
+                    Obj.emplace("detail", formats::JsonValue{D.Detail});
+                    DeclArr.push_back(formats::JsonValue{std::move(Obj)});
+                }
+                Root.emplace("declarations", formats::JsonValue{std::move(DeclArr)});
             }
-            Root.emplace("vtables", formats::JsonValue{std::move(VTableArr)});
 
-            formats::JsonArray ITableArr;
-            for (const auto& It : ITableLines)
+            if (WantLayouts)
             {
-                ITableArr.push_back(formats::JsonValue{It});
+                formats::JsonArray LayoutArr;
+                for (const auto& L : LayoutLines)
+                {
+                    LayoutArr.push_back(formats::JsonValue{L});
+                }
+                Root.emplace("layouts", formats::JsonValue{std::move(LayoutArr)});
             }
-            Root.emplace("interfaceTables", formats::JsonValue{std::move(ITableArr)});
 
-            if (StartupRes)
+            if (WantVTables)
+            {
+                formats::JsonArray VTableArr;
+                for (const auto& V : VTableLines)
+                {
+                    VTableArr.push_back(formats::JsonValue{V});
+                }
+                Root.emplace("vtables", formats::JsonValue{std::move(VTableArr)});
+            }
+
+            if (WantITables)
+            {
+                formats::JsonArray ITableArr;
+                for (const auto& It : ITableLines)
+                {
+                    ITableArr.push_back(formats::JsonValue{It});
+                }
+                Root.emplace("interfaceTables", formats::JsonValue{std::move(ITableArr)});
+            }
+
+            if (WantStartup && StartupRes)
             {
                 formats::JsonObject StartupObj;
                 StartupObj.emplace("initHooks", formats::JsonValue{static_cast<std::int64_t>(StartupRes->InitHooks.size())});
@@ -520,53 +590,74 @@ namespace ink::toolchain::inspect
                 Root.emplace("startupManifest", formats::JsonValue{std::move(StartupObj)});
             }
 
-            formats::JsonArray HirArr;
-            for (const auto& H : HirBlocks)
+            if (WantHirBodies)
             {
-                HirArr.push_back(formats::JsonValue{H});
-            }
-            Root.emplace("hirBodies", formats::JsonValue{std::move(HirArr)});
-
-            formats::JsonArray DepArr;
-            for (const auto& Dep : TargetStore.dependentPackages())
-            {
-                formats::JsonObject DepObj;
-                DepObj.emplace("package", formats::JsonValue{Dep.PackageName});
-                DepObj.emplace("version", formats::JsonValue{Dep.PackageSemVer});
-                DepObj.emplace("buildUuid", formats::JsonValue{core::toLowerHex(Dep.BuildUuid)});
-                DepObj.emplace("direct", formats::JsonValue{Dep.IsDirect});
-                DepArr.push_back(formats::JsonValue{std::move(DepObj)});
-            }
-            Root.emplace("dependencies", formats::JsonValue{std::move(DepArr)});
-
-            formats::JsonArray SymArr;
-            if (SymsRes)
-            {
-                for (const auto& S : *SymsRes)
+                formats::JsonArray HirArr;
+                for (const auto& H : HirBlocks)
                 {
-                    const std::string Disp = formatDisplaySymbol(S.MangledSymbolName, Options.DemangleSymbols);
-                    if (!matchesFilter(Disp, Options.FilterSymbolPattern) && !matchesFilter(S.MangledSymbolName, Options.FilterSymbolPattern))
-                    {
-                        continue;
-                    }
-                    formats::JsonObject Obj;
-                    Obj.emplace("mangled", formats::JsonValue{S.MangledSymbolName});
-                    Obj.emplace("display", formats::JsonValue{Disp});
-                    Obj.emplace("kind", formats::JsonValue{std::string(inkmeta::runtimeSymbolKindName(S.SymbolKind))});
-                    Obj.emplace("ffi", formats::JsonValue{std::string(inkmeta::runtimeFfiDirectionName(S.FfiDirection))});
-                    SymArr.push_back(formats::JsonValue{std::move(Obj)});
+                    HirArr.push_back(formats::JsonValue{H});
                 }
+                Root.emplace("hirBodies", formats::JsonValue{std::move(HirArr)});
             }
-            Root.emplace("symbols", formats::JsonValue{std::move(SymArr)});
+
+            if (WantDependencies)
+            {
+                formats::JsonArray DepArr;
+                for (const auto& Dep : TargetStore.dependentPackages())
+                {
+                    formats::JsonObject DepObj;
+                    DepObj.emplace("package", formats::JsonValue{Dep.PackageName});
+                    DepObj.emplace("version", formats::JsonValue{Dep.PackageSemVer});
+                    DepObj.emplace("buildUuid", formats::JsonValue{core::toLowerHex(Dep.BuildUuid)});
+                    DepObj.emplace("direct", formats::JsonValue{Dep.IsDirect});
+                    DepArr.push_back(formats::JsonValue{std::move(DepObj)});
+                }
+                Root.emplace("dependencies", formats::JsonValue{std::move(DepArr)});
+            }
+
+            if (WantSymbols)
+            {
+                formats::JsonArray SymArr;
+                if (SymsRes)
+                {
+                    for (const auto& S : *SymsRes)
+                    {
+                        const std::string Disp = formatDisplaySymbol(S.MangledSymbolName, Options.DemangleSymbols);
+                        if (!matchesFilter(Disp, Options.FilterSymbolPattern) && !matchesFilter(S.MangledSymbolName, Options.FilterSymbolPattern))
+                        {
+                            continue;
+                        }
+                        formats::JsonObject Obj;
+                        Obj.emplace("mangled", formats::JsonValue{S.MangledSymbolName});
+                        Obj.emplace("display", formats::JsonValue{Disp});
+                        Obj.emplace("kind", formats::JsonValue{std::string(inkmeta::runtimeSymbolKindName(S.SymbolKind))});
+                        Obj.emplace("ffi", formats::JsonValue{std::string(inkmeta::runtimeFfiDirectionName(S.FfiDirection))});
+                        SymArr.push_back(formats::JsonValue{std::move(Obj)});
+                    }
+                }
+                Root.emplace("symbols", formats::JsonValue{std::move(SymArr)});
+            }
             return formats::serializeJson(formats::JsonValue{std::move(Root)}, true) + "\n";
         }
 
         std::ostringstream Out;
 
         Out << "Package: " << TargetStore.packageName() << " (" << TargetStore.manifest().PackageSemVer << ")\n";
-        if (WantAll || !Options.OnlySection.has_value() || *Options.OnlySection == inkmeta::MetaSectionKind::Decls)
+        if (WantManifest)
         {
-            Out << "Declarations (" << Decls.size() << "):\n";
+            Out << "Manifest: uuid=" << core::toLowerHex(TargetStore.buildUuid()) << " toolchain=" << TargetStore.manifest().ToolchainVer << " semantics=" << TargetStore.manifest().SemanticsVer << " artifacts=" << TargetStore.companionArtifacts().size() << "\n";
+        }
+        if (WantModules)
+        {
+            Out << "Modules (" << ModuleNames.size() << "):\n";
+            for (const auto& M : ModuleNames)
+            {
+                Out << "  " << M << "\n";
+            }
+        }
+        if (WantDecls)
+        {
+            Out << (Options.OnlySection == inkmeta::MetaSectionKind::Templates ? "Templates (" : "Declarations (") << Decls.size() << "):\n";
             for (const auto& D : Decls)
             {
                 Out << "  " << D.ModulePath << "." << D.Name << " [" << D.Kind << "]";
@@ -577,7 +668,7 @@ namespace ink::toolchain::inspect
                 Out << "\n";
             }
         }
-        if ((Options.IncludeLayouts || WantAll) && !LayoutLines.empty())
+        if (WantLayouts && !LayoutLines.empty())
         {
             Out << "Layouts:\n";
             for (const auto& L : LayoutLines)
@@ -585,7 +676,7 @@ namespace ink::toolchain::inspect
                 Out << "  " << L << "\n";
             }
         }
-        if (Options.IncludeVTables && !VTableLines.empty())
+        if (WantVTables && !VTableLines.empty())
         {
             Out << "VTables:\n";
             for (const auto& V : VTableLines)
@@ -593,7 +684,7 @@ namespace ink::toolchain::inspect
                 Out << "  " << V << "\n";
             }
         }
-        if (Options.IncludeInterfaceTables && !ITableLines.empty())
+        if (WantITables && !ITableLines.empty())
         {
             Out << "InterfaceTables:\n";
             for (const auto& It : ITableLines)
@@ -601,11 +692,11 @@ namespace ink::toolchain::inspect
                 Out << "  " << It << "\n";
             }
         }
-        if ((Options.IncludeStartupManifest || WantAll) && StartupRes)
+        if (WantStartup && StartupRes)
         {
             Out << "Startup Manifest: init_hooks=" << StartupRes->InitHooks.size() << " dynamic_inits=" << StartupRes->ModuleDynamicInits.size() << " static_exits=" << StartupRes->StaticExits.size() << " instance_startups=" << StartupRes->InstanceStartups.size() << "\n";
         }
-        if (Options.IncludeHirBodies)
+        if (WantHirBodies)
         {
             Out << "HIR Eval Bodies (" << HirBlocks.size() << "):\n";
             for (const auto& H : HirBlocks)
@@ -613,7 +704,7 @@ namespace ink::toolchain::inspect
                 Out << H << "\n";
             }
         }
-        if (Options.IncludeDependencies || WantAll)
+        if (WantDependencies)
         {
             Out << "Dependencies (" << TargetStore.dependentPackages().size() << "):\n";
             for (const auto& Dep : TargetStore.dependentPackages())
@@ -621,7 +712,7 @@ namespace ink::toolchain::inspect
                 Out << "  " << Dep.PackageName << " " << Dep.PackageSemVer << " [" << core::toLowerHex(Dep.BuildUuid) << "] " << (Dep.IsDirect ? "direct" : "transitive") << "\n";
             }
         }
-        if (SymsRes && (WantAll || (Options.OnlySection.has_value() && *Options.OnlySection == inkmeta::MetaSectionKind::Symbols)))
+        if (SymsRes && WantSymbols)
         {
             Out << "Runtime Symbols:\n";
             for (const auto& S : *SymsRes)
@@ -633,6 +724,11 @@ namespace ink::toolchain::inspect
                 }
                 Out << "  " << Disp << " (" << inkmeta::runtimeSymbolKindName(S.SymbolKind) << ", ffi=" << inkmeta::runtimeFfiDirectionName(S.FfiDirection) << ")\n";
             }
+        }
+        if (Options.OnlySection.has_value() && !WantManifest && !WantModules && !WantDecls && !WantLayouts && !WantHirBodies && !WantDependencies && !WantSymbols)
+        {
+            const auto Sec = FindSectionSummary(*Options.OnlySection);
+            Out << "Section " << sectionNameOrRaw(*Options.OnlySection) << ": " << (Sec.has_value() ? std::to_string(Sec->RecordCount) + " records, " + std::to_string(Sec->Size) + " bytes" : "not present") << "\n";
         }
         return std::move(Out).str();
     }
@@ -695,6 +791,39 @@ namespace ink::toolchain::inspect
                     if (Sym.FfiDirection != inkmeta::RuntimeFfiDirection::None || !Sym.SymbolTypeRef.isValid() || !Sym.MangledSymbolName.starts_with(core::symbol::Prefix))
                     {
                         continue;
+                    }
+                    const auto ParsedSym = demangle::SymbolDemangler::parse(Sym.MangledSymbolName, Lookup.get());
+                    if (!ParsedSym.has_value() || ParsedSym->Formatted.empty())
+                    {
+                        continue;
+                    }
+                    // Verify decoded declaration identity matches the parsed mangled symbol before enriching signature.
+                    auto ResolvedDef = (*Root)->resolveWireEntityRef(Session, Sym.Entity);
+                    if (!ResolvedDef || !ResolvedDef->valid())
+                    {
+                        continue;
+                    }
+                    if (const auto* Mod = Session.getModule(sema::ModuleId{ResolvedDef->ModuleIndex}); Mod != nullptr)
+                    {
+                        if (!ParsedSym->CanonicalModulePath.empty() && ParsedSym->CanonicalModulePath != Mod->canonicalPath())
+                        {
+                            continue;
+                        }
+                    }
+                    if (const auto* Hdr = Session.findLoadedDeclHeader(*ResolvedDef); Hdr != nullptr && Hdr->Name != core::NAME_None)
+                    {
+                        const std::string_view DeclText = core::NamePool::instance().text(Hdr->Name);
+                        if (!DeclText.empty() && !ParsedSym->QualifiedName.empty() && !ParsedSym->QualifiedName.contains(DeclText))
+                        {
+                            continue;
+                        }
+                    }
+                    if (Sym.InstanceRef.has_value() && Sym.InstanceRef->isValid())
+                    {
+                        if (auto InstRes = (*Root)->decodeOrGetMonomorphKey(Session, *Sym.InstanceRef); !InstRes || *InstRes == nullptr)
+                        {
+                            continue;
+                        }
                     }
                     auto TyRes = (*Root)->decodeOrGetType(Session, Sym.SymbolTypeRef);
                     if (!TyRes)

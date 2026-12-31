@@ -452,7 +452,7 @@ namespace ink::toolchain::manager
             }
         }
 
-        INK_TRY_ASSIGN(const auto TargetDir, installDirectory(*this, ToolchainName));
+        INK_TRY_ASSIGN(const auto TargetDir, canonicalInstallDirectory(*this, ToolchainName));
         fs::create_directories(TargetDir.parent_path(), Ec);
         INK_RETURN_UNEXPECTED_IF(Ec, makeMgrErr(ToolchainName, Ec.message()));
         const auto CanonicalSource = fs::canonical(Src, Ec);

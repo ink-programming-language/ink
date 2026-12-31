@@ -58,59 +58,68 @@ namespace ink::sema
 
         std::string escapeReflectCharOrString(std::string_view Bytes, char Quote)
         {
+            static constexpr char UpperHex[] = "0123456789ABCDEF";
+            const auto AppendHexEsc = [](std::string& Out, std::uint32_t CodePoint)
+            {
+                Out.append("\\x");
+                Out.push_back(UpperHex[(CodePoint >> 4U) & 0xFU]);
+                Out.push_back(UpperHex[CodePoint & 0xFU]);
+            };
             std::string Out;
             Out.reserve(Bytes.size() + 2U);
             Out.push_back(Quote);
             for (std::size_t Pos = 0U; Pos < Bytes.size();)
             {
                 const unsigned char Lead = static_cast<unsigned char>(Bytes[Pos]);
-                if (Lead == '\\')
+                if (Lead < 0x80U)
                 {
-                    Out.append("\\\\");
+                    if (Lead == '\\')
+                    {
+                        Out.append("\\\\");
+                    }
+                    else if (Lead == static_cast<unsigned char>(Quote))
+                    {
+                        Out.push_back('\\');
+                        Out.push_back(Quote);
+                    }
+                    else if (Lead <= 0x1FU || Lead == 0x7FU)
+                    {
+                        AppendHexEsc(Out, Lead);
+                    }
+                    else
+                    {
+                        Out.push_back(static_cast<char>(Lead));
+                    }
                     ++Pos;
                     continue;
                 }
-                if (Lead == static_cast<unsigned char>(Quote))
+                // Decode UTF-8 multi-byte scalar to escape C1 control characters U+0080..U+009F as \xHH.
+                std::size_t SeqLen = 1U;
+                std::uint32_t Cp = Lead;
+                if ((Lead & 0xE0U) == 0xC0U && Pos + 1U < Bytes.size())
                 {
-                    Out.push_back('\\');
-                    Out.push_back(Quote);
-                    ++Pos;
-                    continue;
+                    SeqLen = 2U;
+                    Cp = ((static_cast<std::uint32_t>(Lead & 0x1FU)) << 6U) | static_cast<std::uint32_t>(static_cast<unsigned char>(Bytes[Pos + 1U]) & 0x3FU);
                 }
-                if (Lead == '\n')
+                else if ((Lead & 0xF0U) == 0xE0U && Pos + 2U < Bytes.size())
                 {
-                    Out.append("\\n");
-                    ++Pos;
-                    continue;
+                    SeqLen = 3U;
+                    Cp = ((static_cast<std::uint32_t>(Lead & 0x0FU)) << 12U) | ((static_cast<std::uint32_t>(static_cast<unsigned char>(Bytes[Pos + 1U]) & 0x3FU)) << 6U) | static_cast<std::uint32_t>(static_cast<unsigned char>(Bytes[Pos + 2U]) & 0x3FU);
                 }
-                if (Lead == '\r')
+                else if ((Lead & 0xF8U) == 0xF0U && Pos + 3U < Bytes.size())
                 {
-                    Out.append("\\r");
-                    ++Pos;
-                    continue;
+                    SeqLen = 4U;
+                    Cp = ((static_cast<std::uint32_t>(Lead & 0x07U)) << 18U) | ((static_cast<std::uint32_t>(static_cast<unsigned char>(Bytes[Pos + 1U]) & 0x3FU)) << 12U) | ((static_cast<std::uint32_t>(static_cast<unsigned char>(Bytes[Pos + 2U]) & 0x3FU)) << 6U) | static_cast<std::uint32_t>(static_cast<unsigned char>(Bytes[Pos + 3U]) & 0x3FU);
                 }
-                if (Lead == '\t')
+                if (Cp >= 0x80U && Cp <= 0x9FU)
                 {
-                    Out.append("\\t");
-                    ++Pos;
-                    continue;
+                    AppendHexEsc(Out, Cp);
                 }
-                if (Lead == '\0')
+                else
                 {
-                    Out.append("\\0");
-                    ++Pos;
-                    continue;
+                    Out.append(Bytes.substr(Pos, SeqLen));
                 }
-                if (Lead < 0x20U || Lead == 0x7FU)
-                {
-                    Out.append("\\u{");
-                    core::appendLowerHexByte(Out, Lead);
-                    Out.push_back('}');
-                    ++Pos;
-                    continue;
-                }
-                Out.push_back(static_cast<char>(Lead));
-                ++Pos;
+                Pos += SeqLen;
             }
             Out.push_back(Quote);
             return Out;

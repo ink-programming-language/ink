@@ -108,16 +108,20 @@ namespace ink::sema
         if (Local.BorrowedAddress)
         {
             const auto& Address = Session.constValPool().get(*Local.BorrowedAddress);
-            if (Active->IsScratchComptimeBuilder || BorrowOriginal)
+            const auto& VarInfo = Session.typeTable().get(Var->Type);
+            const bool VarIsRef = VarInfo.Kind == hir::SemTypeKind::Reference;
+            const hir::TypeId TargetType = VarIsRef ? VarInfo.ElementType : Var->Type;
+            const hir::PlaceCategory PlaceCat = (VarIsRef && !VarInfo.IsConstQual) ? hir::PlaceCategory::MutablePlace : hir::PlaceCategory::ConstPlace;
+            if (Active->IsScratchComptimeBuilder || BorrowOriginal || Active->IsComptimeOnly)
             {
                 const auto Ptr = buildConstantRvalue(*Local.BorrowedAddress, Span);
                 CheckedExprResult Result;
-                Result.Type = Var->Type;
-                Result.Category = hir::PlaceCategory::ConstPlace;
+                Result.Type = TargetType;
+                Result.Category = PlaceCat;
                 Result.Payload = Active->Builder->buildDeref(Ptr.expression(), Result.Type, Result.Category, Span);
                 return Result;
             }
-            auto Value = Evaluator->mutableAllocTable().readAt(Address.PtrPayload, Var->Type, Session.constValPool(), Active->Source, Span);
+            auto Value = Evaluator->mutableAllocTable().readAt(Address.PtrPayload, TargetType, Session.constValPool(), Active->Source, Span);
             if (!Value)
             {
                 Session.diagEmitter().emitErrorDiagnostic(std::move(Value.error()));

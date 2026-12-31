@@ -36,11 +36,43 @@ namespace ink::toolchain::manager
         return std::move(*Native);
     }
 
+    inline std::string canonicalToolchainDirName(std::string_view Toolchain)
+    {
+        const std::string HostSuffix = "-" + ToolchainRegistry::hostDefaultTriple();
+        if (Toolchain.ends_with(HostSuffix))
+        {
+            return std::string(Toolchain);
+        }
+        return std::string(Toolchain) + HostSuffix;
+    }
+
+    inline std::expected<std::filesystem::path, core::Diagnostic> canonicalInstallDirectory(const ToolchainRegistry& Registry, std::string_view Toolchain)
+    {
+        INK_TRY_ASSIGN(const auto Home, managerPath(Registry.inkHomeDir()));
+        INK_TRY_ASSIGN(const auto Name, managerPath(Toolchain, true));
+        static_cast<void>(Name);
+        INK_TRY_ASSIGN(const auto CanonName, managerPath(canonicalToolchainDirName(Toolchain), true));
+        return Home / "toolchains" / CanonName;
+    }
+
     inline std::expected<std::filesystem::path, core::Diagnostic> installDirectory(const ToolchainRegistry& Registry, std::string_view Toolchain)
     {
         INK_TRY_ASSIGN(const auto Home, managerPath(Registry.inkHomeDir()));
         INK_TRY_ASSIGN(const auto Name, managerPath(Toolchain, true));
-        return Home / "toolchains" / Name;
+        const std::filesystem::path Direct = Home / "toolchains" / Name;
+        std::error_code Ec;
+        if (std::filesystem::is_directory(Direct, Ec) && !Ec)
+        {
+            return Direct;
+        }
+        INK_TRY_ASSIGN(const auto CanonName, managerPath(canonicalToolchainDirName(Toolchain), true));
+        const std::filesystem::path HostSuffixed = Home / "toolchains" / CanonName;
+        Ec.clear();
+        if (std::filesystem::is_directory(HostSuffixed, Ec) && !Ec)
+        {
+            return HostSuffixed;
+        }
+        return HostSuffixed;
     }
 
     inline std::expected<std::filesystem::path, core::Diagnostic> sysrootDirectory(const ToolchainRegistry& Registry, std::string_view Toolchain, std::string_view TargetTriple)

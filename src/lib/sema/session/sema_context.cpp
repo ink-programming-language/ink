@@ -51,4 +51,9 @@ namespace ink::sema
     {
         return *Lints;
     }
+
+    bool SemaContext::isKnownLintRule(std::string_view Name) const noexcept
+    {
+        return Lints->isExtension(Name) || Lints->resolveLintMask(Name).has_value();
+    }
 } // namespace ink::sema

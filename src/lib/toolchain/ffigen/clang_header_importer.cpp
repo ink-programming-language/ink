@@ -4,6 +4,9 @@
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/support/ascii.h"
 #include "ink/core/support/native_path.h"
+#include "ink/hir/hir_arena.h"
+#include "ink/hir/layout.h"
+#include "ink/hir/target_abi.h"
 #include "ink/hir/types.h"
 
 #include <algorithm>
@@ -267,17 +270,24 @@ namespace ink::toolchain::ffigen
                 std::string Name;
                 CXType Type;
                 bool IsBitField = false;
+                bool HasExplicitAlign = false;
+                std::int64_t ClangOffsetBits = -1;
         };
 
         struct ImportedRecord
         {
                 std::string Key;
                 std::string InkName;
+                CXType RecordType{};
                 bool IsUnion = false;
                 bool HasDefinition = false;
                 bool ForcedOpaque = false;
                 bool HasBitField = false;
                 bool IsPacked = false;
+                bool HasExplicitAlign = false;
+                std::int64_t ClangSize = -1;
+                std::int64_t ClangAlign = -1;
+                std::uint64_t EmittedExplicitAlign = 0U;
                 std::vector<ImportedField> Fields;
         };
 
@@ -294,6 +304,7 @@ namespace ink::toolchain::ffigen
                 std::string InkName;
                 CXType IntegerType;
                 std::int64_t SizeBytes = -1;
+                std::int64_t AlignBytes = -1;
                 std::vector<ImportedEnumVariant> Variants;
         };
 
@@ -304,6 +315,7 @@ namespace ink::toolchain::ffigen
                 CXType ResultType;
                 std::vector<std::pair<std::string, CXType>> Params;
                 bool IsVariadic = false;
+                bool IsDllImport = false;
                 CXCallingConv CallConv = CXCallingConv_C;
         };
 
@@ -313,7 +325,57 @@ namespace ink::toolchain::ffigen
                 std::string InkName;
                 CXType VarType;
                 bool IsConst = false;
+                bool IsDllImport = false;
         };
+
+        std::expected<hir::AbiKind, core::Diagnostic> mapCallingConvToAbi(CXCallingConv Cc, const target::TargetContext& Target, std::string_view PathTrace)
+        {
+            hir::AbiKind Kind = hir::AbiKind::C;
+            switch (Cc)
+            {
+            case CXCallingConv_Default:
+            case CXCallingConv_C:
+                Kind = hir::AbiKind::C;
+                break;
+            case CXCallingConv_X86StdCall:
+                Kind = hir::AbiKind::StdCall;
+                break;
+            case CXCallingConv_X86FastCall:
+                Kind = hir::AbiKind::FastCall;
+                break;
+            case CXCallingConv_X86VectorCall:
+                Kind = hir::AbiKind::VectorCall;
+                break;
+            case CXCallingConv_Win64:
+                if (Target.arch() == target::TargetArch::X86_64 && Target.os() == target::TargetOS::Windows)
+                {
+                    Kind = hir::AbiKind::C;
+                    break;
+                }
+                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolFfiImportUnsupported>({}, std::string(PathTrace), "Win64 calling convention is incompatible with target '" + Target.formatTriple() + "'"));
+            case CXCallingConv_X86_64SysV:
+                if (Target.arch() == target::TargetArch::X86_64 && Target.os() != target::TargetOS::Windows)
+                {
+                    Kind = hir::AbiKind::C;
+                    break;
+                }
+                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolFfiImportUnsupported>({}, std::string(PathTrace), "SysV x86_64 calling convention is incompatible with target '" + Target.formatTriple() + "'"));
+            case CXCallingConv_AAPCS:
+                if (Target.arch() == target::TargetArch::AArch64)
+                {
+                    Kind = hir::AbiKind::C;
+                    break;
+                }
+                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolFfiImportUnsupported>({}, std::string(PathTrace), "AAPCS calling convention is incompatible with target '" + Target.formatTriple() + "'"));
+            default:
+                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolFfiImportUnsupported>({}, std::string(PathTrace), "unsupported C calling convention (CXCallingConv=" + std::to_string(static_cast<int>(Cc)) + ")"));
+            }
+            if (!Target.supportsCallingConvention(hir::toCallingConvention(Kind)))
+            {
+                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolFfiImportUnsupported>({}, std::string(PathTrace), "calling convention '" + std::string(hir::describeAbi(Kind).DisplayName) + "' is not supported on target '" + Target.formatTriple() + "'"));
+            }
+            return Kind;
+        }
 
         struct ImporterState
         {
@@ -489,11 +551,16 @@ namespace ink::toolchain::ffigen
                     const int NumArgs = clang_getNumArgTypes(FnTy);
                     std::string Out;
                     const CXCallingConv Cc = clang_getFunctionTypeCallingConv(FnTy);
-                    if (Cc == CXCallingConv_X86StdCall || Cc == CXCallingConv_X86FastCall || Cc == CXCallingConv_X86VectorCall)
+                    auto MappedAbi = mapCallingConvToAbi(Cc, Target, PathTrace);
+                    if (!MappedAbi)
                     {
-                        const hir::AbiKind Kind = Cc == CXCallingConv_X86StdCall ? hir::AbiKind::StdCall : (Cc == CXCallingConv_X86FastCall ? hir::AbiKind::FastCall : hir::AbiKind::VectorCall);
+                        ErrorOut = std::move(MappedAbi.error());
+                        return {};
+                    }
+                    if (*MappedAbi != hir::AbiKind::C)
+                    {
                         Out.append("#[abi(\"");
-                        Out.append(hir::describeAbi(Kind).DisplayName);
+                        Out.append(hir::describeAbi(*MappedAbi).DisplayName);
                         Out.append("\")] ");
                     }
                     Out.append("func_ptr(");
@@ -525,26 +592,278 @@ namespace ink::toolchain::ffigen
                 }
         };
 
-        std::string inkAbiName(CXCallingConv Cc)
+        struct RoundTripVerifier
         {
-            hir::AbiKind Kind = hir::AbiKind::C;
-            switch (Cc)
-            {
-            case CXCallingConv_X86StdCall:
-                Kind = hir::AbiKind::StdCall;
-                break;
-            case CXCallingConv_X86FastCall:
-                Kind = hir::AbiKind::FastCall;
-                break;
-            case CXCallingConv_X86VectorCall:
-                Kind = hir::AbiKind::VectorCall;
-                break;
-            default:
-                Kind = hir::AbiKind::C;
-                break;
-            }
-            return std::string(hir::describeAbi(Kind).DisplayName);
-        }
+                const ImporterState& State;
+                const target::TargetContext& Target;
+                hir::HirArena Arena;
+                hir::TypeTable Types;
+                hir::LayoutTable Layouts;
+                std::unordered_map<std::string, hir::TypeId> RecordTypes;
+                std::unordered_map<std::string, hir::TypeId> EnumTypes;
+                std::unordered_set<std::string> ActiveRecords;
+                std::uint32_t NextSyntheticDef = 1U;
+
+                RoundTripVerifier(const ImporterState& State, const target::TargetContext& Target)
+                    : State(State),
+                      Target(Target),
+                      Types(Target),
+                      Layouts(Arena, Types)
+                {
+                }
+
+                std::expected<std::pair<std::uint64_t, std::uint64_t>, core::Diagnostic> sizeAndAlignOf(hir::TypeId Ty, std::string_view PathTrace)
+                {
+                    if (const auto* Layout = Layouts.findLayout(Ty); Layout != nullptr)
+                    {
+                        return std::make_pair(Layout->ByteSize, Layout->ByteAlign);
+                    }
+                    const auto& Info = Types.get(Ty);
+                    if (const auto Prim = hir::primitiveLayout(Types, Info, Target); Prim.has_value())
+                    {
+                        return *Prim;
+                    }
+                    if (Info.Kind == hir::SemTypeKind::Array)
+                    {
+                        INK_TRY_ASSIGN(const auto Elem, sizeAndAlignOf(Info.ElementType, PathTrace));
+                        return std::make_pair(Elem.first * Info.ArrayCount, Elem.second);
+                    }
+                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolFfiImportUnsupported>({}, std::string(PathTrace), "unable to determine Ink layout for round-trip verification"));
+                }
+
+                std::expected<hir::TypeId, core::Diagnostic> lowerType(CXType Ty, std::string_view PathTrace)
+                {
+                    const CXType Canon = clang_getCanonicalType(Ty);
+                    switch (Canon.kind)
+                    {
+                    case CXType_Void:
+                        return Types.voidType();
+                    case CXType_Bool:
+                        return Types.boolType();
+                    case CXType_Char_S:
+                    case CXType_SChar:
+                        return Types.intType(8U);
+                    case CXType_Char_U:
+                    case CXType_UChar:
+                        return Types.uintType(8U);
+                    case CXType_Short:
+                        return Types.intType(16U);
+                    case CXType_UShort:
+                        return Types.uintType(16U);
+                    case CXType_Int:
+                    case CXType_Long:
+                    case CXType_LongLong:
+                        {
+                            const long long Sz = clang_Type_getSizeOf(Canon);
+                            if (Sz == 2 || Sz == 4 || Sz == 8)
+                            {
+                                return Types.intType(static_cast<std::uint32_t>(Sz * 8));
+                            }
+                            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolFfiImportUnsupported>({}, std::string(PathTrace), "unsupported signed integer width in layout check"));
+                        }
+                    case CXType_UInt:
+                    case CXType_ULong:
+                    case CXType_ULongLong:
+                        {
+                            const long long Sz = clang_Type_getSizeOf(Canon);
+                            if (Sz == 2 || Sz == 4 || Sz == 8)
+                            {
+                                return Types.uintType(static_cast<std::uint32_t>(Sz * 8));
+                            }
+                            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolFfiImportUnsupported>({}, std::string(PathTrace), "unsupported unsigned integer width in layout check"));
+                        }
+                    case CXType_Float:
+                        return Types.float32Type();
+                    case CXType_Double:
+                        return Types.float64Type();
+                    case CXType_Pointer:
+                        {
+                            const CXType Pointee = clang_getPointeeType(Canon);
+                            const CXType PointeeCanon = clang_getCanonicalType(Pointee);
+                            if (PointeeCanon.kind == CXType_FunctionProto || PointeeCanon.kind == CXType_FunctionNoProto)
+                            {
+                                INK_TRY_ASSIGN(const auto Sig, lowerFuncSig(PointeeCanon, clang_getFunctionTypeCallingConv(PointeeCanon), PathTrace));
+                                const hir::TargetAbiClassifier Classifier(Types, Layouts);
+                                if (!Classifier.classifyFunctionSignature(Sig, false).has_value())
+                                {
+                                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolFfiImportUnsupported>({}, std::string(PathTrace), "target ABI classifier rejected callback function pointer signature"));
+                                }
+                                return Types.internFunction(Sig);
+                            }
+                            INK_TRY_ASSIGN(const auto Inner, lowerType(Pointee, PathTrace));
+                            return Types.internPointer(Inner, clang_isConstQualifiedType(Pointee) != 0);
+                        }
+                    case CXType_ConstantArray:
+                        {
+                            INK_TRY_ASSIGN(const auto Elem, lowerType(clang_getArrayElementType(Canon), PathTrace));
+                            const long long Count = clang_getArraySize(Canon);
+                            if (Count < 0)
+                            {
+                                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolFfiImportUnsupported>({}, std::string(PathTrace), "negative constant array size"));
+                            }
+                            return Types.internArray(Elem, static_cast<std::uint64_t>(Count));
+                        }
+                    case CXType_IncompleteArray:
+                        {
+                            const CXType Elem = clang_getArrayElementType(Canon);
+                            INK_TRY_ASSIGN(const auto Inner, lowerType(Elem, PathTrace));
+                            return Types.internPointer(Inner, clang_isConstQualifiedType(Elem) != 0);
+                        }
+                    case CXType_Enum:
+                        {
+                            const std::string Key = canonicalRecordKey(Canon);
+                            if (const auto It = EnumTypes.find(Key); It != EnumTypes.end())
+                            {
+                                return It->second;
+                            }
+                            const auto EnIt = State.Enums.find(Key);
+                            const CXType IntTy = EnIt != State.Enums.end() ? EnIt->second.IntegerType : clang_getEnumDeclIntegerType(clang_getTypeDeclaration(Canon));
+                            const long long ClangSz = clang_Type_getSizeOf(Canon);
+                            const long long ClangAl = clang_Type_getAlignOf(Canon);
+                            const bool Unsigned = isUnsignedIntegerType(IntTy);
+                            if (ClangSz != 1 && ClangSz != 2 && ClangSz != 4 && ClangSz != 8)
+                            {
+                                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolFfiImportUnsupported>({}, std::string(PathTrace), "unsupported enum storage size (" + std::to_string(ClangSz) + " bytes)"));
+                            }
+                            const hir::TypeId StorageTy = Unsigned ? Types.uintType(static_cast<std::uint32_t>(ClangSz * 8)) : Types.intType(static_cast<std::uint32_t>(ClangSz * 8));
+                            INK_TRY_ASSIGN(const auto StorageLayout, sizeAndAlignOf(StorageTy, PathTrace));
+                            if (ClangSz != static_cast<long long>(StorageLayout.first) || (ClangAl > 0 && ClangAl != static_cast<long long>(StorageLayout.second)))
+                            {
+                                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolFfiImportUnsupported>({}, std::string(PathTrace), "enum size/alignment mismatch between Clang and Ink layout"));
+                            }
+                            const hir::DefId Def{0U, NextSyntheticDef++};
+                            const hir::TypeId EnumTy = Types.internNominal(Def, hir::TypeFlags::IsFfiSafe);
+                            hir::TypeLayout Layout;
+                            Layout.ByteSize = StorageLayout.first;
+                            Layout.ByteAlign = StorageLayout.second;
+                            Layout.RequiredAlign = StorageLayout.second;
+                            Layout.IsReprC = true;
+                            Layout.EnumStorageType = StorageTy;
+                            Layouts.storeLayout(EnumTy, std::move(Layout));
+                            EnumTypes.emplace(Key, EnumTy);
+                            return EnumTy;
+                        }
+                    case CXType_Record:
+                        {
+                            const std::string Key = canonicalRecordKey(Canon);
+                            if (const auto It = RecordTypes.find(Key); It != RecordTypes.end())
+                            {
+                                return It->second;
+                            }
+                            const auto RecIt = State.Records.find(Key);
+                            if (RecIt == State.Records.end() || RecIt->second.ForcedOpaque || !RecIt->second.HasDefinition || RecIt->second.HasBitField)
+                            {
+                                const hir::DefId Def{0U, NextSyntheticDef++};
+                                const hir::TypeId OpaqueTy = Types.internNominal(Def, hir::TypeFlags::IsOpaqueFfi);
+                                RecordTypes.emplace(Key, OpaqueTy);
+                                return OpaqueTy;
+                            }
+                            const ImportedRecord& Rec = RecIt->second;
+                            const hir::DefId Def{0U, NextSyntheticDef++};
+                            const hir::TypeId NomTy = Types.internNominal(Def, hir::TypeFlags::IsFfiSafe);
+                            RecordTypes.emplace(Key, NomTy);
+                            if (!ActiveRecords.insert(Key).second)
+                            {
+                                return NomTy;
+                            }
+                            INK_TRY(verifyRecordLayout(Rec, NomTy));
+                            ActiveRecords.erase(Key);
+                            return NomTy;
+                        }
+                    default:
+                        return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolFfiImportUnsupported>({}, std::string(PathTrace), "unsupported C type during layout verification"));
+                    }
+                }
+
+                std::expected<void, core::Diagnostic> verifyRecordLayout(const ImportedRecord& Rec, hir::TypeId NomTy)
+                {
+                    if (Rec.ClangSize < 0 || Rec.ClangAlign <= 0)
+                    {
+                        return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolFfiImportUnsupported>({}, Rec.InkName, "unable to query Clang size/alignment for record '" + Rec.InkName + "'"));
+                    }
+                    std::vector<hir::FieldLayout> InkFields;
+                    InkFields.reserve(Rec.Fields.size());
+                    std::uint64_t CurOffset = 0U;
+                    std::uint64_t MaxFieldAlign = 1U;
+                    std::uint64_t MaxUnionSize = 0U;
+                    for (std::size_t I = 0U; I < Rec.Fields.size(); ++I)
+                    {
+                        const ImportedField& F = Rec.Fields[I];
+                        if (F.HasExplicitAlign)
+                        {
+                            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolFfiImportUnsupported>({}, Rec.InkName + "." + F.Name, "field-level alignment attribute cannot be proven identical without explicit field layout verification"));
+                        }
+                        if (F.ClangOffsetBits < 0 || (F.ClangOffsetBits % 8) != 0)
+                        {
+                            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolFfiImportUnsupported>({}, Rec.InkName + "." + F.Name, "non-byte-aligned field offset in record '" + Rec.InkName + "'"));
+                        }
+                        INK_TRY_ASSIGN(const auto FieldTy, lowerType(F.Type, Rec.InkName + "." + F.Name));
+                        INK_TRY_ASSIGN(const auto FieldSA, sizeAndAlignOf(FieldTy, Rec.InkName + "." + F.Name));
+                        const std::uint64_t EffAlign = Rec.IsPacked ? 1U : FieldSA.second;
+                        MaxFieldAlign = std::max(MaxFieldAlign, EffAlign);
+                        std::uint64_t FieldOff = 0U;
+                        if (Rec.IsUnion)
+                        {
+                            FieldOff = 0U;
+                            MaxUnionSize = std::max(MaxUnionSize, FieldSA.first);
+                        }
+                        else
+                        {
+                            CurOffset = (CurOffset + EffAlign - 1U) & ~(EffAlign - 1U);
+                            FieldOff = CurOffset;
+                            CurOffset += FieldSA.first;
+                        }
+                        const auto ClangOffBytes = static_cast<std::uint64_t>(F.ClangOffsetBits / 8);
+                        if (FieldOff != ClangOffBytes)
+                        {
+                            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolFfiImportUnsupported>({}, Rec.InkName + "." + F.Name, "layout offset mismatch for '" + Rec.InkName + "." + F.Name + "' (Ink=" + std::to_string(FieldOff) + ", Clang=" + std::to_string(ClangOffBytes) + "; e.g. #pragma pack or custom alignment)"));
+                        }
+                        hir::FieldLayout Fl;
+                        Fl.FieldType = FieldTy;
+                        Fl.ByteOffset = FieldOff;
+                        Fl.ByteSize = FieldSA.first;
+                        Fl.EffectiveAlign = EffAlign;
+                        InkFields.push_back(Fl);
+                    }
+                    const std::uint64_t ExplicitAlign = Rec.EmittedExplicitAlign;
+                    const std::uint64_t FinalAlign = Rec.IsPacked ? 1U : std::max(MaxFieldAlign, ExplicitAlign);
+                    const std::uint64_t RawSize = Rec.IsUnion ? MaxUnionSize : CurOffset;
+                    const std::uint64_t FinalSize = RawSize == 0U ? 0U : ((RawSize + FinalAlign - 1U) & ~(FinalAlign - 1U));
+                    if (FinalSize != static_cast<std::uint64_t>(Rec.ClangSize) || FinalAlign != static_cast<std::uint64_t>(Rec.ClangAlign))
+                    {
+                        return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolFfiImportUnsupported>({}, Rec.InkName, "layout mismatch for record '" + Rec.InkName + "' (Ink size=" + std::to_string(FinalSize) + " align=" + std::to_string(FinalAlign) + ", Clang size=" + std::to_string(Rec.ClangSize) + " align=" + std::to_string(Rec.ClangAlign) + ")"));
+                    }
+                    hir::TypeLayout Layout;
+                    Layout.ByteSize = FinalSize;
+                    Layout.ByteAlign = FinalAlign;
+                    Layout.RequiredAlign = FinalAlign;
+                    Layout.IsPacked = Rec.IsPacked;
+                    Layout.IsReprC = true;
+                    Layout.IsUnion = Rec.IsUnion;
+                    Layout.Fields = Arena.copySlice<hir::FieldLayout>(InkFields);
+                    Layouts.storeLayout(NomTy, std::move(Layout));
+                    return {};
+                }
+
+                std::expected<hir::SemFuncSig, core::Diagnostic> lowerFuncSig(CXType FnTy, CXCallingConv Cc, std::string_view PathTrace)
+                {
+                    INK_TRY_ASSIGN(const auto Abi, mapCallingConvToAbi(Cc, Target, PathTrace));
+                    INK_TRY_ASSIGN(const auto RetTy, lowerType(clang_getResultType(FnTy), std::string(PathTrace) + " -> return"));
+                    std::vector<hir::SemFuncParam> Params;
+                    const int NumArgs = clang_getNumArgTypes(FnTy);
+                    for (int I = 0; I < NumArgs; ++I)
+                    {
+                        INK_TRY_ASSIGN(const auto ArgTy, lowerType(clang_getArgType(FnTy, static_cast<unsigned>(I)), std::string(PathTrace) + " -> param[" + std::to_string(I) + "]"));
+                        Params.push_back(hir::SemFuncParam{ArgTy, false});
+                    }
+                    hir::SemFuncSig Sig;
+                    Sig.Abi = Abi;
+                    Sig.ReturnType = RetTy;
+                    Sig.Params = Arena.copySlice<hir::SemFuncParam>(Params);
+                    Sig.IsCVariadic = (clang_isFunctionTypeVariadic(FnTy) != 0);
+                    return Sig;
+                }
+        };
 #endif
     } // namespace
 
@@ -674,7 +993,7 @@ namespace ink::toolchain::ffigen
             }
         }
 
-        // Verify Clang's effective target ABI matches the Ink TargetContext (catches indirect/config-file overrides!).
+        // Verify Clang's effective target triple, arch, OS, ABI environment, endianness, and pointer width match Ink TargetContext (catches indirect/config-file overrides!).
         if (ScopedCxTargetInfo TargetInfo{clang_getTranslationUnitTargetInfo(Tu.Value)}; TargetInfo.Value != nullptr)
         {
             const int PtrWidth = clang_TargetInfo_getPointerWidth(TargetInfo.Value);
@@ -683,26 +1002,60 @@ namespace ink::toolchain::ffigen
             {
                 return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverInvalidTargetSpec>({}, Triple, "effective Clang pointer width (" + std::to_string(PtrWidth) + ") conflicts with Ink target pointer width (" + std::to_string(ExpectedPtrWidth) + ")"));
             }
+            const std::string EffectiveTriple = takeCxString(clang_TargetInfo_getTriple(TargetInfo.Value));
+            if (!EffectiveTriple.empty())
+            {
+                driver::TargetSpecInput ClangTripleIn;
+                ClangTripleIn.Triple = EffectiveTriple;
+                auto ClangResolved = driver::TargetSpecResolver::resolve(ClangTripleIn);
+                if (!ClangResolved)
+                {
+                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverInvalidTargetSpec>({}, Triple, "effective Clang target triple '" + EffectiveTriple + "' is unsupported by Ink"));
+                }
+                const auto& Ct = ClangResolved->Target;
+                if (Ct.arch() != Target.arch() || Ct.os() != Target.os() || Ct.byteOrder() != Target.byteOrder() || Ct.pointerWidth() != Target.pointerWidth() || (!Ct.abiEnvironment().empty() && !Target.abiEnvironment().empty() && Ct.abiEnvironment() != Target.abiEnvironment()))
+                {
+                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverInvalidTargetSpec>({}, Triple, "effective Clang target '" + EffectiveTriple + "' conflicts with resolved Ink target '" + Triple + "'"));
+                }
+            }
         }
 
         ImporterState State{Options, Target};
 
         auto CollectRecordFields = [&](CXCursor RecCursor, ImportedRecord& Rec)
         {
+            Rec.RecordType = clang_getCursorType(RecCursor);
+            Rec.ClangSize = clang_Type_getSizeOf(Rec.RecordType);
+            Rec.ClangAlign = clang_Type_getAlignOf(Rec.RecordType);
             clang_visitChildren(RecCursor, [](CXCursor Child, CXCursor, CXClientData Client) -> CXChildVisitResult
                                 {
                                     auto* RecPtr = static_cast<ImportedRecord*>(Client);
-                                    if (clang_getCursorKind(Child) == CXCursor_PackedAttr)
+                                    const CXCursorKind CK = clang_getCursorKind(Child);
+                                    if (CK == CXCursor_PackedAttr)
                                     {
                                         RecPtr->IsPacked = true;
                                     }
-                                    if (clang_getCursorKind(Child) == CXCursor_FieldDecl)
+                                    else if (CK == CXCursor_AlignedAttr)
+                                    {
+                                        RecPtr->HasExplicitAlign = true;
+                                    }
+                                    else if (CK == CXCursor_FieldDecl)
                                     {
                                         ImportedField F;
                                         const std::string RawName = takeCxString(clang_getCursorSpelling(Child));
                                         F.Name = safeInkIdent(RawName.empty() ? ("_field_" + std::to_string(RecPtr->Fields.size())) : RawName);
                                         F.Type = clang_getCursorType(Child);
                                         F.IsBitField = (clang_Cursor_isBitField(Child) != 0);
+                                        F.ClangOffsetBits = clang_Cursor_getOffsetOfField(Child);
+                                        clang_visitChildren(Child, [](CXCursor Attr, CXCursor, CXClientData FClient) -> CXChildVisitResult
+                                                            {
+                                                                if (clang_getCursorKind(Attr) == CXCursor_AlignedAttr)
+                                                                {
+                                                                    static_cast<ImportedField*>(FClient)->HasExplicitAlign = true;
+                                                                }
+                                                                return CXChildVisit_Continue;
+                                                            },
+                                                            &F);
                                         if (F.IsBitField)
                                         {
                                             RecPtr->HasBitField = true;
@@ -712,6 +1065,14 @@ namespace ink::toolchain::ffigen
                                     return CXChildVisit_Continue;
                                 },
                                 &Rec);
+            if (Rec.HasExplicitAlign && !Rec.IsPacked && Rec.ClangAlign > 0)
+            {
+                const auto Al = static_cast<std::uint64_t>(Rec.ClangAlign);
+                if ((Al & (Al - 1U)) == 0U && Al <= Target.maxAlignment())
+                {
+                    Rec.EmittedExplicitAlign = Al;
+                }
+            }
         };
 
         // Pass 1: collect all top-level records, enums, typedef aliases to anon structs/enums, functions, and globals.
@@ -773,6 +1134,7 @@ namespace ink::toolchain::ffigen
                                         En.InkName = safeInkIdent(Spelling.empty() ? ("AnonEnum_" + std::to_string(S.Enums.size())) : Spelling);
                                         En.IntegerType = clang_getEnumDeclIntegerType(Cur);
                                         En.SizeBytes = clang_Type_getSizeOf(Ty);
+                                        En.AlignBytes = clang_Type_getAlignOf(Ty);
                                         S.EnumOrder.push_back(Key);
                                     }
                                     if (clang_isCursorDefinition(Cur) != 0 && En.Variants.empty())
@@ -864,12 +1226,24 @@ namespace ink::toolchain::ffigen
                                     Fn.ResultType = clang_getResultType(FnTy);
                                     Fn.IsVariadic = (clang_isFunctionTypeVariadic(FnTy) != 0);
                                     Fn.CallConv = clang_getFunctionTypeCallingConv(FnTy);
+                                    clang_visitChildren(Cur, [](CXCursor Child, CXCursor, CXClientData Client) -> CXChildVisitResult
+                                                        {
+                                                            if (clang_getCursorKind(Child) == CXCursor_DLLImport)
+                                                            {
+                                                                static_cast<ImportedFunc*>(Client)->IsDllImport = true;
+                                                            }
+                                                            return CXChildVisit_Continue;
+                                                        },
+                                                        &Fn);
                                     const int NumArgs = clang_Cursor_getNumArguments(Cur);
+                                    const int NumProtoArgs = clang_getNumArgTypes(FnTy);
                                     for (int I = 0; I < NumArgs; ++I)
                                     {
                                         const CXCursor ArgCur = clang_Cursor_getArgument(Cur, static_cast<unsigned>(I));
                                         const std::string ArgName = takeCxString(clang_getCursorSpelling(ArgCur));
-                                        Fn.Params.emplace_back(safeInkIdent(ArgName.empty() ? ("arg" + std::to_string(I)) : ArgName), clang_getCursorType(ArgCur));
+                                        // Use adjusted parameter type from the function prototype so C array parameters decay properly to pointers.
+                                        const CXType ParamTy = (I < NumProtoArgs) ? clang_getArgType(FnTy, static_cast<unsigned>(I)) : clang_getCursorType(ArgCur);
+                                        Fn.Params.emplace_back(safeInkIdent(ArgName.empty() ? ("arg" + std::to_string(I)) : ArgName), ParamTy);
                                     }
                                     S.Functions.push_back(std::move(Fn));
                                 }
@@ -891,6 +1265,15 @@ namespace ink::toolchain::ffigen
                                     V.InkName = safeInkIdent(Name);
                                     V.VarType = clang_getCursorType(Cur);
                                     V.IsConst = (clang_isConstQualifiedType(V.VarType) != 0);
+                                    clang_visitChildren(Cur, [](CXCursor Child, CXCursor, CXClientData Client) -> CXChildVisitResult
+                                                        {
+                                                            if (clang_getCursorKind(Child) == CXCursor_DLLImport)
+                                                            {
+                                                                static_cast<ImportedVar*>(Client)->IsDllImport = true;
+                                                            }
+                                                            return CXChildVisit_Continue;
+                                                        },
+                                                        &V);
                                     S.Variables.push_back(std::move(V));
                                 }
                                 return CXChildVisit_Continue;
@@ -907,9 +1290,17 @@ namespace ink::toolchain::ffigen
             {
                 return std::unexpected(std::move(*ImportError));
             }
+            auto MappedAbi = mapCallingConvToAbi(Fn.CallConv, Target, Fn.RawName);
+            if (!MappedAbi)
+            {
+                return std::unexpected(std::move(MappedAbi.error()));
+            }
             std::ostringstream FLine;
-            const std::string Abi = inkAbiName(Fn.CallConv);
-            FLine << "#[abi(\"" << Abi << "\")]\n";
+            FLine << "#[abi(\"" << hir::describeAbi(*MappedAbi).DisplayName << "\")]\n";
+            if (Fn.IsDllImport && Target.os() == target::TargetOS::Windows)
+            {
+                FLine << "// dllimport\n";
+            }
             FLine << "#[linkImport(\"" << Fn.RawName << "\")]\n";
             FLine << "public func " << Fn.InkName << "(";
             for (std::size_t I = 0U; I < Fn.Params.size(); ++I)
@@ -995,6 +1386,50 @@ namespace ink::toolchain::ffigen
             }
         }
 
+        // Pass 3: Post-generation layout & TargetAbiClassifier round-trip verification before delivery.
+        {
+            RoundTripVerifier Verifier(State, Target);
+            for (const std::string& Key : State.RecordOrder)
+            {
+                if (!State.SelectedRecords.contains(Key))
+                {
+                    continue;
+                }
+                const auto& Rec = State.Records[Key];
+                if (Rec.ForcedOpaque || !Rec.HasDefinition || Rec.HasBitField)
+                {
+                    continue;
+                }
+                INK_TRY(Verifier.lowerType(Rec.RecordType, Rec.InkName));
+            }
+            for (const auto& V : State.Variables)
+            {
+                INK_TRY(Verifier.lowerType(V.VarType, "global '" + V.RawName + "'"));
+            }
+            const hir::TargetAbiClassifier Classifier(Verifier.Types, Verifier.Layouts);
+            for (const auto& Fn : State.Functions)
+            {
+                INK_TRY_ASSIGN(const auto Abi, mapCallingConvToAbi(Fn.CallConv, Target, Fn.RawName));
+                INK_TRY_ASSIGN(const auto RetTy, Verifier.lowerType(Fn.ResultType, Fn.RawName + " -> return"));
+                std::vector<hir::SemFuncParam> LoweredParams;
+                LoweredParams.reserve(Fn.Params.size());
+                for (const auto& [PName, PTy] : Fn.Params)
+                {
+                    INK_TRY_ASSIGN(const auto LoweredP, Verifier.lowerType(PTy, Fn.RawName + " -> param '" + PName + "'"));
+                    LoweredParams.push_back(hir::SemFuncParam{LoweredP, false});
+                }
+                hir::SemFuncSig Sig;
+                Sig.Abi = Abi;
+                Sig.ReturnType = RetTy;
+                Sig.Params = Verifier.Arena.copySlice<hir::SemFuncParam>(LoweredParams);
+                Sig.IsCVariadic = Fn.IsVariadic;
+                if (!Classifier.classifyFunctionSignature(Sig, false).has_value())
+                {
+                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolFfiImportUnsupported>({}, Fn.RawName, "target ABI classifier rejected imported function '" + Fn.RawName + "' on target '" + Triple + "'"));
+                }
+            }
+        }
+
         // Emit final Ink declaration module!
         std::ostringstream Out;
         Out << "// Generated by ink-ffi import-header from " << HeaderPath << "\n";
@@ -1054,6 +1489,10 @@ namespace ink::toolchain::ffigen
             if (Rec.IsPacked)
             {
                 Out << "#[packed]\n";
+            }
+            else if (Rec.EmittedExplicitAlign > 0U)
+            {
+                Out << "#[align(" << Rec.EmittedExplicitAlign << ")]\n";
             }
             Out << "public " << (Rec.IsUnion ? "union " : "struct ") << Rec.InkName << "\n{\n";
             for (const auto& [FName, FTy] : MappedRecordFields[Key])

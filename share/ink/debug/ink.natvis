@@ -1,14 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <AutoVisualizer xmlns="http://schemas.microsoft.com/vstudio/debugger/natvis/2010">
-  <!-- Ink string: { data: *const u8, tagged_len: usize }, MSB=1 => static, MSB=0 => heap (matches runtime/string.c & codegen/runtime_layouts.h) -->
+  <!-- Ink string: { data: *const u8, taggedLen: usize }, MSB=1 => static, MSB=0 => heap (matches runtime/string.c & codegen/debug_info_emitter.cpp) -->
   <Type Name="string">
     <AlternativeType Name="std::builtin::string" />
-    <DisplayString Condition="(tagged_len &gt;&gt; (sizeof(tagged_len) * 8 - 1)) != 0">[static] {data,[tagged_len &amp; ((1ULL &lt;&lt; (sizeof(tagged_len) * 8 - 1)) - 1)]s8} (len={tagged_len &amp; ((1ULL &lt;&lt; (sizeof(tagged_len) * 8 - 1)) - 1)})</DisplayString>
-    <DisplayString>[heap] {data,[tagged_len]s8} (len={tagged_len})</DisplayString>
-    <StringView>data,[tagged_len &amp; ((1ULL &lt;&lt; (sizeof(tagged_len) * 8 - 1)) - 1)]s8</StringView>
+    <DisplayString Condition="(taggedLen &gt;&gt; (sizeof(taggedLen) * 8 - 1)) != 0">[static] {data,[taggedLen &amp; ((1ULL &lt;&lt; (sizeof(taggedLen) * 8 - 1)) - 1)]s8} (len={taggedLen &amp; ((1ULL &lt;&lt; (sizeof(taggedLen) * 8 - 1)) - 1)})</DisplayString>
+    <DisplayString>[heap] {data,[taggedLen]s8} (len={taggedLen})</DisplayString>
+    <StringView>data,[taggedLen &amp; ((1ULL &lt;&lt; (sizeof(taggedLen) * 8 - 1)) - 1)]s8</StringView>
     <Expand>
-      <Item Name="[storage]">(tagged_len &gt;&gt; (sizeof(tagged_len) * 8 - 1)) != 0 ? "static" : "heap"</Item>
-      <Item Name="[len]">tagged_len &amp; ((1ULL &lt;&lt; (sizeof(tagged_len) * 8 - 1)) - 1)</Item>
+      <Item Name="[storage]">(taggedLen &gt;&gt; (sizeof(taggedLen) * 8 - 1)) != 0 ? "static" : "heap"</Item>
+      <Item Name="[len]">taggedLen &amp; ((1ULL &lt;&lt; (sizeof(taggedLen) * 8 - 1)) - 1)</Item>
       <Item Name="[data]">data</Item>
     </Expand>
   </Type>
@@ -45,28 +45,34 @@
   <Type Name="ink_interface_ref">
     <DisplayString Condition="data == 0">nullptr</DisplayString>
     <DisplayString Condition="itable == 0">data={data} &lt;interface view unavailable&gt;</DisplayString>
-    <DisplayString>data={data}, itable={itable}</DisplayString>
+    <DisplayString>data={data}, itable={itable}, typeDesc={((void**)itable)[0]}</DisplayString>
     <Expand>
       <Item Name="[data]">data</Item>
       <Item Name="[itable]">itable</Item>
+      <Item Name="[static_type_desc]" Condition="itable != 0">((void**)itable)[0]</Item>
+      <Item Name="[static_rtti]" Condition="itable != 0">((void**)itable)[1]</Item>
+      <Item Name="[object_vptr_if_class]" Condition="data != 0 &amp;&amp; itable != 0 &amp;&amp; ((int*)(((void**)itable)[0]))[0] == 7">*(void**)data</Item>
     </Expand>
   </Type>
 
   <!-- Ink two-slot func: { storage: [N x u8], vtable_ptr: *const void } -->
   <Type Name="ink_func_value">
     <DisplayString Condition="vtable_ptr == 0">null func</DisplayString>
-    <DisplayString>func(vtable={vtable_ptr})</DisplayString>
+    <DisplayString Condition="((void**)vtable_ptr)[1] == 0">func(invoker={((void**)vtable_ptr)[0]}, storage=trivial/inline)</DisplayString>
+    <DisplayString>func(invoker={((void**)vtable_ptr)[0]}, storage=owned)</DisplayString>
     <Expand>
+      <Item Name="[invoker_fn]" Condition="vtable_ptr != 0">((void**)vtable_ptr)[0]</Item>
+      <Item Name="[destroy_fn]" Condition="vtable_ptr != 0">((void**)vtable_ptr)[1]</Item>
       <Item Name="[vtable_ptr]">vtable_ptr</Item>
       <Item Name="[storage]">storage</Item>
     </Expand>
   </Type>
 
-  <!-- std.collections.List[T] / Set[T]: { storage: BufferPrefix[T] { buf: mut_slice[T] { data, count }, count } } -->
+  <!-- std.collections.List[T]: { storage: BufferPrefix[T] { buf: mut_slice[T] { data, count }, count } } -->
   <Type Name="std::collections::List">
     <AlternativeType Name="std::collections::List&lt;*&gt;" />
-    <AlternativeType Name="std::collections::Set" />
-    <AlternativeType Name="std::collections::Set&lt;*&gt;" />
+    <AlternativeType Name="List" />
+    <AlternativeType Name="List&lt;*&gt;" />
     <DisplayString>{{ len={storage.count}, cap={storage.buf.count} }}</DisplayString>
     <Expand>
       <Item Name="[len]">storage.count</Item>
@@ -78,25 +84,67 @@
     </Expand>
   </Type>
 
-  <!-- std.collections.Map[K, V]: { keys: BufferPrefix[K], vals: BufferPrefix[V] } -->
+  <!-- std.collections.Map[K, V]: { entries: BufferPrefix[optional[MapEntry[K, V]]], [index: HashIndex], liveCount: usize } -->
   <Type Name="std::collections::Map">
     <AlternativeType Name="std::collections::Map&lt;*,*&gt;" />
-    <DisplayString>{{ len={keys.count}, cap={keys.buf.count} }}</DisplayString>
+    <AlternativeType Name="Map" />
+    <AlternativeType Name="Map&lt;*,*&gt;" />
+    <DisplayString>{{ len={liveCount}, cap={entries.buf.count} }}</DisplayString>
     <Expand>
-      <Item Name="[len]">keys.count</Item>
-      <Item Name="[cap]">keys.buf.count</Item>
-      <Item Name="[keys]">keys.buf</Item>
-      <Item Name="[vals]">vals.buf</Item>
+      <Item Name="[len]">liveCount</Item>
+      <Item Name="[cap]">entries.buf.count</Item>
+      <Item Name="[slots_used]">entries.count</Item>
+      <CustomListItems MaxItemsPerView="256" Condition="entries.buf.data != 0">
+        <Variable Name="i" InitialValue="0" />
+        <Loop>
+          <Break Condition="i &gt;= entries.count" />
+          <If Condition="entries.buf.data[i].engaged != 0">
+            <Item Name="[{entries.buf.data[i].storage.item.key}]">entries.buf.data[i].storage.item.val</Item>
+          </If>
+          <Exec>i++</Exec>
+        </Loop>
+      </CustomListItems>
+    </Expand>
+  </Type>
+
+  <!-- std.collections.Set[T]: { entries: BufferPrefix[optional[T]], [index: HashIndex], liveCount: usize } -->
+  <Type Name="std::collections::Set">
+    <AlternativeType Name="std::collections::Set&lt;*&gt;" />
+    <AlternativeType Name="Set" />
+    <AlternativeType Name="Set&lt;*&gt;" />
+    <DisplayString>{{ len={liveCount}, cap={entries.buf.count} }}</DisplayString>
+    <Expand>
+      <Item Name="[len]">liveCount</Item>
+      <Item Name="[cap]">entries.buf.count</Item>
+      <Item Name="[slots_used]">entries.count</Item>
+      <CustomListItems MaxItemsPerView="256" Condition="entries.buf.data != 0">
+        <Variable Name="i" InitialValue="0" />
+        <Variable Name="shown" InitialValue="0" />
+        <Loop>
+          <Break Condition="i &gt;= entries.count" />
+          <If Condition="entries.buf.data[i].engaged != 0">
+            <Item Name="[{shown}]">entries.buf.data[i].storage.item</Item>
+            <Exec>shown++</Exec>
+          </If>
+          <Exec>i++</Exec>
+        </Loop>
+      </CustomListItems>
     </Expand>
   </Type>
 
   <!-- std.task.Task[T] / std.iter.Generator[T] / std.iter.AsyncGenerator[T] -->
   <Type Name="std::task::Task">
     <AlternativeType Name="std::task::Task&lt;*&gt;" />
+    <AlternativeType Name="Task" />
+    <AlternativeType Name="Task&lt;*&gt;" />
     <AlternativeType Name="std::iter::Generator" />
     <AlternativeType Name="std::iter::Generator&lt;*&gt;" />
+    <AlternativeType Name="Generator" />
+    <AlternativeType Name="Generator&lt;*&gt;" />
     <AlternativeType Name="std::iter::AsyncGenerator" />
     <AlternativeType Name="std::iter::AsyncGenerator&lt;*&gt;" />
+    <AlternativeType Name="AsyncGenerator" />
+    <AlternativeType Name="AsyncGenerator&lt;*&gt;" />
     <DisplayString Condition="frame == 0">empty/consumed</DisplayString>
     <DisplayString>frame={frame}, dispatch={dispatch}</DisplayString>
     <Expand>

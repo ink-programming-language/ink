@@ -36,7 +36,7 @@ namespace ink::sema
         std::optional<hir::TypeId> Expected;
         if (Header->Type)
         {
-            Expected = Types.resolveTypeNode(Header->Type, CurrentScope, {}, TypePositionKind::ForInBinding);
+            Expected = Types.resolveTypeNode(Header->Type, CurrentScope, Active->CurrentHygiene, TypePositionKind::ForInBinding, Active->InstanceKey, Active->IsComptimeOnly);
             INK_RETURN_IF(*Expected == Table.builtinError(), nullptr);
             if (Table.get(*Expected).Kind == hir::SemTypeKind::Reference)
             {

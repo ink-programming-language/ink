@@ -10,6 +10,7 @@
 #include "ink/sema/comptime/comptime_value.h"
 #include "ink/sema/diagnostics/lint_registry.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
+#include "ink/sema/generics/template_instantiator.h"
 #include "ink/sema/expand/attribute_resolver.h"
 #include "ink/sema/expand/quote_splice_engine.h"
 #include "ink/sema/flow/flow_analyzer.h"
@@ -87,6 +88,12 @@ namespace ink::sema
             INK_RETURN_IF(Session.diagEmitter().hardErrorCount() > ErrorsBefore, Err);
             LambdaAllowMask = AttrResolver.collectAllowLintMask(EvalAttrs);
             INK_RETURN_IF(!BuiltinAttrDecoder(Session).decodeForLambda(EvalAttrs, AttrSummary, Active->Source, Span), Err);
+        }
+        if (Expr.IsAsync && (Expr.IsComptime || Active->IsComptimeOnly || AttrSummary.HasExplicitAbi || AttrSummary.IsNoReturn))
+        {
+            const std::string_view Reason = (Expr.IsComptime || Active->IsComptimeOnly) ? "async lambda cannot be compile-time" : AttrSummary.HasExplicitAbi ? "async lambda cannot use an external ABI"
+                                                                                                                                                             : "async lambda cannot be #[noreturn]";
+            return errorExpr<core::DiagnosticKind::SemaInvalidAsyncDeclaration>(Span, Reason);
         }
 
         // Extract expected signature hints when ExpectedType is a Function type.
@@ -353,7 +360,7 @@ namespace ink::sema
         }
         INK_RETURN_IF(CaptureFailed, Err);
 
-        const AllowScopeGuard LambdaLintGuard(Session.lintScopes(), LambdaAllowMask);
+        const AllowScopeGuard LambdaLintGuard(Session.lintScopes(), LambdaAllowMask, AttrResolver.collectExtensionAllows(EvalAttrs));
 
         // The speculative return pass and the final body walk visit the same
         // lexical sequence. Reuse each nested declaration, including siblings
@@ -891,7 +898,8 @@ namespace ink::sema
             hir::HirArena ScratchArena;
             hir::HirBuilder ScratchBuilder(ScratchArena, Table);
             const auto ProbeScope = Session.nameResolver().createScope(CaptureScope, Active->OwnerModule, ScopeKind::LexicalBlock, ClosureDef);
-            auto ProbeState = ActiveFuncState::beginFunction(ScratchBuilder, {.OwnerDef = ClosureDef, .InstanceKey = Host, .Signature = ProbeSig, .IsComptimeOnly = Expr.IsComptime || Active->IsComptimeOnly, .IsNoReturn = AttrSummary.IsNoReturn, .HasClosureEnvParam = true, .Source = Active->Source, .Span = Span});
+            const std::optional<hir::HirCoroutineInfo> ProbeCoroutine = Expr.IsAsync ? std::optional<hir::HirCoroutineInfo>(hir::HirCoroutineInfo{.Kind = hir::CoroutineKind::Async, .BodyResultType = Table.builtinVoid()}) : std::nullopt;
+            auto ProbeState = ActiveFuncState::beginFunction(ScratchBuilder, {.OwnerDef = ClosureDef, .InstanceKey = Host, .Signature = ProbeSig, .IsComptimeOnly = Expr.IsComptime || Active->IsComptimeOnly, .IsNoReturn = AttrSummary.IsNoReturn, .HasClosureEnvParam = true, .Source = Active->Source, .Span = Span}, ProbeCoroutine);
             ProbeState.CurrentHygiene = Active->CurrentHygiene;
             ProbeState.CurrentCallSiteHygiene = Active->CurrentCallSiteHygiene;
             ProbeState.IsSpeculative = true;
@@ -947,14 +955,22 @@ namespace ink::sema
             const auto TaskDef = Session.wellKnownItems().tryGet(WellKnownItemKind::TaskType);
             if (!TaskDef.has_value())
             {
-                Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapItemMissing>(Active->Source, Span, "Task", core::TaskModulePath);
-                return Err;
+                return errorExpr<core::DiagnosticKind::SemaLambdaTypeInferenceFailed>(Span, "cannot infer async lambda return type because std.task.Task is unavailable");
             }
             const hir::GenericArg ItemArg = hir::GenericArg::makeType(FinalRetType);
             const auto* TaskKey = Session.internMonomorphKey({.TemplateDef = *TaskDef, .CanonicalArgs = {&ItemArg, 1U}});
-            const auto* TaskHdr = Session.findLoadedDeclHeader(*TaskDef);
-            const hir::TypeFlags TaskFlags = TaskHdr && TaskHdr->IsOpaqueFfi ? hir::TypeFlags::IsOpaqueFfi : hir::TypeFlags::None;
-            FinalRetType = Table.internNominalInstance(*TaskDef, *TaskKey, TaskFlags);
+            if (Instantiator != nullptr)
+            {
+                const auto Inst = Instantiator->instantiateNominalType(*TaskDef, *TaskKey, Active->OwnerModule, Active->Source, Span, Session.diagEmitter().inSfinaeTrap());
+                INK_RETURN_IF(!Inst.has_value(), Err);
+                FinalRetType = *Inst;
+            }
+            else
+            {
+                const auto* TaskHdr = Session.findLoadedDeclHeader(*TaskDef);
+                const hir::TypeFlags TaskFlags = TaskHdr && TaskHdr->IsOpaqueFfi ? hir::TypeFlags::IsOpaqueFfi : hir::TypeFlags::None;
+                FinalRetType = Table.internNominalInstance(*TaskDef, *TaskKey, TaskFlags);
+            }
         }
 
         if (!Expr.IsComptime && FinalRetType != Table.builtinVoid() && Table.requiresTargetLayout(FinalRetType) && !Layouts.computeLayout(FinalRetType, Active->Source, Span))
@@ -971,6 +987,10 @@ namespace ink::sema
 
         const hir::TypeId ClosureType = Table.internClosure(ClosureDef, Host, CaptureMetas, FinalSig, Expr.IsComptime);
         const bool ComptimeOnly = hir::hasTypeFlag(Table.get(ClosureType).Flags, hir::TypeFlags::IsComptimeOnly);
+        if (Expr.IsAsync && ComptimeOnly)
+        {
+            return errorExpr<core::DiagnosticKind::SemaInvalidAsyncDeclaration>(Span, "async lambda cannot capture or return compile-time-only types");
+        }
         if (ComptimeOnly && !Active->IsComptimeOnly)
         {
             return errorExpr<core::DiagnosticKind::SemaLambdaCaptureInvalid>(Span, "lambda", "compile-time closure requires a compile-time context");
@@ -998,7 +1018,7 @@ namespace ink::sema
             {
                 if (!Table.isTaskInstance(FinalRetType))
                 {
-                    return errorExpr<core::DiagnosticKind::SemaLambdaTypeInferenceFailed>(Span, "async lambda must return Task[T]");
+                    return errorExpr<core::DiagnosticKind::SemaInvalidAsyncReturnType>(Span, formatTypeName(Session, FinalRetType));
                 }
                 const auto* Key = Table.get(FinalRetType).InstanceKey;
                 INK_RETURN_IF(!Key || Key->CanonicalArgs.size() != 1U || !Key->CanonicalArgs.front().isType(), Err);

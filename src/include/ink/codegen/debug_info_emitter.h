@@ -50,6 +50,7 @@ namespace ink::codegen
             llvm::DIFile* getOrCreateFile(core::SourceId Source);
             llvm::DISubprogram* attachFunction(llvm::Function& Fn, const hir::HirFuncBody& Body);
             llvm::DISubprogram* attachSyntheticFunction(llvm::Function& Fn, std::string_view Name, core::SourceId Source, core::SourceRange Span);
+            void attachGlobalVariable(llvm::GlobalVariable& GV, const hir::HirGlobalVar& Global);
             llvm::DILocation* locationFor(llvm::DIScope* Scope, core::SourceId Source, core::SourceRange Span, hir::HirOriginId Origin = {});
             llvm::DIType* getOrCreateType(hir::TypeId Type);
             void declareLocal(llvm::DIScope* Scope, llvm::Value* Storage, std::string_view Name, hir::TypeId Type, core::SourceId Source, core::SourceRange Span, std::uint32_t ArgNo, llvm::IRBuilder<>& IrBuilder);

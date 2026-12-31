@@ -383,16 +383,19 @@ public func run() -> void { take(1); take(2); silent(); }
         }
     }
 
-    // Unsupported local type and alias declarations must fail even if no value is consumed.
+    // Local struct and type alias declarations lower cleanly, while non-type expressions in local tuple type syntax are diagnosed as unsupported syntax (INK-S0782).
     TEST(SemaRegressionTest, UnsupportedStatementsAreDiagnosed)
     {
-        for (const auto* Text : {"func f() -> i32 { struct LocalS { var x: i32; } return 7; }", "func f() -> i32 { using I = i32; return 1; }"})
+        for (const auto* Text : {"func f() -> i32 { struct LocalS { var x: i32; } const s = LocalS(x = 7); return s.x; }", "func f() -> i32 { using I = i32; const v: I = 1; return v; }"})
         {
             SemaTestHarness Harness;
             ASSERT_TRUE(Harness.addSourceModule("app", Text));
-            EXPECT_FALSE(Harness.compile().Succeeded);
-            EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaUnsupportedSyntax));
+            EXPECT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
         }
+        SemaTestHarness Bad;
+        ASSERT_TRUE(Bad.addSourceModule("app", "func f() -> i32 { var v: tuple[(comptime if (true) 3 else i32)]; return 0; }"));
+        EXPECT_FALSE(Bad.compile().Succeeded);
+        EXPECT_TRUE(Bad.hasDiagnostic(core::DiagnosticKind::SemaUnsupportedSyntax)) << Bad.dumpDiagnostics();
     }
 
     // Switch initialization executes exactly once before dispatch, and the copied case patterns survive the checker.

@@ -96,13 +96,117 @@ namespace ink::codegen
             case llvm::RTLIB::MUL_F64:
             case llvm::RTLIB::DIV_F64:
                 return Matches(F64, {F64, F64});
+            case llvm::RTLIB::OEQ_F32:
+            case llvm::RTLIB::UNE_F32:
+            case llvm::RTLIB::OLT_F32:
+            case llvm::RTLIB::OLE_F32:
+            case llvm::RTLIB::OGT_F32:
+            case llvm::RTLIB::OGE_F32:
+            case llvm::RTLIB::UO_F32:
+                return Matches(I32, {F32, F32});
+            case llvm::RTLIB::OEQ_F64:
+            case llvm::RTLIB::UNE_F64:
+            case llvm::RTLIB::OLT_F64:
+            case llvm::RTLIB::OLE_F64:
+            case llvm::RTLIB::OGT_F64:
+            case llvm::RTLIB::OGE_F64:
+            case llvm::RTLIB::UO_F64:
+                return Matches(I32, {F64, F64});
+            case llvm::RTLIB::FPEXT_F32_F64:
+                return Matches(F64, {F32});
+            case llvm::RTLIB::FPROUND_F64_F32:
+                return Matches(F32, {F64});
+            case llvm::RTLIB::SINTTOFP_I32_F32:
+                return Matches(F32, {I32});
+            case llvm::RTLIB::UINTTOFP_I32_F32:
+                return Matches(F32, {U32});
+            case llvm::RTLIB::SINTTOFP_I32_F64:
+                return Matches(F64, {I32});
+            case llvm::RTLIB::UINTTOFP_I32_F64:
+                return Matches(F64, {U32});
+            case llvm::RTLIB::SINTTOFP_I64_F32:
+                return Matches(F32, {I64});
+            case llvm::RTLIB::UINTTOFP_I64_F32:
+                return Matches(F32, {U64});
+            case llvm::RTLIB::SINTTOFP_I64_F64:
+                return Matches(F64, {I64});
+            case llvm::RTLIB::UINTTOFP_I64_F64:
+                return Matches(F64, {U64});
+            case llvm::RTLIB::FPTOSINT_F32_I32:
+                return Matches(I32, {F32});
+            case llvm::RTLIB::FPTOUINT_F32_I32:
+                return Matches(U32, {F32});
+            case llvm::RTLIB::FPTOSINT_F64_I32:
+                return Matches(I32, {F64});
+            case llvm::RTLIB::FPTOUINT_F64_I32:
+                return Matches(U32, {F64});
+            case llvm::RTLIB::FPTOSINT_F32_I64:
+                return Matches(I64, {F32});
+            case llvm::RTLIB::FPTOUINT_F32_I64:
+                return Matches(U64, {F32});
+            case llvm::RTLIB::FPTOSINT_F64_I64:
+                return Matches(I64, {F64});
+            case llvm::RTLIB::FPTOUINT_F64_I64:
+                return Matches(U64, {F64});
             case llvm::RTLIB::ATOMIC_LOAD:
             case llvm::RTLIB::ATOMIC_STORE:
                 return Matches(Void, {USize, Pointer, Pointer, I32});
+            case llvm::RTLIB::ATOMIC_LOAD_1:
+                return Matches(U8, {Pointer, I32});
+            case llvm::RTLIB::ATOMIC_LOAD_2:
+                return Matches(U16, {Pointer, I32});
+            case llvm::RTLIB::ATOMIC_LOAD_4:
+                return Matches(U32, {Pointer, I32});
             case llvm::RTLIB::ATOMIC_LOAD_8:
                 return Matches(U64, {Pointer, I32});
+            case llvm::RTLIB::ATOMIC_STORE_1:
+                return Matches(Void, {Pointer, U8, I32});
+            case llvm::RTLIB::ATOMIC_STORE_2:
+                return Matches(Void, {Pointer, U16, I32});
+            case llvm::RTLIB::ATOMIC_STORE_4:
+                return Matches(Void, {Pointer, U32, I32});
             case llvm::RTLIB::ATOMIC_STORE_8:
                 return Matches(Void, {Pointer, U64, I32});
+            case llvm::RTLIB::ATOMIC_EXCHANGE:
+                return Matches(Void, {USize, Pointer, Pointer, Pointer, I32});
+            case llvm::RTLIB::ATOMIC_EXCHANGE_1:
+            case llvm::RTLIB::ATOMIC_FETCH_ADD_1:
+            case llvm::RTLIB::ATOMIC_FETCH_SUB_1:
+            case llvm::RTLIB::ATOMIC_FETCH_AND_1:
+            case llvm::RTLIB::ATOMIC_FETCH_OR_1:
+            case llvm::RTLIB::ATOMIC_FETCH_XOR_1:
+                return Matches(U8, {Pointer, U8, I32});
+            case llvm::RTLIB::ATOMIC_EXCHANGE_2:
+            case llvm::RTLIB::ATOMIC_FETCH_ADD_2:
+            case llvm::RTLIB::ATOMIC_FETCH_SUB_2:
+            case llvm::RTLIB::ATOMIC_FETCH_AND_2:
+            case llvm::RTLIB::ATOMIC_FETCH_OR_2:
+            case llvm::RTLIB::ATOMIC_FETCH_XOR_2:
+                return Matches(U16, {Pointer, U16, I32});
+            case llvm::RTLIB::ATOMIC_EXCHANGE_4:
+            case llvm::RTLIB::ATOMIC_FETCH_ADD_4:
+            case llvm::RTLIB::ATOMIC_FETCH_SUB_4:
+            case llvm::RTLIB::ATOMIC_FETCH_AND_4:
+            case llvm::RTLIB::ATOMIC_FETCH_OR_4:
+            case llvm::RTLIB::ATOMIC_FETCH_XOR_4:
+                return Matches(U32, {Pointer, U32, I32});
+            case llvm::RTLIB::ATOMIC_EXCHANGE_8:
+            case llvm::RTLIB::ATOMIC_FETCH_ADD_8:
+            case llvm::RTLIB::ATOMIC_FETCH_SUB_8:
+            case llvm::RTLIB::ATOMIC_FETCH_AND_8:
+            case llvm::RTLIB::ATOMIC_FETCH_OR_8:
+            case llvm::RTLIB::ATOMIC_FETCH_XOR_8:
+                return Matches(U64, {Pointer, U64, I32});
+            case llvm::RTLIB::ATOMIC_COMPARE_EXCHANGE:
+                return Matches(Bool, {USize, Pointer, Pointer, Pointer, I32, I32});
+            case llvm::RTLIB::ATOMIC_COMPARE_EXCHANGE_1:
+                return Matches(Bool, {Pointer, Pointer, U8, I32, I32});
+            case llvm::RTLIB::ATOMIC_COMPARE_EXCHANGE_2:
+                return Matches(Bool, {Pointer, Pointer, U16, I32, I32});
+            case llvm::RTLIB::ATOMIC_COMPARE_EXCHANGE_4:
+                return Matches(Bool, {Pointer, Pointer, U32, I32, I32});
+            case llvm::RTLIB::ATOMIC_COMPARE_EXCHANGE_8:
+                return Matches(Bool, {Pointer, Pointer, U64, I32, I32});
             case llvm::RTLIB::SECURITY_CHECK_COOKIE:
                 return Matches(Void, {USize});
             case llvm::RTLIB::STACK_PROBE:
@@ -143,9 +247,9 @@ namespace ink::codegen
             for (const auto Impl : llvm::RTLIB::RuntimeLibcallsInfo::lookupLibcallImplName(Name))
             {
                 const auto Op = llvm::RTLIB::RuntimeLibcallsInfo::getLibcallFromImpl(Impl);
-                // Some targets expand i64 operations natively. Keep the software contracts
+                // Some targets expand i64, soft-float, or atomic operations natively. Keep the software contracts
                 // checked even when they are inactive for instruction selection.
-                if (Selected != Impl && !(Selected == llvm::RTLIB::Unsupported && (Entry.Category == hir::TargetHelperCategory::IntegerArith || Op == llvm::RTLIB::BZERO)))
+                if (Selected != Impl && !(Selected == llvm::RTLIB::Unsupported && (Entry.Category == hir::TargetHelperCategory::IntegerArith || Entry.Category == hir::TargetHelperCategory::SoftwareFloat || Entry.Category == hir::TargetHelperCategory::Atomic || Op == llvm::RTLIB::BZERO)))
                 {
                     continue;
                 }

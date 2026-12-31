@@ -1,17 +1,85 @@
+#include "ink/core/source/line_index.h"
+#include "ink/core/support/file_io.h"
+#include "ink/core/support/native_path.h"
 #include "ink/toolchain/formats/json_mini.h"
 #include "ink/toolchain/testing/test_reporter.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <iomanip>
 #include <locale>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <utility>
 
 namespace ink::toolchain::testing
 {
     namespace
     {
+        std::string_view suiteKindLabel(TestSuiteKind Kind) noexcept
+        {
+            switch (Kind)
+            {
+            case TestSuiteKind::Unit:
+                return "unit";
+            case TestSuiteKind::Integration:
+                return "integration";
+            case TestSuiteKind::DocTest:
+                return "doc";
+            case TestSuiteKind::CompileFailUi:
+                return "ui";
+            }
+            return "unit";
+        }
+
+        struct CachedLineIndex
+        {
+                std::size_t ByteLength = 0U;
+                std::vector<std::size_t> LineStarts;
+        };
+
+        std::optional<std::pair<std::size_t, std::size_t>> resolveLineColumn(const std::string& SourcePath, core::SourceRange Span, std::unordered_map<std::string, std::optional<CachedLineIndex>>& FileCache)
+        {
+            if (SourcePath.empty() || !Span.isValid())
+            {
+                return std::nullopt;
+            }
+            auto It = FileCache.find(SourcePath);
+            if (It == FileCache.end())
+            {
+                std::optional<CachedLineIndex> Entry;
+                if (auto NativePath = core::pathFromUtf8(SourcePath); NativePath.has_value())
+                {
+                    if (auto ReadRes = core::readFileText(*NativePath); ReadRes.has_value())
+                    {
+                        Entry = CachedLineIndex{ReadRes->size(), core::computeLineStarts(*ReadRes)};
+                    }
+                }
+                It = FileCache.emplace(SourcePath, std::move(Entry)).first;
+            }
+            if (!It->second.has_value())
+            {
+                return std::nullopt;
+            }
+            const CachedLineIndex& Index = *It->second;
+            const std::size_t Offset = Span.getBegin().getByteOffset();
+            if (Offset > Index.ByteLength || Index.LineStarts.empty())
+            {
+                return std::nullopt;
+            }
+            const auto Upper = std::upper_bound(Index.LineStarts.begin(), Index.LineStarts.end(), Offset);
+            const std::size_t LineIndex = static_cast<std::size_t>((Upper - Index.LineStarts.begin()) - 1);
+            return std::make_pair(LineIndex + 1U, (Offset - Index.LineStarts[LineIndex]) + 1U);
+        }
+
+        bool isFailureStatus(TestStatus Status) noexcept
+        {
+            return Status == TestStatus::Failed || Status == TestStatus::TimedOut || Status == TestStatus::Crashed;
+        }
+
         std::string_view statusLabel(TestStatus Status) noexcept
         {
             switch (Status)
@@ -26,6 +94,10 @@ namespace ink::toolchain::testing
                 return "ignored";
             case TestStatus::Crashed:
                 return "CRASHED";
+            case TestStatus::Listed:
+                return "listed";
+            case TestStatus::Compiled:
+                return "compiled";
             }
             return "unknown";
         }
@@ -73,6 +145,8 @@ namespace ink::toolchain::testing
                 std::size_t Passed = 0U;
                 std::size_t Failed = 0U;
                 std::size_t Skipped = 0U;
+                std::size_t Listed = 0U;
+                std::size_t Compiled = 0U;
                 std::uint64_t TotalMicros = 0U;
         };
 
@@ -82,17 +156,25 @@ namespace ink::toolchain::testing
             for (const auto& O : Result.Outcomes)
             {
                 C.TotalMicros += O.DurationMicros;
-                if (O.Status == TestStatus::Passed)
+                switch (O.Status)
                 {
+                case TestStatus::Passed:
                     ++C.Passed;
-                }
-                else if (O.Status == TestStatus::Skipped)
-                {
+                    break;
+                case TestStatus::Skipped:
                     ++C.Skipped;
-                }
-                else
-                {
+                    break;
+                case TestStatus::Listed:
+                    ++C.Listed;
+                    break;
+                case TestStatus::Compiled:
+                    ++C.Compiled;
+                    break;
+                case TestStatus::Failed:
+                case TestStatus::TimedOut:
+                case TestStatus::Crashed:
                     ++C.Failed;
+                    break;
                 }
             }
             return C;
@@ -121,7 +203,7 @@ namespace ink::toolchain::testing
                         Os << "\nfailures:\n";
                         for (const auto& O : Result.Outcomes)
                         {
-                            if (O.Status != TestStatus::Passed && O.Status != TestStatus::Skipped)
+                            if (isFailureStatus(O.Status))
                             {
                                 Os << "    " << O.Descriptor.CanonicalTestName;
                                 if (O.FailureSummary.has_value() && !O.FailureSummary->empty())
@@ -155,6 +237,14 @@ namespace ink::toolchain::testing
                         {
                             Os << 'i';
                         }
+                        else if (O.Status == TestStatus::Listed)
+                        {
+                            Os << 'L';
+                        }
+                        else if (O.Status == TestStatus::Compiled)
+                        {
+                            Os << 'C';
+                        }
                         else if (O.Status == TestStatus::TimedOut)
                         {
                             Os << 'T';
@@ -180,6 +270,7 @@ namespace ink::toolchain::testing
                     using formats::JsonValue;
 
                     const auto C = countOutcomes(Result);
+                    std::unordered_map<std::string, std::optional<CachedLineIndex>> SourceCache;
                     JsonArray Tests;
                     Tests.reserve(Result.Outcomes.size());
                     for (const auto& O : Result.Outcomes)
@@ -187,8 +278,36 @@ namespace ink::toolchain::testing
                         JsonObject Entry;
                         Entry["package"] = JsonValue{O.Descriptor.PackageName};
                         Entry["name"] = JsonValue{O.Descriptor.CanonicalTestName};
+                        Entry["kind"] = JsonValue{std::string(suiteKindLabel(O.Descriptor.Kind))};
                         Entry["status"] = JsonValue{std::string(statusLabel(O.Status))};
+                        Entry["ignored"] = JsonValue{O.Descriptor.Ignored};
+                        Entry["expect_trap"] = JsonValue{O.Descriptor.ExpectTrap};
                         Entry["duration_us"] = JsonValue{static_cast<std::int64_t>(O.DurationMicros)};
+                        if (!O.Descriptor.SourcePath.empty())
+                        {
+                            Entry["source_path"] = JsonValue{O.Descriptor.SourcePath};
+                            if (O.Descriptor.Span.isValid())
+                            {
+                                Entry["byte_begin"] = JsonValue{static_cast<std::int64_t>(O.Descriptor.Span.getBegin().getByteOffset())};
+                                Entry["byte_end"] = JsonValue{static_cast<std::int64_t>(O.Descriptor.Span.getEnd().getByteOffset())};
+                                if (auto LineCol = resolveLineColumn(O.Descriptor.SourcePath, O.Descriptor.Span, SourceCache); LineCol.has_value())
+                                {
+                                    Entry["line"] = JsonValue{static_cast<std::int64_t>(LineCol->first)};
+                                    Entry["column"] = JsonValue{static_cast<std::int64_t>(LineCol->second)};
+                                }
+                            }
+                        }
+                        if (O.ExecutablePath.has_value() && !O.ExecutablePath->empty())
+                        {
+                            Entry["executable"] = JsonValue{*O.ExecutablePath};
+                            JsonArray ExecArgs;
+                            ExecArgs.reserve(O.ExecutionArgs.size());
+                            for (const auto& Arg : O.ExecutionArgs)
+                            {
+                                ExecArgs.push_back(JsonValue{Arg});
+                            }
+                            Entry["args"] = JsonValue{std::move(ExecArgs)};
+                        }
                         if (O.TrapReason.has_value())
                         {
                             Entry["trap_reason"] = JsonValue{static_cast<std::int64_t>(*O.TrapReason)};
@@ -213,6 +332,14 @@ namespace ink::toolchain::testing
                     Root["passed"] = JsonValue{static_cast<std::int64_t>(C.Passed)};
                     Root["failed"] = JsonValue{static_cast<std::int64_t>(C.Failed)};
                     Root["skipped"] = JsonValue{static_cast<std::int64_t>(C.Skipped)};
+                    if (C.Listed > 0U)
+                    {
+                        Root["listed"] = JsonValue{static_cast<std::int64_t>(C.Listed)};
+                    }
+                    if (C.Compiled > 0U)
+                    {
+                        Root["compiled"] = JsonValue{static_cast<std::int64_t>(C.Compiled)};
+                    }
                     Root["duration_us"] = JsonValue{static_cast<std::int64_t>(C.TotalMicros)};
                     Root["tests"] = JsonValue{std::move(Tests)};
                     return formats::serializeJson(JsonValue{std::move(Root)}) + "\n";
@@ -232,11 +359,11 @@ namespace ink::toolchain::testing
                     for (const auto& O : Result.Outcomes)
                     {
                         Os << "  <testcase classname=\"" << escapeXml(O.Descriptor.PackageName) << "\" name=\"" << escapeXml(O.Descriptor.CanonicalTestName) << "\" time=\"" << std::fixed << std::setprecision(6) << (static_cast<double>(O.DurationMicros) / 1'000'000.0) << "\">";
-                        if (O.Status == TestStatus::Skipped)
+                        if (O.Status == TestStatus::Skipped || O.Status == TestStatus::Listed || O.Status == TestStatus::Compiled)
                         {
                             Os << "<skipped/>";
                         }
-                        else if (O.Status != TestStatus::Passed)
+                        else if (isFailureStatus(O.Status))
                         {
                             Os << "<failure message=\"" << escapeXml(O.FailureSummary.value_or(std::string(statusLabel(O.Status)))) << "\"/>";
                         }

@@ -7,12 +7,15 @@
 #include "ink/toolchain/formats/json_mini.h"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <deque>
 #include <mutex>
-#include <thread>
-#include <cstdint>
 #include <sstream>
+#include <thread>
+#include <utility>
 #include <vector>
 
 namespace ink::toolchain::lsp
@@ -33,6 +36,7 @@ namespace ink::toolchain::lsp
             inline constexpr std::int64_t InvalidParams = -32602;
             inline constexpr std::int64_t ServerNotInitialized = -32002;
             inline constexpr std::int64_t RequestCancelled = -32800;
+            inline constexpr std::int64_t ContentModified = -32801;
         } // namespace JsonRpcErrorCode
 
         namespace LspDiagnosticSeverity
@@ -99,53 +103,116 @@ namespace ink::toolchain::lsp
             return ResolvedTextDocument{*PathOpt, std::move(DocOpt)};
         }
 
-        JsonObject makeRangeJson(OffsetCoordinateMapper& Mapper, core::SourceRange Span);
-
-        JsonObject workspaceEditToJson(const ide::WorkspaceEdit& Edit, PositionEncoding Enc)
+        std::optional<JsonObject> tryMakeRangeJson(OffsetCoordinateMapper& Mapper, core::SourceRange Span)
         {
-            JsonObject Changes;
-            for (const auto& [FilePath, Edits] : Edit.FileEdits)
+            if (!Span.isValid())
             {
-                const auto OrigIt = Edit.OriginalDocuments.find(FilePath);
-                const std::string_view OrigText = (OrigIt != Edit.OriginalDocuments.end() && OrigIt->second.Utf8Text != nullptr) ? std::string_view(*OrigIt->second.Utf8Text) : std::string_view{};
-                OffsetCoordinateMapper Mapper(OrigText, Enc);
-                JsonArray EditArr;
-                for (const auto& E : Edits)
-                {
-                    JsonObject EObj;
-                    EObj["range"] = JsonValue{makeRangeJson(Mapper, E.Span)};
-                    EObj["newText"] = JsonValue{E.Replacement};
-                    EditArr.push_back(JsonValue{std::move(EObj)});
-                }
-                Changes[LspServer::filePathToUri(FilePath)] = JsonValue{std::move(EditArr)};
+                JsonObject Zero;
+                Zero["line"] = JsonValue{static_cast<std::int64_t>(0)};
+                Zero["character"] = JsonValue{static_cast<std::int64_t>(0)};
+                JsonObject RangeObj;
+                RangeObj["start"] = JsonValue{Zero};
+                RangeObj["end"] = JsonValue{std::move(Zero)};
+                return RangeObj;
             }
-            JsonObject WsEdit;
-            WsEdit["changes"] = JsonValue{std::move(Changes)};
-            return WsEdit;
-        }
-
-        JsonObject makeRangeJson(OffsetCoordinateMapper& Mapper, core::SourceRange Span)
-        {
-            const std::uint32_t B = Span.isValid() ? static_cast<std::uint32_t>(Span.getBegin().getByteOffset()) : 0U;
-            const std::uint32_t E = Span.isValid() ? static_cast<std::uint32_t>(Span.getEnd().getByteOffset()) : B;
-            const auto StartPos = Mapper.position(B).value_or(std::pair{0U, 0U});
-            const auto EndPos = Mapper.position(E).value_or(StartPos);
+            const std::uint32_t B = static_cast<std::uint32_t>(Span.getBegin().getByteOffset());
+            const std::uint32_t E = static_cast<std::uint32_t>(Span.getEnd().getByteOffset());
+            const auto StartPos = Mapper.position(B);
+            const auto EndPos = Mapper.position(E);
+            if (!StartPos || !EndPos)
+            {
+                return std::nullopt;
+            }
             JsonObject StartObj;
-            StartObj["line"] = JsonValue{static_cast<std::int64_t>(StartPos.first)};
-            StartObj["character"] = JsonValue{static_cast<std::int64_t>(StartPos.second)};
+            StartObj["line"] = JsonValue{static_cast<std::int64_t>(StartPos->first)};
+            StartObj["character"] = JsonValue{static_cast<std::int64_t>(StartPos->second)};
             JsonObject EndObj;
-            EndObj["line"] = JsonValue{static_cast<std::int64_t>(EndPos.first)};
-            EndObj["character"] = JsonValue{static_cast<std::int64_t>(EndPos.second)};
+            EndObj["line"] = JsonValue{static_cast<std::int64_t>(EndPos->first)};
+            EndObj["character"] = JsonValue{static_cast<std::int64_t>(EndPos->second)};
             JsonObject RangeObj;
             RangeObj["start"] = JsonValue{std::move(StartObj)};
             RangeObj["end"] = JsonValue{std::move(EndObj)};
             return RangeObj;
         }
 
-        JsonObject makeRangeJson(std::string_view Text, core::SourceRange Span, PositionEncoding Enc)
+        std::optional<JsonObject> tryMakeRangeJson(std::string_view Text, core::SourceRange Span, PositionEncoding Enc)
         {
             OffsetCoordinateMapper Mapper(Text, Enc);
-            return makeRangeJson(Mapper, Span);
+            return tryMakeRangeJson(Mapper, Span);
+        }
+
+        std::optional<JsonObject> workspaceEditToJson(const ide::WorkspaceEdit& Edit, const ide::VirtualFileSystem& Vfs, PositionEncoding Enc, bool UseDocumentChanges)
+        {
+            JsonObject Changes;
+            JsonArray DocumentChanges;
+            for (const auto& [FilePath, Edits] : Edit.FileEdits)
+            {
+                const std::string NormPath = ide::VirtualFileSystem::normalizePath(FilePath);
+                auto OrigIt = Edit.OriginalDocuments.find(FilePath);
+                if (OrigIt == Edit.OriginalDocuments.end())
+                {
+                    OrigIt = Edit.OriginalDocuments.find(NormPath);
+                }
+                if (OrigIt == Edit.OriginalDocuments.end() || OrigIt->second.Utf8Text == nullptr)
+                {
+                    return std::nullopt;
+                }
+                const auto& OrigDoc = OrigIt->second;
+                if (OrigDoc.FileRevision != 0U)
+                {
+                    const auto CurRev = Vfs.currentFileRevision(NormPath);
+                    if (!CurRev.has_value() || *CurRev != OrigDoc.FileRevision)
+                    {
+                        return std::nullopt;
+                    }
+                }
+                OffsetCoordinateMapper Mapper(*OrigDoc.Utf8Text, Enc);
+                JsonArray EditArr;
+                for (const auto& E : Edits)
+                {
+                    auto RangeObj = tryMakeRangeJson(Mapper, E.Span);
+                    if (!RangeObj)
+                    {
+                        return std::nullopt;
+                    }
+                    JsonObject EObj;
+                    EObj["range"] = JsonValue{std::move(*RangeObj)};
+                    EObj["newText"] = JsonValue{E.Replacement};
+                    EditArr.push_back(JsonValue{std::move(EObj)});
+                }
+                const std::string Uri = LspServer::filePathToUri(NormPath);
+                if (UseDocumentChanges)
+                {
+                    JsonObject TextDocId;
+                    TextDocId["uri"] = JsonValue{Uri};
+                    if (OrigDoc.DocumentVersion.has_value())
+                    {
+                        TextDocId["version"] = JsonValue{*OrigDoc.DocumentVersion};
+                    }
+                    else
+                    {
+                        TextDocId["version"] = JsonValue{nullptr};
+                    }
+                    JsonObject DocEdit;
+                    DocEdit["textDocument"] = JsonValue{std::move(TextDocId)};
+                    DocEdit["edits"] = JsonValue{std::move(EditArr)};
+                    DocumentChanges.push_back(JsonValue{std::move(DocEdit)});
+                }
+                else
+                {
+                    Changes[Uri] = JsonValue{std::move(EditArr)};
+                }
+            }
+            JsonObject WsEdit;
+            if (UseDocumentChanges)
+            {
+                WsEdit["documentChanges"] = JsonValue{std::move(DocumentChanges)};
+            }
+            else
+            {
+                WsEdit["changes"] = JsonValue{std::move(Changes)};
+            }
+            return WsEdit;
         }
 
         // Caches OffsetCoordinateMapper instances per canonical file path across multi-location responses.
@@ -269,6 +336,38 @@ namespace ink::toolchain::lsp
             }
             return LspCompletionItemKind::Text;
         }
+
+        std::optional<JsonObject> fileLocationToJson(const ide::FileLocation& Loc, SnapshotMapperCache& Mappers, PositionEncoding Enc, std::unordered_map<std::string, std::string>& SignaturePreviews, std::mutex& StateMutex)
+        {
+            JsonObject LObj;
+            if (Loc.IsFromMetadataWithoutSource)
+            {
+                if (!Loc.Preview.has_value())
+                {
+                    return std::nullopt;
+                }
+                auto RangeObj = tryMakeRangeJson(Loc.Preview->Utf8Text, Loc.Preview->NameSpan, Enc);
+                if (!RangeObj)
+                {
+                    return std::nullopt;
+                }
+                {
+                    std::lock_guard<std::mutex> Lock(StateMutex);
+                    SignaturePreviews[Loc.Preview->DocumentKey] = Loc.Preview->Utf8Text;
+                }
+                LObj["uri"] = JsonValue{Loc.Preview->DocumentKey};
+                LObj["range"] = JsonValue{std::move(*RangeObj)};
+                return LObj;
+            }
+            auto RangeObj = tryMakeRangeJson(Mappers.forPath(Loc.CanonicalPath), Loc.Span);
+            if (!RangeObj)
+            {
+                return std::nullopt;
+            }
+            LObj["uri"] = JsonValue{LspServer::filePathToUri(Loc.CanonicalPath)};
+            LObj["range"] = JsonValue{std::move(*RangeObj)};
+            return LObj;
+        }
     } // namespace
 
     LspServer::LspServer(std::unique_ptr<JsonRpcTransport> Transport, ide::AnalysisHost& Host, ide::VirtualFileSystem& Vfs, LspServerOptions Options)
@@ -301,16 +400,55 @@ namespace ink::toolchain::lsp
         return ide::VirtualFileSystem::normalizePath(*Decoded);
     }
 
+    bool LspServer::isReadOnlyQueryMethod(std::string_view Method) noexcept
+    {
+        static constexpr std::string_view QueryMethods[] = {
+            "ink/signaturePreview",
+            "ink/inactiveRanges",
+            "textDocument/hover",
+            "textDocument/definition",
+            "textDocument/references",
+            "textDocument/prepareRename",
+            "textDocument/rename",
+            "textDocument/completion",
+            "textDocument/signatureHelp",
+            "textDocument/semanticTokens/full",
+            "textDocument/inlayHint",
+            "textDocument/formatting",
+            "textDocument/rangeFormatting",
+            "textDocument/codeAction",
+            "ink/expandMeta",
+            "ink/viewLayout",
+            "ink/viewHir",
+        };
+        return std::ranges::contains(QueryMethods, Method);
+    }
+
+    bool LspServer::isDocDesynced(std::string_view CanonicalPath) const
+    {
+        const std::string Norm = ide::VirtualFileSystem::normalizePath(CanonicalPath);
+        std::lock_guard<std::mutex> Lock(StateMutex);
+        return DesyncedDocs.contains(Norm);
+    }
+
     int LspServer::run()
     {
-        // Only the worker touches the host, VFS, session state and output stream. The reader can
-        // cancel a queued or running request without waiting for a long analysis to finish.
         struct Frame
         {
                 JsonValue Root;
                 std::string Id;
                 core::CancellationToken Cancel;
                 bool InvalidJson = false;
+                bool InvalidRequest = false;
+        };
+
+        struct QueryTask
+        {
+                JsonValue Root;
+                std::string Id;
+                std::string Method;
+                ide::AnalysisSnapshot Snap;
+                core::CancellationToken Cancel;
         };
 
         std::mutex Mutex;
@@ -318,11 +456,82 @@ namespace ink::toolchain::lsp
         std::deque<Frame> Pending;
         std::unordered_map<std::string, core::CancellationSource> Requests;
         bool Done = false;
-        auto Work = [&]()
+
+        // Read-only query worker thread pool (runs concurrent queries against immutable AnalysisSnapshots).
+        const std::uint32_t HwThreads = std::max<std::uint32_t>(1U, std::thread::hardware_concurrency());
+        const std::uint32_t PoolCount = Options.WorkerThreads > 0U ? Options.WorkerThreads : std::min<std::uint32_t>(4U, HwThreads);
+        std::mutex PoolMutex;
+        std::condition_variable PoolCv;
+        std::condition_variable PoolIdleCv;
+        std::deque<QueryTask> QueryQueue;
+        std::size_t ActiveQueries = 0U;
+        bool PoolStopping = false;
+
+        auto WaitForQueriesIdle = [&]()
+        {
+            std::unique_lock<std::mutex> PLock(PoolMutex);
+            PoolIdleCv.wait(PLock, [&]()
+                            {
+                                return ActiveQueries == 0U && QueryQueue.empty();
+                            });
+        };
+
+        std::vector<std::thread> QueryPool;
+        QueryPool.reserve(PoolCount);
+        for (std::uint32_t W = 0U; W < PoolCount; ++W)
+        {
+            QueryPool.emplace_back([&]()
+                                   {
+                                       for (;;)
+                                       {
+                                           QueryTask Task;
+                                           {
+                                               std::unique_lock<std::mutex> PLock(PoolMutex);
+                                               PoolCv.wait(PLock, [&]()
+                                                           {
+                                                               return PoolStopping || !QueryQueue.empty();
+                                                           });
+                                               if (QueryQueue.empty())
+                                               {
+                                                   return;
+                                               }
+                                               Task = std::move(QueryQueue.front());
+                                               QueryQueue.pop_front();
+                                               ++ActiveQueries;
+                                           }
+
+                                           if (Task.Cancel.isCancelled())
+                                           {
+                                               sendError(Task.Id, JsonRpcErrorCode::RequestCancelled, "request cancelled");
+                                           }
+                                           else
+                                           {
+                                               const auto* Params = findKey(*Task.Root.asObject(), "params");
+                                               handleRequest(Task.Id, Task.Method, Params, Task.Snap, Task.Cancel);
+                                           }
+
+                                           {
+                                               std::lock_guard<std::mutex> Lock(Mutex);
+                                               Requests.erase(Task.Id);
+                                           }
+                                           {
+                                               std::lock_guard<std::mutex> PLock(PoolMutex);
+                                               --ActiveQueries;
+                                               if (ActiveQueries == 0U && QueryQueue.empty())
+                                               {
+                                                   PoolIdleCv.notify_all();
+                                               }
+                                           }
+                                       }
+                                   });
+        }
+
+        // Serial edit/lifecycle coordinator thread.
+        auto CoordinatorWork = [&]()
         {
             for (;;)
             {
-                std::unique_lock Lock(Mutex);
+                std::unique_lock<std::mutex> Lock(Mutex);
                 Ready.wait(Lock, [&]()
                            {
                                return Done || !Pending.empty();
@@ -340,30 +549,92 @@ namespace ink::toolchain::lsp
                     sendError("null", JsonRpcErrorCode::ParseError, "parse error");
                     continue;
                 }
+                if (Current.InvalidRequest)
+                {
+                    sendError(Current.Id.empty() ? "null" : Current.Id, JsonRpcErrorCode::InvalidRequest, "invalid request");
+                    if (!Current.Id.empty())
+                    {
+                        Lock.lock();
+                        Requests.erase(Current.Id);
+                    }
+                    continue;
+                }
+
                 const auto& Object = *Current.Root.asObject();
                 const auto& Method = *findKey(Object, "method")->asString();
                 const auto* Params = findKey(Object, "params");
+
                 if (Current.Id.empty())
                 {
+                    // Document sync / lifecycle notifications drain in-flight queries before mutating VFS/Host.
+                    WaitForQueriesIdle();
                     handleNotification(Method, Params);
                     continue;
                 }
-                ActiveRequest = Current.Cancel;
-                if (ActiveRequest.isCancelled())
+
+                if (Current.Cancel.isCancelled())
                 {
                     sendError(Current.Id, JsonRpcErrorCode::RequestCancelled, "request cancelled");
+                    Lock.lock();
+                    Requests.erase(Current.Id);
+                    continue;
                 }
-                else
+
+                if (Method == "shutdown")
                 {
-                    handleRequest(Current.Id, Method, Params);
+                    WaitForQueriesIdle();
+                    ShutdownRequested = true;
+                    sendResponse(Current.Id, "null", Current.Cancel);
+                    Lock.lock();
+                    Requests.erase(Current.Id);
+                    continue;
                 }
-                ActiveRequest = {};
+                if (ShutdownRequested)
+                {
+                    sendError(Current.Id, JsonRpcErrorCode::InvalidRequest, "server is shutting down");
+                    Lock.lock();
+                    Requests.erase(Current.Id);
+                    continue;
+                }
+                if (!Initialized && Method != "initialize")
+                {
+                    sendError(Current.Id, JsonRpcErrorCode::ServerNotInitialized, "server not initialized");
+                    Lock.lock();
+                    Requests.erase(Current.Id);
+                    continue;
+                }
+                if (Method == "initialize")
+                {
+                    WaitForQueriesIdle();
+                    handleInitialize(Current.Id, Params, Current.Cancel);
+                    Lock.lock();
+                    Requests.erase(Current.Id);
+                    continue;
+                }
+
+                if (isReadOnlyQueryMethod(Method))
+                {
+                    QueryTask Task;
+                    Task.Root = std::move(Current.Root);
+                    Task.Id = std::move(Current.Id);
+                    Task.Method = Method;
+                    Task.Snap = Host.snapshot();
+                    Task.Cancel = Current.Cancel;
+                    {
+                        std::lock_guard<std::mutex> PLock(PoolMutex);
+                        QueryQueue.push_back(std::move(Task));
+                    }
+                    PoolCv.notify_one();
+                    continue;
+                }
+
+                sendError(Current.Id, JsonRpcErrorCode::MethodNotFound, "method not found: " + Method);
                 Lock.lock();
                 Requests.erase(Current.Id);
             }
         };
 
-        std::thread Worker(Work);
+        std::thread Coordinator(CoordinatorWork);
         bool ReadFailed = false;
         for (;;)
         {
@@ -383,36 +654,55 @@ namespace ink::toolchain::lsp
             else
             {
                 const auto* Object = Root->asObject();
-                const auto* Method = Object ? findKey(*Object, "method") : nullptr;
-                if (!Method || !Method->asString())
+                if (Object == nullptr)
                 {
-                    continue;
+                    Current.InvalidRequest = true;
                 }
-                const auto* Id = findKey(*Object, "id");
-                if (!Id && *Method->asString() == "$/cancelRequest")
+                else
                 {
-                    const auto* Params = findKey(*Object, "params");
-                    const auto* Target = Params && Params->asObject() ? findKey(*Params->asObject(), "id") : nullptr;
-                    if (Target)
+                    const auto* Id = findKey(*Object, "id");
+                    const auto* Method = findKey(*Object, "method");
+                    if (!Method || !Method->asString())
                     {
-                        const auto Key = serializeJson(*Target);
-                        std::lock_guard Lock(Mutex);
-                        if (auto It = Requests.find(Key); It != Requests.end())
+                        // Ignore client JSON-RPC responses (`result` or `error` without `method`); reject malformed requests.
+                        if (findKey(*Object, "result") != nullptr || findKey(*Object, "error") != nullptr)
                         {
-                            It->second.cancel();
+                            continue;
+                        }
+                        Current.InvalidRequest = true;
+                        if (Id != nullptr)
+                        {
+                            Current.Id = serializeJson(*Id);
                         }
                     }
-                    continue;
+                    else
+                    {
+                        if (!Id && *Method->asString() == "$/cancelRequest")
+                        {
+                            const auto* Params = findKey(*Object, "params");
+                            const auto* Target = Params && Params->asObject() ? findKey(*Params->asObject(), "id") : nullptr;
+                            if (Target)
+                            {
+                                const auto Key = serializeJson(*Target);
+                                std::lock_guard<std::mutex> Lock(Mutex);
+                                if (auto It = Requests.find(Key); It != Requests.end())
+                                {
+                                    It->second.cancel();
+                                }
+                            }
+                            continue;
+                        }
+                        Exit = !Id && *Method->asString() == "exit";
+                        if (Id)
+                        {
+                            Current.Id = serializeJson(*Id);
+                        }
+                        Current.Root = std::move(*Root);
+                    }
                 }
-                Exit = !Id && *Method->asString() == "exit";
-                if (Id)
-                {
-                    Current.Id = serializeJson(*Id);
-                }
-                Current.Root = std::move(*Root);
             }
             {
-                std::lock_guard Lock(Mutex);
+                std::lock_guard<std::mutex> Lock(Mutex);
                 if (!Current.Id.empty())
                 {
                     Current.Cancel = Requests.try_emplace(Current.Id).first->second.token();
@@ -426,7 +716,7 @@ namespace ink::toolchain::lsp
             }
         }
         {
-            std::lock_guard Lock(Mutex);
+            std::lock_guard<std::mutex> Lock(Mutex);
             Done = true;
             if (ReadFailed)
             {
@@ -437,13 +727,26 @@ namespace ink::toolchain::lsp
             }
         }
         Ready.notify_one();
-        Worker.join();
+        Coordinator.join();
+        WaitForQueriesIdle();
+        {
+            std::lock_guard<std::mutex> PLock(PoolMutex);
+            PoolStopping = true;
+        }
+        PoolCv.notify_all();
+        for (auto& T : QueryPool)
+        {
+            if (T.joinable())
+            {
+                T.join();
+            }
+        }
         return ReadFailed ? 1 : ExitCode;
     }
 
-    void LspServer::sendResponse(std::string_view RequestIdJson, std::string_view ResultJson)
+    void LspServer::sendResponse(std::string_view RequestIdJson, std::string_view ResultJson, core::CancellationToken Cancel)
     {
-        if (ActiveRequest.isCancelled())
+        if (Cancel.isCancelled())
         {
             sendError(RequestIdJson, JsonRpcErrorCode::RequestCancelled, "request cancelled");
             return;
@@ -453,6 +756,7 @@ namespace ink::toolchain::lsp
         Msg.append(",\"result\":");
         Msg.append(ResultJson);
         Msg.push_back('}');
+        std::lock_guard<std::mutex> Lock(WriteMutex);
         static_cast<void>(Transport->writeFrame(Msg));
     }
 
@@ -465,6 +769,7 @@ namespace ink::toolchain::lsp
         Msg.append(",\"message\":");
         Msg.append(core::quoteJsonString(Message));
         Msg.append("}}");
+        std::lock_guard<std::mutex> Lock(WriteMutex);
         static_cast<void>(Transport->writeFrame(Msg));
     }
 
@@ -475,12 +780,13 @@ namespace ink::toolchain::lsp
         Msg.append(",\"params\":");
         Msg.append(ParamsJson);
         Msg.push_back('}');
+        std::lock_guard<std::mutex> Lock(WriteMutex);
         static_cast<void>(Transport->writeFrame(Msg));
     }
 
     void LspServer::publishDiagnosticsFor(std::string_view CanonicalPath, const ide::AnalysisSnapshot& Snap)
     {
-        if (!Host.isCurrent(Snap))
+        if (isDocDesynced(CanonicalPath) || !Host.isCurrent(Snap))
         {
             return;
         }
@@ -501,9 +807,14 @@ namespace ink::toolchain::lsp
         SnapshotMapperCache RelatedMappers(Snap, NegotiatedEncoding);
         for (const auto& D : *DiagsRes)
         {
+            auto MainRange = tryMakeRangeJson(Mapper, D.Span);
+            if (!MainRange)
+            {
+                continue;
+            }
             const auto Formatted = core::formatDiagnosticMessage(D);
             JsonObject Item;
-            Item["range"] = JsonValue{makeRangeJson(Mapper, D.Span)};
+            Item["range"] = JsonValue{std::move(*MainRange)};
             const auto Sev = D.effectiveSeverity();
             Item["severity"] = JsonValue{Sev == core::DiagnosticSeverity::Error ? LspDiagnosticSeverity::Error : (Sev == core::DiagnosticSeverity::Warning ? LspDiagnosticSeverity::Warning : LspDiagnosticSeverity::Information)};
             Item["code"] = JsonValue{std::string(core::diagnosticCode(D.Kind))};
@@ -518,15 +829,21 @@ namespace ink::toolchain::lsp
                     const auto& Rel = D.Related[I];
                     if (auto RelLoc = Snap.diagnosticLocation(CanonicalPath, Rel.Source, Rel.Span); RelLoc.has_value())
                     {
-                        JsonObject LocObj;
-                        LocObj["uri"] = JsonValue{filePathToUri(RelLoc->CanonicalPath)};
-                        LocObj["range"] = JsonValue{makeRangeJson(RelatedMappers.forPath(RelLoc->CanonicalPath), RelLoc->Span)};
+                        auto LocObj = fileLocationToJson(*RelLoc, RelatedMappers, NegotiatedEncoding, SignaturePreviews, StateMutex);
+                        if (!LocObj)
+                        {
+                            continue;
+                        }
                         JsonObject RelObj;
-                        RelObj["location"] = JsonValue{std::move(LocObj)};
+                        RelObj["location"] = JsonValue{std::move(*LocObj)};
                         std::string NoteMsg = (I < Formatted.Notes.size() && !Formatted.Notes[I].Message.empty()) ? Formatted.Notes[I].Message : std::string(core::diagnosticRelatedKindName(Rel.Kind));
                         if (NoteMsg.empty())
                         {
                             NoteMsg = "related diagnostic site";
+                        }
+                        if (RelLoc->IsFromMetadataWithoutSource && RelLoc->Preview.has_value())
+                        {
+                            NoteMsg.append(" (declaration preview)");
                         }
                         RelObj["message"] = JsonValue{std::move(NoteMsg)};
                         RelArr.push_back(JsonValue{std::move(RelObj)});
@@ -538,6 +855,15 @@ namespace ink::toolchain::lsp
                 }
             }
             DiagArr.push_back(JsonValue{std::move(Item)});
+        }
+
+        if (!Host.isCurrent(Snap))
+        {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> Lock(StateMutex);
+            LastPublishedDiags[ide::VirtualFileSystem::normalizePath(CanonicalPath)] = *DiagsRes;
         }
 
         JsonObject Params;
@@ -582,7 +908,11 @@ namespace ink::toolchain::lsp
             {
                 return;
             }
-            OpenDocVersions[*PathOpt] = *VerVal->asInt();
+            {
+                std::lock_guard<std::mutex> Lock(StateMutex);
+                OpenDocVersions[*PathOpt] = *VerVal->asInt();
+                DesyncedDocs.erase(*PathOpt);
+            }
             Vfs.setOverlay(*PathOpt, *VerVal->asInt(), *TextVal->asString());
             const auto SnapBefore = Host.snapshot();
             if (SnapBefore.generation() == 0U || !SnapBefore.isWorkspaceMode())
@@ -618,45 +948,81 @@ namespace ink::toolchain::lsp
                 return;
             }
             const std::int64_t NewVer = *VerVal->asInt();
-            if (const auto VIt = OpenDocVersions.find(*PathOpt); VIt != OpenDocVersions.end() && NewVer < VIt->second)
+            bool WasDesynced = false;
             {
-                // Ignore stale out-of-order version!
-                return;
+                std::lock_guard<std::mutex> Lock(StateMutex);
+                if (const auto VIt = OpenDocVersions.find(*PathOpt); VIt != OpenDocVersions.end() && NewVer < VIt->second)
+                {
+                    DesyncedDocs.insert(*PathOpt);
+                    return;
+                }
+                WasDesynced = DesyncedDocs.contains(*PathOpt);
             }
+
+            const bool HasOverlay = Vfs.hasOverlay(*PathOpt);
+            bool SawFullReplacement = false;
             std::string CurText;
-            if (auto Read = Vfs.readFile(*PathOpt); Read.has_value())
+            if (HasOverlay)
             {
-                CurText = std::move(*Read);
+                if (auto Read = Vfs.readFile(*PathOpt); Read.has_value())
+                {
+                    CurText = std::move(*Read);
+                }
             }
+
+            auto MarkDesynced = [&]()
+            {
+                std::lock_guard<std::mutex> Lock(StateMutex);
+                DesyncedDocs.insert(*PathOpt);
+            };
+
             for (const auto& ChangeVal : *Changes->asArray())
             {
                 const auto* ChangeObj = ChangeVal.asObject();
                 if (ChangeObj == nullptr)
                 {
-                    continue;
+                    MarkDesynced();
+                    return;
                 }
                 const auto* TextVal = findKey(*ChangeObj, "text");
                 if (TextVal == nullptr || TextVal->asString() == nullptr)
                 {
-                    continue;
+                    MarkDesynced();
+                    return;
                 }
                 const auto* RangeVal = findKey(*ChangeObj, "range");
                 if (RangeVal == nullptr)
                 {
                     CurText = *TextVal->asString();
+                    SawFullReplacement = true;
                 }
                 else
                 {
+                    if ((!HasOverlay || WasDesynced) && !SawFullReplacement)
+                    {
+                        MarkDesynced();
+                        return;
+                    }
                     const auto Range = extractRange(OffsetCoordinateMapper(CurText, NegotiatedEncoding), RangeVal);
                     if (!Range)
                     {
+                        MarkDesynced();
                         return;
                     }
                     const auto Start = Range->getBegin().getByteOffset();
                     CurText.replace(Start, Range->getEnd().getByteOffset() - Start, *TextVal->asString());
                 }
             }
-            OpenDocVersions[*PathOpt] = NewVer;
+            if ((!HasOverlay || WasDesynced) && !SawFullReplacement)
+            {
+                MarkDesynced();
+                return;
+            }
+            {
+                std::lock_guard<std::mutex> Lock(StateMutex);
+                OpenDocVersions[*PathOpt] = NewVer;
+                DesyncedDocs.erase(*PathOpt);
+            }
             Vfs.setOverlay(*PathOpt, NewVer, std::move(CurText));
             const std::array<std::string, 1U> Changed{*PathOpt};
             Host.applyFileChanges(Changed);
@@ -673,7 +1039,12 @@ namespace ink::toolchain::lsp
                 {
                     if (const auto PathOpt = uriToFilePath(*UriVal->asString()))
                     {
-                        OpenDocVersions.erase(*PathOpt);
+                        {
+                            std::lock_guard<std::mutex> Lock(StateMutex);
+                            OpenDocVersions.erase(*PathOpt);
+                            DesyncedDocs.erase(*PathOpt);
+                            LastPublishedDiags.erase(*PathOpt);
+                        }
                         Vfs.removeOverlay(*PathOpt);
                         const auto SnapBefore = Host.snapshot();
                         if (!SnapBefore.isWorkspaceMode())
@@ -710,31 +1081,9 @@ namespace ink::toolchain::lsp
         }
     }
 
-    void LspServer::handleRequest(std::string_view RequestIdJson, std::string_view Method, const formats::JsonValue* ParamsNode)
+    void LspServer::handleRequest(std::string_view RequestIdJson, std::string_view Method, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, core::CancellationToken Cancel)
     {
-        if (Method == "shutdown")
-        {
-            ShutdownRequested = true;
-            sendResponse(RequestIdJson, "null");
-            return;
-        }
-        if (ShutdownRequested)
-        {
-            sendError(RequestIdJson, JsonRpcErrorCode::InvalidRequest, "server is shutting down");
-            return;
-        }
-        if (!Initialized && Method != "initialize")
-        {
-            sendError(RequestIdJson, JsonRpcErrorCode::ServerNotInitialized, "server not initialized");
-            return;
-        }
-        if (Method == "initialize")
-        {
-            handleInitialize(RequestIdJson, ParamsNode);
-            return;
-        }
-
-        using HandlerFn = void (LspServer::*)(std::string_view, const formats::JsonValue*, const ide::AnalysisSnapshot&);
+        using HandlerFn = void (LspServer::*)(std::string_view, const formats::JsonValue*, const ide::AnalysisSnapshot&, core::CancellationToken);
         struct RequestRoute
         {
                 std::string_view Method;
@@ -764,20 +1113,20 @@ namespace ink::toolchain::lsp
         {
             if (Route.Method == Method)
             {
-                const ide::AnalysisSnapshot Snap = Host.snapshot();
-                (this->*Route.Handler)(RequestIdJson, ParamsNode, Snap);
+                (this->*Route.Handler)(RequestIdJson, ParamsNode, Snap, Cancel);
                 return;
             }
         }
         sendError(RequestIdJson, JsonRpcErrorCode::MethodNotFound, "method not found: " + std::string(Method));
     }
 
-    void LspServer::handleInitialize(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode)
+    void LspServer::handleInitialize(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, core::CancellationToken Cancel)
     {
         const auto& Params = paramsObjectOrEmpty(ParamsNode);
         Initialized = true;
-        // Negotiate positionEncoding from client capabilities.general.positionEncodings.
+        // Negotiate positionEncoding and workspaceEdit.documentChanges from client capabilities.
         NegotiatedEncoding = PositionEncoding::Utf16;
+        ClientSupportsDocumentChanges = false;
         if (const auto* Caps = findKey(Params, "capabilities"); Caps && Caps->asObject())
         {
             if (const auto* Gen = findKey(*Caps->asObject(), "general"); Gen && Gen->asObject())
@@ -796,6 +1145,59 @@ namespace ink::toolchain::lsp
                     {
                         NegotiatedEncoding = PositionEncoding::Utf8;
                     }
+                }
+            }
+            if (const auto* Ws = findKey(*Caps->asObject(), "workspace"); Ws && Ws->asObject())
+            {
+                if (const auto* WsEdit = findKey(*Ws->asObject(), "workspaceEdit"); WsEdit && WsEdit->asObject())
+                {
+                    if (const auto* DocChanges = findKey(*WsEdit->asObject(), "documentChanges"); DocChanges && DocChanges->asBool())
+                    {
+                        ClientSupportsDocumentChanges = *DocChanges->asBool();
+                    }
+                }
+            }
+        }
+
+        // Configure workspace from initialize rootUri / workspaceFolders / rootPath / InitialWorkspaceDir if not already configured.
+        if (!Host.snapshot().isWorkspaceMode())
+        {
+            std::optional<std::string> WorkspaceDir;
+            if (const auto* Folders = findKey(Params, "workspaceFolders"); Folders && Folders->asArray() && !Folders->asArray()->empty())
+            {
+                if (const auto* First = Folders->asArray()->front().asObject())
+                {
+                    if (const auto* Uri = findKey(*First, "uri"); Uri && Uri->asString())
+                    {
+                        WorkspaceDir = uriToFilePath(*Uri->asString());
+                    }
+                }
+            }
+            if (!WorkspaceDir.has_value())
+            {
+                if (const auto* RootUri = findKey(Params, "rootUri"); RootUri && RootUri->asString())
+                {
+                    WorkspaceDir = uriToFilePath(*RootUri->asString());
+                }
+            }
+            if (!WorkspaceDir.has_value())
+            {
+                if (const auto* RootPath = findKey(Params, "rootPath"); RootPath && RootPath->asString() && !RootPath->asString()->empty())
+                {
+                    WorkspaceDir = *RootPath->asString();
+                }
+            }
+            if (!WorkspaceDir.has_value() && Options.InitialWorkspaceDir.has_value() && !Options.InitialWorkspaceDir->empty())
+            {
+                WorkspaceDir = Options.InitialWorkspaceDir;
+            }
+            if (WorkspaceDir.has_value())
+            {
+                workspace::BuildPlanOptions InitPlan = Options.EnvOptions;
+                InitPlan.WriteLockfile = false;
+                if (auto GraphRes = workspace::WorkspaceResolver::resolve(*WorkspaceDir, InitPlan); GraphRes.has_value())
+                {
+                    Host.configureWorkspace(std::move(*GraphRes), InitPlan, Options.AllowComptimeIo);
                 }
             }
         }
@@ -849,68 +1251,99 @@ namespace ink::toolchain::lsp
         JsonObject Result;
         Result["capabilities"] = JsonValue{std::move(ServerCaps)};
         Result["serverInfo"] = JsonValue{std::move(ServerInfo)};
-        sendResponse(RequestIdJson, serializeJson(JsonValue{std::move(Result)}));
+        sendResponse(RequestIdJson, serializeJson(JsonValue{std::move(Result)}), Cancel);
     }
 
-    void LspServer::handleSignaturePreview(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot&)
+    void LspServer::handleSignaturePreview(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot&, core::CancellationToken Cancel)
     {
         const auto& Params = paramsObjectOrEmpty(ParamsNode);
         if (const auto* UriVal = findKey(Params, "uri"); UriVal && UriVal->asString())
         {
-            if (const auto It = SignaturePreviews.find(*UriVal->asString()); It != SignaturePreviews.end())
+            std::optional<std::string> Text;
+            {
+                std::lock_guard<std::mutex> Lock(StateMutex);
+                if (const auto It = SignaturePreviews.find(*UriVal->asString()); It != SignaturePreviews.end())
+                {
+                    Text = It->second;
+                }
+            }
+            if (Text.has_value())
             {
                 JsonObject Res;
-                Res["uri"] = JsonValue{It->first};
-                Res["text"] = JsonValue{It->second};
-                sendResponse(RequestIdJson, serializeJson(JsonValue{std::move(Res)}));
+                Res["uri"] = JsonValue{*UriVal->asString()};
+                Res["text"] = JsonValue{std::move(*Text)};
+                sendResponse(RequestIdJson, serializeJson(JsonValue{std::move(Res)}), Cancel);
                 return;
             }
         }
-        sendResponse(RequestIdJson, "null");
+        sendResponse(RequestIdJson, "null", Cancel);
     }
 
-    void LspServer::handleInactiveRanges(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap)
+    void LspServer::handleInactiveRanges(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, core::CancellationToken Cancel)
     {
         const auto& Params = paramsObjectOrEmpty(ParamsNode);
         const auto Doc = resolveTextDocument(Params, Snap, false);
         if (!Doc)
         {
-            sendResponse(RequestIdJson, "[]");
+            sendResponse(RequestIdJson, "[]", Cancel);
+            return;
+        }
+        if (isDocDesynced(Doc->CanonicalPath) || !Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
             return;
         }
         OffsetCoordinateMapper Mapper(Doc->text(), NegotiatedEncoding);
-        auto RangesRes = Snap.inactivePreprocessorRanges(Doc->CanonicalPath, ActiveRequest);
+        auto RangesRes = Snap.inactivePreprocessorRanges(Doc->CanonicalPath, Cancel);
         if (!RangesRes)
         {
             sendError(RequestIdJson, JsonRpcErrorCode::RequestCancelled, "request cancelled");
             return;
         }
+        if (!Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
+            return;
+        }
         JsonArray Arr;
         for (const auto& R : *RangesRes)
         {
-            Arr.push_back(JsonValue{makeRangeJson(Mapper, R)});
+            if (auto RangeObj = tryMakeRangeJson(Mapper, R); RangeObj.has_value())
+            {
+                Arr.push_back(JsonValue{std::move(*RangeObj)});
+            }
         }
-        sendResponse(RequestIdJson, serializeJson(JsonValue{std::move(Arr)}));
+        sendResponse(RequestIdJson, serializeJson(JsonValue{std::move(Arr)}), Cancel);
     }
 
-    void LspServer::handleHover(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap)
+    void LspServer::handleHover(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, core::CancellationToken Cancel)
     {
         const auto& Params = paramsObjectOrEmpty(ParamsNode);
         const auto DocPos = extractDocPosition(Params, Snap, NegotiatedEncoding);
         if (!DocPos)
         {
-            sendResponse(RequestIdJson, "null");
+            sendResponse(RequestIdJson, "null", Cancel);
             return;
         }
-        auto Res = Snap.hover({DocPos->first, DocPos->second}, ActiveRequest);
+        if (isDocDesynced(DocPos->first) || !Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
+            return;
+        }
+        auto Res = Snap.hover({DocPos->first, DocPos->second}, Cancel);
         if (!Res)
         {
             sendError(RequestIdJson, JsonRpcErrorCode::RequestCancelled, "request cancelled");
             return;
         }
+        if (!Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
+            return;
+        }
         if (!Res->has_value())
         {
-            sendResponse(RequestIdJson, "null");
+            sendResponse(RequestIdJson, "null", Cancel);
             return;
         }
         const auto& H = **Res;
@@ -938,6 +1371,14 @@ namespace ink::toolchain::lsp
         {
             Md << "\n\nComptime value: `" << *H.ComptimeValuePreview << "`";
         }
+        if (const auto DiffResources = Snap.differingResourcePaths(DocPos->first); !DiffResources.empty())
+        {
+            Md << "\n\n> Note: Unsaved resource file(s) differ from disk; comptime evaluation is using the on-disk version:";
+            for (const std::string& ResPath : DiffResources)
+            {
+                Md << "\n> - `" << ResPath << "`";
+            }
+        }
 
         JsonObject Contents;
         Contents["kind"] = JsonValue{std::string("markdown")};
@@ -946,54 +1387,63 @@ namespace ink::toolchain::lsp
         Obj["contents"] = JsonValue{std::move(Contents)};
         if (const auto DocOpt = Snap.document(DocPos->first); DocOpt && DocOpt->Utf8Text != nullptr)
         {
-            Obj["range"] = JsonValue{makeRangeJson(*DocOpt->Utf8Text, H.HighlightSpan, NegotiatedEncoding)};
+            if (auto RangeObj = tryMakeRangeJson(*DocOpt->Utf8Text, H.HighlightSpan, NegotiatedEncoding); RangeObj.has_value())
+            {
+                Obj["range"] = JsonValue{std::move(*RangeObj)};
+            }
         }
-        sendResponse(RequestIdJson, serializeJson(JsonValue{std::move(Obj)}));
+        sendResponse(RequestIdJson, serializeJson(JsonValue{std::move(Obj)}), Cancel);
     }
 
-    void LspServer::handleDefinition(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap)
+    void LspServer::handleDefinition(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, core::CancellationToken Cancel)
     {
         const auto& Params = paramsObjectOrEmpty(ParamsNode);
         const auto DocPos = extractDocPosition(Params, Snap, NegotiatedEncoding);
         if (!DocPos)
         {
-            sendResponse(RequestIdJson, "[]");
+            sendResponse(RequestIdJson, "[]", Cancel);
             return;
         }
-        auto Res = Snap.gotoDefinition({DocPos->first, DocPos->second}, ActiveRequest);
+        if (isDocDesynced(DocPos->first) || !Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
+            return;
+        }
+        auto Res = Snap.gotoDefinition({DocPos->first, DocPos->second}, Cancel);
         if (!Res)
         {
             sendError(RequestIdJson, JsonRpcErrorCode::RequestCancelled, "request cancelled");
+            return;
+        }
+        if (!Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
             return;
         }
         JsonArray Arr;
         SnapshotMapperCache Mappers(Snap, NegotiatedEncoding);
         for (const auto& Loc : *Res)
         {
-            JsonObject LObj;
-            if (Loc.IsFromMetadataWithoutSource && Loc.Preview.has_value())
+            if (auto LObj = fileLocationToJson(Loc, Mappers, NegotiatedEncoding, SignaturePreviews, StateMutex); LObj.has_value())
             {
-                SignaturePreviews[Loc.Preview->DocumentKey] = Loc.Preview->Utf8Text;
-                LObj["uri"] = JsonValue{Loc.Preview->DocumentKey};
-                LObj["range"] = JsonValue{makeRangeJson(Loc.Preview->Utf8Text, Loc.Preview->NameSpan, NegotiatedEncoding)};
+                Arr.push_back(JsonValue{std::move(*LObj)});
             }
-            else
-            {
-                LObj["uri"] = JsonValue{filePathToUri(Loc.CanonicalPath)};
-                LObj["range"] = JsonValue{makeRangeJson(Mappers.forPath(Loc.CanonicalPath), Loc.Span)};
-            }
-            Arr.push_back(JsonValue{std::move(LObj)});
         }
-        sendResponse(RequestIdJson, serializeJson(JsonValue{std::move(Arr)}));
+        sendResponse(RequestIdJson, serializeJson(JsonValue{std::move(Arr)}), Cancel);
     }
 
-    void LspServer::handleReferences(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap)
+    void LspServer::handleReferences(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, core::CancellationToken Cancel)
     {
         const auto& Params = paramsObjectOrEmpty(ParamsNode);
         const auto DocPos = extractDocPosition(Params, Snap, NegotiatedEncoding);
         if (!DocPos)
         {
-            sendResponse(RequestIdJson, "[]");
+            sendResponse(RequestIdJson, "[]", Cancel);
+            return;
+        }
+        if (isDocDesynced(DocPos->first) || !Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
             return;
         }
         bool IncludeDecl = true;
@@ -1004,86 +1454,143 @@ namespace ink::toolchain::lsp
                 IncludeDecl = *Inc->asBool();
             }
         }
-        auto Res = Snap.findReferences({DocPos->first, DocPos->second}, IncludeDecl, ActiveRequest);
+        auto Res = Snap.findReferences({DocPos->first, DocPos->second}, IncludeDecl, Cancel);
         if (!Res)
         {
             sendError(RequestIdJson, JsonRpcErrorCode::RequestCancelled, "request cancelled");
+            return;
+        }
+        if (!Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
             return;
         }
         JsonArray Arr;
         SnapshotMapperCache Mappers(Snap, NegotiatedEncoding);
         for (const auto& Loc : *Res)
         {
-            JsonObject LObj;
-            LObj["uri"] = JsonValue{filePathToUri(Loc.CanonicalPath)};
-            LObj["range"] = JsonValue{makeRangeJson(Mappers.forPath(Loc.CanonicalPath), Loc.Span)};
-            Arr.push_back(JsonValue{std::move(LObj)});
+            if (auto LObj = fileLocationToJson(Loc, Mappers, NegotiatedEncoding, SignaturePreviews, StateMutex); LObj.has_value())
+            {
+                Arr.push_back(JsonValue{std::move(*LObj)});
+            }
         }
-        sendResponse(RequestIdJson, serializeJson(JsonValue{std::move(Arr)}));
+        sendResponse(RequestIdJson, serializeJson(JsonValue{std::move(Arr)}), Cancel);
     }
 
-    void LspServer::handlePrepareRename(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap)
+    void LspServer::handlePrepareRename(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, core::CancellationToken Cancel)
     {
         const auto& Params = paramsObjectOrEmpty(ParamsNode);
         const auto DocPos = extractDocPosition(Params, Snap, NegotiatedEncoding);
         if (!DocPos)
         {
-            sendResponse(RequestIdJson, "null");
+            sendResponse(RequestIdJson, "null", Cancel);
             return;
         }
-        auto Defs = Snap.gotoDefinition({DocPos->first, DocPos->second}, ActiveRequest);
-        if (!Defs || Defs->size() != 1U || Defs->front().IsFromMetadataWithoutSource)
+        if (isDocDesynced(DocPos->first) || !Host.isCurrent(Snap))
         {
-            sendResponse(RequestIdJson, "null");
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
             return;
         }
-        const auto HoverRes = Snap.hover({DocPos->first, DocPos->second}, ActiveRequest);
+        auto Defs = Snap.gotoDefinition({DocPos->first, DocPos->second}, Cancel);
+        if (!Defs)
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::RequestCancelled, "request cancelled");
+            return;
+        }
+        if (Defs->size() != 1U || Defs->front().IsFromMetadataWithoutSource)
+        {
+            sendResponse(RequestIdJson, "null", Cancel);
+            return;
+        }
+        const auto HoverRes = Snap.hover({DocPos->first, DocPos->second}, Cancel);
+        if (!HoverRes)
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::RequestCancelled, "request cancelled");
+            return;
+        }
+        if (!Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
+            return;
+        }
         const auto DocOpt = Snap.document(DocPos->first);
-        if (!HoverRes || !HoverRes->has_value() || !DocOpt || DocOpt->Utf8Text == nullptr)
+        if (!HoverRes->has_value() || !DocOpt || DocOpt->Utf8Text == nullptr)
         {
-            sendResponse(RequestIdJson, "null");
+            sendResponse(RequestIdJson, "null", Cancel);
             return;
         }
-        sendResponse(RequestIdJson, serializeJson(JsonValue{makeRangeJson(*DocOpt->Utf8Text, (*HoverRes)->HighlightSpan, NegotiatedEncoding)}));
+        auto RangeObj = tryMakeRangeJson(*DocOpt->Utf8Text, (*HoverRes)->HighlightSpan, NegotiatedEncoding);
+        if (!RangeObj)
+        {
+            sendResponse(RequestIdJson, "null", Cancel);
+            return;
+        }
+        sendResponse(RequestIdJson, serializeJson(JsonValue{std::move(*RangeObj)}), Cancel);
     }
 
-    void LspServer::handleRename(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap)
+    void LspServer::handleRename(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, core::CancellationToken Cancel)
     {
         const auto& Params = paramsObjectOrEmpty(ParamsNode);
         const auto DocPos = extractDocPosition(Params, Snap, NegotiatedEncoding);
         const auto* NewNameVal = findKey(Params, "newName");
         if (!DocPos || !NewNameVal || !NewNameVal->asString())
         {
-            sendResponse(RequestIdJson, "null");
+            sendResponse(RequestIdJson, "null", Cancel);
             return;
         }
-        auto Res = Snap.prepareAndComputeRename({DocPos->first, DocPos->second}, *NewNameVal->asString(), ActiveRequest);
+        if (isDocDesynced(DocPos->first) || !Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
+            return;
+        }
+        auto Res = Snap.prepareAndComputeRename({DocPos->first, DocPos->second}, *NewNameVal->asString(), Cancel);
         if (!Res)
         {
             sendError(RequestIdJson, JsonRpcErrorCode::RequestCancelled, "request cancelled");
             return;
         }
-        if (!Res->has_value())
+        if (!Host.isCurrent(Snap))
         {
-            sendResponse(RequestIdJson, "null");
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
             return;
         }
-        sendResponse(RequestIdJson, serializeJson(JsonValue{workspaceEditToJson(**Res, NegotiatedEncoding)}));
+        if (!Res->has_value())
+        {
+            sendResponse(RequestIdJson, "null", Cancel);
+            return;
+        }
+        auto WsEditJson = workspaceEditToJson(**Res, Vfs, NegotiatedEncoding, ClientSupportsDocumentChanges);
+        if (!WsEditJson)
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "target documents modified before rename could be applied");
+            return;
+        }
+        sendResponse(RequestIdJson, serializeJson(JsonValue{std::move(*WsEditJson)}), Cancel);
     }
 
-    void LspServer::handleCompletion(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap)
+    void LspServer::handleCompletion(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, core::CancellationToken Cancel)
     {
         const auto& Params = paramsObjectOrEmpty(ParamsNode);
         const auto DocPos = extractDocPosition(Params, Snap, NegotiatedEncoding);
         if (!DocPos)
         {
-            sendResponse(RequestIdJson, "[]");
+            sendResponse(RequestIdJson, "[]", Cancel);
             return;
         }
-        auto Res = Snap.completions({DocPos->first, DocPos->second}, ActiveRequest);
+        if (isDocDesynced(DocPos->first) || !Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
+            return;
+        }
+        auto Res = Snap.completions({DocPos->first, DocPos->second}, Cancel);
         if (!Res)
         {
             sendError(RequestIdJson, JsonRpcErrorCode::RequestCancelled, "request cancelled");
+            return;
+        }
+        if (!Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
             return;
         }
         JsonArray Items;
@@ -1092,35 +1599,61 @@ namespace ink::toolchain::lsp
             JsonObject IObj;
             IObj["label"] = JsonValue{C.Label};
             IObj["kind"] = JsonValue{static_cast<std::int64_t>(mapCompletionItemKind(C.ItemKind))};
-            IObj["detail"] = JsonValue{C.Detail};
+            std::string Detail = C.Detail;
+            if (C.IsFromExtend)
+            {
+                Detail += Detail.empty() ? "[extend]" : " [extend]";
+            }
+            if (C.IsComptimeOnly)
+            {
+                Detail += Detail.empty() ? "[comptime]" : " [comptime]";
+            }
+            IObj["detail"] = JsonValue{std::move(Detail)};
             IObj["insertText"] = JsonValue{C.InsertText};
             if (C.IsDeprecated)
             {
                 IObj["tags"] = JsonValue{JsonArray{JsonValue{static_cast<std::int64_t>(1)}}};
             }
+            if (C.IsFromExtend || C.IsComptimeOnly)
+            {
+                JsonObject Data;
+                Data["isFromExtend"] = JsonValue{C.IsFromExtend};
+                Data["isComptimeOnly"] = JsonValue{C.IsComptimeOnly};
+                IObj["data"] = JsonValue{std::move(Data)};
+            }
             Items.push_back(JsonValue{std::move(IObj)});
         }
-        sendResponse(RequestIdJson, serializeJson(JsonValue{std::move(Items)}));
+        sendResponse(RequestIdJson, serializeJson(JsonValue{std::move(Items)}), Cancel);
     }
 
-    void LspServer::handleSignatureHelp(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap)
+    void LspServer::handleSignatureHelp(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, core::CancellationToken Cancel)
     {
         const auto& Params = paramsObjectOrEmpty(ParamsNode);
         const auto DocPos = extractDocPosition(Params, Snap, NegotiatedEncoding);
         if (!DocPos)
         {
-            sendResponse(RequestIdJson, "null");
+            sendResponse(RequestIdJson, "null", Cancel);
             return;
         }
-        auto Res = Snap.signatureHelp({DocPos->first, DocPos->second}, ActiveRequest);
+        if (isDocDesynced(DocPos->first) || !Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
+            return;
+        }
+        auto Res = Snap.signatureHelp({DocPos->first, DocPos->second}, Cancel);
         if (!Res)
         {
             sendError(RequestIdJson, JsonRpcErrorCode::RequestCancelled, "request cancelled");
             return;
         }
+        if (!Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
+            return;
+        }
         if (!Res->has_value())
         {
-            sendResponse(RequestIdJson, "null");
+            sendResponse(RequestIdJson, "null", Cancel);
             return;
         }
         const auto& SH = **Res;
@@ -1149,22 +1682,32 @@ namespace ink::toolchain::lsp
         {
             Out["activeSignature"] = JsonValue{static_cast<std::int64_t>(*SH.ActiveSignature)};
         }
-        sendResponse(RequestIdJson, serializeJson(JsonValue{std::move(Out)}));
+        sendResponse(RequestIdJson, serializeJson(JsonValue{std::move(Out)}), Cancel);
     }
 
-    void LspServer::handleSemanticTokensFull(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap)
+    void LspServer::handleSemanticTokensFull(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, core::CancellationToken Cancel)
     {
         const auto& Params = paramsObjectOrEmpty(ParamsNode);
         const auto Doc = resolveTextDocument(Params, Snap, true);
         if (!Doc)
         {
-            sendResponse(RequestIdJson, "{\"data\":[]}");
+            sendResponse(RequestIdJson, "{\"data\":[]}", Cancel);
             return;
         }
-        auto TokRes = Snap.semanticTokens(Doc->CanonicalPath, ActiveRequest);
+        if (isDocDesynced(Doc->CanonicalPath) || !Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
+            return;
+        }
+        auto TokRes = Snap.semanticTokens(Doc->CanonicalPath, Cancel);
         if (!TokRes)
         {
             sendError(RequestIdJson, JsonRpcErrorCode::RequestCancelled, "request cancelled");
+            return;
+        }
+        if (!Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
             return;
         }
         JsonArray Data;
@@ -1173,7 +1716,7 @@ namespace ink::toolchain::lsp
         OffsetCoordinateMapper Mapper(Doc->text(), NegotiatedEncoding);
         for (const auto& S : *TokRes)
         {
-            if (ActiveRequest.isCancelled())
+            if (Cancel.isCancelled())
             {
                 sendError(RequestIdJson, JsonRpcErrorCode::RequestCancelled, "request cancelled");
                 return;
@@ -1197,16 +1740,21 @@ namespace ink::toolchain::lsp
         }
         JsonObject Out;
         Out["data"] = JsonValue{std::move(Data)};
-        sendResponse(RequestIdJson, serializeJson(JsonValue{std::move(Out)}));
+        sendResponse(RequestIdJson, serializeJson(JsonValue{std::move(Out)}), Cancel);
     }
 
-    void LspServer::handleInlayHint(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap)
+    void LspServer::handleInlayHint(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, core::CancellationToken Cancel)
     {
         const auto& Params = paramsObjectOrEmpty(ParamsNode);
         const auto Doc = resolveTextDocument(Params, Snap, true);
         if (!Doc)
         {
-            sendResponse(RequestIdJson, "[]");
+            sendResponse(RequestIdJson, "[]", Cancel);
+            return;
+        }
+        if (isDocDesynced(Doc->CanonicalPath) || !Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
             return;
         }
         const std::string_view Text = Doc->text();
@@ -1222,10 +1770,15 @@ namespace ink::toolchain::lsp
             }
             ReqRange = *Parsed;
         }
-        auto Res = Snap.inlayHints(Doc->CanonicalPath, ReqRange, ActiveRequest);
+        auto Res = Snap.inlayHints(Doc->CanonicalPath, ReqRange, Cancel);
         if (!Res)
         {
             sendError(RequestIdJson, JsonRpcErrorCode::RequestCancelled, "request cancelled");
+            return;
+        }
+        if (!Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
             return;
         }
         const std::size_t RangeBegin = ReqRange.getBegin().getByteOffset();
@@ -1237,26 +1790,35 @@ namespace ink::toolchain::lsp
             {
                 continue;
             }
-            const auto Pos = Mapper.position(H.ByteOffset).value_or(std::pair{0U, 0U});
+            const auto Pos = Mapper.position(H.ByteOffset);
+            if (!Pos)
+            {
+                continue;
+            }
             JsonObject PObj;
-            PObj["line"] = JsonValue{static_cast<std::int64_t>(Pos.first)};
-            PObj["character"] = JsonValue{static_cast<std::int64_t>(Pos.second)};
+            PObj["line"] = JsonValue{static_cast<std::int64_t>(Pos->first)};
+            PObj["character"] = JsonValue{static_cast<std::int64_t>(Pos->second)};
             JsonObject HObj;
             HObj["position"] = JsonValue{std::move(PObj)};
             HObj["label"] = JsonValue{H.Label};
             HObj["kind"] = JsonValue{H.HintKind == ide::InlayHintItem::Kind::ParameterName ? LspInlayHintKind::Parameter : LspInlayHintKind::Type};
             Arr.push_back(JsonValue{std::move(HObj)});
         }
-        sendResponse(RequestIdJson, serializeJson(JsonValue{std::move(Arr)}));
+        sendResponse(RequestIdJson, serializeJson(JsonValue{std::move(Arr)}), Cancel);
     }
 
-    void LspServer::handleFormatting(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, bool RangeOnly)
+    void LspServer::handleFormatting(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, bool RangeOnly, core::CancellationToken Cancel)
     {
         const auto& Params = paramsObjectOrEmpty(ParamsNode);
         const auto Doc = resolveTextDocument(Params, Snap, true);
         if (!Doc)
         {
-            sendResponse(RequestIdJson, "[]");
+            sendResponse(RequestIdJson, "[]", Cancel);
+            return;
+        }
+        if (isDocDesynced(Doc->CanonicalPath) || !Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
             return;
         }
         OffsetCoordinateMapper Mapper(Doc->text(), NegotiatedEncoding);
@@ -1270,40 +1832,56 @@ namespace ink::toolchain::lsp
                 return;
             }
         }
-        auto EditsRes = Snap.formatFile(Doc->CanonicalPath, Restrict, ActiveRequest);
+        auto EditsRes = Snap.formatFile(Doc->CanonicalPath, Restrict, Cancel);
         if (!EditsRes)
         {
             sendError(RequestIdJson, JsonRpcErrorCode::RequestCancelled, "request cancelled");
             return;
         }
+        if (!Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
+            return;
+        }
         JsonArray Arr;
         for (const auto& E : *EditsRes)
         {
+            auto RangeObj = tryMakeRangeJson(Mapper, E.Span);
+            if (!RangeObj)
+            {
+                sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "unable to map formatting edit coordinates");
+                return;
+            }
             JsonObject EObj;
-            EObj["range"] = JsonValue{makeRangeJson(Mapper, E.Span)};
+            EObj["range"] = JsonValue{std::move(*RangeObj)};
             EObj["newText"] = JsonValue{E.Replacement};
             Arr.push_back(JsonValue{std::move(EObj)});
         }
-        sendResponse(RequestIdJson, serializeJson(JsonValue{std::move(Arr)}));
+        sendResponse(RequestIdJson, serializeJson(JsonValue{std::move(Arr)}), Cancel);
     }
 
-    void LspServer::handleDocumentFormatting(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap)
+    void LspServer::handleDocumentFormatting(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, core::CancellationToken Cancel)
     {
-        handleFormatting(RequestIdJson, ParamsNode, Snap, false);
+        handleFormatting(RequestIdJson, ParamsNode, Snap, false, Cancel);
     }
 
-    void LspServer::handleRangeFormatting(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap)
+    void LspServer::handleRangeFormatting(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, core::CancellationToken Cancel)
     {
-        handleFormatting(RequestIdJson, ParamsNode, Snap, true);
+        handleFormatting(RequestIdJson, ParamsNode, Snap, true, Cancel);
     }
 
-    void LspServer::handleCodeAction(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap)
+    void LspServer::handleCodeAction(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, core::CancellationToken Cancel)
     {
         const auto& Params = paramsObjectOrEmpty(ParamsNode);
         const auto Doc = resolveTextDocument(Params, Snap, true);
         if (!Doc)
         {
-            sendResponse(RequestIdJson, "[]");
+            sendResponse(RequestIdJson, "[]", Cancel);
+            return;
+        }
+        if (isDocDesynced(Doc->CanonicalPath) || !Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
             return;
         }
         const std::string_view Text = Doc->text();
@@ -1319,55 +1897,151 @@ namespace ink::toolchain::lsp
             }
             ReqRange = *Parsed;
         }
-        auto Res = Snap.codeActions(Doc->CanonicalPath, ReqRange, ActiveRequest);
+
+        const JsonArray* ContextDiags = nullptr;
+        if (const auto* Ctx = findKey(Params, "context"); Ctx && Ctx->asObject())
+        {
+            if (const auto* Diags = findKey(*Ctx->asObject(), "diagnostics"); Diags && Diags->asArray())
+            {
+                ContextDiags = Diags->asArray();
+            }
+        }
+
+        auto SnapDiagsRes = Snap.diagnostics(Doc->CanonicalPath, Cancel);
+        if (!SnapDiagsRes)
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::RequestCancelled, "request cancelled");
+            return;
+        }
+        auto Res = Snap.codeActions(Doc->CanonicalPath, ReqRange, Cancel);
         if (!Res)
         {
             sendError(RequestIdJson, JsonRpcErrorCode::RequestCancelled, "request cancelled");
             return;
         }
+        if (!Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
+            return;
+        }
+
+        const auto MatchContextDiagnostic = [&](const core::Diagnostic& SnapDiag) -> std::optional<JsonValue>
+        {
+            if (ContextDiags == nullptr || ContextDiags->empty())
+            {
+                return std::nullopt;
+            }
+            const std::string ExpectedCode(core::diagnosticCode(SnapDiag.Kind));
+            const auto ExpectedRange = tryMakeRangeJson(Mapper, SnapDiag.Span);
+            for (const auto& CDiag : *ContextDiags)
+            {
+                const auto* Obj = CDiag.asObject();
+                if (Obj == nullptr)
+                {
+                    continue;
+                }
+                const auto* CodeVal = findKey(*Obj, "code");
+                const bool CodeMatches = (CodeVal == nullptr) || (CodeVal->asString() && *CodeVal->asString() == ExpectedCode);
+                if (!CodeMatches)
+                {
+                    continue;
+                }
+                if (ExpectedRange.has_value())
+                {
+                    if (const auto* RVal = findKey(*Obj, "range"); RVal != nullptr)
+                    {
+                        if (serializeJson(*RVal) != serializeJson(JsonValue{*ExpectedRange}))
+                        {
+                            continue;
+                        }
+                    }
+                }
+                return CDiag;
+            }
+            return std::nullopt;
+        };
+
         JsonArray Arr;
         for (const auto& Act : *Res)
         {
+            auto WsEditJson = workspaceEditToJson(Act.Edit, Vfs, NegotiatedEncoding, ClientSupportsDocumentChanges);
+            if (!WsEditJson)
+            {
+                continue;
+            }
             JsonObject AObj;
+            if (Act.DiagnosticIndex.has_value())
+            {
+                if (*Act.DiagnosticIndex >= SnapDiagsRes->size())
+                {
+                    continue;
+                }
+                const auto& BoundDiag = (*SnapDiagsRes)[*Act.DiagnosticIndex];
+                if (ContextDiags != nullptr && !ContextDiags->empty())
+                {
+                    auto Matched = MatchContextDiagnostic(BoundDiag);
+                    if (!Matched.has_value())
+                    {
+                        continue;
+                    }
+                    AObj["diagnostics"] = JsonValue{JsonArray{std::move(*Matched)}};
+                }
+            }
             AObj["title"] = JsonValue{Act.Title};
             AObj["kind"] = JsonValue{std::string("quickfix")};
             AObj["isPreferred"] = JsonValue{Act.MachineApplicable};
-            AObj["edit"] = JsonValue{workspaceEditToJson(Act.Edit, NegotiatedEncoding)};
+            AObj["edit"] = JsonValue{std::move(*WsEditJson)};
             Arr.push_back(JsonValue{std::move(AObj)});
         }
-        sendResponse(RequestIdJson, serializeJson(JsonValue{std::move(Arr)}));
+        sendResponse(RequestIdJson, serializeJson(JsonValue{std::move(Arr)}), Cancel);
     }
 
-    void LspServer::handleExpandMeta(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap)
+    void LspServer::handleExpandMeta(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, core::CancellationToken Cancel)
     {
         const auto& Params = paramsObjectOrEmpty(ParamsNode);
         const auto DocPos = extractDocPosition(Params, Snap, NegotiatedEncoding);
         if (!DocPos)
         {
-            sendResponse(RequestIdJson, "null");
+            sendResponse(RequestIdJson, "null", Cancel);
             return;
         }
-        auto Res = Snap.expandMetaAt({DocPos->first, DocPos->second}, ActiveRequest);
+        if (isDocDesynced(DocPos->first) || !Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
+            return;
+        }
+        auto Res = Snap.expandMetaAt({DocPos->first, DocPos->second}, Cancel);
         if (!Res)
         {
             sendError(RequestIdJson, JsonRpcErrorCode::RequestCancelled, "request cancelled");
             return;
         }
-        if (!Res->has_value())
+        if (!Host.isCurrent(Snap))
         {
-            sendResponse(RequestIdJson, "null");
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
             return;
         }
+        if (!Res->has_value())
+        {
+            sendResponse(RequestIdJson, "null", Cancel);
+            return;
+        }
+        const auto& View = **Res;
+        SnapshotMapperCache Mappers(Snap, NegotiatedEncoding);
         JsonObject Out;
-        Out["expandedInkSource"] = JsonValue{(*Res)->ExpandedInkSource};
+        Out["expandedInkSource"] = JsonValue{View.ExpandedInkSource};
         JsonArray Decs;
-        for (const auto& D : (*Res)->AppliedDecorators)
+        for (const auto& D : View.AppliedDecorators)
         {
             Decs.push_back(JsonValue{D});
         }
         Out["appliedDecorators"] = JsonValue{std::move(Decs)};
+        if (auto OriginJson = fileLocationToJson(View.Origin, Mappers, NegotiatedEncoding, SignaturePreviews, StateMutex); OriginJson.has_value())
+        {
+            Out["origin"] = JsonValue{std::move(*OriginJson)};
+        }
         JsonArray Frames;
-        for (const auto& F : (*Res)->Frames)
+        for (const auto& F : View.Frames)
         {
             JsonObject FObj;
             FObj["kind"] = JsonValue{F.Kind};
@@ -1377,30 +2051,72 @@ namespace ink::toolchain::lsp
             {
                 FObj["parent"] = JsonValue{static_cast<std::int64_t>(*F.Parent)};
             }
+            if (F.OutputOrdinal.has_value())
+            {
+                FObj["outputOrdinal"] = JsonValue{static_cast<std::int64_t>(*F.OutputOrdinal)};
+            }
+            if (F.UseSite.has_value())
+            {
+                if (auto UseJson = fileLocationToJson(*F.UseSite, Mappers, NegotiatedEncoding, SignaturePreviews, StateMutex); UseJson.has_value())
+                {
+                    FObj["useSite"] = JsonValue{std::move(*UseJson)};
+                }
+            }
+            if (F.DefinitionSite.has_value())
+            {
+                if (auto DefJson = fileLocationToJson(*F.DefinitionSite, Mappers, NegotiatedEncoding, SignaturePreviews, StateMutex); DefJson.has_value())
+                {
+                    FObj["definitionSite"] = JsonValue{std::move(*DefJson)};
+                }
+            }
             Frames.push_back(JsonValue{std::move(FObj)});
         }
         Out["frames"] = JsonValue{std::move(Frames)};
-        sendResponse(RequestIdJson, serializeJson(JsonValue{std::move(Out)}));
+
+        OffsetCoordinateMapper ExpandedMapper(View.ExpandedInkSource, NegotiatedEncoding);
+        JsonArray Mappings;
+        for (const auto& M : View.Mappings)
+        {
+            if (auto RangeObj = tryMakeRangeJson(ExpandedMapper, M.GeneratedSpan); RangeObj.has_value())
+            {
+                JsonObject MObj;
+                MObj["generatedSpan"] = JsonValue{std::move(*RangeObj)};
+                MObj["frameIndex"] = JsonValue{static_cast<std::int64_t>(M.FrameIndex)};
+                Mappings.push_back(JsonValue{std::move(MObj)});
+            }
+        }
+        Out["mappings"] = JsonValue{std::move(Mappings)};
+        sendResponse(RequestIdJson, serializeJson(JsonValue{std::move(Out)}), Cancel);
     }
 
-    void LspServer::handleViewLayout(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap)
+    void LspServer::handleViewLayout(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, core::CancellationToken Cancel)
     {
         const auto& Params = paramsObjectOrEmpty(ParamsNode);
         const auto DocPos = extractDocPosition(Params, Snap, NegotiatedEncoding);
         if (!DocPos)
         {
-            sendResponse(RequestIdJson, "null");
+            sendResponse(RequestIdJson, "null", Cancel);
             return;
         }
-        auto Res = Snap.inspectLayoutAt({DocPos->first, DocPos->second}, ActiveRequest);
+        if (isDocDesynced(DocPos->first) || !Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
+            return;
+        }
+        auto Res = Snap.inspectLayoutAt({DocPos->first, DocPos->second}, Cancel);
         if (!Res)
         {
             sendError(RequestIdJson, JsonRpcErrorCode::RequestCancelled, "request cancelled");
             return;
         }
+        if (!Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
+            return;
+        }
         if (!Res->has_value())
         {
-            sendResponse(RequestIdJson, "null");
+            sendResponse(RequestIdJson, "null", Cancel);
             return;
         }
         const auto& L = **Res;
@@ -1408,6 +2124,7 @@ namespace ink::toolchain::lsp
         Out["typeName"] = JsonValue{L.TypeName};
         Out["byteSize"] = JsonValue{static_cast<std::int64_t>(L.ByteSize)};
         Out["byteAlign"] = JsonValue{static_cast<std::int64_t>(L.ByteAlign)};
+        Out["requiredAlign"] = JsonValue{static_cast<std::int64_t>(L.RequiredAlign)};
         Out["isPacked"] = JsonValue{L.IsPacked};
         Out["isReprC"] = JsonValue{L.IsReprC};
         Out["isFfiSafe"] = JsonValue{L.IsFfiSafe};
@@ -1423,31 +2140,41 @@ namespace ink::toolchain::lsp
             Fields.push_back(JsonValue{std::move(FObj)});
         }
         Out["fields"] = JsonValue{std::move(Fields)};
-        sendResponse(RequestIdJson, serializeJson(JsonValue{std::move(Out)}));
+        sendResponse(RequestIdJson, serializeJson(JsonValue{std::move(Out)}), Cancel);
     }
 
-    void LspServer::handleViewHir(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap)
+    void LspServer::handleViewHir(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, core::CancellationToken Cancel)
     {
         const auto& Params = paramsObjectOrEmpty(ParamsNode);
         const auto DocPos = extractDocPosition(Params, Snap, NegotiatedEncoding);
         if (!DocPos)
         {
-            sendResponse(RequestIdJson, "null");
+            sendResponse(RequestIdJson, "null", Cancel);
             return;
         }
-        auto Res = Snap.viewHirAt({DocPos->first, DocPos->second}, ActiveRequest);
+        if (isDocDesynced(DocPos->first) || !Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
+            return;
+        }
+        auto Res = Snap.viewHirAt({DocPos->first, DocPos->second}, Cancel);
         if (!Res)
         {
             sendError(RequestIdJson, JsonRpcErrorCode::RequestCancelled, "request cancelled");
             return;
         }
+        if (!Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
+            return;
+        }
         if (!Res->has_value())
         {
-            sendResponse(RequestIdJson, "null");
+            sendResponse(RequestIdJson, "null", Cancel);
             return;
         }
         JsonObject Out;
         Out["hirText"] = JsonValue{**Res};
-        sendResponse(RequestIdJson, serializeJson(JsonValue{std::move(Out)}));
+        sendResponse(RequestIdJson, serializeJson(JsonValue{std::move(Out)}), Cancel);
     }
 } // namespace ink::toolchain::lsp

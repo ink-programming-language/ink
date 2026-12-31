@@ -18,6 +18,7 @@
 #include <fstream>
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace ink::toolchain::workspace
 {
@@ -350,11 +351,6 @@ namespace ink::toolchain::workspace
 
         const std::string Updated = formats::serializeToml(Root);
 
-        if (Options.DryRun)
-        {
-            return ManifestDepEditResult{std::move(ManifestPath), true};
-        }
-
         std::error_code CanonEc;
         const fs::path CanonicalManifest = fs::weakly_canonical(NativeManifest, CanonEc);
         const std::string CanonicalManifestKey = CanonEc ? utf8ForwardPath(NativeManifest.lexically_normal()) : utf8ForwardPath(CanonicalManifest);
@@ -363,12 +359,17 @@ namespace ink::toolchain::workspace
         Plan.ExplicitManifestPath = ManifestPath;
         Plan.ExecutablePath = Options.ExecutablePath;
         Plan.ManifestContentOverrides.emplace(CanonicalManifestKey, Updated);
+        if (Options.DryRun)
+        {
+            Plan.WriteLockfile = false;
+            Plan.CommitManifestOverrides = false;
+        }
         auto Resolved = WorkspaceResolver::resolve(Options.WorkingDirectory, Plan);
         if (!Resolved)
         {
             return std::unexpected(std::move(Resolved.error()));
         }
-        return ManifestDepEditResult{std::move(ManifestPath), false};
+        return ManifestDepEditResult{std::move(ManifestPath), Options.DryRun};
     }
 
     std::expected<VendorResult, core::Diagnostic> vendorWorkspacePackages(const WorkspaceGraph& Graph, const VendorOptions& Options)
@@ -435,12 +436,41 @@ namespace ink::toolchain::workspace
         {
             return Discard(Ec.message());
         }
+        std::unordered_set<std::string> WorkspaceMemberDirs;
+        {
+            const auto AddMemberDir = [&](const fs::path& P)
+            {
+                std::error_code MemEc;
+                const fs::path Canon = fs::weakly_canonical(P, MemEc);
+                WorkspaceMemberDirs.insert(utf8ForwardPath(MemEc ? P.lexically_normal() : Canon));
+            };
+            if (Graph.RootSpec.RootPackage.has_value())
+            {
+                AddMemberDir(core::validatedPath(Graph.RootSpec.RootPackage->RootDir));
+            }
+            for (const std::string& RelMember : Graph.RootSpec.MemberRelativeDirs)
+            {
+                if (auto Parsed = core::pathFromUtf8(RelMember); Parsed && !Parsed->empty())
+                {
+                    AddMemberDir(Root / *Parsed);
+                }
+            }
+        }
         std::size_t Count = 0U;
         for (const auto& Node : Graph.Nodes)
         {
             if (Node.IsSelectedRoot || Node.Origin == PackageOriginKind::Sysroot)
             {
                 continue;
+            }
+            if (!Node.isPrebuilt())
+            {
+                std::error_code NodeEc;
+                const fs::path NodeCanon = fs::weakly_canonical(core::validatedPath(Node.Manifest.RootDir), NodeEc);
+                if (WorkspaceMemberDirs.contains(utf8ForwardPath(NodeEc ? core::validatedPath(Node.Manifest.RootDir).lexically_normal() : NodeCanon)))
+                {
+                    continue;
+                }
             }
             const fs::path Dest = Next / core::validatedPath(Node.Manifest.Name);
             const auto Input = core::pathFromUtf8(Node.PrebuiltInkMetaPath.value_or(Node.Manifest.RootDir));
@@ -541,7 +571,10 @@ namespace ink::toolchain::workspace
         {
             return FailVendor(Published.error());
         }
-        return VendorResult{Count, utf8ForwardPath(OutDir)};
+        const std::string OutUtf8 = utf8ForwardPath(OutDir);
+        const std::string RelVendor = LockfileManager::formatRelativeLocator(OutUtf8, utf8ForwardPath(Root));
+        const std::string Snippet = "# Offline vendor configuration:\n# Pass --vendor-dir " + formats::formatCanonicalTomlString(RelVendor) + " --offline (or configure workspace vendor path):\n[workspace.vendor]\ndir = " + formats::formatCanonicalTomlString(RelVendor) + "\n";
+        return VendorResult{Count, OutUtf8, Snippet};
     }
 
     std::expected<std::vector<std::string>, core::Diagnostic> collectWorkspaceFormatFiles(std::string_view WorkingDirectory, std::span<const std::string> SelectedPackages)

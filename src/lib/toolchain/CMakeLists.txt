@@ -6,7 +6,7 @@ ink_add_library(cli_support cli/arguments.cpp cli/option_parser.cpp cli/response
 target_link_libraries(ink_cli_support PUBLIC ink::core)
 
 ink_add_library(driver_options ${INK_DRIVER_OPTIONS_SOURCES})
-target_link_libraries(ink_driver_options PUBLIC ink::core ink::target ink::codegen_options ink::cli_support PRIVATE ink::toolchain_mgr ink::llvm_target)
+target_link_libraries(ink_driver_options PUBLIC ink::core ink::target ink::codegen_options ink::cli_support PRIVATE ink::llvm_target)
 
 ink_add_library(demangle demangle/symbol_demangler.cpp)
 target_link_libraries(ink_demangle PUBLIC ink::core)
@@ -46,6 +46,9 @@ target_link_libraries(ink_ide PUBLIC ink::core ink::target ink::frontend ink::hi
 
 ink_add_library(lsp lsp/coordinate_mapper.cpp lsp/transport.cpp lsp/lsp_server.cpp)
 target_link_libraries(ink_lsp PUBLIC ink::core ink::ide PRIVATE ink::toolchain_formats)
+if(WIN32)
+    target_link_libraries(ink_lsp PRIVATE ws2_32)
+endif()
 
 ink_add_library(lint lint/lint_passes.cpp lint/fixit_engine.cpp)
 target_link_libraries(ink_lint PUBLIC ink::core ink::hir ink::sema PRIVATE ink::toolchain_formats)

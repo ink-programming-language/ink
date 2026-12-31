@@ -242,6 +242,7 @@ namespace ink::sema
             std::vector<LexicalBlockComptimeScope> LexicalBlockScopes;
             std::uint64_t ActiveExpansionBoundary = 0U;
             std::unordered_map<std::uint64_t, std::uint32_t> PersistentComptimeVarAllocIds;
+            std::unordered_map<InstantiatedDeclKey, std::uint32_t, InstantiatedDeclKeyHash> ComptimeReadonlyCopySlots;
             std::deque<ComptimeFrame> CallStack;
     };
 } // namespace ink::sema

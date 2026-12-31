@@ -45,7 +45,19 @@ namespace ink::codegen
                 return fieldAddress(Item.Base->type(), emitAggregateSource(Item.Base, Builder), Item.ElementIndex, Builder);
             }
         case hir::HirExprKind::Await:
-            return {emitAwait(*hir::cast<hir::HirAwaitExpr>(PlaceExpr), true, Builder).Value, alignmentOfType(PlaceExpr->type())};
+            {
+                const auto* Await = hir::cast<hir::HirAwaitExpr>(PlaceExpr);
+                llvm::Value* Val = emitAwait(*Await, true, Builder).Value;
+                INK_RETURN_IF(!Val, {});
+                const llvm::Align AccessAlign = PlaceExpr->isUnalignedPacked() ? llvm::Align(1U) : alignmentOfType(PlaceExpr->type());
+                if (Val->getType()->isStructTy() && hir::hasTypeFlag(Session.typeTable().get(Await->type()).Flags, hir::TypeFlags::IsInterface))
+                {
+                    auto* DataPtr = Builder.CreateExtractValue(Val, 0U, "await.iface.data");
+                    auto* ITablePtr = Builder.CreateExtractValue(Val, 1U, "await.iface.itable");
+                    return ResultAddress{DataPtr, AccessAlign, ITablePtr};
+                }
+                return ResultAddress{Val, AccessAlign};
+            }
         case hir::HirExprKind::FieldAccess:
             {
                 const auto& Field = *hir::cast<hir::HirFieldAccessExpr>(PlaceExpr);
@@ -76,8 +88,17 @@ namespace ink::codegen
 
         case hir::HirExprKind::Conditional:
             {
+                const auto* Cond = hir::cast<hir::HirConditionalExpr>(PlaceExpr);
+                llvm::Value* Val = emitConditional(*Cond, true, Builder).Value;
+                INK_RETURN_IF(!Val, {});
                 const llvm::Align AccessAlign = PlaceExpr->isUnalignedPacked() ? llvm::Align(1U) : alignmentOfType(PlaceExpr->type());
-                return ResultAddress{emitConditional(*hir::cast<hir::HirConditionalExpr>(PlaceExpr), true, Builder).Value, AccessAlign};
+                if (Val->getType()->isStructTy() && hir::hasTypeFlag(Session.typeTable().get(Cond->type()).Flags, hir::TypeFlags::IsInterface))
+                {
+                    auto* DataPtr = Builder.CreateExtractValue(Val, 0U, "cond.iface.data");
+                    auto* ITablePtr = Builder.CreateExtractValue(Val, 1U, "cond.iface.itable");
+                    return ResultAddress{DataPtr, AccessAlign, ITablePtr};
+                }
+                return ResultAddress{Val, AccessAlign};
             }
 
         case hir::HirExprKind::StmtExpr:
@@ -428,9 +449,23 @@ namespace ink::codegen
                 llvm::Value* NewLen = Builder.CreateSub(EndVal, StartVal, "srange.newlen");
                 auto* ElemStorageTy = Abi.lowerStorageType(BaseInfo.ElementType);
                 INK_RETURN_IF(!ElemStorageTy || !ElemStorageTy->isSized(), failExpression(*Expr, "unsized slice element"));
+                llvm::Value* IsEmpty = Builder.CreateICmpEQ(NewLen, llvm::ConstantInt::get(USizeTy, 0U), "srange.empty");
+                auto* EmptyBB = llvm::BasicBlock::Create(Ctx, "srange.zero", ActiveFunction);
+                auto* NonEmptyBB = llvm::BasicBlock::Create(Ctx, "srange.nonempty", ActiveFunction);
+                auto* DoneBB = llvm::BasicBlock::Create(Ctx, "srange.done", ActiveFunction);
+                Builder.CreateCondBr(IsEmpty, EmptyBB, NonEmptyBB);
+
+                Builder.SetInsertPoint(EmptyBB);
+                Builder.CreateBr(DoneBB);
+
+                Builder.SetInsertPoint(NonEmptyBB);
                 llvm::Value* ShiftedPtr = Builder.CreateInBoundsGEP(ElemStorageTy, BasePtr, StartVal, "srange.ptr");
-                llvm::Value* IsEmpty = Builder.CreateICmpEQ(NewLen, llvm::ConstantInt::get(USizeTy, 0U));
-                llvm::Value* FinalPtr = Builder.CreateSelect(IsEmpty, llvm::ConstantPointerNull::get(PtrTy), ShiftedPtr);
+                Builder.CreateBr(DoneBB);
+
+                Builder.SetInsertPoint(DoneBB);
+                auto* FinalPtr = Builder.CreatePHI(PtrTy, 2U, "srange.final_ptr");
+                FinalPtr->addIncoming(llvm::ConstantPointerNull::get(PtrTy), EmptyBB);
+                FinalPtr->addIncoming(ShiftedPtr, NonEmptyBB);
                 auto* SliceTy = Abi.lowerStorageType(SR->type());
                 llvm::Value* Out = llvm::PoisonValue::get(SliceTy);
                 Out = Builder.CreateInsertValue(Out, FinalPtr, 0U);
@@ -457,7 +492,9 @@ namespace ink::codegen
         auto* Else = llvm::BasicBlock::Create(Ctx, "cond.else", ActiveFunction);
         auto* Merge = llvm::BasicBlock::Create(Ctx, "cond.end", ActiveFunction);
         Builder.CreateCondBr(convertStorageBoolToI1(TestRes.Value, Builder), Then, Else);
-        llvm::Type* ResultType = AsPlace ? llvm::PointerType::getUnqual(Ctx) : Abi.lowerStorageType(Expr.type());
+        auto* PtrTy = llvm::PointerType::getUnqual(Ctx);
+        const bool IsInterfacePlace = AsPlace && hir::hasTypeFlag(Session.typeTable().get(Expr.type()).Flags, hir::TypeFlags::IsInterface);
+        llvm::Type* ResultType = AsPlace ? (IsInterfacePlace ? static_cast<llvm::Type*>(llvm::StructType::get(Ctx, {PtrTy, PtrTy}, false)) : static_cast<llvm::Type*>(PtrTy)) : Abi.lowerStorageType(Expr.type());
         INK_RETURN_IF(!ResultType, failExpression(Expr, "missing storage type for conditional expression"));
         auto* Phi = ResultType->isVoidTy() || Dest.Address ? nullptr : llvm::PHINode::Create(ResultType, 2U, AsPlace ? "cond.addr" : "cond.val", Merge);
         const auto EmitArm = [&](llvm::BasicBlock* Block, const hir::HirExpr* Arm)
@@ -478,7 +515,28 @@ namespace ink::codegen
             }
             // A diverging arm has no place, but its call/trap must still be evaluated.
             const bool HasPlace = Arm->category() != hir::PlaceCategory::Rvalue;
-            auto* Value = AsPlace && HasPlace ? emitPlaceAddr(Arm, Builder).Address : emitExpression(Arm, Builder).Value;
+            llvm::Value* Value = nullptr;
+            if (AsPlace && HasPlace)
+            {
+                const ResultAddress Place = emitPlaceAddr(Arm, Builder);
+                if (IsInterfacePlace)
+                {
+                    if (Place.Address && Place.InterfaceTable)
+                    {
+                        Value = llvm::PoisonValue::get(ResultType);
+                        Value = Builder.CreateInsertValue(Value, Place.Address, 0U, "cond.iface.data");
+                        Value = Builder.CreateInsertValue(Value, Place.InterfaceTable, 1U, "cond.iface.itable");
+                    }
+                }
+                else
+                {
+                    Value = Place.Address;
+                }
+            }
+            else
+            {
+                Value = emitExpression(Arm, Builder).Value;
+            }
             INK_RETURN_IF(!canEmit(Builder));
             if (Phi)
             {
@@ -548,27 +606,57 @@ namespace ink::codegen
 
     llvm::Value* FunctionEmitter::emitBinaryArith(const hir::HirBinaryArithExpr& Expr, llvm::IRBuilder<>& Builder)
     {
+        if (Expr.Lhs->type() == Session.typeTable().builtinString())
+        {
+            auto* StorageTy = Abi.lowerStorageType(Expr.Lhs->type());
+            INK_RETURN_IF(!StorageTy, nullptr);
+            ResultAddress LhsSlot;
+            bool OwnsLhsTemp = false;
+            if (Expr.Lhs->category() != hir::PlaceCategory::Rvalue)
+            {
+                // Preserve the left place address and defer loading the live
+                // string descriptor until after RHS evaluation (emit.md#arch-codegen-functions).
+                LhsSlot = emitPlaceAddr(Expr.Lhs, Builder);
+                INK_RETURN_IF(!LhsSlot.Address || !canEmit(Builder), nullptr);
+            }
+            else
+            {
+                LhsSlot = temporaryStorage(Expr.Lhs->type(), "string.lhs.temp");
+                INK_RETURN_IF(!LhsSlot.Address || !emitInto(Expr.Lhs, LhsSlot, Builder), nullptr);
+                OwnsLhsTemp = (Expr.Lhs->kind() != hir::HirExprKind::ConstVal);
+            }
+            llvm::Value* Rhs = emitRvalue(Expr.Rhs, Builder);
+            if (!Rhs || !canEmit(Builder))
+            {
+                if (OwnsLhsTemp && canEmit(Builder))
+                {
+                    emitDrop(Expr.Lhs->type(), LhsSlot, Builder);
+                }
+                return nullptr;
+            }
+            llvm::Value* Lhs = Builder.CreateAlignedLoad(StorageTy, LhsSlot.Address, LhsSlot.GuaranteedAlign, "string.lhs.val");
+            auto* Result = emitBinaryOperation(Expr.Op, Expr.Lhs->type(), Expr.Rhs->type(), Lhs, Rhs, Builder);
+            if (Result)
+            {
+                if (Expr.Rhs->category() == hir::PlaceCategory::Rvalue && Expr.Rhs->kind() != hir::HirExprKind::ConstVal)
+                {
+                    const auto Slot = temporaryStorage(Expr.Rhs->type(), "string.rhs.temp");
+                    Builder.CreateAlignedStore(Rhs, Slot.Address, Slot.GuaranteedAlign);
+                    emitDrop(Expr.Rhs->type(), Slot, Builder);
+                }
+                if (OwnsLhsTemp)
+                {
+                    emitDrop(Expr.Lhs->type(), LhsSlot, Builder);
+                }
+            }
+            return Result;
+        }
         llvm::Value* Lhs = emitRvalue(Expr.Lhs, Builder);
         INK_RETURN_IF(!Lhs, nullptr);
         llvm::Value* Rhs = emitRvalue(Expr.Rhs, Builder);
         INK_RETURN_IF(!Rhs, nullptr);
 
-        auto* Result = emitBinaryOperation(Expr.Op, Expr.Lhs->type(), Expr.Rhs->type(), Lhs, Rhs, Builder);
-        if (Result && Expr.Lhs->type() == Session.typeTable().builtinString())
-        {
-            // Owned intermediate results are consumed here. A borrowed place
-            // keeps its source identity and is cleaned up by its original owner.
-            const auto Release = [&](const hir::HirExpr* Operand, llvm::Value* Value)
-            {
-                INK_RETURN_IF(Operand->category() != hir::PlaceCategory::Rvalue || Operand->kind() == hir::HirExprKind::ConstVal);
-                const auto Slot = temporaryStorage(Operand->type(), "string.temp");
-                Builder.CreateAlignedStore(Value, Slot.Address, Slot.GuaranteedAlign);
-                emitDrop(Operand->type(), Slot, Builder);
-            };
-            Release(Expr.Rhs, Rhs);
-            Release(Expr.Lhs, Lhs);
-        }
-        return Result;
+        return emitBinaryOperation(Expr.Op, Expr.Lhs->type(), Expr.Rhs->type(), Lhs, Rhs, Builder);
     }
 
     llvm::Value* FunctionEmitter::emitFloatBinaryOp(hir::HirBinaryOpKind Op, llvm::Value* Lhs, llvm::Value* Rhs, llvm::IRBuilder<>& Builder)
@@ -831,6 +919,7 @@ namespace ink::codegen
         switch (Expr.CastKind)
         {
         case hir::HirCastKind::IntExtendOrTrunc:
+        case hir::HirCastKind::EnumToInt:
             INK_RETURN_IF(!SrcTy->isIntegerTy() || !DstTy->isIntegerTy(), nullptr);
             if (const auto* Layout = Session.layoutTable().findLayout(Expr.Operand->type()); Layout && Layout->EnumStorageType.valid())
             {

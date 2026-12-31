@@ -12,20 +12,42 @@ namespace ink::sema
 {
     bool FlowAnalyzer::verifyNoDelegationCycle(std::span<const hir::DefId> Declarations)
     {
-        // Each constructor has at most one outgoing delegation edge. Memoize
-        // complete paths and keep a separate index for the active path only.
-        std::unordered_set<InstantiatedDeclKey, InstantiatedDeclKeyHash> Complete;
-        bool Ok = true;
+        // Each constructor (including instantiated generic constructors) has at
+        // most one outgoing delegation edge. Memoize complete paths and keep a
+        // separate index for the active path only.
+        std::vector<InstantiatedDeclKey> Roots;
+        Roots.reserve(Declarations.size());
         for (const auto Def : Declarations)
         {
             const auto* Header = Session.findLoadedDeclHeader(Def);
+            if (Header && Header->Kind == SemDeclKind::Constructor)
+            {
+                Roots.push_back(InstantiatedDeclKey{Def, nullptr});
+            }
+        }
+        for (const auto& Key : Session.allCtorDelegationKeys())
+        {
+            const auto* Header = Session.findLoadedDeclHeader(Key.Def);
+            if (Header && Header->Kind == SemDeclKind::Constructor)
+            {
+                Roots.push_back(Key);
+            }
+        }
+
+        const std::uint32_t MaxGenericDepth = Session.context().limits().TemplateMaxInstantiationDepth;
+        std::unordered_set<InstantiatedDeclKey, InstantiatedDeclKeyHash> Complete;
+        bool Ok = true;
+        for (const auto& RootKey : Roots)
+        {
+            const auto* Header = Session.findLoadedDeclHeader(RootKey.Def);
             if (!Header || Header->Kind != SemDeclKind::Constructor)
             {
                 continue;
             }
-            InstantiatedDeclKey Current{Def};
+            InstantiatedDeclKey Current = RootKey;
             std::vector<InstantiatedDeclKey> Path;
             std::unordered_map<InstantiatedDeclKey, std::size_t, InstantiatedDeclKeyHash> Active;
+            std::uint32_t GenericDelegationSteps = 0U;
             while (!Complete.contains(Current))
             {
                 const auto [It, Fresh] = Active.emplace(Current, Path.size());
@@ -56,6 +78,19 @@ namespace ink::sema
                     Session.diagEmitter().reportError<core::DiagnosticKind::SemaCtorDelegationCycle>(Last->Origin.Source, Last->Origin.Span, core::NamePool::instance().text(Owner->Name), Cycle);
                     Ok = false;
                     break;
+                }
+                if (Current.Instance != nullptr)
+                {
+                    ++GenericDelegationSteps;
+                    if (GenericDelegationSteps > MaxGenericDepth)
+                    {
+                        const auto* CurHdr = Session.findLoadedDeclHeader(Current.Def);
+                        const core::SourceId ErrSrc = CurHdr ? CurHdr->Origin.Source : Header->Origin.Source;
+                        const core::SourceRange ErrSpan = CurHdr ? CurHdr->Origin.Span : Header->Origin.Span;
+                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaTemplateInstantiationDepthExceeded>(ErrSrc, ErrSpan, static_cast<std::uint64_t>(MaxGenericDepth));
+                        Ok = false;
+                        break;
+                    }
                 }
                 Path.push_back(Current);
                 const auto* Target = Session.findCtorDelegationTarget(Current);
@@ -171,7 +206,7 @@ namespace ink::sema
             const auto Name = core::NamePool::instance().text(OwnerInfo->Fields[Index].Name);
             if (Index < OwnerInfo->DirectFieldStartIndex)
             {
-                Session.diagEmitter().reportError<core::DiagnosticKind::SemaCtorFieldDuplicateInit>(Assign.source(), Assign.Target->span(), Name);
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaCtorStage1SelfEscape>(Assign.source(), Assign.Target->span());
                 HadError = true;
             }
             else if (Partial)

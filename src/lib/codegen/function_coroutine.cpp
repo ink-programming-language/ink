@@ -2,6 +2,9 @@
 
 #include "function_dispatch.h"
 #include "function_storage.h"
+#include "local_name_allocator.h"
+#include "ink/codegen/debug_info_emitter.h"
+#include "ink/core/name/name_pool.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/hir/hir_visitor.h"
 #include "ink/sema/session/sem_decl.h"
@@ -138,23 +141,35 @@ namespace ink::codegen
         auto& Ctx = Factory.getContext();
         auto* Ptr = llvm::PointerType::getUnqual(Ctx);
         auto* I8 = llvm::Type::getInt8Ty(Ctx);
-        const auto MakeDispatch = [&](llvm::StringRef Suffix, const hir::NativeSignature& Signature) -> llvm::Function*
+        const std::string_view RawFactoryName = Factory.getName();
+        const std::string BaseName(!RawFactoryName.empty() && RawFactoryName.front() == '\x01' ? RawFactoryName.substr(1U) : RawFactoryName);
+        const auto AllocLocal = [&](std::string_view Suffix) -> std::string
+        {
+            return Globals.localNames().allocate(BaseName + std::string(Suffix));
+        };
+        const auto MakeDispatch = [&](std::string_view Suffix, const hir::NativeSignature& Signature) -> llvm::Function*
         {
             const auto Call = lowerDispatchAbi(Abi, Layout->Fields.front().FieldType, Signature);
             INK_RETURN_IF(!Call, nullptr);
-            auto* Fn = llvm::Function::Create(Call->Fixed.LlvmFuncType, llvm::GlobalValue::InternalLinkage, Factory.getName() + Suffix, &LlvmMod);
+            auto* Fn = llvm::Function::Create(Call->Fixed.LlvmFuncType, llvm::GlobalValue::InternalLinkage, AllocLocal(Suffix), &LlvmMod);
             Abi.applyFunctionAttributes(*Fn, Call->Fixed);
             return Fn;
         };
         // The extra private argument separates synchronous discard from a
         // public poll. No runtime context exists for an unstarted discard.
-        auto* Drive = llvm::Function::Create(llvm::FunctionType::get(I8, {Ptr, Ptr, Ptr, llvm::Type::getInt1Ty(Ctx)}, false), llvm::GlobalValue::InternalLinkage, Factory.getName() + ".drive", &LlvmMod);
+        auto* Drive = llvm::Function::Create(llvm::FunctionType::get(I8, {Ptr, Ptr, Ptr, llvm::Type::getInt1Ty(Ctx)}, false), llvm::GlobalValue::InternalLinkage, AllocLocal(".drive"), &LlvmMod);
         Drive->addFnAttr(llvm::Attribute::NoUnwind);
         auto* Poll = MakeDispatch(Plan.isGenerator() ? ".resume" : ".poll", dispatch::PollSignature);
         auto* Destroy = MakeDispatch(".destroy", dispatch::DestroySignature);
         INK_RETURN_IF(!Poll || !Destroy, Invalid("invalid coroutine dispatch signature"));
         auto* Null = llvm::ConstantPointerNull::get(Ptr);
         llvm::IRBuilder<> Builder(newBlock(Drive, "entry"));
+        llvm::DISubprogram* DriveSubprogram = (DebugInfo != nullptr && DebugInfo->enabled()) ? DebugInfo->attachSyntheticFunction(*Drive, Drive->getName(), Body.Source, Body.Span) : nullptr;
+        CurrentSubprogram = DriveSubprogram;
+        if (CurrentSubprogram != nullptr)
+        {
+            Builder.SetCurrentDebugLocation(DebugInfo->locationFor(CurrentSubprogram, Body.Source, Body.Span));
+        }
         CoroutineLoweringPlan State{Drive->getArg(0), Drive->getArg(1), Drive->getArg(2), Drive->getArg(3)};
         Coroutine = &State;
         ActiveFunction = Drive;
@@ -205,7 +220,8 @@ namespace ink::codegen
             {
                 IsClosureEnvInput = true;
             }
-            const bool Transfer = Mapping && Mapping->Role == hir::LoweredParamRole::IndirectTransferParamPtr;
+            const bool ClosureTransfer = IsClosureEnvInput && !Session.typeTable().get(Slot.Type).ClosureCaptures.empty();
+            const bool Transfer = (Mapping && Mapping->Role == hir::LoweredParamRole::IndirectTransferParamPtr) || ClosureTransfer;
             const auto Reservation = std::ranges::find(Plan.Reservations, Slot.Id, &hir::HirReservation::Slot);
             const bool PointerStorage = Transfer || (Reservation != Plan.Reservations.end() && (Reservation->Kind == hir::ReservationKind::Allocation || isTransferReservation(*Reservation)));
             auto* Type = PointerStorage ? Ptr : Abi.lowerStorageType(Slot.Type);
@@ -213,7 +229,8 @@ namespace ink::codegen
             // Even a parameter last used before the first await must cross
             // the factory/first-poll boundary (including unstarted discard).
             const bool StoredInFrame = Mapping || IsClosureEnvInput || LiveSlots[I];
-            auto* Storage = Builder.CreateAlloca(Type, nullptr, StoredInFrame ? "frame.slot" : "poll.slot");
+            const std::string SlotName = Slot.Name != core::NAME_None ? std::string(core::NamePool::instance().text(Slot.Name)) : (StoredInFrame ? "frame.slot" : "poll.slot");
+            auto* Storage = Builder.CreateAlloca(Type, nullptr, SlotName);
             if (!StoredInFrame)
             {
                 Local.insert(Storage);
@@ -222,6 +239,10 @@ namespace ink::codegen
             const auto StorageAlign = PointerStorage ? LlvmMod.getDataLayout().getPointerABIAlignment(0) : Align;
             Storage->setAlignment(StorageAlign);
             CurrentSlots[I] = {Transfer ? static_cast<llvm::Value*>(Builder.CreateLoad(Ptr, Storage)) : Storage, Transfer ? Align : StorageAlign};
+            if (DebugInfo != nullptr && DebugInfo->isFull() && DriveSubprogram != nullptr && Slot.Name != core::NAME_None && (Slot.Kind == hir::LocalSlotKind::LocalVar || Slot.Kind == hir::LocalSlotKind::Param || Slot.Kind == hir::LocalSlotKind::ReceiverSelf))
+            {
+                DebugInfo->declareLocal(DriveSubprogram, CurrentSlots[I].Address, SlotName, Slot.Type, Body.Source, Slot.Span.isValid() ? Slot.Span : Body.Span, 0U, Builder);
+            }
             if (Mapping || IsClosureEnvInput)
             {
                 State.Inputs.push_back({I, Storage, Transfer});
@@ -286,10 +307,24 @@ namespace ink::codegen
         auto* Free = getOrDeclareRuntime(hir::runtime::HeapFree);
         INK_RETURN_IF(!Allocate || !Free, false);
         const auto Width = Abi.pointerSizedIntType();
+        const auto SetSubprogram = [&](llvm::Function& Fn, llvm::DISubprogram* Sub)
+        {
+            CurrentSubprogram = Sub;
+            if (Sub != nullptr)
+            {
+                Builder.SetCurrentDebugLocation(DebugInfo->locationFor(Sub, Body.Source, Body.Span));
+            }
+            else
+            {
+                Builder.SetCurrentDebugLocation(llvm::DebugLoc());
+            }
+            ActiveFunction = &Fn;
+        };
         Builder.SetInsertPoint(newBlock(Poll, "entry"));
+        SetSubprogram(*Poll, (DebugInfo != nullptr && DebugInfo->enabled()) ? DebugInfo->attachSyntheticFunction(*Poll, Poll->getName(), Body.Source, Body.Span) : nullptr);
         Builder.CreateRet(Builder.CreateCall(Drive, {Poll->getArg(0), Poll->getArg(1), Poll->getArg(2), Builder.getFalse()}));
-        ActiveFunction = Destroy;
         Builder.SetInsertPoint(newBlock(Destroy, "entry"));
+        SetSubprogram(*Destroy, (DebugInfo != nullptr && DebugInfo->enabled()) ? DebugInfo->attachSyntheticFunction(*Destroy, Destroy->getName(), Body.Source, Body.Span) : nullptr);
         llvm::Function* Set = nullptr;
         if (Plan.isGenerator())
         {
@@ -302,17 +337,17 @@ namespace ink::codegen
         {
             Set = MakeDispatch(".set_active", dispatch::SetActiveSignature);
             INK_RETURN_IF(!Set, Invalid("invalid generator activation signature"));
-            ActiveFunction = Set;
             Builder.SetInsertPoint(newBlock(Set, "entry"));
+            SetSubprogram(*Set, (DebugInfo != nullptr && DebugInfo->enabled()) ? DebugInfo->attachSyntheticFunction(*Set, Set->getName(), Body.Source, Body.Span) : nullptr);
             auto* Acquire = Builder.CreateICmpNE(Set->getArg(1), Builder.getInt8(0));
             emitTrapIf(Builder.CreateAnd(readFlag(Set->getArg(0), ActiveOffset, Builder), Acquire), hir::HirTrapKind::ContractAssertion, "active", "acquire", Builder);
             writeFlag(Set->getArg(0), ActiveOffset, Acquire, Builder);
             Builder.CreateRetVoid();
         }
         auto* Table = dispatch::makeTable(Poll, Destroy, Set);
-        auto* DispatchTable = new llvm::GlobalVariable(LlvmMod, Table->getType(), true, llvm::GlobalValue::InternalLinkage, Table, Factory.getName() + ".dispatch");
-        ActiveFunction = &Factory;
+        auto* DispatchTable = new llvm::GlobalVariable(LlvmMod, Table->getType(), true, llvm::GlobalValue::InternalLinkage, Table, AllocLocal(".dispatch"));
         Builder.SetInsertPoint(newBlock(&Factory, "entry"));
+        SetSubprogram(Factory, (DebugInfo != nullptr && DebugInfo->enabled()) ? DebugInfo->attachFunction(Factory, Body) : nullptr);
         allocateEntryFrameSlots(Body, ActiveAbi, Factory, Builder);
         INK_RETURN_IF(Failed, false);
         auto* Frame = allocateHeapStorage(Allocate, Width, FrameLayout, Builder);
@@ -358,6 +393,7 @@ namespace ink::codegen
             INK_RETURN_IF(!Result, Invalid("cannot pack coroutine handle"));
             Builder.CreateRet(Result);
         }
+        CurrentSubprogram = nullptr;
         return true;
     }
 
@@ -552,14 +588,16 @@ namespace ink::codegen
         const auto* Layout = Session.layoutTable().findLayout(Slot.Type);
         INK_RETURN_IF(!Layout || Layout->Fields.size() != 2U || !Task.Address, failExpression(Await, "invalid task handle layout"));
         const bool Reference = Await.category() != hir::PlaceCategory::Rvalue;
+        const bool IsInterfaceRef = Reference && hir::hasTypeFlag(Session.typeTable().get(Await.type()).Flags, hir::TypeFlags::IsInterface);
         const bool HasOutput = Await.type() != Session.typeTable().builtinVoid();
+        llvm::Type* RefSlotTy = IsInterfaceRef ? static_cast<llvm::Type*>(llvm::StructType::get(Abi.llvmContext(), {Builder.getPtrTy(), Builder.getPtrTy()}, false)) : static_cast<llvm::Type*>(Builder.getPtrTy());
         ResultAddress Result;
         if (HasOutput)
         {
             if (Reference)
             {
                 llvm::IRBuilder<> Entry(&ActiveFunction->getEntryBlock(), ActiveFunction->getEntryBlock().begin());
-                Result = {Entry.CreateAlloca(Builder.getPtrTy(), nullptr, "await.ref"), LlvmMod.getDataLayout().getPointerABIAlignment(0)};
+                Result = {Entry.CreateAlloca(RefSlotTy, nullptr, IsInterfaceRef ? "await.iref" : "await.ref"), LlvmMod.getDataLayout().getPointerABIAlignment(0)};
             }
             else
             {
@@ -661,6 +699,11 @@ namespace ink::codegen
         INK_RETURN_IF(!HasOutput, ExpressionStatus::Void);
         if (Reference)
         {
+            if (IsInterfaceRef)
+            {
+                INK_RETURN_IF(!AsPlace, failExpression(Await, "cannot load unsized interface value from await"));
+                return Builder.CreateAlignedLoad(RefSlotTy, Result.Address, Result.GuaranteedAlign, "await.iref.value");
+            }
             auto* Place = Builder.CreateAlignedLoad(Builder.getPtrTy(), Result.Address, Result.GuaranteedAlign, "await.ref.value");
             INK_RETURN_IF(AsPlace, Place);
             Result = {Place, alignmentOfType(Await.type())};

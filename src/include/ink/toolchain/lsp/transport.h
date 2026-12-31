@@ -21,6 +21,8 @@ namespace ink::toolchain::lsp
     };
 
     std::unique_ptr<JsonRpcTransport> createStdioJsonRpcTransport();
+    std::expected<std::unique_ptr<JsonRpcTransport>, std::string> createSocketJsonRpcTransport(std::string_view HostPort);
+    std::expected<std::unique_ptr<JsonRpcTransport>, std::string> createPipeJsonRpcTransport(std::string_view PipeName);
 
     // Deterministic in-memory transport for unit testing LSP sessions without subprocesses.
     class MemoryJsonRpcTransport final : public JsonRpcTransport

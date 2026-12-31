@@ -166,6 +166,7 @@ namespace ink::sema
             std::span<const QueryEdge> dependenciesOf(const QueryKey& Key) const noexcept;
             const std::unordered_map<QueryKey, std::vector<QueryEdge>, QueryKeyHash>& allDependencies() const noexcept;
             void setInstantiatorInvalidator(std::function<void(const QueryKey&)> Callback);
+            void setCandidateTasksHandler(std::function<void(const CandidateDiagnostics*, bool Selected)> Callback);
             std::size_t invalidateQueriesReadingFile(FileReadRef Changed);
             void invalidateSubgraph(const QueryKey& ChangedRoot);
             void invalidateQueriesForAddedName(ModuleId TargetModule, core::Name AddedName, std::span<const hir::DefId> ExistingOverloads);
@@ -230,6 +231,7 @@ namespace ink::sema
             std::unordered_map<const CandidateDiagnostics*, std::unordered_map<QueryKey, TentativeQueryResult, QueryKeyHash>> TentativeResults;
             std::vector<ExpansionWaitRecord*> DeferTraps;
             std::vector<std::vector<QueryKey>*> SpeculativeTrialLogs;
+            std::function<void(const CandidateDiagnostics*, bool)> CandidateTasksHandler;
     };
 
     class SpeculativeTrialGuard final

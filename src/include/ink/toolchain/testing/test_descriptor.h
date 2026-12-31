@@ -29,6 +29,8 @@ namespace ink::toolchain::testing
         TimedOut,
         Skipped,
         Crashed,
+        Listed,
+        Compiled,
     };
 
     struct TestCaseDescriptor
@@ -70,6 +72,8 @@ namespace ink::toolchain::testing
             std::string CapturedStderr;
             std::optional<std::string> FailureSummary;
             std::optional<std::uint32_t> TrapReason;
+            std::optional<std::string> ExecutablePath;
+            std::vector<std::string> ExecutionArgs;
     };
 
     struct TestRunResult

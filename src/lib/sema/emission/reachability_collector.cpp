@@ -91,6 +91,10 @@ namespace ink::sema
         BoundGlobalAllocator = GlobalAllocator;
         ProgramEntry = std::nullopt;
         Plans.clear();
+        ClosureEntries.clear();
+        SharedTypes.clear();
+        RuntimeTypes.clear();
+        ReflectTypes.clear();
         Bodies.clear();
         Globals.clear();
         HasDynamicInitializers = false;
@@ -489,9 +493,9 @@ namespace ink::sema
                         }
                     }
                 };
-                if (const auto* Hdr = Session.findLoadedDeclHeader(T.NominalDef))
+                if (T.NominalDef.valid())
                 {
-                    TraceTagAttrs(Hdr->AppliedAttrs);
+                    TraceTagAttrs(Session.effectiveAppliedAttrs(T.NominalDef, T.InstanceKey));
                 }
                 if (const auto* Info = Session.layoutTable().findNominalInfo(Cur))
                 {
@@ -505,9 +509,9 @@ namespace ink::sema
                         {
                             Pending.push_back(F.FieldType);
                         }
-                        if (const auto* FHdr = Session.findLoadedDeclHeader(F.FieldDef))
+                        if (F.FieldDef.valid())
                         {
-                            TraceTagAttrs(FHdr->AppliedAttrs);
+                            TraceTagAttrs(Session.effectiveAppliedAttrs(F.FieldDef, T.InstanceKey));
                         }
                     }
                 }
@@ -525,10 +529,7 @@ namespace ink::sema
                 {
                     for (const hir::DefId MDef : Cont->OrderedDecls)
                     {
-                        if (const auto* MHdr = Session.findLoadedDeclHeader(MDef))
-                        {
-                            TraceTagAttrs(MHdr->AppliedAttrs);
-                        }
+                        TraceTagAttrs(Session.effectiveAppliedAttrs(MDef, T.InstanceKey));
                     }
                 }
             }
@@ -1124,7 +1125,8 @@ namespace ink::sema
             Plan.EmitRuntimeMachineCode = (IsLocalPkg || Key.InstanceKey != nullptr) && !IsImport && !IsComptimeFunc;
             const bool InstanceDynamicInit = Key.SynthTag == hir::SynthLifecycleTag::DynamicGlobalInit && Header->Origin.HostInstanceKey != nullptr;
             const bool IsUnitDispatch = UnitTestDispatchDefs.contains(CurDef);
-            Plan.RetainForExternalUse = InstanceDynamicInit || (Key.SynthTag == hir::SynthLifecycleTag::None && (IsPublic || IsExport || Header->isInitHook() || IsGlobalAlloc || IsStaticExitGlobal || ProgramEntry == CurDef || IsUnitDispatch));
+            const bool IsClosureRetained = Header->Kind == SemDeclKind::Closure && State.External;
+            Plan.RetainForExternalUse = InstanceDynamicInit || IsClosureRetained || (Key.SynthTag == hir::SynthLifecycleTag::None && (IsPublic || IsExport || Header->isInitHook() || IsGlobalAlloc || IsStaticExitGlobal || ProgramEntry == CurDef || IsUnitDispatch));
 
             if ((!IsLocalPkg && Key.InstanceKey == nullptr) || IsImport)
             {
@@ -1181,7 +1183,22 @@ namespace ink::sema
             }
         }
 
-        // Emit deterministic RuntimeTypes and ReflectTypes plans.
+        // Emit deterministic RuntimeTypes, ReflectTypes, and SharedTypes plans.
+        std::unordered_set<hir::TypeId> CrossModuleUsedTypes;
+        for (const auto& Plan : Plans)
+        {
+            if (Plan.RetainForExternalUse || Plan.Linkage == MachineLinkageKind::ExternalStrong)
+            {
+                if (const auto* Fn = Session.findFunctionDetail(Plan.Def, Plan.InstanceKey))
+                {
+                    CrossModuleUsedTypes.insert(Fn->Signature.CanonicalSig.ReturnType);
+                    for (const auto& P : Fn->Signature.CanonicalSig.Params)
+                    {
+                        CrossModuleUsedTypes.insert(P.Type);
+                    }
+                }
+            }
+        }
         const auto MakeTypePlan = [&](hir::TypeId Type) -> EmittedTypePlan
         {
             const auto& T = Session.typeTable().get(Type);
@@ -1190,13 +1207,34 @@ namespace ink::sema
             const bool IsPublic = Hdr != nullptr && Hdr->Visibility == frontend::ast::VisibilityKind::Public;
             EmittedTypePlan TypePlan;
             TypePlan.Type = Type;
-            TypePlan.Linkage = (!LocalDef || T.InstanceKey != nullptr) ? MachineLinkageKind::LinkOnceOdr : (IsPublic ? MachineLinkageKind::ExternalStrong : MachineLinkageKind::LocalInternal);
+            if (!LocalDef && T.InstanceKey == nullptr)
+            {
+                TypePlan.Linkage = MachineLinkageKind::ExternalDecl;
+            }
+            else if (T.InstanceKey != nullptr)
+            {
+                TypePlan.Linkage = MachineLinkageKind::LinkOnceOdr;
+            }
+            else if (IsPublic || CrossModuleUsedTypes.contains(Type))
+            {
+                TypePlan.Linkage = MachineLinkageKind::ExternalStrong;
+            }
+            else
+            {
+                TypePlan.Linkage = MachineLinkageKind::LocalInternal;
+            }
             return TypePlan;
         };
         RuntimeTypes.reserve(OrderedRuntimeTypes.size());
+        std::unordered_set<hir::TypeId> SeenShared;
         for (const hir::TypeId Type : OrderedRuntimeTypes)
         {
             RuntimeTypes.push_back(MakeTypePlan(Type));
+            const auto& T = Session.typeTable().get(Type);
+            if (T.NominalDef.valid() && !hir::hasTypeFlag(T.Flags, hir::TypeFlags::IsClass | hir::TypeFlags::IsInterface | hir::TypeFlags::IsComptimeOnly) && SeenShared.insert(Type).second)
+            {
+                SharedTypes.push_back(Type);
+            }
         }
         ReflectTypes.reserve(OrderedReflectTypes.size());
         for (const hir::TypeId Type : OrderedReflectTypes)
@@ -1275,7 +1313,7 @@ namespace ink::sema
         }
     }
 
-    std::vector<CompactSymbol> collectCompactSymbols(const SemaSession& Session, const SymbolMangler& Mangler, std::span<const EmittedSymbolPlan> Plans)
+    std::vector<CompactSymbol> collectCompactSymbols(const SemaSession& Session, const SymbolMangler& Mangler, std::span<const EmittedSymbolPlan> Plans, const ReachabilityCollector* Reachability, std::span<const ModuleId> PackageModules)
     {
         std::vector<CompactSymbol> Collected;
 
@@ -1321,6 +1359,92 @@ namespace ink::sema
                     continue;
                 }
                 RecordIfCompact(core::symbol::describe(core::symbol::EntityKind::Function).Tag, Mangler.buildFunctionPayload(Plan.Def, Plan.InstanceKey, Plan.WrapLayerDepth, Plan.SynthTag), Plan.EmittingModule, Header->Origin.Source, Header->Origin.Span);
+            }
+        }
+
+        // Also collect compact symbols across runtime types, reflect types, closure entries, and module dynamic inits.
+        auto RecordTypeCompact = [&](core::symbol::EntityKind Kind, std::initializer_list<hir::TypeId> Types, ModuleId Mod, core::SourceId Source, core::SourceRange Span)
+        {
+            std::vector<std::uint8_t> Payload;
+            for (const hir::TypeId Ty : Types)
+            {
+                const auto Key = TypeKeyEncoder(Session).encodeType(Ty);
+                if (Key.Bytes.empty())
+                {
+                    return;
+                }
+                core::appendFramed(Payload, Key.Bytes);
+            }
+            RecordIfCompact(core::symbol::describe(Kind).Tag, std::move(Payload), Mod, Source, Span);
+        };
+        if (Reachability != nullptr)
+        {
+            for (const auto& TypePlan : Reachability->reachableRuntimeTypes())
+            {
+                if (TypePlan.Linkage == MachineLinkageKind::ExternalDecl)
+                {
+                    continue;
+                }
+                const auto& T = Session.typeTable().get(TypePlan.Type);
+                const auto* Hdr = T.NominalDef.valid() ? Session.findLoadedDeclHeader(T.NominalDef) : nullptr;
+                const ModuleId Mod = T.NominalDef.valid() ? ModuleId{T.NominalDef.ModuleIndex} : ModuleId{};
+                const core::SourceId Src = Hdr ? Hdr->Origin.Source : core::SourceId{};
+                const core::SourceRange Spn = Hdr ? Hdr->Origin.Span : core::SourceRange{};
+                RecordTypeCompact(core::symbol::EntityKind::TypeDesc, {TypePlan.Type}, Mod, Src, Spn);
+                RecordTypeCompact(core::symbol::EntityKind::DropInPlace, {TypePlan.Type}, Mod, Src, Spn);
+                RecordTypeCompact(core::symbol::EntityKind::DeleteThunk, {TypePlan.Type}, Mod, Src, Spn);
+                if (hir::hasTypeFlag(T.Flags, hir::TypeFlags::IsClass))
+                {
+                    RecordTypeCompact(core::symbol::EntityKind::ClassVTable, {TypePlan.Type}, Mod, Src, Spn);
+                    RecordTypeCompact(core::symbol::EntityKind::InterfaceIndex, {TypePlan.Type}, Mod, Src, Spn);
+                }
+                if (const auto* Hier = Session.findNominalHierarchy(TypePlan.Type))
+                {
+                    for (const hir::TypeId Iface : Hier->AllInterfaces)
+                    {
+                        RecordTypeCompact(core::symbol::EntityKind::InterfaceTable, {TypePlan.Type, Iface}, Mod, Src, Spn);
+                    }
+                }
+            }
+            for (const auto& ReflectPlan : Reachability->reachableReflectTypes())
+            {
+                if (ReflectPlan.Linkage == MachineLinkageKind::ExternalDecl)
+                {
+                    continue;
+                }
+                const auto& T = Session.typeTable().get(ReflectPlan.Type);
+                const auto* Hdr = T.NominalDef.valid() ? Session.findLoadedDeclHeader(T.NominalDef) : nullptr;
+                const ModuleId Mod = T.NominalDef.valid() ? ModuleId{T.NominalDef.ModuleIndex} : ModuleId{};
+                const core::SourceId Src = Hdr ? Hdr->Origin.Source : core::SourceId{};
+                const core::SourceRange Spn = Hdr ? Hdr->Origin.Span : core::SourceRange{};
+                RecordTypeCompact(core::symbol::EntityKind::RuntimeTypeMetadata, {ReflectPlan.Type}, Mod, Src, Spn);
+            }
+            for (const auto& Ce : Reachability->closureEntryPlans())
+            {
+                const auto* Hdr = Session.findLoadedDeclHeader(Ce.CallTarget);
+                const core::SourceId Src = Hdr ? Hdr->Origin.Source : core::SourceId{};
+                const core::SourceRange Spn = Hdr ? Hdr->Origin.Span : core::SourceRange{};
+                RecordTypeCompact(core::symbol::EntityKind::ClosureEntry, {Ce.Key.ClosureType, Ce.Key.TargetFuncType}, Ce.EmittingModule, Src, Spn);
+            }
+        }
+        std::unordered_set<std::uint32_t> ModulesWithDynInit;
+        for (const auto& Plan : Plans)
+        {
+            if (Plan.SynthTag == hir::SynthLifecycleTag::DynamicGlobalInit)
+            {
+                ModulesWithDynInit.insert(Plan.EmittingModule.Index);
+            }
+        }
+        for (const ModuleId ModId : PackageModules)
+        {
+            if (ModulesWithDynInit.contains(ModId.Index))
+            {
+                if (const auto* Mod = Session.getModule(ModId); Mod != nullptr && !Mod->canonicalPath().empty())
+                {
+                    std::vector<std::uint8_t> Payload;
+                    core::appendFramedString(Payload, Mod->canonicalPath());
+                    RecordIfCompact(core::symbol::describe(core::symbol::EntityKind::ModuleInit).Tag, std::move(Payload), ModId, {}, {});
+                }
             }
         }
 

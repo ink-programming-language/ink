@@ -938,12 +938,16 @@ namespace ink::sema
         DefaultInitElementIntrinsic,
         CopyInitElementIntrinsic,
         FloatToStringIntrinsic,
+        StringFromUtf8Intrinsic,
         RawAllocArrayIntrinsic,
         RawFreeArrayIntrinsic,
         PtrByteOffsetIntrinsic,
         PtrAlignUpIntrinsic,
-        AtomicOpIntrinsic,
-        MutexNativeIntrinsic,
+        AtomicLoadIntrinsic,
+        AtomicStoreIntrinsic,
+        AtomicExchangeIntrinsic,
+        AtomicCompareExchangeIntrinsic,
+        AtomicFenceIntrinsic,
 
         // 上层标准库的可选绑定
         TaskType,

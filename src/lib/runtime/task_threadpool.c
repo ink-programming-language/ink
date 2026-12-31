@@ -84,6 +84,29 @@ static void poolRelease(InkThreadPool* Pool)
     }
 }
 
+static bool unlinkQueuedJobLocked(InkThreadPool* Pool, InkPoolJob* Job)
+{
+    InkPoolJob** Cur = &Pool->QueueHead;
+    InkPoolJob* Prev = NULL;
+    while (*Cur != NULL)
+    {
+        if (*Cur == Job)
+        {
+            *Cur = Job->NextJob;
+            if (Pool->QueueTail == Job)
+            {
+                Pool->QueueTail = Prev;
+            }
+            Job->NextJob = NULL;
+            --Job->RefCount;
+            return true;
+        }
+        Prev = *Cur;
+        Cur = &(*Cur)->NextJob;
+    }
+    return false;
+}
+
 static void poolJobFreeNow(InkPoolJob* Job)
 {
     InkThreadPool* Pool = Job->Pool;
@@ -113,17 +136,15 @@ static void poolJobRun(InkPoolJob* Job)
     {
         __ink_wait_token_retain(W);
     }
-    const bool ShouldFree = (--Job->RefCount == 0U);
+    // Owning frame retains the final reference and waits for completion before freeing.
+    --Job->RefCount;
+    osCondSignalAll(&Pool->Cond);
     osLockRelease(&Pool->Lock);
 
     if (W != NULL)
     {
         __ink_wait_token_notify(W);
         __ink_wait_token_release(W);
-    }
-    if (ShouldFree)
-    {
-        poolJobFreeNow(Job);
     }
 }
 
@@ -151,12 +172,9 @@ static INK_OS_THREAD_RETURN poolWorkerMain(INK_OS_THREAD_ARG Arg)
         Job->NextJob = NULL;
         if (Job->Stage != INK_JOB_QUEUED)
         {
-            const bool ShouldFree = (--Job->RefCount == 0U);
+            --Job->RefCount;
+            osCondSignalAll(&Pool->Cond);
             osLockRelease(&Pool->Lock);
-            if (ShouldFree)
-            {
-                poolJobFreeNow(Job);
-            }
             continue;
         }
         Job->Stage = INK_JOB_RUNNING;
@@ -240,7 +258,13 @@ static uint8_t poolJobPoll(void* FrameRaw, const InkPollContext* Ctx, void* Out)
                 __ink_wait_token_release(Job->WaiterWake);
                 Job->WaiterWake = NULL;
             }
+            (void)unlinkQueuedJobLocked(Pool, Job);
+            void* InputSlot = Job->InputSlot;
+            const uint8_t InputInitialized = Job->InputInitialized;
+            Job->InputSlot = NULL;
+            Job->InputInitialized = 0U;
             osLockRelease(&Pool->Lock);
+            inkOwnedSlotDropAndFree(&InputSlot, Job->InputSize, Job->InputAlign, Job->InputDrop, InputInitialized);
             return INK_POLL_CANCELLED;
         }
         if (Job->Stage == INK_JOB_RUNNING)
@@ -291,7 +315,7 @@ static void poolJobDestroy(void* FrameRaw)
 {
     InkPoolJob* Job = (InkPoolJob*)FrameRaw;
     InkThreadPool* Pool = Job->Pool;
-    // Remove from queue if still queued (never started or cancelled before run).
+    // Remove from queue if still queued; if a worker already took the job, wait for completion before freeing.
     osLockAcquire(&Pool->Lock);
     if (Job->WaiterWake != NULL)
     {
@@ -300,33 +324,15 @@ static void poolJobDestroy(void* FrameRaw)
     }
     if (Job->Stage == INK_JOB_QUEUED || Job->Stage == INK_JOB_CANCELLED_BEFORE_RUN)
     {
-        InkPoolJob** Cur = &Pool->QueueHead;
-        InkPoolJob* Prev = NULL;
-        while (*Cur != NULL)
-        {
-            if (*Cur == Job)
-            {
-                *Cur = Job->NextJob;
-                if (Pool->QueueTail == Job)
-                {
-                    Pool->QueueTail = Prev;
-                }
-                Job->NextJob = NULL;
-                // Reclaim the queue's reference since we unlinked it before any worker popped it.
-                --Job->RefCount;
-                break;
-            }
-            Prev = *Cur;
-            Cur = &(*Cur)->NextJob;
-        }
+        (void)unlinkQueuedJobLocked(Pool, Job);
     }
-    const bool ShouldFree = (--Job->RefCount == 0U);
-    osLockRelease(&Pool->Lock);
-
-    if (ShouldFree)
+    while (Job->RefCount > 1U)
     {
-        poolJobFreeNow(Job);
+        osCondWait(&Pool->Cond, &Pool->Lock);
     }
+    --Job->RefCount;
+    osLockRelease(&Pool->Lock);
+    poolJobFreeNow(Job);
 }
 
 static const InkTaskDispatch PoolJobDispatch = {poolJobPoll, poolJobDestroy};

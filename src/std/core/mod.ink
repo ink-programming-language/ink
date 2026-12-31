@@ -1,4 +1,69 @@
-from std.core.util import decodeUtf8Scalar, encodeUtf8Scalar, formatSignedDecimalBytes, formatUnsignedDecimalBytes, nextUnicodeScalarCode;
+from std.core.util import decodeUtf8Scalar;
+
+private func formatUnsignedDecimalBytes(value: u64, out: mut_slice[u8]) -> usize {
+    var pos: usize = out.len();
+    if (value == 0) {
+        pos -= 1;
+        out[pos] = 48;
+        return pos;
+    }
+    var cur: u64 = value;
+    while (cur > 0) {
+        pos -= 1;
+        out[pos] = cast[u8](48 + (cur % 10));
+        cur = cur / 10;
+    }
+    return pos;
+}
+
+private func formatSignedDecimalBytes(value: i64, out: mut_slice[u8]) -> usize {
+    if (value >= 0) {
+        return formatUnsignedDecimalBytes(cast[u64](value), out);
+    }
+    var pos: usize = out.len();
+    pos -= 1;
+    out[pos] = cast[u8](48 + cast[u64](-(value % 10)));
+    var cur: u64 = cast[u64](-(value / 10));
+    while (cur > 0) {
+        pos -= 1;
+        out[pos] = cast[u8](48 + (cur % 10));
+        cur = cur / 10;
+    }
+    pos -= 1;
+    out[pos] = 45;
+    return pos;
+}
+
+private func encodeUtf8Scalar(ch: char, out: mut_slice[u8]) -> usize {
+    const code: u32 = cast[u32](ch);
+    if (code <= 0x7F) {
+        out[0] = cast[u8](code);
+        return 1;
+    }
+    if (code <= 0x7FF) {
+        out[0] = cast[u8](0xC0 | (code >> 6));
+        out[1] = cast[u8](0x80 | (code & 0x3F));
+        return 2;
+    }
+    if (code <= 0xFFFF) {
+        out[0] = cast[u8](0xE0 | (code >> 12));
+        out[1] = cast[u8](0x80 | ((code >> 6) & 0x3F));
+        out[2] = cast[u8](0x80 | (code & 0x3F));
+        return 3;
+    }
+    out[0] = cast[u8](0xF0 | (code >> 18));
+    out[1] = cast[u8](0x80 | ((code >> 12) & 0x3F));
+    out[2] = cast[u8](0x80 | ((code >> 6) & 0x3F));
+    out[3] = cast[u8](0x80 | (code & 0x3F));
+    return 4;
+}
+
+private func nextUnicodeScalarCode(code: u32) -> u32 {
+    if (code == 0xD7FF) {
+        return 0xE000;
+    }
+    return code + 1;
+}
 
 // ============================================================================
 // Private compiler intrinsics bound during BuildingCore (arch-sema-core-items)

@@ -356,6 +356,7 @@ namespace ink::inkmeta::wire
         };
 
         std::vector<ReadFrame> Stack;
+        std::uint64_t ReservedTailBytes = 0ULL;
         auto CommitAtom = [&](WireAtom Completed) -> std::optional<WireAtom>
         {
             while (!Stack.empty())
@@ -372,6 +373,7 @@ namespace ink::inkmeta::wire
                 --Top.Remaining;
                 if (Top.Remaining > 0U)
                 {
+                    ReservedTailBytes -= Top.IsRecord ? 2ULL : 1ULL;
                     return std::nullopt;
                 }
                 Completed = std::move(Top.Target);
@@ -417,7 +419,8 @@ namespace ink::inkmeta::wire
                     return std::unexpected(makeWireError(ArtifactPath, "truncated sequence/record count in Atom", Section, RecordIndex, In.cursor()));
                 }
                 const std::uint64_t MinBytesPerElem = (Tag == AtomTag::Record) ? 2ULL : 1ULL;
-                if (static_cast<std::uint64_t>(Count) * MinBytesPerElem > In.remaining())
+                const std::uint64_t NeededHere = static_cast<std::uint64_t>(Count) * MinBytesPerElem;
+                if (NeededHere > In.remaining() || In.remaining() - NeededHere < ReservedTailBytes)
                 {
                     return std::unexpected(makeWireError(ArtifactPath, "Atom sequence/record count exceeds remaining payload bytes", Section, RecordIndex, In.cursor()));
                 }
@@ -443,6 +446,7 @@ namespace ink::inkmeta::wire
                     }
                     continue;
                 }
+                ReservedTailBytes += static_cast<std::uint64_t>(Count - 1U) * MinBytesPerElem;
                 Stack.push_back({Tag == AtomTag::Record, Count, std::move(ContainerAtom), {}});
                 continue;
             }
@@ -685,6 +689,8 @@ namespace ink::inkmeta::wire
         };
 
         std::vector<PackFrame> Stack;
+        std::uint64_t ReservedTailBytes = 0ULL;
+        constexpr std::uint64_t MinBytesPerArg = 9ULL;
         auto Commit = [&](WireGenericArg Done) -> std::optional<WireGenericArg>
         {
             while (!Stack.empty())
@@ -694,6 +700,7 @@ namespace ink::inkmeta::wire
                 --Top.Remaining;
                 if (Top.Remaining > 0U)
                 {
+                    ReservedTailBytes -= MinBytesPerArg;
                     return std::nullopt;
                 }
                 Done = std::move(Top.Pack);
@@ -738,7 +745,9 @@ namespace ink::inkmeta::wire
             else if (Variant == "ArgPack")
             {
                 std::uint32_t Count = 0U;
-                if (!In.readULEB32(Count) || static_cast<std::uint64_t>(Count) * 2ULL > In.remaining())
+                const bool CountOk = In.readULEB32(Count);
+                const std::uint64_t NeededHere = static_cast<std::uint64_t>(Count) * MinBytesPerArg;
+                if (!CountOk || NeededHere > In.remaining() || In.remaining() - NeededHere < ReservedTailBytes)
                 {
                     return std::unexpected(makeWireError(ArtifactPath, "invalid ArgPack length in GenericArgRecord", Section, RecordIndex, In.cursor()));
                 }
@@ -753,6 +762,7 @@ namespace ink::inkmeta::wire
                     continue;
                 }
                 Pack.PackItems.reserve(std::min<std::uint32_t>(Count, 4096U));
+                ReservedTailBytes += static_cast<std::uint64_t>(Count - 1U) * MinBytesPerArg;
                 Stack.push_back({std::move(Pack), Count});
             }
             else

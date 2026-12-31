@@ -229,7 +229,7 @@ public func run() -> void
 )ink",
                             core::DiagnosticKind::SemaAsyncClosureNotCopyable);
 
-        // Lvalue direct call c() on non-copyable async closure -> SemaNotCopyConstructible.
+        // Lvalue direct call c() on non-copyable async closure -> SemaAsyncClosureNotCopyable (INK-S0751 per async-closure-env).
         ExpectCoroutineDiag(R"ink(
 #[noncopyable] struct Guard { public var id: i32; }
 public func run() -> void
@@ -237,6 +237,18 @@ public func run() -> void
     const c = async lambda[g = Guard(id = 1)]() -> Task[i32] { return g.id; };
     const t = c();
     _ = move(t);
+}
+)ink",
+                            core::DiagnosticKind::SemaAsyncClosureNotCopyable);
+
+        // Passing a #[noncopyable] lvalue by value into an async function without move -> SemaNotCopyConstructible (INK-S0819).
+        ExpectCoroutineDiag(R"ink(
+#[noncopyable] struct Guard { public var id: i32; }
+async func takeGuard(g: Guard) -> Task[i32] { return g.id; }
+public async func run() -> Task[i32]
+{
+    const g = Guard(id = 1);
+    return await takeGuard(g);
 }
 )ink",
                             core::DiagnosticKind::SemaNotCopyConstructible);

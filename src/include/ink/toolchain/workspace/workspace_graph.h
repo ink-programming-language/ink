@@ -204,6 +204,8 @@ namespace ink::toolchain::workspace
             bool ForceUpdateAll = false;
             // Optional in-memory manifest text overrides (canonical forward-slash path -> TOML content) committed atomically alongside ink.lock.
             std::unordered_map<std::string, std::string> ManifestContentOverrides;
+            // When false, ManifestContentOverrides are used for in-memory resolution/validation only (e.g., --dry-run) and are not written to disk.
+            bool CommitManifestOverrides = true;
     };
 
     class WorkspaceResolver final

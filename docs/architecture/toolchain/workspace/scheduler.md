@@ -279,7 +279,7 @@ namespace ink::workspace
 | 命令 | 专属参数 | 行为 |
 | --- | --- | --- |
 | `ink new <DIR>` / `ink init [DIR]` | `--lib`（默认）\| `--bin`、`--name <PKG>`、`--no-core`、`--vcs <git\|none>` | 生成 `ink.toml` 与 `src/mod.ink` 骨架（`init` 作用于已有目录） |
-| `ink build [OPTIONS]` | 共享工作区选项 + [目标、配置及代码生成选项](../driver/inkc.md#arch-driver-inkc)（含 `--native-toolchain <PATH>`） + `--keep-going`、`--timings`、`--linker <...>` | 按 DAG 并发构建选中包。`lib` 仅发布包，`staticlib`、`dylib`、`bin` 按种类调用 [`ProgramLinker`](../driver/linker.md#arch-driver-linker) 归档或链接，透传 `LinkerChoice`。内建 LLD 的[并发边界](../driver/linker.md#内建-lld-的并发边界)由调用器控制。`Timings` 控制构建计时 |
+| `ink build [OPTIONS]` | 共享工作区选项 + [目标、配置及代码生成选项](../driver/inkc.md#arch-driver-inkc)（含 `--native-toolchain <PATH>`） + `--keep-going`、`--timings`、`--linker <...>`、`--message-format <none\|json>` | 按 DAG 并发构建选中包。`lib` 仅发布包，`staticlib`、`dylib`、`bin` 按种类调用 [`ProgramLinker`](../driver/linker.md#arch-driver-linker) 归档或链接，透传 `LinkerChoice`。内建 LLD 的[并发边界](../driver/linker.md#内建-lld-的并发边界)由调用器控制。`Timings` 控制构建计时，`--message-format=json` 在 stdout 输出机器可读的 `build_summary` 产物清单 |
 | `ink check [OPTIONS]` | 同 `ink build`（忽略链接器选项） | 执行[只检查的跨包交接](#arch-workspace-check) |
 | `ink run [OPTIONS] [-- <APP_ARGS...>]` | `--bin <PKG>`、`--profile <NAME>`、`--release` + 共享构建选项 | 构建所选可执行目标后，将[分隔符后的实参](../diagnostics.md#响应文件与参数透传)原样传给子进程。透传宿主取得的[程序退出码](../../../semantic/01-basic-concepts.md#basic-program-entry) |
 | `ink pkg add <SPEC>` | `--dev`、`--path <DIR>`、`--git <URL>`、`--rev <REV>`、`--meta <PATH>`、`--features <F1,F2>`、`--no-default-features`、`--dry-run` | 校验依赖项，写入 `ink.toml` 并同步更新[共享锁](manifest.md#arch-workspace-lockfile)。`--dev` 仅调整[开发依赖](manifest.md#arch-workspace-dev-dependencies) |
@@ -305,6 +305,9 @@ namespace ink::workspace
 **远程仓库发布与获取协议** `[DONE]`
 
 [`ink pkg publish --registry`](#arch-workspace-cli) 和 [`WorkspaceResolver::resolve`](#arch-workspace-scheduler) 从用户或工程配置取得仓库名对应的 HTTP(S) 服务。凭据不写入工程清单、发行清单或锁文件。索引与清单使用 JSON，归档按内容摘要传输。
+
+> [!NOTE]
+> 当前 `HttpRegistryTransport` 在 Windows 宿主上通过 WinHTTP 同时支持 `http://` 与 `https://`；POSIX 宿主当前仅支持 `http://`，`https://` 需接入 TLS 传输库前会显式报错返回。远程仓库远程源码归档拉取与解包尚未启用。
 
 | 路径 | 读取与发布职责 |
 | --- | --- |

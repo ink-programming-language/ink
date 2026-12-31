@@ -82,7 +82,7 @@ namespace ink::hir
 
     struct NativeSignature
     {
-            static constexpr std::size_t MaxParams = 5;
+            static constexpr std::size_t MaxParams = 6;
             AbiKind Abi = AbiKind::C;
             NativeScalar Result = NativeScalar::Void;
             std::array<NativeScalar, MaxParams> Params{};

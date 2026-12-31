@@ -8,6 +8,7 @@
 #include "ink/sema/diagnostics/lint_registry.h"
 #include "ink/sema/diagnostics/sfinae_trap.h"
 #include "ink/sema/generics/template_instantiator.h"
+#include "ink/sema/resolve/name_resolver.h"
 #include "ink/sema/session/type_display.h"
 #include "ink/sema/types/type_resolver.h"
 #include "candidate_batch.h"
@@ -336,6 +337,107 @@ namespace ink::sema
         auto& Table = Session.typeTable();
         const auto Err = CheckedExprResult::error(Table.builtinError());
         const auto Span = Expr.getSourceRange();
+        // 0. Builtin type constructors in expression position (`array[T, N]`, `tuple[T1, T2]`, `slice[T]`, `mut_slice[T]`),
+        // including dynamic `type` operands inside `comptime func`.
+        if (!BoundBase.has_value() && Expr.Target != nullptr && Expr.Target->getKind() == frontend::ast::ExprKind::Identifier)
+        {
+            const auto* TargetId = frontend::ast::cast<frontend::ast::IdentifierExpr>(Expr.Target);
+            const std::string_view TargetText = core::NamePool::instance().text(TargetId->Name);
+            const bool IsBuiltinCtor = TargetText == "array" || TargetText == "tuple" || TargetText == "slice" || TargetText == "mut_slice";
+            if (IsBuiltinCtor)
+            {
+                const auto Lookup = Session.unwrapModuleLoad(Session.nameResolver().lookupUnqualified(CurrentScope, TargetId->Name, Active->CurrentHygiene, Session.nameResolver().scope(CurrentScope).CurrentOrder));
+                const bool IsShadowedNonSlice = Lookup && Lookup->Kind == LookupOutcomeKind::Decls && !Lookup->Decls.empty() && Session.wellKnownItems().identify(Lookup->Decls.front()) != WellKnownItemKind::SliceType && Session.wellKnownItems().identify(Lookup->Decls.front()) != WellKnownItemKind::MutSliceType;
+                if (!IsShadowedNonSlice)
+                {
+                    if (TargetText == "array" && Expr.Args.size() == 2U && !Expr.Args[0].Label && !Expr.Args[1].Label && !Expr.Args[0].IsPackExpansion && !Expr.Args[1].IsPackExpansion)
+                    {
+                        auto ElemRes = checkExpr(Expr.Args[0].Value, CurrentScope, std::nullopt, ExprUse::TypeOperand);
+                        INK_RETURN_IF(ElemRes.isError(), Err);
+                        const hir::TypeId SizeTy = Table.builtinSizeInt(hir::Signedness::Unsigned);
+                        auto CountRes = finalizeUntypedOrConvert(checkExpr(Expr.Args[1].Value, CurrentScope, SizeTy, ExprUse::Value), SizeTy, Expr.Args[1].Span);
+                        INK_RETURN_IF(CountRes.isError(), Err);
+                        if (ElemRes.Type == Table.builtinMetaType() && ElemRes.ConstValue && CountRes.ConstValue)
+                        {
+                            const hir::TypeId ElemTy = Session.constValPool().get(*ElemRes.ConstValue).metaTypeValue();
+                            const auto Count = Session.constValPool().get(*CountRes.ConstValue).intValue().tryGetUInt64();
+                            INK_RETURN_IF(!Count.has_value() || !Types.validateTypeForPosition(ElemTy, TypePositionKind::ArrayOrSliceElement, true, Active->Source, Expr.Args[0].Span), Err);
+                            const hir::TypeId ArrTy = Table.internArray(ElemTy, *Count);
+                            return buildConstantRvalue(Session.constValPool().intern(ComptimeValue::makeMetaType(Table.builtinMetaType(), ArrTy)), Span);
+                        }
+                        if (Active->IsComptimeOnly && ElemRes.Type == Table.builtinMetaType() && ElemRes.expression() != nullptr && CountRes.expression() != nullptr)
+                        {
+                            const std::array<const hir::HirExpr*, 2U> Ops{ElemRes.expression(), CountRes.expression()};
+                            CheckedExprResult Out;
+                            Out.Type = Table.builtinMetaType();
+                            Out.Payload = Active->Builder->buildConstructMetaType(hir::HirConstructMetaTypeDesc{.ConstructKind = hir::MetaTypeConstructKind::Array, .Operands = Ops, .Span = Span});
+                            return Out;
+                        }
+                    }
+                    else if (TargetText == "tuple" && std::ranges::none_of(Expr.Args, [](const auto& A)
+                                                                           {
+                                                                               return A.Label.has_value() || A.IsPackExpansion;
+                                                                           }))
+                    {
+                        std::vector<hir::TypeId> StaticElems;
+                        std::vector<const hir::HirExpr*> DynamicOps;
+                        bool AnyDynamic = false;
+                        bool AllMeta = true;
+                        for (const auto& Arg : Expr.Args)
+                        {
+                            auto ElemRes = checkExpr(Arg.Value, CurrentScope, std::nullopt, ExprUse::TypeOperand);
+                            INK_RETURN_IF(ElemRes.isError(), Err);
+                            if (ElemRes.Type != Table.builtinMetaType())
+                            {
+                                AllMeta = false;
+                                break;
+                            }
+                            if (ElemRes.ConstValue)
+                            {
+                                const hir::TypeId ElemTy = Session.constValPool().get(*ElemRes.ConstValue).metaTypeValue();
+                                INK_RETURN_IF(!Types.validateTypeForPosition(ElemTy, TypePositionKind::TupleElement, true, Active->Source, Arg.Span), Err);
+                                StaticElems.push_back(ElemTy);
+                                DynamicOps.push_back(ElemRes.expression());
+                            }
+                            else if (Active->IsComptimeOnly && ElemRes.expression() != nullptr)
+                            {
+                                AnyDynamic = true;
+                                DynamicOps.push_back(ElemRes.expression());
+                            }
+                            else
+                            {
+                                AllMeta = false;
+                                break;
+                            }
+                        }
+                        if (AllMeta)
+                        {
+                            if (!AnyDynamic)
+                            {
+                                const hir::TypeId TupTy = Table.internTuple(StaticElems);
+                                return buildConstantRvalue(Session.constValPool().intern(ComptimeValue::makeMetaType(Table.builtinMetaType(), TupTy)), Span);
+                            }
+                            CheckedExprResult Out;
+                            Out.Type = Table.builtinMetaType();
+                            Out.Payload = Active->Builder->buildConstructMetaType(hir::HirConstructMetaTypeDesc{.ConstructKind = hir::MetaTypeConstructKind::Tuple, .Operands = DynamicOps, .Span = Span});
+                            return Out;
+                        }
+                    }
+                    else if ((TargetText == "slice" || TargetText == "mut_slice") && Expr.Args.size() == 1U && !Expr.Args[0].Label && !Expr.Args[0].IsPackExpansion && Expr.Args[0].Value != nullptr && Active->IsComptimeOnly)
+                    {
+                        auto ElemRes = checkExpr(Expr.Args[0].Value, CurrentScope, std::nullopt, ExprUse::TypeOperand);
+                        if (!ElemRes.isError() && ElemRes.Type == Table.builtinMetaType() && !ElemRes.ConstValue && ElemRes.expression() != nullptr)
+                        {
+                            const std::array<const hir::HirExpr*, 1U> Ops{ElemRes.expression()};
+                            CheckedExprResult Out;
+                            Out.Type = Table.builtinMetaType();
+                            Out.Payload = Active->Builder->buildConstructMetaType(hir::HirConstructMetaTypeDesc{.ConstructKind = hir::MetaTypeConstructKind::Slice, .Qual = TargetText == "mut_slice" ? hir::Qualifier::Mut : hir::Qualifier::Const, .Operands = Ops, .Span = Span});
+                            return Out;
+                        }
+                    }
+                }
+            }
+        }
         auto Base = BoundBase ? std::move(*BoundBase) : checkExpr(Expr.Target, CurrentScope, std::nullopt, ExprUse::Callee);
         INK_RETURN_IF(Base.isError(), Err);
         // 1. Explicit generic type instantiation in expression position (e.g. Box[i32], Probe[T], SamePair[i32], slice[u8])!
@@ -345,7 +447,19 @@ namespace ink::sema
             {
                 if (Expr.Args.size() == 1U && !Expr.Args[0].Label && !Expr.Args[0].IsPackExpansion && Expr.Args[0].Value != nullptr)
                 {
-                    const hir::TypeId ElemTy = Types.resolveTypeExpr(Expr.Args[0].Value, CurrentScope, {}, TypePositionKind::ArrayOrSliceElement, Active->InstanceKey, true);
+                    if (Active->IsComptimeOnly)
+                    {
+                        auto ElemRes = checkExpr(Expr.Args[0].Value, CurrentScope, std::nullopt, ExprUse::TypeOperand);
+                        if (!ElemRes.isError() && ElemRes.Type == Table.builtinMetaType() && !ElemRes.ConstValue && ElemRes.expression() != nullptr)
+                        {
+                            const std::array<const hir::HirExpr*, 1U> Ops{ElemRes.expression()};
+                            CheckedExprResult Out;
+                            Out.Type = Table.builtinMetaType();
+                            Out.Payload = Active->Builder->buildConstructMetaType(hir::HirConstructMetaTypeDesc{.ConstructKind = hir::MetaTypeConstructKind::Slice, .Qual = *WK == WellKnownItemKind::MutSliceType ? hir::Qualifier::Mut : hir::Qualifier::Const, .Operands = Ops, .Span = Span});
+                            return Out;
+                        }
+                    }
+                    const hir::TypeId ElemTy = Types.resolveTypeExpr(Expr.Args[0].Value, CurrentScope, Active->CurrentHygiene, TypePositionKind::ArrayOrSliceElement, Active->InstanceKey, true);
                     INK_RETURN_IF(!ElemTy.valid() || ElemTy == Err.Type, Err);
                     const hir::TypeId SliceTy = Table.internSlice(ElemTy, *WK == WellKnownItemKind::MutSliceType ? hir::Qualifier::Mut : hir::Qualifier::Const);
                     return buildConstantRvalue(Session.constValPool().intern(ComptimeValue::makeMetaType(Table.builtinMetaType(), SliceTy)), Span);
@@ -354,6 +468,62 @@ namespace ink::sema
             const SemDeclHeader* Hdr = Session.findLoadedDeclHeader(*Base.GenericTypeDef);
             const auto LoadedSkel = Session.unwrapModuleLoad(Session.getTemplateSkeleton(*Base.GenericTypeDef));
             INK_RETURN_IF(!Hdr || !LoadedSkel || !*LoadedSkel, Err);
+            if (Active->IsComptimeOnly && !Expr.Args.empty() && std::ranges::none_of(Expr.Args, [](const auto& A)
+                                                                                     {
+                                                                                         return A.IsPackExpansion;
+                                                                                     }))
+            {
+                const TemplateSkeleton& Skel = **LoadedSkel;
+                std::vector<const hir::HirExpr*> DynamicOps;
+                std::vector<std::uint32_t> ParamIdxMap;
+                bool AnyDynamic = false;
+                bool CanDynamic = true;
+                std::size_t Pos = 0U;
+                for (const auto& Arg : Expr.Args)
+                {
+                    std::optional<std::size_t> TargetIdx;
+                    if (Arg.Label && Arg.Label->isIdentifier())
+                    {
+                        for (std::size_t P = 0U; P < Skel.Params.size(); ++P)
+                        {
+                            if (Skel.Params[P].Name == Arg.Label->identifier())
+                            {
+                                TargetIdx = P;
+                                break;
+                            }
+                        }
+                    }
+                    else if (Pos < Skel.Params.size())
+                    {
+                        TargetIdx = Pos++;
+                    }
+                    if (!TargetIdx.has_value() || Skel.Params[*TargetIdx].IsPack)
+                    {
+                        CanDynamic = false;
+                        break;
+                    }
+                    const auto& PDesc = Skel.Params[*TargetIdx];
+                    const auto CheckedArg = PDesc.IsTypeParam ? checkExpr(Arg.Value, CurrentScope, std::nullopt, ExprUse::TypeOperand) : finalizeUntypedOrConvert(checkExpr(Arg.Value, CurrentScope, PDesc.ResolvedValueParamType.valid() ? std::optional{PDesc.ResolvedValueParamType} : std::nullopt, ExprUse::Value), PDesc.ResolvedValueParamType.valid() ? std::optional{PDesc.ResolvedValueParamType} : std::nullopt, Arg.Span);
+                    if (CheckedArg.isError() || CheckedArg.expression() == nullptr || (PDesc.IsTypeParam && CheckedArg.Type != Table.builtinMetaType()))
+                    {
+                        CanDynamic = false;
+                        break;
+                    }
+                    if (!CheckedArg.ConstValue.has_value())
+                    {
+                        AnyDynamic = true;
+                    }
+                    DynamicOps.push_back(CheckedArg.expression());
+                    ParamIdxMap.push_back(static_cast<std::uint32_t>(*TargetIdx));
+                }
+                if (CanDynamic && AnyDynamic)
+                {
+                    CheckedExprResult Out;
+                    Out.Type = Table.builtinMetaType();
+                    Out.Payload = Active->Builder->buildConstructMetaType(hir::HirConstructMetaTypeDesc{.ConstructKind = hir::MetaTypeConstructKind::NominalOrAliasInstance, .TemplateDef = *Base.GenericTypeDef, .Operands = DynamicOps, .ParamIndexMap = ParamIdxMap, .Span = Span});
+                    return Out;
+                }
+            }
             auto Deduced = Instantiator->deducer().deduceExplicitOnly(**LoadedSkel, Expr.Args, CurrentScope, Session.diagEmitter().inSfinaeTrap(), Active->Source, Span);
             INK_RETURN_IF(!Deduced.succeeded(), Err);
             const auto* Key = Instantiator->internMonomorphKey(nullptr, *Base.GenericTypeDef, Deduced.CanonicalArgs);

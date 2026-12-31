@@ -350,17 +350,27 @@ namespace ink::sema
         std::vector<DynamicInitCandidate> Ordered(Candidates.begin(), Candidates.end());
         std::ranges::sort(Ordered, {}, &DynamicInitCandidate::Path);
 
-        for (std::uint32_t Index = 0; Index < Ordered.size(); ++Index)
+        std::unordered_set<InstantiatedDeclKey, InstantiatedDeclKeyHash> Seen;
+        std::uint32_t Ordinal = 0U;
+        for (const auto& Candidate : Ordered)
         {
-            const hir::HirGlobalVar* Global = Ordered[Index].Global;
+            const hir::HirGlobalVar* Global = Candidate.Global;
             if (Global == nullptr || Global->DynamicInitBody == nullptr)
             {
                 continue;
             }
+            if (!Seen.insert(InstantiatedDeclKey{Global->GlobalDef, Global->HostInstanceKey}).second)
+            {
+                continue;
+            }
+            if (Ordinal == std::numeric_limits<std::uint32_t>::max())
+            {
+                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::CodeGenProgramLinkConflict>({}, "dynamic global init", "dynamic global initializer count exceeded UINT32_MAX"));
+            }
             hir::HirDynamicInitEntry Entry;
             Entry.TargetDecl = Global->GlobalDef;
             Entry.InstanceKey = Global->HostInstanceKey;
-            Entry.ExpandedOrder = Index;
+            Entry.ExpandedOrder = Ordinal++;
             Module.addDynamicInitEntry(Entry);
         }
         return {};

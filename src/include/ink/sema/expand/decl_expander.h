@@ -65,6 +65,7 @@ namespace ink::sema
 
             bool expandGeneratedDecls(ExpandedContainer& Record, ScopeId EvalScope, std::span<const frontend::ast::Decl* const> Decls, HygieneId BatchHygiene, std::span<const ExpansionPoint> Chain);
             bool expandLocalFunction(ExpandedContainer& Record, const frontend::ast::FuncDecl& Function, HygieneId Hygiene);
+            bool expandLocalDecl(ExpandedContainer& Record, const frontend::ast::Decl& Decl, HygieneId Hygiene, const hir::MonomorphKey* HostInstance);
             bool expandInstanceAuxiliaryPlan(InstanceOutputPlan& Plan);
 
             static void registerBuiltinAttributes(SemaSession& Session, ModuleId BuiltinModule);

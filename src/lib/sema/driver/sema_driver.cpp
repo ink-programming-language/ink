@@ -328,6 +328,11 @@ namespace ink::sema
         return {Services->AttrDecoder, Services->Ffi, Services->Expander, Services->Services, Services->Types, Services->Evaluator, Services->Checker};
     }
 
+    void SemaDriver::setMemberBindingObserver(MemberBindingObserver* Observer) noexcept
+    {
+        Services->Checker.setMemberBindingObserver(Observer);
+    }
+
     const SymbolMangler& SemaDriver::mangler() const noexcept
     {
         return Services->Mangler;
@@ -419,7 +424,6 @@ namespace ink::sema
 
         INK_RETURN_IF(!AllOk || Session.diagEmitter().hardErrorCount() > 0U || Session.diagEmitter().deniedWarningCount() > 0U, Output);
 
-        CurrentPhase = SemaPhase::SealPackage;
         if (!runPhase5SealPackage(PackageModules, HirModulesById, Output))
         {
             static_cast<void>(shouldStop(Output));
@@ -516,6 +520,24 @@ namespace ink::sema
                     const hir::TypeId Nom = Session.typeTable().internNominal(*Def, hir::TypeFlags::None);
                     Session.typeTable().updateNominalFlags(Nom, hir::TypeFlags::IsUnmanaged | hir::TypeFlags::HasTrivialDrop);
                 }
+            }
+        }
+
+        // Verify pre-loaded bootstrap dependency bindings (std.builtin / std.core) in Phase 0 when present as external dependencies.
+        const auto DepBuiltinMod = Session.findModuleByPath(BuiltinModulePath);
+        if (DepBuiltinMod && Session.getSourceModule(*DepBuiltinMod) == nullptr && Session.options().Mode != BootstrapMode::BuildingBuiltin)
+        {
+            INK_RETURN_IF(!Session.wellKnownItems().verifyBuiltinModuleBindings(Session, *DepBuiltinMod), false);
+        }
+        if (Session.options().Mode == BootstrapMode::Normal && !Session.coreModules().empty())
+        {
+            const bool AllCoreExternal = std::ranges::all_of(Session.coreModules(), [&](ModuleId M)
+                                                             {
+                                                                 return Session.getSourceModule(M) == nullptr;
+                                                             });
+            if (AllCoreExternal)
+            {
+                INK_RETURN_IF(!Session.wellKnownItems().verifyCoreModuleBindings(Session, Session.coreModules()), false);
             }
         }
 
@@ -946,6 +968,10 @@ namespace ink::sema
                 if (auto& HirMod = HirModulesById[TargetModId]; HirMod != nullptr)
                 {
                     HirMod->addGlobalVar(GlobalVar);
+                    if (DynInit != nullptr)
+                    {
+                        HirMod->addConcreteFunction(DynInit);
+                    }
                 }
             }
             while (!Services->InstanceOutputWorklist.empty())
@@ -1004,6 +1030,10 @@ namespace ink::sema
                                 if (HirMod != nullptr)
                                 {
                                     HirMod->addGlobalVar(GlobalVar);
+                                    if (DynInit != nullptr)
+                                    {
+                                        HirMod->addConcreteFunction(DynInit);
+                                    }
                                 }
                             }
                             else
@@ -1052,7 +1082,8 @@ namespace ink::sema
         }
 
         INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
-        // 1. Global allocator validation.
+        // 1. Pre-seal finalization (still in Phase 4): global allocator method instantiation and unit-test dispatch synthesis.
+        CurrentPhase = SemaPhase::EvalGlobalsAndStaticValidate;
         GlobalAllocatorValidator AllocValidator(Session);
         const auto AllocRes = Session.diagEmitter().unwrapOrEmitError(AllocValidator.validatePackageAllocator(PackageModules, HirModPtrs));
         INK_RETURN_IF(!AllocRes || Session.firstModuleLoadFailure() != nullptr || Session.options().Cancel.isCancelled(), false);
@@ -1069,6 +1100,137 @@ namespace ink::sema
             }
             INK_RETURN_IF(!drainDeferredWork(ModuleId{Alloc.DeclDef.ModuleIndex}, HirModulesById), false);
         }
+
+        // Synthesize per-module unit-test dispatch functions BEFORE entering read-only Phase 5 SealPackage (arch-sema-emission).
+        std::vector<std::pair<hir::DefId, std::vector<hir::DefId>>> PendingUnitTestDispatches;
+        if (Session.options().IsUnitTestBuild)
+        {
+            const hir::TypeId U32Type = hir::TypeTable::builtin(hir::BuiltinType::U32);
+            const hir::TypeId BoolType = hir::TypeTable::builtin(hir::BuiltinType::Bool);
+            const hir::TypeId VoidType = hir::TypeTable::builtin(hir::BuiltinType::Void);
+
+            for (const ModuleId ModId : PackageModules)
+            {
+                std::vector<hir::DefId> TestFuncs;
+                std::unordered_set<core::Name> UsedNames;
+                std::uint32_t MaxOrder = 0U;
+                for (const SemDeclHeader& Header : Session.declHeadersInModule(ModId))
+                {
+                    UsedNames.insert(Header.Name);
+                    MaxOrder = std::max(MaxOrder, Header.ExpandedOrder);
+                    if (Header.Kind == SemDeclKind::Function && !Header.IsTemplate && !Header.IsComptime && !Header.IsSynthesized && Header.Origin.HostInstanceKey == nullptr && Header.DecodedAttrs != nullptr && Header.DecodedAttrs->IsUnitTest)
+                    {
+                        TestFuncs.push_back(Header.Def);
+                    }
+                }
+                if (TestFuncs.empty())
+                {
+                    continue;
+                }
+                std::sort(TestFuncs.begin(), TestFuncs.end(), [&](hir::DefId A, hir::DefId B)
+                          {
+                              const SemDeclHeader* HA = Session.findLoadedDeclHeader(A);
+                              const SemDeclHeader* HB = Session.findLoadedDeclHeader(B);
+                              const std::uint32_t OA = HA != nullptr ? HA->ExpandedOrder : 0U;
+                              const std::uint32_t OB = HB != nullptr ? HB->ExpandedOrder : 0U;
+                              return OA != OB ? OA < OB : A.LocalDefIndex < B.LocalDefIndex;
+                          });
+
+                core::Name DispatchName = core::NAME_None;
+                for (std::uint32_t Suffix = 0U;; ++Suffix)
+                {
+                    const core::Name Candidate = core::NamePool::instance().intern("inkTestDispatch" + std::to_string(Suffix));
+                    if (!UsedNames.contains(Candidate))
+                    {
+                        DispatchName = Candidate;
+                        break;
+                    }
+                }
+
+                const SourceModuleProvider* SrcMod = Session.getSourceModule(ModId);
+                SemDeclHeader DispatchHdr;
+                DispatchHdr.Kind = SemDeclKind::Function;
+                DispatchHdr.Name = DispatchName;
+                DispatchHdr.Visibility = frontend::ast::VisibilityKind::Private;
+                DispatchHdr.IsSynthesized = true;
+                DispatchHdr.ExpandedOrder = MaxOrder + 1U;
+                DispatchHdr.Origin.Source = SrcMod != nullptr ? SrcMod->sourceId() : core::SourceId{};
+                DispatchHdr.Origin.KeywordOriginModule = ModId;
+                if (SrcMod != nullptr)
+                {
+                    DispatchHdr.OwnerDef = SrcMod->moduleDef();
+                    DispatchHdr.LexicalScope = SrcMod->rootScope();
+                }
+                const hir::DefId DispatchDef = Session.allocateDefId(ModId, DispatchHdr);
+
+                const std::array<hir::SemFuncParam, 1U> DispatchParams{hir::SemFuncParam{U32Type}};
+                SemFunctionDetail DispatchDetail;
+                DispatchDetail.Signature.CanonicalSig.Abi = hir::AbiKind::Ink;
+                DispatchDetail.Signature.CanonicalSig.Spelling = frontend::ast::FuncTypeSpelling::Func;
+                DispatchDetail.Signature.CanonicalSig.Params = Session.hirArena().copySlice(std::span<const hir::SemFuncParam>(DispatchParams));
+                DispatchDetail.Signature.CanonicalSig.ReturnType = VoidType;
+                SemParamDetail ParamInfo;
+                ParamInfo.Name = core::NamePool::instance().intern("ordinal");
+                ParamInfo.Type = U32Type;
+                DispatchDetail.Signature.Params.push_back(ParamInfo);
+                DispatchDetail.HasBody = true;
+                Session.storeFunctionDetail(DispatchDef, DispatchDetail);
+
+                hir::HirBuilder Builder(Session.hirArena(), Session.typeTable());
+                hir::HirFunctionHeader FuncHdr;
+                FuncHdr.OwnerDef = DispatchDef;
+                FuncHdr.Signature = DispatchDetail.Signature.CanonicalSig;
+                FuncHdr.Source = DispatchHdr.Origin.Source;
+                const hir::CleanupScopeId ParamScope = Builder.beginFunction(FuncHdr);
+                Builder.setCurrentSource(DispatchHdr.Origin.Source, {});
+
+                hir::HirSlotDesc OrdSlotDesc;
+                OrdSlotDesc.Kind = hir::LocalSlotKind::Param;
+                OrdSlotDesc.Name = ParamInfo.Name;
+                OrdSlotDesc.Type = U32Type;
+                OrdSlotDesc.DeclarationScope = ParamScope;
+                const hir::LocalSlotId OrdSlot = Builder.allocateSlot(OrdSlotDesc);
+
+                const hir::CleanupScopeId BodyScope = Builder.pushCleanupScope(ParamScope);
+                std::vector<const hir::HirStmt*> BodyStmts;
+                BodyStmts.reserve(TestFuncs.size() + 1U);
+                for (std::uint32_t Ord = 0U; Ord < static_cast<std::uint32_t>(TestFuncs.size()); ++Ord)
+                {
+                    const hir::DefId TestDef = TestFuncs[Ord];
+                    const hir::ConstValId OrdConstId = Session.constValPool().intern(ComptimeValue::makeUnsignedInt(U32Type, *core::IntegerBits::fromUnsigned(32U, Ord)));
+                    const hir::HirExpr* OrdRef = Builder.buildSlotRef(OrdSlot, U32Type, hir::PlaceCategory::ConstPlace, {});
+                    const hir::HirExpr* OrdLit = Builder.buildConstVal(OrdConstId, U32Type, hir::PlaceCategory::Rvalue, {});
+                    const hir::HirExpr* Cond = Builder.buildBinaryArith(hir::HirBinaryOpKind::Eq, OrdRef, OrdLit, BoolType, {});
+
+                    const hir::CleanupScopeId ThenScope = Builder.pushCleanupScope(BodyScope);
+                    hir::HirCallDesc CallDesc;
+                    CallDesc.Target = hir::HirDirectCallTarget{TestDef, nullptr, nullptr};
+                    CallDesc.ResultType = VoidType;
+                    const hir::HirExpr* CallExpr = Builder.buildCall(CallDesc);
+                    const hir::HirStmt* CallStmt = Builder.buildExprStmt(CallExpr, {}, {});
+                    const hir::HirStmt* RetStmt = Builder.buildReturn(ThenScope, nullptr, {}, {});
+                    const std::array<const hir::HirStmt*, 2U> ThenStmts{CallStmt, RetStmt};
+                    const hir::HirBlockStmt* ThenBlock = Builder.buildBlock(ThenScope, ThenStmts, {});
+                    BodyStmts.push_back(Builder.buildIf(Cond, {}, ThenBlock, nullptr, {}));
+                }
+                const hir::HirExpr* BadOrdTrap = Builder.buildTrap(hir::HirTrapKind::ContractAssertion, VoidType, {});
+                BodyStmts.push_back(Builder.buildExprStmt(BadOrdTrap, {}, {}));
+                BodyStmts.push_back(Builder.buildReturn(BodyScope, nullptr, {}, {}));
+                const hir::HirBlockStmt* RootBlock = Builder.buildBlock(BodyScope, BodyStmts, {});
+
+                hir::MutableHirFuncBody MutableBody = Builder.sealBeforeFlow(RootBlock);
+                const hir::HirFuncBody* FinalBody = Builder.finalizeAfterFlow(std::move(MutableBody));
+                Session.registerLoweredBody({DispatchDef}, FinalBody);
+                if (auto ModIt = HirModulesById.find(ModId); ModIt != HirModulesById.end() && ModIt->second != nullptr)
+                {
+                    ModIt->second->addConcreteFunction(FinalBody);
+                }
+                PendingUnitTestDispatches.emplace_back(DispatchDef, std::move(TestFuncs));
+            }
+        }
+
+        // Enter read-only Phase 5 SealPackage: no new DefIds, instantiations, or HIR bodies are created past this barrier.
+        CurrentPhase = SemaPhase::SealPackage;
 
         // Lowering from any SCC, initializer, or instance may produce a closure in an earlier module.
         for (const ModuleId ModId : PackageModules)
@@ -1286,137 +1448,13 @@ namespace ink::sema
             }
         }
 
-        // 3.5. Synthesize per-module unit-test dispatch functions when compiling a unit-test build (arch-sema-emission).
-        if (Session.options().IsUnitTestBuild)
+        // 3.5. Record unit-test dispatch symbols synthesized before Phase 5 sealing (arch-sema-emission).
+        for (const auto& [DispatchDef, TestFuncs] : PendingUnitTestDispatches)
         {
-            const hir::TypeId U32Type = hir::TypeTable::builtin(hir::BuiltinType::U32);
-            const hir::TypeId BoolType = hir::TypeTable::builtin(hir::BuiltinType::Bool);
-            const hir::TypeId VoidType = hir::TypeTable::builtin(hir::BuiltinType::Void);
-
-            for (const ModuleId ModId : PackageModules)
+            const std::string DispatchSym = Services->Mangler.mangleFunction(DispatchDef, nullptr, 0U, hir::SynthLifecycleTag::None);
+            for (std::uint32_t Ord = 0U; Ord < static_cast<std::uint32_t>(TestFuncs.size()); ++Ord)
             {
-                std::vector<hir::DefId> TestFuncs;
-                std::unordered_set<core::Name> UsedNames;
-                std::uint32_t MaxOrder = 0U;
-                for (const SemDeclHeader& Header : Session.declHeadersInModule(ModId))
-                {
-                    UsedNames.insert(Header.Name);
-                    MaxOrder = std::max(MaxOrder, Header.ExpandedOrder);
-                    if (Header.Kind == SemDeclKind::Function && !Header.IsTemplate && !Header.IsComptime && !Header.IsSynthesized && Header.Origin.HostInstanceKey == nullptr && Header.DecodedAttrs != nullptr && Header.DecodedAttrs->IsUnitTest)
-                    {
-                        TestFuncs.push_back(Header.Def);
-                    }
-                }
-                if (TestFuncs.empty())
-                {
-                    continue;
-                }
-                std::sort(TestFuncs.begin(), TestFuncs.end(), [&](hir::DefId A, hir::DefId B)
-                          {
-                              const SemDeclHeader* HA = Session.findLoadedDeclHeader(A);
-                              const SemDeclHeader* HB = Session.findLoadedDeclHeader(B);
-                              const std::uint32_t OA = HA != nullptr ? HA->ExpandedOrder : 0U;
-                              const std::uint32_t OB = HB != nullptr ? HB->ExpandedOrder : 0U;
-                              return OA != OB ? OA < OB : A.LocalDefIndex < B.LocalDefIndex;
-                          });
-
-                core::Name DispatchName = core::NAME_None;
-                for (std::uint32_t Suffix = 0U;; ++Suffix)
-                {
-                    const core::Name Candidate = core::NamePool::instance().intern("inkTestDispatch" + std::to_string(Suffix));
-                    if (!UsedNames.contains(Candidate))
-                    {
-                        DispatchName = Candidate;
-                        break;
-                    }
-                }
-
-                const SourceModuleProvider* SrcMod = Session.getSourceModule(ModId);
-                SemDeclHeader DispatchHdr;
-                DispatchHdr.Kind = SemDeclKind::Function;
-                DispatchHdr.Name = DispatchName;
-                DispatchHdr.Visibility = frontend::ast::VisibilityKind::Private;
-                DispatchHdr.IsSynthesized = true;
-                DispatchHdr.ExpandedOrder = MaxOrder + 1U;
-                DispatchHdr.Origin.Source = SrcMod != nullptr ? SrcMod->sourceId() : core::SourceId{};
-                DispatchHdr.Origin.KeywordOriginModule = ModId;
-                if (SrcMod != nullptr)
-                {
-                    DispatchHdr.OwnerDef = SrcMod->moduleDef();
-                    DispatchHdr.LexicalScope = SrcMod->rootScope();
-                }
-                const hir::DefId DispatchDef = Session.allocateDefId(ModId, DispatchHdr);
-
-                const std::array<hir::SemFuncParam, 1U> DispatchParams{hir::SemFuncParam{U32Type}};
-                SemFunctionDetail DispatchDetail;
-                DispatchDetail.Signature.CanonicalSig.Abi = hir::AbiKind::Ink;
-                DispatchDetail.Signature.CanonicalSig.Spelling = frontend::ast::FuncTypeSpelling::Func;
-                DispatchDetail.Signature.CanonicalSig.Params = Session.hirArena().copySlice(std::span<const hir::SemFuncParam>(DispatchParams));
-                DispatchDetail.Signature.CanonicalSig.ReturnType = VoidType;
-                SemParamDetail ParamInfo;
-                ParamInfo.Name = core::NamePool::instance().intern("ordinal");
-                ParamInfo.Type = U32Type;
-                DispatchDetail.Signature.Params.push_back(ParamInfo);
-                DispatchDetail.HasBody = true;
-                Session.storeFunctionDetail(DispatchDef, DispatchDetail);
-
-                hir::HirBuilder Builder(Session.hirArena(), Session.typeTable());
-                hir::HirFunctionHeader FuncHdr;
-                FuncHdr.OwnerDef = DispatchDef;
-                FuncHdr.Signature = DispatchDetail.Signature.CanonicalSig;
-                FuncHdr.Source = DispatchHdr.Origin.Source;
-                const hir::CleanupScopeId ParamScope = Builder.beginFunction(FuncHdr);
-                Builder.setCurrentSource(DispatchHdr.Origin.Source, {});
-
-                hir::HirSlotDesc OrdSlotDesc;
-                OrdSlotDesc.Kind = hir::LocalSlotKind::Param;
-                OrdSlotDesc.Name = ParamInfo.Name;
-                OrdSlotDesc.Type = U32Type;
-                OrdSlotDesc.DeclarationScope = ParamScope;
-                const hir::LocalSlotId OrdSlot = Builder.allocateSlot(OrdSlotDesc);
-
-                const hir::CleanupScopeId BodyScope = Builder.pushCleanupScope(ParamScope);
-                std::vector<const hir::HirStmt*> BodyStmts;
-                BodyStmts.reserve(TestFuncs.size() + 1U);
-                for (std::uint32_t Ord = 0U; Ord < static_cast<std::uint32_t>(TestFuncs.size()); ++Ord)
-                {
-                    const hir::DefId TestDef = TestFuncs[Ord];
-                    const hir::ConstValId OrdConstId = Session.constValPool().intern(ComptimeValue::makeUnsignedInt(U32Type, *core::IntegerBits::fromUnsigned(32U, Ord)));
-                    const hir::HirExpr* OrdRef = Builder.buildSlotRef(OrdSlot, U32Type, hir::PlaceCategory::ConstPlace, {});
-                    const hir::HirExpr* OrdLit = Builder.buildConstVal(OrdConstId, U32Type, hir::PlaceCategory::Rvalue, {});
-                    const hir::HirExpr* Cond = Builder.buildBinaryArith(hir::HirBinaryOpKind::Eq, OrdRef, OrdLit, BoolType, {});
-
-                    const hir::CleanupScopeId ThenScope = Builder.pushCleanupScope(BodyScope);
-                    hir::HirCallDesc CallDesc;
-                    CallDesc.Target = hir::HirDirectCallTarget{TestDef, nullptr, nullptr};
-                    CallDesc.ResultType = VoidType;
-                    const hir::HirExpr* CallExpr = Builder.buildCall(CallDesc);
-                    const hir::HirStmt* CallStmt = Builder.buildExprStmt(CallExpr, {}, {});
-                    const hir::HirStmt* RetStmt = Builder.buildReturn(ThenScope, nullptr, {}, {});
-                    const std::array<const hir::HirStmt*, 2U> ThenStmts{CallStmt, RetStmt};
-                    const hir::HirBlockStmt* ThenBlock = Builder.buildBlock(ThenScope, ThenStmts, {});
-                    BodyStmts.push_back(Builder.buildIf(Cond, {}, ThenBlock, nullptr, {}));
-                }
-                const hir::HirExpr* BadOrdTrap = Builder.buildTrap(hir::HirTrapKind::ContractAssertion, VoidType, {});
-                BodyStmts.push_back(Builder.buildExprStmt(BadOrdTrap, {}, {}));
-                BodyStmts.push_back(Builder.buildReturn(BodyScope, nullptr, {}, {}));
-                const hir::HirBlockStmt* RootBlock = Builder.buildBlock(BodyScope, BodyStmts, {});
-
-                hir::MutableHirFuncBody MutableBody = Builder.sealBeforeFlow(RootBlock);
-                const hir::HirFuncBody* FinalBody = Builder.finalizeAfterFlow(std::move(MutableBody));
-                Session.registerLoweredBody({DispatchDef}, FinalBody);
-                if (auto ModIt = HirModulesById.find(ModId); ModIt != HirModulesById.end() && ModIt->second != nullptr)
-                {
-                    ModIt->second->addConcreteFunction(FinalBody);
-                }
-
-                const std::array<ModuleId, 1U> SingleMod{ModId};
-                INK_RETURN_IF(!Services->TypeKeys.prepareStableDeclKeys(SingleMod), false);
-                const std::string DispatchSym = Services->Mangler.mangleFunction(DispatchDef, nullptr, 0U, hir::SynthLifecycleTag::None);
-                for (std::uint32_t Ord = 0U; Ord < static_cast<std::uint32_t>(TestFuncs.size()); ++Ord)
-                {
-                    Session.recordUnitTest(UnitTestEntry{TestFuncs[Ord], DispatchDef, Ord, DispatchSym});
-                }
+                Session.recordUnitTest(UnitTestEntry{TestFuncs[Ord], DispatchDef, Ord, DispatchSym});
             }
         }
 
@@ -1524,7 +1562,7 @@ namespace ink::sema
         }
 
         // 6. Compact symbol table.
-        Output.CompactSymbols = collectCompactSymbols(Session, Services->Mangler, Output.Reachability->symbolPlans());
+        Output.CompactSymbols = collectCompactSymbols(Session, Services->Mangler, Output.Reachability->symbolPlans(), Output.Reachability.get(), PackageModules);
         return true;
     }
 

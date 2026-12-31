@@ -787,12 +787,14 @@ namespace ink::sema
                 continue;
             }
 
+            const auto* InstWrap = ActiveHostInstance != nullptr ? Session.findInstanceWrapState(TargetDecl, ActiveHostInstance) : nullptr;
+            const frontend::ast::BlockStmt* ExistingWrapBody = InstWrap != nullptr ? InstWrap->ReplacedWrapBody : TargetHdr->ReplacedWrapBody;
             // Wrap target check: must be a function/method with a body, not __construct__/__init__/__deinit__.
             const frontend::ast::FuncDecl* WrapFnAst = nullptr;
             if (Def.Role == DecoratorRoleKind::Wrap)
             {
                 WrapFnAst = TargetHdr->AstDecl ? frontend::ast::dynCast<frontend::ast::FuncDecl>(TargetHdr->AstDecl) : nullptr;
-                const frontend::ast::BlockStmt* CurBody = TargetHdr->ReplacedWrapBody != nullptr ? TargetHdr->ReplacedWrapBody : (WrapFnAst ? WrapFnAst->Body : nullptr);
+                const frontend::ast::BlockStmt* CurBody = ExistingWrapBody != nullptr ? ExistingWrapBody : (WrapFnAst ? WrapFnAst->Body : nullptr);
                 if (WrapFnAst == nullptr || CurBody == nullptr || isLifecycleForbiddenForWrap(TargetHdr->Name))
                 {
                     Session.diagEmitter().reportError<core::DiagnosticKind::SemaWrapDecoratorInvalidTarget>(Source, Deco.Span, DecoName, TargetDesc);
@@ -864,7 +866,7 @@ namespace ink::sema
             hir::DefId WrapOrigDef;
             if (Def.Role == DecoratorRoleKind::Wrap)
             {
-                const frontend::ast::BlockStmt* CurBody = TargetHdr->ReplacedWrapBody != nullptr ? TargetHdr->ReplacedWrapBody : WrapFnAst->Body;
+                const frontend::ast::BlockStmt* CurBody = ExistingWrapBody != nullptr ? ExistingWrapBody : WrapFnAst->Body;
                 WrapOrigDef = createWrapOriginalImpl(TargetDecl, *WrapFnAst, CurBody, ++WrapLayerCounter);
             }
             if (!Hooks.BuildExpansionFirstArg || !Hooks.BuildExpansionFirstArg(TargetDecl, ActiveHostInstance, ViewId, StoredView ? StoredView : &View, Def.Role, WrapOrigDef, WrapFnAst, Def.FirstParamType, Source, Deco.Span, FirstArg))
@@ -1051,14 +1053,22 @@ namespace ink::sema
                 Batch.BatchHygiene = SBody->AppliedHygiene;
                 const auto* NewBlock = Session.syntheticAstContext().make<frontend::ast::BlockStmt>(Session.syntheticAstContext().copySpan(SBody->Slot.Statements), Deco.Span);
                 // Per meta-decorator-slots: when wrapping a generator, clear IsGenerator & IsAsync on the outer wrapper
-                // before applying outer layers or type-checking the replacement body.
-                if (TargetHdr->IsGenerator)
+                // before applying outer layers or type-checking the replacement body. Never mutate shared template headers
+                // when executing for a specific generic instantiation.
+                if (ActiveHostInstance != nullptr)
                 {
-                    TargetHdr->IsGenerator = false;
-                    TargetHdr->IsAsync = false;
+                    Session.recordInstanceWrapState(TargetDecl, ActiveHostInstance, SemaSession::InstanceWrapState{.ReplacedWrapBody = NewBlock, .BodyHygiene = SBody->AppliedHygiene, .ClearedGenerator = TargetHdr->IsGenerator});
                 }
-                TargetHdr->ReplacedWrapBody = NewBlock;
-                TargetHdr->BodyHygiene = SBody->AppliedHygiene;
+                else
+                {
+                    if (TargetHdr->IsGenerator)
+                    {
+                        TargetHdr->IsGenerator = false;
+                        TargetHdr->IsAsync = false;
+                    }
+                    TargetHdr->ReplacedWrapBody = NewBlock;
+                    TargetHdr->BodyHygiene = SBody->AppliedHygiene;
+                }
                 OutOutput.ReplacedWrapBody = NewBlock;
                 OutOutput.WrapBodyHygiene = SBody->AppliedHygiene;
                 OutOutput.LoweredOriginalImplChain.push_back(WrapOrigDef);

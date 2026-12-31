@@ -51,7 +51,15 @@ namespace ink::sema
 
     bool HygieneTable::hasExpansionMarks(HygieneId Id) const noexcept
     {
-        return Id.valid() && Id.Index < Entries.size() && Entries[Id.Index].LastExpansionMark != 0U;
+        INK_RETURN_IF(!Id.valid() || Id.Index >= Entries.size(), false);
+        for (std::size_t Cur = Entries[Id.Index].Tail; Cur != 0U; Cur = MarkArena[Cur].Parent)
+        {
+            if (MarkArena[Cur].Mark.IsExpansionMark)
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     HygieneId HygieneTable::findRootHygieneForModule(ModuleId Module) const noexcept

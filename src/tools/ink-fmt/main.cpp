@@ -14,6 +14,7 @@
 #include "ink/toolchain/fmt/source_formatter.h"
 
 #include <spdlog/logger.h>
+#include <spdlog/pattern_formatter.h>
 #include <spdlog/sinks/ostream_sink.h>
 #include <spdlog/sinks/stdout_sinks.h>
 
@@ -26,6 +27,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace
@@ -44,6 +46,67 @@ namespace
         {
             ErrLog.info("{}", Line);
         }
+    }
+
+    bool globMatches(std::string_view Pattern, std::string_view Text) noexcept
+    {
+        std::size_t P = 0U;
+        std::size_t T = 0U;
+        std::size_t StarP = std::string_view::npos;
+        std::size_t StarT = 0U;
+        while (T < Text.size())
+        {
+            if (P < Pattern.size() && (Pattern[P] == '?' || Pattern[P] == Text[T]))
+            {
+                ++P;
+                ++T;
+            }
+            else if (P < Pattern.size() && Pattern[P] == '*')
+            {
+                while (P < Pattern.size() && Pattern[P] == '*')
+                {
+                    ++P;
+                }
+                StarP = P;
+                StarT = T;
+            }
+            else if (StarP != std::string_view::npos)
+            {
+                P = StarP;
+                T = ++StarT;
+            }
+            else
+            {
+                return false;
+            }
+        }
+        while (P < Pattern.size() && Pattern[P] == '*')
+        {
+            ++P;
+        }
+        return P == Pattern.size();
+    }
+
+    bool isExcludedByGlobs(std::string_view NormalizedPath, std::span<const std::string> Globs) noexcept
+    {
+        for (const std::string& Pat : Globs)
+        {
+            if (Pat.empty())
+            {
+                continue;
+            }
+            if (globMatches(Pat, NormalizedPath))
+            {
+                return true;
+            }
+            const std::size_t Slash = NormalizedPath.rfind('/');
+            const std::string_view Base = Slash == std::string_view::npos ? NormalizedPath : NormalizedPath.substr(Slash + 1U);
+            if (Pat.find('/') == std::string::npos && globMatches(Pat, Base))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     std::optional<ink::core::SourceRange> lineRangeToByteRange(const ink::core::SourceBuffer& Buf, std::size_t StartLine, std::size_t EndLine)
@@ -68,10 +131,13 @@ int main(int Argc, char** Argv)
     auto StdoutSink = std::make_shared<spdlog::sinks::stdout_sink_mt>();
     auto StderrSink = std::make_shared<spdlog::sinks::stderr_sink_mt>();
     spdlog::logger OutLog("ink_fmt_stdout", StdoutSink);
+    spdlog::logger RawOutLog("ink_fmt_raw_stdout", StdoutSink);
     spdlog::logger ErrLog("ink_fmt_stderr", StderrSink);
     OutLog.set_pattern("%v");
+    RawOutLog.set_formatter(std::make_unique<spdlog::pattern_formatter>("%v", spdlog::pattern_time_type::local, ""));
     ErrLog.set_pattern("%v");
     OutLog.set_level(spdlog::level::info);
+    RawOutLog.set_level(spdlog::level::info);
     ErrLog.set_level(spdlog::level::info);
 
     const auto ArgsOpt = cli::collectUtf8Arguments(Argc, Argv);
@@ -193,7 +259,23 @@ int main(int Argc, char** Argv)
         VerboseLog.info("ink-fmt: mode={} inputs={}", ReadStdin ? "stdin" : "files", InputPaths.size());
     }
 
-    fmtlib::FormatConfig BaseConfig;
+    auto ApplyCliOverrides = [&](fmtlib::FormatConfig& Cfg)
+    {
+        if (OverrideIndent.has_value())
+        {
+            Cfg.IndentWidth = *OverrideIndent;
+        }
+        if (OverrideMaxWidth.has_value())
+        {
+            Cfg.MaxLineWidth = *OverrideMaxWidth;
+        }
+        if (OverrideBrace.has_value())
+        {
+            Cfg.Braces = *OverrideBrace;
+        }
+    };
+
+    fmtlib::FormatConfig ExplicitConfig;
     if (ConfigPath.has_value())
     {
         auto Loaded = fmtlib::SourceFormatter::loadConfig(*ConfigPath);
@@ -203,32 +285,37 @@ int main(int Argc, char** Argv)
             emitDiagnostics(ErrLog, Sources, Diags, Common.ErrorStyle, Common.Color);
             return ToolExitCode::InvocationFailed;
         }
-        BaseConfig = std::move(*Loaded);
-    }
-    else if (!InputPaths.empty())
-    {
-        if (auto Disc = fmtlib::SourceFormatter::discoverConfigFile(InputPaths.front()); Disc.has_value() && !Disc->empty())
-        {
-            if (auto Loaded = fmtlib::SourceFormatter::loadConfig(*Disc))
-            {
-                BaseConfig = std::move(*Loaded);
-            }
-        }
-    }
-    if (OverrideIndent.has_value())
-    {
-        BaseConfig.IndentWidth = *OverrideIndent;
-    }
-    if (OverrideMaxWidth.has_value())
-    {
-        BaseConfig.MaxLineWidth = *OverrideMaxWidth;
-    }
-    if (OverrideBrace.has_value())
-    {
-        BaseConfig.Braces = *OverrideBrace;
+        ExplicitConfig = std::move(*Loaded);
+        ApplyCliOverrides(ExplicitConfig);
     }
 
-    const fmtlib::SourceFormatter Formatter(BaseConfig);
+    std::unordered_map<std::string, fmtlib::FormatConfig> DiscoveredConfigCache;
+    auto ResolveConfigForPath = [&](std::string_view TargetPath) -> std::expected<fmtlib::FormatConfig, ink::core::Diagnostic>
+    {
+        if (ConfigPath.has_value())
+        {
+            return ExplicitConfig;
+        }
+        fmtlib::FormatConfig Cfg;
+        if (auto Disc = fmtlib::SourceFormatter::discoverConfigFile(TargetPath); Disc.has_value() && !Disc->empty())
+        {
+            if (const auto It = DiscoveredConfigCache.find(*Disc); It != DiscoveredConfigCache.end())
+            {
+                return It->second;
+            }
+            auto Loaded = fmtlib::SourceFormatter::loadConfig(*Disc);
+            if (!Loaded)
+            {
+                return std::unexpected(std::move(Loaded.error()));
+            }
+            Cfg = std::move(*Loaded);
+            ApplyCliOverrides(Cfg);
+            DiscoveredConfigCache.emplace(*Disc, Cfg);
+            return Cfg;
+        }
+        ApplyCliOverrides(Cfg);
+        return Cfg;
+    };
 
     if (ReadStdin)
     {
@@ -247,6 +334,27 @@ int main(int Argc, char** Argv)
             const auto Buf = Sources.findSource(*Added);
             Restrict = lineRangeToByteRange(*Buf, LineRange->first, LineRange->second);
         }
+        fmtlib::FormatConfig StdinCfg;
+        if (ConfigPath.has_value())
+        {
+            StdinCfg = ExplicitConfig;
+        }
+        else if (auto Cwd = cli::currentDirectory(); Cwd.has_value())
+        {
+            auto CfgRes = ResolveConfigForPath(*Cwd);
+            if (!CfgRes)
+            {
+                std::vector<ink::core::Diagnostic> Diags{std::move(CfgRes.error())};
+                emitDiagnostics(ErrLog, Sources, Diags, Common.ErrorStyle, Common.Color);
+                return ToolExitCode::InvocationFailed;
+            }
+            StdinCfg = std::move(*CfgRes);
+        }
+        else
+        {
+            ApplyCliOverrides(StdinCfg);
+        }
+        const fmtlib::SourceFormatter Formatter(StdinCfg);
         const auto Res = Formatter.formatSource(Sources, DiagEngine, *Added, Restrict);
         auto Diags = Collector.takeDiagnostics();
         if (!Res.Succeeded)
@@ -254,33 +362,29 @@ int main(int Argc, char** Argv)
             emitDiagnostics(ErrLog, Sources, Diags, Common.ErrorStyle, Common.Color);
             return ToolExitCode::CheckFailed;
         }
-        if (CheckOnly && Res.Changed)
+        if (CheckOnly)
         {
-            DiagEngine.report<ink::core::DiagnosticKind::ToolFormatCheckDiff>(*Added, {}, "<stdin>");
-            Diags = Collector.takeDiagnostics();
+            if (Res.Changed)
+            {
+                DiagEngine.report<ink::core::DiagnosticKind::ToolFormatCheckDiff>(*Added, {}, "<stdin>");
+                Diags = Collector.takeDiagnostics();
+                emitDiagnostics(ErrLog, Sources, Diags, Common.ErrorStyle, Common.Color);
+                return ToolExitCode::CheckFailed;
+            }
             emitDiagnostics(ErrLog, Sources, Diags, Common.ErrorStyle, Common.Color);
-            return ToolExitCode::CheckFailed;
+            return ToolExitCode::Success;
         }
         if (PrintDiff)
         {
             if (Res.Changed)
             {
-                std::string Diff = fmtlib::SourceFormatter::buildUnifiedDiff("<stdin>", Text, Res.FormattedUtf8);
-                if (!Diff.empty() && Diff.back() == '\n')
-                {
-                    Diff.pop_back();
-                }
-                OutLog.info("{}", Diff);
+                const std::string Diff = fmtlib::SourceFormatter::buildUnifiedDiff("<stdin>", Text, Res.FormattedUtf8);
+                RawOutLog.info("{}", Diff);
             }
         }
         else
         {
-            std::string OutText = Res.FormattedUtf8;
-            if (!OutText.empty() && OutText.back() == '\n')
-            {
-                OutText.pop_back();
-            }
-            OutLog.info("{}", OutText);
+            RawOutLog.info("{}", Res.FormattedUtf8);
         }
         emitDiagnostics(ErrLog, Sources, Diags, Common.ErrorStyle, Common.Color);
         return ToolExitCode::Success;
@@ -339,6 +443,20 @@ int main(int Argc, char** Argv)
     for (const fs::path& File : Files)
     {
         const std::string PathUtf8 = ink::core::pathToUtf8(File).value_or("<invalid>");
+        auto CfgRes = ResolveConfigForPath(PathUtf8);
+        if (!CfgRes)
+        {
+            DiagEngine.report(std::move(CfgRes.error()));
+            HadInvocationError = true;
+            continue;
+        }
+        const std::string NormPath = ink::core::normalizeForwardSlashes(PathUtf8);
+        if (isExcludedByGlobs(NormPath, CfgRes->ExcludeGlobs))
+        {
+            continue;
+        }
+        const fmtlib::SourceFormatter Formatter(*CfgRes);
+
         auto OriginalRes = ink::core::readFileText(File);
         if (!OriginalRes)
         {

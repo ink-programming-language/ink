@@ -104,8 +104,8 @@ namespace ink::sema
             ConversionPlan checkImplicitConversion(const CheckedExprResult& Input, hir::TypeId TargetType, core::SourceId Source, core::SourceRange Span, bool EmitDiag = true) const;
             ConversionPlan checkRefBinding(const CheckedExprResult& Value, hir::TypeId RefType, core::SourceId Source, core::SourceRange Span, bool EmitDiag = true) const;
             bool checkMutableRefBinding(const CheckedExprResult& Value, hir::TypeId ElementType, core::SourceId Source, core::SourceRange Span, bool EmitDiag = true) const;
-            std::optional<CheckedCastAction> checkCheckedCast(hir::TypeId TargetType, const CheckedExprResult& Input, core::SourceId Source, core::SourceRange Span) const;
-            std::optional<ConversionAction> checkExplicitCast(const SpecialFormDescriptor& Form, hir::TypeId TargetType, const CheckedExprResult& Input, core::SourceId Source, core::SourceRange Span) const;
+            std::optional<CheckedCastAction> checkCheckedCast(hir::TypeId TargetType, const CheckedExprResult& Input, core::SourceId Source, core::SourceRange Span, bool InGenericInstantiation = false) const;
+            std::optional<ConversionAction> checkExplicitCast(const SpecialFormDescriptor& Form, hir::TypeId TargetType, const CheckedExprResult& Input, core::SourceId Source, core::SourceRange Span, bool InGenericInstantiation = false) const;
 
             static bool isDerivedClassOf(const SemaSession& Session, hir::TypeId Derived, hir::TypeId Base) noexcept;
             static bool implementsInterface(const SemaSession& Session, hir::TypeId Type, hir::TypeId Iface) noexcept;

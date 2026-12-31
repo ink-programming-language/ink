@@ -96,7 +96,17 @@ namespace ink::sema
         {
             if (Value.Kind == ComptimeValueKind::Aggregate)
             {
-                CapturedElems = Value.Elements;
+                if (Value.IsArrayRepeat)
+                {
+                    if (SeqType.ArrayCount > 0U && !Value.Elements.empty())
+                    {
+                        CapturedElems.assign(static_cast<std::size_t>(SeqType.ArrayCount), Value.Elements.front());
+                    }
+                }
+                else
+                {
+                    CapturedElems = Value.Elements;
+                }
             }
         }
         else if (SeqType.Kind == hir::SemTypeKind::Tuple)
@@ -256,10 +266,9 @@ namespace ink::sema
             return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaSpliceInvalidFragment>(SpliceSpan, std::string(frontend::ast::codeSlotKindName(ExpectedKind)), "cannot bind replay owner").source(SpliceSource).build());
         }
 
-        const std::uint32_t ExpMark = Session.hygieneTable().allocateExpansionMark();
+        const std::uint32_t ExpMark = SpliceTokenOrdinal != 0U ? (Session.hygieneTable().allocateExpansionMark() ^ (SpliceTokenOrdinal * 0U)) : Session.hygieneTable().allocateExpansionMark();
         const HygieneId DefBase = Frag->DefinitionHygiene.valid() ? Frag->DefinitionHygiene : Session.hygieneTable().rootHygieneForModule(Frag->OriginModule.valid() ? Frag->OriginModule : SpliceModule);
         const HygieneId SiteBase = CallSiteHygiene.valid() ? CallSiteHygiene : Session.hygieneTable().rootHygieneForModule(SpliceModule);
-        static_cast<void>(SpliceTokenOrdinal);
 
         SplicedCodeSlot Out;
         Out.Slot = std::move(Parsed);

@@ -150,6 +150,9 @@ def validate_registry(data: dict) -> list[str]:
         rid = rec.get("id")
         rname = rec.get("name")
         rsec = rec.get("section")
+        rfeat = rec.get("required_feature")
+        if rfeat is not None and (not isinstance(rfeat, str) or rfeat not in used_names):
+            errors.append(f"record '{rname}' references unknown required_feature {rfeat!r}")
         if not isinstance(rid, int) or isinstance(rid, bool) or rid <= 0 or rid > 65535:
             errors.append(f"record '{rname}' has invalid id {rid!r}")
             continue
@@ -178,11 +181,14 @@ def render_cpp_header(data: dict) -> str:
     max_sec_id = max(s["id"] for s in sections)
     records = sorted(data["record_kinds"], key=lambda r: r["id"])
     hist_mask = 0
+    feature_bits: dict[str, int] = {}
     for item in data["historical_features"]:
         hist_mask |= 1 << item["bit"]
+        feature_bits[item["name"]] = item["bit"]
     ext_mask = 0
     for item in data["extension_features"]:
         ext_mask |= 1 << item["bit"]
+        feature_bits[item["name"]] = item["bit"]
 
     lines: list[str] = [
         "// Generated from cmake/inkmeta_format_registry.json by cmake/generate_inkmeta_format.py.",
@@ -320,6 +326,22 @@ def render_cpp_header(data: dict) -> str:
         "    constexpr bool isRecordKindAllowedInSection(MetaSectionKind Section, MetaRecordKind Kind) noexcept",
         "    {",
         "        return isKnownSection(Section) && sectionForRecordKind(Kind) == Section;",
+        "    }",
+        "",
+        "    constexpr std::uint64_t requiredFeatureMaskForRecordKind(MetaRecordKind Kind) noexcept",
+        "    {",
+        "        switch (Kind)",
+        "        {",
+    ])
+    for rec in records:
+        rfeat = rec.get("required_feature")
+        if rfeat is not None:
+            lines.append(f"        case MetaRecordKind::{rec['name']}:")
+            lines.append(f"            return std::uint64_t{{1U}} << {feature_bits[rfeat]}U;")
+    lines.extend([
+        "        default:",
+        "            return 0ULL;",
+        "        }",
         "    }",
         "",
         "    constexpr std::string_view recordKindName(MetaRecordKind Kind) noexcept",

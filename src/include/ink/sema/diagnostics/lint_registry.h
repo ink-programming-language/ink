@@ -2,6 +2,8 @@
 #define INK_SEMA_DIAGNOSTICS_LINT_REGISTRY_H
 
 #include "ink/core/diagnostic/diagnostic.h"
+#include "ink/core/diagnostic/lint_overrides.h"
+#include "ink/core/name/name.h"
 
 #include <cstdint>
 #include <memory>
@@ -45,19 +47,25 @@ namespace ink::sema
             std::vector<std::string> ExtensionNames;
     };
 
+    using core::ExtensionAllowState;
+
     class LintScopeStack final
     {
         public:
             LintScopeStack() = default;
 
             void pushAllowMask(std::uint64_t Mask);
+            void pushAllowScope(std::uint64_t Mask, std::span<const core::Name> ExtensionNames, bool AllowAll);
             void pushSnapshot(std::uint64_t EffectiveMask);
+            void pushSnapshot(std::uint64_t EffectiveMask, std::span<const core::Name> ExtensionNames, bool AllowAll);
             void popAllowMask() noexcept;
             bool isAllowed(std::uint16_t LintBit) const noexcept;
             std::uint64_t currentEffectiveMask() const noexcept;
+            const ExtensionAllowState& currentExtensionAllowState() const noexcept;
 
         private:
             std::vector<std::uint64_t> ActiveMasks;
+            std::vector<ExtensionAllowState> ActiveExtensions;
     };
 
     class AllowScopeGuard final
@@ -67,6 +75,12 @@ namespace ink::sema
                 : Stack(Stack)
             {
                 Stack.pushAllowMask(Mask);
+            }
+
+            AllowScopeGuard(LintScopeStack& Stack, std::uint64_t Mask, const ExtensionAllowState& Ext)
+                : Stack(Stack)
+            {
+                Stack.pushAllowScope(Mask, Ext.Names, Ext.AllowAll);
             }
 
             ~AllowScopeGuard() noexcept
@@ -88,6 +102,12 @@ namespace ink::sema
                 : Stack(Stack)
             {
                 Stack.pushSnapshot(EffectiveMask);
+            }
+
+            LintSnapshotGuard(LintScopeStack& Stack, std::uint64_t EffectiveMask, const ExtensionAllowState& Ext)
+                : Stack(Stack)
+            {
+                Stack.pushSnapshot(EffectiveMask, Ext.Names, Ext.AllowAll);
             }
 
             ~LintSnapshotGuard() noexcept

@@ -675,13 +675,20 @@ namespace ink::sema
             ConstPtrVal Out = Base;
             if (IsSliceBase)
             {
-                Out.Position.SlotIndex += Index;
-                Out.Position.ByteOffset += Index * ElemStride;
+                if (!Out.Position.SubobjectPath.empty() && Out.Position.LogicalArrayLength)
+                {
+                    Out.Position.SubobjectPath.back() += Index;
+                    Out.Position.ByteOffset += Index * ElemStride;
+                }
+                else
+                {
+                    Out.Position.SlotIndex += Index;
+                    Out.Position.ByteOffset += Index * ElemStride;
+                }
             }
             else
             {
-                Out.Position.SubobjectPath.push_back(Index);
-                Out.Position.ByteOffset += Index * ElemStride;
+                projectAddress(Out.Position, ElemType, Index, Index * ElemStride, BoundLength);
             }
             Out.IsReadonly = Base.IsReadonly || ReadonlyAccess;
             return Out;
@@ -875,11 +882,24 @@ namespace ink::sema
             }
             return Ptr;
         }
-        if (Ptr.Origin == PtrOriginKind::StaticReadonlyBytes || Ptr.Origin == PtrOriginKind::ReadonlySequence || Ptr.Origin == PtrOriginKind::RetainedStringBytes)
+        if (Ptr.Origin == PtrOriginKind::StaticReadonlyBytes || Ptr.Origin == PtrOriginKind::ReadonlySequence || Ptr.Origin == PtrOriginKind::RetainedStringBytes || Ptr.Origin == PtrOriginKind::ComptimeReadonlyCopy)
         {
             const auto Stride = byteSizeOfType(ElemType).value_or(0U);
+            if (!Ptr.Position.SubobjectPath.empty() && Ptr.Position.LogicalArrayLength)
+            {
+                const auto Next = Shift(Ptr.Position.SubobjectPath.back(), *Ptr.Position.LogicalArrayLength);
+                if (!Next)
+                {
+                    return std::unexpected(makeError<core::DiagnosticKind::SemaComptimePtrOutOfBounds>(Source, Span));
+                }
+                ConstPtrVal Out = Ptr;
+                Out.Position.SubobjectPath.back() = *Next;
+                Out.Position.IsRawOffset = *Next == *Ptr.Position.LogicalArrayLength;
+                Out.Position.ByteOffset = Delta < 0 ? (Ptr.Position.ByteOffset - AbsDelta * Stride) : (Ptr.Position.ByteOffset + AbsDelta * Stride);
+                return Out;
+            }
             const auto Size = activeByteSizeOf(Ptr, Pool);
-            const auto Count = Stride && Size ? *Size / Stride : (Pool && Ptr.Origin == PtrOriginKind::ReadonlySequence ? Pool->getReadonlySlot(Ptr.AllocOrBlobId).Elements.size() : 0U);
+            const auto Count = Stride && Size ? *Size / Stride : (Pool && (Ptr.Origin == PtrOriginKind::ReadonlySequence || Ptr.Origin == PtrOriginKind::ComptimeReadonlyCopy) ? Pool->getReadonlySlot(Ptr.AllocOrBlobId).Elements.size() : 0U);
             const auto Next = Shift(Ptr.Position.SlotIndex, Count);
             if (!Next)
             {
@@ -887,6 +907,7 @@ namespace ink::sema
             }
             ConstPtrVal Out = Ptr;
             Out.Position.SlotIndex = *Next;
+            Out.Position.IsRawOffset = *Next == Count;
             Out.Position.ByteOffset = *Next * Stride;
             return Out;
         }
@@ -1549,6 +1570,15 @@ namespace ink::sema
             {
                 if (Cur->Kind == ComptimeValueKind::Aggregate)
                 {
+                    if (Cur->PackedElements)
+                    {
+                        if (Step >= Cur->PackedElements->size())
+                        {
+                            return std::unexpected(makeError<core::DiagnosticKind::SemaComptimePtrOutOfBounds>(Source, Span));
+                        }
+                        const auto Byte = (*Cur->PackedElements)[static_cast<std::size_t>(Step)];
+                        return ComptimeValue::makeUnsignedInt(ExpectedType, *core::IntegerBits::fromUnsigned(8U, Byte));
+                    }
                     const auto* Next = Cur->projectedElement(Step);
                     if (!Next)
                     {

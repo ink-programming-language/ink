@@ -162,9 +162,9 @@ private func takeSlot(slot: *u8) -> T {
         var binding = takeSlot[tuple[T]](slot);
         return binding[0];
     } else ${
-        const ptr = ptrCast[*T](slot);
-        var value = move(*ptr);
-        freeBuffer[T](mut_slice[T].fromRawParts(ptr, 1));
+        const box = ptrCast[*tuple[T]](slot);
+        var value = move(*box)[0];
+        freeBuffer[T](mut_slice[T].fromRawParts(ptrCast[*T](slot), 1));
         return value;
     }
 }

@@ -114,6 +114,7 @@ namespace ink::sema
             {
                 Checking,
                 Retry,
+                Failed,
             };
             std::unordered_map<NominalInstanceCacheKey, NominalProgress, NominalInstanceCacheKeyHash> PendingTypes;
     };

@@ -356,9 +356,15 @@ namespace ink::sema
             else
             {
                 // Precompiled std.builtin has passed the layout and result-type checks at publication.
-                const auto* Detail = Session.findFunctionDetail(MethodDef);
-                INK_RETURN_IF(!Detail || !Detail->Signature.CanonicalSig.Params.empty() || !Detail->Signature.HasReceiver, std::nullopt);
-                INK_RETURN_IF(Entry.Receiver == ast::RefModifierKind::ConstRef ? !Detail->Signature.ReceiverIsConstRef : !Detail->Signature.ReceiverIsByValue, std::nullopt);
+                if (const auto* Detail = Session.findFunctionDetail(MethodDef))
+                {
+                    INK_RETURN_IF(!Detail->Signature.CanonicalSig.Params.empty() || !Detail->Signature.HasReceiver, std::nullopt);
+                    INK_RETURN_IF(Entry.Receiver == ast::RefModifierKind::ConstRef ? !Detail->Signature.ReceiverIsConstRef : !Detail->Signature.ReceiverIsByValue, std::nullopt);
+                }
+                else
+                {
+                    INK_RETURN_IF(Session.getSourceModule(ModuleId{MethodDef.ModuleIndex}) != nullptr, std::nullopt);
+                }
             }
             return Entry.Op;
         }
@@ -527,7 +533,8 @@ namespace ink::sema
             }
             if (Expect.IsTemplate)
             {
-                const TemplateSkeleton* Skel = Session.findTemplateSkeleton(*Def);
+                const auto SkelRes = Session.unwrapModuleLoad(Session.getTemplateSkeleton(*Def));
+                const TemplateSkeleton* Skel = SkelRes ? *SkelRes : nullptr;
                 if (Skel == nullptr || Skel->Params.size() != 1U || !Skel->Params[0].IsTypeParam || Skel->Params[0].IsPack || Skel->Params[0].HasDefault)
                 {
                     Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapLayoutMismatch>(Header->Origin.Source, Header->Origin.Span, Expect.Name, "expected template[T: type]");
@@ -556,7 +563,8 @@ namespace ink::sema
             INK_RETURN_IF(!Def, false);
             const auto* Header = Session.findLoadedDeclHeader(*Def);
             const auto* Host = Header && Header->AstDecl ? frontend::ast::dynCast<frontend::ast::CompositeTypeDecl>(Header->AstDecl) : nullptr;
-            const auto* Container = Session.findExpandedContainer(*Def, nullptr);
+            const auto ContainerRes = Session.unwrapModuleLoad(Session.getExpandedContainer(*Def, nullptr));
+            const auto* Container = ContainerRes ? *ContainerRes : nullptr;
             INK_RETURN_IF(!Container || !Host, false);
             std::size_t FieldCount = 0U;
             bool Valid = true;
@@ -584,7 +592,8 @@ namespace ink::sema
         for (const auto& Entry : RepresentationMethods)
         {
             const auto Owner = tryGet(Entry.Host);
-            const auto* Container = Owner ? Session.findExpandedContainer(*Owner, nullptr) : nullptr;
+            const auto ContainerRes = Owner ? Session.unwrapModuleLoad(Session.getExpandedContainer(*Owner, nullptr)) : std::nullopt;
+            const auto* Container = ContainerRes ? *ContainerRes : nullptr;
             if (Container && !std::ranges::any_of(Container->OrderedDecls, [&](hir::DefId Def)
                                                   {
                                                       return identifyRepresentationMethod(Session, Def) == Entry.Op;
@@ -734,7 +743,8 @@ namespace ink::sema
                 Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapLayoutMismatch>(HostHdr ? HostHdr->Origin.Source : ModSource, HostHdr ? HostHdr->Origin.Span : core::SourceRange{}, HostName, "runtime reflection handle must not declare user fields");
                 AllOk = false;
             }
-            const auto* HostCont = Session.findExpandedContainer(*HostDef, nullptr);
+            const auto HostContRes = Session.unwrapModuleLoad(Session.getExpandedContainer(*HostDef, nullptr));
+            const auto* HostCont = HostContRes ? *HostContRes : nullptr;
             if (!HostCont || !OptDef)
             {
                 continue;
@@ -769,7 +779,8 @@ namespace ink::sema
         if (OptDef)
         {
             const auto* OptHdr = Session.findLoadedDeclHeader(*OptDef);
-            const auto* OptCont = Session.findExpandedContainer(*OptDef, nullptr);
+            const auto OptContRes = Session.unwrapModuleLoad(Session.getExpandedContainer(*OptDef, nullptr));
+            const auto* OptCont = OptContRes ? *OptContRes : nullptr;
             std::vector<std::string_view> OptFields;
             if (OptCont != nullptr)
             {
@@ -798,7 +809,8 @@ namespace ink::sema
                 return;
             }
             const auto* EnumHdr = Session.findLoadedDeclHeader(*EnumDef);
-            const auto* EnumCont = Session.findExpandedContainer(*EnumDef, nullptr);
+            const auto EnumContRes = Session.unwrapModuleLoad(Session.getExpandedContainer(*EnumDef, nullptr));
+            const auto* EnumCont = EnumContRes ? *EnumContRes : nullptr;
             std::vector<std::string_view> ActualVariants;
             if (EnumCont != nullptr)
             {

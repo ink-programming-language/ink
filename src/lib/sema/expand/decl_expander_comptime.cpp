@@ -316,13 +316,15 @@ namespace ink::sema
             {
                 const auto* CIf = frontend::ast::cast<frontend::ast::ComptimeDeclIf>(DeclNode);
                 std::uint64_t AllowMask = 0U;
+                ExtensionAllowState AllowExt;
                 if (!CIf->Attributes.empty())
                 {
                     const auto AttrSc = Record.Kind == DeclContainerKind::ModuleTopLevel ? AttributeScope::TopLevel : (Record.Kind == DeclContainerKind::LocalBlock ? AttributeScope::Local : AttributeScope::Member);
                     const auto EvalAttrs = AttrResolver.evalSyntaxNodeAttributes({}, EvalScope, CIf->Attributes, MetaTargetBit::ControlSyntax, AttrSc, false);
                     AllowMask = AttrResolver.collectAllowLintMask(EvalAttrs);
+                    AllowExt = AttrResolver.collectExtensionAllows(EvalAttrs);
                 }
-                const AllowScopeGuard LintGuard(Session.lintScopes(), AllowMask);
+                const AllowScopeGuard LintGuard(Session.lintScopes(), AllowMask, AllowExt);
                 if (Services == nullptr)
                 {
                     AnyError = true;
@@ -412,13 +414,15 @@ namespace ink::sema
             {
                 const auto* Splice = frontend::ast::cast<frontend::ast::SpliceDecl>(DeclNode);
                 std::uint64_t AllowMask = 0U;
+                ExtensionAllowState AllowExt;
                 if (!Splice->Attributes.empty())
                 {
                     const auto AttrSc = Record.Kind == DeclContainerKind::ModuleTopLevel ? AttributeScope::TopLevel : (Record.Kind == DeclContainerKind::LocalBlock ? AttributeScope::Local : AttributeScope::Member);
                     const auto EvalAttrs = AttrResolver.evalSyntaxNodeAttributes({}, EvalScope, Splice->Attributes, MetaTargetBit::ControlSyntax, AttrSc, false);
                     AllowMask = AttrResolver.collectAllowLintMask(EvalAttrs);
+                    AllowExt = AttrResolver.collectExtensionAllows(EvalAttrs);
                 }
-                const AllowScopeGuard LintGuard(Session.lintScopes(), AllowMask);
+                const AllowScopeGuard LintGuard(Session.lintScopes(), AllowMask, AllowExt);
                 if (Services == nullptr || Splice->Splice == nullptr || Splice->Splice->Inner == nullptr)
                 {
                     AnyError = true;
@@ -472,15 +476,34 @@ namespace ink::sema
                         AnyError = true;
                         continue;
                     }
-                    for (const auto& Elem : SpliceVal->Elements)
+                    if (SpliceVal->IsArrayRepeat)
                     {
-                        if (Elem.Kind != ComptimeValueKind::CodeFragment)
+                        if (SeqTy.ArrayCount > 0U && !SpliceVal->Elements.empty())
                         {
-                            Session.diagEmitter().reportError<core::DiagnosticKind::SemaSpliceKindMismatch>(Source, Splice->getSourceRange(), frontend::ast::codeSlotKindName(ExpectedSlot), formatTypeName(Session, Elem.Type));
-                            AnyError = true;
-                            break;
+                            const auto& Elem = SpliceVal->Elements.front();
+                            if (Elem.Kind != ComptimeValueKind::CodeFragment)
+                            {
+                                Session.diagEmitter().reportError<core::DiagnosticKind::SemaSpliceKindMismatch>(Source, Splice->getSourceRange(), frontend::ast::codeSlotKindName(ExpectedSlot), formatTypeName(Session, Elem.Type));
+                                AnyError = true;
+                            }
+                            else
+                            {
+                                Frags.assign(static_cast<std::size_t>(SeqTy.ArrayCount), CodeFragmentId{Elem.BlobOrFragmentId});
+                            }
                         }
-                        Frags.push_back(CodeFragmentId{Elem.BlobOrFragmentId});
+                    }
+                    else
+                    {
+                        for (const auto& Elem : SpliceVal->Elements)
+                        {
+                            if (Elem.Kind != ComptimeValueKind::CodeFragment)
+                            {
+                                Session.diagEmitter().reportError<core::DiagnosticKind::SemaSpliceKindMismatch>(Source, Splice->getSourceRange(), frontend::ast::codeSlotKindName(ExpectedSlot), formatTypeName(Session, Elem.Type));
+                                AnyError = true;
+                                break;
+                            }
+                            Frags.push_back(CodeFragmentId{Elem.BlobOrFragmentId});
+                        }
                     }
                 }
                 const std::uint32_t SpliceTokOrdinal = Splice->Splice->DollarTokenOrdinal;
@@ -510,13 +533,15 @@ namespace ink::sema
             {
                 const auto* CFor = frontend::ast::cast<frontend::ast::ComptimeDeclFor>(DeclNode);
                 std::uint64_t AllowMask = 0U;
+                ExtensionAllowState AllowExt;
                 if (!CFor->Attributes.empty())
                 {
                     const auto AttrSc = Record.Kind == DeclContainerKind::ModuleTopLevel ? AttributeScope::TopLevel : (Record.Kind == DeclContainerKind::LocalBlock ? AttributeScope::Local : AttributeScope::Member);
                     const auto EvalAttrs = AttrResolver.evalSyntaxNodeAttributes({}, EvalScope, CFor->Attributes, MetaTargetBit::ControlSyntax, AttrSc, false);
                     AllowMask = AttrResolver.collectAllowLintMask(EvalAttrs);
+                    AllowExt = AttrResolver.collectExtensionAllows(EvalAttrs);
                 }
-                const AllowScopeGuard LintGuard(Session.lintScopes(), AllowMask);
+                const AllowScopeGuard LintGuard(Session.lintScopes(), AllowMask, AllowExt);
                 if (Services == nullptr)
                 {
                     AnyError = true;

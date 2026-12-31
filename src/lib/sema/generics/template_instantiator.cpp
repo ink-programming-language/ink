@@ -145,15 +145,19 @@ namespace ink::sema
         std::reverse(Chain.begin(), Chain.end());
 
         ScopeId ParentScope = Skeleton.DefinitionScope;
-        if (const auto* OutermostSkel = !Chain.empty() ? Session.findTemplateSkeleton(Chain.front()->TemplateDef) : nullptr)
+        if (!Chain.empty())
         {
-            ParentScope = OutermostSkel->DefinitionScope;
+            if (const auto OutermostRes = Session.unwrapModuleLoad(Session.getTemplateSkeleton(Chain.front()->TemplateDef)); OutermostRes && *OutermostRes != nullptr)
+            {
+                ParentScope = (*OutermostRes)->DefinitionScope;
+            }
         }
 
         ScopeId CurrentScope = ParentScope;
         for (const hir::MonomorphKey* Frame : Chain)
         {
-            const TemplateSkeleton* FrameSkel = Session.findTemplateSkeleton(Frame->TemplateDef);
+            const auto FrameSkelRes = Session.unwrapModuleLoad(Session.getTemplateSkeleton(Frame->TemplateDef));
+            const TemplateSkeleton* FrameSkel = FrameSkelRes ? *FrameSkelRes : nullptr;
             const ModuleId OwnerMod{Frame->TemplateDef.ModuleIndex};
             const ScopeId NextScope = Session.nameResolver().createScope(CurrentScope, OwnerMod, ScopeKind::TemplateParams, Frame->TemplateDef);
             auto& Node = Session.nameResolver().scope(NextScope);
@@ -212,6 +216,10 @@ namespace ink::sema
             if (Pending != PendingTypes.end())
             {
                 INK_RETURN_IF(Pending->second == NominalProgress::Checking, *Existing);
+                if (Pending->second == NominalProgress::Failed)
+                {
+                    return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaGenericArgBindOrDeduceFailed>(UseSpan, "<nominal>", "nominal instance validation failed").source(UseSource).build());
+                }
             }
             else if (Session.layoutTable().findNominalInfo(*Existing) && Session.findExpandedContainer(NominalDef, InternedKey))
             {
@@ -252,11 +260,12 @@ namespace ink::sema
 
         if ((Hooks.ExpandContainer && !Hooks.ExpandContainer(NominalDef, InternedKey, SubstScope, Skeleton)) || (Hooks.CheckNominalInstance && !Hooks.CheckNominalInstance(NominalDef, InternedKey)))
         {
-            PendingTypes.insert_or_assign(CacheKey, NominalProgress::Retry);
             if (Session.queryEngine().hasPendingExpansionWait())
             {
+                PendingTypes.insert_or_assign(CacheKey, NominalProgress::Retry);
                 return std::unexpected(PendingExpansionWait{});
             }
+            PendingTypes.insert_or_assign(CacheKey, NominalProgress::Failed);
             return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaGenericArgBindOrDeduceFailed>(UseSpan, core::NamePool::instance().text(DeclHdr->Name), "nominal instance validation failed").source(UseSource).build());
         }
         PendingTypes.erase(CacheKey);
@@ -434,8 +443,16 @@ namespace ink::sema
         {
             if (!Hooks.ResolveFuncSignature(FuncDef, InternedKey))
             {
+                if (Session.queryEngine().hasPendingExpansionWait())
+                {
+                    return std::unexpected(PendingExpansionWait{});
+                }
                 return std::unexpected(std::variant<core::Diagnostic, PendingExpansionWait>(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaGenericArgBindOrDeduceFailed>(UseSpan, "<func>", "function signature instantiation failed").source(UseSource).build()));
             }
+        }
+        if (Trap && Trap->encounteredHardError())
+        {
+            return std::unexpected(std::variant<core::Diagnostic, PendingExpansionWait>(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaGenericArgBindOrDeduceFailed>(UseSpan, "<func>", "function signature instantiation failed").source(UseSource).build()));
         }
         return Session.findFunctionDetail(FuncDef, InternedKey);
     }

@@ -68,9 +68,13 @@ namespace ink::sema
     {
             std::vector<std::optional<hir::GenericArg>> Bindings;
             std::vector<bool> ExplicitBindings;
+            bool HasExplicitGenericArgs = false;
             bool PackLengthLocked = false;
             std::vector<DeductionArgumentPosition> Arguments;
             std::vector<std::uint32_t> PendingParameters;
+            std::vector<std::optional<std::size_t>> ParamToArg;
+            std::vector<std::size_t> PackArgIndices;
+            std::vector<CallArgCandidateView> SavedCallArgs;
             std::optional<hir::TypeId> ReturnType;
             WhereCursor NextWhere;
             const hir::MonomorphKey* HostInstance = nullptr;
@@ -143,7 +147,7 @@ namespace ink::sema
             bool unifyPatternWithType(const TemplateSkeleton& Skeleton, const frontend::ast::TypeNode* Pattern, hir::TypeId Concrete, bool IsCallArgPosition, bool AllowConstPtrRelax, std::vector<ParamSlot>& Slots, bool PackLocked, ScopeId CallScope, core::SourceId Source, core::SourceRange Span);
             bool fillEmptyPackAndDefaults(const TemplateSkeleton& Skeleton, bool HasExplicitGenericArgs, std::vector<ParamSlot>& Slots, bool IsSfinaeContext, core::SourceId Source, core::SourceRange Span, DeductionResult& OutFail, const hir::MonomorphKey* HostInstance = nullptr);
             ScopeId buildSubstScope(const TemplateSkeleton& Skeleton, std::span<const ParamSlot> Slots, const hir::MonomorphKey* HostInstance = nullptr) const;
-            std::optional<hir::GenericArg> evaluateSingleExplicitArg(const TemplateParamDesc& Param, const frontend::ast::Expr* Expr, ScopeId EvalScope, core::SourceId Source, core::SourceRange Span, bool IsSfinaeContext, bool& OutHardError);
+            std::optional<hir::GenericArg> evaluateSingleExplicitArg(const TemplateParamDesc& Param, const frontend::ast::Expr* Expr, ScopeId EvalScope, ScopeId ValueTypeResolveScope, core::SourceId Source, core::SourceRange Span, bool IsSfinaeContext, bool& OutHardError);
             bool finalizeAndCheckWhere(const TemplateSkeleton& Skeleton, std::vector<ParamSlot>& Slots, std::vector<hir::ForwardMode> ForwardModes, WhereCursor& Cursor, bool IsSfinaeContext, core::SourceId Source, core::SourceRange Span, DeductionResult& OutResult, const hir::MonomorphKey* HostInstance = nullptr);
 
             SemaSession& Session;

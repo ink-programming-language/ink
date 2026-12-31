@@ -5,6 +5,7 @@
 #include "ink/core/diagnostic/diagnostic_engine.h"
 #include "ink/core/name/name_pool.h"
 #include "ink/core/source/source_manager.h"
+#include "ink/core/support/symbol_format.h"
 #include "ink/hir/layout.h"
 #include "ink/hir/target_abi.h"
 #include "ink/hir/types.h"
@@ -365,6 +366,11 @@ namespace ink::toolchain::ffigen
                                     return R;
                                 }
                             }
+                            const hir::TargetAbiClassifier Classifier(Session.typeTable(), Session.layoutTable());
+                            if (!Classifier.classifyFunctionSignature(*Info.FuncSig, false).has_value())
+                            {
+                                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolFfiExportUnsupported>({}, std::string(ContextSymbol), "target ABI classifier rejected callback function pointer signature"));
+                            }
                             return {};
                         }
                     case hir::SemTypeKind::Nominal:
@@ -581,10 +587,98 @@ namespace ink::toolchain::ffigen
                     }
                 }
         };
+        std::expected<std::pair<std::uint64_t, std::uint64_t>, core::Diagnostic> cTypeSizeAndAlign(const sema::SemaSession& Session, const target::TargetContext& Target, hir::TypeId Ty, std::string_view Context)
+        {
+            if (const auto* Lay = Session.findComputedLayout(Ty); Lay != nullptr)
+            {
+                return std::make_pair(Lay->ByteSize, Lay->ByteAlign);
+            }
+            const auto& Info = Session.typeTable().get(Ty);
+            if (const auto Prim = hir::primitiveLayout(Session.typeTable(), Info, Target); Prim.has_value())
+            {
+                return *Prim;
+            }
+            if (Info.Kind == hir::SemTypeKind::Array)
+            {
+                auto Elem = cTypeSizeAndAlign(Session, Target, Info.ElementType, Context);
+                if (!Elem)
+                {
+                    return Elem;
+                }
+                return std::make_pair(Elem->first * Info.ArrayCount, Elem->second);
+            }
+            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolFfiExportUnsupported>({}, std::string(Context), "unable to determine C/C++ layout for exported type"));
+        }
+
+        std::expected<void, core::Diagnostic> verifyEmittedRecordLayout(const sema::SemaSession& Session, const target::TargetContext& Target, const hir::TypeLayout& Layout, bool IsUnion, std::string_view Tag)
+        {
+            if (Layout.Fields.empty())
+            {
+                const std::uint64_t PlaceholderLen = std::max<std::uint64_t>(1U, Layout.ByteSize);
+                const std::uint64_t EmittedAlign = Layout.IsPacked ? 1U : std::max<std::uint64_t>(1U, Layout.ByteAlign);
+                const std::uint64_t EmittedSize = (PlaceholderLen + EmittedAlign - 1U) & ~(EmittedAlign - 1U);
+                if (EmittedSize != Layout.ByteSize || EmittedAlign != Layout.ByteAlign)
+                {
+                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolFfiExportUnsupported>({}, std::string(Tag), "empty exported record layout cannot be represented identically in C/C++ (size=" + std::to_string(Layout.ByteSize) + ", align=" + std::to_string(Layout.ByteAlign) + ")"));
+                }
+                return {};
+            }
+            std::uint64_t Offset = 0U;
+            std::uint64_t MaxAlign = Layout.IsPacked ? 1U : Layout.ByteAlign;
+            std::uint64_t MaxUnionSize = 0U;
+            for (std::size_t I = 0U; I < Layout.Fields.size(); ++I)
+            {
+                const auto& FL = Layout.Fields[I];
+                auto FieldSA = cTypeSizeAndAlign(Session, Target, FL.FieldType, Tag);
+                if (!FieldSA)
+                {
+                    return std::unexpected(std::move(FieldSA.error()));
+                }
+                std::uint64_t CFieldAlign = Layout.IsPacked ? 1U : FieldSA->second;
+                if (!Layout.IsPacked && FL.EffectiveAlign > CFieldAlign)
+                {
+                    CFieldAlign = FL.EffectiveAlign;
+                }
+                if (!Layout.IsPacked && I == 0U && Layout.ByteAlign > CFieldAlign)
+                {
+                    CFieldAlign = Layout.ByteAlign;
+                }
+                MaxAlign = std::max(MaxAlign, CFieldAlign);
+                std::uint64_t ComputedOff = 0U;
+                if (IsUnion)
+                {
+                    ComputedOff = 0U;
+                    MaxUnionSize = std::max(MaxUnionSize, FieldSA->first);
+                }
+                else
+                {
+                    Offset = (Offset + CFieldAlign - 1U) & ~(CFieldAlign - 1U);
+                    ComputedOff = Offset;
+                    Offset += FieldSA->first;
+                }
+                if (ComputedOff != FL.ByteOffset || FieldSA->first != FL.ByteSize)
+                {
+                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolFfiExportUnsupported>({}, std::string(Tag), "computed C/C++ layout for record '" + std::string(Tag) + "' diverges from Ink ConcreteTypeLayout at field " + std::to_string(I)));
+                }
+            }
+            const std::uint64_t RawSize = IsUnion ? MaxUnionSize : Offset;
+            const std::uint64_t ComputedSize = RawSize == 0U ? 0U : ((RawSize + MaxAlign - 1U) & ~(MaxAlign - 1U));
+            if (ComputedSize != Layout.ByteSize || MaxAlign != Layout.ByteAlign)
+            {
+                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolFfiExportUnsupported>({}, std::string(Tag), "computed C/C++ size/alignment for record '" + std::string(Tag) + "' diverges from Ink ConcreteTypeLayout"));
+            }
+            return {};
+        }
     } // namespace
 
     std::expected<std::string, core::Diagnostic> CHeaderExporter::exportHeader(inkmeta::PackageStoreRegistry& Registry, inkmeta::PackageMetadataStore& TargetStore, const target::TargetContext& Target, const HeaderExportOptions& Options)
     {
+        const auto& Manifest = TargetStore.manifest();
+        if (Target.arch() != Manifest.Arch || Target.os() != Manifest.OS || static_cast<std::uint32_t>(Target.pointerWidth()) != Manifest.PointerBits || Target.byteOrder() != Manifest.Order || (!Manifest.AbiEnvironment.empty() && !Target.abiEnvironment().empty() && Target.abiEnvironment() != Manifest.AbiEnvironment))
+        {
+            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolFfiExportUnsupported>({}, std::string(TargetStore.packageName()), "requested export target '" + Target.formatTriple() + "' does not match .inkmeta package target"));
+        }
+
         auto SymRes = TargetStore.readAllRuntimeSymbols();
         if (!SymRes)
         {
@@ -612,6 +706,7 @@ namespace ink::toolchain::ffigen
                 std::string CIdent;
                 hir::TypeId VarType;
                 bool IsConst = false;
+                std::uint64_t ExplicitAlign = 0U;
         };
 
         std::vector<ExportedFunc> ExportedFuncs;
@@ -687,17 +782,24 @@ namespace ink::toolchain::ffigen
                         return std::unexpected(std::move(R.error()));
                     }
                 }
-                // Verify TargetAbiClassifier accepts the function signature on this target.
+                // Verify TargetAbiClassifier accepts the function signature on this target and recompute platform decorated link name.
                 const hir::TargetAbiClassifier Classifier(Session.typeTable(), Session.layoutTable());
-                if (auto AbiClass = Classifier.classifyFunctionSignature(*TyInfo.FuncSig, false); !AbiClass)
+                auto AbiClass = Classifier.classifyFunctionSignature(*TyInfo.FuncSig, false);
+                if (!AbiClass)
                 {
                     return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolFfiExportUnsupported>({}, RawName, "target ABI classifier rejected exported function signature"));
+                }
+                const std::string ExpectedMangled = Target.decorateExternalSymbol(RawName, hir::toCallingConvention(TyInfo.FuncSig->Abi), true, AbiClass->Win32ParamStackBytes);
+                if (ExpectedMangled != Sym.MangledSymbolName && RawName != Sym.MangledSymbolName)
+                {
+                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolFfiExportUnsupported>({}, RawName, "recomputed platform link symbol '" + ExpectedMangled + "' does not match .inkmeta symbol '" + Sym.MangledSymbolName + "'"));
                 }
                 ExportedFuncs.push_back(ExportedFunc{RawName, SymType, TyInfo.FuncSig});
             }
             else if (Sym.SymbolKind == inkmeta::RuntimeSymbolKind::GlobalVar)
             {
-                if (!IsExplicitExport)
+                const bool IsExternalCGlobal = IsPublicExternal && !Sym.MangledSymbolName.starts_with(core::symbol::Prefix);
+                if (!IsExplicitExport && !IsExternalCGlobal)
                 {
                     continue;
                 }
@@ -714,7 +816,25 @@ namespace ink::toolchain::ffigen
                 {
                     return std::unexpected(std::move(R.error()));
                 }
-                ExportedGlobals.push_back(ExportedGlobal{RawName, SymType, Sym.IsReadonly.value_or(false)});
+                const std::string ExpectedMangled = Target.decorateExternalSymbol(RawName, target::CallingConvention::DefaultC, false, 0U);
+                if (ExpectedMangled != Sym.MangledSymbolName && RawName != Sym.MangledSymbolName)
+                {
+                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolFfiExportUnsupported>({}, RawName, "recomputed platform global symbol '" + ExpectedMangled + "' does not match .inkmeta symbol '" + Sym.MangledSymbolName + "'"));
+                }
+                std::uint64_t GlobalExplicitAlign = 0U;
+                if (auto VarDef = TargetStore.resolveWireEntityRef(Session, Sym.Entity); VarDef.has_value() && VarDef->valid())
+                {
+                    if (const auto* Hdr = Session.findLoadedDeclHeader(*VarDef); Hdr != nullptr && Hdr->DecodedAttrs != nullptr && Hdr->DecodedAttrs->ExplicitAlign > 0U)
+                    {
+                        const auto TypeSA = cTypeSizeAndAlign(Session, Target, SymType, RawName);
+                        const std::uint64_t NaturalAlign = TypeSA ? TypeSA->second : 1U;
+                        if (Hdr->DecodedAttrs->ExplicitAlign > NaturalAlign)
+                        {
+                            GlobalExplicitAlign = Hdr->DecodedAttrs->ExplicitAlign;
+                        }
+                    }
+                }
+                ExportedGlobals.push_back(ExportedGlobal{RawName, SymType, Sym.IsReadonly.value_or(false), GlobalExplicitAlign});
             }
         }
 
@@ -766,6 +886,13 @@ namespace ink::toolchain::ffigen
             {
                 return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolFfiExportUnsupported>({}, std::string(TargetStore.packageName()), "cyclic by-value type dependency cannot be represented in C/C++ header"));
             }
+            // Partition enums ahead of structs/unions so pointer-to-enum fields inside records never reference an undeclared enum typedef/type.
+            std::stable_partition(OrderedComplete.begin(), OrderedComplete.end(), [&](std::uint32_t TIdx)
+                                  {
+                                      const auto& Info = Session.typeTable().get(hir::TypeId{TIdx});
+                                      const auto* Hdr = Session.findLoadedDeclHeader(Info.NominalDef);
+                                      return Hdr != nullptr && Hdr->Kind == sema::SemDeclKind::Enum;
+                                  });
         }
 
         const bool IsCpp = (Options.Language == ExportLanguage::Cpp17);
@@ -896,6 +1023,10 @@ namespace ink::toolchain::ffigen
             }
 
             const std::string Kw = (Hdr->Kind == sema::SemDeclKind::Union) ? "union" : "struct";
+            if (auto LayoutOk = verifyEmittedRecordLayout(Session, Target, *Layout, Hdr->Kind == sema::SemDeclKind::Union, Tag); !LayoutOk)
+            {
+                return std::unexpected(std::move(LayoutOk.error()));
+            }
             if (Layout->IsPacked)
             {
                 Out << "#pragma pack(push, 1)\n";
@@ -912,9 +1043,14 @@ namespace ink::toolchain::ffigen
             std::vector<std::pair<std::string, std::uint64_t>> EmittedFieldOffsets;
             if (Layout->Fields.empty())
             {
-                // Empty C/C++ struct placeholder matching layout byte size.
+                // Empty C/C++ struct placeholder matching layout byte size and alignment.
                 const std::uint64_t PlaceholderLen = std::max<std::uint64_t>(1U, Layout->ByteSize);
-                Out << "    " << (IsCpp ? "std::uint8_t" : "uint8_t") << " _ink_empty[" << PlaceholderLen << "];\n";
+                Out << "    ";
+                if (!IsCpp && Layout->ByteAlign > 1U && !Layout->IsPacked)
+                {
+                    Out << "_Alignas(" << Layout->ByteAlign << ") ";
+                }
+                Out << (IsCpp ? "std::uint8_t" : "uint8_t") << " _ink_empty[" << PlaceholderLen << "];\n";
             }
             else
             {
@@ -981,6 +1117,10 @@ namespace ink::toolchain::ffigen
             if (!DllMacro.empty())
             {
                 Out << DllMacro << " ";
+            }
+            if (G.ExplicitAlign > 0U)
+            {
+                Out << (IsCpp ? "alignas(" : "_Alignas(") << G.ExplicitAlign << ") ";
             }
             if (G.IsConst)
             {

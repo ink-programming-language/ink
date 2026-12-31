@@ -184,10 +184,14 @@ namespace ink::inkmeta
             std::unordered_map<std::uint32_t, LocalRef> AttrRecordSlotRefs;
             std::unordered_map<std::uint32_t, LocalRef> QuoteTemplateRefs;
             std::unordered_map<std::uint32_t, LocalRef> CodeFragmentRefs;
+            std::unordered_map<std::uint32_t, std::vector<LocalRef>> FragmentSubRefs;
+            std::unordered_map<std::uint32_t, LocalRef> StageViewRefs;
             std::unordered_map<std::uint32_t, LocalRef> LayoutRefs;
             std::unordered_map<std::uint32_t, LocalRef> NominalDetailRefs;
             std::unordered_map<std::uint32_t, LocalRef> ClassVTableRefs;
             std::unordered_map<std::uint64_t, LocalRef> InterfaceTableRefs;
+            std::unordered_map<std::uint64_t, LocalRef> DeclRuntimeSymbolRefs;
+            std::unordered_map<std::uint64_t, std::uint64_t> DeclContentVersions;
 
             std::unordered_map<std::uint32_t, std::vector<LocalRef>> StartupHooksByModule;
             std::unordered_map<std::uint32_t, LocalRef> DynamicInitByModule;
@@ -370,10 +374,20 @@ namespace ink::inkmeta
                 {
                     return LocalRef::null();
                 }
-                RecordPayloadWriter P;
-                P.writeLocalRef(internString(PackageName));
+                std::string OrigPkg = PackageName;
                 std::string RelName = Buf->name();
                 std::replace(RelName.begin(), RelName.end(), '\\', '/');
+                if (const std::size_t SlashPos = RelName.find('/'); SlashPos != std::string::npos)
+                {
+                    const std::string Prefix = RelName.substr(0U, SlashPos);
+                    if (DepPackageOrdinals.contains(Prefix))
+                    {
+                        OrigPkg = Prefix;
+                        RelName = RelName.substr(SlashPos + 1U);
+                    }
+                }
+                RecordPayloadWriter P;
+                P.writeLocalRef(internString(OrigPkg));
                 P.writeLocalRef(internString(RelName));
                 P.writeULEB128(Buf->byteLength());
                 core::Sha256Digest Sha{};
@@ -402,15 +416,23 @@ namespace ink::inkmeta
                 return Ref;
             }
 
-            LocalRef internTokenOrigin(core::SourceId Source, core::SourceRange Span, std::uint32_t PrePruneOrdinal, sema::ModuleId OriginMod = {}, sema::ModuleId KwMod = {})
+            LocalRef internTokenOrigin(core::SourceId Source, core::SourceRange Span, std::uint32_t PrePruneOrdinal, sema::ModuleId OriginMod = {}, sema::ModuleId KwMod = {}, std::optional<sema::ExpansionPointKind> ExpKind = std::nullopt, std::uint32_t OutputOrd = 0U, sema::HygieneId Hyg = {}, LocalRef ParentOrigRef = LocalRef::null())
             {
-                if (!Source.valid() && !Span.isValid() && PrePruneOrdinal == frontend::tokenizer::Token::InvalidPrePruneOrdinal)
+                if (!Source.valid() && !Span.isValid() && PrePruneOrdinal == frontend::tokenizer::Token::InvalidPrePruneOrdinal && !ExpKind.has_value() && !Hyg.valid() && ParentOrigRef.isNull())
                 {
                     return LocalRef::null();
                 }
-                RecordPayloadWriter P;
-                P.writeU16LE(0U);
+                std::uint16_t PkgOrd = 0U;
                 const auto* ModIface = OriginMod.valid() ? Session.getModule(OriginMod) : nullptr;
+                if (ModIface != nullptr)
+                {
+                    if (const auto OrdIt = DepPackageOrdinals.find(std::string(ModIface->packageName())); OrdIt != DepPackageOrdinals.end())
+                    {
+                        PkgOrd = OrdIt->second;
+                    }
+                }
+                RecordPayloadWriter P;
+                P.writeU16LE(PkgOrd);
                 const auto* KwIface = KwMod.valid() ? Session.getModule(KwMod) : ModIface;
                 P.writeLocalRef(ModIface ? internString(ModIface->canonicalPath()) : LocalRef::null());
                 P.writeLocalRef(KwIface ? internString(KwIface->canonicalPath()) : LocalRef::null());
@@ -423,6 +445,14 @@ namespace ink::inkmeta
                 {
                     P.writeULEB32(PrePruneOrdinal);
                 }
+                P.writeBool(ExpKind.has_value());
+                if (ExpKind.has_value())
+                {
+                    P.writeFramedString(wire::expansionPointKindName(*ExpKind));
+                }
+                P.writeULEB32(OutputOrd);
+                P.writeLocalRef(internHygiene(Hyg));
+                P.writeLocalRef(ParentOrigRef);
                 return addRecord(MetaSectionKind::Origins, MetaRecordKind::TokenOrigin, P.bytes());
             }
 
@@ -561,19 +591,65 @@ namespace ink::inkmeta
                 };
                 AstCb.ResolveSubstitution = [this](const frontend::ast::QuoteSubstitution& Sub) -> std::optional<wire::WireOriginQualifiedRef>
                 {
-                    if (Sub.Owner == frontend::ast::QuoteSubstitution::InvalidOwner)
-                    {
-                        return std::nullopt;
-                    }
-                    const auto FragId = Session.findFragmentByOwner(Sub.Owner);
-                    if (!FragId.valid())
-                    {
-                        return std::nullopt;
-                    }
-                    const auto [OrigUuid, FragRef] = encodeCodeFragmentRef(FragId.Index);
-                    return wire::WireOriginQualifiedRef{OrigUuid, FragRef};
+                    return resolveQuoteSubstitutionRef(Sub);
                 };
                 return AstCb;
+            }
+
+            std::optional<wire::WireOriginQualifiedRef> resolveQuoteSubstitutionRef(const frontend::ast::QuoteSubstitution& Sub)
+            {
+                if (Sub.Owner == frontend::ast::QuoteSubstitution::InvalidOwner)
+                {
+                    return std::nullopt;
+                }
+                const auto FragId = Session.findFragmentByOwner(Sub.Owner);
+                if (!FragId.valid())
+                {
+                    return std::nullopt;
+                }
+                const auto [OrigUuid, FragRef] = encodeCodeFragmentRef(FragId.Index);
+                if (const auto SubIt = FragmentSubRefs.find(FragId.Index); SubIt != FragmentSubRefs.end() && Sub.Index < SubIt->second.size())
+                {
+                    return wire::WireOriginQualifiedRef{OrigUuid, SubIt->second[Sub.Index]};
+                }
+                // For imported fragments forwarded from a dependency package, inspect the origin store's ConstructedCodeFragment.Substitutions[Sub.Index].
+                if (PackageMetadataStore* OrigStore = Registry.findPackageByBuildUuid(OrigUuid))
+                {
+                    if (auto FRec = OrigStore->container().readRecord(FragRef, MetaRecordKind::ConstructedCodeFragment))
+                    {
+                        std::string S1;
+                        std::string S2;
+                        LocalRef R1;
+                        bool B1 = false;
+                        LocalRef R2;
+                        bool HasWrap = false;
+                        if (FRec->readFramedString(S1) && FRec->readFramedString(S2) && FRec->readLocalRef(R1) && FRec->readBool(B1) && FRec->readLocalRef(R2) && FRec->readBool(HasWrap))
+                        {
+                            if (HasWrap)
+                            {
+                                (void)wire::readWireEntityRef(*FRec, OrigStore->container(), OrigStore->artifactPath(), FragRef.SectionKind, FragRef.RecordIndex);
+                            }
+                            bool HasIdx = false;
+                            std::uint32_t WIdx = 0U;
+                            LocalRef WName;
+                            bool WFwd = false;
+                            std::uint32_t SubCount = 0U;
+                            if (FRec->readBool(HasIdx) && (!HasIdx || FRec->readULEB32(WIdx)) && FRec->readLocalRef(WName) && FRec->readBool(WFwd) && FRec->readULEB32(SubCount) && Sub.Index < SubCount)
+                            {
+                                LocalRef TargetSubRef;
+                                for (std::uint32_t I = 0U; I <= Sub.Index; ++I)
+                                {
+                                    if (!FRec->readLocalRef(TargetSubRef))
+                                    {
+                                        return std::nullopt;
+                                    }
+                                }
+                                return wire::WireOriginQualifiedRef{OrigUuid, TargetSubRef};
+                            }
+                        }
+                    }
+                }
+                return std::nullopt;
             }
 
             wire::WireGenericArg encodeGenericArg(const hir::GenericArg& Arg)
@@ -628,6 +704,76 @@ namespace ink::inkmeta
                 {
                     P.writeU8(static_cast<std::uint8_t>(Mode));
                 }
+                // Cached instantiation artifacts (schema.md#arch-inkmeta-template).
+                const auto* ExpandedCont = Session.findExpandedContainer(Inst->TemplateDef, Inst);
+                P.writeBool(ExpandedCont != nullptr);
+                if (ExpandedCont != nullptr)
+                {
+                    P.writeULEB32(static_cast<std::uint32_t>(ExpandedCont->OrderedDecls.size()));
+                    for (const hir::DefId OutDef : ExpandedCont->OrderedDecls)
+                    {
+                        writeEntityRef(P, OutDef);
+                    }
+                }
+                const auto NomInstType = Session.typeTable().findNominal(Inst->TemplateDef, Inst);
+                const LocalRef CachedNomDet = LocalRef::null();
+                const LocalRef CachedLay = NomInstType ? encodeLayout(*NomInstType) : LocalRef::null();
+                const LocalRef CachedVT = NomInstType ? encodeClassVTable(*NomInstType) : LocalRef::null();
+                P.writeLocalRef(CachedNomDet);
+                P.writeLocalRef(CachedLay);
+                P.writeLocalRef(CachedVT);
+                std::vector<LocalRef> CachedITables;
+                if (NomInstType)
+                {
+                    if (const auto* Hier = Session.findNominalHierarchy(*NomInstType))
+                    {
+                        for (const hir::TypeId Iface : Hier->AllInterfaces)
+                        {
+                            const LocalRef IR = encodeInterfaceTable(*NomInstType, Iface);
+                            if (!IR.isNull())
+                            {
+                                CachedITables.push_back(IR);
+                            }
+                        }
+                    }
+                }
+                P.writeULEB32(static_cast<std::uint32_t>(CachedITables.size()));
+                for (const LocalRef IR : CachedITables)
+                {
+                    P.writeLocalRef(IR);
+                }
+                P.writeLocalRef(LocalRef::null());
+                P.writeULEB32(0U);
+                P.writeULEB32(0U);
+                P.writeULEB32(0U);
+                P.writeULEB32(0U);
+                P.writeULEB32(0U);
+                // CachedInstantiatedAttrRefs for this instance.
+                std::vector<std::pair<hir::DefId, std::vector<LocalRef>>> InstAttrEntries;
+                for (const auto& [DeclKey, AttrData] : Session.allInstantiatedAttrs())
+                {
+                    if (DeclKey.Instance == Inst && !AttrData.AppliedAttrs.empty())
+                    {
+                        std::vector<LocalRef> ARefs;
+                        ARefs.reserve(AttrData.AppliedAttrs.size());
+                        for (const auto& App : AttrData.AppliedAttrs)
+                        {
+                            ARefs.push_back(encodeAppliedAttr(App));
+                        }
+                        InstAttrEntries.emplace_back(DeclKey.Def, std::move(ARefs));
+                    }
+                }
+                P.writeULEB32(static_cast<std::uint32_t>(InstAttrEntries.size()));
+                for (const auto& [TargetDef, ARefs] : InstAttrEntries)
+                {
+                    writeEntityRef(P, TargetDef);
+                    P.writeULEB32(static_cast<std::uint32_t>(ARefs.size()));
+                    for (const LocalRef ARef : ARefs)
+                    {
+                        P.writeLocalRef(ARef);
+                    }
+                }
+                P.writeLocalRef(LocalRef::null());
                 fillRecord(Slot, MetaRecordKind::InstanceTypeRef, P.bytes());
                 return Slot;
             }
@@ -827,16 +973,52 @@ namespace ink::inkmeta
                 {
                     return LocalRef::null();
                 }
+                const LocalRef Slot = reserveRecord(MetaSectionKind::Fragments, MetaRecordKind::QuoteTemplate);
+                QuoteTemplateRefs.emplace(SessionTemplateId, Slot);
+
                 const auto* Mod = Session.getModule(QRec->OriginModule);
+                std::vector<LocalRef> InterpRefs;
+                RecordPayloadWriter TokBuf;
+                wire::QuoteTokenEncodeCallbacks QCb;
+                QCb.InternString = [this](std::string_view S)
+                {
+                    return internString(S);
+                };
+                QCb.InternBlob = [this](std::span<const std::uint8_t> B)
+                {
+                    return internBlob(B);
+                };
+                QCb.InternTokenOrigin = [this, ModId = QRec->OriginModule](core::SourceId Src, core::SourceRange Span, std::uint32_t Ord)
+                {
+                    return internTokenOrigin(Src, Span, Ord, ModId, ModId);
+                };
+                QCb.ResolveSubstitution = [this](const frontend::ast::QuoteSubstitution& Sub)
+                {
+                    return resolveQuoteSubstitutionRef(Sub);
+                };
+                QCb.RegisterInterpolationExpr = [this, &InterpRefs, Src = QRec->Source, ModId = QRec->OriginModule](const frontend::ast::Expr* ExprNode) -> std::uint32_t
+                {
+                    const std::uint32_t Idx = static_cast<std::uint32_t>(InterpRefs.size());
+                    InterpRefs.push_back(encodeStandaloneExpr(ExprNode, Src, ModId, 0ULL));
+                    return Idx;
+                };
+                wire::writeQuoteTokenTree(TokBuf, QRec->Tokens, QRec->Source, QCb);
+
                 RecordPayloadWriter P;
                 P.writeLocalRef(internString(Mod ? Mod->canonicalPath() : std::string_view{}));
                 P.writeBool(true);
                 P.writeFramedString(wire::codeSlotKindWireName(QRec->SlotKind));
                 P.writeLocalRef(LocalRef::null());
                 P.writeLocalRef(internHygiene(QRec->DefinitionHygiene));
-                const LocalRef Ref = addRecord(MetaSectionKind::Fragments, MetaRecordKind::QuoteTemplate, P.bytes());
-                QuoteTemplateRefs.emplace(SessionTemplateId, Ref);
-                return Ref;
+                P.writeULEB32(static_cast<std::uint32_t>(InterpRefs.size()));
+                for (const LocalRef IRef : InterpRefs)
+                {
+                    P.writeLocalRef(IRef);
+                }
+                P.writeBytes(TokBuf.bytes());
+                P.writeLocalRef(internTokenOrigin(QRec->Source, QRec->Span, frontend::tokenizer::Token::InvalidPrePruneOrdinal, QRec->OriginModule, QRec->OriginModule));
+                fillRecord(Slot, MetaRecordKind::QuoteTemplate, P.bytes());
+                return Slot;
             }
 
             std::pair<std::array<std::uint8_t, 16>, LocalRef> encodeCodeFragmentRef(std::uint32_t FragIndex)
@@ -854,15 +1036,187 @@ namespace ink::inkmeta
                 {
                     return {BuildUuid, LocalRef::null()};
                 }
+                const LocalRef FragSlot = reserveRecord(MetaSectionKind::Fragments, MetaRecordKind::ConstructedCodeFragment);
+                CodeFragmentRefs.emplace(FragIndex, FragSlot);
+
+                // Pre-reserve FragmentSubstitution slots before encoding nested tokens or captures so self/outer Substitution refs point directly to @FragmentSubstitution.
+                std::vector<LocalRef> SubSlots;
+                SubSlots.reserve(Frag->Substitutions.size());
+                for (std::size_t I = 0U; I < Frag->Substitutions.size(); ++I)
+                {
+                    SubSlots.push_back(reserveRecord(MetaSectionKind::Fragments, MetaRecordKind::FragmentSubstitution));
+                }
+                FragmentSubRefs[FragIndex] = SubSlots;
+
+                for (std::size_t I = 0U; I < Frag->Substitutions.size(); ++I)
+                {
+                    const auto& Sub = Frag->Substitutions[I];
+                    RecordPayloadWriter SP;
+                    SP.writeLocalRef(FragSlot);
+                    SP.writeULEB32(Sub.SlotIndex);
+                    SP.writeBool(Sub.IsDynamicIdent);
+                    SP.writeBool(Sub.IsPackSequence);
+                    SP.writeLocalRef(Sub.PayloadType.valid() ? encodeType(Sub.PayloadType) : LocalRef::null());
+                    // Encode Capture iteratively.
+                    const sema::ComptimeValue* RootCap = Sub.CapturedPayload.valid() ? &Session.constValPool().get(Sub.CapturedPayload) : nullptr;
+                    if (RootCap == nullptr)
+                    {
+                        SP.writeFramedString("Sequence");
+                        SP.writeULEB32(0U);
+                    }
+                    else if (Sub.IsPackSequence && RootCap->Kind == sema::ComptimeValueKind::Aggregate)
+                    {
+                        struct CapWriteFrame
+                        {
+                                const sema::ComptimeValue* Val = nullptr;
+                                std::size_t NextChild = 0U;
+                                bool HeaderWritten = false;
+                        };
+                        std::vector<CapWriteFrame> CapStack;
+                        CapStack.push_back({RootCap, 0U, false});
+                        while (!CapStack.empty())
+                        {
+                            auto& Top = CapStack.back();
+                            if (!Top.HeaderWritten)
+                            {
+                                Top.HeaderWritten = true;
+                                if (Top.Val->Kind == sema::ComptimeValueKind::CodeFragment)
+                                {
+                                    const auto [CUuid, CRef] = encodeCodeFragmentRef(Top.Val->codeFragmentIndex());
+                                    SP.writeFramedString("Code");
+                                    SP.writeUuid(CUuid);
+                                    SP.writeLocalRef(CRef);
+                                    CapStack.pop_back();
+                                    continue;
+                                }
+                                if (Top.Val == RootCap && Top.Val->Kind == sema::ComptimeValueKind::Aggregate)
+                                {
+                                    SP.writeFramedString("Sequence");
+                                    SP.writeULEB32(static_cast<std::uint32_t>(Top.Val->Elements.size()));
+                                }
+                                else
+                                {
+                                    SP.writeFramedString("Value");
+                                    SP.writeLocalRef(encodeConstVal(Session.constValPool().intern(*Top.Val)));
+                                    CapStack.pop_back();
+                                    continue;
+                                }
+                            }
+                            if (Top.NextChild < Top.Val->Elements.size())
+                            {
+                                const sema::ComptimeValue* Child = &Top.Val->Elements[Top.NextChild++];
+                                CapStack.push_back({Child, 0U, false});
+                            }
+                            else
+                            {
+                                CapStack.pop_back();
+                            }
+                        }
+                    }
+                    else if (RootCap->Kind == sema::ComptimeValueKind::CodeFragment)
+                    {
+                        const auto [CUuid, CRef] = encodeCodeFragmentRef(RootCap->codeFragmentIndex());
+                        SP.writeFramedString("Code");
+                        SP.writeUuid(CUuid);
+                        SP.writeLocalRef(CRef);
+                    }
+                    else
+                    {
+                        SP.writeFramedString("Value");
+                        SP.writeLocalRef(encodeConstVal(Sub.CapturedPayload));
+                    }
+                    fillRecord(SubSlots[I], MetaRecordKind::FragmentSubstitution, SP.bytes());
+                }
+
                 RecordPayloadWriter P;
                 P.writeFramedString(wire::codeSlotKindWireName(Frag->SlotKind));
                 P.writeFramedString(wire::specialFragmentKindName(Frag->SpecialKind));
                 P.writeLocalRef(internHygiene(Frag->DefinitionHygiene));
                 P.writeBool(Frag->IsWherePackExpansion);
                 P.writeLocalRef(internTokenOrigin(Frag->WherePackSource, Frag->WherePackSpan, Frag->WherePackTokenOrdinal, Frag->OriginModule));
-                const LocalRef Ref = addRecord(MetaSectionKind::Fragments, MetaRecordKind::ConstructedCodeFragment, P.bytes());
-                CodeFragmentRefs.emplace(FragIndex, Ref);
-                return {BuildUuid, Ref};
+                P.writeBool(Frag->BoundWrapTargetDef.valid());
+                if (Frag->BoundWrapTargetDef.valid())
+                {
+                    writeEntityRef(P, Frag->BoundWrapTargetDef);
+                }
+                const bool HasWrapParam = Frag->SpecialKind == sema::SpecialFragmentKind::WrapArgExpr || Frag->WrapParamName != core::NAME_None;
+                P.writeBool(HasWrapParam);
+                if (HasWrapParam)
+                {
+                    P.writeULEB32(Frag->WrapParamIndex);
+                }
+                P.writeLocalRef(Frag->WrapParamName != core::NAME_None ? internString(core::NamePool::instance().text(Frag->WrapParamName)) : LocalRef::null());
+                P.writeBool(Frag->WrapParamIsForward);
+                P.writeULEB32(static_cast<std::uint32_t>(SubSlots.size()));
+                for (const LocalRef SRef : SubSlots)
+                {
+                    P.writeLocalRef(SRef);
+                }
+                wire::QuoteTokenEncodeCallbacks QCb;
+                QCb.InternString = [this](std::string_view S)
+                {
+                    return internString(S);
+                };
+                QCb.InternBlob = [this](std::span<const std::uint8_t> B)
+                {
+                    return internBlob(B);
+                };
+                QCb.InternTokenOrigin = [this, ModId = Frag->OriginModule](core::SourceId Src, core::SourceRange Span, std::uint32_t Ord)
+                {
+                    return internTokenOrigin(Src, Span, Ord, ModId, ModId);
+                };
+                QCb.ResolveSubstitution = [this](const frontend::ast::QuoteSubstitution& Sub)
+                {
+                    return resolveQuoteSubstitutionRef(Sub);
+                };
+                wire::writeQuoteTokenTree(P, Frag->Tokens, Frag->Source, QCb);
+                P.writeLocalRef(internTokenOrigin(Frag->Source, Frag->Span, frontend::tokenizer::Token::InvalidPrePruneOrdinal, Frag->OriginModule, Frag->OriginModule));
+                fillRecord(FragSlot, MetaRecordKind::ConstructedCodeFragment, P.bytes());
+                return {BuildUuid, FragSlot};
+            }
+
+            LocalRef encodeStageView(std::uint32_t StageViewIdx)
+            {
+                if (const auto It = StageViewRefs.find(StageViewIdx); It != StageViewRefs.end())
+                {
+                    return It->second;
+                }
+                const auto* View = Session.findStageView(sema::StageViewId{StageViewIdx});
+                if (View == nullptr)
+                {
+                    return LocalRef::null();
+                }
+                const LocalRef Slot = reserveRecord(MetaSectionKind::Values, MetaRecordKind::StageViewRecord);
+                StageViewRefs.emplace(StageViewIdx, Slot);
+
+                RecordPayloadWriter P;
+                writeEntityRef(P, View->TargetDecl);
+                P.writeLocalRef(encodeInstance(View->InstanceKey));
+                P.writeBool(View->IsFrozen);
+                auto WriteDefs = [&](std::span<const hir::DefId> Defs)
+                {
+                    P.writeULEB32(static_cast<std::uint32_t>(Defs.size()));
+                    for (const hir::DefId D : Defs)
+                    {
+                        writeEntityRef(P, D);
+                    }
+                };
+                WriteDefs(View->SnapshotFields);
+                WriteDefs(View->SnapshotMethods);
+                WriteDefs(View->SnapshotVariants);
+                P.writeULEB32(static_cast<std::uint32_t>(View->SnapshotBases.size()));
+                for (const auto& Base : View->SnapshotBases)
+                {
+                    P.writeLocalRef(LocalRef::null());
+                    P.writeLocalRef(internHygiene(Base.Hygiene));
+                }
+                P.writeULEB32(static_cast<std::uint32_t>(View->SnapshotAttrs.size()));
+                for (const auto& App : View->SnapshotAttrs)
+                {
+                    P.writeLocalRef(encodeAppliedAttr(App));
+                }
+                fillRecord(Slot, MetaRecordKind::StageViewRecord, P.bytes());
+                return Slot;
             }
 
             LocalRef encodeConstVal(hir::ConstValId Id)
@@ -1001,7 +1355,7 @@ namespace ink::inkmeta
                             P.writeUuid(OrigUuid);
                             P.writeLocalRef(SlotRef);
                         }
-                        P.writeLocalRef(LocalRef::null());
+                        P.writeLocalRef(Val.HiddenStageViewIndex.has_value() ? encodeStageView(*Val.HiddenStageViewIndex) : LocalRef::null());
                         fillRecord(Slot, MetaRecordKind::ConstAggregateOrUnion, P.bytes());
                         return Slot;
                     }
@@ -1272,12 +1626,12 @@ namespace ink::inkmeta
             std::expected<LocalRef, MetaError> encodeTemplateSkeleton(const sema::TemplateSkeleton& Skel, const sema::SemDeclHeader& Header)
             {
                 LocalRef AstBodyRef = LocalRef::null();
+                wire::EncodedAstTable AstTable;
                 if (Skel.AstDecl != nullptr)
                 {
-                    wire::EncodedAstTable Table;
                     wire::AstEncodeCallbacks AstCb = makeAstEncodeCallbacks(Skel.OriginModule);
 
-                    auto RootOrd = wire::encodeAstDecl(Skel.AstDecl, Header.Origin.Source, Table, AstCb);
+                    auto RootOrd = wire::encodeAstDecl(Skel.AstDecl, Header.Origin.Source, AstTable, AstCb);
                     if (!RootOrd)
                     {
                         return std::unexpected(std::move(RootOrd.error()));
@@ -1288,8 +1642,8 @@ namespace ink::inkmeta
                     BodyP.writeU64LE(Header.InheritedAllowLintMask);
                     BodyP.writeULEB32(1U);
                     BodyP.writeULEB32(*RootOrd);
-                    BodyP.writeULEB32(static_cast<std::uint32_t>(Table.Nodes.size()));
-                    for (const auto& N : Table.Nodes)
+                    BodyP.writeULEB32(static_cast<std::uint32_t>(AstTable.Nodes.size()));
+                    for (const auto& N : AstTable.Nodes)
                     {
                         wire::writeWireNode(BodyP, N, AstCb.InternString, AstCb.InternBlob);
                     }
@@ -1297,27 +1651,211 @@ namespace ink::inkmeta
                     AstBodyRef = addRecord(MetaSectionKind::Bodies, MetaRecordKind::TemplateAstBody, BodyP.bytes());
                 }
 
+                // Emit standalone syntax roots for default arguments and value parameter types.
+                std::vector<LocalRef> DefaultArgRefs;
+                DefaultArgRefs.reserve(Skel.Params.size());
+                std::vector<LocalRef> ValTypeSynRefs;
+                ValTypeSynRefs.reserve(Skel.Params.size());
+                for (const auto& Param : Skel.Params)
+                {
+                    ValTypeSynRefs.push_back(Param.ValueParamTypeAst != nullptr ? encodeStandaloneTypeNode(Param.ValueParamTypeAst, Header.Origin.Source, Skel.OriginModule, Header.InheritedAllowLintMask) : LocalRef::null());
+                    DefaultArgRefs.push_back((Param.HasDefault && Param.DefaultArgAst != nullptr) ? encodeStandaloneExpr(Param.DefaultArgAst, Header.Origin.Source, Skel.OriginModule, Header.InheritedAllowLintMask) : LocalRef::null());
+                }
+
+                // Emit Phase1BindingTable when syntax roots or bindings exist.
+                LocalRef BindTableRef = LocalRef::null();
+                if (!Skel.Phase1Bindings.Entries.empty() || !Skel.Phase1Bindings.Roots.empty())
+                {
+                    std::unordered_map<std::uint32_t, LocalRef> RootIdToBodyRef;
+                    std::vector<LocalRef> OrderedRootBodies;
+                    std::unordered_set<LocalRef, LocalRefHash> SeenBodyRefs;
+                    auto AddRootBody = [&](std::uint32_t RootIdx, LocalRef BodyRef)
+                    {
+                        if (!BodyRef.isValid())
+                        {
+                            return;
+                        }
+                        RootIdToBodyRef[RootIdx] = BodyRef;
+                        if (SeenBodyRefs.insert(BodyRef).second)
+                        {
+                            OrderedRootBodies.push_back(BodyRef);
+                        }
+                    };
+                    for (std::size_t RIdx = 0U; RIdx < Skel.Phase1Bindings.Roots.size(); ++RIdx)
+                    {
+                        const std::uint32_t RId = Skel.Phase1Bindings.Roots[RIdx].Id.Index;
+                        LocalRef MappedBody = AstBodyRef;
+                        for (std::size_t PIdx = 0U; PIdx < Skel.Params.size(); ++PIdx)
+                        {
+                            if (Skel.Params[PIdx].DefaultArgSyntaxRoot.valid() && Skel.Params[PIdx].DefaultArgSyntaxRoot.Index == RId && !DefaultArgRefs[PIdx].isNull())
+                            {
+                                MappedBody = DefaultArgRefs[PIdx];
+                                break;
+                            }
+                        }
+                        AddRootBody(RId, MappedBody);
+                    }
+                    if (!OrderedRootBodies.empty())
+                    {
+                        RecordPayloadWriter BP;
+                        writeEntityRef(BP, Skel.TemplateDef);
+                        BP.writeULEB32(static_cast<std::uint32_t>(OrderedRootBodies.size()));
+                        for (const LocalRef R : OrderedRootBodies)
+                        {
+                            BP.writeLocalRef(R);
+                        }
+                        std::vector<const sema::Phase1Binding*> ValidEntries;
+                        std::set<std::pair<LocalRef, std::uint32_t>> DedupKeys;
+                        for (const auto& Entry : Skel.Phase1Bindings.Entries)
+                        {
+                            const auto RIt = RootIdToBodyRef.find(Entry.SyntaxRoot.Index);
+                            if (RIt == RootIdToBodyRef.end() || !RIt->second.isValid())
+                            {
+                                continue;
+                            }
+                            if (Entry.Kind == sema::Phase1BindingKind::ResolvedEntity && !Entry.ResolvedDef.valid())
+                            {
+                                continue;
+                            }
+                            if (Entry.Kind == sema::Phase1BindingKind::DeferredLookup && Entry.DeferredName == core::NAME_None)
+                            {
+                                continue;
+                            }
+                            const std::pair<std::uint64_t, std::uint32_t> PackedKey{(static_cast<std::uint64_t>(static_cast<std::uint16_t>(RIt->second.SectionKind)) << 32U) | RIt->second.RecordIndex, Entry.AstNodeOrdinal};
+                            (void)PackedKey;
+                            bool Dup = false;
+                            for (const auto* Prev : ValidEntries)
+                            {
+                                const auto PRIt = RootIdToBodyRef.find(Prev->SyntaxRoot.Index);
+                                if (PRIt != RootIdToBodyRef.end() && PRIt->second == RIt->second && Prev->AstNodeOrdinal == Entry.AstNodeOrdinal)
+                                {
+                                    Dup = true;
+                                    break;
+                                }
+                            }
+                            if (!Dup)
+                            {
+                                ValidEntries.push_back(&Entry);
+                            }
+                        }
+                        BP.writeULEB32(static_cast<std::uint32_t>(ValidEntries.size()));
+                        for (const auto* Entry : ValidEntries)
+                        {
+                            const LocalRef BodyRef = RootIdToBodyRef.at(Entry->SyntaxRoot.Index);
+                            BP.writeLocalRef(BodyRef);
+                            BP.writeULEB32(Entry->AstNodeOrdinal);
+                            switch (Entry->Kind)
+                            {
+                            case sema::Phase1BindingKind::ResolvedEntity:
+                                BP.writeFramedString("ResolvedEntity");
+                                writeEntityRef(BP, Entry->ResolvedDef);
+                                break;
+                            case sema::Phase1BindingKind::CandidateSet:
+                                BP.writeFramedString("CandidateSet");
+                                BP.writeULEB32(static_cast<std::uint32_t>(Entry->Candidates.size()));
+                                for (const hir::DefId CandDef : Entry->Candidates)
+                                {
+                                    writeEntityRef(BP, CandDef);
+                                }
+                                break;
+                            case sema::Phase1BindingKind::DeferredLookup:
+                                BP.writeFramedString("DeferredLookup");
+                                BP.writeLocalRef(internString(core::NamePool::instance().text(Entry->DeferredName)));
+                                BP.writeLocalRef(internHygiene(Entry->RefHygiene));
+                                BP.writeLocalRef(LocalRef::null());
+                                BP.writeULEB32(Entry->UseOrder);
+                                BP.writeLocalRef(LocalRef::null());
+                                break;
+                            }
+                        }
+                        BindTableRef = addRecord(MetaSectionKind::Templates, MetaRecordKind::Phase1BindingTable, BP.bytes());
+                    }
+                }
+
+                // Emit TemplateShape and PendingExpansion records for template containers.
+                LocalRef ShapeRef = LocalRef::null();
+                if (const auto* Cont = Session.findExpandedContainer(Skel.TemplateDef, nullptr))
+                {
+                    std::vector<LocalRef> PendingRefs;
+                    if (!AstBodyRef.isNull())
+                    {
+                        for (const auto& Pending : Cont->DeferredPendingDecls)
+                        {
+                            if (Pending.Syntax == nullptr)
+                            {
+                                continue;
+                            }
+                            const auto OrdIt = AstTable.PointerToOrdinal.find(Pending.Syntax);
+                            if (OrdIt == AstTable.PointerToOrdinal.end())
+                            {
+                                continue;
+                            }
+                            RecordPayloadWriter PP;
+                            PP.writeLocalRef(AstBodyRef);
+                            PP.writeULEB32(OrdIt->second);
+                            PP.writeULEB32(static_cast<std::uint32_t>(Pending.BeforeStaticIndex));
+                            PP.writeLocalRef(LocalRef::null());
+                            PendingRefs.push_back(addRecord(MetaSectionKind::Templates, MetaRecordKind::PendingExpansion, PP.bytes()));
+                        }
+                    }
+                    RecordPayloadWriter SP;
+                    SP.writeULEB32(static_cast<std::uint32_t>(Cont->OrderedDecls.size()));
+                    for (const hir::DefId MDef : Cont->OrderedDecls)
+                    {
+                        writeEntityRef(SP, MDef);
+                    }
+                    SP.writeULEB32(0U);
+                    SP.writeULEB32(0U);
+                    SP.writeULEB32(static_cast<std::uint32_t>(PendingRefs.size()));
+                    for (const LocalRef PRef : PendingRefs)
+                    {
+                        SP.writeLocalRef(PRef);
+                    }
+                    ShapeRef = addRecord(MetaSectionKind::Templates, MetaRecordKind::TemplateShape, SP.bytes());
+                }
+
                 RecordPayloadWriter P;
                 writeEntityRef(P, Skel.TemplateDef);
                 P.writeLocalRef(LocalRef::null());
                 P.writeULEB32(static_cast<std::uint32_t>(Skel.Params.size()));
-                for (const auto& Param : Skel.Params)
+                for (std::size_t I = 0U; I < Skel.Params.size(); ++I)
                 {
+                    const auto& Param = Skel.Params[I];
                     P.writeLocalRef(internString(core::NamePool::instance().text(Param.Name)));
                     P.writeBool(Param.IsTypeParam);
                     P.writeBool(Param.IsPack);
                     P.writeLocalRef(Param.ResolvedValueParamType.valid() ? encodeType(Param.ResolvedValueParamType) : LocalRef::null());
-                    P.writeLocalRef(LocalRef::null());
+                    P.writeLocalRef(ValTypeSynRefs[I]);
                     P.writeLocalRef(internTokenOrigin(Header.Origin.Source, Param.Span, frontend::tokenizer::Token::InvalidPrePruneOrdinal, Skel.OriginModule));
                 }
-                P.writeULEB32(static_cast<std::uint32_t>(Skel.Params.size()));
-                for (const auto& Param : Skel.Params)
+                P.writeULEB32(static_cast<std::uint32_t>(DefaultArgRefs.size()));
+                for (const LocalRef DRef : DefaultArgRefs)
                 {
-                    P.writeLocalRef(Param.HasDefault ? AstBodyRef : LocalRef::null());
+                    P.writeLocalRef(DRef);
                 }
-                P.writeULEB32(0U);
+                if (Skel.WhereAst != nullptr && !Skel.WhereAst->Items.empty())
+                {
+                    P.writeULEB32(static_cast<std::uint32_t>(Skel.WhereAst->Items.size()));
+                    for (const auto& WItem : Skel.WhereAst->Items)
+                    {
+                        P.writeLocalRef(encodeStandaloneExpr(WItem.Predicate, Header.Origin.Source, Skel.OriginModule, Header.InheritedAllowLintMask));
+                        P.writeBool(WItem.PackExpansion.has_value());
+                        LocalRef PackOrigRef = LocalRef::null();
+                        if (WItem.PackExpansion.has_value())
+                        {
+                            const core::SourceId PSrc = WItem.PackExpansion->Source.valid() ? WItem.PackExpansion->Source : Header.Origin.Source;
+                            const core::SourceRange PSp = WItem.PackExpansion->Span.isValid() ? WItem.PackExpansion->Span : WItem.Span;
+                            PackOrigRef = internTokenOrigin(PSrc, PSp, WItem.PackExpansion->PrePruneOrdinal, Skel.OriginModule, Skel.OriginModule);
+                        }
+                        P.writeLocalRef(PackOrigRef);
+                    }
+                }
+                else
+                {
+                    P.writeULEB32(0U);
+                }
                 P.writeLocalRef(LocalRef::null());
-                P.writeLocalRef(LocalRef::null());
+                P.writeLocalRef(BindTableRef);
                 P.writeULEB32(static_cast<std::uint32_t>(Skel.VisibleExtensionsAtDef.size()));
                 for (const hir::DefId ExtDef : Skel.VisibleExtensionsAtDef)
                 {
@@ -1330,9 +1868,67 @@ namespace ink::inkmeta
                 }
                 P.writeULEB32(0U);
                 P.writeULEB32(0U);
-                P.writeLocalRef(LocalRef::null());
+                P.writeLocalRef(ShapeRef);
                 P.writeLocalRef(AstBodyRef);
                 return addRecord(MetaSectionKind::Templates, MetaRecordKind::TemplateHeaderRecord, P.bytes());
+            }
+
+            LocalRef encodeStandaloneTypeNode(const frontend::ast::TypeNode* TypeNodePtr, core::SourceId Source, sema::ModuleId ModId, std::uint64_t InheritedLintMask)
+            {
+                if (TypeNodePtr == nullptr)
+                {
+                    return LocalRef::null();
+                }
+                wire::EncodedAstTable Table;
+                wire::AstEncodeCallbacks AstCb = makeAstEncodeCallbacks(ModId);
+                auto RootOrd = wire::encodeAstType(TypeNodePtr, Source, Table, AstCb);
+                if (!RootOrd)
+                {
+                    noteError(std::move(RootOrd.error()));
+                    return LocalRef::null();
+                }
+                const auto* Mod = Session.getModule(ModId);
+                RecordPayloadWriter P;
+                P.writeLocalRef(internString(Mod ? Mod->canonicalPath() : std::string_view{}));
+                P.writeU64LE(InheritedLintMask);
+                P.writeFramedString("TypeNode");
+                P.writeULEB32(*RootOrd);
+                P.writeULEB32(static_cast<std::uint32_t>(Table.Nodes.size()));
+                for (const auto& N : Table.Nodes)
+                {
+                    wire::writeWireNode(P, N, AstCb.InternString, AstCb.InternBlob);
+                }
+                P.writeLocalRef(internTokenOrigin(Source, TypeNodePtr->getSourceRange(), frontend::tokenizer::Token::InvalidPrePruneOrdinal, ModId, ModId));
+                return addRecord(MetaSectionKind::Bodies, MetaRecordKind::StandaloneSyntaxExpr, P.bytes());
+            }
+
+            LocalRef encodeStandaloneAttrItem(const frontend::ast::AttrItem* Item, core::SourceId Source, sema::ModuleId ModId, std::uint64_t InheritedLintMask)
+            {
+                if (Item == nullptr)
+                {
+                    return LocalRef::null();
+                }
+                wire::EncodedAstTable Table;
+                wire::AstEncodeCallbacks AstCb = makeAstEncodeCallbacks(ModId);
+                auto RootOrd = wire::encodeAstAttrItem(*Item, Source, Table, AstCb);
+                if (!RootOrd)
+                {
+                    noteError(std::move(RootOrd.error()));
+                    return LocalRef::null();
+                }
+                const auto* Mod = Session.getModule(ModId);
+                RecordPayloadWriter P;
+                P.writeLocalRef(internString(Mod ? Mod->canonicalPath() : std::string_view{}));
+                P.writeU64LE(InheritedLintMask);
+                P.writeFramedString("AttrItem");
+                P.writeULEB32(*RootOrd);
+                P.writeULEB32(static_cast<std::uint32_t>(Table.Nodes.size()));
+                for (const auto& N : Table.Nodes)
+                {
+                    wire::writeWireNode(P, N, AstCb.InternString, AstCb.InternBlob);
+                }
+                P.writeLocalRef(internTokenOrigin(Source, Item->Span, frontend::tokenizer::Token::InvalidPrePruneOrdinal, ModId, ModId));
+                return addRecord(MetaSectionKind::Bodies, MetaRecordKind::StandaloneSyntaxExpr, P.bytes());
             }
 
             LocalRef encodeStandaloneExpr(const frontend::ast::Expr* ExprNode, core::SourceId Source, sema::ModuleId ModId, std::uint64_t InheritedLintMask)
@@ -1455,7 +2051,7 @@ namespace ink::inkmeta
                     PP.writeBool(Param.IsForward);
                     PP.writeBool(Param.IsPack);
                     PP.writeLocalRef(Param.Type.valid() ? encodeType(Param.Type) : LocalRef::null());
-                    PP.writeLocalRef(LocalRef::null());
+                    PP.writeLocalRef(Param.TypeSyntax != nullptr ? encodeStandaloneTypeNode(Param.TypeSyntax, Header.Origin.Source, sema::ModuleId{Header.Def.ModuleIndex}, Header.InheritedAllowLintMask) : LocalRef::null());
                     PP.writeLocalRef(Param.DefaultAst != nullptr ? encodeStandaloneExpr(Param.DefaultAst, Header.Origin.Source, sema::ModuleId{Header.Def.ModuleIndex}, Header.InheritedAllowLintMask) : LocalRef::null());
                     PP.writeLocalRef(LocalRef::null());
                     PP.writeLocalRef(LocalRef::null());
@@ -1545,7 +2141,19 @@ namespace ink::inkmeta
                 const auto CtVal = Session.findComptimeConstVal(Header.Def, nullptr);
                 P.writeLocalRef(MatInit && MatInit->valid() ? encodeConstVal(*MatInit) : LocalRef::null());
                 P.writeLocalRef(CtVal && CtVal->valid() ? encodeConstVal(*CtVal) : LocalRef::null());
-                P.writeLocalRef(LocalRef::null());
+                LocalRef DynBodyRef = LocalRef::null();
+                if (GlobalInfo != nullptr && GlobalInfo->DynamicInitBody != nullptr && GlobalInfo->DynamicInitBody->CoroutinePlan == nullptr)
+                {
+                    if (auto EncDyn = encodeHirEvalBodyRecord(*GlobalInfo->DynamicInitBody))
+                    {
+                        DynBodyRef = *EncDyn;
+                    }
+                    else
+                    {
+                        noteError(std::move(EncDyn.error()));
+                    }
+                }
+                P.writeLocalRef(DynBodyRef);
                 return addRecord(MetaSectionKind::Decls, MetaRecordKind::VarDetail, P.bytes());
             }
 
@@ -1716,7 +2324,7 @@ namespace ink::inkmeta
                 return addRecord(MetaSectionKind::Attributes, MetaRecordKind::AttributeDefRecord, P.bytes());
             }
 
-            LocalRef encodeDecoratorDef(const sema::DecoratorDef& Def)
+            LocalRef encodeDecoratorDef(const sema::DecoratorDef& Def, LocalRef TemplateRef, LocalRef EvalBodyRef)
             {
                 RecordPayloadWriter P;
                 writeEntityRef(P, Def.DecoratorDefId);
@@ -1726,19 +2334,21 @@ namespace ink::inkmeta
                 {
                     P.writeU64LE(Def.TargetMaskByScope[I]);
                 }
-                P.writeLocalRef(LocalRef::null());
+                P.writeLocalRef(TemplateRef);
                 P.writeLocalRef(Def.FirstParamType.valid() ? encodeType(Def.FirstParamType) : LocalRef::null());
                 P.writeLocalRef(Def.ReturnType.valid() ? encodeType(Def.ReturnType) : LocalRef::null());
                 P.writeLocalRef(LocalRef::null());
-                P.writeLocalRef(LocalRef::null());
+                P.writeLocalRef(EvalBodyRef);
+                P.writeULEB32(0U);
                 return addRecord(MetaSectionKind::Attributes, MetaRecordKind::DecoratorDefRecord, P.bytes());
             }
 
-            LocalRef encodeAppliedAttr(const sema::AppliedAttribute& Attr)
+            LocalRef encodeAppliedAttr(const sema::AppliedAttribute& Attr, sema::ModuleId OwnerMod = {}, std::uint64_t InheritedLintMask = 0ULL)
             {
                 RecordPayloadWriter P;
                 writeEntityRef(P, Attr.AttrDefId);
                 P.writeLocalRef(encodeInstance(Attr.AttrInstanceKey));
+                P.writeULEB32(Attr.MountOrdinal);
                 P.writeFramedString(wire::builtinAttrKindName(Attr.BuiltinKind));
                 P.writeFramedString(wire::attrRetentionKindName(Attr.Retention));
                 P.writeBool(Attr.IsEvaluated);
@@ -1756,7 +2366,13 @@ namespace ink::inkmeta
                     P.writeLocalRef(SlotRef);
                 }
                 P.writeLocalRef(Attr.MaterializedRuntimeTagVal.valid() ? encodeConstVal(Attr.MaterializedRuntimeTagVal) : LocalRef::null());
-                P.writeLocalRef(internTokenOrigin(Attr.Source, Attr.Span, frontend::tokenizer::Token::InvalidPrePruneOrdinal));
+                P.writeLocalRef(Attr.RawAstItem != nullptr ? encodeStandaloneAttrItem(Attr.RawAstItem, Attr.Source, OwnerMod, InheritedLintMask) : LocalRef::null());
+                P.writeULEB32(static_cast<std::uint32_t>(Attr.RawLintIdentifiers.size()));
+                for (const auto& LintId : Attr.RawLintIdentifiers)
+                {
+                    P.writeLocalRef(internString(core::NamePool::instance().text(LintId.Name)));
+                }
+                P.writeLocalRef(internTokenOrigin(Attr.Source, Attr.Span, frontend::tokenizer::Token::InvalidPrePruneOrdinal, OwnerMod, OwnerMod));
                 return addRecord(MetaSectionKind::Attributes, MetaRecordKind::AppliedAttrRecord, P.bytes());
             }
 
@@ -2094,10 +2710,19 @@ namespace ink::inkmeta
                 {
                     RecordPayloadWriter EP;
                     const hir::TypeId OwnerType = Header->OwnerDef.valid() ? Session.typeTable().findNominal(Header->OwnerDef).value_or(hir::TypeId{}) : hir::TypeId{};
+                    bool IsSignedEnum = false;
+                    if (OwnerType.valid())
+                    {
+                        if (const auto* NomInfo = Session.layoutTable().findNominalInfo(OwnerType); NomInfo != nullptr && NomInfo->EnumTagType.valid())
+                        {
+                            const auto& TagEntry = Session.typeTable().get(NomInfo->EnumTagType);
+                            IsSignedEnum = (TagEntry.Kind == hir::SemTypeKind::Int || TagEntry.Kind == hir::SemTypeKind::ISize);
+                        }
+                    }
                     EP.writeLocalRef(OwnerType.valid() ? State.encodeType(OwnerType) : LocalRef::null());
                     EP.writeBool(VarDetail->HasExplicitValue);
-                    EP.writeLocalRef(LocalRef::null());
-                    EP.writeBool(false);
+                    EP.writeLocalRef(VarDetail->DiscriminantExprAst != nullptr ? State.encodeStandaloneExpr(VarDetail->DiscriminantExprAst, Header->Origin.Source, ModId, Header->InheritedAllowLintMask) : LocalRef::null());
+                    EP.writeBool(IsSignedEnum);
                     const auto Words = VarDetail->Discriminant.words();
                     const std::uint32_t ByteCount = std::max<std::uint32_t>(1U, (VarDetail->Discriminant.bitWidth() + 7U) / 8U);
                     std::array<std::uint8_t, 32> Raw{};
@@ -2114,13 +2739,26 @@ namespace ink::inkmeta
             {
                 if (const auto* ExtDetail = Session.findValidatedExtend(Def))
                 {
+                    const auto* ExtMod = Session.getModule(ModId);
                     RecordPayloadWriter XP;
-                    XP.writeLocalRef(State.ModuleHeaderRefs.at(ModId.Index));
+                    XP.writeLocalRef(State.internString(ExtMod ? ExtMod->canonicalPath() : std::string_view{}));
                     XP.writeULEB32(0U);
-                    XP.writeLocalRef(LocalRef::null());
+                    XP.writeLocalRef(ExtDetail->TargetPattern != nullptr ? State.encodeStandaloneTypeNode(ExtDetail->TargetPattern, Header->Origin.Source, ModId, Header->InheritedAllowLintMask) : LocalRef::null());
                     XP.writeLocalRef(ExtDetail->ConcreteTargetType.valid() ? State.encodeType(ExtDetail->ConcreteTargetType) : LocalRef::null());
                     XP.writeFramedBytes(ExtDetail->StructuralTargetKey);
                     XP.writeLocalRef(TemplateRef);
+                    if (const auto* ExtCont = Session.findExpandedContainer(Def, nullptr))
+                    {
+                        XP.writeULEB32(static_cast<std::uint32_t>(ExtCont->OrderedDecls.size()));
+                        for (const hir::DefId MDef : ExtCont->OrderedDecls)
+                        {
+                            State.writeEntityRef(XP, MDef);
+                        }
+                    }
+                    else
+                    {
+                        XP.writeULEB32(0U);
+                    }
                     DetailRef = State.addRecord(MetaSectionKind::Decls, MetaRecordKind::ExtendDetail, XP.bytes());
                 }
             }
@@ -2135,7 +2773,17 @@ namespace ink::inkmeta
             {
                 if (const auto* DDef = Session.findDecoratorDef(Def))
                 {
-                    DetailRef = State.encodeDecoratorDef(*DDef);
+                    LocalRef DecoEvalRef = LocalRef::null();
+                    if (const auto BodyIt = EvalBodiesByDef.find(Def.packed()); BodyIt != EvalBodiesByDef.end() && BodyIt->second != nullptr)
+                    {
+                        auto BRes = State.encodeHirEvalBodyRecord(*BodyIt->second);
+                        if (!BRes)
+                        {
+                            return std::unexpected(std::move(BRes.error()));
+                        }
+                        DecoEvalRef = *BRes;
+                    }
+                    DetailRef = State.encodeDecoratorDef(*DDef, TemplateRef, DecoEvalRef);
                 }
             }
 
@@ -2143,7 +2791,7 @@ namespace ink::inkmeta
             AppliedRefs.reserve(Header->AppliedAttrs.size());
             for (const auto& App : Header->AppliedAttrs)
             {
-                AppliedRefs.push_back(State.encodeAppliedAttr(App));
+                AppliedRefs.push_back(State.encodeAppliedAttr(App, ModId, Header->InheritedAllowLintMask));
             }
 
             std::vector<std::uint8_t> StableKey = State.TypeKeys.encodeStableDeclKey(Def);
@@ -2201,7 +2849,19 @@ namespace ink::inkmeta
             DP.writeLocalRef(DetailRef);
             DP.writeLocalRef(TemplateRef);
             DP.writeLocalRef(LocalRef::null());
-            DP.writeU64LE(0ULL);
+            // Deterministic non-zero ContentVersion hash over declaration header + detail/template identity.
+            const core::Sha256Digest DeclSha = core::sha256(DP.bytes());
+            std::uint64_t ContentVer = 0ULL;
+            for (std::size_t B = 0U; B < 8U; ++B)
+            {
+                ContentVer |= static_cast<std::uint64_t>(DeclSha[B]) << (B * 8U);
+            }
+            if (ContentVer == 0ULL)
+            {
+                ContentVer = 1ULL;
+            }
+            State.DeclContentVersions.emplace(Def.packed(), ContentVer);
+            DP.writeU64LE(ContentVer);
             State.fillRecord(DeclSlot, MetaRecordKind::DeclHeader, DP.bytes());
         }
 
@@ -2238,6 +2898,7 @@ namespace ink::inkmeta
 
         if (CompileOutput.Reachability)
         {
+            // 1. Function, StaticField, and InstanceGlobal ODR digests + RuntimeSymbol emission.
             for (const auto& Plan : CompileOutput.Reachability->symbolPlans())
             {
                 const auto* Header = Session.findLoadedDeclHeader(Plan.Def);
@@ -2245,25 +2906,50 @@ namespace ink::inkmeta
                 {
                     continue;
                 }
-                const bool IsFunc = (Header->Kind == sema::SemDeclKind::Function || Header->Kind == sema::SemDeclKind::Method || Header->Kind == sema::SemDeclKind::ExplicitInterfaceImplMethod || Header->Kind == sema::SemDeclKind::Closure);
+                const bool IsFunc = (Header->Kind == sema::SemDeclKind::Function || Header->Kind == sema::SemDeclKind::Method || Header->Kind == sema::SemDeclKind::ExplicitInterfaceImplMethod || Header->Kind == sema::SemDeclKind::Closure || Header->Kind == sema::SemDeclKind::Constructor || Header->Kind == sema::SemDeclKind::InitHookMethod || Header->Kind == sema::SemDeclKind::DeinitMethod);
                 if (IsFunc && Plan.EmitRuntimeMachineCode && Plan.Linkage == sema::MachineLinkageKind::LinkOnceOdr)
                 {
                     if (const auto* Body = CompileOutput.Reachability->findBody({Plan.Def, Plan.InstanceKey, Plan.WrapLayerDepth, Plan.SynthTag}))
                     {
                         const std::vector<std::uint8_t> TargetKey = Mangler.buildFunctionPayload(Plan.Def, Plan.InstanceKey, Plan.WrapLayerDepth, Plan.SynthTag);
                         const std::vector<std::uint8_t> Summary = wire::projectHirBodyForOdr(*Body, Session, State.TypeKeys);
-                        OdrSummaries.emplace(std::make_pair(std::string("Func"), TargetKey), Summary);
+                        OdrSummaries.emplace(std::make_pair(std::string("Function"), TargetKey), Summary);
                     }
                 }
-                if (Plan.Linkage != sema::MachineLinkageKind::LocalInternal && Plan.WrapLayerDepth == 0U && Plan.SynthTag == hir::SynthLifecycleTag::None)
+                if (!IsFunc && Plan.Linkage == sema::MachineLinkageKind::LinkOnceOdr)
+                {
+                    if (const auto* Global = CompileOutput.Reachability->findGlobal({Plan.Def, Plan.InstanceKey}))
+                    {
+                        const std::string EntityKind = (Header->Kind == sema::SemDeclKind::StaticField) ? "StaticField" : "InstanceGlobal";
+                        const std::vector<std::uint8_t> TargetKey = Mangler.buildGlobalVarPayload(Plan.Def, Plan.InstanceKey, Global->DirectFieldOrdinal);
+                        RecordPayloadWriter SumW;
+                        SumW.writeFramedBytes(State.TypeKeys.encodeType(Global->Type).Bytes);
+                        SumW.writeULEB128(Global->ExplicitAlign);
+                        SumW.writeFramedString(wire::globalInitKindName(Global->InitKind));
+                        SumW.writeBool(Global->IsConst);
+                        SumW.writeBool(Global->HasInteriorMutability);
+                        SumW.writeBool(Global->NeedsExitDestructor);
+                        if (Global->DynamicInitBody != nullptr)
+                        {
+                            SumW.writeBool(true);
+                            SumW.writeFramedBytes(wire::projectHirBodyForOdr(*Global->DynamicInitBody, Session, State.TypeKeys));
+                        }
+                        else
+                        {
+                            SumW.writeBool(false);
+                        }
+                        OdrSummaries.emplace(std::make_pair(EntityKind, TargetKey), SumW.takeBytes());
+                    }
+                }
+                if (Plan.Linkage != sema::MachineLinkageKind::LocalInternal)
                 {
                     if (IsFunc)
                     {
-                        const auto* Body = CompileOutput.Reachability->findBody({Plan.Def, Plan.InstanceKey, 0U, hir::SynthLifecycleTag::None});
+                        const auto* Body = CompileOutput.Reachability->findBody({Plan.Def, Plan.InstanceKey, Plan.WrapLayerDepth, Plan.SynthTag});
                         const auto* Detail = Body != nullptr ? nullptr : Session.findFunctionDetail(Plan.Def, Plan.InstanceKey);
                         if (Body != nullptr || Detail != nullptr)
                         {
-                            const sema::MangledSymbol Mangled = Mangler.mangleFunctionSymbol(Plan.Def, Plan.InstanceKey, 0U, hir::SynthLifecycleTag::None);
+                            const sema::MangledSymbol Mangled = Mangler.mangleFunctionSymbol(Plan.Def, Plan.InstanceKey, Plan.WrapLayerDepth, Plan.SynthTag);
                             if (!Mangled.empty() && EmittedRuntimeSyms.insert(Mangled.Name).second)
                             {
                                 const hir::SemFuncSig& Sig = Body != nullptr ? Body->Signature : Detail->Signature.CanonicalSig;
@@ -2285,26 +2971,144 @@ namespace ink::inkmeta
                             }
                         }
                     }
-                    else if (const auto* Global = CompileOutput.Reachability->findGlobal({Plan.Def, Plan.InstanceKey}))
+                    else if (Plan.WrapLayerDepth == 0U && Plan.SynthTag == hir::SynthLifecycleTag::None)
                     {
-                        const sema::MangledSymbol Mangled = Mangler.mangleGlobalVarSymbol(Plan.Def, Plan.InstanceKey, Global->DirectFieldOrdinal);
-                        if (!Mangled.empty() && EmittedRuntimeSyms.insert(Mangled.Name).second)
+                        if (const auto* Global = CompileOutput.Reachability->findGlobal({Plan.Def, Plan.InstanceKey}))
                         {
-                            RecordPayloadWriter RP;
-                            State.writeEntityRef(RP, Plan.Def);
-                            RP.writeLocalRef(State.encodeInstance(Plan.InstanceKey));
-                            RP.writeFramedString(runtimeSymbolKindName(RuntimeSymbolKind::GlobalVar));
-                            RP.writeFramedString(wire::machineLinkageKindName(Plan.Linkage));
-                            RP.writeFramedString(runtimeFfiDirectionName(RuntimeFfiDirection::None));
-                            RP.writeLocalRef(LocalRef::null());
-                            RP.writeLocalRef(State.internString(Mangled.Name));
-                            RP.writeLocalRef(State.encodeType(Global->Type));
-                            RP.writeLocalRef(LocalRef::null());
-                            RP.writeBool(true);
-                            RP.writeBool(Global->IsConst);
-                            RP.writeBool(Global->IsConst);
-                            RP.writeBool(false);
-                            (void)State.addRecord(MetaSectionKind::Symbols, MetaRecordKind::RuntimeSymbol, RP.bytes());
+                            const sema::MangledSymbol Mangled = Mangler.mangleGlobalVarSymbol(Plan.Def, Plan.InstanceKey, Global->DirectFieldOrdinal);
+                            if (!Mangled.empty() && EmittedRuntimeSyms.insert(Mangled.Name).second)
+                            {
+                                RecordPayloadWriter RP;
+                                State.writeEntityRef(RP, Plan.Def);
+                                RP.writeLocalRef(State.encodeInstance(Plan.InstanceKey));
+                                RP.writeFramedString(runtimeSymbolKindName(RuntimeSymbolKind::GlobalVar));
+                                RP.writeFramedString(wire::machineLinkageKindName(Plan.Linkage));
+                                RP.writeFramedString(runtimeFfiDirectionName(RuntimeFfiDirection::None));
+                                RP.writeLocalRef(LocalRef::null());
+                                RP.writeLocalRef(State.internString(Mangled.Name));
+                                RP.writeLocalRef(State.encodeType(Global->Type));
+                                RP.writeLocalRef(LocalRef::null());
+                                RP.writeBool(true);
+                                RP.writeBool(Global->IsConst);
+                                RP.writeBool(Global->IsConst);
+                                RP.writeBool(false);
+                                (void)State.addRecord(MetaSectionKind::Symbols, MetaRecordKind::RuntimeSymbol, RP.bytes());
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Closure forwarding stub ODR digests & RuntimeSymbols.
+            for (const auto& CPlan : CompileOutput.Reachability->closureEntryPlans())
+            {
+                const std::string MangledName = Mangler.mangleClosureEntry(CPlan.Key);
+                if (!MangledName.empty() && EmittedRuntimeSyms.insert(MangledName).second)
+                {
+                    RecordPayloadWriter RP;
+                    State.writeEntityRef(RP, CPlan.CallTarget);
+                    RP.writeLocalRef(State.encodeInstance(CPlan.CallInstance));
+                    RP.writeFramedString(runtimeSymbolKindName(RuntimeSymbolKind::ClosureEntry));
+                    RP.writeFramedString(wire::machineLinkageKindName(CPlan.Linkage));
+                    RP.writeFramedString(runtimeFfiDirectionName(RuntimeFfiDirection::None));
+                    RP.writeLocalRef(LocalRef::null());
+                    RP.writeLocalRef(State.internString(MangledName));
+                    RP.writeLocalRef(State.encodeType(CPlan.Key.TargetFuncType));
+                    RP.writeLocalRef(State.encodeType(CPlan.Key.ClosureType));
+                    RP.writeBool(false);
+                    RP.writeBool(false);
+                    RP.writeBool(false);
+                    (void)State.addRecord(MetaSectionKind::Symbols, MetaRecordKind::RuntimeSymbol, RP.bytes());
+                }
+                if (CPlan.Linkage == sema::MachineLinkageKind::LinkOnceOdr)
+                {
+                    RecordPayloadWriter KeyW;
+                    KeyW.writeFramedString("ClosureEntry");
+                    KeyW.writeFramedBytes(State.TypeKeys.encodeType(CPlan.Key.ClosureType).Bytes);
+                    KeyW.writeFramedBytes(State.TypeKeys.encodeType(CPlan.Key.TargetFuncType).Bytes);
+                    RecordPayloadWriter SumW;
+                    SumW.writeFramedBytes(State.TypeKeys.encodeDeclPath(CPlan.CallTarget, CPlan.CallInstance));
+                    SumW.writeFramedBytes(State.TypeKeys.encodeType(CPlan.Key.ClosureType).Bytes);
+                    SumW.writeFramedBytes(State.TypeKeys.encodeType(CPlan.Key.TargetFuncType).Bytes);
+                    OdrSummaries.emplace(std::make_pair(std::string("Function"), KeyW.takeBytes()), SumW.takeBytes());
+                }
+            }
+
+            // 3. Shared Type, VTable, and InterfaceTable ODR digests (schema.md#arch-inkmeta-link).
+            for (const hir::TypeId SharedTy : CompileOutput.Reachability->sharedTypes())
+            {
+                const std::vector<std::uint8_t> TypeKeyBytes = State.TypeKeys.encodeType(SharedTy).Bytes;
+                RecordPayloadWriter TypeSumW;
+                TypeSumW.writeFramedBytes(TypeKeyBytes);
+                if (const auto* Layout = Session.findComputedLayout(SharedTy))
+                {
+                    TypeSumW.writeBool(true);
+                    TypeSumW.writeULEB128(Layout->ByteSize);
+                    TypeSumW.writeULEB128(Layout->ByteAlign);
+                    TypeSumW.writeULEB128(Layout->RequiredAlign);
+                    TypeSumW.writeBool(Layout->IsPacked);
+                    TypeSumW.writeBool(Layout->IsReprC);
+                    TypeSumW.writeBool(Layout->IsUnion);
+                    TypeSumW.writeULEB32(static_cast<std::uint32_t>(Layout->Fields.size()));
+                    for (const auto& F : Layout->Fields)
+                    {
+                        TypeSumW.writeFramedBytes(State.TypeKeys.encodeType(F.FieldType).Bytes);
+                        TypeSumW.writeULEB128(F.ByteOffset);
+                        TypeSumW.writeULEB128(F.ByteSize);
+                        TypeSumW.writeULEB128(F.EffectiveAlign);
+                    }
+                }
+                else
+                {
+                    TypeSumW.writeBool(false);
+                }
+                if (const auto* NomInfo = Session.layoutTable().findNominalInfo(SharedTy))
+                {
+                    TypeSumW.writeBool(true);
+                    TypeSumW.writeBool(NomInfo->IsUnion);
+                    TypeSumW.writeULEB32(static_cast<std::uint32_t>(NomInfo->Fields.size()));
+                    for (const auto& FM : NomInfo->Fields)
+                    {
+                        TypeSumW.writeFramedString(core::NamePool::instance().text(FM.Name));
+                        TypeSumW.writeFramedBytes(State.TypeKeys.encodeType(FM.FieldType).Bytes);
+                    }
+                }
+                else
+                {
+                    TypeSumW.writeBool(false);
+                }
+                OdrSummaries.emplace(std::make_pair(std::string("Type"), TypeKeyBytes), TypeSumW.takeBytes());
+
+                if (const auto* VT = Session.layoutTable().findClassVTable(SharedTy))
+                {
+                    RecordPayloadWriter VTSumW;
+                    VTSumW.writeFramedBytes(TypeKeyBytes);
+                    VTSumW.writeULEB32(static_cast<std::uint32_t>(VT->MethodSlots.size()));
+                    for (const auto& M : VT->MethodSlots)
+                    {
+                        VTSumW.writeFramedBytes(State.TypeKeys.encodeDeclPath(M.MethodDef, M.InstanceKey));
+                    }
+                    OdrSummaries.emplace(std::make_pair(std::string("VTable"), TypeKeyBytes), VTSumW.takeBytes());
+                }
+                if (const auto* Hier = Session.findNominalHierarchy(SharedTy))
+                {
+                    for (const hir::TypeId IfaceTy : Hier->AllInterfaces)
+                    {
+                        if (const auto* IT = Session.layoutTable().findInterfaceTable(SharedTy, IfaceTy))
+                        {
+                            RecordPayloadWriter ITKeyW;
+                            ITKeyW.writeFramedBytes(TypeKeyBytes);
+                            ITKeyW.writeFramedBytes(State.TypeKeys.encodeType(IfaceTy).Bytes);
+                            RecordPayloadWriter ITSumW;
+                            ITSumW.writeFramedBytes(TypeKeyBytes);
+                            ITSumW.writeFramedBytes(State.TypeKeys.encodeType(IfaceTy).Bytes);
+                            ITSumW.writeULEB32(static_cast<std::uint32_t>(IT->MethodImplSlots.size()));
+                            for (const auto& Slot : IT->MethodImplSlots)
+                            {
+                                ITSumW.writeFramedBytes(State.TypeKeys.encodeDeclPath(Slot.ImplMethod.MethodDef, Slot.ImplMethod.InstanceKey));
+                                ITSumW.writeBool(Slot.IsAdoptedDefault);
+                            }
+                            OdrSummaries.emplace(std::make_pair(std::string("InterfaceTable"), ITKeyW.takeBytes()), ITSumW.takeBytes());
                         }
                     }
                 }
@@ -2351,6 +3155,13 @@ namespace ink::inkmeta
                 RecordPayloadWriter DynP;
                 DynP.writeLocalRef(State.internString(HirMod->canonicalPath()));
                 DynP.writeLocalRef(State.internString(Mangler.mangleModuleDynamicGlobalInit(ModId)));
+                DynP.writeULEB32(static_cast<std::uint32_t>(HirMod->dynamicInitEntries().size()));
+                for (const auto& Entry : HirMod->dynamicInitEntries())
+                {
+                    State.writeEntityRef(DynP, Entry.TargetDecl);
+                    DynP.writeLocalRef(LocalRef::null());
+                    DynP.writeULEB32(Entry.ExpandedOrder);
+                }
                 const LocalRef DynRef = State.addRecord(MetaSectionKind::Symbols, MetaRecordKind::ModuleDynamicGlobalInit, DynP.bytes());
                 State.DynamicInitByModule.emplace(ModId.Index, DynRef);
             }
@@ -2376,9 +3187,22 @@ namespace ink::inkmeta
                 State.writeEntityRef(ExP, Glob.GlobalDef);
                 ExP.writeLocalRef(State.encodeInstance(Glob.HostInstanceKey));
                 ExP.writeLocalRef(State.internString(HirMod->canonicalPath()));
+                const bool IsAllocator = Header != nullptr && Header->DecodedAttrs != nullptr && Header->DecodedAttrs->IsGlobalAllocator;
                 const bool IsStaticField = (Header != nullptr && Header->Kind == sema::SemDeclKind::StaticField);
-                ExP.writeFramedString(wire::staticExitGroupName(IsStaticField ? core::ProgramStaticExitDesc::Group::StaticField : core::ProgramStaticExitDesc::Group::Global));
-                const std::vector<std::uint8_t> OwnerPath = (IsStaticField && Header->OwnerDef.valid()) ? State.TypeKeys.encodeDeclPath(Header->OwnerDef, Glob.HostInstanceKey) : std::vector<std::uint8_t>{};
+                const auto ExitGroup = IsAllocator ? core::ProgramStaticExitDesc::Group::Allocator : (IsStaticField ? core::ProgramStaticExitDesc::Group::StaticField : (Glob.HostInstanceKey != nullptr ? core::ProgramStaticExitDesc::Group::InstanceGlobal : core::ProgramStaticExitDesc::Group::Global));
+                ExP.writeFramedString(wire::staticExitGroupName(ExitGroup));
+                std::vector<std::uint8_t> OwnerPath;
+                if (IsStaticField && Header->OwnerDef.valid())
+                {
+                    if (const auto OwnerNomTy = Session.typeTable().findNominal(Header->OwnerDef, Glob.HostInstanceKey))
+                    {
+                        OwnerPath = State.TypeKeys.encodeType(*OwnerNomTy).Bytes;
+                    }
+                    else
+                    {
+                        OwnerPath = State.TypeKeys.encodeDeclPath(Header->OwnerDef, Glob.HostInstanceKey);
+                    }
+                }
                 ExP.writeFramedBytes(OwnerPath);
                 ExP.writeULEB32(IsStaticField ? Glob.DirectFieldOrdinal : (Header ? Header->ExpandedOrder : 0U));
                 ExP.writeLocalRef(State.internString(Mangler.mangleGlobalVar(Glob.GlobalDef, Glob.HostInstanceKey, Glob.DirectFieldOrdinal)));
@@ -2627,9 +3451,29 @@ namespace ink::inkmeta
                         {
                             Flags |= 0x02U;
                         }
+                        if (const auto* EHdr = Session.findLoadedDeclHeader(E.Def))
+                        {
+                            if (EHdr->Kind == sema::SemDeclKind::GlobalVar || EHdr->Kind == sema::SemDeclKind::StaticField || EHdr->Kind == sema::SemDeclKind::Field || EHdr->Kind == sema::SemDeclKind::LocalVar)
+                            {
+                                Flags |= 0x04U;
+                            }
+                            if (EHdr->IsComptime)
+                            {
+                                const auto* VDet = Session.findVarDetail(E.Def, nullptr);
+                                if (VDet != nullptr && VDet->Mutability == frontend::ast::MutabilityKind::Var)
+                                {
+                                    Flags |= 0x10U;
+                                }
+                                else
+                                {
+                                    Flags |= 0x08U;
+                                }
+                            }
+                        }
                         SP.writeU8(Flags);
                     }
                 }
+                SP.writeULEB32(0U);
                 RootScopeRef = State.addRecord(MetaSectionKind::Modules, MetaRecordKind::LexicalScope, SP.bytes());
             }
 
@@ -2850,10 +3694,27 @@ namespace ink::inkmeta
         if (Inputs == nullptr || Inputs->IncludeDependenciesSection)
         {
             State.writeBuildInputsRecord(Backend, Inputs, CommittedWarnings);
+            // Emit ItemContentVersion records for every package declaration (schema.md#arch-inkmeta-dep-mapping).
+            for (const auto& [ModId, Def] : AllPackageDecls)
+            {
+                const auto VIt = State.DeclContentVersions.find(Def.packed());
+                if (VIt == State.DeclContentVersions.end())
+                {
+                    continue;
+                }
+                RecordPayloadWriter IVP;
+                State.writeEntityRef(IVP, Def);
+                IVP.writeU64LE(VIt->second);
+                (void)State.addRecord(MetaSectionKind::Dependencies, MetaRecordKind::ItemContentVersion, IVP.bytes());
+            }
+            // Emit ExternalFileDepRecord records and keep track of their LocalRefs for QueryResultDepRecord.
+            std::unordered_map<std::uint64_t, LocalRef> FileDepRefByModAndIdx;
             for (const sema::ModuleId ModId : SortedModules)
             {
-                for (const auto& Dep : Session.sandboxFileReader().recordedDeps(ModId))
+                const auto Recorded = Session.sandboxFileReader().recordedDeps(ModId);
+                for (std::size_t FileIdx = 0U; FileIdx < Recorded.size(); ++FileIdx)
                 {
+                    const auto& Dep = Recorded[FileIdx];
                     RecordPayloadWriter FP;
                     const auto* Base = Session.getModule(Dep.BaseModule);
                     const auto* Consumer = Session.getModule(ModId);
@@ -2872,8 +3733,110 @@ namespace ink::inkmeta
                     {
                         FP.writeSha256(Dep.ContentSha256);
                     }
-                    (void)State.addRecord(MetaSectionKind::Dependencies, MetaRecordKind::ExternalFileDepRecord, FP.bytes());
+                    const LocalRef FRef = State.addRecord(MetaSectionKind::Dependencies, MetaRecordKind::ExternalFileDepRecord, FP.bytes());
+                    FileDepRefByModAndIdx[(static_cast<std::uint64_t>(ModId.Index) << 32U) | static_cast<std::uint64_t>(FileIdx)] = FRef;
                 }
+            }
+            // Emit QueryResultDepRecord for committed queries with complete dependency records.
+            for (const auto& [QKey, Edges] : Session.queryEngine().allDependencies())
+            {
+                if (!Session.queryEngine().dependenciesComplete(QKey))
+                {
+                    continue;
+                }
+                const auto Probes = Session.queryEngine().lookupProbesOf(QKey);
+                const auto FileReads = Session.queryEngine().fileReadsOf(QKey);
+                if (Edges.empty() && Probes.empty() && FileReads.empty())
+                {
+                    continue;
+                }
+                RecordPayloadWriter QP;
+                QP.writeFramedString(wire::queryKindName(QKey.Kind));
+                QP.writeBool(QKey.TargetDef.valid());
+                if (QKey.TargetDef.valid())
+                {
+                    State.writeEntityRef(QP, QKey.TargetDef);
+                }
+                QP.writeLocalRef(QKey.TargetType.valid() ? State.encodeType(QKey.TargetType) : LocalRef::null());
+                QP.writeLocalRef(State.encodeInstance(QKey.InstanceKey));
+                std::vector<std::pair<hir::DefId, std::uint64_t>> DepItems;
+                std::unordered_set<std::uint64_t> SeenDepDefs;
+                for (const auto& Edge : Edges)
+                {
+                    const hir::DefId DepDef = Edge.Callee.TargetDef.valid() ? Edge.Callee.TargetDef : Edge.Callee.Body.OwnerDef;
+                    if (!DepDef.valid() || !SeenDepDefs.insert(DepDef.packed()).second)
+                    {
+                        continue;
+                    }
+                    std::uint64_t DepVer = 0ULL;
+                    if (const auto VIt = State.DeclContentVersions.find(DepDef.packed()); VIt != State.DeclContentVersions.end())
+                    {
+                        DepVer = VIt->second;
+                    }
+                    else if (const auto* DepMod = Session.getModule(sema::ModuleId{DepDef.ModuleIndex}))
+                    {
+                        if (const auto* DepStore = Registry.findPackage(DepMod->packageName()))
+                        {
+                            if (const auto LocalRefOpt = DepStore->findLocalDeclRef(DepDef))
+                            {
+                                if (auto VerRes = DepStore->findDeclContentVersion(*LocalRefOpt); VerRes && VerRes->has_value())
+                                {
+                                    DepVer = **VerRes;
+                                }
+                            }
+                        }
+                    }
+                    DepItems.emplace_back(DepDef, DepVer);
+                }
+                QP.writeULEB32(static_cast<std::uint32_t>(DepItems.size()));
+                for (const auto& [DepDef, DepVer] : DepItems)
+                {
+                    State.writeEntityRef(QP, DepDef);
+                    QP.writeU64LE(DepVer);
+                }
+                QP.writeULEB32(static_cast<std::uint32_t>(Probes.size()));
+                for (const auto& Probe : Probes)
+                {
+                    QP.writeLocalRef(State.internString(Probe.TargetModule));
+                    QP.writeLocalRef(Probe.ProbedName != core::NAME_None ? State.internString(core::NamePool::instance().text(Probe.ProbedName)) : LocalRef::null());
+                    QP.writeFramedString(wire::lookupProbeKindName(Probe.Kind));
+                    QP.writeBool(Probe.Found);
+                    QP.writeU64LE(Probe.ResultHash);
+                }
+                std::vector<LocalRef> QFileRefs;
+                for (const auto& FR : FileReads)
+                {
+                    if (const auto FIt = FileDepRefByModAndIdx.find((static_cast<std::uint64_t>(FR.ConsumingModule.Index) << 32U) | static_cast<std::uint64_t>(FR.Index)); FIt != FileDepRefByModAndIdx.end())
+                    {
+                        QFileRefs.push_back(FIt->second);
+                    }
+                }
+                QP.writeULEB32(static_cast<std::uint32_t>(QFileRefs.size()));
+                for (const LocalRef FRef : QFileRefs)
+                {
+                    QP.writeLocalRef(FRef);
+                }
+                (void)State.addRecord(MetaSectionKind::Dependencies, MetaRecordKind::QueryResultDepRecord, QP.bytes());
+            }
+            // Emit ArtifactSymbolDepRecord binding companion artifact to emitted symbol digest & dependent package UUIDs.
+            if (!ArtifactRefs.empty())
+            {
+                RecordPayloadWriter AP;
+                AP.writeLocalRef(ArtifactRefs.front());
+                AP.writeULEB32(static_cast<std::uint32_t>(Deps.size()));
+                for (const PackageMetadataStore* Dep : Deps)
+                {
+                    AP.writeLocalRef(State.internString(Dep->packageName()));
+                    AP.writeUuid(Dep->buildUuid());
+                }
+                std::vector<std::string> SortedSyms(EmittedRuntimeSyms.begin(), EmittedRuntimeSyms.end());
+                std::sort(SortedSyms.begin(), SortedSyms.end());
+                AP.writeULEB32(static_cast<std::uint32_t>(SortedSyms.size()));
+                for (const auto& SName : SortedSyms)
+                {
+                    AP.writeLocalRef(State.internString(SName));
+                }
+                (void)State.addRecord(MetaSectionKind::Dependencies, MetaRecordKind::ArtifactSymbolDepRecord, AP.bytes());
             }
         }
 

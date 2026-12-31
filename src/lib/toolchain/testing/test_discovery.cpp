@@ -266,7 +266,7 @@ namespace ink::toolchain::testing
                         {
                             if (!FoundClose)
                             {
-                                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverInvalidArgument>({}, Item.CanonicalPath, "unclosed doc test code fence"));
+                                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolDocCheckIncomplete>({}, Item.CanonicalPath, "unclosed doc test code fence"));
                             }
                             std::string RawSnippet;
                             std::vector<std::pair<std::size_t, std::size_t>> SnippetLineOffsets;
@@ -287,7 +287,7 @@ namespace ink::toolchain::testing
                             auto DividerRes = findInkBodyDividerLine(RawSnippet, SnippetLineOffsets);
                             if (!DividerRes)
                             {
-                                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverInvalidArgument>({}, Item.CanonicalPath, DividerRes.error()));
+                                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolDocCheckIncomplete>({}, Item.CanonicalPath, DividerRes.error()));
                             }
 
                             DocTestSnippet Snip;
@@ -301,18 +301,27 @@ namespace ink::toolchain::testing
                             {
                                 if (DividerRes->has_value())
                                 {
-                                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverInvalidArgument>({}, Snip.CanonicalTestName, "'// ink-body' divider is invalid in 'ink program' doc test mode"));
+                                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolDocCheckIncomplete>({}, Snip.CanonicalTestName, "'// ink-body' divider is invalid in 'ink program' doc test mode"));
                                 }
                                 Snip.Mode = "program";
                                 Snip.BodySource = RawSnippet;
                                 Snip.SynthesizedSource = RawSnippet;
+                                Snip.SynthesizedLineToOriginal.reserve(Snip.OriginalLines.size());
+                                for (const auto& Range : Snip.OriginalLines)
+                                {
+                                    Snip.SynthesizedLineToOriginal.push_back(Range);
+                                }
                             }
                             else
                             {
                                 Snip.Mode = "statements";
+                                std::size_t PrefixLineCount = 0U;
+                                std::size_t BodyFirstOrigLine = 0U;
                                 if (DividerRes->has_value())
                                 {
                                     const std::size_t DivLine = **DividerRes;
+                                    PrefixLineCount = DivLine;
+                                    BodyFirstOrigLine = DivLine + 1U;
                                     for (std::size_t K = 0U; K < DivLine; ++K)
                                     {
                                         const auto [S, E] = SnippetLineOffsets[K];
@@ -334,9 +343,26 @@ namespace ink::toolchain::testing
                                 if (!Snip.PrefixSource.empty())
                                 {
                                     Synth << Snip.PrefixSource << "\n";
+                                    for (std::size_t K = 0U; K < PrefixLineCount; ++K)
+                                    {
+                                        Snip.SynthesizedLineToOriginal.push_back(K < Snip.OriginalLines.size() ? std::optional<core::SourceRange>(Snip.OriginalLines[K]) : std::nullopt);
+                                    }
+                                    // Blank separator line between prefix and wrapper main.
+                                    Snip.SynthesizedLineToOriginal.push_back(std::nullopt);
                                 }
-                                Synth << "func main() -> i32 {\n"
-                                      << Snip.BodySource << "\nreturn 0;\n}\n";
+                                // Wrapper header: `func main() -> i32 {`
+                                Synth << "func main() -> i32 {\n";
+                                Snip.SynthesizedLineToOriginal.push_back(std::nullopt);
+                                Synth << Snip.BodySource;
+                                for (std::size_t K = BodyFirstOrigLine; K < SnippetLineOffsets.size(); ++K)
+                                {
+                                    Snip.SynthesizedLineToOriginal.push_back(K < Snip.OriginalLines.size() ? std::optional<core::SourceRange>(Snip.OriginalLines[K]) : std::nullopt);
+                                }
+                                // Wrapper trailer: blank line, `return 0;`, `}`
+                                Synth << "\nreturn 0;\n}\n";
+                                Snip.SynthesizedLineToOriginal.push_back(std::nullopt);
+                                Snip.SynthesizedLineToOriginal.push_back(std::nullopt);
+                                Snip.SynthesizedLineToOriginal.push_back(std::nullopt);
                                 Snip.SynthesizedSource = Synth.str();
                             }
 

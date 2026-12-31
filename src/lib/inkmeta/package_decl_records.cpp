@@ -14,8 +14,182 @@
 
 namespace ink::inkmeta
 {
+    std::expected<std::vector<sema::AppliedAttribute>, MetaError> PackageMetadataStore::decodeAppliedAttrList(sema::SemaSession& Session, hir::DefId TargetDef, const hir::MonomorphKey* Instance, std::span<const LocalRef> AttrRefs, core::SourceId FallbackSource, core::SourceRange FallbackSpan)
+    {
+        std::vector<sema::AppliedAttribute> DecodedApplied;
+        DecodedApplied.reserve(AttrRefs.size());
+        for (std::uint32_t Idx = 0U; Idx < static_cast<std::uint32_t>(AttrRefs.size()); ++Idx)
+        {
+            const LocalRef AttrRef = AttrRefs[Idx];
+            auto ARec = Reader->readRecord(AttrRef, MetaRecordKind::AppliedAttrRecord);
+            if (!ARec)
+            {
+                return std::unexpected(std::move(ARec.error()));
+            }
+            auto AttrEnt = wire::readWireEntityRef(*ARec, *Reader, ArtifactPath, AttrRef.SectionKind, AttrRef.RecordIndex);
+            LocalRef AttrInstRef;
+            std::uint32_t MountOrd = Idx;
+            std::string BuiltinStr;
+            std::string RetStr;
+            bool IsEval = false;
+            std::uint32_t EvalArgCount = 0U;
+            if (!AttrEnt || !ARec->readLocalRef(AttrInstRef) || !AttrInstRef.isWellFormed() || !ARec->readULEB32(MountOrd) || !ARec->readFramedString(BuiltinStr) || !ARec->readFramedString(RetStr) || !ARec->readBool(IsEval) || !ARec->readBoundedCount(EvalArgCount))
+            {
+                return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed AppliedAttrRecord", AttrRef.SectionKind, AttrRef.RecordIndex));
+            }
+            auto AttrDefId = resolveWireEntityRef(Session, *AttrEnt);
+            if (!AttrDefId)
+            {
+                return std::unexpected(std::move(AttrDefId.error()));
+            }
+            const hir::MonomorphKey* AttrInst = nullptr;
+            if (!AttrInstRef.isNull())
+            {
+                auto InstRes = decodeOrGetMonomorphKey(Session, AttrInstRef);
+                if (!InstRes)
+                {
+                    return std::unexpected(std::move(InstRes.error()));
+                }
+                AttrInst = *InstRes;
+            }
+            std::vector<hir::ConstValId> EvalArgs;
+            EvalArgs.reserve(EvalArgCount);
+            for (std::uint32_t AIdx = 0U; AIdx < EvalArgCount; ++AIdx)
+            {
+                LocalRef VRef;
+                if (!ARec->readLocalRef(VRef) || !VRef.isValid())
+                {
+                    return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "invalid EvaluatedArg ref in AppliedAttrRecord", AttrRef.SectionKind, AttrRef.RecordIndex));
+                }
+                auto VId = decodeOrGetConstVal(Session, VRef);
+                if (!VId)
+                {
+                    return std::unexpected(std::move(VId.error()));
+                }
+                EvalArgs.push_back(*VId);
+            }
+            bool HasSlot = false;
+            std::uint32_t ReadonlySlotId = std::numeric_limits<std::uint32_t>::max();
+            if (!ARec->readBool(HasSlot))
+            {
+                return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed HasSlot in AppliedAttrRecord", AttrRef.SectionKind, AttrRef.RecordIndex));
+            }
+            if (HasSlot)
+            {
+                std::array<std::uint8_t, 16> SlotUuid{};
+                LocalRef SlotRef;
+                if (!ARec->readUuid(SlotUuid) || !ARec->readLocalRef(SlotRef) || !SlotRef.isValid())
+                {
+                    return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed AttrRecordSlotRef in AppliedAttrRecord", AttrRef.SectionKind, AttrRef.RecordIndex));
+                }
+                auto SlotRes = decodeOrGetAttrRecordSlotId(Session, SlotUuid, SlotRef);
+                if (!SlotRes)
+                {
+                    return std::unexpected(std::move(SlotRes.error()));
+                }
+                ReadonlySlotId = *SlotRes;
+            }
+            LocalRef MatTagRef;
+            LocalRef RawAstItemRef;
+            std::uint32_t RawLintCount = 0U;
+            if (!ARec->readLocalRef(MatTagRef) || !MatTagRef.isWellFormed() || !ARec->readLocalRef(RawAstItemRef) || !RawAstItemRef.isWellFormed() || !ARec->readBoundedCount(RawLintCount))
+            {
+                return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed AppliedAttrRecord raw fields", AttrRef.SectionKind, AttrRef.RecordIndex));
+            }
+            std::vector<sema::LintIdentifier> RawLints;
+            RawLints.reserve(RawLintCount);
+            for (std::uint32_t LIdx = 0U; LIdx < RawLintCount; ++LIdx)
+            {
+                LocalRef LNameRef;
+                if (!ARec->readLocalRef(LNameRef) || !LNameRef.isValid())
+                {
+                    return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "invalid RawLintNameStr in AppliedAttrRecord", AttrRef.SectionKind, AttrRef.RecordIndex));
+                }
+                auto LNameStr = readUtf8String(LNameRef);
+                if (!LNameStr)
+                {
+                    return std::unexpected(std::move(LNameStr.error()));
+                }
+                RawLints.push_back({core::NamePool::instance().intern(*LNameStr), FallbackSpan});
+            }
+            LocalRef AOrigRef;
+            if (!ARec->readLocalRef(AOrigRef) || !AOrigRef.isWellFormed() || !ARec->atEnd())
+            {
+                return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed AppliedAttrRecord tail", AttrRef.SectionKind, AttrRef.RecordIndex));
+            }
+            const auto ParsedBuiltin = wire::parseBuiltinAttrKind(BuiltinStr);
+            const auto ParsedRetention = wire::parseAttrRetentionKind(RetStr);
+            if (!ParsedBuiltin || !ParsedRetention)
+            {
+                return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "unknown BuiltinAttrKind or AttrRetentionKind in AppliedAttrRecord", AttrRef.SectionKind, AttrRef.RecordIndex));
+            }
+            sema::AppliedAttribute App;
+            App.Target = sema::MountTarget{sema::InstantiatedDeclKey{TargetDef, Instance}};
+            App.MountOrdinal = MountOrd;
+            App.AttrDefId = *AttrDefId;
+            App.AttrInstanceKey = AttrInst;
+            App.BuiltinKind = *ParsedBuiltin;
+            App.Retention = *ParsedRetention;
+            App.IsEvaluated = IsEval;
+            App.EvaluatedArgs = Session.hirArena().copySlice<hir::ConstValId>(EvalArgs);
+            if (!RawLints.empty())
+            {
+                App.RawLintIdentifiers = Session.hirArena().copySlice<sema::LintIdentifier>(RawLints);
+            }
+            App.ReadonlyRecordSlotId = ReadonlySlotId;
+            if (!MatTagRef.isNull())
+            {
+                auto TagVal = decodeOrGetConstVal(Session, MatTagRef);
+                if (!TagVal)
+                {
+                    return std::unexpected(std::move(TagVal.error()));
+                }
+                App.MaterializedRuntimeTagVal = *TagVal;
+            }
+            if (!RawAstItemRef.isNull())
+            {
+                auto RawItem = decodeOrGetStandaloneAttrItem(Session, RawAstItemRef);
+                if (!RawItem)
+                {
+                    return std::unexpected(std::move(RawItem.error()));
+                }
+                App.RawAstItem = *RawItem;
+            }
+            App.Source = FallbackSource;
+            App.Span = FallbackSpan;
+            if (!AOrigRef.isNull())
+            {
+                auto AOrig = readTokenOriginRecord(AOrigRef, "AppliedAttrRecord");
+                if (!AOrig)
+                {
+                    return std::unexpected(std::move(AOrig.error()));
+                }
+                if (!AOrig->SrcFileRef.isNull())
+                {
+                    auto ASrc = decodeOrGetSourceFile(Session, AOrig->SrcFileRef);
+                    if (!ASrc)
+                    {
+                        return std::unexpected(std::move(ASrc.error()));
+                    }
+                    App.Source = *ASrc;
+                }
+                if (AOrig->Span.isValid())
+                {
+                    App.Span = AOrig->Span;
+                }
+            }
+            DecodedApplied.push_back(App);
+        }
+        return DecodedApplied;
+    }
+
     std::expected<const sema::SemDeclHeader*, MetaError> PackageMetadataStore::decodeOrGetDeclHeader(sema::SemaSession& Session, LocalRef DeclHeaderRef, hir::DefId Def)
     {
+        if (!ActiveDeclResolving.insert(DeclHeaderRef.RecordIndex).second)
+        {
+            return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "cyclic OwnerDef chain in DeclHeader", DeclHeaderRef.SectionKind, DeclHeaderRef.RecordIndex));
+        }
+        const ScopedSetGuard ResolveGuard(ActiveDeclResolving, DeclHeaderRef.RecordIndex);
         auto Rec = Reader->readRecord(DeclHeaderRef, MetaRecordKind::DeclHeader);
         if (!Rec)
         {
@@ -76,6 +250,11 @@ namespace ink::inkmeta
         if ((IsAsync || IsGenerator) && !IsCallableDecl)
         {
             return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "IsAsync/IsGenerator flag set on non-function declaration", DeclHeaderRef.SectionKind, DeclHeaderRef.RecordIndex));
+        }
+        const std::uint64_t AllowedLintBits = Session.allActiveLintBitsMask();
+        if ((LintMask & ~AllowedLintBits) != 0ULL)
+        {
+            return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "unallocated lint mask bits set in DeclHeader", DeclHeaderRef.SectionKind, DeclHeaderRef.RecordIndex));
         }
 
         core::Name DeclName = core::NAME_None;
@@ -268,113 +447,15 @@ namespace ink::inkmeta
             const ScopedSetGuard DetailGuard(ActiveDetailHydration, DeclHeaderRef.RecordIndex);
             if (!AppliedAttrRefList.empty())
             {
-                std::vector<sema::AppliedAttribute> DecodedApplied;
-                DecodedApplied.reserve(AppliedAttrRefList.size());
+                auto DecodedAppliedRes = decodeAppliedAttrList(Session, Def, nullptr, AppliedAttrRefList, Origin.Source, Origin.Span);
+                if (!DecodedAppliedRes)
+                {
+                    return std::unexpected(std::move(DecodedAppliedRes.error()));
+                }
                 sema::DeclAttrSummary Summary;
                 bool HasDecodedSummary = false;
-                for (std::uint32_t MountOrd = 0U; MountOrd < static_cast<std::uint32_t>(AppliedAttrRefList.size()); ++MountOrd)
+                for (const auto& App : *DecodedAppliedRes)
                 {
-                    const LocalRef AttrRef = AppliedAttrRefList[MountOrd];
-                    auto ARec = Reader->readRecord(AttrRef, MetaRecordKind::AppliedAttrRecord);
-                    if (!ARec)
-                    {
-                        return std::unexpected(std::move(ARec.error()));
-                    }
-                    auto AttrEnt = wire::readWireEntityRef(*ARec, *Reader, ArtifactPath, AttrRef.SectionKind, AttrRef.RecordIndex);
-                    LocalRef AttrInstRef;
-                    std::string BuiltinStr;
-                    std::string RetStr;
-                    bool IsEval = false;
-                    std::uint32_t EvalArgCount = 0U;
-                    if (!AttrEnt || !ARec->readLocalRef(AttrInstRef) || !AttrInstRef.isWellFormed() || !ARec->readFramedString(BuiltinStr) || !ARec->readFramedString(RetStr) || !ARec->readBool(IsEval) || !ARec->readBoundedCount(EvalArgCount))
-                    {
-                        return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed AppliedAttrRecord", AttrRef.SectionKind, AttrRef.RecordIndex));
-                    }
-                    auto AttrDefId = resolveWireEntityRef(Session, *AttrEnt);
-                    if (!AttrDefId)
-                    {
-                        return std::unexpected(std::move(AttrDefId.error()));
-                    }
-                    const hir::MonomorphKey* AttrInst = nullptr;
-                    if (!AttrInstRef.isNull())
-                    {
-                        auto InstRes = decodeOrGetMonomorphKey(Session, AttrInstRef);
-                        if (!InstRes)
-                        {
-                            return std::unexpected(std::move(InstRes.error()));
-                        }
-                        AttrInst = *InstRes;
-                    }
-                    std::vector<hir::ConstValId> EvalArgs;
-                    EvalArgs.reserve(EvalArgCount);
-                    for (std::uint32_t AIdx = 0U; AIdx < EvalArgCount; ++AIdx)
-                    {
-                        LocalRef VRef;
-                        if (!ARec->readLocalRef(VRef) || !VRef.isValid())
-                        {
-                            return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "invalid EvaluatedArg ref in AppliedAttrRecord", AttrRef.SectionKind, AttrRef.RecordIndex));
-                        }
-                        auto VId = decodeOrGetConstVal(Session, VRef);
-                        if (!VId)
-                        {
-                            return std::unexpected(std::move(VId.error()));
-                        }
-                        EvalArgs.push_back(*VId);
-                    }
-                    bool HasSlot = false;
-                    std::uint32_t ReadonlySlotId = std::numeric_limits<std::uint32_t>::max();
-                    if (!ARec->readBool(HasSlot))
-                    {
-                        return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed HasSlot in AppliedAttrRecord", AttrRef.SectionKind, AttrRef.RecordIndex));
-                    }
-                    if (HasSlot)
-                    {
-                        std::array<std::uint8_t, 16> SlotUuid{};
-                        LocalRef SlotRef;
-                        if (!ARec->readUuid(SlotUuid) || !ARec->readLocalRef(SlotRef) || !SlotRef.isValid())
-                        {
-                            return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed AttrRecordSlotRef in AppliedAttrRecord", AttrRef.SectionKind, AttrRef.RecordIndex));
-                        }
-                        auto SlotRes = decodeOrGetAttrRecordSlotId(Session, SlotUuid, SlotRef);
-                        if (!SlotRes)
-                        {
-                            return std::unexpected(std::move(SlotRes.error()));
-                        }
-                        ReadonlySlotId = *SlotRes;
-                    }
-                    LocalRef MatTagRef;
-                    LocalRef AOrigRef;
-                    if (!ARec->readLocalRef(MatTagRef) || !MatTagRef.isWellFormed() || !ARec->readLocalRef(AOrigRef) || !AOrigRef.isWellFormed() || !ARec->atEnd())
-                    {
-                        return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed AppliedAttrRecord tail", AttrRef.SectionKind, AttrRef.RecordIndex));
-                    }
-                    const auto ParsedBuiltin = wire::parseBuiltinAttrKind(BuiltinStr);
-                    const auto ParsedRetention = wire::parseAttrRetentionKind(RetStr);
-                    if (!ParsedBuiltin || !ParsedRetention)
-                    {
-                        return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "unknown BuiltinAttrKind or AttrRetentionKind in AppliedAttrRecord", AttrRef.SectionKind, AttrRef.RecordIndex));
-                    }
-                    sema::AppliedAttribute App;
-                    App.Target = sema::MountTarget{sema::InstantiatedDeclKey{Def, nullptr}};
-                    App.MountOrdinal = MountOrd;
-                    App.AttrDefId = *AttrDefId;
-                    App.AttrInstanceKey = AttrInst;
-                    App.BuiltinKind = *ParsedBuiltin;
-                    App.Retention = *ParsedRetention;
-                    App.IsEvaluated = IsEval;
-                    App.EvaluatedArgs = Session.hirArena().copySlice<hir::ConstValId>(EvalArgs);
-                    App.ReadonlyRecordSlotId = ReadonlySlotId;
-                    if (!MatTagRef.isNull())
-                    {
-                        auto TagVal = decodeOrGetConstVal(Session, MatTagRef);
-                        if (!TagVal)
-                        {
-                            return std::unexpected(std::move(TagVal.error()));
-                        }
-                        App.MaterializedRuntimeTagVal = *TagVal;
-                    }
-                    App.Source = Origin.Source;
-                    App.Span = Origin.Span;
                     if (App.BuiltinKind != sema::BuiltinAttrKind::None && App.IsEvaluated)
                     {
                         HasDecodedSummary = true;
@@ -472,12 +553,11 @@ namespace ink::inkmeta
                             break;
                         }
                     }
-                    DecodedApplied.push_back(App);
                 }
                 sema::SemaSession::MetadataHydrationGuard Guard(Session);
                 if (auto* MutHdr = Session.getMutableDeclHeader(Def))
                 {
-                    MutHdr->AppliedAttrs = Session.hirArena().copySlice<sema::AppliedAttribute>(DecodedApplied);
+                    MutHdr->AppliedAttrs = Session.hirArena().copySlice<sema::AppliedAttribute>(*DecodedAppliedRes);
                 }
                 if (HasDecodedSummary)
                 {
@@ -572,16 +652,9 @@ namespace ink::inkmeta
                     }
                 }
             }
-            if (!TemplateRef.isNull())
-            {
-                auto TRes = decodeOrGetTemplateSkeleton(Session, TemplateRef, Def);
-                if (!TRes)
-                {
-                    return std::unexpected(std::move(TRes.error()));
-                }
-            }
+            // Defer TemplateSkeleton (TemplateAstBody) and template container DeclShape decoding until explicitly requested via loadTemplateSkeleton / loadDeclShape.
             const bool IsContainerKind = (*DeclKind == sema::SemDeclKind::Struct || *DeclKind == sema::SemDeclKind::Class || *DeclKind == sema::SemDeclKind::Union || *DeclKind == sema::SemDeclKind::Enum || *DeclKind == sema::SemDeclKind::Interface || *DeclKind == sema::SemDeclKind::Extend);
-            if (IsContainerKind)
+            if (IsContainerKind && !IsTemplate)
             {
                 auto ShapeRes = decodeOrGetDeclShape(Session, Def, nullptr);
                 if (!ShapeRes)
@@ -660,6 +733,10 @@ namespace ink::inkmeta
             {
                 return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed NestedLocalEvalBodyRef", FuncDetailRef.SectionKind, FuncDetailRef.RecordIndex));
             }
+        }
+        if (!Rec->atEnd())
+        {
+            return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "trailing bytes in FunctionDetail", FuncDetailRef.SectionKind, FuncDetailRef.RecordIndex));
         }
 
         // Decode SignatureDetail.
@@ -811,6 +888,15 @@ namespace ink::inkmeta
                 PD.Type = *PT;
                 CanonParams.push_back({*PT});
             }
+            if (!PTypeSynRef.isNull())
+            {
+                auto TNode = decodeOrGetStandaloneTypeNode(Session, PTypeSynRef);
+                if (!TNode)
+                {
+                    return std::unexpected(std::move(TNode.error()));
+                }
+                PD.TypeSyntax = *TNode;
+            }
             if (!PDefExprRef.isNull())
             {
                 auto DefExpr = decodeOrGetStandaloneExpr(Session, PDefExprRef);
@@ -882,15 +968,8 @@ namespace ink::inkmeta
         Detail.Signature.CanonicalSig.Params = Session.hirArena().copySlice<hir::SemFuncParam>(CanonParams);
         sema::SemaSession::MetadataHydrationGuard Guard(Session);
         Session.storeFunctionDetail(FuncDef, std::move(Detail), Instance);
-        if (!EvalBodyRef.isNull())
-        {
-            const sema::BodyLookupKey Key{FuncDef, Instance, WrapDepth, *SynthTag};
-            auto BodyRes = decodeOrGetHirEvalBody(Session, EvalBodyRef, Key);
-            if (!BodyRes)
-            {
-                return std::unexpected(std::move(BodyRes.error()));
-            }
-        }
+        // Lazy-loading contract (schema.md#arch-inkmeta-bodies): do not eagerly decode CheckedHirEvalBody here;
+        // InkMetaModuleProvider::loadEvaluatableBody decodes EvalBodyRef strictly on demand.
         return Session.findFunctionDetail(FuncDef, Instance);
     }
 
@@ -1070,6 +1149,15 @@ namespace ink::inkmeta
         }
         sema::SemEnumVariantDetail Detail;
         Detail.HasExplicitValue = HasExplicit;
+        if (!DiscExprRef.isNull())
+        {
+            auto DiscExpr = decodeOrGetStandaloneExpr(Session, DiscExprRef);
+            if (!DiscExpr)
+            {
+                return std::unexpected(std::move(DiscExpr.error()));
+            }
+            Detail.DiscriminantExprAst = *DiscExpr;
+        }
         std::array<std::uint64_t, 4> Limbs{};
         std::memcpy(Limbs.data(), BitsSlice.data(), std::min<std::size_t>(BitsSlice.size(), 32U));
         const std::uint32_t BitWidth = std::max<std::uint32_t>(8U, static_cast<std::uint32_t>(BitsSlice.size()) * 8U);
@@ -1090,6 +1178,11 @@ namespace ink::inkmeta
         {
             return Existing;
         }
+        if (!ActiveNominalDecoding.insert(NominalDetailRef.RecordIndex).second)
+        {
+            return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "cyclic inheritance or nominal definition in NominalTypeDetail", NominalDetailRef.SectionKind, NominalDetailRef.RecordIndex));
+        }
+        const ScopedSetGuard NomGuard(ActiveNominalDecoding, NominalDetailRef.RecordIndex);
         auto Rec = Reader->readRecord(NominalDetailRef, MetaRecordKind::NominalTypeDetail);
         if (!Rec)
         {
@@ -1338,6 +1431,10 @@ namespace ink::inkmeta
                 }
                 ITableRefs.push_back(IRef);
             }
+            if (!Rec->atEnd())
+            {
+                return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "trailing bytes in NominalTypeDetail", NominalDetailRef.SectionKind, NominalDetailRef.RecordIndex));
+            }
         }
         Info.EnumVariants = Session.hirArena().copySlice<hir::EnumVariantMeta>(Variants);
         Info.CompleteInitHookChain = Session.hirArena().copySlice<hir::ResolvedMethodRef>(InitHooks);
@@ -1435,9 +1532,17 @@ namespace ink::inkmeta
         {
             return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed ConcreteTypeLayout", LayoutRef.SectionKind, LayoutRef.RecordIndex));
         }
+        if (StateStr == "NoAbiLayout" || StateStr == "DependentPending")
+        {
+            if (FieldCount != 0U || !Rec->atEnd())
+            {
+                return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "non-computed ConcreteTypeLayout must have zero fields and no trailing bytes", LayoutRef.SectionKind, LayoutRef.RecordIndex));
+            }
+            return nullptr;
+        }
         if (StateStr != "Computed")
         {
-            return nullptr;
+            return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "unknown LayoutState '" + StateStr + "' in ConcreteTypeLayout", LayoutRef.SectionKind, LayoutRef.RecordIndex));
         }
         if (!EnumStorageRef.isNull())
         {
@@ -1515,10 +1620,72 @@ namespace ink::inkmeta
         {
             return nullptr;
         }
-        Layout.IsUnion = hir::hasTypeFlag(Session.typeTable().get(Type).Flags, hir::TypeFlags::IsPlainUnion);
+        const auto& SemEntry = Session.typeTable().get(Type);
+        bool IsUnionType = hir::hasTypeFlag(SemEntry.Flags, hir::TypeFlags::IsPlainUnion);
+        if (const auto* NomInfo = Session.layoutTable().findNominalInfo(Type))
+        {
+            IsUnionType = IsUnionType || NomInfo->IsUnion;
+        }
+        else if (SemEntry.NominalDef.valid())
+        {
+            if (const auto* NomHdr = Session.findLoadedDeclHeader(SemEntry.NominalDef))
+            {
+                IsUnionType = IsUnionType || (NomHdr->Kind == sema::SemDeclKind::Union);
+            }
+        }
+        Layout.IsUnion = IsUnionType;
         sema::SemaSession::MetadataHydrationGuard Guard(Session);
         Session.storeComputedLayout(Layout);
         return Session.findComputedLayout(Type);
+    }
+
+    std::expected<void, MetaError> PackageMetadataStore::validateTokenOriginChain(LocalRef OriginRef, std::string_view ContextLabel) const
+    {
+        std::unordered_set<std::uint32_t> Visiting;
+        LocalRef Cur = OriginRef;
+        while (!Cur.isNull())
+        {
+            if (!Cur.isValid() || Cur.SectionKind != MetaSectionKind::Origins)
+            {
+                return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "invalid ParentExpansionOriginRef in " + std::string(ContextLabel), Cur.SectionKind, Cur.RecordIndex));
+            }
+            if (!Visiting.insert(Cur.RecordIndex).second)
+            {
+                return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "cyclic ParentExpansionOriginRef chain in " + std::string(ContextLabel), Cur.SectionKind, Cur.RecordIndex));
+            }
+            auto OrigRec = Reader->readRecord(Cur, MetaRecordKind::TokenOrigin);
+            if (!OrigRec)
+            {
+                return std::unexpected(std::move(OrigRec.error()));
+            }
+            std::uint16_t PkgOrd = 0U;
+            LocalRef ModRef;
+            LocalRef KwRef;
+            LocalRef SrcRef;
+            std::uint64_t StartOff = 0ULL;
+            std::uint64_t EndOff = 0ULL;
+            bool HasOrd = false;
+            std::uint32_t Ord = 0U;
+            if (!OrigRec->readU16LE(PkgOrd) || !OrigRec->readLocalRef(ModRef) || !OrigRec->readLocalRef(KwRef) || !OrigRec->readLocalRef(SrcRef) || !OrigRec->readULEB128(StartOff) || !OrigRec->readULEB128(EndOff) || !OrigRec->readBool(HasOrd) || (HasOrd && !OrigRec->readULEB32(Ord)))
+            {
+                return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed TokenOrigin in " + std::string(ContextLabel), Cur.SectionKind, Cur.RecordIndex));
+            }
+            if (OrigRec->atEnd())
+            {
+                break;
+            }
+            bool HasExpKind = false;
+            std::string ExpKind;
+            std::uint32_t OutOrd = 0U;
+            LocalRef HygRef;
+            LocalRef ParentRef;
+            if (!OrigRec->readBool(HasExpKind) || (HasExpKind && !OrigRec->readFramedString(ExpKind)) || !OrigRec->readULEB32(OutOrd) || !OrigRec->readLocalRef(HygRef) || !HygRef.isWellFormed() || !OrigRec->readLocalRef(ParentRef) || !ParentRef.isWellFormed() || !OrigRec->atEnd())
+            {
+                return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed extended TokenOrigin in " + std::string(ContextLabel), Cur.SectionKind, Cur.RecordIndex));
+            }
+            Cur = ParentRef;
+        }
+        return {};
     }
 
     std::expected<PackageMetadataStore::DecodedTokenOrigin, MetaError> PackageMetadataStore::readTokenOriginRecord(LocalRef OriginRef, std::string_view ContextLabel) const
@@ -1528,14 +1695,17 @@ namespace ink::inkmeta
         {
             return std::unexpected(std::move(OrigRec.error()));
         }
-        std::uint16_t PkgOrd = 0U;
         DecodedTokenOrigin Out;
         std::uint64_t StartOff = 0ULL;
         std::uint64_t EndOff = 0ULL;
         bool HasOrd = false;
-        if (!OrigRec->readU16LE(PkgOrd) || !OrigRec->readLocalRef(Out.ModStrRef) || !OrigRec->readLocalRef(Out.KwModStrRef) || !OrigRec->readLocalRef(Out.SrcFileRef) || !OrigRec->readULEB128(StartOff) || !OrigRec->readULEB128(EndOff) || !OrigRec->readBool(HasOrd))
+        if (!OrigRec->readU16LE(Out.OriginPackageOrdinal) || !OrigRec->readLocalRef(Out.ModStrRef) || !OrigRec->readLocalRef(Out.KwModStrRef) || !OrigRec->readLocalRef(Out.SrcFileRef) || !OrigRec->readULEB128(StartOff) || !OrigRec->readULEB128(EndOff) || !OrigRec->readBool(HasOrd))
         {
             return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed TokenOrigin in " + std::string(ContextLabel), OriginRef.SectionKind, OriginRef.RecordIndex));
+        }
+        if (Out.OriginPackageOrdinal > static_cast<std::uint16_t>(DependentPackages.size()))
+        {
+            return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "out-of-range OriginPackageOrdinal in TokenOrigin", OriginRef.SectionKind, OriginRef.RecordIndex));
         }
         if (HasOrd && !OrigRec->readULEB32(Out.PrePruneOrdinal))
         {
@@ -1543,7 +1713,31 @@ namespace ink::inkmeta
         }
         if (!OrigRec->atEnd())
         {
-            return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "trailing bytes in TokenOrigin in " + std::string(ContextLabel), OriginRef.SectionKind, OriginRef.RecordIndex));
+            bool HasExpKind = false;
+            std::string ExpKind;
+            if (!OrigRec->readBool(HasExpKind))
+            {
+                return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "truncated ExpansionPointKind flag in TokenOrigin", OriginRef.SectionKind, OriginRef.RecordIndex));
+            }
+            if (HasExpKind)
+            {
+                if (!OrigRec->readFramedString(ExpKind))
+                {
+                    return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "truncated ExpansionPointKind in TokenOrigin", OriginRef.SectionKind, OriginRef.RecordIndex));
+                }
+                Out.ExpansionPointKind = std::move(ExpKind);
+            }
+            if (!OrigRec->readULEB32(Out.OutputOrdinal) || !OrigRec->readLocalRef(Out.HygieneRef) || !Out.HygieneRef.isWellFormed() || !OrigRec->readLocalRef(Out.ParentExpansionOriginRef) || !Out.ParentExpansionOriginRef.isWellFormed() || !OrigRec->atEnd())
+            {
+                return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed extended TokenOrigin tail in " + std::string(ContextLabel), OriginRef.SectionKind, OriginRef.RecordIndex));
+            }
+            if (!Out.ParentExpansionOriginRef.isNull())
+            {
+                if (auto ChainOk = validateTokenOriginChain(OriginRef, ContextLabel); !ChainOk)
+                {
+                    return std::unexpected(std::move(ChainOk.error()));
+                }
+            }
         }
         Out.Span = core::SourceRange::fromByteOffsets(static_cast<std::size_t>(StartOff), static_cast<std::size_t>(EndOff));
         return Out;
@@ -1560,44 +1754,72 @@ namespace ink::inkmeta
         {
             const LocalRef Ref{MetaSectionKind::Types, I};
             auto Kind = Reader->recordKind(Ref);
-            if (!Kind || *Kind != MetaRecordKind::CanonicalType)
+            if (!Kind)
+            {
+                return std::unexpected(std::move(Kind.error()));
+            }
+            if (*Kind != MetaRecordKind::CanonicalType)
             {
                 continue;
             }
             auto Rec = Reader->readRecord(Ref, MetaRecordKind::CanonicalType);
             if (!Rec)
             {
-                continue;
+                return std::unexpected(std::move(Rec.error()));
             }
             std::string KindStr;
+            std::uint32_t FlagCount = 0U;
+            if (!Rec->readFramedString(KindStr) || !Rec->readULEB32(FlagCount))
+            {
+                return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed CanonicalType header while indexing nominal types", Ref.SectionKind, Ref.RecordIndex));
+            }
+            if (!wire::parseSemTypeKind(KindStr))
+            {
+                return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "unknown SemTypeKind '" + KindStr + "' in CanonicalType", Ref.SectionKind, Ref.RecordIndex));
+            }
+            for (std::uint32_t F = 0U; F < FlagCount; ++F)
+            {
+                std::string FStr;
+                if (!Rec->readFramedString(FStr) || !wire::parseTypeFlagName(FStr))
+                {
+                    return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed TypeFlag in CanonicalType", Ref.SectionKind, Ref.RecordIndex));
+                }
+            }
             std::uint32_t BitWidth = 0U;
-            std::uint64_t FlagsRaw = 0ULL;
+            bool IsConstQual = false;
+            bool IsComptimeLambda = false;
+            std::string CodeKindStr;
             LocalRef ElemRef;
             std::uint64_t ArrCount = 0ULL;
-            std::string CodeKindStr;
             std::uint32_t TupleCount = 0U;
-            if (!Rec->readFramedString(KindStr) || !Rec->readULEB32(BitWidth) || !Rec->readU64LE(FlagsRaw) || !Rec->readLocalRef(ElemRef) || !Rec->readULEB128(ArrCount) || !Rec->readFramedString(CodeKindStr) || !Rec->readBoundedCount(TupleCount))
+            if (!Rec->readULEB32(BitWidth) || !Rec->readBool(IsConstQual) || !Rec->readBool(IsComptimeLambda) || !Rec->readFramedString(CodeKindStr) || !Rec->readLocalRef(ElemRef) || !ElemRef.isWellFormed() || !Rec->readULEB128(ArrCount) || !Rec->readBoundedCount(TupleCount))
             {
-                continue;
+                return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed CanonicalType fields while indexing nominal types", Ref.SectionKind, Ref.RecordIndex));
             }
-            bool Ok = true;
             for (std::uint32_t T = 0U; T < TupleCount; ++T)
             {
                 LocalRef Ign;
-                if (!Rec->readLocalRef(Ign))
+                if (!Rec->readLocalRef(Ign) || !Ign.isWellFormed())
                 {
-                    Ok = false;
-                    break;
+                    return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "truncated CanonicalType tuple elements", Ref.SectionKind, Ref.RecordIndex));
                 }
             }
             LocalRef FuncSigRef;
             bool HasNominalEnt = false;
-            if (!Ok || !Rec->readLocalRef(FuncSigRef) || !Rec->readBool(HasNominalEnt) || !HasNominalEnt)
+            if (!Rec->readLocalRef(FuncSigRef) || !FuncSigRef.isWellFormed() || !Rec->readBool(HasNominalEnt))
+            {
+                return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed CanonicalType nominal marker", Ref.SectionKind, Ref.RecordIndex));
+            }
+            if (!HasNominalEnt)
             {
                 continue;
             }
             auto Ent = wire::readWireEntityRef(*Rec, *Reader, ArtifactPath, Ref.SectionKind, Ref.RecordIndex);
-            if (Ent && Ent->DepPackageOrdinal == 0U && Ent->LocalDeclRef.isValid())
+            if (!Ent)
+            {
+                return std::unexpected(std::move(Ent.error()));
+            }
+            if (Ent->DepPackageOrdinal == 0U && Ent->LocalDeclRef.isValid())
             {
                 NominalDeclIndexToTypeRefs[Ent->LocalDeclRef.RecordIndex].push_back(Ref);
             }
@@ -1724,6 +1946,10 @@ namespace ink::inkmeta
             }
             Ifaces.push_back(*IT);
         }
+        if (!Rec->atEnd())
+        {
+            return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "trailing bytes in ClassVTable", VTableRef.SectionKind, VTableRef.RecordIndex));
+        }
         hir::VTableLayout VT;
         VT.ClassType = ClassType;
         VT.VirtualIntroDecls = Session.hirArena().copySlice<hir::ResolvedMethodRef>(*Intros);
@@ -1809,6 +2035,10 @@ namespace ink::inkmeta
                 OrigIface = *OT;
             }
             Slots.push_back({{*MDef, Inst}, IsDefault, OrigIface});
+        }
+        if (!Rec->atEnd())
+        {
+            return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "trailing bytes in StaticInterfaceTable", ITableRef.SectionKind, ITableRef.RecordIndex));
         }
         hir::InterfaceTableLayout Table;
         Table.ImplType = ImplType;

@@ -1,6 +1,8 @@
 #ifndef INK_TOOLCHAIN_IDE_VFS_H
 #define INK_TOOLCHAIN_IDE_VFS_H
 
+#include "ink/core/support/sha256.h"
+
 #include <cstdint>
 #include <expected>
 #include <memory>
@@ -24,6 +26,7 @@ namespace ink::toolchain::ide
     {
         public:
             std::expected<DocumentSnapshot, std::error_code> capture(std::string_view CanonicalPath) const;
+            std::optional<std::uint64_t> currentFileRevision(std::string_view CanonicalPath) const;
             void setOverlay(std::string CanonicalPath, std::int64_t DocumentVersion, std::string Utf8Text);
             void removeOverlay(std::string_view CanonicalPath);
             std::expected<std::string, std::error_code> readFile(std::string_view CanonicalPath) const;
@@ -40,9 +43,16 @@ namespace ink::toolchain::ide
                     std::int64_t DocumentVersion = 0;
             };
 
+            struct DiskRevisionEntry
+            {
+                    core::Sha256Digest Digest{};
+                    std::uint64_t Revision = 0;
+            };
+
             mutable std::shared_mutex Mutex;
             std::unordered_map<std::string, OverlayEntry> Overlays;
-            std::uint64_t RevisionCounter = 0;
+            mutable std::unordered_map<std::string, DiskRevisionEntry> DiskRevisions;
+            mutable std::uint64_t RevisionCounter = 0;
     };
 } // namespace ink::toolchain::ide
 

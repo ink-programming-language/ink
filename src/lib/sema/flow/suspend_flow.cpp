@@ -234,7 +234,8 @@ namespace ink::sema
                 {
                     const auto* Indirect = Call.indirectTarget();
                     const bool NeedsOwnedTwoSlotReserve = Indirect && !Indirect->isSingleSlot() && Count > 0U && Receiver->category() == hir::PlaceCategory::Rvalue;
-                    if ((Call.directTarget() && (Count || Suspending.contains(Receiver))) || NeedsOwnedTwoSlotReserve)
+                    const bool NeedsSingleSlotReserve = Indirect && Indirect->isSingleSlot() && Count > 0U;
+                    if ((Call.directTarget() && (Count || Suspending.contains(Receiver))) || NeedsOwnedTwoSlotReserve || NeedsSingleSlotReserve)
                     {
                         visitArgument(Call, Receiver, {});
                     }

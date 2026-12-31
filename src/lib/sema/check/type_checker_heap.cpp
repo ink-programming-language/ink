@@ -148,10 +148,10 @@ namespace ink::sema
             const auto* Named = frontend::ast::cast<frontend::ast::NamedType>(Expr.TargetType);
             if (Named->Segments.size() == 1U && Named->Segments[0].Suffixes.empty() && Named->Segments[0].name() != nullptr && Named->Segments[0].name()->isIdentifier())
             {
-                const auto Lookup = Session.unwrapModuleLoad(Session.nameResolver().lookupUnqualified(Scope, Named->Segments[0].name()->identifier(), {}, Session.nameResolver().scope(Scope).CurrentOrder));
+                const auto Lookup = Session.unwrapModuleLoad(Session.nameResolver().lookupUnqualified(Scope, Named->Segments[0].name()->identifier(), Active->CurrentHygiene, Session.nameResolver().scope(Scope).CurrentOrder));
                 if (Lookup && Lookup->Kind == LookupOutcomeKind::DependsOnPendingExpansion)
                 {
-                    Session.queryEngine().recordExpansionWait(Lookup->PendingProducers, Scope, Named->Segments[0].name()->identifier(), {}, Active->Source, Named->Segments[0].Span);
+                    Session.queryEngine().recordExpansionWait(Lookup->PendingProducers, Scope, Named->Segments[0].name()->identifier(), Active->CurrentHygiene, Active->Source, Named->Segments[0].Span);
                     return Error;
                 }
                 if (Lookup && Lookup->Kind == LookupOutcomeKind::Decls && !Lookup->Decls.empty())

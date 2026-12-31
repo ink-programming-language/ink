@@ -132,6 +132,122 @@ namespace ink::inkmeta::wire
             Fields.push_back({"PhysicalArgCount", WireAtom::makeUnsigned(Mapping.PhysicalArgCount)});
             return WireAtom::makeRecord(std::move(Fields));
         }
+        bool validateLayoutAtom(const WireAtom& Atom)
+        {
+            if (Atom.Tag != AtomTag::Record)
+            {
+                return false;
+            }
+            const auto& Fields = Atom.asRecord();
+            if (Fields.size() != 7U)
+            {
+                return false;
+            }
+            const WireFieldReader R(Fields);
+            const auto Align = R.readUnsigned("ByteAlign");
+            const auto Size = R.readUnsigned("ByteSize");
+            const auto FieldSeq = R.readSequence("Fields");
+            const auto Packed = R.readBool("IsPacked");
+            const auto ReprC = R.readBool("IsReprC");
+            const auto Union = R.readBool("IsUnion");
+            const auto ReqAlign = R.readUnsigned("RequiredAlign");
+            if (!Align || !Size || !FieldSeq || !Packed || !ReprC || !Union || !ReqAlign)
+            {
+                return false;
+            }
+            for (const WireAtom& FA : *FieldSeq)
+            {
+                if (FA.Tag != AtomTag::Record || FA.asRecord().size() != 7U)
+                {
+                    return false;
+                }
+                const WireFieldReader FR(FA.asRecord());
+                const auto* FType = FR.find("FieldType");
+                if (!FR.readUnsigned("ByteOffset") || !FR.readUnsigned("ByteSize") || !FR.readUnsigned("EffectiveAlign") || FType == nullptr || (FType->Tag != AtomTag::Null && FType->Tag != AtomTag::RawContractBytes) || !FR.readBool("IsConst") || !FR.readBool("IsMutableAttr") || !FR.readBool("IsRef"))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        bool validateStorageTypeAtom(const WireAtom& Atom, bool AllowNull)
+        {
+            if (Atom.Tag == AtomTag::Null)
+            {
+                return AllowNull;
+            }
+            if (Atom.Tag != AtomTag::Record || Atom.asRecord().size() != 2U)
+            {
+                return false;
+            }
+            const WireFieldReader R(Atom.asRecord());
+            const auto* Layout = R.find("Layout");
+            const auto* TypeKey = R.find("TypeKey");
+            if (Layout == nullptr || TypeKey == nullptr || TypeKey->Tag != AtomTag::RawContractBytes)
+            {
+                return false;
+            }
+            if (Layout->Tag != AtomTag::Null && !validateLayoutAtom(*Layout))
+            {
+                return false;
+            }
+            return true;
+        }
+
+        bool validatePhysicalTypeAtom(const WireAtom& RootAtom)
+        {
+            std::vector<const WireAtom*> Stack;
+            Stack.push_back(&RootAtom);
+            while (!Stack.empty())
+            {
+                const WireAtom* Cur = Stack.back();
+                Stack.pop_back();
+                if (Cur->Tag != AtomTag::Record || Cur->asRecord().size() != 7U)
+                {
+                    return false;
+                }
+                const WireFieldReader R(Cur->asRecord());
+                const auto BitWidth = R.readUnsigned("BitWidth");
+                const auto ElemCount = R.readUnsigned("ElementCount");
+                const auto Elems = R.readSequence("Elements");
+                const auto Form = R.readEnum("Form");
+                const auto Packed = R.readBool("IsPacked");
+                const auto ObjBytes = R.readSequence("ObjectBytes");
+                const auto* Storage = R.find("StorageType");
+                if (!BitWidth || !ElemCount || !Elems || !Form || !parsePhysicalTypeKind(*Form) || !Packed || !ObjBytes || Storage == nullptr || !validateStorageTypeAtom(*Storage, true))
+                {
+                    return false;
+                }
+                for (const WireAtom& RangeAtom : *ObjBytes)
+                {
+                    if (RangeAtom.Tag != AtomTag::Record || RangeAtom.asRecord().size() != 3U)
+                    {
+                        return false;
+                    }
+                    const WireFieldReader RR(RangeAtom.asRecord());
+                    if (!RR.readUnsigned("ByteCount") || !RR.readUnsigned("ComponentOffset") || !RR.readUnsigned("ObjectOffset"))
+                    {
+                        return false;
+                    }
+                }
+                for (const WireAtom& Child : *Elems)
+                {
+                    Stack.push_back(&Child);
+                }
+            }
+            return true;
+        }
+
+        bool validateArgMappingAtom(const WireAtom& Atom)
+        {
+            if (Atom.Tag != AtomTag::Record || Atom.asRecord().size() != 2U)
+            {
+                return false;
+            }
+            const WireFieldReader R(Atom.asRecord());
+            return R.readUnsigned("FirstPhysicalArgIndex").has_value() && R.readUnsigned("PhysicalArgCount").has_value();
+        }
     } // namespace
 
     std::vector<std::uint8_t> encodeFunctionPhysicalContractBytes(const hir::PhysicalFuncAbi& Abi, const hir::TypeTable& Types, const hir::LayoutTable& Layouts, const sema::TypeKeyEncoder* KeyEncoder)
@@ -239,21 +355,66 @@ namespace ink::inkmeta::wire
         }
         if (IsFunction)
         {
+            if (Fields->size() != 9U)
+            {
+                return std::unexpected(makeWireError(ArtifactPath, "unexpected field count in function PhysicalContract", MetaSectionKind::Symbols, 0U));
+            }
             const WireFieldReader FieldReader(*Fields);
             const auto Conv = FieldReader.readEnum("CallingConv");
-            const auto RetRole = FieldReader.readEnum("ReturnRole");
+            const auto IsVar = FieldReader.readBool("IsCVariadic");
+            const auto ParamMappings = FieldReader.readSequence("ParamMappings");
             const auto Params = FieldReader.readSequence("Params");
-            if (!Conv || !parseAbiKindWire(*Conv) || !RetRole || !parseLoweredReturnRole(*RetRole) || !Params)
+            const auto* RecvMap = FieldReader.find("ReceiverMapping");
+            const auto* RetAttrs = FieldReader.find("ReturnAttrs");
+            const auto RetRole = FieldReader.readEnum("ReturnRole");
+            const auto* RetType = FieldReader.find("ReturnType");
+            const auto StackBytes = FieldReader.readUnsigned("Win32ParamStackBytes");
+            if (!Conv || !parseAbiKindWire(*Conv) || !IsVar || !ParamMappings || !Params || RecvMap == nullptr || RetAttrs == nullptr || RetAttrs->Tag != AtomTag::Record || RetAttrs->asRecord().size() != 2U || !RetRole || !parseLoweredReturnRole(*RetRole) || RetType == nullptr || !validatePhysicalTypeAtom(*RetType) || !StackBytes)
             {
                 return std::unexpected(makeWireError(ArtifactPath, "malformed function PhysicalContract fields", MetaSectionKind::Symbols, 0U));
+            }
+            const WireFieldReader RetAttrReader(RetAttrs->asRecord());
+            if (!RetAttrReader.readBool("SignExt") || !RetAttrReader.readBool("ZeroExt"))
+            {
+                return std::unexpected(makeWireError(ArtifactPath, "malformed function PhysicalContract ReturnAttrs", MetaSectionKind::Symbols, 0U));
+            }
+            if (RecvMap->Tag != AtomTag::Null && !validateArgMappingAtom(*RecvMap))
+            {
+                return std::unexpected(makeWireError(ArtifactPath, "malformed function PhysicalContract ReceiverMapping", MetaSectionKind::Symbols, 0U));
+            }
+            for (const WireAtom& MapAtom : *ParamMappings)
+            {
+                if (!validateArgMappingAtom(MapAtom))
+                {
+                    return std::unexpected(makeWireError(ArtifactPath, "malformed function PhysicalContract ParamMapping", MetaSectionKind::Symbols, 0U));
+                }
+            }
+            for (const WireAtom& ParamAtom : *Params)
+            {
+                if (ParamAtom.Tag != AtomTag::Record || ParamAtom.asRecord().size() != 7U)
+                {
+                    return std::unexpected(makeWireError(ArtifactPath, "malformed function PhysicalContract Param entry", MetaSectionKind::Symbols, 0U));
+                }
+                const WireFieldReader PR(ParamAtom.asRecord());
+                const auto Role = PR.readEnum("Role");
+                const auto* Storage = PR.find("StorageType");
+                const auto* Type = PR.find("Type");
+                if (!PR.readUnsigned("ExplicitAlign") || !PR.readBool("InReg") || !Role || !parseLoweredParamRole(*Role) || !PR.readBool("SignExt") || Storage == nullptr || !validateStorageTypeAtom(*Storage, true) || Type == nullptr || !validatePhysicalTypeAtom(*Type) || !PR.readBool("ZeroExt"))
+                {
+                    return std::unexpected(makeWireError(ArtifactPath, "malformed function PhysicalContract Param fields", MetaSectionKind::Symbols, 0U));
+                }
             }
         }
         else
         {
+            if (Fields->size() != 2U)
+            {
+                return std::unexpected(makeWireError(ArtifactPath, "unexpected field count in data PhysicalContract", MetaSectionKind::Symbols, 0U));
+            }
             const WireFieldReader FieldReader(*Fields);
             const auto Readonly = FieldReader.readBool("IsReadonly");
             const auto* Storage = FieldReader.find("StorageType");
-            if (!Readonly || Storage == nullptr || (Storage->Tag != AtomTag::Record && Storage->Tag != AtomTag::Null))
+            if (!Readonly || Storage == nullptr || !validateStorageTypeAtom(*Storage, false))
             {
                 return std::unexpected(makeWireError(ArtifactPath, "malformed data PhysicalContract fields", MetaSectionKind::Symbols, 0U));
             }
@@ -267,32 +428,55 @@ namespace ink::inkmeta::wire
         {
             return false;
         }
+        if (std::ranges::equal(FunctionContractBytes, hir::TargetHelperTable::encodeHelperPhysicalContract(Target, Helper)))
+        {
+            return true;
+        }
         RecordPayloadReader Reader(FunctionContractBytes);
         auto Fields = readSortedFields(Reader, nullptr, "<helper-contract>", MetaSectionKind::Symbols, 0U, true);
-        if (!Fields || !Reader.atEnd())
+        if (!Fields || !Reader.atEnd() || Fields->size() != 9U)
         {
             return false;
         }
         const WireFieldReader FieldReader(*Fields);
         const auto ConvF = FieldReader.readEnum("CallingConv");
         const auto VarF = FieldReader.readBool("IsCVariadic");
+        const auto* RetAttrsF = FieldReader.find("ReturnAttrs");
         const auto RetRoleF = FieldReader.readEnum("ReturnRole");
         const auto* RetTypeF = FieldReader.find("ReturnType");
         const auto ParamsF = FieldReader.readSequence("Params");
-        if (!ConvF || !RetRoleF || !RetTypeF || !ParamsF || RetTypeF->Tag != AtomTag::Record)
+        if (!ConvF || !VarF || !RetAttrsF || RetAttrsF->Tag != AtomTag::Record || RetAttrsF->asRecord().size() != 2U || !RetRoleF || !RetTypeF || !ParamsF || RetTypeF->Tag != AtomTag::Record)
         {
             return false;
         }
-        if (VarF.value_or(false))
+        if (*VarF)
         {
             return false;
         }
         const auto ParsedConv = parseAbiKindWire(*ConvF);
         const auto ParsedRetRole = parseLoweredReturnRole(*RetRoleF);
-        if (!ParsedConv || !ParsedRetRole || *ParsedConv != Helper.Signature.Abi)
+        if (!ParsedConv || !ParsedRetRole)
         {
             return false;
         }
+        const bool ConvCompatible = (*ParsedConv == Helper.Signature.Abi) || (Helper.Signature.Abi == hir::AbiKind::C && *ParsedConv == hir::AbiKind::CDecl) || (Helper.Signature.Abi == hir::AbiKind::CDecl && *ParsedConv == hir::AbiKind::C);
+        if (!ConvCompatible)
+        {
+            return false;
+        }
+        const WireFieldReader RetAttrReader(RetAttrsF->asRecord());
+        const auto RetSignExt = RetAttrReader.readBool("SignExt");
+        const auto RetZeroExt = RetAttrReader.readBool("ZeroExt");
+        if (!RetSignExt || !RetZeroExt)
+        {
+            return false;
+        }
+        const auto ExpectedRetExt = hir::nativeExtension(Target, Helper.Signature.Abi, Helper.Signature.Result);
+        if (*RetSignExt != ExpectedRetExt.SignExt || *RetZeroExt != ExpectedRetExt.ZeroExt)
+        {
+            return false;
+        }
+
         const auto PtrBits = static_cast<std::uint32_t>(Target.pointerWidth());
         const auto MatchesScalarType = [&](const WireAtom& TypeAtom, hir::NativeScalar Expected) -> bool
         {
@@ -337,6 +521,7 @@ namespace ink::inkmeta::wire
         {
             return false;
         }
+        std::uint32_t RemainingFastCallRegs = (Target.arch() == target::TargetArch::X86 && Helper.Signature.Abi == hir::AbiKind::FastCall) ? 2U : 0U;
         for (std::size_t I = 0U; I < ExpectedParams; ++I)
         {
             const auto& PAtom = (*ParamsF)[I];
@@ -347,12 +532,32 @@ namespace ink::inkmeta::wire
             const WireFieldReader ParamReader(PAtom.asRecord());
             const auto RoleF = ParamReader.readEnum("Role");
             const auto* TypeF = ParamReader.find("Type");
-            if (!RoleF || !TypeF)
+            const auto SignExtF = ParamReader.readBool("SignExt");
+            const auto ZeroExtF = ParamReader.readBool("ZeroExt");
+            const auto InRegF = ParamReader.readBool("InReg");
+            if (!RoleF || !TypeF || !SignExtF || !ZeroExtF || !InRegF)
             {
                 return false;
             }
             const auto Role = parseLoweredParamRole(*RoleF);
             if (!Role || *Role != hir::LoweredParamRole::DirectScalarOrPtr || !MatchesScalarType(*TypeF, Helper.Signature.Params[I]))
+            {
+                return false;
+            }
+            const auto ExpectedExt = hir::nativeExtension(Target, Helper.Signature.Abi, Helper.Signature.Params[I]);
+            if (*SignExtF != ExpectedExt.SignExt || *ZeroExtF != ExpectedExt.ZeroExt)
+            {
+                return false;
+            }
+            const auto Info = hir::describeNativeScalar(Helper.Signature.Params[I], PtrBits);
+            const bool RegEligible = (Info.Form == hir::PhysicalType::Kind::Pointer) || (Info.Form == hir::PhysicalType::Kind::Integer && Info.BitWidth <= PtrBits);
+            bool ExpectedInReg = false;
+            if (RemainingFastCallRegs > 0U && RegEligible)
+            {
+                ExpectedInReg = true;
+                --RemainingFastCallRegs;
+            }
+            if (*InRegF != ExpectedInReg)
             {
                 return false;
             }

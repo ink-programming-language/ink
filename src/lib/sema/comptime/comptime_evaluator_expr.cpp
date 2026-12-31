@@ -351,6 +351,34 @@ namespace ink::sema
                 Ptr.TargetSymbolDef = Global.GlobalDef;
                 Ptr.TargetInstance = Global.HostInstance;
                 Ptr.IsReadonly = Global.category() != hir::PlaceCategory::MutablePlace;
+                if (Ptr.Origin == PtrOriginKind::ComptimeReadonlyCopy)
+                {
+                    const InstantiatedDeclKey CopyKey{Global.GlobalDef, Global.HostInstance};
+                    if (const auto It = ComptimeReadonlyCopySlots.find(CopyKey); It != ComptimeReadonlyCopySlots.end())
+                    {
+                        Ptr.AllocOrBlobId = It->second;
+                    }
+                    else
+                    {
+                        auto ValId = Session.findComptimeConstVal(Global.GlobalDef, Global.HostInstance);
+                        if (!ValId && Hooks.DemandComptimeConst)
+                        {
+                            ValId = Hooks.DemandComptimeConst(Global.GlobalDef, Global.HostInstance, Src, Spn);
+                        }
+                        if (!ValId)
+                        {
+                            return std::unexpected(makeDiag<core::DiagnosticKind::SemaComptimeReadUninitializedSlot>(Src, Spn));
+                        }
+                        const ComptimeValue& CopyVal = Session.constValPool().get(*ValId);
+                        ComptimeReadonlySlot Slot;
+                        Slot.ElementType = CopyVal.Type;
+                        Slot.Elements.push_back(CopyVal);
+                        Slot.LogicalLength = 1U;
+                        const std::uint32_t SlotId = Session.constValPool().internReadonlySlot(std::move(Slot));
+                        ComptimeReadonlyCopySlots.emplace(CopyKey, SlotId);
+                        Ptr.AllocOrBlobId = SlotId;
+                    }
+                }
                 return Ptr;
             }
 
@@ -1549,6 +1577,10 @@ namespace ink::sema
             }
             return failDiag<EvalResult>(makeDiag<core::DiagnosticKind::SemaDeclShapeInvalidType>(Src, Spn, formatTypeName(Session, TargetType)));
         case hir::ComptimeTypeQueryKind::RuntimeTypeInfo:
+            if (!Session.typeHasReflectMetadata(TargetType))
+            {
+                return failDiag<EvalResult>(makeDiag<core::DiagnosticKind::SemaRuntimeTypeInfoMissingReflect>(Src, Spn, formatTypeName(Session, TargetType)));
+            }
             return WriteToDestOrReturn(ComptimeValue::makeRuntimeTypeInfo(Query.type(), TargetType));
         case hir::ComptimeTypeQueryKind::IsUnmanaged:
             return WriteToDestOrReturn(ComptimeValue::makeBool(BoolTy, hir::hasTypeFlag(T.Flags, hir::TypeFlags::IsUnmanaged)));
@@ -2734,6 +2766,8 @@ namespace ink::sema
         std::optional<ComptimeValue> SavedSingleSlotPtr;
         std::optional<ComptimeValue> SavedClosureEnv;
         std::optional<ConstPtrVal> SavedClosureEnvPtr;
+        std::shared_ptr<ComptimeValue> SavedInlineClosureEnvStorage;
+        hir::TypeId SavedCalleePlaceType;
 
         if (const auto* Direct = Call.directTarget())
         {
@@ -2873,7 +2907,8 @@ namespace ink::sema
             ComptimeValue CalleeVal;
             if (SavedCalleePlace)
             {
-                auto Reload = Ledger.readAt(*SavedCalleePlace, Indirect->Callee->type(), Session.constValPool(), Src, Spn);
+                SavedCalleePlaceType = Indirect->Callee->type();
+                auto Reload = Ledger.readAt(*SavedCalleePlace, SavedCalleePlaceType, Session.constValPool(), Src, Spn);
                 if (!Reload)
                 {
                     cleanupUncommittedArgs(RawArgs);
@@ -2910,6 +2945,7 @@ namespace ink::sema
                     else if (CalleeVal.InlineClosureEnv)
                     {
                         SavedClosureEnv = *CalleeVal.InlineClosureEnv;
+                        SavedInlineClosureEnvStorage = CalleeVal.InlineClosureEnv;
                     }
                 }
             }
@@ -3118,6 +3154,8 @@ namespace ink::sema
                 FinalArgs.push_back(PreparedArgument{RecvSlot, InitializedDestination{*SavedReceiver}, true, SavedReceiver->AllocOrBlobId});
             }
         }
+        std::optional<std::uint32_t> InlineEnvAllocId;
+        hir::TypeId InlineEnvType;
         if (EnvSlot.valid())
         {
             if (SavedClosureEnvPtr)
@@ -3126,7 +3164,24 @@ namespace ink::sema
             }
             else if (SavedClosureEnv)
             {
-                FinalArgs.push_back(PreparedArgument{EnvSlot, std::move(*SavedClosureEnv), false, ComptimeValue::InvalidIndex});
+                if (SavedCalleePlace.has_value())
+                {
+                    InlineEnvType = SavedClosureEnv->Type;
+                    const std::uint32_t AllocId = Ledger.allocateLocalSlot(InlineEnvType, false, Src, Spn);
+                    ConstPtrVal EnvPtr = Ledger.makeRootPtr(AllocId, false);
+                    if (auto Err = Ledger.writeAt(EnvPtr, std::move(*SavedClosureEnv), false, Src, Spn))
+                    {
+                        static_cast<void>(Ledger.releaseLocalSlot(AllocId, Src, Spn));
+                        cleanupUncommittedArgs(RawArgs);
+                        return failDiag<EvalResult>(*Err);
+                    }
+                    InlineEnvAllocId = AllocId;
+                    FinalArgs.push_back(PreparedArgument{EnvSlot, InitializedDestination{EnvPtr}, false, ComptimeValue::InvalidIndex});
+                }
+                else
+                {
+                    FinalArgs.push_back(PreparedArgument{EnvSlot, std::move(*SavedClosureEnv), false, ComptimeValue::InvalidIndex});
+                }
             }
             else if (SavedReceiver)
             {
@@ -3144,7 +3199,31 @@ namespace ink::sema
         {
             DestPtr = selectAssignmentDestination(FrameIdx, *Pending);
         }
-        return invokeFunction(Body, std::move(FinalArgs), Src, Spn, DestPtr);
+        auto CallRes = invokeFunction(Body, std::move(FinalArgs), Src, Spn, DestPtr);
+        if (InlineEnvAllocId.has_value())
+        {
+            const ConstPtrVal EnvPtr = Ledger.makeRootPtr(*InlineEnvAllocId, false);
+            if (SavedCalleePlace.has_value())
+            {
+                if (auto UpdatedEnv = Ledger.readAt(EnvPtr, InlineEnvType, Session.constValPool(), Src, Spn))
+                {
+                    if (!SavedCalleePlace->IsReadonly && SavedCalleePlaceType.valid())
+                    {
+                        if (auto CurrentCallee = Ledger.readAt(*SavedCalleePlace, SavedCalleePlaceType, Session.constValPool(), Src, Spn); CurrentCallee && CurrentCallee->Kind == ComptimeValueKind::FuncValue)
+                        {
+                            CurrentCallee->InlineClosureEnv = std::make_shared<ComptimeValue>(std::move(*UpdatedEnv));
+                            static_cast<void>(Ledger.writeAt(*SavedCalleePlace, std::move(*CurrentCallee), false, Src, Spn));
+                        }
+                    }
+                    else if (SavedInlineClosureEnvStorage)
+                    {
+                        *SavedInlineClosureEnvStorage = std::move(*UpdatedEnv);
+                    }
+                }
+            }
+            static_cast<void>(Ledger.releaseLocalSlot(*InlineEnvAllocId, Src, Spn));
+        }
+        return CallRes;
     }
 
     ExpansionResult<EvalResult> ComptimeEvaluator::evalIntrinsicCall(std::size_t FrameIdx, const hir::HirCallExpr& Call, const hir::HirIntrinsicCallTarget& Intrinsic, EvalDestination Destination)
@@ -3224,18 +3303,22 @@ namespace ink::sema
         case hir::HirIntrinsicKind::SliceFromRawParts:
         case hir::HirIntrinsicKind::MutSliceFromRawParts:
             {
-                auto PtrVal = evalValueInFrame(FrameIdx, Call.OrderedEvalArgs[0]);
-                if (!PtrVal)
+                auto Arg0 = evalValueInFrame(FrameIdx, Call.OrderedEvalArgs[0]);
+                if (!Arg0)
                 {
-                    return propagateError<EvalResult>(std::move(PtrVal.error()));
+                    return propagateError<EvalResult>(std::move(Arg0.error()));
                 }
-                auto LenVal = evalValueInFrame(FrameIdx, Call.OrderedEvalArgs[1]);
-                if (!LenVal)
+                auto Arg1 = evalValueInFrame(FrameIdx, Call.OrderedEvalArgs[1]);
+                if (!Arg1)
                 {
-                    return propagateError<EvalResult>(std::move(LenVal.error()));
+                    return propagateError<EvalResult>(std::move(Arg1.error()));
                 }
-                const std::uint64_t Len = LenVal->intValue().tryGetUInt64().value_or(UINT64_MAX);
-                ConstPtrVal Base = toConstPtr(*PtrVal);
+                const std::uint32_t PtrEvalIdx = Call.ParamToEvalOrderMap.size() == 2U ? Call.ParamToEvalOrderMap[0] : 0U;
+                const std::uint32_t LenEvalIdx = Call.ParamToEvalOrderMap.size() == 2U ? Call.ParamToEvalOrderMap[1] : 1U;
+                const ComptimeValue& PtrVal = PtrEvalIdx == 0U ? *Arg0 : *Arg1;
+                const ComptimeValue& LenVal = LenEvalIdx == 0U ? *Arg0 : *Arg1;
+                const std::uint64_t Len = LenVal.intValue().tryGetUInt64().value_or(UINT64_MAX);
+                ConstPtrVal Base = toConstPtr(PtrVal);
                 const bool IsConst = Intrinsic.Kind == hir::HirIntrinsicKind::SliceFromRawParts;
                 if (Len == 0U)
                 {
@@ -3397,25 +3480,48 @@ namespace ink::sema
                     return propagateError<EvalResult>(std::move(IdxVal.error()));
                 }
                 const std::uint64_t Idx = IdxVal->intValue().tryGetUInt64().value_or(UINT64_MAX);
-                if (BaseVal->Kind == ComptimeValueKind::SliceView)
+                if (BaseVal->Kind == ComptimeValueKind::SliceView || BaseVal->Kind == ComptimeValueKind::StaticGlobalSlice)
                 {
                     const auto& RetTy = Session.typeTable().get(Call.type());
                     const bool ReturnRef = RetTy.Kind == hir::SemTypeKind::Reference;
-                    const bool WantConst = ReturnRef ? RetTy.IsConstQual : BaseVal->PtrPayload.IsReadonly;
-                    auto ElemPtr = Ledger.projectIndex(BaseVal->PtrPayload, Call.OrderedEvalArgs[0]->type(), Idx, BaseVal->SliceLen, true, WantConst, Src, Spn);
-                    if (!ElemPtr)
+                    ConstPtrVal ElemPtr;
+                    if (BaseVal->Kind == ComptimeValueKind::SliceView)
                     {
-                        return failDiag<EvalResult>(ElemPtr.error());
+                        const bool WantConst = ReturnRef ? RetTy.IsConstQual : BaseVal->PtrPayload.IsReadonly;
+                        auto Proj = Ledger.projectIndex(BaseVal->PtrPayload, Call.OrderedEvalArgs[0]->type(), Idx, BaseVal->SliceLen, true, WantConst, Src, Spn);
+                        if (!Proj)
+                        {
+                            return failDiag<EvalResult>(Proj.error());
+                        }
+                        if (!Ledger.isSlotInitialized(*Proj))
+                        {
+                            return failDiag<EvalResult>(makeDiag<core::DiagnosticKind::SemaComptimeReadUninitializedSlot>(Src, Spn));
+                        }
+                        ElemPtr = std::move(*Proj);
                     }
-                    if (!Ledger.isSlotInitialized(*ElemPtr))
+                    else
                     {
-                        return failDiag<EvalResult>(makeDiag<core::DiagnosticKind::SemaComptimeReadUninitializedSlot>(Src, Spn));
+                        const auto S = BaseVal->globalSliceValue();
+                        if (Idx >= S.Length)
+                        {
+                            return failDiag<EvalResult>(makeDiag<core::DiagnosticKind::SemaComptimeIndexOutOfBounds>(Src, Spn, std::to_string(Idx), S.Length));
+                        }
+                        const auto& BaseInfo = Session.typeTable().get(Call.OrderedEvalArgs[0]->type());
+                        const std::uint64_t ElemStride = Ledger.byteSizeOfType(BaseInfo.ElementType).value_or(0U);
+                        const std::uint64_t AbsIdx = S.Offset + Idx;
+                        ElemPtr.Origin = PtrOriginKind::StaticGlobal;
+                        ElemPtr.TargetSymbolDef = S.GlobalDef;
+                        ElemPtr.TargetInstance = S.HostInstance;
+                        ElemPtr.Position.SlotIndex = 0U;
+                        ElemPtr.Position.SubobjectPath.push_back(AbsIdx);
+                        ElemPtr.Position.ByteOffset = AbsIdx * ElemStride;
+                        ElemPtr.IsReadonly = ReturnRef ? RetTy.IsConstQual : BaseInfo.IsConstQual;
                     }
                     if (ReturnRef)
                     {
-                        return Finish(ComptimeValue::makePointer(Call.type(), std::move(*ElemPtr)));
+                        return Finish(ComptimeValue::makePointer(Call.type(), std::move(ElemPtr)));
                     }
-                    auto Read = Ledger.readAt(*ElemPtr, Call.type(), Session.constValPool(), Src, Spn);
+                    auto Read = Ledger.readAt(ElemPtr, Call.type(), Session.constValPool(), Src, Spn);
                     if (!Read)
                     {
                         return failDiag<EvalResult>(Read.error());
@@ -3544,7 +3650,8 @@ namespace ink::sema
                 }
                 const auto* Orig = Session.findHirOrigin(Call.origin());
                 const ModuleId BaseMod = Orig && Orig->OriginModule.valid() ? Orig->OriginModule : (CallStack[FrameIdx].Function ? ModuleId{CallStack[FrameIdx].Function->OwnerDef.ModuleIndex} : ModuleId{0U});
-                const ModuleId ConsumingMod = CallStack[FrameIdx].Function && CallStack[FrameIdx].Function->OwnerDef.valid() ? ModuleId{CallStack[FrameIdx].Function->OwnerDef.ModuleIndex} : BaseMod;
+                const auto& RootFrame = CallStack.front();
+                const ModuleId ConsumingMod = RootFrame.Function && RootFrame.Function->OwnerDef.valid() ? ModuleId{RootFrame.Function->OwnerDef.ModuleIndex} : BaseMod;
 
                 const auto BuildOptional = [&](std::optional<ComptimeValue> Payload) -> ExpansionResult<EvalResult>
                 {

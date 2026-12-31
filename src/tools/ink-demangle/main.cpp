@@ -18,6 +18,7 @@
 #include <spdlog/sinks/ostream_sink.h>
 #include <spdlog/sinks/stdout_sinks.h>
 
+#include <algorithm>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -291,7 +292,46 @@ int main(int Argc, char** Argv)
                         }
                         if (JsonOut)
                         {
-                            writeRecord(*StdoutLog, spdlog::level::info, demangleSingle(Line, Lookup.get(), Opts, IncludeTypes, StripHash, true));
+                            // Scan for embedded _INKv2_ symbols when stdin line contains surrounding text; otherwise demangle whole line.
+                            const bool IsSingleSym = !Line.empty() && std::all_of(Line.begin(), Line.end(), [](char Ch)
+                                                                                  {
+                                                                                      return isSymbolChar(Ch);
+                                                                                  });
+                            if (IsSingleSym)
+                            {
+                                writeRecord(*StdoutLog, spdlog::level::info, demangleSingle(Line, Lookup.get(), Opts, IncludeTypes, StripHash, true));
+                            }
+                            else
+                            {
+                                bool EmittedAny = false;
+                                std::size_t I = 0U;
+                                while (I < Line.size())
+                                {
+                                    if (isSymbolChar(Line[I]))
+                                    {
+                                        std::size_t End = I + 1U;
+                                        while (End < Line.size() && isSymbolChar(Line[End]))
+                                        {
+                                            ++End;
+                                        }
+                                        const std::string_view Tok = std::string_view(Line).substr(I, End - I);
+                                        if (SymbolDemangler::parse(Tok, Lookup.get(), Opts).has_value())
+                                        {
+                                            writeRecord(*StdoutLog, spdlog::level::info, demangleSingle(Tok, Lookup.get(), Opts, IncludeTypes, StripHash, true));
+                                            EmittedAny = true;
+                                        }
+                                        I = End;
+                                    }
+                                    else
+                                    {
+                                        ++I;
+                                    }
+                                }
+                                if (!EmittedAny)
+                                {
+                                    writeRecord(*StdoutLog, spdlog::level::info, demangleSingle(Line, Lookup.get(), Opts, IncludeTypes, StripHash, true));
+                                }
+                            }
                         }
                         else
                         {

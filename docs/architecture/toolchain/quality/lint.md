@@ -1,6 +1,6 @@
 # `ink-lint` 扩展静态分析与自动修复
 
-- **源码路径**：`src/include/ink/toolchain/lint/`（`lint_pass.h`、`lint_pass_manager.h`、`fixit_engine.h`）、`src/lib/toolchain/lint/`、`src/tools/ink-lint/`
+- **源码路径**：`src/include/ink/toolchain/lint/`（`lint_pass.h`、`fixit_engine.h`）、`src/lib/toolchain/lint/`、`src/tools/ink-lint/`
 
 ---
 
@@ -67,7 +67,7 @@ ink-lint [OPTIONS]
 ## 核心类与核心接口
 
 ```cpp
-namespace ink::lint
+namespace ink::toolchain::lint
 {
     enum class LintCategory : std::uint8_t
     {
@@ -164,5 +164,5 @@ namespace ink::lint
         public:
             static std::expected<std::size_t, core::Diagnostic> applyFixes(const FixBatch& Batch, bool DryRun, bool AllowDirtyWorkspace);
     };
-} // namespace ink::lint
+} // namespace ink::toolchain::lint
 ```

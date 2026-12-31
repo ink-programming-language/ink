@@ -188,7 +188,12 @@ int main(int Argc, char** Argv)
         }
         if (MetaPath.empty() || OutputPath.empty())
         {
-            return Fail(cli::invalidOption(Subcmd, "--meta and -o are required"), ToolExitCode::InvocationFailed);
+            return Fail(ink::core::makeDiagnostic<DiagnosticKind::DriverMissingInput>({}, "ink-ffi export-header", "--meta and -o are required"), ToolExitCode::InvocationFailed);
+        }
+        if (Common.Verbose)
+        {
+            auto& VerboseLog = TraceLog != nullptr ? *TraceLog : ErrLog;
+            VerboseLog.info("ink-ffi export-header: meta={} out={} deps={}", MetaPath, OutputPath, Deps.size());
         }
 
         auto ResolvedTarget = drv::TargetSpecResolver::resolve(TargetSpec);
@@ -265,10 +270,15 @@ int main(int Argc, char** Argv)
         }
         if (Parsed->Positionals.empty() || OutputPath.empty())
         {
-            return Fail(cli::invalidOption(Subcmd, "<INPUT.h> and -o <OUT.ink> are required"), ToolExitCode::InvocationFailed);
+            return Fail(ink::core::makeDiagnostic<DiagnosticKind::DriverMissingInput>({}, "ink-ffi import-header", "<INPUT.h> and -o <OUT.ink> are required"), ToolExitCode::InvocationFailed);
         }
         const std::string& InputHeader = Parsed->Positionals[0U];
         ImportOpts.ClangArgs = std::move(Parsed->PassthroughArgs);
+        if (Common.Verbose)
+        {
+            auto& VerboseLog = TraceLog != nullptr ? *TraceLog : ErrLog;
+            VerboseLog.info("ink-ffi import-header: input={} out={} clang-args={}", InputHeader, OutputPath, ImportOpts.ClangArgs.size());
+        }
 
         auto InkRes = ffi::ClangHeaderImporter::importHeader(InputHeader, ImportOpts);
         if (!InkRes)

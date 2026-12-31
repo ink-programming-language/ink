@@ -456,7 +456,8 @@ namespace ink::hir
                 const std::uint64_t XLenBytes = Target.pointerByteWidth();
                 const auto Size = Layout.ByteSize;
                 // Step 1: Hard-float double ABI (ILP32D / LP64D) attempts FP struct flattening for return values and fixed parameters.
-                if (Target.isRiscVHardFloatDoubleAbi() && (isReturn() || !IsVariadicTail) && HasShape && !Layout.IsUnion && !Shape.HasUnion && !Shape.HasUnalignedField && !Shape.Slots.empty() && Shape.Slots.size() <= 2U)
+                // Packed records with unaligned fields remain eligible per Clang RISCVABIInfo::detectFPCCEligibleStructHelper.
+                if (Target.isRiscVHardFloatDoubleAbi() && (isReturn() || !IsVariadicTail) && HasShape && !Layout.IsUnion && !Shape.HasUnion && !Shape.Slots.empty() && Shape.Slots.size() <= 2U)
                 {
                     std::uint32_t NeedFP = 0U;
                     std::uint32_t NeedGP = 0U;
@@ -472,7 +473,7 @@ namespace ink::hir
                             }
                             ++NeedFP;
                         }
-                        else
+                        else if (S.Kind == Form::Integer)
                         {
                             if (S.Size > XLenBytes)
                             {
@@ -480,6 +481,11 @@ namespace ink::hir
                                 break;
                             }
                             ++NeedGP;
+                        }
+                        else
+                        {
+                            Eligible = false;
+                            break;
                         }
                     }
                     const bool FitsQuota = Eligible && NeedFP > 0U && (isReturn() ? (NeedFP <= 2U && NeedGP <= 2U) : (NeedFP <= State->RemainingRiscVFP && NeedGP <= State->RemainingGP));
@@ -492,6 +498,10 @@ namespace ink::hir
                         }
                         AggregateClassification Result;
                         Result.ParamRole = LoweredParamRole::DirectAggregate;
+                        if (Shape.Slots.size() == 2U && Shape.Slots[1].Align > 1U && (Shape.Slots[1].Offset % Shape.Slots[1].Align != 0U))
+                        {
+                            Result.ReturnIsPacked = true;
+                        }
                         for (const Slot& S : Shape.Slots)
                         {
                             Result.Components.push_back(Shape.scalar(S));
@@ -597,7 +607,10 @@ namespace ink::hir
                     State->RemainingGP -= GP;
                     State->RemainingSSE -= SSE;
                 }
-                // A literal return pair must locate its second member at byte eight.
+                // Match Clang X86_64ABIInfo::GetX86_64ByValArgumentPair: when both halves have
+                // <=32-bit types, widen the low half to 64 bits (float -> double, integer -> i64)
+                // so the pair places the high half at byte offset 8. ObjectBytes still copies
+                // only the original low bytes verbatim without numeric float conversion.
                 if (Components.size() == 2U && Components.front().BitWidth > 0U && Components.front().BitWidth <= 32U && Components.back().BitWidth > 0U && Components.back().BitWidth <= 32U)
                 {
                     Components.front().BitWidth = 64U;

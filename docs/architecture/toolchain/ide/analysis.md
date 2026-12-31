@@ -1,6 +1,6 @@
 # `ink::ide` 增量语义分析引擎与元编程内省查询
 
-- **源码路径**：`src/include/ink/toolchain/ide/`（`vfs.h`、`analysis_host.h`、`analysis_snapshot.h`、`ide_queries.h`）、`src/lib/toolchain/ide/`
+- **源码路径**：`src/include/ink/toolchain/ide/`（`vfs.h`、`ide_types.h`、`analysis_host.h`、`analysis_snapshot.h`）、`src/lib/toolchain/ide/`
 
 ---
 
@@ -101,7 +101,7 @@
 `AnalysisHost` 的析构函数在公共头中声明，在实现文件定义完 `AnalysisHost::HostState` 后写 `AnalysisHost::~AnalysisHost() = default;`，使头文件使用方不需要 `HostState` 的完整定义。
 
 ```cpp
-namespace ink::ide
+namespace ink::toolchain::ide
 {
     using core::CancellationToken;
 
@@ -278,6 +278,7 @@ namespace ink::ide
     {
         public:
             std::expected<DocumentSnapshot, std::error_code> capture(std::string_view CanonicalPath) const;
+            std::optional<std::uint64_t> currentFileRevision(std::string_view CanonicalPath) const;
             void setOverlay(std::string CanonicalPath, std::int64_t DocumentVersion, std::string Utf8Text);
             void removeOverlay(std::string_view CanonicalPath);
             std::expected<std::string, std::error_code> readFile(std::string_view CanonicalPath) const;
@@ -320,7 +321,8 @@ namespace ink::ide
 
     struct TestAnalysisTarget
     {
-            workspace::TestScope Scope;
+            workspace::TestGraphKind Kind = workspace::TestGraphKind::Unit;
+            std::string OwnerPackageName;
             std::string CaseName; // 集成、文档或 UI 用例的规范标识，整包分析时留空
     };
 
@@ -342,5 +344,5 @@ namespace ink::ide
             struct HostState;
             std::unique_ptr<HostState> State;
     };
-} // namespace ink::ide
+} // namespace ink::toolchain::ide
 ```

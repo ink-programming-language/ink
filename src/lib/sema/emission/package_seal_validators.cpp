@@ -97,29 +97,39 @@ namespace ink::sema
         const bool AllowedHostKind = TypeHeader != nullptr && (TypeHeader->Kind == SemDeclKind::Struct || TypeHeader->Kind == SemDeclKind::Enum || TypeHeader->Kind == SemDeclKind::Union) && !TypeHeader->IsOpaqueFfi && !hir::hasTypeFlag(AllocType.Flags, hir::TypeFlags::IsComptimeOnly);
         INK_RETURN_UNEXPECTED_IF(!AllowedHostKind, InvalidAlloc("global allocator type must be a concrete non-opaque runtime 'struct', 'enum', or 'union'"));
 
-        const ExpandedContainer* PrimaryBody = Session.findExpandedContainer(TypeHeader->Def, AllocType.InstanceKey);
-        INK_RETURN_UNEXPECTED_IF(PrimaryBody == nullptr, InvalidAlloc("global allocator type must provide a primary definition"));
+        const auto LoadedPrimaryBody = Session.unwrapModuleLoad(Session.getExpandedContainer(TypeHeader->Def, AllocType.InstanceKey));
+        INK_RETURN_UNEXPECTED_IF(!LoadedPrimaryBody || *LoadedPrimaryBody == nullptr, InvalidAlloc("global allocator type must provide a primary definition"));
+        const ExpandedContainer* PrimaryBody = *LoadedPrimaryBody;
 
         // 3. Validate original declarations of primary-definition `alloc` and `free` methods.
         const hir::TypeId U8Ptr = Session.typeTable().internPointer(hir::TypeTable::builtin(hir::BuiltinType::U8), hir::Qualifier::Mut);
         const hir::TypeId USize = hir::TypeTable::builtin(hir::BuiltinType::USize);
         const hir::TypeId Void = hir::TypeTable::builtin(hir::BuiltinType::Void);
-        const auto& Symbols = Session.nameResolver().scope(PrimaryBody->ContainerScope).Symbols;
         const auto FindMethod = [&](std::string_view MethodName, bool IsFree) -> std::expected<hir::ResolvedMethodRef, core::Diagnostic>
         {
-            const auto It = Symbols.find(core::NamePool::instance().intern(MethodName));
-            INK_RETURN_UNEXPECTED_IF(It == Symbols.end() || It->second.empty(), InvalidAlloc("missing required public method '" + std::string(MethodName) + "' in primary definition"));
+            const core::Name TargetName = core::NamePool::instance().intern(MethodName);
+            std::vector<hir::DefId> Candidates;
+            for (const hir::DefId MDef : PrimaryBody->OrderedDecls)
+            {
+                const auto LoadedHdr = Session.unwrapModuleLoad(Session.getDeclHeader(MDef));
+                if (LoadedHdr && *LoadedHdr && (*LoadedHdr)->Name == TargetName)
+                {
+                    Candidates.push_back(MDef);
+                }
+            }
+            INK_RETURN_UNEXPECTED_IF(Candidates.empty(), InvalidAlloc("missing required public method '" + std::string(MethodName) + "' in primary definition"));
             std::optional<hir::DefId> Matched;
             bool SawNoReturnFree = false;
             bool SawPrivate = false;
-            for (const ScopeBindingEntry& Entry : It->second)
+            for (const hir::DefId CandDef : Candidates)
             {
-                const SemDeclHeader* Member = Session.findLoadedDeclHeader(Entry.Def);
+                const SemDeclHeader* Member = Session.findLoadedDeclHeader(CandDef);
                 if (Member == nullptr || Member->Kind != SemDeclKind::Method || Member->IsStatic || Member->IsTemplate || Member->IsComptime || Member->IsAsync || Member->IsGenerator)
                 {
                     continue;
                 }
-                const SemFunctionDetail* Fn = Session.findFunctionDetail(Entry.Def, AllocType.InstanceKey);
+                const auto LoadedFn = Session.unwrapModuleLoad(Session.getFunctionDetail(CandDef, AllocType.InstanceKey));
+                const SemFunctionDetail* Fn = LoadedFn ? *LoadedFn : nullptr;
                 if (Fn == nullptr || !Fn->HasBody)
                 {
                     continue;
@@ -145,13 +155,14 @@ namespace ink::sema
                     SawPrivate = true;
                     continue;
                 }
-                if (IsFree && (Fn->IsNoReturn || (Member->DecodedAttrs != nullptr && Member->DecodedAttrs->IsNoReturn)))
+                const auto* EffAttrs = Session.effectiveDecodedAttrs(CandDef, AllocType.InstanceKey);
+                if (IsFree && (Fn->IsNoReturn || (EffAttrs != nullptr && EffAttrs->IsNoReturn)))
                 {
                     SawNoReturnFree = true;
                     continue;
                 }
                 INK_RETURN_UNEXPECTED_IF(Matched.has_value(), InvalidAlloc("ambiguous '" + std::string(MethodName) + "' method on global allocator"));
-                Matched = Entry.Def;
+                Matched = CandDef;
             }
             INK_RETURN_UNEXPECTED_IF(SawNoReturnFree, InvalidAlloc("global allocator 'free' method must not be marked '#[noreturn]'"));
             INK_RETURN_UNEXPECTED_IF(!Matched && SawPrivate, InvalidAlloc("global allocator method '" + std::string(MethodName) + "' must be 'public'"));

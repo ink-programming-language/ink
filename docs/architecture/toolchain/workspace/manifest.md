@@ -25,6 +25,9 @@
 | `[[native.providers]]` | `target`、`library`、`kind`、`symbols` | `kind` 取 `static` 或 `dylib`。字段映射和符号匹配见[COFF 提供方式](../../codegen/emit.md#arch-codegen-coff-dll) |
 | `[test.cases."<规范用例键>"]` | 由[测试用例配置](../quality/testing.md#测试用例配置)定义 | 只提供本包的测试策略 |
 
+> [!NOTE]
+> 当前实现已支持本地路径（`path`）、本地或远程预编译产物（`meta`/`index`）、本地源码目录索引以及标准库（`sysroot`）依赖；`git` 仓库依赖拉取与远程源码归档（`source.archive`）自动解包尚未实现，遇到时会显式报 [`INK-W0005`](../diagnostics.md#工程与工作区诊断码表-ink-w) 中止。
+
 ```toml
 [[native.providers]]
 target = "x86_64-pc-windows-msvc"
