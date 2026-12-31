@@ -81,7 +81,7 @@ extend array[T, N] {
     }
 
     public func __iter_ref__(&const self) -> std.core.SliceRefIterator[T] { /* ... */ }
-    public func __iter_mut__(&self) -> std.core.SliceMutIterator[T] { /* ... */ }
+    public func __iter_mut__(&const self) -> std.core.SliceMutIterator[T] { /* ... */ }
 }
 
 template[T: type]
@@ -150,3 +150,114 @@ extend mut_slice[T] {
 数组和切片按下标递增顺序只读借用各元素，首次满足 `element == item` 时返回 `true`。未命中或序列为空时返回 `false`。零长数组也须满足[比较约束](../semantic/05-expressions-and-flow.md#op-comparison-query)。除[比较传参](../semantic/04-calls-and-lifecycle.md#call-overload-viable)外，查询不要求拷贝或移动元素。约束与方法体中的比较使用同一[扩展查找作用域](../semantic/06-oop-and-interfaces.md#extend-methods)。
 
 标准库不为 `tuple`、原生指针或 [`optional[T]`](optional.md#可选值) 提供[成员包含方法](../semantic/05-expressions-and-flow.md#op-protocol-table)。其他重载见[字符串查询](string.md#字符串扩展)、[范围包含](range.md#范围包含)和[集合的成员查询](collections.md#成员查询)。
+
+## 基础协议与结果类型
+
+`std.core` 定义上层标准库复用的基础接口、错误结果容器与低层生命周期封装。
+
+```ink
+public enum Ordering {
+    case Less = -1, Equal = 0, Greater = 1;
+}
+
+template[T: type] where (hasLt(T))
+public func min(a: T, b: T) -> T { /* ... */ }
+template[T: type] where (hasLt(T))
+public func max(a: T, b: T) -> T { /* ... */ }
+template[T: type] where (hasLt(T))
+public func clamp(v: T, lo: T, hi: T) -> T { /* ... */ }
+
+public interface Error {
+    func message(&const self) -> string;
+    func code(&const self) -> i32;
+}
+
+public struct SimpleError : Error {
+    public var msg: string;
+    public var errCode: i32;
+}
+
+public struct Utf8Error : Error {
+    public const validUpTo: usize;
+}
+
+public interface Hasher {
+    func write(&self, bytes: slice[u8]) -> void;
+    func writeU64(&self, value: u64) -> void;
+    func finish(&const self) -> u64;
+}
+
+public interface Hashable {
+    func hash(&const self, hasher: &Hasher) -> void;
+}
+
+public interface TextSink {
+    func writeBytes(&self, bytes: slice[u8]) -> void;
+    func writeStr(&self, s: &const string) -> void;
+}
+
+public interface Display {
+    func formatTo(&const self, out: &TextSink) -> void;
+}
+
+public interface Debug {
+    func debugTo(&const self, out: &TextSink) -> void;
+}
+
+template[T: type]
+#[noncopyable]
+public struct MaybeUninit {
+    public static func uninit() -> Self { /* ... */ }
+    public static func newValue(value: T) -> Self { /* ... */ } // 当 isMovable(T)
+    public func write(&self, value: T) -> &T { /* ... */ }      // 当 isMovable(T)
+    template[Args: type...]
+    public func emplace(&self, forward args: Args...) -> &T { /* ... */ }
+    public func asPtr(&const self) -> *const T { /* ... */ }
+    public func asMutPtr(&self) -> *T { /* ... */ }
+    public func assumeInit(self) -> T { /* ... */ }             // 当 isMovable(T)
+    public func assumeInitRef(&const self) -> &const T { /* ... */ }
+    public func assumeInitMut(&self) -> &T { /* ... */ }
+    public func assumeInitDrop(&self) -> void { /* ... */ }
+}
+
+template[T: type]
+#[noncopyable]
+public struct ManuallyDrop {
+    public func __construct__(&self, value: T) -> void { /* ... */ } // 当 isMovable(T)
+    public func intoInner(self) -> T { /* ... */ }                   // 当 isMovable(T)
+    public func get(&const self) -> &const T { /* ... */ }
+    public func getMut(&self) -> &T { /* ... */ }
+    public func drop(&self) -> void { /* ... */ }
+}
+
+template[T: type, E: type]
+public struct Result {
+    public static func ok(value: T) -> Self { /* ... */ }      // 当 isMovable(T)
+    public static func err(error: E) -> Self { /* ... */ }     // 当 isMovable(E)
+    public func isOk(&const self) -> bool { /* ... */ }
+    public func isErr(&const self) -> bool { /* ... */ }
+    public func asPtr(&const self) -> *const T { /* ... */ }
+    public func asMutPtr(&self) -> *T { /* ... */ }
+    public func asErrPtr(&const self) -> *const E { /* ... */ }
+    public func asErrMutPtr(&self) -> *E { /* ... */ }
+    public func value(&const self) -> &const T { /* ... */ }
+    public func valueMut(&self) -> &T { /* ... */ }
+    public func error(&const self) -> &const E { /* ... */ }
+    public func errorMut(&self) -> &E { /* ... */ }
+    public func take(&self) -> T { /* ... */ }                 // 当 isMovable(T)
+    public func takeError(&self) -> E { /* ... */ }            // 当 isMovable(E)
+    public func valueOr(self, fallback: T) -> T { /* ... */ }
+    public func valueOrElse(self, f: func() -> T) -> T { /* ... */ }
+    public func okOpt(self) -> optional[T] { /* ... */ }
+    public func errOpt(self) -> optional[E] { /* ... */ }
+    template[U: type]
+    public func map(self, f: func(T) -> U) -> Result[U, E] { /* ... */ }
+    template[F: type]
+    public func mapErr(self, f: func(E) -> F) -> Result[T, F] { /* ... */ }
+}
+
+public func fromUtf8(bytes: slice[u8]) -> Result[string, Utf8Error] { /* ... */ }
+public func fromUtf8Lossy(bytes: slice[u8]) -> string { /* ... */ }
+```
+
+对不处于对应活跃分支的 `Result[T, E]` 调用 `value()`、`valueMut()`、`take()`、`error()`、`errorMut()` 或 `takeError()` 时，按 [`checkCast`](../semantic/02-types-and-conversions.md#conv-checkcast) 失败语义触发运行期陷阱。`MaybeUninit[T]` 与 `ManuallyDrop[T]` 析构时不自动析构内部值，生命周期由调用者显式管理。

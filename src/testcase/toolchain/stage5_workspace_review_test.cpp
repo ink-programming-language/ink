@@ -568,7 +568,7 @@ public async func produce() -> Task[i32] { return 7; }
 public generator func stream() -> Generator[i32] { var x: i32 = 8; var y: i32 = 9; yield x; yield x + y; }
 public async func read() -> Task[i32] { return await produce(); }
 )ink",
-                                     {Std.Builtin, Std.Core, Std.Task, Std.Iter}, driver::DriverBootstrapMode::Normal);
+                                     Std.TaskAndIterDeps, driver::DriverBootstrapMode::Normal);
         ASSERT_TRUE(Lib.Succeeded) << formatOutcomes(Lib);
         const auto* Module = Lib.Snapshot->findHirModule("lib");
         ASSERT_NE(Module, nullptr);

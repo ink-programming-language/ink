@@ -124,3 +124,41 @@ void __ink_mutex_unlock(void* RawMutex)
     }
     osLockRelease(&M->StateLock);
 }
+
+bool inkMutexCondWait(void* RawMutex, InkOsCond* Cond, bool HasTimeout, uint64_t Millis)
+{
+    InkMutexState* M = requireValidMutexState(RawMutex);
+    const InkOsThreadId Self = osCurrentThreadId();
+    osLockAcquire(&M->StateLock);
+    if (M->Locked == 0U || !osThreadEq(M->OwnerThread, Self))
+    {
+        osLockRelease(&M->StateLock);
+        __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
+    }
+    // Release logical ownership while holding StateLock so no wakeup is lost before waiting on Cond.
+    M->Locked = 0U;
+    if (M->Waiters > 0U)
+    {
+        osCondSignalOne(&M->StateCond);
+    }
+    const uint64_t StartNs = HasTimeout ? osMonotonicNowNs() : 0ULL;
+    if (HasTimeout)
+    {
+        osCondWaitMs(Cond, &M->StateLock, Millis);
+    }
+    else
+    {
+        osCondWait(Cond, &M->StateLock);
+    }
+    const bool TimedOut = HasTimeout && ((osMonotonicNowNs() - StartNs) >= Millis * 1000000ULL);
+    while (M->Locked != 0U)
+    {
+        ++M->Waiters;
+        osCondWait(&M->StateCond, &M->StateLock);
+        --M->Waiters;
+    }
+    M->Locked = 1U;
+    M->OwnerThread = Self;
+    osLockRelease(&M->StateLock);
+    return !TimedOut;
+}

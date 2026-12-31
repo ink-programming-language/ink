@@ -560,6 +560,7 @@ namespace ink::toolchain::workspace
         SemaOpts.IsExecutableRoot = Request.Node.IsExecutableRoot;
         SemaOpts.IsUnitTestBuild = Request.Node.IsUnitTestBuild;
         SemaOpts.PackageResourceRoots = Request.Node.PackageResourceRoots;
+        SemaOpts.AuthorizedStdPackage = Request.AuthorizedStdPackage;
         SemaOpts.Mode = Store->Mode;
         SemaOpts.ComptimeFileRequest = sema::PackageFilePermission{Request.Node.ComptimeFileRequest.AllowComptimeAbsIo, Request.Node.ComptimeFileRequest.AllowComptimeOutsideIo};
         for (const auto& [Pkg, Grant] : Request.BuildFileAccess)

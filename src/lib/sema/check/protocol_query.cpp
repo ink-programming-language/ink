@@ -170,8 +170,30 @@ namespace ink::sema
         }
 
         INK_RETURN_IF(Op == HasEq && Table.isRuntimeReflectHandle(Key.TargetType), true);
-        const auto* Info = Session.layoutTable().findNominalInfo(Key.TargetType);
         const auto* Header = Session.findLoadedDeclHeader(T.NominalDef);
+        if (Header == nullptr && T.NominalDef.valid())
+        {
+            if (const auto Loaded = Session.unwrapModuleLoad(Session.getDeclHeader(T.NominalDef)); Loaded && *Loaded != nullptr)
+            {
+                Header = *Loaded;
+            }
+        }
+        const auto* Info = Session.layoutTable().findNominalInfo(Key.TargetType);
+        if (Info == nullptr && T.Kind == SemTypeKind::Nominal && T.NominalDef.valid())
+        {
+            if (auto* Mod = Session.getModule(ModuleId{T.NominalDef.ModuleIndex}))
+            {
+                if (const auto Loaded = Session.unwrapModuleLoad(Mod->loadNominalTypeInfo(Key.TargetType)); Loaded && *Loaded != nullptr)
+                {
+                    Info = *Loaded;
+                }
+            }
+        }
+        else if (Info == nullptr && T.Kind == SemTypeKind::NominalInstance && T.NominalDef.valid() && T.InstanceKey != nullptr)
+        {
+            Session.ensureNominalInstanceHydrated(Key.TargetType, Source, Span);
+            Info = Session.layoutTable().findNominalInfo(Key.TargetType);
+        }
         Session.queryEngine().recordDependency(QueryKey::makeType(QueryKind::NominalInfoBuild, Key.TargetType), Source, Span, Info != nullptr);
         if (!Info && (Table.isTaskInstance(Key.TargetType) || Table.isGeneratorInstance(Key.TargetType, hir::GeneratorKind::Sync) || Table.isGeneratorInstance(Key.TargetType, hir::GeneratorKind::Async)))
         {
@@ -200,6 +222,10 @@ namespace ink::sema
                                                                        : Info->HasUserCopyAssign;
         if (Declared)
         {
+            if (Explicit.MethodDef.valid() && Session.findLoadedDeclHeader(Explicit.MethodDef) == nullptr)
+            {
+                static_cast<void>(Session.unwrapModuleLoad(Session.getDeclHeader(Explicit.MethodDef)));
+            }
             Session.queryEngine().recordDependency(QueryKey::makeDecl(QueryKind::DeclSignature, Explicit.MethodDef, Explicit.InstanceKey), Source, Span);
             return VisibilityChecker(Session).canAccess(Explicit.MethodDef, VisibilityAccessContext{.FromModule = Key.QueryingModule});
         }

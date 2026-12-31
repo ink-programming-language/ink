@@ -449,6 +449,7 @@ namespace ink::inkmeta
                     std::vector<std::pair<WireEntityRef, std::vector<LocalRef>>> InstantiatedAttrRefs;
                     LocalRef QueryDepRef = LocalRef::null();
             };
+            std::expected<void, MetaError> decodeSignatureDetail(sema::SemaSession& Session, LocalRef SigRef, hir::DefId OwnerDef, sema::SemSignatureDetail& OutSig);
             std::expected<DecodedTokenOrigin, MetaError> readTokenOriginRecord(LocalRef OriginRef, std::string_view ContextLabel) const;
             std::expected<void, MetaError> validateTokenOriginChain(LocalRef OriginRef, std::string_view ContextLabel) const;
             std::expected<std::vector<sema::AppliedAttribute>, MetaError> decodeAppliedAttrList(sema::SemaSession& Session, hir::DefId TargetDef, const hir::MonomorphKey* Instance, std::span<const LocalRef> AttrRefs, core::SourceId FallbackSource, core::SourceRange FallbackSpan);

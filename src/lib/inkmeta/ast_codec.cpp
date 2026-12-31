@@ -97,22 +97,22 @@ namespace ink::inkmeta::wire
         std::optional<frontend::tokenizer::TokenKind> parseTokenKindWire(std::string_view Name) noexcept
         {
 #define INK_TOKEN(Kind, DisplayName)                 \
-    if (Name == #Kind)                               \
+    if (Name == DisplayName || Name == #Kind)        \
     {                                                \
         return frontend::tokenizer::TokenKind::Kind; \
     }
 #define INK_KEYWORD(Kind, DisplayName, Spelling)     \
-    if (Name == #Kind)                               \
+    if (Name == DisplayName || Name == #Kind)        \
     {                                                \
         return frontend::tokenizer::TokenKind::Kind; \
     }
 #define INK_SYMBOL(Kind, DisplayName, Spelling)      \
-    if (Name == #Kind)                               \
+    if (Name == DisplayName || Name == #Kind)        \
     {                                                \
         return frontend::tokenizer::TokenKind::Kind; \
     }
 #define INK_DIRECTIVE(Kind, DisplayName, Spelling)   \
-    if (Name == #Kind)                               \
+    if (Name == DisplayName || Name == #Kind)        \
     {                                                \
         return frontend::tokenizer::TokenKind::Kind; \
     }

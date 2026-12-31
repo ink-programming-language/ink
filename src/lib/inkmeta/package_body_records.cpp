@@ -587,7 +587,9 @@ namespace ink::inkmeta
         for (const hir::DefId ChildDef : Children)
         {
             const auto* ChildHdr = Session.findLoadedDeclHeader(ChildDef);
-            if (ChildHdr == nullptr)
+            // Declarations synthesized for a specific specialization belong to that
+            // instance's expanded container, not to the uninstantiated template shape.
+            if (ChildHdr == nullptr || ChildHdr->Origin.HostInstanceKey != nullptr)
             {
                 continue;
             }
@@ -2391,6 +2393,17 @@ namespace ink::inkmeta
             Def.ReturnType = *RT;
         }
         sema::SemaSession::MetadataHydrationGuard Guard(Session);
+        if (!SigRef.isNull() && Session.findFunctionDetail(*OwnerDef, nullptr) == nullptr)
+        {
+            sema::SemFunctionDetail FnDet;
+            FnDet.HasBody = !EvalBodyRef.isNull();
+            FnDet.IsComptimeOnly = true;
+            if (auto SigStatus = decodeSignatureDetail(Session, SigRef, *OwnerDef, FnDet.Signature); !SigStatus)
+            {
+                return std::unexpected(std::move(SigStatus.error()));
+            }
+            Session.storeFunctionDetail(*OwnerDef, std::move(FnDet), nullptr);
+        }
         Session.registerDecoratorDef(*OwnerDef, std::move(Def));
         const auto* Stored = Session.findDecoratorDef(*OwnerDef);
         DecodedDecoratorDefs.emplace(DecoDefRef.RecordIndex, Stored);

@@ -88,3 +88,48 @@ public struct AsyncGenerator {
 
 - 尚未启动的请求被销毁或取消，只归还取项权，进度不变。请求已启动后在等待中取消，按[生成器收尾](../semantic/11-coroutines-and-async.md#async-yield)处理，请求报告取消，后续请求见到耗尽。
 - 请求终结即归还取项权。未归还时再次取项或销毁该游标触发运行期陷阱。取项权随生成器帧保留，移动句柄不产生第二个游标。
+
+## 惰性迭代流水线 `Iter`
+
+`std.iter` 提供基于引用计数步进闭包的惰性函数式迭代器 `Iter[T]`，实现 `__iter__` 与 `__next__`，可直接用于 `for (x in iter)` 循环及链式组合。
+
+```ink
+template[T: type] where (isMovable(T) && !typeInfo(T).isComptimeOnly)
+public struct Iter {
+    public static func fromFn(stepFn: func() -> optional[T]) -> Self { /* ... */ }
+    public static func empty() -> Self { /* ... */ }
+    public static func once(value: T) -> Self { /* ... */ }
+    public static func fromSlice(s: slice[T]) -> Self { /* ... */ }        // 当 isCopyConstructible(T)
+    public static func repeat(value: T, count: usize) -> Self { /* ... */ } // 当 isCopyConstructible(T)
+
+    public func next(&self) -> optional[T] { /* ... */ }
+    public func __next__(&self) -> optional[T] { /* ... */ }
+    public func __iter__(&const self) -> Self { /* ... */ }
+
+    // 惰性适配器
+    template[U: type] public func map(self, f: func(T) -> U) -> Iter[U] { /* ... */ }
+    public func filter(self, pred: func(&const T) -> bool) -> Iter[T] { /* ... */ }
+    template[U: type] public func flatMap(self, f: func(T) -> Iter[U]) -> Iter[U] { /* ... */ }
+    public func take(self, n: usize) -> Iter[T] { /* ... */ }
+    public func skip(self, n: usize) -> Iter[T] { /* ... */ }
+    public func enumerate(self) -> Iter[tuple[usize, T]] { /* ... */ }
+    template[U: type] public func zip(self, other: Iter[U]) -> Iter[tuple[T, U]] { /* ... */ }
+    public func chain(self, other: Iter[T]) -> Iter[T] { /* ... */ }
+
+    // 终端消费与收集
+    template[Acc: type] public func fold(self, init: Acc, f: func(Acc, T) -> Acc) -> Acc { /* ... */ }
+    public func reduce(self, f: func(T, T) -> T) -> optional[T] { /* ... */ }
+    public func sum(self) -> T { /* ... */ } // 数值类型
+    public func count(self) -> usize { /* ... */ }
+    public func any(self, pred: func(&const T) -> bool) -> bool { /* ... */ }
+    public func all(self, pred: func(&const T) -> bool) -> bool { /* ... */ }
+    public func find(self, pred: func(&const T) -> bool) -> optional[T] { /* ... */ }
+    public func collectList(self) -> List[T] { /* ... */ }
+    public func collectSet(self) -> Set[T] { /* ... */ } // 当 hasEq(T)
+}
+
+template[T: type] where (isMovable(T) && isCopyConstructible(T) && !typeInfo(T).isComptimeOnly)
+public func iterSlice(s: slice[T]) -> Iter[T] { /* ... */ }
+
+public func iterRange(start: i64, end: i64) -> Iter[i64] { /* ... */ }
+```

@@ -344,6 +344,8 @@ namespace ink::sema
             std::optional<ComptimeValue> findBoundSpliceValue(const frontend::ast::QuoteSubstitution& Substitution, bool IsDynamicIdent);
 
             void setOnDemandTemplateSkeletonBuilder(std::function<const TemplateSkeleton*(hir::DefId)> Builder);
+            void setOnDemandNominalInstantiator(std::function<void(hir::TypeId, core::SourceId, core::SourceRange)> Instantiator);
+            void ensureNominalInstanceHydrated(hir::TypeId Type, core::SourceId UseSource, core::SourceRange UseSpan);
             void storeTemplateSkeleton(hir::DefId TemplateDef, TemplateSkeleton Skeleton);
             const TemplateSkeleton* findTemplateSkeleton(hir::DefId TemplateDef) const noexcept;
             std::expected<const TemplateSkeleton*, ModuleLoadError> getTemplateSkeleton(hir::DefId TemplateDef);
@@ -463,6 +465,7 @@ namespace ink::sema
             struct DriverCallbacks
             {
                     std::function<const TemplateSkeleton*(hir::DefId)> OnDemandSkeletonBuilder;
+                    std::function<void(hir::TypeId, core::SourceId, core::SourceRange)> OnDemandNominalInstantiator;
                     std::function<const AttributeDef*(hir::DefId)> OnDemandAttributeRegistrar;
                     std::function<const DecoratorDef*(hir::DefId)> OnDemandDecoratorRegistrar;
                     std::function<void(const hir::MonomorphKey*, std::size_t)> PlanInvalidationCallback;

@@ -239,6 +239,7 @@ namespace ink::toolchain::workspace
             std::shared_ptr<const sema::LintRegistry> ValidatedLints;
             std::unordered_map<std::string, PackageFileGrant> BuildFileAccess;
             std::optional<frontend::preprocessor::PreprocessorStandardOptions> Preprocessor;
+            std::string AuthorizedStdPackage;
             sema::MemberBindingObserver* MemberObserver = nullptr;
     };
 

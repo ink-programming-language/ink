@@ -261,6 +261,14 @@ namespace ink::sema
                                 }
                                 continue;
                             }
+                            if (CurInstance == nullptr)
+                            {
+                                ensureConcreteFuncSignature(Entry.Def);
+                            }
+                            else if (Session.findFunctionDetail(Entry.Def, CurInstance) == nullptr && Method->AstDecl != nullptr && Method->AstDecl->getKind() == frontend::ast::DeclKind::Func)
+                            {
+                                static_cast<void>(Types.resolveFuncSignature(Entry.Def, CurInstance));
+                            }
                             const auto* Detail = Session.readFunctionSignature(Entry.Def, Active->Source, Span, CurInstance);
                             if (!Detail)
                             {
@@ -486,6 +494,14 @@ namespace ink::sema
                             {
                                 if (!IsNonMethod && !Method->IsTemplate)
                                 {
+                                    if (ExtInstanceKey == nullptr)
+                                    {
+                                        ensureConcreteFuncSignature(Entry.Def);
+                                    }
+                                    else if (Session.findFunctionDetail(Entry.Def, ExtInstanceKey) == nullptr && Method->AstDecl != nullptr && Method->AstDecl->getKind() == frontend::ast::DeclKind::Func)
+                                    {
+                                        static_cast<void>(Types.resolveFuncSignature(Entry.Def, ExtInstanceKey));
+                                    }
                                     const auto* Detail = Session.readFunctionSignature(Entry.Def, Active->Source, Span, ExtInstanceKey);
                                     if (!Detail || (!Method->IsStatic && Detail->Signature.ReceiverIsMutRef && RecvCategory != hir::PlaceCategory::MutablePlace))
                                     {

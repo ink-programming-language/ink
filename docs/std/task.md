@@ -283,3 +283,45 @@ async func calculate(pool: &ThreadPool) -> Task[i32] {
     return await pool.submit(entry, 6);  // 36
 }
 ```
+
+## 多线程执行器与异步同步原语
+
+`std.task` 另提供 `Duration` 重载（`sleepDuration`、`timeoutDuration`）、闭包后台提交（`ThreadPool.submitClosure`）、多线程执行器与异步协同原语：
+
+```ink
+public func sleepDuration(duration: Duration) -> Task[void] { /* ... */ }
+template[T: type]
+public func timeoutDuration(task: Task[T], duration: Duration) -> Task[TimeoutResult[T]] { /* ... */ }
+
+// 协作式取消源与令牌
+public struct CancellationToken {
+    public func isCancelled(&const self) -> bool { /* ... */ }
+    public func cancelled(&const self) -> Task[void] { /* ... */ }
+    public func clone(&const self) -> Self { /* ... */ }
+}
+
+public struct CancellationSource {
+    public func __construct__(&self) -> void { /* ... */ }
+    public func token(&const self) -> CancellationToken { /* ... */ }
+    public func isCancelled(&const self) -> bool { /* ... */ }
+    public func cancel(&const self) -> void { /* ... */ }
+}
+
+// 异步通知、信号量、互斥锁与异步通道
+public struct AsyncNotify { /* notifyOne, notifyWaiters, notified() -> Task[void] */ }
+public struct AsyncSemaphore { /* acquire() -> Task[AsyncSemaphorePermit], tryAcquire, available, addPermits */ }
+template[T: type] where (isMovable(T))
+public struct AsyncMutex { /* lock() -> Task[AsyncMutexGuard[T]], tryLock */ }
+
+template[T: type] where (isMovable(T))
+public func asyncChannel(capacity: usize = 0) -> tuple[AsyncSender[T], AsyncReceiver[T]] { /* ... */ }
+
+// 多线程异步任务执行器
+#[noncopyable]
+public struct MultiThreadExecutor {
+    public func __construct__(&self, workerCount: usize = 0) -> void { /* ... */ }
+    public func spawn(&self, task: Task[void]) -> void { /* ... */ }
+    template[T: type] public func blockOn(&self, task: Task[T]) -> T { /* ... */ }
+    public func shutdown(&self) -> void { /* ... */ }
+}
+```

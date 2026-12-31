@@ -654,6 +654,40 @@ namespace ink::sema
                                                              return EnsureOne(EnsureOne, TemplateDef);
                                                          });
 
+        this->Session.setOnDemandNominalInstantiator([this](hir::TypeId Type, core::SourceId UseSource, core::SourceRange UseSpan)
+                                                     {
+                                                         if (!Type.valid() || !this->Session.typeTable().contains(Type))
+                                                         {
+                                                             return;
+                                                         }
+                                                         auto& TypeTbl = this->Session.typeTable();
+                                                         if (TypeTbl.isTaskInstance(Type) || TypeTbl.isGeneratorInstance(Type, hir::GeneratorKind::Sync) || TypeTbl.isGeneratorInstance(Type, hir::GeneratorKind::Async))
+                                                         {
+                                                             return;
+                                                         }
+                                                         const auto& Info = TypeTbl.get(Type);
+                                                         if (Info.Kind != hir::SemTypeKind::NominalInstance || !Info.NominalDef.valid() || Info.InstanceKey == nullptr)
+                                                         {
+                                                             return;
+                                                         }
+                                                         if (this->Session.layoutTable().findNominalInfo(Type) != nullptr && this->Session.findExpandedContainer(Info.NominalDef, Info.InstanceKey) != nullptr)
+                                                         {
+                                                             return;
+                                                         }
+                                                         const auto* NomHdr = this->Session.findLoadedDeclHeader(Info.NominalDef);
+                                                         if (NomHdr == nullptr)
+                                                         {
+                                                             if (const auto Loaded = this->Session.unwrapModuleLoad(this->Session.getDeclHeader(Info.NominalDef)); Loaded && *Loaded != nullptr)
+                                                             {
+                                                                 NomHdr = *Loaded;
+                                                             }
+                                                         }
+                                                         if (NomHdr != nullptr && NomHdr->IsTemplate && (NomHdr->AstDecl != nullptr || this->Session.getSourceModule(ModuleId{NomHdr->Def.ModuleIndex}) == nullptr || this->Session.findTemplateSkeleton(NomHdr->Def) != nullptr))
+                                                         {
+                                                             static_cast<void>(this->Instantiator.instantiateNominalType(Info.NominalDef, *Info.InstanceKey, ModuleId{NomHdr->Def.ModuleIndex}, UseSource, UseSpan, this->Session.diagEmitter().inSfinaeTrap()));
+                                                         }
+                                                     });
+
         this->Session.queryEngine().setInstantiatorInvalidator([this](const QueryKey& Root)
                                                                {
                                                                    Instantiator.invalidateInstanceCaches(Root);

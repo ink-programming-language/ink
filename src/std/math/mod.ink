@@ -1,4 +1,97 @@
-// std.math — IEEE-754 exact floating-point remainder fmod (docs/std/numeric.md).
+// std.math — Mathematical constants, full IEEE-754 f32/f64 libm functions, exact fmod, and integer math.
+
+// ============================================================================
+// Mathematical constants
+// ============================================================================
+
+public comptime const PI: f64 = 3.14159265358979323846;
+public comptime const TAU: f64 = 6.28318530717958647692;
+public comptime const E: f64 = 2.71828182845904523536;
+public comptime const FRAC_PI_2: f64 = 1.57079632679489661923;
+public comptime const FRAC_PI_4: f64 = 0.78539816339744830962;
+public comptime const FRAC_1_PI: f64 = 0.31830988618379067154;
+public comptime const FRAC_2_PI: f64 = 0.63661977236758134308;
+public comptime const SQRT_2: f64 = 1.41421356237309504880;
+public comptime const FRAC_1_SQRT_2: f64 = 0.70710678118654752440;
+public comptime const LN_2: f64 = 0.69314718055994530942;
+public comptime const LN_10: f64 = 2.30258509299404568402;
+public comptime const LOG2_E: f64 = 1.44269504088896340736;
+public comptime const LOG10_E: f64 = 0.43429448190325182765;
+public comptime const PHI: f64 = 1.61803398874989484820;
+
+public comptime const PI_F32: f32 = 3.1415927;
+public comptime const TAU_F32: f32 = 6.2831855;
+public comptime const E_F32: f32 = 2.7182817;
+
+// ============================================================================
+// Runtime PAL libm imports
+// ============================================================================
+
+#[abi("C"), linkImport("__ink_f32_sqrt")] private func rtF32Sqrt(x: f32) -> f32;
+#[abi("C"), linkImport("__ink_f32_cbrt")] private func rtF32Cbrt(x: f32) -> f32;
+#[abi("C"), linkImport("__ink_f32_hypot")] private func rtF32Hypot(x: f32, y: f32) -> f32;
+#[abi("C"), linkImport("__ink_f32_pow")] private func rtF32Pow(x: f32, y: f32) -> f32;
+#[abi("C"), linkImport("__ink_f32_exp")] private func rtF32Exp(x: f32) -> f32;
+#[abi("C"), linkImport("__ink_f32_exp2")] private func rtF32Exp2(x: f32) -> f32;
+#[abi("C"), linkImport("__ink_f32_expm1")] private func rtF32Expm1(x: f32) -> f32;
+#[abi("C"), linkImport("__ink_f32_ln")] private func rtF32Ln(x: f32) -> f32;
+#[abi("C"), linkImport("__ink_f32_log2")] private func rtF32Log2(x: f32) -> f32;
+#[abi("C"), linkImport("__ink_f32_log10")] private func rtF32Log10(x: f32) -> f32;
+#[abi("C"), linkImport("__ink_f32_log1p")] private func rtF32Log1p(x: f32) -> f32;
+#[abi("C"), linkImport("__ink_f32_sin")] private func rtF32Sin(x: f32) -> f32;
+#[abi("C"), linkImport("__ink_f32_cos")] private func rtF32Cos(x: f32) -> f32;
+#[abi("C"), linkImport("__ink_f32_tan")] private func rtF32Tan(x: f32) -> f32;
+#[abi("C"), linkImport("__ink_f32_asin")] private func rtF32Asin(x: f32) -> f32;
+#[abi("C"), linkImport("__ink_f32_acos")] private func rtF32Acos(x: f32) -> f32;
+#[abi("C"), linkImport("__ink_f32_atan")] private func rtF32Atan(x: f32) -> f32;
+#[abi("C"), linkImport("__ink_f32_atan2")] private func rtF32Atan2(y: f32, x: f32) -> f32;
+#[abi("C"), linkImport("__ink_f32_sinh")] private func rtF32Sinh(x: f32) -> f32;
+#[abi("C"), linkImport("__ink_f32_cosh")] private func rtF32Cosh(x: f32) -> f32;
+#[abi("C"), linkImport("__ink_f32_tanh")] private func rtF32Tanh(x: f32) -> f32;
+#[abi("C"), linkImport("__ink_f32_asinh")] private func rtF32Asinh(x: f32) -> f32;
+#[abi("C"), linkImport("__ink_f32_acosh")] private func rtF32Acosh(x: f32) -> f32;
+#[abi("C"), linkImport("__ink_f32_atanh")] private func rtF32Atanh(x: f32) -> f32;
+#[abi("C"), linkImport("__ink_f32_floor")] private func rtF32Floor(x: f32) -> f32;
+#[abi("C"), linkImport("__ink_f32_ceil")] private func rtF32Ceil(x: f32) -> f32;
+#[abi("C"), linkImport("__ink_f32_round")] private func rtF32Round(x: f32) -> f32;
+#[abi("C"), linkImport("__ink_f32_trunc")] private func rtF32Trunc(x: f32) -> f32;
+#[abi("C"), linkImport("__ink_f32_fma")] private func rtF32Fma(a: f32, b: f32, c: f32) -> f32;
+#[abi("C"), linkImport("__ink_f32_copysign")] private func rtF32Copysign(mag: f32, sgn: f32) -> f32;
+
+#[abi("C"), linkImport("__ink_f64_sqrt")] private func rtF64Sqrt(x: f64) -> f64;
+#[abi("C"), linkImport("__ink_f64_cbrt")] private func rtF64Cbrt(x: f64) -> f64;
+#[abi("C"), linkImport("__ink_f64_hypot")] private func rtF64Hypot(x: f64, y: f64) -> f64;
+#[abi("C"), linkImport("__ink_f64_pow")] private func rtF64Pow(x: f64, y: f64) -> f64;
+#[abi("C"), linkImport("__ink_f64_exp")] private func rtF64Exp(x: f64) -> f64;
+#[abi("C"), linkImport("__ink_f64_exp2")] private func rtF64Exp2(x: f64) -> f64;
+#[abi("C"), linkImport("__ink_f64_expm1")] private func rtF64Expm1(x: f64) -> f64;
+#[abi("C"), linkImport("__ink_f64_ln")] private func rtF64Ln(x: f64) -> f64;
+#[abi("C"), linkImport("__ink_f64_log2")] private func rtF64Log2(x: f64) -> f64;
+#[abi("C"), linkImport("__ink_f64_log10")] private func rtF64Log10(x: f64) -> f64;
+#[abi("C"), linkImport("__ink_f64_log1p")] private func rtF64Log1p(x: f64) -> f64;
+#[abi("C"), linkImport("__ink_f64_sin")] private func rtF64Sin(x: f64) -> f64;
+#[abi("C"), linkImport("__ink_f64_cos")] private func rtF64Cos(x: f64) -> f64;
+#[abi("C"), linkImport("__ink_f64_tan")] private func rtF64Tan(x: f64) -> f64;
+#[abi("C"), linkImport("__ink_f64_asin")] private func rtF64Asin(x: f64) -> f64;
+#[abi("C"), linkImport("__ink_f64_acos")] private func rtF64Acos(x: f64) -> f64;
+#[abi("C"), linkImport("__ink_f64_atan")] private func rtF64Atan(x: f64) -> f64;
+#[abi("C"), linkImport("__ink_f64_atan2")] private func rtF64Atan2(y: f64, x: f64) -> f64;
+#[abi("C"), linkImport("__ink_f64_sinh")] private func rtF64Sinh(x: f64) -> f64;
+#[abi("C"), linkImport("__ink_f64_cosh")] private func rtF64Cosh(x: f64) -> f64;
+#[abi("C"), linkImport("__ink_f64_tanh")] private func rtF64Tanh(x: f64) -> f64;
+#[abi("C"), linkImport("__ink_f64_asinh")] private func rtF64Asinh(x: f64) -> f64;
+#[abi("C"), linkImport("__ink_f64_acosh")] private func rtF64Acosh(x: f64) -> f64;
+#[abi("C"), linkImport("__ink_f64_atanh")] private func rtF64Atanh(x: f64) -> f64;
+#[abi("C"), linkImport("__ink_f64_floor")] private func rtF64Floor(x: f64) -> f64;
+#[abi("C"), linkImport("__ink_f64_ceil")] private func rtF64Ceil(x: f64) -> f64;
+#[abi("C"), linkImport("__ink_f64_round")] private func rtF64Round(x: f64) -> f64;
+#[abi("C"), linkImport("__ink_f64_trunc")] private func rtF64Trunc(x: f64) -> f64;
+#[abi("C"), linkImport("__ink_f64_fma")] private func rtF64Fma(a: f64, b: f64, c: f64) -> f64;
+#[abi("C"), linkImport("__ink_f64_copysign")] private func rtF64Copysign(mag: f64, sgn: f64) -> f64;
+
+// ============================================================================
+// IEEE-754 exact floating-point remainder fmod
+// ============================================================================
 
 template[U: type]
 private func normalizeSignificand(absBits: U, mantBits: U, fracMask: U, implicitBit: U) -> tuple[i32, U] {
@@ -32,15 +125,12 @@ private func fmodBits(x: F, divisor: F) -> F {
     const ax: U = ux & absMask;
     const ay: U = uy & absMask;
 
-    // NaN, x == inf, or y == 0 -> NaN.
     if (ay == 0 || ax >= expMask || ay > expMask) {
         return F.NAN;
     }
-    // |x| < |y| (including x finite and y == inf) -> x unchanged.
     if (ax < ay) {
         return x;
     }
-    // |x| == |y| -> +-0.0 with sign of x.
     if (ax == ay) {
         return F.fromBits(sign);
     }
@@ -49,7 +139,6 @@ private func fmodBits(x: F, divisor: F) -> F {
     const (ey, my) = normalizeSignificand[U](ay, mantBits, fracMask, implicitBit);
     var mx: U = mx0;
 
-    // Exact binary long-division remainder.
     var n = ex - ey;
     while (n > 0) {
         if (mx >= my) {
@@ -68,7 +157,6 @@ private func fmodBits(x: F, divisor: F) -> F {
         }
     }
 
-    // Re-normalize remainder into IEEE-754 representation.
     var re = ey;
     while ((mx & implicitBit) == 0) {
         mx = mx << 1;
@@ -81,14 +169,222 @@ private func fmodBits(x: F, divisor: F) -> F {
     return F.fromBits(sign | (mx >> shift));
 }
 
+// ============================================================================
+// f32 and f64 extensions
+// ============================================================================
+
 extend f32 {
-    public func fmod(&const self, divisor: f32) -> f32 {
-        return fmodBits[f32, u32](self, divisor);
-    }
+    public func fmod(&const self, divisor: f32) -> f32 { return fmodBits[f32, u32](self, divisor); }
+    public func sqrt(&const self) -> f32 { return rtF32Sqrt(self); }
+    public func cbrt(&const self) -> f32 { return rtF32Cbrt(self); }
+    public func hypot(&const self, other: f32) -> f32 { return rtF32Hypot(self, other); }
+    public func pow(&const self, exp: f32) -> f32 { return rtF32Pow(self, exp); }
+    public func exp(&const self) -> f32 { return rtF32Exp(self); }
+    public func exp2(&const self) -> f32 { return rtF32Exp2(self); }
+    public func expm1(&const self) -> f32 { return rtF32Expm1(self); }
+    public func ln(&const self) -> f32 { return rtF32Ln(self); }
+    public func log2(&const self) -> f32 { return rtF32Log2(self); }
+    public func log10(&const self) -> f32 { return rtF32Log10(self); }
+    public func log1p(&const self) -> f32 { return rtF32Log1p(self); }
+    public func log(&const self, base: f32) -> f32 { return rtF32Ln(self) / rtF32Ln(base); }
+    public func sin(&const self) -> f32 { return rtF32Sin(self); }
+    public func cos(&const self) -> f32 { return rtF32Cos(self); }
+    public func tan(&const self) -> f32 { return rtF32Tan(self); }
+    public func asin(&const self) -> f32 { return rtF32Asin(self); }
+    public func acos(&const self) -> f32 { return rtF32Acos(self); }
+    public func atan(&const self) -> f32 { return rtF32Atan(self); }
+    public func atan2(&const self, x: f32) -> f32 { return rtF32Atan2(self, x); }
+    public func sinh(&const self) -> f32 { return rtF32Sinh(self); }
+    public func cosh(&const self) -> f32 { return rtF32Cosh(self); }
+    public func tanh(&const self) -> f32 { return rtF32Tanh(self); }
+    public func asinh(&const self) -> f32 { return rtF32Asinh(self); }
+    public func acosh(&const self) -> f32 { return rtF32Acosh(self); }
+    public func atanh(&const self) -> f32 { return rtF32Atanh(self); }
+    public func floor(&const self) -> f32 { return rtF32Floor(self); }
+    public func ceil(&const self) -> f32 { return rtF32Ceil(self); }
+    public func round(&const self) -> f32 { return rtF32Round(self); }
+    public func trunc(&const self) -> f32 { return rtF32Trunc(self); }
+    public func fract(&const self) -> f32 { return self - rtF32Trunc(self); }
+    public func mulAdd(&const self, a: f32, b: f32) -> f32 { return rtF32Fma(self, a, b); }
+    public func copysign(&const self, sign: f32) -> f32 { return rtF32Copysign(self, sign); }
+    public func toRadians(&const self) -> f32 { return self * (PI_F32 / 180.0); }
+    public func toDegrees(&const self) -> f32 { return self * (180.0 / PI_F32); }
 }
 
 extend f64 {
-    public func fmod(&const self, divisor: f64) -> f64 {
-        return fmodBits[f64, u64](self, divisor);
+    public func fmod(&const self, divisor: f64) -> f64 { return fmodBits[f64, u64](self, divisor); }
+    public func sqrt(&const self) -> f64 { return rtF64Sqrt(self); }
+    public func cbrt(&const self) -> f64 { return rtF64Cbrt(self); }
+    public func hypot(&const self, other: f64) -> f64 { return rtF64Hypot(self, other); }
+    public func pow(&const self, exp: f64) -> f64 { return rtF64Pow(self, exp); }
+    public func exp(&const self) -> f64 { return rtF64Exp(self); }
+    public func exp2(&const self) -> f64 { return rtF64Exp2(self); }
+    public func expm1(&const self) -> f64 { return rtF64Expm1(self); }
+    public func ln(&const self) -> f64 { return rtF64Ln(self); }
+    public func log2(&const self) -> f64 { return rtF64Log2(self); }
+    public func log10(&const self) -> f64 { return rtF64Log10(self); }
+    public func log1p(&const self) -> f64 { return rtF64Log1p(self); }
+    public func log(&const self, base: f64) -> f64 { return rtF64Ln(self) / rtF64Ln(base); }
+    public func sin(&const self) -> f64 { return rtF64Sin(self); }
+    public func cos(&const self) -> f64 { return rtF64Cos(self); }
+    public func tan(&const self) -> f64 { return rtF64Tan(self); }
+    public func asin(&const self) -> f64 { return rtF64Asin(self); }
+    public func acos(&const self) -> f64 { return rtF64Acos(self); }
+    public func atan(&const self) -> f64 { return rtF64Atan(self); }
+    public func atan2(&const self, x: f64) -> f64 { return rtF64Atan2(self, x); }
+    public func sinh(&const self) -> f64 { return rtF64Sinh(self); }
+    public func cosh(&const self) -> f64 { return rtF64Cosh(self); }
+    public func tanh(&const self) -> f64 { return rtF64Tanh(self); }
+    public func asinh(&const self) -> f64 { return rtF64Asinh(self); }
+    public func acosh(&const self) -> f64 { return rtF64Acosh(self); }
+    public func atanh(&const self) -> f64 { return rtF64Atanh(self); }
+    public func floor(&const self) -> f64 { return rtF64Floor(self); }
+    public func ceil(&const self) -> f64 { return rtF64Ceil(self); }
+    public func round(&const self) -> f64 { return rtF64Round(self); }
+    public func trunc(&const self) -> f64 { return rtF64Trunc(self); }
+    public func fract(&const self) -> f64 { return self - rtF64Trunc(self); }
+    public func mulAdd(&const self, a: f64, b: f64) -> f64 { return rtF64Fma(self, a, b); }
+    public func copysign(&const self, sign: f64) -> f64 { return rtF64Copysign(self, sign); }
+    public func toRadians(&const self) -> f64 { return self * (PI / 180.0); }
+    public func toDegrees(&const self) -> f64 { return self * (180.0 / PI); }
+}
+
+// ============================================================================
+// Top-level f64 convenience functions
+// ============================================================================
+
+public func sqrt(x: f64) -> f64 { return rtF64Sqrt(x); }
+public func cbrt(x: f64) -> f64 { return rtF64Cbrt(x); }
+public func hypot(x: f64, y: f64) -> f64 { return rtF64Hypot(x, y); }
+public func pow(x: f64, y: f64) -> f64 { return rtF64Pow(x, y); }
+public func exp(x: f64) -> f64 { return rtF64Exp(x); }
+public func exp2(x: f64) -> f64 { return rtF64Exp2(x); }
+public func ln(x: f64) -> f64 { return rtF64Ln(x); }
+public func log(x: f64) -> f64 { return rtF64Ln(x); }
+public func log2(x: f64) -> f64 { return rtF64Log2(x); }
+public func log10(x: f64) -> f64 { return rtF64Log10(x); }
+public func abs(x: f64) -> f64 { return x.abs(); }
+public func sin(x: f64) -> f64 { return rtF64Sin(x); }
+public func cos(x: f64) -> f64 { return rtF64Cos(x); }
+public func tan(x: f64) -> f64 { return rtF64Tan(x); }
+public func asin(x: f64) -> f64 { return rtF64Asin(x); }
+public func acos(x: f64) -> f64 { return rtF64Acos(x); }
+public func atan(x: f64) -> f64 { return rtF64Atan(x); }
+public func atan2(y: f64, x: f64) -> f64 { return rtF64Atan2(y, x); }
+public func sinh(x: f64) -> f64 { return rtF64Sinh(x); }
+public func cosh(x: f64) -> f64 { return rtF64Cosh(x); }
+public func tanh(x: f64) -> f64 { return rtF64Tanh(x); }
+public func floor(x: f64) -> f64 { return rtF64Floor(x); }
+public func ceil(x: f64) -> f64 { return rtF64Ceil(x); }
+public func round(x: f64) -> f64 { return rtF64Round(x); }
+public func trunc(x: f64) -> f64 { return rtF64Trunc(x); }
+public func fma(a: f64, b: f64, c: f64) -> f64 { return rtF64Fma(a, b, c); }
+public func copysign(mag: f64, sgn: f64) -> f64 { return rtF64Copysign(mag, sgn); }
+
+public func lerp(a: f64, b: f64, t: f64) -> f64 {
+    return a + (b - a) * t;
+}
+
+public func approxEq(a: f64, b: f64, epsilon: f64 = 1e-9) -> bool {
+    if (a.isNan() || b.isNan()) {
+        return false;
     }
+    return (a - b).abs() <= epsilon;
+}
+
+// ============================================================================
+// Integer math utilities
+// ============================================================================
+
+public func gcd(a: u64, b: u64) -> u64 {
+    var x = a;
+    var y = b;
+    while (y != 0) {
+        const r = x % y;
+        x = y;
+        y = r;
+    }
+    return x;
+}
+
+public func gcdI64(a: i64, b: i64) -> i64 {
+    const ua: u64 = if (a < 0) (0 - cast[u64](a)) else cast[u64](a);
+    const ub: u64 = if (b < 0) (0 - cast[u64](b)) else cast[u64](b);
+    return cast[i64](gcd(ua, ub));
+}
+
+public func lcm(a: u64, b: u64) -> u64 {
+    if (a == 0 || b == 0) {
+        return 0;
+    }
+    return (a / gcd(a, b)) * b;
+}
+
+public func isqrt(n: u64) -> u64 {
+    if (n < 2) {
+        return n;
+    }
+    var x: u64 = cast[u64](1) << ((64 - n.leadingZeros() + 1) / 2);
+    while (true) {
+        const y = (x + n / x) / 2;
+        if (y >= x) {
+            return x;
+        }
+        x = y;
+    }
+}
+
+public func ilog2(n: u64) -> u32 {
+    if (n == 0) {
+        return 0;
+    }
+    return 63 - n.leadingZeros();
+}
+
+public func ilog10(n: u64) -> u32 {
+    if (n < 10) {
+        return 0;
+    }
+    var v = n;
+    var res: u32 = 0;
+    while (v >= 10) {
+        v = v / 10;
+        res += 1;
+    }
+    return res;
+}
+
+public func ipow(base: i64, exp: u32) -> i64 {
+    var result: i64 = 1;
+    var b = base;
+    var e = exp;
+    while (e > 0) {
+        if ((e & 1) != 0) {
+            result = result * b;
+        }
+        b = b * b;
+        e = e >> 1;
+    }
+    return result;
+}
+
+public func upow(base: u64, exp: u32) -> u64 {
+    var result: u64 = 1;
+    var b = base;
+    var e = exp;
+    while (e > 0) {
+        if ((e & 1) != 0) {
+            result = result * b;
+        }
+        b = b * b;
+        e = e >> 1;
+    }
+    return result;
+}
+
+public func divCeil(a: u64, b: u64) -> u64 {
+    if (a == 0) {
+        return 0;
+    }
+    return (a - 1) / b + 1;
 }

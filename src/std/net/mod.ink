@@ -1,0 +1,892 @@
+// std.net — Cross-platform IPv4/IPv6 addresses, DNS lookup, sync & async TCP/UDP sockets.
+
+from std.core import Display, Result, TextSink;
+from std.collections import List;
+from std.fmt import StringBuilder;
+from std.fmt.strconv import formatHex, parseU64;
+from std.io import Closer, IoError, IoErrorKind, Reader, Writer;
+from std.time import Duration;
+from std.task import Task, sleep, yieldNow;
+
+#[abi("C"), linkImport("__ink_net_tcp_listen")]
+private func rtNetTcpListen(ipBytes: *const u8, isV6: u8, port: u16, backlog: i32, outPort: *u16, outErr: *i32) -> i64;
+
+#[abi("C"), linkImport("__ink_net_tcp_accept")]
+private func rtNetTcpAccept(listener: i64, outPeerIp: *u8, outPeerV6: *u8, outPeerPort: *u16, outErr: *i32) -> i64;
+
+#[abi("C"), linkImport("__ink_net_tcp_connect")]
+private func rtNetTcpConnect(ipBytes: *const u8, isV6: u8, port: u16, timeoutMs: u64, outErr: *i32) -> i64;
+
+#[abi("C"), linkImport("__ink_net_sock_read")]
+private func rtNetSockRead(sock: i64, buf: *u8, len: usize, outErr: *i32) -> isize;
+
+#[abi("C"), linkImport("__ink_net_sock_write")]
+private func rtNetSockWrite(sock: i64, buf: *const u8, len: usize, outErr: *i32) -> isize;
+
+#[abi("C"), linkImport("__ink_net_sock_shutdown")]
+private func rtNetSockShutdown(sock: i64, how: u32, outErr: *i32) -> i32;
+
+#[abi("C"), linkImport("__ink_net_sock_close")]
+private func rtNetSockClose(sock: i64) -> void;
+
+#[abi("C"), linkImport("__ink_net_sock_local_addr")]
+private func rtNetSockLocalAddr(sock: i64, outIp: *u8, outV6: *u8, outPort: *u16, outErr: *i32) -> i32;
+
+#[abi("C"), linkImport("__ink_net_sock_peer_addr")]
+private func rtNetSockPeerAddr(sock: i64, outIp: *u8, outV6: *u8, outPort: *u16, outErr: *i32) -> i32;
+
+#[abi("C"), linkImport("__ink_net_sock_set_nodelay")]
+private func rtNetSockSetNodelay(sock: i64, on: u8, outErr: *i32) -> i32;
+
+#[abi("C"), linkImport("__ink_net_sock_set_nonblocking")]
+private func rtNetSockSetNonblocking(sock: i64, on: u8, outErr: *i32) -> i32;
+
+#[abi("C"), linkImport("__ink_net_sock_set_timeout")]
+private func rtNetSockSetTimeout(sock: i64, isRead: u8, millis: u64, outErr: *i32) -> i32;
+
+#[abi("C"), linkImport("__ink_net_udp_bind")]
+private func rtNetUdpBind(ipBytes: *const u8, isV6: u8, port: u16, outPort: *u16, outErr: *i32) -> i64;
+
+#[abi("C"), linkImport("__ink_net_udp_send_to")]
+private func rtNetUdpSendTo(sock: i64, buf: *const u8, len: usize, ipBytes: *const u8, isV6: u8, port: u16, outErr: *i32) -> isize;
+
+#[abi("C"), linkImport("__ink_net_udp_recv_from")]
+private func rtNetUdpRecvFrom(sock: i64, buf: *u8, len: usize, outIp: *u8, outV6: *u8, outPort: *u16, outErr: *i32) -> isize;
+
+#[abi("C"), linkImport("__ink_net_resolve_host")]
+private func rtNetResolveHost(hostPtr: *const u8, hostLen: usize, port: u16, outIps: *u8, outV6s: *u8, outPorts: *u16, maxAddrs: usize, outCount: *usize, outErr: *i32) -> i32;
+
+#[abi("C"), linkImport("__ink_net_poll_once")]
+private func rtNetPollOnce(sock: i64, events: u32, timeoutMs: i32, outRevents: *u32, outErr: *i32) -> i32;
+
+// ============================================================================
+// IPv4, IPv6, IpAddr, and SocketAddr
+// ============================================================================
+
+public struct Ipv4Addr : Display {
+    public var octets: array[u8, 4];
+
+    public static comptime const LOCALHOST: Ipv4Addr = Ipv4Addr(127, 0, 0, 1);
+    public static comptime const UNSPECIFIED: Ipv4Addr = Ipv4Addr(0, 0, 0, 0);
+    public static comptime const BROADCAST: Ipv4Addr = Ipv4Addr(255, 255, 255, 255);
+
+    public func __construct__(&self, a: u8, b: u8, c: u8, d: u8) -> void {
+        self.octets = [a, b, c, d];
+    }
+
+    public func __construct__(&self, octets: array[u8, 4]) -> void {
+        self.octets = octets;
+    }
+
+    public func isLoopback(&const self) -> bool { return self.octets[0] == 127; }
+    public func isUnspecified(&const self) -> bool { return self.octets[0] == 0 && self.octets[1] == 0 && self.octets[2] == 0 && self.octets[3] == 0; }
+    public func isPrivate(&const self) -> bool {
+        if (self.octets[0] == 10) { return true; }
+        if (self.octets[0] == 172 && self.octets[1] >= 16 && self.octets[1] <= 31) { return true; }
+        return self.octets[0] == 192 && self.octets[1] == 168;
+    }
+
+    public static func parse(text: &const string) -> optional[Ipv4Addr] {
+        const bytes = text.bytes();
+        const n = bytes.len();
+        var out: array[u8, 4] = [0; 4];
+        var part: usize = 0;
+        var pos: usize = 0;
+        while (part < 4) {
+            if (pos >= n) { return optional[Ipv4Addr](); }
+            var val: u32 = 0;
+            var digits: usize = 0;
+            while (pos < n && bytes[pos] >= 48 && bytes[pos] <= 57) {
+                if (digits > 0 && val == 0) { return optional[Ipv4Addr](); } // reject leading zeros
+                val = val * 10 + cast[u32](bytes[pos] - 48);
+                if (val > 255) { return optional[Ipv4Addr](); }
+                digits += 1;
+                pos += 1;
+            }
+            if (digits == 0) { return optional[Ipv4Addr](); }
+            out[part] = cast[u8](val);
+            part += 1;
+            if (part < 4) {
+                if (pos >= n || bytes[pos] != 46) { return optional[Ipv4Addr](); }
+                pos += 1;
+            }
+        }
+        if (pos != n) { return optional[Ipv4Addr](); }
+        return optional[Ipv4Addr](Ipv4Addr(octets = out));
+    }
+
+    public func toString(&const self) -> string {
+        var sb = StringBuilder.withCapacity(16);
+        self.formatTo(sb);
+        return sb.toString();
+    }
+
+    public func formatTo(&const self, out: &TextSink) -> void {
+        out.writeStr(self.octets[0].toString());
+        out.writeStr(".");
+        out.writeStr(self.octets[1].toString());
+        out.writeStr(".");
+        out.writeStr(self.octets[2].toString());
+        out.writeStr(".");
+        out.writeStr(self.octets[3].toString());
+    }
+
+    public func __eq__(&const self, other: &const Self) -> bool {
+        return self.octets[0] == other.octets[0] && self.octets[1] == other.octets[1] && self.octets[2] == other.octets[2] && self.octets[3] == other.octets[3];
+    }
+}
+
+public struct Ipv6Addr : Display {
+    public var octets: array[u8, 16];
+
+    public static comptime const LOCALHOST: Ipv6Addr = Ipv6Addr(octets = [cast[u8](0), cast[u8](0), cast[u8](0), cast[u8](0), cast[u8](0), cast[u8](0), cast[u8](0), cast[u8](0), cast[u8](0), cast[u8](0), cast[u8](0), cast[u8](0), cast[u8](0), cast[u8](0), cast[u8](0), cast[u8](1)]);
+    public static comptime const UNSPECIFIED: Ipv6Addr = Ipv6Addr(octets = [cast[u8](0); 16]);
+
+    public func __construct__(&self, octets: array[u8, 16]) -> void {
+        self.octets = octets;
+    }
+
+    public static func fromSegments(a: u16, b: u16, c: u16, d: u16, e: u16, f: u16, g: u16, h: u16) -> Self {
+        return Self(octets = [
+            cast[u8](a >> 8), cast[u8](a & 0xFF),
+            cast[u8](b >> 8), cast[u8](b & 0xFF),
+            cast[u8](c >> 8), cast[u8](c & 0xFF),
+            cast[u8](d >> 8), cast[u8](d & 0xFF),
+            cast[u8](e >> 8), cast[u8](e & 0xFF),
+            cast[u8](f >> 8), cast[u8](f & 0xFF),
+            cast[u8](g >> 8), cast[u8](g & 0xFF),
+            cast[u8](h >> 8), cast[u8](h & 0xFF),
+        ]);
+    }
+
+    public func segments(&const self) -> array[u16, 8] {
+        var segs: array[u16, 8] = [0; 8];
+        for (var i: usize = 0; i < 8; i += 1) {
+            segs[i] = (cast[u16](self.octets[i * 2]) << 8) | cast[u16](self.octets[i * 2 + 1]);
+        }
+        return segs;
+    }
+
+    public func isLoopback(&const self) -> bool {
+        return self == Self.LOCALHOST;
+    }
+
+    public func isUnspecified(&const self) -> bool {
+        return self == Self.UNSPECIFIED;
+    }
+
+    public static func parse(text: &const string) -> optional[Ipv6Addr] {
+        const bytes = text.bytes();
+        const n = bytes.len();
+        if (n < 2) { return optional[Ipv6Addr](); }
+        var left: array[u16, 8] = [0; 8];
+        var leftCount: usize = 0;
+        var right: array[u16, 8] = [0; 8];
+        var rightCount: usize = 0;
+        var hasDouble = false;
+        var pos: usize = 0;
+        if (bytes[0] == 58) {
+            if (bytes[1] != 58) { return optional[Ipv6Addr](); }
+            hasDouble = true;
+            pos = 2;
+        }
+        while (pos < n) {
+            var val: u32 = 0;
+            var digits: usize = 0;
+            while (pos < n) {
+                const b = bytes[pos];
+                var d: u32 = 99;
+                if (b >= 48 && b <= 57) { d = cast[u32](b - 48); }
+                elif (b >= 65 && b <= 70) { d = cast[u32](b - 55); }
+                elif (b >= 97 && b <= 102) { d = cast[u32](b - 87); }
+                else { break; }
+                val = (val << 4) | d;
+                digits += 1;
+                if (digits > 4) { return optional[Ipv6Addr](); }
+                pos += 1;
+            }
+            if (digits == 0) { return optional[Ipv6Addr](); }
+            if (!hasDouble) {
+                if (leftCount >= 8) { return optional[Ipv6Addr](); }
+                left[leftCount] = cast[u16](val);
+                leftCount += 1;
+            } else {
+                if (rightCount >= 8) { return optional[Ipv6Addr](); }
+                right[rightCount] = cast[u16](val);
+                rightCount += 1;
+            }
+            if (pos == n) { break; }
+            if (bytes[pos] != 58) { return optional[Ipv6Addr](); }
+            pos += 1;
+            if (pos < n && bytes[pos] == 58) {
+                if (hasDouble) { return optional[Ipv6Addr](); }
+                hasDouble = true;
+                pos += 1;
+                if (pos == n) { break; }
+            } elif (pos == n) {
+                return optional[Ipv6Addr]();
+            }
+        }
+        if (!hasDouble && leftCount != 8) { return optional[Ipv6Addr](); }
+        if (hasDouble && leftCount + rightCount > 7) { return optional[Ipv6Addr](); }
+        var segs: array[u16, 8] = [0; 8];
+        for (var i: usize = 0; i < leftCount; i += 1) { segs[i] = left[i]; }
+        const rightStart = 8 - rightCount;
+        for (var i: usize = 0; i < rightCount; i += 1) { segs[rightStart + i] = right[i]; }
+        var out: array[u8, 16] = [0; 16];
+        for (var i: usize = 0; i < 8; i += 1) {
+            out[i * 2] = cast[u8](segs[i] >> 8);
+            out[i * 2 + 1] = cast[u8](segs[i] & 0xFF);
+        }
+        return optional[Ipv6Addr](Ipv6Addr(octets = out));
+    }
+
+    public func toString(&const self) -> string {
+        var sb = StringBuilder.withCapacity(40);
+        self.formatTo(sb);
+        return sb.toString();
+    }
+
+    public func formatTo(&const self, out: &TextSink) -> void {
+        const segs = self.segments();
+        for (var i: usize = 0; i < 8; i += 1) {
+            if (i > 0) { out.writeStr(":"); }
+            out.writeStr(formatHex(cast[u64](segs[i])));
+        }
+    }
+
+    public func __eq__(&const self, other: &const Self) -> bool {
+        for (var i: usize = 0; i < 16; i += 1) {
+            if (self.octets[i] != other.octets[i]) { return false; }
+        }
+        return true;
+    }
+}
+
+public struct IpAddr : Display {
+    private var bytes: array[u8, 16];
+    private var isIpv6: bool;
+
+    private func __construct__(&self, bytes: array[u8, 16], isIpv6: bool) -> void {
+        self.bytes = bytes;
+        self.isIpv6 = isIpv6;
+    }
+
+    public static func v4(addr: Ipv4Addr) -> Self {
+        var b: array[u8, 16] = [0; 16];
+        b[0] = addr.octets[0];
+        b[1] = addr.octets[1];
+        b[2] = addr.octets[2];
+        b[3] = addr.octets[3];
+        return Self(b, false);
+    }
+
+    public static func v6(addr: Ipv6Addr) -> Self {
+        return Self(addr.octets, true);
+    }
+
+    public func isV4(&const self) -> bool { return !self.isIpv6; }
+    public func isV6(&const self) -> bool { return self.isIpv6; }
+
+    public func asV4(&const self) -> optional[Ipv4Addr] {
+        if (self.isIpv6) { return optional[Ipv4Addr](); }
+        return optional[Ipv4Addr](Ipv4Addr(self.bytes[0], self.bytes[1], self.bytes[2], self.bytes[3]));
+    }
+
+    public func asV6(&const self) -> optional[Ipv6Addr] {
+        if (!self.isIpv6) { return optional[Ipv6Addr](); }
+        return optional[Ipv6Addr](Ipv6Addr(octets = self.bytes));
+    }
+
+    func rawBytesPtr(&const self) -> *const u8 {
+        const view: slice[u8] = self.bytes;
+        return view.asPtr();
+    }
+
+    func rawIsV6(&const self) -> u8 {
+        return if (self.isIpv6) cast[u8](1) else cast[u8](0);
+    }
+
+    public static func parse(text: &const string) -> optional[IpAddr] {
+        const v4Opt = Ipv4Addr.parse(text);
+        if (v4Opt.hasValue()) {
+            return optional[IpAddr](Self.v4(v4Opt.value()));
+        }
+        const v6Opt = Ipv6Addr.parse(text);
+        if (v6Opt.hasValue()) {
+            return optional[IpAddr](Self.v6(v6Opt.value()));
+        }
+        return optional[IpAddr]();
+    }
+
+    public func toString(&const self) -> string {
+        if (!self.isIpv6) {
+            return Ipv4Addr(self.bytes[0], self.bytes[1], self.bytes[2], self.bytes[3]).toString();
+        }
+        return Ipv6Addr(octets = self.bytes).toString();
+    }
+
+    public func formatTo(&const self, out: &TextSink) -> void {
+        out.writeStr(self.toString());
+    }
+
+    public func __eq__(&const self, other: &const Self) -> bool {
+        if (self.isIpv6 != other.isIpv6) { return false; }
+        const n: usize = if (self.isIpv6) 16 else 4;
+        for (var i: usize = 0; i < n; i += 1) {
+            if (self.bytes[i] != other.bytes[i]) { return false; }
+        }
+        return true;
+    }
+}
+
+public struct SocketAddr : Display {
+    public var ip: IpAddr;
+    public var port: u16;
+
+    public func __construct__(&self, ip: IpAddr, port: u16) -> void {
+        self.ip = ip;
+        self.port = port;
+    }
+
+    public static func v4(a: u8, b: u8, c: u8, d: u8, port: u16) -> Self {
+        return Self(IpAddr.v4(Ipv4Addr(a, b, c, d)), port);
+    }
+
+    public static func v6(addr: Ipv6Addr, port: u16) -> Self {
+        return Self(IpAddr.v6(addr), port);
+    }
+
+    public static func parse(text: &const string) -> optional[SocketAddr] {
+        const bytes = text.bytes();
+        const n = bytes.len();
+        if (n < 3) { return optional[SocketAddr](); }
+        if (bytes[0] == 91) { // '[' for IPv6
+            var closeBracket: usize = 0;
+            for (var i: usize = 1; i < n; i += 1) {
+                if (bytes[i] == 93) { closeBracket = i; break; }
+            }
+            if (closeBracket == 0 || closeBracket + 2 >= n || bytes[closeBracket + 1] != 58) {
+                return optional[SocketAddr]();
+            }
+            const ipSlice = text.sliceUtf8(1, closeBracket);
+            const portSlice = text.sliceUtf8(closeBracket + 2, n);
+            if (ipSlice.isErr() || portSlice.isErr()) { return optional[SocketAddr](); }
+            const v6 = Ipv6Addr.parse(ipSlice.value());
+            const p = parseU64(portSlice.value());
+            if (!v6.hasValue() || p.isErr() || p.value() > 65535) { return optional[SocketAddr](); }
+            return optional[SocketAddr](Self(IpAddr.v6(v6.value()), cast[u16](p.value())));
+        }
+        var colon: usize = n;
+        for (var i: usize = 0; i < n; i += 1) {
+            if (bytes[i] == 58) { colon = i; break; }
+        }
+        if (colon == n || colon == 0 || colon + 1 >= n) { return optional[SocketAddr](); }
+        const ipSlice = text.sliceUtf8(0, colon);
+        const portSlice = text.sliceUtf8(colon + 1, n);
+        if (ipSlice.isErr() || portSlice.isErr()) { return optional[SocketAddr](); }
+        const v4 = Ipv4Addr.parse(ipSlice.value());
+        const p = parseU64(portSlice.value());
+        if (!v4.hasValue() || p.isErr() || p.value() > 65535) { return optional[SocketAddr](); }
+        return optional[SocketAddr](Self(IpAddr.v4(v4.value()), cast[u16](p.value())));
+    }
+
+    public func toString(&const self) -> string {
+        var sb = StringBuilder.withCapacity(48);
+        self.formatTo(sb);
+        return sb.toString();
+    }
+
+    public func formatTo(&const self, out: &TextSink) -> void {
+        if (self.ip.isV6()) {
+            out.writeStr("[");
+            self.ip.formatTo(out);
+            out.writeStr("]:");
+        } else {
+            self.ip.formatTo(out);
+            out.writeStr(":");
+        }
+        out.writeStr(self.port.toString());
+    }
+
+    public func __eq__(&const self, other: &const Self) -> bool {
+        return self.ip == other.ip && self.port == other.port;
+    }
+}
+
+private func ipFromRaw(raw: array[u8, 16], isV6: u8) -> IpAddr {
+    if (isV6 != 0) {
+        return IpAddr.v6(Ipv6Addr(octets = raw));
+    }
+    return IpAddr.v4(Ipv4Addr(raw[0], raw[1], raw[2], raw[3]));
+}
+
+// ============================================================================
+// DNS resolution
+// ============================================================================
+
+public func lookupHost(host: &const string, port: u16) -> Result[List[SocketAddr], IoError] {
+    const hb = host.bytes();
+    var ips: array[u8, 512] = [0; 512]; // 32 * 16
+    var v6s: array[u8, 32] = [0; 32];
+    var ports: array[u16, 32] = [0; 32];
+    const ipsMut: mut_slice[u8] = ips;
+    const v6sMut: mut_slice[u8] = v6s;
+    const portsMut: mut_slice[u16] = ports;
+    var count: usize = 0;
+    var err: i32 = 0;
+    if (rtNetResolveHost(hb.asPtr(), hb.len(), port, ipsMut.asMutPtr(), v6sMut.asMutPtr(), portsMut.asMutPtr(), 32, addrOf(count), addrOf(err)) != 0) {
+        return Result[List[SocketAddr], IoError].err(IoError.fromOsError(err));
+    }
+    var out = List[SocketAddr].withCapacity(count);
+    for (var i: usize = 0; i < count; i += 1) {
+        var raw: array[u8, 16] = [0; 16];
+        for (var j: usize = 0; j < 16; j += 1) {
+            raw[j] = ips[i * 16 + j];
+        }
+        out.push(SocketAddr(ipFromRaw(raw, v6s[i]), ports[i]));
+    }
+    return Result[List[SocketAddr], IoError].ok(move(out));
+}
+
+// ============================================================================
+// Sync TcpStream, TcpListener, and UdpSocket
+// ============================================================================
+
+public enum Shutdown {
+    case Read = 0, Write = 1, Both = 2;
+}
+
+#[noncopyable]
+public struct TcpStream : Reader, Writer, Closer {
+    private var sock: i64;
+
+    private func __construct__(&self, sock: i64) -> void {
+        self.sock = sock;
+    }
+
+    public static func connect(addr: SocketAddr) -> Result[TcpStream, IoError] {
+        var err: i32 = 0;
+        const s = rtNetTcpConnect(addr.ip.rawBytesPtr(), addr.ip.rawIsV6(), addr.port, 0, addrOf(err));
+        if (s < 0) {
+            return Result[TcpStream, IoError].err(IoError.fromOsError(err));
+        }
+        return Result[TcpStream, IoError].ok(TcpStream(s));
+    }
+
+    public static func connectTimeout(addr: SocketAddr, timeout: Duration) -> Result[TcpStream, IoError] {
+        var err: i32 = 0;
+        const s = rtNetTcpConnect(addr.ip.rawBytesPtr(), addr.ip.rawIsV6(), addr.port, timeout.asMillis(), addrOf(err));
+        if (s < 0) {
+            return Result[TcpStream, IoError].err(IoError.fromOsError(err));
+        }
+        return Result[TcpStream, IoError].ok(TcpStream(s));
+    }
+
+    func rawSocket(&const self) -> i64 { return self.sock; }
+
+    public func read(&self, buf: mut_slice[u8]) -> Result[usize, IoError] {
+        if (self.sock < 0) { return Result[usize, IoError].err(IoError(IoErrorKind.NotConnected, "socket is closed")); }
+        if (buf.len() == 0) { return Result[usize, IoError].ok(0); }
+        var err: i32 = 0;
+        const n = rtNetSockRead(self.sock, buf.asMutPtr(), buf.len(), addrOf(err));
+        if (n < 0) { return Result[usize, IoError].err(IoError.fromOsError(err)); }
+        return Result[usize, IoError].ok(cast[usize](n));
+    }
+
+    public func write(&self, buf: slice[u8]) -> Result[usize, IoError] {
+        if (self.sock < 0) { return Result[usize, IoError].err(IoError(IoErrorKind.NotConnected, "socket is closed")); }
+        if (buf.len() == 0) { return Result[usize, IoError].ok(0); }
+        var err: i32 = 0;
+        const n = rtNetSockWrite(self.sock, buf.asPtr(), buf.len(), addrOf(err));
+        if (n < 0) { return Result[usize, IoError].err(IoError.fromOsError(err)); }
+        return Result[usize, IoError].ok(cast[usize](n));
+    }
+
+    public func flush(&self) -> Result[tuple[], IoError] {
+        return Result[tuple[], IoError].ok(());
+    }
+
+    public func shutdown(&self, how: Shutdown) -> Result[tuple[], IoError] {
+        if (self.sock < 0) { return Result[tuple[], IoError].ok(()); }
+        var err: i32 = 0;
+        if (rtNetSockShutdown(self.sock, cast[u32](how), addrOf(err)) != 0) {
+            return Result[tuple[], IoError].err(IoError.fromOsError(err));
+        }
+        return Result[tuple[], IoError].ok(());
+    }
+
+    public func localAddr(&const self) -> Result[SocketAddr, IoError] {
+        var raw: array[u8, 16] = [0; 16];
+        const rawMut: mut_slice[u8] = raw;
+        var isV6: u8 = 0;
+        var port: u16 = 0;
+        var err: i32 = 0;
+        if (rtNetSockLocalAddr(self.sock, rawMut.asMutPtr(), addrOf(isV6), addrOf(port), addrOf(err)) != 0) {
+            return Result[SocketAddr, IoError].err(IoError.fromOsError(err));
+        }
+        return Result[SocketAddr, IoError].ok(SocketAddr(ipFromRaw(raw, isV6), port));
+    }
+
+    public func peerAddr(&const self) -> Result[SocketAddr, IoError] {
+        var raw: array[u8, 16] = [0; 16];
+        const rawMut: mut_slice[u8] = raw;
+        var isV6: u8 = 0;
+        var port: u16 = 0;
+        var err: i32 = 0;
+        if (rtNetSockPeerAddr(self.sock, rawMut.asMutPtr(), addrOf(isV6), addrOf(port), addrOf(err)) != 0) {
+            return Result[SocketAddr, IoError].err(IoError.fromOsError(err));
+        }
+        return Result[SocketAddr, IoError].ok(SocketAddr(ipFromRaw(raw, isV6), port));
+    }
+
+    public func setNodelay(&self, nodelay: bool) -> Result[tuple[], IoError] {
+        var err: i32 = 0;
+        if (rtNetSockSetNodelay(self.sock, if (nodelay) cast[u8](1) else cast[u8](0), addrOf(err)) != 0) {
+            return Result[tuple[], IoError].err(IoError.fromOsError(err));
+        }
+        return Result[tuple[], IoError].ok(());
+    }
+
+    public func setNonblocking(&self, nonblocking: bool) -> Result[tuple[], IoError] {
+        var err: i32 = 0;
+        if (rtNetSockSetNonblocking(self.sock, if (nonblocking) cast[u8](1) else cast[u8](0), addrOf(err)) != 0) {
+            return Result[tuple[], IoError].err(IoError.fromOsError(err));
+        }
+        return Result[tuple[], IoError].ok(());
+    }
+
+    public func setReadTimeout(&self, timeout: Duration) -> Result[tuple[], IoError] {
+        var err: i32 = 0;
+        if (rtNetSockSetTimeout(self.sock, 1, timeout.asMillis(), addrOf(err)) != 0) {
+            return Result[tuple[], IoError].err(IoError.fromOsError(err));
+        }
+        return Result[tuple[], IoError].ok(());
+    }
+
+    public func setWriteTimeout(&self, timeout: Duration) -> Result[tuple[], IoError] {
+        var err: i32 = 0;
+        if (rtNetSockSetTimeout(self.sock, 0, timeout.asMillis(), addrOf(err)) != 0) {
+            return Result[tuple[], IoError].err(IoError.fromOsError(err));
+        }
+        return Result[tuple[], IoError].ok(());
+    }
+
+    public func close(&self) -> Result[tuple[], IoError] {
+        if (self.sock >= 0) {
+            rtNetSockClose(self.sock);
+            self.sock = -1;
+        }
+        return Result[tuple[], IoError].ok(());
+    }
+
+    public func __move_assign__(&self, other: &Self) -> void {
+        if (addrOf(self) == addrOf(other)) { return; }
+        _ = self.close();
+        self.sock = other.sock;
+        other.sock = -1;
+    }
+
+    public func __deinit__(&self) -> void {
+        _ = self.close();
+    }
+}
+
+#[noncopyable]
+public struct TcpListener : Closer {
+    private var sock: i64;
+    private var boundAddr: SocketAddr;
+
+    private func __construct__(&self, sock: i64, boundAddr: SocketAddr) -> void {
+        self.sock = sock;
+        self.boundAddr = boundAddr;
+    }
+
+    public static func bind(addr: SocketAddr, backlog: i32 = 128) -> Result[TcpListener, IoError] {
+        var boundPort: u16 = 0;
+        var err: i32 = 0;
+        const s = rtNetTcpListen(addr.ip.rawBytesPtr(), addr.ip.rawIsV6(), addr.port, backlog, addrOf(boundPort), addrOf(err));
+        if (s < 0) {
+            return Result[TcpListener, IoError].err(IoError.fromOsError(err));
+        }
+        return Result[TcpListener, IoError].ok(TcpListener(s, SocketAddr(addr.ip, boundPort)));
+    }
+
+    func rawSocket(&const self) -> i64 { return self.sock; }
+
+    public func localAddr(&const self) -> SocketAddr {
+        return self.boundAddr;
+    }
+
+    public func accept(&self) -> Result[tuple[TcpStream, SocketAddr], IoError] {
+        if (self.sock < 0) {
+            return Result[tuple[TcpStream, SocketAddr], IoError].err(IoError(IoErrorKind.InvalidInput, "listener is closed"));
+        }
+        var rawIp: array[u8, 16] = [0; 16];
+        const rawIpMut: mut_slice[u8] = rawIp;
+        var isV6: u8 = 0;
+        var peerPort: u16 = 0;
+        var err: i32 = 0;
+        const client = rtNetTcpAccept(self.sock, rawIpMut.asMutPtr(), addrOf(isV6), addrOf(peerPort), addrOf(err));
+        if (client < 0) {
+            return Result[tuple[TcpStream, SocketAddr], IoError].err(IoError.fromOsError(err));
+        }
+        return Result[tuple[TcpStream, SocketAddr], IoError].ok((TcpStream(client), SocketAddr(ipFromRaw(rawIp, isV6), peerPort)));
+    }
+
+    public func setNonblocking(&self, nonblocking: bool) -> Result[tuple[], IoError] {
+        var err: i32 = 0;
+        if (rtNetSockSetNonblocking(self.sock, if (nonblocking) cast[u8](1) else cast[u8](0), addrOf(err)) != 0) {
+            return Result[tuple[], IoError].err(IoError.fromOsError(err));
+        }
+        return Result[tuple[], IoError].ok(());
+    }
+
+    public func close(&self) -> Result[tuple[], IoError] {
+        if (self.sock >= 0) {
+            rtNetSockClose(self.sock);
+            self.sock = -1;
+        }
+        return Result[tuple[], IoError].ok(());
+    }
+
+    public func __move_assign__(&self, other: &Self) -> void {
+        if (addrOf(self) == addrOf(other)) { return; }
+        _ = self.close();
+        self.sock = other.sock;
+        self.boundAddr = other.boundAddr;
+        other.sock = -1;
+    }
+
+    public func __deinit__(&self) -> void {
+        _ = self.close();
+    }
+}
+
+#[noncopyable]
+public struct UdpSocket : Closer {
+    private var sock: i64;
+    private var boundAddr: SocketAddr;
+
+    private func __construct__(&self, sock: i64, boundAddr: SocketAddr) -> void {
+        self.sock = sock;
+        self.boundAddr = boundAddr;
+    }
+
+    public static func bind(addr: SocketAddr) -> Result[UdpSocket, IoError] {
+        var boundPort: u16 = 0;
+        var err: i32 = 0;
+        const s = rtNetUdpBind(addr.ip.rawBytesPtr(), addr.ip.rawIsV6(), addr.port, addrOf(boundPort), addrOf(err));
+        if (s < 0) {
+            return Result[UdpSocket, IoError].err(IoError.fromOsError(err));
+        }
+        return Result[UdpSocket, IoError].ok(UdpSocket(s, SocketAddr(addr.ip, boundPort)));
+    }
+
+    public func localAddr(&const self) -> SocketAddr {
+        return self.boundAddr;
+    }
+
+    public func sendTo(&self, data: slice[u8], target: SocketAddr) -> Result[usize, IoError] {
+        if (self.sock < 0) { return Result[usize, IoError].err(IoError(IoErrorKind.InvalidInput, "udp socket is closed")); }
+        var err: i32 = 0;
+        const n = rtNetUdpSendTo(self.sock, data.asPtr(), data.len(), target.ip.rawBytesPtr(), target.ip.rawIsV6(), target.port, addrOf(err));
+        if (n < 0) { return Result[usize, IoError].err(IoError.fromOsError(err)); }
+        return Result[usize, IoError].ok(cast[usize](n));
+    }
+
+    public func recvFrom(&self, buf: mut_slice[u8]) -> Result[tuple[usize, SocketAddr], IoError] {
+        if (self.sock < 0) { return Result[tuple[usize, SocketAddr], IoError].err(IoError(IoErrorKind.InvalidInput, "udp socket is closed")); }
+        var rawIp: array[u8, 16] = [0; 16];
+        const rawIpMut: mut_slice[u8] = rawIp;
+        var isV6: u8 = 0;
+        var port: u16 = 0;
+        var err: i32 = 0;
+        const n = rtNetUdpRecvFrom(self.sock, buf.asMutPtr(), buf.len(), rawIpMut.asMutPtr(), addrOf(isV6), addrOf(port), addrOf(err));
+        if (n < 0) { return Result[tuple[usize, SocketAddr], IoError].err(IoError.fromOsError(err)); }
+        return Result[tuple[usize, SocketAddr], IoError].ok((cast[usize](n), SocketAddr(ipFromRaw(rawIp, isV6), port)));
+    }
+
+    public func setNonblocking(&self, nonblocking: bool) -> Result[tuple[], IoError] {
+        var err: i32 = 0;
+        if (rtNetSockSetNonblocking(self.sock, if (nonblocking) cast[u8](1) else cast[u8](0), addrOf(err)) != 0) {
+            return Result[tuple[], IoError].err(IoError.fromOsError(err));
+        }
+        return Result[tuple[], IoError].ok(());
+    }
+
+    public func setReadTimeout(&self, timeout: Duration) -> Result[tuple[], IoError] {
+        var err: i32 = 0;
+        if (rtNetSockSetTimeout(self.sock, 1, timeout.asMillis(), addrOf(err)) != 0) {
+            return Result[tuple[], IoError].err(IoError.fromOsError(err));
+        }
+        return Result[tuple[], IoError].ok(());
+    }
+
+    public func close(&self) -> Result[tuple[], IoError] {
+        if (self.sock >= 0) {
+            rtNetSockClose(self.sock);
+            self.sock = -1;
+        }
+        return Result[tuple[], IoError].ok(());
+    }
+
+    public func __move_assign__(&self, other: &Self) -> void {
+        if (addrOf(self) == addrOf(other)) { return; }
+        _ = self.close();
+        self.sock = other.sock;
+        self.boundAddr = other.boundAddr;
+        other.sock = -1;
+    }
+
+    public func __deinit__(&self) -> void {
+        _ = self.close();
+    }
+}
+
+// ============================================================================
+// Async TcpStream & TcpListener — Cooperative non-blocking async I/O
+// ============================================================================
+
+private async func waitSocketReady(sock: i64, events: u32) -> Task[Result[u32, IoError]] {
+    while (true) {
+        var revents: u32 = 0;
+        var err: i32 = 0;
+        const rc = rtNetPollOnce(sock, events, 0, addrOf(revents), addrOf(err));
+        if (rc < 0) {
+            return Result[u32, IoError].err(IoError.fromOsError(err));
+        }
+        if (rc > 0 && revents != 0) {
+            return Result[u32, IoError].ok(revents);
+        }
+        await sleep(1);
+    }
+}
+
+#[noncopyable]
+public struct AsyncTcpStream {
+    private var inner: TcpStream;
+
+    private func __construct__(&self, inner: TcpStream) -> void {
+        self.inner = move(inner);
+    }
+
+    public static async func connect(addr: SocketAddr) -> Task[Result[AsyncTcpStream, IoError]] {
+        await yieldNow();
+        var sRes = TcpStream.connect(addr);
+        if (sRes.isErr()) {
+            return Result[AsyncTcpStream, IoError].err(sRes.takeError());
+        }
+        var stream = sRes.take();
+        var nb = stream.setNonblocking(true);
+        if (nb.isErr()) {
+            return Result[AsyncTcpStream, IoError].err(nb.takeError());
+        }
+        return Result[AsyncTcpStream, IoError].ok(AsyncTcpStream(move(stream)));
+    }
+
+    public async func read(&self, buf: mut_slice[u8]) -> Task[Result[usize, IoError]] {
+        while (true) {
+            var r = self.inner.read(buf);
+            if (r.isErr() && r.error().kind == IoErrorKind.WouldBlock) {
+                var ready = await waitSocketReady(self.inner.rawSocket(), 1);
+                if (ready.isErr()) {
+                    return Result[usize, IoError].err(ready.takeError());
+                }
+                continue;
+            }
+            return r;
+        }
+    }
+
+    public async func write(&self, buf: slice[u8]) -> Task[Result[usize, IoError]] {
+        while (true) {
+            var w = self.inner.write(buf);
+            if (w.isErr() && w.error().kind == IoErrorKind.WouldBlock) {
+                var ready = await waitSocketReady(self.inner.rawSocket(), 2);
+                if (ready.isErr()) {
+                    return Result[usize, IoError].err(ready.takeError());
+                }
+                continue;
+            }
+            return w;
+        }
+    }
+
+    public async func writeAll(&self, data: slice[u8]) -> Task[Result[tuple[], IoError]] {
+        var offset: usize = 0;
+        const total = data.len();
+        while (offset < total) {
+            var w = await self.write(data[offset..total]);
+            if (w.isErr()) {
+                return Result[tuple[], IoError].err(w.takeError());
+            }
+            const n = w.value();
+            if (n == 0) {
+                return Result[tuple[], IoError].err(IoError(IoErrorKind.WriteZero, "async tcp write returned zero"));
+            }
+            offset += n;
+        }
+        return Result[tuple[], IoError].ok(());
+    }
+
+    public func shutdown(&self, how: Shutdown) -> Result[tuple[], IoError] {
+        return self.inner.shutdown(how);
+    }
+
+    public func close(&self) -> Result[tuple[], IoError] {
+        return self.inner.close();
+    }
+}
+
+#[noncopyable]
+public struct AsyncTcpListener {
+    private var inner: TcpListener;
+
+    private func __construct__(&self, inner: TcpListener) -> void {
+        self.inner = move(inner);
+    }
+
+    public static func bind(addr: SocketAddr, backlog: i32 = 128) -> Result[AsyncTcpListener, IoError] {
+        var lRes = TcpListener.bind(addr, backlog);
+        if (lRes.isErr()) {
+            return Result[AsyncTcpListener, IoError].err(lRes.takeError());
+        }
+        var listener = lRes.take();
+        var nb = listener.setNonblocking(true);
+        if (nb.isErr()) {
+            return Result[AsyncTcpListener, IoError].err(nb.takeError());
+        }
+        return Result[AsyncTcpListener, IoError].ok(AsyncTcpListener(move(listener)));
+    }
+
+    public func localAddr(&const self) -> SocketAddr {
+        return self.inner.localAddr();
+    }
+
+    public async func accept(&self) -> Task[Result[tuple[AsyncTcpStream, SocketAddr], IoError]] {
+        while (true) {
+            var a = self.inner.accept();
+            if (a.isErr() && a.error().kind == IoErrorKind.WouldBlock) {
+                var ready = await waitSocketReady(self.inner.rawSocket(), 1);
+                if (ready.isErr()) {
+                    return Result[tuple[AsyncTcpStream, SocketAddr], IoError].err(ready.takeError());
+                }
+                continue;
+            }
+            if (a.isErr()) {
+                return Result[tuple[AsyncTcpStream, SocketAddr], IoError].err(a.takeError());
+            }
+            var (stream, peer) = a.take();
+            var nb = stream.setNonblocking(true);
+            if (nb.isErr()) {
+                return Result[tuple[AsyncTcpStream, SocketAddr], IoError].err(nb.takeError());
+            }
+            return Result[tuple[AsyncTcpStream, SocketAddr], IoError].ok((AsyncTcpStream(move(stream)), peer));
+        }
+    }
+
+    public func close(&self) -> Result[tuple[], IoError] {
+        return self.inner.close();
+    }
+}

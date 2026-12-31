@@ -755,26 +755,43 @@ namespace ink::sema
 
     void QueryEngine::invalidateSessionCacheForKey(const QueryKey& Key)
     {
+        const ModuleId TargetMod{Key.TargetDef.ModuleIndex};
+        const bool IsImmutableMetadataDecl = Key.TargetDef.valid() && Key.InstanceKey == nullptr && Session.getModule(TargetMod) != nullptr && Session.getSourceModule(TargetMod) == nullptr;
         switch (Key.Kind)
         {
         case QueryKind::ExpandDeclScope:
         case QueryKind::DeclShapeView:
-            Session.invalidateExpandedContainer(Key.TargetDef, Key.InstanceKey);
+            if (!IsImmutableMetadataDecl)
+            {
+                Session.invalidateExpandedContainer(Key.TargetDef, Key.InstanceKey);
+            }
             break;
         case QueryKind::AttributeDefRegister:
         case QueryKind::DecoratorDefRegister:
-            Session.invalidateAttributeOrDecoratorDef(Key.TargetDef);
+            if (!IsImmutableMetadataDecl)
+            {
+                Session.invalidateAttributeOrDecoratorDef(Key.TargetDef);
+            }
             break;
         case QueryKind::BuiltinAttrDecode:
-            Session.invalidateDecodedAttrs(InstantiatedDeclKey{Key.TargetDef, Key.InstanceKey});
+            if (!IsImmutableMetadataDecl)
+            {
+                Session.invalidateDecodedAttrs(InstantiatedDeclKey{Key.TargetDef, Key.InstanceKey});
+            }
             break;
         case QueryKind::GlobalDeclType:
-            Session.invalidateGlobalDeclType(InstantiatedDeclKey{Key.TargetDef, Key.InstanceKey});
+            if (!IsImmutableMetadataDecl)
+            {
+                Session.invalidateGlobalDeclType(InstantiatedDeclKey{Key.TargetDef, Key.InstanceKey});
+            }
             break;
         case QueryKind::TypeAliasExpand:
         case QueryKind::DeclSignature:
         case QueryKind::EnumDiscriminant:
-            Session.invalidateDeclDetails(InstantiatedDeclKey{Key.TargetDef, Key.InstanceKey});
+            if (!IsImmutableMetadataDecl)
+            {
+                Session.invalidateDeclDetails(InstantiatedDeclKey{Key.TargetDef, Key.InstanceKey});
+            }
             break;
         case QueryKind::NominalInfoBuild:
         case QueryKind::ClassOrInterfaceHierarchy:
@@ -789,13 +806,22 @@ namespace ink::sema
             Session.invalidateMaterializeType(Key);
             break;
         case QueryKind::ExtendValidate:
-            Session.invalidateValidatedExtend(Key.TargetDef);
+            if (!IsImmutableMetadataDecl)
+            {
+                Session.invalidateValidatedExtend(Key.TargetDef);
+            }
             break;
         case QueryKind::GlobalInitValue:
-            Session.invalidateGlobalInit(Key.TargetDef, Key.InstanceKey);
+            if (!IsImmutableMetadataDecl)
+            {
+                Session.invalidateGlobalInit(Key.TargetDef, Key.InstanceKey);
+            }
             break;
         case QueryKind::ComptimeConstEval:
-            Session.invalidateComptimeConstVal(Key.TargetDef, Key.InstanceKey);
+            if (!IsImmutableMetadataDecl)
+            {
+                Session.invalidateComptimeConstVal(Key.TargetDef, Key.InstanceKey);
+            }
             break;
         case QueryKind::CtorDelegationTarget:
             Session.invalidateCtorDelegationTarget(InstantiatedDeclKey{Key.TargetDef, Key.InstanceKey});

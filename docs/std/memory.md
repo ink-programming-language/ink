@@ -66,12 +66,77 @@ public struct Arena {
 
     // 执行 reset()。
     public func __deinit__(&self) -> void { /* ... */ }
+
+    // 记录与回滚分配检查点，以及在区域中直接构造单对象。
+    public func checkpoint(&const self) -> ArenaCheckpoint { /* ... */ }
+    public func rewind(&self, cp: ArenaCheckpoint) -> void { /* ... */ }
+
+    template[T: type, Args: type...]
+    public func create(&self, forward args: Args...) -> *T { /* ... */ }
 }
 ```
 
 `alloc` 的元素类型、容量上限、超限处理和零长度结果同 [`allocBuffer`](../semantic/03-memory-and-ownership.md#mem-new-delete)。有目标 ABI 布局时按 `T` 对齐，纯编译期元素按[逻辑槽位](../semantic/08-comptime-and-metaprog.md#ct-slot-addressing)寻址。
 
 调用者用[切片首地址](builtin.md#切片)定位槽位并[就地构造](../semantic/03-memory-and-ownership.md#mem-new-delete)对象，不单独释放分配器借出的存储。`reset()` 不逐个析构对象。调用者须在释放前完成 [`freeBuffer` 要求的对象清理](../semantic/03-memory-and-ownership.md#mem-new-delete)，包括[移动赋值](../semantic/03-memory-and-ownership.md#mem-move-assign)前对目标旧缓冲区的清理。接管缓冲区不移动其中的对象。
+
+## 低层内存操作与智能指针
+
+`std.memory` 除 `Arena` 外，还提供原始内存辅助函数、分配器抽象、固定块池分配器与所有权智能指针。
+
+```ink
+template[T: type] public comptime func sizeOf() -> usize { /* ... */ }
+template[T: type] public comptime func alignOf() -> usize { /* ... */ }
+template[T: type] public func copyNonOverlapping(dst: *T, src: *const T, count: usize) -> void { /* ... */ }
+template[T: type] public func copyOverlapping(dst: *T, src: *const T, count: usize) -> void { /* ... */ }
+public func writeBytes(dst: *u8, value: u8, count: usize) -> void { /* ... */ }
+public func compareBytes(a: *const u8, b: *const u8, count: usize) -> i32 { /* ... */ }
+template[T: type] where (isUnmanaged(T)) public func zeroed() -> T { /* ... */ }
+template[T: type] where (isMovable(T)) public func replace(dst: &T, src: T) -> T { /* ... */ }
+template[T: type] where (isMovable(T)) public func forget(value: T) -> void { /* ... */ }
+
+public struct Layout {
+    public var size: usize;
+    public var align: usize;
+    template[T: type] public static func of() -> Self { /* ... */ }
+    template[T: type] public static func array(count: usize) -> optional[Self] { /* ... */ }
+}
+
+public interface Allocator {
+    func allocate(&self, layout: Layout) -> *u8;
+    func deallocate(&self, ptr: *u8, layout: Layout) -> void;
+}
+
+public struct GlobalAllocator : Allocator { /* ... */ }
+
+// 独占堆对象所有权（支持不可移动类型 T）
+template[T: type] #[noncopyable]
+public struct Box {
+    template[Args: type...] public static func make(forward args: Args...) -> Self { /* ... */ }
+    public static func fromValue(value: T) -> Self { /* ... */ } // 当 isMovable(T)
+    public static func fromRaw(raw: *T) -> Self { /* ... */ }
+    public func asPtr(&const self) -> *const T { /* ... */ }
+    public func asMutPtr(&self) -> *T { /* ... */ }
+    public func asRef(&const self) -> &const T { /* ... */ }
+    public func asMut(&self) -> &T { /* ... */ }
+    public func intoRaw(self) -> *T { /* ... */ }
+    public func take(self) -> T { /* ... */ } // 当 isMovable(T)
+}
+
+// 单线程与多线程原子引用计数智能指针及弱引用
+template[T: type] public struct Rc { /* make, fromValue, strongCount, weakCount, get, getMut, clone, downgrade */ }
+template[T: type] public struct Weak { /* strongCount, upgrade, clone */ }
+template[T: type] public struct Arc { /* make, fromValue, strongCount, weakCount, get, getMut, clone, downgrade */ }
+template[T: type] public struct ArcWeak { /* strongCount, upgrade, clone */ }
+
+// 固定块大小空闲链表池分配器
+#[noncopyable]
+public struct PoolAllocator {
+    public func __construct__(&self, blockSize: usize, blockAlign: usize, blocksPerSlab: usize = 64) -> void { /* ... */ }
+    public func allocBlock(&self) -> *u8 { /* ... */ }
+    public func freeBlock(&self, ptr: *u8) -> void { /* ... */ }
+}
+```
 
 ## 内部可变性
 
@@ -201,4 +266,49 @@ func incrementAtomic(a: &const Atomic[i32]) -> void {
         expected = observed;
     }
 }
+```
+
+对整数类型，`Atomic[T]` 另提供 `fetchAdd`、`fetchSub`、`fetchAnd`、`fetchOr`、`fetchXor` 原子读改写操作。
+
+### 高级并发原语与线程
+
+`std.concurrency` 在原始 `Mutex` 与 `Atomic[T]` 之上提供完整的同步原语、操作系统线程与同步通道：
+
+```ink
+// 原子指针
+template[T: type] #[noncopyable, nonmovable]
+public struct AtomicPtr { /* load, store, exchange, compareExchange */ }
+
+// 封装数据所有权的互斥锁与读写锁
+template[T: type] #[noncopyable, nonmovable]
+public struct LockedMutex { /* lock -> LockedMutexGuard[T], tryLock, getMut */ }
+template[T: type] #[noncopyable, nonmovable]
+public struct RwLock { /* read -> RwLockReadGuard[T], tryRead, write -> RwLockWriteGuard[T], tryWrite */ }
+
+// 条件变量、计数信号量、同步屏障与倒计时门闩
+#[noncopyable, nonmovable] public struct Condvar { /* wait, waitTimeout, notifyOne, notifyAll */ }
+#[noncopyable, nonmovable] public struct Semaphore { /* acquire, tryAcquire, release, available */ }
+#[noncopyable, nonmovable] public struct Barrier { /* wait -> bool */ }
+#[noncopyable, nonmovable] public struct Latch { /* countDown, wait, tryWait, count */ }
+
+// 一次性与惰性初始化
+#[noncopyable, nonmovable] public struct Once { /* callOnce, isCompleted */ }
+template[T: type] #[noncopyable, nonmovable] public struct OnceCell { /* get, set, getOrInit */ }
+template[T: type] #[noncopyable, nonmovable] public struct LazyLock { /* get */ }
+
+// 操作系统线程与线程局部存储
+template[T: type] #[noncopyable] public struct JoinHandle { /* join(self) -> T, detach(self) */ }
+public struct Thread {
+    template[T: type] public static func spawn(f: func() -> T) -> JoinHandle[T] { /* ... */ }
+    public static func spawnVoid(f: func() -> void) -> JoinHandle[tuple[]] { /* ... */ }
+    public static func currentId() -> u64 { /* ... */ }
+    public static func yieldNow() -> void { /* ... */ }
+}
+template[T: type] #[noncopyable, nonmovable] public struct ThreadLocal { /* get, set */ }
+
+// 多生产者多消费者有界/无界同步通道与一次性通道
+template[T: type] where (isMovable(T))
+public func channel(capacity: usize = 0) -> tuple[Sender[T], Receiver[T]] { /* ... */ }
+template[T: type] where (isMovable(T))
+public func oneshot() -> tuple[OneshotSender[T], OneshotReceiver[T]] { /* ... */ }
 ```

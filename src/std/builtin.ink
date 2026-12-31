@@ -102,6 +102,10 @@ public struct optional {
         return self.engaged;
     }
 
+    public func isEmpty(&const self) -> bool {
+        return !self.engaged;
+    }
+
     public func asPtr(&const self) -> *const T {
         if (self.engaged) {
             return std.builtin.addrOf(self.storage.item);
@@ -118,6 +122,41 @@ public struct optional {
 
     public func value(&const self) -> &const T {
         return *checkCast[*const T](self.asPtr());
+    }
+
+    public func valueMut(&self) -> &T {
+        return *checkCast[*T](self.asMutPtr());
+    }
+
+    comptime if (isMovable(T)) ${
+        public func valueOr(self, fallback: T) -> T {
+            var owned = move(self);
+            if (owned.engaged) {
+                return owned.take();
+            }
+            return move(fallback);
+        }
+    }
+
+    comptime if (isCopyConstructible(T)) ${
+        public func copiedOr(&const self, fallback: T) -> T {
+            if (self.engaged) {
+                return self.storage.item;
+            }
+            return fallback;
+        }
+    }
+
+    comptime if (hasEq(T)) ${
+        public func __eq__(&const self, other: &const Self) -> bool {
+            if (self.engaged != other.engaged) {
+                return false;
+            }
+            if (!self.engaged) {
+                return true;
+            }
+            return self.storage.item == other.storage.item;
+        }
     }
 
     public func reset(&self) -> void {

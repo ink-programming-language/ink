@@ -115,6 +115,7 @@ namespace ink::toolchain::workspace::test
             std::shared_ptr<const CheckedPackage> Core;
             std::shared_ptr<const CheckedPackage> Task;
             std::shared_ptr<const CheckedPackage> Iter;
+            std::vector<std::shared_ptr<const CheckedPackage>> TaskAndIterDeps;
     };
 
     // Check std.builtin -> std.core -> std.task -> std.iter in four separate independent SemaSessions.
@@ -174,41 +175,62 @@ namespace ink::toolchain::workspace::test
             return Snaps;
         }
 
-        PackageCheckRequest TaskReq;
-        TaskReq.Node.PackageName = "std.task";
-        TaskReq.Node.PackageRootDir = repoStdPath("task");
-        TaskReq.Node.BootstrapMode = driver::DriverBootstrapMode::Normal;
-        TaskReq.Node.SourceFiles = {
-            PackageSourceFile{.PhysicalPath = repoStdPath("task/mod.ink"), .CanonicalModulePath = "std.task", .IsDirectoryMod = true},
+        const auto CheckStdPkg = [&](std::string Name, std::filesystem::path RootDir, std::vector<PackageSourceFile> Sources, std::vector<std::shared_ptr<const CheckedPackage>> Pinned, std::vector<std::string> DirectNames, driver::DriverBootstrapMode Mode = driver::DriverBootstrapMode::Normal) -> std::shared_ptr<const CheckedPackage>
+        {
+            PackageCheckRequest Req;
+            Req.AuthorizedStdPackage = Name;
+            Req.Node.PackageName = std::move(Name);
+            Req.Node.PackageRootDir = std::move(RootDir);
+            Req.Node.BootstrapMode = Mode;
+            Req.Node.SourceFiles = std::move(Sources);
+            Req.PinnedDependencies = std::move(Pinned);
+            Req.DirectDependencyNames = std::move(DirectNames);
+            Req.EnforceDirectDependencies = true;
+            Req.Target = &Target;
+            const auto Out = WorkspaceChecker::checkPackage(Req);
+            EXPECT_TRUE(Out.Succeeded) << formatOutcomes(Out);
+            expectLibraryWarnings(Out, 0U);
+            return Out.Snapshot;
         };
-        TaskReq.PinnedDependencies = {Snaps.Builtin, Snaps.Core};
-        TaskReq.DirectDependencyNames = {"std.builtin", "std.core"};
-        TaskReq.EnforceDirectDependencies = true;
-        TaskReq.Target = &Target;
-        const auto TaskOut = WorkspaceChecker::checkPackage(TaskReq);
-        EXPECT_TRUE(TaskOut.Succeeded) << formatOutcomes(TaskOut);
-        expectLibraryWarnings(TaskOut, 0U);
-        Snaps.Task = TaskOut.Snapshot;
+
+        const auto DebugSnap = CheckStdPkg("std.debug", repoStdPath("debug"), {PackageSourceFile{.PhysicalPath = repoStdPath("debug/mod.ink"), .CanonicalModulePath = "std.debug", .IsDirectoryMod = true}}, {Snaps.Builtin, Snaps.Core}, {"std.builtin", "std.core"});
+        const auto HashSnap = CheckStdPkg("std.hash", repoStdPath("hash"), {PackageSourceFile{.PhysicalPath = repoStdPath("hash/mod.ink"), .CanonicalModulePath = "std.hash", .IsDirectoryMod = true}}, {Snaps.Builtin, Snaps.Core}, {"std.builtin", "std.core"});
+        if (!DebugSnap || !HashSnap)
+        {
+            return Snaps;
+        }
+        const auto CollectionsSnap = CheckStdPkg("std.collections", repoStdPath("collections"), {PackageSourceFile{.PhysicalPath = repoStdPath("collections/mod.ink"), .CanonicalModulePath = "std.collections", .IsDirectoryMod = true}}, {Snaps.Builtin, Snaps.Core, HashSnap}, {"std.builtin", "std.core", "std.hash"});
+        const auto MemorySnap = CheckStdPkg("std.memory", repoStdPath("memory"), {PackageSourceFile{.PhysicalPath = repoStdPath("memory/mod.ink"), .CanonicalModulePath = "std.memory", .IsDirectoryMod = true}}, {Snaps.Builtin, Snaps.Core, DebugSnap}, {"std.builtin", "std.core", "std.debug"});
+        if (!CollectionsSnap || !MemorySnap)
+        {
+            return Snaps;
+        }
+        const auto FmtSnap = CheckStdPkg("std.fmt", repoStdPath("fmt"), {PackageSourceFile{.PhysicalPath = repoStdPath("fmt/mod.ink"), .CanonicalModulePath = "std.fmt", .IsDirectoryMod = true}, PackageSourceFile{.PhysicalPath = repoStdPath("fmt/strconv.ink"), .CanonicalModulePath = "std.fmt.strconv", .IsDirectoryMod = false}}, {Snaps.Builtin, Snaps.Core, HashSnap, CollectionsSnap}, {"std.builtin", "std.core", "std.collections"});
+        if (!FmtSnap)
+        {
+            return Snaps;
+        }
+        const auto TimeSnap = CheckStdPkg("std.time", repoStdPath("time"), {PackageSourceFile{.PhysicalPath = repoStdPath("time/mod.ink"), .CanonicalModulePath = "std.time", .IsDirectoryMod = true}}, {Snaps.Builtin, Snaps.Core, HashSnap, CollectionsSnap, FmtSnap}, {"std.builtin", "std.core", "std.fmt"});
+        if (!TimeSnap)
+        {
+            return Snaps;
+        }
+        const auto ConcurrencySnap = CheckStdPkg("std.concurrency", repoStdPath("concurrency"), {PackageSourceFile{.PhysicalPath = repoStdPath("concurrency/mod.ink"), .CanonicalModulePath = "std.concurrency", .IsDirectoryMod = true}}, {Snaps.Builtin, Snaps.Core, DebugSnap, HashSnap, CollectionsSnap, MemorySnap, FmtSnap, TimeSnap}, {"std.builtin", "std.core", "std.collections", "std.memory", "std.time"}, driver::DriverBootstrapMode::BuildingStdConcurrency);
+        if (!ConcurrencySnap)
+        {
+            return Snaps;
+        }
+        Snaps.Task = CheckStdPkg("std.task", repoStdPath("task"), {PackageSourceFile{.PhysicalPath = repoStdPath("task/mod.ink"), .CanonicalModulePath = "std.task", .IsDirectoryMod = true}}, {Snaps.Builtin, Snaps.Core, DebugSnap, HashSnap, CollectionsSnap, MemorySnap, FmtSnap, TimeSnap, ConcurrencySnap}, {"std.builtin", "std.core", "std.collections", "std.memory", "std.time", "std.concurrency"});
         if (!Snaps.Task)
         {
             return Snaps;
         }
-
-        PackageCheckRequest IterReq;
-        IterReq.Node.PackageName = "std.iter";
-        IterReq.Node.PackageRootDir = repoStdPath("iter");
-        IterReq.Node.BootstrapMode = driver::DriverBootstrapMode::Normal;
-        IterReq.Node.SourceFiles = {
-            PackageSourceFile{.PhysicalPath = repoStdPath("iter/mod.ink"), .CanonicalModulePath = "std.iter", .IsDirectoryMod = true},
-        };
-        IterReq.PinnedDependencies = {Snaps.Builtin, Snaps.Core, Snaps.Task};
-        IterReq.DirectDependencyNames = {"std.builtin", "std.core", "std.task"};
-        IterReq.EnforceDirectDependencies = true;
-        IterReq.Target = &Target;
-        const auto IterOut = WorkspaceChecker::checkPackage(IterReq);
-        EXPECT_TRUE(IterOut.Succeeded) << formatOutcomes(IterOut);
-        expectLibraryWarnings(IterOut, 0U);
-        Snaps.Iter = IterOut.Snapshot;
+        Snaps.Iter = CheckStdPkg("std.iter", repoStdPath("iter"), {PackageSourceFile{.PhysicalPath = repoStdPath("iter/mod.ink"), .CanonicalModulePath = "std.iter", .IsDirectoryMod = true}}, {Snaps.Builtin, Snaps.Core, DebugSnap, HashSnap, CollectionsSnap, MemorySnap, FmtSnap, TimeSnap, ConcurrencySnap, Snaps.Task}, {"std.builtin", "std.core", "std.collections", "std.memory", "std.task"});
+        if (!Snaps.Iter)
+        {
+            return Snaps;
+        }
+        Snaps.TaskAndIterDeps = {Snaps.Builtin, Snaps.Core, DebugSnap, HashSnap, CollectionsSnap, MemorySnap, FmtSnap, TimeSnap, ConcurrencySnap, Snaps.Task, Snaps.Iter};
         return Snaps;
     }
 } // namespace ink::toolchain::workspace::test

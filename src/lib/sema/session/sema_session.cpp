@@ -1093,6 +1093,19 @@ namespace ink::sema
         driverCallbacks().OnDemandSkeletonBuilder = std::move(Builder);
     }
 
+    void SemaSession::setOnDemandNominalInstantiator(std::function<void(hir::TypeId, core::SourceId, core::SourceRange)> Instantiator)
+    {
+        driverCallbacks().OnDemandNominalInstantiator = std::move(Instantiator);
+    }
+
+    void SemaSession::ensureNominalInstanceHydrated(hir::TypeId Type, core::SourceId UseSource, core::SourceRange UseSpan)
+    {
+        if (driverCallbacks().OnDemandNominalInstantiator)
+        {
+            driverCallbacks().OnDemandNominalInstantiator(Type, UseSource, UseSpan);
+        }
+    }
+
     void SemaSession::storeTemplateSkeleton(hir::DefId TemplateDef, TemplateSkeleton Skeleton)
     {
         TemplateSkeletons[TemplateDef] = std::make_unique<TemplateSkeleton>(std::move(Skeleton));
@@ -1184,13 +1197,15 @@ namespace ink::sema
     void SemaSession::storeNominalInfo(hir::TypeId Type, hir::NominalTypeInfo Info)
     {
         const bool IsFixedBuiltinSlice = Types.contains(Type) && Types.get(Type).Kind == hir::SemTypeKind::Slice;
+        const bool HadNominalInfo = Layouts.findNominalInfo(Type) != nullptr;
+        const bool HadPrehydratedLayout = !HadNominalInfo && Layouts.findLayout(Type) != nullptr;
         if (MetadataHydrationDepth == 0U)
         {
-            if (Layouts.findNominalInfo(Type) != nullptr)
+            if (HadNominalInfo)
             {
                 runtimeInvalidateSubgraph(QueryKey::makeType(QueryKind::NominalInfoBuild, Type));
             }
-            else if (!IsFixedBuiltinSlice && !runtimeIsActiveOnStack(QueryKey::makeType(QueryKind::NominalInfoBuild, Type)))
+            else if (!IsFixedBuiltinSlice && !HadPrehydratedLayout && !runtimeIsActiveOnStack(QueryKey::makeType(QueryKind::NominalInfoBuild, Type)))
             {
                 // Pre-existing layout queries may have failed on an incomplete declaration.
                 // Preserve the logical fields of other declarations referring to this one.
@@ -1201,7 +1216,7 @@ namespace ink::sema
         {
             invalidateCachedTypeKey(Type);
         }
-        const bool PreserveLayouts = (MetadataHydrationDepth > 0U) || (IsFixedBuiltinSlice && !Layouts.findNominalInfo(Type));
+        const bool PreserveLayouts = (MetadataHydrationDepth > 0U) || HadPrehydratedLayout || (IsFixedBuiltinSlice && !HadNominalInfo);
         Layouts.storeNominalInfo(Type, Info, PreserveLayouts);
     }
 
@@ -1217,10 +1232,18 @@ namespace ink::sema
 
     void SemaSession::commitComputedLayout(hir::TypeLayout Layout)
     {
-        if (Layouts.findLayout(Layout.Type) != nullptr)
+        if (const auto* Existing = Layouts.findLayout(Layout.Type))
         {
-            // A replacement can affect fixed layouts supplied without query edges.
-            runtimeInvalidateSubgraph(QueryKey::makeType(QueryKind::TypeLayoutCompute, Layout.Type));
+            const bool SameFields = Existing->Fields.size() == Layout.Fields.size() && std::equal(Existing->Fields.begin(), Existing->Fields.end(), Layout.Fields.begin(), [](const hir::FieldLayout& A, const hir::FieldLayout& B)
+                                                                                                  {
+                                                                                                      return A.FieldType == B.FieldType && A.ByteOffset == B.ByteOffset && A.ByteSize == B.ByteSize && A.EffectiveAlign == B.EffectiveAlign;
+                                                                                                  });
+            const bool SameLayout = Existing->ByteSize == Layout.ByteSize && Existing->ByteAlign == Layout.ByteAlign && Existing->RequiredAlign == Layout.RequiredAlign && Existing->IsUnion == Layout.IsUnion && Existing->IsPacked == Layout.IsPacked && Existing->IsReprC == Layout.IsReprC && Existing->EnumStorageType == Layout.EnumStorageType && SameFields;
+            if (!SameLayout)
+            {
+                // A replacement can affect fixed layouts supplied without query edges.
+                runtimeInvalidateSubgraph(QueryKey::makeType(QueryKind::TypeLayoutCompute, Layout.Type));
+            }
         }
         Layouts.storeLayout(Layout.Type, Layout);
     }

@@ -614,6 +614,10 @@ namespace ink::sema
         {
             return std::unexpected(makeError<core::DiagnosticKind::SemaComptimeReadUninitializedSlot>(Source, Span));
         }
+        if (OwnerNode->Kind == ComptimeValueKind::Union && !OwnerNode->Type.valid() && OwnerType.valid())
+        {
+            OwnerNode->Type = OwnerType;
+        }
         const auto* Info = Layouts.findNominalInfo(OwnerType);
         const auto* Layout = Layouts.findLayout(OwnerType);
         const bool IsUnion = (Info && Info->IsUnion) || (Layout && Layout->IsUnion);
@@ -1245,9 +1249,13 @@ namespace ink::sema
         {
             const std::uint64_t Step = Path[Depth];
             const bool IsLeaf = Depth + 1U == Path.size();
-            const auto& CurType = Types.get(Cur->Type);
             if (Cur->Kind == ComptimeValueKind::Uninitialized && CreateMissing)
             {
+                if (!Types.contains(Cur->Type))
+                {
+                    return nullptr;
+                }
+                const auto& CurType = Types.get(Cur->Type);
                 const auto* CurInfo = Layouts.findNominalInfo(Cur->Type);
                 const auto* Layout = Layouts.findLayout(Cur->Type);
                 if ((CurInfo && CurInfo->IsUnion) || (Layout && Layout->IsUnion))
@@ -1343,7 +1351,11 @@ namespace ink::sema
                     {
                         return &Cur->Elements.front();
                     }
-                    const auto Count = CurType.ArrayCount;
+                    if (!Types.contains(Cur->Type))
+                    {
+                        return nullptr;
+                    }
+                    const auto Count = Types.get(Cur->Type).ArrayCount;
                     if (Count > MaxDenseObjectElements)
                     {
                         return nullptr;
@@ -2108,17 +2120,22 @@ namespace ink::sema
             {
                 const auto* ParentInfo = Layouts.findNominalInfo(Parent->Type);
                 const auto* ParentLayout = Layouts.findLayout(Parent->Type);
-                if ((ParentInfo && ParentInfo->IsUnion) || (ParentLayout && ParentLayout->IsUnion))
+                if (Parent->Kind == ComptimeValueKind::Union || (ParentInfo && ParentInfo->IsUnion) || (ParentLayout && ParentLayout->IsUnion))
                 {
                     if (Parent->Kind == ComptimeValueKind::Union && Parent->ActiveUnionFieldIndex != ComptimeValue::InvalidIndex && !Parent->Elements.empty() && Parent->Elements.front().Kind != ComptimeValueKind::Uninitialized)
                     {
+                        hir::TypeId ActiveType;
                         if (ParentInfo && Parent->ActiveUnionFieldIndex < ParentInfo->Fields.size())
                         {
-                            const auto ActiveType = ParentInfo->Fields[Parent->ActiveUnionFieldIndex].FieldType;
-                            if (!hir::hasTypeFlag(Types.get(ActiveType).Flags, hir::TypeFlags::HasTrivialDrop))
-                            {
-                                return makeError<core::DiagnosticKind::SemaComptimeInvalidOverwrite>(Source, Span, "union");
-                            }
+                            ActiveType = ParentInfo->Fields[Parent->ActiveUnionFieldIndex].FieldType;
+                        }
+                        else if (Parent->Elements.front().Type.valid())
+                        {
+                            ActiveType = Parent->Elements.front().Type;
+                        }
+                        if (ActiveType.valid() && Types.contains(ActiveType) && !hir::hasTypeFlag(Types.get(ActiveType).Flags, hir::TypeFlags::HasTrivialDrop))
+                        {
+                            return makeError<core::DiagnosticKind::SemaComptimeInvalidOverwrite>(Source, Span, "union");
                         }
                     }
                     Parent->Kind = ComptimeValueKind::Union;

@@ -18,6 +18,8 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -214,7 +216,7 @@ namespace ink::toolchain::test
             return Res;
         }
 
-        // Shared clean-bootstrapped 8-package sysroot fixture built once per test binary invocation.
+        // Shared clean-bootstrapped 25-package sysroot fixture built once per test binary invocation.
         class Stage6SysrootFixture : public ::testing::Test
         {
             protected:
@@ -242,8 +244,64 @@ namespace ink::toolchain::test
 
                 static std::vector<std::string> stdDepFlags(const std::vector<std::string>& Packages)
                 {
-                    std::vector<std::string> Flags;
+                    std::unordered_map<std::string, std::vector<std::string>> DirectDeps;
+                    if (auto Parsed = llvm::json::parse(readFile(stdManifestPath())); static_cast<bool>(Parsed))
+                    {
+                        if (const auto* Root = Parsed->getAsObject())
+                        {
+                            if (const auto* Pkgs = Root->getArray("packages"))
+                            {
+                                for (const auto& Entry : *Pkgs)
+                                {
+                                    const auto* Obj = Entry.getAsObject();
+                                    if (Obj == nullptr)
+                                    {
+                                        continue;
+                                    }
+                                    const auto Name = Obj->getString("name");
+                                    if (!Name.has_value())
+                                    {
+                                        continue;
+                                    }
+                                    auto& Deps = DirectDeps[Name->str()];
+                                    if (const auto* Arr = Obj->getArray("directDependencies"))
+                                    {
+                                        for (const auto& Dep : *Arr)
+                                        {
+                                            if (const auto DepName = Dep.getAsString(); DepName.has_value())
+                                            {
+                                                Deps.push_back(DepName->str());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    std::unordered_set<std::string> Seen;
+                    std::vector<std::string> Ordered;
+                    auto Visit = [&](auto&& Self, const std::string& Pkg) -> void
+                    {
+                        if (Pkg == "std.builtin" || Pkg == "std.core" || !Seen.insert(Pkg).second)
+                        {
+                            return;
+                        }
+                        if (const auto It = DirectDeps.find(Pkg); It != DirectDeps.end())
+                        {
+                            for (const auto& Dep : It->second)
+                            {
+                                Self(Self, Dep);
+                            }
+                        }
+                        Ordered.push_back(Pkg);
+                    };
                     for (const auto& Pkg : Packages)
+                    {
+                        Visit(Visit, Pkg);
+                    }
+                    std::vector<std::string> Flags;
+                    Flags.reserve(Ordered.size());
+                    for (const auto& Pkg : Ordered)
                     {
                         Flags.push_back("--extern=" + Pkg + "=" + pathString(MetaDir / (Pkg + ".inkmeta")));
                     }
@@ -262,10 +320,16 @@ namespace ink::toolchain::test
                     Args.insert(Args.end(), Externs.begin(), Externs.end());
                     const auto Link = runProcess(inkcExe(), Args, 90000U);
                     ASSERT_TRUE(Link.Launched && Link.Exited);
-                    ASSERT_EQ(Link.ExitCode, core::ToolExitCode::Success) << Link.Stderr;
+                    ASSERT_EQ(Link.ExitCode, core::ToolExitCode::Success) << "stdout:\n"
+                                                                          << Link.Stdout << "\nstderr:\n"
+                                                                          << Link.Stderr;
                     const auto Run = runProcess(Exe, {}, 30000U);
-                    ASSERT_TRUE(Run.Launched && Run.Exited) << Run.Stderr;
-                    EXPECT_EQ(Run.ExitCode, Expected) << Run.Stderr;
+                    ASSERT_TRUE(Run.Launched && Run.Exited) << "stdout:\n"
+                                                            << Run.Stdout << "\nstderr:\n"
+                                                            << Run.Stderr;
+                    EXPECT_EQ(Run.ExitCode, Expected) << "stdout:\n"
+                                                      << Run.Stdout << "\nstderr:\n"
+                                                      << Run.Stderr;
                 }
 
                 static void checkNativeExample(const std::string& Package, int Expected, std::string_view Program)
@@ -365,7 +429,7 @@ public func attempt(view: mut_slice[i32]) -> i32 { var x = BorrowedBuffer(view);
         EXPECT_EQ(Res.Stdout.find("warning["), std::string::npos) << Res.Stdout;
     }
 
-    // Verify clean empty-sysroot two-phase stdlib bootstrap (--only-base followed by full 8-package build) and delivery manifest ordering.
+    // Verify clean empty-sysroot two-phase stdlib bootstrap (--only-base followed by full 25-package build) and delivery manifest ordering.
     TEST(Stage6StdBuildTest, TwoPhaseBootstrapAndDeliveryManifest)
     {
         TemporaryDirectory Temp;
@@ -388,7 +452,7 @@ public func attempt(view: mut_slice[i32]) -> i32 { var x = BorrowedBuffer(view);
         ASSERT_NE(BasePkgs, nullptr);
         EXPECT_EQ(BasePkgs->size(), 2U);
 
-        // Phase 2: full build produces all 8 packages with std.task ordered before std.iter and complete == true.
+        // Phase 2: full build produces all 25 packages with std.task ordered before std.iter and complete == true.
         const auto FullRes = runProcess(inkStdBuildExe(), {"--manifest", pathString(stdManifestPath()), "--sysroot-out", pathString(Sysroot), "--runtime-lib", pathString(inkRuntimeLib())}, 120000U);
         ASSERT_TRUE(FullRes.Launched && FullRes.Exited);
         ASSERT_EQ(FullRes.ExitCode, core::ToolExitCode::Success) << FullRes.Stderr;
@@ -400,7 +464,7 @@ public func attempt(view: mut_slice[i32]) -> i32 { var x = BorrowedBuffer(view);
         EXPECT_EQ(FullObj->getBoolean("complete").value_or(false), true);
         const auto* FullPkgs = FullObj->getArray("packages");
         ASSERT_NE(FullPkgs, nullptr);
-        ASSERT_EQ(FullPkgs->size(), 8U);
+        ASSERT_EQ(FullPkgs->size(), 25U);
 
         std::vector<std::string> Names;
         for (const auto& Entry : *FullPkgs)
@@ -1502,5 +1566,897 @@ public func main() -> i32 {
         ASSERT_TRUE(TrapRes.Launched && TrapRes.Exited);
         EXPECT_TRUE(TrapRes.GotTrapPacket);
         EXPECT_EQ(TrapRes.TrapCode, 11U);
+    }
+
+    // Exercise P0 standard library packages (core, hash, memory, fmt, io, debug, test) end-to-end in a native binary.
+    TEST_F(Stage6SysrootFixture, StdlibP0CoreMemoryHashFmtIoDebugTest)
+    {
+        checkNativePackages({"std.debug", "std.hash", "std.memory", "std.collections", "std.fmt", "std.io", "std.test"}, 90, R"INK(
+from std.core import Display, Hashable, Hasher, ManuallyDrop, MaybeUninit, Ordering, Result, SimpleError, TextSink, clamp, fromUtf8, max, min;
+from std.debug import Backtrace, assert, debugAssert;
+from std.hash import FnvHasher, SipHasher, hashBytes, hashInto, hashValue, hashValueDeterministic;
+from std.memory import Arc, Arena, Box, PoolAllocator, Rc;
+from std.fmt import StringBuilder, format, join, replace, split;
+from std.fmt.strconv import formatBinary, formatHex, parseBool, parseF64, parseI64, parseU64;
+from std.io import BufReader, BufWriter, ByteBuffer, Cursor, Discard, Empty, LimitReader, SeekFrom, copy, readAll, readExact, readToString, writeAll;
+from std.test import assertApproxEq, assertContains, assertEq, assertErr, assertLt, assertNe, assertNone, assertOk, assertSome;
+
+public struct CustomKey : Hashable, Display {
+    public var id: i32;
+    public var tag: string;
+
+    public func __construct__(&self, id: i32, tag: string) -> void {
+        self.id = id;
+        self.tag = tag;
+    }
+
+    public func hash(&const self, hasher: &Hasher) -> void {
+        hashInto(self.id, hasher);
+        hashInto(self.tag, hasher);
+    }
+
+    public func formatTo(&const self, out: &TextSink) -> void {
+        out.writeStr("Key(");
+        out.writeStr(self.id.toString());
+        out.writeStr(":");
+        out.writeStr(self.tag);
+        out.writeStr(")");
+    }
+
+    public func __eq__(&const self, other: &const Self) -> bool {
+        return self.id == other.id && self.tag == other.tag;
+    }
+}
+
+public func main() -> i32 {
+    // std.core Result, optional, Ordering, numeric & string extensions.
+    assertEq(min[i32](7, 3), cast[i32](3));
+    assertEq(max[i32](7, 3), cast[i32](7));
+    assertEq(clamp[i32](15, 0, 10), cast[i32](10));
+    if (Ordering.Less == Ordering.Greater) { return 1; }
+    var okRes = Result[i32, SimpleError].ok(21);
+    assertOk(okRes);
+    var mapped = move(okRes).map[i32](lambda(v: i32) -> i32 => v * 2);
+    assertEq(mapped.value(), cast[i32](42));
+    var errRes = Result[i32, SimpleError].err(SimpleError("boom"));
+    assertErr(errRes);
+    assertEq(move(errRes).valueOr(99), cast[i32](99));
+    var optA = optional[i32](11);
+    var optB = optional[i32](11);
+    assertSome(optA);
+    if (!(optA == optB)) { return 2; }
+    var optNone = optional[i32]();
+    assertNone(optNone);
+    assertEq(move(optNone).valueOr(5), cast[i32](5));
+    const u: u64 = 0xFF;
+    assertEq(u.countOnes(), cast[u32](8));
+    assertEq(u.wrappingAdd(1), cast[u64](256));
+    assertEq(u.saturatingSub(500), cast[u64](0));
+    const hay: string = "  Hello Ink  ";
+    if (hay.trim() != "Hello Ink") { return 3; }
+    if (!hay.contains("Ink") || !hay.trim().startsWith("Hello") || !hay.trim().endsWith("Ink")) { return 4; }
+    const utfOk = fromUtf8("utf8-ok".bytes());
+    assertOk(utfOk);
+    if (utfOk.value() != "utf8-ok") { return 5; }
+
+    // MaybeUninit & ManuallyDrop.
+    var mu = MaybeUninit[i32].newValue(123);
+    assertEq(move(mu).assumeInit(), cast[i32](123));
+    var md = ManuallyDrop[i32](456);
+    assertEq(move(md).intoInner(), cast[i32](456));
+
+    // std.hash SipHasher, FnvHasher, custom Hashable.
+    const k1 = CustomKey(7, "alpha");
+    const k2 = CustomKey(7, "alpha");
+    const k3 = CustomKey(8, "alpha");
+    assertEq(hashValueDeterministic(k1), hashValueDeterministic(k2));
+    assertNe(hashValueDeterministic(k1), hashValueDeterministic(k3));
+    assertEq(hashValue(k1), hashValue(k2));
+    var sip1 = SipHasher.withKeys(1, 2);
+    sip1.write("abc".bytes());
+    var sip2 = SipHasher.withKeys(1, 2);
+    sip2.write("abc".bytes());
+    assertEq(sip1.finish(), sip2.finish());
+    var fnv = FnvHasher();
+    fnv.writeU64(42);
+    assertNe(fnv.finish(), cast[u64](0));
+    assertNe(hashBytes("ink".bytes()), cast[u64](0));
+
+    // std.memory Box, Rc/Weak, Arc/ArcWeak, Arena, PoolAllocator.
+    var b = Box[i32].make(cast[i32](77));
+    assertEq(*b, cast[i32](77));
+    assertEq(move(b).take(), cast[i32](77));
+    var rc1 = Rc[i32].make(cast[i32](55));
+    var rc2 = rc1.clone();
+    assertEq(rc1.strongCount(), cast[usize](2));
+    var wk = rc1.downgrade();
+    var up = wk.upgrade();
+    assertSome(up);
+    assertEq(up.value().get(), cast[i32](55));
+    assertEq(rc2.get(), cast[i32](55));
+    var arc1 = Arc[i32].make(cast[i32](88));
+    var arc2 = arc1.clone();
+    assertEq(arc1.strongCount(), cast[usize](2));
+    var awk = arc1.downgrade();
+    var aup = awk.upgrade();
+    assertSome(aup);
+    assertEq(aup.value().get(), cast[i32](88));
+    assertEq(arc2.get(), cast[i32](88));
+    var arena = Arena();
+    const cp = arena.checkpoint();
+    const p1 = arena.create[i64](999);
+    assertEq(*p1, cast[i64](999));
+    arena.rewind(cp);
+    const p2 = arena.create[i64](1001);
+    assertEq(*p2, cast[i64](1001));
+    var pool = PoolAllocator(16, 8, 4);
+    const slot1 = pool.allocBlock();
+    const slot2 = pool.allocBlock();
+    if (slot1 == nullptr || slot2 == nullptr || slot1 == slot2) { return 6; }
+    pool.freeBlock(slot1);
+    const slot3 = pool.allocBlock();
+    if (slot3 == nullptr) { return 7; }
+    pool.freeBlock(slot2);
+    pool.freeBlock(slot3);
+
+    // std.fmt formatting & strconv.
+    const formatted = format("key={} hex={:04x} pi={:.2} dbg={:?}", k1, cast[u32](42), 3.14159, "hi");
+    assertContains(formatted, "Key(7:alpha)");
+    assertContains(formatted, "002a");
+    assertContains(formatted, "3.14");
+    assertContains(formatted, "\"hi\"");
+    assertEq(formatHex(255), "ff");
+    assertEq(formatBinary(10), "1010");
+    assertEq(parseI64("-12345").value(), cast[i64](-12345));
+    assertEq(parseU64("67890").value(), cast[u64](67890));
+    assertApproxEq(parseF64("2.5").value(), 2.5, 0.0001);
+    assertEq(parseBool("true").value(), true);
+    const parts = split("a,b,c", ",");
+    assertEq(parts.len(), cast[usize](3));
+    assertEq(join(parts.asSlice(), "-"), "a-b-c");
+    assertEq(replace("foo bar foo", "foo", "baz"), "baz bar baz");
+    var sb = StringBuilder();
+    sb.pushStr("ok");
+    assertEq(sb.toString(), "ok");
+
+    // std.io ByteBuffer, Cursor, BufReader, BufWriter, LimitReader, copy/readToString/readExact.
+    var rawBuf = ByteBuffer();
+    {
+        var bw = BufWriter(rawBuf, 8);
+        assertOk(writeAll(bw, "hello\nworld\n".bytes()));
+        assertOk(bw.flush());
+    }
+    assertEq(rawBuf.len(), cast[usize](12));
+    var cur = Cursor(rawBuf.asSlice());
+    var br = BufReader(cur, 4);
+    const line1 = br.readLine();
+    assertOk(line1);
+    assertSome(line1.value());
+    assertEq(line1.value().value(), "hello");
+    var rest = readToString(br);
+    assertOk(rest);
+    assertEq(rest.value(), "world\n");
+    assertOk(cur.seek(SeekFrom.start(0)));
+    var lim = LimitReader(cur, 5);
+    var head = readAll(lim);
+    assertOk(head);
+    assertEq(head.value().len(), cast[usize](5));
+    assertOk(cur.seek(SeekFrom.start(0)));
+    var exactArr: array[u8, 5] = [0; 5];
+    assertOk(readExact(cur, exactArr));
+    if (exactArr[0] != 104 || exactArr[4] != 111) { return 8; }
+    var dstBuf = ByteBuffer();
+    assertOk(cur.seek(SeekFrom.start(0)));
+    const copied = copy(dstBuf, cur);
+    assertOk(copied);
+    assertEq(copied.value(), cast[u64](12));
+    var disc = Discard();
+    var emp = Empty();
+    assertEq(copy(disc, emp).value(), cast[u64](0));
+
+    // std.debug & std.test sanity.
+    assert(true);
+    debugAssert(1 < 2);
+    assertLt(cast[i32](1), cast[i32](2));
+    const bt = Backtrace.capture(0);
+    _ = bt.len();
+    return 90;
+}
+)INK");
+    }
+
+    // Exercise P1 standard library packages (collections, algo, math, time, path, fs, env, process, ffi) end-to-end.
+    TEST_F(Stage6SysrootFixture, StdlibP1CollectionsAlgoMathTimePathFsEnvProcFfi)
+    {
+        checkNativePackages({"std.collections", "std.algo", "std.math", "std.time", "std.path", "std.fs", "std.env", "std.process", "std.ffi", "std.test"}, 91, R"INK(
+from std.collections import BTreeMap, BTreeSet, BinaryHeap, BitSet, Deque, List, Map, Set;
+from std.algo import binarySearch, equal, isSorted, lowerBound, maxElement, minElement, nthElement, partition, reverse, rotateLeft, sort, stableSort, upperBound;
+from std.math import PI, abs, ceil, cos, divCeil, exp, floor, gcd, hypot, ilog2, ipow, isqrt, lcm, log, pow, round, sin, sqrt;
+from std.time import DateTime, Duration, Instant, SystemTime, sleep;
+from std.path import PathBuf;
+from std.fs import File, OpenOptions, appendFile, copyFile, createDirAll, exists, isDir, isFile, metadata, readDir, readToString, removeDirAll, rename, writeString;
+from std.env import archName, cpuCount, currentDir, currentExe, getVar, osName, removeVar, setVar, tempDir;
+from std.process import Command, pid;
+from std.ffi import CString, fromUtf16, toUtf16Z;
+from std.io import SeekFrom, readToString as ioReadToString, writeAll;
+from std.test import assertApproxEq, assertEq, assertOk, assertSome;
+
+public func main() -> i32 {
+    // std.collections: List, Map, Set, Deque, BinaryHeap, BTreeMap, BTreeSet, BitSet.
+    var lst = List[i32]();
+    lst.push(5); lst.push(1); lst.push(3); lst.push(1); lst.push(4);
+    lst.sort();
+    lst.dedup();
+    assertEq(lst.len(), cast[usize](4));
+    assertEq(lst[0], cast[i32](1));
+    assertEq(lst[3], cast[i32](5));
+    lst.reverse();
+    assertEq(lst[0], cast[i32](5));
+    var lstClone = lst.clone();
+    if (!(lst == lstClone)) { return 1; }
+
+    var mp = Map[string, i32]();
+    _ = mp.insert("one", 1);
+    _ = mp.insert("two", 2);
+    _ = mp.insert("three", 3);
+    assertEq(mp.getOrInsert("two", 99), cast[i32](2));
+    assertEq(mp.getOrInsert("four", 4), cast[i32](4));
+    assertEq(mp.len(), cast[usize](4));
+    var sumVals: i32 = 0;
+    for (entry in mp) {
+        const (_, val) = entry;
+        sumVals += val;
+    }
+    assertEq(sumVals, cast[i32](10));
+
+    var s1 = Set[i32]();
+    _ = s1.insert(1); _ = s1.insert(2); _ = s1.insert(3);
+    var s2 = Set[i32]();
+    _ = s2.insert(2); _ = s2.insert(3); _ = s2.insert(4);
+    const inter = s1.intersectionWith(s2);
+    const uni = s1.unionWith(s2);
+    const diff = s1.differenceWith(s2);
+    assertEq(inter.len(), cast[usize](2));
+    assertEq(uni.len(), cast[usize](4));
+    assertEq(diff.len(), cast[usize](1));
+    if (!diff.contains(1)) { return 2; }
+
+    var dq = Deque[i32]();
+    dq.pushBack(2); dq.pushFront(1); dq.pushBack(3); dq.pushFront(0);
+    assertEq(dq.popFront().value(), cast[i32](0));
+    assertEq(dq.popBack().value(), cast[i32](3));
+    assertEq(dq.len(), cast[usize](2));
+
+    var heap = BinaryHeap[i32]();
+    heap.push(3); heap.push(10); heap.push(5); heap.push(1);
+    assertEq(heap.pop().value(), cast[i32](10));
+    assertEq(heap.pop().value(), cast[i32](5));
+    assertEq(heap.pop().value(), cast[i32](3));
+    assertEq(heap.pop().value(), cast[i32](1));
+
+    var btm = BTreeMap[i32, string]();
+    _ = btm.insert(30, "c");
+    _ = btm.insert(10, "a");
+    _ = btm.insert(20, "b");
+    assertEq(btm.len(), cast[usize](3));
+    assertEq(*btm.get(20), "b");
+    const bKeys = btm.keys();
+    assertEq(bKeys[0], cast[i32](10));
+    assertEq(bKeys[1], cast[i32](20));
+    assertEq(bKeys[2], cast[i32](30));
+
+    var bts = BTreeSet[i32]();
+    _ = bts.insert(5); _ = bts.insert(2); _ = bts.insert(8);
+    assertEq(bts.len(), cast[usize](3));
+    if (!bts.contains(5) || bts.contains(4)) { return 3; }
+
+    var bs = BitSet.withBits(128);
+    bs.set(1); bs.set(64); bs.set(127);
+    assertEq(bs.countOnes(), cast[usize](3));
+    if (!bs.test(64) || bs.test(63)) { return 4; }
+    bs.clearBit(64);
+    assertEq(bs.countOnes(), cast[usize](2));
+
+    // std.algo.
+    var arr: array[i32, 6] = [9, 2, 7, 2, 5, 1];
+    const arrMut: mut_slice[i32] = arr;
+    sort[i32](arrMut);
+    const arrRo: slice[i32] = arr;
+    if (!isSorted[i32](arrRo)) { return 5; }
+    assertEq(lowerBound[i32](arrRo, 2), cast[usize](1));
+    assertEq(upperBound[i32](arrRo, 2), cast[usize](3));
+    assertSome(binarySearch[i32](arrRo, 7));
+    assertEq(arr[minElement[i32](arrRo).value()], cast[i32](1));
+    assertEq(arr[maxElement[i32](arrRo).value()], cast[i32](9));
+    rotateLeft[i32](arrMut, 2);
+    assertEq(arr[0], cast[i32](2));
+    reverse[i32](arrMut);
+    stableSort[i32](arrMut);
+    const arrCopy: array[i32, 6] = [1, 2, 2, 5, 7, 9];
+    const arrCopyRo: slice[i32] = arrCopy;
+    if (!equal[i32](arrRo, arrCopyRo)) { return 6; }
+    var partArr: array[i32, 5] = [5, 1, 4, 2, 3];
+    const partMut: mut_slice[i32] = partArr;
+    const pIdx = partition[i32](partMut, lambda(x: &const i32) -> bool => x < 3);
+    assertEq(pIdx, cast[usize](2));
+    nthElement[i32](partMut, 2);
+    assertEq(partArr[2], cast[i32](3));
+
+    // std.math.
+    assertApproxEq(sin(PI / 2.0), 1.0, 0.000001);
+    assertApproxEq(cos(0.0), 1.0, 0.000001);
+    assertApproxEq(sqrt(16.0), 4.0, 0.000001);
+    assertApproxEq(pow(2.0, 10.0), 1024.0, 0.000001);
+    assertApproxEq(log(exp(3.0)), 3.0, 0.000001);
+    assertApproxEq(hypot(3.0, 4.0), 5.0, 0.000001);
+    assertApproxEq(floor(3.9), 3.0, 0.000001);
+    assertApproxEq(ceil(3.1), 4.0, 0.000001);
+    assertApproxEq(round(3.6), 4.0, 0.000001);
+    assertApproxEq(abs(-7.5), 7.5, 0.000001);
+    assertEq(gcd(48, 18), cast[u64](6));
+    assertEq(lcm(12, 18), cast[u64](36));
+    assertEq(isqrt(81), cast[u64](9));
+    assertEq(ilog2(1024), cast[u32](10));
+    assertEq(ipow(3, 4), cast[i64](81));
+    assertEq(divCeil(10, 3), cast[u64](4));
+
+    // std.time.
+    const t0 = Instant.now();
+    sleep(Duration.fromMillis(5));
+    if (t0.elapsed().asMillis() < 1) { return 7; }
+    const sys = SystemTime.now();
+    if (sys.unixSeconds() < 1577836800) { return 8; }
+    const dtRes = DateTime.parseRfc3339("2024-02-29T12:34:56Z");
+    assertOk(dtRes);
+    const dt = dtRes.value();
+    assertEq(dt.year, cast[i32](2024));
+    assertEq(dt.month, cast[u32](2));
+    assertEq(dt.day, cast[u32](29));
+    assertEq(dt.toRfc3339(), "2024-02-29T12:34:56Z");
+
+    // std.path, std.env, std.fs.
+    var p = PathBuf("alpha").join("beta").join("file.txt");
+    assertEq(p.fileName().value(), "file.txt");
+    assertEq(p.fileStem().value(), "file");
+    assertEq(p.extension().value(), "txt");
+    assertEq(p.withExtension("json").fileName().value(), "file.json");
+    assertEq(PathBuf("a/b/../c/./d").normalize().toSlash(), "a/c/d");
+
+    if (osName().len() == 0 || archName().len() == 0 || cpuCount() == 0) { return 9; }
+    assertOk(currentDir());
+    assertOk(currentExe());
+    assertOk(setVar("INK_STD_P1_TEST_VAR", "hello_env"));
+    assertEq(getVar("INK_STD_P1_TEST_VAR").value(), "hello_env");
+    assertOk(removeVar("INK_STD_P1_TEST_VAR"));
+    if (getVar("INK_STD_P1_TEST_VAR").hasValue()) { return 10; }
+
+    const rootDir = tempDir().value().join("ink_std_p1_fs_" + pid().toString());
+    if (exists(rootDir.toString())) { _ = removeDirAll(rootDir.toString()); }
+    assertOk(createDirAll(rootDir.join("sub").toString()));
+    if (!isDir(rootDir.toString())) { return 11; }
+    const f1 = rootDir.join("sub").join("a.txt").toString();
+    const f2 = rootDir.join("sub").join("b.txt").toString();
+    const f3 = rootDir.join("sub").join("c.txt").toString();
+    assertOk(writeString(f1, "hello"));
+    assertOk(appendFile(f1, " world".bytes()));
+    if (!isFile(f1)) { return 12; }
+    assertEq(readToString(f1).value(), "hello world");
+    assertEq(metadata(f1).value().size, cast[u64](11));
+    assertOk(copyFile(f1, f2));
+    assertOk(rename(f2, f3));
+    assertEq(readToString(f3).value(), "hello world");
+    {
+        var opts = OpenOptions();
+        _ = opts.read(true).write(true);
+        var fRes = opts.open(f3);
+        assertOk(fRes);
+        var fh = fRes.take();
+        assertOk(fh.seek(SeekFrom.start(6)));
+        assertOk(writeAll(fh, "INK!!".bytes()));
+        assertOk(fh.seek(SeekFrom.start(0)));
+        assertEq(ioReadToString(fh).value(), "hello INK!!");
+    }
+    var dirRes = readDir(rootDir.join("sub").toString());
+    assertOk(dirRes);
+    var rd = dirRes.take();
+    var entryCount: usize = 0;
+    while (true) {
+        var next = rd.next();
+        if (!next.hasValue()) { break; }
+        entryCount += 1;
+    }
+    if (entryCount < 2) { return 13; }
+    assertOk(removeDirAll(rootDir.toString()));
+
+    // std.process.
+    if (pid() == 0) { return 14; }
+    var cmd = if (osName() == "windows") Command("cmd.exe") else Command("/bin/sh");
+    if (osName() == "windows") {
+        _ = cmd.arg("/C").arg("echo ink_proc_ok");
+    } else {
+        _ = cmd.arg("-c").arg("echo ink_proc_ok");
+    }
+    var outRes = cmd.output();
+    assertOk(outRes);
+    var out = outRes.take();
+    if (!out.status.success()) { return 15; }
+    if (!out.stdoutString().contains("ink_proc_ok")) { return 16; }
+
+    // std.ffi.
+    var csRes = CString.fromString("hello_ffi");
+    assertOk(csRes);
+    const cs = csRes.take();
+    assertEq(cs.asCStr().len(), cast[usize](9));
+    assertEq(cs.asCStr().toString().value(), "hello_ffi");
+    if (!CString.fromString("bad\0nul").isErr()) { return 17; }
+    var u16zRes = toUtf16Z("Ink-中文-😀");
+    assertOk(u16zRes);
+    const u16z = u16zRes.take();
+    const back = fromUtf16(u16z.asSlice()[0..(u16z.len() - 1)]);
+    assertOk(back);
+    assertEq(back.value(), "Ink-中文-😀");
+    return 91;
+}
+)INK");
+    }
+
+    // Exercise P2 standard library packages (concurrency, task, iter, net, rand, unicode, encoding) end-to-end.
+    TEST_F(Stage6SysrootFixture, StdlibP2ConcurrencyTaskIterNetRandUnicodeEncoding)
+    {
+        checkNativePackages({"std.collections", "std.memory", "std.time", "std.concurrency", "std.task", "std.iter", "std.net", "std.rand", "std.unicode", "std.encoding", "std.test"}, 92, R"INK(
+from std.collections import List;
+from std.memory import Arc;
+from std.time import Duration;
+from std.concurrency import Atomic, Barrier, Latch, LockedMutex, MemoryOrder, Once, OnceCell, RwLock, Semaphore, Thread, channel, oneshot;
+from std.task import AsyncMutex, AsyncNotify, AsyncSemaphore, CancellationSource, LocalExecutor, MultiThreadExecutor, Task, asyncChannel, run, sleepDuration;
+from std.iter import iterRange, iterSlice;
+from std.net import AsyncTcpListener, AsyncTcpStream, IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket;
+from std.rand import OsRng, Pcg64, Xoshiro256, nextF64, rangeU64, shuffle;
+from std.unicode import decodeUtf16, decodeUtf32, encodeUtf16, encodeUtf32, isAlphabetic, isDecimalDigit, toLowercase, toUppercase, trimWhitespace, validateUtf8;
+from std.encoding.endian import ByteReader, ByteWriter, readU32Be, readU32Le, writeU32Be, writeU32Le;
+from std.encoding.hex import decode as decodeHex, encode as encodeHex;
+from std.encoding.base64 import decode as decodeBase64, decodeUrl as decodeBase64Url, encode as encodeBase64, encodeUrl as encodeBase64Url;
+from std.encoding.url import encodeQuery, parseQuery, percentDecode, percentEncode;
+from std.encoding.json import JsonValue, fromJson, parse as parseJson, stringify as stringifyJson, toJson;
+from std.io import readExact, writeAll;
+from std.test import assertEq, assertOk, assertSome;
+
+public struct JsonItem {
+    public var name: string;
+    public var score: i64;
+    public var active: bool;
+
+    public func __construct__(&self, name: string, score: i64, active: bool) -> void {
+        self.name = name;
+        self.score = score;
+        self.active = active;
+    }
+}
+
+private async func asyncSyncWorkflow() -> Task[i32] {
+    await sleepDuration(Duration.fromMillis(2));
+    const cs = CancellationSource();
+    const tok = cs.token();
+    if (tok.isCancelled()) { return -1; }
+    cs.cancel();
+    if (!tok.isCancelled()) { return -2; }
+    await tok.cancelled();
+
+    const notify = AsyncNotify();
+    notify.notifyOne();
+    await notify.notified();
+
+    const sem = AsyncSemaphore(2);
+    var p1 = await sem.acquire();
+    assertEq(sem.available(), cast[usize](1));
+    move(p1).release();
+    assertEq(sem.available(), cast[usize](2));
+
+    const am = AsyncMutex[i32](10);
+    {
+        var g = await am.lock();
+        g.getMut() = 25;
+    }
+    {
+        var g = await am.lock();
+        if (g.get() != 25) { return -3; }
+    }
+
+    var (tx, rx) = asyncChannel[i32](2);
+    _ = await tx.send(7);
+    _ = await tx.send(8);
+    tx.close();
+    const a = (await rx.recv()).value();
+    const b = (await rx.recv()).value();
+    return a + b;
+}
+
+private async func asyncLoopbackEcho() -> Task[bool] {
+    var lRes = AsyncTcpListener.bind(SocketAddr.v4(127, 0, 0, 1, 0));
+    if (lRes.isErr()) { return false; }
+    var listener = lRes.take();
+    const addr = listener.localAddr();
+
+    var clientHandle = Thread.spawn[bool](lambda[addr]() -> bool {
+        var cRes = TcpStream.connect(addr);
+        if (cRes.isErr()) { return false; }
+        var stream = cRes.take();
+        if (writeAll(stream, "PING".bytes()).isErr()) { return false; }
+        var buf: array[u8, 4] = [0; 4];
+        if (readExact(stream, buf).isErr()) { return false; }
+        return buf[0] == 80 && buf[1] == 79 && buf[2] == 78 && buf[3] == 71;
+    });
+
+    var accRes = await listener.accept();
+    if (accRes.isErr()) { _ = move(clientHandle).join(); return false; }
+    var (serverStream, _) = accRes.take();
+    var req: array[u8, 4] = [0; 4];
+    var got: usize = 0;
+    while (got < 4) {
+        const reqMut: mut_slice[u8] = req;
+        var r = await serverStream.read(reqMut[got..4]);
+        if (r.isErr() || r.value() == 0) { break; }
+        got += r.value();
+    }
+    const wr = await serverStream.writeAll("PONG".bytes());
+    const clientOk = move(clientHandle).join();
+    return got == 4 && wr.isOk() && clientOk;
+}
+
+public func main() -> i32 {
+    // std.concurrency: Atomic, LockedMutex, RwLock, Semaphore, Barrier, Latch, Once, OnceCell, Thread, channel, oneshot.
+    var atom = Atomic[i64](10);
+    assertEq(atom.fetchAdd(5), cast[i64](10));
+    assertEq(atom.fetchSub(3), cast[i64](15));
+    assertEq(atom.load(), cast[i64](12));
+
+    var lm = LockedMutex[i32](100);
+    {
+        var g = lm.lock();
+        g.getMut() += 23;
+    }
+    assertEq(lm.lock().get(), cast[i32](123));
+
+    var rw = RwLock[i32](50);
+    {
+        var wg = rw.write();
+        wg.getMut() = 60;
+    }
+    assertEq(rw.read().get(), cast[i32](60));
+
+    var sem = Semaphore(1);
+    sem.acquire();
+    if (sem.tryAcquire()) { return 1; }
+    sem.release(1);
+    if (!sem.tryAcquire()) { return 2; }
+    sem.release(1);
+
+    const once = Once();
+    const cell = OnceCell[i32]();
+    var counter = Atomic[i32](0);
+    const cPtr = addrOf(counter);
+    once.callOnce(lambda[cPtr]() -> void { _ = cPtr->fetchAdd(1); });
+    once.callOnce(lambda[cPtr]() -> void { _ = cPtr->fetchAdd(1); });
+    assertEq(counter.load(), cast[i32](1));
+    assertEq(cell.getOrInit(lambda() -> i32 => 42), cast[i32](42));
+
+    var (tx, rx) = channel[i32](4);
+    var tHandle = Thread.spawn[i32](lambda[tx = move(tx)]() -> i32 {
+        _ = tx.send(10);
+        _ = tx.send(20);
+        tx.close();
+        return 30;
+    });
+    const m1 = rx.recv().value();
+    const m2 = rx.recv().value();
+    const joined = move(tHandle).join();
+    assertEq(m1 + m2 + joined, cast[i32](60));
+
+    var (otx, orx) = oneshot[i32]();
+    var oh = Thread.spawnVoid(lambda[otx = move(otx)]() -> void { _ = otx.send(77); });
+    assertEq(orx.recv().value(), cast[i32](77));
+    move(oh).join();
+
+    var latch = Arc[Latch].make(cast[usize](1));
+    const latchClone = latch.clone();
+    var lh = Thread.spawnVoid(lambda[latchClone = move(latchClone)]() -> void { latchClone.get().countDown(); });
+    latch.get().wait();
+    move(lh).join();
+
+    var bar = Arc[Barrier].make(cast[usize](2));
+    const barClone = bar.clone();
+    var bh = Thread.spawnVoid(lambda[barClone = move(barClone)]() -> void { _ = barClone.get().wait(); });
+    _ = bar.get().wait();
+    move(bh).join();
+
+    // std.task async primitives & MultiThreadExecutor.
+    assertEq(run[i32](asyncSyncWorkflow()), cast[i32](15));
+    var mtExec = MultiThreadExecutor(2);
+    assertEq(mtExec.blockOn[i32](asyncSyncWorkflow()), cast[i32](15));
+    mtExec.shutdown();
+
+    // std.iter lazy pipeline.
+    const total = iterRange(1, 11)
+        .filter(lambda(x: &const i64) -> bool => (x % 2) == 0)
+        .map[i64](lambda(x: i64) -> i64 => x * x)
+        .sum();
+    assertEq(total, cast[i64](220));
+    const arr: array[i32, 4] = [10, 20, 30, 40];
+    const arrView: slice[i32] = arr;
+    const enumList = iterSlice[i32](arrView).skip(1).take(2).enumerate().collectList();
+    assertEq(enumList.len(), cast[usize](2));
+    const (e0Idx, e0Val) = enumList[0];
+    const (e1Idx, e1Val) = enumList[1];
+    assertEq(e0Idx, cast[usize](0));
+    assertEq(e0Val, cast[i32](20));
+    assertEq(e1Idx, cast[usize](1));
+    assertEq(e1Val, cast[i32](30));
+
+    // std.net addresses + loopback UDP + loopback sync TCP + loopback async TCP.
+    const v4 = Ipv4Addr.parse("127.0.0.1").value();
+    if (!v4.isLoopback() || v4.toString() != "127.0.0.1") { return 3; }
+    const v6 = Ipv6Addr.parse("::1").value();
+    if (!v6.isLoopback()) { return 4; }
+    const sa = SocketAddr.parse("127.0.0.1:8080").value();
+    assertEq(sa.port, cast[u16](8080));
+    if (!sa.ip.isV4() || IpAddr.parse("127.0.0.1").value() != sa.ip) { return 5; }
+
+    var udpServerRes = UdpSocket.bind(SocketAddr.v4(127, 0, 0, 1, 0));
+    assertOk(udpServerRes);
+    var udpServer = udpServerRes.take();
+    var udpClientRes = UdpSocket.bind(SocketAddr.v4(127, 0, 0, 1, 0));
+    assertOk(udpClientRes);
+    var udpClient = udpClientRes.take();
+    assertEq(udpClient.sendTo("udp_hi".bytes(), udpServer.localAddr()).value(), cast[usize](6));
+    var udpBuf: array[u8, 16] = [0; 16];
+    var uRecvRes = udpServer.recvFrom(udpBuf);
+    assertOk(uRecvRes);
+    const (uLen, _) = uRecvRes.take();
+    assertEq(uLen, cast[usize](6));
+
+    var tcpListenerRes = TcpListener.bind(SocketAddr.v4(127, 0, 0, 1, 0));
+    assertOk(tcpListenerRes);
+    var tcpListener = tcpListenerRes.take();
+    const tcpAddr = tcpListener.localAddr();
+    var tcpClientThread = Thread.spawn[bool](lambda[tcpAddr]() -> bool {
+        var cliRes = TcpStream.connect(tcpAddr);
+        if (cliRes.isErr()) { return false; }
+        var cli = cliRes.take();
+        _ = writeAll(cli, "TCP!".bytes());
+        var rep: array[u8, 4] = [0; 4];
+        _ = readExact(cli, rep);
+        return rep[0] == 84 && rep[3] == 33;
+    });
+    var accRes = tcpListener.accept();
+    assertOk(accRes);
+    var (srvConn, _) = accRes.take();
+    var srvBuf: array[u8, 4] = [0; 4];
+    assertOk(readExact(srvConn, srvBuf));
+    assertOk(writeAll(srvConn, srvBuf));
+    if (!move(tcpClientThread).join()) { return 6; }
+    if (!run[bool](asyncLoopbackEcho())) { return 7; }
+
+    // std.rand.
+    var rng = Xoshiro256.fromSeed(123456);
+    var pcg = Pcg64.fromSeed(123456);
+    _ = pcg.nextU64();
+    const fVal = nextF64(rng);
+    if (fVal < 0.0 || fVal >= 1.0) { return 8; }
+    const rVal = rangeU64(rng, 10, 20);
+    if (rVal < 10 || rVal >= 20) { return 9; }
+    var shuf: array[i32, 5] = [1, 2, 3, 4, 5];
+    const shufView: mut_slice[i32] = shuf;
+    shuffle[i32](rng, shufView);
+    var osRng = OsRng();
+    var ent: array[u8, 16] = [0; 16];
+    assertOk(osRng.tryFillBytes(ent));
+
+    // std.unicode.
+    assertOk(validateUtf8("Hello 世界".bytes()));
+    const u16s = encodeUtf16("Hi😀");
+    assertEq(decodeUtf16(u16s.asSlice()).value(), "Hi😀");
+    const u32s = encodeUtf32("Hi😀");
+    assertEq(decodeUtf32(u32s.asSlice()).value(), "Hi😀");
+    assertEq(toLowercase("HeLLo"), "hello");
+    assertEq(toUppercase("HeLLo"), "HELLO");
+    assertEq(trimWhitespace("  \tink\n "), "ink");
+    if (!isAlphabetic('A') || !isDecimalDigit('7')) { return 10; }
+
+    // std.encoding: endian, hex, base64, url, json + toJson/fromJson.
+    var eBuf: array[u8, 4] = [0; 4];
+    writeU32Be(eBuf, 0x12345678);
+    assertEq(readU32Be(eBuf), cast[u32](0x12345678));
+    writeU32Le(eBuf, 0x12345678);
+    assertEq(readU32Le(eBuf), cast[u32](0x12345678));
+    var bw = ByteWriter();
+    bw.writeU16Be(0xABCD);
+    bw.writeU32Le(0x11223344);
+    var br = ByteReader(bw.asBytes());
+    assertEq(br.readU16Be().value(), cast[u16](0xABCD));
+    assertEq(br.readU32Le().value(), cast[u32](0x11223344));
+
+    const hx = encodeHex("Ink!".bytes());
+    assertEq(hx, "496e6b21");
+    assertEq(decodeHex(hx).value().len(), cast[usize](4));
+
+    const b64 = encodeBase64("Hello Ink!".bytes());
+    assertEq(b64, "SGVsbG8gSW5rIQ==");
+    assertEq(decodeBase64(b64).value().len(), cast[usize](10));
+    const b64u = encodeBase64Url("Hello?".bytes());
+    assertEq(decodeBase64Url(b64u).value().len(), cast[usize](6));
+
+    assertEq(percentEncode("a b+c"), "a%20b%2Bc");
+    assertEq(percentDecode("a%20b%2Bc").value(), "a b+c");
+    var qPairs = List[tuple[string, string]]();
+    qPairs.push(("k", "v 1"));
+    const qs = encodeQuery(qPairs.asSlice());
+    var qRes = parseQuery(qs);
+    assertOk(qRes);
+    const qDec = qRes.take();
+    const (qk, qv) = qDec[0];
+    assertEq(qk, "k");
+    assertEq(qv, "v 1");
+
+    const parsed = parseJson("{\"n\":42,\"arr\":[1,true,\"ok\"]}");
+    assertOk(parsed);
+    const js = stringifyJson(parsed.value());
+    if (js.len() == 0) { return 11; }
+    const orig = JsonItem("player", 9001, true);
+    const jv = toJson(orig);
+    const back = fromJson[JsonItem](jv);
+    assertOk(back);
+    assertEq(back.value().name, "player");
+    assertEq(back.value().score, cast[i64](9001));
+    assertEq(back.value().active, true);
+    return 92;
+}
+)INK");
+    }
+
+    // Exercise P3 std.derive decorators (@deriveEq, @deriveHash, @deriveDebug, @deriveClone, @deriveDefault) on concrete, generic, and non-copyable structs.
+    TEST_F(Stage6SysrootFixture, StdlibP3DeriveMetaprogramming)
+    {
+        checkNativePackages({"std.hash", "std.collections", "std.fmt", "std.derive", "std.test"}, 93, R"INK(
+from std.collections import List, Map;
+from std.fmt import format;
+from std.derive import deriveClone, deriveDebug, deriveDefault, deriveEq, deriveHash;
+from std.test import assertEq, assertNe;
+
+@deriveEq
+@deriveHash
+@deriveDebug
+@deriveDefault
+public struct Point {
+    public var x: i32;
+    public var y: i32;
+
+    public func __construct__(&self, x: i32, y: i32) -> void {
+        self.x = x;
+        self.y = y;
+    }
+}
+
+template[A: type, B: type]
+@deriveEq
+@deriveDebug
+public struct Pair {
+    public var first: A;
+    public var second: B;
+
+    public func __construct__(&self, first: A, second: B) -> void {
+        self.first = move(first);
+        self.second = move(second);
+    }
+}
+
+@deriveClone
+@deriveDefault
+#[noncopyable]
+public struct Bag {
+    public var label: string;
+    public var items: List[i32];
+
+    public func __construct__(&self, label: string, items: List[i32]) -> void {
+        self.label = label;
+        self.items = move(items);
+    }
+}
+
+public func main() -> i32 {
+    // @deriveDefault & @deriveEq & @deriveHash (used as Map key!).
+    const defPt = Point.defaultValue();
+    assertEq(defPt.x, cast[i32](0));
+    assertEq(defPt.y, cast[i32](0));
+    const p1 = Point(3, 4);
+    const p2 = Point(3, 4);
+    const p3 = Point(5, 6);
+    if (!(p1 == p2) || (p1 == p3)) { return 1; }
+
+    var ptMap = Map[Point, string]();
+    _ = ptMap.insert(p1, "origin-ish");
+    _ = ptMap.insert(p3, "far");
+    assertEq(*ptMap.get(p2), "origin-ish");
+    assertEq(*ptMap.get(p3), "far");
+
+    // @deriveDebug with std.fmt "{:?}".
+    const dbgPt = format("{:?}", p1);
+    assertEq(dbgPt, "example.Point { x: 3, y: 4 }");
+
+    // Generic struct with @deriveEq and @deriveDebug.
+    const pr1 = Pair[i32, string](7, "ink");
+    const pr2 = Pair[i32, string](7, "ink");
+    if (!(pr1 == pr2)) { return 2; }
+    const dbgPr = format("{:?}", pr1);
+    assertEq(dbgPr, "example.Pair[i32, string] { first: 7, second: \"ink\" }");
+
+    // Non-copyable struct with @deriveClone and @deriveDefault.
+    const defBag = Bag.defaultValue();
+    assertEq(defBag.label, "");
+    assertEq(defBag.items.len(), cast[usize](0));
+    var vals = List[i32]();
+    vals.push(10);
+    vals.push(20);
+    var bag1 = Bag("nums", move(vals));
+    var bag2 = bag1.clone();
+    bag1.items.push(30);
+    assertEq(bag1.items.len(), cast[usize](3));
+    assertEq(bag2.items.len(), cast[usize](2));
+    assertEq(bag2.label, "nums");
+    assertEq(bag2.items[0], cast[i32](10));
+    assertEq(bag2.items[1], cast[i32](20));
+    assertNe(bag1.items.len(), bag2.items.len());
+    return 93;
+}
+)INK");
+    }
+
+    // Verify cross-package template specialization hydration across multiple SCCs and declaration-order-independent __eq__ resolution.
+    TEST_F(Stage6SysrootFixture, CrossPackageTemplateHydrationAndMethodOrderRegression)
+    {
+        TemporaryDirectory Temp;
+        ASSERT_FALSE(Temp.path().empty());
+        const fs::path ModA = Temp.path() / "a.ink";
+        const fs::path ModB = Temp.path() / "b.ink";
+        writeFile(ModA, R"INK(
+from std.core import Result;
+from std.collections import List;
+public struct ErrA {
+    public var msg: string;
+    public static func parse() -> optional[ErrA] { return optional[ErrA](); }
+    public func __eq__(&const self, other: &const Self) -> bool { return self.msg == other.msg; }
+}
+public func fA() -> Result[List[u8], ErrA] { return Result[List[u8], ErrA].err(ErrA(msg = "a")); }
+public func useParseA() -> void { const p = ErrA.parse(); _ = &p; }
+public func tupA() -> Result[tuple[usize, ErrA], i32] { return Result[tuple[usize, ErrA], i32].err(0); }
+)INK");
+        writeFile(ModB, R"INK(
+from std.core import Result;
+from std.collections import List;
+public struct ErrB { public var msg: string; }
+public func fB() -> Result[List[u8], ErrB] { return Result[List[u8], ErrB].err(ErrB(msg = "b")); }
+)INK");
+        std::vector<std::string> Args = {
+            "--sysroot",
+            pathString(SysrootDir),
+            "--package-name",
+            "repro_multi_scc",
+            "--package-version",
+            "0.1.0",
+            "--package-root",
+            pathString(Temp.path()),
+            "--out-dir",
+            pathString(Temp.path()),
+            "--emit",
+            "inkmeta",
+            "--emit",
+            "obj",
+            pathString(ModA),
+            pathString(ModB),
+        };
+        const auto Externs = stdDepFlags({"std.builtin", "std.core", "std.hash", "std.collections"});
+        Args.insert(Args.end(), Externs.begin(), Externs.end());
+        const auto Res = runProcess(inkcExe(), Args, 60000U);
+        ASSERT_TRUE(Res.Launched && Res.Exited);
+        EXPECT_EQ(Res.ExitCode, core::ToolExitCode::Success) << Res.Stderr;
     }
 } // namespace ink::toolchain::test

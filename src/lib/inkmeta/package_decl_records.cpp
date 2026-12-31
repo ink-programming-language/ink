@@ -611,7 +611,12 @@ namespace ink::inkmeta
                     case MetaRecordKind::NominalTypeDetail:
                         {
                             const auto StrDef = Session.wellKnownItems().tryGet(sema::WellKnownItemKind::StringType);
-                            const hir::TypeId NomType = (StrDef && *StrDef == Def) ? Session.typeTable().builtinString() : Session.typeTable().internNominal(Def, hir::TypeFlags::None);
+                            const hir::TypeFlags InitFlags = *DeclKind == sema::SemDeclKind::Class ? hir::TypeFlags::IsClass : (*DeclKind == sema::SemDeclKind::Interface ? hir::TypeFlags::IsInterface : hir::TypeFlags::None);
+                            const hir::TypeId NomType = (StrDef && *StrDef == Def) ? Session.typeTable().builtinString() : Session.typeTable().internNominal(Def, InitFlags);
+                            if (InitFlags != hir::TypeFlags::None)
+                            {
+                                Session.typeTable().updateNominalFlags(NomType, Session.typeTable().get(NomType).Flags | InitFlags);
+                            }
                             auto InfoRes = decodeOrGetNominalTypeInfo(Session, NomType, DetailRef);
                             if (!InfoRes)
                             {
@@ -661,10 +666,263 @@ namespace ink::inkmeta
                 {
                     return std::unexpected(std::move(ShapeRes.error()));
                 }
+                if (*DeclKind == sema::SemDeclKind::Interface)
+                {
+                    if (const auto IfaceTy = Session.typeTable().findNominal(Def))
+                    {
+                        if (const auto* ExistingHier = Session.findNominalHierarchy(*IfaceTy); ExistingHier != nullptr && !ExistingHier->InterfaceBindings.contains(*IfaceTy))
+                        {
+                            sema::NominalHierarchyInfo Updated = *ExistingHier;
+                            std::vector<hir::TypeId> VisitOrder;
+                            VisitOrder.push_back(*IfaceTy);
+                            VisitOrder.insert(VisitOrder.end(), Updated.AllInterfaces.begin(), Updated.AllInterfaces.end());
+                            std::vector<sema::InterfaceSlotBinding> SelfBindings;
+                            for (const hir::TypeId CurIface : VisitOrder)
+                            {
+                                const auto& CurVal = Session.typeTable().get(CurIface);
+                                const auto* CurCont = Session.findExpandedContainer(CurVal.NominalDef, CurVal.InstanceKey);
+                                if (CurCont == nullptr)
+                                {
+                                    continue;
+                                }
+                                for (const hir::DefId MDef : CurCont->OrderedDecls)
+                                {
+                                    const auto* MHdr = Session.findLoadedDeclHeader(MDef);
+                                    const auto* MFn = Session.findFunctionDetail(MDef, CurVal.InstanceKey);
+                                    if (MHdr == nullptr || MFn == nullptr || MHdr->Kind != sema::SemDeclKind::Method)
+                                    {
+                                        continue;
+                                    }
+                                    sema::InterfaceSlotBinding Binding;
+                                    Binding.Requirement = {CurIface, MDef};
+                                    if (MFn->HasBody)
+                                    {
+                                        Binding.BoundImpl = {MDef, CurVal.InstanceKey};
+                                        Binding.IsAdoptedDefault = true;
+                                        Binding.DefaultOriginInterface = CurIface;
+                                    }
+                                    SelfBindings.push_back(Binding);
+                                }
+                            }
+                            Updated.InterfaceBindings[*IfaceTy] = std::move(SelfBindings);
+                            sema::SemaSession::MetadataHydrationGuard Guard(Session);
+                            Session.storeNominalHierarchy(*IfaceTy, std::move(Updated));
+                        }
+                    }
+                }
             }
             HydratedDeclDetails.insert(DeclHeaderRef.RecordIndex);
         }
         return Session.findLoadedDeclHeader(Def);
+    }
+
+    std::expected<void, MetaError> PackageMetadataStore::decodeSignatureDetail(sema::SemaSession& Session, LocalRef SigRef, hir::DefId OwnerDef, sema::SemSignatureDetail& OutSig)
+    {
+        auto SigRec = Reader->readRecord(SigRef, MetaRecordKind::SignatureDetail);
+        if (!SigRec)
+        {
+            return std::unexpected(std::move(SigRec.error()));
+        }
+        std::string RecvModeStr;
+        LocalRef SelfParamTypeRef;
+        std::uint32_t ParamCount = 0U;
+        if (!SigRec->readFramedString(RecvModeStr) || !SigRec->readLocalRef(SelfParamTypeRef) || !SelfParamTypeRef.isWellFormed() || !SigRec->readBoundedCount(ParamCount))
+        {
+            return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed SignatureDetail", SigRef.SectionKind, SigRef.RecordIndex));
+        }
+        std::vector<LocalRef> ParamRefs;
+        ParamRefs.reserve(ParamCount);
+        for (std::uint32_t I = 0U; I < ParamCount; ++I)
+        {
+            LocalRef PRef;
+            if (!SigRec->readLocalRef(PRef) || !PRef.isValid())
+            {
+                return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "invalid ParamDetail ref", SigRef.SectionKind, SigRef.RecordIndex));
+            }
+            ParamRefs.push_back(PRef);
+        }
+        bool HasParamsFrag = false;
+        if (!SigRec->readBool(HasParamsFrag))
+        {
+            return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed ParamsCodeFragmentRef", SigRef.SectionKind, SigRef.RecordIndex));
+        }
+        if (HasParamsFrag)
+        {
+            std::array<std::uint8_t, 16> IgnoredUuid{};
+            LocalRef IgnoredRef;
+            if (!SigRec->readUuid(IgnoredUuid) || !SigRec->readLocalRef(IgnoredRef))
+            {
+                return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "truncated ParamsCodeFragmentRef", SigRef.SectionKind, SigRef.RecordIndex));
+            }
+        }
+        LocalRef RetTypeRef;
+        LocalRef RetSynRef;
+        std::string AbiStr;
+        std::string SpellStr;
+        bool IsCVariadic = false;
+        LocalRef CanonSigRef;
+        if (!SigRec->readLocalRef(RetTypeRef) || !RetTypeRef.isWellFormed() || !SigRec->readLocalRef(RetSynRef) || !RetSynRef.isWellFormed() || !SigRec->readFramedString(AbiStr) || !SigRec->readFramedString(SpellStr) || !SigRec->readBool(IsCVariadic) || !SigRec->readLocalRef(CanonSigRef) || !CanonSigRef.isWellFormed() || !SigRec->atEnd())
+        {
+            return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed SignatureDetail tail", SigRef.SectionKind, SigRef.RecordIndex));
+        }
+        const auto Abi = wire::parseAbiKindWire(AbiStr);
+        const auto Spell = wire::parseFuncTypeSpelling(SpellStr);
+        if (!Abi || !Spell)
+        {
+            return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "unknown Abi/Spelling in SignatureDetail", SigRef.SectionKind, SigRef.RecordIndex));
+        }
+
+        OutSig.HasReceiver = (RecvModeStr != "None");
+        OutSig.ReceiverIsByValue = (RecvModeStr == "ByValue");
+        OutSig.ReceiverIsMutRef = (RecvModeStr == "MutRef");
+        OutSig.ReceiverIsConstRef = (RecvModeStr == "ConstRef");
+        OutSig.CanonicalSig.Abi = *Abi;
+        OutSig.CanonicalSig.Spelling = *Spell;
+        OutSig.CanonicalSig.IsCVariadic = IsCVariadic;
+        if (!SelfParamTypeRef.isNull())
+        {
+            auto ST = decodeOrGetType(Session, SelfParamTypeRef);
+            if (!ST)
+            {
+                return std::unexpected(std::move(ST.error()));
+            }
+            OutSig.CanonicalSig.ReceiverType = *ST;
+        }
+        if (!RetTypeRef.isNull())
+        {
+            auto RT = decodeOrGetType(Session, RetTypeRef);
+            if (!RT)
+            {
+                return std::unexpected(std::move(RT.error()));
+            }
+            OutSig.CanonicalSig.ReturnType = *RT;
+        }
+
+        std::vector<hir::SemFuncParam> CanonParams;
+        OutSig.Params.reserve(ParamRefs.size());
+        CanonParams.reserve(ParamRefs.size());
+        for (const LocalRef PRef : ParamRefs)
+        {
+            auto PRec = Reader->readRecord(PRef, MetaRecordKind::ParamDetail);
+            if (!PRec)
+            {
+                return std::unexpected(std::move(PRec.error()));
+            }
+            LocalRef PNameRef;
+            bool IsAnon = false;
+            bool IsFwd = false;
+            bool IsPack = false;
+            LocalRef PTypeRef;
+            LocalRef PTypeSynRef;
+            LocalRef PDefExprRef;
+            LocalRef PScopeRef;
+            LocalRef PBindRef;
+            LocalRef POrigRef;
+            if (!PRec->readLocalRef(PNameRef) || !PRec->readBool(IsAnon) || !PRec->readBool(IsFwd) || !PRec->readBool(IsPack) || !PRec->readLocalRef(PTypeRef) || !PRec->readLocalRef(PTypeSynRef) || !PRec->readLocalRef(PDefExprRef) || !PRec->readLocalRef(PScopeRef) || !PRec->readLocalRef(PBindRef) || !PRec->readLocalRef(POrigRef) || !PRec->atEnd())
+            {
+                return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed ParamDetail", PRef.SectionKind, PRef.RecordIndex));
+            }
+            sema::SemParamDetail PD;
+            if (!PNameRef.isNull())
+            {
+                auto N = readUtf8String(PNameRef);
+                if (!N)
+                {
+                    return std::unexpected(std::move(N.error()));
+                }
+                PD.Name = core::NamePool::instance().intern(*N);
+            }
+            PD.IsAnonymous = IsAnon;
+            PD.IsForward = IsFwd;
+            PD.IsPack = IsPack;
+            if (!PTypeRef.isNull())
+            {
+                auto PT = decodeOrGetType(Session, PTypeRef);
+                if (!PT)
+                {
+                    return std::unexpected(std::move(PT.error()));
+                }
+                PD.Type = *PT;
+                CanonParams.push_back({*PT});
+            }
+            if (!PTypeSynRef.isNull())
+            {
+                auto TNode = decodeOrGetStandaloneTypeNode(Session, PTypeSynRef);
+                if (!TNode)
+                {
+                    return std::unexpected(std::move(TNode.error()));
+                }
+                PD.TypeSyntax = *TNode;
+            }
+            if (!PDefExprRef.isNull())
+            {
+                auto DefExpr = decodeOrGetStandaloneExpr(Session, PDefExprRef);
+                if (!DefExpr)
+                {
+                    return std::unexpected(std::move(DefExpr.error()));
+                }
+                PD.DefaultAst = *DefExpr;
+                PD.DefinitionScope = getOrCreateModuleRootScope(Session, sema::ModuleId{OwnerDef.ModuleIndex});
+            }
+            OutSig.Params.push_back(std::move(PD));
+        }
+
+        if (!CanonSigRef.isNull())
+        {
+            auto CRec = Reader->readRecord(CanonSigRef, MetaRecordKind::CanonicalFuncSig);
+            if (!CRec)
+            {
+                return std::unexpected(std::move(CRec.error()));
+            }
+            std::string CAbiStr;
+            std::string CSpellStr;
+            bool CVar = false;
+            LocalRef CRecvRef;
+            std::uint32_t CPCount = 0U;
+            if (!CRec->readFramedString(CAbiStr) || !CRec->readFramedString(CSpellStr) || !CRec->readBool(CVar) || !CRec->readLocalRef(CRecvRef) || !CRec->readBoundedCount(CPCount))
+            {
+                return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed CanonicalFuncSig", CanonSigRef.SectionKind, CanonSigRef.RecordIndex));
+            }
+            CanonParams.clear();
+            CanonParams.reserve(CPCount);
+            for (std::uint32_t I = 0U; I < CPCount; ++I)
+            {
+                LocalRef CPRef;
+                if (!CRec->readLocalRef(CPRef))
+                {
+                    return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "truncated CanonicalFuncSig param", CanonSigRef.SectionKind, CanonSigRef.RecordIndex));
+                }
+                auto CPT = decodeOrGetType(Session, CPRef);
+                if (!CPT)
+                {
+                    return std::unexpected(std::move(CPT.error()));
+                }
+                CanonParams.push_back({*CPT});
+            }
+            LocalRef CRetRef;
+            if (!CRec->readLocalRef(CRetRef) || !CRec->atEnd())
+            {
+                return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "truncated CanonicalFuncSig return", CanonSigRef.SectionKind, CanonSigRef.RecordIndex));
+            }
+            auto CRet = decodeOrGetType(Session, CRetRef);
+            if (!CRet)
+            {
+                return std::unexpected(std::move(CRet.error()));
+            }
+            OutSig.CanonicalSig.ReturnType = *CRet;
+            if (!CRecvRef.isNull())
+            {
+                auto CRecv = decodeOrGetType(Session, CRecvRef);
+                if (!CRecv)
+                {
+                    return std::unexpected(std::move(CRecv.error()));
+                }
+                OutSig.CanonicalSig.ReceiverType = *CRecv;
+            }
+        }
+
+        OutSig.CanonicalSig.Params = Session.hirArena().copySlice<hir::SemFuncParam>(CanonParams);
+        return {};
     }
 
     std::expected<const sema::SemFunctionDetail*, MetaError> PackageMetadataStore::decodeOrGetFunctionDetail(sema::SemaSession& Session, LocalRef FuncDetailRef, hir::DefId FuncDef, const hir::MonomorphKey* Instance)
@@ -739,61 +997,6 @@ namespace ink::inkmeta
             return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "trailing bytes in FunctionDetail", FuncDetailRef.SectionKind, FuncDetailRef.RecordIndex));
         }
 
-        // Decode SignatureDetail.
-        auto SigRec = Reader->readRecord(SigRef, MetaRecordKind::SignatureDetail);
-        if (!SigRec)
-        {
-            return std::unexpected(std::move(SigRec.error()));
-        }
-        std::string RecvModeStr;
-        LocalRef SelfParamTypeRef;
-        std::uint32_t ParamCount = 0U;
-        if (!SigRec->readFramedString(RecvModeStr) || !SigRec->readLocalRef(SelfParamTypeRef) || !SelfParamTypeRef.isWellFormed() || !SigRec->readBoundedCount(ParamCount))
-        {
-            return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed SignatureDetail", SigRef.SectionKind, SigRef.RecordIndex));
-        }
-        std::vector<LocalRef> ParamRefs;
-        ParamRefs.reserve(ParamCount);
-        for (std::uint32_t I = 0U; I < ParamCount; ++I)
-        {
-            LocalRef PRef;
-            if (!SigRec->readLocalRef(PRef) || !PRef.isValid())
-            {
-                return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "invalid ParamDetail ref", SigRef.SectionKind, SigRef.RecordIndex));
-            }
-            ParamRefs.push_back(PRef);
-        }
-        bool HasParamsFrag = false;
-        if (!SigRec->readBool(HasParamsFrag))
-        {
-            return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed ParamsCodeFragmentRef", SigRef.SectionKind, SigRef.RecordIndex));
-        }
-        if (HasParamsFrag)
-        {
-            std::array<std::uint8_t, 16> IgnoredUuid{};
-            LocalRef IgnoredRef;
-            if (!SigRec->readUuid(IgnoredUuid) || !SigRec->readLocalRef(IgnoredRef))
-            {
-                return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "truncated ParamsCodeFragmentRef", SigRef.SectionKind, SigRef.RecordIndex));
-            }
-        }
-        LocalRef RetTypeRef;
-        LocalRef RetSynRef;
-        std::string AbiStr;
-        std::string SpellStr;
-        bool IsCVariadic = false;
-        LocalRef CanonSigRef;
-        if (!SigRec->readLocalRef(RetTypeRef) || !RetTypeRef.isWellFormed() || !SigRec->readLocalRef(RetSynRef) || !RetSynRef.isWellFormed() || !SigRec->readFramedString(AbiStr) || !SigRec->readFramedString(SpellStr) || !SigRec->readBool(IsCVariadic) || !SigRec->readLocalRef(CanonSigRef) || !CanonSigRef.isWellFormed() || !SigRec->atEnd())
-        {
-            return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed SignatureDetail tail", SigRef.SectionKind, SigRef.RecordIndex));
-        }
-        const auto Abi = wire::parseAbiKindWire(AbiStr);
-        const auto Spell = wire::parseFuncTypeSpelling(SpellStr);
-        if (!Abi || !Spell)
-        {
-            return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "unknown Abi/Spelling in SignatureDetail", SigRef.SectionKind, SigRef.RecordIndex));
-        }
-
         sema::SemFunctionDetail Detail;
         Detail.HasBody = HasBody;
         Detail.IsVirtual = IsVirtual;
@@ -814,158 +1017,11 @@ namespace ink::inkmeta
             }
             Detail.ExplicitInterfaceType = *T;
         }
-
-        Detail.Signature.HasReceiver = (RecvModeStr != "None");
-        Detail.Signature.ReceiverIsByValue = (RecvModeStr == "ByValue");
-        Detail.Signature.ReceiverIsMutRef = (RecvModeStr == "MutRef");
-        Detail.Signature.ReceiverIsConstRef = (RecvModeStr == "ConstRef");
-        Detail.Signature.CanonicalSig.Abi = *Abi;
-        Detail.Signature.CanonicalSig.Spelling = *Spell;
-        Detail.Signature.CanonicalSig.IsCVariadic = IsCVariadic;
-        if (!SelfParamTypeRef.isNull())
+        if (auto SigStatus = decodeSignatureDetail(Session, SigRef, FuncDef, Detail.Signature); !SigStatus)
         {
-            auto ST = decodeOrGetType(Session, SelfParamTypeRef);
-            if (!ST)
-            {
-                return std::unexpected(std::move(ST.error()));
-            }
-            Detail.Signature.CanonicalSig.ReceiverType = *ST;
-        }
-        if (!RetTypeRef.isNull())
-        {
-            auto RT = decodeOrGetType(Session, RetTypeRef);
-            if (!RT)
-            {
-                return std::unexpected(std::move(RT.error()));
-            }
-            Detail.Signature.CanonicalSig.ReturnType = *RT;
+            return std::unexpected(std::move(SigStatus.error()));
         }
 
-        std::vector<hir::SemFuncParam> CanonParams;
-        Detail.Signature.Params.reserve(ParamRefs.size());
-        CanonParams.reserve(ParamRefs.size());
-        for (const LocalRef PRef : ParamRefs)
-        {
-            auto PRec = Reader->readRecord(PRef, MetaRecordKind::ParamDetail);
-            if (!PRec)
-            {
-                return std::unexpected(std::move(PRec.error()));
-            }
-            LocalRef PNameRef;
-            bool IsAnon = false;
-            bool IsFwd = false;
-            bool IsPack = false;
-            LocalRef PTypeRef;
-            LocalRef PTypeSynRef;
-            LocalRef PDefExprRef;
-            LocalRef PScopeRef;
-            LocalRef PBindRef;
-            LocalRef POrigRef;
-            if (!PRec->readLocalRef(PNameRef) || !PRec->readBool(IsAnon) || !PRec->readBool(IsFwd) || !PRec->readBool(IsPack) || !PRec->readLocalRef(PTypeRef) || !PRec->readLocalRef(PTypeSynRef) || !PRec->readLocalRef(PDefExprRef) || !PRec->readLocalRef(PScopeRef) || !PRec->readLocalRef(PBindRef) || !PRec->readLocalRef(POrigRef) || !PRec->atEnd())
-            {
-                return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed ParamDetail", PRef.SectionKind, PRef.RecordIndex));
-            }
-            sema::SemParamDetail PD;
-            if (!PNameRef.isNull())
-            {
-                auto N = readUtf8String(PNameRef);
-                if (!N)
-                {
-                    return std::unexpected(std::move(N.error()));
-                }
-                PD.Name = core::NamePool::instance().intern(*N);
-            }
-            PD.IsAnonymous = IsAnon;
-            PD.IsForward = IsFwd;
-            PD.IsPack = IsPack;
-            if (!PTypeRef.isNull())
-            {
-                auto PT = decodeOrGetType(Session, PTypeRef);
-                if (!PT)
-                {
-                    return std::unexpected(std::move(PT.error()));
-                }
-                PD.Type = *PT;
-                CanonParams.push_back({*PT});
-            }
-            if (!PTypeSynRef.isNull())
-            {
-                auto TNode = decodeOrGetStandaloneTypeNode(Session, PTypeSynRef);
-                if (!TNode)
-                {
-                    return std::unexpected(std::move(TNode.error()));
-                }
-                PD.TypeSyntax = *TNode;
-            }
-            if (!PDefExprRef.isNull())
-            {
-                auto DefExpr = decodeOrGetStandaloneExpr(Session, PDefExprRef);
-                if (!DefExpr)
-                {
-                    return std::unexpected(std::move(DefExpr.error()));
-                }
-                PD.DefaultAst = *DefExpr;
-                PD.DefinitionScope = getOrCreateModuleRootScope(Session, sema::ModuleId{FuncDef.ModuleIndex});
-            }
-            Detail.Signature.Params.push_back(std::move(PD));
-        }
-
-        // If CanonicalFuncSigRef is provided, load exact physical parameter types from it.
-        if (!CanonSigRef.isNull())
-        {
-            auto CRec = Reader->readRecord(CanonSigRef, MetaRecordKind::CanonicalFuncSig);
-            if (!CRec)
-            {
-                return std::unexpected(std::move(CRec.error()));
-            }
-            std::string CAbiStr;
-            std::string CSpellStr;
-            bool CVar = false;
-            LocalRef CRecvRef;
-            std::uint32_t CPCount = 0U;
-            if (!CRec->readFramedString(CAbiStr) || !CRec->readFramedString(CSpellStr) || !CRec->readBool(CVar) || !CRec->readLocalRef(CRecvRef) || !CRec->readBoundedCount(CPCount))
-            {
-                return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed CanonicalFuncSig", CanonSigRef.SectionKind, CanonSigRef.RecordIndex));
-            }
-            CanonParams.clear();
-            CanonParams.reserve(CPCount);
-            for (std::uint32_t I = 0U; I < CPCount; ++I)
-            {
-                LocalRef CPRef;
-                if (!CRec->readLocalRef(CPRef))
-                {
-                    return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "truncated CanonicalFuncSig param", CanonSigRef.SectionKind, CanonSigRef.RecordIndex));
-                }
-                auto CPT = decodeOrGetType(Session, CPRef);
-                if (!CPT)
-                {
-                    return std::unexpected(std::move(CPT.error()));
-                }
-                CanonParams.push_back({*CPT});
-            }
-            LocalRef CRetRef;
-            if (!CRec->readLocalRef(CRetRef) || !CRec->atEnd())
-            {
-                return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "truncated CanonicalFuncSig return", CanonSigRef.SectionKind, CanonSigRef.RecordIndex));
-            }
-            auto CRet = decodeOrGetType(Session, CRetRef);
-            if (!CRet)
-            {
-                return std::unexpected(std::move(CRet.error()));
-            }
-            Detail.Signature.CanonicalSig.ReturnType = *CRet;
-            if (!CRecvRef.isNull())
-            {
-                auto CRecv = decodeOrGetType(Session, CRecvRef);
-                if (!CRecv)
-                {
-                    return std::unexpected(std::move(CRecv.error()));
-                }
-                Detail.Signature.CanonicalSig.ReceiverType = *CRecv;
-            }
-        }
-
-        Detail.Signature.CanonicalSig.Params = Session.hirArena().copySlice<hir::SemFuncParam>(CanonParams);
         sema::SemaSession::MetadataHydrationGuard Guard(Session);
         Session.storeFunctionDetail(FuncDef, std::move(Detail), Instance);
         // Lazy-loading contract (schema.md#arch-inkmeta-bodies): do not eagerly decode CheckedHirEvalBody here;
@@ -1199,6 +1255,14 @@ namespace ink::inkmeta
         hir::NominalTypeInfo Info;
         Info.Type = Type;
         Info.IsUnion = (NomKindStr == "Union");
+        if (NomKindStr == "Class")
+        {
+            Session.typeTable().updateNominalFlags(Type, Session.typeTable().get(Type).Flags | hir::TypeFlags::IsClass);
+        }
+        else if (NomKindStr == "Interface")
+        {
+            Session.typeTable().updateNominalFlags(Type, Session.typeTable().get(Type).Flags | hir::TypeFlags::IsInterface);
+        }
         if (!DirectBaseRef.isNull())
         {
             auto BT = decodeOrGetType(Session, DirectBaseRef);

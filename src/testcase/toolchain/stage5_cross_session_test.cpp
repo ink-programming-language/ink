@@ -791,7 +791,7 @@ public comptime const SHIFT_VAL: i32 = pkg_b.relayShift(cast[i32](5));
             Req.Node.PackageName = "coro_app";
             Req.Node.BootstrapMode = driver::DriverBootstrapMode::Normal;
             Req.Node.SourceFiles = {PackageSourceFile{.CanonicalModulePath = "coro_app", .IsDirectoryMod = false, .InMemoryContent = std::move(Src)}};
-            Req.PinnedDependencies = {Std.Builtin, Std.Core, Std.Task, Std.Iter};
+            Req.PinnedDependencies = Std.TaskAndIterDeps;
             Req.DirectDependencyNames = {"std.builtin", "std.core", "std.task", "std.iter"};
             Req.EnforceDirectDependencies = true;
             Req.Target = &Target;

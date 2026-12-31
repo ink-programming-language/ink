@@ -763,6 +763,11 @@ namespace ink::sema
             const SemDeclHeader* Header = Session.findLoadedDeclHeader(Def);
             return Header && !Header->IsTemplate && Header->AstDecl && Header->AstDecl->getKind() == frontend::ast::DeclKind::Func;
         };
+        const auto IsConcreteDecorator = [this](hir::DefId Def)
+        {
+            const SemDeclHeader* Header = Session.findLoadedDeclHeader(Def);
+            return Header && !Header->IsTemplate && Header->Kind == SemDeclKind::Decorator && Header->AstDecl && Header->AstDecl->getKind() == frontend::ast::DeclKind::Decorator;
+        };
         const auto LowerBodies = [&](hir::HirModule& HirMod, std::span<const hir::DefId> Decls)
         {
             // Validate field and parameter defaults even when no call uses them.
@@ -790,7 +795,9 @@ namespace ink::sema
                 {
                     INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
                     const auto Def = Decls[I];
-                    if (!IsConcreteFunction(Def) || (Session.findLoadedDeclHeader(Def)->Kind == SemDeclKind::DeinitMethod) != LowerDestructors)
+                    const bool IsFunc = IsConcreteFunction(Def);
+                    const bool IsDeco = !IsFunc && IsConcreteDecorator(Def);
+                    if ((!IsFunc && !IsDeco) || (Session.findLoadedDeclHeader(Def)->Kind == SemDeclKind::DeinitMethod) != LowerDestructors)
                     {
                         continue;
                     }

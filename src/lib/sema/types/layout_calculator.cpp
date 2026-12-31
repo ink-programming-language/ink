@@ -377,6 +377,14 @@ namespace ink::sema
         const auto Begin = [&](LayoutRequest Request)
         {
             INK_RETURN_IF(!Session.typeTable().contains(Request.Type) || Request.Type == Session.typeTable().builtinError(), false);
+            if (Session.layoutTable().findLayout(Request.Type) == nullptr && Session.layoutTable().findNominalInfo(Request.Type) == nullptr)
+            {
+                const auto& Entry = Session.typeTable().get(Request.Type);
+                if (Entry.Kind == SemTypeKind::NominalInstance && Entry.NominalDef.valid() && Entry.InstanceKey != nullptr)
+                {
+                    Session.ensureNominalInstanceHydrated(Request.Type, Request.Source, Request.Span);
+                }
+            }
             auto& Frame = Stack.emplace_back(Session, Request);
             const auto Entered = Frame.Guard.enterResult();
             if (Entered != QueryEnterResult::Entered)

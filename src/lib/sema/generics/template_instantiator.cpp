@@ -164,6 +164,14 @@ namespace ink::sema
             Node.ActiveInstance = Frame;
             Node.ActiveSkeleton = FrameSkel;
             Node.ActiveSyntaxRoot = SyntaxRootId{0U};
+            if (const auto* Cont = Session.findExpandedContainer(Frame->TemplateDef, Frame); Cont != nullptr && Cont->ContainerScope.valid())
+            {
+                Node.BoundSelfType = Session.nameResolver().scope(Cont->ContainerScope).BoundSelfType;
+            }
+            else if (const auto InstTy = Session.typeTable().findNominal(Frame->TemplateDef, Frame))
+            {
+                Node.BoundSelfType = *InstTy;
+            }
             if (FrameSkel != nullptr)
             {
                 for (std::size_t I = 0U; I < FrameSkel->Params.size() && I < Frame->CanonicalArgs.size(); ++I)
@@ -238,6 +246,58 @@ namespace ink::sema
         if (DeclHdr == nullptr)
         {
             return std::unexpected(std::variant<core::Diagnostic, PendingExpansionWait>(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaGenericArgBindOrDeduceFailed>(UseSpan, "<nominal>", "missing declaration header").source(UseSource).build()));
+        }
+
+        // Hydrated cross-package signatures can deliver nominal instances whose nested generic type
+        // arguments (e.g. List[u8] inside Result[List[u8], IoError]) have not yet been instantiated.
+        const auto EnsureNestedNominalArg = [&](auto&& Self, hir::TypeId ArgTy) -> void
+        {
+            if (!ArgTy.valid() || !Session.typeTable().contains(ArgTy))
+            {
+                return;
+            }
+            const hir::SemType& Info = Session.typeTable().get(ArgTy);
+            if (Info.Kind == hir::SemTypeKind::NominalInstance && Info.NominalDef.valid() && Info.InstanceKey != nullptr)
+            {
+                const NominalInstanceCacheKey NestedKey{Info.NominalDef, Info.InstanceKey};
+                if (!PendingTypes.contains(NestedKey) && (Session.layoutTable().findNominalInfo(ArgTy) == nullptr || Session.findExpandedContainer(Info.NominalDef, Info.InstanceKey) == nullptr))
+                {
+                    const auto* NestedHdr = Session.findLoadedDeclHeader(Info.NominalDef);
+                    if (NestedHdr != nullptr && NestedHdr->IsTemplate && (NestedHdr->AstDecl != nullptr || Session.getSourceModule(ModuleId{NestedHdr->Def.ModuleIndex}) == nullptr || Session.findTemplateSkeleton(NestedHdr->Def) != nullptr))
+                    {
+                        static_cast<void>(instantiateNominalType(Info.NominalDef, *Info.InstanceKey, RequestorModule, UseSource, UseSpan, IsSfinaeContext));
+                    }
+                }
+            }
+            else if (Info.Kind == hir::SemTypeKind::Array || Info.Kind == hir::SemTypeKind::Slice || Info.Kind == hir::SemTypeKind::Pointer || Info.Kind == hir::SemTypeKind::Reference)
+            {
+                Self(Self, Info.ElementType);
+            }
+            else if (Info.Kind == hir::SemTypeKind::Tuple)
+            {
+                for (const hir::TypeId Elem : Info.TupleElements)
+                {
+                    Self(Self, Elem);
+                }
+            }
+        };
+        const auto EnsureGenericArg = [&](auto&& Self, const hir::GenericArg& Arg) -> void
+        {
+            if (Arg.isType())
+            {
+                EnsureNestedNominalArg(EnsureNestedNominalArg, Arg.typeArg());
+            }
+            else if (Arg.isPack())
+            {
+                for (const hir::GenericArg& Elem : Arg.packElements())
+                {
+                    Self(Self, Elem);
+                }
+            }
+        };
+        for (const hir::GenericArg& Arg : InternedKey->CanonicalArgs)
+        {
+            EnsureGenericArg(EnsureGenericArg, Arg);
         }
 
         auto DepthGuard = enterInstantiation(NominalDef, InternedKey, UseSource, UseSpan);

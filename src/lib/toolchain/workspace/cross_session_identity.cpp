@@ -1200,6 +1200,13 @@ namespace ink::toolchain::workspace
                     for (const hir::MonomorphKey* Frame : Chain)
                     {
                         const sema::TemplateSkeleton* FrameSkel = Consumer.findTemplateSkeleton(Frame->TemplateDef);
+                        if (FrameSkel == nullptr)
+                        {
+                            if (const auto Loaded = Consumer.unwrapModuleLoad(Consumer.getTemplateSkeleton(Frame->TemplateDef)); Loaded && *Loaded != nullptr)
+                            {
+                                FrameSkel = *Loaded;
+                            }
+                        }
                         const sema::ModuleId OwnerMod{Frame->TemplateDef.ModuleIndex};
                         const sema::ScopeId NextScope = Consumer.nameResolver().createScope(SubstScope, OwnerMod, sema::ScopeKind::TemplateParams, Frame->TemplateDef);
                         auto& Node = Consumer.nameResolver().scope(NextScope);

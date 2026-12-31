@@ -526,6 +526,14 @@ namespace ink::sema
                 FrameNode.ActiveInstance = Frame;
                 FrameNode.ActiveSkeleton = FrameSkel;
                 FrameNode.ActiveSyntaxRoot = SyntaxRootId{0U};
+                if (const auto* Cont = Session.findExpandedContainer(Frame->TemplateDef, Frame); Cont != nullptr && Cont->ContainerScope.valid())
+                {
+                    FrameNode.BoundSelfType = Session.nameResolver().scope(Cont->ContainerScope).BoundSelfType;
+                }
+                else if (const auto InstTy = Session.typeTable().findNominal(Frame->TemplateDef, Frame))
+                {
+                    FrameNode.BoundSelfType = *InstTy;
+                }
                 if (FrameSkel != nullptr)
                 {
                     for (std::size_t I = 0U; I < FrameSkel->Params.size() && I < Frame->CanonicalArgs.size(); ++I)

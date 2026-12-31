@@ -2039,7 +2039,7 @@ namespace ink::inkmeta
                 return Slot;
             }
 
-            std::expected<LocalRef, MetaError> encodeFunctionDetail(const sema::SemDeclHeader& Header, const sema::SemFunctionDetail& Detail, LocalRef EvalBodyRef)
+            LocalRef encodeSignatureDetail(const sema::SemDeclHeader& Header, const sema::SemFunctionDetail& Detail)
             {
                 std::vector<LocalRef> ParamRefs;
                 ParamRefs.reserve(Detail.Signature.Params.size());
@@ -2079,7 +2079,12 @@ namespace ink::inkmeta
                 SigP.writeFramedString(wire::funcTypeSpellingName(Detail.Signature.CanonicalSig.Spelling));
                 SigP.writeBool(Detail.Signature.CanonicalSig.IsCVariadic);
                 SigP.writeLocalRef(encodeFuncSig(Detail.Signature.CanonicalSig));
-                const LocalRef SigRef = addRecord(MetaSectionKind::Decls, MetaRecordKind::SignatureDetail, SigP.bytes());
+                return addRecord(MetaSectionKind::Decls, MetaRecordKind::SignatureDetail, SigP.bytes());
+            }
+
+            std::expected<LocalRef, MetaError> encodeFunctionDetail(const sema::SemDeclHeader& Header, const sema::SemFunctionDetail& Detail, LocalRef EvalBodyRef)
+            {
+                const LocalRef SigRef = encodeSignatureDetail(Header, Detail);
 
                 RecordPayloadWriter FP;
                 FP.writeLocalRef(SigRef);
@@ -2324,7 +2329,7 @@ namespace ink::inkmeta
                 return addRecord(MetaSectionKind::Attributes, MetaRecordKind::AttributeDefRecord, P.bytes());
             }
 
-            LocalRef encodeDecoratorDef(const sema::DecoratorDef& Def, LocalRef TemplateRef, LocalRef EvalBodyRef)
+            LocalRef encodeDecoratorDef(const sema::DecoratorDef& Def, LocalRef TemplateRef, LocalRef SigRef, LocalRef EvalBodyRef)
             {
                 RecordPayloadWriter P;
                 writeEntityRef(P, Def.DecoratorDefId);
@@ -2337,7 +2342,7 @@ namespace ink::inkmeta
                 P.writeLocalRef(TemplateRef);
                 P.writeLocalRef(Def.FirstParamType.valid() ? encodeType(Def.FirstParamType) : LocalRef::null());
                 P.writeLocalRef(Def.ReturnType.valid() ? encodeType(Def.ReturnType) : LocalRef::null());
-                P.writeLocalRef(LocalRef::null());
+                P.writeLocalRef(SigRef);
                 P.writeLocalRef(EvalBodyRef);
                 P.writeULEB32(0U);
                 return addRecord(MetaSectionKind::Attributes, MetaRecordKind::DecoratorDefRecord, P.bytes());
@@ -2773,6 +2778,11 @@ namespace ink::inkmeta
             {
                 if (const auto* DDef = Session.findDecoratorDef(Def))
                 {
+                    LocalRef SigRef = LocalRef::null();
+                    if (const auto* FuncDetail = Session.findFunctionDetail(Def, nullptr))
+                    {
+                        SigRef = State.encodeSignatureDetail(*Header, *FuncDetail);
+                    }
                     LocalRef DecoEvalRef = LocalRef::null();
                     if (const auto BodyIt = EvalBodiesByDef.find(Def.packed()); BodyIt != EvalBodiesByDef.end() && BodyIt->second != nullptr)
                     {
@@ -2783,7 +2793,7 @@ namespace ink::inkmeta
                         }
                         DecoEvalRef = *BRes;
                     }
-                    DetailRef = State.encodeDecoratorDef(*DDef, TemplateRef, DecoEvalRef);
+                    DetailRef = State.encodeDecoratorDef(*DDef, TemplateRef, SigRef, DecoEvalRef);
                 }
             }
 

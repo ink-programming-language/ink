@@ -211,3 +211,42 @@ public struct SetIterator {
 - `List.__list_push__` 调用 [`push`](#列表)。
 - `Set.__list_push__` 调用 [`insert`](#元素集合)，丢弃返回值。
 - `Map.__map_insert__` 调用 [`insert`](#映射)，丢弃返回值。例如 `const m: Map[i32, i32] = [1: 2, 1: 3];` 中键 `1` 的最终值为 `3`。
+
+## 扩展集合
+
+除上述三种核心容器外，`std.collections` 还为 `List`（`first`/`last`、`swapRemove`、`swapAt`、`reverse`、`sort`/`dedup`、`extendFromSlice`、`retain`、`clone`）、`Map`（`getOrInsert`、`keys`/`values`、`retain`、`clone`）、`Set`（`contains`、`unionWith`/`intersectionWith`/`differenceWith`/`symmetricDifferenceWith`、`retain`、`clone`）补充了常用操作，并提供以下数据结构：
+
+```ink
+// 双端环形队列
+template[T: type] where (isMovable(T)) #[noncopyable]
+public struct Deque {
+    /* withCapacity, len, isEmpty, capacity, reserve, clear,
+       pushFront, pushBack, popFront, popBack, get, getMut, front, back, __getitem__, clone */
+}
+
+// 最大二叉堆优先队列
+template[T: type] where (isMovable(T) && hasLt(T)) #[noncopyable]
+public struct BinaryHeap {
+    /* withCapacity, fromList, len, isEmpty, capacity, reserve, clear,
+       peek, push, pop, intoSortedList, clone */
+}
+
+// 有序 B-Tree 映射与集合
+template[K: type, V: type] where (isMovable(K) && isMovable(V) && hasLt(K)) #[noncopyable]
+public struct BTreeMap {
+    /* len, isEmpty, clear, get, getMut, insert, remove, contains, __contains__,
+       firstKey, lastKey, keys, values */
+}
+
+template[T: type] where (isMovable(T) && hasLt(T)) #[noncopyable]
+public struct BTreeSet {
+    /* len, isEmpty, clear, insert, remove, contains, __contains__, first, last, toSortedList */
+}
+
+// 动态紧凑位向量
+#[noncopyable]
+public struct BitSet {
+    /* withBits, len, isEmpty, clear, set, clearBit, toggle, test, countOnes,
+       firstSet, nextSet, unionAssign, intersectAssign, differenceAssign, xorAssign, clone */
+}
+```

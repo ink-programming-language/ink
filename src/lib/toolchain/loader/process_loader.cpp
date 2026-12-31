@@ -128,6 +128,9 @@ namespace ink::toolchain::loader
 #define INK_TASK_API(ReturnType, Name, Params) Reg(#Name, &Name);
 #include "ink/runtime/task_api.def"
 #undef INK_TASK_API
+#define INK_PAL_API(ReturnType, Name, Params) Reg(#Name, &Name);
+#include "ink/runtime/pal_api.def"
+#undef INK_PAL_API
             Reg("memcpy", &std::memcpy);
             Reg("memmove", &std::memmove);
             Reg("memset", &std::memset);

@@ -60,6 +60,13 @@ extend usize {
 }
 ```
 
+### 整数检查运算与位操作
+
+`std.core` 同时为各整数类型提供位宽常量 `BITS`、溢出检查/饱和/回绕运算与位操作方法：
+
+- 有符号整数（`i8`、`i16`、`i32`、`i64`、`isize`）：`BITS`、`abs`、`swapBytes`（多字节类型）、`checkedAdd`、`checkedSub`、`checkedMul`、`checkedDiv`、`saturatingAdd`、`saturatingSub`、`wrappingAdd`、`wrappingSub`、`wrappingMul`。
+- 无符号整数（`u8`、`u16`、`u32`、`u64`、`usize`）：`BITS`、`countOnes`、`leadingZeros`、`trailingZeros`、`swapBytes`（多字节类型）、`rotateLeft`、`rotateRight`、`checkedAdd`、`checkedSub`、`saturatingAdd`、`saturatingSub`、`wrappingAdd`、`wrappingSub`、`wrappingMul`、`isPowerOfTwo`。
+
 ### 浮点常量与位模式
 
 `INF` 表示正无穷，`NAN` 表示非数，见[已定型浮点运算](../semantic/02-types-and-conversions.md#arith-float)。`toBits` 和 `fromBits` 分别将接收者和 `bits` 的位模式重新解释为返回类型，效果与 [`bitCast`](../semantic/02-types-and-conversions.md#conv-bitcast) 相同。
@@ -111,3 +118,42 @@ extend f64 {
 
 - 任一操作数为 `NaN`、`x` 为无穷或 `y` 为正零或负零时，返回 `NaN`。
 - `x` 有限且 `y` 为无穷时，返回 `x`。
+
+## 数学常量、初等函数与整数数学
+
+`std.math` 提供常用编译期浮点常量、完整的 IEEE-754 初等数学扩展（`f32` 与 `f64` 方法以及常用 `f64` 顶层函数别名）与整数数学函数。
+
+```ink
+// 编译期数学常量
+public comptime const PI: f64;
+public comptime const TAU: f64;
+public comptime const E: f64;
+public comptime const FRAC_PI_2: f64;
+public comptime const FRAC_PI_4: f64;
+public comptime const FRAC_1_PI: f64;
+public comptime const FRAC_2_PI: f64;
+public comptime const SQRT_2: f64;
+public comptime const FRAC_1_SQRT_2: f64;
+public comptime const LN_2: f64;
+public comptime const LN_10: f64;
+public comptime const LOG2_E: f64;
+public comptime const LOG10_E: f64;
+public comptime const PHI: f64;
+public comptime const PI_F32: f32;
+public comptime const TAU_F32: f32;
+public comptime const E_F32: f32;
+
+// f32 与 f64 扩展方法（除 fmod 外）
+// sqrt, cbrt, hypot, pow, exp, exp2, expm1, ln, log2, log10, log1p, log(base),
+// sin, cos, tan, asin, acos, atan, atan2, sinh, cosh, tanh, asinh, acosh, atanh,
+// floor, ceil, round, trunc, fract, mulAdd, copysign, toRadians, toDegrees
+
+// 整数数学函数
+public func gcd(a: u64, b: u64) -> u64 { /* ... */ }
+public func lcm(a: u64, b: u64) -> u64 { /* ... */ }
+public func isqrt(n: u64) -> u64 { /* ... */ }
+public func ilog2(n: u64) -> u32 { /* ... */ }
+public func ipow(base: i64, exp: u32) -> i64 { /* ... */ }
+public func divCeil(a: u64, b: u64) -> u64 { /* ... */ }
+public func nextPowerOfTwo(n: u64) -> u64 { /* ... */ }
+```

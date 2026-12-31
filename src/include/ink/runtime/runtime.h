@@ -140,6 +140,10 @@ extern "C"
 #include "task_api.def"
 #undef INK_TASK_API
 
+#define INK_PAL_API(ReturnType, Name, Params) ReturnType Name Params;
+#include "pal_api.def"
+#undef INK_PAL_API
+
 #ifdef __cplusplus
 }
 #endif

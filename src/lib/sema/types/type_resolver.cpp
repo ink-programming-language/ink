@@ -2092,12 +2092,18 @@ namespace ink::sema
                 Chain.push_back(Cur);
             }
             std::reverse(Chain.begin(), Chain.end());
+            const bool HasHostLexicalScope = Header.Origin.HostInstanceKey == InstanceKey && Header.LexicalScope.valid();
             ScopeId CurScope = Header.LexicalScope;
+            const ExpandedContainer* OwnerCont = (!HasHostLexicalScope && InstanceKey->TemplateDef != Header.Def && Header.OwnerDef.valid()) ? Session.findExpandedContainer(Header.OwnerDef, InstanceKey) : nullptr;
+            if (OwnerCont != nullptr && OwnerCont->ContainerScope.valid())
+            {
+                CurScope = OwnerCont->ContainerScope;
+            }
             for (const hir::MonomorphKey* Frame : Chain)
             {
                 const auto SkelRes = Session.unwrapModuleLoad(Session.getTemplateSkeleton(Frame->TemplateDef));
                 const TemplateSkeleton* Skel = SkelRes ? *SkelRes : nullptr;
-                if (Skel != nullptr && Frame == Chain.front() && Skel->DefinitionScope.valid())
+                if (Skel != nullptr && Frame == Chain.front() && Skel->DefinitionScope.valid() && !HasHostLexicalScope && (OwnerCont == nullptr || !OwnerCont->ContainerScope.valid()))
                 {
                     CurScope = Skel->DefinitionScope;
                 }
@@ -2106,6 +2112,14 @@ namespace ink::sema
                 Node.ActiveInstance = Frame;
                 Node.ActiveSkeleton = Skel;
                 Node.ActiveSyntaxRoot = SyntaxRootId{0U};
+                if (const auto* Cont = Session.findExpandedContainer(Frame->TemplateDef, Frame); Cont != nullptr && Cont->ContainerScope.valid())
+                {
+                    Node.BoundSelfType = Session.nameResolver().scope(Cont->ContainerScope).BoundSelfType;
+                }
+                else if (const auto InstTy = Session.typeTable().findNominal(Frame->TemplateDef, Frame))
+                {
+                    Node.BoundSelfType = *InstTy;
+                }
                 if (Skel != nullptr)
                 {
                     for (std::size_t I = 0U; I < Skel->Params.size() && I < Frame->CanonicalArgs.size(); ++I)
