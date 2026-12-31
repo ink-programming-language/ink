@@ -8,6 +8,7 @@
 #include "ink/core/support/cancellation.h"
 #include "ink/sema/check/overload_resolver.h"
 #include "ink/sema/comptime/sandbox_file_reader.h"
+#include "ink/sema/session/sem_decl.h"
 #include "ink/toolchain/ide/vfs.h"
 #include "ink/toolchain/workspace/workspace_graph.h"
 
@@ -256,6 +257,101 @@ namespace ink::toolchain::ide
             workspace::TestGraphKind Kind = workspace::TestGraphKind::Unit;
             std::string OwnerPackageName;
             std::string CaseName;
+    };
+
+    enum class SymbolKind : std::uint8_t
+    {
+        Module = 2,
+        Class = 5,
+        Method = 6,
+        Property = 7,
+        Field = 8,
+        Constructor = 9,
+        Enum = 10,
+        Interface = 11,
+        Function = 12,
+        Variable = 13,
+        Constant = 14,
+        EnumMember = 22,
+        Struct = 23,
+        TypeParameter = 26,
+    };
+
+    struct DocumentSymbolItem
+    {
+            std::string Name;
+            std::string Detail;
+            SymbolKind Kind = SymbolKind::Variable;
+            bool IsDeprecated = false;
+            core::SourceRange Range;
+            core::SourceRange SelectionRange;
+            std::vector<DocumentSymbolItem> Children;
+    };
+
+    struct WorkspaceSymbolItem
+    {
+            std::string Name;
+            SymbolKind Kind = SymbolKind::Variable;
+            bool IsDeprecated = false;
+            std::string ContainerName;
+            FileLocation Location;
+    };
+
+    struct FoldingRangeItem
+    {
+            enum class Kind : std::uint8_t
+            {
+                Region,
+                Comment,
+                Imports,
+            };
+
+            Kind RangeKind = Kind::Region;
+            core::SourceRange Span;
+    };
+
+    struct DocumentHighlightItem
+    {
+            enum class Kind : std::uint8_t
+            {
+                Text = 1,
+                Read = 2,
+                Write = 3,
+            };
+
+            core::SourceRange Span;
+            Kind HighlightKind = Kind::Read;
+    };
+
+    struct SelectionRangeChain
+    {
+            // Ordered strictly innermost to outermost.
+            std::vector<core::SourceRange> Ranges;
+    };
+
+    struct HierarchySymbolItem
+    {
+            std::string Name;
+            SymbolKind Kind = SymbolKind::Function;
+            bool IsDeprecated = false;
+            std::string Detail;
+            FileLocation Location;
+            core::SourceRange SelectionSpan;
+            std::string ModulePath;
+            std::uint32_t ExpandedOrder = 0;
+            sema::SemDeclKind DeclKind = sema::SemDeclKind::Function;
+    };
+
+    struct CallHierarchyIncomingItem
+    {
+            HierarchySymbolItem Caller;
+            std::vector<core::SourceRange> FromRanges;
+    };
+
+    struct CallHierarchyOutgoingItem
+    {
+            HierarchySymbolItem Callee;
+            std::vector<core::SourceRange> FromRanges;
     };
 } // namespace ink::toolchain::ide
 

@@ -10,6 +10,7 @@
 #include "ink/frontend/ast/ast_decl.h"
 #include "ink/frontend/ast/ast_expr.h"
 #include "ink/frontend/ast/ast_stmt.h"
+#include "ink/frontend/ast/ast_type.h"
 #include "ink/frontend/context.h"
 #include "ink/frontend/parser/parser.h"
 #include "ink/frontend/preprocessor/preprocessor.h"
@@ -35,10 +36,12 @@
 #include "ink/toolchain/workspace/workspace_check.h"
 
 #include <algorithm>
+#include <cctype>
 #include <filesystem>
 #include <map>
 #include <set>
 #include <sstream>
+#include <tuple>
 #include <unordered_set>
 
 namespace ink::toolchain::ide
@@ -2482,5 +2485,2526 @@ namespace ink::toolchain::ide
             return std::vector<core::TextEdit>{};
         }
         return Res.Edits;
+    }
+
+    namespace
+    {
+        SymbolKind toSymbolKind(const sema::SemaSession& Session, const sema::SemDeclHeader& Hdr) noexcept
+        {
+            switch (Hdr.Kind)
+            {
+            case sema::SemDeclKind::Module:
+            case sema::SemDeclKind::Extend:
+                return SymbolKind::Module;
+            case sema::SemDeclKind::Class:
+            case sema::SemDeclKind::TypeAlias:
+                return SymbolKind::Class;
+            case sema::SemDeclKind::Struct:
+            case sema::SemDeclKind::Union:
+                return SymbolKind::Struct;
+            case sema::SemDeclKind::Interface:
+                return SymbolKind::Interface;
+            case sema::SemDeclKind::Enum:
+                return SymbolKind::Enum;
+            case sema::SemDeclKind::EnumVariant:
+                return SymbolKind::EnumMember;
+            case sema::SemDeclKind::Function:
+            case sema::SemDeclKind::Decorator:
+            case sema::SemDeclKind::Attribute:
+                return SymbolKind::Function;
+            case sema::SemDeclKind::Method:
+            case sema::SemDeclKind::ExplicitInterfaceImplMethod:
+            case sema::SemDeclKind::InitHookMethod:
+            case sema::SemDeclKind::DeinitMethod:
+                return SymbolKind::Method;
+            case sema::SemDeclKind::Constructor:
+                return SymbolKind::Constructor;
+            case sema::SemDeclKind::Field:
+            case sema::SemDeclKind::StaticField:
+                return SymbolKind::Field;
+            case sema::SemDeclKind::GlobalVar:
+            case sema::SemDeclKind::LocalVar:
+                if (const auto* Var = Session.findVarDetail(Hdr.Def); Var != nullptr && Var->Mutability == frontend::ast::MutabilityKind::Const)
+                {
+                    return SymbolKind::Constant;
+                }
+                return SymbolKind::Variable;
+            case sema::SemDeclKind::TemplateParam:
+                return SymbolKind::TypeParameter;
+            default:
+                return SymbolKind::Variable;
+            }
+        }
+
+        bool isOutlineDeclKind(sema::SemDeclKind Kind) noexcept
+        {
+            switch (Kind)
+            {
+            case sema::SemDeclKind::Function:
+            case sema::SemDeclKind::Method:
+            case sema::SemDeclKind::ExplicitInterfaceImplMethod:
+            case sema::SemDeclKind::Constructor:
+            case sema::SemDeclKind::InitHookMethod:
+            case sema::SemDeclKind::DeinitMethod:
+            case sema::SemDeclKind::GlobalVar:
+            case sema::SemDeclKind::Field:
+            case sema::SemDeclKind::StaticField:
+            case sema::SemDeclKind::Struct:
+            case sema::SemDeclKind::Class:
+            case sema::SemDeclKind::Union:
+            case sema::SemDeclKind::Enum:
+            case sema::SemDeclKind::EnumVariant:
+            case sema::SemDeclKind::Interface:
+            case sema::SemDeclKind::TypeAlias:
+            case sema::SemDeclKind::Extend:
+            case sema::SemDeclKind::Attribute:
+            case sema::SemDeclKind::Decorator:
+                return true;
+            default:
+                return false;
+            }
+        }
+
+        bool isCallableDeclKind(sema::SemDeclKind Kind) noexcept
+        {
+            switch (Kind)
+            {
+            case sema::SemDeclKind::Function:
+            case sema::SemDeclKind::Method:
+            case sema::SemDeclKind::ExplicitInterfaceImplMethod:
+            case sema::SemDeclKind::Constructor:
+            case sema::SemDeclKind::InitHookMethod:
+            case sema::SemDeclKind::DeinitMethod:
+                return true;
+            default:
+                return false;
+            }
+        }
+
+        bool isNominalDeclKind(sema::SemDeclKind Kind) noexcept
+        {
+            switch (Kind)
+            {
+            case sema::SemDeclKind::Struct:
+            case sema::SemDeclKind::Class:
+            case sema::SemDeclKind::Union:
+            case sema::SemDeclKind::Enum:
+            case sema::SemDeclKind::Interface:
+                return true;
+            default:
+                return false;
+            }
+        }
+
+        bool isRangeContainedIn(core::SourceRange Inner, core::SourceRange Outer) noexcept
+        {
+            if (!Inner.isValid() || !Outer.isValid())
+            {
+                return false;
+            }
+            return Outer.getBegin().getByteOffset() <= Inner.getBegin().getByteOffset() && Inner.getEnd().getByteOffset() <= Outer.getEnd().getByteOffset();
+        }
+
+        core::SourceRange extractDeclSelectionSpan(const sema::SemDeclHeader& Hdr, const FilePreprocInfo* Info)
+        {
+            const core::SourceRange FullRange = Hdr.Origin.Span;
+            core::SourceRange Candidate;
+            if (Hdr.AstDecl != nullptr)
+            {
+                using namespace frontend::ast;
+                switch (Hdr.AstDecl->getKind())
+                {
+                case DeclKind::Func:
+                    Candidate = cast<FuncDecl>(Hdr.AstDecl)->Name.Span;
+                    break;
+                case DeclKind::CompositeType:
+                    Candidate = cast<CompositeTypeDecl>(Hdr.AstDecl)->Name.Span;
+                    break;
+                case DeclKind::Interface:
+                    Candidate = cast<InterfaceDecl>(Hdr.AstDecl)->Name.Span;
+                    break;
+                case DeclKind::TypeAlias:
+                    Candidate = cast<TypeAliasDecl>(Hdr.AstDecl)->Name.Span;
+                    break;
+                case DeclKind::Attribute:
+                    Candidate = cast<AttributeDecl>(Hdr.AstDecl)->Name.Span;
+                    break;
+                case DeclKind::Decorator:
+                    Candidate = cast<DecoratorDecl>(Hdr.AstDecl)->Name.Span;
+                    break;
+                case DeclKind::Var:
+                    {
+                        const auto* V = cast<VarDecl>(Hdr.AstDecl);
+                        for (const auto& B : V->Bindings)
+                        {
+                            if (B.Target != nullptr && B.Target->name() != nullptr && B.Target->name()->identifier() == Hdr.Name)
+                            {
+                                Candidate = B.Target->name()->Span;
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                case DeclKind::EnumCase:
+                    {
+                        const auto* EC = cast<EnumCaseDecl>(Hdr.AstDecl);
+                        for (const auto& Var : EC->Variants)
+                        {
+                            if (Var.Name.identifier() == Hdr.Name)
+                            {
+                                Candidate = Var.Name.Span;
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                case DeclKind::Extend:
+                    {
+                        const auto* Ext = cast<ExtendDecl>(Hdr.AstDecl);
+                        if (Ext->TargetType != nullptr)
+                        {
+                            Candidate = Ext->TargetType->getSourceRange();
+                        }
+                        break;
+                    }
+                default:
+                    break;
+                }
+            }
+            if (isRangeContainedIn(Candidate, FullRange))
+            {
+                return Candidate;
+            }
+            if (Info != nullptr && Info->Doc.Utf8Text != nullptr && Hdr.Name != core::NAME_None && FullRange.isValid())
+            {
+                const std::string_view Target = core::NamePool::instance().text(Hdr.Name);
+                const std::string& Text = *Info->Doc.Utf8Text;
+                for (const auto& Tok : Info->RawTokens)
+                {
+                    if (Tok.Kind != frontend::tokenizer::TokenKind::Identifier || !isRangeContainedIn(Tok.Span, FullRange))
+                    {
+                        continue;
+                    }
+                    const std::size_t B = Tok.Span.getBegin().getByteOffset();
+                    const std::size_t E = Tok.Span.getEnd().getByteOffset();
+                    if (E <= Text.size() && std::string_view(Text).substr(B, E - B) == Target)
+                    {
+                        return Tok.Span;
+                    }
+                }
+            }
+            return FullRange;
+        }
+
+        std::string displayNameForDecl(const sema::SemaSession& Session, const sema::SemDeclHeader& Hdr)
+        {
+            if (Hdr.Kind == sema::SemDeclKind::Extend)
+            {
+                if (const auto* ValExt = Session.findValidatedExtend(Hdr.Def); ValExt != nullptr && ValExt->ConcreteTargetType.valid())
+                {
+                    return "extend " + inspect::HirTextPrinter::formatType(Session, ValExt->ConcreteTargetType);
+                }
+                return "extend";
+            }
+            if (Hdr.Name != core::NAME_None)
+            {
+                return std::string(core::NamePool::instance().text(Hdr.Name));
+            }
+            return "<anonymous>";
+        }
+
+        std::string makeOutlineDetail(const sema::SemaSession& Session, const sema::SemDeclHeader& Hdr)
+        {
+            if (Hdr.Kind == sema::SemDeclKind::Field || Hdr.Kind == sema::SemDeclKind::StaticField || Hdr.Kind == sema::SemDeclKind::GlobalVar)
+            {
+                if (const auto* Var = Session.findVarDetail(Hdr.Def); Var != nullptr && Var->Type.valid())
+                {
+                    return inspect::HirTextPrinter::formatType(Session, Var->Type);
+                }
+            }
+            if (Hdr.Kind == sema::SemDeclKind::TypeAlias)
+            {
+                if (const auto* Alias = Session.findTypeAliasDetail(Hdr.Def); Alias != nullptr && Alias->ResolvedTargetType.valid())
+                {
+                    return "= " + inspect::HirTextPrinter::formatType(Session, Alias->ResolvedTargetType);
+                }
+            }
+            if (isCallableDeclKind(Hdr.Kind))
+            {
+                return renderDeclSignature(Session, Hdr);
+            }
+            return {};
+        }
+
+        std::optional<int> scoreWorkspaceSymbolQuery(std::string_view Name, std::string_view Query) noexcept
+        {
+            if (Query.empty())
+            {
+                return 0;
+            }
+            auto ToLower = [](unsigned char C) noexcept -> char
+            {
+                return static_cast<char>(std::tolower(C));
+            };
+            // Exact prefix match gets highest priority (score 0), substring gets score 1, ordered subsequence gets score 2.
+            bool Prefix = Name.size() >= Query.size();
+            if (Prefix)
+            {
+                for (std::size_t I = 0U; I < Query.size(); ++I)
+                {
+                    if (ToLower(static_cast<unsigned char>(Name[I])) != ToLower(static_cast<unsigned char>(Query[I])))
+                    {
+                        Prefix = false;
+                        break;
+                    }
+                }
+            }
+            if (Prefix)
+            {
+                return 0;
+            }
+            if (Name.size() >= Query.size())
+            {
+                for (std::size_t Start = 0U; Start + Query.size() <= Name.size(); ++Start)
+                {
+                    bool Sub = true;
+                    for (std::size_t J = 0U; J < Query.size(); ++J)
+                    {
+                        if (ToLower(static_cast<unsigned char>(Name[Start + J])) != ToLower(static_cast<unsigned char>(Query[J])))
+                        {
+                            Sub = false;
+                            break;
+                        }
+                    }
+                    if (Sub)
+                    {
+                        return 1;
+                    }
+                }
+            }
+            std::size_t QIdx = 0U;
+            for (const char C : Name)
+            {
+                if (QIdx < Query.size() && ToLower(static_cast<unsigned char>(C)) == ToLower(static_cast<unsigned char>(Query[QIdx])))
+                {
+                    ++QIdx;
+                }
+            }
+            if (QIdx == Query.size())
+            {
+                return 2;
+            }
+            return std::nullopt;
+        }
+
+        bool isAssignmentToken(frontend::tokenizer::TokenKind Kind) noexcept
+        {
+            using TK = frontend::tokenizer::TokenKind;
+            switch (Kind)
+            {
+            case TK::Assign:
+            case TK::PlusAssign:
+            case TK::MinusAssign:
+            case TK::StarAssign:
+            case TK::SlashAssign:
+            case TK::PercentAssign:
+            case TK::AmpAssign:
+            case TK::PipeAssign:
+            case TK::CaretAssign:
+            case TK::ShiftLeftAssign:
+            case TK::ShiftRightAssign:
+                return true;
+            default:
+                return false;
+            }
+        }
+
+        hir::TypeId unwrapToNominalType(const hir::TypeTable& Types, hir::TypeId Type) noexcept
+        {
+            hir::TypeId Cur = Type;
+            for (int Depth = 0; Depth < 16 && Cur.valid(); ++Depth)
+            {
+                const auto& Info = Types.get(Cur);
+                if (Info.NominalDef.valid())
+                {
+                    return Cur;
+                }
+                if (Info.ElementType.valid())
+                {
+                    Cur = Info.ElementType;
+                    continue;
+                }
+                break;
+            }
+            return {};
+        }
+
+        const frontend::ast::TranslationUnit* findAstRootForFile(const workspace::CheckedPackage* Pkg, std::string_view NormalizedPath)
+        {
+            if (Pkg == nullptr)
+            {
+                return nullptr;
+            }
+            const auto& Session = Pkg->session();
+            for (std::size_t M = 0U; M < Session.moduleCount(); ++M)
+            {
+                const auto* SrcMod = Session.getSourceModule(sema::ModuleId{static_cast<std::uint32_t>(M)});
+                if (SrcMod == nullptr || !SrcMod->sourceId().valid())
+                {
+                    continue;
+                }
+                const auto Buf = Session.context().sourceManager().findSource(SrcMod->sourceId());
+                if (Buf != nullptr && VirtualFileSystem::normalizePath(Buf->name()) == NormalizedPath)
+                {
+                    return SrcMod->astRoot();
+                }
+            }
+            return nullptr;
+        }
+
+        void collectAstRangesContaining(const frontend::ast::TranslationUnit& Tu, std::uint32_t ByteOffset, std::vector<core::SourceRange>& Out)
+        {
+            using namespace frontend::ast;
+            auto Record = [&](core::SourceRange R)
+            {
+                if (spanContains(R, ByteOffset))
+                {
+                    Out.push_back(R);
+                }
+            };
+
+            auto VisitType = [&](this auto&& SelfType, const TypeNode* Node) -> void
+            {
+                if (Node == nullptr || !spanContains(Node->getSourceRange(), ByteOffset))
+                {
+                    return;
+                }
+                Out.push_back(Node->getSourceRange());
+                switch (Node->getKind())
+                {
+                case TypeKind::Pointer:
+                    SelfType(cast<PointerType>(Node)->Inner);
+                    break;
+                case TypeKind::Reference:
+                    SelfType(cast<ReferenceType>(Node)->Inner);
+                    break;
+                case TypeKind::Named:
+                    for (const auto& Seg : cast<NamedType>(Node)->Segments)
+                    {
+                        Record(Seg.Span);
+                        if (const auto* Nm = Seg.name())
+                        {
+                            Record(Nm->Span);
+                        }
+                    }
+                    break;
+                case TypeKind::Func:
+                    {
+                        const auto* Ft = cast<FuncType>(Node);
+                        for (const auto& P : Ft->Params)
+                        {
+                            Record(P.Span);
+                            SelfType(P.Type);
+                        }
+                        SelfType(Ft->ReturnType);
+                        break;
+                    }
+                default:
+                    break;
+                }
+            };
+
+            auto VisitStmt = [&](this auto&& SelfStmt, const Stmt* Node, auto&& SelfExpr, auto&& SelfDecl) -> void
+            {
+                if (Node == nullptr || !spanContains(Node->getSourceRange(), ByteOffset))
+                {
+                    return;
+                }
+                Out.push_back(Node->getSourceRange());
+                switch (Node->getKind())
+                {
+                case StmtKind::Block:
+                    for (const Stmt* Child : cast<BlockStmt>(Node)->Statements)
+                    {
+                        SelfStmt(Child, SelfExpr, SelfDecl);
+                    }
+                    break;
+                case StmtKind::SpliceBlock:
+                    for (const Stmt* Child : cast<SpliceBlockStmt>(Node)->Statements)
+                    {
+                        SelfStmt(Child, SelfExpr, SelfDecl);
+                    }
+                    break;
+                case StmtKind::Decl:
+                    SelfDecl(cast<DeclStmt>(Node)->Declaration);
+                    break;
+                case StmtKind::Expr:
+                    SelfExpr(cast<ExprStmt>(Node)->Expression);
+                    break;
+                case StmtKind::Assign:
+                    {
+                        const auto* A = cast<AssignStmt>(Node);
+                        SelfExpr(A->Target);
+                        SelfExpr(A->Value);
+                        break;
+                    }
+                case StmtKind::If:
+                    {
+                        const auto* If = cast<IfStmt>(Node);
+                        Record(If->Header.Span);
+                        if (const Decl* D = If->Header.Init.decl())
+                        {
+                            SelfDecl(D);
+                        }
+                        for (const Stmt* S : If->Header.Init.stmts())
+                        {
+                            SelfStmt(S, SelfExpr, SelfDecl);
+                        }
+                        SelfExpr(If->Header.Condition);
+                        SelfStmt(If->ThenBlock, SelfExpr, SelfDecl);
+                        for (const auto& Elif : If->ElifBranches)
+                        {
+                            Record(Elif.Span);
+                            Record(Elif.Header.Span);
+                            SelfExpr(Elif.Header.Condition);
+                            SelfStmt(Elif.ThenBlock, SelfExpr, SelfDecl);
+                        }
+                        SelfStmt(If->ElseBlock, SelfExpr, SelfDecl);
+                        break;
+                    }
+                case StmtKind::Switch:
+                    {
+                        const auto* Sw = cast<SwitchStmt>(Node);
+                        Record(Sw->Header.Span);
+                        SelfExpr(Sw->Header.Condition);
+                        for (const auto& Arm : Sw->Arms)
+                        {
+                            Record(Arm.Span);
+                            for (const Expr* Item : Arm.CaseItems)
+                            {
+                                SelfExpr(Item);
+                            }
+                            SelfStmt(Arm.Body, SelfExpr, SelfDecl);
+                        }
+                        break;
+                    }
+                case StmtKind::While:
+                    {
+                        const auto* W = cast<WhileStmt>(Node);
+                        SelfExpr(W->Condition);
+                        SelfStmt(W->Body, SelfExpr, SelfDecl);
+                        break;
+                    }
+                case StmtKind::DoWhile:
+                    {
+                        const auto* DW = cast<DoWhileStmt>(Node);
+                        SelfStmt(DW->Body, SelfExpr, SelfDecl);
+                        SelfExpr(DW->Condition);
+                        break;
+                    }
+                case StmtKind::For:
+                    {
+                        const auto* F = cast<ForStmt>(Node);
+                        Record(F->Header.Span);
+                        if (const auto* Fi = F->Header.forIn())
+                        {
+                            if (Fi->Target != nullptr)
+                            {
+                                Record(Fi->Target->Span);
+                            }
+                            VisitType(Fi->Type);
+                            SelfExpr(Fi->Iterable);
+                        }
+                        else if (const auto* Fc = F->Header.classic())
+                        {
+                            if (const Decl* D = Fc->Init.decl())
+                            {
+                                SelfDecl(D);
+                            }
+                            for (const Stmt* S : Fc->Init.stmts())
+                            {
+                                SelfStmt(S, SelfExpr, SelfDecl);
+                            }
+                            SelfExpr(Fc->Condition);
+                            for (const Stmt* S : Fc->StepStmts)
+                            {
+                                SelfStmt(S, SelfExpr, SelfDecl);
+                            }
+                        }
+                        SelfStmt(F->Body, SelfExpr, SelfDecl);
+                        break;
+                    }
+                case StmtKind::Labeled:
+                    Record(cast<LabeledStmt>(Node)->Label.Span);
+                    SelfStmt(cast<LabeledStmt>(Node)->Body, SelfExpr, SelfDecl);
+                    break;
+                case StmtKind::ComptimeBlock:
+                    SelfStmt(cast<ComptimeBlockStmt>(Node)->Body, SelfExpr, SelfDecl);
+                    break;
+                case StmtKind::Return:
+                    SelfExpr(cast<ReturnStmt>(Node)->Value);
+                    break;
+                case StmtKind::Defer:
+                    SelfStmt(cast<DeferStmt>(Node)->Body, SelfExpr, SelfDecl);
+                    break;
+                case StmtKind::Yield:
+                    SelfExpr(cast<YieldStmt>(Node)->Value);
+                    break;
+                default:
+                    break;
+                }
+            };
+
+            auto VisitDecl = [&](this auto&& SelfDecl, const Decl* Node, auto&& SelfExpr, auto&& SelfStmt) -> void
+            {
+                if (Node == nullptr || !spanContains(Node->getSourceRange(), ByteOffset))
+                {
+                    return;
+                }
+                Out.push_back(Node->getSourceRange());
+                switch (Node->getKind())
+                {
+                case DeclKind::Func:
+                    {
+                        const auto* Fn = cast<FuncDecl>(Node);
+                        Record(Fn->Name.Span);
+                        Record(Fn->Params.Span);
+                        for (const auto& P : Fn->Params.Params)
+                        {
+                            Record(P.Span);
+                            if (const auto* NP = P.normal())
+                            {
+                                Record(NP->Name.Span);
+                                VisitType(NP->Type);
+                                SelfExpr(NP->DefaultValue);
+                            }
+                        }
+                        VisitType(Fn->ReturnType);
+                        SelfStmt(Fn->Body, SelfExpr, [&](const Decl* D)
+                                 {
+                                     SelfDecl(D, SelfExpr, SelfStmt);
+                                 });
+                        break;
+                    }
+                case DeclKind::CompositeType:
+                    {
+                        const auto* CT = cast<CompositeTypeDecl>(Node);
+                        Record(CT->Name.Span);
+                        if (CT->Members.has_value())
+                        {
+                            for (const Decl* M : *CT->Members)
+                            {
+                                SelfDecl(M, SelfExpr, SelfStmt);
+                            }
+                        }
+                        break;
+                    }
+                case DeclKind::Interface:
+                    {
+                        const auto* If = cast<InterfaceDecl>(Node);
+                        Record(If->Name.Span);
+                        for (const Decl* M : If->Members)
+                        {
+                            SelfDecl(M, SelfExpr, SelfStmt);
+                        }
+                        break;
+                    }
+                case DeclKind::Extend:
+                    {
+                        const auto* Ext = cast<ExtendDecl>(Node);
+                        VisitType(Ext->TargetType);
+                        for (const Decl* M : Ext->Members)
+                        {
+                            SelfDecl(M, SelfExpr, SelfStmt);
+                        }
+                        break;
+                    }
+                case DeclKind::Var:
+                    {
+                        const auto* V = cast<VarDecl>(Node);
+                        for (const auto& B : V->Bindings)
+                        {
+                            Record(B.Span);
+                            if (B.Target != nullptr)
+                            {
+                                Record(B.Target->Span);
+                            }
+                            VisitType(B.Type);
+                            SelfExpr(B.Init);
+                        }
+                        break;
+                    }
+                case DeclKind::TypeAlias:
+                    {
+                        const auto* TA = cast<TypeAliasDecl>(Node);
+                        Record(TA->Name.Span);
+                        SelfExpr(TA->AliasedExpr);
+                        break;
+                    }
+                case DeclKind::EnumCase:
+                    {
+                        const auto* EC = cast<EnumCaseDecl>(Node);
+                        for (const auto& Var : EC->Variants)
+                        {
+                            Record(Var.Span);
+                            Record(Var.Name.Span);
+                            SelfExpr(Var.Discriminant);
+                        }
+                        break;
+                    }
+                case DeclKind::Decorator:
+                    {
+                        const auto* Dec = cast<DecoratorDecl>(Node);
+                        Record(Dec->Name.Span);
+                        SelfStmt(Dec->Body, SelfExpr, [&](const Decl* D)
+                                 {
+                                     SelfDecl(D, SelfExpr, SelfStmt);
+                                 });
+                        break;
+                    }
+                case DeclKind::ComptimeBlock:
+                    SelfStmt(cast<ComptimeBlockDecl>(Node)->Body, SelfExpr, [&](const Decl* D)
+                             {
+                                 SelfDecl(D, SelfExpr, SelfStmt);
+                             });
+                    break;
+                default:
+                    break;
+                }
+            };
+
+            auto VisitExpr = [&](this auto&& SelfExpr, const Expr* Node) -> void
+            {
+                if (Node == nullptr || !spanContains(Node->getSourceRange(), ByteOffset))
+                {
+                    return;
+                }
+                Out.push_back(Node->getSourceRange());
+                switch (Node->getKind())
+                {
+                case ExprKind::Paren:
+                    SelfExpr(cast<ParenExpr>(Node)->Inner);
+                    break;
+                case ExprKind::Tuple:
+                    for (const auto& E : cast<TupleExpr>(Node)->Elements)
+                    {
+                        Record(E.Span);
+                        SelfExpr(E.Value);
+                    }
+                    break;
+                case ExprKind::ArrayLiteral:
+                    for (const auto& E : cast<ArrayLiteralExpr>(Node)->Elements)
+                    {
+                        Record(E.Span);
+                        SelfExpr(E.Value);
+                    }
+                    break;
+                case ExprKind::ArrayRepeat:
+                    SelfExpr(cast<ArrayRepeatExpr>(Node)->Value);
+                    SelfExpr(cast<ArrayRepeatExpr>(Node)->Count);
+                    break;
+                case ExprKind::MapLiteral:
+                    for (const auto& E : cast<MapLiteralExpr>(Node)->Entries)
+                    {
+                        Record(E.Span);
+                        if (const auto* Kv = E.keyValue())
+                        {
+                            SelfExpr(Kv->Key);
+                            SelfExpr(Kv->Value);
+                        }
+                        else if (const auto* Sp = E.spread())
+                        {
+                            SelfExpr(Sp->Value);
+                        }
+                    }
+                    break;
+                case ExprKind::Unary:
+                    SelfExpr(cast<UnaryExpr>(Node)->Operand);
+                    break;
+                case ExprKind::Await:
+                    SelfExpr(cast<AwaitExpr>(Node)->Operand);
+                    break;
+                case ExprKind::Binary:
+                    SelfExpr(cast<BinaryExpr>(Node)->Left);
+                    SelfExpr(cast<BinaryExpr>(Node)->Right);
+                    break;
+                case ExprKind::Range:
+                    SelfExpr(cast<RangeExpr>(Node)->Start);
+                    SelfExpr(cast<RangeExpr>(Node)->End);
+                    break;
+                case ExprKind::TypeTest:
+                    SelfExpr(cast<TypeTestExpr>(Node)->Value);
+                    VisitType(cast<TypeTestExpr>(Node)->TargetType);
+                    break;
+                case ExprKind::Call:
+                    {
+                        const auto* C = cast<CallExpr>(Node);
+                        SelfExpr(C->Callee);
+                        for (const auto& A : C->Args)
+                        {
+                            Record(A.Span);
+                            SelfExpr(A.Value);
+                        }
+                        break;
+                    }
+                case ExprKind::SubscriptOrGeneric:
+                    {
+                        const auto* SG = cast<SubscriptOrGenericExpr>(Node);
+                        SelfExpr(SG->Target);
+                        for (const auto& A : SG->Args)
+                        {
+                            Record(A.Span);
+                            SelfExpr(A.Value);
+                        }
+                        break;
+                    }
+                case ExprKind::MemberAccess:
+                    {
+                        const auto* MA = cast<MemberAccessExpr>(Node);
+                        SelfExpr(MA->Base);
+                        Record(MA->Member.Span);
+                        break;
+                    }
+                case ExprKind::If:
+                    {
+                        const auto* If = cast<IfExpr>(Node);
+                        SelfExpr(If->Condition);
+                        SelfExpr(If->ThenExpr);
+                        for (const auto& El : If->ElifBranches)
+                        {
+                            Record(El.Span);
+                            SelfExpr(El.Condition);
+                            SelfExpr(El.ThenExpr);
+                        }
+                        SelfExpr(If->ElseExpr);
+                        break;
+                    }
+                case ExprKind::Lambda:
+                    {
+                        const auto* L = cast<LambdaExpr>(Node);
+                        if (const BlockStmt* B = L->blockBody())
+                        {
+                            VisitStmt(B, SelfExpr, [&](const Decl* D)
+                                      {
+                                          VisitDecl(D, SelfExpr, VisitStmt);
+                                      });
+                        }
+                        else
+                        {
+                            SelfExpr(L->exprBody());
+                        }
+                        break;
+                    }
+                case ExprKind::Comptime:
+                    SelfExpr(cast<ComptimeExpr>(Node)->Inner);
+                    break;
+                case ExprKind::Forward:
+                    SelfExpr(cast<ForwardExpr>(Node)->Inner);
+                    break;
+                case ExprKind::New:
+                    {
+                        const auto* N = cast<NewExpr>(Node);
+                        SelfExpr(N->Placement);
+                        VisitType(N->TargetType);
+                        for (const auto& A : N->Args)
+                        {
+                            Record(A.Span);
+                            SelfExpr(A.Value);
+                        }
+                        break;
+                    }
+                default:
+                    break;
+                }
+            };
+
+            Record(Tu.Span);
+            for (const Decl* Item : Tu.Items)
+            {
+                VisitDecl(Item, VisitExpr, VisitStmt);
+            }
+        }
+
+        template <typename SnapshotDataT>
+        std::optional<HierarchySymbolItem> makeHierarchyItem(const SnapshotDataT* Data, const workspace::CheckedPackage& Pkg, hir::DefId Def)
+        {
+            const auto& Session = Pkg.session();
+            const auto* Hdr = Session.findLoadedDeclHeader(Def);
+            if (Hdr == nullptr)
+            {
+                return std::nullopt;
+            }
+            const auto IdOpt = resolveOriginDeclIdentity(Pkg, Def);
+            const auto LocOpt = resolveOriginDeclLocation(Pkg, Def);
+            if (!IdOpt || !LocOpt)
+            {
+                return std::nullopt;
+            }
+
+            HierarchySymbolItem Item;
+            Item.Name = displayNameForDecl(Session, *Hdr);
+            Item.Kind = toSymbolKind(Session, *Hdr);
+            Item.IsDeprecated = (Hdr->DecodedAttrs != nullptr && Hdr->DecodedAttrs->IsDeprecated);
+            Item.Detail = IdOpt->ModulePath;
+            if (Hdr->OwnerDef.valid())
+            {
+                if (const auto* OwnerHdr = Session.findLoadedDeclHeader(Hdr->OwnerDef); OwnerHdr != nullptr && OwnerHdr->Name != core::NAME_None)
+                {
+                    if (!Item.Detail.empty())
+                    {
+                        Item.Detail.append("::");
+                    }
+                    Item.Detail.append(core::NamePool::instance().text(OwnerHdr->Name));
+                }
+            }
+            Item.Location = *LocOpt;
+            if (LocOpt->IsFromMetadataWithoutSource)
+            {
+                Item.SelectionSpan = LocOpt->Span;
+            }
+            else
+            {
+                const FilePreprocInfo* InfoPtr = nullptr;
+                if (Data != nullptr)
+                {
+                    if (const auto FIt = Data->FileInfo.find(LocOpt->CanonicalPath); FIt != Data->FileInfo.end())
+                    {
+                        InfoPtr = &FIt->second;
+                    }
+                }
+                const auto Orig = Pkg.frozenOrigins().originOfDecl(Def);
+                const sema::SemDeclHeader* OrigHdr = Hdr;
+                if (Orig.OriginSnapshotId != 0U && Orig.OriginSnapshotId != Pkg.identity().SnapshotId)
+                {
+                    if (const auto OrigSnap = Pkg.findSnapshotInClosure(Orig.OriginSnapshotId); OrigSnap != nullptr)
+                    {
+                        if (const auto* H = OrigSnap->session().findLoadedDeclHeader(hir::DefId{Orig.PrimaryIndex, Orig.SecondaryIndex}); H != nullptr)
+                        {
+                            OrigHdr = H;
+                        }
+                    }
+                }
+                Item.SelectionSpan = extractDeclSelectionSpan(*OrigHdr, InfoPtr);
+                if (!isRangeContainedIn(Item.SelectionSpan, Item.Location.Span))
+                {
+                    Item.SelectionSpan = Item.Location.Span;
+                }
+            }
+            Item.ModulePath = IdOpt->ModulePath;
+            Item.ExpandedOrder = IdOpt->ExpandedOrder;
+            Item.DeclKind = IdOpt->Kind;
+            return Item;
+        }
+
+        bool matchesHierarchyItem(const CanonicalDeclIdentity& Id, const HierarchySymbolItem& Item) noexcept
+        {
+            if (Id.Name != Item.Name)
+            {
+                return false;
+            }
+            if (!Item.ModulePath.empty() && Id.ModulePath != Item.ModulePath)
+            {
+                return false;
+            }
+            if (Item.ExpandedOrder != 0U && Id.ExpandedOrder != 0U && Id.ExpandedOrder != Item.ExpandedOrder)
+            {
+                return false;
+            }
+            return true;
+        }
+
+        hir::DefId resolveVirtualCallDef(const sema::SemaSession& Session, const hir::HirVirtualCallTarget& Target) noexcept
+        {
+            if (Target.InterfaceType.has_value() && Target.InterfaceType->valid())
+            {
+                const auto& IfaceTypeInfo = Session.typeTable().get(*Target.InterfaceType);
+                if (IfaceTypeInfo.NominalDef.valid())
+                {
+                    std::uint32_t CurSlot = 0U;
+                    for (const auto& Hdr : Session.declHeadersInModule(sema::ModuleId{IfaceTypeInfo.NominalDef.ModuleIndex}))
+                    {
+                        if (Hdr.OwnerDef == IfaceTypeInfo.NominalDef && !Hdr.IsStatic && !Hdr.IsSynthesized && isCallableDeclKind(Hdr.Kind))
+                        {
+                            if (CurSlot == Target.SlotIndex)
+                            {
+                                return Hdr.Def;
+                            }
+                            ++CurSlot;
+                        }
+                    }
+                }
+            }
+            if (Target.Receiver != nullptr)
+            {
+                const hir::TypeId RecvNominal = unwrapToNominalType(Session.typeTable(), Target.Receiver->type());
+                if (RecvNominal.valid())
+                {
+                    if (const auto* Hierarchy = Session.findNominalHierarchy(RecvNominal); Hierarchy != nullptr && Target.SlotIndex < Hierarchy->MethodSlots.size())
+                    {
+                        return Hierarchy->MethodSlots[Target.SlotIndex].MethodDef;
+                    }
+                }
+            }
+            return {};
+        }
+    } // namespace
+
+    std::expected<std::vector<DocumentSymbolItem>, QueryCancelStatus> AnalysisSnapshot::documentSymbols(std::string_view CanonicalPath, CancellationToken Cancel) const
+    {
+        if (Cancel.isCancelled())
+        {
+            return std::unexpected(QueryCancelStatus::Cancelled);
+        }
+        std::vector<DocumentSymbolItem> Out;
+        const auto Ctx = lookupFileContext(Data.get(), CanonicalPath);
+        if (Ctx.Info == nullptr || Ctx.Info->Doc.Utf8Text == nullptr)
+        {
+            return Out;
+        }
+
+        if (Ctx.Snapshot != nullptr)
+        {
+            const auto& Session = Ctx.Snapshot->session();
+            struct FlatDeclNode
+            {
+                    hir::DefId Def;
+                    hir::DefId OwnerDef;
+                    DocumentSymbolItem Item;
+            };
+            std::vector<FlatDeclNode> Nodes;
+            std::unordered_map<std::uint64_t, std::size_t> DefToNodeIdx;
+
+            for (std::size_t M = 0U; M < Session.moduleCount(); ++M)
+            {
+                if (Cancel.isCancelled())
+                {
+                    return std::unexpected(QueryCancelStatus::Cancelled);
+                }
+                const sema::ModuleId ModId{static_cast<std::uint32_t>(M)};
+                for (const auto& Hdr : Session.declHeadersInModule(ModId))
+                {
+                    if (Hdr.IsSynthesized || !isOutlineDeclKind(Hdr.Kind) || !Hdr.Origin.Source.valid() || !Hdr.Origin.Span.isValid())
+                    {
+                        continue;
+                    }
+                    const auto Buf = Session.context().sourceManager().findSource(Hdr.Origin.Source);
+                    if (Buf == nullptr || VirtualFileSystem::normalizePath(Buf->name()) != Ctx.Key)
+                    {
+                        continue;
+                    }
+                    DocumentSymbolItem Item;
+                    Item.Name = displayNameForDecl(Session, Hdr);
+                    Item.Detail = makeOutlineDetail(Session, Hdr);
+                    Item.Kind = toSymbolKind(Session, Hdr);
+                    Item.IsDeprecated = (Hdr.DecodedAttrs != nullptr && Hdr.DecodedAttrs->IsDeprecated);
+                    Item.Range = Hdr.Origin.Span;
+                    Item.SelectionRange = extractDeclSelectionSpan(Hdr, Ctx.Info);
+                    if (!isRangeContainedIn(Item.SelectionRange, Item.Range))
+                    {
+                        Item.SelectionRange = Item.Range;
+                    }
+                    DefToNodeIdx[Hdr.Def.packed()] = Nodes.size();
+                    Nodes.push_back(FlatDeclNode{Hdr.Def, Hdr.OwnerDef, std::move(Item)});
+                }
+            }
+
+            // Build parent-child hierarchy via OwnerDef!
+            std::vector<std::vector<std::size_t>> ChildIndices(Nodes.size());
+            std::vector<std::size_t> RootIndices;
+            for (std::size_t I = 0U; I < Nodes.size(); ++I)
+            {
+                const auto OwnerIt = Nodes[I].OwnerDef.valid() ? DefToNodeIdx.find(Nodes[I].OwnerDef.packed()) : DefToNodeIdx.end();
+                if (OwnerIt != DefToNodeIdx.end() && OwnerIt->second != I)
+                {
+                    ChildIndices[OwnerIt->second].push_back(I);
+                }
+                else
+                {
+                    RootIndices.push_back(I);
+                }
+            }
+
+            auto SortByOffset = [&](std::vector<std::size_t>& Indices)
+            {
+                std::sort(Indices.begin(), Indices.end(), [&](std::size_t A, std::size_t B)
+                          {
+                              return Nodes[A].Item.Range.getBegin().getByteOffset() < Nodes[B].Item.Range.getBegin().getByteOffset();
+                          });
+            };
+
+            auto Assemble = [&](this auto&& Self, std::size_t Idx) -> DocumentSymbolItem
+            {
+                DocumentSymbolItem Res = std::move(Nodes[Idx].Item);
+                SortByOffset(ChildIndices[Idx]);
+                Res.Children.reserve(ChildIndices[Idx].size());
+                for (const std::size_t CIdx : ChildIndices[Idx])
+                {
+                    Res.Children.push_back(Self(CIdx));
+                }
+                return Res;
+            };
+
+            SortByOffset(RootIndices);
+            Out.reserve(RootIndices.size());
+            for (const std::size_t RIdx : RootIndices)
+            {
+                Out.push_back(Assemble(RIdx));
+            }
+            if (!Out.empty())
+            {
+                return Out;
+            }
+        }
+
+        // Syntactic AST fallback when semantic snapshot did not produce symbols (e.g. broken file).
+        if (const auto* Tu = findAstRootForFile(Ctx.Snapshot, Ctx.Key); Tu != nullptr)
+        {
+            using namespace frontend::ast;
+            auto BuildAstSymbol = [&](this auto&& Self, const Decl* D) -> std::optional<DocumentSymbolItem>
+            {
+                if (D == nullptr || !D->getSourceRange().isValid())
+                {
+                    return std::nullopt;
+                }
+                DocumentSymbolItem Item;
+                Item.Range = D->getSourceRange();
+                Item.SelectionRange = Item.Range;
+                switch (D->getKind())
+                {
+                case DeclKind::Func:
+                    {
+                        const auto* Fn = cast<FuncDecl>(D);
+                        Item.Name = Fn->Name.isIdentifier() ? std::string(core::NamePool::instance().text(Fn->Name.identifier())) : "func";
+                        Item.Kind = Fn->Slot == DeclSlotKind::TopLevel ? SymbolKind::Function : SymbolKind::Method;
+                        if (isRangeContainedIn(Fn->Name.Span, Item.Range))
+                        {
+                            Item.SelectionRange = Fn->Name.Span;
+                        }
+                        return Item;
+                    }
+                case DeclKind::CompositeType:
+                    {
+                        const auto* CT = cast<CompositeTypeDecl>(D);
+                        Item.Name = CT->Name.isIdentifier() ? std::string(core::NamePool::instance().text(CT->Name.identifier())) : "type";
+                        Item.Kind = CT->TypeKind == CompositeTypeKind::Class ? SymbolKind::Class : (CT->TypeKind == CompositeTypeKind::Enum ? SymbolKind::Enum : SymbolKind::Struct);
+                        if (isRangeContainedIn(CT->Name.Span, Item.Range))
+                        {
+                            Item.SelectionRange = CT->Name.Span;
+                        }
+                        if (CT->Members.has_value())
+                        {
+                            for (const Decl* M : *CT->Members)
+                            {
+                                if (auto Child = Self(M))
+                                {
+                                    Item.Children.push_back(std::move(*Child));
+                                }
+                            }
+                        }
+                        return Item;
+                    }
+                case DeclKind::Interface:
+                    {
+                        const auto* If = cast<InterfaceDecl>(D);
+                        Item.Name = If->Name.isIdentifier() ? std::string(core::NamePool::instance().text(If->Name.identifier())) : "interface";
+                        Item.Kind = SymbolKind::Interface;
+                        if (isRangeContainedIn(If->Name.Span, Item.Range))
+                        {
+                            Item.SelectionRange = If->Name.Span;
+                        }
+                        for (const Decl* M : If->Members)
+                        {
+                            if (auto Child = Self(M))
+                            {
+                                Item.Children.push_back(std::move(*Child));
+                            }
+                        }
+                        return Item;
+                    }
+                case DeclKind::TypeAlias:
+                    {
+                        const auto* TA = cast<TypeAliasDecl>(D);
+                        Item.Name = TA->Name.isIdentifier() ? std::string(core::NamePool::instance().text(TA->Name.identifier())) : "type";
+                        Item.Kind = SymbolKind::Class;
+                        if (isRangeContainedIn(TA->Name.Span, Item.Range))
+                        {
+                            Item.SelectionRange = TA->Name.Span;
+                        }
+                        return Item;
+                    }
+                case DeclKind::Extend:
+                    {
+                        const auto* Ext = cast<ExtendDecl>(D);
+                        Item.Name = "extend";
+                        Item.Kind = SymbolKind::Module;
+                        for (const Decl* M : Ext->Members)
+                        {
+                            if (auto Child = Self(M))
+                            {
+                                Item.Children.push_back(std::move(*Child));
+                            }
+                        }
+                        return Item;
+                    }
+                case DeclKind::Var:
+                    {
+                        const auto* V = cast<VarDecl>(D);
+                        if (!V->Bindings.empty() && V->Bindings.front().Target != nullptr && V->Bindings.front().Target->name() != nullptr && V->Bindings.front().Target->name()->isIdentifier())
+                        {
+                            const auto* Nm = V->Bindings.front().Target->name();
+                            Item.Name = std::string(core::NamePool::instance().text(Nm->identifier()));
+                            Item.Kind = V->Slot == DeclSlotKind::TypeMember ? SymbolKind::Field : (V->Mutability == MutabilityKind::Const ? SymbolKind::Constant : SymbolKind::Variable);
+                            if (isRangeContainedIn(Nm->Span, Item.Range))
+                            {
+                                Item.SelectionRange = Nm->Span;
+                            }
+                            return Item;
+                        }
+                        return std::nullopt;
+                    }
+                default:
+                    return std::nullopt;
+                }
+            };
+            for (const Decl* Top : Tu->Items)
+            {
+                if (auto Sym = BuildAstSymbol(Top))
+                {
+                    Out.push_back(std::move(*Sym));
+                }
+            }
+        }
+        return Out;
+    }
+
+    std::expected<std::vector<WorkspaceSymbolItem>, QueryCancelStatus> AnalysisSnapshot::workspaceSymbols(std::string_view Query, CancellationToken Cancel) const
+    {
+        if (Cancel.isCancelled())
+        {
+            return std::unexpected(QueryCancelStatus::Cancelled);
+        }
+        std::vector<WorkspaceSymbolItem> Out;
+        if (Data == nullptr)
+        {
+            return Out;
+        }
+
+        struct ScoredSymbol
+        {
+                int Score = 0;
+                WorkspaceSymbolItem Item;
+        };
+        std::vector<ScoredSymbol> Matches;
+        std::set<std::tuple<std::string, std::uint32_t, std::string>> Seen;
+
+        for (const std::string& PkgName : Data->PackageOrder)
+        {
+            if (Cancel.isCancelled())
+            {
+                return std::unexpected(QueryCancelStatus::Cancelled);
+            }
+            const auto EIt = Data->PackagesByName.find(PkgName);
+            if (EIt == Data->PackagesByName.end() || EIt->second.Outcome.Snapshot == nullptr)
+            {
+                continue;
+            }
+            const auto& Pkg = *EIt->second.Outcome.Snapshot;
+            const auto& Session = Pkg.session();
+            for (std::size_t M = 0U; M < Session.moduleCount(); ++M)
+            {
+                const sema::ModuleId ModId{static_cast<std::uint32_t>(M)};
+                const auto* SrcMod = Session.getSourceModule(ModId);
+                if (SrcMod == nullptr)
+                {
+                    continue;
+                }
+                const std::string ModPath(SrcMod->canonicalPath());
+                for (const auto& Hdr : Session.declHeadersInModule(ModId))
+                {
+                    if (Hdr.IsSynthesized || Hdr.Kind == sema::SemDeclKind::Extend || !isOutlineDeclKind(Hdr.Kind) || Hdr.Name == core::NAME_None || !Hdr.Origin.Source.valid())
+                    {
+                        continue;
+                    }
+                    const std::string_view NameView = core::NamePool::instance().text(Hdr.Name);
+                    const auto Score = scoreWorkspaceSymbolQuery(NameView, Query);
+                    if (!Score.has_value())
+                    {
+                        continue;
+                    }
+                    const auto LocOpt = resolveDeclFileLocation(Session, Hdr);
+                    if (!LocOpt || LocOpt->IsFromMetadataWithoutSource)
+                    {
+                        continue;
+                    }
+                    const std::uint32_t BeginOff = static_cast<std::uint32_t>(LocOpt->Span.getBegin().getByteOffset());
+                    if (!Seen.emplace(LocOpt->CanonicalPath, BeginOff, std::string(NameView)).second)
+                    {
+                        continue;
+                    }
+                    WorkspaceSymbolItem Item;
+                    Item.Name = std::string(NameView);
+                    Item.Kind = toSymbolKind(Session, Hdr);
+                    Item.IsDeprecated = (Hdr.DecodedAttrs != nullptr && Hdr.DecodedAttrs->IsDeprecated);
+                    Item.ContainerName = ModPath;
+                    if (Hdr.OwnerDef.valid())
+                    {
+                        if (const auto* OwnerHdr = Session.findLoadedDeclHeader(Hdr.OwnerDef); OwnerHdr != nullptr && OwnerHdr->Name != core::NAME_None)
+                        {
+                            if (!Item.ContainerName.empty())
+                            {
+                                Item.ContainerName.append("::");
+                            }
+                            Item.ContainerName.append(core::NamePool::instance().text(OwnerHdr->Name));
+                        }
+                    }
+                    Item.Location = *LocOpt;
+                    const FilePreprocInfo* InfoPtr = nullptr;
+                    if (const auto FIt = Data->FileInfo.find(LocOpt->CanonicalPath); FIt != Data->FileInfo.end())
+                    {
+                        InfoPtr = &FIt->second;
+                    }
+                    Item.Location.Span = extractDeclSelectionSpan(Hdr, InfoPtr);
+                    Matches.push_back(ScoredSymbol{*Score, std::move(Item)});
+                }
+            }
+        }
+
+        std::sort(Matches.begin(), Matches.end(), [](const ScoredSymbol& A, const ScoredSymbol& B)
+                  {
+                      if (A.Score != B.Score)
+                      {
+                          return A.Score < B.Score;
+                      }
+                      if (A.Item.Name != B.Item.Name)
+                      {
+                          return A.Item.Name < B.Item.Name;
+                      }
+                      return A.Item.Location.CanonicalPath < B.Item.Location.CanonicalPath;
+                  });
+
+        constexpr std::size_t MaxWorkspaceSymbols = 500U;
+        const std::size_t Count = std::min(Matches.size(), MaxWorkspaceSymbols);
+        Out.reserve(Count);
+        for (std::size_t I = 0U; I < Count; ++I)
+        {
+            Out.push_back(std::move(Matches[I].Item));
+        }
+        return Out;
+    }
+
+    std::expected<std::vector<FoldingRangeItem>, QueryCancelStatus> AnalysisSnapshot::foldingRanges(std::string_view CanonicalPath, CancellationToken Cancel) const
+    {
+        if (Cancel.isCancelled())
+        {
+            return std::unexpected(QueryCancelStatus::Cancelled);
+        }
+        std::vector<FoldingRangeItem> Out;
+        const auto Ctx = lookupFileContext(Data.get(), CanonicalPath);
+        if (Ctx.Info == nullptr || Ctx.Info->Doc.Utf8Text == nullptr)
+        {
+            return Out;
+        }
+        const auto& Info = *Ctx.Info;
+        const std::string& Text = *Info.Doc.Utf8Text;
+
+        // 1. Balanced delimiter pairs (`{ ... }`, `[ ... ]`, `( ... )`) and `#if ... #endif` directive blocks.
+        std::vector<std::uint32_t> BraceStack;
+        std::vector<std::uint32_t> BracketStack;
+        std::vector<std::uint32_t> ParenStack;
+        std::vector<std::uint32_t> PreprocStack;
+
+        for (const auto& Tok : Info.RawTokens)
+        {
+            if (Cancel.isCancelled())
+            {
+                return std::unexpected(QueryCancelStatus::Cancelled);
+            }
+            using TK = frontend::tokenizer::TokenKind;
+            const std::uint32_t B = static_cast<std::uint32_t>(Tok.Span.getBegin().getByteOffset());
+            const std::uint32_t E = static_cast<std::uint32_t>(Tok.Span.getEnd().getByteOffset());
+            switch (Tok.Kind)
+            {
+            case TK::LBrace:
+                BraceStack.push_back(B);
+                break;
+            case TK::RBrace:
+                if (!BraceStack.empty())
+                {
+                    Out.push_back(FoldingRangeItem{FoldingRangeItem::Kind::Region, core::SourceRange(core::SourceLocation::fromByteOffset(BraceStack.back()), core::SourceLocation::fromByteOffset(E))});
+                    BraceStack.pop_back();
+                }
+                break;
+            case TK::LBracket:
+                BracketStack.push_back(B);
+                break;
+            case TK::RBracket:
+                if (!BracketStack.empty())
+                {
+                    Out.push_back(FoldingRangeItem{FoldingRangeItem::Kind::Region, core::SourceRange(core::SourceLocation::fromByteOffset(BracketStack.back()), core::SourceLocation::fromByteOffset(E))});
+                    BracketStack.pop_back();
+                }
+                break;
+            case TK::LParen:
+                ParenStack.push_back(B);
+                break;
+            case TK::RParen:
+                if (!ParenStack.empty())
+                {
+                    Out.push_back(FoldingRangeItem{FoldingRangeItem::Kind::Region, core::SourceRange(core::SourceLocation::fromByteOffset(ParenStack.back()), core::SourceLocation::fromByteOffset(E))});
+                    ParenStack.pop_back();
+                }
+                break;
+            case TK::HashIf:
+                PreprocStack.push_back(B);
+                break;
+            case TK::HashElif:
+            case TK::HashElse:
+                if (!PreprocStack.empty())
+                {
+                    if (B > PreprocStack.back())
+                    {
+                        Out.push_back(FoldingRangeItem{FoldingRangeItem::Kind::Region, core::SourceRange(core::SourceLocation::fromByteOffset(PreprocStack.back()), core::SourceLocation::fromByteOffset(B))});
+                    }
+                    PreprocStack.back() = B;
+                }
+                break;
+            case TK::HashEndif:
+                if (!PreprocStack.empty())
+                {
+                    Out.push_back(FoldingRangeItem{FoldingRangeItem::Kind::Region, core::SourceRange(core::SourceLocation::fromByteOffset(PreprocStack.back()), core::SourceLocation::fromByteOffset(E))});
+                    PreprocStack.pop_back();
+                }
+                break;
+            default:
+                break;
+            }
+        }
+
+        // 2. Inactive preprocessor ranges from the preprocessor pass.
+        for (const auto& R : Info.InactiveRanges)
+        {
+            if (R.isValid())
+            {
+                Out.push_back(FoldingRangeItem{FoldingRangeItem::Kind::Region, R});
+            }
+        }
+
+        // 3. Multi-line block comments and consecutive line comment runs (`//` / `///`).
+        auto HasNewlineBetween = [&](std::size_t Start, std::size_t End) -> std::size_t
+        {
+            std::size_t Newlines = 0U;
+            const std::size_t Limit = std::min(End, Text.size());
+            for (std::size_t I = Start; I < Limit; ++I)
+            {
+                if (Text[I] == '\n')
+                {
+                    ++Newlines;
+                }
+                else if (Text[I] == '\r')
+                {
+                    ++Newlines;
+                    if (I + 1U < Limit && Text[I + 1U] == '\n')
+                    {
+                        ++I;
+                    }
+                }
+                else if (Text[I] != ' ' && Text[I] != '\t')
+                {
+                    return 999U;
+                }
+            }
+            return Newlines;
+        };
+
+        std::optional<core::SourceRange> LineCommentRun;
+        std::size_t LineCommentCount = 0U;
+        auto FlushCommentRun = [&]()
+        {
+            if (LineCommentRun.has_value() && LineCommentCount >= 2U)
+            {
+                Out.push_back(FoldingRangeItem{FoldingRangeItem::Kind::Comment, *LineCommentRun});
+            }
+            LineCommentRun.reset();
+            LineCommentCount = 0U;
+        };
+
+        for (const auto& Tr : Info.Trivia)
+        {
+            if (Tr.Kind == frontend::tokenizer::TriviaKind::BlockComment && Tr.Span.isValid())
+            {
+                FlushCommentRun();
+                Out.push_back(FoldingRangeItem{FoldingRangeItem::Kind::Comment, Tr.Span});
+            }
+            else if (Tr.Kind == frontend::tokenizer::TriviaKind::LineComment && Tr.Span.isValid())
+            {
+                if (LineCommentRun.has_value() && HasNewlineBetween(LineCommentRun->getEnd().getByteOffset(), Tr.Span.getBegin().getByteOffset()) <= 1U)
+                {
+                    LineCommentRun = core::SourceRange(LineCommentRun->getBegin(), Tr.Span.getEnd());
+                    ++LineCommentCount;
+                }
+                else
+                {
+                    FlushCommentRun();
+                    LineCommentRun = Tr.Span;
+                    LineCommentCount = 1U;
+                }
+            }
+        }
+        FlushCommentRun();
+
+        // 4. Consecutive import declaration groups (`import ...;` / `from ... import ...;`).
+        if (const auto* Tu = findAstRootForFile(Ctx.Snapshot, Ctx.Key); Tu != nullptr)
+        {
+            std::optional<core::SourceRange> ImportRun;
+            std::size_t ImportCount = 0U;
+            auto FlushImportRun = [&]()
+            {
+                if (ImportRun.has_value() && ImportCount >= 2U)
+                {
+                    Out.push_back(FoldingRangeItem{FoldingRangeItem::Kind::Imports, *ImportRun});
+                }
+                ImportRun.reset();
+                ImportCount = 0U;
+            };
+            for (const frontend::ast::Decl* D : Tu->Items)
+            {
+                if (D != nullptr && (D->getKind() == frontend::ast::DeclKind::DirectImport || D->getKind() == frontend::ast::DeclKind::FromImport))
+                {
+                    if (!ImportRun.has_value())
+                    {
+                        ImportRun = D->getSourceRange();
+                        ImportCount = 1U;
+                    }
+                    else
+                    {
+                        ImportRun = core::SourceRange(ImportRun->getBegin(), D->getSourceRange().getEnd());
+                        ++ImportCount;
+                    }
+                }
+                else
+                {
+                    FlushImportRun();
+                }
+            }
+            FlushImportRun();
+        }
+
+        std::sort(Out.begin(), Out.end(), [](const FoldingRangeItem& A, const FoldingRangeItem& B)
+                  {
+                      const std::size_t AB = A.Span.getBegin().getByteOffset();
+                      const std::size_t BB = B.Span.getBegin().getByteOffset();
+                      if (AB != BB)
+                      {
+                          return AB < BB;
+                      }
+                      return A.Span.getEnd().getByteOffset() > B.Span.getEnd().getByteOffset();
+                  });
+        return Out;
+    }
+
+    std::expected<std::vector<DocumentHighlightItem>, QueryCancelStatus> AnalysisSnapshot::documentHighlights(const FilePosition& Pos, CancellationToken Cancel) const
+    {
+        if (Cancel.isCancelled())
+        {
+            return std::unexpected(QueryCancelStatus::Cancelled);
+        }
+        std::vector<DocumentHighlightItem> Out;
+        const auto Ctx = lookupFileContext(Data.get(), Pos.CanonicalPath);
+        if (Ctx.Info == nullptr || Ctx.Snapshot == nullptr || Ctx.Info->Doc.Utf8Text == nullptr)
+        {
+            return Out;
+        }
+        const auto& Pkg = *Ctx.Snapshot;
+        const auto& Info = *Ctx.Info;
+        const std::string& Text = *Info.Doc.Utf8Text;
+
+        const auto Defs = resolveDefsAtPosition(Pkg, Info, Pos.ByteOffset);
+        if (Defs.empty())
+        {
+            return Out;
+        }
+        const auto TargetId = resolveOriginDeclIdentity(Pkg, Defs.front());
+        if (!TargetId || TargetId->Name.empty())
+        {
+            return Out;
+        }
+
+        // If cursor is on a local variable or parameter inside a function body, disambiguate shadowed slots via HIR!
+        const bool IsLocal = (TargetId->Kind == sema::SemDeclKind::LocalVar || TargetId->Kind == sema::SemDeclKind::Param);
+        std::optional<core::SourceRange> TargetSlotDeclSpan;
+        if (IsLocal)
+        {
+            TargetSlotDeclSpan = findHirSlotRefDeclSpan(Pkg, Ctx.Key, Pos.ByteOffset);
+            if (!TargetSlotDeclSpan.has_value())
+            {
+                TargetSlotDeclSpan = TargetId->DeclSpan;
+            }
+        }
+
+        std::set<std::pair<std::uint32_t, std::uint32_t>> Seen;
+        for (std::size_t I = 0U; I < Info.RawTokens.size(); ++I)
+        {
+            if (Cancel.isCancelled())
+            {
+                return std::unexpected(QueryCancelStatus::Cancelled);
+            }
+            const auto& Tok = Info.RawTokens[I];
+            if (Tok.Kind != frontend::tokenizer::TokenKind::Identifier)
+            {
+                continue;
+            }
+            const std::uint32_t B = static_cast<std::uint32_t>(Tok.Span.getBegin().getByteOffset());
+            const std::uint32_t E = static_cast<std::uint32_t>(Tok.Span.getEnd().getByteOffset());
+            if (E > Text.size() || std::string_view(Text).substr(B, E - B) != TargetId->Name)
+            {
+                continue;
+            }
+            const auto CandDefs = resolveDefsAtPosition(Pkg, Info, B);
+            bool Matches = false;
+            for (const hir::DefId CDef : CandDefs)
+            {
+                const auto CId = resolveOriginDeclIdentity(Pkg, CDef);
+                if (CId && CId->matches(*TargetId))
+                {
+                    Matches = true;
+                    break;
+                }
+            }
+            if (!Matches)
+            {
+                continue;
+            }
+            if (IsLocal && TargetSlotDeclSpan.has_value())
+            {
+                const auto RefSlot = findHirSlotRefDeclSpan(Pkg, Ctx.Key, B);
+                const bool IsDeclToken = spanContains(*TargetSlotDeclSpan, B);
+                if (!IsDeclToken && RefSlot.has_value() && *RefSlot != *TargetSlotDeclSpan)
+                {
+                    continue;
+                }
+            }
+            if (!Seen.emplace(B, E).second)
+            {
+                continue;
+            }
+
+            // Classify Write vs Read: declaration site of a variable/field/param or LHS of assignment (`=` / `+=` / ...).
+            bool IsWrite = false;
+            const bool IsDeclSite = (Ctx.Key == TargetId->DeclSourcePath && spanContains(TargetId->DeclSpan, B));
+            if (IsDeclSite && (TargetId->Kind == sema::SemDeclKind::LocalVar || TargetId->Kind == sema::SemDeclKind::GlobalVar || TargetId->Kind == sema::SemDeclKind::Field || TargetId->Kind == sema::SemDeclKind::StaticField || TargetId->Kind == sema::SemDeclKind::Param))
+            {
+                IsWrite = true;
+            }
+            else if (I + 1U < Info.RawTokens.size() && isAssignmentToken(Info.RawTokens[I + 1U].Kind))
+            {
+                IsWrite = true;
+            }
+            else if (I >= 1U && (Info.RawTokens[I - 1U].Kind == frontend::tokenizer::TokenKind::KwVar || Info.RawTokens[I - 1U].Kind == frontend::tokenizer::TokenKind::KwConst))
+            {
+                IsWrite = true;
+            }
+
+            Out.push_back(DocumentHighlightItem{Tok.Span, IsWrite ? DocumentHighlightItem::Kind::Write : DocumentHighlightItem::Kind::Read});
+        }
+        return Out;
+    }
+
+    std::expected<std::vector<SelectionRangeChain>, QueryCancelStatus> AnalysisSnapshot::selectionRanges(std::string_view CanonicalPath, std::span<const std::uint32_t> ByteOffsets, CancellationToken Cancel) const
+    {
+        if (Cancel.isCancelled())
+        {
+            return std::unexpected(QueryCancelStatus::Cancelled);
+        }
+        std::vector<SelectionRangeChain> Out;
+        Out.reserve(ByteOffsets.size());
+        const auto Ctx = lookupFileContext(Data.get(), CanonicalPath);
+        if (Ctx.Info == nullptr || Ctx.Info->Doc.Utf8Text == nullptr)
+        {
+            return Out;
+        }
+        const auto& Info = *Ctx.Info;
+        const std::string& Text = *Info.Doc.Utf8Text;
+        const core::SourceRange FullDocSpan(core::SourceLocation::fromByteOffset(0U), core::SourceLocation::fromByteOffset(static_cast<std::uint32_t>(Text.size())));
+        const frontend::ast::TranslationUnit* AstRoot = findAstRootForFile(Ctx.Snapshot, Ctx.Key);
+
+        // Precompute balanced delimiter pair spans from RawTokens as resilient fallback / complement.
+        std::vector<core::SourceRange> DelimSpans;
+        std::vector<std::uint32_t> BraceStack;
+        std::vector<std::uint32_t> BracketStack;
+        std::vector<std::uint32_t> ParenStack;
+        for (const auto& Tok : Info.RawTokens)
+        {
+            using TK = frontend::tokenizer::TokenKind;
+            const std::uint32_t B = static_cast<std::uint32_t>(Tok.Span.getBegin().getByteOffset());
+            const std::uint32_t E = static_cast<std::uint32_t>(Tok.Span.getEnd().getByteOffset());
+            if (Tok.Kind == TK::LBrace)
+            {
+                BraceStack.push_back(B);
+            }
+            else if (Tok.Kind == TK::RBrace && !BraceStack.empty())
+            {
+                DelimSpans.push_back(core::SourceRange(core::SourceLocation::fromByteOffset(BraceStack.back()), core::SourceLocation::fromByteOffset(E)));
+                BraceStack.pop_back();
+            }
+            else if (Tok.Kind == TK::LBracket)
+            {
+                BracketStack.push_back(B);
+            }
+            else if (Tok.Kind == TK::RBracket && !BracketStack.empty())
+            {
+                DelimSpans.push_back(core::SourceRange(core::SourceLocation::fromByteOffset(BracketStack.back()), core::SourceLocation::fromByteOffset(E)));
+                BracketStack.pop_back();
+            }
+            else if (Tok.Kind == TK::LParen)
+            {
+                ParenStack.push_back(B);
+            }
+            else if (Tok.Kind == TK::RParen && !ParenStack.empty())
+            {
+                DelimSpans.push_back(core::SourceRange(core::SourceLocation::fromByteOffset(ParenStack.back()), core::SourceLocation::fromByteOffset(E)));
+                ParenStack.pop_back();
+            }
+        }
+
+        for (const std::uint32_t Offset : ByteOffsets)
+        {
+            if (Cancel.isCancelled())
+            {
+                return std::unexpected(QueryCancelStatus::Cancelled);
+            }
+            std::vector<core::SourceRange> Candidates;
+            if (const auto Tok = findTokenAt(Info, Offset); Tok.has_value() && Tok->Span.isValid())
+            {
+                Candidates.push_back(Tok->Span);
+            }
+            if (AstRoot != nullptr)
+            {
+                collectAstRangesContaining(*AstRoot, Offset, Candidates);
+            }
+            for (const auto& DS : DelimSpans)
+            {
+                if (spanContains(DS, Offset))
+                {
+                    Candidates.push_back(DS);
+                }
+            }
+            Candidates.push_back(FullDocSpan);
+
+            // Sort from smallest (innermost) to largest (outermost), then filter to a strictly nested chain!
+            std::sort(Candidates.begin(), Candidates.end(), [](core::SourceRange A, core::SourceRange B)
+                      {
+                          const std::size_t ALen = A.getEnd().getByteOffset() - A.getBegin().getByteOffset();
+                          const std::size_t BLen = B.getEnd().getByteOffset() - B.getBegin().getByteOffset();
+                          if (ALen != BLen)
+                          {
+                              return ALen < BLen;
+                          }
+                          return A.getBegin().getByteOffset() < B.getBegin().getByteOffset();
+                      });
+
+            SelectionRangeChain Chain;
+            for (const auto& R : Candidates)
+            {
+                if (!R.isValid())
+                {
+                    continue;
+                }
+                if (Chain.Ranges.empty())
+                {
+                    Chain.Ranges.push_back(R);
+                }
+                else
+                {
+                    const auto& Prev = Chain.Ranges.back();
+                    if (R == Prev)
+                    {
+                        continue;
+                    }
+                    if (isRangeContainedIn(Prev, R))
+                    {
+                        Chain.Ranges.push_back(R);
+                    }
+                }
+            }
+            if (Chain.Ranges.empty())
+            {
+                Chain.Ranges.push_back(FullDocSpan);
+            }
+            Out.push_back(std::move(Chain));
+        }
+        return Out;
+    }
+
+    std::expected<std::vector<FileLocation>, QueryCancelStatus> AnalysisSnapshot::gotoTypeDefinition(const FilePosition& Pos, CancellationToken Cancel) const
+    {
+        if (Cancel.isCancelled())
+        {
+            return std::unexpected(QueryCancelStatus::Cancelled);
+        }
+        std::vector<FileLocation> Out;
+        const auto Ctx = lookupFileContext(Data.get(), Pos.CanonicalPath);
+        if (Ctx.Info == nullptr || Ctx.Snapshot == nullptr)
+        {
+            return Out;
+        }
+        const auto& Pkg = *Ctx.Snapshot;
+        const auto& Session = Pkg.session();
+
+        const auto Defs = resolveDefsAtPosition(Pkg, *Ctx.Info, Pos.ByteOffset);
+        if (Defs.empty())
+        {
+            return Out;
+        }
+
+        std::set<std::tuple<std::string, std::uint32_t, std::uint32_t>> Seen;
+        for (const hir::DefId Def : Defs)
+        {
+            const auto* Hdr = Session.findLoadedDeclHeader(Def);
+            if (Hdr == nullptr)
+            {
+                continue;
+            }
+            hir::TypeId TargetType;
+            if (const auto Nom = Session.typeTable().findNominal(Def); Nom.has_value())
+            {
+                TargetType = *Nom;
+            }
+            else if (const auto* Var = Session.findVarDetail(Def); Var != nullptr)
+            {
+                TargetType = Var->Type;
+            }
+            else if (const auto* Alias = Session.findTypeAliasDetail(Def); Alias != nullptr)
+            {
+                TargetType = Alias->ResolvedTargetType;
+            }
+            else if (const auto* Fn = Session.findFunctionDetail(Def); Fn != nullptr)
+            {
+                TargetType = Fn->Signature.CanonicalSig.ReturnType;
+            }
+            else if (Hdr->Kind == sema::SemDeclKind::LocalVar || Hdr->Kind == sema::SemDeclKind::Param)
+            {
+                if (const hir::HirFuncBody* Body = findEnclosingFunction(Pkg, Ctx.Key, Pos.ByteOffset); Body != nullptr)
+                {
+                    for (const auto& Slot : Body->LocalSlots)
+                    {
+                        if (Slot.Name == Hdr->Name && Slot.Type.valid())
+                        {
+                            TargetType = Slot.Type;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            const hir::TypeId NominalType = unwrapToNominalType(Session.typeTable(), TargetType);
+            if (!NominalType.valid())
+            {
+                continue;
+            }
+            const hir::DefId NominalDef = Session.typeTable().get(NominalType).NominalDef;
+            if (!NominalDef.valid())
+            {
+                continue;
+            }
+            if (auto Loc = resolveOriginDeclLocation(Pkg, NominalDef); Loc.has_value())
+            {
+                const std::uint32_t B = static_cast<std::uint32_t>(Loc->Span.getBegin().getByteOffset());
+                const std::uint32_t E = static_cast<std::uint32_t>(Loc->Span.getEnd().getByteOffset());
+                if (Seen.emplace(Loc->CanonicalPath, B, E).second)
+                {
+                    Out.push_back(std::move(*Loc));
+                }
+            }
+        }
+        return Out;
+    }
+
+    std::expected<std::vector<FileLocation>, QueryCancelStatus> AnalysisSnapshot::gotoImplementation(const FilePosition& Pos, CancellationToken Cancel) const
+    {
+        if (Cancel.isCancelled())
+        {
+            return std::unexpected(QueryCancelStatus::Cancelled);
+        }
+        std::vector<FileLocation> Out;
+        const auto Ctx = lookupFileContext(Data.get(), Pos.CanonicalPath);
+        if (Ctx.Info == nullptr || Ctx.Snapshot == nullptr)
+        {
+            return Out;
+        }
+        const auto& OriginPkg = *Ctx.Snapshot;
+        const auto Defs = resolveDefsAtPosition(OriginPkg, *Ctx.Info, Pos.ByteOffset);
+        if (Defs.empty())
+        {
+            return Out;
+        }
+        const auto TargetId = resolveOriginDeclIdentity(OriginPkg, Defs.front());
+        if (!TargetId)
+        {
+            return Out;
+        }
+        const auto* OriginHdr = OriginPkg.session().findLoadedDeclHeader(Defs.front());
+        if (OriginHdr == nullptr)
+        {
+            return Out;
+        }
+        std::optional<CanonicalDeclIdentity> TargetOwnerId;
+        if (OriginHdr->OwnerDef.valid())
+        {
+            TargetOwnerId = resolveOriginDeclIdentity(OriginPkg, OriginHdr->OwnerDef);
+        }
+
+        std::set<std::tuple<std::string, std::uint32_t, std::uint32_t>> Seen;
+        auto EmitDef = [&](const workspace::CheckedPackage& Pkg, hir::DefId Def)
+        {
+            if (auto Loc = resolveOriginDeclLocation(Pkg, Def); Loc.has_value())
+            {
+                const std::uint32_t B = static_cast<std::uint32_t>(Loc->Span.getBegin().getByteOffset());
+                const std::uint32_t E = static_cast<std::uint32_t>(Loc->Span.getEnd().getByteOffset());
+                if (Seen.emplace(Loc->CanonicalPath, B, E).second)
+                {
+                    Out.push_back(std::move(*Loc));
+                }
+            }
+        };
+
+        for (const std::string& PkgName : Data->PackageOrder)
+        {
+            if (Cancel.isCancelled())
+            {
+                return std::unexpected(QueryCancelStatus::Cancelled);
+            }
+            const auto EIt = Data->PackagesByName.find(PkgName);
+            if (EIt == Data->PackagesByName.end() || EIt->second.Outcome.Snapshot == nullptr)
+            {
+                continue;
+            }
+            const auto& Pkg = *EIt->second.Outcome.Snapshot;
+            const auto& Session = Pkg.session();
+
+            // Locate matching DefId(s) in this package's session.
+            hir::DefId TargetDefInPkg;
+            hir::DefId TargetOwnerDefInPkg;
+            for (std::size_t M = 0U; M < Session.moduleCount(); ++M)
+            {
+                for (const auto& Hdr : Session.declHeadersInModule(sema::ModuleId{static_cast<std::uint32_t>(M)}))
+                {
+                    if (!TargetDefInPkg.valid())
+                    {
+                        if (const auto CId = resolveOriginDeclIdentity(Pkg, Hdr.Def); CId && CId->matches(*TargetId))
+                        {
+                            TargetDefInPkg = Hdr.Def;
+                        }
+                    }
+                    if (TargetOwnerId.has_value() && !TargetOwnerDefInPkg.valid())
+                    {
+                        if (const auto OId = resolveOriginDeclIdentity(Pkg, Hdr.Def); OId && OId->matches(*TargetOwnerId))
+                        {
+                            TargetOwnerDefInPkg = Hdr.Def;
+                        }
+                    }
+                }
+            }
+            if (!TargetDefInPkg.valid())
+            {
+                continue;
+            }
+
+            if (TargetId->Kind == sema::SemDeclKind::Interface || TargetId->Kind == sema::SemDeclKind::Class)
+            {
+                const auto TargetType = Session.typeTable().findNominal(TargetDefInPkg);
+                if (!TargetType.has_value())
+                {
+                    continue;
+                }
+                for (std::size_t M = 0U; M < Session.moduleCount(); ++M)
+                {
+                    for (const auto& Hdr : Session.declHeadersInModule(sema::ModuleId{static_cast<std::uint32_t>(M)}))
+                    {
+                        if (!isNominalDeclKind(Hdr.Kind) || Hdr.Def == TargetDefInPkg)
+                        {
+                            continue;
+                        }
+                        const auto CandType = Session.typeTable().findNominal(Hdr.Def);
+                        if (!CandType.has_value() || *CandType == *TargetType)
+                        {
+                            continue;
+                        }
+                        if (TargetId->Kind == sema::SemDeclKind::Interface)
+                        {
+                            if (Session.implementsInterface(*CandType, *TargetType))
+                            {
+                                EmitDef(Pkg, Hdr.Def);
+                            }
+                        }
+                        else
+                        {
+                            if (Session.isDerivedOrSameClass(*CandType, *TargetType))
+                            {
+                                EmitDef(Pkg, Hdr.Def);
+                            }
+                        }
+                    }
+                }
+            }
+            else if (isCallableDeclKind(TargetId->Kind) && TargetOwnerDefInPkg.valid())
+            {
+                const auto OwnerType = Session.typeTable().findNominal(TargetOwnerDefInPkg);
+                const auto* OwnerHdr = Session.findLoadedDeclHeader(TargetOwnerDefInPkg);
+                if (!OwnerType.has_value() || OwnerHdr == nullptr)
+                {
+                    continue;
+                }
+                for (std::size_t M = 0U; M < Session.moduleCount(); ++M)
+                {
+                    for (const auto& Hdr : Session.declHeadersInModule(sema::ModuleId{static_cast<std::uint32_t>(M)}))
+                    {
+                        if (!isNominalDeclKind(Hdr.Kind) || Hdr.Def == TargetOwnerDefInPkg)
+                        {
+                            continue;
+                        }
+                        const auto CandType = Session.typeTable().findNominal(Hdr.Def);
+                        if (!CandType.has_value())
+                        {
+                            continue;
+                        }
+                        const auto* Hierarchy = Session.findNominalHierarchy(*CandType);
+                        if (Hierarchy == nullptr)
+                        {
+                            continue;
+                        }
+                        if (OwnerHdr->Kind == sema::SemDeclKind::Interface)
+                        {
+                            if (const auto BIt = Hierarchy->InterfaceBindings.find(*OwnerType); BIt != Hierarchy->InterfaceBindings.end())
+                            {
+                                for (const auto& Binding : BIt->second)
+                                {
+                                    if (Binding.Requirement.MethodDef == TargetDefInPkg && Binding.BoundImpl.valid() && Binding.BoundImpl.MethodDef != TargetDefInPkg)
+                                    {
+                                        EmitDef(Pkg, Binding.BoundImpl.MethodDef);
+                                    }
+                                }
+                            }
+                        }
+                        else if (OwnerHdr->Kind == sema::SemDeclKind::Class && Session.isDerivedOrSameClass(*CandType, *OwnerType))
+                        {
+                            for (const auto& MHdr : Session.declHeadersInModule(sema::ModuleId{Hdr.Def.ModuleIndex}))
+                            {
+                                if (MHdr.OwnerDef == Hdr.Def && MHdr.Def != TargetDefInPkg && isCallableDeclKind(MHdr.Kind) && MHdr.Name != core::NAME_None && core::NamePool::instance().text(MHdr.Name) == TargetId->Name)
+                                {
+                                    EmitDef(Pkg, MHdr.Def);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return Out;
+    }
+
+    std::expected<std::vector<HierarchySymbolItem>, QueryCancelStatus> AnalysisSnapshot::prepareTypeHierarchy(const FilePosition& Pos, CancellationToken Cancel) const
+    {
+        if (Cancel.isCancelled())
+        {
+            return std::unexpected(QueryCancelStatus::Cancelled);
+        }
+        std::vector<HierarchySymbolItem> Out;
+        const auto Ctx = lookupFileContext(Data.get(), Pos.CanonicalPath);
+        if (Ctx.Info == nullptr || Ctx.Snapshot == nullptr)
+        {
+            return Out;
+        }
+        const auto& Pkg = *Ctx.Snapshot;
+        const auto& Session = Pkg.session();
+        const auto Defs = resolveDefsAtPosition(Pkg, *Ctx.Info, Pos.ByteOffset);
+        if (Defs.empty())
+        {
+            return Out;
+        }
+        hir::DefId TargetDef = Defs.front();
+        const auto* Hdr = Session.findLoadedDeclHeader(TargetDef);
+        if (Hdr == nullptr)
+        {
+            return Out;
+        }
+        if (Hdr->Kind == sema::SemDeclKind::TypeAlias)
+        {
+            if (const auto* Alias = Session.findTypeAliasDetail(TargetDef); Alias != nullptr)
+            {
+                const hir::TypeId NomType = unwrapToNominalType(Session.typeTable(), Alias->ResolvedTargetType);
+                if (NomType.valid())
+                {
+                    TargetDef = Session.typeTable().get(NomType).NominalDef;
+                    Hdr = Session.findLoadedDeclHeader(TargetDef);
+                }
+            }
+        }
+        if (Hdr == nullptr || !isNominalDeclKind(Hdr->Kind))
+        {
+            return Out;
+        }
+        if (auto Item = makeHierarchyItem(Data.get(), Pkg, TargetDef))
+        {
+            Out.push_back(std::move(*Item));
+        }
+        return Out;
+    }
+
+    std::expected<std::vector<HierarchySymbolItem>, QueryCancelStatus> AnalysisSnapshot::typeHierarchySupertypes(const HierarchySymbolItem& Item, CancellationToken Cancel) const
+    {
+        if (Cancel.isCancelled())
+        {
+            return std::unexpected(QueryCancelStatus::Cancelled);
+        }
+        std::vector<HierarchySymbolItem> Out;
+        if (Data == nullptr || Item.Name.empty())
+        {
+            return Out;
+        }
+        std::set<std::tuple<std::string, std::string, std::uint32_t>> Seen;
+
+        for (const std::string& PkgName : Data->PackageOrder)
+        {
+            if (Cancel.isCancelled())
+            {
+                return std::unexpected(QueryCancelStatus::Cancelled);
+            }
+            const auto EIt = Data->PackagesByName.find(PkgName);
+            if (EIt == Data->PackagesByName.end() || EIt->second.Outcome.Snapshot == nullptr)
+            {
+                continue;
+            }
+            const auto& Pkg = *EIt->second.Outcome.Snapshot;
+            const auto& Session = Pkg.session();
+            for (std::size_t M = 0U; M < Session.moduleCount(); ++M)
+            {
+                for (const auto& Hdr : Session.declHeadersInModule(sema::ModuleId{static_cast<std::uint32_t>(M)}))
+                {
+                    if (!isNominalDeclKind(Hdr.Kind))
+                    {
+                        continue;
+                    }
+                    const auto CId = resolveOriginDeclIdentity(Pkg, Hdr.Def);
+                    if (!CId || !matchesHierarchyItem(*CId, Item))
+                    {
+                        continue;
+                    }
+                    const auto TargetType = Session.typeTable().findNominal(Hdr.Def);
+                    if (!TargetType.has_value())
+                    {
+                        continue;
+                    }
+                    const auto* Hierarchy = Session.findNominalHierarchy(*TargetType);
+                    if (Hierarchy == nullptr)
+                    {
+                        continue;
+                    }
+                    auto EmitSuper = [&](hir::TypeId SuperType)
+                    {
+                        if (!SuperType.valid())
+                        {
+                            return;
+                        }
+                        const hir::DefId SuperDef = Session.typeTable().get(SuperType).NominalDef;
+                        if (!SuperDef.valid())
+                        {
+                            return;
+                        }
+                        if (auto SuperItem = makeHierarchyItem(Data.get(), Pkg, SuperDef))
+                        {
+                            if (Seen.emplace(SuperItem->ModulePath, SuperItem->Name, SuperItem->ExpandedOrder).second)
+                            {
+                                Out.push_back(std::move(*SuperItem));
+                            }
+                        }
+                    };
+                    EmitSuper(Hierarchy->DirectBaseClass);
+                    for (const hir::TypeId IfaceType : Hierarchy->DirectInterfaces)
+                    {
+                        EmitSuper(IfaceType);
+                    }
+                }
+            }
+        }
+        return Out;
+    }
+
+    std::expected<std::vector<HierarchySymbolItem>, QueryCancelStatus> AnalysisSnapshot::typeHierarchySubtypes(const HierarchySymbolItem& Item, CancellationToken Cancel) const
+    {
+        if (Cancel.isCancelled())
+        {
+            return std::unexpected(QueryCancelStatus::Cancelled);
+        }
+        std::vector<HierarchySymbolItem> Out;
+        if (Data == nullptr || Item.Name.empty())
+        {
+            return Out;
+        }
+        std::set<std::tuple<std::string, std::string, std::uint32_t>> Seen;
+
+        for (const std::string& PkgName : Data->PackageOrder)
+        {
+            if (Cancel.isCancelled())
+            {
+                return std::unexpected(QueryCancelStatus::Cancelled);
+            }
+            const auto EIt = Data->PackagesByName.find(PkgName);
+            if (EIt == Data->PackagesByName.end() || EIt->second.Outcome.Snapshot == nullptr)
+            {
+                continue;
+            }
+            const auto& Pkg = *EIt->second.Outcome.Snapshot;
+            const auto& Session = Pkg.session();
+            for (std::size_t M = 0U; M < Session.moduleCount(); ++M)
+            {
+                for (const auto& Hdr : Session.declHeadersInModule(sema::ModuleId{static_cast<std::uint32_t>(M)}))
+                {
+                    if (!isNominalDeclKind(Hdr.Kind))
+                    {
+                        continue;
+                    }
+                    const auto CandType = Session.typeTable().findNominal(Hdr.Def);
+                    if (!CandType.has_value())
+                    {
+                        continue;
+                    }
+                    const auto* Hierarchy = Session.findNominalHierarchy(*CandType);
+                    if (Hierarchy == nullptr)
+                    {
+                        continue;
+                    }
+                    auto TypeMatchesItem = [&](hir::TypeId BaseType) -> bool
+                    {
+                        if (!BaseType.valid())
+                        {
+                            return false;
+                        }
+                        const hir::DefId BaseDef = Session.typeTable().get(BaseType).NominalDef;
+                        if (!BaseDef.valid())
+                        {
+                            return false;
+                        }
+                        const auto BId = resolveOriginDeclIdentity(Pkg, BaseDef);
+                        return BId.has_value() && matchesHierarchyItem(*BId, Item);
+                    };
+
+                    bool IsDirectSub = TypeMatchesItem(Hierarchy->DirectBaseClass);
+                    if (!IsDirectSub)
+                    {
+                        for (const hir::TypeId Iface : Hierarchy->DirectInterfaces)
+                        {
+                            if (TypeMatchesItem(Iface))
+                            {
+                                IsDirectSub = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!IsDirectSub)
+                    {
+                        continue;
+                    }
+                    if (auto SubItem = makeHierarchyItem(Data.get(), Pkg, Hdr.Def))
+                    {
+                        if (Seen.emplace(SubItem->ModulePath, SubItem->Name, SubItem->ExpandedOrder).second)
+                        {
+                            Out.push_back(std::move(*SubItem));
+                        }
+                    }
+                }
+            }
+        }
+        return Out;
+    }
+
+    std::expected<std::vector<HierarchySymbolItem>, QueryCancelStatus> AnalysisSnapshot::prepareCallHierarchy(const FilePosition& Pos, CancellationToken Cancel) const
+    {
+        if (Cancel.isCancelled())
+        {
+            return std::unexpected(QueryCancelStatus::Cancelled);
+        }
+        std::vector<HierarchySymbolItem> Out;
+        const auto Ctx = lookupFileContext(Data.get(), Pos.CanonicalPath);
+        if (Ctx.Info == nullptr || Ctx.Snapshot == nullptr)
+        {
+            return Out;
+        }
+        const auto& Pkg = *Ctx.Snapshot;
+        const auto& Session = Pkg.session();
+        const auto Defs = resolveDefsAtPosition(Pkg, *Ctx.Info, Pos.ByteOffset);
+        for (const hir::DefId Def : Defs)
+        {
+            const auto* Hdr = Session.findLoadedDeclHeader(Def);
+            if (Hdr == nullptr || !isCallableDeclKind(Hdr->Kind))
+            {
+                continue;
+            }
+            if (auto Item = makeHierarchyItem(Data.get(), Pkg, Def))
+            {
+                Out.push_back(std::move(*Item));
+                break;
+            }
+        }
+        return Out;
+    }
+
+    std::expected<std::vector<CallHierarchyIncomingItem>, QueryCancelStatus> AnalysisSnapshot::callHierarchyIncomingCalls(const HierarchySymbolItem& Item, CancellationToken Cancel) const
+    {
+        if (Cancel.isCancelled())
+        {
+            return std::unexpected(QueryCancelStatus::Cancelled);
+        }
+        std::vector<CallHierarchyIncomingItem> Out;
+        if (Data == nullptr || Item.Name.empty())
+        {
+            return Out;
+        }
+
+        std::map<std::tuple<std::string, std::string, std::uint32_t>, std::size_t> CallerKeyToIdx;
+        std::set<std::tuple<std::size_t, std::uint32_t, std::uint32_t>> SeenCallSites;
+
+        for (const std::string& PkgName : Data->PackageOrder)
+        {
+            if (Cancel.isCancelled())
+            {
+                return std::unexpected(QueryCancelStatus::Cancelled);
+            }
+            const auto EIt = Data->PackagesByName.find(PkgName);
+            if (EIt == Data->PackagesByName.end() || EIt->second.Outcome.Snapshot == nullptr)
+            {
+                continue;
+            }
+            const auto& Pkg = *EIt->second.Outcome.Snapshot;
+            const auto& Session = Pkg.session();
+
+            for (const std::string& ModPath : Pkg.modulePaths())
+            {
+                const auto* HirMod = Pkg.findHirModule(ModPath);
+                if (HirMod == nullptr)
+                {
+                    continue;
+                }
+                for (const hir::HirFuncBody* Body : HirMod->functions())
+                {
+                    if (Body == nullptr || !Body->OwnerDef.valid())
+                    {
+                        continue;
+                    }
+                    std::vector<core::SourceRange> MatchingCallSpans;
+                    auto RecordIfMatchesCallee = [&](hir::DefId CalleeDef, core::SourceRange CallSpan)
+                    {
+                        if (!CalleeDef.valid() || !CallSpan.isValid())
+                        {
+                            return;
+                        }
+                        if (const auto CId = resolveOriginDeclIdentity(Pkg, CalleeDef); CId && matchesHierarchyItem(*CId, Item))
+                        {
+                            MatchingCallSpans.push_back(CallSpan);
+                        }
+                    };
+
+                    auto VisitExpr = [&](this auto&& SelfExpr, const hir::HirExpr& Expr) -> void
+                    {
+                        if (Expr.kind() == hir::HirExprKind::Call)
+                        {
+                            const auto& Call = static_cast<const hir::HirCallExpr&>(Expr);
+                            if (const auto* Direct = Call.directTarget())
+                            {
+                                RecordIfMatchesCallee(Direct->Callee, Expr.span());
+                            }
+                            else if (const auto* Virtual = Call.virtualTarget())
+                            {
+                                RecordIfMatchesCallee(resolveVirtualCallDef(Session, *Virtual), Expr.span());
+                            }
+                        }
+                        else if (Expr.kind() == hir::HirExprKind::Construct)
+                        {
+                            const auto& Ctor = static_cast<const hir::HirConstructExpr&>(Expr);
+                            if (Ctor.Plan.SelectedCtorOrCopy.valid())
+                            {
+                                RecordIfMatchesCallee(Ctor.Plan.SelectedCtorOrCopy.MethodDef, Expr.span());
+                            }
+                        }
+                        else if (Expr.kind() == hir::HirExprKind::HeapNew)
+                        {
+                            const auto& NewE = static_cast<const hir::HirHeapNewExpr&>(Expr);
+                            if (NewE.Plan.SelectedCtorOrCopy.valid())
+                            {
+                                RecordIfMatchesCallee(NewE.Plan.SelectedCtorOrCopy.MethodDef, Expr.span());
+                            }
+                        }
+                        hir::forEachChild(Expr, SelfExpr, [&](const hir::HirStmt& ChildStmt)
+                                          {
+                                              auto VisitStmt = [&](this auto&& SelfStmt, const hir::HirStmt& S) -> void
+                                              {
+                                                  hir::forEachChild(S, SelfExpr, SelfStmt);
+                                              };
+                                              VisitStmt(ChildStmt);
+                                          });
+                    };
+                    auto VisitStmt = [&](this auto&& SelfStmt, const hir::HirStmt& S) -> void
+                    {
+                        hir::forEachChild(S, VisitExpr, SelfStmt);
+                    };
+                    hir::forEachBodyRoot(*Body, VisitStmt);
+
+                    if (MatchingCallSpans.empty())
+                    {
+                        continue;
+                    }
+                    auto CallerItem = makeHierarchyItem(Data.get(), Pkg, Body->OwnerDef);
+                    if (!CallerItem)
+                    {
+                        continue;
+                    }
+                    const auto Key = std::tuple{CallerItem->ModulePath, CallerItem->Name, CallerItem->ExpandedOrder};
+                    auto [KIt, Inserted] = CallerKeyToIdx.try_emplace(Key, Out.size());
+                    if (Inserted)
+                    {
+                        Out.push_back(CallHierarchyIncomingItem{std::move(*CallerItem), {}});
+                    }
+                    const std::size_t OutIdx = KIt->second;
+                    for (const auto& Span : MatchingCallSpans)
+                    {
+                        const std::uint32_t B = static_cast<std::uint32_t>(Span.getBegin().getByteOffset());
+                        const std::uint32_t E = static_cast<std::uint32_t>(Span.getEnd().getByteOffset());
+                        if (SeenCallSites.emplace(OutIdx, B, E).second)
+                        {
+                            Out[OutIdx].FromRanges.push_back(Span);
+                        }
+                    }
+                }
+            }
+        }
+        return Out;
+    }
+
+    std::expected<std::vector<CallHierarchyOutgoingItem>, QueryCancelStatus> AnalysisSnapshot::callHierarchyOutgoingCalls(const HierarchySymbolItem& Item, CancellationToken Cancel) const
+    {
+        if (Cancel.isCancelled())
+        {
+            return std::unexpected(QueryCancelStatus::Cancelled);
+        }
+        std::vector<CallHierarchyOutgoingItem> Out;
+        if (Data == nullptr || Item.Name.empty())
+        {
+            return Out;
+        }
+
+        std::map<std::tuple<std::string, std::string, std::uint32_t>, std::size_t> CalleeKeyToIdx;
+        std::set<std::tuple<std::size_t, std::uint32_t, std::uint32_t>> SeenCallSites;
+
+        for (const std::string& PkgName : Data->PackageOrder)
+        {
+            if (Cancel.isCancelled())
+            {
+                return std::unexpected(QueryCancelStatus::Cancelled);
+            }
+            const auto EIt = Data->PackagesByName.find(PkgName);
+            if (EIt == Data->PackagesByName.end() || EIt->second.Outcome.Snapshot == nullptr)
+            {
+                continue;
+            }
+            const auto& Pkg = *EIt->second.Outcome.Snapshot;
+            const auto& Session = Pkg.session();
+
+            for (const std::string& ModPath : Pkg.modulePaths())
+            {
+                const auto* HirMod = Pkg.findHirModule(ModPath);
+                if (HirMod == nullptr)
+                {
+                    continue;
+                }
+                for (const hir::HirFuncBody* Body : HirMod->functions())
+                {
+                    if (Body == nullptr || !Body->OwnerDef.valid())
+                    {
+                        continue;
+                    }
+                    const auto OwnerId = resolveOriginDeclIdentity(Pkg, Body->OwnerDef);
+                    if (!OwnerId || !matchesHierarchyItem(*OwnerId, Item))
+                    {
+                        continue;
+                    }
+
+                    auto RecordCallee = [&](hir::DefId CalleeDef, core::SourceRange CallSpan)
+                    {
+                        if (!CalleeDef.valid() || !CallSpan.isValid())
+                        {
+                            return;
+                        }
+                        const auto* CHdr = Session.findLoadedDeclHeader(CalleeDef);
+                        if (CHdr == nullptr || CHdr->IsSynthesized || !isCallableDeclKind(CHdr->Kind))
+                        {
+                            return;
+                        }
+                        auto CalleeItem = makeHierarchyItem(Data.get(), Pkg, CalleeDef);
+                        if (!CalleeItem)
+                        {
+                            return;
+                        }
+                        const auto Key = std::tuple{CalleeItem->ModulePath, CalleeItem->Name, CalleeItem->ExpandedOrder};
+                        auto [KIt, Inserted] = CalleeKeyToIdx.try_emplace(Key, Out.size());
+                        if (Inserted)
+                        {
+                            Out.push_back(CallHierarchyOutgoingItem{std::move(*CalleeItem), {}});
+                        }
+                        const std::size_t OutIdx = KIt->second;
+                        const std::uint32_t B = static_cast<std::uint32_t>(CallSpan.getBegin().getByteOffset());
+                        const std::uint32_t E = static_cast<std::uint32_t>(CallSpan.getEnd().getByteOffset());
+                        if (SeenCallSites.emplace(OutIdx, B, E).second)
+                        {
+                            Out[OutIdx].FromRanges.push_back(CallSpan);
+                        }
+                    };
+
+                    auto VisitExpr = [&](this auto&& SelfExpr, const hir::HirExpr& Expr) -> void
+                    {
+                        if (Expr.kind() == hir::HirExprKind::Call)
+                        {
+                            const auto& Call = static_cast<const hir::HirCallExpr&>(Expr);
+                            if (const auto* Direct = Call.directTarget())
+                            {
+                                RecordCallee(Direct->Callee, Expr.span());
+                            }
+                            else if (const auto* Virtual = Call.virtualTarget())
+                            {
+                                RecordCallee(resolveVirtualCallDef(Session, *Virtual), Expr.span());
+                            }
+                        }
+                        else if (Expr.kind() == hir::HirExprKind::Construct)
+                        {
+                            const auto& Ctor = static_cast<const hir::HirConstructExpr&>(Expr);
+                            if (Ctor.Plan.SelectedCtorOrCopy.valid())
+                            {
+                                RecordCallee(Ctor.Plan.SelectedCtorOrCopy.MethodDef, Expr.span());
+                            }
+                        }
+                        else if (Expr.kind() == hir::HirExprKind::HeapNew)
+                        {
+                            const auto& NewE = static_cast<const hir::HirHeapNewExpr&>(Expr);
+                            if (NewE.Plan.SelectedCtorOrCopy.valid())
+                            {
+                                RecordCallee(NewE.Plan.SelectedCtorOrCopy.MethodDef, Expr.span());
+                            }
+                        }
+                        hir::forEachChild(Expr, SelfExpr, [&](const hir::HirStmt& ChildStmt)
+                                          {
+                                              auto VisitStmt = [&](this auto&& SelfStmt, const hir::HirStmt& S) -> void
+                                              {
+                                                  hir::forEachChild(S, SelfExpr, SelfStmt);
+                                              };
+                                              VisitStmt(ChildStmt);
+                                          });
+                    };
+                    auto VisitStmt = [&](this auto&& SelfStmt, const hir::HirStmt& S) -> void
+                    {
+                        hir::forEachChild(S, VisitExpr, SelfStmt);
+                    };
+                    hir::forEachBodyRoot(*Body, VisitStmt);
+                }
+            }
+        }
+        return Out;
     }
 } // namespace ink::toolchain::ide

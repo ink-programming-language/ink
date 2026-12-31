@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <deque>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <thread>
 #include <utility>
@@ -368,6 +369,207 @@ namespace ink::toolchain::lsp
             LObj["range"] = JsonValue{std::move(*RangeObj)};
             return LObj;
         }
+
+        std::string_view foldingRangeKindString(ide::FoldingRangeItem::Kind Kind) noexcept
+        {
+            switch (Kind)
+            {
+            case ide::FoldingRangeItem::Kind::Comment:
+                return "comment";
+            case ide::FoldingRangeItem::Kind::Imports:
+                return "imports";
+            case ide::FoldingRangeItem::Kind::Region:
+                return "region";
+            }
+            return "region";
+        }
+
+        std::optional<JsonObject> documentSymbolToJson(const ide::DocumentSymbolItem& Item, OffsetCoordinateMapper& Mapper)
+        {
+            auto RangeObj = tryMakeRangeJson(Mapper, Item.Range);
+            if (!RangeObj)
+            {
+                return std::nullopt;
+            }
+            auto SelRangeObj = Item.SelectionRange.isValid() ? tryMakeRangeJson(Mapper, Item.SelectionRange) : std::nullopt;
+            if (!SelRangeObj)
+            {
+                SelRangeObj = *RangeObj;
+            }
+            JsonObject Obj;
+            Obj["name"] = JsonValue{Item.Name.empty() ? std::string("<anonymous>") : Item.Name};
+            if (!Item.Detail.empty())
+            {
+                Obj["detail"] = JsonValue{Item.Detail};
+            }
+            Obj["kind"] = JsonValue{static_cast<std::int64_t>(Item.Kind)};
+            if (Item.IsDeprecated)
+            {
+                Obj["tags"] = JsonValue{JsonArray{JsonValue{static_cast<std::int64_t>(1)}}};
+            }
+            Obj["range"] = JsonValue{std::move(*RangeObj)};
+            Obj["selectionRange"] = JsonValue{std::move(*SelRangeObj)};
+            if (!Item.Children.empty())
+            {
+                JsonArray ChildArr;
+                for (const auto& Child : Item.Children)
+                {
+                    if (auto ChildObj = documentSymbolToJson(Child, Mapper); ChildObj.has_value())
+                    {
+                        ChildArr.push_back(JsonValue{std::move(*ChildObj)});
+                    }
+                }
+                if (!ChildArr.empty())
+                {
+                    Obj["children"] = JsonValue{std::move(ChildArr)};
+                }
+            }
+            return Obj;
+        }
+
+        void flattenDocumentSymbolsToJson(const std::vector<ide::DocumentSymbolItem>& Items, std::string_view Uri, std::string_view ContainerName, OffsetCoordinateMapper& Mapper, JsonArray& Out)
+        {
+            for (const auto& Item : Items)
+            {
+                const std::string DisplayName = Item.Name.empty() ? std::string("<anonymous>") : Item.Name;
+                if (auto RangeObj = tryMakeRangeJson(Mapper, Item.Range); RangeObj.has_value())
+                {
+                    JsonObject LocObj;
+                    LocObj["uri"] = JsonValue{std::string(Uri)};
+                    LocObj["range"] = JsonValue{std::move(*RangeObj)};
+
+                    JsonObject SymObj;
+                    SymObj["name"] = JsonValue{DisplayName};
+                    SymObj["kind"] = JsonValue{static_cast<std::int64_t>(Item.Kind)};
+                    if (Item.IsDeprecated)
+                    {
+                        SymObj["tags"] = JsonValue{JsonArray{JsonValue{static_cast<std::int64_t>(1)}}};
+                    }
+                    SymObj["location"] = JsonValue{std::move(LocObj)};
+                    if (!ContainerName.empty())
+                    {
+                        SymObj["containerName"] = JsonValue{std::string(ContainerName)};
+                    }
+                    Out.push_back(JsonValue{std::move(SymObj)});
+                }
+                if (!Item.Children.empty())
+                {
+                    flattenDocumentSymbolsToJson(Item.Children, Uri, DisplayName, Mapper, Out);
+                }
+            }
+        }
+
+        std::optional<JsonObject> hierarchyItemToJson(const ide::HierarchySymbolItem& Item, SnapshotMapperCache& Mappers, PositionEncoding Enc, std::unordered_map<std::string, std::string>& SignaturePreviews, std::mutex& StateMutex)
+        {
+            std::string Uri;
+            std::optional<JsonObject> RangeObj;
+            std::optional<JsonObject> SelRangeObj;
+            if (Item.Location.IsFromMetadataWithoutSource)
+            {
+                if (!Item.Location.Preview.has_value())
+                {
+                    return std::nullopt;
+                }
+                RangeObj = tryMakeRangeJson(Item.Location.Preview->Utf8Text, Item.Location.Preview->NameSpan, Enc);
+                if (!RangeObj)
+                {
+                    return std::nullopt;
+                }
+                SelRangeObj = *RangeObj;
+                {
+                    std::lock_guard<std::mutex> Lock(StateMutex);
+                    SignaturePreviews[Item.Location.Preview->DocumentKey] = Item.Location.Preview->Utf8Text;
+                }
+                Uri = Item.Location.Preview->DocumentKey;
+            }
+            else
+            {
+                OffsetCoordinateMapper& Mapper = Mappers.forPath(Item.Location.CanonicalPath);
+                RangeObj = tryMakeRangeJson(Mapper, Item.Location.Span);
+                if (!RangeObj)
+                {
+                    return std::nullopt;
+                }
+                const bool SelInsideRange = Item.SelectionSpan.isValid() && Item.Location.Span.isValid() && Item.SelectionSpan.getBegin().getByteOffset() >= Item.Location.Span.getBegin().getByteOffset() && Item.SelectionSpan.getEnd().getByteOffset() <= Item.Location.Span.getEnd().getByteOffset();
+                const core::SourceRange SafeSel = SelInsideRange ? Item.SelectionSpan : Item.Location.Span;
+                SelRangeObj = tryMakeRangeJson(Mapper, SafeSel);
+                if (!SelRangeObj)
+                {
+                    SelRangeObj = *RangeObj;
+                }
+                Uri = LspServer::filePathToUri(Item.Location.CanonicalPath);
+            }
+
+            JsonObject DataObj;
+            DataObj["modulePath"] = JsonValue{Item.ModulePath};
+            DataObj["name"] = JsonValue{Item.Name};
+            DataObj["expandedOrder"] = JsonValue{static_cast<std::int64_t>(Item.ExpandedOrder)};
+            DataObj["declKind"] = JsonValue{static_cast<std::int64_t>(Item.DeclKind)};
+
+            JsonObject Obj;
+            Obj["name"] = JsonValue{Item.Name};
+            Obj["kind"] = JsonValue{static_cast<std::int64_t>(Item.Kind)};
+            if (Item.IsDeprecated)
+            {
+                Obj["tags"] = JsonValue{JsonArray{JsonValue{static_cast<std::int64_t>(1)}}};
+            }
+            if (!Item.Detail.empty())
+            {
+                Obj["detail"] = JsonValue{Item.Detail};
+            }
+            Obj["uri"] = JsonValue{std::move(Uri)};
+            Obj["range"] = JsonValue{std::move(*RangeObj)};
+            Obj["selectionRange"] = JsonValue{std::move(*SelRangeObj)};
+            Obj["data"] = JsonValue{std::move(DataObj)};
+            return Obj;
+        }
+
+        std::optional<ide::HierarchySymbolItem> parseHierarchyItemFromJson(const JsonObject& Params)
+        {
+            const auto* ItemVal = findKey(Params, "item");
+            if (ItemVal == nullptr || ItemVal->asObject() == nullptr)
+            {
+                return std::nullopt;
+            }
+            const auto& ItemObj = *ItemVal->asObject();
+            ide::HierarchySymbolItem Out;
+            if (const auto* NameVal = findKey(ItemObj, "name"); NameVal && NameVal->asString())
+            {
+                Out.Name = *NameVal->asString();
+            }
+            if (const auto* UriVal = findKey(ItemObj, "uri"); UriVal && UriVal->asString())
+            {
+                if (auto PathOpt = LspServer::uriToFilePath(*UriVal->asString()); PathOpt.has_value())
+                {
+                    Out.Location.CanonicalPath = std::move(*PathOpt);
+                }
+            }
+            if (const auto* DataVal = findKey(ItemObj, "data"); DataVal && DataVal->asObject())
+            {
+                const auto& DataObj = *DataVal->asObject();
+                if (const auto* ModVal = findKey(DataObj, "modulePath"); ModVal && ModVal->asString())
+                {
+                    Out.ModulePath = *ModVal->asString();
+                }
+                if (const auto* DataName = findKey(DataObj, "name"); DataName && DataName->asString() && !DataName->asString()->empty())
+                {
+                    Out.Name = *DataName->asString();
+                }
+                if (const auto* OrderVal = findKey(DataObj, "expandedOrder"); OrderVal && OrderVal->asInt() && *OrderVal->asInt() >= 0)
+                {
+                    Out.ExpandedOrder = static_cast<std::uint32_t>(*OrderVal->asInt());
+                }
+                if (const auto* KindVal = findKey(DataObj, "declKind"); KindVal && KindVal->asInt() && *KindVal->asInt() >= 0)
+                {
+                    Out.DeclKind = static_cast<sema::SemDeclKind>(*KindVal->asInt());
+                }
+            }
+            if (Out.Name.empty())
+            {
+                return std::nullopt;
+            }
+            return Out;
+        }
     } // namespace
 
     LspServer::LspServer(std::unique_ptr<JsonRpcTransport> Transport, ide::AnalysisHost& Host, ide::VirtualFileSystem& Vfs, LspServerOptions Options)
@@ -407,7 +609,20 @@ namespace ink::toolchain::lsp
             "ink/inactiveRanges",
             "textDocument/hover",
             "textDocument/definition",
+            "textDocument/typeDefinition",
+            "textDocument/implementation",
             "textDocument/references",
+            "textDocument/documentHighlight",
+            "textDocument/documentSymbol",
+            "workspace/symbol",
+            "textDocument/foldingRange",
+            "textDocument/selectionRange",
+            "textDocument/prepareTypeHierarchy",
+            "typeHierarchy/supertypes",
+            "typeHierarchy/subtypes",
+            "textDocument/prepareCallHierarchy",
+            "callHierarchy/incomingCalls",
+            "callHierarchy/outgoingCalls",
             "textDocument/prepareRename",
             "textDocument/rename",
             "textDocument/completion",
@@ -1094,7 +1309,20 @@ namespace ink::toolchain::lsp
             {"ink/inactiveRanges", &LspServer::handleInactiveRanges},
             {"textDocument/hover", &LspServer::handleHover},
             {"textDocument/definition", &LspServer::handleDefinition},
+            {"textDocument/typeDefinition", &LspServer::handleTypeDefinition},
+            {"textDocument/implementation", &LspServer::handleImplementation},
             {"textDocument/references", &LspServer::handleReferences},
+            {"textDocument/documentHighlight", &LspServer::handleDocumentHighlight},
+            {"textDocument/documentSymbol", &LspServer::handleDocumentSymbol},
+            {"workspace/symbol", &LspServer::handleWorkspaceSymbol},
+            {"textDocument/foldingRange", &LspServer::handleFoldingRange},
+            {"textDocument/selectionRange", &LspServer::handleSelectionRange},
+            {"textDocument/prepareTypeHierarchy", &LspServer::handlePrepareTypeHierarchy},
+            {"typeHierarchy/supertypes", &LspServer::handleTypeHierarchySupertypes},
+            {"typeHierarchy/subtypes", &LspServer::handleTypeHierarchySubtypes},
+            {"textDocument/prepareCallHierarchy", &LspServer::handlePrepareCallHierarchy},
+            {"callHierarchy/incomingCalls", &LspServer::handleCallHierarchyIncomingCalls},
+            {"callHierarchy/outgoingCalls", &LspServer::handleCallHierarchyOutgoingCalls},
             {"textDocument/prepareRename", &LspServer::handlePrepareRename},
             {"textDocument/rename", &LspServer::handleRename},
             {"textDocument/completion", &LspServer::handleCompletion},
@@ -1124,9 +1352,10 @@ namespace ink::toolchain::lsp
     {
         const auto& Params = paramsObjectOrEmpty(ParamsNode);
         Initialized = true;
-        // Negotiate positionEncoding and workspaceEdit.documentChanges from client capabilities.
+        // Negotiate positionEncoding, workspaceEdit.documentChanges, and documentSymbol hierarchy support from client capabilities.
         NegotiatedEncoding = PositionEncoding::Utf16;
         ClientSupportsDocumentChanges = false;
+        ClientSupportsHierarchicalDocumentSymbol = true;
         if (const auto* Caps = findKey(Params, "capabilities"); Caps && Caps->asObject())
         {
             if (const auto* Gen = findKey(*Caps->asObject(), "general"); Gen && Gen->asObject())
@@ -1154,6 +1383,20 @@ namespace ink::toolchain::lsp
                     if (const auto* DocChanges = findKey(*WsEdit->asObject(), "documentChanges"); DocChanges && DocChanges->asBool())
                     {
                         ClientSupportsDocumentChanges = *DocChanges->asBool();
+                    }
+                }
+            }
+            if (const auto* Td = findKey(*Caps->asObject(), "textDocument"); Td && Td->asObject())
+            {
+                if (const auto* DocSym = findKey(*Td->asObject(), "documentSymbol"); DocSym && DocSym->asObject())
+                {
+                    if (const auto* Hier = findKey(*DocSym->asObject(), "hierarchicalDocumentSymbolSupport"); Hier && Hier->asBool())
+                    {
+                        ClientSupportsHierarchicalDocumentSymbol = *Hier->asBool();
+                    }
+                    else
+                    {
+                        ClientSupportsHierarchicalDocumentSymbol = false;
                     }
                 }
             }
@@ -1234,7 +1477,16 @@ namespace ink::toolchain::lsp
         ServerCaps["textDocumentSync"] = JsonValue{static_cast<std::int64_t>(2)};
         ServerCaps["hoverProvider"] = JsonValue{true};
         ServerCaps["definitionProvider"] = JsonValue{true};
+        ServerCaps["typeDefinitionProvider"] = JsonValue{true};
+        ServerCaps["implementationProvider"] = JsonValue{true};
         ServerCaps["referencesProvider"] = JsonValue{true};
+        ServerCaps["documentHighlightProvider"] = JsonValue{true};
+        ServerCaps["documentSymbolProvider"] = JsonValue{true};
+        ServerCaps["workspaceSymbolProvider"] = JsonValue{true};
+        ServerCaps["foldingRangeProvider"] = JsonValue{true};
+        ServerCaps["selectionRangeProvider"] = JsonValue{true};
+        ServerCaps["typeHierarchyProvider"] = JsonValue{true};
+        ServerCaps["callHierarchyProvider"] = JsonValue{true};
         ServerCaps["renameProvider"] = JsonValue{std::move(RenameCap)};
         ServerCaps["completionProvider"] = JsonValue{std::move(CompCap)};
         ServerCaps["signatureHelpProvider"] = JsonValue{std::move(SigCap)};
@@ -1432,6 +1684,80 @@ namespace ink::toolchain::lsp
         sendResponse(RequestIdJson, serializeJson(JsonValue{std::move(Arr)}), Cancel);
     }
 
+    void LspServer::handleTypeDefinition(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, core::CancellationToken Cancel)
+    {
+        const auto& Params = paramsObjectOrEmpty(ParamsNode);
+        const auto DocPos = extractDocPosition(Params, Snap, NegotiatedEncoding);
+        if (!DocPos)
+        {
+            sendResponse(RequestIdJson, "[]", Cancel);
+            return;
+        }
+        if (isDocDesynced(DocPos->first) || !Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
+            return;
+        }
+        auto Res = Snap.gotoTypeDefinition({DocPos->first, DocPos->second}, Cancel);
+        if (!Res)
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::RequestCancelled, "request cancelled");
+            return;
+        }
+        if (!Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
+            return;
+        }
+        JsonArray Arr;
+        SnapshotMapperCache Mappers(Snap, NegotiatedEncoding);
+        for (const auto& Loc : *Res)
+        {
+            if (auto LObj = fileLocationToJson(Loc, Mappers, NegotiatedEncoding, SignaturePreviews, StateMutex); LObj.has_value())
+            {
+                Arr.push_back(JsonValue{std::move(*LObj)});
+            }
+        }
+        sendResponse(RequestIdJson, serializeJson(JsonValue{std::move(Arr)}), Cancel);
+    }
+
+    void LspServer::handleImplementation(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, core::CancellationToken Cancel)
+    {
+        const auto& Params = paramsObjectOrEmpty(ParamsNode);
+        const auto DocPos = extractDocPosition(Params, Snap, NegotiatedEncoding);
+        if (!DocPos)
+        {
+            sendResponse(RequestIdJson, "[]", Cancel);
+            return;
+        }
+        if (isDocDesynced(DocPos->first) || !Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
+            return;
+        }
+        auto Res = Snap.gotoImplementation({DocPos->first, DocPos->second}, Cancel);
+        if (!Res)
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::RequestCancelled, "request cancelled");
+            return;
+        }
+        if (!Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
+            return;
+        }
+        JsonArray Arr;
+        SnapshotMapperCache Mappers(Snap, NegotiatedEncoding);
+        for (const auto& Loc : *Res)
+        {
+            if (auto LObj = fileLocationToJson(Loc, Mappers, NegotiatedEncoding, SignaturePreviews, StateMutex); LObj.has_value())
+            {
+                Arr.push_back(JsonValue{std::move(*LObj)});
+            }
+        }
+        sendResponse(RequestIdJson, serializeJson(JsonValue{std::move(Arr)}), Cancel);
+    }
+
     void LspServer::handleReferences(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, core::CancellationToken Cancel)
     {
         const auto& Params = paramsObjectOrEmpty(ParamsNode);
@@ -1473,6 +1799,536 @@ namespace ink::toolchain::lsp
             {
                 Arr.push_back(JsonValue{std::move(*LObj)});
             }
+        }
+        sendResponse(RequestIdJson, serializeJson(JsonValue{std::move(Arr)}), Cancel);
+    }
+
+    void LspServer::handleDocumentHighlight(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, core::CancellationToken Cancel)
+    {
+        const auto& Params = paramsObjectOrEmpty(ParamsNode);
+        const auto DocPos = extractDocPosition(Params, Snap, NegotiatedEncoding);
+        if (!DocPos)
+        {
+            sendResponse(RequestIdJson, "[]", Cancel);
+            return;
+        }
+        if (isDocDesynced(DocPos->first) || !Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
+            return;
+        }
+        auto Res = Snap.documentHighlights({DocPos->first, DocPos->second}, Cancel);
+        if (!Res)
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::RequestCancelled, "request cancelled");
+            return;
+        }
+        if (!Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
+            return;
+        }
+        const auto DocOpt = Snap.document(DocPos->first);
+        if (!DocOpt || DocOpt->Utf8Text == nullptr)
+        {
+            sendResponse(RequestIdJson, "[]", Cancel);
+            return;
+        }
+        OffsetCoordinateMapper Mapper(*DocOpt->Utf8Text, NegotiatedEncoding);
+        JsonArray Arr;
+        for (const auto& H : *Res)
+        {
+            if (auto RangeObj = tryMakeRangeJson(Mapper, H.Span); RangeObj.has_value())
+            {
+                JsonObject Obj;
+                Obj["range"] = JsonValue{std::move(*RangeObj)};
+                Obj["kind"] = JsonValue{static_cast<std::int64_t>(H.HighlightKind)};
+                Arr.push_back(JsonValue{std::move(Obj)});
+            }
+        }
+        sendResponse(RequestIdJson, serializeJson(JsonValue{std::move(Arr)}), Cancel);
+    }
+
+    void LspServer::handleDocumentSymbol(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, core::CancellationToken Cancel)
+    {
+        const auto& Params = paramsObjectOrEmpty(ParamsNode);
+        const auto Doc = resolveTextDocument(Params, Snap, true);
+        if (!Doc)
+        {
+            sendResponse(RequestIdJson, "[]", Cancel);
+            return;
+        }
+        if (isDocDesynced(Doc->CanonicalPath) || !Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
+            return;
+        }
+        auto Res = Snap.documentSymbols(Doc->CanonicalPath, Cancel);
+        if (!Res)
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::RequestCancelled, "request cancelled");
+            return;
+        }
+        if (!Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
+            return;
+        }
+        OffsetCoordinateMapper Mapper(Doc->text(), NegotiatedEncoding);
+        JsonArray Arr;
+        if (ClientSupportsHierarchicalDocumentSymbol)
+        {
+            for (const auto& Item : *Res)
+            {
+                if (auto Obj = documentSymbolToJson(Item, Mapper); Obj.has_value())
+                {
+                    Arr.push_back(JsonValue{std::move(*Obj)});
+                }
+            }
+        }
+        else
+        {
+            flattenDocumentSymbolsToJson(*Res, filePathToUri(Doc->CanonicalPath), "", Mapper, Arr);
+        }
+        sendResponse(RequestIdJson, serializeJson(JsonValue{std::move(Arr)}), Cancel);
+    }
+
+    void LspServer::handleWorkspaceSymbol(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, core::CancellationToken Cancel)
+    {
+        const auto& Params = paramsObjectOrEmpty(ParamsNode);
+        if (!Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
+            return;
+        }
+        std::string_view Query;
+        if (const auto* QueryVal = findKey(Params, "query"); QueryVal && QueryVal->asString())
+        {
+            Query = *QueryVal->asString();
+        }
+        auto Res = Snap.workspaceSymbols(Query, Cancel);
+        if (!Res)
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::RequestCancelled, "request cancelled");
+            return;
+        }
+        if (!Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
+            return;
+        }
+        JsonArray Arr;
+        SnapshotMapperCache Mappers(Snap, NegotiatedEncoding);
+        for (const auto& Item : *Res)
+        {
+            auto LocObj = fileLocationToJson(Item.Location, Mappers, NegotiatedEncoding, SignaturePreviews, StateMutex);
+            if (!LocObj)
+            {
+                continue;
+            }
+            JsonObject SymObj;
+            SymObj["name"] = JsonValue{Item.Name};
+            SymObj["kind"] = JsonValue{static_cast<std::int64_t>(Item.Kind)};
+            if (Item.IsDeprecated)
+            {
+                SymObj["tags"] = JsonValue{JsonArray{JsonValue{static_cast<std::int64_t>(1)}}};
+            }
+            SymObj["location"] = JsonValue{std::move(*LocObj)};
+            if (!Item.ContainerName.empty())
+            {
+                SymObj["containerName"] = JsonValue{Item.ContainerName};
+            }
+            Arr.push_back(JsonValue{std::move(SymObj)});
+        }
+        sendResponse(RequestIdJson, serializeJson(JsonValue{std::move(Arr)}), Cancel);
+    }
+
+    void LspServer::handleFoldingRange(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, core::CancellationToken Cancel)
+    {
+        const auto& Params = paramsObjectOrEmpty(ParamsNode);
+        const auto Doc = resolveTextDocument(Params, Snap, true);
+        if (!Doc)
+        {
+            sendResponse(RequestIdJson, "[]", Cancel);
+            return;
+        }
+        if (isDocDesynced(Doc->CanonicalPath) || !Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
+            return;
+        }
+        auto Res = Snap.foldingRanges(Doc->CanonicalPath, Cancel);
+        if (!Res)
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::RequestCancelled, "request cancelled");
+            return;
+        }
+        if (!Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
+            return;
+        }
+        OffsetCoordinateMapper Mapper(Doc->text(), NegotiatedEncoding);
+        std::set<std::pair<std::uint32_t, std::uint32_t>> SeenLineRanges;
+        JsonArray Arr;
+        for (const auto& F : *Res)
+        {
+            if (!F.Span.isValid())
+            {
+                continue;
+            }
+            const auto StartPos = Mapper.position(static_cast<std::uint32_t>(F.Span.getBegin().getByteOffset()));
+            const auto EndPos = Mapper.position(static_cast<std::uint32_t>(F.Span.getEnd().getByteOffset()));
+            if (!StartPos || !EndPos || EndPos->first <= StartPos->first)
+            {
+                continue;
+            }
+            if (!SeenLineRanges.emplace(StartPos->first, EndPos->first).second)
+            {
+                continue;
+            }
+            JsonObject FObj;
+            FObj["startLine"] = JsonValue{static_cast<std::int64_t>(StartPos->first)};
+            FObj["startCharacter"] = JsonValue{static_cast<std::int64_t>(StartPos->second)};
+            FObj["endLine"] = JsonValue{static_cast<std::int64_t>(EndPos->first)};
+            FObj["endCharacter"] = JsonValue{static_cast<std::int64_t>(EndPos->second)};
+            FObj["kind"] = JsonValue{std::string(foldingRangeKindString(F.RangeKind))};
+            Arr.push_back(JsonValue{std::move(FObj)});
+        }
+        sendResponse(RequestIdJson, serializeJson(JsonValue{std::move(Arr)}), Cancel);
+    }
+
+    void LspServer::handleSelectionRange(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, core::CancellationToken Cancel)
+    {
+        const auto& Params = paramsObjectOrEmpty(ParamsNode);
+        const auto Doc = resolveTextDocument(Params, Snap, true);
+        if (!Doc)
+        {
+            sendResponse(RequestIdJson, "[]", Cancel);
+            return;
+        }
+        if (isDocDesynced(Doc->CanonicalPath) || !Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
+            return;
+        }
+        const auto* PositionsVal = findKey(Params, "positions");
+        if (PositionsVal == nullptr || PositionsVal->asArray() == nullptr)
+        {
+            sendResponse(RequestIdJson, "[]", Cancel);
+            return;
+        }
+        OffsetCoordinateMapper Mapper(Doc->text(), NegotiatedEncoding);
+        std::vector<std::uint32_t> Offsets;
+        Offsets.reserve(PositionsVal->asArray()->size());
+        for (const auto& PosVal : *PositionsVal->asArray())
+        {
+            const auto ByteOpt = extractOffset(Mapper, &PosVal);
+            if (!ByteOpt)
+            {
+                sendError(RequestIdJson, JsonRpcErrorCode::InvalidParams, "invalid selection range position");
+                return;
+            }
+            Offsets.push_back(*ByteOpt);
+        }
+        auto Res = Snap.selectionRanges(Doc->CanonicalPath, Offsets, Cancel);
+        if (!Res)
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::RequestCancelled, "request cancelled");
+            return;
+        }
+        if (!Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
+            return;
+        }
+        JsonArray Arr;
+        for (std::size_t I = 0U; I < Offsets.size(); ++I)
+        {
+            std::optional<JsonObject> Current;
+            if (I < Res->size())
+            {
+                const auto& Chain = (*Res)[I];
+                for (auto It = Chain.Ranges.rbegin(); It != Chain.Ranges.rend(); ++It)
+                {
+                    auto RangeObj = tryMakeRangeJson(Mapper, *It);
+                    if (!RangeObj)
+                    {
+                        continue;
+                    }
+                    JsonObject Node;
+                    Node["range"] = JsonValue{std::move(*RangeObj)};
+                    if (Current.has_value())
+                    {
+                        Node["parent"] = JsonValue{std::move(*Current)};
+                    }
+                    Current = std::move(Node);
+                }
+            }
+            if (!Current.has_value())
+            {
+                const core::SourceRange Fallback(core::SourceLocation::fromByteOffset(Offsets[I]), core::SourceLocation::fromByteOffset(Offsets[I]));
+                auto RangeObj = tryMakeRangeJson(Mapper, Fallback);
+                if (!RangeObj)
+                {
+                    sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "unable to map selection range coordinates");
+                    return;
+                }
+                JsonObject Node;
+                Node["range"] = JsonValue{std::move(*RangeObj)};
+                Current = std::move(Node);
+            }
+            Arr.push_back(JsonValue{std::move(*Current)});
+        }
+        sendResponse(RequestIdJson, serializeJson(JsonValue{std::move(Arr)}), Cancel);
+    }
+
+    void LspServer::handlePrepareTypeHierarchy(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, core::CancellationToken Cancel)
+    {
+        const auto& Params = paramsObjectOrEmpty(ParamsNode);
+        const auto DocPos = extractDocPosition(Params, Snap, NegotiatedEncoding);
+        if (!DocPos)
+        {
+            sendResponse(RequestIdJson, "[]", Cancel);
+            return;
+        }
+        if (isDocDesynced(DocPos->first) || !Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
+            return;
+        }
+        auto Res = Snap.prepareTypeHierarchy({DocPos->first, DocPos->second}, Cancel);
+        if (!Res)
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::RequestCancelled, "request cancelled");
+            return;
+        }
+        if (!Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
+            return;
+        }
+        JsonArray Arr;
+        SnapshotMapperCache Mappers(Snap, NegotiatedEncoding);
+        for (const auto& Item : *Res)
+        {
+            if (auto Obj = hierarchyItemToJson(Item, Mappers, NegotiatedEncoding, SignaturePreviews, StateMutex); Obj.has_value())
+            {
+                Arr.push_back(JsonValue{std::move(*Obj)});
+            }
+        }
+        sendResponse(RequestIdJson, serializeJson(JsonValue{std::move(Arr)}), Cancel);
+    }
+
+    void LspServer::handleTypeHierarchySupertypes(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, core::CancellationToken Cancel)
+    {
+        const auto& Params = paramsObjectOrEmpty(ParamsNode);
+        const auto Item = parseHierarchyItemFromJson(Params);
+        if (!Item)
+        {
+            sendResponse(RequestIdJson, "[]", Cancel);
+            return;
+        }
+        if ((!Item->Location.CanonicalPath.empty() && isDocDesynced(Item->Location.CanonicalPath)) || !Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
+            return;
+        }
+        auto Res = Snap.typeHierarchySupertypes(*Item, Cancel);
+        if (!Res)
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::RequestCancelled, "request cancelled");
+            return;
+        }
+        if (!Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
+            return;
+        }
+        JsonArray Arr;
+        SnapshotMapperCache Mappers(Snap, NegotiatedEncoding);
+        for (const auto& SuperItem : *Res)
+        {
+            if (auto Obj = hierarchyItemToJson(SuperItem, Mappers, NegotiatedEncoding, SignaturePreviews, StateMutex); Obj.has_value())
+            {
+                Arr.push_back(JsonValue{std::move(*Obj)});
+            }
+        }
+        sendResponse(RequestIdJson, serializeJson(JsonValue{std::move(Arr)}), Cancel);
+    }
+
+    void LspServer::handleTypeHierarchySubtypes(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, core::CancellationToken Cancel)
+    {
+        const auto& Params = paramsObjectOrEmpty(ParamsNode);
+        const auto Item = parseHierarchyItemFromJson(Params);
+        if (!Item)
+        {
+            sendResponse(RequestIdJson, "[]", Cancel);
+            return;
+        }
+        if ((!Item->Location.CanonicalPath.empty() && isDocDesynced(Item->Location.CanonicalPath)) || !Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
+            return;
+        }
+        auto Res = Snap.typeHierarchySubtypes(*Item, Cancel);
+        if (!Res)
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::RequestCancelled, "request cancelled");
+            return;
+        }
+        if (!Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
+            return;
+        }
+        JsonArray Arr;
+        SnapshotMapperCache Mappers(Snap, NegotiatedEncoding);
+        for (const auto& SubItem : *Res)
+        {
+            if (auto Obj = hierarchyItemToJson(SubItem, Mappers, NegotiatedEncoding, SignaturePreviews, StateMutex); Obj.has_value())
+            {
+                Arr.push_back(JsonValue{std::move(*Obj)});
+            }
+        }
+        sendResponse(RequestIdJson, serializeJson(JsonValue{std::move(Arr)}), Cancel);
+    }
+
+    void LspServer::handlePrepareCallHierarchy(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, core::CancellationToken Cancel)
+    {
+        const auto& Params = paramsObjectOrEmpty(ParamsNode);
+        const auto DocPos = extractDocPosition(Params, Snap, NegotiatedEncoding);
+        if (!DocPos)
+        {
+            sendResponse(RequestIdJson, "[]", Cancel);
+            return;
+        }
+        if (isDocDesynced(DocPos->first) || !Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
+            return;
+        }
+        auto Res = Snap.prepareCallHierarchy({DocPos->first, DocPos->second}, Cancel);
+        if (!Res)
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::RequestCancelled, "request cancelled");
+            return;
+        }
+        if (!Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
+            return;
+        }
+        JsonArray Arr;
+        SnapshotMapperCache Mappers(Snap, NegotiatedEncoding);
+        for (const auto& Item : *Res)
+        {
+            if (auto Obj = hierarchyItemToJson(Item, Mappers, NegotiatedEncoding, SignaturePreviews, StateMutex); Obj.has_value())
+            {
+                Arr.push_back(JsonValue{std::move(*Obj)});
+            }
+        }
+        sendResponse(RequestIdJson, serializeJson(JsonValue{std::move(Arr)}), Cancel);
+    }
+
+    void LspServer::handleCallHierarchyIncomingCalls(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, core::CancellationToken Cancel)
+    {
+        const auto& Params = paramsObjectOrEmpty(ParamsNode);
+        const auto Item = parseHierarchyItemFromJson(Params);
+        if (!Item)
+        {
+            sendResponse(RequestIdJson, "[]", Cancel);
+            return;
+        }
+        if ((!Item->Location.CanonicalPath.empty() && isDocDesynced(Item->Location.CanonicalPath)) || !Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
+            return;
+        }
+        auto Res = Snap.callHierarchyIncomingCalls(*Item, Cancel);
+        if (!Res)
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::RequestCancelled, "request cancelled");
+            return;
+        }
+        if (!Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
+            return;
+        }
+        JsonArray Arr;
+        SnapshotMapperCache Mappers(Snap, NegotiatedEncoding);
+        for (const auto& Incoming : *Res)
+        {
+            auto FromObj = hierarchyItemToJson(Incoming.Caller, Mappers, NegotiatedEncoding, SignaturePreviews, StateMutex);
+            if (!FromObj)
+            {
+                continue;
+            }
+            OffsetCoordinateMapper& CallerMapper = Mappers.forPath(Incoming.Caller.Location.CanonicalPath);
+            JsonArray RangesArr;
+            for (const auto& Span : Incoming.FromRanges)
+            {
+                if (auto RangeObj = tryMakeRangeJson(CallerMapper, Span); RangeObj.has_value())
+                {
+                    RangesArr.push_back(JsonValue{std::move(*RangeObj)});
+                }
+            }
+            JsonObject CallObj;
+            CallObj["from"] = JsonValue{std::move(*FromObj)};
+            CallObj["fromRanges"] = JsonValue{std::move(RangesArr)};
+            Arr.push_back(JsonValue{std::move(CallObj)});
+        }
+        sendResponse(RequestIdJson, serializeJson(JsonValue{std::move(Arr)}), Cancel);
+    }
+
+    void LspServer::handleCallHierarchyOutgoingCalls(std::string_view RequestIdJson, const formats::JsonValue* ParamsNode, const ide::AnalysisSnapshot& Snap, core::CancellationToken Cancel)
+    {
+        const auto& Params = paramsObjectOrEmpty(ParamsNode);
+        const auto Item = parseHierarchyItemFromJson(Params);
+        if (!Item)
+        {
+            sendResponse(RequestIdJson, "[]", Cancel);
+            return;
+        }
+        if ((!Item->Location.CanonicalPath.empty() && isDocDesynced(Item->Location.CanonicalPath)) || !Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
+            return;
+        }
+        auto Res = Snap.callHierarchyOutgoingCalls(*Item, Cancel);
+        if (!Res)
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::RequestCancelled, "request cancelled");
+            return;
+        }
+        if (!Host.isCurrent(Snap))
+        {
+            sendError(RequestIdJson, JsonRpcErrorCode::ContentModified, "document modified");
+            return;
+        }
+        JsonArray Arr;
+        SnapshotMapperCache Mappers(Snap, NegotiatedEncoding);
+        OffsetCoordinateMapper& CallerMapper = Mappers.forPath(Item->Location.CanonicalPath);
+        for (const auto& Outgoing : *Res)
+        {
+            auto ToObj = hierarchyItemToJson(Outgoing.Callee, Mappers, NegotiatedEncoding, SignaturePreviews, StateMutex);
+            if (!ToObj)
+            {
+                continue;
+            }
+            JsonArray RangesArr;
+            for (const auto& Span : Outgoing.FromRanges)
+            {
+                if (auto RangeObj = tryMakeRangeJson(CallerMapper, Span); RangeObj.has_value())
+                {
+                    RangesArr.push_back(JsonValue{std::move(*RangeObj)});
+                }
+            }
+            JsonObject CallObj;
+            CallObj["to"] = JsonValue{std::move(*ToObj)};
+            CallObj["fromRanges"] = JsonValue{std::move(RangesArr)};
+            Arr.push_back(JsonValue{std::move(CallObj)});
         }
         sendResponse(RequestIdJson, serializeJson(JsonValue{std::move(Arr)}), Cancel);
     }

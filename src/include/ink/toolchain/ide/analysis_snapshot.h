@@ -6,6 +6,7 @@
 #include <expected>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -26,7 +27,20 @@ namespace ink::toolchain::ide
             std::expected<std::vector<InlayHintItem>, QueryCancelStatus> inlayHints(std::string_view CanonicalPath, core::SourceRange Range, CancellationToken Cancel) const;
             std::expected<std::optional<HoverResult>, QueryCancelStatus> hover(const FilePosition& Pos, CancellationToken Cancel) const;
             std::expected<std::vector<FileLocation>, QueryCancelStatus> gotoDefinition(const FilePosition& Pos, CancellationToken Cancel) const;
+            std::expected<std::vector<FileLocation>, QueryCancelStatus> gotoTypeDefinition(const FilePosition& Pos, CancellationToken Cancel) const;
+            std::expected<std::vector<FileLocation>, QueryCancelStatus> gotoImplementation(const FilePosition& Pos, CancellationToken Cancel) const;
             std::expected<std::vector<FileLocation>, QueryCancelStatus> findReferences(const FilePosition& Pos, bool IncludeDeclaration, CancellationToken Cancel) const;
+            std::expected<std::vector<DocumentHighlightItem>, QueryCancelStatus> documentHighlights(const FilePosition& Pos, CancellationToken Cancel) const;
+            std::expected<std::vector<DocumentSymbolItem>, QueryCancelStatus> documentSymbols(std::string_view CanonicalPath, CancellationToken Cancel) const;
+            std::expected<std::vector<WorkspaceSymbolItem>, QueryCancelStatus> workspaceSymbols(std::string_view Query, CancellationToken Cancel) const;
+            std::expected<std::vector<FoldingRangeItem>, QueryCancelStatus> foldingRanges(std::string_view CanonicalPath, CancellationToken Cancel) const;
+            std::expected<std::vector<SelectionRangeChain>, QueryCancelStatus> selectionRanges(std::string_view CanonicalPath, std::span<const std::uint32_t> ByteOffsets, CancellationToken Cancel) const;
+            std::expected<std::vector<HierarchySymbolItem>, QueryCancelStatus> prepareTypeHierarchy(const FilePosition& Pos, CancellationToken Cancel) const;
+            std::expected<std::vector<HierarchySymbolItem>, QueryCancelStatus> typeHierarchySupertypes(const HierarchySymbolItem& Item, CancellationToken Cancel) const;
+            std::expected<std::vector<HierarchySymbolItem>, QueryCancelStatus> typeHierarchySubtypes(const HierarchySymbolItem& Item, CancellationToken Cancel) const;
+            std::expected<std::vector<HierarchySymbolItem>, QueryCancelStatus> prepareCallHierarchy(const FilePosition& Pos, CancellationToken Cancel) const;
+            std::expected<std::vector<CallHierarchyIncomingItem>, QueryCancelStatus> callHierarchyIncomingCalls(const HierarchySymbolItem& Item, CancellationToken Cancel) const;
+            std::expected<std::vector<CallHierarchyOutgoingItem>, QueryCancelStatus> callHierarchyOutgoingCalls(const HierarchySymbolItem& Item, CancellationToken Cancel) const;
             std::expected<std::vector<CompletionCandidate>, QueryCancelStatus> completions(const FilePosition& Pos, CancellationToken Cancel) const;
             std::expected<std::optional<SignatureHelpResult>, QueryCancelStatus> signatureHelp(const FilePosition& Pos, CancellationToken Cancel) const;
             std::expected<std::optional<WorkspaceEdit>, QueryCancelStatus> prepareAndComputeRename(const FilePosition& Pos, std::string_view NewName, CancellationToken Cancel) const;
