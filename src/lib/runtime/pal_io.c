@@ -84,6 +84,9 @@ uint32_t __ink_os_err_to_io_kind(int32_t OsErr)
     case WSAEINVAL:
     case WSAENOTSOCK:
         return INK_IO_ERR_INVALID_INPUT;
+    case ERROR_INVALID_DATA:
+    case ERROR_NO_UNICODE_TRANSLATION:
+        return INK_IO_ERR_INVALID_DATA;
     case ERROR_NOT_ENOUGH_MEMORY:
     case ERROR_OUTOFMEMORY:
         return INK_IO_ERR_OUT_OF_MEMORY;
@@ -152,6 +155,10 @@ uint32_t __ink_os_err_to_io_kind(int32_t OsErr)
     case ENOTDIR:
     case ENOTEMPTY:
         return INK_IO_ERR_INVALID_INPUT;
+#if defined(EILSEQ)
+    case EILSEQ:
+        return INK_IO_ERR_INVALID_DATA;
+#endif
     case ETIMEDOUT:
         return INK_IO_ERR_TIMED_OUT;
     case EINTR:
@@ -216,15 +223,16 @@ size_t __ink_os_err_message(int32_t OsErr, uint8_t* OutBuf, size_t OutCap)
     size_t ResultLen = 0U;
     if (Trim > 0U)
     {
-        const int Needed = WideCharToMultiByte(CP_UTF8, 0, Wide, (int)Trim, NULL, 0, NULL, NULL);
-        if (Needed > 0)
+        const int CapInt = OutCap > (size_t)INT32_MAX ? INT32_MAX : (int)OutCap;
+        const int Direct = WideCharToMultiByte(CP_UTF8, 0, Wide, (int)Trim, (char*)OutBuf, CapInt, NULL, NULL);
+        if (Direct > 0)
         {
-            if ((size_t)Needed <= OutCap)
-            {
-                const int Written = WideCharToMultiByte(CP_UTF8, 0, Wide, (int)Trim, (char*)OutBuf, Needed, NULL, NULL);
-                ResultLen = Written > 0 ? (size_t)Written : 0U;
-            }
-            else
+            ResultLen = (size_t)Direct;
+        }
+        else if (GetLastError() == ERROR_INSUFFICIENT_BUFFER)
+        {
+            const int Needed = WideCharToMultiByte(CP_UTF8, 0, Wide, (int)Trim, NULL, 0, NULL, NULL);
+            if (Needed > 0)
             {
                 uint8_t* Tmp = (uint8_t*)malloc((size_t)Needed);
                 if (Tmp != NULL)
@@ -271,7 +279,12 @@ ptrdiff_t __ink_io_stdin_read(uint8_t* Buf, size_t Len, int32_t* OutErr)
     }
 #if defined(_WIN32)
     HANDLE Handle = GetStdHandle(STD_INPUT_HANDLE);
-    if (Handle == NULL || Handle == INVALID_HANDLE_VALUE)
+    if (Handle == NULL)
+    {
+        palSetErr(OutErr, INK_OS_EBADF);
+        return -1;
+    }
+    if (Handle == INVALID_HANDLE_VALUE)
     {
         const DWORD Err = GetLastError();
         palSetErr(OutErr, Err != 0U ? (int32_t)Err : INK_OS_EBADF);
@@ -292,7 +305,12 @@ static ptrdiff_t writeStdStream(bool IsErr, const uint8_t* Buf, size_t Len, int3
     }
 #if defined(_WIN32)
     HANDLE Handle = GetStdHandle(IsErr ? STD_ERROR_HANDLE : STD_OUTPUT_HANDLE);
-    if (Handle == NULL || Handle == INVALID_HANDLE_VALUE)
+    if (Handle == NULL)
+    {
+        palSetErr(OutErr, INK_OS_EBADF);
+        return -1;
+    }
+    if (Handle == INVALID_HANDLE_VALUE)
     {
         const DWORD Err = GetLastError();
         palSetErr(OutErr, Err != 0U ? (int32_t)Err : INK_OS_EBADF);
@@ -311,17 +329,8 @@ ptrdiff_t __ink_io_stdout_write(const uint8_t* Buf, size_t Len, int32_t* OutErr)
 
 int32_t __ink_io_stdout_flush(int32_t* OutErr)
 {
+    // PAL stdout writes directly to OS handles/fds (no C stdio buffering), so flush is a no-op.
     palSetErr(OutErr, 0);
-    if (fflush(stdout) != 0)
-    {
-#if defined(_WIN32)
-        const DWORD WinErr = GetLastError();
-        palSetErr(OutErr, WinErr != 0U ? (int32_t)WinErr : INK_OS_EBADF);
-#else
-        palSetErr(OutErr, errno != 0 ? errno : INK_OS_EBADF);
-#endif
-        return -1;
-    }
     return 0;
 }
 
@@ -332,17 +341,8 @@ ptrdiff_t __ink_io_stderr_write(const uint8_t* Buf, size_t Len, int32_t* OutErr)
 
 int32_t __ink_io_stderr_flush(int32_t* OutErr)
 {
+    // PAL stderr writes directly to OS handles/fds (no C stdio buffering), so flush is a no-op.
     palSetErr(OutErr, 0);
-    if (fflush(stderr) != 0)
-    {
-#if defined(_WIN32)
-        const DWORD WinErr = GetLastError();
-        palSetErr(OutErr, WinErr != 0U ? (int32_t)WinErr : INK_OS_EBADF);
-#else
-        palSetErr(OutErr, errno != 0 ? errno : INK_OS_EBADF);
-#endif
-        return -1;
-    }
     return 0;
 }
 

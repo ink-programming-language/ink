@@ -1,9 +1,9 @@
 // std.fs — Cross-platform filesystem operations, RAII File, Metadata, OpenOptions, and directory traversal.
 
-from std.core import Result, fromUtf8Lossy, zeroed;
+from std.core import Result, fromUtf8, fromUtf8Lossy, zeroed;
 from std.platform import isWindowsHost;
 from std.collections import List;
-from std.io import Closer, IoError, IoErrorKind, Reader, SeekFrom, SeekOrigin, Seeker, Writer, checkOsSize, checkOsUnit, queryPalString, readAll, readToString as ioReadToString, writeAll;
+from std.io import Closer, IoError, IoErrorKind, Reader, SeekFrom, SeekOrigin, Seeker, Writer, checkOsSize, checkOsUnit, queryPalString, writeAll;
 from std.path import PathBuf;
 from std.time import SystemTime;
 
@@ -349,41 +349,42 @@ public struct DirEntry {
 public struct ReadDir {
     private var iter: *u8;
     private var baseDir: PathBuf;
+    private var buf: mut_slice[u8];
 
     private func __construct__(&self, iter: *u8, baseDir: PathBuf) -> void {
         self.iter = iter;
         self.baseDir = move(baseDir);
+        self.buf = allocBuffer[u8](512);
     }
 
     public func next(&self) -> optional[Result[DirEntry, IoError]] {
         if (self.iter == nullptr) {
             return optional[Result[DirEntry, IoError]]();
         }
-        var cap: usize = 512;
+        if (self.buf.len() == 0) {
+            self.buf = allocBuffer[u8](512);
+        }
         while (true) {
-            const buf = allocBuffer[u8](cap);
             var outLen: usize = 0;
             var ft: u32 = 0;
             var err: i32 = 0;
-            const status = rtFsDirNext(self.iter, buf.asMutPtr(), cap, addrOf(outLen), addrOf(ft), addrOf(err));
+            const cap = self.buf.len();
+            const status = rtFsDirNext(self.iter, self.buf.asMutPtr(), cap, addrOf(outLen), addrOf(ft), addrOf(err));
             if (status == -2 && outLen > cap) {
-                freeBuffer[u8](buf);
-                cap = outLen.saturatingAdd(16);
+                freeBuffer[u8](self.buf);
+                self.buf = allocBuffer[u8](outLen.saturatingAdd(16));
                 continue;
             }
             if (status == 0) {
-                freeBuffer[u8](buf);
                 rtFsDirClose(self.iter);
                 self.iter = nullptr;
                 return optional[Result[DirEntry, IoError]]();
             }
             if (status < 0) {
-                freeBuffer[u8](buf);
                 return optional[Result[DirEntry, IoError]](Result[DirEntry, IoError].err(IoError.fromOsError(err)));
             }
-            const view: slice[u8] = buf;
+            const view: slice[u8] = self.buf;
             const name = fromUtf8Lossy(view[0..outLen]);
-            freeBuffer[u8](buf);
             const fullPath = self.baseDir.join(name);
             return optional[Result[DirEntry, IoError]](Result[DirEntry, IoError].ok(DirEntry(fileName = move(name), path = move(fullPath), fileType = fileTypeFromCode(ft))));
         }
@@ -396,15 +397,24 @@ public struct ReadDir {
         if (self.iter != nullptr) {
             rtFsDirClose(self.iter);
         }
+        if (self.buf.len() > 0) {
+            freeBuffer[u8](self.buf);
+        }
         self.iter = other.iter;
+        self.buf = other.buf;
         swap(self.baseDir, other.baseDir);
         other.iter = nullptr;
+        other.buf = mut_slice[u8].fromRawParts(nullptr, 0);
     }
 
     public func __deinit__(&self) -> void {
         if (self.iter != nullptr) {
             rtFsDirClose(self.iter);
             self.iter = nullptr;
+        }
+        if (self.buf.len() > 0) {
+            freeBuffer[u8](self.buf);
+            self.buf = mut_slice[u8].fromRawParts(nullptr, 0);
         }
     }
 }
@@ -419,16 +429,44 @@ public func readFile(path: &const string) -> Result[List[u8], IoError] {
         return Result[List[u8], IoError].err(fRes.takeError());
     }
     var file = fRes.take();
-    return readAll(file);
+    var initCap: usize = 0;
+    const meta = file.metadata();
+    if (meta.isOk() && meta.value().isFile() && meta.value().size > 0 && meta.value().size <= cast[u64](isize.MAX)) {
+        initCap = cast[usize](meta.value().size);
+    }
+    var out = if (initCap > 0) List[u8].withCapacity(initCap) else List[u8]();
+    var chunk: array[u8, 16384] = [0; 16384];
+    const chunkMut: mut_slice[u8] = chunk;
+    const chunkView: slice[u8] = chunk;
+    while (true) {
+        var r = file.read(chunkMut);
+        if (r.isErr()) {
+            const err = r.takeError();
+            if (err.kind == IoErrorKind.Interrupted) {
+                continue;
+            }
+            return Result[List[u8], IoError].err(move(err));
+        }
+        const n = r.value();
+        if (n == 0) {
+            break;
+        }
+        out.extendFromSlice(chunkView[0..n]);
+    }
+    return Result[List[u8], IoError].ok(move(out));
 }
 
 public func readToString(path: &const string) -> Result[string, IoError] {
-    var fRes = File.open(path);
-    if (fRes.isErr()) {
-        return Result[string, IoError].err(fRes.takeError());
+    var raw = readFile(path);
+    if (raw.isErr()) {
+        return Result[string, IoError].err(raw.takeError());
     }
-    var file = fRes.take();
-    return ioReadToString(file);
+    const bytes = raw.take();
+    var parsed = fromUtf8(bytes.asSlice());
+    if (parsed.isErr()) {
+        return Result[string, IoError].err(IoError(IoErrorKind.InvalidData, parsed.error().message()));
+    }
+    return Result[string, IoError].ok(parsed.take());
 }
 
 public func writeFile(path: &const string, data: slice[u8]) -> Result[tuple[], IoError] {
@@ -554,16 +592,40 @@ public func readDir(path: &const string) -> Result[ReadDir, IoError] {
     return Result[ReadDir, IoError].ok(ReadDir(iter, PathBuf(path)));
 }
 
+private func stripTrailingSepsForStat(path: &const string) -> string {
+    const b = path.bytes();
+    const n = b.len();
+    if (n == 0) {
+        return path;
+    }
+    var rootMin: usize = 1;
+    if (isWindowsHost()) {
+        if (n >= 3 && ((b.getUnchecked(0) >= 65 && b.getUnchecked(0) <= 90) || (b.getUnchecked(0) >= 97 && b.getUnchecked(0) <= 122)) && b.getUnchecked(1) == 58 && (b.getUnchecked(2) == 47 || b.getUnchecked(2) == 92)) {
+            rootMin = 3;
+        }
+    }
+    var end = n;
+    while (end > rootMin && (b.getUnchecked(end - 1) == 47 || (isWindowsHost() && b.getUnchecked(end - 1) == 92))) {
+        end -= 1;
+    }
+    if (end == n) {
+        return path;
+    }
+    var sliced = path.sliceUtf8(0, end);
+    return if (sliced.isOk()) sliced.take() else fromUtf8Lossy(b[0..end]);
+}
+
 public func removeDirAll(path: &const string) -> Result[tuple[], IoError] {
-    // Never follow a root symlink into an external directory tree.
-    var rootMeta = symlinkMetadata(path);
+    // Strip trailing separators first so "link_to_dir/" inspects the symlink itself instead of following it.
+    const target = stripTrailingSepsForStat(path);
+    var rootMeta = symlinkMetadata(target);
     if (rootMeta.isErr()) {
         return Result[tuple[], IoError].err(rootMeta.takeError());
     }
     if (rootMeta.value().isSymlink()) {
-        return removeSymlinkEntry(path);
+        return removeSymlinkEntry(target);
     }
-    var iterRes = readDir(path);
+    var iterRes = readDir(target);
     if (iterRes.isErr()) {
         return Result[tuple[], IoError].err(iterRes.takeError());
     }
@@ -596,7 +658,7 @@ public func removeDirAll(path: &const string) -> Result[tuple[], IoError] {
             }
         }
     }
-    return removeDir(path);
+    return removeDir(target);
 }
 
 public func rename(oldPath: &const string, newPath: &const string) -> Result[tuple[], IoError] {

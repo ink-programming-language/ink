@@ -519,6 +519,13 @@ namespace ink::sema
                         Bind(Header, Spec, true);
                     }
                 }
+                for (const auto& Spec : OptionalCoreIntrinsics)
+                {
+                    if (NameText == Spec.Name)
+                    {
+                        Bind(Header, Spec, true);
+                    }
+                }
             }
         }
 
@@ -604,18 +611,22 @@ namespace ink::sema
                 WellKnownItemKind Kind;
                 std::size_t Params;
                 bool IsTemplate;
+                bool Required;
         };
         static constexpr AtomicIntrinsicSpec AtomicIntrinsics[] = {
-            {"__ink_atomic_load", WellKnownItemKind::AtomicLoadIntrinsic, 2U, true},
-            {"__ink_atomic_store", WellKnownItemKind::AtomicStoreIntrinsic, 3U, true},
-            {"__ink_atomic_exchange", WellKnownItemKind::AtomicExchangeIntrinsic, 3U, true},
-            {"__ink_atomic_compare_exchange", WellKnownItemKind::AtomicCompareExchangeIntrinsic, 5U, true},
-            {"__ink_atomic_fetch_add", WellKnownItemKind::AtomicFetchAddIntrinsic, 3U, true},
-            {"__ink_atomic_fetch_sub", WellKnownItemKind::AtomicFetchSubIntrinsic, 3U, true},
-            {"__ink_atomic_fetch_and", WellKnownItemKind::AtomicFetchAndIntrinsic, 3U, true},
-            {"__ink_atomic_fetch_or", WellKnownItemKind::AtomicFetchOrIntrinsic, 3U, true},
-            {"__ink_atomic_fetch_xor", WellKnownItemKind::AtomicFetchXorIntrinsic, 3U, true},
-            {"__ink_atomic_fence", WellKnownItemKind::AtomicFenceIntrinsic, 1U, false},
+            {"__ink_atomic_load", WellKnownItemKind::AtomicLoadIntrinsic, 2U, true, true},
+            {"__ink_atomic_store", WellKnownItemKind::AtomicStoreIntrinsic, 3U, true, true},
+            {"__ink_atomic_exchange", WellKnownItemKind::AtomicExchangeIntrinsic, 3U, true, true},
+            {"__ink_atomic_compare_exchange", WellKnownItemKind::AtomicCompareExchangeIntrinsic, 5U, true, true},
+            {"__ink_atomic_compare_exchange_weak", WellKnownItemKind::AtomicCompareExchangeWeakIntrinsic, 5U, true, false},
+            {"__ink_atomic_fetch_add", WellKnownItemKind::AtomicFetchAddIntrinsic, 3U, true, true},
+            {"__ink_atomic_fetch_sub", WellKnownItemKind::AtomicFetchSubIntrinsic, 3U, true, true},
+            {"__ink_atomic_fetch_and", WellKnownItemKind::AtomicFetchAndIntrinsic, 3U, true, true},
+            {"__ink_atomic_fetch_or", WellKnownItemKind::AtomicFetchOrIntrinsic, 3U, true, true},
+            {"__ink_atomic_fetch_xor", WellKnownItemKind::AtomicFetchXorIntrinsic, 3U, true, true},
+            {"__ink_atomic_fetch_max", WellKnownItemKind::AtomicFetchMaxIntrinsic, 3U, true, false},
+            {"__ink_atomic_fetch_min", WellKnownItemKind::AtomicFetchMinIntrinsic, 3U, true, false},
+            {"__ink_atomic_fence", WellKnownItemKind::AtomicFenceIntrinsic, 1U, false, true},
         };
 
         for (const SemDeclHeader& Header : Session.declHeadersInModule(AtomicModule))
@@ -710,7 +721,7 @@ namespace ink::sema
         }
         for (const auto& Spec : AtomicIntrinsics)
         {
-            if (!Items.isBound(Spec.Kind))
+            if (Spec.Required && !Items.isBound(Spec.Kind))
             {
                 Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapItemMissing>(ModSource, {}, Spec.Name, core::AtomicModulePath);
                 AllOk = false;

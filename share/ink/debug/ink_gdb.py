@@ -139,14 +139,28 @@ class InkStringPrinter:
         tagged = int(self.val[fields[1]])
         ptr_bits = _pointer_bits()
         static_mask = 1 << (ptr_bits - 1)
-        is_static = (tagged & static_mask) != 0
-        byte_len = tagged & (static_mask - 1)
-        tag = "[static]" if is_static else "[heap]"
-        if byte_len == 0:
-            return f'{tag} "" (len=0)'
-        addr = int(data_ptr)
-        if addr == 0:
-            return f"{tag} <null> (len={byte_len})"
+        inline_mask = 1 << (ptr_bits - 2)
+        len_mask = inline_mask - 1
+        if (tagged & inline_mask) != 0:
+            byte_len = (tagged >> (ptr_bits - 8)) & 0x3F
+            tag = "[inline]"
+            if byte_len == 0:
+                return f'{tag} "" (len=0)'
+            if self.val.address is None:
+                raw_int = (int(data_ptr) & ((1 << ptr_bits) - 1)) | ((tagged & ((1 << ptr_bits) - 1)) << ptr_bits)
+                raw = raw_int.to_bytes((ptr_bits // 8) * 2, "little")[:byte_len]
+                text = raw.decode("utf-8", errors="replace")
+                return f'{tag} "{text}" (len={byte_len})'
+            addr = int(self.val.address)
+        else:
+            is_static = (tagged & static_mask) != 0
+            byte_len = tagged & len_mask
+            tag = "[static]" if is_static else "[heap]"
+            if byte_len == 0:
+                return f'{tag} "" (len=0)'
+            addr = int(data_ptr)
+            if addr == 0:
+                return f"{tag} <null> (len={byte_len})"
         try:
             inferior = gdb.selected_inferior()
             raw = bytes(inferior.read_memory(addr, min(byte_len, MAX_PREVIEW_BYTES)))

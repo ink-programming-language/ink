@@ -18,7 +18,7 @@ void __ink_time_system_now(int64_t* OutSecs, uint32_t* OutNanos)
 {
 #if defined(_WIN32)
     FILETIME Ft;
-    GetSystemTimeAsFileTime(&Ft);
+    GetSystemTimePreciseAsFileTime(&Ft);
     palFiletimeToUnix(Ft, OutSecs, OutNanos);
 #else
     struct timespec Ts = {0, 0};

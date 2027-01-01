@@ -138,8 +138,24 @@ def ink_string_summary(valobj, _internal_dict):
     tagged = len_child.GetValueAsUnsigned(0)
     ptr_bits = _pointer_bit_width(valobj)
     static_mask = 1 << (ptr_bits - 1)
+    inline_mask = 1 << (ptr_bits - 2)
+    len_mask = inline_mask - 1
+    if (tagged & inline_mask) != 0:
+        byte_len = (tagged >> (ptr_bits - 8)) & 0x3F
+        tag = "[inline]"
+        if byte_len == 0:
+            return f'{tag} "" (len=0)'
+        load_addr = valobj.GetLoadAddress()
+        if load_addr != lldb.LLDB_INVALID_ADDRESS:
+            preview = _read_utf8_preview(valobj.GetProcess(), load_addr, byte_len)
+            return f"{tag} {preview} (len={byte_len})"
+        raw_int = (addr & ((1 << ptr_bits) - 1)) | ((tagged & ((1 << ptr_bits) - 1)) << ptr_bits)
+        raw = raw_int.to_bytes((ptr_bits // 8) * 2, "little")[:byte_len]
+        text = raw.decode("utf-8", errors="replace")
+        return f'{tag} "{text}" (len={byte_len})'
+
     is_static = (tagged & static_mask) != 0
-    byte_len = tagged & (static_mask - 1)
+    byte_len = tagged & len_mask
     tag = "[static]" if is_static else "[heap]"
 
     if byte_len == 0:

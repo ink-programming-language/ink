@@ -61,9 +61,28 @@ namespace ink::sema
             INK_RETURN_IF(!Leaf.name() || !Leaf.name()->isIdentifier() || !MatchesName(Leaf.name()->identifier(), Pattern.substr(0, Start)), false);
             INK_RETURN_IF(Start == std::string_view::npos, Leaf.Suffixes.empty());
             const auto* Args = Leaf.Suffixes.size() == 1U ? Leaf.Suffixes.front().genericArgs() : nullptr;
-            INK_RETURN_IF(!Args || Args->size() != 1U || Args->front().Label || Args->front().IsPackExpansion, false);
-            const auto* Arg = ast::dynCast<ast::IdentifierExpr>(Args->front().Value);
-            return Arg && MatchesName(Arg->Name, Pattern.substr(Start + 1U, Pattern.size() - Start - 2U));
+            INK_RETURN_IF(!Args || Args->empty(), false);
+            std::string_view Inner = Pattern.substr(Start + 1U, Pattern.size() - Start - 2U);
+            std::size_t ArgIdx = 0U;
+            for (;;)
+            {
+                const auto Comma = Inner.find(',');
+                std::string_view Part = Comma == std::string_view::npos ? Inner : Inner.substr(0, Comma);
+                while (!Part.empty() && Part.front() == ' ')
+                {
+                    Part.remove_prefix(1);
+                }
+                INK_RETURN_IF(ArgIdx >= Args->size() || (*Args)[ArgIdx].Label || (*Args)[ArgIdx].IsPackExpansion, false);
+                const auto* Arg = ast::dynCast<ast::IdentifierExpr>((*Args)[ArgIdx].Value);
+                INK_RETURN_IF(!Arg || !MatchesName(Arg->Name, Part), false);
+                ++ArgIdx;
+                if (Comma == std::string_view::npos)
+                {
+                    break;
+                }
+                Inner.remove_prefix(Comma + 1U);
+            }
+            return ArgIdx == Args->size();
         }
 
         struct RepresentationSignature
@@ -418,15 +437,38 @@ namespace ink::sema
             return hir::HirIntrinsicKind::TakeBufferElement;
         case WellKnownItemKind::StringFromUtf8Intrinsic:
             return hir::HirIntrinsicKind::StringFromUtf8;
+        case WellKnownItemKind::CountOnesIntrinsic:
+            return hir::HirIntrinsicKind::CountOnes;
+        case WellKnownItemKind::LeadingZerosIntrinsic:
+            return hir::HirIntrinsicKind::LeadingZeros;
+        case WellKnownItemKind::TrailingZerosIntrinsic:
+            return hir::HirIntrinsicKind::TrailingZeros;
+        case WellKnownItemKind::SwapBytesIntrinsic:
+            return hir::HirIntrinsicKind::SwapBytes;
+        case WellKnownItemKind::RotateLeftIntrinsic:
+            return hir::HirIntrinsicKind::RotateLeft;
+        case WellKnownItemKind::RotateRightIntrinsic:
+            return hir::HirIntrinsicKind::RotateRight;
+        case WellKnownItemKind::OverflowAddIntrinsic:
+            return hir::HirIntrinsicKind::OverflowAdd;
+        case WellKnownItemKind::OverflowSubIntrinsic:
+            return hir::HirIntrinsicKind::OverflowSub;
+        case WellKnownItemKind::OverflowMulIntrinsic:
+            return hir::HirIntrinsicKind::OverflowMul;
+        case WellKnownItemKind::IsComptimeIntrinsic:
+            return hir::HirIntrinsicKind::IsComptime;
         case WellKnownItemKind::AtomicLoadIntrinsic:
         case WellKnownItemKind::AtomicStoreIntrinsic:
         case WellKnownItemKind::AtomicExchangeIntrinsic:
         case WellKnownItemKind::AtomicCompareExchangeIntrinsic:
+        case WellKnownItemKind::AtomicCompareExchangeWeakIntrinsic:
         case WellKnownItemKind::AtomicFetchAddIntrinsic:
         case WellKnownItemKind::AtomicFetchSubIntrinsic:
         case WellKnownItemKind::AtomicFetchAndIntrinsic:
         case WellKnownItemKind::AtomicFetchOrIntrinsic:
         case WellKnownItemKind::AtomicFetchXorIntrinsic:
+        case WellKnownItemKind::AtomicFetchMaxIntrinsic:
+        case WellKnownItemKind::AtomicFetchMinIntrinsic:
         case WellKnownItemKind::AtomicFenceIntrinsic:
             return hir::HirIntrinsicKind::AtomicOp;
         default:

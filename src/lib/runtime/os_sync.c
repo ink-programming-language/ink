@@ -2,17 +2,14 @@
 
 #include <limits.h>
 
-static InkOsLock ThreadIdLock = INK_OS_LOCK_INIT;
-static uint64_t NextThreadUniqueId = 1ULL;
+static InkAtomicU64 NextThreadUniqueId = {1};
 static INK_THREAD_LOCAL uint64_t CachedUniqueThreadId = 0ULL;
 
 uint64_t osUniqueThreadId(void)
 {
     if (CachedUniqueThreadId == 0ULL)
     {
-        osLockAcquire(&ThreadIdLock);
-        CachedUniqueThreadId = NextThreadUniqueId++;
-        osLockRelease(&ThreadIdLock);
+        CachedUniqueThreadId = inkAtomicFetchAddU64Relaxed(&NextThreadUniqueId, 1ULL);
     }
     return CachedUniqueThreadId;
 }
@@ -32,13 +29,7 @@ void osCallOnce(InkOsOnce* Once, void (*InitFn)(void))
     InitOnceExecuteOnce(Once, osCallOnceTrampoline, (PVOID)InitFn, NULL);
 }
 
-static LARGE_INTEGER QpcFreq = {0};
-static InkOsOnce QpcFreqOnce = INK_OS_ONCE_INIT;
-
-static void initQpcFreq(void)
-{
-    QueryPerformanceFrequency(&QpcFreq);
-}
+static InkAtomicU64 CachedQpcFreq = {0};
 
 bool osCondWaitMs(InkOsCond* Cond, InkOsLock* Lock, uint64_t Millis)
 {
@@ -64,18 +55,40 @@ bool osCondWaitMs(InkOsCond* Cond, InkOsLock* Lock, uint64_t Millis)
     }
 }
 
+bool osCondWaitNs(InkOsCond* Cond, InkOsLock* Lock, uint64_t Nanos)
+{
+    if (Nanos == 0ULL)
+    {
+        return osCondWaitMs(Cond, Lock, 0ULL);
+    }
+    const uint64_t Millis = Nanos > UINT64_MAX - (INK_NS_PER_MS - 1ULL) ? (UINT64_MAX / INK_NS_PER_MS) : (Nanos + (INK_NS_PER_MS - 1ULL)) / INK_NS_PER_MS;
+    return osCondWaitMs(Cond, Lock, Millis);
+}
+
 uint64_t osMonotonicNowNs(void)
 {
-    osCallOnce(&QpcFreqOnce, initQpcFreq);
-    LARGE_INTEGER Counter = {0};
-    QueryPerformanceCounter(&Counter);
-    const uint64_t Freq = (uint64_t)QpcFreq.QuadPart;
+    uint64_t Freq = inkAtomicLoadU64Acquire(&CachedQpcFreq);
     if (Freq == 0ULL)
     {
-        return 0ULL;
+        LARGE_INTEGER QpcFreq = {0};
+        QueryPerformanceFrequency(&QpcFreq);
+        Freq = (uint64_t)QpcFreq.QuadPart;
+        if (Freq == 0ULL)
+        {
+            return 0ULL;
+        }
+        inkAtomicStoreU64Release(&CachedQpcFreq, Freq);
     }
-    const uint64_t Sec = (uint64_t)Counter.QuadPart / Freq;
-    const uint64_t Rem = (uint64_t)Counter.QuadPart % Freq;
+    LARGE_INTEGER Counter = {0};
+    QueryPerformanceCounter(&Counter);
+    const uint64_t Ticks = (uint64_t)Counter.QuadPart;
+    // Fast path for the standard 10 MHz Windows 10+ QPC frequency: single multiply, zero divisions.
+    if (Freq == 10000000ULL)
+    {
+        return Ticks * 100ULL;
+    }
+    const uint64_t Sec = Ticks / Freq;
+    const uint64_t Rem = Ticks % Freq;
     return Sec * INK_NS_PER_SEC + (Rem * INK_NS_PER_SEC) / Freq;
 }
 
@@ -95,7 +108,12 @@ int32_t osThreadJoin(InkOsThread Thread)
     const DWORD Res = WaitForSingleObject(Thread, INFINITE);
     if (Res != WAIT_OBJECT_0)
     {
-        return (int32_t)GetLastError();
+        const DWORD Err = Res == WAIT_FAILED ? GetLastError() : ERROR_INVALID_HANDLE;
+        if (Res != WAIT_FAILED)
+        {
+            CloseHandle(Thread);
+        }
+        return (int32_t)Err;
     }
     CloseHandle(Thread);
     return 0;
@@ -129,12 +147,20 @@ void osCondInit(InkOsCond* Cond)
     }
 }
 
-bool osCondWaitMs(InkOsCond* Cond, InkOsLock* Lock, uint64_t Millis)
+void osCondInitPlain(InkOsCond* Cond)
+{
+    if (pthread_cond_init(Cond, NULL) != 0)
+    {
+        __ink_trap(INK_TRAP_OUT_OF_MEMORY);
+    }
+}
+
+bool osCondWaitNs(InkOsCond* Cond, InkOsLock* Lock, uint64_t Nanos)
 {
 #if defined(__APPLE__)
     const uint64_t MaxSignedSec = (uint64_t)INT32_MAX;
     struct timespec Rel;
-    const uint64_t RawSec = Millis / INK_MS_PER_SEC;
+    const uint64_t RawSec = Nanos / INK_NS_PER_SEC;
     if (RawSec >= MaxSignedSec)
     {
         Rel.tv_sec = (time_t)MaxSignedSec;
@@ -143,7 +169,7 @@ bool osCondWaitMs(InkOsCond* Cond, InkOsLock* Lock, uint64_t Millis)
     else
     {
         Rel.tv_sec = (time_t)RawSec;
-        Rel.tv_nsec = (long)((Millis % INK_MS_PER_SEC) * INK_NS_PER_MS);
+        Rel.tv_nsec = (long)(Nanos % INK_NS_PER_SEC);
     }
     const int Rc = pthread_cond_timedwait_relative_np(Cond, Lock, &Rel);
     return Rc != ETIMEDOUT;
@@ -157,10 +183,10 @@ bool osCondWaitMs(InkOsCond* Cond, InkOsLock* Lock, uint64_t Millis)
     const uint64_t MaxDeltaSec = (uint64_t)INT32_MAX;
     const uint64_t CurSec = Ts.tv_sec > 0 ? (uint64_t)Ts.tv_sec : 0ULL;
     const uint64_t MaxAddSec = sizeof(time_t) == 4U ? (CurSec + 1ULL < MaxDeltaSec ? (MaxDeltaSec - CurSec - 1ULL) : 0ULL) : MaxDeltaSec;
-    const uint64_t RawAddSec = Millis / INK_MS_PER_SEC;
+    const uint64_t RawAddSec = Nanos / INK_NS_PER_SEC;
     const bool Clamped = (sizeof(time_t) == 4U && CurSec + 1ULL >= MaxDeltaSec) || (RawAddSec > MaxAddSec);
     const uint64_t AddSec = Clamped ? MaxAddSec : RawAddSec;
-    const uint64_t AddNs = Clamped ? 0ULL : (Millis % INK_MS_PER_SEC) * INK_NS_PER_MS;
+    const uint64_t AddNs = Clamped ? 0ULL : (Nanos % INK_NS_PER_SEC);
     Ts.tv_sec += (time_t)AddSec;
     Ts.tv_nsec += (long)AddNs;
     if (Ts.tv_nsec >= (long)INK_NS_PER_SEC)
@@ -171,6 +197,12 @@ bool osCondWaitMs(InkOsCond* Cond, InkOsLock* Lock, uint64_t Millis)
     const int Rc = pthread_cond_timedwait(Cond, Lock, &Ts);
     return Rc != ETIMEDOUT;
 #endif
+}
+
+bool osCondWaitMs(InkOsCond* Cond, InkOsLock* Lock, uint64_t Millis)
+{
+    const uint64_t Nanos = Millis > UINT64_MAX / INK_NS_PER_MS ? UINT64_MAX : Millis * INK_NS_PER_MS;
+    return osCondWaitNs(Cond, Lock, Nanos);
 }
 
 uint64_t osMonotonicNowNs(void)

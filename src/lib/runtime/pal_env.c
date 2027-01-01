@@ -42,48 +42,58 @@ int32_t __ink_env_get(const uint8_t* NamePtr, size_t NameLen, uint8_t* OutBuf, s
         return INK_PAL_BUF_ERR;
     }
 #if defined(_WIN32)
-    wchar_t* WideName = palUtf8ToWideAlloc(NamePtr, NameLen);
+    wchar_t StackName[128];
+    wchar_t* WideName = palUtf8ToWideBuf(NamePtr, NameLen, StackName, sizeof(StackName) / sizeof(StackName[0]), NULL);
     if (WideName == NULL)
     {
         return INK_PAL_BUF_ERR;
     }
-    DWORD Cap = 256U;
-    wchar_t* ValW = NULL;
-    DWORD Actual = 0U;
-    for (;;)
+    wchar_t StackVal[512];
+    wchar_t* ValW = StackVal;
+    DWORD Cap = (DWORD)(sizeof(StackVal) / sizeof(StackVal[0]));
+    SetLastError(0U);
+    DWORD Actual = GetEnvironmentVariableW(WideName, ValW, Cap);
+    if (Actual == 0U)
     {
-        ValW = (wchar_t*)malloc((size_t)Cap * sizeof(wchar_t));
-        if (ValW == NULL)
+        const DWORD Err = GetLastError();
+        palFreeWideBuf(WideName, StackName);
+        return Err != 0U ? INK_PAL_BUF_ERR : INK_PAL_BUF_OK;
+    }
+    if (Actual >= Cap)
+    {
+        Cap = Actual + 1U;
+        for (;;)
         {
-            free(WideName);
-            return INK_PAL_BUF_ERR;
-        }
-        SetLastError(0U);
-        Actual = GetEnvironmentVariableW(WideName, ValW, Cap);
-        if (Actual == 0U)
-        {
-            const DWORD Err = GetLastError();
-            free(ValW);
-            free(WideName);
-            if (Err != 0U)
+            ValW = (wchar_t*)malloc((size_t)Cap * sizeof(wchar_t));
+            if (ValW == NULL)
             {
+                palFreeWideBuf(WideName, StackName);
                 return INK_PAL_BUF_ERR;
             }
-            return INK_PAL_BUF_OK; // Present with empty string.
+            SetLastError(0U);
+            Actual = GetEnvironmentVariableW(WideName, ValW, Cap);
+            if (Actual == 0U)
+            {
+                const DWORD Err = GetLastError();
+                free(ValW);
+                palFreeWideBuf(WideName, StackName);
+                return Err != 0U ? INK_PAL_BUF_ERR : INK_PAL_BUF_OK;
+            }
+            if (Actual < Cap)
+            {
+                break;
+            }
+            free(ValW);
+            Cap = Actual + 1U;
         }
-        if (Actual < Cap)
-        {
-            break;
-        }
-        free(ValW);
-        Cap = Actual + 1U;
     }
-    free(WideName);
+    palFreeWideBuf(WideName, StackName);
     const int32_t Status = palWideToUtf8Buf(ValW, (int)Actual, OutBuf, OutCap, OutLen);
-    free(ValW);
+    palFreeWideBuf(ValW, StackVal);
     return Status;
 #else
-    char* Name = palUtf8ToCStrAlloc(NamePtr, NameLen);
+    char StackName[256];
+    char* Name = palUtf8ToCStrBuf(NamePtr, NameLen, StackName, sizeof(StackName), NULL);
     if (Name == NULL)
     {
         return INK_PAL_BUF_ERR;
@@ -96,7 +106,7 @@ int32_t __ink_env_get(const uint8_t* NamePtr, size_t NameLen, uint8_t* OutBuf, s
         Status = palCopyBytesToOut((const uint8_t*)Val, strlen(Val), OutBuf, OutCap, OutLen);
     }
     palEnvUnlock();
-    free(Name);
+    palFreeCStrBuf(Name, StackName);
     return Status;
 #endif
 }
@@ -110,27 +120,31 @@ int32_t __ink_env_set(const uint8_t* NamePtr, size_t NameLen, const uint8_t* Val
         return -1;
     }
 #if defined(_WIN32)
-    for (size_t I = 0U; I < NameLen; ++I)
+    if (memchr(NamePtr, '=', NameLen) != NULL)
     {
-        if (NamePtr[I] == (uint8_t)'=')
-        {
-            palSetErr(OutErr, INK_OS_EINVAL);
-            return -1;
-        }
-    }
-    wchar_t* NameW = palUtf8ToWideAlloc(NamePtr, NameLen);
-    wchar_t* ValW = palUtf8ToWideAlloc(ValPtr, ValLen);
-    if (NameW == NULL || ValW == NULL)
-    {
-        free(NameW);
-        free(ValW);
         palSetErr(OutErr, INK_OS_EINVAL);
+        return -1;
+    }
+    wchar_t StackName[128];
+    wchar_t StackVal[512];
+    int32_t ConvErr = 0;
+    wchar_t* NameW = palUtf8ToWideBuf(NamePtr, NameLen, StackName, sizeof(StackName) / sizeof(StackName[0]), &ConvErr);
+    if (NameW == NULL)
+    {
+        palSetErr(OutErr, ConvErr != 0 ? ConvErr : INK_OS_EINVAL);
+        return -1;
+    }
+    wchar_t* ValW = palUtf8ToWideBuf(ValPtr, ValLen, StackVal, sizeof(StackVal) / sizeof(StackVal[0]), &ConvErr);
+    if (ValW == NULL)
+    {
+        palFreeWideBuf(NameW, StackName);
+        palSetErr(OutErr, ConvErr != 0 ? ConvErr : INK_OS_EINVAL);
         return -1;
     }
     const BOOL Ok = SetEnvironmentVariableW(NameW, ValW);
     const DWORD Err = Ok ? 0U : GetLastError();
-    free(NameW);
-    free(ValW);
+    palFreeWideBuf(NameW, StackName);
+    palFreeWideBuf(ValW, StackVal);
     if (!Ok)
     {
         palSetErr(OutErr, (int32_t)Err);
@@ -138,21 +152,28 @@ int32_t __ink_env_set(const uint8_t* NamePtr, size_t NameLen, const uint8_t* Val
     }
     return 0;
 #else
-    char* Name = palUtf8ToCStrAlloc(NamePtr, NameLen);
-    char* Val = palUtf8ToCStrAlloc(ValPtr, ValLen);
-    if (Name == NULL || Val == NULL)
+    char StackName[256];
+    char StackVal[512];
+    int32_t ConvErr = 0;
+    char* Name = palUtf8ToCStrBuf(NamePtr, NameLen, StackName, sizeof(StackName), &ConvErr);
+    if (Name == NULL)
     {
-        free(Name);
-        free(Val);
-        palSetErr(OutErr, EINVAL);
+        palSetErr(OutErr, ConvErr != 0 ? ConvErr : EINVAL);
+        return -1;
+    }
+    char* Val = palUtf8ToCStrBuf(ValPtr, ValLen, StackVal, sizeof(StackVal), &ConvErr);
+    if (Val == NULL)
+    {
+        palFreeCStrBuf(Name, StackName);
+        palSetErr(OutErr, ConvErr != 0 ? ConvErr : EINVAL);
         return -1;
     }
     palEnvLock();
     const int Res = setenv(Name, Val, 1);
     const int SavedErr = Res != 0 ? errno : 0;
     palEnvUnlock();
-    free(Name);
-    free(Val);
+    palFreeCStrBuf(Name, StackName);
+    palFreeCStrBuf(Val, StackVal);
     if (Res != 0)
     {
         palSetErr(OutErr, SavedErr);
@@ -171,23 +192,22 @@ int32_t __ink_env_remove(const uint8_t* NamePtr, size_t NameLen, int32_t* OutErr
         return -1;
     }
 #if defined(_WIN32)
-    for (size_t I = 0U; I < NameLen; ++I)
-    {
-        if (NamePtr[I] == (uint8_t)'=')
-        {
-            palSetErr(OutErr, INK_OS_EINVAL);
-            return -1;
-        }
-    }
-    wchar_t* NameW = palUtf8ToWideAlloc(NamePtr, NameLen);
-    if (NameW == NULL)
+    if (memchr(NamePtr, '=', NameLen) != NULL)
     {
         palSetErr(OutErr, INK_OS_EINVAL);
         return -1;
     }
+    wchar_t StackName[128];
+    int32_t ConvErr = 0;
+    wchar_t* NameW = palUtf8ToWideBuf(NamePtr, NameLen, StackName, sizeof(StackName) / sizeof(StackName[0]), &ConvErr);
+    if (NameW == NULL)
+    {
+        palSetErr(OutErr, ConvErr != 0 ? ConvErr : INK_OS_EINVAL);
+        return -1;
+    }
     const BOOL Ok = SetEnvironmentVariableW(NameW, NULL);
     const DWORD Err = Ok ? 0U : GetLastError();
-    free(NameW);
+    palFreeWideBuf(NameW, StackName);
     if (!Ok && Err != ERROR_ENVVAR_NOT_FOUND)
     {
         palSetErr(OutErr, (int32_t)Err);
@@ -195,17 +215,19 @@ int32_t __ink_env_remove(const uint8_t* NamePtr, size_t NameLen, int32_t* OutErr
     }
     return 0;
 #else
-    char* Name = palUtf8ToCStrAlloc(NamePtr, NameLen);
+    char StackName[256];
+    int32_t ConvErr = 0;
+    char* Name = palUtf8ToCStrBuf(NamePtr, NameLen, StackName, sizeof(StackName), &ConvErr);
     if (Name == NULL)
     {
-        palSetErr(OutErr, EINVAL);
+        palSetErr(OutErr, ConvErr != 0 ? ConvErr : EINVAL);
         return -1;
     }
     palEnvLock();
     const int Res = unsetenv(Name);
     const int SavedErr = Res != 0 ? errno : 0;
     palEnvUnlock();
-    free(Name);
+    palFreeCStrBuf(Name, StackName);
     if (Res != 0)
     {
         palSetErr(OutErr, SavedErr);
@@ -247,14 +269,18 @@ static void envListPush(InkEnvList* List, const uint8_t* K, size_t KLen, const u
         List->Items = Grown;
         List->Cap = Next;
     }
-    uint8_t* KCopy = (uint8_t*)malloc(KLen + 1U);
-    uint8_t* VCopy = (uint8_t*)malloc(VLen + 1U);
-    if (KCopy == NULL || VCopy == NULL)
+    if (KLen > SIZE_MAX - 2U || VLen > SIZE_MAX - 2U - KLen)
     {
-        free(KCopy);
-        free(VCopy);
         return;
     }
+    // Single combined allocation for Key + NUL + Val + NUL.
+    uint8_t* Block = (uint8_t*)malloc(KLen + VLen + 2U);
+    if (Block == NULL)
+    {
+        return;
+    }
+    uint8_t* KCopy = Block;
+    uint8_t* VCopy = Block + KLen + 1U;
     if (KLen > 0U)
     {
         memcpy(KCopy, K, KLen);
@@ -283,6 +309,8 @@ void* __ink_env_list_create(void)
     LPWCH Block = GetEnvironmentStringsW();
     if (Block != NULL)
     {
+        uint8_t KStack[256];
+        uint8_t VStack[1024];
         const wchar_t* Cur = Block;
         while (*Cur != L'\0')
         {
@@ -296,22 +324,35 @@ void* __ink_env_list_create(void)
                     const int KWideLen = (int)(Eq - Cur);
                     const int VWideLen = (int)(EntryLen - (size_t)(Eq - Cur) - 1U);
                     size_t KUtf8Len = 0U;
-                    size_t VUtf8Len = 0U;
-                    const int32_t KProbe = palWideToUtf8Buf(Cur, KWideLen, NULL, 0U, &KUtf8Len);
-                    const int32_t VProbe = palWideToUtf8Buf(Eq + 1, VWideLen, NULL, 0U, &VUtf8Len);
-                    if (KProbe != INK_PAL_BUF_ERR && VProbe != INK_PAL_BUF_ERR)
+                    uint8_t* KBuf = KStack;
+                    int32_t KStatus = palWideToUtf8Buf(Cur, KWideLen, KStack, sizeof(KStack), &KUtf8Len);
+                    if (KStatus == INK_PAL_BUF_TOO_SMALL)
                     {
-                        uint8_t* KBuf = (uint8_t*)malloc(KUtf8Len + 1U);
-                        uint8_t* VBuf = (uint8_t*)malloc(VUtf8Len + 1U);
-                        if (KBuf != NULL && VBuf != NULL)
+                        KBuf = (uint8_t*)malloc(KUtf8Len + 1U);
+                        KStatus = KBuf != NULL ? palWideToUtf8Buf(Cur, KWideLen, KBuf, KUtf8Len, &KUtf8Len) : INK_PAL_BUF_ERR;
+                    }
+                    if (KStatus == INK_PAL_BUF_OK)
+                    {
+                        size_t VUtf8Len = 0U;
+                        uint8_t* VBuf = VStack;
+                        int32_t VStatus = palWideToUtf8Buf(Eq + 1, VWideLen, VStack, sizeof(VStack), &VUtf8Len);
+                        if (VStatus == INK_PAL_BUF_TOO_SMALL)
                         {
-                            if (palWideToUtf8Buf(Cur, KWideLen, KBuf, KUtf8Len, &KUtf8Len) == INK_PAL_BUF_OK && palWideToUtf8Buf(Eq + 1, VWideLen, VBuf, VUtf8Len, &VUtf8Len) == INK_PAL_BUF_OK)
-                            {
-                                envListPush(List, KBuf, KUtf8Len, VBuf, VUtf8Len);
-                            }
+                            VBuf = (uint8_t*)malloc(VUtf8Len + 1U);
+                            VStatus = VBuf != NULL ? palWideToUtf8Buf(Eq + 1, VWideLen, VBuf, VUtf8Len, &VUtf8Len) : INK_PAL_BUF_ERR;
                         }
+                        if (VStatus == INK_PAL_BUF_OK)
+                        {
+                            envListPush(List, KBuf, KUtf8Len, VBuf, VUtf8Len);
+                        }
+                        if (VBuf != VStack)
+                        {
+                            free(VBuf);
+                        }
+                    }
+                    if (KBuf != KStack)
+                    {
                         free(KBuf);
-                        free(VBuf);
                     }
                 }
             }
@@ -387,8 +428,8 @@ void __ink_env_list_destroy(void* ListRaw)
     InkEnvList* List = (InkEnvList*)ListRaw;
     for (size_t I = 0U; I < List->Count; ++I)
     {
+        // Key and Val share a single allocation starting at Key.
         free(List->Items[I].Key);
-        free(List->Items[I].Val);
     }
     free(List->Items);
     free(List);
@@ -399,30 +440,35 @@ typedef struct InkParsedArgs
         uint8_t** Items;
         size_t* Lens;
         size_t Count;
+        size_t Cap;
 } InkParsedArgs;
 
 static InkOsOnce ArgsOnce = INK_OS_ONCE_INIT;
-static InkParsedArgs CachedArgs = {NULL, NULL, 0U};
+static InkParsedArgs CachedArgs = {NULL, NULL, 0U, 0U};
 
 static void appendCachedArg(const uint8_t* Data, size_t Len)
 {
-    const size_t Next = CachedArgs.Count + 1U;
-    if (Next > SIZE_MAX / sizeof(uint8_t*) || Next > SIZE_MAX / sizeof(size_t))
+    if (CachedArgs.Count == CachedArgs.Cap)
     {
-        return;
+        const size_t NextCap = CachedArgs.Cap == 0U ? 16U : CachedArgs.Cap * 2U;
+        if (NextCap < CachedArgs.Cap || NextCap > SIZE_MAX / sizeof(uint8_t*) || NextCap > SIZE_MAX / sizeof(size_t))
+        {
+            return;
+        }
+        uint8_t** NewItems = (uint8_t**)realloc(CachedArgs.Items, NextCap * sizeof(uint8_t*));
+        if (NewItems == NULL)
+        {
+            return;
+        }
+        CachedArgs.Items = NewItems;
+        size_t* NewLens = (size_t*)realloc(CachedArgs.Lens, NextCap * sizeof(size_t));
+        if (NewLens == NULL)
+        {
+            return;
+        }
+        CachedArgs.Lens = NewLens;
+        CachedArgs.Cap = NextCap;
     }
-    uint8_t** NewItems = (uint8_t**)realloc(CachedArgs.Items, Next * sizeof(uint8_t*));
-    if (NewItems == NULL)
-    {
-        return;
-    }
-    CachedArgs.Items = NewItems;
-    size_t* NewLens = (size_t*)realloc(CachedArgs.Lens, Next * sizeof(size_t));
-    if (NewLens == NULL)
-    {
-        return;
-    }
-    CachedArgs.Lens = NewLens;
     uint8_t* Copy = (uint8_t*)malloc(Len + 1U);
     if (Copy == NULL)
     {
@@ -495,12 +541,9 @@ static void loadWinCommandLineArgs(void)
                     if ((Slashes & 1U) != 0U)
                     {
                         Ok = Ok && palWideBufPush(&WBuf, L'"');
+                        ++P;
                     }
-                    else
-                    {
-                        InQuotes = !InQuotes;
-                    }
-                    ++P;
+                    // For even backslashes, leave *P == L'"' to be handled by the quote branch (supports \\"" inside quotes).
                 }
                 else
                 {
@@ -535,17 +578,46 @@ static void loadWinCommandLineArgs(void)
         FirstArg = false;
         if (Ok)
         {
-            size_t Utf8Len = 0U;
-            const int32_t Probe = palWideToUtf8Buf(WBuf.Data != NULL ? WBuf.Data : L"", (int)WBuf.Len, NULL, 0U, &Utf8Len);
-            if (Probe != INK_PAL_BUF_ERR)
+            const wchar_t* SrcW = WBuf.Data != NULL ? WBuf.Data : L"";
+            if (WBuf.Len == 0U)
             {
-                uint8_t* UBuf = (uint8_t*)malloc(Utf8Len + 1U);
-                if (UBuf != NULL)
+                appendCachedArg((const uint8_t*)"", 0U);
+            }
+            else
+            {
+                size_t Utf8Len = 0U;
+                uint8_t StackU[512];
+                uint8_t* UBuf = StackU;
+                int32_t Status = palWideToUtf8Buf(SrcW, (int)WBuf.Len, StackU, sizeof(StackU), &Utf8Len);
+                if (Status == INK_PAL_BUF_TOO_SMALL)
                 {
-                    if (palWideToUtf8Buf(WBuf.Data != NULL ? WBuf.Data : L"", (int)WBuf.Len, UBuf, Utf8Len, &Utf8Len) == INK_PAL_BUF_OK)
+                    UBuf = (uint8_t*)malloc(Utf8Len + 1U);
+                    Status = UBuf != NULL ? palWideToUtf8Buf(SrcW, (int)WBuf.Len, UBuf, Utf8Len, &Utf8Len) : INK_PAL_BUF_ERR;
+                }
+                if (Status == INK_PAL_BUF_OK)
+                {
+                    appendCachedArg(UBuf, Utf8Len);
+                }
+                else
+                {
+                    // Lossy UTF-8 conversion for unpaired surrogates so argv indices never shift.
+                    const int Needed = WideCharToMultiByte(CP_UTF8, 0, SrcW, (int)WBuf.Len, NULL, 0, NULL, NULL);
+                    if (Needed > 0)
                     {
-                        appendCachedArg(UBuf, Utf8Len);
+                        uint8_t* LossyBuf = (uint8_t*)malloc((size_t)Needed);
+                        if (LossyBuf != NULL)
+                        {
+                            const int Written = WideCharToMultiByte(CP_UTF8, 0, SrcW, (int)WBuf.Len, (char*)LossyBuf, Needed, NULL, NULL);
+                            if (Written > 0)
+                            {
+                                appendCachedArg(LossyBuf, (size_t)Written);
+                            }
+                            free(LossyBuf);
+                        }
                     }
+                }
+                if (UBuf != StackU)
+                {
                     free(UBuf);
                 }
             }
@@ -649,37 +721,61 @@ int32_t __ink_env_current_dir(uint8_t* OutBuf, size_t OutCap, size_t* OutLen, in
         *OutLen = 0U;
     }
 #if defined(_WIN32)
-    DWORD Cap = 260U;
-    wchar_t* WBuf = NULL;
-    DWORD Actual = 0U;
-    for (;;)
+    wchar_t StackW[320];
+    wchar_t* WBuf = StackW;
+    DWORD Cap = (DWORD)(sizeof(StackW) / sizeof(StackW[0]));
+    DWORD Actual = GetCurrentDirectoryW(Cap, WBuf);
+    if (Actual == 0U)
     {
-        WBuf = (wchar_t*)malloc((size_t)Cap * sizeof(wchar_t));
-        if (WBuf == NULL)
-        {
-            palSetErr(OutErr, INK_OS_ENOMEM);
-            return INK_PAL_BUF_ERR;
-        }
-        Actual = GetCurrentDirectoryW(Cap, WBuf);
-        if (Actual == 0U)
-        {
-            const DWORD Err = GetLastError();
-            free(WBuf);
-            palSetErr(OutErr, (int32_t)Err);
-            return INK_PAL_BUF_ERR;
-        }
-        if (Actual < Cap)
-        {
-            break;
-        }
-        free(WBuf);
+        palSetErr(OutErr, (int32_t)GetLastError());
+        return INK_PAL_BUF_ERR;
+    }
+    if (Actual >= Cap)
+    {
         Cap = Actual + 1U;
+        for (;;)
+        {
+            WBuf = (wchar_t*)malloc((size_t)Cap * sizeof(wchar_t));
+            if (WBuf == NULL)
+            {
+                palSetErr(OutErr, INK_OS_ENOMEM);
+                return INK_PAL_BUF_ERR;
+            }
+            Actual = GetCurrentDirectoryW(Cap, WBuf);
+            if (Actual == 0U)
+            {
+                const DWORD Err = GetLastError();
+                free(WBuf);
+                palSetErr(OutErr, (int32_t)Err);
+                return INK_PAL_BUF_ERR;
+            }
+            if (Actual < Cap)
+            {
+                break;
+            }
+            free(WBuf);
+            Cap = Actual + 1U;
+        }
     }
     const int32_t Status = palWideToUtf8Buf(WBuf, (int)Actual, OutBuf, OutCap, OutLen);
-    free(WBuf);
+    if (Status == INK_PAL_BUF_ERR && OutErr != NULL && *OutErr == 0)
+    {
+        *OutErr = INK_OS_EINVAL;
+    }
+    palFreeWideBuf(WBuf, StackW);
     return Status;
 #else
-    size_t Cap = 512U;
+    char StackBuf[512];
+    if (getcwd(StackBuf, sizeof(StackBuf)) != NULL)
+    {
+        return palCopyBytesToOut((const uint8_t*)StackBuf, strlen(StackBuf), OutBuf, OutCap, OutLen);
+    }
+    if (errno != ERANGE)
+    {
+        palSetErr(OutErr, errno);
+        return INK_PAL_BUF_ERR;
+    }
+    size_t Cap = 1024U;
     for (;;)
     {
         char* Buf = (char*)malloc(Cap);
@@ -715,15 +811,17 @@ int32_t __ink_env_set_current_dir(const uint8_t* PathPtr, size_t PathLen, int32_
         return -1;
     }
 #if defined(_WIN32)
-    wchar_t* Wide = palUtf8ToWideAlloc(PathPtr, PathLen);
+    wchar_t StackWide[320];
+    int32_t ConvErr = 0;
+    wchar_t* Wide = palUtf8ToWideBuf(PathPtr, PathLen, StackWide, sizeof(StackWide) / sizeof(StackWide[0]), &ConvErr);
     if (Wide == NULL)
     {
-        palSetErr(OutErr, INK_OS_EINVAL);
+        palSetErr(OutErr, ConvErr != 0 ? ConvErr : INK_OS_EINVAL);
         return -1;
     }
     const BOOL Ok = SetCurrentDirectoryW(Wide);
     const DWORD Err = Ok ? 0U : GetLastError();
-    free(Wide);
+    palFreeWideBuf(Wide, StackWide);
     if (!Ok)
     {
         palSetErr(OutErr, (int32_t)Err);
@@ -731,15 +829,17 @@ int32_t __ink_env_set_current_dir(const uint8_t* PathPtr, size_t PathLen, int32_
     }
     return 0;
 #else
-    char* Path = palUtf8ToCStrAlloc(PathPtr, PathLen);
+    char StackPath[512];
+    int32_t ConvErr = 0;
+    char* Path = palUtf8ToCStrBuf(PathPtr, PathLen, StackPath, sizeof(StackPath), &ConvErr);
     if (Path == NULL)
     {
-        palSetErr(OutErr, EINVAL);
+        palSetErr(OutErr, ConvErr != 0 ? ConvErr : EINVAL);
         return -1;
     }
     const int Res = chdir(Path);
     const int SavedErr = Res != 0 ? errno : 0;
-    free(Path);
+    palFreeCStrBuf(Path, StackPath);
     if (Res != 0)
     {
         palSetErr(OutErr, SavedErr);
@@ -901,8 +1001,16 @@ int32_t __ink_env_temp_dir(uint8_t* OutBuf, size_t OutCap, size_t* OutLen, int32
 #endif
 }
 
+static InkAtomicSize CachedCpuCount = {0U};
+
 size_t __ink_os_cpu_count(void)
 {
+    const size_t Cached = inkAtomicLoadSizeRelaxed(&CachedCpuCount);
+    if (Cached != 0U)
+    {
+        return Cached;
+    }
+    size_t Count = 1U;
 #if defined(_WIN32)
     typedef DWORD(WINAPI * FnGetActiveProcessorCount)(WORD);
     HMODULE Kernel32 = GetModuleHandleW(L"kernel32.dll");
@@ -914,15 +1022,20 @@ size_t __ink_os_cpu_count(void)
             const DWORD Active = Fn(ALL_PROCESSOR_GROUPS);
             if (Active > 0U)
             {
-                return (size_t)Active;
+                Count = (size_t)Active;
             }
         }
     }
-    SYSTEM_INFO Info;
-    GetSystemInfo(&Info);
-    return Info.dwNumberOfProcessors > 0U ? (size_t)Info.dwNumberOfProcessors : 1U;
+    if (Count == 1U)
+    {
+        SYSTEM_INFO Info;
+        GetSystemInfo(&Info);
+        Count = Info.dwNumberOfProcessors > 0U ? (size_t)Info.dwNumberOfProcessors : 1U;
+    }
 #else
     const long N = sysconf(_SC_NPROCESSORS_ONLN);
-    return N > 0 ? (size_t)N : 1U;
+    Count = N > 0 ? (size_t)N : 1U;
 #endif
+    inkAtomicStoreSizeRelease(&CachedCpuCount, Count);
+    return Count;
 }

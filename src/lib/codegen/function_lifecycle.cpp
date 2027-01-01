@@ -2,6 +2,7 @@
 
 #include "function_storage.h"
 #include "runtime_layouts.h"
+#include "ink/core/name/name_pool.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/hir/hir_visitor.h"
 
@@ -15,6 +16,25 @@ namespace ink::codegen
         hir::HirCallPayload methodCall(hir::ResolvedMethodRef Method)
         {
             return {.Target = hir::HirDirectCallTarget{Method.MethodDef, Method.InstanceKey}};
+        }
+
+        // Private stdlib union wrappers (OptionalStorage, UninitStorage, ResultStorage)
+        // never expose inactive bytes to user code, so full-payload memset(0) + freeze
+        // on empty initialization is unnecessary overhead.
+        bool isInternalStorageUnion(const sema::SemaSession& Session, hir::TypeId Type) noexcept
+        {
+            const auto& Info = Session.typeTable().get(Type);
+            if (!Info.NominalDef.valid())
+            {
+                return false;
+            }
+            const auto* Header = Session.findLoadedDeclHeader(Info.NominalDef);
+            if (!Header || Header->Kind != sema::SemDeclKind::Union || Header->Visibility != frontend::ast::VisibilityKind::Private || Header->Name == core::NAME_None)
+            {
+                return false;
+            }
+            const std::string_view Name = core::NamePool::instance().text(Header->Name);
+            return Name == "OptionalStorage" || Name == "UninitStorage" || Name == "ResultStorage";
         }
     } // namespace
 
@@ -102,7 +122,8 @@ namespace ink::codegen
                 // the field selected by the inverse of the binding permutation.
                 std::vector<std::uint32_t> Fields(Args.size());
                 INK_RETURN_IF(!hir::invertArgumentMapping(Map, Fields), Invalid());
-                if (Union && hir::hasTypeFlag(Session.typeTable().get(Plan.ConstructedType).Flags, hir::TypeFlags::IsPlainUnion))
+                const bool NeedsPlainUnionZero = Union && hir::hasTypeFlag(Session.typeTable().get(Plan.ConstructedType).Flags, hir::TypeFlags::IsPlainUnion) && !isInternalStorageUnion(Session, Plan.ConstructedType);
+                if (NeedsPlainUnionZero)
                 {
                     INK_RETURN_IF(Plan.ActiveUnionFieldIndex >= Layout->Fields.size(), Invalid());
                     Builder.CreateMemSet(Dest.Address, Builder.getInt8(0), Layout->ByteSize, Dest.GuaranteedAlign);
@@ -112,7 +133,7 @@ namespace ink::codegen
                     const auto Field = fieldAddress(Plan.ConstructedType, Dest, Union ? Plan.ActiveUnionFieldIndex : Fields[I], Builder);
                     INK_RETURN_IF(!emitInto(Args[I], Field, Builder), false);
                 }
-                if (Union && hir::hasTypeFlag(Session.typeTable().get(Plan.ConstructedType).Flags, hir::TypeFlags::IsPlainUnion) && Layout->ByteSize > 0U)
+                if (NeedsPlainUnionZero && Layout->ByteSize > 0U)
                 {
                     // Freeze any internal padding bytes left undef/poison by the active field write.
                     auto* BytesTy = llvm::ArrayType::get(Builder.getInt8Ty(), Layout->ByteSize);
@@ -142,8 +163,26 @@ namespace ink::codegen
         if (Type == Session.typeTable().builtinString())
         {
             auto* Copy = getOrDeclareRuntime(hir::runtime::StringCopy);
-            INK_RETURN_IF(!Copy, false);
+            auto* StrTy = Abi.lowerStorageType(Type);
+            INK_RETURN_IF(!Copy || !StrTy, false);
+            auto& Ctx = Abi.llvmContext();
+            auto* SizeTy = Abi.pointerSizedIntType();
+            const llvm::Align PtrAlign(Session.target().pointerAlignment());
+            auto* TaggedLen = Builder.CreateAlignedLoad(SizeTy, Builder.CreateStructGEP(StrTy, Src.Address, StringField::TaggedLen), PtrAlign, "str.copy.tlen");
+            auto* NonHeapMask = llvm::ConstantInt::get(SizeTy, stringNonHeapTagMask(Session.target()));
+            auto* IsNonHeap = Builder.CreateICmpNE(Builder.CreateAnd(TaggedLen, NonHeapMask), llvm::ConstantInt::get(SizeTy, 0U), "str.copy.fast");
+            auto* FastBB = llvm::BasicBlock::Create(Ctx, "str.copy.inline", ActiveFunction);
+            auto* HeapBB = llvm::BasicBlock::Create(Ctx, "str.copy.heap", ActiveFunction);
+            auto* DoneBB = llvm::BasicBlock::Create(Ctx, "str.copy.done", ActiveFunction);
+            Builder.CreateCondBr(IsNonHeap, FastBB, HeapBB);
+            Builder.SetInsertPoint(FastBB);
+            auto* RawStr = Builder.CreateAlignedLoad(StrTy, Src.Address, Src.GuaranteedAlign, "str.copy.val");
+            Builder.CreateAlignedStore(RawStr, Dest.Address, Dest.GuaranteedAlign);
+            Builder.CreateBr(DoneBB);
+            Builder.SetInsertPoint(HeapBB);
             Builder.CreateCall(Copy, {Dest.Address, Src.Address});
+            Builder.CreateBr(DoneBB);
+            Builder.SetInsertPoint(DoneBB);
             return true;
         }
         const auto* Info = Session.layoutTable().findNominalInfo(Type);
@@ -254,8 +293,21 @@ namespace ink::codegen
         if (Value.Kind == hir::SemTypeKind::String)
         {
             auto* Free = getOrDeclareRuntime(hir::runtime::StringFree);
-            INK_RETURN_IF(!Free);
+            auto* StrTy = Abi.lowerStorageType(Type);
+            INK_RETURN_IF(!Free || !StrTy);
+            auto& Ctx = Abi.llvmContext();
+            auto* SizeTy = Abi.pointerSizedIntType();
+            const llvm::Align PtrAlign(Session.target().pointerAlignment());
+            auto* TaggedLen = Builder.CreateAlignedLoad(SizeTy, Builder.CreateStructGEP(StrTy, Addr.Address, StringField::TaggedLen), PtrAlign, "str.drop.tlen");
+            auto* NonHeapMask = llvm::ConstantInt::get(SizeTy, stringNonHeapTagMask(Session.target()));
+            auto* IsHeap = Builder.CreateICmpEQ(Builder.CreateAnd(TaggedLen, NonHeapMask), llvm::ConstantInt::get(SizeTy, 0U), "str.drop.is_heap");
+            auto* HeapBB = llvm::BasicBlock::Create(Ctx, "str.drop.heap", ActiveFunction);
+            auto* DoneBB = llvm::BasicBlock::Create(Ctx, "str.drop.done", ActiveFunction);
+            Builder.CreateCondBr(IsHeap, HeapBB, DoneBB);
+            Builder.SetInsertPoint(HeapBB);
             Builder.CreateCall(Free, {Addr.Address});
+            Builder.CreateBr(DoneBB);
+            Builder.SetInsertPoint(DoneBB);
             return;
         }
         if (Value.Kind == hir::SemTypeKind::Function && Value.FuncSig != nullptr && !hir::isSingleSlotFunction(*Value.FuncSig))

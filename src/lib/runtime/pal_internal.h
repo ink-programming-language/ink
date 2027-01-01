@@ -265,6 +265,15 @@ static inline ptrdiff_t palWriteWinHandle(HANDLE Handle, const uint8_t* Buf, siz
 #else
 #include <limits.h>
 
+static inline int palI64ToPosixFd(int64_t Raw)
+{
+    if (Raw < 0 || Raw > (int64_t)INT_MAX)
+    {
+        return -1;
+    }
+    return (int)Raw;
+}
+
 void palIgnoreSigpipeOnce(void);
 
 static inline void palSetCloexec(int Fd)

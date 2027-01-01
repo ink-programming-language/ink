@@ -4,24 +4,33 @@
 #include <stdalign.h>
 #include <string.h>
 
-typedef struct InkMutexState
-{
-        InkOsLock StateLock;
-        InkOsCond StateCond;
-        InkOsThreadId OwnerThread;
-        uint32_t Magic;
-        uint32_t Waiters;
-        uint32_t CondWaiters;
-        uint8_t Locked;
-} InkMutexState;
-
-_Static_assert(sizeof(InkMutexState) <= INK_MUTEX_STORAGE_BYTES, "InkMutexState exceeds INK_MUTEX_STORAGE_BYTES");
-_Static_assert(alignof(InkMutexState) <= INK_MUTEX_STORAGE_ALIGN, "InkMutexState alignment exceeds INK_MUTEX_STORAGE_ALIGN");
+// Fast non-recursive contract-checked mutex:
+// - Uncontended lock/unlock: single atomic CAS with zero OS lock acquisitions.
+// - Contended slow path: parks on SlowLock/SlowCond only when State == CONTENDED.
+// - Magic is atomic and re-validated under SlowLock during destruction to prevent races.
 
 enum
 {
     INK_MUTEX_MAGIC = 0x494D5458U,
+    INK_MUTEX_UNLOCKED = 0U,
+    INK_MUTEX_LOCKED = 1U,
+    INK_MUTEX_CONTENDED = 2U,
+    INK_MUTEX_DESTROYED = 3U,
 };
+
+typedef struct InkMutexState
+{
+        InkAtomicU32 State;
+        InkAtomicU32 Magic;
+        InkAtomicU32 CondWaiters;
+        uint32_t SlowWaiters;
+        InkAtomicU64 OwnerTid;
+        InkOsLock SlowLock;
+        InkOsCond SlowCond;
+} InkMutexState;
+
+_Static_assert(sizeof(InkMutexState) <= INK_MUTEX_STORAGE_BYTES, "InkMutexState exceeds INK_MUTEX_STORAGE_BYTES");
+_Static_assert(alignof(InkMutexState) <= INK_MUTEX_STORAGE_ALIGN, "InkMutexState alignment exceeds INK_MUTEX_STORAGE_ALIGN");
 
 static InkMutexState* asMutexState(void* Raw)
 {
@@ -35,7 +44,7 @@ static InkMutexState* asMutexState(void* Raw)
 static InkMutexState* requireValidMutexState(void* Raw)
 {
     InkMutexState* M = asMutexState(Raw);
-    if (M->Magic != INK_MUTEX_MAGIC)
+    if (inkAtomicLoadU32Acquire(&M->Magic) != INK_MUTEX_MAGIC)
     {
         __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
     }
@@ -46,123 +55,212 @@ void __ink_mutex_init(void* RawMutex)
 {
     InkMutexState* M = asMutexState(RawMutex);
     memset(M, 0, sizeof(*M));
-    osLockInit(&M->StateLock);
-    osCondInit(&M->StateCond);
-    M->Magic = INK_MUTEX_MAGIC;
-    M->Locked = 0U;
-    M->Waiters = 0U;
-    M->CondWaiters = 0U;
+    inkAtomicInitU32(&M->State, INK_MUTEX_UNLOCKED);
+    inkAtomicInitU32(&M->CondWaiters, 0U);
+    inkAtomicInitU64(&M->OwnerTid, 0ULL);
+    M->SlowWaiters = 0U;
+    osLockInit(&M->SlowLock);
+    osCondInitPlain(&M->SlowCond);
+    inkAtomicStoreU32Release(&M->Magic, INK_MUTEX_MAGIC);
 }
 
 void __ink_mutex_destroy(void* RawMutex)
 {
     InkMutexState* M = requireValidMutexState(RawMutex);
-    osLockAcquire(&M->StateLock);
-    const bool Busy = (M->Locked != 0U || M->Waiters != 0U || M->CondWaiters != 0U);
-    if (!Busy)
+    osLockAcquire(&M->SlowLock);
+    uint32_t ExpectedMagic = INK_MUTEX_MAGIC;
+    if (!inkAtomicCasU32AcqRel(&M->Magic, &ExpectedMagic, 0U))
     {
-        M->Magic = 0U;
-    }
-    osLockRelease(&M->StateLock);
-    if (Busy)
-    {
+        osLockRelease(&M->SlowLock);
         __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
     }
-    osCondDestroy(&M->StateCond);
-    osLockDestroy(&M->StateLock);
+    uint32_t ExpectedState = INK_MUTEX_UNLOCKED;
+    const bool StateIdle = inkAtomicCasU32AcqRel(&M->State, &ExpectedState, INK_MUTEX_DESTROYED);
+    const bool Busy = (!StateIdle || M->SlowWaiters != 0U || inkAtomicLoadU32Acquire(&M->CondWaiters) != 0U);
+    if (Busy)
+    {
+        if (StateIdle)
+        {
+            inkAtomicStoreU32Release(&M->State, INK_MUTEX_UNLOCKED);
+        }
+        inkAtomicStoreU32Release(&M->Magic, INK_MUTEX_MAGIC);
+        osLockRelease(&M->SlowLock);
+        __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
+    }
+    osLockRelease(&M->SlowLock);
+    osCondDestroy(&M->SlowCond);
+    osLockDestroy(&M->SlowLock);
 }
 
 void __ink_mutex_lock(void* RawMutex)
 {
     InkMutexState* M = requireValidMutexState(RawMutex);
-    const InkOsThreadId Self = osCurrentThreadId();
-    osLockAcquire(&M->StateLock);
-    if (M->Locked != 0U && osThreadEq(M->OwnerThread, Self))
+    const uint64_t Self = osUniqueThreadId();
+
+    // Fast path: uncontended acquire via a single atomic CAS.
+    uint32_t Expected = INK_MUTEX_UNLOCKED;
+    if (inkAtomicCasU32AcqRel(&M->State, &Expected, INK_MUTEX_LOCKED))
     {
-        osLockRelease(&M->StateLock);
+        inkAtomicStoreU64Release(&M->OwnerTid, Self);
+        return;
+    }
+    if (Expected == INK_MUTEX_DESTROYED)
+    {
         __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
     }
-    while (M->Locked != 0U)
+    // OwnerTid is cleared to 0 before State release, so observing OwnerTid == Self proves recursion.
+    if (inkAtomicLoadU64Acquire(&M->OwnerTid) == Self)
     {
-        ++M->Waiters;
-        osCondWait(&M->StateCond, &M->StateLock);
-        --M->Waiters;
+        __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
     }
-    M->Locked = 1U;
-    M->OwnerThread = Self;
-    osLockRelease(&M->StateLock);
+
+    // Brief adaptive spin before parking on SlowLock/SlowCond.
+    for (unsigned Spin = 0U; Spin < 32U; ++Spin)
+    {
+        inkCpuRelax();
+        Expected = INK_MUTEX_UNLOCKED;
+        if (inkAtomicCasU32AcqRel(&M->State, &Expected, INK_MUTEX_LOCKED))
+        {
+            inkAtomicStoreU64Release(&M->OwnerTid, Self);
+            return;
+        }
+        if (Expected == INK_MUTEX_CONTENDED)
+        {
+            break;
+        }
+        if (Expected == INK_MUTEX_DESTROYED)
+        {
+            __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
+        }
+    }
+
+    // Contended slow path.
+    osLockAcquire(&M->SlowLock);
+    if (inkAtomicLoadU32Acquire(&M->Magic) != INK_MUTEX_MAGIC)
+    {
+        osLockRelease(&M->SlowLock);
+        __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
+    }
+    if (inkAtomicLoadU64Acquire(&M->OwnerTid) == Self)
+    {
+        osLockRelease(&M->SlowLock);
+        __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
+    }
+    for (;;)
+    {
+        uint32_t Cur = inkAtomicLoadU32Acquire(&M->State);
+        if (Cur == INK_MUTEX_DESTROYED)
+        {
+            osLockRelease(&M->SlowLock);
+            __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
+        }
+        if (Cur == INK_MUTEX_UNLOCKED)
+        {
+            const uint32_t Desired = M->SlowWaiters > 0U ? INK_MUTEX_CONTENDED : INK_MUTEX_LOCKED;
+            if (inkAtomicCasU32AcqRel(&M->State, &Cur, Desired))
+            {
+                inkAtomicStoreU64Release(&M->OwnerTid, Self);
+                osLockRelease(&M->SlowLock);
+                return;
+            }
+            continue;
+        }
+        if (Cur == INK_MUTEX_LOCKED)
+        {
+            if (!inkAtomicCasU32AcqRel(&M->State, &Cur, INK_MUTEX_CONTENDED))
+            {
+                continue;
+            }
+        }
+        ++M->SlowWaiters;
+        osCondWait(&M->SlowCond, &M->SlowLock);
+        --M->SlowWaiters;
+    }
 }
 
 bool __ink_mutex_try_lock(void* RawMutex)
 {
     InkMutexState* M = requireValidMutexState(RawMutex);
-    const InkOsThreadId Self = osCurrentThreadId();
-    bool Acquired = false;
-    osLockAcquire(&M->StateLock);
-    if (M->Locked == 0U)
+    const uint64_t Self = osUniqueThreadId();
+    uint32_t Expected = INK_MUTEX_UNLOCKED;
+    if (inkAtomicCasU32AcqRel(&M->State, &Expected, INK_MUTEX_LOCKED))
     {
-        M->Locked = 1U;
-        M->OwnerThread = Self;
-        Acquired = true;
+        inkAtomicStoreU64Release(&M->OwnerTid, Self);
+        return true;
     }
-    osLockRelease(&M->StateLock);
-    return Acquired;
+    if (Expected == INK_MUTEX_DESTROYED)
+    {
+        __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
+    }
+    return false;
 }
 
 void __ink_mutex_unlock(void* RawMutex)
 {
     InkMutexState* M = requireValidMutexState(RawMutex);
-    const InkOsThreadId Self = osCurrentThreadId();
-    osLockAcquire(&M->StateLock);
-    if (M->Locked == 0U || !osThreadEq(M->OwnerThread, Self))
+    const uint64_t Self = osUniqueThreadId();
+    const uint32_t CurState = inkAtomicLoadU32Acquire(&M->State);
+    if ((CurState != INK_MUTEX_LOCKED && CurState != INK_MUTEX_CONTENDED) || inkAtomicLoadU64Acquire(&M->OwnerTid) != Self)
     {
-        osLockRelease(&M->StateLock);
         __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
     }
-    M->Locked = 0U;
-    if (M->Waiters > 0U)
+    inkAtomicStoreU64Release(&M->OwnerTid, 0ULL);
+
+    // Fast path: uncontended release via a single atomic CAS.
+    uint32_t Expected = INK_MUTEX_LOCKED;
+    if (inkAtomicCasU32AcqRel(&M->State, &Expected, INK_MUTEX_UNLOCKED))
     {
-        osCondSignalOne(&M->StateCond);
+        return;
     }
-    osLockRelease(&M->StateLock);
+
+    // Slow path: waiters exist (State == INK_MUTEX_CONTENDED).
+    osLockAcquire(&M->SlowLock);
+    inkAtomicStoreU32Release(&M->State, INK_MUTEX_UNLOCKED);
+    const bool HasWaiters = M->SlowWaiters > 0U;
+    osLockRelease(&M->SlowLock);
+    if (HasWaiters)
+    {
+        osCondSignalOne(&M->SlowCond);
+    }
 }
 
-bool inkMutexCondWait(void* RawMutex, InkOsCond* Cond, bool HasTimeout, uint64_t Millis)
+bool inkMutexCondWait(void* RawMutex, InkCondvarState* Cv, bool HasTimeout, uint64_t Nanos)
 {
     InkMutexState* M = requireValidMutexState(RawMutex);
-    const InkOsThreadId Self = osCurrentThreadId();
-    osLockAcquire(&M->StateLock);
-    if (M->Locked == 0U || !osThreadEq(M->OwnerThread, Self))
+    if (Cv == NULL || inkAtomicLoadU32Acquire(&Cv->Magic) != INK_CONDVAR_MAGIC)
     {
-        osLockRelease(&M->StateLock);
         __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
     }
-    // Release logical ownership while holding StateLock so no wakeup is lost before waiting on Cond,
-    // and track CondWaiters so __ink_mutex_destroy cannot destroy StateLock while waiting.
-    M->Locked = 0U;
-    if (M->Waiters > 0U)
+    const uint64_t Self = osUniqueThreadId();
+    const uint32_t CurState = inkAtomicLoadU32Acquire(&M->State);
+    if ((CurState != INK_MUTEX_LOCKED && CurState != INK_MUTEX_CONTENDED) || inkAtomicLoadU64Acquire(&M->OwnerTid) != Self)
     {
-        osCondSignalOne(&M->StateCond);
+        __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
     }
-    ++M->CondWaiters;
+
+    // Track CondWaiters so __ink_mutex_destroy traps if invoked while sleeping on Cv.
+    inkAtomicFetchAddU32AcqRel(&M->CondWaiters, 1U);
+
+    // Acquire Cv->Lock BEFORE releasing M so any subsequent notifier (after acquiring M)
+    // observes Waiters >= 1 and synchronizes on Cv->Lock before calling osCondSignal*.
+    osLockAcquire(&Cv->Lock);
+    inkAtomicFetchAddU32SeqCst(&Cv->Waiters, 1U);
+    __ink_mutex_unlock(RawMutex);
+
     bool Notified = true;
     if (HasTimeout)
     {
-        Notified = osCondWaitMs(Cond, &M->StateLock, Millis);
+        Notified = osCondWaitNs(&Cv->Cond, &Cv->Lock, Nanos);
     }
     else
     {
-        osCondWait(Cond, &M->StateLock);
+        osCondWait(&Cv->Cond, &Cv->Lock);
     }
-    --M->CondWaiters;
-    while (M->Locked != 0U)
-    {
-        ++M->Waiters;
-        osCondWait(&M->StateCond, &M->StateLock);
-        --M->Waiters;
-    }
-    M->Locked = 1U;
-    M->OwnerThread = Self;
-    osLockRelease(&M->StateLock);
+
+    inkAtomicFetchSubU32AcqRel(&Cv->Waiters, 1U);
+    osLockRelease(&Cv->Lock);
+
+    __ink_mutex_lock(RawMutex);
+    inkAtomicFetchSubU32AcqRel(&M->CondWaiters, 1U);
     return Notified;
 }

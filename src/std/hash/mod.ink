@@ -1,6 +1,6 @@
 // std.hash — Keyed SipHash-1-3, standard deterministic FNV-1a hasher, and generic Hashable dispatch.
 
-from std.core import Hasher, Hashable, Result;
+from std.core import Hasher, Hashable, Result, isComptime;
 from std.core.util import splitMix64Mix;
 from std.atomic import Atomic, MemoryOrder;
 
@@ -14,6 +14,9 @@ private const processSeedState: Atomic[u64] = Atomic[u64](0);
 private const hashFallbackCounter: Atomic[u64] = Atomic[u64](1);
 
 public func defaultSeed() -> u64 {
+    if (isComptime()) {
+        return 0x243F6A8885A308D3;
+    }
     const existing = processSeedState.load(MemoryOrder.Acquire);
     if (existing != 0) {
         return existing;
@@ -31,11 +34,8 @@ public func defaultSeed() -> u64 {
     if (candidate == 0) {
         candidate = 0x243F6A8885A308D3;
     }
-    var expected: u64 = 0;
-    if (processSeedState.compareExchange(expected, candidate, MemoryOrder.AcqRel, MemoryOrder.Acquire)) {
-        return candidate;
-    }
-    return expected;
+    const (ok, observed) = processSeedState.compareExchangeObserved(0, candidate, MemoryOrder.AcqRel, MemoryOrder.Acquire);
+    return if (ok) candidate else observed;
 }
 
 public func mixHash64(v: u64) -> u64 {
@@ -47,22 +47,85 @@ public func combineHash(seed: u64, value: u64) -> u64 {
 }
 
 public func randomHashKeys() -> tuple[u64, u64] {
-    var raw: array[u8, 16] = [0; 16];
-    const dst: mut_slice[u8] = raw;
-    if (rtRandOsBytes(dst.asMutPtr(), 16)) {
-        var k0: u64 = 0;
-        var k1: u64 = 0;
-        for (var i: usize = 0; i < 8; i += 1) {
-            k0 |= cast[u64](raw[i]) << cast[u32](i * 8);
-            k1 |= cast[u64](raw[8 + i]) << cast[u32](i * 8);
-        }
-        return (k0, k1);
+    if (isComptime()) {
+        return (0x736F6D6570736575, 0x646F72616E646F6D);
     }
     const seq = hashFallbackCounter.fetchAdd(1, MemoryOrder.Relaxed);
     const base = defaultSeed() ^ seq.wrappingMul(0x9E3779B97F4A7C15);
     const k0 = mixHash64(base ^ 0x243F6A8885A308D3);
     const k1 = mixHash64(k0 ^ 0xA0761D6478BD642F);
     return (k0, k1);
+}
+
+#[inline("always")]
+private func loadLeU64(bytes: slice[u8], offset: usize) -> u64 {
+    return cast[u64](bytes[offset])
+        | (cast[u64](bytes[offset + 1]) << 8)
+        | (cast[u64](bytes[offset + 2]) << 16)
+        | (cast[u64](bytes[offset + 3]) << 24)
+        | (cast[u64](bytes[offset + 4]) << 32)
+        | (cast[u64](bytes[offset + 5]) << 40)
+        | (cast[u64](bytes[offset + 6]) << 48)
+        | (cast[u64](bytes[offset + 7]) << 56);
+}
+
+// Fast keyed 64-bit hash function for in-memory hash tables (zero OS syscalls, word-at-a-time).
+public struct FastHasher : Hasher {
+    private var state: u64;
+    private var k1: u64;
+
+    public func __construct__(&self) -> void {
+        self.state = 0x517CC1B727220A95 ^ 0x0706050403020100;
+        self.k1 = 0x0F0E0D0C0B0A0908;
+    }
+
+    public static func withKeys(k0: u64, k1: u64) -> Self {
+        var h = Self();
+        h.state = k0 ^ 0x517CC1B727220A95;
+        h.k1 = k1;
+        return h;
+    }
+
+    public static func random() -> Self {
+        const (k0, k1) = randomHashKeys();
+        return Self.withKeys(k0, k1);
+    }
+
+    #[inline("always")]
+    public func writeU64(&self, value: u64) -> void {
+        self.state = (self.state.rotateLeft(5) ^ value).wrappingMul(0x517CC1B727220A95);
+    }
+
+    #[inline("always")]
+    public func write(&self, bytes: slice[u8]) -> void {
+        const n = bytes.len();
+        var h = self.state;
+        var i: usize = 0;
+        while (i + 8 <= n) {
+            const w = loadLeU64(bytes, i);
+            h = (h.rotateLeft(5) ^ w).wrappingMul(0x517CC1B727220A95);
+            i += 8;
+        }
+        if (i < n) {
+            var tail: u64 = 0;
+            var shift: u32 = 0;
+            while (i < n) {
+                tail |= cast[u64](bytes[i]) << shift;
+                shift += 8;
+                i += 1;
+            }
+            h = (h.rotateLeft(5) ^ tail).wrappingMul(0x517CC1B727220A95);
+        }
+        self.state = h;
+    }
+
+    #[inline("always")]
+    public func finish(&const self) -> u64 {
+        var x = self.state ^ self.k1;
+        x = (x ^ (x >> 30)).wrappingMul(0xBF58476D1CE4E5B9);
+        x = (x ^ (x >> 27)).wrappingMul(0x94D049BB133111EB);
+        return x ^ (x >> 31);
+    }
 }
 
 // Standard deterministic 64-bit FNV-1a hasher.
@@ -77,7 +140,7 @@ public struct FnvHasher : Hasher {
         const n = bytes.len();
         var h = self.state;
         for (var i: usize = 0; i < n; i += 1) {
-            h = (h ^ cast[u64](bytes.getUnchecked(i))).wrappingMul(0x100000001B3);
+            h = (h ^ cast[u64](bytes[i])).wrappingMul(0x100000001B3);
         }
         self.state = h;
     }
@@ -136,6 +199,7 @@ public struct SipHasher : Hasher {
         return h;
     }
 
+    #[inline("always")]
     private func sipRound(&self) -> void {
         self.v0 = self.v0.wrappingAdd(self.v1);
         self.v1 = self.v1.rotateLeft(13);
@@ -153,6 +217,7 @@ public struct SipHasher : Hasher {
         self.v2 = self.v2.rotateLeft(32);
     }
 
+    #[inline("always")]
     private func compress(&self, m: u64) -> void {
         self.v3 ^= m;
         self.sipRound();
@@ -163,32 +228,41 @@ public struct SipHasher : Hasher {
         const n = bytes.len();
         self.totalLen += n;
         var i: usize = 0;
-        while (i < n) {
-            self.tail |= cast[u64](bytes.getUnchecked(i)) << cast[u32](self.tailLen * 8);
-            self.tailLen += 1;
-            i += 1;
+        if (self.tailLen > 0) {
+            while (i < n && self.tailLen < 8) {
+                self.tail |= cast[u64](bytes[i]) << cast[u32](self.tailLen * 8);
+                self.tailLen += 1;
+                i += 1;
+            }
             if (self.tailLen == 8) {
                 self.compress(self.tail);
                 self.tail = 0;
                 self.tailLen = 0;
             }
         }
+        while (i + 8 <= n) {
+            self.compress(loadLeU64(bytes, i));
+            i += 8;
+        }
+        while (i < n) {
+            self.tail |= cast[u64](bytes[i]) << cast[u32](self.tailLen * 8);
+            self.tailLen += 1;
+            i += 1;
+        }
     }
 
+    #[inline("always")]
     public func writeU64(&self, value: u64) -> void {
         if (self.tailLen == 0) {
             self.totalLen += 8;
             self.compress(value);
             return;
         }
-        var buf: array[u8, 8] = [0; 8];
-        var x = value;
-        for (var i: usize = 0; i < 8; i += 1) {
-            buf[i] = cast[u8](x & 0xFF);
-            x = x >> 8;
-        }
-        const view: slice[u8] = buf;
-        self.write(view);
+        const shift: u32 = cast[u32](self.tailLen * 8);
+        const lowPart = self.tail | (value << shift);
+        self.compress(lowPart);
+        self.tail = value >> (64 - shift);
+        self.totalLen += 8;
     }
 
     public func finish(&const self) -> u64 {
@@ -205,6 +279,15 @@ public struct SipHasher : Hasher {
     }
 }
 
+private comptime func isHashStorableType(T: type) -> bool {
+    const info = typeInfo(T);
+    const kind = info.kind;
+    if (info.isComptimeOnly || kind == TypeKind.Void || kind == TypeKind.Opaque || kind == TypeKind.Interface || kind == TypeKind.Ref || kind == TypeKind.ConstRef || kind == TypeKind.MetaType || kind == TypeKind.Code) {
+        return false;
+    }
+    return true;
+}
+
 private comptime func isOptionalType(T: type) -> bool {
     const info = typeInfo(T);
     if (info.kind != TypeKind.Struct) {
@@ -215,7 +298,7 @@ private comptime func isOptionalType(T: type) -> bool {
         const m = info.methods[i];
         if (m.name == "asPtr" && m.retType.hasValue()) {
             const retInfo = typeInfo(m.retType.value());
-            if (retInfo.kind == TypeKind.ConstPtr && retInfo.elemType.hasValue()) {
+            if (retInfo.kind == TypeKind.ConstPtr && retInfo.elemType.hasValue() && isHashStorableType(retInfo.elemType.value())) {
                 if (T == optional[retInfo.elemType.value()]) {
                     return true;
                 }
@@ -232,7 +315,7 @@ private comptime func optionalElemType(T: type) -> type {
         const m = info.methods[i];
         if (m.name == "asPtr" && m.retType.hasValue()) {
             const retInfo = typeInfo(m.retType.value());
-            if (retInfo.kind == TypeKind.ConstPtr && retInfo.elemType.hasValue()) {
+            if (retInfo.kind == TypeKind.ConstPtr && retInfo.elemType.hasValue() && isHashStorableType(retInfo.elemType.value())) {
                 if (T == optional[retInfo.elemType.value()]) {
                     return retInfo.elemType.value();
                 }
@@ -256,13 +339,13 @@ private comptime func isResultType(T: type) -> bool {
         const m = info.methods[i];
         if (m.name == "asPtr" && m.retType.hasValue()) {
             const retInfo = typeInfo(m.retType.value());
-            if (retInfo.kind == TypeKind.ConstPtr && retInfo.elemType.hasValue()) {
+            if (retInfo.kind == TypeKind.ConstPtr && retInfo.elemType.hasValue() && isHashStorableType(retInfo.elemType.value())) {
                 okT = retInfo.elemType.value();
                 hasOk = true;
             }
         } elif (m.name == "asErrPtr" && m.retType.hasValue()) {
             const retInfo = typeInfo(m.retType.value());
-            if (retInfo.kind == TypeKind.ConstPtr && retInfo.elemType.hasValue()) {
+            if (retInfo.kind == TypeKind.ConstPtr && retInfo.elemType.hasValue() && isHashStorableType(retInfo.elemType.value())) {
                 errT = retInfo.elemType.value();
                 hasErr = true;
             }
@@ -319,17 +402,17 @@ private comptime func isHashableTypeImpl(T: type) -> bool {
         }
         return true;
     }
-    if (isOptionalType(T)) {
-        return isHashableTypeImpl(optionalElemType(T));
-    }
-    if (isResultType(T)) {
-        return isHashableTypeImpl(resultOkType(T)) && isHashableTypeImpl(resultErrType(T));
-    }
     const ifaces = info.allInterfaces;
     for (var i: usize = 0; i < ifaces.len(); i += 1) {
         if (ifaces[i] == Hashable) {
             return true;
         }
+    }
+    if (isOptionalType(T)) {
+        return isHashableTypeImpl(optionalElemType(T));
+    }
+    if (isResultType(T)) {
+        return isHashableTypeImpl(resultOkType(T)) && isHashableTypeImpl(resultErrType(T));
     }
     return false;
 }
@@ -352,8 +435,10 @@ public comptime func isHashable() -> bool {
     return isHashableTypeImpl(T);
 }
 
-template[T: type]
-public func hashInto(value: &const T, hasher: &Hasher) -> void {
+// Generic static-dispatch hashing (zero vtable overhead for concrete Hasher types).
+template[T: type, H: type]
+#[inline("always")]
+public func hashIntoWith(value: &const T, hasher: &H) -> void {
     comptime const info = typeInfo(T);
     comptime const kind = info.kind;
     comptime if (T == f32) ${
@@ -393,56 +478,70 @@ public func hashInto(value: &const T, hasher: &Hasher) -> void {
     } elif (kind == TypeKind.Ptr || kind == TypeKind.ConstPtr) ${
         hasher.writeU64(cast[u64](ptrAddr(value)));
     } elif (kind == TypeKind.Array || kind == TypeKind.Slice || kind == TypeKind.MutSlice) ${
-        comptime if (info.elementType.hasValue() && info.elementType.value() == u8) ${
+        comptime if (info.elemType.hasValue() && info.elemType.value() == u8) ${
             const bytes: slice[u8] = value;
+            hasher.writeU64(cast[u64](bytes.len()));
             hasher.write(bytes);
         } else ${
             const n = value.len();
             hasher.writeU64(cast[u64](n));
             for (var i: usize = 0; i < n; i += 1) {
-                hashInto(value.getUnchecked(i), hasher);
+                hashIntoWith[$(info.elemType.value()), H](value.getUnchecked(i), hasher);
             }
         }
     } elif (kind == TypeKind.Tuple) ${
         hasher.writeU64(cast[u64](info.tupleElems.len()));
         comptime for (var i: usize = 0; i < info.tupleElems.len(); i += 1) {
-            hashInto(value[i], hasher);
+            hashIntoWith[$(info.tupleElems[i]), H](value[i], hasher);
         }
+    } elif (T is Hashable) ${
+        value.hash(hasher);
     } elif (isOptionalType(T)) ${
         if (value.hasValue()) {
             hasher.writeU64(1);
-            hashInto(value.value(), hasher);
+            hashIntoWith[$(optionalElemType(T)), H](value.value(), hasher);
         } else {
             hasher.writeU64(0);
         }
     } elif (isResultType(T)) ${
         if (value.isOk()) {
             hasher.writeU64(1);
-            hashInto(value.value(), hasher);
+            hashIntoWith[$(resultOkType(T)), H](value.value(), hasher);
         } elif (value.isErr()) {
             hasher.writeU64(2);
-            hashInto(value.error(), hasher);
+            hashIntoWith[$(resultErrType(T)), H](value.error(), hasher);
         } else {
             hasher.writeU64(0);
         }
-    } elif (T is Hashable) ${
-        value.hash(hasher);
     } else ${
         compileError("type is not hashable; implement std.core.Hashable");
     }
 }
 
 template[T: type]
+public func hashInto(value: &const T, hasher: &Hasher) -> void {
+    hashIntoWith[T, Hasher](value, hasher);
+}
+
+template[T: type]
 public func hashValue(value: &const T) -> u64 {
     var hasher = SipHasher();
-    hashInto[T](value, hasher);
+    hashIntoWith[T, SipHasher](value, hasher);
     return hasher.finish();
 }
 
 template[T: type]
 public func hashValueWithKeys(value: &const T, k0: u64, k1: u64) -> u64 {
     var hasher = SipHasher.withKeys(k0, k1);
-    hashInto[T](value, hasher);
+    hashIntoWith[T, SipHasher](value, hasher);
+    return hasher.finish();
+}
+
+template[T: type]
+#[inline("always")]
+public func hashValueFastWithKeys(value: &const T, k0: u64, k1: u64) -> u64 {
+    var hasher = FastHasher.withKeys(k0, k1);
+    hashIntoWith[T, FastHasher](value, hasher);
     return hasher.finish();
 }
 
@@ -450,14 +549,14 @@ template[T: type]
 public func hashValueKeyed(value: &const T) -> u64 {
     const s = defaultSeed();
     var hasher = SipHasher.withKeys(s, mixHash64(s ^ 0xA0761D6478BD642F));
-    hashInto[T](value, hasher);
+    hashIntoWith[T, SipHasher](value, hasher);
     return hasher.finish();
 }
 
 template[T: type]
 public func hashValueDeterministic(value: &const T, seed: u64 = 0xCBF29CE484222325) -> u64 {
     var hasher = FnvHasher(seed);
-    hashInto[T](value, hasher);
+    hashIntoWith[T, FnvHasher](value, hasher);
     return hasher.finish();
 }
 

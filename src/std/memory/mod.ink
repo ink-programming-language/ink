@@ -361,7 +361,7 @@ public struct SharedPtr {
                 if (cur >= MaxRefCount) {
                     trapCapacityOverflow();
                 }
-                const (ok, observed) = self.inner->weak.compareExchangeObserved(cur, cur + 1, MemoryOrder.Acquire, MemoryOrder.Relaxed);
+                const (ok, observed) = self.inner->weak.compareExchangeWeakObserved(cur, cur + 1, MemoryOrder.Acquire, MemoryOrder.Relaxed);
                 if (ok) {
                     break;
                 }
@@ -381,14 +381,15 @@ public struct SharedPtr {
     }
 
     public func __assign__(&self, other: &const Self) -> void {
-        if (self.inner == other.inner) {
+        const next = other.inner;
+        if (self.inner == next) {
             return;
         }
-        self.release();
-        self.inner = other.inner;
-        if (self.inner != nullptr) {
-            Self.incStrong(self.inner);
+        if (next != nullptr) {
+            Self.incStrong(next);
         }
+        self.release();
+        self.inner = next;
     }
 
     public func __move_assign__(&self, other: &Self) -> void {
@@ -461,7 +462,7 @@ public struct WeakPtr {
                 if (cur >= MaxRefCount) {
                     trapCapacityOverflow();
                 }
-                const (ok, observed) = self.inner->strong.compareExchangeObserved(cur, cur + 1, MemoryOrder.Acquire, MemoryOrder.Relaxed);
+                const (ok, observed) = self.inner->strong.compareExchangeWeakObserved(cur, cur + 1, MemoryOrder.Acquire, MemoryOrder.Relaxed);
                 if (ok) {
                     return optional[SharedPtr[T, IsAtomic]](SharedPtr[T, IsAtomic](self.inner));
                 }
@@ -506,14 +507,15 @@ public struct WeakPtr {
     }
 
     public func __assign__(&self, other: &const Self) -> void {
-        if (self.inner == other.inner) {
+        const next = other.inner;
+        if (self.inner == next) {
             return;
         }
-        self.release();
-        self.inner = other.inner;
-        if (self.inner != nullptr) {
-            Self.incWeak(self.inner);
+        if (next != nullptr) {
+            Self.incWeak(next);
         }
+        self.release();
+        self.inner = next;
     }
 
     public func __move_assign__(&self, other: &Self) -> void {
@@ -568,8 +570,32 @@ private comptime const MaxSlabBytes: usize = 65536;
 
 private struct ArenaSlab {
     public var next: *ArenaSlab;
-    public var buf: mut_slice[u8];
+    public var capWords: usize;
+    public var payloadCap: usize;
     public var used: usize;
+}
+
+private comptime const ArenaSlabHeaderBytes: usize = (typeInfo(ArenaSlab).size.value() + 7) & ~cast[usize](7);
+
+private func allocArenaSlab(next: *ArenaSlab, payloadBytes: usize) -> *ArenaSlab {
+    const totalOpt = payloadBytes.checkedAdd(ArenaSlabHeaderBytes);
+    if (!totalOpt.hasValue() || totalOpt.value() > cast[usize](isize.MAX)) {
+        trapCapacityOverflow();
+    }
+    const words = (totalOpt.value() + 7) >> 3;
+    const raw = allocBuffer[u64](words);
+    const slab = ptrCast[*ArenaSlab](raw.asMutPtr());
+    _ = new[slab] ArenaSlab(next = next, capWords = words, payloadCap = words * 8 - ArenaSlabHeaderBytes, used = 0);
+    return slab;
+}
+
+private func freeArenaSlab(slab: *ArenaSlab) -> void {
+    const words = (*slab).capWords;
+    freeBuffer[u64](mut_slice[u64].fromRawParts(ptrCast[*u64](slab), words));
+}
+
+private func arenaSlabPayloadBase(slab: *ArenaSlab) -> *u8 {
+    return ptrCast[*u8](slab).byteOffset(cast[isize](ArenaSlabHeaderBytes));
 }
 
 public struct ArenaCheckpoint {
@@ -608,9 +634,9 @@ public struct Arena : Allocator {
         const maxBytes = cast[usize](isize.MAX);
         if (self.head != nullptr) {
             const slab = self.head;
-            const curPtr = (*slab).buf.asMutPtr().byteOffset(cast[isize]((*slab).used));
+            const curPtr = arenaSlabPayloadBase(slab).byteOffset(cast[isize]((*slab).used));
             const pad = (0 - ptrAddr(curPtr)) & alignMask;
-            const rem = (*slab).buf.len() - (*slab).used;
+            const rem = (*slab).payloadCap - (*slab).used;
             if (pad <= rem && totalBytes <= rem - pad) {
                 const alignedPtr = curPtr.byteOffset(cast[isize](pad));
                 (*slab).used = (*slab).used + pad + totalBytes;
@@ -622,24 +648,24 @@ public struct Arena : Allocator {
         }
         const neededBytes = totalBytes + alignMask;
         if (neededBytes > self.nextSlabSize) {
-            const raw = allocBuffer[u8](neededBytes);
-            const base = raw.asMutPtr();
+            const slab = allocArenaSlab(self.oversized, neededBytes);
+            const base = arenaSlabPayloadBase(slab);
             const pad = (0 - ptrAddr(base)) & alignMask;
             const alignedPtr = base.byteOffset(cast[isize](pad));
-            const usedBytes = pad + totalBytes;
-            self.oversized = new ArenaSlab(next = self.oversized, buf = raw, used = usedBytes);
+            (*slab).used = pad + totalBytes;
+            self.oversized = slab;
             return alignedPtr;
         }
         const slabBytes = self.nextSlabSize;
         if (self.nextSlabSize < MaxSlabBytes) {
             self.nextSlabSize = self.nextSlabSize * 2;
         }
-        const raw = allocBuffer[u8](slabBytes);
-        const base = raw.asMutPtr();
+        const slab = allocArenaSlab(self.head, slabBytes);
+        const base = arenaSlabPayloadBase(slab);
         const pad = (0 - ptrAddr(base)) & alignMask;
         const alignedPtr = base.byteOffset(cast[isize](pad));
-        const node = new ArenaSlab(next = self.head, buf = raw, used = pad + totalBytes);
-        self.head = node;
+        (*slab).used = pad + totalBytes;
+        self.head = slab;
         return alignedPtr;
     }
 
@@ -684,9 +710,8 @@ public struct Arena : Allocator {
     public func allocSliceCopy(&self, src: slice[T]) -> mut_slice[T] {
         const n = src.len();
         const dst = self.alloc[T](n);
-        const base = dst.asMutPtr();
-        for (var i: usize = 0; i < n; i += 1) {
-            _ = new[base.add(cast[isize](i))] T(src.getUnchecked(i));
+        if (n > 0) {
+            std.core.copyNonOverlapping[T](dst.asMutPtr(), src.asPtr(), n);
         }
         return dst;
     }
@@ -731,14 +756,12 @@ public struct Arena : Allocator {
     public func rewind(&self, mark: ArenaCheckpoint) -> void {
         while (self.head != nullptr && self.head != mark.slab) {
             const next = (*self.head).next;
-            freeBuffer[u8]((*self.head).buf);
-            delete self.head;
+            freeArenaSlab(self.head);
             self.head = next;
         }
         while (self.oversized != nullptr && self.oversized != mark.oversized) {
             const next = (*self.oversized).next;
-            freeBuffer[u8]((*self.oversized).buf);
-            delete self.oversized;
+            freeArenaSlab(self.oversized);
             self.oversized = next;
         }
         if (self.head != nullptr) {
@@ -753,16 +776,14 @@ public struct Arena : Allocator {
         self.head = nullptr;
         while (cur != nullptr) {
             const next = (*cur).next;
-            freeBuffer[u8]((*cur).buf);
-            delete cur;
+            freeArenaSlab(cur);
             cur = next;
         }
         var ov = self.oversized;
         self.oversized = nullptr;
         while (ov != nullptr) {
             const next = (*ov).next;
-            freeBuffer[u8]((*ov).buf);
-            delete ov;
+            freeArenaSlab(ov);
             ov = next;
         }
         self.nextSlabSize = InitialSlabBytes;
@@ -783,8 +804,10 @@ private struct PoolBlockNode {
 
 private struct PoolChunk {
     public var next: *PoolChunk;
-    public var buf: mut_slice[u8];
+    public var capWords: usize;
 }
+
+private comptime const PoolChunkHeaderBytes: usize = (typeInfo(PoolChunk).size.value() + 7) & ~cast[usize](7);
 
 #[noncopyable]
 public struct PoolAllocator {
@@ -843,17 +866,24 @@ public struct PoolAllocator {
             trapCapacityOverflow();
         }
         const totalOpt = spanOpt.value().checkedAdd(self.blockAlign);
-        if (!totalOpt.hasValue() || totalOpt.value() > cast[usize](isize.MAX)) {
+        if (!totalOpt.hasValue()) {
             trapCapacityOverflow();
         }
-        const buf = allocBuffer[u8](totalOpt.value());
-        const base = buf.asMutPtr().alignUp(self.blockAlign);
+        const allocOpt = totalOpt.value().checkedAdd(PoolChunkHeaderBytes);
+        if (!allocOpt.hasValue() || allocOpt.value() > cast[usize](isize.MAX)) {
+            trapCapacityOverflow();
+        }
+        const words = (allocOpt.value() + 7) >> 3;
+        const raw = allocBuffer[u64](words);
+        const chunk = ptrCast[*PoolChunk](raw.asMutPtr());
+        _ = new[chunk] PoolChunk(next = self.chunks, capWords = words);
+        const base = ptrCast[*u8](chunk).byteOffset(cast[isize](PoolChunkHeaderBytes)).alignUp(self.blockAlign);
         for (var i: usize = 0; i < self.blocksPerChunk; i += 1) {
             const p = ptrCast[*PoolBlockNode](base.byteOffset(cast[isize](i * self.blockSize)));
             _ = new[p] PoolBlockNode(next = self.freeList);
             self.freeList = p;
         }
-        self.chunks = new PoolChunk(next = self.chunks, buf = buf);
+        self.chunks = chunk;
     }
 
     public func allocBlock(&self) -> *u8 {
@@ -880,8 +910,8 @@ public struct PoolAllocator {
         self.freeList = nullptr;
         while (cur != nullptr) {
             const next = cur->next;
-            freeBuffer[u8](cur->buf);
-            delete cur;
+            const words = cur->capWords;
+            freeBuffer[u64](mut_slice[u64].fromRawParts(ptrCast[*u64](cur), words));
             cur = next;
         }
     }

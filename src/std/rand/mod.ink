@@ -42,6 +42,7 @@ private func leBytesToU64(bytes: slice[u8], offset: usize) -> u64 {
     return w;
 }
 
+#[inline("always")]
 private func mulU64Wide(a: u64, b: u64) -> tuple[u64, u64] {
     const aLo = a & 0xFFFFFFFF;
     const aHi = a >> 32;
@@ -57,6 +58,7 @@ private func mulU64Wide(a: u64, b: u64) -> tuple[u64, u64] {
     return (hi, lo);
 }
 
+#[inline("always")]
 private func addU128(aHi: u64, aLo: u64, bHi: u64, bLo: u64) -> tuple[u64, u64] {
     const lo = aLo.wrappingAdd(bLo);
     const carry: u64 = if (lo < aLo) 1 else 0;
@@ -64,6 +66,7 @@ private func addU128(aHi: u64, aLo: u64, bHi: u64, bLo: u64) -> tuple[u64, u64] 
     return (hi, lo);
 }
 
+#[inline("always")]
 private func mulU128(aHi: u64, aLo: u64, bHi: u64, bLo: u64) -> tuple[u64, u64] {
     const (pHi, pLo) = mulU64Wide(aLo, bLo);
     const hi = pHi.wrappingAdd(aHi.wrappingMul(bLo)).wrappingAdd(aLo.wrappingMul(bHi));
@@ -79,21 +82,26 @@ public interface Rng {
     func fillBytes(&self, dst: mut_slice[u8]) -> void;
 }
 
-private func defaultFillBytes(rng: &Rng, dst: mut_slice[u8]) -> void {
+template[R: type]
+private func defaultFillBytes(rng: &R, dst: mut_slice[u8]) -> void {
     const n = dst.len();
     var i: usize = 0;
     while (i + 8 <= n) {
         var v = rng.nextU64();
-        for (var k: usize = 0; k < 8; k += 1) {
-            dst[i + k] = cast[u8](v & 0xFF);
-            v = v >> 8;
-        }
+        dst.getUnchecked(i) = cast[u8](v & 0xFF);
+        dst.getUnchecked(i + 1) = cast[u8]((v >> 8) & 0xFF);
+        dst.getUnchecked(i + 2) = cast[u8]((v >> 16) & 0xFF);
+        dst.getUnchecked(i + 3) = cast[u8]((v >> 24) & 0xFF);
+        dst.getUnchecked(i + 4) = cast[u8]((v >> 32) & 0xFF);
+        dst.getUnchecked(i + 5) = cast[u8]((v >> 40) & 0xFF);
+        dst.getUnchecked(i + 6) = cast[u8]((v >> 48) & 0xFF);
+        dst.getUnchecked(i + 7) = cast[u8]((v >> 56) & 0xFF);
         i += 8;
     }
     if (i < n) {
         var v = rng.nextU64();
         while (i < n) {
-            dst[i] = cast[u8](v & 0xFF);
+            dst.getUnchecked(i) = cast[u8](v & 0xFF);
             v = v >> 8;
             i += 1;
         }
@@ -139,6 +147,7 @@ public struct Xoshiro256 : Rng {
         return Self(fallbackEntropyU64());
     }
 
+    #[inline("always")]
     public func nextU64(&self) -> u64 {
         const result = (self.s[1].wrappingMul(5)).rotateLeft(7).wrappingMul(9);
         const t = self.s[1] << 17;
@@ -221,6 +230,7 @@ public struct Pcg64 : Rng {
         self.stateLo = nLo;
     }
 
+    #[inline("always")]
     public func nextU64(&self) -> u64 {
         self.step();
         const xored = self.stateHi ^ self.stateLo;
@@ -257,6 +267,7 @@ public struct OsRng : Rng {
         }
     }
 
+    #[inline("always")]
     public func nextU64(&self) -> u64 {
         var buf: array[u8, 8] = [0; 8];
         const dst: mut_slice[u8] = buf;
@@ -272,31 +283,41 @@ public func fillOsBytes(dst: mut_slice[u8]) -> Result[tuple[], RandError] {
 }
 
 // ============================================================================
-// Distribution & slice helpers on any Rng
+// Distribution & slice helpers on any Rng (static dispatch via generic R)
 // ============================================================================
 
-public func nextU32(rng: &Rng) -> u32 {
+template[R: type]
+#[inline("always")]
+public func nextU32(rng: &R) -> u32 {
     return cast[u32](rng.nextU64() >> 32);
 }
 
-public func nextBool(rng: &Rng) -> bool {
+template[R: type]
+#[inline("always")]
+public func nextBool(rng: &R) -> bool {
     return (rng.nextU64() >> 63) != 0;
 }
 
 // Uniform f64 in [0.0, 1.0) using top 53 bits of precision.
-public func nextF64(rng: &Rng) -> f64 {
+template[R: type]
+#[inline("always")]
+public func nextF64(rng: &R) -> f64 {
     const bits = rng.nextU64() >> 11;
     return cast[f64](bits) * (1.0 / 9007199254740992.0);
 }
 
 // Uniform f32 in [0.0, 1.0) using top 24 bits of precision.
-public func nextF32(rng: &Rng) -> f32 {
+template[R: type]
+#[inline("always")]
+public func nextF32(rng: &R) -> f32 {
     const bits = cast[u32](rng.nextU64() >> 40);
     return cast[f32](bits) * (1.0 / 16777216.0);
 }
 
-// Unbiased uniform integer in [low, high) using high bits for powers of two and rejection sampling otherwise.
-public func rangeU64(rng: &Rng, low: u64, high: u64) -> u64 {
+// Unbiased uniform integer in [low, high) using Lemire's nearly-divisionless algorithm.
+template[R: type]
+#[inline("always")]
+public func rangeU64(rng: &R, low: u64, high: u64) -> u64 {
     if (high <= low) {
         return low;
     }
@@ -308,29 +329,39 @@ public func rangeU64(rng: &Rng, low: u64, high: u64) -> u64 {
         const shift = span.leadingZeros() + 1;
         return low + (rng.nextU64() >> shift);
     }
-    const threshold = (cast[u64](0).wrappingSub(span)) % span;
-    while (true) {
-        const r = rng.nextU64();
-        if (r >= threshold) {
-            return low + (r % span);
+    const (hi0, lo0) = mulU64Wide(rng.nextU64(), span);
+    var m = hi0;
+    var l = lo0;
+    if (l < span) {
+        const threshold = (cast[u64](0).wrappingSub(span)) % span;
+        while (l < threshold) {
+            const (hi1, lo1) = mulU64Wide(rng.nextU64(), span);
+            m = hi1;
+            l = lo1;
         }
     }
+    return low + m;
 }
 
-public func rangeI64(rng: &Rng, low: i64, high: i64) -> i64 {
+template[R: type]
+#[inline("always")]
+public func rangeI64(rng: &R, low: i64, high: i64) -> i64 {
     if (high <= low) {
         return low;
     }
     const span = cast[u64](high).wrappingSub(cast[u64](low));
-    const offset = rangeU64(rng, 0, span);
+    const offset = rangeU64[R](rng, 0, span);
     return cast[i64](cast[u64](low).wrappingAdd(offset));
 }
 
-public func rangeUsize(rng: &Rng, low: usize, high: usize) -> usize {
-    return cast[usize](rangeU64(rng, cast[u64](low), cast[u64](high)));
+template[R: type]
+#[inline("always")]
+public func rangeUsize(rng: &R, low: usize, high: usize) -> usize {
+    return cast[usize](rangeU64[R](rng, cast[u64](low), cast[u64](high)));
 }
 
-public func rangeF64(rng: &Rng, low: f64, high: f64) -> f64 {
+template[R: type]
+public func rangeF64(rng: &R, low: f64, high: f64) -> f64 {
     if (high <= low || !low.isFinite() || !high.isFinite()) {
         return low;
     }
@@ -338,8 +369,9 @@ public func rangeF64(rng: &Rng, low: f64, high: f64) -> f64 {
     const finiteDiff = diff.isFinite();
     const halfSpan = if (finiteDiff) 0.0 else ((high * 0.5) - (low * 0.5));
     while (true) {
-        const u = nextF64(rng);
-        const val = if (finiteDiff) (low + diff * u) else (low + (halfSpan * u) * 2.0);
+        const u = nextF64[R](rng);
+        const step = halfSpan * u;
+        const val = if (finiteDiff) (low + diff * u) else ((low + step) + step);
         if (val < high) {
             return val;
         }
@@ -347,23 +379,23 @@ public func rangeF64(rng: &Rng, low: f64, high: f64) -> f64 {
 }
 
 // Fisher-Yates unbiased in-place shuffle.
-template[T: type] where (isMovable(T))
-public func shuffle(rng: &Rng, s: mut_slice[T]) -> void {
+template[T: type, R: type = Rng] where (isMovable(T))
+public func shuffle(rng: &R, s: mut_slice[T]) -> void {
     var i = s.len();
     while (i > 1) {
         i -= 1;
-        const j = rangeUsize(rng, 0, i + 1);
+        const j = rangeUsize[R](rng, 0, i + 1);
         if (i != j) {
             swap(s.getUnchecked(i), s.getUnchecked(j));
         }
     }
 }
 
-template[T: type]
-public func choose(rng: &Rng, s: slice[T]) -> *const T {
+template[T: type, R: type = Rng]
+public func choose(rng: &R, s: slice[T]) -> *const T {
     if (s.len() == 0) {
         return nullptr;
     }
-    const idx = rangeUsize(rng, 0, s.len());
+    const idx = rangeUsize[R](rng, 0, s.len());
     return &s.getUnchecked(idx);
 }

@@ -1,5 +1,6 @@
 // std.task.channel — Cancellation-safe AsyncChannel (MPMC bounded/unbounded) and single-use AsyncOneshot.
 
+from std.atomic import Atomic, MemoryOrder;
 from std.collections import Deque, List;
 from std.concurrency import RawMutex;
 from std.memory import Arc;
@@ -7,7 +8,7 @@ from std.task import CompletionSource, Task, fromCallback;
 from .sync import DeferAction, WaitQueue;
 
 // ============================================================================
-// AsyncChannel[T] — Cancellation-safe async MPMC channel
+// AsyncChannel[T] — Cancellation-safe async MPMC channel (fast single-lock wakeup)
 // ============================================================================
 
 template[T: type] where (isMovable(T))
@@ -23,6 +24,8 @@ private struct AsyncChanState {
     public var senderCount: usize;
     #[mutable]
     public var receiverCount: usize;
+    public var hasRecvWaiters: Atomic[u8];
+    public var hasSendWaiters: Atomic[u8];
     #[mutable]
     public var recvWaiters: WaitQueue[DeferAction];
     #[mutable]
@@ -35,6 +38,8 @@ private struct AsyncChanState {
         self.closed = false;
         self.senderCount = 1;
         self.receiverCount = 1;
+        self.hasRecvWaiters = Atomic[u8](0);
+        self.hasSendWaiters = Atomic[u8](0);
         self.recvWaiters = WaitQueue[DeferAction]();
         self.sendWaiters = WaitQueue[DeferAction]();
     }
@@ -43,6 +48,15 @@ private struct AsyncChanState {
 template[T: type] where (isMovable(T))
 private func wakeOneChanWaiter(state: &const Arc[AsyncChanState[T]], isRecv: bool) -> void {
     const s: &const AsyncChanState[T] = state.get();
+    if (isRecv) {
+        if (s.hasRecvWaiters.load(MemoryOrder.Acquire) == 0) {
+            return;
+        }
+    } else {
+        if (s.hasSendWaiters.load(MemoryOrder.Acquire) == 0) {
+            return;
+        }
+    }
     while (true) {
         var waiter = optional[CompletionSource[DeferAction]]();
         {
@@ -53,11 +67,17 @@ private func wakeOneChanWaiter(state: &const Arc[AsyncChanState[T]], isRecv: boo
                     return;
                 }
                 waiter = s.recvWaiters.popFront();
+                if (s.recvWaiters.isEmpty()) {
+                    s.hasRecvWaiters.store(0, MemoryOrder.Release);
+                }
             } else {
                 if (!s.closed && s.capacity > 0 && s.queue.len() >= s.capacity) {
                     return;
                 }
                 waiter = s.sendWaiters.popFront();
+                if (s.sendWaiters.isEmpty()) {
+                    s.hasSendWaiters.store(0, MemoryOrder.Release);
+                }
             }
         }
         if (!waiter.hasValue()) {
@@ -99,6 +119,7 @@ private func waitSendSlot(st: Arc[AsyncChanState[T]]) -> Task[DeferAction] {
                 ready = true;
             } else {
                 id = sh.sendWaiters.push(src);
+                sh.hasSendWaiters.store(1, MemoryOrder.Release);
             }
         }
         if (ready) {
@@ -117,6 +138,9 @@ private func waitSendSlot(st: Arc[AsyncChanState[T]]) -> Task[DeferAction] {
                 var g = s.mtx.lock();
                 _ = &g;
                 _ = s.sendWaiters.removeById(id);
+                if (s.sendWaiters.isEmpty()) {
+                    s.hasSendWaiters.store(0, MemoryOrder.Release);
+                }
             }
             src.confirmStopped();
         };
@@ -136,6 +160,7 @@ private func waitRecvSlot(st: Arc[AsyncChanState[T]]) -> Task[DeferAction] {
                 ready = true;
             } else {
                 id = sh.recvWaiters.push(src);
+                sh.hasRecvWaiters.store(1, MemoryOrder.Release);
             }
         }
         if (ready) {
@@ -154,6 +179,9 @@ private func waitRecvSlot(st: Arc[AsyncChanState[T]]) -> Task[DeferAction] {
                 var g = s.mtx.lock();
                 _ = &g;
                 _ = s.recvWaiters.removeById(id);
+                if (s.recvWaiters.isEmpty()) {
+                    s.hasRecvWaiters.store(0, MemoryOrder.Release);
+                }
             }
             src.confirmStopped();
         };
@@ -166,6 +194,7 @@ private async func sendToState(st: Arc[AsyncChanState[T]], value: T) -> Task[boo
     while (true) {
         const s: &const AsyncChanState[T] = st.get();
         var needWait = false;
+        var hasWaiter = false;
         {
             var g = s.mtx.lock();
             _ = &g;
@@ -174,12 +203,15 @@ private async func sendToState(st: Arc[AsyncChanState[T]], value: T) -> Task[boo
             }
             if (s.capacity == 0 || s.queue.len() < s.capacity) {
                 s.queue.pushBack(pending.take());
+                hasWaiter = !s.recvWaiters.isEmpty();
             } else {
                 needWait = true;
             }
         }
         if (!needWait) {
-            wakeOneChanWaiter[T](st, true);
+            if (hasWaiter) {
+                wakeOneChanWaiter[T](st, true);
+            }
             return true;
         }
         var tok = await waitSendSlot[T](st.clone());
@@ -193,16 +225,21 @@ private async func recvFromState(st: Arc[AsyncChanState[T]]) -> Task[optional[T]
         const s: &const AsyncChanState[T] = st.get();
         var item = optional[T]();
         var isClosed = false;
+        var hasWaiter = false;
         {
             var g = s.mtx.lock();
             _ = &g;
             item = s.queue.popFront();
-            if (!item.hasValue() && s.closed) {
+            if (item.hasValue()) {
+                hasWaiter = !s.sendWaiters.isEmpty();
+            } elif (s.closed) {
                 isClosed = true;
             }
         }
         if (item.hasValue()) {
-            wakeOneChanWaiter[T](st, false);
+            if (hasWaiter) {
+                wakeOneChanWaiter[T](st, false);
+            }
             return item;
         }
         if (isClosed) {
@@ -263,6 +300,7 @@ public struct AsyncSender {
             return false;
         }
         const s: &const AsyncChanState[T] = self.state.get();
+        var hasWaiter = false;
         {
             var g = s.mtx.lock();
             _ = &g;
@@ -270,8 +308,11 @@ public struct AsyncSender {
                 return false;
             }
             s.queue.pushBack(move(value));
+            hasWaiter = !s.recvWaiters.isEmpty();
         }
-        wakeOneChanWaiter[T](self.state, true);
+        if (hasWaiter) {
+            wakeOneChanWaiter[T](self.state, true);
+        }
         return true;
     }
 
@@ -393,12 +434,16 @@ public struct AsyncReceiver {
         }
         const s: &const AsyncChanState[T] = self.state.get();
         var item = optional[T]();
+        var hasWaiter = false;
         {
             var g = s.mtx.lock();
             _ = &g;
             item = s.queue.popFront();
+            if (item.hasValue()) {
+                hasWaiter = !s.sendWaiters.isEmpty();
+            }
         }
-        if (item.hasValue()) {
+        if (hasWaiter) {
             wakeOneChanWaiter[T](self.state, false);
         }
         return item;

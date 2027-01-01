@@ -1,8 +1,8 @@
 // std.time — Duration, Instant, SystemTime, and UTC DateTime (RFC 3339).
 // Blocking thread sleep lives in std.concurrency.Thread.sleep(Duration).
 
-from std.core import Display, Error, Result, TextSink, trapWithCode;
-from std.fmt import StringBuilder;
+from std.core import Display, Error, Result, TextSink, fromUtf8Unchecked, trapWithCode;
+from std.core.util import formatUnsignedDecimalBytes;
 
 private func satMulU64(a: u64, b: u64) -> u64 {
     if (b == 0) {
@@ -26,25 +26,61 @@ private func parseAsciiDigits(bytes: slice[u8], start: usize, len: usize) -> opt
     return optional[u32](acc);
 }
 
-private func pushFractionNanos(sb: &StringBuilder, nanos: u32) -> void {
-    if (nanos == 0) {
+private func appendFractionDigits(dst: mut_slice[u8], pos: &usize, val: u32, width: usize) -> void {
+    if (val == 0) {
         return;
     }
-    sb.pushByte(46); // '.'
-    var v = nanos % 1000000000;
+    dst.getUnchecked(pos) = 46; // '.'
+    pos += 1;
     var digits: array[u8, 9] = [48; 9];
-    var i: usize = 9;
+    var v = val;
+    var i = width;
     while (i > 0) {
         i -= 1;
         digits[i] = cast[u8](48 + (v % 10));
         v = v / 10;
     }
-    var end: usize = 9;
+    var end = width;
     while (end > 1 && digits[end - 1] == 48) {
         end -= 1;
     }
-    const view: slice[u8] = digits;
-    sb.writeBytes(view[0..end]);
+    for (var k: usize = 0; k < end; k += 1) {
+        dst.getUnchecked(pos) = digits[k];
+        pos += 1;
+    }
+}
+
+private func appendU64Dec(dst: mut_slice[u8], pos: &usize, val: u64) -> void {
+    var tmp: array[u8, 21] = [0; 21];
+    const tmpMut: mut_slice[u8] = tmp;
+    const start = formatUnsignedDecimalBytes(val, tmpMut);
+    for (var i = start; i < 21; i += 1) {
+        dst.getUnchecked(pos) = tmp[i];
+        pos += 1;
+    }
+}
+
+private func appendZeroPaddedU32(dst: mut_slice[u8], pos: &usize, value: u32, width: usize) -> void {
+    var tmp: array[u8, 12] = [48; 12];
+    var v = value;
+    var n: usize = 0;
+    while (true) {
+        tmp[n] = cast[u8](48 + (v % 10));
+        v = v / 10;
+        n += 1;
+        if (v == 0) { break; }
+    }
+    if (n < width) {
+        for (var z: usize = 0; z < width - n; z += 1) {
+            dst.getUnchecked(pos) = 48;
+            pos += 1;
+        }
+    }
+    while (n > 0) {
+        n -= 1;
+        dst.getUnchecked(pos) = tmp[n];
+        pos += 1;
+    }
 }
 
 #[abi("C"), linkImport("__ink_time_monotonic_ns")]
@@ -73,8 +109,13 @@ public struct Duration : Display {
 
     public func __construct__(&self, secs: u64 = 0, nanos: u32 = 0) -> void {
         const extra = cast[u64](nanos) / NanosPerSec;
-        self.secs = secs.saturatingAdd(extra);
-        self.nanos = cast[u32](cast[u64](nanos) % NanosPerSec);
+        if (extra > u64.MAX - secs) {
+            self.secs = u64.MAX;
+            self.nanos = 999999999;
+        } else {
+            self.secs = secs + extra;
+            self.nanos = cast[u32](cast[u64](nanos) % NanosPerSec);
+        }
     }
 
     public static func fromSecs(secs: u64) -> Self {
@@ -230,24 +271,34 @@ public struct Duration : Display {
     public func __ge__(&const self, other: &const Self) -> bool { return !(self < other); }
 
     public func formatTo(&const self, out: &TextSink) -> void {
+        var buf: array[u8, 36] = [0; 36];
+        const m: mut_slice[u8] = buf;
+        var pos: usize = 0;
         if (self.secs > 0) {
-            out.writeStr(self.secs.toString());
-            if (self.nanos > 0) {
-                var sb = StringBuilder.withCapacity(12);
-                pushFractionNanos(sb, self.nanos);
-                out.writeStr(sb.toString());
-            }
-            out.writeStr("s");
+            appendU64Dec(m, pos, self.secs);
+            appendFractionDigits(m, pos, self.nanos, 9);
+            m.getUnchecked(pos) = 115; // 's'
+            pos += 1;
         } elif (self.nanos >= 1000000) {
-            out.writeStr((self.nanos / 1000000).toString());
-            out.writeStr("ms");
+            appendU64Dec(m, pos, cast[u64](self.nanos / 1000000));
+            appendFractionDigits(m, pos, self.nanos % 1000000, 6);
+            m.getUnchecked(pos) = 109; // 'm'
+            m.getUnchecked(pos + 1) = 115; // 's'
+            pos += 2;
         } elif (self.nanos >= 1000) {
-            out.writeStr((self.nanos / 1000).toString());
-            out.writeStr("us");
+            appendU64Dec(m, pos, cast[u64](self.nanos / 1000));
+            appendFractionDigits(m, pos, self.nanos % 1000, 3);
+            m.getUnchecked(pos) = 117; // 'u'
+            m.getUnchecked(pos + 1) = 115; // 's'
+            pos += 2;
         } else {
-            out.writeStr(self.nanos.toString());
-            out.writeStr("ns");
+            appendU64Dec(m, pos, cast[u64](self.nanos));
+            m.getUnchecked(pos) = 110; // 'n'
+            m.getUnchecked(pos + 1) = 115; // 's'
+            pos += 2;
         }
+        const view: slice[u8] = buf;
+        out.writeBytes(view[0..pos]);
     }
 }
 
@@ -347,14 +398,6 @@ private func floorDivI64(a: i64, b: i64) -> i64 {
     return q;
 }
 
-private func pushPaddedU32(sb: &StringBuilder, value: u32, width: usize) -> void {
-    const s = value.toString();
-    if (s.len() < width) {
-        sb.pushRepeat(48, width - s.len());
-    }
-    sb.writeStr(s);
-}
-
 public struct DateTime : Display {
     public var year: i32;
     public var month: u32;
@@ -374,11 +417,12 @@ public struct DateTime : Display {
         self.nanosecond = nanosecond % 1000000000;
     }
 
-    // Howard Hinnant civil-from-days algorithm (carries nanos >= 1e9 into unixSecs).
+    // Howard Hinnant civil-from-days algorithm (carries nanos >= 1e9 into unixSecs, saturating safely).
     public static func fromUnixTimestamp(unixSecs: i64, nanos: u32 = 0) -> Self {
         const carrySecs = cast[i64](nanos / 1000000000);
-        const normSecs = unixSecs.saturatingAdd(carrySecs);
-        const normNanos = nanos % 1000000000;
+        const sumOpt = unixSecs.checkedAdd(carrySecs);
+        const normSecs = if (sumOpt.hasValue()) sumOpt.value() else i64.MAX;
+        const normNanos = if (sumOpt.hasValue()) (nanos % 1000000000) else cast[u32](999999999);
         const days = floorDivI64(normSecs, 86400);
         const rem = normSecs - days * 86400;
         const z = days + 719468;
@@ -390,7 +434,8 @@ public struct DateTime : Display {
         const mp = (5 * doy + 2) / 153;
         const d = doy - (153 * mp + 2) / 5 + 1;
         const m = if (mp < 10) (mp + 3) else (mp - 9);
-        const year = cast[i32](y + (if (m <= 2) cast[i64](1) else cast[i64](0)));
+        const fullYear = y + (if (m <= 2) cast[i64](1) else cast[i64](0));
+        const year: i32 = if (fullYear > cast[i64](i32.MAX)) i32.MAX elif (fullYear < cast[i64](i32.MIN)) i32.MIN else cast[i32](fullYear);
         const hour = cast[u32](rem / 3600);
         const minute = cast[u32]((rem % 3600) / 60);
         const second = cast[u32](rem % 60);
@@ -414,28 +459,37 @@ public struct DateTime : Display {
         return days * 86400 + cast[i64](self.hour) * 3600 + cast[i64](self.minute) * 60 + cast[i64](self.second);
     }
 
-    public func toRfc3339(&const self) -> string {
-        var sb = StringBuilder.withCapacity(32);
+    private func formatRfc3339Into(&const self, dst: mut_slice[u8]) -> usize {
+        var pos: usize = 0;
         if (self.year < 0) {
-            sb.pushByte(45);
+            dst.getUnchecked(pos) = 45; // '-'
+            pos += 1;
             const absYear: u32 = cast[u32](0 - cast[i64](self.year));
-            pushPaddedU32(sb, absYear, 4);
+            appendZeroPaddedU32(dst, pos, absYear, 4);
         } else {
-            pushPaddedU32(sb, cast[u32](self.year), 4);
+            appendZeroPaddedU32(dst, pos, cast[u32](self.year), 4);
         }
-        sb.pushByte(45); // '-'
-        pushPaddedU32(sb, self.month, 2);
-        sb.pushByte(45);
-        pushPaddedU32(sb, self.day, 2);
-        sb.pushByte(84); // 'T'
-        pushPaddedU32(sb, self.hour, 2);
-        sb.pushByte(58); // ':'
-        pushPaddedU32(sb, self.minute, 2);
-        sb.pushByte(58);
-        pushPaddedU32(sb, self.second, 2);
-        pushFractionNanos(sb, self.nanosecond);
-        sb.pushByte(90); // 'Z'
-        return sb.toString();
+        dst.getUnchecked(pos) = 45; pos += 1; // '-'
+        appendZeroPaddedU32(dst, pos, self.month, 2);
+        dst.getUnchecked(pos) = 45; pos += 1;
+        appendZeroPaddedU32(dst, pos, self.day, 2);
+        dst.getUnchecked(pos) = 84; pos += 1; // 'T'
+        appendZeroPaddedU32(dst, pos, self.hour, 2);
+        dst.getUnchecked(pos) = 58; pos += 1; // ':'
+        appendZeroPaddedU32(dst, pos, self.minute, 2);
+        dst.getUnchecked(pos) = 58; pos += 1;
+        appendZeroPaddedU32(dst, pos, self.second, 2);
+        appendFractionDigits(dst, pos, self.nanosecond % 1000000000, 9);
+        dst.getUnchecked(pos) = 90; pos += 1; // 'Z'
+        return pos;
+    }
+
+    public func toRfc3339(&const self) -> string {
+        var buf: array[u8, 44] = [0; 44];
+        const m: mut_slice[u8] = buf;
+        const len = self.formatRfc3339Into(m);
+        const view: slice[u8] = buf;
+        return fromUtf8Unchecked(view[0..len]);
     }
 
     public static func parseRfc3339(text: &const string) -> Result[DateTime, ParseTimeError] {
@@ -462,7 +516,7 @@ public struct DateTime : Display {
         const hour = hRes.value();
         const minute = miRes.value();
         const second = sRes.value();
-        if (month < 1 || month > 12 || day < 1 || day > daysInMonth(year, month) || hour > 23 || minute > 59 || second > 60 || (second == 60 && (hour != 23 || minute != 59))) {
+        if (month < 1 || month > 12 || day < 1 || day > daysInMonth(year, month) || hour > 23 || minute > 59 || second > 60) {
             return Result[DateTime, ParseTimeError].err(ParseTimeError("out-of-range calendar field in RFC 3339"));
         }
         var pos: usize = 19;
@@ -507,14 +561,28 @@ public struct DateTime : Display {
         if (pos != n) {
             return Result[DateTime, ParseTimeError].err(ParseTimeError("trailing characters in RFC 3339"));
         }
-        // Normalize unconditionally through UTC Unix seconds so leap seconds and +00:00 vs Z behave identically.
+        // Validate leap seconds after converting to UTC so non-UTC offsets (e.g. 15:59:60-08:00 == 23:59:60Z) work properly.
+        if (second == 60) {
+            const beforeLeap = DateTime(year = year, month = month, day = day, hour = hour, minute = minute, second = 59, nanosecond = nanos);
+            const utcBeforeLeap = beforeLeap.toUnixSeconds() - tzOffsetSecs;
+            const utcDays = floorDivI64(utcBeforeLeap, 86400);
+            const utcTimeOfDay = utcBeforeLeap - utcDays * 86400;
+            if (utcTimeOfDay != 86399) {
+                return Result[DateTime, ParseTimeError].err(ParseTimeError("leap second must correspond to 23:59:60 UTC in RFC 3339"));
+            }
+            return Result[DateTime, ParseTimeError].ok(DateTime.fromUnixTimestamp(utcBeforeLeap + 1, nanos));
+        }
         const dt = DateTime(year = year, month = month, day = day, hour = hour, minute = minute, second = second, nanosecond = nanos);
         const utcSecs = dt.toUnixSeconds() - tzOffsetSecs;
         return Result[DateTime, ParseTimeError].ok(DateTime.fromUnixTimestamp(utcSecs, nanos));
     }
 
     public func formatTo(&const self, out: &TextSink) -> void {
-        out.writeStr(self.toRfc3339());
+        var buf: array[u8, 44] = [0; 44];
+        const m: mut_slice[u8] = buf;
+        const len = self.formatRfc3339Into(m);
+        const view: slice[u8] = buf;
+        out.writeBytes(view[0..len]);
     }
 
     public func __eq__(&const self, other: &const Self) -> bool {
@@ -548,8 +616,13 @@ public struct SystemTime {
 
     public func __construct__(&self, secs: i64 = 0, nanos: u32 = 0) -> void {
         const carry = cast[i64](nanos / 1000000000);
-        self.secs = secs.saturatingAdd(carry);
-        self.nanos = nanos % 1000000000;
+        if (secs > i64.MAX - carry) {
+            self.secs = i64.MAX;
+            self.nanos = 999999999;
+        } else {
+            self.secs = secs + carry;
+            self.nanos = nanos % 1000000000;
+        }
     }
 
     public static func now() -> Self {

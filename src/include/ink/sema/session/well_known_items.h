@@ -195,6 +195,19 @@ namespace ink::sema
         {WellKnownItemKind::StringFromUtf8Intrinsic, SemDeclKind::Function, "__ink_string_from_utf8", {0U, "string", "slice[u8]"}},
     };
 
+    inline constexpr CorePreludeDescriptor OptionalCoreIntrinsics[] = {
+        {WellKnownItemKind::CountOnesIntrinsic, SemDeclKind::Function, "__ink_count_ones", {1U, "u32", "$0"}},
+        {WellKnownItemKind::LeadingZerosIntrinsic, SemDeclKind::Function, "__ink_leading_zeros", {1U, "u32", "$0"}},
+        {WellKnownItemKind::TrailingZerosIntrinsic, SemDeclKind::Function, "__ink_trailing_zeros", {1U, "u32", "$0"}},
+        {WellKnownItemKind::SwapBytesIntrinsic, SemDeclKind::Function, "__ink_swap_bytes", {1U, "$0", "$0"}},
+        {WellKnownItemKind::RotateLeftIntrinsic, SemDeclKind::Function, "__ink_rotate_left", {1U, "$0", "$0", "u32"}},
+        {WellKnownItemKind::RotateRightIntrinsic, SemDeclKind::Function, "__ink_rotate_right", {1U, "$0", "$0", "u32"}},
+        {WellKnownItemKind::OverflowAddIntrinsic, SemDeclKind::Function, "__ink_overflow_add", {1U, "tuple[$0, bool]", "$0", "$0"}},
+        {WellKnownItemKind::OverflowSubIntrinsic, SemDeclKind::Function, "__ink_overflow_sub", {1U, "tuple[$0, bool]", "$0", "$0"}},
+        {WellKnownItemKind::OverflowMulIntrinsic, SemDeclKind::Function, "__ink_overflow_mul", {1U, "tuple[$0, bool]", "$0", "$0"}},
+        {WellKnownItemKind::IsComptimeIntrinsic, SemDeclKind::Function, "__ink_is_comptime", {0U, "bool"}},
+    };
+
     struct WellKnownItems final
     {
         private:

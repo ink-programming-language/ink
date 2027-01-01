@@ -23,6 +23,7 @@ enum InkExitState
 
 static InkExitEntry* ExitHead = NULL;
 static enum InkExitState ExitState = INK_EXIT_OPEN;
+static uint64_t ExitDrainEpoch = 0ULL;
 static bool HasDrainerThread = false;
 static InkOsThreadId DrainerThread;
 
@@ -137,7 +138,8 @@ void __ink_exit_service_drain(void)
             osLockRelease(&ExitLock);
             return;
         }
-        while (ExitState != INK_EXIT_DRAINED)
+        const uint64_t TargetEpoch = ExitDrainEpoch;
+        while (ExitState == INK_EXIT_DRAINING && ExitDrainEpoch == TargetEpoch)
         {
             osCondWait(&ExitCond, &ExitLock);
         }
@@ -145,6 +147,7 @@ void __ink_exit_service_drain(void)
         return;
     }
     ExitState = INK_EXIT_DRAINING;
+    ++ExitDrainEpoch;
     HasDrainerThread = true;
     DrainerThread = Self;
     PreDrain = HostPreDrainFn;

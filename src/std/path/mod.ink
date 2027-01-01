@@ -54,25 +54,31 @@ private func parsePathRoot(bytes: slice[u8]) -> ParsedRoot {
         return ParsedRoot(prefixLen = 0, rootLen = 0, hasRootDir = false, isAbs = false);
     }
     if (isWindowsHost()) {
-        // Verbatim / device namespace prefixes: \\?\... or \\.\...
-        if (n >= 4 && isSeparatorByte(bytes[0]) && isSeparatorByte(bytes[1]) && (bytes[2] == 63 || bytes[2] == 46) && isSeparatorByte(bytes[3])) {
+        // Verbatim / device namespace prefixes require backslashes: \\?\... or \\.\...
+        if (n >= 4 && bytes[0] == 92 && bytes[1] == 92 && (bytes[2] == 63 || bytes[2] == 46) && bytes[3] == 92) {
             // Check verbatim UNC: \\?\UNC\server\share
-            if (n >= 8 && (bytes[4] == 85 || bytes[4] == 117) && (bytes[5] == 78 || bytes[5] == 110) && (bytes[6] == 67 || bytes[6] == 99) && isSeparatorByte(bytes[7])) {
+            if (n >= 8 && (bytes[4] == 85 || bytes[4] == 117) && (bytes[5] == 78 || bytes[5] == 110) && (bytes[6] == 67 || bytes[6] == 99) && bytes[7] == 92) {
                 var pos: usize = 8;
-                while (pos < n && !isSeparatorByte(bytes[pos])) { pos += 1; }
-                if (pos < n) { pos += 1; }
-                while (pos < n && !isSeparatorByte(bytes[pos])) { pos += 1; }
-                const pref = pos;
-                if (pos < n && isSeparatorByte(bytes[pos])) {
-                    return ParsedRoot(prefixLen = pref, rootLen = pos + 1, hasRootDir = true, isAbs = true);
+                const serverStart = pos;
+                while (pos < n && bytes[pos] != 92) { pos += 1; }
+                if (pos > serverStart && pos < n) {
+                    while (pos < n && bytes[pos] == 92) { pos += 1; }
+                    const shareStart = pos;
+                    while (pos < n && bytes[pos] != 92) { pos += 1; }
+                    if (pos > shareStart) {
+                        const pref = pos;
+                        if (pos < n && bytes[pos] == 92) {
+                            return ParsedRoot(prefixLen = pref, rootLen = pos + 1, hasRootDir = true, isAbs = true);
+                        }
+                        return ParsedRoot(prefixLen = pref, rootLen = pref, hasRootDir = true, isAbs = true);
+                    }
                 }
-                return ParsedRoot(prefixLen = pref, rootLen = pref, hasRootDir = true, isAbs = true);
             }
-            // Verbatim drive: \\?\C:\...
+            // Verbatim drive or device: \\?\C:\... or \\.\COM1
             var pos: usize = 4;
-            while (pos < n && !isSeparatorByte(bytes[pos])) { pos += 1; }
+            while (pos < n && bytes[pos] != 92) { pos += 1; }
             const pref = pos;
-            if (pos < n && isSeparatorByte(bytes[pos])) {
+            if (pos < n && bytes[pos] == 92) {
                 return ParsedRoot(prefixLen = pref, rootLen = pos + 1, hasRootDir = true, isAbs = true);
             }
             return ParsedRoot(prefixLen = pref, rootLen = pref, hasRootDir = true, isAbs = true);
@@ -84,17 +90,22 @@ private func parsePathRoot(bytes: slice[u8]) -> ParsedRoot {
             }
             return ParsedRoot(prefixLen = 2, rootLen = 2, hasRootDir = false, isAbs = false);
         }
-        // Standard UNC prefix: \\server\share\... (must not be \\\foo)
+        // Standard UNC prefix: \\server\share\... (requires non-empty server and share, and not \\\foo)
         if (n >= 3 && isSeparatorByte(bytes[0]) && isSeparatorByte(bytes[1]) && !isSeparatorByte(bytes[2])) {
             var pos: usize = 2;
             while (pos < n && !isSeparatorByte(bytes[pos])) { pos += 1; }
-            if (pos < n) { pos += 1; }
-            while (pos < n && !isSeparatorByte(bytes[pos])) { pos += 1; }
-            const pref = pos;
-            if (pos < n && isSeparatorByte(bytes[pos])) {
-                return ParsedRoot(prefixLen = pref, rootLen = pos + 1, hasRootDir = true, isAbs = true);
+            if (pos < n) {
+                while (pos < n && isSeparatorByte(bytes[pos])) { pos += 1; }
+                const shareStart = pos;
+                while (pos < n && !isSeparatorByte(bytes[pos])) { pos += 1; }
+                if (pos > shareStart) {
+                    const pref = pos;
+                    if (pos < n && isSeparatorByte(bytes[pos])) {
+                        return ParsedRoot(prefixLen = pref, rootLen = pos + 1, hasRootDir = true, isAbs = true);
+                    }
+                    return ParsedRoot(prefixLen = pref, rootLen = pref, hasRootDir = true, isAbs = true);
+                }
             }
-            return ParsedRoot(prefixLen = pref, rootLen = pref, hasRootDir = true, isAbs = true);
         }
         // Root-relative without drive: \foo or /foo
         if (isSeparatorByte(bytes[0])) {
@@ -108,12 +119,275 @@ private func parsePathRoot(bytes: slice[u8]) -> ParsedRoot {
     return ParsedRoot(prefixLen = 0, rootLen = 0, hasRootDir = false, isAbs = false);
 }
 
-private func trimTrailingSeps(bytes: slice[u8], rootLen: usize) -> usize {
-    var end = bytes.len();
-    while (end > rootLen && isSeparatorByte(bytes[end - 1])) {
+private func trimTrailingSepsEnd(bytes: slice[u8], endIn: usize, rootLen: usize) -> usize {
+    var end = endIn;
+    while (end > rootLen && isSeparatorByte(bytes.getUnchecked(end - 1))) {
         end -= 1;
     }
     return end;
+}
+
+// Strips redundant trailing "." components (e.g. "a/b/." -> "a/b", "/." -> "/") while keeping a bare ".".
+private func effectivePathEnd(bytes: slice[u8], root: &const ParsedRoot) -> usize {
+    var end = trimTrailingSepsEnd(bytes, bytes.len(), root.rootLen);
+    while (end > root.rootLen) {
+        var segStart = end;
+        while (segStart > root.rootLen && !isSeparatorByte(bytes.getUnchecked(segStart - 1))) {
+            segStart -= 1;
+        }
+        if (end - segStart == 1 && bytes.getUnchecked(segStart) == 46) { // "."
+            if (segStart > root.rootLen || root.hasRootDir) {
+                end = trimTrailingSepsEnd(bytes, segStart, root.rootLen);
+                continue;
+            }
+        }
+        break;
+    }
+    return end;
+}
+
+private func pathParent(raw: &const string) -> optional[PathBuf] {
+    const bytes = raw.bytes();
+    if (bytes.len() == 0) {
+        return optional[PathBuf]();
+    }
+    const root = parsePathRoot(bytes);
+    const end = effectivePathEnd(bytes, root);
+    if (end <= root.rootLen) {
+        return optional[PathBuf]();
+    }
+    var cut = end;
+    while (cut > root.rootLen && !isSeparatorByte(bytes.getUnchecked(cut - 1))) {
+        cut -= 1;
+    }
+    if (cut <= root.rootLen) {
+        if (root.rootLen > 0) {
+            return optional[PathBuf](PathBuf(sliceStrRange(raw, 0, root.rootLen)));
+        }
+        return optional[PathBuf](PathBuf(""));
+    }
+    var parentEnd = trimTrailingSepsEnd(bytes, cut, root.rootLen);
+    if (parentEnd < root.rootLen) {
+        parentEnd = root.rootLen;
+    }
+    return optional[PathBuf](PathBuf(sliceStrRange(raw, 0, parentEnd)));
+}
+
+private func pathFileNameRange(bytes: slice[u8]) -> optional[tuple[usize, usize]] {
+    const root = parsePathRoot(bytes);
+    const end = effectivePathEnd(bytes, root);
+    if (end <= root.rootLen) {
+        return optional[tuple[usize, usize]]();
+    }
+    var start = end;
+    while (start > root.rootLen && !isSeparatorByte(bytes.getUnchecked(start - 1))) {
+        start -= 1;
+    }
+    const len = end - start;
+    if ((len == 1 && bytes.getUnchecked(start) == 46) || (len == 2 && bytes.getUnchecked(start) == 46 && bytes.getUnchecked(start + 1) == 46)) {
+        return optional[tuple[usize, usize]]();
+    }
+    return optional[tuple[usize, usize]]((start, end));
+}
+
+private func pathFileName(raw: &const string) -> optional[string] {
+    const rng = pathFileNameRange(raw.bytes());
+    if (!rng.hasValue()) {
+        return optional[string]();
+    }
+    const (start, end) = rng.value();
+    return optional[string](sliceStrRange(raw, start, end));
+}
+
+private func pathExtension(raw: &const string) -> optional[string] {
+    const bytes = raw.bytes();
+    const rng = pathFileNameRange(bytes);
+    if (!rng.hasValue()) {
+        return optional[string]();
+    }
+    const (start, end) = rng.value();
+    var i = end;
+    while (i > start + 1) {
+        i -= 1;
+        if (bytes.getUnchecked(i) == 46) { // '.'
+            return optional[string](sliceStrRange(raw, i + 1, end));
+        }
+    }
+    return optional[string]();
+}
+
+private func pathFileStem(raw: &const string) -> optional[string] {
+    const bytes = raw.bytes();
+    const rng = pathFileNameRange(bytes);
+    if (!rng.hasValue()) {
+        return optional[string]();
+    }
+    const (start, end) = rng.value();
+    var i = end;
+    while (i > start + 1) {
+        i -= 1;
+        if (bytes.getUnchecked(i) == 46) {
+            return optional[string](sliceStrRange(raw, start, i));
+        }
+    }
+    return optional[string](sliceStrRange(raw, start, end));
+}
+
+private struct ComponentCursor {
+    private var bytes: slice[u8];
+    private var rootLen: usize;
+    private var pos: usize;
+    private var emittedRoot: bool;
+
+    public func __construct__(&self, bytes: slice[u8]) -> void {
+        self.bytes = bytes;
+        self.rootLen = parsePathRoot(bytes).rootLen;
+        self.pos = 0;
+        self.emittedRoot = false;
+    }
+
+    public func next(&self) -> optional[tuple[usize, usize, bool]] {
+        if (!self.emittedRoot) {
+            self.emittedRoot = true;
+            if (self.rootLen > 0) {
+                self.pos = self.rootLen;
+                return optional[tuple[usize, usize, bool]]((0, self.rootLen, true));
+            }
+        }
+        const n = self.bytes.len();
+        while (self.pos < n) {
+            while (self.pos < n && isSeparatorByte(self.bytes.getUnchecked(self.pos))) {
+                self.pos += 1;
+            }
+            if (self.pos >= n) {
+                break;
+            }
+            const start = self.pos;
+            while (self.pos < n && !isSeparatorByte(self.bytes.getUnchecked(self.pos))) {
+                self.pos += 1;
+            }
+            const len = self.pos - start;
+            if (len == 1 && self.bytes.getUnchecked(start) == 46) {
+                // Preserve a leading "." component (e.g. "." or "./a") while normalizing interior "/./".
+                if (self.rootLen == 0 && start == 0) {
+                    return optional[tuple[usize, usize, bool]]((start, self.pos, false));
+                }
+                continue;
+            }
+            return optional[tuple[usize, usize, bool]]((start, self.pos, false));
+        }
+        return optional[tuple[usize, usize, bool]]();
+    }
+}
+
+private func componentRangesEqual(a: slice[u8], aStart: usize, aEnd: usize, aRoot: bool, b: slice[u8], bStart: usize, bEnd: usize, bRoot: bool) -> bool {
+    if (aRoot != bRoot) {
+        return false;
+    }
+    const len = aEnd - aStart;
+    if (len != bEnd - bStart) {
+        return false;
+    }
+    if (aRoot && isWindowsHost()) {
+        for (var i: usize = 0; i < len; i += 1) {
+            var ca = a.getUnchecked(aStart + i);
+            var cb = b.getUnchecked(bStart + i);
+            if (ca == 47) { ca = 92; }
+            if (cb == 47) { cb = 92; }
+            if (ca != cb) {
+                return false;
+            }
+        }
+        return true;
+    }
+    for (var i: usize = 0; i < len; i += 1) {
+        if (a.getUnchecked(aStart + i) != b.getUnchecked(bStart + i)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+private func pathComponents(raw: &const string) -> List[string] {
+    var out = List[string]();
+    var cursor = ComponentCursor(raw.bytes());
+    while (true) {
+        const comp = cursor.next();
+        if (!comp.hasValue()) {
+            break;
+        }
+        const (start, end, _) = comp.value();
+        out.push(sliceStrRange(raw, start, end));
+    }
+    return out;
+}
+
+private func pathNormalize(raw: &const string) -> PathBuf {
+    const bytes = raw.bytes();
+    const n = bytes.len();
+    const root = parsePathRoot(bytes);
+    var stack = List[tuple[usize, usize]]();
+    var pos = root.rootLen;
+    while (pos < n) {
+        while (pos < n && isSeparatorByte(bytes.getUnchecked(pos))) { pos += 1; }
+        if (pos >= n) { break; }
+        const start = pos;
+        while (pos < n && !isSeparatorByte(bytes.getUnchecked(pos))) { pos += 1; }
+        const segLen = pos - start;
+        if (segLen == 1 && bytes.getUnchecked(start) == 46) {
+            continue;
+        }
+        if (segLen == 2 && bytes.getUnchecked(start) == 46 && bytes.getUnchecked(start + 1) == 46) {
+            var topIsDotDot = false;
+            if (!stack.isEmpty()) {
+                const (ts, te) = stack[stack.len() - 1];
+                topIsDotDot = (te - ts == 2 && bytes.getUnchecked(ts) == 46 && bytes.getUnchecked(ts + 1) == 46);
+            }
+            if (!stack.isEmpty() && !topIsDotDot) {
+                _ = stack.pop();
+            } elif (!root.hasRootDir) {
+                stack.push((start, pos));
+            }
+        } else {
+            stack.push((start, pos));
+        }
+    }
+    var sb = StringBuilder.withCapacity(n);
+    if (root.rootLen > 0) {
+        if (isWindowsHost()) {
+            for (var i: usize = 0; i < root.rootLen; i += 1) {
+                const b = bytes.getUnchecked(i);
+                sb.pushByte(if (b == 47) cast[u8](92) else b);
+            }
+        } else {
+            sb.writeBytes(bytes[0..root.rootLen]);
+        }
+    }
+    const sepByte: u8 = if (isWindowsHost()) 92 else 47;
+    for (var i: usize = 0; i < stack.len(); i += 1) {
+        if (i > 0) {
+            sb.pushByte(sepByte);
+        }
+        const (ss, se) = stack[i];
+        sb.writeBytes(bytes[ss..se]);
+    }
+    if (sb.isEmpty()) {
+        return PathBuf(".");
+    }
+    return PathBuf(sb.toString());
+}
+
+private func pathToSlash(raw: &const string) -> string {
+    if (!isWindowsHost()) {
+        return raw;
+    }
+    const bytes = raw.bytes();
+    var sb = StringBuilder.withCapacity(bytes.len());
+    for (var i: usize = 0; i < bytes.len(); i += 1) {
+        const b = bytes.getUnchecked(i);
+        sb.pushByte(if (b == 92) cast[u8](47) else b);
+    }
+    return sb.toString();
 }
 
 // ============================================================================
@@ -135,18 +409,9 @@ public struct Path : Display {
     public func toString(&const self) -> string { return self.raw; }
     public func toPathBuf(&const self) -> PathBuf { return PathBuf(self.raw); }
     public func isEmpty(&const self) -> bool { return self.raw.isEmpty(); }
-
-    public func isAbsolute(&const self) -> bool {
-        return parsePathRoot(self.raw.bytes()).isAbs;
-    }
-
-    public func isRelative(&const self) -> bool {
-        return !self.isAbsolute();
-    }
-
-    public func hasRoot(&const self) -> bool {
-        return parsePathRoot(self.raw.bytes()).hasRootDir;
-    }
+    public func isAbsolute(&const self) -> bool { return parsePathRoot(self.raw.bytes()).isAbs; }
+    public func isRelative(&const self) -> bool { return !self.isAbsolute(); }
+    public func hasRoot(&const self) -> bool { return parsePathRoot(self.raw.bytes()).hasRootDir; }
 
     public func join(&const self, part: &const string) -> PathBuf {
         var copy = PathBuf(self.raw);
@@ -154,176 +419,13 @@ public struct Path : Display {
         return copy;
     }
 
-    public func parent(&const self) -> optional[PathBuf] {
-        const bytes = self.raw.bytes();
-        if (bytes.len() == 0) {
-            return optional[PathBuf]();
-        }
-        const root = parsePathRoot(bytes);
-        const end = trimTrailingSeps(bytes, root.rootLen);
-        if (end <= root.rootLen) {
-            return optional[PathBuf]();
-        }
-        var cut = end;
-        while (cut > root.rootLen && !isSeparatorByte(bytes[cut - 1])) {
-            cut -= 1;
-        }
-        if (cut <= root.rootLen) {
-            if (root.rootLen > 0) {
-                return optional[PathBuf](PathBuf(sliceStrRange(self.raw, 0, root.rootLen)));
-            }
-            return optional[PathBuf](PathBuf(""));
-        }
-        var parentEnd = cut;
-        while (parentEnd > root.rootLen && isSeparatorByte(bytes[parentEnd - 1])) {
-            parentEnd -= 1;
-        }
-        if (parentEnd < root.rootLen) {
-            parentEnd = root.rootLen;
-        }
-        return optional[PathBuf](PathBuf(sliceStrRange(self.raw, 0, parentEnd)));
-    }
-
-    public func fileName(&const self) -> optional[string] {
-        const bytes = self.raw.bytes();
-        const root = parsePathRoot(bytes);
-        const end = trimTrailingSeps(bytes, root.rootLen);
-        if (end <= root.rootLen) {
-            return optional[string]();
-        }
-        var start = end;
-        while (start > root.rootLen && !isSeparatorByte(bytes[start - 1])) {
-            start -= 1;
-        }
-        const name = sliceStrRange(self.raw, start, end);
-        if (name == "." || name == "..") {
-            return optional[string]();
-        }
-        return optional[string](move(name));
-    }
-
-    public func extension(&const self) -> optional[string] {
-        const nameOpt = self.fileName();
-        if (!nameOpt.hasValue()) {
-            return optional[string]();
-        }
-        const name = nameOpt.value();
-        const nb = name.bytes();
-        var i = nb.len();
-        while (i > 1) {
-            i -= 1;
-            if (nb[i] == 46) { // '.'
-                return optional[string](sliceStrRange(name, i + 1, nb.len()));
-            }
-        }
-        return optional[string]();
-    }
-
-    public func fileStem(&const self) -> optional[string] {
-        const nameOpt = self.fileName();
-        if (!nameOpt.hasValue()) {
-            return optional[string]();
-        }
-        const name = nameOpt.value();
-        const nb = name.bytes();
-        var i = nb.len();
-        while (i > 1) {
-            i -= 1;
-            if (nb[i] == 46) {
-                return optional[string](sliceStrRange(name, 0, i));
-            }
-        }
-        return optional[string](name);
-    }
-
-    public func components(&const self) -> List[string] {
-        var out = List[string]();
-        const bytes = self.raw.bytes();
-        const n = bytes.len();
-        const root = parsePathRoot(bytes);
-        if (root.rootLen > 0) {
-            out.push(sliceStrRange(self.raw, 0, root.rootLen));
-        }
-        var pos = root.rootLen;
-        while (pos < n) {
-            while (pos < n && isSeparatorByte(bytes[pos])) {
-                pos += 1;
-            }
-            if (pos >= n) {
-                break;
-            }
-            const start = pos;
-            while (pos < n && !isSeparatorByte(bytes[pos])) {
-                pos += 1;
-            }
-            const seg = sliceStrRange(self.raw, start, pos);
-            if (seg != ".") {
-                out.push(move(seg));
-            }
-        }
-        return out;
-    }
-
-    public func normalize(&const self) -> PathBuf {
-        const bytes = self.raw.bytes();
-        const n = bytes.len();
-        const root = parsePathRoot(bytes);
-        const rootStr = if (root.rootLen > 0) sliceStrRange(self.raw, 0, root.rootLen) else "";
-        var stack = List[string]();
-        var pos = root.rootLen;
-        while (pos < n) {
-            while (pos < n && isSeparatorByte(bytes[pos])) { pos += 1; }
-            if (pos >= n) { break; }
-            const start = pos;
-            while (pos < n && !isSeparatorByte(bytes[pos])) { pos += 1; }
-            const seg = sliceStrRange(self.raw, start, pos);
-            if (seg == ".") {
-                continue;
-            }
-            if (seg == "..") {
-                if (!stack.isEmpty() && stack[stack.len() - 1] != "..") {
-                    _ = stack.pop();
-                } elif (!root.hasRootDir) {
-                    stack.push("..");
-                }
-            } else {
-                stack.push(move(seg));
-            }
-        }
-        var sb = StringBuilder.withCapacity(n);
-        if (isWindowsHost()) {
-            const rb = rootStr.bytes();
-            for (var i: usize = 0; i < rb.len(); i += 1) {
-                sb.pushByte(if (rb[i] == 47) cast[u8](92) else rb[i]);
-            }
-        } else {
-            sb.writeStr(rootStr);
-        }
-        const sep = mainSeparatorStr();
-        for (var i: usize = 0; i < stack.len(); i += 1) {
-            if (i > 0) {
-                sb.writeStr(sep);
-            }
-            sb.writeStr(stack[i]);
-        }
-        if (sb.isEmpty()) {
-            return PathBuf(".");
-        }
-        return PathBuf(sb.toString());
-    }
-
-    public func toSlash(&const self) -> string {
-        if (!isWindowsHost()) {
-            return self.raw;
-        }
-        const bytes = self.raw.bytes();
-        var sb = StringBuilder.withCapacity(bytes.len());
-        for (var i: usize = 0; i < bytes.len(); i += 1) {
-            const b = bytes[i];
-            sb.pushByte(if (b == 92) cast[u8](47) else b);
-        }
-        return sb.toString();
-    }
+    public func parent(&const self) -> optional[PathBuf] { return pathParent(self.raw); }
+    public func fileName(&const self) -> optional[string] { return pathFileName(self.raw); }
+    public func extension(&const self) -> optional[string] { return pathExtension(self.raw); }
+    public func fileStem(&const self) -> optional[string] { return pathFileStem(self.raw); }
+    public func components(&const self) -> List[string] { return pathComponents(self.raw); }
+    public func normalize(&const self) -> PathBuf { return pathNormalize(self.raw); }
+    public func toSlash(&const self) -> string { return pathToSlash(self.raw); }
 
     public func formatTo(&const self, out: &TextSink) -> void { out.writeStr(self.raw); }
     public func __eq__(&const self, other: &const Self) -> bool { return self.raw == other.raw; }
@@ -345,24 +447,29 @@ public struct PathBuf : Display {
     public func asString(&const self) -> &const string { return self.raw; }
     public func toString(&const self) -> string { return self.raw; }
     public func isEmpty(&const self) -> bool { return self.raw.isEmpty(); }
-    public func isAbsolute(&const self) -> bool { return self.asPath().isAbsolute(); }
-    public func isRelative(&const self) -> bool { return self.asPath().isRelative(); }
-    public func hasRoot(&const self) -> bool { return self.asPath().hasRoot(); }
+    public func isAbsolute(&const self) -> bool { return parsePathRoot(self.raw.bytes()).isAbs; }
+    public func isRelative(&const self) -> bool { return !self.isAbsolute(); }
+    public func hasRoot(&const self) -> bool { return parsePathRoot(self.raw.bytes()).hasRootDir; }
 
     public func push(&self, part: &const string) -> void {
         if (part.isEmpty()) {
             return;
         }
-        const partRoot = parsePathRoot(part.bytes());
+        const partBytes = part.bytes();
+        const partRoot = parsePathRoot(partBytes);
         if (partRoot.isAbs || partRoot.prefixLen > 0) {
             self.raw = part;
             return;
         }
         if (partRoot.hasRootDir) {
             // On Windows, pushing "\abs" onto "C:foo" or "C:\foo" preserves the drive prefix ("C:\abs").
-            const selfRoot = parsePathRoot(self.raw.bytes());
+            const selfBytes = self.raw.bytes();
+            const selfRoot = parsePathRoot(selfBytes);
             if (isWindowsHost() && selfRoot.prefixLen > 0) {
-                self.raw = sliceStrRange(self.raw, 0, selfRoot.prefixLen) + part;
+                var sb = StringBuilder.withCapacity(selfRoot.prefixLen + partBytes.len());
+                sb.writeBytes(selfBytes[0..selfRoot.prefixLen]);
+                sb.writeStr(part);
+                self.raw = sb.toString();
                 return;
             }
             self.raw = part;
@@ -374,12 +481,14 @@ public struct PathBuf : Display {
         }
         const curBytes = self.raw.bytes();
         const selfRoot = parsePathRoot(curBytes);
-        if (isSeparatorByte(curBytes[curBytes.len() - 1]) || (selfRoot.prefixLen == curBytes.len() && !selfRoot.hasRootDir)) {
-            // e.g. "C:" + "foo" -> "C:foo"; "a/" + "b" -> "a/b"
-            self.raw = self.raw + part;
-        } else {
-            self.raw = self.raw + mainSeparatorStr() + part;
+        const needSep = !(isSeparatorByte(curBytes.getUnchecked(curBytes.len() - 1)) || (selfRoot.prefixLen == curBytes.len() && !selfRoot.hasRootDir));
+        var sb = StringBuilder.withCapacity(curBytes.len() + partBytes.len() + (if (needSep) cast[usize](1) else cast[usize](0)));
+        sb.writeStr(self.raw);
+        if (needSep) {
+            sb.pushByte(if (isWindowsHost()) cast[u8](92) else cast[u8](47));
         }
+        sb.writeStr(part);
+        self.raw = sb.toString();
     }
 
     public func join(&const self, part: &const string) -> PathBuf {
@@ -388,7 +497,7 @@ public struct PathBuf : Display {
         return copy;
     }
 
-    public func parent(&const self) -> optional[PathBuf] { return self.asPath().parent(); }
+    public func parent(&const self) -> optional[PathBuf] { return pathParent(self.raw); }
 
     public func pop(&self) -> bool {
         const p = self.parent();
@@ -399,22 +508,16 @@ public struct PathBuf : Display {
         return true;
     }
 
-    public func fileName(&const self) -> optional[string] { return self.asPath().fileName(); }
-    public func extension(&const self) -> optional[string] { return self.asPath().extension(); }
-    public func fileStem(&const self) -> optional[string] { return self.asPath().fileStem(); }
+    public func fileName(&const self) -> optional[string] { return pathFileName(self.raw); }
+    public func extension(&const self) -> optional[string] { return pathExtension(self.raw); }
+    public func fileStem(&const self) -> optional[string] { return pathFileStem(self.raw); }
 
     public func withFileName(&const self, newName: &const string) -> PathBuf {
-        const p = self.parent();
-        if (!p.hasValue()) {
-            const root = parsePathRoot(self.raw.bytes());
-            if (root.rootLen > 0) {
-                var out = PathBuf(sliceStrRange(self.raw, 0, root.rootLen));
-                out.push(newName);
-                return out;
-            }
-            return PathBuf(newName);
+        if (!pathFileNameRange(self.raw.bytes()).hasValue()) {
+            return self.join(newName);
         }
-        if (p.value().isEmpty()) {
+        const p = self.parent();
+        if (!p.hasValue() || p.value().isEmpty()) {
             return PathBuf(newName);
         }
         return p.value().join(newName);
@@ -425,57 +528,110 @@ public struct PathBuf : Display {
         if (!stemOpt.hasValue()) {
             return PathBuf(self.raw);
         }
-        const newName = if (ext.isEmpty()) stemOpt.value() else (stemOpt.value() + "." + ext);
-        return self.withFileName(newName);
+        if (ext.isEmpty()) {
+            return self.withFileName(stemOpt.value());
+        }
+        var sb = StringBuilder.withCapacity(stemOpt.value().len() + 1 + ext.len());
+        sb.writeStr(stemOpt.value());
+        sb.pushByte(46); // '.'
+        sb.writeStr(ext);
+        return self.withFileName(sb.toString());
     }
 
-    public func components(&const self) -> List[string] { return self.asPath().components(); }
-    public func normalize(&const self) -> PathBuf { return self.asPath().normalize(); }
-    public func toSlash(&const self) -> string { return self.asPath().toSlash(); }
+    public func components(&const self) -> List[string] { return pathComponents(self.raw); }
+    public func normalize(&const self) -> PathBuf { return pathNormalize(self.raw); }
+    public func toSlash(&const self) -> string { return pathToSlash(self.raw); }
 
     public func startsWith(&const self, prefix: &const PathBuf) -> bool {
-        const a = self.components();
-        const b = prefix.components();
-        if (b.len() > a.len()) {
-            return false;
-        }
-        for (var i: usize = 0; i < b.len(); i += 1) {
-            if (a[i] != b[i]) {
+        const aBytes = self.raw.bytes();
+        const bBytes = prefix.raw.bytes();
+        var ca = ComponentCursor(aBytes);
+        var cb = ComponentCursor(bBytes);
+        while (true) {
+            const bx = cb.next();
+            if (!bx.hasValue()) {
+                return true;
+            }
+            const ax = ca.next();
+            if (!ax.hasValue()) {
+                return false;
+            }
+            const (as0, ae0, ar0) = ax.value();
+            const (bs0, be0, br0) = bx.value();
+            if (!componentRangesEqual(aBytes, as0, ae0, ar0, bBytes, bs0, be0, br0)) {
                 return false;
             }
         }
-        return true;
     }
 
     public func endsWith(&const self, suffix: &const PathBuf) -> bool {
-        const a = self.components();
-        const b = suffix.components();
-        if (b.len() > a.len()) {
+        const aBytes = self.raw.bytes();
+        const bBytes = suffix.raw.bytes();
+        var aCount: usize = 0;
+        var caCount = ComponentCursor(aBytes);
+        while (caCount.next().hasValue()) {
+            aCount += 1;
+        }
+        var bCount: usize = 0;
+        var cbCount = ComponentCursor(bBytes);
+        while (cbCount.next().hasValue()) {
+            bCount += 1;
+        }
+        if (bCount > aCount) {
             return false;
         }
-        const offset = a.len() - b.len();
-        for (var i: usize = 0; i < b.len(); i += 1) {
-            if (a[offset + i] != b[i]) {
+        var ca = ComponentCursor(aBytes);
+        var skip = aCount - bCount;
+        while (skip > 0) {
+            _ = ca.next();
+            skip -= 1;
+        }
+        var cb = ComponentCursor(bBytes);
+        while (true) {
+            const bx = cb.next();
+            if (!bx.hasValue()) {
+                return true;
+            }
+            const ax = ca.next();
+            if (!ax.hasValue()) {
+                return false;
+            }
+            const (as0, ae0, ar0) = ax.value();
+            const (bs0, be0, br0) = bx.value();
+            if (!componentRangesEqual(aBytes, as0, ae0, ar0, bBytes, bs0, be0, br0)) {
                 return false;
             }
         }
-        return true;
     }
 
     public func stripPrefix(&const self, prefix: &const PathBuf) -> optional[PathBuf] {
-        const a = self.components();
-        const b = prefix.components();
-        if (b.len() > a.len()) {
-            return optional[PathBuf]();
-        }
-        for (var i: usize = 0; i < b.len(); i += 1) {
-            if (a[i] != b[i]) {
+        const aBytes = self.raw.bytes();
+        const bBytes = prefix.raw.bytes();
+        var ca = ComponentCursor(aBytes);
+        var cb = ComponentCursor(bBytes);
+        while (true) {
+            const bx = cb.next();
+            if (!bx.hasValue()) {
+                break;
+            }
+            const ax = ca.next();
+            if (!ax.hasValue()) {
+                return optional[PathBuf]();
+            }
+            const (as0, ae0, ar0) = ax.value();
+            const (bs0, be0, br0) = bx.value();
+            if (!componentRangesEqual(aBytes, as0, ae0, ar0, bBytes, bs0, be0, br0)) {
                 return optional[PathBuf]();
             }
         }
         var out = PathBuf();
-        for (var i = b.len(); i < a.len(); i += 1) {
-            out.push(a[i]);
+        while (true) {
+            const ax = ca.next();
+            if (!ax.hasValue()) {
+                break;
+            }
+            const (as0, ae0, _) = ax.value();
+            out.push(sliceStrRange(self.raw, as0, ae0));
         }
         return optional[PathBuf](move(out));
     }
@@ -492,16 +648,16 @@ public struct PathBuf : Display {
 public func join(a: &const string, b: &const string) -> string { return PathBuf(a).join(b).toString(); }
 
 public func parent(p: &const string) -> optional[string] {
-    const res = Path(p).parent();
+    const res = pathParent(p);
     if (!res.hasValue()) {
         return optional[string]();
     }
     return optional[string](res.value().toString());
 }
 
-public func fileName(p: &const string) -> optional[string] { return Path(p).fileName(); }
-public func fileStem(p: &const string) -> optional[string] { return Path(p).fileStem(); }
-public func extension(p: &const string) -> optional[string] { return Path(p).extension(); }
-public func normalize(p: &const string) -> string { return Path(p).normalize().toString(); }
-public func isAbsolute(p: &const string) -> bool { return Path(p).isAbsolute(); }
+public func fileName(p: &const string) -> optional[string] { return pathFileName(p); }
+public func fileStem(p: &const string) -> optional[string] { return pathFileStem(p); }
+public func extension(p: &const string) -> optional[string] { return pathExtension(p); }
+public func normalize(p: &const string) -> string { return pathNormalize(p).toString(); }
+public func isAbsolute(p: &const string) -> bool { return parsePathRoot(p.bytes()).isAbs; }
 public func withExtension(p: &const string, ext: &const string) -> string { return PathBuf(p).withExtension(ext).toString(); }

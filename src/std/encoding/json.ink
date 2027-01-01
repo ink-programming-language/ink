@@ -1,10 +1,10 @@
 // std.encoding.json — Strict RFC 8259 JSON DOM (tagged union with i64/u64/f64 fidelity), parser, serializer, and comptime reflection toJson/fromJson.
 
-from std.core import Error, MaybeUninit, Result, fromUtf8Lossy;
+from std.core import Error, MaybeUninit, Result, fromUtf8Unchecked;
 from std.core.util import decodeHexNibble, hexDigit;
 from std.collections import List, Map;
 from std.fmt import StringBuilder;
-from std.fmt.strconv import parseF64, parseI64, parseU64;
+from std.fmt.strconv import parseF64Bytes, parseI64Bytes, parseU64Bytes;
 
 public struct JsonError : Error {
     public var msg: string;
@@ -29,7 +29,7 @@ public enum JsonKind {
 }
 
 private enum JsonTag {
-    case Null = 0, Bool = 1, NumI64 = 2, NumU64 = 3, NumF64 = 4, String = 5, Array = 6, Object = 7;
+    case Null = 0, Bool = 1, NumI64 = 2, NumU64 = 3, NumF64 = 4, NumF64OutOfIntRange = 5, String = 6, Array = 7, Object = 8;
 }
 
 private union JsonPayload {
@@ -108,6 +108,16 @@ public struct JsonValue {
         return j;
     }
 
+    private static func fromOutOfIntRangeFloat(v: f64) -> Self {
+        var j = Self();
+        if (!v.isFinite()) {
+            return j;
+        }
+        j.tag = JsonTag.NumF64OutOfIntRange;
+        j.payload.f64Val = v;
+        return j;
+    }
+
     public static func tryFromFloat(v: f64) -> Result[Self, JsonError] {
         if (!v.isFinite()) {
             return Result[Self, JsonError].err(JsonError("non-finite float is not valid JSON"));
@@ -146,6 +156,7 @@ public struct JsonValue {
             case JsonTag.NumI64: { return JsonKind.Number; }
             case JsonTag.NumU64: { return JsonKind.Number; }
             case JsonTag.NumF64: { return JsonKind.Number; }
+            case JsonTag.NumF64OutOfIntRange: { return JsonKind.Number; }
             case JsonTag.String: { return JsonKind.String; }
             case JsonTag.Array: { return JsonKind.Array; }
             case JsonTag.Object: { return JsonKind.Object; }
@@ -154,7 +165,7 @@ public struct JsonValue {
 
     public func isNull(&const self) -> bool { return self.tag == JsonTag.Null; }
     public func isBool(&const self) -> bool { return self.tag == JsonTag.Bool; }
-    public func isNumber(&const self) -> bool { return self.tag == JsonTag.NumI64 || self.tag == JsonTag.NumU64 || self.tag == JsonTag.NumF64; }
+    public func isNumber(&const self) -> bool { return self.tag == JsonTag.NumI64 || self.tag == JsonTag.NumU64 || self.tag == JsonTag.NumF64 || self.tag == JsonTag.NumF64OutOfIntRange; }
     public func isString(&const self) -> bool { return self.tag == JsonTag.String; }
     public func isArray(&const self) -> bool { return self.tag == JsonTag.Array; }
     public func isObject(&const self) -> bool { return self.tag == JsonTag.Object; }
@@ -176,8 +187,7 @@ public struct JsonValue {
         }
         if (self.tag == JsonTag.NumF64) {
             const v = self.payload.f64Val;
-            // Strict lower bound > -2^63 avoids rounding out-of-range negative integers (e.g. i64.MIN - 1) to i64.MIN.
-            if (v.isFinite() && v > -9223372036854775808.0 && v < 9223372036854775808.0) {
+            if (v.isFinite() && v >= -9223372036854775808.0 && v < 9223372036854775808.0) {
                 const iv = cast[i64](v);
                 if (cast[f64](iv) == v) {
                     return optional[i64](iv);
@@ -210,7 +220,7 @@ public struct JsonValue {
     }
 
     public func asF64(&const self) -> optional[f64] {
-        if (self.tag == JsonTag.NumF64) {
+        if (self.tag == JsonTag.NumF64 || self.tag == JsonTag.NumF64OutOfIntRange) {
             return optional[f64](self.payload.f64Val);
         }
         if (self.tag == JsonTag.NumI64) {
@@ -286,6 +296,7 @@ public struct JsonValue {
             case JsonTag.NumI64: { self.payload.i64Val = other.payload.i64Val; }
             case JsonTag.NumU64: { self.payload.u64Val = other.payload.u64Val; }
             case JsonTag.NumF64: { self.payload.f64Val = other.payload.f64Val; }
+            case JsonTag.NumF64OutOfIntRange: { self.payload.f64Val = other.payload.f64Val; }
             case JsonTag.String: {
                 var movedStr: string = "";
                 swap(movedStr, other.payload.strVal);
@@ -316,6 +327,7 @@ public struct JsonValue {
             case JsonTag.NumI64: { return Self.fromInt(self.payload.i64Val); }
             case JsonTag.NumU64: { return Self.fromUInt(self.payload.u64Val); }
             case JsonTag.NumF64: { return Self.fromFloat(self.payload.f64Val); }
+            case JsonTag.NumF64OutOfIntRange: { return Self.fromOutOfIntRangeFloat(self.payload.f64Val); }
             case JsonTag.String: { return Self.fromString(self.payload.strVal); }
             case JsonTag.Array: {
                 var arr = Self.array();
@@ -349,14 +361,19 @@ public struct JsonValue {
                 if (self.tag == JsonTag.NumI64) {
                     if (other.tag == JsonTag.NumI64) { return self.payload.i64Val == other.payload.i64Val; }
                     if (other.tag == JsonTag.NumU64) { return self.payload.i64Val >= 0 && cast[u64](self.payload.i64Val) == other.payload.u64Val; }
+                    if (other.tag == JsonTag.NumF64OutOfIntRange) { return false; }
                     return i64EqualsF64Exact(self.payload.i64Val, other.payload.f64Val);
                 }
                 if (self.tag == JsonTag.NumU64) {
                     if (other.tag == JsonTag.NumU64) { return self.payload.u64Val == other.payload.u64Val; }
                     if (other.tag == JsonTag.NumI64) { return other.payload.i64Val >= 0 && self.payload.u64Val == cast[u64](other.payload.i64Val); }
+                    if (other.tag == JsonTag.NumF64OutOfIntRange) { return false; }
                     return u64EqualsF64Exact(self.payload.u64Val, other.payload.f64Val);
                 }
-                if (other.tag == JsonTag.NumF64) { return self.payload.f64Val == other.payload.f64Val; }
+                if (other.tag == JsonTag.NumF64 || other.tag == JsonTag.NumF64OutOfIntRange) {
+                    return self.payload.f64Val == other.payload.f64Val;
+                }
+                if (self.tag == JsonTag.NumF64OutOfIntRange) { return false; }
                 if (other.tag == JsonTag.NumI64) { return i64EqualsF64Exact(other.payload.i64Val, self.payload.f64Val); }
                 return u64EqualsF64Exact(other.payload.u64Val, self.payload.f64Val);
             }
@@ -452,27 +469,57 @@ private struct JsonParser {
     }
 
     private func parseString(&self) -> Result[string, JsonError] {
-        if (self.pos >= self.bytes.len() || self.bytes[self.pos] != 34) {
+        const n = self.bytes.len();
+        if (self.pos >= n || self.bytes.getUnchecked(self.pos) != 34) {
             return Result[string, JsonError].err(JsonError("expected '\"'", self.pos));
         }
         self.pos += 1;
-        var sb = StringBuilder.withCapacity(32);
-        const n = self.bytes.len();
+        // Fast path: scan unescaped strings directly from the already-validated UTF-8 source slice.
+        const contentStart = self.pos;
         while (self.pos < n) {
-            const b = self.bytes[self.pos];
+            const b = self.bytes.getUnchecked(self.pos);
             if (b == 34) { // '"'
+                const out = fromUtf8Unchecked(self.bytes[contentStart..self.pos]);
                 self.pos += 1;
-                return Result[string, JsonError].ok(sb.toString());
+                return Result[string, JsonError].ok(move(out));
             }
             if (b < 0x20) {
                 return Result[string, JsonError].err(JsonError("unescaped control character in JSON string", self.pos));
             }
             if (b == 92) { // '\\'
+                break;
+            }
+            self.pos += 1;
+        }
+        if (self.pos >= n) {
+            return Result[string, JsonError].err(JsonError("unterminated JSON string", self.pos));
+        }
+        var sb = StringBuilder.withCapacity((self.pos - contentStart) + 32);
+        if (self.pos > contentStart) {
+            sb.writeBytes(self.bytes[contentStart..self.pos]);
+        }
+        var chunkStart = self.pos;
+        while (self.pos < n) {
+            const b = self.bytes.getUnchecked(self.pos);
+            if (b == 34) { // '"'
+                if (self.pos > chunkStart) {
+                    sb.writeBytes(self.bytes[chunkStart..self.pos]);
+                }
+                self.pos += 1;
+                return Result[string, JsonError].ok(fromUtf8Unchecked(sb.asBytes()));
+            }
+            if (b < 0x20) {
+                return Result[string, JsonError].err(JsonError("unescaped control character in JSON string", self.pos));
+            }
+            if (b == 92) { // '\\'
+                if (self.pos > chunkStart) {
+                    sb.writeBytes(self.bytes[chunkStart..self.pos]);
+                }
                 self.pos += 1;
                 if (self.pos >= n) {
                     return Result[string, JsonError].err(JsonError("unterminated escape sequence", self.pos));
                 }
-                const esc = self.bytes[self.pos];
+                const esc = self.bytes.getUnchecked(self.pos);
                 self.pos += 1;
                 if (esc == 34) { sb.pushByte(34); }
                 elif (esc == 92) { sb.pushByte(92); }
@@ -487,7 +534,7 @@ private struct JsonParser {
                     if (u1Res.isErr()) { return Result[string, JsonError].err(u1Res.takeError()); }
                     const u1 = u1Res.value();
                     if (u1 >= 0xD800 && u1 <= 0xDBFF) {
-                        if (self.pos + 2 > n || self.bytes[self.pos] != 92 || self.bytes[self.pos + 1] != 117) {
+                        if (self.pos + 2 > n || self.bytes.getUnchecked(self.pos) != 92 || self.bytes.getUnchecked(self.pos + 1) != 117) {
                             return Result[string, JsonError].err(JsonError("unpaired high surrogate in JSON string", self.pos));
                         }
                         self.pos += 2;
@@ -507,8 +554,8 @@ private struct JsonParser {
                 } else {
                     return Result[string, JsonError].err(JsonError("invalid escape character", self.pos - 1));
                 }
+                chunkStart = self.pos;
             } else {
-                sb.pushByte(b);
                 self.pos += 1;
             }
         }
@@ -520,60 +567,65 @@ private struct JsonParser {
         const n = self.bytes.len();
         var isNegative = false;
         var isFloat = false;
-        if (self.pos < n && self.bytes[self.pos] == 45) {
+        if (self.pos < n && self.bytes.getUnchecked(self.pos) == 45) {
             isNegative = true;
             self.pos += 1;
         }
         if (self.pos >= n) { return Result[JsonValue, JsonError].err(JsonError("invalid JSON number", start)); }
-        if (self.bytes[self.pos] == 48) {
+        if (self.bytes.getUnchecked(self.pos) == 48) {
             self.pos += 1;
-            if (self.pos < n && self.bytes[self.pos] >= 48 && self.bytes[self.pos] <= 57) {
+            if (self.pos < n && self.bytes.getUnchecked(self.pos) >= 48 && self.bytes.getUnchecked(self.pos) <= 57) {
                 return Result[JsonValue, JsonError].err(JsonError("leading zero in JSON number", start));
             }
-        } elif (self.bytes[self.pos] >= 49 && self.bytes[self.pos] <= 57) {
-            while (self.pos < n && self.bytes[self.pos] >= 48 && self.bytes[self.pos] <= 57) {
+        } elif (self.bytes.getUnchecked(self.pos) >= 49 && self.bytes.getUnchecked(self.pos) <= 57) {
+            while (self.pos < n && self.bytes.getUnchecked(self.pos) >= 48 && self.bytes.getUnchecked(self.pos) <= 57) {
                 self.pos += 1;
             }
         } else {
             return Result[JsonValue, JsonError].err(JsonError("invalid JSON number", start));
         }
-        if (self.pos < n && self.bytes[self.pos] == 46) {
+        if (self.pos < n && self.bytes.getUnchecked(self.pos) == 46) {
             isFloat = true;
             self.pos += 1;
             const fracStart = self.pos;
-            while (self.pos < n && self.bytes[self.pos] >= 48 && self.bytes[self.pos] <= 57) {
+            while (self.pos < n && self.bytes.getUnchecked(self.pos) >= 48 && self.bytes.getUnchecked(self.pos) <= 57) {
                 self.pos += 1;
             }
             if (self.pos == fracStart) {
                 return Result[JsonValue, JsonError].err(JsonError("missing digits after decimal point", self.pos));
             }
         }
-        if (self.pos < n && (self.bytes[self.pos] == 101 || self.bytes[self.pos] == 69)) {
+        if (self.pos < n && (self.bytes.getUnchecked(self.pos) == 101 || self.bytes.getUnchecked(self.pos) == 69)) {
             isFloat = true;
             self.pos += 1;
-            if (self.pos < n && (self.bytes[self.pos] == 43 || self.bytes[self.pos] == 45)) { self.pos += 1; }
+            if (self.pos < n && (self.bytes.getUnchecked(self.pos) == 43 || self.bytes.getUnchecked(self.pos) == 45)) { self.pos += 1; }
             const expStart = self.pos;
-            while (self.pos < n && self.bytes[self.pos] >= 48 && self.bytes[self.pos] <= 57) {
+            while (self.pos < n && self.bytes.getUnchecked(self.pos) >= 48 && self.bytes.getUnchecked(self.pos) <= 57) {
                 self.pos += 1;
             }
             if (self.pos == expStart) {
                 return Result[JsonValue, JsonError].err(JsonError("missing exponent digits", self.pos));
             }
         }
-        const rawStr = fromUtf8Lossy(self.bytes[start..self.pos]);
+        const numSlice = self.bytes[start..self.pos];
         if (!isFloat) {
-            const iv = parseI64(rawStr);
+            const iv = parseI64Bytes(numSlice);
             if (iv.isOk()) {
                 return Result[JsonValue, JsonError].ok(JsonValue.fromInt(iv.value()));
             }
             if (!isNegative) {
-                const uv = parseU64(rawStr);
+                const uv = parseU64Bytes(numSlice);
                 if (uv.isOk()) {
                     return Result[JsonValue, JsonError].ok(JsonValue.fromUInt(uv.value()));
                 }
             }
+            const fvOverflow = parseF64Bytes(numSlice);
+            if (fvOverflow.isErr() || !fvOverflow.value().isFinite()) {
+                return Result[JsonValue, JsonError].err(JsonError("JSON number out of f64 range", start));
+            }
+            return Result[JsonValue, JsonError].ok(JsonValue.fromOutOfIntRangeFloat(fvOverflow.value()));
         }
-        const fv = parseF64(rawStr);
+        const fv = parseF64Bytes(numSlice);
         if (fv.isErr() || !fv.value().isFinite()) {
             return Result[JsonValue, JsonError].err(JsonError("JSON number out of f64 range", start));
         }
@@ -711,22 +763,31 @@ public func parse(text: &const string) -> Result[JsonValue, JsonError] {
 private func writeJsonEscaped(sb: &StringBuilder, s: &const string) -> void {
     sb.pushByte(34); // '"'
     const bytes = s.bytes();
-    for (var i: usize = 0; i < bytes.len(); i += 1) {
-        const b = bytes[i];
-        if (b == 34) { sb.writeStr("\\\""); }
-        elif (b == 92) { sb.writeStr("\\\\"); }
-        elif (b == 8) { sb.writeStr("\\b"); }
-        elif (b == 12) { sb.writeStr("\\f"); }
-        elif (b == 10) { sb.writeStr("\\n"); }
-        elif (b == 13) { sb.writeStr("\\r"); }
-        elif (b == 9) { sb.writeStr("\\t"); }
-        elif (b < 0x20) {
-            sb.writeStr("\\u00");
-            sb.pushByte(hexDigit(b >> 4, false));
-            sb.pushByte(hexDigit(b & 0x0F, false));
-        } else {
-            sb.pushByte(b);
+    const n = bytes.len();
+    var spanStart: usize = 0;
+    for (var i: usize = 0; i < n; i += 1) {
+        const b = bytes.getUnchecked(i);
+        if (b == 34 || b == 92 || b < 0x20) {
+            if (i > spanStart) {
+                sb.writeBytes(bytes[spanStart..i]);
+            }
+            if (b == 34) { sb.writeStr("\\\""); }
+            elif (b == 92) { sb.writeStr("\\\\"); }
+            elif (b == 8) { sb.writeStr("\\b"); }
+            elif (b == 12) { sb.writeStr("\\f"); }
+            elif (b == 10) { sb.writeStr("\\n"); }
+            elif (b == 13) { sb.writeStr("\\r"); }
+            elif (b == 9) { sb.writeStr("\\t"); }
+            else {
+                sb.writeStr("\\u00");
+                sb.pushByte(hexDigit(b >> 4, false));
+                sb.pushByte(hexDigit(b & 0x0F, false));
+            }
+            spanStart = i + 1;
         }
+    }
+    if (n > spanStart) {
+        sb.writeBytes(bytes[spanStart..n]);
     }
     sb.pushByte(34);
 }
@@ -736,8 +797,9 @@ private func writeJsonValue(sb: &StringBuilder, val: &const JsonValue, pretty: b
         case JsonTag.Null: { sb.writeStr("null"); }
         case JsonTag.Bool: { sb.writeStr(if (val.payload.boolVal) "true" else "false"); }
         case JsonTag.NumI64: { sb.pushInt(val.payload.i64Val); }
-        case JsonTag.NumU64: { sb.writeStr(val.payload.u64Val.toString()); }
-        case JsonTag.NumF64: { sb.writeStr(val.payload.f64Val.toString()); }
+        case JsonTag.NumU64: { sb.pushUInt(val.payload.u64Val); }
+        case JsonTag.NumF64: { sb.pushFloat(val.payload.f64Val); }
+        case JsonTag.NumF64OutOfIntRange: { sb.pushFloat(val.payload.f64Val); }
         case JsonTag.String: { writeJsonEscaped(sb, val.payload.strVal); }
         case JsonTag.Array: {
             const arr = val.asArray();
@@ -1050,7 +1112,11 @@ public func fromJson(val: &const JsonValue) -> Result[T, JsonError] {
         comptime if (T == f64) ${
             return Result[T, JsonError].ok(fv.value());
         } else ${
-            return Result[T, JsonError].ok(cast[T](fv.value()));
+            const narrowed = cast[T](fv.value());
+            if (!narrowed.isFinite()) {
+                return Result[T, JsonError].err(JsonError("JSON number out of target float range"));
+            }
+            return Result[T, JsonError].ok(narrowed);
         }
     } elif (info.kind == TypeKind.String) ${
         const sp = val.asString();

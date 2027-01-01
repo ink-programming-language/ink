@@ -147,7 +147,7 @@ bool __ink_decode_argv_utf16(const uint16_t* Raw, InkString* Out)
             Add = 3U;
             ++I;
         }
-        if (Add > (INK_STRING_STATIC_TAG - 1U) - OutLen)
+        if (Add > INK_STRING_LEN_MASK - OutLen)
         {
             __ink_trap(INK_TRAP_OUT_OF_MEMORY);
         }
@@ -159,7 +159,9 @@ bool __ink_decode_argv_utf16(const uint16_t* Raw, InkString* Out)
         __ink_string_from_utf8(Out, NULL, 0U);
         return true;
     }
-    uint8_t* Buf = (uint8_t*)__ink_heap_alloc(OutLen + 1U, 1U);
+    uint8_t StackBuf[64];
+    const bool UseStack = OutLen <= INK_STRING_INLINE_MAX && OutLen < sizeof(StackBuf);
+    uint8_t* Buf = UseStack ? StackBuf : (uint8_t*)__ink_heap_alloc(OutLen + 1U, 1U);
     size_t Pos = 0U;
     for (size_t I = 0U; Raw[I] != 0U;)
     {
@@ -191,6 +193,11 @@ bool __ink_decode_argv_utf16(const uint16_t* Raw, InkString* Out)
             Buf[Pos++] = (uint8_t)(0x80U | (Unit & 0x3FU));
             ++I;
         }
+    }
+    if (UseStack)
+    {
+        __ink_string_from_utf8(Out, StackBuf, OutLen);
+        return true;
     }
     Buf[OutLen] = 0U;
     Out->ptr = Buf;

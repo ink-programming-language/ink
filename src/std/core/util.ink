@@ -31,26 +31,46 @@ public func splitMix64Mix(value: u64) -> u64 {
     return x ^ (x >> 31);
 }
 
+private comptime const DecimalPairDigits: string = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+
 // Write ASCII decimal digits for `value` into the tail of `out` (len >= 20)
-// and return the starting offset within `out`.
+// and return the starting offset within `out`. Processes 2 digits per division.
 public func formatUnsignedDecimalBytes(value: u64, out: mut_slice[u8]) -> usize {
     var pos: usize = out.len();
     if (pos == 0) {
         return 0;
     }
-    if (value == 0) {
+    if (value < 10) {
         pos -= 1;
-        out[pos] = 48;
+        out[pos] = cast[u8](48 + value);
         return pos;
     }
+    const pairs = DecimalPairDigits.bytes();
     var cur: u64 = value;
-    while (cur > 0) {
+    while (cur >= 100) {
+        if (pos < 2) {
+            return out.len();
+        }
+        const rem = cast[usize]((cur % 100) * 2);
+        cur = cur / 100;
+        pos -= 2;
+        out[pos] = pairs[rem];
+        out[pos + 1] = pairs[rem + 1];
+    }
+    if (cur >= 10) {
+        if (pos < 2) {
+            return out.len();
+        }
+        const rem = cast[usize](cur * 2);
+        pos -= 2;
+        out[pos] = pairs[rem];
+        out[pos + 1] = pairs[rem + 1];
+    } else {
         if (pos == 0) {
             return out.len();
         }
         pos -= 1;
-        out[pos] = cast[u8](48 + (cur % 10));
-        cur = cur / 10;
+        out[pos] = cast[u8](48 + cur);
     }
     return pos;
 }
@@ -65,21 +85,14 @@ public func formatSignedDecimalBytes(value: i64, out: mut_slice[u8]) -> usize {
     if (pos < 2) {
         return out.len();
     }
-    // Avoid overflow on i64.MIN (-9223372036854775808) by peeling off the last digit first.
-    pos -= 1;
-    out[pos] = cast[u8](48 + cast[u64](-(value % 10)));
-    var cur: u64 = cast[u64](-(value / 10));
-    while (cur > 0) {
-        if (pos <= 1) {
-            return out.len();
-        }
-        pos -= 1;
-        out[pos] = cast[u8](48 + (cur % 10));
-        cur = cur / 10;
+    // Avoid overflow on i64.MIN (-9223372036854775808) without relying on std.core wrapping helpers.
+    const mag: u64 = cast[u64](-(value + 1)) + 1;
+    const start = formatUnsignedDecimalBytes(mag, out[1..pos]);
+    if (start >= pos - 1) {
+        return out.len();
     }
-    pos -= 1;
-    out[pos] = 45;
-    return pos;
+    out[start] = 45; // '-'
+    return start;
 }
 
 // Format unsigned integer in radix 2..=36 into tail of `out` (len >= 65).
@@ -87,13 +100,47 @@ public func formatUnsignedRadixBytes(value: u64, radix: u32, uppercase: bool, ou
     if (radix < 2 || radix > 36 || out.len() == 0) {
         return out.len();
     }
-    const base: u64 = cast[u64](radix);
+    if (radix == 10) {
+        return formatUnsignedDecimalBytes(value, out);
+    }
     var pos: usize = out.len();
     if (value == 0) {
         pos -= 1;
         out[pos] = 48;
         return pos;
     }
+    if (radix == 16) {
+        const digits = (if (uppercase) "0123456789ABCDEF" else "0123456789abcdef").bytes();
+        var cur: u64 = value;
+        while (cur > 0) {
+            if (pos == 0) { return out.len(); }
+            pos -= 1;
+            out[pos] = digits[cast[usize](cur & 0x0F)];
+            cur = cur >> 4;
+        }
+        return pos;
+    }
+    if (radix == 2) {
+        var cur: u64 = value;
+        while (cur > 0) {
+            if (pos == 0) { return out.len(); }
+            pos -= 1;
+            out[pos] = cast[u8](48 + (cur & 1));
+            cur = cur >> 1;
+        }
+        return pos;
+    }
+    if (radix == 8) {
+        var cur: u64 = value;
+        while (cur > 0) {
+            if (pos == 0) { return out.len(); }
+            pos -= 1;
+            out[pos] = cast[u8](48 + (cur & 7));
+            cur = cur >> 3;
+        }
+        return pos;
+    }
+    const base: u64 = cast[u64](radix);
     const alphaBase: u8 = if (uppercase) cast[u8](55) else cast[u8](87);
     var cur: u64 = value;
     while (cur > 0) {
@@ -123,34 +170,13 @@ public func formatSignedRadixBytes(value: i64, radix: u32, uppercase: bool, out:
     if (out.len() < 2) {
         return out.len();
     }
-    const base: i64 = cast[i64](radix);
-    const alphaBase: u8 = if (uppercase) cast[u8](55) else cast[u8](87);
-    var pos: usize = out.len();
-    pos -= 1;
-    const lastDigit: u8 = cast[u8](-(value % base));
-    if (lastDigit < 10) {
-        out[pos] = cast[u8](48) + lastDigit;
-    } else {
-        out[pos] = alphaBase + lastDigit;
+    const mag: u64 = cast[u64](-(value + 1)) + 1;
+    const start = formatUnsignedRadixBytes(mag, radix, uppercase, out[1..out.len()]);
+    if (start >= out.len() - 1) {
+        return out.len();
     }
-    var cur: u64 = cast[u64](-(value / base));
-    const ubase: u64 = cast[u64](radix);
-    while (cur > 0) {
-        if (pos <= 1) {
-            return out.len();
-        }
-        pos -= 1;
-        const d: u8 = cast[u8](cur % ubase);
-        if (d < 10) {
-            out[pos] = cast[u8](48) + d;
-        } else {
-            out[pos] = alphaBase + d;
-        }
-        cur = cur / ubase;
-    }
-    pos -= 1;
-    out[pos] = 45;
-    return pos;
+    out[start] = 45;
+    return start;
 }
 
 // Encode a Unicode scalar value as UTF-8 into `out` (len >= utf8ScalarByteLen(ch)) and return byte length (1..=4), or 0 if `out` is too small.
@@ -297,17 +323,54 @@ public func utf8MaximalSubpartLen(bytes: slice[u8], offset: usize) -> usize {
 }
 
 // Validate a byte slice as strict RFC 3629 UTF-8. Returns empty optional on success,
-// or the first invalid byte index on failure.
+// or the first invalid byte index on failure. Fast 8-byte ASCII batch scan.
 public func findInvalidUtf8Byte(bytes: slice[u8]) -> optional[usize] {
     var pos: usize = 0;
     const n = bytes.len();
     while (pos < n) {
-        const decoded = decodeUtf8Scalar(bytes, pos);
-        if (!decoded.hasValue()) {
+        while (pos + 8 <= n) {
+            const ored: u8 = bytes[pos] | bytes[pos + 1] | bytes[pos + 2] | bytes[pos + 3] | bytes[pos + 4] | bytes[pos + 5] | bytes[pos + 6] | bytes[pos + 7];
+            if ((ored & 0x80) != 0) {
+                break;
+            }
+            pos += 8;
+        }
+        while (pos < n && bytes[pos] < 0x80) {
+            pos += 1;
+        }
+        if (pos >= n) {
+            break;
+        }
+        const b0 = bytes[pos];
+        if (b0 >= 0xC2 && b0 <= 0xDF) {
+            if (n - pos < 2 || !isUtf8Cont(bytes[pos + 1])) {
+                return optional[usize](pos);
+            }
+            pos += 2;
+        } elif (b0 >= 0xE0 && b0 <= 0xEF) {
+            if (n - pos < 3) {
+                return optional[usize](pos);
+            }
+            const b1 = bytes[pos + 1];
+            const b2 = bytes[pos + 2];
+            if (!isUtf8Cont(b1) || !isUtf8Cont(b2) || (b0 == 0xE0 && b1 < 0xA0) || (b0 == 0xED && b1 >= 0xA0)) {
+                return optional[usize](pos);
+            }
+            pos += 3;
+        } elif (b0 >= 0xF0 && b0 <= 0xF4) {
+            if (n - pos < 4) {
+                return optional[usize](pos);
+            }
+            const b1 = bytes[pos + 1];
+            const b2 = bytes[pos + 2];
+            const b3 = bytes[pos + 3];
+            if (!isUtf8Cont(b1) || !isUtf8Cont(b2) || !isUtf8Cont(b3) || (b0 == 0xF0 && b1 < 0x90) || (b0 == 0xF4 && b1 >= 0x90)) {
+                return optional[usize](pos);
+            }
+            pos += 4;
+        } else {
             return optional[usize](pos);
         }
-        const (_, step) = decoded.value();
-        pos += step;
     }
     return optional[usize]();
 }

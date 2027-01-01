@@ -245,13 +245,13 @@ struct LogAlloc
 #[globalAllocator]
 const Heap: LogAlloc = LogAlloc(arena = [0; 256], used = 0);
 
-var SharedText: string = "a";
+var SharedText: string = "0123456789abcdef";
 
 #[init(-1)]
 func preHook() -> void
 {
     logEvent(11);
-    SharedText = SharedText + "b";
+    SharedText = SharedText + "_exit";
 }
 )ink";
 

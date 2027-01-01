@@ -3,8 +3,15 @@
 #include <string.h>
 
 // ============================================================================
-// Production Cooperative M:N Multi-Threaded Executor
+// Production Work-Stealing Cooperative M:N Multi-Threaded Executor
 // ============================================================================
+
+enum
+{
+    INK_MT_DEQUE_CAP = 256U,
+    INK_MT_DEQUE_MASK = INK_MT_DEQUE_CAP - 1U,
+    INK_MT_LIFO_POLL_LIMIT = 8U,
+};
 
 typedef struct InkMtTask
 {
@@ -19,36 +26,252 @@ typedef struct InkMtTask
         size_t ResultSize;
         size_t ResultAlign;
         void (*ResultDrop)(void*);
-        size_t RefCount;
+        InkAtomicSize RefCount;
+        InkAtomicU32 CancelRequested;
         InkOsCond DoneCond;
         InkWakeRecord* WaiterWake;
         uint8_t ResultInitialized;
         uint8_t ReceiverAbandoned;
         uint8_t Succeeded;
-        uint8_t CancelRequested;
         struct InkMtTask* PrevActive;
         struct InkMtTask* NextActive;
 } InkMtTask;
 
+struct InkMtWorker
+{
+        InkAtomicU64 Top;
+        uint8_t PadTop[64U - sizeof(InkAtomicU64)];
+        InkAtomicU64 Bottom;
+        uint8_t PadBottom[64U - sizeof(InkAtomicU64)];
+        InkMtExecutor* Exec;
+        size_t Index;
+        uint32_t RngState;
+        uint32_t LifoStreak;
+        InkMtNode* LifoSlot;
+        InkDriverRecord* DriverFreeList;
+        size_t DriverFreeCount;
+        InkWakeRecord* WakeFreeList;
+        size_t WakeFreeCount;
+        InkMtNode* Ring[INK_MT_DEQUE_CAP];
+};
+
 struct InkMtExecutor
 {
-        InkWakeQueue* Queue; // Owns Queue->Lock and Queue->Cond for scheduler + timers.
+        InkWakeQueue* Queue;    // Owns Queue->Lock and Queue->Cond (worker wakeup only).
+        InkOsCond TimerCond;    // Dedicated condvar for the single active timer driver.
+        InkOsCond ShutdownCond; // Dedicated condvar for shutdown waiters (prevents signal stealing).
+        InkOsCond StartupCond;
         InkOsThread* Threads;
-        InkOsThreadId* WorkerIds;
+        InkMtWorker* Workers;
         size_t WorkerCount;
         size_t StartedWorkers;
-        InkOsCond StartupCond;
-        uint64_t NextGeneration;
+        InkAtomicU64 NextGeneration;
+        InkAtomicU32 SleepingWorkers;
+        InkAtomicU32 GlobalQueuedCount;
         InkMtNode* ReadyHead;
         InkMtNode* ReadyTail;
         InkTimerHeap Timers;
         InkMtTask* ActiveHead;
         size_t ActiveTaskCount;
+        uint32_t WorkWaiters;
+        bool TimerWaiterActive;
         uint8_t ShuttingDown;
         uint8_t WorkersStop;
         uint8_t Stopped;
         uint8_t ShutdownClaimed;
 };
+
+static INK_THREAD_LOCAL InkMtWorker* CurrentMtWorker = NULL;
+
+static bool isMtWorkerThread(const InkMtExecutor* Exec)
+{
+    return CurrentMtWorker != NULL && CurrentMtWorker->Exec == Exec;
+}
+
+InkDriverRecord* inkMtWorkerAllocDriver(InkMtExecutor* MtExec)
+{
+    InkMtWorker* W = CurrentMtWorker;
+    if (W != NULL && W->Exec == MtExec && W->DriverFreeList != NULL)
+    {
+        InkDriverRecord* Drv = W->DriverFreeList;
+        W->DriverFreeList = Drv->NextFree;
+        --W->DriverFreeCount;
+        memset(Drv, 0, sizeof(*Drv));
+        return Drv;
+    }
+    return NULL;
+}
+
+void inkMtWorkerFreeDriver(InkMtExecutor* MtExec, InkDriverRecord* Drv)
+{
+    InkMtWorker* W = CurrentMtWorker;
+    if (W != NULL && W->Exec == MtExec && W->DriverFreeCount < INK_TASK_FREELIST_MAX)
+    {
+        Drv->NextFree = W->DriverFreeList;
+        W->DriverFreeList = Drv;
+        ++W->DriverFreeCount;
+        return;
+    }
+    free(Drv);
+}
+
+InkWakeRecord* inkMtWorkerAllocWake(InkMtExecutor* MtExec)
+{
+    InkMtWorker* W = CurrentMtWorker;
+    if (W != NULL && W->Exec == MtExec && W->WakeFreeList != NULL)
+    {
+        InkWakeRecord* Rec = W->WakeFreeList;
+        W->WakeFreeList = Rec->NextFree;
+        --W->WakeFreeCount;
+        memset(Rec, 0, sizeof(*Rec));
+        return Rec;
+    }
+    return NULL;
+}
+
+bool inkMtWorkerTryRecycleWake(InkMtExecutor* MtExec, InkWakeRecord* Rec)
+{
+    InkMtWorker* W = CurrentMtWorker;
+    if (W != NULL && W->Exec == MtExec && W->WakeFreeCount < INK_TASK_FREELIST_MAX)
+    {
+        Rec->Queue = NULL;
+        Rec->NextFree = W->WakeFreeList;
+        W->WakeFreeList = Rec;
+        ++W->WakeFreeCount;
+        return true;
+    }
+    return false;
+}
+
+static bool workerDequePushBottom(InkMtWorker* W, InkMtNode* Node)
+{
+    const uint64_t B = inkAtomicLoadU64Relaxed(&W->Bottom);
+    const uint64_t T = inkAtomicLoadU64Acquire(&W->Top);
+    if (B - T >= (uint64_t)INK_MT_DEQUE_CAP)
+    {
+        return false;
+    }
+    W->Ring[B & INK_MT_DEQUE_MASK] = Node;
+    inkAtomicStoreU64Release(&W->Bottom, B + 1ULL);
+    return true;
+}
+
+static InkMtNode* workerDequePopBottom(InkMtWorker* W)
+{
+    const uint64_t B0 = inkAtomicLoadU64Relaxed(&W->Bottom);
+    if (B0 == 0ULL)
+    {
+        return NULL;
+    }
+    const uint64_t B = B0 - 1ULL;
+    inkAtomicStoreU64Relaxed(&W->Bottom, B);
+    inkAtomicFenceSeqCst();
+    const uint64_t T = inkAtomicLoadU64Relaxed(&W->Top);
+    if (T > B)
+    {
+        inkAtomicStoreU64Relaxed(&W->Bottom, T);
+        return NULL;
+    }
+    InkMtNode* Node = W->Ring[B & INK_MT_DEQUE_MASK];
+    if (T == B)
+    {
+        uint64_t Expected = T;
+        const bool Won = inkAtomicCasU64AcqRel(&W->Top, &Expected, T + 1ULL);
+        inkAtomicStoreU64Relaxed(&W->Bottom, T + 1ULL);
+        return Won ? Node : NULL;
+    }
+    return Node;
+}
+
+static InkMtNode* workerDequeStealTop(InkMtWorker* Victim)
+{
+    const uint64_t T = inkAtomicLoadU64Acquire(&Victim->Top);
+    inkAtomicFenceSeqCst();
+    const uint64_t B = inkAtomicLoadU64Acquire(&Victim->Bottom);
+    if (T >= B)
+    {
+        return NULL;
+    }
+    InkMtNode* Node = Victim->Ring[T & INK_MT_DEQUE_MASK];
+    uint64_t Expected = T;
+    if (inkAtomicCasU64AcqRel(&Victim->Top, &Expected, T + 1ULL))
+    {
+        return Node;
+    }
+    return NULL;
+}
+
+static void mtSignalOneWorkerLocked(InkMtExecutor* Exec)
+{
+    if (Exec->WorkWaiters > 0U)
+    {
+        osCondSignalOne(&Exec->Queue->Cond);
+    }
+    else if (Exec->TimerWaiterActive)
+    {
+        osCondSignalOne(&Exec->TimerCond);
+    }
+}
+
+static void mtPushGlobalLocked(InkMtExecutor* Exec, InkMtNode* Node)
+{
+    Node->NextReady = NULL;
+    if (Exec->ReadyTail == NULL)
+    {
+        Exec->ReadyHead = Node;
+        Exec->ReadyTail = Node;
+    }
+    else
+    {
+        Exec->ReadyTail->NextReady = Node;
+        Exec->ReadyTail = Node;
+    }
+    (void)inkAtomicFetchAddU32AcqRel(&Exec->GlobalQueuedCount, 1U);
+    mtSignalOneWorkerLocked(Exec);
+}
+
+static void mtEnqueueScheduledNode(InkMtExecutor* Exec, InkMtNode* Node)
+{
+    InkMtWorker* Self = CurrentMtWorker;
+    if (Self != NULL && Self->Exec == Exec)
+    {
+        // Fast local path: keep warm in LIFO slot or push to local Chase-Lev deque with zero locks.
+        InkMtNode* ToPush = Node;
+        if (Self->LifoSlot == NULL)
+        {
+            Self->LifoSlot = Node;
+            ToPush = NULL;
+        }
+        else
+        {
+            InkMtNode* Prev = Self->LifoSlot;
+            Self->LifoSlot = Node;
+            ToPush = Prev;
+        }
+        if (ToPush != NULL)
+        {
+            if (!workerDequePushBottom(Self, ToPush))
+            {
+                osLockAcquire(&Exec->Queue->Lock);
+                mtPushGlobalLocked(Exec, ToPush);
+                osLockRelease(&Exec->Queue->Lock);
+                return;
+            }
+            // Only wake a sleeping peer if another worker can steal from our deque.
+            inkAtomicFenceSeqCst();
+            if (inkAtomicLoadU32Acquire(&Exec->SleepingWorkers) > 0U)
+            {
+                osLockAcquire(&Exec->Queue->Lock);
+                mtSignalOneWorkerLocked(Exec);
+                osLockRelease(&Exec->Queue->Lock);
+            }
+        }
+        return;
+    }
+    osLockAcquire(&Exec->Queue->Lock);
+    mtPushGlobalLocked(Exec, Node);
+    osLockRelease(&Exec->Queue->Lock);
+}
 
 InkWakeQueue* inkMtExecutorQueue(InkMtExecutor* MtExec)
 {
@@ -57,70 +280,103 @@ InkWakeQueue* inkMtExecutorQueue(InkMtExecutor* MtExec)
 
 uint64_t inkMtExecutorNextGeneration(InkMtExecutor* MtExec)
 {
-    InkWakeQueue* Queue = MtExec->Queue;
-    osLockAcquire(&Queue->Lock);
-    const uint64_t Gen = ++MtExec->NextGeneration;
-    osLockRelease(&Queue->Lock);
-    return Gen;
+    return inkAtomicFetchAddU64Relaxed(&MtExec->NextGeneration, 1ULL) + 1ULL;
 }
 
 void inkMtScheduleNodeLocked(InkMtExecutor* MtExec, InkMtNode* Node)
 {
-    if (MtExec == NULL || Node == NULL || Node->State == INK_MT_FINISHED)
+    if (MtExec == NULL || Node == NULL)
     {
         return;
     }
-    if (Node->State == INK_MT_IDLE)
+    uint32_t State = inkAtomicLoadU32Acquire(&Node->State);
+    for (;;)
     {
-        Node->State = INK_MT_SCHEDULED;
-        Node->NextReady = NULL;
-        if (MtExec->ReadyTail == NULL)
+        if (State == INK_MT_FINISHED || State == INK_MT_SCHEDULED || State == INK_MT_RUNNING_NOTIFIED)
         {
-            MtExec->ReadyHead = Node;
-            MtExec->ReadyTail = Node;
+            return;
         }
-        else
+        if (State == INK_MT_IDLE)
         {
-            MtExec->ReadyTail->NextReady = Node;
-            MtExec->ReadyTail = Node;
+            if (inkAtomicCasU32AcqRel(&Node->State, &State, INK_MT_SCHEDULED))
+            {
+                mtPushGlobalLocked(MtExec, Node);
+                return;
+            }
+            continue;
         }
-        osCondSignalOne(&MtExec->Queue->Cond);
-    }
-    else if (Node->State == INK_MT_RUNNING)
-    {
-        Node->State = INK_MT_RUNNING_NOTIFIED;
+        if (State == INK_MT_RUNNING)
+        {
+            if (inkAtomicCasU32AcqRel(&Node->State, &State, INK_MT_RUNNING_NOTIFIED))
+            {
+                return;
+            }
+            continue;
+        }
+        return;
     }
 }
 
-void inkMtWakeNotifyLocked(InkMtExecutor* MtExec, InkWakeRecord* W)
+void inkMtScheduleNode(InkMtExecutor* MtExec, InkMtNode* Node)
 {
-    if (MtExec == NULL || W == NULL || W->Closed || W->MtNode == NULL)
+    if (MtExec == NULL || Node == NULL)
+    {
+        return;
+    }
+    uint32_t State = inkAtomicLoadU32Acquire(&Node->State);
+    for (;;)
+    {
+        if (State == INK_MT_FINISHED || State == INK_MT_SCHEDULED || State == INK_MT_RUNNING_NOTIFIED)
+        {
+            return;
+        }
+        if (State == INK_MT_IDLE)
+        {
+            if (inkAtomicCasU32AcqRel(&Node->State, &State, INK_MT_SCHEDULED))
+            {
+                mtEnqueueScheduledNode(MtExec, Node);
+                return;
+            }
+            continue;
+        }
+        if (State == INK_MT_RUNNING)
+        {
+            if (inkAtomicCasU32AcqRel(&Node->State, &State, INK_MT_RUNNING_NOTIFIED))
+            {
+                return;
+            }
+            continue;
+        }
+        return;
+    }
+}
+
+void inkMtWakeNotifyPinned(InkMtExecutor* MtExec, InkWakeRecord* W)
+{
+    if (MtExec == NULL || W == NULL || W->MtNode == NULL)
     {
         return;
     }
     InkMtNode* Node = W->MtNode;
-    if (Node->State == INK_MT_FINISHED)
+    if (inkAtomicLoadU32Acquire(&Node->State) == INK_MT_FINISHED)
     {
         return;
     }
-    W->PendingNotify = true;
-    if (!W->QueuedInInbox)
+    inkAtomicStoreU32Release(&W->PendingNotify, 1U);
+    if (inkAtomicExchangeU32AcqRel(&W->QueuedInInbox, 1U) == 0U)
     {
-        W->QueuedInInbox = true;
-        ++W->RefCount;
-        W->NextInbox = NULL;
-        if (Node->InboxTail == NULL)
+        (void)inkAtomicFetchAddSizeRelaxed(&W->RefCount, 1U);
+        void* Head = inkAtomicLoadPtrAcquire(&Node->InboxHead);
+        for (;;)
         {
-            Node->InboxHead = W;
-            Node->InboxTail = W;
-        }
-        else
-        {
-            Node->InboxTail->NextInbox = W;
-            Node->InboxTail = W;
+            W->NextInbox = (InkWakeRecord*)Head;
+            if (inkAtomicCasPtrAcqRel(&Node->InboxHead, &Head, W))
+            {
+                break;
+            }
         }
     }
-    inkMtScheduleNodeLocked(MtExec, Node);
+    inkMtScheduleNode(MtExec, Node);
 }
 
 void inkMtTimerPushLocked(InkMtExecutor* MtExec, InkTimerNode* Node)
@@ -128,7 +384,14 @@ void inkMtTimerPushLocked(InkMtExecutor* MtExec, InkTimerNode* Node)
     inkTimerHeapPush(&MtExec->Timers, Node);
     if (Node->HeapIndex == 0U)
     {
-        osCondSignalOne(&MtExec->Queue->Cond);
+        if (MtExec->TimerWaiterActive)
+        {
+            osCondSignalOne(&MtExec->TimerCond);
+        }
+        else if (MtExec->WorkWaiters > 0U)
+        {
+            osCondSignalOne(&MtExec->Queue->Cond);
+        }
     }
 }
 
@@ -140,21 +403,18 @@ void inkMtTimerRemoveLocked(InkMtExecutor* MtExec, InkTimerNode* Node)
     }
 }
 
-void inkMtDrainNodeInboxLocked(InkMtNode* Node, bool MarkDriversReady)
+void inkMtDrainNodeInbox(InkMtNode* Node, bool MarkDriversReady)
 {
-    InkWakeRecord* Inbox = Node->InboxHead;
-    Node->InboxHead = NULL;
-    Node->InboxTail = NULL;
+    InkWakeRecord* Inbox = (InkWakeRecord*)inkAtomicExchangePtrAcqRel(&Node->InboxHead, NULL);
     while (Inbox != NULL)
     {
         InkWakeRecord* Next = Inbox->NextInbox;
         Inbox->NextInbox = NULL;
-        Inbox->QueuedInInbox = false;
-        const bool Active = !Inbox->Closed && Inbox->PendingNotify;
-        Inbox->PendingNotify = false;
+        (void)inkAtomicExchangeU32AcqRel(&Inbox->QueuedInInbox, 0U);
+        const bool Active = ((inkAtomicLoadU32Acquire(&Inbox->NotifyState) & 1U) == 0U) && (inkAtomicExchangeU32AcqRel(&Inbox->PendingNotify, 0U) != 0U);
         InkDriverRecord* Drv = Inbox->TargetDriver;
         const uint64_t Gen = Inbox->Generation;
-        inkWakeReleaseLocked(Inbox);
+        __ink_wait_token_release(Inbox);
         if (MarkDriversReady && Active && Drv != NULL && Drv->Generation == Gen)
         {
             for (; Drv != NULL; Drv = Drv->Parent)
@@ -166,19 +426,6 @@ void inkMtDrainNodeInboxLocked(InkMtNode* Node, bool MarkDriversReady)
     }
 }
 
-static bool isMtWorkerThread(const InkMtExecutor* Exec)
-{
-    const InkOsThreadId Self = osCurrentThreadId();
-    for (size_t I = 0U; I < Exec->WorkerCount; ++I)
-    {
-        if (osThreadEq(Exec->WorkerIds[I], Self))
-        {
-            return true;
-        }
-    }
-    return false;
-}
-
 static void mtTaskFreeUnlocked(InkMtTask* T)
 {
     InkWakeQueue* Queue = T->Queue;
@@ -186,12 +433,7 @@ static void mtTaskFreeUnlocked(InkMtTask* T)
     T->ResultInitialized = 0U;
     osCondDestroy(&T->DoneCond);
     free(T);
-    if (Queue != NULL)
-    {
-        osLockAcquire(&Queue->Lock);
-        --Queue->RefCount;
-        inkWakeQueueUnlockAndCollect(Queue);
-    }
+    inkWakeQueueRelease(Queue);
 }
 
 static void mtTaskRelease(InkMtTask* T)
@@ -200,17 +442,12 @@ static void mtTaskRelease(InkMtTask* T)
     {
         return;
     }
-    InkWakeQueue* Queue = T->Queue;
-    osLockAcquire(&Queue->Lock);
-    if (T->RefCount == 0U)
+    const size_t Prev = inkAtomicFetchSubSizeAcqRel(&T->RefCount, 1U);
+    if (Prev == 0U)
     {
-        osLockRelease(&Queue->Lock);
         __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
     }
-    --T->RefCount;
-    const bool FreeNow = (T->RefCount == 0U);
-    osLockRelease(&Queue->Lock);
-    if (FreeNow)
+    if (Prev == 1U)
     {
         mtTaskFreeUnlocked(T);
     }
@@ -218,17 +455,15 @@ static void mtTaskRelease(InkMtTask* T)
 
 static void mtDriveTask(InkMtExecutor* Exec, InkMtTask* T)
 {
-    InkWakeQueue* Queue = Exec->Queue;
-    osLockAcquire(&Queue->Lock);
-    if (T->MtNode.State == INK_MT_FINISHED)
+    // Transition SCHEDULED -> RUNNING with full barrier before draining inbox and reading CancelRequested.
+    if (inkAtomicLoadU32Acquire(&T->MtNode.State) == INK_MT_FINISHED)
     {
-        inkMtDrainNodeInboxLocked(&T->MtNode, false);
-        osLockRelease(&Queue->Lock);
+        inkMtDrainNodeInbox(&T->MtNode, false);
         return;
     }
-    inkMtDrainNodeInboxLocked(&T->MtNode, true);
-    const uint8_t Cancel = T->CancelRequested;
-    osLockRelease(&Queue->Lock);
+    (void)inkAtomicExchangeU32AcqRel(&T->MtNode.State, INK_MT_RUNNING);
+    inkMtDrainNodeInbox(&T->MtNode, true);
+    const uint8_t Cancel = inkAtomicLoadU32Acquire(&T->CancelRequested) != 0U ? 1U : 0U;
 
     if (Cancel != 0U && !T->Driver.Cancelling)
     {
@@ -245,17 +480,19 @@ static void mtDriveTask(InkMtExecutor* Exec, InkMtTask* T)
 
     if (Status == INK_POLL_PENDING)
     {
-        osLockAcquire(&Queue->Lock);
-        if (T->MtNode.State == INK_MT_RUNNING_NOTIFIED || (Cancel == 0U && T->CancelRequested != 0U))
+        uint32_t Expected = INK_MT_RUNNING;
+        if (!inkAtomicCasU32AcqRel(&T->MtNode.State, &Expected, INK_MT_IDLE))
         {
-            T->MtNode.State = INK_MT_IDLE;
-            inkMtScheduleNodeLocked(Exec, &T->MtNode);
+            // Notified while running (INK_MT_RUNNING_NOTIFIED): reschedule directly without locks.
+            inkAtomicStoreU32Release(&T->MtNode.State, INK_MT_SCHEDULED);
+            mtEnqueueScheduledNode(Exec, &T->MtNode);
+            return;
         }
-        else
+        // Check if cancellation arrived concurrently after we read Cancel == 0.
+        if (Cancel == 0U && inkAtomicLoadU32Acquire(&T->CancelRequested) != 0U)
         {
-            T->MtNode.State = INK_MT_IDLE;
+            inkMtScheduleNode(Exec, &T->MtNode);
         }
-        osLockRelease(&Queue->Lock);
         return;
     }
 
@@ -274,11 +511,11 @@ static void mtDriveTask(InkMtExecutor* Exec, InkMtTask* T)
     void* DropSlot = NULL;
     uint8_t DropInit = 0U;
     InkWakeRecord* WaiterToNotify = NULL;
-    bool FreeNow = false;
 
+    InkWakeQueue* Queue = Exec->Queue;
     osLockAcquire(&Queue->Lock);
-    inkMtDrainNodeInboxLocked(&T->MtNode, false);
-    T->MtNode.State = INK_MT_FINISHED;
+    inkAtomicStoreU32Release(&T->MtNode.State, INK_MT_FINISHED);
+    inkMtDrainNodeInbox(&T->MtNode, false);
     if (Status == INK_POLL_READY)
     {
         T->Succeeded = 1U;
@@ -319,7 +556,7 @@ static void mtDriveTask(InkMtExecutor* Exec, InkMtTask* T)
     }
     if (Exec->ShuttingDown && Exec->ActiveTaskCount == 0U)
     {
-        osCondSignalAll(&Queue->Cond);
+        osCondSignalAll(&Exec->ShutdownCond);
     }
 
     const size_t ResultSizeLocal = T->ResultSize;
@@ -329,9 +566,6 @@ static void mtDriveTask(InkMtExecutor* Exec, InkMtTask* T)
     WaiterToNotify = T->WaiterWake;
     T->WaiterWake = NULL;
     osCondSignalAll(&T->DoneCond);
-
-    --T->RefCount;
-    FreeNow = (T->RefCount == 0U);
     osLockRelease(&Queue->Lock);
 
     inkOwnedSlotDropAndFree(&DropSlot, ResultSizeLocal, ResultAlignLocal, ResultDropLocal, DropInit);
@@ -340,58 +574,134 @@ static void mtDriveTask(InkMtExecutor* Exec, InkMtTask* T)
         __ink_wait_token_notify(WaiterToNotify);
         __ink_wait_token_release(WaiterToNotify);
     }
-    if (FreeNow)
-    {
-        mtTaskFreeUnlocked(T);
-    }
+    mtTaskRelease(T);
 }
 
-typedef struct InkMtWorkerStart
+static uint32_t workerNextRand(InkMtWorker* W)
 {
-        InkMtExecutor* Exec;
-        size_t Index;
-} InkMtWorkerStart;
+    uint32_t X = W->RngState;
+    X ^= X << 13U;
+    X ^= X >> 17U;
+    X ^= X << 5U;
+    W->RngState = X != 0U ? X : 0x9E3779B9U;
+    return W->RngState;
+}
+
+static InkMtNode* workerPopGlobalLocked(InkMtExecutor* Exec)
+{
+    InkMtNode* Node = Exec->ReadyHead;
+    if (Node != NULL)
+    {
+        Exec->ReadyHead = Node->NextReady;
+        if (Exec->ReadyHead == NULL)
+        {
+            Exec->ReadyTail = NULL;
+        }
+        Node->NextReady = NULL;
+        (void)inkAtomicFetchSubU32AcqRel(&Exec->GlobalQueuedCount, 1U);
+    }
+    return Node;
+}
+
+static InkMtNode* workerTryPopWork(InkMtExecutor* Exec, InkMtWorker* Self)
+{
+    // 1. LIFO slot (capped streak so global/FIFO work cannot starve).
+    if (Self->LifoSlot != NULL)
+    {
+        if (Self->LifoStreak < INK_MT_LIFO_POLL_LIMIT)
+        {
+            InkMtNode* Node = Self->LifoSlot;
+            Self->LifoSlot = NULL;
+            ++Self->LifoStreak;
+            return Node;
+        }
+        // Flush LIFO slot to deque periodically for fairness.
+        InkMtNode* Flushed = Self->LifoSlot;
+        Self->LifoSlot = NULL;
+        Self->LifoStreak = 0U;
+        if (!workerDequePushBottom(Self, Flushed))
+        {
+            return Flushed;
+        }
+    }
+    else
+    {
+        Self->LifoStreak = 0U;
+    }
+
+    // 2. Local Chase-Lev deque (lock-free).
+    InkMtNode* Local = workerDequePopBottom(Self);
+    if (Local != NULL)
+    {
+        return Local;
+    }
+
+    // 3. Global injection queue (check atomic count before taking lock).
+    if (inkAtomicLoadU32Acquire(&Exec->GlobalQueuedCount) > 0U)
+    {
+        osLockAcquire(&Exec->Queue->Lock);
+        InkMtNode* Global = workerPopGlobalLocked(Exec);
+        osLockRelease(&Exec->Queue->Lock);
+        if (Global != NULL)
+        {
+            return Global;
+        }
+    }
+
+    // 4. Steal from peer workers starting at a random victim index.
+    const size_t Count = Exec->WorkerCount;
+    if (Count > 1U)
+    {
+        const size_t Start = (size_t)(workerNextRand(Self) % (uint32_t)Count);
+        for (size_t Step = 0U; Step < Count; ++Step)
+        {
+            const size_t VictimIdx = (Start + Step) % Count;
+            if (VictimIdx == Self->Index)
+            {
+                continue;
+            }
+            InkMtNode* Stolen = workerDequeStealTop(&Exec->Workers[VictimIdx]);
+            if (Stolen != NULL)
+            {
+                return Stolen;
+            }
+        }
+    }
+    return NULL;
+}
+
+static size_t mtCollectExpiredTimersLocked(InkMtExecutor* Exec, uint64_t NowNs, InkWakeRecord** OutWakes, size_t MaxWakes)
+{
+    size_t Count = 0U;
+    while (Count < MaxWakes && Exec->Timers.Count > 0U && Exec->Timers.Items[0]->DeadlineNs <= NowNs)
+    {
+        InkTimerNode* Timer = Exec->Timers.Items[0];
+        inkTimerHeapRemoveAt(&Exec->Timers, 0U);
+        if (Timer->Wake != NULL)
+        {
+            OutWakes[Count++] = (InkWakeRecord*)__ink_wait_token_retain(Timer->Wake);
+        }
+    }
+    return Count;
+}
 
 static INK_OS_THREAD_RETURN mtWorkerMain(INK_OS_THREAD_ARG Arg)
 {
-    InkMtWorkerStart* Start = (InkMtWorkerStart*)Arg;
-    InkMtExecutor* Exec = Start->Exec;
-    const size_t Idx = Start->Index;
-    free(Start);
+    InkMtWorker* Self = (InkMtWorker*)Arg;
+    InkMtExecutor* Exec = Self->Exec;
+    CurrentMtWorker = Self;
 
     InkWakeQueue* Queue = Exec->Queue;
     osLockAcquire(&Queue->Lock);
-    Exec->WorkerIds[Idx] = osCurrentThreadId();
     ++Exec->StartedWorkers;
     osCondSignalAll(&Exec->StartupCond);
+    osLockRelease(&Queue->Lock);
 
     for (;;)
     {
-        // 1. Fire any expired timers under lock.
-        uint64_t NowNs = osMonotonicNowNs();
-        while (Exec->Timers.Count > 0U && Exec->Timers.Items[0]->DeadlineNs <= NowNs)
+        InkMtNode* Node = workerTryPopWork(Exec, Self);
+        if (Node != NULL)
         {
-            InkTimerNode* Timer = Exec->Timers.Items[0];
-            inkTimerHeapRemoveAt(&Exec->Timers, 0U);
-            if (Timer->Wake != NULL)
-            {
-                inkWakeNotifyLocked(Timer->Wake);
-            }
-        }
-
-        // 2. Pop next cooperative task or group member.
-        if (Exec->ReadyHead != NULL)
-        {
-            InkMtNode* Node = Exec->ReadyHead;
-            Exec->ReadyHead = Node->NextReady;
-            if (Exec->ReadyHead == NULL)
-            {
-                Exec->ReadyTail = NULL;
-            }
-            Node->NextReady = NULL;
-            Node->State = INK_MT_RUNNING;
-            osLockRelease(&Queue->Lock);
-
             if (Node->Kind == INK_MT_NODE_TASK)
             {
                 mtDriveTask(Exec, (InkMtTask*)Node->Owner);
@@ -400,35 +710,115 @@ static INK_OS_THREAD_RETURN mtWorkerMain(INK_OS_THREAD_ARG Arg)
             {
                 inkDriveMtGroupMember(Exec, (InkGroupMember*)Node->Owner);
             }
-
-            osLockAcquire(&Queue->Lock);
             continue;
         }
 
-        // 3. Exit once shutdown has drained all tasks and stopped workers.
+        // No immediately visible work: enter sleep check under Queue->Lock.
+        osLockAcquire(&Queue->Lock);
+        if (Exec->Timers.Count > 0U)
+        {
+            const uint64_t NowNs = osMonotonicNowNs();
+            if (Exec->Timers.Items[0]->DeadlineNs <= NowNs)
+            {
+                InkWakeRecord* Expired[32];
+                const size_t ExpiredCount = mtCollectExpiredTimersLocked(Exec, NowNs, Expired, 32U);
+                osLockRelease(&Queue->Lock);
+                for (size_t I = 0U; I < ExpiredCount; ++I)
+                {
+                    __ink_wait_token_notify(Expired[I]);
+                    __ink_wait_token_release(Expired[I]);
+                }
+                continue;
+            }
+        }
+
+        if (Exec->ReadyHead != NULL)
+        {
+            InkMtNode* Global = workerPopGlobalLocked(Exec);
+            osLockRelease(&Queue->Lock);
+            if (Global != NULL)
+            {
+                if (Global->Kind == INK_MT_NODE_TASK)
+                {
+                    mtDriveTask(Exec, (InkMtTask*)Global->Owner);
+                }
+                else
+                {
+                    inkDriveMtGroupMember(Exec, (InkGroupMember*)Global->Owner);
+                }
+            }
+            continue;
+        }
+
         if (Exec->WorkersStop)
         {
             osLockRelease(&Queue->Lock);
             break;
         }
 
-        // 4. Block until a task becomes runnable or the earliest timer fires.
-        if (Exec->Timers.Count == 0U)
+        // Publish sleep status with SeqCst fence, then re-probe peer deques once to avoid missed wakes.
+        (void)inkAtomicFetchAddU32SeqCst(&Exec->SleepingWorkers, 1U);
+        bool PeerHasWork = false;
+        if (Exec->WorkerCount > 1U)
         {
-            osCondWait(&Queue->Cond, &Queue->Lock);
+            for (size_t I = 0U; I < Exec->WorkerCount; ++I)
+            {
+                if (I == Self->Index)
+                {
+                    continue;
+                }
+                const uint64_t T = inkAtomicLoadU64Acquire(&Exec->Workers[I].Top);
+                const uint64_t B = inkAtomicLoadU64Acquire(&Exec->Workers[I].Bottom);
+                if (T < B)
+                {
+                    PeerHasWork = true;
+                    break;
+                }
+            }
+        }
+        if (PeerHasWork || Exec->ReadyHead != NULL || Exec->WorkersStop)
+        {
+            (void)inkAtomicFetchSubU32AcqRel(&Exec->SleepingWorkers, 1U);
+            osLockRelease(&Queue->Lock);
+            continue;
+        }
+
+        // Designate at most ONE worker to drive the timer heap (eliminates timer thundering herd).
+        if (!Exec->TimerWaiterActive && Exec->Timers.Count > 0U)
+        {
+            const uint64_t Earliest = Exec->Timers.Items[0]->DeadlineNs;
+            const uint64_t NowNs = osMonotonicNowNs();
+            if (Earliest > NowNs)
+            {
+                Exec->TimerWaiterActive = true;
+                (void)osCondWaitNs(&Exec->TimerCond, &Queue->Lock, Earliest - NowNs);
+                Exec->TimerWaiterActive = false;
+            }
         }
         else
         {
-            const uint64_t Earliest = Exec->Timers.Items[0]->DeadlineNs;
-            NowNs = osMonotonicNowNs();
-            if (Earliest > NowNs)
-            {
-                const uint64_t RemNs = Earliest - NowNs;
-                const uint64_t WaitMs = RemNs > UINT64_MAX - (INK_NS_PER_MS - 1ULL) ? (UINT64_MAX / INK_NS_PER_MS) : (RemNs + (INK_NS_PER_MS - 1ULL)) / INK_NS_PER_MS;
-                (void)osCondWaitMs(&Queue->Cond, &Queue->Lock, WaitMs == 0ULL ? 1ULL : WaitMs);
-            }
+            ++Exec->WorkWaiters;
+            osCondWait(&Queue->Cond, &Queue->Lock);
+            --Exec->WorkWaiters;
         }
+        (void)inkAtomicFetchSubU32AcqRel(&Exec->SleepingWorkers, 1U);
+        osLockRelease(&Queue->Lock);
     }
+
+    // Drain per-worker freelists cleanly before thread exit.
+    while (Self->DriverFreeList != NULL)
+    {
+        InkDriverRecord* Drv = Self->DriverFreeList;
+        Self->DriverFreeList = Drv->NextFree;
+        free(Drv);
+    }
+    while (Self->WakeFreeList != NULL)
+    {
+        InkWakeRecord* Rec = Self->WakeFreeList;
+        Self->WakeFreeList = Rec->NextFree;
+        free(Rec);
+    }
+    CurrentMtWorker = NULL;
     return INK_OS_THREAD_RETVAL;
 }
 
@@ -442,26 +832,34 @@ void* __ink_mt_executor_create(size_t Workers)
             Workers = 1U;
         }
     }
-    if (Workers > SIZE_MAX / sizeof(InkOsThread) || Workers > SIZE_MAX / sizeof(InkOsThreadId))
+    if (Workers > SIZE_MAX / sizeof(InkOsThread) || Workers > SIZE_MAX / sizeof(InkMtWorker))
     {
         __ink_trap(INK_TRAP_CAPACITY_OVERFLOW);
     }
     InkMtExecutor* Exec = (InkMtExecutor*)inkRtAlloc(sizeof(InkMtExecutor));
-    Exec->Queue = inkWakeQueueCreate(Exec);
+    Exec->Queue = inkWakeQueueCreate(NULL, Exec);
+    osCondInit(&Exec->TimerCond);
+    osCondInit(&Exec->ShutdownCond);
     osCondInit(&Exec->StartupCond);
     Exec->WorkerCount = Workers;
-    Exec->NextGeneration = 1ULL;
+    inkAtomicInitU64(&Exec->NextGeneration, 1ULL);
+    inkAtomicInitU32(&Exec->SleepingWorkers, 0U);
+    inkAtomicInitU32(&Exec->GlobalQueuedCount, 0U);
     Exec->Threads = (InkOsThread*)inkRtAlloc(sizeof(InkOsThread) * Workers);
-    Exec->WorkerIds = (InkOsThreadId*)inkRtAlloc(sizeof(InkOsThreadId) * Workers);
+    // Allocate cache-line aligned per-worker state to eliminate false sharing across cores.
+    Exec->Workers = (InkMtWorker*)__ink_heap_alloc(sizeof(InkMtWorker) * Workers, 64U);
+    memset(Exec->Workers, 0, sizeof(InkMtWorker) * Workers);
 
     for (size_t I = 0U; I < Workers; ++I)
     {
-        InkMtWorkerStart* Start = (InkMtWorkerStart*)inkRtAlloc(sizeof(InkMtWorkerStart));
-        Start->Exec = Exec;
-        Start->Index = I;
-        if (osThreadCreate(&Exec->Threads[I], mtWorkerMain, Start) != 0)
+        InkMtWorker* W = &Exec->Workers[I];
+        inkAtomicInitU64(&W->Top, 1ULL);
+        inkAtomicInitU64(&W->Bottom, 1ULL);
+        W->Exec = Exec;
+        W->Index = I;
+        W->RngState = (uint32_t)(I * 2654435761U + 0x9E3779B9U);
+        if (osThreadCreate(&Exec->Threads[I], mtWorkerMain, W) != 0)
         {
-            free(Start);
             __ink_trap(INK_TRAP_OUT_OF_MEMORY);
         }
     }
@@ -497,7 +895,7 @@ void __ink_mt_executor_shutdown(void* ExecRaw)
     {
         while (!Exec->Stopped)
         {
-            osCondWait(&Queue->Cond, &Queue->Lock);
+            osCondWait(&Exec->ShutdownCond, &Queue->Lock);
         }
         osLockRelease(&Queue->Lock);
         return;
@@ -506,16 +904,18 @@ void __ink_mt_executor_shutdown(void* ExecRaw)
     Exec->ShuttingDown = 1U;
     for (InkMtTask* T = Exec->ActiveHead; T != NULL; T = T->NextActive)
     {
-        T->CancelRequested = 1U;
+        inkAtomicStoreU32Release(&T->CancelRequested, 1U);
         inkMtScheduleNodeLocked(Exec, &T->MtNode);
     }
     osCondSignalAll(&Queue->Cond);
+    osCondSignalAll(&Exec->TimerCond);
     while (Exec->ActiveTaskCount > 0U)
     {
-        osCondWait(&Queue->Cond, &Queue->Lock);
+        osCondWait(&Exec->ShutdownCond, &Queue->Lock);
     }
     Exec->WorkersStop = 1U;
     osCondSignalAll(&Queue->Cond);
+    osCondSignalAll(&Exec->TimerCond);
     osLockRelease(&Queue->Lock);
 
     for (size_t I = 0U; I < Exec->WorkerCount; ++I)
@@ -525,7 +925,7 @@ void __ink_mt_executor_shutdown(void* ExecRaw)
 
     osLockAcquire(&Queue->Lock);
     Exec->Stopped = 1U;
-    osCondSignalAll(&Queue->Cond);
+    osCondSignalAll(&Exec->ShutdownCond);
     osLockRelease(&Queue->Lock);
 }
 
@@ -540,35 +940,30 @@ void __ink_mt_executor_destroy(void* ExecRaw)
 
     InkWakeQueue* Queue = Exec->Queue;
     osLockAcquire(&Queue->Lock);
-    inkTimerHeapDeactivateAllLocked(&Exec->Timers, true);
+    inkTimerHeapDeactivateAllLocked(&Exec->Timers);
     Queue->MtExec = NULL;
-    --Queue->RefCount;
-    inkWakeQueueUnlockAndCollect(Queue);
+    osLockRelease(&Queue->Lock);
+    inkWakeQueueRelease(Queue);
 
+    osCondDestroy(&Exec->TimerCond);
+    osCondDestroy(&Exec->ShutdownCond);
     osCondDestroy(&Exec->StartupCond);
     free(Exec->Timers.Items);
     free(Exec->Threads);
-    free(Exec->WorkerIds);
+    __ink_heap_free(Exec->Workers, sizeof(InkMtWorker) * Exec->WorkerCount, 64U);
     free(Exec);
 }
 
 static InkMtTask* mtSpawnInternal(InkMtExecutor* Exec, void* Frame, const InkTaskDispatch* Dispatch, size_t ResultSize, size_t ResultAlign, void (*ResultDrop)(void*), void* BlockOnOut)
 {
     InkWakeQueue* Queue = Exec->Queue;
-    osLockAcquire(&Queue->Lock);
-    if (Exec->ShuttingDown)
-    {
-        osLockRelease(&Queue->Lock);
-        __ink_task_destroy(Frame, Dispatch);
-        __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
-    }
-    ++Queue->RefCount;
-    const uint64_t Gen = ++Exec->NextGeneration;
-    osLockRelease(&Queue->Lock);
+    const uint64_t Gen = inkMtExecutorNextGeneration(Exec);
+    inkWakeQueueRetain(Queue);
 
     InkMtTask* T = (InkMtTask*)inkRtAlloc(sizeof(InkMtTask));
     T->MtNode.Kind = INK_MT_NODE_TASK;
-    T->MtNode.State = INK_MT_IDLE;
+    inkAtomicInitU32(&T->MtNode.State, INK_MT_IDLE);
+    inkAtomicInitPtr(&T->MtNode.InboxHead, NULL);
     T->MtNode.Owner = T;
     T->Exec = Exec;
     T->Queue = Queue;
@@ -590,7 +985,8 @@ static InkMtTask* mtSpawnInternal(InkMtExecutor* Exec, void* Frame, const InkTas
     T->Driver.Generation = Gen;
     T->Driver.Wake = inkWakeCreate(NULL, Exec, &T->Driver);
     // RefCount = 2: one held by executor active list, one held by caller handle.
-    T->RefCount = 2U;
+    inkAtomicInitSize(&T->RefCount, 2U);
+    inkAtomicInitU32(&T->CancelRequested, 0U);
 
     osLockAcquire(&Queue->Lock);
     if (Exec->ShuttingDown)
@@ -601,7 +997,7 @@ static InkMtTask* mtSpawnInternal(InkMtExecutor* Exec, void* Frame, const InkTas
         __ink_task_destroy(T->Frame, T->Dispatch);
         T->Frame = NULL;
         T->Dispatch = NULL;
-        T->RefCount = 0U;
+        inkAtomicInitSize(&T->RefCount, 0U);
         mtTaskFreeUnlocked(T);
         __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
     }
@@ -612,8 +1008,9 @@ static InkMtTask* mtSpawnInternal(InkMtExecutor* Exec, void* Frame, const InkTas
     }
     Exec->ActiveHead = T;
     ++Exec->ActiveTaskCount;
-    inkMtScheduleNodeLocked(Exec, &T->MtNode);
     osLockRelease(&Queue->Lock);
+
+    inkMtScheduleNode(Exec, &T->MtNode);
     return T;
 }
 
@@ -637,7 +1034,7 @@ void __ink_mt_executor_block_on(void* ExecRaw, void* Frame, const InkTaskDispatc
     InkMtTask* T = mtSpawnInternal(Exec, Frame, Dispatch, 0U, 1U, NULL, Out);
     InkWakeQueue* Queue = T->Queue;
     osLockAcquire(&Queue->Lock);
-    while (T->MtNode.State != INK_MT_FINISHED)
+    while (inkAtomicLoadU32Acquire(&T->MtNode.State) != INK_MT_FINISHED)
     {
         osCondWait(&T->DoneCond, &Queue->Lock);
     }
@@ -657,17 +1054,18 @@ void __ink_mt_handle_request_cancel(void* HandleRaw)
     {
         return;
     }
-    InkWakeQueue* Queue = T->Queue;
-    osLockAcquire(&Queue->Lock);
-    if (T->MtNode.State != INK_MT_FINISHED)
+    inkAtomicStoreU32Release(&T->CancelRequested, 1U);
+    if (inkAtomicLoadU32Acquire(&T->MtNode.State) != INK_MT_FINISHED)
     {
-        T->CancelRequested = 1U;
-        if (Queue->MtExec != NULL)
+        InkWakeQueue* Queue = T->Queue;
+        osLockAcquire(&Queue->Lock);
+        InkMtExecutor* Exec = Queue->MtExec;
+        if (Exec != NULL && inkAtomicLoadU32Acquire(&T->MtNode.State) != INK_MT_FINISHED)
         {
-            inkMtScheduleNodeLocked(Queue->MtExec, &T->MtNode);
+            inkMtScheduleNodeLocked(Exec, &T->MtNode);
         }
+        osLockRelease(&Queue->Lock);
     }
-    osLockRelease(&Queue->Lock);
 }
 
 uint8_t __ink_mt_handle_join(void* HandleRaw, void* Out)
@@ -679,18 +1077,23 @@ uint8_t __ink_mt_handle_join(void* HandleRaw, void* Out)
     }
     InkWakeQueue* Queue = T->Queue;
     osLockAcquire(&Queue->Lock);
-    if (T->MtNode.State != INK_MT_FINISHED && Queue->MtExec != NULL && isMtWorkerThread(Queue->MtExec))
+    if (inkAtomicLoadU32Acquire(&T->MtNode.State) != INK_MT_FINISHED && Queue->MtExec != NULL && isMtWorkerThread(Queue->MtExec))
     {
         osLockRelease(&Queue->Lock);
         __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
     }
-    while (T->MtNode.State != INK_MT_FINISHED)
+    while (inkAtomicLoadU32Acquire(&T->MtNode.State) != INK_MT_FINISHED)
     {
         osCondWait(&T->DoneCond, &Queue->Lock);
     }
     const uint8_t Succeeded = T->Succeeded;
-    if (Succeeded && T->ResultSize > 0U && Out != NULL && T->ResultSlot != NULL && T->ResultInitialized)
+    if (Succeeded && T->ResultSize > 0U && Out != NULL && T->ResultSlot != NULL)
     {
+        if (!T->ResultInitialized)
+        {
+            osLockRelease(&Queue->Lock);
+            __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
+        }
         memcpy(Out, T->ResultSlot, T->ResultSize);
         T->ResultInitialized = 0U;
     }
@@ -710,7 +1113,7 @@ void __ink_mt_handle_destroy(void* HandleRaw)
     InkWakeQueue* Queue = T->Queue;
     osLockAcquire(&Queue->Lock);
     T->ReceiverAbandoned = 1U;
-    if (T->MtNode.State == INK_MT_FINISHED && T->ResultInitialized)
+    if (inkAtomicLoadU32Acquire(&T->MtNode.State) == INK_MT_FINISHED && T->ResultInitialized)
     {
         DropSlot = T->ResultSlot;
         DropInit = T->ResultInitialized;
@@ -737,27 +1140,27 @@ static uint8_t mtWaitHandlePoll(void* FrameRaw, const InkPollContext* Ctx, void*
         __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
     }
     InkWakeQueue* Queue = T->Queue;
-    InkWakeRecord* NewWake = (InkWakeRecord*)__ink_wait_token_retain(Ctx->wake_token);
     InkWakeRecord* OldWake = NULL;
 
     if (Ctx->cancel)
     {
         if (!F->Started)
         {
-            inkWakeRelease(&NewWake);
             return INK_POLL_CANCELLED;
         }
         osLockAcquire(&Queue->Lock);
-        if (T->MtNode.State != INK_MT_FINISHED)
+        if (inkAtomicLoadU32Acquire(&T->MtNode.State) != INK_MT_FINISHED)
         {
-            T->CancelRequested = 1U;
+            inkAtomicStoreU32Release(&T->CancelRequested, 1U);
             if (Queue->MtExec != NULL)
             {
                 inkMtScheduleNodeLocked(Queue->MtExec, &T->MtNode);
             }
-            OldWake = T->WaiterWake;
-            T->WaiterWake = NewWake;
-            NewWake = NULL;
+            if (T->WaiterWake != (InkWakeRecord*)Ctx->wake_token)
+            {
+                OldWake = T->WaiterWake;
+                T->WaiterWake = (InkWakeRecord*)__ink_wait_token_retain(Ctx->wake_token);
+            }
             osLockRelease(&Queue->Lock);
             inkWakeRelease(&OldWake);
             return INK_POLL_PENDING;
@@ -765,14 +1168,13 @@ static uint8_t mtWaitHandlePoll(void* FrameRaw, const InkPollContext* Ctx, void*
         OldWake = T->WaiterWake;
         T->WaiterWake = NULL;
         osLockRelease(&Queue->Lock);
-        inkWakeRelease(&NewWake);
         inkWakeRelease(&OldWake);
         return INK_POLL_CANCELLED;
     }
 
     F->Started = 1U;
     osLockAcquire(&Queue->Lock);
-    if (T->MtNode.State == INK_MT_FINISHED)
+    if (inkAtomicLoadU32Acquire(&T->MtNode.State) == INK_MT_FINISHED)
     {
         OldWake = T->WaiterWake;
         T->WaiterWake = NULL;
@@ -783,13 +1185,14 @@ static uint8_t mtWaitHandlePoll(void* FrameRaw, const InkPollContext* Ctx, void*
             T->ResultInitialized = 0U;
         }
         osLockRelease(&Queue->Lock);
-        inkWakeRelease(&NewWake);
         inkWakeRelease(&OldWake);
         return Succeeded ? INK_POLL_READY : INK_POLL_CANCELLED;
     }
-    OldWake = T->WaiterWake;
-    T->WaiterWake = NewWake;
-    NewWake = NULL;
+    if (T->WaiterWake != (InkWakeRecord*)Ctx->wake_token)
+    {
+        OldWake = T->WaiterWake;
+        T->WaiterWake = (InkWakeRecord*)__ink_wait_token_retain(Ctx->wake_token);
+    }
     osLockRelease(&Queue->Lock);
     inkWakeRelease(&OldWake);
     return INK_POLL_PENDING;

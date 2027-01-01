@@ -22,8 +22,8 @@ namespace ink::runtime::test
 
         std::string_view inkStringView(const InkString& Str)
         {
-            const std::size_t Len = Str.tagged_len & ~StringStaticTag;
-            return Len == 0U ? std::string_view{} : std::string_view(reinterpret_cast<const char*>(Str.ptr), Len);
+            const std::size_t Len = inkStringLen(&Str);
+            return Len == 0U ? std::string_view{} : std::string_view(reinterpret_cast<const char*>(inkStringData(&Str)), Len);
         }
 
         InkString makeStaticInkString(std::string_view Text)
@@ -430,7 +430,7 @@ namespace ink::runtime::test
         }
     }
 
-    // Verify C11 runtime string concatenation, copying, and freeing across static, owned, empty, and UTF-8 payloads.
+    // Verify C11 runtime string concatenation, copying, SSO inline storage, and freeing across static, inline, heap, empty, and UTF-8 payloads.
     TEST(RuntimeC11Test, StringConcatCopyAndFree)
     {
         const InkString Left = makeStaticInkString("hello ");
@@ -439,11 +439,25 @@ namespace ink::runtime::test
         __ink_string_concat(&Combined, &Left, &Right);
         EXPECT_EQ(inkStringView(Combined), "hello 世界🚀");
         EXPECT_EQ(Combined.tagged_len & StringStaticTag, 0U);
+        EXPECT_FALSE(inkStringIsInline(&Combined)); // 16 bytes > 14-byte SSO inline max -> heap allocated
 
         InkString Cloned{};
         __ink_string_copy(&Cloned, &Combined);
         EXPECT_EQ(inkStringView(Cloned), "hello 世界🚀");
         EXPECT_NE(Cloned.ptr, Combined.ptr);
+
+        // Short strings (<= INK_STRING_INLINE_MAX) use inline SSO with zero heap allocation.
+        const InkString ShortLeft = makeStaticInkString("hi ");
+        const InkString ShortRight = makeStaticInkString("ink!");
+        InkString ShortCombined{};
+        __ink_string_concat(&ShortCombined, &ShortLeft, &ShortRight);
+        EXPECT_EQ(inkStringView(ShortCombined), "hi ink!");
+        EXPECT_TRUE(inkStringIsInline(&ShortCombined));
+
+        InkString ShortCloned{};
+        __ink_string_copy(&ShortCloned, &ShortCombined);
+        EXPECT_EQ(inkStringView(ShortCloned), "hi ink!");
+        EXPECT_TRUE(inkStringIsInline(&ShortCloned));
 
         const InkString Empty = makeStaticInkString("");
         InkString EmptyCopy{};
@@ -452,6 +466,8 @@ namespace ink::runtime::test
 
         __ink_string_free(&Combined);
         __ink_string_free(&Cloned);
+        __ink_string_free(&ShortCombined);
+        __ink_string_free(&ShortCloned);
         __ink_string_free(&EmptyCopy);
     }
 
@@ -1094,5 +1110,235 @@ namespace ink::runtime::test
         __ink_exit_service_reset();
         ExitEventLog = nullptr;
         EXPECT_EQ(Log, (std::vector<int>{7, 9}));
+    }
+
+    // Verify Ryu and Eisel-Lemire float formatting/parsing round-trip exact edge cases, subnormals, and negative NaN/inf inputs.
+    TEST(RuntimeC11Test, RyuAndEiselLemireRoundTripAndSpecialInputs)
+    {
+        const double EdgeF64[] = {
+            0.0,
+            -0.0,
+            1e-323,
+            5e-324,
+            2.2250738585072009e-308,
+            2.2250738585072014e-308,
+            1e-100,
+            1e-17,
+            0.1,
+            0.2,
+            0.3,
+            0.5,
+            1.0,
+            1.0000000000000002,
+            1.7976931348623157e+308,
+            -1.7976931348623157e+308,
+            9007199254740992.0,
+            9007199254740991.0,
+            -9223372036854775808.0,
+            1e22,
+            1e23,
+            3.141592653589793,
+            2.718281828459045,
+        };
+        for (const double Val : EdgeF64)
+        {
+            InkString Out{};
+            __ink_f64_to_string(&Out, Val);
+            const std::string_view Sv = inkStringView(Out);
+            double Parsed = 0.0;
+            ASSERT_TRUE(__ink_parse_f64(reinterpret_cast<const std::uint8_t*>(Sv.data()), Sv.size(), &Parsed)) << Sv;
+            std::uint64_t ExpectedBits = 0U;
+            std::uint64_t ActualBits = 0U;
+            std::memcpy(&ExpectedBits, &Val, sizeof(Val));
+            std::memcpy(&ActualBits, &Parsed, sizeof(Parsed));
+            EXPECT_EQ(ActualBits, ExpectedBits) << Sv;
+            __ink_string_free(&Out);
+        }
+
+        const float EdgeF32[] = {
+            0.0F,
+            -0.0F,
+            1.40129846e-45F,
+            1.17549421e-38F,
+            1.17549435e-38F,
+            0.1F,
+            0.3F,
+            1.0F,
+            16777216.0F,
+            3.40282347e+38F,
+            -3.40282347e+38F,
+        };
+        for (const float Val : EdgeF32)
+        {
+            InkString Out{};
+            __ink_f32_to_string(&Out, Val);
+            const std::string_view Sv = inkStringView(Out);
+            float Parsed = 0.0F;
+            ASSERT_TRUE(__ink_parse_f32(reinterpret_cast<const std::uint8_t*>(Sv.data()), Sv.size(), &Parsed)) << Sv;
+            std::uint32_t ExpectedBits = 0U;
+            std::uint32_t ActualBits = 0U;
+            std::memcpy(&ExpectedBits, &Val, sizeof(Val));
+            std::memcpy(&ActualBits, &Parsed, sizeof(Parsed));
+            EXPECT_EQ(ActualBits, ExpectedBits) << Sv;
+            __ink_string_free(&Out);
+        }
+
+        double Special = 0.0;
+        const std::string NegNan = "-nan";
+        EXPECT_TRUE(__ink_parse_f64(reinterpret_cast<const std::uint8_t*>(NegNan.data()), NegNan.size(), &Special));
+        EXPECT_TRUE(std::isnan(Special));
+
+        const std::string PosInf = "+inf";
+        EXPECT_TRUE(__ink_parse_f64(reinterpret_cast<const std::uint8_t*>(PosInf.data()), PosInf.size(), &Special));
+        EXPECT_TRUE(std::isinf(Special) && Special > 0.0);
+
+        const std::string NegInf = "-infinity";
+        EXPECT_TRUE(__ink_parse_f64(reinterpret_cast<const std::uint8_t*>(NegInf.data()), NegInf.size(), &Special));
+        EXPECT_TRUE(std::isinf(Special) && Special < 0.0);
+    }
+
+    // Verify inline InkRwLock and InkCondvar storage APIs support shared/exclusive locking and nanosecond timed wait without heap allocation.
+    TEST(RuntimeC11Test, InlineRwLockAndCondvarNanosecondWait)
+    {
+        alignas(INK_RWLOCK_STORAGE_ALIGN) std::uint8_t RwStorage[INK_RWLOCK_STORAGE_BYTES]{};
+        __ink_rwlock_init(RwStorage);
+        __ink_rwlock_read_lock(RwStorage);
+        EXPECT_TRUE(__ink_rwlock_try_read_lock(RwStorage));
+        EXPECT_FALSE(__ink_rwlock_try_write_lock(RwStorage));
+        __ink_rwlock_read_unlock(RwStorage);
+        __ink_rwlock_read_unlock(RwStorage);
+        EXPECT_TRUE(__ink_rwlock_try_write_lock(RwStorage));
+        EXPECT_FALSE(__ink_rwlock_try_read_lock(RwStorage));
+        __ink_rwlock_write_unlock(RwStorage);
+        __ink_rwlock_destroy_inline(RwStorage);
+
+        alignas(INK_MUTEX_STORAGE_ALIGN) std::uint8_t MtxStorage[INK_MUTEX_STORAGE_BYTES]{};
+        alignas(INK_CONDVAR_STORAGE_ALIGN) std::uint8_t CvStorage[INK_CONDVAR_STORAGE_BYTES]{};
+        __ink_mutex_init(MtxStorage);
+        __ink_condvar_init(CvStorage);
+
+        __ink_mutex_lock(MtxStorage);
+        EXPECT_FALSE(__ink_condvar_wait_ns(CvStorage, MtxStorage, 5ULL * 1000000ULL));
+        __ink_mutex_unlock(MtxStorage);
+
+        bool Ready = false;
+        std::thread Notifier([&]()
+                             {
+                                 __ink_time_sleep_ns(5ULL * 1000000ULL);
+                                 __ink_mutex_lock(MtxStorage);
+                                 Ready = true;
+                                 __ink_mutex_unlock(MtxStorage);
+                                 __ink_condvar_notify_one(CvStorage);
+                             });
+        __ink_mutex_lock(MtxStorage);
+        while (!Ready)
+        {
+            (void)__ink_condvar_wait_ns(CvStorage, MtxStorage, 500ULL * 1000000ULL);
+        }
+        EXPECT_TRUE(Ready);
+        __ink_mutex_unlock(MtxStorage);
+        Notifier.join();
+
+        __ink_condvar_destroy_inline(CvStorage);
+        __ink_mutex_destroy(MtxStorage);
+    }
+
+    namespace
+    {
+        struct BlockingCallbackCancelState
+        {
+                std::atomic<int>* CancelCalls = nullptr;
+                void* SourceState = nullptr;
+        };
+
+        void blockingCallbackCancel(void* Raw)
+        {
+            auto* St = static_cast<BlockingCallbackCancelState*>(Raw);
+            St->CancelCalls->fetch_add(1, std::memory_order_relaxed);
+            __ink_completion_source_confirm_stopped(St->SourceState);
+        }
+
+        void blockingCallbackCancelDrop(void* Raw)
+        {
+            auto* St = static_cast<BlockingCallbackCancelState*>(Raw);
+            __ink_completion_source_release(St->SourceState);
+            __ink_heap_free(St, sizeof(BlockingCallbackCancelState), alignof(BlockingCallbackCancelState));
+        }
+
+        void blockingCallbackStart(void* Ctx, void* SourceState, void** OutCancelCtx, void (**OutCancelFn)(void*), void (**OutCancelDrop)(void*))
+        {
+            auto* CancelCalls = static_cast<std::atomic<int>*>(Ctx);
+            auto* St = static_cast<BlockingCallbackCancelState*>(__ink_heap_alloc(sizeof(BlockingCallbackCancelState), alignof(BlockingCallbackCancelState)));
+            St->CancelCalls = CancelCalls;
+            St->SourceState = SourceState;
+            *OutCancelCtx = St;
+            *OutCancelFn = &blockingCallbackCancel;
+            *OutCancelDrop = &blockingCallbackCancelDrop;
+        }
+    } // namespace
+
+    // Verify work-stealing MultiThreadExecutor shutdown cancels active callback tasks cleanly without deadlocking or use-after-free.
+    TEST(RuntimeC11Test, MultiThreadExecutorShutdownCancelsPendingCallbackTask)
+    {
+        void* Exec = __ink_mt_executor_create(2U);
+        ASSERT_NE(Exec, nullptr);
+
+        std::atomic<int> CancelCalls{0};
+        void* CbFrame = nullptr;
+        const InkTaskDispatch* CbDispatch = nullptr;
+        __ink_callback_task_create(&CancelCalls, &blockingCallbackStart, nullptr, sizeof(int), alignof(int), nullptr, &CbFrame, &CbDispatch);
+        void* Handle = __ink_mt_executor_spawn(Exec, CbFrame, CbDispatch, sizeof(int), alignof(int), nullptr);
+        ASSERT_NE(Handle, nullptr);
+
+        __ink_time_sleep_ns(10ULL * 1000000ULL);
+        __ink_mt_executor_shutdown(Exec);
+
+        int OutVal = 0;
+        EXPECT_EQ(__ink_mt_handle_join(Handle, &OutVal), 0U);
+        EXPECT_EQ(CancelCalls.load(), 1);
+        __ink_mt_handle_destroy(Handle);
+        __ink_mt_executor_destroy(Exec);
+    }
+
+    namespace
+    {
+        std::atomic<int> DestroyedKeyDtorCalls{0};
+
+        void recordDestroyedKeyDtor(void* Val)
+        {
+            if (Val != nullptr)
+            {
+                DestroyedKeyDtorCalls.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    } // namespace
+
+    // Verify destroying a TLS key while a worker thread holds a value suppresses stale destructor invocation at thread exit.
+    TEST(RuntimeC11Test, PalTlsDestroyWhileThreadHoldsValueSkipsDestroyedDtor)
+    {
+        DestroyedKeyDtorCalls.store(0, std::memory_order_relaxed);
+        const std::uint64_t Key = __ink_tls_create_with_dtor(&recordDestroyedKeyDtor);
+        ASSERT_NE(Key, 0ULL);
+
+        std::atomic<bool> SetDone{false};
+        std::atomic<bool> KeyDestroyed{false};
+        int Marker = 55;
+        std::thread Worker([&]()
+                           {
+                               __ink_tls_set(Key, &Marker);
+                               SetDone.store(true, std::memory_order_release);
+                               while (!KeyDestroyed.load(std::memory_order_acquire))
+                               {
+                                   __ink_time_sleep_ns(1000000ULL);
+                               }
+                           });
+        while (!SetDone.load(std::memory_order_acquire))
+        {
+            __ink_time_sleep_ns(1000000ULL);
+        }
+        __ink_tls_destroy(Key);
+        KeyDestroyed.store(true, std::memory_order_release);
+        Worker.join();
+        EXPECT_EQ(DestroyedKeyDtorCalls.load(), 0);
     }
 } // namespace ink::runtime::test

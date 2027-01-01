@@ -324,9 +324,17 @@ func join(left: string, right: string) -> i32 {
 #[abi("C")] #[linkExport("ink_join")] public func runJoin() -> i32 { return join("abc", "d"); }
 #[abi("C")] #[linkImport("ink_live_bytes")] func liveBytes() -> i32;
 func dispatch(mode: i32, left: string, right: string) -> i32 {
-    switch (left + right) {
+    // Short concat fits in inline SSO (0 heap bytes).
+    switch ("ab" + "cd") {
         case "abcd": {
-            if (liveBytes() != 5) { return 1; }
+            if (liveBytes() != 0) { return 3; }
+        }
+        default: { return 4; }
+    }
+    // 16-byte concat allocates on the heap (16 + NUL = 17 live bytes) and is freed at switch exit.
+    switch (left + right) {
+        case "0123456789abcdef": {
+            if (liveBytes() != 17) { return 1; }
             if (mode == 0) { return 7; }
             if (mode == 1) { break; }
         }
@@ -334,7 +342,7 @@ func dispatch(mode: i32, left: string, right: string) -> i32 {
     }
     return liveBytes() + 8;
 }
-#[abi("C")] #[linkExport("ink_dispatch")] public func runDispatch(mode: i32) -> i32 { return dispatch(mode, "ab", "cd"); }
+#[abi("C")] #[linkExport("ink_dispatch")] public func runDispatch(mode: i32) -> i32 { return dispatch(mode, "01234567", "89abcdef"); }
 )ink";
         ink::test::TemporaryDirectory Temp;
         ASSERT_FALSE(Temp.path().empty());

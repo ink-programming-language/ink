@@ -1,248 +1,287 @@
+#include "float_pow5.h"
 #include "ink/runtime/runtime.h"
 
 #include <stdlib.h>
 #include <string.h>
 
-// Pure C11 exact shortest round-trip and exact fixed-point IEEE-754 binary32/binary64
-// formatter (Dragon4) matching docs/std/formatting.md and ink::core::formatFloat bit-for-bit.
+// Fast exact IEEE-754 binary32/binary64 shortest round-trip formatter (Ryu 128-bit)
+// and zero-allocation exact fixed-point formatter matching ink::core::formatFloat bit-for-bit.
 
-enum
-{
-    INK_BIGINT_MAX_LIMBS = 64,
+static const char DigitPairs[200] = {
+    '0',
+    '0',
+    '0',
+    '1',
+    '0',
+    '2',
+    '0',
+    '3',
+    '0',
+    '4',
+    '0',
+    '5',
+    '0',
+    '6',
+    '0',
+    '7',
+    '0',
+    '8',
+    '0',
+    '9',
+    '1',
+    '0',
+    '1',
+    '1',
+    '1',
+    '2',
+    '1',
+    '3',
+    '1',
+    '4',
+    '1',
+    '5',
+    '1',
+    '6',
+    '1',
+    '7',
+    '1',
+    '8',
+    '1',
+    '9',
+    '2',
+    '0',
+    '2',
+    '1',
+    '2',
+    '2',
+    '2',
+    '3',
+    '2',
+    '4',
+    '2',
+    '5',
+    '2',
+    '6',
+    '2',
+    '7',
+    '2',
+    '8',
+    '2',
+    '9',
+    '3',
+    '0',
+    '3',
+    '1',
+    '3',
+    '2',
+    '3',
+    '3',
+    '3',
+    '4',
+    '3',
+    '5',
+    '3',
+    '6',
+    '3',
+    '7',
+    '3',
+    '8',
+    '3',
+    '9',
+    '4',
+    '0',
+    '4',
+    '1',
+    '4',
+    '2',
+    '4',
+    '3',
+    '4',
+    '4',
+    '4',
+    '5',
+    '4',
+    '6',
+    '4',
+    '7',
+    '4',
+    '8',
+    '4',
+    '9',
+    '5',
+    '0',
+    '5',
+    '1',
+    '5',
+    '2',
+    '5',
+    '3',
+    '5',
+    '4',
+    '5',
+    '5',
+    '5',
+    '6',
+    '5',
+    '7',
+    '5',
+    '8',
+    '5',
+    '9',
+    '6',
+    '0',
+    '6',
+    '1',
+    '6',
+    '2',
+    '6',
+    '3',
+    '6',
+    '4',
+    '6',
+    '5',
+    '6',
+    '6',
+    '6',
+    '7',
+    '6',
+    '8',
+    '6',
+    '9',
+    '7',
+    '0',
+    '7',
+    '1',
+    '7',
+    '2',
+    '7',
+    '3',
+    '7',
+    '4',
+    '7',
+    '5',
+    '7',
+    '6',
+    '7',
+    '7',
+    '7',
+    '8',
+    '7',
+    '9',
+    '8',
+    '0',
+    '8',
+    '1',
+    '8',
+    '2',
+    '8',
+    '3',
+    '8',
+    '4',
+    '8',
+    '5',
+    '8',
+    '6',
+    '8',
+    '7',
+    '8',
+    '8',
+    '8',
+    '9',
+    '9',
+    '0',
+    '9',
+    '1',
+    '9',
+    '2',
+    '9',
+    '3',
+    '9',
+    '4',
+    '9',
+    '5',
+    '9',
+    '6',
+    '9',
+    '7',
+    '9',
+    '8',
+    '9',
+    '9',
 };
 
-typedef struct InkBigInt
+static inline uint32_t pow5Bits(uint32_t E)
 {
-        uint32_t Limbs[INK_BIGINT_MAX_LIMBS];
-        size_t Length;
-} InkBigInt;
-
-static void bigZero(InkBigInt* Value)
-{
-    Value->Length = 0U;
+    return ((E * 1217359U) >> 19U) + 1U;
 }
 
-static void bigSetU64(InkBigInt* Out, uint64_t Value)
+static inline uint32_t log10Pow2(uint32_t E)
 {
-    if (Value == 0U)
+    return (E * 78913U) >> 18U;
+}
+
+static inline uint32_t log10Pow5(uint32_t E)
+{
+    return (E * 732923U) >> 20U;
+}
+
+static inline uint64_t mulShift64(uint64_t M, const uint64_t Mul[2], uint32_t Shift)
+{
+    uint64_t Hi0 = 0ULL;
+    uint64_t Hi1 = 0ULL;
+    (void)inkMulU64Wide(M, Mul[0], &Hi0);
+    const uint64_t Lo1 = inkMulU64Wide(M, Mul[1], &Hi1);
+    const uint64_t Sum = Hi0 + Lo1;
+    const uint64_t Top = Hi1 + (Sum < Hi0 ? 1ULL : 0ULL);
+    const uint32_t S = Shift - 64U;
+    if (S >= 64U)
     {
-        Out->Length = 0U;
-        return;
+        return Top >> (S - 64U);
     }
-    Out->Limbs[0] = (uint32_t)(Value & 0xFFFFFFFFULL);
-    if (Value > 0xFFFFFFFFULL)
+    if (S == 0U)
     {
-        Out->Limbs[1] = (uint32_t)(Value >> 32U);
-        Out->Length = 2U;
+        return Sum;
+    }
+    return (Sum >> S) | (Top << (64U - S));
+}
+
+static inline bool multipleOfPowerOf5(uint64_t Value, uint32_t P)
+{
+    uint32_t Count = 0U;
+    while (Count < P && (Value % 5ULL) == 0ULL)
+    {
+        Value /= 5ULL;
+        ++Count;
+    }
+    return Count >= P;
+}
+
+static inline size_t formatU64Digits(uint64_t Value, char* Out)
+{
+    char Tmp[24];
+    size_t Pos = sizeof(Tmp);
+    while (Value >= 100ULL)
+    {
+        const uint32_t Rem = (uint32_t)(Value % 100ULL);
+        Value /= 100ULL;
+        Pos -= 2U;
+        Tmp[Pos] = DigitPairs[Rem * 2U];
+        Tmp[Pos + 1U] = DigitPairs[Rem * 2U + 1U];
+    }
+    if (Value >= 10ULL)
+    {
+        const uint32_t Rem = (uint32_t)Value;
+        Pos -= 2U;
+        Tmp[Pos] = DigitPairs[Rem * 2U];
+        Tmp[Pos + 1U] = DigitPairs[Rem * 2U + 1U];
     }
     else
     {
-        Out->Length = 1U;
+        Tmp[--Pos] = (char)('0' + (uint32_t)Value);
     }
-}
-
-static void bigTrim(InkBigInt* Value)
-{
-    while (Value->Length > 0U && Value->Limbs[Value->Length - 1U] == 0U)
-    {
-        --Value->Length;
-    }
-}
-
-static int bigCmp(const InkBigInt* Left, const InkBigInt* Right)
-{
-    if (Left->Length != Right->Length)
-    {
-        return Left->Length < Right->Length ? -1 : 1;
-    }
-    for (size_t I = Left->Length; I > 0U; --I)
-    {
-        const uint32_t A = Left->Limbs[I - 1U];
-        const uint32_t B = Right->Limbs[I - 1U];
-        if (A != B)
-        {
-            return A < B ? -1 : 1;
-        }
-    }
-    return 0;
-}
-
-static void bigAdd(InkBigInt* Out, const InkBigInt* Left, const InkBigInt* Right)
-{
-    const size_t MaxLen = Left->Length > Right->Length ? Left->Length : Right->Length;
-    uint64_t Carry = 0U;
-    for (size_t I = 0U; I < MaxLen; ++I)
-    {
-        const uint64_t A = I < Left->Length ? (uint64_t)Left->Limbs[I] : 0ULL;
-        const uint64_t B = I < Right->Length ? (uint64_t)Right->Limbs[I] : 0ULL;
-        const uint64_t Sum = A + B + Carry;
-        Out->Limbs[I] = (uint32_t)(Sum & 0xFFFFFFFFULL);
-        Carry = Sum >> 32U;
-    }
-    Out->Length = MaxLen;
-    if (Carry != 0U)
-    {
-        if (Out->Length >= INK_BIGINT_MAX_LIMBS)
-        {
-            __ink_trap(INK_TRAP_CAPACITY_OVERFLOW);
-        }
-        Out->Limbs[Out->Length++] = (uint32_t)Carry;
-    }
-    bigTrim(Out);
-}
-
-static void bigSubInPlace(InkBigInt* Left, const InkBigInt* Right)
-{
-    uint64_t Borrow = 0U;
-    for (size_t I = 0U; I < Left->Length; ++I)
-    {
-        const uint64_t A = (uint64_t)Left->Limbs[I];
-        const uint64_t B = (I < Right->Length ? (uint64_t)Right->Limbs[I] : 0ULL) + Borrow;
-        if (A >= B)
-        {
-            Left->Limbs[I] = (uint32_t)(A - B);
-            Borrow = 0U;
-        }
-        else
-        {
-            Left->Limbs[I] = (uint32_t)((1ULL << 32U) + A - B);
-            Borrow = 1U;
-        }
-    }
-    bigTrim(Left);
-}
-
-static void bigMulU32(InkBigInt* Value, uint32_t Factor)
-{
-    if (Value->Length == 0U || Factor == 1U)
-    {
-        return;
-    }
-    if (Factor == 0U)
-    {
-        bigZero(Value);
-        return;
-    }
-    uint64_t Carry = 0U;
-    for (size_t I = 0U; I < Value->Length; ++I)
-    {
-        const uint64_t Prod = (uint64_t)Value->Limbs[I] * (uint64_t)Factor + Carry;
-        Value->Limbs[I] = (uint32_t)(Prod & 0xFFFFFFFFULL);
-        Carry = Prod >> 32U;
-    }
-    if (Carry != 0U)
-    {
-        if (Value->Length >= INK_BIGINT_MAX_LIMBS)
-        {
-            __ink_trap(INK_TRAP_CAPACITY_OVERFLOW);
-        }
-        Value->Limbs[Value->Length++] = (uint32_t)Carry;
-    }
-}
-
-static void bigShiftLeft(InkBigInt* Value, uint32_t Shift)
-{
-    if (Value->Length == 0U || Shift == 0U)
-    {
-        return;
-    }
-    const size_t WordShift = (size_t)(Shift / 32U);
-    const uint32_t BitShift = Shift % 32U;
-    const size_t OldLen = Value->Length;
-    const size_t MaxRequired = OldLen + WordShift + (BitShift != 0U ? 1U : 0U);
-    if (WordShift >= INK_BIGINT_MAX_LIMBS || MaxRequired > INK_BIGINT_MAX_LIMBS)
-    {
-        __ink_trap(INK_TRAP_CAPACITY_OVERFLOW);
-    }
-    if (BitShift == 0U)
-    {
-        for (size_t I = OldLen; I > 0U; --I)
-        {
-            Value->Limbs[I - 1U + WordShift] = Value->Limbs[I - 1U];
-        }
-        for (size_t I = 0U; I < WordShift; ++I)
-        {
-            Value->Limbs[I] = 0U;
-        }
-        Value->Length = OldLen + WordShift;
-        return;
-    }
-    bool HasExtra = false;
-    for (size_t I = OldLen; I > 0U; --I)
-    {
-        const uint32_t Cur = Value->Limbs[I - 1U];
-        const uint32_t High = Cur >> (32U - BitShift);
-        if (I == OldLen && High != 0U)
-        {
-            Value->Limbs[OldLen + WordShift] = High;
-            HasExtra = true;
-        }
-        else if (I < OldLen)
-        {
-            Value->Limbs[I + WordShift] |= High;
-        }
-        Value->Limbs[I - 1U + WordShift] = Cur << BitShift;
-    }
-    for (size_t I = 0U; I < WordShift; ++I)
-    {
-        Value->Limbs[I] = 0U;
-    }
-    Value->Length = OldLen + WordShift + (HasExtra ? 1U : 0U);
-    bigTrim(Value);
-}
-
-static void bigMulPow10(InkBigInt* Value, uint32_t Exp10)
-{
-    while (Exp10 >= 9U)
-    {
-        bigMulU32(Value, 1000000000U);
-        Exp10 -= 9U;
-    }
-    static const uint32_t Pow10Table[9] = {
-        1U,
-        10U,
-        100U,
-        1000U,
-        10000U,
-        100000U,
-        1000000U,
-        10000000U,
-        100000000U,
-    };
-    if (Exp10 > 0U)
-    {
-        bigMulU32(Value, Pow10Table[Exp10]);
-    }
-}
-
-static int bitLengthU64(uint64_t Value)
-{
-    int Bits = 0;
-    while (Value != 0U)
-    {
-        Value >>= 1U;
-        ++Bits;
-    }
-    return Bits;
-}
-
-// Integer approximation of floor(HighBit * log10(2)) within [-1, +1], avoiding <math.h>.
-static int32_t estimateFloorLog10Pow2(int32_t HighBit)
-{
-    // log10(2) * 2^20 = 315652.8287... -> use 315653.
-    const int64_t Scaled = (int64_t)HighBit * 315653LL;
-    return (int32_t)(Scaled >= 0 ? (Scaled >> 20) : -((-Scaled + ((1LL << 20) - 1LL)) >> 20));
-}
-
-static uint32_t bigDivDigit(InkBigInt* Numerator, const InkBigInt* Denominator)
-{
-    uint32_t Digit = 0U;
-    while (bigCmp(Numerator, Denominator) >= 0)
-    {
-        bigSubInPlace(Numerator, Denominator);
-        ++Digit;
-    }
-    return Digit;
+    const size_t Len = sizeof(Tmp) - Pos;
+    memcpy(Out, Tmp + Pos, Len);
+    return Len;
 }
 
 static size_t formatSignedI32(char* Out, int32_t Value)
@@ -258,170 +297,201 @@ static size_t formatSignedI32(char* Out, int32_t Value)
     {
         Mag = (uint32_t)Value;
     }
-    char Tmp[16];
-    size_t Len = 0U;
-    do
-    {
-        Tmp[Len++] = (char)('0' + (Mag % 10U));
-        Mag /= 10U;
-    } while (Mag > 0U);
-    while (Len > 0U)
-    {
-        Out[Pos++] = Tmp[--Len];
-    }
+    Pos += formatU64Digits((uint64_t)Mag, Out + Pos);
     return Pos;
 }
 
-static void dragon4Shortest(uint64_t Mantissa, int32_t BinaryExp, bool LowerBoundaryCloser, char* OutDigits, size_t OutDigitsCap, size_t* OutDigitCount, int32_t* OutLeadExp)
+static void ryuShortest(uint64_t IeeeMant, uint32_t IeeeExp, uint32_t MantBits, int32_t ExpBias, char* OutDigits, size_t* OutDigitCount, int32_t* OutLeadExp)
 {
-    InkBigInt R;
-    InkBigInt S;
-    InkBigInt MPlus;
-    InkBigInt MMinus;
-
-    if (BinaryExp >= 0)
+    int32_t E2 = 0;
+    uint64_t M2 = 0ULL;
+    if (IeeeExp == 0U)
     {
-        if (LowerBoundaryCloser)
-        {
-            bigSetU64(&R, Mantissa);
-            bigShiftLeft(&R, (uint32_t)(BinaryExp + 2));
-            bigSetU64(&S, 4U);
-            bigSetU64(&MPlus, 1U);
-            bigShiftLeft(&MPlus, (uint32_t)(BinaryExp + 1));
-            bigSetU64(&MMinus, 1U);
-            bigShiftLeft(&MMinus, (uint32_t)BinaryExp);
-        }
-        else
-        {
-            bigSetU64(&R, Mantissa);
-            bigShiftLeft(&R, (uint32_t)(BinaryExp + 1));
-            bigSetU64(&S, 2U);
-            bigSetU64(&MPlus, 1U);
-            bigShiftLeft(&MPlus, (uint32_t)BinaryExp);
-            MMinus = MPlus;
-        }
+        E2 = 1 - ExpBias - (int32_t)MantBits - 2;
+        M2 = IeeeMant;
     }
     else
     {
-        if (LowerBoundaryCloser)
-        {
-            bigSetU64(&R, Mantissa);
-            bigShiftLeft(&R, 2U);
-            bigSetU64(&S, 1U);
-            bigShiftLeft(&S, (uint32_t)(2 - BinaryExp));
-            bigSetU64(&MPlus, 2U);
-            bigSetU64(&MMinus, 1U);
-        }
-        else
-        {
-            bigSetU64(&R, Mantissa);
-            bigShiftLeft(&R, 1U);
-            bigSetU64(&S, 1U);
-            bigShiftLeft(&S, (uint32_t)(1 - BinaryExp));
-            bigSetU64(&MPlus, 1U);
-            bigSetU64(&MMinus, 1U);
-        }
+        E2 = (int32_t)IeeeExp - ExpBias - (int32_t)MantBits - 2;
+        M2 = (1ULL << MantBits) | IeeeMant;
     }
 
-    const bool AcceptBounds = ((Mantissa & 1ULL) == 0ULL);
-    const int32_t HighBit = BinaryExp + bitLengthU64(Mantissa) - 1;
-    int32_t K = estimateFloorLog10Pow2(HighBit) + 1;
-    if (K >= 0)
-    {
-        bigMulPow10(&S, (uint32_t)K);
-    }
-    else
-    {
-        const uint32_t NegK = (uint32_t)(-K);
-        bigMulPow10(&R, NegK);
-        bigMulPow10(&MPlus, NegK);
-        bigMulPow10(&MMinus, NegK);
-    }
+    const bool AcceptBounds = (M2 & 1ULL) == 0ULL;
+    const uint64_t Mv = 4ULL * M2;
+    const uint32_t MmShift = (IeeeMant != 0ULL || IeeeExp <= 1U) ? 1U : 0U;
 
-    for (;;)
+    uint64_t Vr = 0ULL;
+    uint64_t Vp = 0ULL;
+    uint64_t Vm = 0ULL;
+    int32_t E10 = 0;
+    bool VrIsTrailingZeros = false;
+    bool VmIsTrailingZeros = false;
+
+    if (E2 >= 0)
     {
-        InkBigInt RPlusM;
-        bigAdd(&RPlusM, &R, &MPlus);
-        const int Cmp = bigCmp(&RPlusM, &S);
-        const bool Exceeds = AcceptBounds ? (Cmp >= 0) : (Cmp > 0);
-        if (Exceeds)
+        const uint32_t Q = log10Pow2((uint32_t)E2) - (E2 > 3 ? 1U : 0U);
+        E10 = (int32_t)Q;
+        if (Q == 0U)
         {
-            bigMulU32(&S, 10U);
-            ++K;
-        }
-        else
-        {
-            InkBigInt Scaled = RPlusM;
-            bigMulU32(&Scaled, 10U);
-            const int ScaledCmp = bigCmp(&Scaled, &S);
-            const bool TooHigh = AcceptBounds ? (ScaledCmp < 0) : (ScaledCmp <= 0);
-            if (TooHigh)
+            const uint32_t Sh = (uint32_t)E2;
+            Vr = Mv << Sh;
+            Vp = (Mv + 2ULL) << Sh;
+            Vm = (Mv - 1ULL - (uint64_t)MmShift) << Sh;
+            VrIsTrailingZeros = true;
+            if (AcceptBounds)
             {
-                bigMulU32(&R, 10U);
-                bigMulU32(&MPlus, 10U);
-                bigMulU32(&MMinus, 10U);
-                --K;
+                VmIsTrailingZeros = true;
             }
             else
+            {
+                --Vp;
+            }
+        }
+        else
+        {
+            const uint32_t K = 127U + pow5Bits(Q);
+            const uint32_t Shift = (uint32_t)(-E2 + (int32_t)Q + (int32_t)K);
+            const uint64_t* Mul = InkPow5NormTable[(int32_t)(-INK_POW5_MIN_EXP) - (int32_t)Q];
+            Vr = mulShift64(Mv, Mul, Shift);
+            Vp = mulShift64(Mv + 2ULL, Mul, Shift);
+            Vm = mulShift64(Mv - 1ULL - (uint64_t)MmShift, Mul, Shift);
+            if (Q <= 21U)
+            {
+                if ((Mv % 5ULL) == 0ULL)
+                {
+                    VrIsTrailingZeros = multipleOfPowerOf5(Mv, Q);
+                }
+                else if (AcceptBounds)
+                {
+                    VmIsTrailingZeros = multipleOfPowerOf5(Mv - 1ULL - (uint64_t)MmShift, Q);
+                }
+                else
+                {
+                    Vp -= multipleOfPowerOf5(Mv + 2ULL, Q) ? 1ULL : 0ULL;
+                }
+            }
+        }
+    }
+    else
+    {
+        const uint32_t NegE2 = (uint32_t)(-E2);
+        const uint32_t Q = log10Pow5(NegE2) - (NegE2 > 1U ? 1U : 0U);
+        E10 = (int32_t)Q + E2;
+        const uint32_t I = NegE2 - Q;
+        const int32_t K = (int32_t)pow5Bits(I) - 128;
+        const uint32_t Shift = (uint32_t)((int32_t)Q - K);
+        const uint64_t* Mul = InkPow5NormTable[(int32_t)(-INK_POW5_MIN_EXP) + (int32_t)I];
+        Vr = mulShift64(Mv, Mul, Shift);
+        Vp = mulShift64(Mv + 2ULL, Mul, Shift);
+        Vm = mulShift64(Mv - 1ULL - (uint64_t)MmShift, Mul, Shift);
+        if (Q <= 1U)
+        {
+            VrIsTrailingZeros = true;
+            if (AcceptBounds)
+            {
+                VmIsTrailingZeros = (MmShift == 1U);
+            }
+            else
+            {
+                --Vp;
+            }
+        }
+        else if (Q < 63U)
+        {
+            VrIsTrailingZeros = (Mv & ((1ULL << (Q - 1U)) - 1ULL)) == 0ULL;
+        }
+    }
+
+    uint32_t LastRemovedDigit = 0U;
+    uint64_t Output = 0ULL;
+    if (VmIsTrailingZeros || VrIsTrailingZeros)
+    {
+        for (;;)
+        {
+            const uint64_t VpDiv10 = Vp / 10ULL;
+            const uint64_t VmDiv10 = Vm / 10ULL;
+            if (VpDiv10 <= VmDiv10)
             {
                 break;
             }
+            const uint32_t VmMod10 = (uint32_t)(Vm - VmDiv10 * 10ULL);
+            const uint64_t VrDiv10 = Vr / 10ULL;
+            const uint32_t VrMod10 = (uint32_t)(Vr - VrDiv10 * 10ULL);
+            VmIsTrailingZeros &= (VmMod10 == 0U);
+            VrIsTrailingZeros &= (LastRemovedDigit == 0U);
+            LastRemovedDigit = VrMod10;
+            Vr = VrDiv10;
+            Vp = VpDiv10;
+            Vm = VmDiv10;
+            ++E10;
         }
+        if (VmIsTrailingZeros)
+        {
+            for (;;)
+            {
+                const uint64_t VmDiv10 = Vm / 10ULL;
+                const uint32_t VmMod10 = (uint32_t)(Vm - VmDiv10 * 10ULL);
+                if (VmMod10 != 0U)
+                {
+                    break;
+                }
+                const uint64_t VpDiv10 = Vp / 10ULL;
+                const uint64_t VrDiv10 = Vr / 10ULL;
+                const uint32_t VrMod10 = (uint32_t)(Vr - VrDiv10 * 10ULL);
+                VrIsTrailingZeros &= (LastRemovedDigit == 0U);
+                LastRemovedDigit = VrMod10;
+                Vr = VrDiv10;
+                Vp = VpDiv10;
+                Vm = VmDiv10;
+                ++E10;
+            }
+        }
+        if (VrIsTrailingZeros && LastRemovedDigit == 5U && (Vr & 1ULL) == 0ULL)
+        {
+            LastRemovedDigit = 4U;
+        }
+        Output = Vr + (((Vr == Vm && (!AcceptBounds || !VmIsTrailingZeros)) || LastRemovedDigit >= 5U) ? 1ULL : 0ULL);
     }
-
-    *OutLeadExp = K - 1;
-    size_t Count = 0U;
-    for (;;)
+    else
     {
-        if (Count >= OutDigitsCap)
+        while (Vp / 100ULL > Vm / 100ULL)
         {
-            __ink_trap(INK_TRAP_CAPACITY_OVERFLOW);
+            const uint64_t VpDiv100 = Vp / 100ULL;
+            const uint64_t VmDiv100 = Vm / 100ULL;
+            const uint64_t VrDiv100 = Vr / 100ULL;
+            LastRemovedDigit = (uint32_t)((Vr - VrDiv100 * 100ULL) / 10ULL);
+            Vr = VrDiv100;
+            Vp = VpDiv100;
+            Vm = VmDiv100;
+            E10 += 2;
         }
-        bigMulU32(&R, 10U);
-        bigMulU32(&MPlus, 10U);
-        bigMulU32(&MMinus, 10U);
-        const uint32_t Digit = bigDivDigit(&R, &S);
-
-        const int LowCmp = bigCmp(&R, &MMinus);
-        const bool Low = AcceptBounds ? (LowCmp <= 0) : (LowCmp < 0);
-
-        InkBigInt RPlusM;
-        bigAdd(&RPlusM, &R, &MPlus);
-        const int HighCmp = bigCmp(&RPlusM, &S);
-        const bool High = AcceptBounds ? (HighCmp >= 0) : (HighCmp > 0);
-
-        if (Low && !High)
+        for (;;)
         {
-            OutDigits[Count++] = (char)('0' + Digit);
-            break;
-        }
-        if (!Low && High)
-        {
-            OutDigits[Count++] = (char)('0' + Digit + 1U);
-            break;
-        }
-        if (Low && High)
-        {
-            InkBigInt TwoR = R;
-            bigShiftLeft(&TwoR, 1U);
-            const int MidCmp = bigCmp(&TwoR, &S);
-            if (MidCmp < 0)
+            const uint64_t VpDiv10 = Vp / 10ULL;
+            const uint64_t VmDiv10 = Vm / 10ULL;
+            if (VpDiv10 <= VmDiv10)
             {
-                OutDigits[Count++] = (char)('0' + Digit);
+                break;
             }
-            else if (MidCmp > 0)
-            {
-                OutDigits[Count++] = (char)('0' + Digit + 1U);
-            }
-            else
-            {
-                OutDigits[Count++] = (char)('0' + ((Digit & 1U) == 0U ? Digit : Digit + 1U));
-            }
-            break;
+            const uint64_t VrDiv10 = Vr / 10ULL;
+            LastRemovedDigit = (uint32_t)(Vr - VrDiv10 * 10ULL);
+            Vr = VrDiv10;
+            Vp = VpDiv10;
+            Vm = VmDiv10;
+            ++E10;
         }
-        OutDigits[Count++] = (char)('0' + Digit);
+        Output = Vr + ((Vr == Vm || LastRemovedDigit >= 5U) ? 1ULL : 0ULL);
     }
+
+    while (Output >= 10ULL && (Output % 10ULL) == 0ULL)
+    {
+        Output /= 10ULL;
+        ++E10;
+    }
+
+    const size_t Count = formatU64Digits(Output, OutDigits);
     *OutDigitCount = Count;
+    *OutLeadExp = E10 + (int32_t)Count - 1;
 }
 
 static void storeStaticFormattedString(InkString* Out, const char* StaticLiteral, size_t Length)
@@ -491,59 +561,6 @@ static void formatDecimalDigits(InkString* Out, bool Negative, double Magnitude,
     __ink_string_from_utf8(Out, (const uint8_t*)Buf, Pos);
 }
 
-static void formatIeeeFloat(InkString* Out, bool Negative, uint32_t RawExp, uint32_t ExpAllOnes, uint64_t RawFrac, int32_t ExpBias, uint32_t FracBits, double AbsValue)
-{
-    if (RawExp == ExpAllOnes)
-    {
-        if (RawFrac != 0U)
-        {
-            storeStaticFormattedString(Out, "NaN", 3U);
-        }
-        else if (Negative)
-        {
-            storeStaticFormattedString(Out, "-inf", 4U);
-        }
-        else
-        {
-            storeStaticFormattedString(Out, "inf", 3U);
-        }
-        return;
-    }
-    if (RawExp == 0U && RawFrac == 0U)
-    {
-        if (Negative)
-        {
-            storeStaticFormattedString(Out, "-0.0", 4U);
-        }
-        else
-        {
-            storeStaticFormattedString(Out, "0.0", 3U);
-        }
-        return;
-    }
-
-    uint64_t Mantissa = 0U;
-    int32_t BinaryExp = 0;
-    bool LowerCloser = false;
-    if (RawExp == 0U)
-    {
-        Mantissa = RawFrac;
-        BinaryExp = 1 - ExpBias - (int32_t)FracBits;
-    }
-    else
-    {
-        Mantissa = ((uint64_t)1U << FracBits) | RawFrac;
-        BinaryExp = (int32_t)RawExp - ExpBias - (int32_t)FracBits;
-        LowerCloser = (RawFrac == 0U && RawExp > 1U);
-    }
-
-    char Digits[32];
-    size_t DigitCount = 0U;
-    int32_t LeadExp = 0;
-    dragon4Shortest(Mantissa, BinaryExp, LowerCloser, Digits, sizeof(Digits), &DigitCount, &LeadExp);
-    formatDecimalDigits(Out, Negative, AbsValue, Digits, DigitCount, LeadExp);
-}
-
 void __ink_f32_to_string(InkString* Out, float Value)
 {
     if (Out == NULL)
@@ -552,10 +569,36 @@ void __ink_f32_to_string(InkString* Out, float Value)
     }
     uint32_t Bits = 0U;
     memcpy(&Bits, &Value, sizeof(Bits));
+    const bool Negative = (Bits >> 31U) != 0U;
+    const uint32_t RawExp = (Bits >> 23U) & 0xFFU;
+    const uint32_t RawFrac = Bits & 0x7FFFFFU;
+    // Check special values before converting to double so signaling NaNs never raise FE_INVALID.
+    if (RawExp == 0xFFU)
+    {
+        if (RawFrac != 0U)
+        {
+            storeStaticFormattedString(Out, "NaN", 3U);
+        }
+        else
+        {
+            storeStaticFormattedString(Out, Negative ? "-inf" : "inf", Negative ? 4U : 3U);
+        }
+        return;
+    }
+    if (RawExp == 0U && RawFrac == 0U)
+    {
+        storeStaticFormattedString(Out, Negative ? "-0.0" : "0.0", Negative ? 4U : 3U);
+        return;
+    }
     const uint32_t AbsBits = Bits & 0x7FFFFFFFU;
     float AbsF32 = 0.0F;
     memcpy(&AbsF32, &AbsBits, sizeof(AbsF32));
-    formatIeeeFloat(Out, (Bits >> 31U) != 0U, (Bits >> 23U) & 0xFFU, 0xFFU, (uint64_t)(Bits & 0x7FFFFFU), 127, 23U, (double)AbsF32);
+
+    char Digits[32];
+    size_t DigitCount = 0U;
+    int32_t LeadExp = 0;
+    ryuShortest((uint64_t)RawFrac, RawExp, 23U, 127, Digits, &DigitCount, &LeadExp);
+    formatDecimalDigits(Out, Negative, (double)AbsF32, Digits, DigitCount, LeadExp);
 }
 
 void __ink_f64_to_string(InkString* Out, double Value)
@@ -566,46 +609,440 @@ void __ink_f64_to_string(InkString* Out, double Value)
     }
     uint64_t Bits = 0U;
     memcpy(&Bits, &Value, sizeof(Bits));
+    const bool Negative = (Bits >> 63U) != 0U;
+    const uint32_t RawExp = (uint32_t)((Bits >> 52U) & 0x7FFU);
+    const uint64_t RawFrac = Bits & 0xFFFFFFFFFFFFFULL;
+    if (RawExp == 0x7FFU)
+    {
+        if (RawFrac != 0ULL)
+        {
+            storeStaticFormattedString(Out, "NaN", 3U);
+        }
+        else
+        {
+            storeStaticFormattedString(Out, Negative ? "-inf" : "inf", Negative ? 4U : 3U);
+        }
+        return;
+    }
+    if (RawExp == 0U && RawFrac == 0ULL)
+    {
+        storeStaticFormattedString(Out, Negative ? "-0.0" : "0.0", Negative ? 4U : 3U);
+        return;
+    }
     const uint64_t AbsBits = Bits & 0x7FFFFFFFFFFFFFFFULL;
     double AbsF64 = 0.0;
     memcpy(&AbsF64, &AbsBits, sizeof(AbsF64));
-    formatIeeeFloat(Out, (Bits >> 63U) != 0U, (uint32_t)((Bits >> 52U) & 0x7FFU), 0x7FFU, Bits & 0xFFFFFFFFFFFFFULL, 1023, 52U, AbsF64);
+
+    char Digits[32];
+    size_t DigitCount = 0U;
+    int32_t LeadExp = 0;
+    ryuShortest(RawFrac, RawExp, 52U, 1023, Digits, &DigitCount, &LeadExp);
+    formatDecimalDigits(Out, Negative, AbsF64, Digits, DigitCount, LeadExp);
 }
 
-static void emitFixedZero(InkString* Out, bool Negative, size_t Precision)
+// ============================================================================
+// Zero-allocation exact fixed-point f64 formatter (__ink_f64_to_fixed_buf)
+// ============================================================================
+
+typedef struct FixedOutWriter
 {
-    const size_t SignLen = Negative ? 1U : 0U;
-    const size_t DotLen = Precision > 0U ? 1U : 0U;
-    if (Precision > (INK_STRING_STATIC_TAG - 1U) - (SignLen + 1U + DotLen))
+        uint8_t* Buf;
+        size_t Cap;
+        size_t Len;
+} FixedOutWriter;
+
+static inline void fixedWriteByte(FixedOutWriter* W, uint8_t Ch)
+{
+    if (W->Buf != NULL && W->Len < W->Cap)
     {
-        __ink_trap(INK_TRAP_OUT_OF_MEMORY);
+        W->Buf[W->Len] = Ch;
     }
-    const size_t Total = SignLen + 1U + DotLen + Precision;
-    uint8_t* Buf = (uint8_t*)__ink_heap_alloc(Total + 1U, 1U);
-    size_t Pos = 0U;
+    ++W->Len;
+}
+
+static inline void fixedWriteSlice(FixedOutWriter* W, const char* Src, size_t Count)
+{
+    if (Count == 0U)
+    {
+        return;
+    }
+    if (W->Buf != NULL && W->Len < W->Cap)
+    {
+        const size_t Avail = W->Cap - W->Len;
+        const size_t Copy = Count < Avail ? Count : Avail;
+        memcpy(W->Buf + W->Len, Src, Copy);
+    }
+    W->Len += Count;
+}
+
+static inline void fixedWriteZeros(FixedOutWriter* W, size_t Count)
+{
+    if (Count == 0U)
+    {
+        return;
+    }
+    if (W->Buf != NULL && W->Len < W->Cap)
+    {
+        const size_t Avail = W->Cap - W->Len;
+        const size_t Fill = Count < Avail ? Count : Avail;
+        memset(W->Buf + W->Len, '0', Fill);
+    }
+    W->Len += Count;
+}
+
+static size_t emitFixedZeroBuf(FixedOutWriter* W, bool Negative, size_t Precision)
+{
     if (Negative)
     {
-        Buf[Pos++] = (uint8_t)'-';
+        fixedWriteByte(W, (uint8_t)'-');
     }
-    Buf[Pos++] = (uint8_t)'0';
+    fixedWriteByte(W, (uint8_t)'0');
     if (Precision > 0U)
     {
-        Buf[Pos++] = (uint8_t)'.';
-        memset(Buf + Pos, '0', Precision);
-        Pos += Precision;
+        fixedWriteByte(W, (uint8_t)'.');
+        fixedWriteZeros(W, Precision);
     }
-    Buf[Pos] = 0U;
-    Out->ptr = Buf;
-    Out->tagged_len = Total;
+    return W->Len;
 }
 
-static void formatF64FixedString(InkString* Out, double Value, size_t Precision)
+// Fast exact path for moderate integers and common fixed-point values (0 BigInts, 0 heap allocs).
+static bool tryFormatFixedFast(FixedOutWriter* W, bool Negative, uint64_t Mantissa, int32_t BinaryExp, size_t Precision)
 {
-    if (Out == NULL)
+    // Case 1: Exact integer <= 2^64 - 1 (BinaryExp in [0, 11] since Mantissa < 2^53).
+    if (BinaryExp >= 0 && BinaryExp <= 11)
     {
-        __ink_trap(INK_TRAP_NULL_DEREF);
+        const uint64_t IntVal = Mantissa << (uint32_t)BinaryExp;
+        char IntBuf[24];
+        const size_t IntLen = formatU64Digits(IntVal, IntBuf);
+        if (Negative)
+        {
+            fixedWriteByte(W, (uint8_t)'-');
+        }
+        fixedWriteSlice(W, IntBuf, IntLen);
+        if (Precision > 0U)
+        {
+            fixedWriteByte(W, (uint8_t)'.');
+            fixedWriteZeros(W, Precision);
+        }
+        return true;
     }
-    uint64_t Bits = 0U;
+
+    // Case 2: Exact fractional binary64 where Mantissa * 5^Precision fits cleanly in 128 bits.
+    // 5^15 = 30517578125 < 2^35, Mantissa < 2^53 => product < 2^88, easily fits in 128 bits!
+    if (BinaryExp < 0 && BinaryExp >= -60 && Precision <= 15U)
+    {
+        static const uint64_t Pow5Small[16] = {
+            1ULL,
+            5ULL,
+            25ULL,
+            125ULL,
+            625ULL,
+            3125ULL,
+            15625ULL,
+            78125ULL,
+            390625ULL,
+            1953125ULL,
+            9765625ULL,
+            48828125ULL,
+            244140625ULL,
+            1220703125ULL,
+            6103515625ULL,
+            30517578125ULL,
+        };
+        const int32_t Shift = -BinaryExp - (int32_t)Precision;
+        uint64_t ProdHi = 0ULL;
+        const uint64_t ProdLo = inkMulU64Wide(Mantissa, Pow5Small[Precision], &ProdHi);
+        uint64_t Scaled = 0ULL;
+        if (Shift <= 0)
+        {
+            const uint32_t Lsh = (uint32_t)(-Shift);
+            // Only take fast path when shifted scaled integer fits in uint64_t (< 2^64).
+            if (ProdHi != 0ULL || Lsh >= 64U || (Lsh > 0U && (ProdLo >> (64U - Lsh)) != 0ULL))
+            {
+                return false;
+            }
+            Scaled = ProdLo << Lsh;
+        }
+        else if (Shift < 64)
+        {
+            const uint32_t S = (uint32_t)Shift;
+            if ((ProdHi >> S) != 0ULL)
+            {
+                return false;
+            }
+            const uint64_t Quot = (ProdLo >> S) | (ProdHi << (64U - S));
+            const uint64_t Half = 1ULL << (S - 1U);
+            const uint64_t Rem = ProdLo & ((1ULL << S) - 1ULL);
+            const bool RoundUp = (Rem > Half) || (Rem == Half && (Quot & 1ULL) != 0ULL);
+            if (RoundUp && Quot == UINT64_MAX)
+            {
+                return false;
+            }
+            Scaled = Quot + (RoundUp ? 1ULL : 0ULL);
+        }
+        else if (Shift == 64)
+        {
+            const uint64_t Quot = ProdHi;
+            const uint64_t Half = 1ULL << 63U;
+            const bool RoundUp = (ProdLo > Half) || (ProdLo == Half && (Quot & 1ULL) != 0ULL);
+            if (RoundUp && Quot == UINT64_MAX)
+            {
+                return false;
+            }
+            Scaled = Quot + (RoundUp ? 1ULL : 0ULL);
+        }
+        else
+        {
+            // Shift > 64: Quot = ProdHi >> (Shift - 64)
+            const uint32_t S = (uint32_t)(Shift - 64);
+            if (S >= 64U)
+            {
+                return emitFixedZeroBuf(W, Negative, Precision), true;
+            }
+            const uint64_t Quot = ProdHi >> S;
+            const uint64_t HalfHi = 1ULL << (S - 1U);
+            const uint64_t RemHi = ProdHi & ((1ULL << S) - 1ULL);
+            const bool RoundUp = (RemHi > HalfHi) || (RemHi == HalfHi && (ProdLo != 0ULL || (Quot & 1ULL) != 0ULL));
+            Scaled = Quot + (RoundUp ? 1ULL : 0ULL);
+        }
+
+        char Raw[24];
+        const size_t RawLen = formatU64Digits(Scaled, Raw);
+        if (Negative)
+        {
+            fixedWriteByte(W, (uint8_t)'-');
+        }
+        if (Precision == 0U)
+        {
+            fixedWriteSlice(W, Raw, RawLen);
+            return true;
+        }
+        if (RawLen <= Precision)
+        {
+            fixedWriteByte(W, (uint8_t)'0');
+            fixedWriteByte(W, (uint8_t)'.');
+            fixedWriteZeros(W, Precision - RawLen);
+            fixedWriteSlice(W, Raw, RawLen);
+        }
+        else
+        {
+            const size_t IntLen = RawLen - Precision;
+            fixedWriteSlice(W, Raw, IntLen);
+            fixedWriteByte(W, (uint8_t)'.');
+            fixedWriteSlice(W, Raw + IntLen, Precision);
+        }
+        return true;
+    }
+
+    return false;
+}
+
+// Stack-only exact BigInt fallback for extreme exponents or Precision > 15 (0 heap allocations).
+enum
+{
+    INK_BIGINT_MAX_LIMBS = 64,
+    INK_MAX_EXACT_F64_SIG_DIGITS = 1152,
+};
+
+typedef struct InkBigInt
+{
+        uint32_t Limbs[INK_BIGINT_MAX_LIMBS];
+        size_t Length;
+} InkBigInt;
+
+static void bigSetU64(InkBigInt* Out, uint64_t Value)
+{
+    if (Value == 0ULL)
+    {
+        Out->Length = 0U;
+        return;
+    }
+    Out->Limbs[0] = (uint32_t)(Value & 0xFFFFFFFFULL);
+    if (Value > 0xFFFFFFFFULL)
+    {
+        Out->Limbs[1] = (uint32_t)(Value >> 32U);
+        Out->Length = 2U;
+    }
+    else
+    {
+        Out->Length = 1U;
+    }
+}
+
+static void bigTrim(InkBigInt* Value)
+{
+    while (Value->Length > 0U && Value->Limbs[Value->Length - 1U] == 0U)
+    {
+        --Value->Length;
+    }
+}
+
+static void bigCopy(InkBigInt* Dst, const InkBigInt* Src)
+{
+    Dst->Length = Src->Length;
+    if (Src->Length > 0U)
+    {
+        memcpy(Dst->Limbs, Src->Limbs, Src->Length * sizeof(uint32_t));
+    }
+}
+
+static int bigCmp(const InkBigInt* Left, const InkBigInt* Right)
+{
+    if (Left->Length != Right->Length)
+    {
+        return Left->Length < Right->Length ? -1 : 1;
+    }
+    for (size_t I = Left->Length; I > 0U; --I)
+    {
+        const uint32_t A = Left->Limbs[I - 1U];
+        const uint32_t B = Right->Limbs[I - 1U];
+        if (A != B)
+        {
+            return A < B ? -1 : 1;
+        }
+    }
+    return 0;
+}
+
+static void bigSubInPlace(InkBigInt* Left, const InkBigInt* Right)
+{
+    uint64_t Borrow = 0ULL;
+    for (size_t I = 0U; I < Left->Length; ++I)
+    {
+        const uint64_t A = (uint64_t)Left->Limbs[I];
+        const uint64_t B = (I < Right->Length ? (uint64_t)Right->Limbs[I] : 0ULL) + Borrow;
+        if (A >= B)
+        {
+            Left->Limbs[I] = (uint32_t)(A - B);
+            Borrow = 0ULL;
+        }
+        else
+        {
+            Left->Limbs[I] = (uint32_t)((1ULL << 32U) + A - B);
+            Borrow = 1ULL;
+        }
+    }
+    bigTrim(Left);
+}
+
+static void bigMulU32(InkBigInt* Value, uint32_t Factor)
+{
+    if (Value->Length == 0U || Factor == 1U)
+    {
+        return;
+    }
+    if (Factor == 0U)
+    {
+        Value->Length = 0U;
+        return;
+    }
+    uint64_t Carry = 0ULL;
+    for (size_t I = 0U; I < Value->Length; ++I)
+    {
+        const uint64_t Prod = (uint64_t)Value->Limbs[I] * (uint64_t)Factor + Carry;
+        Value->Limbs[I] = (uint32_t)(Prod & 0xFFFFFFFFULL);
+        Carry = Prod >> 32U;
+    }
+    if (Carry != 0ULL)
+    {
+        if (Value->Length >= INK_BIGINT_MAX_LIMBS)
+        {
+            __ink_trap(INK_TRAP_CAPACITY_OVERFLOW);
+        }
+        Value->Limbs[Value->Length++] = (uint32_t)Carry;
+    }
+}
+
+static void bigShiftLeft(InkBigInt* Value, uint32_t Shift)
+{
+    if (Value->Length == 0U || Shift == 0U)
+    {
+        return;
+    }
+    const size_t WordShift = (size_t)(Shift / 32U);
+    const uint32_t BitShift = Shift % 32U;
+    const size_t OldLen = Value->Length;
+    const size_t MaxRequired = OldLen + WordShift + (BitShift != 0U ? 1U : 0U);
+    if (WordShift >= INK_BIGINT_MAX_LIMBS || MaxRequired > INK_BIGINT_MAX_LIMBS)
+    {
+        __ink_trap(INK_TRAP_CAPACITY_OVERFLOW);
+    }
+    if (BitShift == 0U)
+    {
+        for (size_t I = OldLen; I > 0U; --I)
+        {
+            Value->Limbs[I - 1U + WordShift] = Value->Limbs[I - 1U];
+        }
+        memset(Value->Limbs, 0, WordShift * sizeof(uint32_t));
+        Value->Length = OldLen + WordShift;
+        return;
+    }
+    bool HasExtra = false;
+    for (size_t I = OldLen; I > 0U; --I)
+    {
+        const uint32_t Cur = Value->Limbs[I - 1U];
+        const uint32_t High = Cur >> (32U - BitShift);
+        if (I == OldLen && High != 0U)
+        {
+            Value->Limbs[OldLen + WordShift] = High;
+            HasExtra = true;
+        }
+        else if (I < OldLen)
+        {
+            Value->Limbs[I + WordShift] |= High;
+        }
+        Value->Limbs[I - 1U + WordShift] = Cur << BitShift;
+    }
+    memset(Value->Limbs, 0, WordShift * sizeof(uint32_t));
+    Value->Length = OldLen + WordShift + (HasExtra ? 1U : 0U);
+    bigTrim(Value);
+}
+
+static void bigMulPow10(InkBigInt* Value, uint32_t Exp10)
+{
+    while (Exp10 >= 9U)
+    {
+        bigMulU32(Value, 1000000000U);
+        Exp10 -= 9U;
+    }
+    static const uint32_t Pow10Table[9] = {
+        1U,
+        10U,
+        100U,
+        1000U,
+        10000U,
+        100000U,
+        1000000U,
+        10000000U,
+        100000000U,
+    };
+    if (Exp10 > 0U)
+    {
+        bigMulU32(Value, Pow10Table[Exp10]);
+    }
+}
+
+static uint32_t bigDivDigit(InkBigInt* Numerator, const InkBigInt* Denominator)
+{
+    uint32_t Digit = 0U;
+    while (bigCmp(Numerator, Denominator) >= 0)
+    {
+        bigSubInPlace(Numerator, Denominator);
+        ++Digit;
+    }
+    return Digit;
+}
+
+static int32_t estimateFloorLog10Pow2(int32_t HighBit)
+{
+    const int64_t Scaled = (int64_t)HighBit * 315653LL;
+    return (int32_t)(Scaled >= 0 ? (Scaled >> 20) : -((-Scaled + ((1LL << 20) - 1LL)) >> 20));
+}
+
+size_t __ink_f64_to_fixed_buf(double Value, size_t Precision, uint8_t* OutBuf, size_t OutCap)
+{
+    FixedOutWriter W = {OutBuf, OutCap, 0U};
+    uint64_t Bits = 0ULL;
     memcpy(&Bits, &Value, sizeof(Bits));
     const bool Negative = (Bits >> 63U) != 0U;
     const uint32_t RawExp = (uint32_t)((Bits >> 52U) & 0x7FFU);
@@ -613,27 +1050,26 @@ static void formatF64FixedString(InkString* Out, double Value, size_t Precision)
 
     if (RawExp == 0x7FFU)
     {
-        if (RawFrac != 0U)
+        if (RawFrac != 0ULL)
         {
-            storeStaticFormattedString(Out, "NaN", 3U);
+            fixedWriteSlice(&W, "NaN", 3U);
         }
         else if (Negative)
         {
-            storeStaticFormattedString(Out, "-inf", 4U);
+            fixedWriteSlice(&W, "-inf", 4U);
         }
         else
         {
-            storeStaticFormattedString(Out, "inf", 3U);
+            fixedWriteSlice(&W, "inf", 3U);
         }
-        return;
+        return W.Len;
     }
-    if (RawExp == 0U && RawFrac == 0U)
+    if (RawExp == 0U && RawFrac == 0ULL)
     {
-        emitFixedZero(Out, Negative, Precision);
-        return;
+        return emitFixedZeroBuf(&W, Negative, Precision);
     }
 
-    uint64_t Mantissa = 0U;
+    uint64_t Mantissa = 0ULL;
     int32_t BinaryExp = 0;
     if (RawExp == 0U)
     {
@@ -642,28 +1078,31 @@ static void formatF64FixedString(InkString* Out, double Value, size_t Precision)
     }
     else
     {
-        Mantissa = ((uint64_t)1U << 52U) | RawFrac;
+        Mantissa = (1ULL << 52U) | RawFrac;
         BinaryExp = (int32_t)RawExp - 1023 - 52;
     }
 
-    // Represent exact value as R / S.
+    if (tryFormatFixedFast(&W, Negative, Mantissa, BinaryExp, Precision))
+    {
+        return W.Len;
+    }
+
     InkBigInt R;
     InkBigInt S;
     if (BinaryExp >= 0)
     {
         bigSetU64(&R, Mantissa);
         bigShiftLeft(&R, (uint32_t)BinaryExp);
-        bigSetU64(&S, 1U);
+        bigSetU64(&S, 1ULL);
     }
     else
     {
         bigSetU64(&R, Mantissa);
-        bigSetU64(&S, 1U);
+        bigSetU64(&S, 1ULL);
         bigShiftLeft(&S, (uint32_t)(-BinaryExp));
     }
 
-    // Align K so that 1 <= (R / S) * 10^(-LeadExp) < 10, where LeadExp = K - 1.
-    const int32_t HighBit = BinaryExp + bitLengthU64(Mantissa) - 1;
+    const int32_t HighBit = BinaryExp + (int32_t)(64U - inkClzU64(Mantissa)) - 1;
     int32_t K = estimateFloorLog10Pow2(HighBit) + 1;
     if (K >= 0)
     {
@@ -682,7 +1121,8 @@ static void formatF64FixedString(InkString* Out, double Value, size_t Precision)
         }
         else
         {
-            InkBigInt Scaled = R;
+            InkBigInt Scaled;
+            bigCopy(&Scaled, &R);
             bigMulU32(&Scaled, 10U);
             if (bigCmp(&Scaled, &S) < 0)
             {
@@ -697,66 +1137,46 @@ static void formatF64FixedString(InkString* Out, double Value, size_t Precision)
     }
 
     int32_t LeadExp = K - 1;
-    // If the value is strictly less than 0.5 * 10^(-Precision), it rounds to 0.
-    // Note: value >= 10^LeadExp and value < 10^(LeadExp + 1).
     if (LeadExp < 0 && Precision < (size_t)(-LeadExp - 1))
     {
-        emitFixedZero(Out, Negative, Precision);
-        return;
+        return emitFixedZeroBuf(&W, Negative, Precision);
     }
 
-    // Handle the boundary case LeadExp == -(Precision + 1), where value is in [0.1, 1.0) * 10^(-Precision).
     if (LeadExp < 0 && Precision == (size_t)(-LeadExp - 1))
     {
-        // Round up to 1 * 10^(-Precision) iff R/S > 0.5 (since preceding digit is 0, even tie rounds to 0).
-        InkBigInt TwoR = R;
+        InkBigInt TwoR;
+        bigCopy(&TwoR, &R);
         bigShiftLeft(&TwoR, 1U);
         if (bigCmp(&TwoR, &S) <= 0)
         {
-            emitFixedZero(Out, Negative, Precision);
-            return;
+            return emitFixedZeroBuf(&W, Negative, Precision);
         }
-        // Output [-]0.000...1 (or [-]1 if Precision == 0).
-        const size_t SignLen = Negative ? 1U : 0U;
-        const size_t DotLen = Precision > 0U ? 1U : 0U;
-        if (Precision > (INK_STRING_STATIC_TAG - 1U) - (SignLen + 1U + DotLen))
-        {
-            __ink_trap(INK_TRAP_OUT_OF_MEMORY);
-        }
-        const size_t Total = SignLen + 1U + DotLen + Precision;
-        uint8_t* Buf = (uint8_t*)__ink_heap_alloc(Total + 1U, 1U);
-        size_t Pos = 0U;
         if (Negative)
         {
-            Buf[Pos++] = (uint8_t)'-';
+            fixedWriteByte(&W, (uint8_t)'-');
         }
         if (Precision == 0U)
         {
-            Buf[Pos++] = (uint8_t)'1';
+            fixedWriteByte(&W, (uint8_t)'1');
         }
         else
         {
-            Buf[Pos++] = (uint8_t)'0';
-            Buf[Pos++] = (uint8_t)'.';
+            fixedWriteByte(&W, (uint8_t)'0');
+            fixedWriteByte(&W, (uint8_t)'.');
             if (Precision > 1U)
             {
-                memset(Buf + Pos, '0', Precision - 1U);
-                Pos += Precision - 1U;
+                fixedWriteZeros(&W, Precision - 1U);
             }
-            Buf[Pos++] = (uint8_t)'1';
+            fixedWriteByte(&W, (uint8_t)'1');
         }
-        Buf[Pos] = 0U;
-        Out->ptr = Buf;
-        Out->tagged_len = Total;
-        return;
+        return W.Len;
     }
 
-    // Number of significant decimal digits from LeadExp down to -Precision inclusive.
     size_t SigDigits = 0U;
     if (LeadExp >= 0)
     {
         const size_t Prefix = (size_t)LeadExp + 1U;
-        if (Prefix > INK_STRING_STATIC_TAG - 16U || Precision > INK_STRING_STATIC_TAG - 16U - Prefix)
+        if (Prefix > INK_STRING_LEN_MASK - 16U || Precision > INK_STRING_LEN_MASK - 16U - Prefix)
         {
             __ink_trap(INK_TRAP_OUT_OF_MEMORY);
         }
@@ -765,44 +1185,34 @@ static void formatF64FixedString(InkString* Out, double Value, size_t Precision)
     else
     {
         const size_t NegLead = (size_t)(-LeadExp - 1);
-        if (Precision < NegLead)
-        {
-            __ink_trap(INK_TRAP_OUT_OF_MEMORY);
-        }
         SigDigits = Precision - NegLead;
-        if (SigDigits > INK_STRING_STATIC_TAG - 16U)
+        if (SigDigits > INK_STRING_LEN_MASK - 16U)
         {
             __ink_trap(INK_TRAP_OUT_OF_MEMORY);
         }
     }
 
-    // An exact IEEE-754 f64 never has more than ~1100 non-zero significant decimal digits before remainder becomes 0.
-    char* Digits = (char*)malloc(SigDigits + 1U);
-    if (Digits == NULL)
-    {
-        __ink_trap(INK_TRAP_OUT_OF_MEMORY);
-    }
+    // Exact IEEE-754 f64 never generates > 1077 non-zero digits before R == 0; stack buffer never overflows.
+    char Digits[INK_MAX_EXACT_F64_SIG_DIGITS + 2U];
+    const size_t MaxGen = SigDigits < INK_MAX_EXACT_F64_SIG_DIGITS ? SigDigits : INK_MAX_EXACT_F64_SIG_DIGITS;
     size_t Generated = 0U;
-    while (Generated < SigDigits && R.Length > 0U)
+    while (Generated < MaxGen && R.Length > 0U)
     {
         bigMulU32(&R, 10U);
         const uint32_t D = bigDivDigit(&R, &S);
         Digits[Generated++] = (char)('0' + D);
     }
-    if (Generated < SigDigits)
+
+    if (Generated == SigDigits && R.Length > 0U)
     {
-        memset(Digits + Generated, '0', SigDigits - Generated);
-    }
-    else if (R.Length > 0U)
-    {
-        // Round half-to-even based on remaining fraction R / S vs 1/2.
-        InkBigInt TwoR = R;
+        InkBigInt TwoR;
+        bigCopy(&TwoR, &R);
         bigShiftLeft(&TwoR, 1U);
         const int Cmp = bigCmp(&TwoR, &S);
-        const bool RoundUp = (Cmp > 0) || (Cmp == 0 && ((Digits[SigDigits - 1U] - '0') & 1) != 0);
+        const bool RoundUp = (Cmp > 0) || (Cmp == 0 && ((Digits[Generated - 1U] - '0') & 1) != 0);
         if (RoundUp)
         {
-            size_t Idx = SigDigits;
+            size_t Idx = Generated;
             bool Carry = true;
             while (Idx > 0U && Carry)
             {
@@ -819,74 +1229,63 @@ static void formatF64FixedString(InkString* Out, double Value, size_t Precision)
             }
             if (Carry)
             {
-                // All 9s carried over: prepend '1' and increment LeadExp.
-                memmove(Digits + 1U, Digits, SigDigits);
+                memmove(Digits + 1U, Digits, Generated);
                 Digits[0] = '1';
+                ++Generated;
                 ++LeadExp;
             }
         }
     }
 
-    // Assemble final fixed-point string: [-]<int>[.<frac>]
-    const size_t FinalSigDigits = LeadExp >= 0 ? ((size_t)LeadExp + 1U + Precision) : (Precision - (size_t)(-LeadExp - 1));
-    const size_t SignLen = Negative ? 1U : 0U;
-    const size_t IntLen = LeadExp >= 0 ? ((size_t)LeadExp + 1U) : 1U;
-    const size_t DotLen = Precision > 0U ? 1U : 0U;
-    if (Precision > (INK_STRING_STATIC_TAG - 1U) - (SignLen + IntLen + DotLen))
-    {
-        free(Digits);
-        __ink_trap(INK_TRAP_OUT_OF_MEMORY);
-    }
-    const size_t Total = SignLen + IntLen + DotLen + Precision;
-    uint8_t* Buf = (uint8_t*)__ink_heap_alloc(Total + 1U, 1U);
-    size_t Pos = 0U;
     if (Negative)
     {
-        Buf[Pos++] = (uint8_t)'-';
+        fixedWriteByte(&W, (uint8_t)'-');
     }
     if (LeadExp >= 0)
     {
-        memcpy(Buf + Pos, Digits, IntLen);
-        Pos += IntLen;
-        if (Precision > 0U)
+        const size_t IntLen = (size_t)LeadExp + 1U;
+        if (Generated >= IntLen)
         {
-            Buf[Pos++] = (uint8_t)'.';
-            memcpy(Buf + Pos, Digits + IntLen, Precision);
-            Pos += Precision;
+            fixedWriteSlice(&W, Digits, IntLen);
+            if (Precision > 0U)
+            {
+                fixedWriteByte(&W, (uint8_t)'.');
+                const size_t FracGen = Generated - IntLen;
+                const size_t FracTake = FracGen < Precision ? FracGen : Precision;
+                fixedWriteSlice(&W, Digits + IntLen, FracTake);
+                if (Precision > FracTake)
+                {
+                    fixedWriteZeros(&W, Precision - FracTake);
+                }
+            }
+        }
+        else
+        {
+            fixedWriteSlice(&W, Digits, Generated);
+            fixedWriteZeros(&W, IntLen - Generated);
+            if (Precision > 0U)
+            {
+                fixedWriteByte(&W, (uint8_t)'.');
+                fixedWriteZeros(&W, Precision);
+            }
         }
     }
     else
     {
-        Buf[Pos++] = (uint8_t)'0';
+        fixedWriteByte(&W, (uint8_t)'0');
         if (Precision > 0U)
         {
-            Buf[Pos++] = (uint8_t)'.';
+            fixedWriteByte(&W, (uint8_t)'.');
             const size_t LeadZeros = (size_t)(-LeadExp - 1);
-            if (LeadZeros > 0U)
+            fixedWriteZeros(&W, LeadZeros);
+            const size_t RemFrac = Precision - LeadZeros;
+            const size_t Take = Generated < RemFrac ? Generated : RemFrac;
+            fixedWriteSlice(&W, Digits, Take);
+            if (RemFrac > Take)
             {
-                memset(Buf + Pos, '0', LeadZeros);
-                Pos += LeadZeros;
+                fixedWriteZeros(&W, RemFrac - Take);
             }
-            memcpy(Buf + Pos, Digits, FinalSigDigits);
-            Pos += FinalSigDigits;
         }
     }
-    Buf[Pos] = 0U;
-    free(Digits);
-    Out->ptr = Buf;
-    Out->tagged_len = Total;
-}
-
-size_t __ink_f64_to_fixed_buf(double Value, size_t Precision, uint8_t* OutBuf, size_t OutCap)
-{
-    InkString Tmp = {NULL, 0U};
-    formatF64FixedString(&Tmp, Value, Precision);
-    const size_t Len = Tmp.tagged_len & ~INK_STRING_STATIC_TAG;
-    if (OutBuf != NULL && OutCap > 0U && Len > 0U && Tmp.ptr != NULL)
-    {
-        const size_t CopyLen = Len < OutCap ? Len : OutCap;
-        memcpy(OutBuf, Tmp.ptr, CopyLen);
-    }
-    __ink_string_free(&Tmp);
-    return Len;
+    return W.Len;
 }

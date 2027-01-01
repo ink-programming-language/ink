@@ -43,11 +43,11 @@ private func rtMutexTryLock(raw: *u8) -> bool;
 #[abi("C"), linkImport("__ink_mutex_unlock")]
 private func rtMutexUnlock(raw: *u8) -> void;
 
-#[abi("C"), linkImport("__ink_rwlock_create")]
-private func rtRwLockCreate() -> *u8;
+#[abi("C"), linkImport("__ink_rwlock_init")]
+private func rtRwLockInit(raw: *u8) -> void;
 
-#[abi("C"), linkImport("__ink_rwlock_destroy")]
-private func rtRwLockDestroy(rw: *u8) -> void;
+#[abi("C"), linkImport("__ink_rwlock_destroy_inline")]
+private func rtRwLockDestroyInline(rw: *u8) -> void;
 
 #[abi("C"), linkImport("__ink_rwlock_read_lock")]
 private func rtRwLockReadLock(rw: *u8) -> void;
@@ -67,17 +67,17 @@ private func rtRwLockTryWriteLock(rw: *u8) -> bool;
 #[abi("C"), linkImport("__ink_rwlock_write_unlock")]
 private func rtRwLockWriteUnlock(rw: *u8) -> void;
 
-#[abi("C"), linkImport("__ink_condvar_create")]
-private func rtCondvarCreate() -> *u8;
+#[abi("C"), linkImport("__ink_condvar_init")]
+private func rtCondvarInit(raw: *u8) -> void;
 
-#[abi("C"), linkImport("__ink_condvar_destroy")]
-private func rtCondvarDestroy(cv: *u8) -> void;
+#[abi("C"), linkImport("__ink_condvar_destroy_inline")]
+private func rtCondvarDestroyInline(cv: *u8) -> void;
 
 #[abi("C"), linkImport("__ink_condvar_wait")]
 private func rtCondvarWait(cv: *u8, rawMutex: *u8) -> void;
 
-#[abi("C"), linkImport("__ink_condvar_wait_ms")]
-private func rtCondvarWaitMs(cv: *u8, rawMutex: *u8, millis: u64) -> bool;
+#[abi("C"), linkImport("__ink_condvar_wait_ns")]
+private func rtCondvarWaitNs(cv: *u8, rawMutex: *u8, nanos: u64) -> bool;
 
 #[abi("C"), linkImport("__ink_condvar_notify_one")]
 private func rtCondvarNotifyOne(cv: *u8) -> void;
@@ -125,6 +125,12 @@ private func rtTlsSet(key: u64, val: *u8) -> void;
 comptime {
     if (typeInfo(array[u64, 20]).size.value() != 160 || typeInfo(array[u64, 20]).align.value() != 8) {
         compileError("RawMutex inline storage ABI mismatch: expected 160 bytes with 8-byte alignment");
+    }
+    if (typeInfo(array[u64, 25]).size.value() != 200 || typeInfo(array[u64, 25]).align.value() != 8) {
+        compileError("RawRwLock inline storage ABI mismatch: expected 200 bytes with 8-byte alignment");
+    }
+    if (typeInfo(array[u64, 16]).size.value() != 128 || typeInfo(array[u64, 16]).align.value() != 8) {
+        compileError("Condvar inline storage ABI mismatch: expected 128 bytes with 8-byte alignment");
     }
 }
 
@@ -280,33 +286,33 @@ public struct Mutex {
 }
 
 // ============================================================================
-// RawRwLock & RwLock[T] — Reader-Writer Lock
+// RawRwLock & RwLock[T] — Reader-Writer Lock (zero-alloc inline storage)
 // ============================================================================
 
 #[noncopyable, nonmovable]
 public struct RawRwLock {
-    private var handle: *u8;
+    // 200 bytes, 8-byte aligned inline storage matching INK_RWLOCK_STORAGE_BYTES / INK_RWLOCK_STORAGE_ALIGN.
+    #[mutable]
+    private var storage: array[u64, 25];
 
     public func __construct__(&self) -> void {
-        self.handle = rtRwLockCreate();
+        self.storage = [0; 25];
+        rtRwLockInit(ptrCast[*u8](addrOf(self.storage)));
     }
 
     func rawHandle(&const self) -> *u8 {
-        return self.handle;
+        return ptrCast[*u8](addrOf(self.storage));
     }
 
-    public func readLock(&const self) -> void { rtRwLockReadLock(self.handle); }
-    public func tryReadLock(&const self) -> bool { return rtRwLockTryReadLock(self.handle); }
-    public func readUnlock(&const self) -> void { rtRwLockReadUnlock(self.handle); }
-    public func writeLock(&const self) -> void { rtRwLockWriteLock(self.handle); }
-    public func tryWriteLock(&const self) -> bool { return rtRwLockTryWriteLock(self.handle); }
-    public func writeUnlock(&const self) -> void { rtRwLockWriteUnlock(self.handle); }
+    public func readLock(&const self) -> void { rtRwLockReadLock(self.rawHandle()); }
+    public func tryReadLock(&const self) -> bool { return rtRwLockTryReadLock(self.rawHandle()); }
+    public func readUnlock(&const self) -> void { rtRwLockReadUnlock(self.rawHandle()); }
+    public func writeLock(&const self) -> void { rtRwLockWriteLock(self.rawHandle()); }
+    public func tryWriteLock(&const self) -> bool { return rtRwLockTryWriteLock(self.rawHandle()); }
+    public func writeUnlock(&const self) -> void { rtRwLockWriteUnlock(self.rawHandle()); }
 
     public func __deinit__(&self) -> void {
-        if (self.handle != nullptr) {
-            rtRwLockDestroy(self.handle);
-            self.handle = nullptr;
-        }
+        rtRwLockDestroyInline(ptrCast[*u8](addrOf(self.storage)));
     }
 }
 
@@ -418,97 +424,120 @@ public struct RwLock {
 }
 
 // ============================================================================
-// Condvar — Condition variable paired with RawMutexGuard
+// Condvar — Zero-alloc inline condition variable paired with RawMutexGuard
 // ============================================================================
 
 #[noncopyable, nonmovable]
 public struct Condvar {
-    private var handle: *u8;
+    // 128 bytes, 8-byte aligned inline storage matching INK_CONDVAR_STORAGE_BYTES / INK_CONDVAR_STORAGE_ALIGN.
+    #[mutable]
+    private var storage: array[u64, 16];
 
     public func __construct__(&self) -> void {
-        self.handle = rtCondvarCreate();
+        self.storage = [0; 16];
+        rtCondvarInit(ptrCast[*u8](addrOf(self.storage)));
+    }
+
+    private func rawHandle(&const self) -> *u8 {
+        return ptrCast[*u8](addrOf(self.storage));
     }
 
     public func wait(&const self, guard: &RawMutexGuard) -> void {
-        rtCondvarWait(self.handle, guard.rawMutexPtr());
+        rtCondvarWait(self.rawHandle(), guard.rawMutexPtr());
     }
 
-    // Returns true if notified before timeout, false if timed out.
+    // Returns true if notified before timeout, false if timed out (nanosecond resolution).
     public func waitTimeout(&const self, guard: &RawMutexGuard, timeout: Duration) -> bool {
-        var ms = timeout.asMillis();
-        if (ms == 0 && !timeout.isZero()) {
-            ms = 1;
-        }
-        return rtCondvarWaitMs(self.handle, guard.rawMutexPtr(), ms);
+        return rtCondvarWaitNs(self.rawHandle(), guard.rawMutexPtr(), timeout.asNanos());
     }
 
     public func notifyOne(&const self) -> void {
-        rtCondvarNotifyOne(self.handle);
+        rtCondvarNotifyOne(self.rawHandle());
     }
 
     public func notifyAll(&const self) -> void {
-        rtCondvarNotifyAll(self.handle);
+        rtCondvarNotifyAll(self.rawHandle());
     }
 
     public func __deinit__(&self) -> void {
-        if (self.handle != nullptr) {
-            rtCondvarDestroy(self.handle);
-            self.handle = nullptr;
-        }
+        rtCondvarDestroyInline(ptrCast[*u8](addrOf(self.storage)));
     }
 }
 
 // ============================================================================
-// Semaphore, Barrier, Latch, Once, OnceCell, LazyLock
+// Semaphore, Barrier, Latch, Once, OnceCell, LazyLock (atomic fast paths + unlock-before-notify)
 // ============================================================================
 
 #[noncopyable, nonmovable]
 public struct Semaphore {
+    private var permits: Atomic[usize];
+    private var waiters: Atomic[usize];
     private var mtx: RawMutex;
     private var cv: Condvar;
-    #[mutable]
-    private var permits: usize;
 
     public func __construct__(&self, initialPermits: usize) -> void {
+        self.permits = Atomic[usize](initialPermits);
+        self.waiters = Atomic[usize](0);
         self.mtx = RawMutex();
         self.cv = Condvar();
-        self.permits = initialPermits;
     }
 
     public func available(&const self) -> usize {
-        var g = self.mtx.lock();
-        _ = &g;
-        return self.permits;
-    }
-
-    public func acquire(&const self, count: usize = 1) -> void {
-        var g = self.mtx.lock();
-        while (self.permits < count) {
-            self.cv.wait(g);
-        }
-        self.permits -= count;
+        return self.permits.load(MemoryOrder.Acquire);
     }
 
     public func tryAcquire(&const self, count: usize = 1) -> bool {
-        var g = self.mtx.lock();
-        _ = &g;
-        if (self.permits < count) {
-            return false;
+        if (count == 0) {
+            return true;
         }
-        self.permits -= count;
-        return true;
+        var cur = self.permits.load(MemoryOrder.Acquire);
+        while (cur >= count) {
+            const (ok, observed) = self.permits.compareExchangeWeakObserved(cur, cur - count, MemoryOrder.AcqRel, MemoryOrder.Acquire);
+            if (ok) {
+                return true;
+            }
+            cur = observed;
+        }
+        return false;
+    }
+
+    public func acquire(&const self, count: usize = 1) -> void {
+        if (self.tryAcquire(count)) {
+            return;
+        }
+        var g = self.mtx.lock();
+        _ = self.waiters.fetchAdd(1, MemoryOrder.SeqCst);
+        while (!self.tryAcquire(count)) {
+            self.cv.wait(g);
+        }
+        _ = self.waiters.fetchSub(1, MemoryOrder.Release);
     }
 
     public func release(&const self, count: usize = 1) -> void {
-        var g = self.mtx.lock();
-        _ = &g;
-        const nextOpt = self.permits.checkedAdd(count);
-        if (!nextOpt.hasValue()) {
-            trapCapacityOverflow();
+        if (count == 0) {
+            return;
         }
-        self.permits = nextOpt.value();
-        // Broadcast so multi-permit waiters (acquire(k)) are never stranded behind single-permit notifications.
-        self.cv.notifyAll();
+        var cur = self.permits.load(MemoryOrder.Relaxed);
+        while (true) {
+            const nextOpt = cur.checkedAdd(count);
+            if (!nextOpt.hasValue()) {
+                trapCapacityOverflow();
+            }
+            const (ok, observed) = self.permits.compareExchangeWeakObserved(cur, nextOpt.value(), MemoryOrder.Release, MemoryOrder.Relaxed);
+            if (ok) {
+                break;
+            }
+            cur = observed;
+        }
+        atomicThreadFence(MemoryOrder.SeqCst);
+        if (self.waiters.load(MemoryOrder.Acquire) > 0) {
+            // Synchronize with sleeping waiters so no wakeup is lost between tryAcquire and cv.wait.
+            {
+                var g = self.mtx.lock();
+                _ = &g;
+            }
+            self.cv.notifyAll();
+        }
     }
 }
 
@@ -538,6 +567,7 @@ public struct Barrier {
         if (self.arrived == self.total) {
             self.arrived = 0;
             self.generation += 1;
+            g.unlockNow();
             self.cv.notifyAll();
             return true;
         }
@@ -550,39 +580,59 @@ public struct Barrier {
 
 #[noncopyable, nonmovable]
 public struct Latch {
+    private var count: Atomic[usize];
+    private var waiters: Atomic[usize];
     private var mtx: RawMutex;
     private var cv: Condvar;
-    #[mutable]
-    private var count: usize;
 
     public func __construct__(&self, initialCount: usize) -> void {
+        self.count = Atomic[usize](initialCount);
+        self.waiters = Atomic[usize](0);
         self.mtx = RawMutex();
         self.cv = Condvar();
-        self.count = initialCount;
     }
 
     public func remaining(&const self) -> usize {
-        var g = self.mtx.lock();
-        _ = &g;
-        return self.count;
+        return self.count.load(MemoryOrder.Acquire);
     }
 
     public func countDown(&const self, n: usize = 1) -> void {
-        var g = self.mtx.lock();
-        _ = &g;
-        if (self.count <= n) {
-            self.count = 0;
-            self.cv.notifyAll();
-        } else {
-            self.count -= n;
+        if (n == 0) {
+            return;
+        }
+        var cur = self.count.load(MemoryOrder.Acquire);
+        var hitZero = false;
+        while (cur > 0) {
+            const next: usize = if (cur <= n) cast[usize](0) else (cur - n);
+            const (ok, observed) = self.count.compareExchangeWeakObserved(cur, next, MemoryOrder.AcqRel, MemoryOrder.Acquire);
+            if (ok) {
+                hitZero = (next == 0);
+                break;
+            }
+            cur = observed;
+        }
+        if (hitZero) {
+            atomicThreadFence(MemoryOrder.SeqCst);
+            if (self.waiters.load(MemoryOrder.Acquire) > 0) {
+                {
+                    var g = self.mtx.lock();
+                    _ = &g;
+                }
+                self.cv.notifyAll();
+            }
         }
     }
 
     public func wait(&const self) -> void {
+        if (self.count.load(MemoryOrder.Acquire) == 0) {
+            return;
+        }
         var g = self.mtx.lock();
-        while (self.count > 0) {
+        _ = self.waiters.fetchAdd(1, MemoryOrder.SeqCst);
+        while (self.count.load(MemoryOrder.Acquire) > 0) {
             self.cv.wait(g);
         }
+        _ = self.waiters.fetchSub(1, MemoryOrder.Release);
     }
 }
 
@@ -639,6 +689,9 @@ public struct OnceCell {
     }
 
     public func set(&const self, value: T) -> bool {
+        if (self.initFlag.load(MemoryOrder.Acquire) != 0) {
+            return false;
+        }
         var g = self.mtx.lock();
         _ = &g;
         if (self.initFlag.load(MemoryOrder.Relaxed) != 0) {
@@ -718,12 +771,13 @@ public struct LazyLock {
 }
 
 // ============================================================================
-// OS Threads & ThreadLocalPtr
+// OS Threads & ThreadLocalPtr (single-allocation thread context + join error checks)
 // ============================================================================
 
 template[T: type] where (T == void || (isMovable(T) && !typeInfo(T).isComptimeOnly))
 #[noncopyable, nonmovable]
 private struct ThreadStartCtx {
+    public var refs: Atomic[usize];
     #[mutable]
     public var body: optional[func() -> T];
     comptime if (T != void) ${
@@ -732,6 +786,7 @@ private struct ThreadStartCtx {
     }
 
     public func __construct__(&self, body: func() -> T) -> void {
+        self.refs = Atomic[usize](2); // 1 for parent handle + 1 for spawned thread
         self.body = optional[func() -> T](move(body));
         comptime if (T != void) ${
             self.result = optional[T]();
@@ -740,30 +795,39 @@ private struct ThreadStartCtx {
 }
 
 template[T: type] where (T == void || (isMovable(T) && !typeInfo(T).isComptimeOnly))
+private func releaseThreadCtx(ctx: *ThreadStartCtx[T]) -> void {
+    if (ctx == nullptr) {
+        return;
+    }
+    if (ctx->refs.fetchSub(1, MemoryOrder.Release) == 1) {
+        atomicThreadFence(MemoryOrder.Acquire);
+        delete ctx;
+    }
+}
+
+template[T: type] where (T == void || (isMovable(T) && !typeInfo(T).isComptimeOnly))
 #[abi("C")]
-private func threadTrampoline(rawHolder: *u8) -> void {
-    const holder = ptrCast[*Arc[ThreadStartCtx[T]]](rawHolder);
-    var shared = holder->clone();
-    delete holder;
-    const ctx: &const ThreadStartCtx[T] = shared.get();
-    var body = ctx.body.take();
+private func threadTrampoline(rawCtx: *u8) -> void {
+    const ctx = ptrCast[*ThreadStartCtx[T]](rawCtx);
+    var body = ctx->body.take();
     comptime if (T == void) ${
         body();
     } else ${
         var res = body();
-        ctx.result = optional[T](move(res));
+        _ = ctx->result.insert(move(res));
     }
+    releaseThreadCtx[T](ctx);
 }
 
 template[T: type] where (T == void || (isMovable(T) && !typeInfo(T).isComptimeOnly))
 #[noncopyable]
 public struct ThreadJoinHandle {
     private var handle: *u8;
-    private var shared: Arc[ThreadStartCtx[T]];
+    private var ctx: *ThreadStartCtx[T];
 
-    private func __construct__(&self, handle: *u8, shared: Arc[ThreadStartCtx[T]]) -> void {
+    private func __construct__(&self, handle: *u8, ctx: *ThreadStartCtx[T]) -> void {
         self.handle = handle;
-        self.shared = move(shared);
+        self.ctx = ctx;
     }
 
     public func isJoinable(&const self) -> bool {
@@ -775,12 +839,15 @@ public struct ThreadJoinHandle {
         const h = owned.handle;
         owned.handle = nullptr;
         if (h != nullptr) {
-            _ = rtThreadJoin(h);
+            const err = rtThreadJoin(h);
+            if (err != 0) {
+                panic("ThreadJoinHandle.join failed: " + IoError.fromOsError(err).message());
+            }
         }
         comptime if (T == void) ${
             return;
         } else ${
-            return owned.shared.get().result.take();
+            return owned.ctx->result.take();
         }
     }
 
@@ -798,19 +865,29 @@ public struct ThreadJoinHandle {
             return;
         }
         if (self.handle != nullptr) {
-            _ = rtThreadJoin(self.handle);
+            const err = rtThreadJoin(self.handle);
             self.handle = nullptr;
+            if (err != 0) {
+                panic("ThreadJoinHandle join failed during move-assign: " + IoError.fromOsError(err).message());
+            }
         }
+        releaseThreadCtx[T](self.ctx);
         self.handle = other.handle;
-        swap(self.shared, other.shared);
+        self.ctx = other.ctx;
         other.handle = nullptr;
+        other.ctx = nullptr;
     }
 
     public func __deinit__(&self) -> void {
         if (self.handle != nullptr) {
-            _ = rtThreadJoin(self.handle);
+            const err = rtThreadJoin(self.handle);
             self.handle = nullptr;
+            if (err != 0) {
+                panic("ThreadJoinHandle join failed during drop: " + IoError.fromOsError(err).message());
+            }
         }
+        releaseThreadCtx[T](self.ctx);
+        self.ctx = nullptr;
     }
 }
 
@@ -819,15 +896,14 @@ public using VoidThreadHandle = ThreadJoinHandle[void];
 public struct Thread {
     template[T: type] where (T == void || (isMovable(T) && !typeInfo(T).isComptimeOnly))
     public static func trySpawn(f: func() -> T) -> Result[ThreadJoinHandle[T], IoError] {
-        var shared = Arc[ThreadStartCtx[T]].make(move(f));
-        const holder = new Arc[ThreadStartCtx[T]](shared.clone());
+        const ctx = new ThreadStartCtx[T](move(f));
         var err: i32 = 0;
-        const h = rtThreadSpawn(threadTrampoline[T], ptrCast[*u8](holder), addrOf(err));
+        const h = rtThreadSpawn(threadTrampoline[T], ptrCast[*u8](ctx), addrOf(err));
         if (h == nullptr) {
-            delete holder;
+            delete ctx;
             return Result[ThreadJoinHandle[T], IoError].err(IoError.fromOsError(err));
         }
-        return Result[ThreadJoinHandle[T], IoError].ok(ThreadJoinHandle[T](h, move(shared)));
+        return Result[ThreadJoinHandle[T], IoError].ok(ThreadJoinHandle[T](h, ctx));
     }
 
     template[T: type] where (T == void || (isMovable(T) && !typeInfo(T).isComptimeOnly))
@@ -963,14 +1039,20 @@ public struct Sender {
         self.active = false;
         if (self.shared.strongCount() > 0) {
             const s: &const ChannelShared[T] = self.shared.get();
-            var g = s.mtx.lock();
-            _ = &g;
-            if (s.senderCount > 0) {
-                s.senderCount -= 1;
-                if (s.senderCount == 0) {
-                    s.closed = true;
-                    s.notEmpty.notifyAll();
+            var shouldNotify = false;
+            {
+                var g = s.mtx.lock();
+                _ = &g;
+                if (s.senderCount > 0) {
+                    s.senderCount -= 1;
+                    if (s.senderCount == 0) {
+                        s.closed = true;
+                        shouldNotify = true;
+                    }
                 }
+            }
+            if (shouldNotify) {
+                s.notEmpty.notifyAll();
             }
         }
     }
@@ -980,14 +1062,16 @@ public struct Sender {
             return false;
         }
         const s: &const ChannelShared[T] = self.shared.get();
-        var g = s.mtx.lock();
-        while (!s.closed && s.capacity > 0 && s.queue.len() >= s.capacity) {
-            s.notFull.wait(g);
+        {
+            var g = s.mtx.lock();
+            while (!s.closed && s.capacity > 0 && s.queue.len() >= s.capacity) {
+                s.notFull.wait(g);
+            }
+            if (s.closed) {
+                return false;
+            }
+            s.queue.pushBack(move(value));
         }
-        if (s.closed) {
-            return false;
-        }
-        s.queue.pushBack(move(value));
         s.notEmpty.notifyOne();
         return true;
     }
@@ -997,12 +1081,14 @@ public struct Sender {
             return false;
         }
         const s: &const ChannelShared[T] = self.shared.get();
-        var g = s.mtx.lock();
-        _ = &g;
-        if (s.closed || (s.capacity > 0 && s.queue.len() >= s.capacity)) {
-            return false;
+        {
+            var g = s.mtx.lock();
+            _ = &g;
+            if (s.closed || (s.capacity > 0 && s.queue.len() >= s.capacity)) {
+                return false;
+            }
+            s.queue.pushBack(move(value));
         }
-        s.queue.pushBack(move(value));
         s.notEmpty.notifyOne();
         return true;
     }
@@ -1012,9 +1098,11 @@ public struct Sender {
             return;
         }
         const s: &const ChannelShared[T] = self.shared.get();
-        var g = s.mtx.lock();
-        _ = &g;
-        s.closed = true;
+        {
+            var g = s.mtx.lock();
+            _ = &g;
+            s.closed = true;
+        }
         s.notEmpty.notifyAll();
         s.notFull.notifyAll();
     }
@@ -1097,14 +1185,20 @@ public struct Receiver {
         self.active = false;
         if (self.shared.strongCount() > 0) {
             const s: &const ChannelShared[T] = self.shared.get();
-            var g = s.mtx.lock();
-            _ = &g;
-            if (s.receiverCount > 0) {
-                s.receiverCount -= 1;
-                if (s.receiverCount == 0) {
-                    s.closed = true;
-                    s.notFull.notifyAll();
+            var shouldNotify = false;
+            {
+                var g = s.mtx.lock();
+                _ = &g;
+                if (s.receiverCount > 0) {
+                    s.receiverCount -= 1;
+                    if (s.receiverCount == 0) {
+                        s.closed = true;
+                        shouldNotify = true;
+                    }
                 }
+            }
+            if (shouldNotify) {
+                s.notFull.notifyAll();
             }
         }
     }
@@ -1114,11 +1208,14 @@ public struct Receiver {
             return optional[T]();
         }
         const s: &const ChannelShared[T] = self.shared.get();
-        var g = s.mtx.lock();
-        while (s.queue.isEmpty() && !s.closed) {
-            s.notEmpty.wait(g);
+        var item = optional[T]();
+        {
+            var g = s.mtx.lock();
+            while (s.queue.isEmpty() && !s.closed) {
+                s.notEmpty.wait(g);
+            }
+            item = s.queue.popFront();
         }
-        var item = s.queue.popFront();
         if (item.hasValue()) {
             s.notFull.notifyOne();
         }
@@ -1130,9 +1227,12 @@ public struct Receiver {
             return optional[T]();
         }
         const s: &const ChannelShared[T] = self.shared.get();
-        var g = s.mtx.lock();
-        _ = &g;
-        var item = s.queue.popFront();
+        var item = optional[T]();
+        {
+            var g = s.mtx.lock();
+            _ = &g;
+            item = s.queue.popFront();
+        }
         if (item.hasValue()) {
             s.notFull.notifyOne();
         }
@@ -1145,18 +1245,19 @@ public struct Receiver {
         }
         const s: &const ChannelShared[T] = self.shared.get();
         const deadline = Instant.now().addDuration(timeout);
-        var g = s.mtx.lock();
-        while (s.queue.isEmpty() && !s.closed) {
-            const now = Instant.now();
-            if (now >= deadline) {
-                break;
+        var item = optional[T]();
+        {
+            var g = s.mtx.lock();
+            while (s.queue.isEmpty() && !s.closed) {
+                const now = Instant.now();
+                if (now >= deadline) {
+                    break;
+                }
+                const rem = deadline.durationSince(now);
+                _ = s.notEmpty.waitTimeout(g, rem);
             }
-            const rem = deadline.durationSince(now);
-            if (!s.notEmpty.waitTimeout(g, rem)) {
-                break;
-            }
+            item = s.queue.popFront();
         }
-        var item = s.queue.popFront();
         if (item.hasValue()) {
             s.notFull.notifyOne();
         }
@@ -1278,9 +1379,11 @@ public struct OneshotSender {
         self.active = false;
         if (self.shared.strongCount() > 0) {
             const s: &const OneshotShared[T] = self.shared.get();
-            var g = s.mtx.lock();
-            _ = &g;
-            s.done = true;
+            {
+                var g = s.mtx.lock();
+                _ = &g;
+                s.done = true;
+            }
             s.cv.notifyAll();
         }
     }
@@ -1292,13 +1395,15 @@ public struct OneshotSender {
         }
         owned.active = false;
         const s: &const OneshotShared[T] = owned.shared.get();
-        var g = s.mtx.lock();
-        _ = &g;
-        if (s.done) {
-            return false;
+        {
+            var g = s.mtx.lock();
+            _ = &g;
+            if (s.done) {
+                return false;
+            }
+            _ = s.value.insert(move(value));
+            s.done = true;
         }
-        s.value = optional[T](move(value));
-        s.done = true;
         s.cv.notifyAll();
         return true;
     }

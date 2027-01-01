@@ -377,6 +377,103 @@ namespace ink::codegen
                 }
                 return Result;
             }
+            if (Target->Kind == CountOnes || Target->Kind == LeadingZeros || Target->Kind == TrailingZeros || Target->Kind == SwapBytes || Target->Kind == RotateLeft || Target->Kind == RotateRight)
+            {
+                const bool IsRotate = (Target->Kind == RotateLeft || Target->Kind == RotateRight);
+                INK_RETURN_IF(Expr.OrderedEvalArgs.size() != (IsRotate ? 2U : 1U), failExpression(Expr, "bit intrinsic argument count mismatch"));
+                llvm::Value* Val = emitRvalue(Expr.OrderedEvalArgs[0], Builder);
+                INK_RETURN_IF(!Val || !Val->getType()->isIntegerTy(), failExpression(Expr, "bit intrinsic requires integer operand"));
+                llvm::Value* Result = nullptr;
+                auto* ValTy = Val->getType();
+                if (Target->Kind == CountOnes)
+                {
+                    auto* Fn = llvm::Intrinsic::getOrInsertDeclaration(&LlvmMod, llvm::Intrinsic::ctpop, {ValTy});
+                    Result = Builder.CreateZExtOrTrunc(Builder.CreateCall(Fn, {Val}), Builder.getInt32Ty(), "ctpop");
+                }
+                else if (Target->Kind == LeadingZeros || Target->Kind == TrailingZeros)
+                {
+                    const auto Id = Target->Kind == LeadingZeros ? llvm::Intrinsic::ctlz : llvm::Intrinsic::cttz;
+                    auto* Fn = llvm::Intrinsic::getOrInsertDeclaration(&LlvmMod, Id, {ValTy});
+                    Result = Builder.CreateZExtOrTrunc(Builder.CreateCall(Fn, {Val, Builder.getFalse()}), Builder.getInt32Ty(), "ctz");
+                }
+                else if (Target->Kind == SwapBytes)
+                {
+                    if (ValTy->getIntegerBitWidth() <= 8U)
+                    {
+                        Result = Val;
+                    }
+                    else
+                    {
+                        auto* Fn = llvm::Intrinsic::getOrInsertDeclaration(&LlvmMod, llvm::Intrinsic::bswap, {ValTy});
+                        Result = Builder.CreateCall(Fn, {Val}, "bswap");
+                    }
+                }
+                else
+                {
+                    llvm::Value* Shift = emitRvalue(Expr.OrderedEvalArgs[1], Builder);
+                    INK_RETURN_IF(!Shift || !Shift->getType()->isIntegerTy(), failExpression(Expr, "rotate intrinsic requires integer shift"));
+                    auto* ShiftVal = Builder.CreateZExtOrTrunc(Shift, ValTy, "rot.shift");
+                    const auto Id = Target->Kind == RotateLeft ? llvm::Intrinsic::fshl : llvm::Intrinsic::fshr;
+                    auto* Fn = llvm::Intrinsic::getOrInsertDeclaration(&LlvmMod, Id, {ValTy});
+                    Result = Builder.CreateCall(Fn, {Val, Val, ShiftVal}, "rot");
+                }
+                if (Dest.Address)
+                {
+                    Dest = selectResultAddress(Dest, Builder);
+                    Builder.CreateAlignedStore(Result, Dest.Address, Dest.GuaranteedAlign);
+                }
+                return Result;
+            }
+            if (Target->Kind == IsComptime)
+            {
+                llvm::Type* RetTy = Abi.lowerStorageType(Expr.type());
+                INK_RETURN_IF(!RetTy || !RetTy->isIntegerTy(), failExpression(Expr, "is_comptime intrinsic expects integer/bool result type"));
+                llvm::Value* Result = llvm::ConstantInt::get(RetTy, 0U);
+                if (Dest.Address)
+                {
+                    Dest = selectResultAddress(Dest, Builder);
+                    Builder.CreateAlignedStore(Result, Dest.Address, Dest.GuaranteedAlign);
+                }
+                return Result;
+            }
+            if (Target->Kind == OverflowAdd || Target->Kind == OverflowSub || Target->Kind == OverflowMul)
+            {
+                INK_RETURN_IF(Expr.OrderedEvalArgs.size() != 2U, failExpression(Expr, "overflow arithmetic intrinsic requires two operands"));
+                llvm::Value* Lhs = emitRvalue(Expr.OrderedEvalArgs[0], Builder);
+                llvm::Value* Rhs = emitRvalue(Expr.OrderedEvalArgs[1], Builder);
+                INK_RETURN_IF(!Lhs || !Rhs || !Lhs->getType()->isIntegerTy() || Lhs->getType() != Rhs->getType(), failExpression(Expr, "overflow arithmetic requires matching integer operands"));
+                const auto& ElemInfo = Session.typeTable().get(Target->TargetType);
+                const bool IsSigned = hir::isSignedIntegerType(ElemInfo);
+                llvm::Intrinsic::ID IntrId = llvm::Intrinsic::not_intrinsic;
+                if (Target->Kind == OverflowAdd)
+                {
+                    IntrId = IsSigned ? llvm::Intrinsic::sadd_with_overflow : llvm::Intrinsic::uadd_with_overflow;
+                }
+                else if (Target->Kind == OverflowSub)
+                {
+                    IntrId = IsSigned ? llvm::Intrinsic::ssub_with_overflow : llvm::Intrinsic::usub_with_overflow;
+                }
+                else
+                {
+                    IntrId = IsSigned ? llvm::Intrinsic::smul_with_overflow : llvm::Intrinsic::umul_with_overflow;
+                }
+                auto* Fn = llvm::Intrinsic::getOrInsertDeclaration(&LlvmMod, IntrId, {Lhs->getType()});
+                auto* Pair = Builder.CreateCall(Fn, {Lhs, Rhs}, "ovf");
+                auto* ResVal = Builder.CreateExtractValue(Pair, 0U, "ovf.val");
+                auto* OvfI8 = Builder.CreateZExt(Builder.CreateExtractValue(Pair, 1U, "ovf.flag"), Builder.getInt8Ty(), "ovf.bool");
+                auto* RetTy = Abi.lowerStorageType(Expr.type());
+                const auto* RetLayout = Session.layoutTable().findLayout(Expr.type());
+                INK_RETURN_IF(!RetTy || !RetLayout || RetLayout->Fields.size() != 2U, failExpression(Expr, "overflow intrinsic result must be tuple[T, bool]"));
+                const ResultAddress OutSlot = Dest.Address ? selectResultAddress(Dest, Builder) : temporaryStorage(Expr.type(), "ovf.pair");
+                const auto ValOff = RetLayout->Fields[0].ByteOffset;
+                const auto OvfOff = RetLayout->Fields[1].ByteOffset;
+                auto* I8Ty = Builder.getInt8Ty();
+                auto* ValPtr = ValOff == 0U ? OutSlot.Address : Builder.CreateConstInBoundsGEP1_64(I8Ty, OutSlot.Address, ValOff);
+                auto* OvfPtr = OvfOff == 0U ? OutSlot.Address : Builder.CreateConstInBoundsGEP1_64(I8Ty, OutSlot.Address, OvfOff);
+                Builder.CreateAlignedStore(ResVal, ValPtr, alignmentOfType(Target->TargetType));
+                Builder.CreateAlignedStore(OvfI8, OvfPtr, llvm::Align(1U));
+                return Builder.CreateAlignedLoad(RetTy, OutSlot.Address, OutSlot.GuaranteedAlign, "ovf.pair.val");
+            }
             if (Target->Kind == AtomicOp)
             {
                 using Op = hir::HirAtomicOpKind;
@@ -386,7 +483,7 @@ namespace ink::codegen
                 const bool IsFence = Kind == Op::Fence;
                 const bool IsStore = Kind == Op::Store;
                 const bool IsVoid = IsFence || IsStore;
-                const bool IsCas = Kind == Op::CompareExchange;
+                const bool IsCas = (Kind == Op::CompareExchange || Kind == Op::CompareExchangeWeak);
                 const std::size_t ExpectedArgs = IsFence ? 1U : Kind == Op::Load ? 2U
                                                             : IsCas              ? 5U
                                                                                  : 3U;
@@ -568,9 +665,24 @@ namespace ink::codegen
                         return std::pair<llvm::Value*, llvm::Value*>{nullptr, Builder.CreateAtomicRMW(llvm::AtomicRMWInst::Or, RawPtr, ValA, ElemAlign, Primary)};
                     case Op::FetchXor:
                         return std::pair<llvm::Value*, llvm::Value*>{nullptr, Builder.CreateAtomicRMW(llvm::AtomicRMWInst::Xor, RawPtr, ValA, ElemAlign, Primary)};
+                    case Op::FetchMax:
+                        {
+                            const bool IsSigned = hir::isSignedIntegerType(Session.typeTable().get(Target->TargetType));
+                            return std::pair<llvm::Value*, llvm::Value*>{nullptr, Builder.CreateAtomicRMW(IsSigned ? llvm::AtomicRMWInst::Max : llvm::AtomicRMWInst::UMax, RawPtr, ValA, ElemAlign, Primary)};
+                        }
+                    case Op::FetchMin:
+                        {
+                            const bool IsSigned = hir::isSignedIntegerType(Session.typeTable().get(Target->TargetType));
+                            return std::pair<llvm::Value*, llvm::Value*>{nullptr, Builder.CreateAtomicRMW(IsSigned ? llvm::AtomicRMWInst::Min : llvm::AtomicRMWInst::UMin, RawPtr, ValA, ElemAlign, Primary)};
+                        }
                     case Op::CompareExchange:
+                    case Op::CompareExchangeWeak:
                         {
                             auto* Cas = Builder.CreateAtomicCmpXchg(RawPtr, ValA, ValB, ElemAlign, Primary, FailureOrd);
+                            if (Kind == Op::CompareExchangeWeak)
+                            {
+                                Cas->setWeak(true);
+                            }
                             return std::pair<llvm::Value*, llvm::Value*>{Builder.CreateZExt(Builder.CreateExtractValue(Cas, 1U), I8Ty), Builder.CreateExtractValue(Cas, 0U)};
                         }
                     case Op::Fence:
@@ -1156,8 +1268,47 @@ namespace ink::codegen
                 Builder.SetInsertPoint(DoneBB);
                 return ExpressionStatus::Void;
             }
+            if (Sym == "__ink_mem_cmp" && LlvmArgs.size() == 3U && ReturnRole == hir::LoweredReturnRole::DirectScalarOrPtr)
+            {
+                auto& Ctx = Abi.llvmContext();
+                auto* EntryBB = Builder.GetInsertBlock();
+                auto* NonZero = Builder.CreateICmpNE(LlvmArgs[2], llvm::ConstantInt::get(LlvmArgs[2]->getType(), 0U), "memcmp.nz");
+                auto* DoCmpBB = llvm::BasicBlock::Create(Ctx, "memcmp.do", ActiveFunction);
+                auto* DoneBB = llvm::BasicBlock::Create(Ctx, "memcmp.done", ActiveFunction);
+                Builder.CreateCondBr(NonZero, DoCmpBB, DoneBB);
+                Builder.SetInsertPoint(DoCmpBB);
+                auto* Raw = emitMemcmpCall(Builder, LlvmMod, Session.target(), LlvmArgs[0], LlvmArgs[1], LlvmArgs[2]);
+                auto* Zero32 = Builder.getInt32(0);
+                auto* Pos = Builder.CreateZExt(Builder.CreateICmpSGT(Raw, Zero32), Builder.getInt32Ty());
+                auto* Neg = Builder.CreateZExt(Builder.CreateICmpSLT(Raw, Zero32), Builder.getInt32Ty());
+                auto* Norm = Builder.CreateSub(Pos, Neg, "memcmp.norm");
+                Builder.CreateBr(DoneBB);
+                Builder.SetInsertPoint(DoneBB);
+                auto* Phi = Builder.CreatePHI(Builder.getInt32Ty(), 2U, "memcmp.res");
+                Phi->addIncoming(Builder.getInt32(0), EntryBB);
+                Phi->addIncoming(Norm, DoCmpBB);
+                if (Dest.Address)
+                {
+                    Builder.CreateAlignedStore(Phi, Dest.Address, Dest.GuaranteedAlign);
+                }
+                return Phi;
+            }
             llvm::Intrinsic::ID MathIntr = llvm::Intrinsic::not_intrinsic;
-            if ((Sym == "__ink_f32_sqrt" || Sym == "__ink_f64_sqrt") && LlvmArgs.size() == 1U)
+            bool IsPureMathPal = false;
+            if ((Sym == "__ink_f32_pow" || Sym == "__ink_f64_pow") && LlvmArgs.size() == 2U && ReturnRole == hir::LoweredReturnRole::DirectScalarOrPtr)
+            {
+                if (const auto* ExpConst = llvm::dyn_cast<llvm::ConstantFP>(LlvmArgs[1]); ExpConst != nullptr && ExpConst->isExactlyValue(2.0))
+                {
+                    llvm::Value* Sq = Builder.CreateFMul(LlvmArgs[0], LlvmArgs[0], "pow.sq");
+                    if (Dest.Address)
+                    {
+                        Builder.CreateAlignedStore(Sq, Dest.Address, Dest.GuaranteedAlign);
+                    }
+                    return Sq;
+                }
+                IsPureMathPal = true;
+            }
+            else if ((Sym == "__ink_f32_sqrt" || Sym == "__ink_f64_sqrt") && LlvmArgs.size() == 1U)
             {
                 MathIntr = llvm::Intrinsic::sqrt;
             }
@@ -1185,10 +1336,30 @@ namespace ink::codegen
             {
                 MathIntr = llvm::Intrinsic::copysign;
             }
+            else if ((Sym.starts_with("__ink_f32_") || Sym.starts_with("__ink_f64_")) && Sym != "__ink_f32_to_string" && Sym != "__ink_f64_to_string" && Sym != "__ink_f64_to_fixed_buf")
+            {
+                IsPureMathPal = true;
+            }
             if (MathIntr != llvm::Intrinsic::not_intrinsic && ReturnRole == hir::LoweredReturnRole::DirectScalarOrPtr)
             {
                 llvm::Function* IntrFn = llvm::Intrinsic::getOrInsertDeclaration(&LlvmMod, MathIntr, {Fixed.LlvmFuncType->getReturnType()});
                 CallInst = Builder.CreateCall(IntrFn, LlvmArgs);
+            }
+            else if (IsPureMathPal && ReturnRole == hir::LoweredReturnRole::DirectScalarOrPtr)
+            {
+                CallInst = Builder.CreateCall(Fixed.LlvmFuncType, CalleeVal, LlvmArgs);
+                Abi.applyCallAttributes(*CallInst, CallAbi);
+                CallInst->setMemoryEffects(llvm::MemoryEffects::none());
+                CallInst->addFnAttr(llvm::Attribute::NoUnwind);
+                CallInst->addFnAttr(llvm::Attribute::Speculatable);
+                CallInst->addFnAttr(llvm::Attribute::WillReturn);
+                if (auto* MutFn = llvm::dyn_cast<llvm::Function>(CalleeVal))
+                {
+                    MutFn->setMemoryEffects(llvm::MemoryEffects::none());
+                    MutFn->addFnAttr(llvm::Attribute::NoUnwind);
+                    MutFn->addFnAttr(llvm::Attribute::Speculatable);
+                    MutFn->addFnAttr(llvm::Attribute::WillReturn);
+                }
             }
         }
         if (CallInst == nullptr)

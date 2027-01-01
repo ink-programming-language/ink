@@ -121,20 +121,16 @@ namespace ink::codegen
         auto* RetFalseBB = llvm::BasicBlock::Create(Ctx, "ret.false", Fn);
 
         llvm::IRBuilder<> B(EntryBB);
-        llvm::Value* MaskVal = llvm::ConstantInt::get(USizeTy, stringLengthMask(Session.target()));
-
         llvm::Value* A = Fn->getArg(0U);
         llvm::Value* BP = Fn->getArg(1U);
-        llvm::Value* LenA = B.CreateAnd(B.CreateLoad(USizeTy, B.CreateStructGEP(StrTy, A, StringField::TaggedLen)), MaskVal);
-        llvm::Value* LenB = B.CreateAnd(B.CreateLoad(USizeTy, B.CreateStructGEP(StrTy, BP, StringField::TaggedLen)), MaskVal);
+        const auto [DataA, LenA] = emitStringDataAndLenFromAddr(B, Session.target(), StrTy, A);
+        const auto [DataB, LenB] = emitStringDataAndLenFromAddr(B, Session.target(), StrTy, BP);
         B.CreateCondBr(B.CreateICmpEQ(LenA, LenB), ZeroLenBB, RetFalseBB);
 
         B.SetInsertPoint(ZeroLenBB);
         B.CreateCondBr(B.CreateICmpEQ(LenA, llvm::ConstantInt::get(USizeTy, 0U)), RetTrueBB, MemcmpBB);
 
         B.SetInsertPoint(MemcmpBB);
-        llvm::Value* DataA = B.CreateLoad(PtrTy, B.CreateStructGEP(StrTy, A, StringField::Data));
-        llvm::Value* DataB = B.CreateLoad(PtrTy, B.CreateStructGEP(StrTy, BP, StringField::Data));
         llvm::Value* Cmp = emitMemcmpCall(B, LlvmMod, Session.target(), DataA, DataB, LenA);
         B.CreateRet(B.CreateICmpEQ(Cmp, B.getInt32(0)));
 

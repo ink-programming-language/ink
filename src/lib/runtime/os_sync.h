@@ -2,6 +2,7 @@
 #define INK_LIB_RUNTIME_OS_SYNC_H
 
 #include "ink/runtime/runtime.h"
+#include "os_atomic.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -68,6 +69,11 @@ static inline void osCondInit(InkOsCond* Cond)
     InitializeConditionVariable(Cond);
 }
 
+static inline void osCondInitPlain(InkOsCond* Cond)
+{
+    InitializeConditionVariable(Cond);
+}
+
 static inline void osCondDestroy(InkOsCond* Cond)
 {
     (void)Cond;
@@ -80,6 +86,7 @@ static inline void osCondWait(InkOsCond* Cond, InkOsLock* Lock)
 
 // Returns true if woken by signal/spurious wakeup, false if the OS wait timed out.
 bool osCondWaitMs(InkOsCond* Cond, InkOsLock* Lock, uint64_t Millis);
+bool osCondWaitNs(InkOsCond* Cond, InkOsLock* Lock, uint64_t Nanos);
 
 static inline void osCondSignalOne(InkOsCond* Cond)
 {
@@ -118,7 +125,7 @@ typedef pthread_cond_t InkOsCond;
 typedef pthread_once_t InkOsOnce;
 
 #define INK_OS_LOCK_INIT PTHREAD_MUTEX_INITIALIZER
-// NOTE: INK_OS_COND_INIT uses CLOCK_REALTIME on Linux; use osCondInit() for any condvar used with osCondWaitMs().
+// NOTE: INK_OS_COND_INIT uses CLOCK_REALTIME on Linux; use osCondInit() for any condvar used with osCondWaitMs()/Ns().
 #define INK_OS_COND_INIT PTHREAD_COND_INITIALIZER
 #define INK_OS_ONCE_INIT PTHREAD_ONCE_INIT
 
@@ -155,6 +162,7 @@ static inline void osLockRelease(InkOsLock* Lock)
 }
 
 void osCondInit(InkOsCond* Cond);
+void osCondInitPlain(InkOsCond* Cond);
 
 static inline int osCondDestroyChecked(InkOsCond* Cond)
 {
@@ -174,6 +182,7 @@ static inline void osCondWait(InkOsCond* Cond, InkOsLock* Lock)
 // Returns true if woken by signal/spurious wakeup, false if the OS wait timed out.
 // Requires Cond initialized via osCondInit().
 bool osCondWaitMs(InkOsCond* Cond, InkOsLock* Lock, uint64_t Millis);
+bool osCondWaitNs(InkOsCond* Cond, InkOsLock* Lock, uint64_t Nanos);
 
 static inline void osCondSignalOne(InkOsCond* Cond)
 {
@@ -201,7 +210,21 @@ static inline void osThreadDetach(InkOsThread Thread)
 }
 #endif
 
+// Shared condvar state used by both inline and heap-allocated Condvars (pal_sync.c & mutex.c).
+typedef struct InkCondvarState
+{
+        InkOsLock Lock;
+        InkOsCond Cond;
+        InkAtomicU32 Waiters;
+        InkAtomicU32 Magic;
+} InkCondvarState;
+
+enum
+{
+    INK_CONDVAR_MAGIC = 0x49435652U,
+};
+
 // Internal mutex-condvar hook implemented in mutex.c and consumed by pal_sync.c.
-bool inkMutexCondWait(void* RawMutex, InkOsCond* Cond, bool HasTimeout, uint64_t Millis);
+bool inkMutexCondWait(void* RawMutex, InkCondvarState* Cv, bool HasTimeout, uint64_t Nanos);
 
 #endif

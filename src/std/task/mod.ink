@@ -669,13 +669,15 @@ public struct CompletionSource {
     }
 
     public func __assign__(&self, other: &const Self) -> void {
-        if (self.state == other.state) {
+        const next = other.state;
+        if (self.state == next) {
             return;
         }
+        const retained = if (next != nullptr) rtCompletionRetain(next) else nullptr;
         if (self.state != nullptr) {
             rtCompletionRelease(self.state);
         }
-        self.state = rtCompletionRetain(other.state);
+        self.state = retained;
     }
 
     public func __move_assign__(&self, other: &Self) -> void {

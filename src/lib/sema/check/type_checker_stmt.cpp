@@ -1183,10 +1183,22 @@ namespace ink::sema
             }
             const hir::TypeId ElemTy = Table.get(NextRetType).InstanceKey->CanonicalArgs.front().typeArg();
             const bool ElemMovable = hir::isMovableType(Table.get(ElemTy));
-            if (ElemMovable ? !Methods.Take.valid() : !Methods.Borrow.valid())
+            const hir::ResolvedMethodRef ExtractMethod = ElemMovable ? Methods.Take : Methods.Borrow;
+            if (!ExtractMethod.valid())
             {
                 Diags.reportError<core::DiagnosticKind::SemaIterOrCollectionProtocolInvalid>(Active->Source, HeaderSpan, NextName, ElemMovable ? "by-value iteration requires '__next__' returning 'optional[T]'" : "by-value iteration over non-movable elements requires 'optional[T].value(&const self) -> &const T'");
                 return nullptr;
+            }
+            for (const auto OptMethod : {Methods.HasValue, ExtractMethod})
+            {
+                if (OptMethod.InstanceKey != nullptr)
+                {
+                    if (const auto* OptHdr = Session.findLoadedDeclHeader(OptMethod.MethodDef); OptHdr != nullptr && !OptHdr->IsSynthesized)
+                    {
+                        static_cast<void>(Types.resolveFuncSignature(OptMethod.MethodDef, OptMethod.InstanceKey));
+                        enqueueIfInstantiated(OptMethod.MethodDef, OptMethod.InstanceKey, HeaderSpan);
+                    }
+                }
             }
             const auto InvokeOpt = [&](hir::ResolvedMethodRef Method, hir::TypeId Return, hir::Qualifier Access)
             {

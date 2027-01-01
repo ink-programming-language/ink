@@ -9,14 +9,7 @@ namespace
 {
     void storeFormattedFloat(InkString* Out, const std::string& Text)
     {
-        auto* Bytes = static_cast<std::uint8_t*>(__ink_heap_alloc(Text.size() + 1U, 1U));
-        if (!Bytes)
-        {
-            __ink_trap(InkTrapOutOfMemory);
-        }
-        std::memcpy(Bytes, Text.c_str(), Text.size() + 1U);
-        Out->Ptr = Bytes;
-        Out->TaggedLen = Text.size();
+        __ink_string_from_utf8(Out, reinterpret_cast<const std::uint8_t*>(Text.data()), Text.size());
     }
 } // namespace
 

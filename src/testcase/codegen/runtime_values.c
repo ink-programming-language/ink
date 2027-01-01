@@ -101,38 +101,71 @@ static uint8_t* allocateString(size_t Length)
     return Bytes;
 }
 
+static void storeInlineString(InkString* Out, const uint8_t* Bytes, size_t Length)
+{
+    memset(Out, 0, sizeof(*Out));
+    if (Length > 0U)
+    {
+        memcpy(Out, Bytes, Length);
+    }
+    Out->TaggedLen |= INK_INLINE_TAG | (Length << INK_INLINE_LEN_SHIFT);
+}
+
 void __ink_string_copy(InkString* Out, const InkString* Source)
 {
-    if ((Source->TaggedLen & INK_STATIC_TAG) != 0)
+    if ((Source->TaggedLen & INK_TAG_MASK) != 0U)
     {
         *Out = *Source;
         return;
     }
-    uint8_t* Bytes = allocateString(Source->TaggedLen);
-    memcpy(Bytes, Source->Ptr, Source->TaggedLen);
+    const size_t Length = Source->TaggedLen & INK_LEN_MASK;
+    uint8_t* Bytes = allocateString(Length);
+    memcpy(Bytes, Source->Ptr, Length);
     Out->Ptr = Bytes;
-    Out->TaggedLen = Source->TaggedLen;
+    Out->TaggedLen = Length;
 }
 
 void __ink_string_concat(InkString* Out, const InkString* Left, const InkString* Right)
 {
-    const size_t LeftLen = Left->TaggedLen & ~INK_STATIC_TAG;
-    const size_t RightLen = Right->TaggedLen & ~INK_STATIC_TAG;
-    if (RightLen > (INK_STATIC_TAG - 1U) - LeftLen)
+    const size_t LeftLen = inkTestStringLen(Left);
+    const size_t RightLen = inkTestStringLen(Right);
+    const uint8_t* LeftPtr = inkTestStringData(Left);
+    const uint8_t* RightPtr = inkTestStringData(Right);
+    if (RightLen > INK_LEN_MASK - LeftLen)
     {
         __ink_trap(InkTrapOutOfMemory);
     }
     const size_t Length = LeftLen + RightLen;
-    if (Length == 0)
+    if (Length == 0U)
     {
         static const uint8_t Empty[] = {0U};
         Out->Ptr = Empty;
         Out->TaggedLen = INK_STATIC_TAG;
         return;
     }
+    if (Length <= INK_INLINE_MAX)
+    {
+        uint8_t Buf[sizeof(InkString)];
+        if (LeftLen > 0U)
+        {
+            memcpy(Buf, LeftPtr, LeftLen);
+        }
+        if (RightLen > 0U)
+        {
+            memcpy(Buf + LeftLen, RightPtr, RightLen);
+        }
+        storeInlineString(Out, Buf, Length);
+        return;
+    }
     uint8_t* Bytes = allocateString(Length);
-    memcpy(Bytes, Left->Ptr, LeftLen);
-    memcpy(Bytes + LeftLen, Right->Ptr, RightLen);
+    if (LeftLen > 0U)
+    {
+        memcpy(Bytes, LeftPtr, LeftLen);
+    }
+    if (RightLen > 0U)
+    {
+        memcpy(Bytes + LeftLen, RightPtr, RightLen);
+    }
     Out->Ptr = Bytes;
     Out->TaggedLen = Length;
 }
@@ -150,9 +183,14 @@ void __ink_string_from_utf8(InkString* Out, const uint8_t* Ptr, size_t Length)
     {
         __ink_trap(InkTrapNullDeref);
     }
-    if (Length > INK_STATIC_TAG - 1U)
+    if (Length > INK_LEN_MASK)
     {
         __ink_trap(InkTrapOutOfMemory);
+    }
+    if (Length <= INK_INLINE_MAX)
+    {
+        storeInlineString(Out, Ptr, Length);
+        return;
     }
     uint8_t* Bytes = allocateString(Length);
     memcpy(Bytes, Ptr, Length);
@@ -162,8 +200,8 @@ void __ink_string_from_utf8(InkString* Out, const uint8_t* Ptr, size_t Length)
 
 void __ink_string_free(const InkString* Value)
 {
-    if ((Value->TaggedLen & INK_STATIC_TAG) == 0U)
+    if ((Value->TaggedLen & INK_TAG_MASK) == 0U)
     {
-        __ink_heap_free((void*)Value->Ptr, Value->TaggedLen + 1U, 1U);
+        __ink_heap_free((void*)Value->Ptr, (Value->TaggedLen & INK_LEN_MASK) + 1U, 1U);
     }
 }

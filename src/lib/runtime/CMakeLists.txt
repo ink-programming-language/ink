@@ -22,7 +22,7 @@ function(ink_configure_runtime_target TargetName ForceTargetCrt)
         endif()
         target_compile_options("${TargetName}" PRIVATE /W4 /utf-8)
     else()
-        target_compile_options("${TargetName}" PRIVATE -Wall -Wextra)
+        target_compile_options("${TargetName}" PRIVATE -Wall -Wextra -fno-math-errno)
     endif()
 
     if(NOT WIN32)

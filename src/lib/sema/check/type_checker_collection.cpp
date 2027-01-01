@@ -423,6 +423,17 @@ namespace ink::sema
                 {
                     const auto Methods = findIterationMethods(Session, NextRetType, Active->Source, Range);
                     INK_RETURN_IF(!Methods.HasValue.valid() || !Methods.Take.valid(), errorExpr<core::DiagnosticKind::SemaCollectionSpreadNoExpectedType>(Range));
+                    for (const auto OptMethod : {Methods.HasValue, Methods.Take})
+                    {
+                        if (OptMethod.InstanceKey != nullptr)
+                        {
+                            if (const auto* OptHdr = Session.findLoadedDeclHeader(OptMethod.MethodDef); OptHdr != nullptr && !OptHdr->IsSynthesized)
+                            {
+                                static_cast<void>(Types.resolveFuncSignature(OptMethod.MethodDef, OptMethod.InstanceKey));
+                                enqueueIfInstantiated(OptMethod.MethodDef, OptMethod.InstanceKey, Range);
+                            }
+                        }
+                    }
                     const hir::TypeId ElemTy = Table.get(NextRetType).InstanceKey->CanonicalArgs.front().typeArg();
                     const auto InvokeOpt = [&](hir::ResolvedMethodRef Method, hir::TypeId Return, hir::Qualifier Access)
                     {

@@ -16,15 +16,31 @@
 
 namespace ink::codegen
 {
-    inline std::uint64_t stringLengthMask(const target::TargetContext& Target) noexcept
-    {
-        return Target.maximumSignedPointerSizeValue();
-    }
-
     inline std::uint64_t stringStaticTagBit(const target::TargetContext& Target) noexcept
     {
         const unsigned PointerBits = static_cast<unsigned>(Target.pointerWidth());
         return std::uint64_t{1U} << (PointerBits - 1U);
+    }
+
+    inline std::uint64_t stringInlineTagBit(const target::TargetContext& Target) noexcept
+    {
+        const unsigned PointerBits = static_cast<unsigned>(Target.pointerWidth());
+        return std::uint64_t{1U} << (PointerBits - 2U);
+    }
+
+    inline std::uint64_t stringNonHeapTagMask(const target::TargetContext& Target) noexcept
+    {
+        return stringStaticTagBit(Target) | stringInlineTagBit(Target);
+    }
+
+    inline std::uint64_t stringLengthMask(const target::TargetContext& Target) noexcept
+    {
+        return stringInlineTagBit(Target) - std::uint64_t{1U};
+    }
+
+    inline unsigned stringInlineLenShift(const target::TargetContext& Target) noexcept
+    {
+        return static_cast<unsigned>(Target.pointerWidth()) - 8U;
     }
 
     using hir::funcValueStorageBytes;
@@ -132,6 +148,22 @@ namespace ink::codegen
     F(DeleteThunk, Ptr)
     INK_HIR_DEFINE_RUNTIME_LAYOUT(VTableHeaderField, INK_VTABLE_HEADER_FIELDS)
 
+    inline std::pair<llvm::Value*, llvm::Value*> emitStringDataAndLenFromAddr(llvm::IRBuilder<>& Builder, const target::TargetContext& Target, llvm::Type* StrTy, llvm::Value* StrAddr)
+    {
+        auto* SizeTy = llvm::Type::getIntNTy(Builder.getContext(), static_cast<unsigned>(Target.pointerWidth()));
+        auto* PtrTy = llvm::PointerType::getUnqual(Builder.getContext());
+        const llvm::Align PtrAlign(Target.pointerAlignment());
+        auto* DataField = Builder.CreateAlignedLoad(PtrTy, Builder.CreateStructGEP(StrTy, StrAddr, StringField::Data), PtrAlign, "str.ptr");
+        auto* TaggedLen = Builder.CreateAlignedLoad(SizeTy, Builder.CreateStructGEP(StrTy, StrAddr, StringField::TaggedLen), PtrAlign, "str.tlen");
+        auto* InlineBit = llvm::ConstantInt::get(SizeTy, stringInlineTagBit(Target));
+        auto* IsInline = Builder.CreateICmpNE(Builder.CreateAnd(TaggedLen, InlineBit), llvm::ConstantInt::get(SizeTy, 0U), "str.is_inline");
+        auto* InlineLen = Builder.CreateAnd(Builder.CreateLShr(TaggedLen, stringInlineLenShift(Target)), llvm::ConstantInt::get(SizeTy, 0x3FU), "str.ilen");
+        auto* ExtLen = Builder.CreateAnd(TaggedLen, llvm::ConstantInt::get(SizeTy, stringLengthMask(Target)), "str.elen");
+        auto* Len = Builder.CreateSelect(IsInline, InlineLen, ExtLen, "str.len");
+        auto* Data = Builder.CreateSelect(IsInline, StrAddr, DataField, "str.data");
+        return {Data, Len};
+    }
+
     inline llvm::FunctionCallee getOrDeclareMemcmp(llvm::Module& Mod, const target::TargetContext& Target)
     {
         const unsigned PointerBits = static_cast<unsigned>(Target.pointerWidth());
@@ -141,6 +173,9 @@ namespace ink::codegen
         {
             Fn->setCallingConv(AbiLowering::toLlvmCallingConv(hir::MemoryCompare.Signature.Abi));
             AbiLowering::applyNativeExtensions(*Fn, hir::MemoryCompare.Signature, Target);
+            Fn->addFnAttr(llvm::Attribute::NoUnwind);
+            Fn->addFnAttr(llvm::Attribute::WillReturn);
+            Fn->setMemoryEffects(llvm::MemoryEffects::readOnly());
         }
         return Callee;
     }

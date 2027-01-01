@@ -587,6 +587,11 @@ namespace ink::sema
                             SubOp = hir::HirAtomicOpKind::CompareExchange;
                             ExpectedArgs = 5U;
                         }
+                        else if (WK == WellKnownItemKind::AtomicCompareExchangeWeakIntrinsic)
+                        {
+                            SubOp = hir::HirAtomicOpKind::CompareExchangeWeak;
+                            ExpectedArgs = 5U;
+                        }
                         else if (WK == WellKnownItemKind::AtomicFetchAddIntrinsic)
                         {
                             SubOp = hir::HirAtomicOpKind::FetchAdd;
@@ -610,6 +615,16 @@ namespace ink::sema
                         else if (WK == WellKnownItemKind::AtomicFetchXorIntrinsic)
                         {
                             SubOp = hir::HirAtomicOpKind::FetchXor;
+                            ExpectedArgs = 3U;
+                        }
+                        else if (WK == WellKnownItemKind::AtomicFetchMaxIntrinsic)
+                        {
+                            SubOp = hir::HirAtomicOpKind::FetchMax;
+                            ExpectedArgs = 3U;
+                        }
+                        else if (WK == WellKnownItemKind::AtomicFetchMinIntrinsic)
+                        {
+                            SubOp = hir::HirAtomicOpKind::FetchMin;
                             ExpectedArgs = 3U;
                         }
                         else if (WK == WellKnownItemKind::AtomicFenceIntrinsic)

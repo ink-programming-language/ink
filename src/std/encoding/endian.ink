@@ -1,6 +1,6 @@
 // std.encoding.endian — Little-endian & big-endian primitive encoding/decoding and symmetric binary cursors.
 
-from std.core import Error, Result;
+from std.core import Error, Result, trapBoundsCheck;
 from std.collections import List;
 
 public struct EndianError : Error {
@@ -19,16 +19,19 @@ public struct EndianError : Error {
 // ============================================================================
 
 public func readU16Le(b: slice[u8]) -> u16 {
-    return cast[u16](b[0]) | (cast[u16](b[1]) << 8);
+    if (b.len() < 2) { trapBoundsCheck(); }
+    return cast[u16](b.getUnchecked(0)) | (cast[u16](b.getUnchecked(1)) << 8);
 }
 
 public func readU32Le(b: slice[u8]) -> u32 {
-    return cast[u32](b[0]) | (cast[u32](b[1]) << 8) | (cast[u32](b[2]) << 16) | (cast[u32](b[3]) << 24);
+    if (b.len() < 4) { trapBoundsCheck(); }
+    return cast[u32](b.getUnchecked(0)) | (cast[u32](b.getUnchecked(1)) << 8) | (cast[u32](b.getUnchecked(2)) << 16) | (cast[u32](b.getUnchecked(3)) << 24);
 }
 
 public func readU64Le(b: slice[u8]) -> u64 {
-    const lo = cast[u64](readU32Le(b[0..4]));
-    const hi = cast[u64](readU32Le(b[4..8]));
+    if (b.len() < 8) { trapBoundsCheck(); }
+    const lo = cast[u64](b.getUnchecked(0)) | (cast[u64](b.getUnchecked(1)) << 8) | (cast[u64](b.getUnchecked(2)) << 16) | (cast[u64](b.getUnchecked(3)) << 24);
+    const hi = cast[u64](b.getUnchecked(4)) | (cast[u64](b.getUnchecked(5)) << 8) | (cast[u64](b.getUnchecked(6)) << 16) | (cast[u64](b.getUnchecked(7)) << 24);
     return lo | (hi << 32);
 }
 
@@ -39,20 +42,29 @@ public func readF32Le(b: slice[u8]) -> f32 { return f32.fromBits(readU32Le(b)); 
 public func readF64Le(b: slice[u8]) -> f64 { return f64.fromBits(readU64Le(b)); }
 
 public func writeU16Le(dst: mut_slice[u8], v: u16) -> void {
-    dst[0] = cast[u8](v & 0xFF);
-    dst[1] = cast[u8]((v >> 8) & 0xFF);
+    if (dst.len() < 2) { trapBoundsCheck(); }
+    dst.getUnchecked(0) = cast[u8](v & 0xFF);
+    dst.getUnchecked(1) = cast[u8]((v >> 8) & 0xFF);
 }
 
 public func writeU32Le(dst: mut_slice[u8], v: u32) -> void {
-    dst[0] = cast[u8](v & 0xFF);
-    dst[1] = cast[u8]((v >> 8) & 0xFF);
-    dst[2] = cast[u8]((v >> 16) & 0xFF);
-    dst[3] = cast[u8]((v >> 24) & 0xFF);
+    if (dst.len() < 4) { trapBoundsCheck(); }
+    dst.getUnchecked(0) = cast[u8](v & 0xFF);
+    dst.getUnchecked(1) = cast[u8]((v >> 8) & 0xFF);
+    dst.getUnchecked(2) = cast[u8]((v >> 16) & 0xFF);
+    dst.getUnchecked(3) = cast[u8]((v >> 24) & 0xFF);
 }
 
 public func writeU64Le(dst: mut_slice[u8], v: u64) -> void {
-    writeU32Le(dst[0..4], cast[u32](v & 0xFFFFFFFF));
-    writeU32Le(dst[4..8], cast[u32](v >> 32));
+    if (dst.len() < 8) { trapBoundsCheck(); }
+    dst.getUnchecked(0) = cast[u8](v & 0xFF);
+    dst.getUnchecked(1) = cast[u8]((v >> 8) & 0xFF);
+    dst.getUnchecked(2) = cast[u8]((v >> 16) & 0xFF);
+    dst.getUnchecked(3) = cast[u8]((v >> 24) & 0xFF);
+    dst.getUnchecked(4) = cast[u8]((v >> 32) & 0xFF);
+    dst.getUnchecked(5) = cast[u8]((v >> 40) & 0xFF);
+    dst.getUnchecked(6) = cast[u8]((v >> 48) & 0xFF);
+    dst.getUnchecked(7) = cast[u8]((v >> 56) & 0xFF);
 }
 
 public func writeI16Le(dst: mut_slice[u8], v: i16) -> void { writeU16Le(dst, cast[u16](v)); }
@@ -66,16 +78,19 @@ public func writeF64Le(dst: mut_slice[u8], v: f64) -> void { writeU64Le(dst, v.t
 // ============================================================================
 
 public func readU16Be(b: slice[u8]) -> u16 {
-    return (cast[u16](b[0]) << 8) | cast[u16](b[1]);
+    if (b.len() < 2) { trapBoundsCheck(); }
+    return (cast[u16](b.getUnchecked(0)) << 8) | cast[u16](b.getUnchecked(1));
 }
 
 public func readU32Be(b: slice[u8]) -> u32 {
-    return (cast[u32](b[0]) << 24) | (cast[u32](b[1]) << 16) | (cast[u32](b[2]) << 8) | cast[u32](b[3]);
+    if (b.len() < 4) { trapBoundsCheck(); }
+    return (cast[u32](b.getUnchecked(0)) << 24) | (cast[u32](b.getUnchecked(1)) << 16) | (cast[u32](b.getUnchecked(2)) << 8) | cast[u32](b.getUnchecked(3));
 }
 
 public func readU64Be(b: slice[u8]) -> u64 {
-    const hi = cast[u64](readU32Be(b[0..4]));
-    const lo = cast[u64](readU32Be(b[4..8]));
+    if (b.len() < 8) { trapBoundsCheck(); }
+    const hi = (cast[u64](b.getUnchecked(0)) << 24) | (cast[u64](b.getUnchecked(1)) << 16) | (cast[u64](b.getUnchecked(2)) << 8) | cast[u64](b.getUnchecked(3));
+    const lo = (cast[u64](b.getUnchecked(4)) << 24) | (cast[u64](b.getUnchecked(5)) << 16) | (cast[u64](b.getUnchecked(6)) << 8) | cast[u64](b.getUnchecked(7));
     return (hi << 32) | lo;
 }
 
@@ -86,20 +101,29 @@ public func readF32Be(b: slice[u8]) -> f32 { return f32.fromBits(readU32Be(b)); 
 public func readF64Be(b: slice[u8]) -> f64 { return f64.fromBits(readU64Be(b)); }
 
 public func writeU16Be(dst: mut_slice[u8], v: u16) -> void {
-    dst[0] = cast[u8]((v >> 8) & 0xFF);
-    dst[1] = cast[u8](v & 0xFF);
+    if (dst.len() < 2) { trapBoundsCheck(); }
+    dst.getUnchecked(0) = cast[u8]((v >> 8) & 0xFF);
+    dst.getUnchecked(1) = cast[u8](v & 0xFF);
 }
 
 public func writeU32Be(dst: mut_slice[u8], v: u32) -> void {
-    dst[0] = cast[u8]((v >> 24) & 0xFF);
-    dst[1] = cast[u8]((v >> 16) & 0xFF);
-    dst[2] = cast[u8]((v >> 8) & 0xFF);
-    dst[3] = cast[u8](v & 0xFF);
+    if (dst.len() < 4) { trapBoundsCheck(); }
+    dst.getUnchecked(0) = cast[u8]((v >> 24) & 0xFF);
+    dst.getUnchecked(1) = cast[u8]((v >> 16) & 0xFF);
+    dst.getUnchecked(2) = cast[u8]((v >> 8) & 0xFF);
+    dst.getUnchecked(3) = cast[u8](v & 0xFF);
 }
 
 public func writeU64Be(dst: mut_slice[u8], v: u64) -> void {
-    writeU32Be(dst[0..4], cast[u32](v >> 32));
-    writeU32Be(dst[4..8], cast[u32](v & 0xFFFFFFFF));
+    if (dst.len() < 8) { trapBoundsCheck(); }
+    dst.getUnchecked(0) = cast[u8]((v >> 56) & 0xFF);
+    dst.getUnchecked(1) = cast[u8]((v >> 48) & 0xFF);
+    dst.getUnchecked(2) = cast[u8]((v >> 40) & 0xFF);
+    dst.getUnchecked(3) = cast[u8]((v >> 32) & 0xFF);
+    dst.getUnchecked(4) = cast[u8]((v >> 24) & 0xFF);
+    dst.getUnchecked(5) = cast[u8]((v >> 16) & 0xFF);
+    dst.getUnchecked(6) = cast[u8]((v >> 8) & 0xFF);
+    dst.getUnchecked(7) = cast[u8](v & 0xFF);
 }
 
 public func writeI16Be(dst: mut_slice[u8], v: i16) -> void { writeU16Be(dst, cast[u16](v)); }
@@ -147,7 +171,7 @@ public struct ByteReader {
     public func readU8(&self) -> Result[u8, EndianError] {
         var s = self.takeSlice(1, "u8");
         if (s.isErr()) { return Result[u8, EndianError].err(s.takeError()); }
-        return Result[u8, EndianError].ok(s.value()[0]);
+        return Result[u8, EndianError].ok(s.value().getUnchecked(0));
     }
 
     public func readI8(&self) -> Result[i8, EndianError] {

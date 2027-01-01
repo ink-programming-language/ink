@@ -47,6 +47,50 @@ static bool parseUnsignedDecimal(const char* Text, uint64_t* OutValue)
     return true;
 }
 
+#if !defined(_WIN32)
+// Cache INK_TEST_EVENT_FD at single-threaded process startup so __ink_trap never races
+// with concurrent setenv()/unsetenv() mutating process environ.
+static int CachedTrapEventFd = -1;
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((constructor))
+#endif
+static void
+cacheTrapEventFdAtStartup(void)
+{
+    const char* EnvFd = NULL;
+    char** EnvList =
+#if defined(__APPLE__)
+        (*_NSGetEnviron());
+#else
+        environ;
+#endif
+    const size_t KeyLen = sizeof(INK_TEST_EVENT_ENV_POSIX) - 1U;
+    if (EnvList != NULL)
+    {
+        for (size_t I = 0U; EnvList[I] != NULL; ++I)
+        {
+            const char* Entry = EnvList[I];
+            size_t Match = 0U;
+            while (Match < KeyLen && Entry[Match] == INK_TEST_EVENT_ENV_POSIX[Match])
+            {
+                ++Match;
+            }
+            if (Match == KeyLen && Entry[KeyLen] == '=')
+            {
+                EnvFd = Entry + KeyLen + 1U;
+                break;
+            }
+        }
+    }
+    uint64_t RawFd = 0U;
+    if (EnvFd != NULL && parseUnsignedDecimal(EnvFd, &RawFd) && RawFd > 0U && RawFd <= (uint64_t)INT32_MAX)
+    {
+        CachedTrapEventFd = (int)RawFd;
+    }
+}
+#endif
+
 static void emitTrapTestEvent(uint32_t KindCode)
 {
     uint8_t Packet[INK_TRAP_EVENT_PACKET_BYTES];
@@ -78,38 +122,10 @@ static void emitTrapTestEvent(uint32_t KindCode)
         }
     }
 #else
-    // Scan process environ directly without acquiring palEnvLock() so trapping while
-    // holding EnvLock or inside a signal handler can never deadlock.
-    const char* EnvFd = NULL;
-    char** EnvList =
-#if defined(__APPLE__)
-        (*_NSGetEnviron());
-#else
-        environ;
-#endif
-    const size_t KeyLen = sizeof(INK_TEST_EVENT_ENV_POSIX) - 1U;
-    if (EnvList != NULL)
+    const int Fd = CachedTrapEventFd;
+    if (Fd > 0)
     {
-        for (size_t I = 0U; EnvList[I] != NULL; ++I)
-        {
-            const char* Entry = EnvList[I];
-            size_t Match = 0U;
-            while (Match < KeyLen && Entry[Match] == INK_TEST_EVENT_ENV_POSIX[Match])
-            {
-                ++Match;
-            }
-            if (Match == KeyLen && Entry[KeyLen] == '=')
-            {
-                EnvFd = Entry + KeyLen + 1U;
-                break;
-            }
-        }
-    }
-
-    uint64_t RawFd = 0U;
-    if (EnvFd != NULL && parseUnsignedDecimal(EnvFd, &RawFd) && RawFd > 0U && RawFd <= (uint64_t)INT32_MAX)
-    {
-        const int Fd = (int)RawFd;
+        palIgnoreSigpipeOnce();
         size_t WrittenTotal = 0U;
         while (WrittenTotal < sizeof(Packet))
         {

@@ -1972,6 +1972,7 @@ namespace ink::sema
             }
         }
 
+        ComptimeValue OldNode = WasInit && !WasEnded ? std::move(*Node) : ComptimeValue{};
         *Node = std::move(Value);
         Node->ObjectGeneration = KeepObjGen;
         Node->InterfaceViewGeneration = KeepIfaceGen;
@@ -1980,7 +1981,35 @@ namespace ink::sema
         {
             Node->DynamicClassType = KeepDynamicClass;
         }
-        refreshSubtreeGenerations(*Node, false, false);
+        if (WasInit && !WasEnded)
+        {
+            const auto SyncSubtree = [this](this auto&& Self, const ComptimeValue& OldCur, ComptimeValue& NewCur, bool IsRoot) -> void
+            {
+                const bool SameLiveShape = OldCur.Kind != ComptimeValueKind::Uninitialized && OldCur.Kind == NewCur.Kind && OldCur.Type == NewCur.Type;
+                if (!IsRoot)
+                {
+                    NewCur.ObjectGeneration = (SameLiveShape && OldCur.ObjectGeneration != 0U) ? OldCur.ObjectGeneration : allocateGeneration();
+                    NewCur.InterfaceViewGeneration = (SameLiveShape && OldCur.InterfaceViewGeneration != 0U) ? OldCur.InterfaceViewGeneration : allocateGeneration();
+                }
+                const bool SameUnionActive = NewCur.Kind != ComptimeValueKind::Union || OldCur.ActiveUnionFieldIndex == NewCur.ActiveUnionFieldIndex;
+                if (SameLiveShape && SameUnionActive && OldCur.Elements.size() == NewCur.Elements.size())
+                {
+                    for (std::size_t I = 0U; I < NewCur.Elements.size(); ++I)
+                    {
+                        Self(OldCur.Elements[I], NewCur.Elements[I], false);
+                    }
+                }
+                else
+                {
+                    refreshSubtreeGenerations(NewCur, false, false);
+                }
+            };
+            SyncSubtree(OldNode, *Node, true);
+        }
+        else
+        {
+            refreshSubtreeGenerations(*Node, false, false);
+        }
         if (Ptr.Position.SubobjectPath.empty() && Ptr.Position.SlotIndex < Block->InitBitmap.size())
         {
             Block->InitBitmap[static_cast<std::size_t>(Ptr.Position.SlotIndex)] = true;

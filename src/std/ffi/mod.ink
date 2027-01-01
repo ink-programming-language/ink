@@ -18,7 +18,7 @@ private func rtDylibClose(lib: *u8) -> void;
 // Target-accurate C ABI type aliases
 // ============================================================================
 
-#if (target.os == TargetOS.Linux && target.arch == TargetArch.AArch64)
+#if ((target.os == TargetOS.Linux && target.arch == TargetArch.AArch64) || target.arch == TargetArch.RiscV32 || target.arch == TargetArch.RiscV64 || (target.os == TargetOS.None && target.arch == TargetArch.AArch64))
 public using CChar = u8;
 #else
 public using CChar = i8;
@@ -212,7 +212,17 @@ public func toUtf16Z(s: &const string) -> Result[List[u16], IoError] {
             return Result[List[u16], IoError].err(IoError(IoErrorKind.InvalidInput, "interior NUL code unit in UTF-16 string"));
         }
     }
-    var out = encodeUtf16(s);
+    var out = List[u16].withCapacity(bytes.len() + 1);
+    for (ch in s.chars()) {
+        const cp = cast[u32](ch);
+        if (cp <= 0xFFFF) {
+            out.push(cast[u16](cp));
+        } else {
+            const adj = cp - 0x10000;
+            out.push(cast[u16](0xD800 | (adj >> 10)));
+            out.push(cast[u16](0xDC00 | (adj & 0x3FF)));
+        }
+    }
     out.push(0);
     return Result[List[u16], IoError].ok(move(out));
 }

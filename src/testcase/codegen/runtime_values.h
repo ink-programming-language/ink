@@ -17,7 +17,43 @@ enum InkRuntimeTrap
 #undef INK_HIR_TRAP
 };
 
-#define INK_STATIC_TAG (SIZE_MAX ^ (SIZE_MAX >> 1U))
+#define INK_STATIC_TAG ((size_t)1U << (sizeof(size_t) * 8U - 1U))
+#define INK_INLINE_TAG ((size_t)1U << (sizeof(size_t) * 8U - 2U))
+#define INK_TAG_MASK (INK_STATIC_TAG | INK_INLINE_TAG)
+#define INK_LEN_MASK (INK_INLINE_TAG - 1U)
+#define INK_INLINE_MAX (sizeof(InkString) - 2U)
+#define INK_INLINE_LEN_SHIFT ((sizeof(size_t) - 1U) * 8U)
+
+static inline int inkTestStringIsInline(const InkString* S)
+{
+    return S != NULL && (S->TaggedLen & INK_INLINE_TAG) != 0U;
+}
+
+static inline size_t inkTestStringLen(const InkString* S)
+{
+    if (S == NULL)
+    {
+        return 0U;
+    }
+    if ((S->TaggedLen & INK_INLINE_TAG) != 0U)
+    {
+        return (S->TaggedLen >> INK_INLINE_LEN_SHIFT) & 0x3FU;
+    }
+    return S->TaggedLen & INK_LEN_MASK;
+}
+
+static inline const uint8_t* inkTestStringData(const InkString* S)
+{
+    if (S == NULL)
+    {
+        return NULL;
+    }
+    if ((S->TaggedLen & INK_INLINE_TAG) != 0U)
+    {
+        return (const uint8_t*)S;
+    }
+    return S->Ptr;
+}
 
 #ifdef __cplusplus
 extern "C"

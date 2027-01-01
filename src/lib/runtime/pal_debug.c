@@ -201,8 +201,17 @@ static void copyWideToTruncatedUtf8(const wchar_t* Wide, size_t WideLen, uint8_t
     {
         WideLen = (size_t)INT32_MAX;
     }
-    const int Needed = WideCharToMultiByte(CP_UTF8, 0, Wide, (int)WideLen, NULL, 0, NULL, NULL);
-    if (Needed <= 0)
+    const int CapInt = OutCap > (size_t)INT32_MAX ? INT32_MAX : (int)OutCap;
+    const int Direct = WideCharToMultiByte(CP_UTF8, 0, Wide, (int)WideLen, (char*)OutBuf, CapInt, NULL, NULL);
+    if (Direct > 0)
+    {
+        if (OutLen != NULL)
+        {
+            *OutLen = (size_t)Direct;
+        }
+        return;
+    }
+    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER)
     {
         if (OutLen != NULL)
         {
@@ -210,12 +219,12 @@ static void copyWideToTruncatedUtf8(const wchar_t* Wide, size_t WideLen, uint8_t
         }
         return;
     }
-    if ((size_t)Needed <= OutCap)
+    const int Needed = WideCharToMultiByte(CP_UTF8, 0, Wide, (int)WideLen, NULL, 0, NULL, NULL);
+    if (Needed <= 0)
     {
-        const int Written = WideCharToMultiByte(CP_UTF8, 0, Wide, (int)WideLen, (char*)OutBuf, Needed, NULL, NULL);
         if (OutLen != NULL)
         {
-            *OutLen = Written > 0 ? (size_t)Written : 0U;
+            *OutLen = 0U;
         }
         return;
     }
@@ -265,28 +274,65 @@ INK_RUNTIME_NORETURN void __ink_panic(const uint8_t* MsgPtr, size_t MsgLen, cons
         __ink_trap(INK_TRAP_PANIC);
     }
 
-    writeStderrLiteral("ink panic");
-    if (FilePtr != NULL && FileLen > 0U)
+    // Assemble the panic line in a single stack buffer when it fits to emit atomically in one syscall.
+    uint8_t PanicBuf[1024];
+    size_t Pos = 0U;
+    const char Prefix[] = "ink panic";
+    memcpy(PanicBuf + Pos, Prefix, sizeof(Prefix) - 1U);
+    Pos += sizeof(Prefix) - 1U;
+
+    uint8_t LineDigits[16];
+    size_t LinePos = sizeof(LineDigits);
+    uint32_t Cur = Line;
+    do
     {
-        writeStderrLiteral(" at ");
-        writeStderrBytes(FilePtr, FileLen);
-        writeStderrLiteral(":");
-        uint8_t Digits[16];
-        size_t Pos = sizeof(Digits);
-        uint32_t Cur = Line;
-        do
+        LineDigits[--LinePos] = (uint8_t)('0' + (Cur % 10U));
+        Cur /= 10U;
+    } while (Cur > 0U && LinePos > 0U);
+    const size_t LineLen = sizeof(LineDigits) - LinePos;
+
+    const bool HasFile = (FilePtr != NULL && FileLen > 0U);
+    const bool HasMsg = (MsgPtr != NULL && MsgLen > 0U);
+    const size_t NeededExtra = (HasFile ? (4U + FileLen + 1U + LineLen) : 0U) + (HasMsg ? (2U + MsgLen) : 0U) + 1U;
+    if (NeededExtra <= sizeof(PanicBuf) - Pos)
+    {
+        if (HasFile)
         {
-            Digits[--Pos] = (uint8_t)('0' + (Cur % 10U));
-            Cur /= 10U;
-        } while (Cur > 0U && Pos > 0U);
-        writeStderrBytes(Digits + Pos, sizeof(Digits) - Pos);
+            memcpy(PanicBuf + Pos, " at ", 4U);
+            Pos += 4U;
+            memcpy(PanicBuf + Pos, FilePtr, FileLen);
+            Pos += FileLen;
+            PanicBuf[Pos++] = (uint8_t)':';
+            memcpy(PanicBuf + Pos, LineDigits + LinePos, LineLen);
+            Pos += LineLen;
+        }
+        if (HasMsg)
+        {
+            PanicBuf[Pos++] = (uint8_t)':';
+            PanicBuf[Pos++] = (uint8_t)' ';
+            memcpy(PanicBuf + Pos, MsgPtr, MsgLen);
+            Pos += MsgLen;
+        }
+        PanicBuf[Pos++] = (uint8_t)'\n';
+        writeStderrBytes(PanicBuf, Pos);
     }
-    if (MsgPtr != NULL && MsgLen > 0U)
+    else
     {
-        writeStderrLiteral(": ");
-        writeStderrBytes(MsgPtr, MsgLen);
+        writeStderrBytes(PanicBuf, Pos);
+        if (HasFile)
+        {
+            writeStderrLiteral(" at ");
+            writeStderrBytes(FilePtr, FileLen);
+            writeStderrLiteral(":");
+            writeStderrBytes(LineDigits + LinePos, LineLen);
+        }
+        if (HasMsg)
+        {
+            writeStderrLiteral(": ");
+            writeStderrBytes(MsgPtr, MsgLen);
+        }
+        writeStderrLiteral("\n");
     }
-    writeStderrLiteral("\n");
     int32_t FlushErr = 0;
     (void)__ink_io_stderr_flush(&FlushErr);
     __ink_trap(INK_TRAP_PANIC);
@@ -381,7 +427,14 @@ bool __ink_backtrace_resolve(uintptr_t Addr, uint8_t* SymBuf, size_t SymCap, siz
     if (DbgSymFromAddrW(GetCurrentProcess(), (DWORD64)Addr, &Disp, &SymStorage.Sym))
     {
         Resolved = true;
-        const size_t NameLen = SymStorage.Sym.NameLen > 0U ? (size_t)SymStorage.Sym.NameLen : wcslen(SymStorage.Sym.Name);
+        // SymFromAddrW reports full untruncated NameLen even when truncated to MaxNameLen - 1.
+        const size_t MaxStored = (size_t)INK_MAX_SYMBOL_NAME_CHARS - 1U;
+        size_t NameLen = SymStorage.Sym.NameLen > 0U ? (size_t)SymStorage.Sym.NameLen : MaxStored;
+        if (NameLen > MaxStored)
+        {
+            NameLen = MaxStored;
+        }
+        NameLen = wcsnlen(SymStorage.Sym.Name, NameLen);
         copyWideToTruncatedUtf8(SymStorage.Sym.Name, NameLen, SymBuf, SymCap, OutSymLen);
     }
     if (DbgSymGetLineFromAddrW64 != NULL)

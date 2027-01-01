@@ -283,6 +283,9 @@ public func toRadians(deg: f64) -> f64 { return deg * (PI / 180.0); }
 public func toDegrees(rad: f64) -> f64 { return rad * (180.0 / PI); }
 
 public func lerp(a: f64, b: f64, t: f64) -> f64 {
+    if (a.isNan() || b.isNan() || t.isNan()) {
+        return f64.NAN;
+    }
     if ((a <= 0.0 && b >= 0.0) || (a >= 0.0 && b <= 0.0)) {
         return t * b + (1.0 - t) * a;
     }
@@ -353,17 +356,35 @@ public func ilog2(n: u64) -> u32 {
     return 63 - n.leadingZeros();
 }
 
+private comptime const Pow10Table: array[u64, 20] = [
+    1,
+    10,
+    100,
+    1000,
+    10000,
+    100000,
+    1000000,
+    10000000,
+    100000000,
+    1000000000,
+    10000000000,
+    100000000000,
+    1000000000000,
+    10000000000000,
+    100000000000000,
+    1000000000000000,
+    10000000000000000,
+    100000000000000000,
+    1000000000000000000,
+    10000000000000000000,
+];
+
 public func ilog10(n: u64) -> u32 {
     if (n < 10) {
         return 0;
     }
-    var v = n;
-    var res: u32 = 0;
-    while (v >= 10) {
-        v = v / 10;
-        res += 1;
-    }
-    return res;
+    const t = ((64 - n.leadingZeros()) * 1233) >> 12;
+    return if (n >= Pow10Table[cast[usize](t)]) t else (t - 1);
 }
 
 public func ipow(base: i64, exp: u32) -> i64 {
@@ -399,6 +420,9 @@ public func upow(base: u64, exp: u32) -> u64 {
 }
 
 public func divCeil(a: u64, b: u64) -> u64 {
+    if (b == 0) {
+        return a / b;
+    }
     if (a == 0) {
         return 0;
     }

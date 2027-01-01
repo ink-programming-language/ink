@@ -50,9 +50,17 @@ extern "C"
     {
         INK_MUTEX_STORAGE_BYTES = 160,
         INK_MUTEX_STORAGE_ALIGN = 8,
+        INK_RWLOCK_STORAGE_BYTES = 200,
+        INK_RWLOCK_STORAGE_ALIGN = 8,
+        INK_CONDVAR_STORAGE_BYTES = 128,
+        INK_CONDVAR_STORAGE_ALIGN = 8,
     };
 
 #define INK_STRING_STATIC_TAG ((size_t)1U << (sizeof(size_t) * 8U - 1U))
+#define INK_STRING_INLINE_TAG ((size_t)1U << (sizeof(size_t) * 8U - 2U))
+#define INK_STRING_TAG_MASK (INK_STRING_STATIC_TAG | INK_STRING_INLINE_TAG)
+#define INK_STRING_LEN_MASK (INK_STRING_INLINE_TAG - 1U)
+#define INK_STRING_INLINE_LEN_SHIFT ((sizeof(size_t) - 1U) * 8U)
 
 // Non-null sentinel written to TimeoutResult.state when a void task completes before timeout.
 #define INK_TIMEOUT_VOID_READY_TOKEN ((void*)(uintptr_t)1U)
@@ -62,6 +70,44 @@ extern "C"
             const uint8_t* ptr;
             size_t tagged_len;
     } InkString;
+
+#define INK_STRING_INLINE_MAX (sizeof(InkString) - 2U)
+
+    static inline bool inkStringIsStatic(const InkString* S)
+    {
+        return S != NULL && (S->tagged_len & INK_STRING_STATIC_TAG) != 0U;
+    }
+
+    static inline bool inkStringIsInline(const InkString* S)
+    {
+        return S != NULL && (S->tagged_len & INK_STRING_INLINE_TAG) != 0U;
+    }
+
+    static inline size_t inkStringLen(const InkString* S)
+    {
+        if (S == NULL)
+        {
+            return 0U;
+        }
+        if ((S->tagged_len & INK_STRING_INLINE_TAG) != 0U)
+        {
+            return (S->tagged_len >> INK_STRING_INLINE_LEN_SHIFT) & 0x3FU;
+        }
+        return S->tagged_len & INK_STRING_LEN_MASK;
+    }
+
+    static inline const uint8_t* inkStringData(const InkString* S)
+    {
+        if (S == NULL)
+        {
+            return NULL;
+        }
+        if ((S->tagged_len & INK_STRING_INLINE_TAG) != 0U)
+        {
+            return (const uint8_t*)S;
+        }
+        return S->ptr;
+    }
 
     typedef struct InkPollContext
     {

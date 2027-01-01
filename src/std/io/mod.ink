@@ -132,11 +132,23 @@ public func checkOsSize(rc: isize, osErr: i32) -> Result[usize, IoError] {
 }
 
 public func queryPalString(probe: func(*u8, usize, *usize, *i32) -> i32, initialCap: usize = 512) -> Result[string, IoError] {
-    var cap = if (initialCap < 64) cast[usize](64) else initialCap;
+    var stackBuf: array[u8, 512] = [0; 512];
+    const stackMut: mut_slice[u8] = stackBuf;
+    var outLen: usize = 0;
+    var err: i32 = 0;
+    const fastStatus = probe(stackMut.asMutPtr(), 512, addrOf(outLen), addrOf(err));
+    if (fastStatus == 1) {
+        const view: slice[u8] = stackBuf;
+        return Result[string, IoError].ok(fromUtf8Lossy(view[0..outLen]));
+    }
+    if (!(fastStatus == -1 && outLen > 512)) {
+        return Result[string, IoError].err(IoError.fromOsError(err));
+    }
+    var cap = if (outLen.saturatingAdd(16) > initialCap) outLen.saturatingAdd(16) else initialCap;
     while (true) {
         const buf = allocBuffer[u8](cap);
-        var outLen: usize = 0;
-        var err: i32 = 0;
+        outLen = 0;
+        err = 0;
         const status = probe(buf.asMutPtr(), cap, addrOf(outLen), addrOf(err));
         if (status == -1 && outLen > cap) {
             freeBuffer[u8](buf);
@@ -155,10 +167,21 @@ public func queryPalString(probe: func(*u8, usize, *usize, *i32) -> i32, initial
 }
 
 public func queryPalOptionalString(probe: func(*u8, usize, *usize) -> i32, initialCap: usize = 256) -> optional[string] {
-    var cap = if (initialCap < 64) cast[usize](64) else initialCap;
+    var stackBuf: array[u8, 256] = [0; 256];
+    const stackMut: mut_slice[u8] = stackBuf;
+    var outLen: usize = 0;
+    const fastStatus = probe(stackMut.asMutPtr(), 256, addrOf(outLen));
+    if (fastStatus == 1) {
+        const view: slice[u8] = stackBuf;
+        return optional[string](fromUtf8Lossy(view[0..outLen]));
+    }
+    if (!(fastStatus == -1 && outLen > 256)) {
+        return optional[string]();
+    }
+    var cap = if (outLen.saturatingAdd(16) > initialCap) outLen.saturatingAdd(16) else initialCap;
     while (true) {
         const buf = allocBuffer[u8](cap);
-        var outLen: usize = 0;
+        outLen = 0;
         const status = probe(buf.asMutPtr(), cap, addrOf(outLen));
         if (status == -1 && outLen > cap) {
             freeBuffer[u8](buf);
@@ -333,7 +356,7 @@ public func readExact(src: &Reader, buf: mut_slice[u8]) -> Result[tuple[], IoErr
 
 public func readAll(src: &Reader) -> Result[List[u8], IoError] {
     var out = List[u8]();
-    var chunk: array[u8, 4096] = [0; 4096];
+    var chunk: array[u8, 16384] = [0; 16384];
     const chunkMut: mut_slice[u8] = chunk;
     const chunkView: slice[u8] = chunk;
     while (true) {
@@ -458,12 +481,24 @@ public func print(s: &const string) -> void {
 }
 
 public func println(s: &const string) -> void {
-    var sb = StringBuilder.withCapacity(s.len() + 1);
+    const bytes = s.bytes();
+    const n = bytes.len();
+    var out = Stdout();
+    if (n < 256) {
+        var stackBuf: array[u8, 256] = [0; 256];
+        const m: mut_slice[u8] = stackBuf;
+        if (n > 0) {
+            copyNonOverlapping[u8](m.asMutPtr(), bytes.asPtr(), n);
+        }
+        m.getUnchecked(n) = 10;
+        const v: slice[u8] = stackBuf;
+        _ = writeAll(out, v[0..(n + 1)]);
+        return;
+    }
+    var sb = StringBuilder.withCapacity(n + 1);
     sb.writeStr(s);
     sb.pushByte(10);
-    var out = Stdout();
     _ = writeAll(out, sb.asBytes());
-    _ = out.flush();
 }
 
 public func eprint(s: &const string) -> void {
@@ -472,12 +507,24 @@ public func eprint(s: &const string) -> void {
 }
 
 public func eprintln(s: &const string) -> void {
-    var sb = StringBuilder.withCapacity(s.len() + 1);
+    const bytes = s.bytes();
+    const n = bytes.len();
+    var err = Stderr();
+    if (n < 256) {
+        var stackBuf: array[u8, 256] = [0; 256];
+        const m: mut_slice[u8] = stackBuf;
+        if (n > 0) {
+            copyNonOverlapping[u8](m.asMutPtr(), bytes.asPtr(), n);
+        }
+        m.getUnchecked(n) = 10;
+        const v: slice[u8] = stackBuf;
+        _ = writeAll(err, v[0..(n + 1)]);
+        return;
+    }
+    var sb = StringBuilder.withCapacity(n + 1);
     sb.writeStr(s);
     sb.pushByte(10);
-    var err = Stderr();
     _ = writeAll(err, sb.asBytes());
-    _ = err.flush();
 }
 
 template[Ts: type...]
@@ -495,7 +542,6 @@ public func printlnFmt(fmtStr: &const string, args: &const Ts...) -> void {
     sb.pushByte(10);
     var out = Stdout();
     _ = writeAll(out, sb.asBytes());
-    _ = out.flush();
 }
 
 template[Ts: type...]
@@ -513,7 +559,6 @@ public func eprintlnFmt(fmtStr: &const string, args: &const Ts...) -> void {
     sb.pushByte(10);
     var err = Stderr();
     _ = writeAll(err, sb.asBytes());
-    _ = err.flush();
 }
 
 // ============================================================================
@@ -570,28 +615,38 @@ public struct ByteBuffer : Reader, Writer, Seeker {
         if (n == 0) {
             return Result[usize, IoError].ok(0);
         }
-        // Zero-fill any seek-past-EOF hole before writing.
-        if (self.pos > self.data.len()) {
-            const hole = self.pos - self.data.len();
-            self.data.reserve(hole);
-            for (var z: usize = 0; z < hole; z += 1) {
-                self.data.push(0);
+        // Guard against self-aliasing (e.g. bb.write(bb.asSlice())) before growth or overwrite.
+        const curSlice = self.data.asSlice();
+        const curLen = curSlice.len();
+        if (curLen > 0) {
+            const srcAddr = ptrAddr(buf.asPtr());
+            const dataAddr = ptrAddr(curSlice.asPtr());
+            if (srcAddr >= dataAddr && srcAddr < dataAddr + curLen) {
+                const srcOffset = srcAddr - dataAddr;
+                var copyBuf = List[u8].withCapacity(n);
+                copyBuf.extendFromSlice(curSlice[srcOffset..(srcOffset + n)]);
+                return self.write(copyBuf.asSlice());
             }
+        }
+        const endPosOpt = self.pos.checkedAdd(n);
+        if (!endPosOpt.hasValue()) {
+            return Result[usize, IoError].err(IoError(IoErrorKind.InvalidInput, "ByteBuffer write offset overflow"));
+        }
+        const endPos = endPosOpt.value();
+        // Zero-fill any seek-past-EOF hole before writing.
+        if (self.pos > curLen) {
+            self.data.resize(self.pos, 0);
         }
         if (self.pos == self.data.len()) {
             self.data.extendFromSlice(buf);
-            self.pos += n;
-            return Result[usize, IoError].ok(n);
+        } elif (endPos > self.data.len()) {
+            const overlap = self.data.len() - self.pos;
+            copyNonOverlapping[u8](self.data.asMutSlice().asMutPtr().add(cast[isize](self.pos)), buf.asPtr(), overlap);
+            self.data.extendFromSlice(buf[overlap..n]);
+        } else {
+            copyNonOverlapping[u8](self.data.asMutSlice().asMutPtr().add(cast[isize](self.pos)), buf.asPtr(), n);
         }
-        for (var i: usize = 0; i < n; i += 1) {
-            const idx = self.pos + i;
-            if (idx < self.data.len()) {
-                self.data[idx] = buf.getUnchecked(i);
-            } else {
-                self.data.push(buf.getUnchecked(i));
-            }
-        }
-        self.pos += n;
+        self.pos = endPos;
         return Result[usize, IoError].ok(n);
     }
 
@@ -655,6 +710,7 @@ public struct BufReader : BufRead {
     private var buf: mut_slice[u8];
     private var pos: usize;
     private var filled: usize;
+    private var pendingLine: List[u8];
 
     public func __construct__(&self, inner: R, capacity: usize = 8192) -> void {
         comptime if (!(R is Reader)) ${
@@ -665,6 +721,7 @@ public struct BufReader : BufRead {
         self.buf = allocBuffer[u8](cap);
         self.pos = 0;
         self.filled = 0;
+        self.pendingLine = List[u8]();
     }
 
     public func getRef(&const self) -> &const R { return self.inner.value(); }
@@ -678,6 +735,7 @@ public struct BufReader : BufRead {
         }
         owned.pos = 0;
         owned.filled = 0;
+        owned.pendingLine.clear();
         return owned.inner.take();
     }
 
@@ -726,42 +784,67 @@ public struct BufReader : BufRead {
     }
 
     public func readLine(&self) -> Result[optional[string], IoError] {
-        var line = List[u8]();
+        const bufView: slice[u8] = self.buf;
         while (true) {
             if (self.pos >= self.filled) {
                 var r = self.refill();
                 if (r.isErr()) {
+                    // Retain partial bytes in self.pendingLine so retrying after WouldBlock/TimedOut loses no data.
                     return Result[optional[string], IoError].err(r.takeError());
                 }
                 if (r.value() == 0) {
-                    if (line.isEmpty()) {
+                    if (self.pendingLine.isEmpty()) {
                         return Result[optional[string], IoError].ok(optional[string]());
                     }
-                    break;
+                    var parsedEof = fromUtf8(self.pendingLine.asSlice());
+                    self.pendingLine.clear();
+                    if (parsedEof.isErr()) {
+                        return Result[optional[string], IoError].err(IoError(IoErrorKind.InvalidData, parsedEof.error().message()));
+                    }
+                    return Result[optional[string], IoError].ok(optional[string](parsedEof.take()));
                 }
             }
+            const start = self.pos;
+            var scan = start;
             var foundNl = false;
-            while (self.pos < self.filled) {
-                const b = self.buf[self.pos];
-                self.pos += 1;
-                if (b == 10) {
+            while (scan < self.filled) {
+                if (self.buf.getUnchecked(scan) == 10) {
                     foundNl = true;
                     break;
                 }
-                line.push(b);
+                scan += 1;
             }
             if (foundNl) {
-                if (line.len() > 0 && line[line.len() - 1] == 13) {
-                    _ = line.pop();
+                self.pos = scan + 1;
+                if (self.pendingLine.isEmpty()) {
+                    var lineEnd = scan;
+                    if (lineEnd > start && self.buf.getUnchecked(lineEnd - 1) == 13) {
+                        lineEnd -= 1;
+                    }
+                    var parsedFast = fromUtf8(bufView[start..lineEnd]);
+                    if (parsedFast.isErr()) {
+                        return Result[optional[string], IoError].err(IoError(IoErrorKind.InvalidData, parsedFast.error().message()));
+                    }
+                    return Result[optional[string], IoError].ok(optional[string](parsedFast.take()));
                 }
-                break;
+                if (scan > start) {
+                    self.pendingLine.extendFromSlice(bufView[start..scan]);
+                }
+                if (self.pendingLine.len() > 0 && self.pendingLine[self.pendingLine.len() - 1] == 13) {
+                    _ = self.pendingLine.pop();
+                }
+                var parsed = fromUtf8(self.pendingLine.asSlice());
+                self.pendingLine.clear();
+                if (parsed.isErr()) {
+                    return Result[optional[string], IoError].err(IoError(IoErrorKind.InvalidData, parsed.error().message()));
+                }
+                return Result[optional[string], IoError].ok(optional[string](parsed.take()));
             }
+            if (scan > start) {
+                self.pendingLine.extendFromSlice(bufView[start..scan]);
+            }
+            self.pos = self.filled;
         }
-        var parsed = fromUtf8(line.asSlice());
-        if (parsed.isErr()) {
-            return Result[optional[string], IoError].err(IoError(IoErrorKind.InvalidData, parsed.error().message()));
-        }
-        return Result[optional[string], IoError].ok(optional[string](parsed.take()));
     }
 
     public func __move_assign__(&self, other: &Self) -> void {
@@ -776,6 +859,8 @@ public struct BufReader : BufRead {
         self.buf = other.buf;
         self.pos = other.pos;
         self.filled = other.filled;
+        self.pendingLine.clear();
+        swap(self.pendingLine, other.pendingLine);
         other.buf = mut_slice[u8].fromRawParts(nullptr, 0);
         other.pos = 0;
         other.filled = 0;

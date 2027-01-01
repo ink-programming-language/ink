@@ -693,7 +693,11 @@ namespace ink::hir
     TargetAbiClassifier::AggregateClassification TargetAbiClassifier::classifyInkAggregate(const TypeLayout& Layout) const
     {
         AggregateClassification Result;
-        if (requiresInPlaceStorage(Types, Layouts, Layout.Type))
+        const auto& Entry = Types.get(Layout.Type);
+        const auto* NomInfo = Layouts.findNominalInfo(Layout.Type);
+        const bool HasInitHooks = NomInfo != nullptr && !NomInfo->CompleteInitHookChain.empty();
+        const bool IsTrivialValue = !HasInitHooks && hasTypeFlag(Entry.Flags, TypeFlags::IsUnmanaged) && hasTypeFlag(Entry.Flags, TypeFlags::HasTrivialDrop);
+        if (!IsTrivialValue && requiresInPlaceStorage(Types, Layouts, Layout.Type))
         {
             Result.ParamRole = LoweredParamRole::IndirectOwnedParamPtr;
             return Result;

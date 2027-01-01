@@ -1,6 +1,6 @@
 // std.derive — Comptime metaprogramming derive decorators (@deriveEq, @deriveHash, @deriveDebug, @deriveClone, @deriveDefault).
 
-from std.core import Hasher, MaybeUninit, TextSink;
+from std.core import Hasher, MaybeUninit, Result, TextSink, copyNonOverlapping;
 from std.hash import hashInto;
 from std.fmt import FormatSpec, formatValue;
 
@@ -23,10 +23,194 @@ public func deriveDebugField(out: &TextSink, value: &const T) -> void {
     formatValue(out, value, spec);
 }
 
+private comptime func isDeriveStorableType(T: type) -> bool {
+    const info = typeInfo(T);
+    const kind = info.kind;
+    if (info.isComptimeOnly || kind == TypeKind.Void || kind == TypeKind.Opaque || kind == TypeKind.Interface || kind == TypeKind.Ref || kind == TypeKind.ConstRef || kind == TypeKind.MetaType || kind == TypeKind.Code) {
+        return false;
+    }
+    return true;
+}
+
+private comptime func isDeriveOptionalType(T: type) -> bool {
+    const info = typeInfo(T);
+    if (info.kind != TypeKind.Struct) {
+        return false;
+    }
+    const n = info.methods.len();
+    for (var i: usize = 0; i < n; i += 1) {
+        const m = info.methods[i];
+        if (m.name == "asPtr" && m.retType.hasValue()) {
+            const retInfo = typeInfo(m.retType.value());
+            if (retInfo.kind == TypeKind.ConstPtr && retInfo.elemType.hasValue() && isDeriveStorableType(retInfo.elemType.value())) {
+                if (T == optional[retInfo.elemType.value()]) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+private comptime func deriveOptionalElemType(T: type) -> type {
+    const info = typeInfo(T);
+    const n = info.methods.len();
+    for (var i: usize = 0; i < n; i += 1) {
+        const m = info.methods[i];
+        if (m.name == "asPtr" && m.retType.hasValue()) {
+            const retInfo = typeInfo(m.retType.value());
+            if (retInfo.kind == TypeKind.ConstPtr && retInfo.elemType.hasValue() && isDeriveStorableType(retInfo.elemType.value())) {
+                if (T == optional[retInfo.elemType.value()]) {
+                    return retInfo.elemType.value();
+                }
+            }
+        }
+    }
+    return void;
+}
+
+private comptime func isDeriveResultType(T: type) -> bool {
+    const info = typeInfo(T);
+    if (info.kind != TypeKind.Struct) {
+        return false;
+    }
+    var hasOk = false;
+    var hasErr = false;
+    var okT: type = void;
+    var errT: type = void;
+    const n = info.methods.len();
+    for (var i: usize = 0; i < n; i += 1) {
+        const m = info.methods[i];
+        if (m.name == "asPtr" && m.retType.hasValue()) {
+            const retInfo = typeInfo(m.retType.value());
+            if (retInfo.kind == TypeKind.ConstPtr && retInfo.elemType.hasValue() && isDeriveStorableType(retInfo.elemType.value())) {
+                okT = retInfo.elemType.value();
+                hasOk = true;
+            }
+        } elif (m.name == "asErrPtr" && m.retType.hasValue()) {
+            const retInfo = typeInfo(m.retType.value());
+            if (retInfo.kind == TypeKind.ConstPtr && retInfo.elemType.hasValue() && isDeriveStorableType(retInfo.elemType.value())) {
+                errT = retInfo.elemType.value();
+                hasErr = true;
+            }
+        }
+    }
+    return hasOk && hasErr && T == Result[okT, errT];
+}
+
+private comptime func deriveResultOkType(T: type) -> type {
+    const info = typeInfo(T);
+    const n = info.methods.len();
+    for (var i: usize = 0; i < n; i += 1) {
+        const m = info.methods[i];
+        if (m.name == "asPtr" && m.retType.hasValue()) {
+            const retInfo = typeInfo(m.retType.value());
+            if (retInfo.kind == TypeKind.ConstPtr && retInfo.elemType.hasValue()) {
+                return retInfo.elemType.value();
+            }
+        }
+    }
+    return void;
+}
+
+private comptime func deriveResultErrType(T: type) -> type {
+    const info = typeInfo(T);
+    const n = info.methods.len();
+    for (var i: usize = 0; i < n; i += 1) {
+        const m = info.methods[i];
+        if (m.name == "asErrPtr" && m.retType.hasValue()) {
+            const retInfo = typeInfo(m.retType.value());
+            if (retInfo.kind == TypeKind.ConstPtr && retInfo.elemType.hasValue()) {
+                return retInfo.elemType.value();
+            }
+        }
+    }
+    return void;
+}
+
+private comptime func arrayElemType(T: type) -> type {
+    return typeInfo(T).elemType.value();
+}
+
+private comptime func tupleElemType(T: type, idx: usize) -> type {
+    return typeInfo(T).tupleElems[idx];
+}
+
+private comptime func typeSizeOf(E: type) -> usize {
+    return typeInfo(E).size.value();
+}
+
+private comptime func typeAlignOf(E: type) -> usize {
+    return typeInfo(E).align.value();
+}
+
+private comptime func tupleElemOffset(T: type, idx: usize) -> usize {
+    const elems = typeInfo(T).tupleElems;
+    var offset: usize = 0;
+    for (var i: usize = 0; i < idx; i += 1) {
+        const a = typeAlignOf(elems[i]);
+        const s = typeSizeOf(elems[i]);
+        const aligned = (offset + a - 1) & ~(a - 1);
+        offset = aligned + s;
+    }
+    const targetAlign = typeAlignOf(elems[idx]);
+    return (offset + targetAlign - 1) & ~(targetAlign - 1);
+}
+
+template[T: type, Elem: type]
+private func deriveCloneArrayImpl(value: &const T) -> T {
+    comptime const Len = typeInfo(T).arrayLen.value();
+    var arr = MaybeUninit[T].uninit();
+    const base = ptrCast[*Elem](arr.asMutPtr());
+    for (var i: usize = 0; i < Len; i += 1) {
+        _ = new[base.add(cast[isize](i))] Elem(deriveCloneField[Elem](value[i]));
+    }
+    return move(arr).assumeInit();
+}
+
+template[Elem: type]
+private func deriveCloneOptionalImpl(value: &const optional[Elem]) -> optional[Elem] {
+    if (!value.hasValue()) {
+        return optional[Elem]();
+    }
+    return optional[Elem](deriveCloneField[Elem](value.value()));
+}
+
+template[OkT: type, ErrT: type]
+private func deriveCloneResultImpl(value: &const Result[OkT, ErrT]) -> Result[OkT, ErrT] {
+    if (value.isOk()) {
+        return Result[OkT, ErrT].ok(deriveCloneField[OkT](value.value()));
+    }
+    if (value.isErr()) {
+        return Result[OkT, ErrT].err(deriveCloneField[ErrT](value.error()));
+    }
+    var empty = MaybeUninit[Result[OkT, ErrT]].uninit();
+    comptime const sz = typeInfo(Result[OkT, ErrT]).size.value();
+    std.core.writeBytes(ptrCast[*u8](empty.asMutPtr()), 0, sz);
+    return move(empty).assumeInit();
+}
+
 template[T: type]
 public func deriveCloneField(value: &const T) -> T {
     comptime if (isCopyConstructible(T)) {
         return value;
+    } elif (typeInfo(T).kind == TypeKind.Array) {
+        return deriveCloneArrayImpl[T, $(arrayElemType(T))](value);
+    } elif (typeInfo(T).kind == TypeKind.Tuple) {
+        comptime if (typeInfo(T).tupleElems.len() == 0) {
+            return ();
+        } else {
+            var tup = MaybeUninit[T].uninit();
+            const rawBase = ptrCast[*u8](tup.asMutPtr());
+            comptime for (var i: usize = 0; i < typeInfo(T).tupleElems.len(); i += 1) {
+                deriveCloneIntoAt[$(tupleElemType(T, i))](rawBase, comptime(tupleElemOffset(T, i)), value[i]);
+            }
+            return move(tup).assumeInit();
+        }
+    } elif (isDeriveOptionalType(T)) {
+        return deriveCloneOptionalImpl[$(deriveOptionalElemType(T))](value);
+    } elif (isDeriveResultType(T)) {
+        return deriveCloneResultImpl[$(deriveResultOkType(T)), $(deriveResultErrType(T))](value);
     } else {
         return value.clone();
     }
@@ -34,13 +218,18 @@ public func deriveCloneField(value: &const T) -> T {
 
 template[T: type]
 public func deriveCloneInto(dst: *T, value: &const T) -> void {
-    _ = new[dst] T(deriveCloneField(value));
+    _ = new[dst] T(deriveCloneField[T](value));
 }
 
 template[T: type]
 public func deriveCloneIntoAt(rawBase: *u8, offset: usize, value: &const T) -> void {
     const fieldPtr = ptrCast[*T](rawBase.byteOffset(cast[isize](offset)));
-    _ = new[fieldPtr] T(deriveCloneField(value));
+    _ = new[fieldPtr] T(deriveCloneField[T](value));
+}
+
+public func deriveCloneRefSlotAt(dstBase: *u8, srcBase: *const u8, offset: usize) -> void {
+    comptime const slotSize = typeInfo(*const u8).size.value();
+    copyNonOverlapping[u8](dstBase.byteOffset(cast[isize](offset)), srcBase.byteOffset(cast[isize](offset)), slotSize);
 }
 
 public comptime func hasStaticDefault(T: type) -> bool {
@@ -68,42 +257,36 @@ private func deriveDefaultArrayImpl() -> T {
 
 template[T: type]
 public func deriveDefaultValue() -> T {
-    comptime const info = typeInfo(T);
-    comptime if (info.kind == TypeKind.Bool) {
+    comptime if (typeInfo(T).kind == TypeKind.Bool) {
         return false;
-    } elif (info.kind == TypeKind.Int || info.kind == TypeKind.UInt) {
+    } elif (typeInfo(T).kind == TypeKind.Int || typeInfo(T).kind == TypeKind.UInt) {
         return cast[T](0);
-    } elif (info.kind == TypeKind.Float) {
+    } elif (typeInfo(T).kind == TypeKind.Float) {
         return cast[T](0.0);
-    } elif (info.kind == TypeKind.Char) {
+    } elif (typeInfo(T).kind == TypeKind.Char) {
         return char.fromU32(0).value();
-    } elif (info.kind == TypeKind.String) {
+    } elif (typeInfo(T).kind == TypeKind.String) {
         return "";
-    } elif (info.kind == TypeKind.Ptr || info.kind == TypeKind.ConstPtr) {
+    } elif (typeInfo(T).kind == TypeKind.Ptr || typeInfo(T).kind == TypeKind.ConstPtr) {
         return nullptr;
-    } elif (info.kind == TypeKind.Slice || info.kind == TypeKind.MutSlice) {
+    } elif (typeInfo(T).kind == TypeKind.Slice || typeInfo(T).kind == TypeKind.MutSlice) {
         return T.fromRawParts(nullptr, 0);
-    } elif (info.kind == TypeKind.Enum) {
-        comptime if (info.variants.len() > 0) {
-            return T.$#(info.variants[0].name);
+    } elif (typeInfo(T).kind == TypeKind.Enum) {
+        comptime if (typeInfo(T).variants.len() > 0) {
+            return T.$#(typeInfo(T).variants[0].name);
         } else {
             compileError("deriveDefaultValue cannot construct empty enum");
         }
-    } elif (info.kind == TypeKind.Array) {
-        return deriveDefaultArrayImpl[T, $(info.elemType.value())]();
-    } elif (info.kind == TypeKind.Tuple) {
-        comptime if (info.tupleElems.len() == 0) {
+    } elif (typeInfo(T).kind == TypeKind.Array) {
+        return deriveDefaultArrayImpl[T, $(arrayElemType(T))]();
+    } elif (typeInfo(T).kind == TypeKind.Tuple) {
+        comptime if (typeInfo(T).tupleElems.len() == 0) {
             return ();
         } else {
             var tup = MaybeUninit[T].uninit();
             const rawBase = ptrCast[*u8](tup.asMutPtr());
-            comptime var offset: usize = 0;
-            comptime for (var i: usize = 0; i < info.tupleElems.len(); i += 1) {
-                comptime const eAlign = typeInfo(info.tupleElems[i]).align.value();
-                comptime const eSize = typeInfo(info.tupleElems[i]).size.value();
-                comptime const alignedOff = (offset + eAlign - 1) & ~(eAlign - 1);
-                deriveDefaultIntoAt[$(info.tupleElems[i])](rawBase, alignedOff);
-                offset = alignedOff + eSize;
+            comptime for (var i: usize = 0; i < typeInfo(T).tupleElems.len(); i += 1) {
+                deriveDefaultIntoAt[$(tupleElemType(T, i))](rawBase, comptime(tupleElemOffset(T, i)));
             }
             return move(tup).assumeInit();
         }
@@ -209,8 +392,13 @@ deriveClone(_: TypeDeclInfo) -> Code[CodeKind.TypeMember] {
             } else {
                 var slot = DeriveMaybeUninit[Self].uninit();
                 const rawBase = ptrCast[*u8](slot.asMutPtr());
+                const srcBase = ptrCast[*const u8](std.builtin.addrOf(self));
                 comptime for (f in typeInfo(Self).fields) {
-                    deriveCloneIntoAt(rawBase, comptime(f.offset.value()), self.$$#(f));
+                    comptime if (typeInfo(f.fieldType).kind == TypeKind.Ref || typeInfo(f.fieldType).kind == TypeKind.ConstRef) {
+                        deriveCloneRefSlotAt(rawBase, srcBase, comptime(f.offset.value()));
+                    } else {
+                        deriveCloneIntoAt[$$(f.fieldType)](rawBase, comptime(f.offset.value()), self.$$#(f));
+                    }
                 }
                 return move(slot).assumeInit();
             }

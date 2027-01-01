@@ -8,6 +8,8 @@
 
 // Default heap allocator lives in its own archive member so user #[globalAllocator]
 // strong definitions override it cleanly on COFF, ELF, and Mach-O without duplicate symbols.
+// Standard malloc guarantees 16-byte alignment on 64-bit platforms and 8-byte alignment on 32-bit.
+#define INK_MALLOC_GUARANTEED_ALIGN (sizeof(void*) >= 8U ? 16U : 8U)
 
 static bool isPowerOfTwo(size_t Value)
 {
@@ -24,9 +26,17 @@ void* __ink_heap_alloc(size_t Size, size_t Align)
     {
         __ink_trap(INK_TRAP_ALIGNMENT_VIOLATION);
     }
-    const size_t EffectiveAlign = Align < sizeof(void*) ? sizeof(void*) : Align;
+    if (Align <= INK_MALLOC_GUARANTEED_ALIGN)
+    {
+        void* Ptr = malloc(Size);
+        if (Ptr == NULL)
+        {
+            __ink_trap(INK_TRAP_OUT_OF_MEMORY);
+        }
+        return Ptr;
+    }
 #if defined(_WIN32)
-    void* Ptr = _aligned_malloc(Size, EffectiveAlign);
+    void* Ptr = _aligned_malloc(Size, Align);
     if (Ptr == NULL)
     {
         __ink_trap(INK_TRAP_OUT_OF_MEMORY);
@@ -34,7 +44,7 @@ void* __ink_heap_alloc(size_t Size, size_t Align)
     return Ptr;
 #else
     void* Ptr = NULL;
-    if (posix_memalign(&Ptr, EffectiveAlign, Size) != 0 || Ptr == NULL)
+    if (posix_memalign(&Ptr, Align, Size) != 0 || Ptr == NULL)
     {
         __ink_trap(INK_TRAP_OUT_OF_MEMORY);
     }
@@ -45,14 +55,21 @@ void* __ink_heap_alloc(size_t Size, size_t Align)
 void __ink_heap_free(void* Ptr, size_t Size, size_t Align)
 {
     (void)Size;
-    (void)Align;
     if (Ptr == NULL)
     {
         return;
     }
 #if defined(_WIN32)
-    _aligned_free(Ptr);
+    if (Align <= INK_MALLOC_GUARANTEED_ALIGN)
+    {
+        free(Ptr);
+    }
+    else
+    {
+        _aligned_free(Ptr);
+    }
 #else
+    (void)Align;
     free(Ptr);
 #endif
 }

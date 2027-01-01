@@ -3531,6 +3531,144 @@ namespace ink::sema
                 return failDiag<EvalResult>(makeDiag<core::DiagnosticKind::SemaComptimeIndexOutOfBounds>(Src, Spn, std::to_string(Idx), 0U));
             }
 
+        case hir::HirIntrinsicKind::CountOnes:
+        case hir::HirIntrinsicKind::LeadingZeros:
+        case hir::HirIntrinsicKind::TrailingZeros:
+        case hir::HirIntrinsicKind::SwapBytes:
+        case hir::HirIntrinsicKind::RotateLeft:
+        case hir::HirIntrinsicKind::RotateRight:
+            {
+                auto Val = evalValueInFrame(FrameIdx, Call.OrderedEvalArgs[0]);
+                if (!Val)
+                {
+                    return propagateError<EvalResult>(std::move(Val.error()));
+                }
+                const auto& Bits = Val->intValue();
+                const std::uint32_t Width = Bits.bitWidth();
+                const std::uint64_t Mask = Width >= 64U ? ~std::uint64_t{0U} : ((std::uint64_t{1U} << Width) - 1U);
+                const std::uint64_t Raw = Bits.tryGetUInt64().value_or(0U) & Mask;
+                if (Intrinsic.Kind == hir::HirIntrinsicKind::CountOnes)
+                {
+                    return Finish(ComptimeValue::makeUnsignedInt(Call.type(), *core::IntegerBits::fromUnsigned(32U, static_cast<std::uint64_t>(std::popcount(Raw)))));
+                }
+                if (Intrinsic.Kind == hir::HirIntrinsicKind::LeadingZeros)
+                {
+                    const std::uint32_t Lz = Raw == 0U ? Width : (static_cast<std::uint32_t>(std::countl_zero(Raw)) - (64U - Width));
+                    return Finish(ComptimeValue::makeUnsignedInt(Call.type(), *core::IntegerBits::fromUnsigned(32U, Lz)));
+                }
+                if (Intrinsic.Kind == hir::HirIntrinsicKind::TrailingZeros)
+                {
+                    const std::uint32_t Tz = Raw == 0U ? Width : static_cast<std::uint32_t>(std::countr_zero(Raw));
+                    return Finish(ComptimeValue::makeUnsignedInt(Call.type(), *core::IntegerBits::fromUnsigned(32U, Tz)));
+                }
+                const bool IsSigned = hir::isSignedIntegerType(Session.typeTable().get(Intrinsic.TargetType));
+                std::uint64_t OutRaw = Raw;
+                if (Intrinsic.Kind == hir::HirIntrinsicKind::SwapBytes)
+                {
+                    if (Width == 16U)
+                    {
+                        OutRaw = ((Raw & 0xFFU) << 8U) | ((Raw >> 8U) & 0xFFU);
+                    }
+                    else if (Width == 32U)
+                    {
+                        OutRaw = ((Raw & 0xFFULL) << 24U) | ((Raw & 0xFF00ULL) << 8U) | ((Raw >> 8U) & 0xFF00ULL) | ((Raw >> 24U) & 0xFFULL);
+                    }
+                    else if (Width == 64U)
+                    {
+                        OutRaw = ((Raw & 0x00000000000000FFULL) << 56U) | ((Raw & 0x000000000000FF00ULL) << 40U) | ((Raw & 0x0000000000FF0000ULL) << 24U) | ((Raw & 0x00000000FF000000ULL) << 8U) | ((Raw & 0x000000FF00000000ULL) >> 8U) | ((Raw & 0x0000FF0000000000ULL) >> 24U) | ((Raw & 0x00FF000000000000ULL) >> 40U) | ((Raw & 0xFF00000000000000ULL) >> 56U);
+                    }
+                }
+                else
+                {
+                    auto ShiftVal = evalValueInFrame(FrameIdx, Call.OrderedEvalArgs[1]);
+                    if (!ShiftVal)
+                    {
+                        return propagateError<EvalResult>(std::move(ShiftVal.error()));
+                    }
+                    const std::uint32_t S = static_cast<std::uint32_t>(ShiftVal->intValue().tryGetUInt64().value_or(0U)) % Width;
+                    if (S != 0U)
+                    {
+                        if (Intrinsic.Kind == hir::HirIntrinsicKind::RotateLeft)
+                        {
+                            OutRaw = ((Raw << S) | (Raw >> (Width - S))) & Mask;
+                        }
+                        else
+                        {
+                            OutRaw = ((Raw >> S) | (Raw << (Width - S))) & Mask;
+                        }
+                    }
+                }
+                const auto OutBits = *core::IntegerBits::fromUnsigned(Width, OutRaw);
+                return Finish(IsSigned ? ComptimeValue::makeSignedInt(Call.type(), OutBits) : ComptimeValue::makeUnsignedInt(Call.type(), OutBits));
+            }
+
+        case hir::HirIntrinsicKind::IsComptime:
+            return Finish(ComptimeValue::makeBool(Call.type(), true));
+
+        case hir::HirIntrinsicKind::OverflowAdd:
+        case hir::HirIntrinsicKind::OverflowSub:
+        case hir::HirIntrinsicKind::OverflowMul:
+            {
+                auto LhsVal = evalValueInFrame(FrameIdx, Call.OrderedEvalArgs[0]);
+                if (!LhsVal)
+                {
+                    return propagateError<EvalResult>(std::move(LhsVal.error()));
+                }
+                auto RhsVal = evalValueInFrame(FrameIdx, Call.OrderedEvalArgs[1]);
+                if (!RhsVal)
+                {
+                    return propagateError<EvalResult>(std::move(RhsVal.error()));
+                }
+                const auto& L = LhsVal->intValue();
+                const auto& R = RhsVal->intValue();
+                const bool IsSigned = hir::isSignedIntegerType(Session.typeTable().get(Intrinsic.TargetType));
+                core::IntegerBits Wrapped;
+                bool Overflow = false;
+                if (Intrinsic.Kind == hir::HirIntrinsicKind::OverflowAdd)
+                {
+                    Wrapped = *L.wrappingAdd(R);
+                    if (IsSigned)
+                    {
+                        Overflow = !L.checkedAddSigned(R).has_value();
+                    }
+                    else
+                    {
+                        Overflow = (*Wrapped.compareUnsigned(L) == std::strong_ordering::less);
+                    }
+                }
+                else if (Intrinsic.Kind == hir::HirIntrinsicKind::OverflowSub)
+                {
+                    Wrapped = *L.wrappingSub(R);
+                    if (IsSigned)
+                    {
+                        Overflow = !L.checkedSubSigned(R).has_value();
+                    }
+                    else
+                    {
+                        Overflow = (*L.compareUnsigned(R) == std::strong_ordering::less);
+                    }
+                }
+                else
+                {
+                    Wrapped = *L.wrappingMul(R);
+                    if (IsSigned)
+                    {
+                        Overflow = !L.checkedMulSigned(R).has_value();
+                    }
+                    else
+                    {
+                        const std::uint32_t WideW = L.bitWidth() * 2U;
+                        const auto WL = *L.zeroExtend(WideW);
+                        const auto WR = *R.zeroExtend(WideW);
+                        const auto Prod = *WL.wrappingMul(WR);
+                        Overflow = !Prod.fitsUnsigned(L.bitWidth());
+                    }
+                }
+                ComptimeValue ElemVal = IsSigned ? ComptimeValue::makeSignedInt(Intrinsic.TargetType, Wrapped) : ComptimeValue::makeUnsignedInt(Intrinsic.TargetType, Wrapped);
+                ComptimeValue BoolVal = ComptimeValue::makeBool(Session.typeTable().builtinBool(), Overflow);
+                return Finish(ComptimeValue::makeAggregate(Call.type(), {std::move(ElemVal), std::move(BoolVal)}));
+            }
+
         case hir::HirIntrinsicKind::CharFromU32:
             {
                 auto CodeVal = evalValueInFrame(FrameIdx, Call.OrderedEvalArgs[0]);

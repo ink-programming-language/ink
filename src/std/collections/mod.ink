@@ -1,27 +1,172 @@
 // std.collections — List[T], Map[K, V], Set[T], Deque[T], BinaryHeap[T], BTreeMap[K, V], BTreeSet[T], BitSet.
 // Unified reserve(additional) semantics across all growable containers.
 
-from std.core import ManuallyDrop, MaybeUninit, Ordering, trapBoundsCheck, trapCapacityOverflow;
-from std.hash import hashValueWithKeys, isHashable, randomHashKeys;
+from std.core import ManuallyDrop, MaybeUninit, Ordering, Result, copyNonOverlapping, copyOverlapping, isComptime, trapBoundsCheck, trapCapacityOverflow, writeBytes;
+from std.hash import hashValueFastWithKeys, isHashable, randomHashKeys;
 from std.algo import sort as algoSort, sortBy as algoSortBy;
 
 template[T: type]
 private func __ink_take_buffer_element(buf: mut_slice[T], index: usize) -> T {}
 
+private comptime func isCollStorableType(T: type) -> bool {
+    const info = typeInfo(T);
+    const kind = info.kind;
+    if (info.isComptimeOnly || kind == TypeKind.Void || kind == TypeKind.Opaque || kind == TypeKind.Interface || kind == TypeKind.Ref || kind == TypeKind.ConstRef || kind == TypeKind.MetaType || kind == TypeKind.Code) {
+        return false;
+    }
+    return true;
+}
+
+private comptime func isCollOptionalType(T: type) -> bool {
+    const info = typeInfo(T);
+    if (info.kind != TypeKind.Struct) { return false; }
+    const n = info.methods.len();
+    for (var i: usize = 0; i < n; i += 1) {
+        const m = info.methods[i];
+        if (m.name == "asPtr" && m.retType.hasValue()) {
+            const retInfo = typeInfo(m.retType.value());
+            if (retInfo.kind == TypeKind.ConstPtr && retInfo.elemType.hasValue() && isCollStorableType(retInfo.elemType.value())) {
+                if (T == optional[retInfo.elemType.value()]) { return true; }
+            }
+        }
+    }
+    return false;
+}
+
+private comptime func collOptionalElemType(T: type) -> type {
+    const info = typeInfo(T);
+    const n = info.methods.len();
+    for (var i: usize = 0; i < n; i += 1) {
+        const m = info.methods[i];
+        if (m.name == "asPtr" && m.retType.hasValue()) {
+            const retInfo = typeInfo(m.retType.value());
+            if (retInfo.kind == TypeKind.ConstPtr && retInfo.elemType.hasValue() && isCollStorableType(retInfo.elemType.value())) {
+                if (T == optional[retInfo.elemType.value()]) { return retInfo.elemType.value(); }
+            }
+        }
+    }
+    return void;
+}
+
+private comptime func isCollResultType(T: type) -> bool {
+    const info = typeInfo(T);
+    if (info.kind != TypeKind.Struct) { return false; }
+    var hasOk = false;
+    var hasErr = false;
+    var okT: type = void;
+    var errT: type = void;
+    const n = info.methods.len();
+    for (var i: usize = 0; i < n; i += 1) {
+        const m = info.methods[i];
+        if (m.name == "asPtr" && m.retType.hasValue()) {
+            const retInfo = typeInfo(m.retType.value());
+            if (retInfo.kind == TypeKind.ConstPtr && retInfo.elemType.hasValue() && isCollStorableType(retInfo.elemType.value())) {
+                okT = retInfo.elemType.value();
+                hasOk = true;
+            }
+        } elif (m.name == "asErrPtr" && m.retType.hasValue()) {
+            const retInfo = typeInfo(m.retType.value());
+            if (retInfo.kind == TypeKind.ConstPtr && retInfo.elemType.hasValue() && isCollStorableType(retInfo.elemType.value())) {
+                errT = retInfo.elemType.value();
+                hasErr = true;
+            }
+        }
+    }
+    return hasOk && hasErr && T == Result[okT, errT];
+}
+
+private comptime func collResultOkType(T: type) -> type {
+    const info = typeInfo(T);
+    const n = info.methods.len();
+    for (var i: usize = 0; i < n; i += 1) {
+        const m = info.methods[i];
+        if (m.name == "asPtr" && m.retType.hasValue()) {
+            const retInfo = typeInfo(m.retType.value());
+            if (retInfo.kind == TypeKind.ConstPtr && retInfo.elemType.hasValue()) { return retInfo.elemType.value(); }
+        }
+    }
+    return void;
+}
+
+private comptime func collResultErrType(T: type) -> type {
+    const info = typeInfo(T);
+    const n = info.methods.len();
+    for (var i: usize = 0; i < n; i += 1) {
+        const m = info.methods[i];
+        if (m.name == "asErrPtr" && m.retType.hasValue()) {
+            const retInfo = typeInfo(m.retType.value());
+            if (retInfo.kind == TypeKind.ConstPtr && retInfo.elemType.hasValue()) { return retInfo.elemType.value(); }
+        }
+    }
+    return void;
+}
+
 template[K: type]
+#[inline("always")]
 private func keysEqual(stored: &const K, query: &const K) -> bool {
+    comptime const info = typeInfo(K);
+    comptime const kind = info.kind;
     comptime if (K == f32 || K == f64) ${
         if (stored != stored && query != query) {
             return true;
         }
         return stored == query;
+    } elif (kind == TypeKind.Tuple) ${
+        comptime for (var i: usize = 0; i < info.tupleElems.len(); i += 1) {
+            if (!keysEqual[$(info.tupleElems[i])](stored[i], query[i])) {
+                return false;
+            }
+        }
+        return true;
+    } elif (kind == TypeKind.Array || kind == TypeKind.Slice || kind == TypeKind.MutSlice) ${
+        comptime const Elem = info.elemType.value();
+        comptime if (Elem == f32 || Elem == f64 || typeInfo(Elem).kind == TypeKind.Tuple || typeInfo(Elem).kind == TypeKind.Array) ${
+            const n = stored.len();
+            if (n != query.len()) { return false; }
+            for (var i: usize = 0; i < n; i += 1) {
+                if (!keysEqual[Elem](stored.getUnchecked(i), query.getUnchecked(i))) { return false; }
+            }
+            return true;
+        } else ${
+            return stored == query;
+        }
+    } elif (isCollOptionalType(K)) ${
+        if (stored.hasValue() != query.hasValue()) { return false; }
+        if (!stored.hasValue()) { return true; }
+        return keysEqual[$(collOptionalElemType(K))](stored.value(), query.value());
+    } elif (isCollResultType(K)) ${
+        if (stored.isOk() != query.isOk() || stored.isErr() != query.isErr()) { return false; }
+        if (stored.isOk()) { return keysEqual[$(collResultOkType(K))](stored.value(), query.value()); }
+        if (stored.isErr()) { return keysEqual[$(collResultErrType(K))](stored.error(), query.error()); }
+        return true;
     } else ${
         return stored == query;
     }
 }
 
-private func nextGrowCapacity(current: usize, required: usize) -> usize {
-    if (required > cast[usize](isize.MAX)) {
+// Total-order comparison for BTree keys (normalizes IEEE-754 NaN to sort greater than all finite/inf values).
+template[K: type] where (hasLt(K))
+#[inline("always")]
+private func btreeKeyLess(a: &const K, b: &const K) -> bool {
+    comptime if (K == f32 || K == f64) ${
+        if (a != a) { return false; }
+        if (b != b) { return true; }
+        return a < b;
+    } else ${
+        return a < b;
+    }
+}
+
+template[T: type]
+private func maxElemsForType() -> usize {
+    comptime const elemSize = typeInfo(T).size.value();
+    return if (elemSize == 0) cast[usize](isize.MAX) else (cast[usize](isize.MAX) / elemSize);
+}
+
+template[T: type]
+private func nextGrowCapacityFor(current: usize, required: usize) -> usize {
+    const maxElems = maxElemsForType[T]();
+    if (required > maxElems) {
         trapCapacityOverflow();
     }
     var cap: usize = current;
@@ -29,7 +174,7 @@ private func nextGrowCapacity(current: usize, required: usize) -> usize {
         cap = 4;
     }
     while (cap < required) {
-        if (cap > (cast[usize](isize.MAX) >> 1)) {
+        if (cap > (maxElems >> 1)) {
             return required;
         }
         cap = cap * 2;
@@ -37,16 +182,24 @@ private func nextGrowCapacity(current: usize, required: usize) -> usize {
     return cap;
 }
 
-private func checkedRequiredCap(currentLen: usize, additional: usize) -> usize {
+template[T: type]
+private func checkedRequiredCapFor(currentLen: usize, additional: usize) -> usize {
+    const maxElems = maxElemsForType[T]();
     const reqOpt = currentLen.checkedAdd(additional);
-    if (!reqOpt.hasValue() || reqOpt.value() > cast[usize](isize.MAX)) {
+    if (!reqOpt.hasValue() || reqOpt.value() > maxElems) {
         trapCapacityOverflow();
     }
     return reqOpt.value();
 }
 
-private comptime const BucketEmpty: usize = 0;
-private comptime const BucketTombstone: usize = usize.MAX;
+private comptime const CtrlEmpty: u8 = 0;
+private comptime const CtrlTombstone: u8 = 0xFF;
+
+#[inline("always")]
+private func hashToH2(h: u64) -> u8 {
+    const tag = cast[u8]((h >> 57) & 0x7F);
+    return tag + 1; // Always in [1..128], distinct from CtrlEmpty (0) and CtrlTombstone (0xFF).
+}
 
 private func bucketCountForEntries(entryCap: usize) -> usize {
     if (entryCap == 0) {
@@ -64,15 +217,17 @@ private func bucketCountForEntries(entryCap: usize) -> usize {
     return cap;
 }
 
-// Open-addressing bucket table mapping hashes to (denseEntryIndex + 1).
-// Invariant: whenever buckets.len() > 0, at least one bucket is BucketEmpty.
+// H2-tagged open-addressing hash index mapping hashes to dense entry indices.
+// Separate 1-byte `ctrl` array packs 64 probes per cache line and filters 99%+ of secondary cache misses.
 #[noncopyable]
 private struct HashIndex {
-    private var buckets: mut_slice[usize];
+    private var ctrl: mut_slice[u8];
+    private var slots: mut_slice[usize];
     private var used: usize;
 
     public func __construct__(&self) -> void {
-        self.buckets = allocBuffer[usize](0);
+        self.ctrl = allocBuffer[u8](0);
+        self.slots = allocBuffer[usize](0);
         self.used = 0;
     }
 
@@ -81,73 +236,94 @@ private struct HashIndex {
     }
 
     public func __deinit__(&self) -> void {
-        if (self.buckets.len() > 0) {
-            freeBuffer[usize](self.buckets);
-            self.buckets = allocBuffer[usize](0);
+        if (self.ctrl.len() > 0) {
+            freeBuffer[u8](self.ctrl);
+            self.ctrl = allocBuffer[u8](0);
+        }
+        if (self.slots.len() > 0) {
+            freeBuffer[usize](self.slots);
+            self.slots = allocBuffer[usize](0);
         }
         self.used = 0;
     }
 
+    #[inline("always")]
     public func bucketCount(&const self) -> usize {
-        return self.buckets.len();
+        return self.ctrl.len();
     }
 
+    #[inline("always")]
     public func needsRehash(&const self) -> bool {
-        const n = self.buckets.len();
+        const n = self.ctrl.len();
         if (n == 0) {
             return true;
         }
         return self.used >= n - (n >> 2);
     }
 
-    public func get(&const self, pos: usize) -> usize {
-        return self.buckets[pos];
+    #[inline("always")]
+    public func ctrlAt(&const self, pos: usize) -> u8 {
+        return self.ctrl[pos];
     }
 
+    #[inline("always")]
+    public func slotAt(&const self, pos: usize) -> usize {
+        return self.slots[pos];
+    }
+
+    #[inline("always")]
+    public func setBucket(&self, pos: usize, tag: u8, slotIdx: usize, wasEmpty: bool) -> void {
+        self.ctrl[pos] = tag;
+        self.slots[pos] = slotIdx;
+        if (wasEmpty) {
+            self.used += 1;
+        }
+    }
+
+    #[inline("always")]
     public func markTombstone(&self, pos: usize) -> void {
-        self.buckets[pos] = BucketTombstone;
+        self.ctrl[pos] = CtrlTombstone;
     }
 
     public func clear(&self) -> void {
-        const n = self.buckets.len();
-        for (var i: usize = 0; i < n; i += 1) {
-            self.buckets[i] = BucketEmpty;
+        const n = self.ctrl.len();
+        if (n > 0) {
+            writeBytes(self.ctrl.asMutPtr(), CtrlEmpty, n);
         }
         self.used = 0;
     }
 
     public func resetWithBucketCount(&self, bucketCount: usize) -> void {
-        if (self.buckets.len() != bucketCount) {
-            if (self.buckets.len() > 0) {
-                freeBuffer[usize](self.buckets);
+        if (self.ctrl.len() != bucketCount) {
+            if (self.ctrl.len() > 0) {
+                freeBuffer[u8](self.ctrl);
             }
-            self.buckets = allocBuffer[usize](bucketCount);
+            if (self.slots.len() > 0) {
+                freeBuffer[usize](self.slots);
+            }
+            self.ctrl = allocBuffer[u8](bucketCount);
+            self.slots = allocBuffer[usize](bucketCount);
         }
-        const base = self.buckets.asMutPtr();
-        for (var i: usize = 0; i < bucketCount; i += 1) {
-            _ = new[base.add(cast[isize](i))] usize(BucketEmpty);
+        if (bucketCount > 0) {
+            writeBytes(self.ctrl.asMutPtr(), CtrlEmpty, bucketCount);
         }
         self.used = 0;
     }
 
+    // Fast insert when caller guarantees key is not already present (stops at first empty OR tombstone).
     public func insertUnchecked(&self, hash: u64, slotIdx: usize) -> void {
-        const mask = self.buckets.len() - 1;
+        const mask = self.ctrl.len() - 1;
+        const tag = hashToH2(hash);
         var pos = cast[usize](hash) & mask;
-        var target: usize = pos;
-        var foundTombstone = false;
         while (true) {
-            const raw = self.buckets[pos];
-            if (raw == BucketEmpty) {
-                if (!foundTombstone) {
-                    target = pos;
+            const c = self.ctrl[pos];
+            if (c == CtrlEmpty || c == CtrlTombstone) {
+                self.ctrl[pos] = tag;
+                self.slots[pos] = slotIdx;
+                if (c == CtrlEmpty) {
                     self.used += 1;
                 }
-                self.buckets[target] = slotIdx + 1;
                 return;
-            }
-            if (raw == BucketTombstone && !foundTombstone) {
-                target = pos;
-                foundTombstone = true;
             }
             pos = (pos + 1) & mask;
         }
@@ -157,12 +333,17 @@ private struct HashIndex {
         if (addrOf(self) == addrOf(other)) {
             return;
         }
-        if (self.buckets.len() > 0) {
-            freeBuffer[usize](self.buckets);
+        if (self.ctrl.len() > 0) {
+            freeBuffer[u8](self.ctrl);
         }
-        self.buckets = other.buckets;
+        if (self.slots.len() > 0) {
+            freeBuffer[usize](self.slots);
+        }
+        self.ctrl = other.ctrl;
+        self.slots = other.slots;
         self.used = other.used;
-        other.buckets = allocBuffer[usize](0);
+        other.ctrl = allocBuffer[u8](0);
+        other.slots = allocBuffer[usize](0);
         other.used = 0;
     }
 }
@@ -251,9 +432,15 @@ private struct BufferPrefix {
         }
         const newBuf = allocBuffer[T](newCap);
         const dstBase = newBuf.asMutPtr();
-        for (var i: usize = 0; i < self.count; i += 1) {
-            var moved = __ink_take_buffer_element[T](self.buf, i);
-            _ = new[dstBase.add(cast[isize](i))] T(move(moved));
+        if (self.count > 0) {
+            comptime if (isUnmanaged(T)) ${
+                copyNonOverlapping[T](dstBase, self.buf.asPtr(), self.count);
+            } else ${
+                for (var i: usize = 0; i < self.count; i += 1) {
+                    var moved = __ink_take_buffer_element[T](self.buf, i);
+                    _ = new[dstBase.add(cast[isize](i))] T(move(moved));
+                }
+            }
         }
         if (self.buf.len() > 0) {
             freeBuffer[T](self.buf);
@@ -262,11 +449,11 @@ private struct BufferPrefix {
     }
 
     public func reserveAdditional(&self, additional: usize) -> void {
-        const required = checkedRequiredCap(self.count, additional);
+        const required = checkedRequiredCapFor[T](self.count, additional);
         if (required <= self.buf.len()) {
             return;
         }
-        self.reallocateTo(nextGrowCapacity(self.buf.len(), required));
+        self.reallocateTo(nextGrowCapacityFor[T](self.buf.len(), required));
     }
 
     public func shrinkToFit(&self) -> void {
@@ -278,11 +465,11 @@ private struct BufferPrefix {
 
     public func clear(&self) -> void {
         comptime if (!isUnmanaged(T)) ${
+            const base = self.buf.asMutPtr();
             var i = self.count;
             while (i > 0) {
                 i -= 1;
-                var dropped = __ink_take_buffer_element[T](self.buf, i);
-                _ = move(dropped);
+                base.add(cast[isize](i))->__deinit__();
             }
         }
         self.count = 0;
@@ -293,11 +480,11 @@ private struct BufferPrefix {
             return;
         }
         comptime if (!isUnmanaged(T)) ${
+            const base = self.buf.asMutPtr();
             var i = self.count;
             while (i > newLen) {
                 i -= 1;
-                var dropped = __ink_take_buffer_element[T](self.buf, i);
-                _ = move(dropped);
+                base.add(cast[isize](i))->__deinit__();
             }
         }
         self.count = newLen;
@@ -311,6 +498,7 @@ private struct BufferPrefix {
         }
     }
 
+    #[inline("always")]
     public func push(&self, value: T) -> void {
         if (self.count == self.buf.len()) {
             self.reserveAdditional(1);
@@ -320,6 +508,10 @@ private struct BufferPrefix {
         self.count += 1;
     }
 
+    public func rawMutPtr(&self) -> *T {
+        return self.buf.asMutPtr();
+    }
+
     public func drainFrom(&self, other: &Self) -> void {
         if (addrOf(self) == addrOf(other) || other.count == 0) {
             return;
@@ -327,9 +519,13 @@ private struct BufferPrefix {
         const n = other.count;
         self.reserveAdditional(n);
         const dstBase = self.buf.asMutPtr().add(cast[isize](self.count));
-        for (var i: usize = 0; i < n; i += 1) {
-            var moved = __ink_take_buffer_element[T](other.buf, i);
-            _ = new[dstBase.add(cast[isize](i))] T(move(moved));
+        comptime if (isUnmanaged(T)) ${
+            copyNonOverlapping[T](dstBase, other.buf.asPtr(), n);
+        } else ${
+            for (var i: usize = 0; i < n; i += 1) {
+                var moved = __ink_take_buffer_element[T](other.buf, i);
+                _ = new[dstBase.add(cast[isize](i))] T(move(moved));
+            }
         }
         self.count += n;
         other.count = 0;
@@ -343,11 +539,18 @@ private struct BufferPrefix {
             self.reserveAdditional(1);
         }
         const base = self.buf.asMutPtr();
-        var k = self.count;
-        while (k > i) {
-            var moved = __ink_take_buffer_element[T](self.buf, k - 1);
-            _ = new[base.add(cast[isize](k))] T(move(moved));
-            k -= 1;
+        const tail = self.count - i;
+        if (tail > 0) {
+            comptime if (isUnmanaged(T)) ${
+                copyOverlapping[T](base.add(cast[isize](i + 1)), ptrCast[*const T](base.add(cast[isize](i))), tail);
+            } else ${
+                var k = self.count;
+                while (k > i) {
+                    var moved = __ink_take_buffer_element[T](self.buf, k - 1);
+                    _ = new[base.add(cast[isize](k))] T(move(moved));
+                    k -= 1;
+                }
+            }
         }
         _ = new[base.add(cast[isize](i))] T(move(value));
         self.count += 1;
@@ -368,11 +571,18 @@ private struct BufferPrefix {
         }
         var out = __ink_take_buffer_element[T](self.buf, i);
         const base = self.buf.asMutPtr();
-        var k = i;
-        while (k + 1 < self.count) {
-            var moved = __ink_take_buffer_element[T](self.buf, k + 1);
-            _ = new[base.add(cast[isize](k))] T(move(moved));
-            k += 1;
+        const tail = self.count - i - 1;
+        if (tail > 0) {
+            comptime if (isUnmanaged(T)) ${
+                copyOverlapping[T](base.add(cast[isize](i)), ptrCast[*const T](base.add(cast[isize](i + 1))), tail);
+            } else ${
+                var k = i;
+                while (k + 1 < self.count) {
+                    var moved = __ink_take_buffer_element[T](self.buf, k + 1);
+                    _ = new[base.add(cast[isize](k))] T(move(moved));
+                    k += 1;
+                }
+            }
         }
         self.count -= 1;
         return out;
@@ -395,15 +605,24 @@ private struct BufferPrefix {
         return out;
     }
 
+    #[inline("always")]
     public func dropHole(&self, index: usize) -> void {
-        var dropped = __ink_take_buffer_element[T](self.buf, index);
-        _ = move(dropped);
+        comptime if (!isUnmanaged(T)) ${
+            self.buf.asMutPtr().add(cast[isize](index))->__deinit__();
+        } else ${
+            _ = index;
+        }
     }
 
+    #[inline("always")]
     public func moveIntoHole(&self, src: usize, dst: usize) -> void {
-        var moved = __ink_take_buffer_element[T](self.buf, src);
-        const slot = self.buf.asMutPtr().add(cast[isize](dst));
-        _ = new[slot] T(move(moved));
+        comptime if (isUnmanaged(T)) ${
+            self.buf.getUnchecked(dst) = self.buf.getUnchecked(src);
+        } else ${
+            var moved = __ink_take_buffer_element[T](self.buf, src);
+            const slot = self.buf.asMutPtr().add(cast[isize](dst));
+            _ = new[slot] T(move(moved));
+        }
     }
 
     public func setCount(&self, newCount: usize) -> void {
@@ -436,18 +655,34 @@ public struct List {
 
     comptime if (isCopyConstructible(T)) ${
         public static func fromSlice(src: slice[T]) -> Self {
-            var out = Self.withCapacity(src.len());
             const n = src.len();
-            for (var i: usize = 0; i < n; i += 1) {
-                out.push(src.getUnchecked(i));
+            var out = Self.withCapacity(n);
+            if (n > 0) {
+                comptime if (isUnmanaged(T)) ${
+                    copyNonOverlapping[T](out.storage.rawMutPtr(), src.asPtr(), n);
+                    out.storage.setCount(n);
+                } else ${
+                    for (var i: usize = 0; i < n; i += 1) {
+                        out.push(src.getUnchecked(i));
+                    }
+                }
             }
             return out;
         }
 
         public static func repeat(value: &const T, count: usize) -> Self {
             var out = Self.withCapacity(count);
-            for (var i: usize = 0; i < count; i += 1) {
-                out.push(value);
+            if (count > 0) {
+                comptime if (T == u8 || T == i8) ${
+                    if (!isComptime()) {
+                        writeBytes(ptrCast[*u8](out.storage.rawMutPtr()), cast[u8](value), count);
+                        out.storage.setCount(count);
+                        return out;
+                    }
+                }
+                for (var i: usize = 0; i < count; i += 1) {
+                    out.push(value);
+                }
             }
             return out;
         }
@@ -466,15 +701,26 @@ public struct List {
                 if (srcStart >= selfStart && srcStart < selfEnd) {
                     const offset = (srcStart - selfStart) / elemSize;
                     self.reserve(n);
-                    for (var i: usize = 0; i < n; i += 1) {
-                        self.push(self.storage.get(offset + i));
+                    comptime if (isUnmanaged(T)) ${
+                        const base = self.storage.rawMutPtr();
+                        copyNonOverlapping[T](base.add(cast[isize](curLen)), ptrCast[*const T](base.add(cast[isize](offset))), n);
+                        self.storage.setCount(curLen + n);
+                    } else ${
+                        for (var i: usize = 0; i < n; i += 1) {
+                            self.push(self.storage.get(offset + i));
+                        }
                     }
                     return;
                 }
             }
             self.reserve(n);
-            for (var i: usize = 0; i < n; i += 1) {
-                self.push(src.getUnchecked(i));
+            comptime if (isUnmanaged(T)) ${
+                copyNonOverlapping[T](self.storage.rawMutPtr().add(cast[isize](curLen)), src.asPtr(), n);
+                self.storage.setCount(curLen + n);
+            } else ${
+                for (var i: usize = 0; i < n; i += 1) {
+                    self.push(src.getUnchecked(i));
+                }
             }
         }
 
@@ -483,8 +729,19 @@ public struct List {
                 self.truncate(newLen);
                 return;
             }
-            const extra = newLen - self.len();
+            const curLen = self.len();
+            const extra = newLen - curLen;
+            if (extra == 0) {
+                return;
+            }
             self.reserve(extra);
+            comptime if (T == u8 || T == i8) ${
+                if (!isComptime()) {
+                    writeBytes(ptrCast[*u8](self.storage.rawMutPtr().add(cast[isize](curLen))), cast[u8](fill), extra);
+                    self.storage.setCount(newLen);
+                    return;
+                }
+            }
             while (self.len() < newLen) {
                 self.push(fill);
             }
@@ -567,14 +824,20 @@ public struct List {
         return self.getMut(self.len() - 1);
     }
 
+    #[inline("always")]
     public func __getitem__(&const self, i: usize) -> &const T {
-        const s = self.asSlice();
-        return s[i];
+        if (i >= self.storage.len()) {
+            trapBoundsCheck();
+        }
+        return self.storage.get(i);
     }
 
+    #[inline("always")]
     public func __getitem__(&self, i: usize) -> &T {
-        const s = self.asMutSlice();
-        return s[i];
+        if (i >= self.storage.len()) {
+            trapBoundsCheck();
+        }
+        return self.storage.getMut(i);
     }
 
     public func push(&self, value: T) -> void {
@@ -743,12 +1006,16 @@ public struct MapEntry {
         return self.val;
     }
 
-    #[allow(manual_move)]
-    public func intoValue(self) -> V {
-        var owned = ManuallyDrop[Self](move(self));
-        var out = move(owned.getMut().val);
-        owned.getMut().key.__deinit__();
-        return out;
+    comptime if (isMovable(V)) ${
+        #[allow(manual_move)]
+        public func intoValue(self) -> V {
+            var owned = ManuallyDrop[Self](move(self));
+            var out = move(owned.getMut().val);
+            comptime if (!isUnmanaged(K)) ${
+                owned.getMut().key.__deinit__();
+            }
+            return out;
+        }
     }
 }
 
@@ -918,8 +1185,9 @@ public struct Map {
     }
 
     comptime if (isHashable[K]()) ${
+        #[inline("always")]
         private func hashKey(&const self, key: &const K) -> u64 {
-            return hashValueWithKeys[K](key, self.hashK0, self.hashK1);
+            return hashValueFastWithKeys[K](key, self.hashK0, self.hashK1);
         }
 
         private func rebuildIndex(&self, bucketCount: usize) -> void {
@@ -939,14 +1207,15 @@ public struct Map {
                 return optional[tuple[usize, usize]]();
             }
             const mask = bucketCount - 1;
+            const tag = hashToH2(h);
             var pos = cast[usize](h) & mask;
             while (true) {
-                const raw = self.index.get(pos);
-                if (raw == BucketEmpty) {
+                const c = self.index.ctrlAt(pos);
+                if (c == CtrlEmpty) {
                     return optional[tuple[usize, usize]]();
                 }
-                if (raw != BucketTombstone) {
-                    const slotIdx = raw - 1;
+                if (c == tag) {
+                    const slotIdx = self.index.slotAt(pos);
                     const entryPtr = self.entries.get(slotIdx).asPtr();
                     if (entryPtr != nullptr && entryPtr->hash == h && keysEqual[K](entryPtr->key, key)) {
                         return optional[tuple[usize, usize]]((pos, slotIdx));
@@ -954,6 +1223,61 @@ public struct Map {
                 }
                 pos = (pos + 1) & mask;
             }
+        }
+
+        // Single-probe lookup that returns either (true, bucketPos, slotIdx) on hit,
+        // or (false, insertBucketPos, wasEmpty ? 1 : 0) on miss when table has capacity.
+        private func probeForInsert(&const self, key: &const K, h: u64) -> tuple[bool, usize, usize] {
+            const bucketCount = self.index.bucketCount();
+            const mask = bucketCount - 1;
+            const tag = hashToH2(h);
+            var pos = cast[usize](h) & mask;
+            var firstTomb: usize = bucketCount;
+            while (true) {
+                const c = self.index.ctrlAt(pos);
+                if (c == CtrlEmpty) {
+                    if (firstTomb < bucketCount) {
+                        return (false, firstTomb, cast[usize](0));
+                    }
+                    return (false, pos, cast[usize](1));
+                }
+                if (c == CtrlTombstone) {
+                    if (firstTomb == bucketCount) {
+                        firstTomb = pos;
+                    }
+                } elif (c == tag) {
+                    const slotIdx = self.index.slotAt(pos);
+                    const entryPtr = self.entries.get(slotIdx).asPtr();
+                    if (entryPtr != nullptr && entryPtr->hash == h && keysEqual[K](entryPtr->key, key)) {
+                        return (true, pos, slotIdx);
+                    }
+                }
+                pos = (pos + 1) & mask;
+            }
+        }
+
+        func insertWithKnownHash(&self, key: K, value: V, h: u64) -> optional[V] {
+            if (self.index.bucketCount() > 0) {
+                const (found, pos, info) = self.probeForInsert(key, h);
+                if (found) {
+                    var old = move(value);
+                    swap(self.entries.getMut(info).asMutPtr()->val, old);
+                    return optional[V](move(old));
+                }
+                if (self.entries.len() < self.entries.capacity() && !self.index.needsRehash()) {
+                    const slotIdx = self.entries.len();
+                    self.entries.push(optional[MapEntry[K, V]](MapEntry[K, V](move(key), move(value), h)));
+                    self.liveCount += 1;
+                    self.index.setBucket(pos, hashToH2(h), slotIdx, info != 0);
+                    return optional[V]();
+                }
+            }
+            self.prepareInsert();
+            const slotIdx = self.entries.len();
+            self.entries.push(optional[MapEntry[K, V]](MapEntry[K, V](move(key), move(value), h)));
+            self.liveCount += 1;
+            self.index.insertUnchecked(h, slotIdx);
+            return optional[V]();
         }
     }
 
@@ -985,7 +1309,7 @@ public struct Map {
         if (additional == 0) {
             return;
         }
-        const neededEntries = checkedRequiredCap(self.liveCount, additional);
+        const neededEntries = checkedRequiredCapFor[optional[MapEntry[K, V]]](self.liveCount, additional);
         if (neededEntries <= self.entries.capacity()) {
             if (self.entries.capacity() - self.entries.len() < additional && self.liveCount < self.entries.len()) {
                 self.compactEntries();
@@ -1057,8 +1381,10 @@ public struct Map {
     }
 
     private func prepareInsert(&self) -> void {
-        if (self.entries.len() == self.entries.capacity()) {
-            if (self.liveCount < self.entries.len()) {
+        const cap = self.entries.capacity();
+        if (self.entries.len() == cap) {
+            // Only compact in place if >= 25% of entries are dead; otherwise grow geometrically to avoid O(N^2) thrashing.
+            if (cap > 0 && self.liveCount <= cap - (cap >> 2)) {
                 self.compactEntries();
                 comptime if (isHashable[K]()) ${
                     const needed = bucketCountForEntries(self.entries.capacity());
@@ -1087,19 +1413,7 @@ public struct Map {
     public func insert(&self, key: K, value: V) -> optional[V] {
         comptime if (isHashable[K]()) ${
             const h = self.hashKey(key);
-            const hit = self.findBucketAndSlot(key, h);
-            if (hit.hasValue()) {
-                const (_, slotIdx) = hit.value();
-                var old = move(value);
-                swap(self.entries.getMut(slotIdx).asMutPtr()->val, old);
-                return optional[V](move(old));
-            }
-            self.prepareInsert();
-            const slotIdx = self.entries.len();
-            self.entries.push(optional[MapEntry[K, V]](MapEntry[K, V](move(key), move(value), h)));
-            self.liveCount += 1;
-            self.index.insertUnchecked(h, slotIdx);
-            return optional[V]();
+            return self.insertWithKnownHash(move(key), move(value), h);
         } else ${
             const idx = self.findSlot(key);
             if (idx.hasValue()) {
@@ -1117,10 +1431,18 @@ public struct Map {
     public func getOrInsert(&self, key: K, defaultValue: V) -> &V {
         comptime if (isHashable[K]()) ${
             const h = self.hashKey(key);
-            const hit = self.findBucketAndSlot(key, h);
-            if (hit.hasValue()) {
-                const (_, slotIdx) = hit.value();
-                return self.entries.getMut(slotIdx).asMutPtr()->val;
+            if (self.index.bucketCount() > 0) {
+                const (found, pos, info) = self.probeForInsert(key, h);
+                if (found) {
+                    return self.entries.getMut(info).asMutPtr()->val;
+                }
+                if (self.entries.len() < self.entries.capacity() && !self.index.needsRehash()) {
+                    const slotIdx = self.entries.len();
+                    self.entries.push(optional[MapEntry[K, V]](MapEntry[K, V](move(key), move(defaultValue), h)));
+                    self.liveCount += 1;
+                    self.index.setBucket(pos, hashToH2(h), slotIdx, info != 0);
+                    return self.entries.getMut(slotIdx).asMutPtr()->val;
+                }
             }
             self.prepareInsert();
             const slotIdx = self.entries.len();
@@ -1157,7 +1479,9 @@ public struct Map {
             self.liveCount -= 1;
             if (self.liveCount == 0) {
                 self.entries.clear();
-                self.index.clear();
+                if (self.index.bucketCount() <= 64) {
+                    self.index.clear();
+                }
             }
             return optional[V](move(removed).intoValue());
         } else ${
@@ -1260,7 +1584,15 @@ public struct Map {
             for (var i: usize = 0; i < n; i += 1) {
                 const entryPtr = self.entries.get(i).asPtr();
                 if (entryPtr != nullptr) {
-                    _ = out.insert(entryPtr->key, entryPtr->val);
+                    comptime if (isHashable[K]()) ${
+                        const slotIdx = out.entries.len();
+                        out.entries.push(optional[MapEntry[K, V]](MapEntry[K, V](entryPtr->key, entryPtr->val, entryPtr->hash)));
+                        out.liveCount += 1;
+                        out.index.insertUnchecked(entryPtr->hash, slotIdx);
+                    } else ${
+                        out.entries.push(optional[MapEntry[K, V]](MapEntry[K, V](entryPtr->key, entryPtr->val, 0)));
+                        out.liveCount += 1;
+                    }
                 }
             }
             return out;
@@ -1299,10 +1631,18 @@ extend Map[K, V] {
     public func getOrInsertWith(&self, key: K, makeDefault: func() -> V) -> &V {
         comptime if (isHashable[K]()) ${
             const h = self.hashKey(key);
-            const hit = self.findBucketAndSlot(key, h);
-            if (hit.hasValue()) {
-                const (_, slotIdx) = hit.value();
-                return self.entries.getMut(slotIdx).asMutPtr()->val;
+            if (self.index.bucketCount() > 0) {
+                const (found, pos, info) = self.probeForInsert(key, h);
+                if (found) {
+                    return self.entries.getMut(info).asMutPtr()->val;
+                }
+                if (self.entries.len() < self.entries.capacity() && !self.index.needsRehash()) {
+                    const slotIdx = self.entries.len();
+                    self.entries.push(optional[MapEntry[K, V]](MapEntry[K, V](move(key), makeDefault(), h)));
+                    self.liveCount += 1;
+                    self.index.setBucket(pos, hashToH2(h), slotIdx, info != 0);
+                    return self.entries.getMut(slotIdx).asMutPtr()->val;
+                }
             }
             self.prepareInsert();
             const slotIdx = self.entries.len();
@@ -1336,6 +1676,9 @@ extend Map[K, V] {
             } else {
                 self.entries.dropHole(r);
             }
+        }
+        if (w == n) {
+            return;
         }
         self.entries.setCount(w);
         self.liveCount = w;
@@ -1512,20 +1855,33 @@ public struct Set {
         }
 
         public func unionWith(&const self, other: &const Self) -> Self {
-            const cap = checkedRequiredCap(self.len(), other.len());
+            const cap = checkedRequiredCapFor[optional[MapEntry[T, tuple[]]]](self.len(), other.len());
             var out = Self.withHashKeys(self.inner.hashKey0(), self.inner.hashKey1(), cap);
             const a = self.inner.rawEntriesSlice();
             for (var i: usize = 0; i < a.len(); i += 1) {
                 const slot: &const optional[MapEntry[T, tuple[]]] = a.getUnchecked(i);
                 if (slot.hasValue()) {
-                    _ = out.insert(slot.value().key);
+                    comptime if (isHashable[T]()) ${
+                        _ = out.inner.insertWithKnownHash(slot.value().key, (), slot.value().hash);
+                    } else ${
+                        _ = out.insert(slot.value().key);
+                    }
                 }
             }
+            const sameKeys = self.inner.hashKey0() == other.inner.hashKey0() && self.inner.hashKey1() == other.inner.hashKey1();
             const b = other.inner.rawEntriesSlice();
             for (var i: usize = 0; i < b.len(); i += 1) {
                 const slot: &const optional[MapEntry[T, tuple[]]] = b.getUnchecked(i);
                 if (slot.hasValue()) {
-                    _ = out.insert(slot.value().key);
+                    comptime if (isHashable[T]()) ${
+                        if (sameKeys) {
+                            _ = out.inner.insertWithKnownHash(slot.value().key, (), slot.value().hash);
+                        } else {
+                            _ = out.insert(slot.value().key);
+                        }
+                    } else ${
+                        _ = out.insert(slot.value().key);
+                    }
                 }
             }
             return out;
@@ -1694,17 +2050,30 @@ public struct Deque {
     }
 
     public func reserve(&self, additional: usize) -> void {
-        const required = checkedRequiredCap(self.count, additional);
+        const required = checkedRequiredCapFor[T](self.count, additional);
         if (required <= self.buf.len()) {
             return;
         }
-        const newCap = nextGrowCapacity(self.buf.len(), required);
+        const newCap = nextGrowCapacityFor[T](self.buf.len(), required);
         const newBuf = allocBuffer[T](newCap);
         const dstBase = newBuf.asMutPtr();
-        for (var i: usize = 0; i < self.count; i += 1) {
-            const p = self.physIndex(i);
-            var moved = __ink_take_buffer_element[T](self.buf, p);
-            _ = new[dstBase.add(cast[isize](i))] T(move(moved));
+        if (self.count > 0) {
+            const oldCap = self.buf.len();
+            comptime if (isUnmanaged(T)) ${
+                const firstLen = oldCap - self.head;
+                if (self.count <= firstLen) {
+                    copyNonOverlapping[T](dstBase, self.buf.asPtr().add(cast[isize](self.head)), self.count);
+                } else {
+                    copyNonOverlapping[T](dstBase, self.buf.asPtr().add(cast[isize](self.head)), firstLen);
+                    copyNonOverlapping[T](dstBase.add(cast[isize](firstLen)), self.buf.asPtr(), self.count - firstLen);
+                }
+            } else ${
+                for (var i: usize = 0; i < self.count; i += 1) {
+                    const p = self.physIndex(i);
+                    var moved = __ink_take_buffer_element[T](self.buf, p);
+                    _ = new[dstBase.add(cast[isize](i))] T(move(moved));
+                }
+            }
         }
         if (self.buf.len() > 0) {
             freeBuffer[T](self.buf);
@@ -1715,10 +2084,10 @@ public struct Deque {
 
     public func clear(&self) -> void {
         comptime if (!isUnmanaged(T)) ${
+            const base = self.buf.asMutPtr();
             for (var i: usize = 0; i < self.count; i += 1) {
                 const p = self.physIndex(i);
-                var dropped = __ink_take_buffer_element[T](self.buf, p);
-                _ = move(dropped);
+                base.add(cast[isize](p))->__deinit__();
             }
         }
         self.head = 0;
@@ -1830,8 +2199,23 @@ public struct Deque {
     comptime if (isCopyConstructible(T)) ${
         public func clone(&const self) -> Self {
             var out = Self.withCapacity(self.count);
-            for (var i: usize = 0; i < self.count; i += 1) {
-                out.pushBack(self[i]);
+            if (self.count > 0) {
+                comptime if (isUnmanaged(T)) ${
+                    const cap = self.buf.len();
+                    const firstLen = cap - self.head;
+                    const dst = out.buf.asMutPtr();
+                    if (self.count <= firstLen) {
+                        copyNonOverlapping[T](dst, self.buf.asPtr().add(cast[isize](self.head)), self.count);
+                    } else {
+                        copyNonOverlapping[T](dst, self.buf.asPtr().add(cast[isize](self.head)), firstLen);
+                        copyNonOverlapping[T](dst.add(cast[isize](firstLen)), self.buf.asPtr(), self.count - firstLen);
+                    }
+                    out.count = self.count;
+                } else ${
+                    for (var i: usize = 0; i < self.count; i += 1) {
+                        out.pushBack(self[i]);
+                    }
+                }
             }
             return out;
         }
@@ -1863,48 +2247,48 @@ public struct Deque {
 template[T: type] where (isCopyConstructible(T))
 public struct DequeIterator {
     private var buf: slice[T];
-    private var head: usize;
-    private var count: usize;
-    private var index: usize;
+    private var phys: usize;
+    private var remaining: usize;
 
     func __construct__(&self, buf: slice[T], head: usize, count: usize) -> void {
         self.buf = buf;
-        self.head = head;
-        self.count = count;
-        self.index = 0;
+        self.phys = head;
+        self.remaining = count;
     }
 
     public func __next__(&self) -> optional[T] {
-        if (self.index >= self.count) {
+        if (self.remaining == 0) {
             return optional[T]();
         }
-        const phys = (self.head + self.index) % self.buf.len();
-        self.index += 1;
-        return optional[T](self.buf.getUnchecked(phys));
+        const cur = self.phys;
+        const nextPhys = cur + 1;
+        self.phys = if (nextPhys >= self.buf.len()) cast[usize](0) else nextPhys;
+        self.remaining -= 1;
+        return optional[T](self.buf.getUnchecked(cur));
     }
 }
 
 template[T: type]
 public struct DequeRefIterator {
     private var buf: slice[T];
-    private var head: usize;
-    private var count: usize;
-    private var index: usize;
+    private var phys: usize;
+    private var remaining: usize;
 
     func __construct__(&self, buf: slice[T], head: usize, count: usize) -> void {
         self.buf = buf;
-        self.head = head;
-        self.count = count;
-        self.index = 0;
+        self.phys = head;
+        self.remaining = count;
     }
 
     public func __next__(&self) -> *const T {
-        if (self.index >= self.count) {
+        if (self.remaining == 0) {
             return nullptr;
         }
-        const phys = (self.head + self.index) % self.buf.len();
-        self.index += 1;
-        return &self.buf.getUnchecked(phys);
+        const cur = self.phys;
+        const nextPhys = cur + 1;
+        self.phys = if (nextPhys >= self.buf.len()) cast[usize](0) else nextPhys;
+        self.remaining -= 1;
+        return &self.buf.getUnchecked(cur);
     }
 }
 
@@ -1966,38 +2350,54 @@ public struct BinaryHeap {
     }
 
     private func siftUp(&self, startIdx: usize) -> void {
+        if (startIdx == 0) {
+            return;
+        }
+        const s = self.data.asMutSlice();
+        const base = s.asMutPtr();
         var idx = startIdx;
+        var parent = (idx - 1) >> 1;
+        if (!(s.getUnchecked(parent) < s.getUnchecked(idx))) {
+            return;
+        }
+        var val = takeSlotPtr[T](base.add(cast[isize](idx)));
         while (idx > 0) {
-            const parent = (idx - 1) >> 1;
-            if (self.data[parent] < self.data[idx]) {
-                self.data.swapAt(parent, idx);
-                idx = parent;
-            } else {
+            parent = (idx - 1) >> 1;
+            if (!(s.getUnchecked(parent) < val)) {
                 break;
             }
+            _ = new[base.add(cast[isize](idx))] T(takeSlotPtr[T](base.add(cast[isize](parent))));
+            idx = parent;
         }
+        _ = new[base.add(cast[isize](idx))] T(move(val));
+    }
+
+    private func siftDownRange(&self, startIdx: usize, end: usize) -> void {
+        const half = end >> 1;
+        if (startIdx >= half) {
+            return;
+        }
+        const s = self.data.asMutSlice();
+        const base = s.asMutPtr();
+        var idx = startIdx;
+        var holeVal = takeSlotPtr[T](base.add(cast[isize](idx)));
+        while (idx < half) {
+            var child = (idx << 1) + 1;
+            const right = child + 1;
+            if (right < end && s.getUnchecked(child) < s.getUnchecked(right)) {
+                child = right;
+            }
+            if (!(holeVal < s.getUnchecked(child))) {
+                break;
+            }
+            _ = new[base.add(cast[isize](idx))] T(takeSlotPtr[T](base.add(cast[isize](child))));
+            idx = child;
+        }
+        _ = new[base.add(cast[isize](idx))] T(move(holeVal));
     }
 
     private func siftDown(&self, startIdx: usize) -> void {
-        const n = self.data.len();
-        const half = n >> 1;
-        var idx = startIdx;
-        while (idx < half) {
-            const left = (idx << 1) + 1;
-            const right = left + 1;
-            var largest = idx;
-            if (self.data[largest] < self.data[left]) {
-                largest = left;
-            }
-            if (right < n && self.data[largest] < self.data[right]) {
-                largest = right;
-            }
-            if (largest == idx) {
-                break;
-            }
-            self.data.swapAt(idx, largest);
-            idx = largest;
-        }
+        self.siftDownRange(startIdx, self.data.len());
     }
 
     public func push(&self, value: T) -> void {
@@ -2018,15 +2418,14 @@ public struct BinaryHeap {
 
     public func intoSortedList(self) -> List[T] {
         var owned = move(self);
-        var out = List[T].withCapacity(owned.len());
-        while (true) {
-            var top = owned.pop();
-            if (!top.hasValue()) {
-                break;
-            }
-            out.push(top.take());
+        var end = owned.data.len();
+        while (end > 1) {
+            end -= 1;
+            owned.data.swapAt(0, end);
+            owned.siftDownRange(0, end);
         }
-        out.reverse();
+        var out = List[T]();
+        swap(out, owned.data);
         return out;
     }
 
@@ -2134,11 +2533,26 @@ private struct BTreeNode {
     }
 
     public func insertEntryAt(&self, idx: usize, key: K, val: V) -> void {
-        var i = self.keyCount;
-        while (i > idx) {
-            _ = new[self.keyPtr(i)] K(takeSlotPtr[K](self.keyPtr(i - 1)));
-            _ = new[self.valPtr(i)] V(takeSlotPtr[V](self.valPtr(i - 1)));
-            i -= 1;
+        const tail = self.keyCount - idx;
+        if (tail > 0) {
+            comptime if (isUnmanaged(K)) ${
+                copyOverlapping[K](self.keyPtr(idx + 1), ptrCast[*const K](self.keyPtr(idx)), tail);
+            } else ${
+                var i = self.keyCount;
+                while (i > idx) {
+                    _ = new[self.keyPtr(i)] K(takeSlotPtr[K](self.keyPtr(i - 1)));
+                    i -= 1;
+                }
+            }
+            comptime if (isUnmanaged(V)) ${
+                copyOverlapping[V](self.valPtr(idx + 1), ptrCast[*const V](self.valPtr(idx)), tail);
+            } else ${
+                var i = self.keyCount;
+                while (i > idx) {
+                    _ = new[self.valPtr(i)] V(takeSlotPtr[V](self.valPtr(i - 1)));
+                    i -= 1;
+                }
+            }
         }
         _ = new[self.keyPtr(idx)] K(move(key));
         _ = new[self.valPtr(idx)] V(move(val));
@@ -2148,11 +2562,26 @@ private struct BTreeNode {
     public func removeEntryAt(&self, idx: usize) -> tuple[K, V] {
         var k = takeSlotPtr[K](self.keyPtr(idx));
         var v = takeSlotPtr[V](self.valPtr(idx));
-        var i = idx;
-        while (i + 1 < self.keyCount) {
-            _ = new[self.keyPtr(i)] K(takeSlotPtr[K](self.keyPtr(i + 1)));
-            _ = new[self.valPtr(i)] V(takeSlotPtr[V](self.valPtr(i + 1)));
-            i += 1;
+        const tail = self.keyCount - idx - 1;
+        if (tail > 0) {
+            comptime if (isUnmanaged(K)) ${
+                copyOverlapping[K](self.keyPtr(idx), ptrCast[*const K](self.keyPtr(idx + 1)), tail);
+            } else ${
+                var i = idx;
+                while (i + 1 < self.keyCount) {
+                    _ = new[self.keyPtr(i)] K(takeSlotPtr[K](self.keyPtr(i + 1)));
+                    i += 1;
+                }
+            }
+            comptime if (isUnmanaged(V)) ${
+                copyOverlapping[V](self.valPtr(idx), ptrCast[*const V](self.valPtr(idx + 1)), tail);
+            } else ${
+                var i = idx;
+                while (i + 1 < self.keyCount) {
+                    _ = new[self.valPtr(i)] V(takeSlotPtr[V](self.valPtr(i + 1)));
+                    i += 1;
+                }
+            }
         }
         self.keyCount -= 1;
         return (move(k), move(v));
@@ -2171,10 +2600,10 @@ private struct BTreeNode {
     }
 
     public func insertChildAt(&self, idx: usize, child: *u8) -> void {
-        var i = self.childCount;
-        while (i > idx) {
-            self.children[i] = self.children[i - 1];
-            i -= 1;
+        const tail = self.childCount - idx;
+        if (tail > 0) {
+            const base = self.children.asMutSlice().asMutPtr();
+            copyOverlapping[*u8](base.add(cast[isize](idx + 1)), ptrCast[*const *u8](base.add(cast[isize](idx))), tail);
         }
         self.children[idx] = child;
         self.childCount += 1;
@@ -2182,10 +2611,10 @@ private struct BTreeNode {
 
     public func removeChildAt(&self, idx: usize) -> *u8 {
         const out = self.children[idx];
-        var i = idx;
-        while (i + 1 < self.childCount) {
-            self.children[i] = self.children[i + 1];
-            i += 1;
+        const tail = self.childCount - idx - 1;
+        if (tail > 0) {
+            const base = self.children.asMutSlice().asMutPtr();
+            copyOverlapping[*u8](base.add(cast[isize](idx)), ptrCast[*const *u8](base.add(cast[isize](idx + 1))), tail);
         }
         self.childCount -= 1;
         self.children[self.childCount] = nullptr;
@@ -2208,9 +2637,15 @@ private struct BTreeNode {
             }
         }
         self.childCount = 0;
-        for (var i: usize = 0; i < self.keyCount; i += 1) {
-            self.valPtr(i)->__deinit__();
-            self.keyPtr(i)->__deinit__();
+        comptime if (!isUnmanaged(K) || !isUnmanaged(V)) ${
+            for (var i: usize = 0; i < self.keyCount; i += 1) {
+                comptime if (!isUnmanaged(V)) ${
+                    self.valPtr(i)->__deinit__();
+                }
+                comptime if (!isUnmanaged(K)) ${
+                    self.keyPtr(i)->__deinit__();
+                }
+            }
         }
         self.keyCount = 0;
     }
@@ -2220,19 +2655,20 @@ private struct BTreeNode {
         var hi = self.keyCount;
         while (lo < hi) {
             const mid = lo + ((hi - lo) >> 1);
-            if (self.keyAt(mid) < key) {
+            if (btreeKeyLess[K](self.keyAt(mid), key)) {
                 lo = mid + 1;
-            } elif (key < self.keyAt(mid)) {
-                hi = mid;
             } else {
-                comptime if (hasEq(K)) ${
-                    if (self.keyAt(mid) == key) {
-                        return (true, mid);
-                    }
-                    return (false, mid);
-                } else ${
-                    return (true, mid);
+                hi = mid;
+            }
+        }
+        if (lo < self.keyCount && !btreeKeyLess[K](key, self.keyAt(lo))) {
+            comptime if (hasEq(K)) ${
+                if (keysEqual[K](self.keyAt(lo), key)) {
+                    return (true, lo);
                 }
+                return (false, lo);
+            } else ${
+                return (true, lo);
             }
         }
         return (false, lo);
@@ -2241,20 +2677,32 @@ private struct BTreeNode {
     public func splitChild(&self, childIdx: usize) -> void {
         const full = self.childAt(childIdx);
         const right = new BTreeNode[K, V](full->isLeaf);
-        // Move upper half [BTreeMinKeys + 1 .. BTreeMaxKeys) to right.
-        for (var i: usize = BTreeMinKeys + 1; i < full->keyCount; i += 1) {
-            var k = full->takeKeyAt(i);
-            var v = full->takeValAt(i);
-            right->pushEntry(move(k), move(v));
+        const rightKeys = full->keyCount - (BTreeMinKeys + 1);
+        comptime if (isUnmanaged(K)) ${
+            copyNonOverlapping[K](right->keyPtr(0), ptrCast[*const K](full->keyPtr(BTreeMinKeys + 1)), rightKeys);
+        } else ${
+            for (var i: usize = 0; i < rightKeys; i += 1) {
+                _ = new[right->keyPtr(i)] K(full->takeKeyAt(BTreeMinKeys + 1 + i));
+            }
         }
+        comptime if (isUnmanaged(V)) ${
+            copyNonOverlapping[V](right->valPtr(0), ptrCast[*const V](full->valPtr(BTreeMinKeys + 1)), rightKeys);
+        } else ${
+            for (var i: usize = 0; i < rightKeys; i += 1) {
+                _ = new[right->valPtr(i)] V(full->takeValAt(BTreeMinKeys + 1 + i));
+            }
+        }
+        right->keyCount = rightKeys;
         var midKey = full->takeKeyAt(BTreeMinKeys);
         var midVal = full->takeValAt(BTreeMinKeys);
         full->keyCount = BTreeMinKeys;
         if (!full->isLeaf) {
+            const rightChildren = full->childCount - (BTreeMinKeys + 1);
+            copyNonOverlapping[*u8](right->children.asMutSlice().asMutPtr(), ptrCast[*const *u8](full->children.asSlice().asPtr().add(cast[isize](BTreeMinKeys + 1))), rightChildren);
             for (var i: usize = BTreeMinKeys + 1; i < full->childCount; i += 1) {
-                right->pushChild(full->children[i]);
                 full->children[i] = nullptr;
             }
+            right->childCount = rightChildren;
             full->childCount = BTreeMinKeys + 1;
         }
         self.insertEntryAt(childIdx, move(midKey), move(midVal));
@@ -2275,12 +2723,20 @@ private struct BTreeNode {
         var targetIdx = idx;
         if (self.childAt(targetIdx)->keyCount == BTreeMaxKeys) {
             self.splitChild(targetIdx);
-            if (self.keyAt(targetIdx) < key) {
+            if (btreeKeyLess[K](self.keyAt(targetIdx), key)) {
                 targetIdx += 1;
-            } elif (!(key < self.keyAt(targetIdx))) {
-                var old = move(value);
-                swap(self.valMut(targetIdx), old);
-                return optional[V](move(old));
+            } elif (!btreeKeyLess[K](key, self.keyAt(targetIdx))) {
+                comptime if (hasEq(K)) ${
+                    if (keysEqual[K](self.keyAt(targetIdx), key)) {
+                        var old = move(value);
+                        swap(self.valMut(targetIdx), old);
+                        return optional[V](move(old));
+                    }
+                } else ${
+                    var old = move(value);
+                    swap(self.valMut(targetIdx), old);
+                    return optional[V](move(old));
+                }
             }
         }
         return self.childAt(targetIdx)->insertNonFull(move(key), move(value));
@@ -2290,27 +2746,27 @@ private struct BTreeNode {
         if (self.childAt(idx)->keyCount > BTreeMinKeys) {
             return idx;
         }
-        // Borrow from left sibling if available.
+        // Borrow from left sibling in place without shifting parent entries.
         if (idx > 0 && self.childAt(idx - 1)->keyCount > BTreeMinKeys) {
             const left = self.childAt(idx - 1);
             const child = self.childAt(idx);
-            var (pKey, pVal) = self.removeEntryAt(idx - 1);
-            child->insertEntryAt(0, move(pKey), move(pVal));
             var (lk, lv) = left->popEntry();
-            self.insertEntryAt(idx - 1, move(lk), move(lv));
+            swap(self.keyMut(idx - 1), lk);
+            swap(self.valMut(idx - 1), lv);
+            child->insertEntryAt(0, move(lk), move(lv));
             if (!left->isLeaf) {
                 child->insertChildAt(0, left->popChild());
             }
             return idx;
         }
-        // Borrow from right sibling if available.
+        // Borrow from right sibling in place without shifting parent entries.
         if (idx + 1 < self.childCount && self.childAt(idx + 1)->keyCount > BTreeMinKeys) {
             const right = self.childAt(idx + 1);
             const child = self.childAt(idx);
-            var (pKey, pVal) = self.removeEntryAt(idx);
-            child->pushEntry(move(pKey), move(pVal));
             var (rk, rv) = right->removeEntryAt(0);
-            self.insertEntryAt(idx, move(rk), move(rv));
+            swap(self.keyMut(idx), rk);
+            swap(self.valMut(idx), rv);
+            child->pushEntry(move(rk), move(rv));
             if (!right->isLeaf) {
                 child->pushChild(right->removeChildAt(0));
             }
@@ -2330,17 +2786,34 @@ private struct BTreeNode {
         const right = ptrCast[*BTreeNode[K, V]](self.removeChildAt(leftIdx + 1));
         var (pKey, pVal) = self.removeEntryAt(leftIdx);
         left->pushEntry(move(pKey), move(pVal));
-        for (var i: usize = 0; i < right->keyCount; i += 1) {
-            var k = right->takeKeyAt(i);
-            var v = right->takeValAt(i);
-            left->pushEntry(move(k), move(v));
+        const rKeys = right->keyCount;
+        if (rKeys > 0) {
+            const dstOff = left->keyCount;
+            comptime if (isUnmanaged(K)) ${
+                copyNonOverlapping[K](left->keyPtr(dstOff), ptrCast[*const K](right->keyPtr(0)), rKeys);
+            } else ${
+                for (var i: usize = 0; i < rKeys; i += 1) {
+                    _ = new[left->keyPtr(dstOff + i)] K(right->takeKeyAt(i));
+                }
+            }
+            comptime if (isUnmanaged(V)) ${
+                copyNonOverlapping[V](left->valPtr(dstOff), ptrCast[*const V](right->valPtr(0)), rKeys);
+            } else ${
+                for (var i: usize = 0; i < rKeys; i += 1) {
+                    _ = new[left->valPtr(dstOff + i)] V(right->takeValAt(i));
+                }
+            }
+            left->keyCount += rKeys;
+            right->keyCount = 0;
         }
-        right->keyCount = 0;
-        for (var i: usize = 0; i < right->childCount; i += 1) {
-            left->pushChild(right->children[i]);
-            right->children[i] = nullptr;
+        if (right->childCount > 0) {
+            copyNonOverlapping[*u8](left->children.asMutSlice().asMutPtr().add(cast[isize](left->childCount)), ptrCast[*const *u8](right->children.asSlice().asPtr()), right->childCount);
+            for (var i: usize = 0; i < right->childCount; i += 1) {
+                right->children[i] = nullptr;
+            }
+            left->childCount += right->childCount;
+            right->childCount = 0;
         }
-        right->childCount = 0;
         delete right;
     }
 
@@ -2605,41 +3078,47 @@ public struct BTreeMap {
     }
 
     comptime if (hasEq(V)) ${
-        private static func allEntriesMatch(node: *const BTreeNode[K, V], other: &const Self) -> bool {
-            if (node == nullptr) {
-                return true;
-            }
-            const n = node->keyCount;
-            for (var i: usize = 0; i < n; i += 1) {
-                if (!node->isLeaf && !Self.allEntriesMatch(node->childAt(i), other)) {
-                    return false;
-                }
-                const otherVal = other.get(node->keyAt(i));
-                if (otherVal == nullptr || !(*otherVal == node->valAt(i))) {
-                    return false;
-                }
-            }
-            if (!node->isLeaf) {
-                return Self.allEntriesMatch(node->childAt(n), other);
-            }
-            return true;
-        }
-
         public func __eq__(&const self, other: &const Self) -> bool {
             if (self.count != other.count) {
                 return false;
             }
-            return Self.allEntriesMatch(self.root, other);
+            var itA = self.__iter_ref__();
+            var itB = other.__iter_ref__();
+            while (true) {
+                var a = itA.__next__();
+                var b = itB.__next__();
+                if (!a.hasValue()) {
+                    return !b.hasValue();
+                }
+                if (!b.hasValue()) {
+                    return false;
+                }
+                const (ka, va) = a.take();
+                const (kb, vb) = b.take();
+                if (btreeKeyLess[K](*ka, *kb) || btreeKeyLess[K](*kb, *ka)) {
+                    return false;
+                }
+                comptime if (hasEq(K)) ${
+                    if (!keysEqual[K](*ka, *kb)) {
+                        return false;
+                    }
+                }
+                if (!(*va == *vb)) {
+                    return false;
+                }
+            }
         }
     }
 }
+
+private comptime const BTreeMaxIterDepth: usize = 24;
 
 template[K: type, V: type] where (isMovable(K) && isMovable(V) && hasLt(K))
 private struct BTreeCursorFrame {
     public var node: *const BTreeNode[K, V];
     public var idx: usize;
 
-    public func __construct__(&self, node: *const BTreeNode[K, V], idx: usize) -> void {
+    public func __construct__(&self, node: *const BTreeNode[K, V] = nullptr, idx: usize = 0) -> void {
         self.node = node;
         self.idx = idx;
     }
@@ -2648,12 +3127,14 @@ private struct BTreeCursorFrame {
 template[K: type, V: type] where (isMovable(K) && isMovable(V) && hasLt(K) && isCopyConstructible(K) && isCopyConstructible(V))
 #[noncopyable]
 public struct BTreeMapIterator {
-    private var stack: List[BTreeCursorFrame[K, V]];
+    private var stack: array[BTreeCursorFrame[K, V], BTreeMaxIterDepth];
+    private var depth: usize;
 
     private func pushLeft(&self, start: *const BTreeNode[K, V]) -> void {
         var cur = start;
-        while (cur != nullptr) {
-            self.stack.push(BTreeCursorFrame[K, V](cur, 0));
+        while (cur != nullptr && self.depth < BTreeMaxIterDepth) {
+            self.stack[self.depth] = BTreeCursorFrame[K, V](cur, 0);
+            self.depth += 1;
             if (cur->isLeaf) {
                 break;
             }
@@ -2662,21 +3143,24 @@ public struct BTreeMapIterator {
     }
 
     func __construct__(&self, root: *const BTreeNode[K, V]) -> void {
-        var st = List[BTreeCursorFrame[K, V]]();
+        var st = [BTreeCursorFrame[K, V](); BTreeMaxIterDepth];
+        var d: usize = 0;
         var cur = root;
-        while (cur != nullptr) {
-            st.push(BTreeCursorFrame[K, V](cur, 0));
+        while (cur != nullptr && d < BTreeMaxIterDepth) {
+            st[d] = BTreeCursorFrame[K, V](cur, 0);
+            d += 1;
             if (cur->isLeaf) {
                 break;
             }
             cur = cur->childAt(0);
         }
-        self.stack = move(st);
+        self.stack = st;
+        self.depth = d;
     }
 
     public func __next__(&self) -> optional[tuple[K, V]] {
-        while (!self.stack.isEmpty()) {
-            const topIdx = self.stack.len() - 1;
+        while (self.depth > 0) {
+            const topIdx = self.depth - 1;
             const node = self.stack[topIdx].node;
             const i = self.stack[topIdx].idx;
             if (i < node->keyCount) {
@@ -2688,7 +3172,7 @@ public struct BTreeMapIterator {
                 }
                 return optional[tuple[K, V]]((move(k), move(v)));
             }
-            _ = self.stack.pop();
+            self.depth -= 1;
         }
         return optional[tuple[K, V]]();
     }
@@ -2697,12 +3181,14 @@ public struct BTreeMapIterator {
 template[K: type, V: type] where (isMovable(K) && isMovable(V) && hasLt(K))
 #[noncopyable]
 public struct BTreeMapRefIterator {
-    private var stack: List[BTreeCursorFrame[K, V]];
+    private var stack: array[BTreeCursorFrame[K, V], BTreeMaxIterDepth];
+    private var depth: usize;
 
     private func pushLeft(&self, start: *const BTreeNode[K, V]) -> void {
         var cur = start;
-        while (cur != nullptr) {
-            self.stack.push(BTreeCursorFrame[K, V](cur, 0));
+        while (cur != nullptr && self.depth < BTreeMaxIterDepth) {
+            self.stack[self.depth] = BTreeCursorFrame[K, V](cur, 0);
+            self.depth += 1;
             if (cur->isLeaf) {
                 break;
             }
@@ -2711,21 +3197,24 @@ public struct BTreeMapRefIterator {
     }
 
     func __construct__(&self, root: *const BTreeNode[K, V]) -> void {
-        var st = List[BTreeCursorFrame[K, V]]();
+        var st = [BTreeCursorFrame[K, V](); BTreeMaxIterDepth];
+        var d: usize = 0;
         var cur = root;
-        while (cur != nullptr) {
-            st.push(BTreeCursorFrame[K, V](cur, 0));
+        while (cur != nullptr && d < BTreeMaxIterDepth) {
+            st[d] = BTreeCursorFrame[K, V](cur, 0);
+            d += 1;
             if (cur->isLeaf) {
                 break;
             }
             cur = cur->childAt(0);
         }
-        self.stack = move(st);
+        self.stack = st;
+        self.depth = d;
     }
 
     public func __next__(&self) -> optional[tuple[*const K, *const V]] {
-        while (!self.stack.isEmpty()) {
-            const topIdx = self.stack.len() - 1;
+        while (self.depth > 0) {
+            const topIdx = self.depth - 1;
             const node = self.stack[topIdx].node;
             const i = self.stack[topIdx].idx;
             if (i < node->keyCount) {
@@ -2737,7 +3226,7 @@ public struct BTreeMapRefIterator {
                 }
                 return optional[tuple[*const K, *const V]]((kp, vp));
             }
-            _ = self.stack.pop();
+            self.depth -= 1;
         }
         return optional[tuple[*const K, *const V]]();
     }
@@ -2871,10 +3360,7 @@ public struct BitSet {
             return b;
         }
         const wordCount = ((bitCount - 1) / 64) + 1;
-        b.words = List[u64].withCapacity(wordCount);
-        for (var i: usize = 0; i < wordCount; i += 1) {
-            b.words.push(0);
-        }
+        b.words = List[u64].repeat(0, wordCount);
         b.bitLen = bitCount;
         return b;
     }
@@ -2894,13 +3380,27 @@ public struct BitSet {
     }
 
     public func isEmpty(&const self) -> bool {
-        return self.countOnes() == 0;
+        const s = self.words.asSlice();
+        const n = s.len();
+        for (var i: usize = 0; i < n; i += 1) {
+            if (s.getUnchecked(i) != 0) {
+                return false;
+            }
+        }
+        return true;
     }
 
     public func clear(&self) -> void {
-        const n = self.words.len();
-        for (var i: usize = 0; i < n; i += 1) {
-            self.words[i] = 0;
+        const s = self.words.asMutSlice();
+        const n = s.len();
+        if (n > 0) {
+            if (!isComptime()) {
+                writeBytes(ptrCast[*u8](s.asMutPtr()), 0, n * 8);
+                return;
+            }
+            for (var i: usize = 0; i < n; i += 1) {
+                s.getUnchecked(i) = 0;
+            }
         }
     }
 
@@ -2913,18 +3413,16 @@ public struct BitSet {
         }
         const wordIdx = bit / 64;
         if (self.words.len() <= wordIdx) {
-            self.words.reserve(wordIdx + 1 - self.words.len());
-            while (self.words.len() <= wordIdx) {
-                self.words.push(0);
-            }
+            self.words.resize(wordIdx + 1, 0);
         }
     }
 
     public func set(&self, bit: usize) -> void {
         self.ensureBit(bit);
         const w = bit / 64;
-        const shift = cast[u32](bit % 64);
-        self.words[w] = self.words[w] | (cast[u64](1) << shift);
+        const shift = cast[u32](bit & 63);
+        const s = self.words.asMutSlice();
+        s.getUnchecked(w) = s.getUnchecked(w) | (cast[u64](1) << shift);
     }
 
     public func clearBit(&self, bit: usize) -> void {
@@ -2932,31 +3430,35 @@ public struct BitSet {
         if (w >= self.words.len()) {
             return;
         }
-        const shift = cast[u32](bit % 64);
-        self.words[w] = self.words[w] & ~(cast[u64](1) << shift);
+        const shift = cast[u32](bit & 63);
+        const s = self.words.asMutSlice();
+        s.getUnchecked(w) = s.getUnchecked(w) & ~(cast[u64](1) << shift);
     }
 
     public func toggle(&self, bit: usize) -> void {
         self.ensureBit(bit);
         const w = bit / 64;
-        const shift = cast[u32](bit % 64);
-        self.words[w] = self.words[w] ^ (cast[u64](1) << shift);
+        const shift = cast[u32](bit & 63);
+        const s = self.words.asMutSlice();
+        s.getUnchecked(w) = s.getUnchecked(w) ^ (cast[u64](1) << shift);
     }
 
     public func test(&const self, bit: usize) -> bool {
         const w = bit / 64;
-        if (w >= self.words.len()) {
+        const s = self.words.asSlice();
+        if (w >= s.len()) {
             return false;
         }
-        const shift = cast[u32](bit % 64);
-        return ((self.words[w] >> shift) & 1) != 0;
+        const shift = cast[u32](bit & 63);
+        return ((s.getUnchecked(w) >> shift) & 1) != 0;
     }
 
     public func countOnes(&const self) -> usize {
         var total: usize = 0;
-        const n = self.words.len();
+        const s = self.words.asSlice();
+        const n = s.len();
         for (var i: usize = 0; i < n; i += 1) {
-            total += cast[usize](self.words[i].countOnes());
+            total += cast[usize](s.getUnchecked(i).countOnes());
         }
         return total;
     }
@@ -2966,20 +3468,22 @@ public struct BitSet {
     }
 
     public func nextSet(&const self, startBit: usize) -> optional[usize] {
+        const s = self.words.asSlice();
+        const n = s.len();
         var w = startBit / 64;
-        if (w >= self.words.len()) {
+        if (w >= n) {
             return optional[usize]();
         }
-        var word = self.words[w] & (~cast[u64](0) << cast[u32](startBit % 64));
+        var word = s.getUnchecked(w) & (~cast[u64](0) << cast[u32](startBit & 63));
         while (true) {
             if (word != 0) {
                 return optional[usize](w * 64 + cast[usize](word.trailingZeros()));
             }
             w += 1;
-            if (w >= self.words.len()) {
+            if (w >= n) {
                 return optional[usize]();
             }
-            word = self.words[w];
+            word = s.getUnchecked(w);
         }
     }
 
@@ -2987,28 +3491,45 @@ public struct BitSet {
         if (other.bitLen > self.bitLen) {
             self.bitLen = other.bitLen;
         }
-        while (self.words.len() < other.words.len()) {
-            self.words.push(0);
+        const otherLen = other.words.len();
+        if (self.words.len() < otherLen) {
+            self.words.resize(otherLen, 0);
         }
-        for (var i: usize = 0; i < other.words.len(); i += 1) {
-            self.words[i] = self.words[i] | other.words[i];
+        const dst = self.words.asMutSlice();
+        const src = other.words.asSlice();
+        for (var i: usize = 0; i < otherLen; i += 1) {
+            dst.getUnchecked(i) = dst.getUnchecked(i) | src.getUnchecked(i);
         }
     }
 
     public func intersectAssign(&self, other: &const Self) -> void {
-        const common = if (self.words.len() < other.words.len()) self.words.len() else other.words.len();
+        const selfLen = self.words.len();
+        const otherLen = other.words.len();
+        const common = if (selfLen < otherLen) selfLen else otherLen;
+        const dst = self.words.asMutSlice();
+        const src = other.words.asSlice();
         for (var i: usize = 0; i < common; i += 1) {
-            self.words[i] = self.words[i] & other.words[i];
+            dst.getUnchecked(i) = dst.getUnchecked(i) & src.getUnchecked(i);
         }
-        for (var i = common; i < self.words.len(); i += 1) {
-            self.words[i] = 0;
+        if (common < selfLen) {
+            if (!isComptime()) {
+                writeBytes(ptrCast[*u8](dst.asMutPtr().add(cast[isize](common))), 0, (selfLen - common) * 8);
+            } else {
+                for (var i = common; i < selfLen; i += 1) {
+                    dst.getUnchecked(i) = 0;
+                }
+            }
         }
     }
 
     public func differenceAssign(&self, other: &const Self) -> void {
-        const common = if (self.words.len() < other.words.len()) self.words.len() else other.words.len();
+        const selfLen = self.words.len();
+        const otherLen = other.words.len();
+        const common = if (selfLen < otherLen) selfLen else otherLen;
+        const dst = self.words.asMutSlice();
+        const src = other.words.asSlice();
         for (var i: usize = 0; i < common; i += 1) {
-            self.words[i] = self.words[i] & ~other.words[i];
+            dst.getUnchecked(i) = dst.getUnchecked(i) & ~src.getUnchecked(i);
         }
     }
 
@@ -3016,11 +3537,14 @@ public struct BitSet {
         if (other.bitLen > self.bitLen) {
             self.bitLen = other.bitLen;
         }
-        while (self.words.len() < other.words.len()) {
-            self.words.push(0);
+        const otherLen = other.words.len();
+        if (self.words.len() < otherLen) {
+            self.words.resize(otherLen, 0);
         }
-        for (var i: usize = 0; i < other.words.len(); i += 1) {
-            self.words[i] = self.words[i] ^ other.words[i];
+        const dst = self.words.asMutSlice();
+        const src = other.words.asSlice();
+        for (var i: usize = 0; i < otherLen; i += 1) {
+            dst.getUnchecked(i) = dst.getUnchecked(i) ^ src.getUnchecked(i);
         }
     }
 
@@ -3032,13 +3556,21 @@ public struct BitSet {
     }
 
     public func __eq__(&const self, other: &const Self) -> bool {
-        const n = if (self.words.len() > other.words.len()) self.words.len() else other.words.len();
-        for (var i: usize = 0; i < n; i += 1) {
-            const a: u64 = if (i < self.words.len()) self.words[i] else 0;
-            const b: u64 = if (i < other.words.len()) other.words[i] else 0;
-            if (a != b) {
+        const a = self.words.asSlice();
+        const b = other.words.asSlice();
+        const aLen = a.len();
+        const bLen = b.len();
+        const common = if (aLen < bLen) aLen else bLen;
+        for (var i: usize = 0; i < common; i += 1) {
+            if (a.getUnchecked(i) != b.getUnchecked(i)) {
                 return false;
             }
+        }
+        for (var i = common; i < aLen; i += 1) {
+            if (a.getUnchecked(i) != 0) { return false; }
+        }
+        for (var i = common; i < bLen; i += 1) {
+            if (b.getUnchecked(i) != 0) { return false; }
         }
         return true;
     }
@@ -3056,16 +3588,20 @@ public struct BitSetIterator {
     func __construct__(&self, words: slice[u64]) -> void {
         self.words = words;
         self.wordIdx = 0;
-        self.currentWord = if (words.len() > 0) words[0] else cast[u64](0);
+        self.currentWord = if (words.len() > 0) words.getUnchecked(0) else cast[u64](0);
     }
 
     public func __next__(&self) -> optional[usize] {
+        const n = self.words.len();
+        if (self.wordIdx >= n) {
+            return optional[usize]();
+        }
         while (self.currentWord == 0) {
             self.wordIdx += 1;
-            if (self.wordIdx >= self.words.len()) {
+            if (self.wordIdx >= n) {
                 return optional[usize]();
             }
-            self.currentWord = self.words[self.wordIdx];
+            self.currentWord = self.words.getUnchecked(self.wordIdx);
         }
         const bit = cast[usize](self.currentWord.trailingZeros());
         self.currentWord = self.currentWord & (self.currentWord - 1);

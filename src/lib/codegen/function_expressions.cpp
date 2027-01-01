@@ -804,15 +804,58 @@ namespace ink::codegen
                 Builder.CreateCall(Concat, {Out.Address, Left.Address, Right.Address});
                 return Builder.CreateAlignedLoad(Lhs->getType(), Out.Address, Out.GuaranteedAlign);
             }
-            // Compare bytes up to the shorter logical length. The static tag
-            // and the trailing sentinel do not participate, embedded NULs do.
+            // Compare bytes up to the shorter logical length (handles static, heap, and inline SSO strings).
+            // The tag bits and trailing sentinel do not participate; embedded NULs do.
+            const auto LeftSlot = temporaryStorage(LhsType, "string.cmp.lhs");
+            const auto RightSlot = temporaryStorage(RhsType, "string.cmp.rhs");
+            Builder.CreateAlignedStore(Lhs, LeftSlot.Address, LeftSlot.GuaranteedAlign);
+            Builder.CreateAlignedStore(Rhs, RightSlot.Address, RightSlot.GuaranteedAlign);
+            const auto [LeftData, LeftSize] = emitStringDataAndLenFromAddr(Builder, Session.target(), Lhs->getType(), LeftSlot.Address);
+            const auto [RightData, RightSize] = emitStringDataAndLenFromAddr(Builder, Session.target(), Rhs->getType(), RightSlot.Address);
             auto* Size = Abi.pointerSizedIntType();
-            auto* Mask = llvm::ConstantInt::get(Size, stringLengthMask(Session.target()));
-            auto* LeftSize = Builder.CreateAnd(Builder.CreateExtractValue(Lhs, StringField::TaggedLen), Mask);
-            auto* RightSize = Builder.CreateAnd(Builder.CreateExtractValue(Rhs, StringField::TaggedLen), Mask);
+            auto* ZeroSize = llvm::ConstantInt::get(Size, 0U);
+            if (Op == hir::HirBinaryOpKind::Eq || Op == hir::HirBinaryOpKind::Ne)
+            {
+                auto& Ctx = Abi.llvmContext();
+                auto* SameLen = Builder.CreateICmpEQ(LeftSize, RightSize, "str.eq.len");
+                auto* CheckEmptyBB = llvm::BasicBlock::Create(Ctx, "str.eq.empty", ActiveFunction);
+                auto* MemcmpBB = llvm::BasicBlock::Create(Ctx, "str.eq.memcmp", ActiveFunction);
+                auto* DoneBB = llvm::BasicBlock::Create(Ctx, "str.eq.done", ActiveFunction);
+                auto* EntryBB = Builder.GetInsertBlock();
+                Builder.CreateCondBr(SameLen, CheckEmptyBB, DoneBB);
+
+                Builder.SetInsertPoint(CheckEmptyBB);
+                auto* IsEmpty = Builder.CreateICmpEQ(LeftSize, ZeroSize, "str.eq.zero");
+                Builder.CreateCondBr(IsEmpty, DoneBB, MemcmpBB);
+
+                Builder.SetInsertPoint(MemcmpBB);
+                auto* Cmp = emitMemcmpCall(Builder, LlvmMod, Session.target(), LeftData, RightData, LeftSize);
+                auto* BytesEq = Builder.CreateICmpEQ(Cmp, Builder.getInt32(0), "str.eq.bytes");
+                Builder.CreateBr(DoneBB);
+
+                Builder.SetInsertPoint(DoneBB);
+                auto* EqPhi = Builder.CreatePHI(Builder.getInt1Ty(), 3U, "str.eq");
+                EqPhi->addIncoming(Builder.getFalse(), EntryBB);
+                EqPhi->addIncoming(Builder.getTrue(), CheckEmptyBB);
+                EqPhi->addIncoming(BytesEq, MemcmpBB);
+                llvm::Value* Res = Op == hir::HirBinaryOpKind::Eq ? static_cast<llvm::Value*>(EqPhi) : Builder.CreateNot(EqPhi, "str.ne");
+                return convertI1ToStorageBool(Res, Builder);
+            }
             auto* Shorter = Builder.CreateICmpULT(LeftSize, RightSize);
             auto* Common = Builder.CreateSelect(Shorter, LeftSize, RightSize);
-            auto* Bytes = emitMemcmpCall(Builder, LlvmMod, Session.target(), Builder.CreateExtractValue(Lhs, StringField::Data), Builder.CreateExtractValue(Rhs, StringField::Data), Common);
+            auto& Ctx = Abi.llvmContext();
+            auto* NonZero = Builder.CreateICmpNE(Common, ZeroSize, "str.cmp.nz");
+            auto* EntryBB = Builder.GetInsertBlock();
+            auto* MemcmpBB = llvm::BasicBlock::Create(Ctx, "str.cmp.memcmp", ActiveFunction);
+            auto* DoneBB = llvm::BasicBlock::Create(Ctx, "str.cmp.done", ActiveFunction);
+            Builder.CreateCondBr(NonZero, MemcmpBB, DoneBB);
+            Builder.SetInsertPoint(MemcmpBB);
+            auto* CmpRaw = emitMemcmpCall(Builder, LlvmMod, Session.target(), LeftData, RightData, Common);
+            Builder.CreateBr(DoneBB);
+            Builder.SetInsertPoint(DoneBB);
+            auto* Bytes = Builder.CreatePHI(Builder.getInt32Ty(), 2U, "str.cmp.bytes");
+            Bytes->addIncoming(Builder.getInt32(0), EntryBB);
+            Bytes->addIncoming(CmpRaw, MemcmpBB);
             auto* BySize = Builder.CreateSelect(Shorter, llvm::ConstantInt::getSigned(Builder.getInt32Ty(), -1), Builder.CreateZExt(Builder.CreateICmpUGT(LeftSize, RightSize), Builder.getInt32Ty()));
             auto* Order = Builder.CreateSelect(Builder.CreateIsNull(Bytes), BySize, Bytes);
             const auto I32 = Session.typeTable().builtinInt(32U, hir::Signedness::Signed);

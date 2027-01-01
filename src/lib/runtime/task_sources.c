@@ -99,6 +99,10 @@ static uint8_t sleepPoll(void* FrameRaw, const InkPollContext* Ctx, void* Out)
         }
         return INK_POLL_READY;
     }
+    if (F->TimerHandle != NULL)
+    {
+        inkTimerUpdateWake(F->TimerHandle, Ctx->wake_token);
+    }
     return INK_POLL_PENDING;
 }
 
@@ -251,8 +255,9 @@ static uint8_t timeoutPoll(void* FrameRaw, const InkPollContext* Ctx, void* Out)
         }
     }
 
-    // Check nanosecond deadline expiration.
-    if (!F->TimedOutWon && (F->DelayNs == 0ULL || Now >= F->DeadlineNs))
+    // Check nanosecond deadline expiration using a fresh timestamp after polling the child.
+    const uint64_t CheckNow = ShouldPollChild ? osMonotonicNowNs() : Now;
+    if (!F->TimedOutWon && (F->DelayNs == 0ULL || CheckNow >= F->DeadlineNs))
     {
         F->TimedOutWon = 1U;
         if (F->TimerHandle != NULL)
@@ -261,9 +266,16 @@ static uint8_t timeoutPoll(void* FrameRaw, const InkPollContext* Ctx, void* Out)
             F->TimerHandle = NULL;
         }
     }
-    else if (!F->TimedOutWon && F->TimerHandle == NULL)
+    else if (!F->TimedOutWon)
     {
-        F->TimerHandle = inkTimerRegisterNs(Ctx->wake_token, F->DeadlineNs);
+        if (F->TimerHandle == NULL)
+        {
+            F->TimerHandle = inkTimerRegisterNs(Ctx->wake_token, F->DeadlineNs);
+        }
+        else
+        {
+            inkTimerUpdateWake(F->TimerHandle, Ctx->wake_token);
+        }
     }
 
     if (F->TimedOutWon)

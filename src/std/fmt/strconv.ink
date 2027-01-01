@@ -1,6 +1,6 @@
 // std.fmt.strconv — Strict integer, floating-point, and boolean parsing and radix formatting.
 
-from std.core import Error, Result, fromUtf8;
+from std.core import Error, Result, fromUtf8Unchecked;
 from std.core.util import formatSignedRadixBytes, formatUnsignedRadixBytes;
 
 #[abi("C"), linkImport("__ink_parse_f32")]
@@ -100,17 +100,16 @@ private func remainingDigitsValid(bytes: slice[u8], start: usize, radix: u32) ->
     return true;
 }
 
-public func parseU64(s: &const string, radix: u32 = 10) -> Result[u64, ParseIntError] {
+public func parseU64Bytes(bytes: slice[u8], radix: u32 = 10) -> Result[u64, ParseIntError] {
     if (radix < 2 || radix > 36) {
         return Result[u64, ParseIntError].err(ParseIntError(ParseIntErrorKind.InvalidRadix));
     }
-    const bytes = s.bytes();
     const n = bytes.len();
     if (n == 0) {
         return Result[u64, ParseIntError].err(ParseIntError(ParseIntErrorKind.Empty));
     }
     var i: usize = 0;
-    if (bytes[0] == 43) { // '+'
+    if (bytes.getUnchecked(0) == 43) { // '+'
         i = 1;
         if (i >= n) {
             return Result[u64, ParseIntError].err(ParseIntError(ParseIntErrorKind.InvalidDigit));
@@ -121,7 +120,7 @@ public func parseU64(s: &const string, radix: u32 = 10) -> Result[u64, ParseIntE
     const maxRem = u64.MAX % base;
     var acc: u64 = 0;
     while (i < n) {
-        const dOpt = decodeDigit(bytes[i], radix);
+        const dOpt = decodeDigit(bytes.getUnchecked(i), radix);
         if (!dOpt.hasValue()) {
             return Result[u64, ParseIntError].err(ParseIntError(ParseIntErrorKind.InvalidDigit));
         }
@@ -139,21 +138,24 @@ public func parseU64(s: &const string, radix: u32 = 10) -> Result[u64, ParseIntE
     return Result[u64, ParseIntError].ok(acc);
 }
 
-public func parseI64(s: &const string, radix: u32 = 10) -> Result[i64, ParseIntError] {
+public func parseU64(s: &const string, radix: u32 = 10) -> Result[u64, ParseIntError] {
+    return parseU64Bytes(s.bytes(), radix);
+}
+
+public func parseI64Bytes(bytes: slice[u8], radix: u32 = 10) -> Result[i64, ParseIntError] {
     if (radix < 2 || radix > 36) {
         return Result[i64, ParseIntError].err(ParseIntError(ParseIntErrorKind.InvalidRadix));
     }
-    const bytes = s.bytes();
     const n = bytes.len();
     if (n == 0) {
         return Result[i64, ParseIntError].err(ParseIntError(ParseIntErrorKind.Empty));
     }
     var i: usize = 0;
     var neg = false;
-    if (bytes[0] == 45) { // '-'
+    if (bytes.getUnchecked(0) == 45) { // '-'
         neg = true;
         i = 1;
-    } elif (bytes[0] == 43) { // '+'
+    } elif (bytes.getUnchecked(0) == 43) { // '+'
         i = 1;
     }
     if (i >= n) {
@@ -165,7 +167,7 @@ public func parseI64(s: &const string, radix: u32 = 10) -> Result[i64, ParseIntE
     const maxRem = limit % base;
     var acc: u64 = 0;
     while (i < n) {
-        const dOpt = decodeDigit(bytes[i], radix);
+        const dOpt = decodeDigit(bytes.getUnchecked(i), radix);
         if (!dOpt.hasValue()) {
             return Result[i64, ParseIntError].err(ParseIntError(ParseIntErrorKind.InvalidDigit));
         }
@@ -189,6 +191,10 @@ public func parseI64(s: &const string, radix: u32 = 10) -> Result[i64, ParseIntE
         return Result[i64, ParseIntError].ok(-cast[i64](acc));
     }
     return Result[i64, ParseIntError].ok(cast[i64](acc));
+}
+
+public func parseI64(s: &const string, radix: u32 = 10) -> Result[i64, ParseIntError] {
+    return parseI64Bytes(s.bytes(), radix);
 }
 
 template[T: type] where (typeInfo(T).kind == TypeKind.Int || typeInfo(T).kind == TypeKind.UInt)
@@ -218,6 +224,14 @@ public func parseU16(s: &const string, radix: u32 = 10) -> Result[u16, ParseIntE
 public func parseU32(s: &const string, radix: u32 = 10) -> Result[u32, ParseIntError] { return parseInt[u32](s, radix); }
 public func parseUsize(s: &const string, radix: u32 = 10) -> Result[usize, ParseIntError] { return parseInt[usize](s, radix); }
 
+public func parseF64Bytes(bytes: slice[u8]) -> Result[f64, ParseFloatError] {
+    var out: f64 = 0.0;
+    if (rtParseF64(bytes.asPtr(), bytes.len(), addrOf(out))) {
+        return Result[f64, ParseFloatError].ok(out);
+    }
+    return Result[f64, ParseFloatError].err(ParseFloatError("invalid f64 literal"));
+}
+
 public func parseF64(s: &const string) -> Result[f64, ParseFloatError] {
     const b = s.bytes();
     var out: f64 = 0.0;
@@ -225,6 +239,14 @@ public func parseF64(s: &const string) -> Result[f64, ParseFloatError] {
         return Result[f64, ParseFloatError].ok(out);
     }
     return Result[f64, ParseFloatError].err(ParseFloatError("invalid f64 literal: " + s));
+}
+
+public func parseF32Bytes(bytes: slice[u8]) -> Result[f32, ParseFloatError] {
+    var out: f32 = 0.0;
+    if (rtParseF32(bytes.asPtr(), bytes.len(), addrOf(out))) {
+        return Result[f32, ParseFloatError].ok(out);
+    }
+    return Result[f32, ParseFloatError].err(ParseFloatError("invalid f32 literal"));
 }
 
 public func parseF32(s: &const string) -> Result[f32, ParseFloatError] {
@@ -254,8 +276,7 @@ public func formatUIntRadix(value: u64, radix: u32, uppercase: bool = false) -> 
     const out: mut_slice[u8] = buf;
     const start = formatUnsignedRadixBytes(value, radix, uppercase, out);
     const view: slice[u8] = buf;
-    var r = fromUtf8(view[start..65]);
-    return r.take();
+    return fromUtf8Unchecked(view[start..65]);
 }
 
 public func formatIntRadix(value: i64, radix: u32, uppercase: bool = false) -> string {
@@ -266,8 +287,7 @@ public func formatIntRadix(value: i64, radix: u32, uppercase: bool = false) -> s
     const out: mut_slice[u8] = buf;
     const start = formatSignedRadixBytes(value, radix, uppercase, out);
     const view: slice[u8] = buf;
-    var r = fromUtf8(view[start..66]);
-    return r.take();
+    return fromUtf8Unchecked(view[start..66]);
 }
 
 public func formatHex(value: u64) -> string {

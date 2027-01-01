@@ -3,6 +3,7 @@ public struct slice {
     private var data: *const T;
     private var count: usize;
 
+    #[inline]
     public func len(&const self) -> usize {
         return self.count;
     }
@@ -20,6 +21,7 @@ public struct mut_slice {
     private var data: *T;
     private var count: usize;
 
+    #[inline]
     public func len(&const self) -> usize {
         return self.count;
     }
@@ -43,13 +45,32 @@ public struct string {
     private var data: *const u8;
     private var taggedLen: usize;
 
+    #[inline]
     public func len(&const self) -> usize {
-        const lengthMask: usize = (~cast[usize](0)) >> 1;
+        comptime const ptrBits: usize = typeInfo(usize).size.value() * 8;
+        comptime const inlineTag: usize = cast[usize](1) << cast[u32](ptrBits - 2);
+        comptime const lengthMask: usize = inlineTag - 1;
+        comptime const inlineLenShift: u32 = cast[u32](ptrBits - 8);
+        if ((self.taggedLen & inlineTag) != 0) {
+            return (self.taggedLen >> inlineLenShift) & 0x3F;
+        }
         return self.taggedLen & lengthMask;
     }
 
+    #[inline]
     public func bytes(&const self) -> slice[u8] {
-        const count = self.len();
+        comptime const ptrBits: usize = typeInfo(usize).size.value() * 8;
+        comptime const inlineTag: usize = cast[usize](1) << cast[u32](ptrBits - 2);
+        comptime const lengthMask: usize = inlineTag - 1;
+        comptime const inlineLenShift: u32 = cast[u32](ptrBits - 8);
+        if ((self.taggedLen & inlineTag) != 0) {
+            const count = (self.taggedLen >> inlineLenShift) & 0x3F;
+            if (count == 0) {
+                return slice[u8].fromRawParts(nullptr, 0);
+            }
+            return slice[u8].fromRawParts(ptrCast[*const u8](std.builtin.addrOf(self)), count);
+        }
+        const count = self.taggedLen & lengthMask;
         if (count == 0) {
             return slice[u8].fromRawParts(nullptr, 0);
         }
@@ -74,20 +95,28 @@ public struct optional {
     }
 
     comptime if (isMovable(T)) ${
+        #[inline]
         public func __construct__(&self, item: T) -> void {
             self.storage = OptionalStorage[T](item = move(item));
             self.engaged = true;
         }
 
         #[allow(manual_move)]
+        #[inline]
         public func take(&self) -> T {
             _ = checkCast[*T](self.asMutPtr());
-            // Move the owned union so even a non-final class is taken as a complete field.
-            const slot = std.builtin.addrOf(self.storage);
-            const result = move(*slot).item;
-            _ = new[slot] OptionalStorage[T]();
-            self.engaged = false;
-            return move(result);
+            comptime if (isUnmanaged(OptionalStorage[T])) ${
+                const result = self.storage.item;
+                self.engaged = false;
+                return result;
+            } else ${
+                // Move the owned union so even a non-final class is taken as a complete field.
+                const slot = std.builtin.addrOf(self.storage);
+                const result = move(*slot).item;
+                _ = new[slot] OptionalStorage[T]();
+                self.engaged = false;
+                return move(result);
+            }
         }
     } else ${
         comptime if (isCopyConstructible(T)) ${
@@ -98,14 +127,17 @@ public struct optional {
         }
     }
 
+    #[inline]
     public func hasValue(&const self) -> bool {
         return self.engaged;
     }
 
+    #[inline]
     public func isEmpty(&const self) -> bool {
         return !self.engaged;
     }
 
+    #[inline]
     public func asPtr(&const self) -> *const T {
         if (self.engaged) {
             return std.builtin.addrOf(self.storage.item);
@@ -113,6 +145,7 @@ public struct optional {
         return nullptr;
     }
 
+    #[inline]
     public func asMutPtr(&self) -> *T {
         if (self.engaged) {
             return std.builtin.addrOf(self.storage.item);
@@ -120,10 +153,12 @@ public struct optional {
         return nullptr;
     }
 
+    #[inline]
     public func value(&const self) -> &const T {
         return *checkCast[*const T](self.asPtr());
     }
 
+    #[inline]
     public func valueMut(&self) -> &T {
         return *checkCast[*T](self.asMutPtr());
     }
@@ -159,10 +194,13 @@ public struct optional {
         }
     }
 
+    #[inline]
     public func reset(&self) -> void {
         if (self.engaged) {
-            self.storage.item.__deinit__();
-            _ = new[&self.storage.empty] u8(0);
+            comptime if (!isUnmanaged(T)) ${
+                self.storage.item.__deinit__();
+                _ = new[&self.storage.empty] u8(0);
+            }
             self.engaged = false;
         }
     }
@@ -175,53 +213,65 @@ public struct optional {
         return self.storage.item;
     }
 
-    comptime if (isCopyConstructible(T)) ${
-        public func __copy__(&const self) -> Self {
-            if (self.engaged) {
-                return Self(self.storage.item);
-            }
-            return Self();
+    comptime if (isMovable(T)) ${
+        #[inline]
+        public func insert(&self, value: T) -> &T {
+            self.reset();
+            _ = new[std.builtin.addrOf(self.storage.item)] T(move(value));
+            self.engaged = true;
+            return self.storage.item;
         }
     }
 
-    comptime if (isCopyConstructible(T) && isCopyAssignable(T)) ${
-        public func __assign__(&self, other: &const Self) -> void {
-            if (std.builtin.addrOf(self) == std.builtin.addrOf(other)) {
-                return;
+    comptime if (!(isUnmanaged(OptionalStorage[T]) && isCopyAssignable(T) && isMoveAssignable(T))) ${
+        comptime if (isCopyConstructible(T)) ${
+            public func __copy__(&const self) -> Self {
+                if (self.engaged) {
+                    return Self(self.storage.item);
+                }
+                return Self();
             }
-            if (!other.hasValue()) {
-                self.reset();
-            } else {
-                if (self.hasValue()) {
-                    self.storage.item = other.storage.item;
+        }
+
+        comptime if (isCopyConstructible(T) && isCopyAssignable(T)) ${
+            public func __assign__(&self, other: &const Self) -> void {
+                if (std.builtin.addrOf(self) == std.builtin.addrOf(other)) {
+                    return;
+                }
+                if (!other.hasValue()) {
+                    self.reset();
                 } else {
-                    _ = new[std.builtin.addrOf(self.storage.item)] T(other.storage.item);
-                    self.engaged = true;
+                    if (self.hasValue()) {
+                        self.storage.item = other.storage.item;
+                    } else {
+                        _ = new[std.builtin.addrOf(self.storage.item)] T(other.storage.item);
+                        self.engaged = true;
+                    }
                 }
             }
         }
-    }
 
-    comptime if (isMovable(T) && isMoveAssignable(T)) ${
-        public func __move_assign__(&self, other: &Self) -> void {
-            if (std.builtin.addrOf(self) == std.builtin.addrOf(other)) {
-                return;
-            }
-            if (!other.hasValue()) {
-                self.reset();
-            } else {
-                if (self.hasValue()) {
-                    self.storage.item = other.take();
+        comptime if (isMovable(T) && isMoveAssignable(T)) ${
+            public func __move_assign__(&self, other: &Self) -> void {
+                if (std.builtin.addrOf(self) == std.builtin.addrOf(other)) {
+                    return;
+                }
+                if (!other.hasValue()) {
+                    self.reset();
                 } else {
-                    _ = new[std.builtin.addrOf(self.storage.item)] T(other.take());
-                    self.engaged = true;
+                    if (self.hasValue()) {
+                        self.storage.item = other.take();
+                    } else {
+                        _ = new[std.builtin.addrOf(self.storage.item)] T(other.take());
+                        self.engaged = true;
+                    }
                 }
             }
         }
-    }
 
-    public func __deinit__(&self) -> void {
-        self.reset();
+        public func __deinit__(&self) -> void {
+            self.reset();
+        }
     }
 }
 

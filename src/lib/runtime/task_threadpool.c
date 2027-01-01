@@ -3,7 +3,7 @@
 #include <string.h>
 
 // ============================================================================
-// ThreadPool & submit
+// ThreadPool & submit (O(1) doubly-linked queue cancel, O(1) TLS worker check)
 // ============================================================================
 
 enum InkJobStage
@@ -33,7 +33,9 @@ typedef struct InkPoolJob
         size_t RefCount;
         uint8_t InputInitialized;
         uint8_t ResultInitialized;
+        uint8_t InQueue;
         InkWakeRecord* WaiterWake;
+        struct InkPoolJob* PrevJob;
         struct InkPoolJob* NextJob;
 } InkPoolJob;
 
@@ -43,7 +45,6 @@ struct InkThreadPool
         InkOsCond WorkCond;    // Signaled when work is queued or pool is stopping.
         InkOsCond JobDoneCond; // Signaled when a worker finishes a job (prevents JobDestroy waking idle workers).
         InkOsThread* Threads;
-        InkOsThreadId* WorkerIds;
         size_t WorkerCount;
         size_t StartedWorkers;
         size_t RefCount;
@@ -52,17 +53,11 @@ struct InkThreadPool
         InkPoolJob* QueueTail;
 };
 
+static INK_THREAD_LOCAL InkThreadPool* CurrentPool = NULL;
+
 static bool isPoolWorkerThread(const InkThreadPool* Pool)
 {
-    const InkOsThreadId Self = osCurrentThreadId();
-    for (size_t I = 0U; I < Pool->WorkerCount; ++I)
-    {
-        if (osThreadEq(Pool->WorkerIds[I], Self))
-        {
-            return true;
-        }
-    }
-    return false;
+    return CurrentPool == Pool;
 }
 
 static void poolRetain(InkThreadPool* Pool)
@@ -103,7 +98,6 @@ static void poolRelease(InkThreadPool* Pool)
             (void)osThreadJoin(Pool->Threads[I]);
         }
         free(Pool->Threads);
-        free(Pool->WorkerIds);
         osCondDestroy(&Pool->JobDoneCond);
         osCondDestroy(&Pool->WorkCond);
         osLockDestroy(&Pool->Lock);
@@ -113,25 +107,31 @@ static void poolRelease(InkThreadPool* Pool)
 
 static bool unlinkQueuedJobLocked(InkThreadPool* Pool, InkPoolJob* Job)
 {
-    InkPoolJob** Cur = &Pool->QueueHead;
-    InkPoolJob* Prev = NULL;
-    while (*Cur != NULL)
+    if (!Job->InQueue)
     {
-        if (*Cur == Job)
-        {
-            *Cur = Job->NextJob;
-            if (Pool->QueueTail == Job)
-            {
-                Pool->QueueTail = Prev;
-            }
-            Job->NextJob = NULL;
-            --Job->RefCount;
-            return true;
-        }
-        Prev = *Cur;
-        Cur = &(*Cur)->NextJob;
+        return false;
     }
-    return false;
+    if (Job->PrevJob != NULL)
+    {
+        Job->PrevJob->NextJob = Job->NextJob;
+    }
+    else
+    {
+        Pool->QueueHead = Job->NextJob;
+    }
+    if (Job->NextJob != NULL)
+    {
+        Job->NextJob->PrevJob = Job->PrevJob;
+    }
+    else
+    {
+        Pool->QueueTail = Job->PrevJob;
+    }
+    Job->PrevJob = NULL;
+    Job->NextJob = NULL;
+    Job->InQueue = 0U;
+    --Job->RefCount;
+    return true;
 }
 
 static void poolJobFreeNow(InkPoolJob* Job)
@@ -146,9 +146,15 @@ static void poolJobFreeNow(InkPoolJob* Job)
 static void poolJobRun(InkPoolJob* Job)
 {
     InkDriverRecord* Saved = inkTaskGetCurrentDriver();
-    inkTaskSetCurrentDriver(NULL);
+    if (Saved != NULL)
+    {
+        inkTaskSetCurrentDriver(NULL);
+    }
     Job->InvokeTrampoline(Job->InputSlot, Job->ResultSlot);
-    inkTaskSetCurrentDriver(Saved);
+    if (Saved != NULL)
+    {
+        inkTaskSetCurrentDriver(Saved);
+    }
 
     InkThreadPool* Pool = Job->Pool;
     osLockAcquire(&Pool->Lock);
@@ -174,21 +180,12 @@ static void poolJobRun(InkPoolJob* Job)
     }
 }
 
-typedef struct InkPoolWorkerStart
-{
-        InkThreadPool* Pool;
-        size_t Index;
-} InkPoolWorkerStart;
-
 static INK_OS_THREAD_RETURN poolWorkerMain(INK_OS_THREAD_ARG Arg)
 {
-    InkPoolWorkerStart* Start = (InkPoolWorkerStart*)Arg;
-    InkThreadPool* Pool = Start->Pool;
-    const size_t Idx = Start->Index;
-    free(Start);
+    InkThreadPool* Pool = (InkThreadPool*)Arg;
+    CurrentPool = Pool;
 
     osLockAcquire(&Pool->Lock);
-    Pool->WorkerIds[Idx] = osCurrentThreadId();
     ++Pool->StartedWorkers;
     osCondSignalAll(&Pool->JobDoneCond);
     for (;;)
@@ -204,11 +201,17 @@ static INK_OS_THREAD_RETURN poolWorkerMain(INK_OS_THREAD_ARG Arg)
         }
         InkPoolJob* Job = Pool->QueueHead;
         Pool->QueueHead = Job->NextJob;
-        if (Pool->QueueHead == NULL)
+        if (Pool->QueueHead != NULL)
+        {
+            Pool->QueueHead->PrevJob = NULL;
+        }
+        else
         {
             Pool->QueueTail = NULL;
         }
+        Job->PrevJob = NULL;
         Job->NextJob = NULL;
+        Job->InQueue = 0U;
         if (Job->Stage != INK_JOB_QUEUED)
         {
             --Job->RefCount;
@@ -220,6 +223,7 @@ static INK_OS_THREAD_RETURN poolWorkerMain(INK_OS_THREAD_ARG Arg)
         poolJobRun(Job);
         osLockAcquire(&Pool->Lock);
     }
+    CurrentPool = NULL;
     return INK_OS_THREAD_RETVAL;
 }
 
@@ -229,7 +233,7 @@ void* __ink_threadpool_create(size_t Workers)
     {
         __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
     }
-    if (Workers > SIZE_MAX / sizeof(InkOsThread) || Workers > SIZE_MAX / sizeof(InkOsThreadId))
+    if (Workers > SIZE_MAX / sizeof(InkOsThread))
     {
         __ink_trap(INK_TRAP_CAPACITY_OVERFLOW);
     }
@@ -240,15 +244,10 @@ void* __ink_threadpool_create(size_t Workers)
     Pool->WorkerCount = Workers;
     Pool->RefCount = 1U;
     Pool->Threads = (InkOsThread*)inkRtAlloc(sizeof(InkOsThread) * Workers);
-    Pool->WorkerIds = (InkOsThreadId*)inkRtAlloc(sizeof(InkOsThreadId) * Workers);
     for (size_t I = 0U; I < Workers; ++I)
     {
-        InkPoolWorkerStart* Start = (InkPoolWorkerStart*)inkRtAlloc(sizeof(InkPoolWorkerStart));
-        Start->Pool = Pool;
-        Start->Index = I;
-        if (osThreadCreate(&Pool->Threads[I], poolWorkerMain, Start) != 0)
+        if (osThreadCreate(&Pool->Threads[I], poolWorkerMain, Pool) != 0)
         {
-            free(Start);
             __ink_trap(INK_TRAP_OUT_OF_MEMORY);
         }
     }
@@ -270,7 +269,6 @@ static uint8_t poolJobPoll(void* FrameRaw, const InkPollContext* Ctx, void* Out)
 {
     InkPoolJob* Job = (InkPoolJob*)FrameRaw;
     InkThreadPool* Pool = Job->Pool;
-    InkWakeRecord* NewWake = (InkWakeRecord*)__ink_wait_token_retain(Ctx->wake_token);
     InkWakeRecord* OldWake = NULL;
 
     osLockAcquire(&Pool->Lock);
@@ -280,15 +278,18 @@ static uint8_t poolJobPoll(void* FrameRaw, const InkPollContext* Ctx, void* Out)
         {
             Job->Stage = INK_JOB_CANCELLED_BEFORE_RUN;
             osLockRelease(&Pool->Lock);
-            inkWakeRelease(&NewWake);
             return INK_POLL_CANCELLED;
         }
         Job->Stage = INK_JOB_QUEUED;
         ++Job->RefCount;
-        OldWake = Job->WaiterWake;
-        Job->WaiterWake = NewWake;
-        NewWake = NULL;
+        if (Job->WaiterWake != (InkWakeRecord*)Ctx->wake_token)
+        {
+            OldWake = Job->WaiterWake;
+            Job->WaiterWake = (InkWakeRecord*)__ink_wait_token_retain(Ctx->wake_token);
+        }
         Job->NextJob = NULL;
+        Job->PrevJob = Pool->QueueTail;
+        Job->InQueue = 1U;
         if (Pool->QueueTail == NULL)
         {
             Pool->QueueHead = Job;
@@ -318,16 +319,17 @@ static uint8_t poolJobPoll(void* FrameRaw, const InkPollContext* Ctx, void* Out)
             Job->InputSlot = NULL;
             Job->InputInitialized = 0U;
             osLockRelease(&Pool->Lock);
-            inkWakeRelease(&NewWake);
             inkWakeRelease(&OldWake);
             inkOwnedSlotDropAndFree(&InputSlot, Job->InputSize, Job->InputAlign, Job->InputDrop, InputInitialized);
             return INK_POLL_CANCELLED;
         }
         if (Job->Stage == INK_JOB_RUNNING)
         {
-            OldWake = Job->WaiterWake;
-            Job->WaiterWake = NewWake;
-            NewWake = NULL;
+            if (Job->WaiterWake != (InkWakeRecord*)Ctx->wake_token)
+            {
+                OldWake = Job->WaiterWake;
+                Job->WaiterWake = (InkWakeRecord*)__ink_wait_token_retain(Ctx->wake_token);
+            }
             osLockRelease(&Pool->Lock);
             inkWakeRelease(&OldWake);
             return INK_POLL_PENDING;
@@ -335,7 +337,6 @@ static uint8_t poolJobPoll(void* FrameRaw, const InkPollContext* Ctx, void* Out)
         OldWake = Job->WaiterWake;
         Job->WaiterWake = NULL;
         osLockRelease(&Pool->Lock);
-        inkWakeRelease(&NewWake);
         inkWakeRelease(&OldWake);
         return INK_POLL_CANCELLED;
     }
@@ -344,20 +345,21 @@ static uint8_t poolJobPoll(void* FrameRaw, const InkPollContext* Ctx, void* Out)
     {
         OldWake = Job->WaiterWake;
         Job->WaiterWake = NULL;
-        if (Job->ResultSize > 0U && Out != NULL && Job->ResultSlot != NULL)
+        if (Job->ResultSize > 0U && Out != NULL && Job->ResultSlot != NULL && Job->ResultInitialized)
         {
             memcpy(Out, Job->ResultSlot, Job->ResultSize);
             Job->ResultInitialized = 0U;
         }
         osLockRelease(&Pool->Lock);
-        inkWakeRelease(&NewWake);
         inkWakeRelease(&OldWake);
         return INK_POLL_READY;
     }
 
-    OldWake = Job->WaiterWake;
-    Job->WaiterWake = NewWake;
-    NewWake = NULL;
+    if (Job->WaiterWake != (InkWakeRecord*)Ctx->wake_token)
+    {
+        OldWake = Job->WaiterWake;
+        Job->WaiterWake = (InkWakeRecord*)__ink_wait_token_retain(Ctx->wake_token);
+    }
     osLockRelease(&Pool->Lock);
     inkWakeRelease(&OldWake);
     return INK_POLL_PENDING;

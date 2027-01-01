@@ -3,7 +3,7 @@
 from std.core import Error, Result, fromUtf8;
 from std.core.util import decodeHexNibble, hexDigit;
 from std.collections import List;
-from std.fmt import StringBuilder, split;
+from std.fmt import StringBuilder;
 
 public struct UrlError : Error {
     public var msg: string;
@@ -23,11 +23,10 @@ private func isUnreserved(b: u8) -> bool {
     return b == 45 || b == 46 || b == 95 || b == 126; // '-', '.', '_', '~'
 }
 
-private func encodeImpl(s: &const string, spaceAsPlus: bool) -> string {
-    const bytes = s.bytes();
-    var sb = StringBuilder.withCapacity(bytes.len());
-    for (var i: usize = 0; i < bytes.len(); i += 1) {
-        const b = bytes[i];
+private func encodeInto(sb: &StringBuilder, bytes: slice[u8], spaceAsPlus: bool) -> void {
+    const n = bytes.len();
+    for (var i: usize = 0; i < n; i += 1) {
+        const b = bytes.getUnchecked(i);
         if (spaceAsPlus && b == 32) {
             sb.pushByte(43); // '+'
         } elif (isUnreserved(b)) {
@@ -38,31 +37,35 @@ private func encodeImpl(s: &const string, spaceAsPlus: bool) -> string {
             sb.pushByte(hexDigit(b & 0x0F, true));
         }
     }
+}
+
+private func encodeImpl(s: &const string, spaceAsPlus: bool) -> string {
+    const bytes = s.bytes();
+    var sb = StringBuilder.withCapacity(bytes.len());
+    encodeInto(sb, bytes, spaceAsPlus);
     return sb.toString();
 }
 
-public func percentEncode(s: &const string) -> string {
-    return encodeImpl(s, false);
-}
-
-public func percentDecode(s: &const string) -> Result[string, UrlError] {
-    const bytes = s.bytes();
+private func decodeBytes(bytes: slice[u8], plusAsSpace: bool) -> Result[string, UrlError] {
     const n = bytes.len();
     var out = List[u8].withCapacity(n);
     var i: usize = 0;
     while (i < n) {
-        const b = bytes[i];
+        const b = bytes.getUnchecked(i);
         if (b == 37) { // '%'
             if (i + 2 >= n) {
                 return Result[string, UrlError].err(UrlError("incomplete percent-escape sequence"));
             }
-            const hi = decodeHexNibble(bytes[i + 1]);
-            const lo = decodeHexNibble(bytes[i + 2]);
-            if (hi < 0 || lo < 0) {
+            const hi = decodeHexNibble(bytes.getUnchecked(i + 1));
+            const lo = decodeHexNibble(bytes.getUnchecked(i + 2));
+            if ((hi | lo) < 0) {
                 return Result[string, UrlError].err(UrlError("invalid hex digit in percent-escape"));
             }
             out.push(cast[u8]((hi << 4) | lo));
             i += 3;
+        } elif (plusAsSpace && b == 43) { // '+'
+            out.push(32);
+            i += 1;
         } else {
             out.push(b);
             i += 1;
@@ -75,47 +78,50 @@ public func percentDecode(s: &const string) -> Result[string, UrlError] {
     return Result[string, UrlError].ok(utf.take());
 }
 
+public func percentEncode(s: &const string) -> string {
+    return encodeImpl(s, false);
+}
+
+public func percentDecode(s: &const string) -> Result[string, UrlError] {
+    return decodeBytes(s.bytes(), false);
+}
+
 public func encodeFormComponent(s: &const string) -> string {
     return encodeImpl(s, true);
 }
 
 public func decodeFormComponent(s: &const string) -> Result[string, UrlError] {
-    const bytes = s.bytes();
-    var replaced = StringBuilder.withCapacity(bytes.len());
-    for (var i: usize = 0; i < bytes.len(); i += 1) {
-        const b = bytes[i];
-        replaced.pushByte(if (b == 43) cast[u8](32) else b);
-    }
-    return percentDecode(replaced.toString());
+    return decodeBytes(s.bytes(), true);
 }
 
 public func parseQuery(query: &const string) -> Result[List[tuple[string, string]], UrlError] {
     var out = List[tuple[string, string]]();
-    if (query.isEmpty()) {
-        return Result[List[tuple[string, string]], UrlError].ok(move(out));
-    }
-    const parts = split(query, "&");
-    for (var i: usize = 0; i < parts.len(); i += 1) {
-        const part = parts[i];
-        if (part.isEmpty()) { continue; }
-        const eqPos = part.find("=");
-        if (eqPos.hasValue()) {
-            const idx = eqPos.value();
-            const kSlice = part.sliceUtf8(0, idx);
-            const vSlice = part.sliceUtf8(idx + 1, part.len());
-            if (kSlice.isErr() || vSlice.isErr()) {
-                return Result[List[tuple[string, string]], UrlError].err(UrlError("invalid UTF-8 boundary in query"));
+    const bytes = query.bytes();
+    const n = bytes.len();
+    var pos: usize = 0;
+    while (pos < n) {
+        var segEnd = pos;
+        var eqPos: usize = n;
+        while (segEnd < n && bytes.getUnchecked(segEnd) != 38) { // '&'
+            if (eqPos == n && bytes.getUnchecked(segEnd) == 61) { // '='
+                eqPos = segEnd;
             }
-            var k = decodeFormComponent(kSlice.value());
-            if (k.isErr()) { return Result[List[tuple[string, string]], UrlError].err(k.takeError()); }
-            var v = decodeFormComponent(vSlice.value());
-            if (v.isErr()) { return Result[List[tuple[string, string]], UrlError].err(v.takeError()); }
-            out.push((k.take(), v.take()));
-        } else {
-            var k = decodeFormComponent(part);
-            if (k.isErr()) { return Result[List[tuple[string, string]], UrlError].err(k.takeError()); }
-            out.push((k.take(), ""));
+            segEnd += 1;
         }
+        if (segEnd > pos) {
+            if (eqPos < segEnd) {
+                var k = decodeBytes(bytes[pos..eqPos], true);
+                if (k.isErr()) { return Result[List[tuple[string, string]], UrlError].err(k.takeError()); }
+                var v = decodeBytes(bytes[(eqPos + 1)..segEnd], true);
+                if (v.isErr()) { return Result[List[tuple[string, string]], UrlError].err(v.takeError()); }
+                out.push((k.take(), v.take()));
+            } else {
+                var k = decodeBytes(bytes[pos..segEnd], true);
+                if (k.isErr()) { return Result[List[tuple[string, string]], UrlError].err(k.takeError()); }
+                out.push((k.take(), ""));
+            }
+        }
+        pos = segEnd + 1;
     }
     return Result[List[tuple[string, string]], UrlError].ok(move(out));
 }
@@ -127,9 +133,9 @@ public func encodeQuery(pairs: slice[tuple[string, string]]) -> string {
             sb.pushByte(38); // '&'
         }
         const (k, v) = pairs.getUnchecked(i);
-        sb.writeStr(encodeFormComponent(k));
+        encodeInto(sb, k.bytes(), true);
         sb.pushByte(61); // '='
-        sb.writeStr(encodeFormComponent(v));
+        encodeInto(sb, v.bytes(), true);
     }
     return sb.toString();
 }

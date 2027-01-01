@@ -21,14 +21,7 @@ void inkGroupMemberRetain(InkGroupMember* M)
     {
         return;
     }
-    if (M->MtQueue != NULL)
-    {
-        osLockAcquire(&M->MtQueue->Lock);
-        ++M->RefCount;
-        osLockRelease(&M->MtQueue->Lock);
-        return;
-    }
-    ++M->RefCount;
+    (void)inkAtomicFetchAddSizeRelaxed(&M->RefCount, 1U);
 }
 
 void inkGroupMemberRelease(InkGroupMember* M)
@@ -37,40 +30,18 @@ void inkGroupMemberRelease(InkGroupMember* M)
     {
         return;
     }
-    bool FreeNow = false;
-    InkWakeQueue* MtQueue = M->MtQueue;
-    if (MtQueue != NULL)
+    const size_t Prev = inkAtomicFetchSubSizeAcqRel(&M->RefCount, 1U);
+    if (Prev == 0U)
     {
-        osLockAcquire(&MtQueue->Lock);
-        if (M->RefCount == 0U)
-        {
-            osLockRelease(&MtQueue->Lock);
-            __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
-        }
-        --M->RefCount;
-        FreeNow = (M->RefCount == 0U);
-        osLockRelease(&MtQueue->Lock);
+        __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
     }
-    else
+    if (Prev == 1U)
     {
-        if (M->RefCount == 0U)
-        {
-            __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
-        }
-        --M->RefCount;
-        FreeNow = (M->RefCount == 0U);
-    }
-    if (FreeNow)
-    {
+        InkWakeQueue* MtQueue = M->MtQueue;
         inkOwnedSlotDropAndFree(&M->ResultSlot, M->ResultSize, M->ResultAlign, M->ResultDrop, M->ResultInitialized);
         M->ResultInitialized = 0U;
         free(M);
-        if (MtQueue != NULL)
-        {
-            osLockAcquire(&MtQueue->Lock);
-            --MtQueue->RefCount;
-            inkWakeQueueUnlockAndCollect(MtQueue);
-        }
+        inkWakeQueueRelease(MtQueue);
     }
 }
 
@@ -85,12 +56,12 @@ void inkGroupCancelInternal(InkTaskGroup* Group)
         InkWakeQueue* Queue = inkMtExecutorQueue(Group->MtExec);
         osLockAcquire(&Queue->Lock);
         Group->Closed = 1U;
-        Group->CancelRequested = 1U;
+        inkAtomicStoreU32Release(&Group->CancelRequested, 1U);
         for (InkGroupMember* M = Group->Members; M != NULL; M = M->NextInGroup)
         {
             if (!M->Finished)
             {
-                M->CancelRequested = 1U;
+                inkAtomicStoreU32Release(&M->CancelRequested, 1U);
                 inkMtScheduleNodeLocked(Group->MtExec, &M->MtNode);
             }
         }
@@ -98,12 +69,12 @@ void inkGroupCancelInternal(InkTaskGroup* Group)
         return;
     }
     Group->Closed = 1U;
-    Group->CancelRequested = 1U;
+    inkAtomicStoreU32Release(&Group->CancelRequested, 1U);
     for (InkGroupMember* M = Group->Members; M != NULL; M = M->NextInGroup)
     {
         if (!M->Finished)
         {
-            M->CancelRequested = 1U;
+            inkAtomicStoreU32Release(&M->CancelRequested, 1U);
             if (Group->Owner != NULL && Group->Owner->Executor != NULL)
             {
                 inkEnqueueMemberNextRound(Group->Owner->Executor, M);
@@ -139,7 +110,7 @@ void inkDriveGroupMember(InkLocalExecutor* Exec, InkGroupMember* M)
     {
         return;
     }
-    const uint8_t Cancel = (M->CancelRequested != 0U || (M->Group != NULL && M->Group->CancelRequested != 0U)) ? 1U : 0U;
+    const uint8_t Cancel = (inkAtomicLoadU32Acquire(&M->CancelRequested) != 0U || (M->Group != NULL && inkAtomicLoadU32Acquire(&M->Group->CancelRequested) != 0U)) ? 1U : 0U;
     uint8_t Status = INK_POLL_CANCELLED;
     if (Cancel != 0U && M->Driver.Wake == NULL)
     {
@@ -219,17 +190,14 @@ void inkDriveMtGroupMember(InkMtExecutor* MtExec, InkGroupMember* M)
 {
     InkWakeQueue* Queue = inkMtExecutorQueue(MtExec);
 
-    osLockAcquire(&Queue->Lock);
-    if (M->Finished)
+    if (inkAtomicLoadU32Acquire(&M->MtNode.State) == INK_MT_FINISHED)
     {
-        inkMtDrainNodeInboxLocked(&M->MtNode, false);
-        M->MtNode.State = INK_MT_FINISHED;
-        osLockRelease(&Queue->Lock);
+        inkMtDrainNodeInbox(&M->MtNode, false);
         return;
     }
-    inkMtDrainNodeInboxLocked(&M->MtNode, true);
-    const uint8_t Cancel = (M->CancelRequested != 0U || (M->Group != NULL && M->Group->CancelRequested != 0U)) ? 1U : 0U;
-    osLockRelease(&Queue->Lock);
+    (void)inkAtomicExchangeU32AcqRel(&M->MtNode.State, INK_MT_RUNNING);
+    inkMtDrainNodeInbox(&M->MtNode, true);
+    const uint8_t Cancel = (inkAtomicLoadU32Acquire(&M->CancelRequested) != 0U || (M->Group != NULL && inkAtomicLoadU32Acquire(&M->Group->CancelRequested) != 0U)) ? 1U : 0U;
 
     uint8_t Status = INK_POLL_CANCELLED;
     if (Cancel != 0U && M->Driver.Wake == NULL)
@@ -258,17 +226,18 @@ void inkDriveMtGroupMember(InkMtExecutor* MtExec, InkGroupMember* M)
 
         if (Status == INK_POLL_PENDING)
         {
-            osLockAcquire(&Queue->Lock);
-            if (M->MtNode.State == INK_MT_RUNNING_NOTIFIED || (Cancel == 0U && (M->CancelRequested != 0U || (M->Group != NULL && M->Group->CancelRequested != 0U))))
+            uint32_t Expected = INK_MT_RUNNING;
+            if (!inkAtomicCasU32AcqRel(&M->MtNode.State, &Expected, INK_MT_IDLE))
             {
-                M->MtNode.State = INK_MT_IDLE;
-                inkMtScheduleNodeLocked(MtExec, &M->MtNode);
+                // Re-notified while running: transition directly back to SCHEDULED without locks.
+                inkAtomicStoreU32Release(&M->MtNode.State, INK_MT_IDLE);
+                inkMtScheduleNode(MtExec, &M->MtNode);
+                return;
             }
-            else
+            if (Cancel == 0U && (inkAtomicLoadU32Acquire(&M->CancelRequested) != 0U || (M->Group != NULL && inkAtomicLoadU32Acquire(&M->Group->CancelRequested) != 0U)))
             {
-                M->MtNode.State = INK_MT_IDLE;
+                inkMtScheduleNode(MtExec, &M->MtNode);
             }
-            osLockRelease(&Queue->Lock);
             return;
         }
     }
@@ -291,8 +260,8 @@ void inkDriveMtGroupMember(InkMtExecutor* MtExec, InkGroupMember* M)
     InkWakeRecord* OwnerWakeToNotify = NULL;
 
     osLockAcquire(&Queue->Lock);
-    inkMtDrainNodeInboxLocked(&M->MtNode, false);
-    M->MtNode.State = INK_MT_FINISHED;
+    inkAtomicStoreU32Release(&M->MtNode.State, INK_MT_FINISHED);
+    inkMtDrainNodeInbox(&M->MtNode, false);
     M->Finished = 1U;
     if (Status == INK_POLL_READY)
     {
@@ -322,8 +291,7 @@ void inkDriveMtGroupMember(InkMtExecutor* MtExec, InkGroupMember* M)
             G->FinishWake = NULL;
             if (G->Owner != NULL && G->Owner->Wake != NULL)
             {
-                OwnerWakeToNotify = G->Owner->Wake;
-                ++OwnerWakeToNotify->RefCount;
+                OwnerWakeToNotify = (InkWakeRecord*)__ink_wait_token_retain(G->Owner->Wake);
             }
         }
     }
@@ -369,6 +337,7 @@ void* __ink_group_create(void)
     G->Owner = Current;
     G->MtExec = Current->MtExecutor;
     G->OwnerGeneration = Current->Generation;
+    inkAtomicInitU32(&G->CancelRequested, 0U);
     return G;
 }
 
@@ -377,7 +346,7 @@ void* __ink_group_spawn(void* GroupRaw, void* Frame, const InkTaskDispatch* Disp
     InkTaskGroup* G = (InkTaskGroup*)GroupRaw;
     checkGroupOwner(G);
     InkDriverRecord* Current = inkTaskGetCurrentDriver();
-    if (G->Closed || G->CancelRequested || Current->Cancelling || Frame == NULL || Dispatch == NULL)
+    if (G->Closed || inkAtomicLoadU32Acquire(&G->CancelRequested) != 0U || Current->Cancelling || Frame == NULL || Dispatch == NULL)
     {
         __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
     }
@@ -389,7 +358,8 @@ void* __ink_group_spawn(void* GroupRaw, void* Frame, const InkTaskDispatch* Disp
     }
     InkGroupMember* M = (InkGroupMember*)inkRtAlloc(sizeof(InkGroupMember));
     M->MtNode.Kind = INK_MT_NODE_GROUP_MEMBER;
-    M->MtNode.State = INK_MT_IDLE;
+    inkAtomicInitU32(&M->MtNode.State, INK_MT_IDLE);
+    inkAtomicInitPtr(&M->MtNode.InboxHead, NULL);
     M->MtNode.Owner = M;
     M->Group = G;
     M->Driver.Executor = G->Owner->Executor;
@@ -410,7 +380,8 @@ void* __ink_group_spawn(void* GroupRaw, void* Frame, const InkTaskDispatch* Disp
     }
     // RefCount = 2: one held by TaskGroup, one held by returned JoinHandle.
     // On MtExecutor, add +1 reference held by the worker pool until finished.
-    M->RefCount = G->MtExec != NULL ? 3U : 2U;
+    inkAtomicInitSize(&M->RefCount, G->MtExec != NULL ? 3U : 2U);
+    inkAtomicInitU32(&M->CancelRequested, 0U);
     M->NextInGroup = G->Members;
     G->Members = M;
 
@@ -418,11 +389,11 @@ void* __ink_group_spawn(void* GroupRaw, void* Frame, const InkTaskDispatch* Disp
     {
         InkWakeQueue* Queue = inkMtExecutorQueue(G->MtExec);
         M->MtQueue = Queue;
+        inkWakeQueueRetain(Queue);
         osLockAcquire(&Queue->Lock);
-        ++Queue->RefCount;
         ++G->ActiveCount;
-        inkMtScheduleNodeLocked(G->MtExec, &M->MtNode);
         osLockRelease(&Queue->Lock);
+        inkMtScheduleNode(G->MtExec, &M->MtNode);
     }
     else
     {
@@ -471,11 +442,9 @@ static uint8_t groupFinishPoll(void* FrameRaw, const InkPollContext* Ctx, void* 
                 OldWake = G->FinishWake;
                 G->FinishWake = NULL;
             }
-            if (OldWake != NULL)
-            {
-                __ink_wait_token_release(OldWake);
-            }
+            inkWakeRelease(&OldWake);
         }
+        F->Group = NULL;
         return INK_POLL_CANCELLED;
     }
     const InkDriverRecord* PollDriver = (const InkDriverRecord*)Ctx->owner;
@@ -497,7 +466,6 @@ static uint8_t groupFinishPoll(void* FrameRaw, const InkPollContext* Ctx, void* 
     if (G->MtExec != NULL)
     {
         InkWakeQueue* Queue = inkMtExecutorQueue(G->MtExec);
-        InkWakeRecord* NewWake = (InkWakeRecord*)__ink_wait_token_retain(Ctx->wake_token);
         InkWakeRecord* PrevWake = NULL;
         osLockAcquire(&Queue->Lock);
         if (G->ActiveCount == 0U)
@@ -505,14 +473,16 @@ static uint8_t groupFinishPoll(void* FrameRaw, const InkPollContext* Ctx, void* 
             PrevWake = G->FinishWake;
             G->FinishWake = NULL;
             osLockRelease(&Queue->Lock);
-            inkWakeRelease(&NewWake);
             inkWakeRelease(&PrevWake);
             inkGroupUnlinkFromOwner(G);
+            F->Group = NULL;
             return INK_POLL_READY;
         }
-        PrevWake = G->FinishWake;
-        G->FinishWake = NewWake;
-        NewWake = NULL;
+        if (G->FinishWake != (InkWakeRecord*)Ctx->wake_token)
+        {
+            PrevWake = G->FinishWake;
+            G->FinishWake = (InkWakeRecord*)__ink_wait_token_retain(Ctx->wake_token);
+        }
         osLockRelease(&Queue->Lock);
         inkWakeRelease(&PrevWake);
         return INK_POLL_PENDING;
@@ -522,6 +492,7 @@ static uint8_t groupFinishPoll(void* FrameRaw, const InkPollContext* Ctx, void* 
     {
         inkWakeRelease(&G->FinishWake);
         inkGroupUnlinkFromOwner(G);
+        F->Group = NULL;
         return INK_POLL_READY;
     }
     inkWakeReplace(&G->FinishWake, Ctx->wake_token);
@@ -547,10 +518,7 @@ static void groupFinishDestroy(void* FrameRaw)
             OldWake = F->Group->FinishWake;
             F->Group->FinishWake = NULL;
         }
-        if (OldWake != NULL)
-        {
-            __ink_wait_token_release(OldWake);
-        }
+        inkWakeRelease(&OldWake);
     }
     free(F);
 }
@@ -578,13 +546,17 @@ void __ink_group_destroy(void* GroupRaw)
         return;
     }
     InkTaskGroup* G = (InkTaskGroup*)GroupRaw;
-    size_t Active = G->ActiveCount;
+    size_t Active = 0U;
     if (G->MtExec != NULL)
     {
         InkWakeQueue* Queue = inkMtExecutorQueue(G->MtExec);
         osLockAcquire(&Queue->Lock);
         Active = G->ActiveCount;
         osLockRelease(&Queue->Lock);
+    }
+    else
+    {
+        Active = G->ActiveCount;
     }
     if (G->Registered || Active > 0U)
     {
@@ -609,11 +581,11 @@ static void memberRequestCancel(InkGroupMember* M)
     }
     if (M->MtQueue != NULL)
     {
+        inkAtomicStoreU32Release(&M->CancelRequested, 1U);
         InkWakeQueue* Queue = M->MtQueue;
         osLockAcquire(&Queue->Lock);
         if (!M->Finished && Queue->MtExec != NULL)
         {
-            M->CancelRequested = 1U;
             inkMtScheduleNodeLocked(Queue->MtExec, &M->MtNode);
         }
         osLockRelease(&Queue->Lock);
@@ -627,7 +599,7 @@ static void memberRequestCancel(InkGroupMember* M)
     {
         __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
     }
-    M->CancelRequested = 1U;
+    inkAtomicStoreU32Release(&M->CancelRequested, 1U);
     if (M->Driver.Executor != NULL)
     {
         inkEnqueueMemberNextRound(M->Driver.Executor, M);
@@ -683,29 +655,28 @@ static uint8_t waitHandlePoll(void* FrameRaw, const InkPollContext* Ctx, void* O
     if (M->MtQueue != NULL)
     {
         InkWakeQueue* Queue = M->MtQueue;
-        InkWakeRecord* NewWake = (InkWakeRecord*)__ink_wait_token_retain(Ctx->wake_token);
         InkWakeRecord* PrevWake = NULL;
         if (Ctx->cancel)
         {
             if (!F->Started)
             {
-                inkWakeRelease(&NewWake);
                 return INK_POLL_CANCELLED;
             }
+            inkAtomicStoreU32Release(&M->CancelRequested, 1U);
             osLockAcquire(&Queue->Lock);
             if (!M->Finished && Queue->MtExec != NULL)
             {
-                M->CancelRequested = 1U;
                 inkMtScheduleNodeLocked(Queue->MtExec, &M->MtNode);
-                PrevWake = M->WaiterWake;
-                M->WaiterWake = NewWake;
-                NewWake = NULL;
+                if (M->WaiterWake != (InkWakeRecord*)Ctx->wake_token)
+                {
+                    PrevWake = M->WaiterWake;
+                    M->WaiterWake = (InkWakeRecord*)__ink_wait_token_retain(Ctx->wake_token);
+                }
                 osLockRelease(&Queue->Lock);
                 inkWakeRelease(&PrevWake);
                 return INK_POLL_PENDING;
             }
             osLockRelease(&Queue->Lock);
-            inkWakeRelease(&NewWake);
             return INK_POLL_CANCELLED;
         }
         F->Started = 1U;
@@ -713,18 +684,19 @@ static uint8_t waitHandlePoll(void* FrameRaw, const InkPollContext* Ctx, void* O
         if (M->Finished)
         {
             const uint8_t Succeeded = M->Succeeded;
-            if (Succeeded && M->ResultSize > 0U && Out != NULL && M->ResultSlot != NULL)
+            if (Succeeded && M->ResultSize > 0U && Out != NULL && M->ResultSlot != NULL && M->ResultInitialized)
             {
                 memcpy(Out, M->ResultSlot, M->ResultSize);
                 M->ResultInitialized = 0U;
             }
             osLockRelease(&Queue->Lock);
-            inkWakeRelease(&NewWake);
             return Succeeded ? INK_POLL_READY : INK_POLL_CANCELLED;
         }
-        PrevWake = M->WaiterWake;
-        M->WaiterWake = NewWake;
-        NewWake = NULL;
+        if (M->WaiterWake != (InkWakeRecord*)Ctx->wake_token)
+        {
+            PrevWake = M->WaiterWake;
+            M->WaiterWake = (InkWakeRecord*)__ink_wait_token_retain(Ctx->wake_token);
+        }
         osLockRelease(&Queue->Lock);
         inkWakeRelease(&PrevWake);
         return INK_POLL_PENDING;
@@ -749,7 +721,7 @@ static uint8_t waitHandlePoll(void* FrameRaw, const InkPollContext* Ctx, void* O
     {
         if (M->Succeeded)
         {
-            if (M->ResultSize > 0U && Out != NULL && M->ResultSlot != NULL)
+            if (M->ResultSize > 0U && Out != NULL && M->ResultSlot != NULL && M->ResultInitialized)
             {
                 memcpy(Out, M->ResultSlot, M->ResultSize);
                 M->ResultInitialized = 0U;
@@ -789,10 +761,7 @@ static void waitHandleDestroy(void* FrameRaw)
             M->ReceiverAbandoned = 1U;
             memberMaybeDropAbandonedResultLocked(M, &DropSlot, &DropInit);
         }
-        if (OldWake != NULL)
-        {
-            __ink_wait_token_release(OldWake);
-        }
+        inkWakeRelease(&OldWake);
         inkOwnedSlotDropAndFree(&DropSlot, M->ResultSize, M->ResultAlign, M->ResultDrop, DropInit);
         inkGroupMemberRelease(M);
     }

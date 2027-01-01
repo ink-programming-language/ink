@@ -1,7 +1,7 @@
 // std.unicode — UTF-8/UTF-16/UTF-32 codecs, Unicode scalar classification, and case mapping.
 // Zero dependency on std.fmt so std.fmt can depend on std.unicode.
 
-from std.core import Error, Result, Utf8Error, fromUtf8, trapBoundsCheck;
+from std.core import Error, Result, Utf8Error, fromUtf8Unchecked, trapBoundsCheck;
 from std.core.util import decodeUtf8Scalar, encodeUtf8Scalar, findInvalidUtf8Byte, utf8ScalarByteLen;
 from std.collections import List;
 
@@ -134,12 +134,11 @@ public func decodeUtf16(units: slice[u16]) -> Result[string, Utf16Error] {
             i += 1;
         }
     }
-    var parsed = fromUtf8(buf.asSlice());
-    return Result[string, Utf16Error].ok(parsed.take());
+    return Result[string, Utf16Error].ok(fromUtf8Unchecked(buf.asSlice()));
 }
 
 public func encodeUtf32(s: &const string) -> List[u32] {
-    var out = List[u32]();
+    var out = List[u32].withCapacity(s.len());
     for (ch in s.chars()) {
         out.push(cast[u32](ch));
     }
@@ -156,8 +155,7 @@ public func decodeUtf32(codePoints: slice[u32]) -> Result[string, Utf32Error] {
         }
         appendScalarUtf8(buf, char.fromU32(cp).value());
     }
-    var parsed = fromUtf8(buf.asSlice());
-    return Result[string, Utf32Error].ok(parsed.take());
+    return Result[string, Utf32Error].ok(fromUtf8Unchecked(buf.asSlice()));
 }
 
 // ============================================================================
@@ -209,8 +207,9 @@ public func isUppercase(ch: char) -> bool {
     if (cp >= 0xC0 && cp <= 0xD6) { return true; }
     if (cp >= 0xD8 && cp <= 0xDE) { return true; }
     if (isLatinExtAUpper(cp)) { return true; }
+    if (cp == 0x0386 || (cp >= 0x0388 && cp <= 0x038A) || cp == 0x038C || (cp >= 0x038E && cp <= 0x038F)) { return true; } // Accented Greek uppercase (Ά, Έ..Ί, Ό, Ύ..Ώ)
     if (cp >= 0x0391 && cp <= 0x03A1) { return true; } // Greek Alpha-Rho
-    if (cp >= 0x03A3 && cp <= 0x03AB) { return true; } // Greek Sigma-Upsilon
+    if (cp >= 0x03A3 && cp <= 0x03AB) { return true; } // Greek Sigma-Upsilon (incl. Ϊ, Ϋ)
     if (cp >= 0x0400 && cp <= 0x042F) { return true; } // Cyrillic (incl. Ё U+0401)
     return false;
 }
@@ -221,7 +220,7 @@ public func isLowercase(ch: char) -> bool {
     if (cp >= 0xDF && cp <= 0xF6) { return true; }
     if (cp >= 0xF8 && cp <= 0xFF) { return true; }
     if (isLatinExtALower(cp)) { return true; }
-    if (cp >= 0x03B1 && cp <= 0x03CB) { return true; } // Greek alpha-upsilon (incl. final sigma ς U+03C2)
+    if (cp == 0x0390 || (cp >= 0x03AC && cp <= 0x03CE)) { return true; } // Greek lowercase (incl. ΐ, ά..ώ, ς, ϊ, ϋ)
     if (cp >= 0x0430 && cp <= 0x045F) { return true; } // Cyrillic lowercase (incl. ё U+0451)
     return false;
 }
@@ -257,6 +256,10 @@ public func toLowercaseChar(ch: char) -> char {
     if (isLatinExtAUpper(cp)) {
         return char.fromU32(cp + 1).value();
     }
+    if (cp == 0x0386) { return char.fromU32(0x03AC).value(); } // Ά -> ά
+    if (cp >= 0x0388 && cp <= 0x038A) { return char.fromU32(cp + 0x25).value(); } // Έ..Ί -> έ..ί
+    if (cp == 0x038C) { return char.fromU32(0x03CC).value(); } // Ό -> ό
+    if (cp >= 0x038E && cp <= 0x038F) { return char.fromU32(cp + 0x3F).value(); } // Ύ..Ώ -> ύ..ώ
     if ((cp >= 0x0391 && cp <= 0x03A1) || (cp >= 0x03A3 && cp <= 0x03AB) || (cp >= 0x0410 && cp <= 0x042F)) {
         return char.fromU32(cp + 0x20).value();
     }
@@ -283,9 +286,13 @@ public func toUppercaseChar(ch: char) -> char {
     if (isLatinExtALower(cp) && cp != 0x0138 && cp != 0x0149) {
         return char.fromU32(cp - 1).value();
     }
+    if (cp == 0x03AC) { return char.fromU32(0x0386).value(); } // ά -> Ά
+    if (cp >= 0x03AD && cp <= 0x03AF) { return char.fromU32(cp - 0x25).value(); } // έ..ί -> Έ..Ί
     if (cp == 0x03C2) {
         return char.fromU32(0x03A3).value(); // final sigma ς -> Σ
     }
+    if (cp == 0x03CC) { return char.fromU32(0x038C).value(); } // ό -> Ό
+    if (cp >= 0x03CD && cp <= 0x03CE) { return char.fromU32(cp - 0x3F).value(); } // ύ..ώ -> Ύ..Ώ
     if ((cp >= 0x03B1 && cp <= 0x03C1) || (cp >= 0x03C3 && cp <= 0x03CB) || (cp >= 0x0430 && cp <= 0x044F)) {
         return char.fromU32(cp - 0x20).value();
     }
@@ -306,16 +313,36 @@ private func isCaseIgnorableChar(ch: char) -> bool {
     return false;
 }
 
+private func isPureAscii(bytes: slice[u8]) -> bool {
+    const n = bytes.len();
+    for (var i: usize = 0; i < n; i += 1) {
+        if (bytes.getUnchecked(i) >= 0x80) {
+            return false;
+        }
+    }
+    return true;
+}
+
 public func toLowercase(s: &const string) -> string {
-    var chars = List[char]();
+    const bytes = s.bytes();
+    if (isPureAscii(bytes)) {
+        return s.toAsciiLower();
+    }
+    var chars = List[char].withCapacity(bytes.len());
     for (ch in s.chars()) {
         chars.push(ch);
     }
-    var buf = List[u8].withCapacity(s.len());
+    var buf = List[u8].withCapacity(bytes.len());
     const n = chars.len();
     for (var i: usize = 0; i < n; i += 1) {
         const ch = chars[i];
-        if (cast[u32](ch) == 0x03A3) {
+        const cp = cast[u32](ch);
+        if (cp == 0x0130) {
+            // Unicode SpecialCasing: İ (U+0130) -> 'i' + U+0307 (COMBINING DOT ABOVE)
+            buf.push(105); // 'i'
+            buf.push(0xCC);
+            buf.push(0x87);
+        } elif (cp == 0x03A3) {
             // Unicode SpecialCasing Final_Sigma: preceded by cased and not followed by cased (ignoring case-ignorable chars).
             var hasBefore = false;
             var j = i;
@@ -345,12 +372,15 @@ public func toLowercase(s: &const string) -> string {
             appendScalarUtf8(buf, toLowercaseChar(ch));
         }
     }
-    var parsed = fromUtf8(buf.asSlice());
-    return parsed.take();
+    return fromUtf8Unchecked(buf.asSlice());
 }
 
 public func toUppercase(s: &const string) -> string {
-    var buf = List[u8].withCapacity(s.len());
+    const bytes = s.bytes();
+    if (isPureAscii(bytes)) {
+        return s.toAsciiUpper();
+    }
+    var buf = List[u8].withCapacity(bytes.len());
     for (ch in s.chars()) {
         if (cast[u32](ch) == 0x00DF) {
             // Unicode SpecialCasing: ß -> SS
@@ -360,8 +390,7 @@ public func toUppercase(s: &const string) -> string {
             appendScalarUtf8(buf, toUppercaseChar(ch));
         }
     }
-    var parsed = fromUtf8(buf.asSlice());
-    return parsed.take();
+    return fromUtf8Unchecked(buf.asSlice());
 }
 
 public func trimWhitespace(s: &const string) -> string {

@@ -7,6 +7,7 @@
 
 typedef struct InkLocalExecutor InkLocalExecutor;
 typedef struct InkMtExecutor InkMtExecutor;
+typedef struct InkMtWorker InkMtWorker;
 typedef struct InkDriverRecord InkDriverRecord;
 typedef struct InkTaskGroup InkTaskGroup;
 typedef struct InkGroupMember InkGroupMember;
@@ -16,11 +17,11 @@ typedef struct InkMtNode InkMtNode;
 
 enum InkMtRunState
 {
-    INK_MT_IDLE = 0,
-    INK_MT_SCHEDULED = 1,
-    INK_MT_RUNNING = 2,
-    INK_MT_RUNNING_NOTIFIED = 3,
-    INK_MT_FINISHED = 4,
+    INK_MT_IDLE = 0U,
+    INK_MT_SCHEDULED = 1U,
+    INK_MT_RUNNING = 2U,
+    INK_MT_RUNNING_NOTIFIED = 3U,
+    INK_MT_FINISHED = 4U,
 };
 
 enum InkMtNodeKind
@@ -29,14 +30,18 @@ enum InkMtNodeKind
     INK_MT_NODE_GROUP_MEMBER = 1,
 };
 
-// Intrusive scheduling header embedded in both InkMtTask and InkGroupMember.
+enum
+{
+    INK_TASK_FREELIST_MAX = 32U,
+};
+
+// Intrusive lock-free scheduling header embedded in both InkMtTask and InkGroupMember.
 struct InkMtNode
 {
         enum InkMtNodeKind Kind;
-        enum InkMtRunState State;
+        InkAtomicU32 State;
         void* Owner;
-        InkWakeRecord* InboxHead;
-        InkWakeRecord* InboxTail;
+        InkAtomicPtr InboxHead; // Lock-free MPSC Treiber stack of InkWakeRecord*
         struct InkMtNode* NextReady;
 };
 
@@ -46,10 +51,12 @@ typedef struct InkWakeQueue
 {
         InkOsLock Lock;
         InkOsCond Cond;
-        InkMtExecutor* MtExec; // Non-null while owned by an active InkMtExecutor; cleared on destroy.
+        InkMtExecutor* MtExec;       // Non-null while owned by an active InkMtExecutor; cleared on destroy.
+        InkLocalExecutor* LocalExec; // Non-null while owned by an active InkLocalExecutor; cleared on destroy.
         InkWakeRecord* InboxHead;
         InkWakeRecord* InboxTail;
-        size_t RefCount;
+        InkAtomicSize RefCount;
+        InkAtomicU32 Waiting;
 } InkWakeQueue;
 
 struct InkWakeRecord
@@ -58,11 +65,12 @@ struct InkWakeRecord
         InkDriverRecord* TargetDriver;
         InkMtNode* MtNode;
         uint64_t Generation;
-        size_t RefCount;
-        bool Closed;
-        bool PendingNotify;
-        bool QueuedInInbox;
+        InkAtomicSize RefCount;
+        InkAtomicU32 NotifyState; // bit 0 = Closed, upper bits = active notifier pin count (+2 per notifier)
+        InkAtomicU32 PendingNotify;
+        InkAtomicU32 QueuedInInbox;
         struct InkWakeRecord* NextInbox;
+        struct InkWakeRecord* NextFree;
 };
 
 typedef struct InkTimerHeap
@@ -101,6 +109,7 @@ struct InkDriverRecord
         uint8_t Cancelling;
         uint8_t GroupsCancelRequested;
         uint8_t Exited;
+        struct InkDriverRecord* NextFree;
 };
 
 struct InkGroupMember
@@ -115,12 +124,12 @@ struct InkGroupMember
         size_t ResultSize;
         size_t ResultAlign;
         void (*ResultDrop)(void*);
-        size_t RefCount;
+        InkAtomicSize RefCount;
+        InkAtomicU32 CancelRequested;
         uint8_t ResultInitialized;
         uint8_t ReceiverAbandoned;
         uint8_t Finished;
         uint8_t Succeeded;
-        uint8_t CancelRequested;
         uint8_t QueuedNextRound;
         InkWakeRecord* WaiterWake;
         struct InkGroupMember* NextInGroup;
@@ -137,7 +146,7 @@ struct InkTaskGroup
         uint8_t Registered;
         uint8_t Closed;
         uint8_t FinishStarted;
-        uint8_t CancelRequested;
+        InkAtomicU32 CancelRequested;
         InkWakeRecord* FinishWake;
         struct InkTaskGroup* NextOnOwner;
 };
@@ -162,6 +171,10 @@ struct InkLocalExecutor
         InkGroupMember* NextRoundMembersTail;
         InkGroupMember* ReadyMembersHead;
         InkGroupMember* ReadyMembersTail;
+        InkDriverRecord* DriverFreeList;
+        size_t DriverFreeCount;
+        InkWakeRecord* WakeFreeList;
+        size_t WakeFreeCount;
 };
 
 static inline size_t inkNormalizeAlign(size_t Align)
@@ -185,9 +198,16 @@ void inkTaskSetCurrentDriver(InkDriverRecord* Driver);
 static inline void inkInvokeOutsideDriver(void (*Fn)(void*), void* Arg)
 {
     InkDriverRecord* Saved = inkTaskGetCurrentDriver();
-    inkTaskSetCurrentDriver(NULL);
-    Fn(Arg);
-    inkTaskSetCurrentDriver(Saved);
+    if (Saved != NULL)
+    {
+        inkTaskSetCurrentDriver(NULL);
+        Fn(Arg);
+        inkTaskSetCurrentDriver(Saved);
+    }
+    else
+    {
+        Fn(Arg);
+    }
 }
 
 static inline void inkOwnedSlotDropAndFree(void** SlotPtr, size_t Size, size_t Align, void (*DropFn)(void*), uint8_t Initialized)
@@ -219,6 +239,10 @@ static inline void inkWakeRelease(InkWakeRecord** Slot)
 
 static inline void inkWakeReplace(InkWakeRecord** Slot, void* WakeToken)
 {
+    if (*Slot == (InkWakeRecord*)WakeToken)
+    {
+        return;
+    }
     InkWakeRecord* Prev = *Slot;
     *Slot = (InkWakeRecord*)__ink_wait_token_retain(WakeToken);
     if (Prev != NULL)
@@ -241,15 +265,15 @@ static inline void inkWakeNotifyAndRelease(InkWakeRecord** Slot)
 // Shared timer heap helpers (implemented in task_executor.c, reused by task_mt_executor.c).
 void inkTimerHeapPush(InkTimerHeap* Heap, InkTimerNode* Node);
 void inkTimerHeapRemoveAt(InkTimerHeap* Heap, size_t Index);
-void inkTimerHeapDeactivateAllLocked(InkTimerHeap* Heap, bool ReleaseWakesLocked);
+void inkTimerHeapDeactivateAllLocked(InkTimerHeap* Heap);
 void* inkTimerRegisterNs(void* WakeToken, uint64_t DeadlineNs);
+void inkTimerUpdateWake(void* TimerHandle, void* WakeToken);
 void inkTimerUnregister(void* TimerHandle);
 
 // Shared wake queue helpers (implemented in task_executor.c, reused by task_mt_executor.c).
-InkWakeQueue* inkWakeQueueCreate(InkMtExecutor* MtExec);
-void inkWakeReleaseLocked(InkWakeRecord* W);
-void inkWakeQueueUnlockAndCollect(InkWakeQueue* Queue);
-void inkWakeNotifyLocked(InkWakeRecord* W);
+InkWakeQueue* inkWakeQueueCreate(InkLocalExecutor* LocalExec, InkMtExecutor* MtExec);
+void inkWakeQueueRetain(InkWakeQueue* Queue);
+void inkWakeQueueRelease(InkWakeQueue* Queue);
 InkWakeRecord* inkWakeCreate(InkLocalExecutor* Exec, InkMtExecutor* MtExec, InkDriverRecord* Driver);
 void inkWakeCloseAndRelease(InkWakeRecord* W);
 
@@ -270,11 +294,16 @@ void inkDriveMtGroupMember(InkMtExecutor* MtExec, InkGroupMember* M);
 // Multi-threaded executor internal bridges (implemented in task_mt_executor.c).
 InkWakeQueue* inkMtExecutorQueue(InkMtExecutor* MtExec);
 uint64_t inkMtExecutorNextGeneration(InkMtExecutor* MtExec);
-void inkMtWakeNotifyLocked(InkMtExecutor* MtExec, InkWakeRecord* W);
+void inkMtWakeNotifyPinned(InkMtExecutor* MtExec, InkWakeRecord* W);
 void inkMtTimerPushLocked(InkMtExecutor* MtExec, InkTimerNode* Node);
 void inkMtTimerRemoveLocked(InkMtExecutor* MtExec, InkTimerNode* Node);
+void inkMtScheduleNode(InkMtExecutor* MtExec, InkMtNode* Node);
 void inkMtScheduleNodeLocked(InkMtExecutor* MtExec, InkMtNode* Node);
-void inkMtDrainNodeInboxLocked(InkMtNode* Node, bool MarkDriversReady);
+void inkMtDrainNodeInbox(InkMtNode* Node, bool MarkDriversReady);
+InkDriverRecord* inkMtWorkerAllocDriver(InkMtExecutor* MtExec);
+void inkMtWorkerFreeDriver(InkMtExecutor* MtExec, InkDriverRecord* Drv);
+InkWakeRecord* inkMtWorkerAllocWake(InkMtExecutor* MtExec);
+bool inkMtWorkerTryRecycleWake(InkMtExecutor* MtExec, InkWakeRecord* W);
 
 // Exit service internal late-cleanup registration (runs at process exit after global destructors).
 void inkExitRegisterLateCleanup(void (*Fn)(void));

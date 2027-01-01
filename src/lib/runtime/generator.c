@@ -15,11 +15,17 @@ uint8_t __ink_generator_sync_next(void* Frame, const InkGeneratorDispatch* Dispa
         __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
     }
     InkDriverRecord* Saved = inkTaskGetCurrentDriver();
-    inkTaskSetCurrentDriver(NULL);
+    if (Saved != NULL)
+    {
+        inkTaskSetCurrentDriver(NULL);
+    }
     Dispatch->set_active(Frame, 1U);
     const uint8_t Status = Dispatch->resume(Frame, NULL, Out);
     Dispatch->set_active(Frame, 0U);
-    inkTaskSetCurrentDriver(Saved);
+    if (Saved != NULL)
+    {
+        inkTaskSetCurrentDriver(Saved);
+    }
     return Status;
 }
 

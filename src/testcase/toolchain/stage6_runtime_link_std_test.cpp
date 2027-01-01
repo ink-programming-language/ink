@@ -3169,4 +3169,367 @@ public func main() -> i32 {
 }
 )INK");
     }
+
+    // Verify all P0 audit fixes and core ABI upgrades across SSO strings, bit/overflow intrinsics, deriveClone, self-contained Rc/Result assign, ManuallyDrop[u8], ByteBuffer self-alias, BufReader WouldBlock recovery, BTreeMap NaN, rangeF64 span, JSON f32/i64.MIN, Thread const return, fmt, path, math, time, unicode, and AsyncTcpStream zero timeout.
+    TEST_F(Stage6SysrootFixture, StdAndRuntimeAuditRegressionSuite)
+    {
+        checkNativePackages({"std.core", "std.collections", "std.memory", "std.hash", "std.algo", "std.derive", "std.fmt", "std.io", "std.path", "std.math", "std.rand", "std.time", "std.unicode", "std.encoding", "std.concurrency", "std.net", "std.task", "std.test"}, 88, R"INK(
+from std.core import ManuallyDrop, Result, forget;
+from std.collections import BTreeMap, BinaryHeap, Deque, List, Map, Set;
+from std.memory import Arc, Rc;
+from std.hash import defaultSeed, hashValue, hashValueFastWithKeys;
+from std.algo import binarySearch, nthElement, sort;
+from std.derive import deriveClone;
+from std.fmt import format;
+from std.io import BufReader, ByteBuffer, IoError, IoErrorKind, Reader;
+from std.path import PathBuf;
+from std.math import ilog10, lerp;
+from std.rand import Xoshiro256, rangeF64;
+from std.time import DateTime, Duration;
+from std.unicode import toLowercase, toUppercase;
+from std.encoding.json import JsonValue, fromJsonString, parse as parseJson;
+from std.concurrency import Thread;
+from std.net import AsyncTcpStream, SocketAddr;
+from std.task import Task, run;
+from std.test import assertEq;
+
+// C3 & H18: @deriveClone with reference field + nested optional/array/tuple/Result containers.
+@deriveClone
+struct ComplexClone {
+    public const refVal: &const i32;
+    public var optList: optional[List[i32]];
+    public var arrLists: array[List[i32], 2];
+    public var pair: tuple[string, List[i32]];
+    public var res: Result[List[i32], string];
+}
+
+// C4: self-contained Rc node assignment must retain before releasing.
+#[noncopyable]
+struct RcNode {
+    public var id: i32;
+    #[mutable]
+    private var nextBox: *u8;
+
+    public func __construct__(&self, id: i32) -> void {
+        self.id = id;
+        self.nextBox = nullptr;
+    }
+
+    public func attachNext(&const self, next: Rc[RcNode]) -> void {
+        self.nextBox = ptrCast[*u8](new Rc[RcNode](move(next)));
+    }
+
+    public func nextRef(&const self) -> &const Rc[RcNode] {
+        return *ptrCast[*const Rc[RcNode]](self.nextBox);
+    }
+
+    public func __deinit__(&self) -> void {
+        if (self.nextBox != nullptr) {
+            delete ptrCast[*Rc[RcNode]](self.nextBox);
+            self.nextBox = nullptr;
+        }
+    }
+}
+
+// H10: self-contained Result assignment where `other` resides inside `self`.
+#[noncopyable]
+struct SelfResBox {
+    public var tag: i32;
+    #[mutable]
+    private var innerBox: *u8;
+
+    public func __construct__(&self, tag: i32) -> void {
+        self.tag = tag;
+        self.innerBox = nullptr;
+    }
+
+    public func attachInner(&const self, inner: Result[Rc[SelfResBox], string]) -> void {
+        self.innerBox = ptrCast[*u8](new Result[Rc[SelfResBox], string](move(inner)));
+    }
+
+    public func innerRef(&const self) -> &const Result[Rc[SelfResBox], string] {
+        return *ptrCast[*const Result[Rc[SelfResBox], string]](self.innerBox);
+    }
+
+    public func __deinit__(&self) -> void {
+        if (self.innerBox != nullptr) {
+            delete ptrCast[*Result[Rc[SelfResBox], string]](self.innerBox);
+            self.innerBox = nullptr;
+        }
+    }
+}
+
+// H20: Thread returning a struct with const fields.
+struct ConstThreadResult {
+    public const code: i32;
+    public const label: string;
+
+    public func __construct__(&self, code: i32, label: string) -> void {
+        self.code = code;
+        self.label = move(label);
+    }
+}
+
+// Custom Reader that yields partial bytes, then WouldBlock, then the rest of the line.
+struct WouldBlockLineReader : Reader {
+    private var stage: i32;
+
+    public func __construct__(&self) -> void {
+        self.stage = 0;
+    }
+
+    public func read(&self, buf: mut_slice[u8]) -> Result[usize, IoError] {
+        if (self.stage == 0) {
+            self.stage = 1;
+            const part = "hel".bytes();
+            for (var i: usize = 0; i < part.len(); i += 1) { buf[i] = part[i]; }
+            return Result[usize, IoError].ok(part.len());
+        }
+        if (self.stage == 1) {
+            self.stage = 2;
+            return Result[usize, IoError].err(IoError(IoErrorKind.WouldBlock, "try again"));
+        }
+        if (self.stage == 2) {
+            self.stage = 3;
+            const part = "lo\r\n".bytes();
+            for (var i: usize = 0; i < part.len(); i += 1) { buf[i] = part[i]; }
+            return Result[usize, IoError].ok(part.len());
+        }
+        if (self.stage == 3) {
+            self.stage = 4;
+            const part = "world\n".bytes();
+            for (var i: usize = 0; i < part.len(); i += 1) { buf[i] = part[i]; }
+            return Result[usize, IoError].ok(part.len());
+        }
+        return Result[usize, IoError].ok(0);
+    }
+}
+
+async func testAsyncZeroConnectTimeout() -> Task[bool] {
+    var r = await AsyncTcpStream.connectTimeout(SocketAddr.v4(127, 0, 0, 1, 1), Duration.ZERO);
+    return r.isErr() && r.error().kind == IoErrorKind.InvalidInput;
+}
+
+comptime {
+    // Verify bit/overflow intrinsics at comptime.
+    if (cast[u32](0xF0F0).countOnes() != 8) { compileError("comptime countOnes failed"); }
+    if (cast[u32](1).leadingZeros() != 31) { compileError("comptime leadingZeros failed"); }
+    if (cast[u32](8).trailingZeros() != 3) { compileError("comptime trailingZeros failed"); }
+    if (cast[u32](0x12345678).swapBytes() != 0x78563412) { compileError("comptime swapBytes failed"); }
+    if (cast[u32](0x80000001).rotateLeft(1) != 0x00000003) { compileError("comptime rotateLeft failed"); }
+    if (cast[u32](0x80000001).rotateRight(1) != 0xC0000000) { compileError("comptime rotateRight failed"); }
+    if (i32.MAX.checkedAdd(1).hasValue()) { compileError("comptime checkedAdd overflow failed"); }
+    if (u32.MIN.checkedSub(1).hasValue()) { compileError("comptime checkedSub underflow failed"); }
+    if (i32.MAX.checkedMul(2).hasValue()) { compileError("comptime checkedMul overflow failed"); }
+}
+
+public func main() -> i32 {
+    // 1. SSO string boundaries (0, 14, 15, 32 bytes) and bit/overflow intrinsics at runtime.
+    const s14 = "1234567" + "8901234";
+    const s15 = s14 + "5";
+    assertEq(s14.len(), cast[usize](14));
+    assertEq(s15.len(), cast[usize](15));
+    assertEq(s14, "12345678901234");
+    assertEq(s15, "123456789012345");
+    assertEq(cast[u64](0xFF00FF00FF00FF00).countOnes(), cast[u32](32));
+    assertEq(cast[u64](16).trailingZeros(), cast[u32](4));
+    assertEq(cast[u32](0x12345678).swapBytes(), cast[u32](0x78563412));
+    assertEq(i64.MIN.checkedAbs().hasValue(), false);
+    assertEq(i64.MIN.saturatingAbs(), i64.MAX);
+
+    // 2. C3 + H18: @deriveClone with ref slot and nested containers.
+    const targetNum: i32 = 77;
+    var l1 = List[i32]();
+    l1.push(1);
+    l1.push(2);
+    var l2 = List[i32]();
+    l2.push(3);
+    var l3 = List[i32]();
+    l3.push(4);
+    var l4 = List[i32]();
+    l4.push(5);
+    var l5 = List[i32]();
+    l5.push(6);
+    const orig = ComplexClone(
+        refVal = targetNum,
+        optList = optional[List[i32]](move(l1)),
+        arrLists = [move(l2), move(l3)],
+        pair = ("ok", move(l4)),
+        res = Result[List[i32], string].ok(move(l5)),
+    );
+    var cloned = orig.clone();
+    assertEq(cloned.refVal, cast[i32](77));
+    cloned.optList.valueMut().push(99);
+    assertEq(orig.optList.value().len(), cast[usize](2));
+    assertEq(cloned.optList.value().len(), cast[usize](3));
+    assertEq(cloned.arrLists[0][0], cast[i32](3));
+    assertEq(cloned.arrLists[1][0], cast[i32](4));
+    assertEq(cloned.pair[0], "ok");
+    assertEq(cloned.pair[1][0], cast[i32](5));
+    assertEq(cloned.res.value()[0], cast[i32](6));
+
+    // 3. C4 + H10: self-contained Rc/Result copy-assignment where rhs lives inside lhs.
+    var child = Rc[RcNode].make(cast[i32](20));
+    var parent = Rc[RcNode].make(cast[i32](10));
+    parent.get().attachNext(move(child));
+    parent = parent.get().nextRef();
+    assertEq(parent.get().id, cast[i32](20));
+    assertEq(parent.strongCount(), cast[usize](1));
+
+    var rbInner = Result[Rc[SelfResBox], string].ok(Rc[SelfResBox].make(cast[i32](202)));
+    var rbOuter = Result[Rc[SelfResBox], string].ok(Rc[SelfResBox].make(cast[i32](101)));
+    rbOuter.value().get().attachInner(move(rbInner));
+    rbOuter = rbOuter.value().get().innerRef();
+    assertEq(rbOuter.value().get().tag, cast[i32](202));
+    assertEq(rbOuter.value().strongCount(), cast[usize](1));
+
+    // 4. C5 + H12: defaultSeed stability and u8 slice length-prefixed hashing.
+    const seed1 = defaultSeed();
+    const seed2 = defaultSeed();
+    assertEq(seed1 != 0, true);
+    assertEq(seed1, seed2);
+    const aBytes: array[u8, 2] = [1, 2];
+    const bBytes: array[u8, 3] = [1, 2, 0];
+    const aSlice: slice[u8] = aBytes;
+    const bSlice: slice[u8] = bBytes;
+    assertEq(hashValue(aSlice) != hashValue(bSlice), true);
+    assertEq(hashValueFastWithKeys(aSlice, 11, 22) != hashValueFastWithKeys(bSlice, 11, 22), true);
+
+    // 5. H11: ManuallyDrop[u8] and forget[u8].
+    var md1 = ManuallyDrop[u8](cast[u8](42));
+    assertEq(*md1.asPtr(), cast[u8](42));
+    var md2 = ManuallyDrop[u8].emplace(cast[u8](99));
+    assertEq(move(md2).intoInner(), cast[u8](99));
+    forget[u8](cast[u8](7));
+
+    // 6. H13: ByteBuffer.write self-aliasing.
+    var bb = ByteBuffer();
+    _ = bb.write("hello".bytes());
+    _ = bb.write(bb.asSlice());
+    assertEq(bb.len(), cast[usize](10));
+    assertEq(bb.asSlice()[5], cast[u8](104));
+    assertEq(bb.asSlice()[9], cast[u8](111));
+
+    // 7. BufReader.readLine preserves partial line bytes across WouldBlock.
+    var br = BufReader[WouldBlockLineReader](WouldBlockLineReader(), 8);
+    var lRes1 = br.readLine();
+    assertEq(lRes1.isErr() && lRes1.error().kind == IoErrorKind.WouldBlock, true);
+    var lRes2 = br.readLine();
+    assertEq(lRes2.isOk() && lRes2.value().hasValue() && lRes2.value().value() == "hello", true);
+    var lRes3 = br.readLine();
+    assertEq(lRes3.isOk() && lRes3.value().hasValue() && lRes3.value().value() == "world", true);
+
+    // 8. H16: BTreeMap with NaN keys across node splits, lookups, and removals.
+    var bt = BTreeMap[f64, i32]();
+    for (var i: i32 = 0; i < 20; i += 1) {
+        _ = bt.insert(cast[f64](i), i * 10);
+    }
+    _ = bt.insert(f64.NAN, 999);
+    assertEq(bt.get(f64.NAN) != nullptr && *bt.get(f64.NAN) == 999, true);
+    assertEq(bt.remove(f64.NAN).value(), cast[i32](999));
+    assertEq(bt.get(f64.NAN) == nullptr, true);
+
+    // 9. H17: rangeF64(-f64.MAX, f64.MAX) spans both negative and positive finite values.
+    var rng = Xoshiro256.fromSeed(12345);
+    var sawNeg = false;
+    var sawPos = false;
+    for (var i: i32 = 0; i < 64; i += 1) {
+        const v = rangeF64(rng, -f64.MAX, f64.MAX);
+        assertEq(v.isFinite(), true);
+        if (v < 0.0) { sawNeg = true; }
+        if (v > 0.0) { sawPos = true; }
+    }
+    assertEq(sawNeg && sawPos, true);
+
+    // 10. H19: JSON f32 overflow rejection and i64.MIN consistency.
+    var f32Ovf = fromJsonString[f32]("1e40");
+    assertEq(f32Ovf.isErr(), true);
+    const minF = JsonValue.fromFloat(-9223372036854775808.0);
+    const minI = JsonValue.fromInt(i64.MIN);
+    assertEq(minF.asI64().hasValue() && minF.asI64().value() == i64.MIN, true);
+    assertEq(minF == minI, true);
+    var bigNeg = parseJson("-9223372036854775809");
+    assertEq(bigNeg.isOk() && !bigNeg.value().asI64().hasValue() && !(bigNeg.value() == minI), true);
+
+    // 11. H20: Thread returning const-field struct.
+    var jh = Thread.spawn[ConstThreadResult](lambda() -> ConstThreadResult {
+        return ConstThreadResult(42, "const-ok");
+    });
+    const tr = move(jh).join();
+    assertEq(tr.code, cast[i32](42));
+    assertEq(tr.label, "const-ok");
+
+    // 12. fmt, path, math, time, unicode, algo, and collections regressions.
+    assertEq(format("{:+}", cast[u32](7)), "+7");
+    assertEq(format("{:+#06x}", cast[u32](5)), "+0x005");
+    assertEq(format("{unclosed {}", 42), "{unclosed 42");
+    assertEq(format("{:}<4}", "x"), "x}}}");
+
+    assertEq(PathBuf("/etc/passwd").startsWith(PathBuf(".")), false);
+    assertEq(PathBuf(".").startsWith(PathBuf(".")), true);
+    assertEq(PathBuf("a/b/.").fileName().value(), "b");
+    assertEq(PathBuf("a/b/.").parent().value().toString(), "a");
+    assertEq(PathBuf("a/b/..").withFileName("c").toSlash(), "a/b/../c");
+
+    assertEq(lerp(f64.NAN, 2.0, 1.0).isNan(), true);
+    assertEq(ilog10(1), cast[u32](0));
+    assertEq(ilog10(9), cast[u32](0));
+    assertEq(ilog10(10), cast[u32](1));
+    assertEq(ilog10(999), cast[u32](2));
+    assertEq(ilog10(1000), cast[u32](3));
+    assertEq(ilog10(9999999999999999999), cast[u32](18));
+    assertEq(ilog10(10000000000000000000), cast[u32](19));
+    assertEq(ilog10(u64.MAX), cast[u32](19));
+
+    assertEq(DateTime.parseRfc3339("1990-12-31T15:59:60-08:00").isOk(), true);
+    assertEq(DateTime.parseRfc3339("1990-12-31T23:59:60-08:00").isErr(), true);
+    assertEq(Duration(u64.MAX, 2000000000) == Duration.MAX, true);
+    assertEq(format("{}", Duration.fromMicros(1500)), "1.5ms");
+
+    assertEq(toLowercase("\u0391\u03A3\u0388"), "\u03B1\u03C3\u03AD");
+    assertEq(toLowercase("\u0386\u03A3"), "\u03AC\u03C2");
+    assertEq(toLowercase("\u0130"), "i\u0307");
+    assertEq(toUppercase("hello_ascii_123"), "HELLO_ASCII_123");
+
+    var nums: array[i32, 8] = [5, 2, 7, 2, 9, 1, 2, 4];
+    const numsMut: mut_slice[i32] = nums;
+    nthElement[i32](numsMut, 3);
+    assertEq(nums[3], cast[i32](2));
+    sort[i32](numsMut);
+    const numsView: slice[i32] = nums;
+    assertEq(binarySearch[i32](numsView, 2).isOk(), true);
+
+    // 13. H2 Map/Set + Deque + BinaryHeap + AsyncTcpStream zero timeout.
+    var hMap = Map[string, i32]();
+    for (var i: i32 = 0; i < 64; i += 1) {
+        _ = hMap.insert("k" + i.toString(), i);
+    }
+    assertEq(hMap.len(), cast[usize](64));
+    for (var i: i32 = 0; i < 32; i += 1) {
+        assertEq(hMap.remove("k" + i.toString()).value(), i);
+    }
+    assertEq(hMap.len(), cast[usize](32));
+    var hMapCopy = hMap.clone();
+    assertEq(hMapCopy.len(), cast[usize](32));
+    assertEq(*hMapCopy.get("k63"), cast[i32](63));
+
+    var dq = Deque[i32]();
+    for (var i: i32 = 0; i < 20; i += 1) { dq.pushBack(i); }
+    for (var i: i32 = 0; i < 10; i += 1) { assertEq(dq.popFront().value(), i); }
+    var dqSum: i32 = 0;
+    for (v in dq) { dqSum += v; }
+    assertEq(dqSum, cast[i32](145));
+
+    var bh = BinaryHeap[i32]();
+    bh.push(30); bh.push(10); bh.push(50); bh.push(20); bh.push(40);
+    const sorted = move(bh).intoSortedList();
+    assertEq(sorted.len(), cast[usize](5));
+    assertEq(sorted[0], cast[i32](10));
+    assertEq(sorted[4], cast[i32](50));
+
+    assertEq(run[bool](testAsyncZeroConnectTimeout()), true);
+    return 88;
+}
+)INK");
+    }
 } // namespace ink::toolchain::test
